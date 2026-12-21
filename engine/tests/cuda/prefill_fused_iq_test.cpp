@@ -1575,7 +1575,7 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 // Comprehensive parity + odd-tail + small-scale + cache-invalidation check for unified sm_80+
 // IMMA.16832.S8.S8 IQ3_XXS/IQ3_S MoE prefill kernel (STRATA_QWEN4_PF_MOE_IQ3_I8TC=1|2).
-void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
+void iq3_i8tc_part(bool do_timing, const char* only, bool racecheck_smoke, cudaStream_t s) {
     if constexpr ((FF % 256) != 0) {
         std::printf("  [SKIP] --iq3-i8tc requires FF %% 256 == 0 (kKqDownGeo)\n");
         return;
@@ -1653,6 +1653,9 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
 
         for (const Pair& pr : iq3_pairs) {
             if (only && std::string(pr.name).find(only) == std::string::npos) continue;
+            // --racecheck-smoke covers all 4 kernel instances (<IQ3_XXS|IQ3_S, GU|Down>) + q4_x16_to_q8_64_kernel
+            // inside < 30s under compute-sanitizer --tool racecheck (T=97 exercises nrows > 64, nrows < 64, empty experts).
+            if (racecheck_smoke && !only && pr.gu != pr.d) continue;
             set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "1");
             if (!fused::native_supported((int) pr.gu, (int) pr.d)) {
                 set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
@@ -1663,7 +1666,8 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
             std::mt19937 rng(20261221u ^ ((unsigned) pr.gu << 4) ^ (unsigned) pr.d);
 
             // Build both normal-scale and realistic small-scale (d ~ 5e-4..2e-3) expert blobs with 2-byte alignment stress.
-            for (int scale_case = 0; scale_case < 2; ++scale_case) {
+            const int n_scale_cases = racecheck_smoke ? 1 : 2;
+            for (int scale_case = 0; scale_case < n_scale_cases; ++scale_case) {
                 const bool small_d = (scale_case == 1);
                 std::vector<std::vector<uint8_t>> host_blobs((size_t) E);
                 std::vector<std::unique_ptr<Dev>> dev_blobs;
@@ -1682,7 +1686,9 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
                     blob_ptrs[(size_t) e] = dst;
                 }
 
-                const std::vector<int> case_ts = small_d ? std::vector<int>{257} : std::vector<int>{17, 63, 128, 257, 512};
+                const std::vector<int> case_ts = racecheck_smoke
+                    ? std::vector<int>{97}
+                    : (small_d ? std::vector<int>{257} : std::vector<int>{17, 63, 128, 257, 512});
                 for (int T : case_ts) {
                     const bool force_mode2 = (T < 64);
                     const char* mode_v = force_mode2 ? "2" : "1";
@@ -1739,28 +1745,130 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
                     const std::vector<float> got_wide = run_iq3_wide(false);
                     const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows);
 
-                    // Down alone against ggml dequantized weights must match exact planar Q8_64 int8->FP32 dot (< 1e-5 rel L2).
+                    // Verify IQ3_I8TC-v4 unified planar Q8_64 paired-sub-block INT32 accumulation identity (< 1e-11)
+                    // and GU+SwiGLU Q8_64 H parity on downloaded xa/ha, plus Down alone (planar Q8_64, < 1e-5 rel L2).
                     {
+                        const size_t xq_bytes = (size_t) T * (size_t) N;
+                        const size_t xsc_cnt = (size_t) T * (size_t) (N / 64);
+                        std::vector<uint8_t> xa_buf(xq_bytes + xsc_cnt * sizeof(float));
+                        ck(cudaMemcpy(xa_buf.data(), fb.xa.p, xa_buf.size(), cudaMemcpyDeviceToHost), "iq3_i8tc download xa");
+                        const int8_t* xq = reinterpret_cast<const int8_t*>(xa_buf.data());
+                        const float* xsc = reinterpret_cast<const float*>(xa_buf.data() + xq_bytes);
+
+                        // Zero token must produce exact zero Q8_64 codes and zero per-64 scales.
+                        for (int k = 0; k < N; ++k) {
+                            if (xq[(size_t) zero_tok * (size_t) N + (size_t) k] != 0) {
+                                throw std::runtime_error(std::string(pr.name) + ": IQ3_I8TC-v4 zero_tok nonzero xa q8");
+                            }
+                        }
+                        for (int st = 0; st < N / 64; ++st) {
+                            if (xsc[(size_t) zero_tok * (size_t) (N / 64) + (size_t) st] != 0.0f) {
+                                throw std::runtime_error(std::string(pr.name) + ": IQ3_I8TC-v4 zero_tok nonzero xa scale");
+                            }
+                        }
+
                         const size_t q_bytes = (size_t) rows * (size_t) FF;
                         const size_t sc_cnt = (size_t) rows * (size_t) (FF / 64);
                         std::vector<uint8_t> h_buf(q_bytes + sc_cnt * sizeof(float));
                         ck(cudaMemcpy(h_buf.data(), fb.ha.p, h_buf.size(), cudaMemcpyDeviceToHost), "iq3_i8tc download H");
                         const int8_t* hq = reinterpret_cast<const int8_t*>(h_buf.data());
                         const float* hsc = reinterpret_cast<const float*>(h_buf.data() + q_bytes);
-                        std::vector<float> x_dec((size_t) FF), weight((size_t) FF);
+
+                        auto check_iq3_sb_int32 = [&](ggml_type wt, const uint8_t* wrow_raw, const float* w_ggml,
+                                                      int cols, const int8_t* aq, const float* afsc_64,
+                                                      double& max_rel_sb) -> double {
+                            const size_t bs = type_size(wt);
+                            const int nsb = cols / 256;
+                            double sb_sum = 0.0, ref_exact = 0.0, ref_ggml = 0.0, l1_exact = 0.0;
+                            for (int bi = 0; bi < nsb; ++bi) {
+                                const uint8_t* bp = wrow_raw + (size_t) bi * bs;
+                                ggml_fp16_t dh = 0;
+                                std::memcpy(&dh, bp, 2);
+                                const double d_w = (double) ggml_fp16_to_fp32(dh);
+                                const double dw_sb = (wt == GGML_TYPE_IQ3_XXS) ? (0.5 * d_w) : d_w;
+                                for (int st = 0; st < 4; ++st) {
+                                    const double dx_64 = (double) afsc_64[bi * 4 + st];
+                                    int64_t st_acc = 0;
+                                    for (int h = 0; h < 2; ++h) {
+                                        const int ib = 2 * st + h;
+                                        uint32_t s4 = 0;
+                                        if (wt == GGML_TYPE_IQ3_XXS) {
+                                            uint32_t aux32 = 0;
+                                            std::memcpy(&aux32, bp + 66 + 4 * ib, 4);
+                                            s4 = aux32 >> 28;
+                                        } else {
+                                            s4 = ((uint32_t) bp[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15u;
+                                        }
+                                        const uint32_t sc5 = 2u * s4 + 1u;
+                                        const double db = dw_sb * (double) sc5;
+                                        int64_t dot = 0;
+                                        for (int j = 0; j < 32; ++j) {
+                                            const int idx = bi * 256 + ib * 32 + j;
+                                            const int64_t qk = (db != 0.0) ? std::llround((double) w_ggml[idx] / db) : 0;
+                                            const double w_exact = db * (double) qk;
+                                            if (std::fabs((double) w_ggml[idx] - w_exact) > 1e-6 * std::fabs(w_exact) + 1e-12) {
+                                                throw std::runtime_error("IQ3_I8TC-v4 weight exact-grid mismatch vs ggml to_float");
+                                            }
+                                            const double xv = (double) aq[idx] * dx_64;
+                                            dot += qk * (int64_t) aq[idx];
+                                            ref_exact += w_exact * xv;
+                                            ref_ggml += (double) w_ggml[idx] * xv;
+                                            l1_exact += std::fabs(w_exact * xv);
+                                        }
+                                        st_acc += (int64_t) sc5 * dot;
+                                    }
+                                    if (std::llabs(st_acc) > 7811008LL) {
+                                        throw std::runtime_error("IQ3_I8TC-v4 K=64 st_acc exceeded theoretical INT32 bound");
+                                    }
+                                    sb_sum += dw_sb * dx_64 * (double) st_acc;
+                                }
+                            }
+                            if (l1_exact > 1e-12) {
+                                const double denom = std::max(std::fabs(ref_exact), 1e-3 * l1_exact);
+                                max_rel_sb = std::max(max_rel_sb, std::fabs(sb_sum - ref_exact) / denom);
+                            }
+                            return ref_ggml;
+                        };
+
+                        std::vector<float> gu_w((size_t) N), x_dec((size_t) FF), weight((size_t) FF);
+                        double max_rel_gu_sb = 0.0, max_rel_d_sb = 0.0;
+                        double gu_err2 = 0.0, gu_ref2 = 0.0;
                         double err2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0, max_abs = 0.0;
                         for (size_t i = 0; i < slot.size(); i += 127) {
                             const size_t row = (size_t) slot[i];
+                            const int tok = (int) (i / (size_t) K);
+                            const int exp_id = ids[i];
+                            const int8_t* xq_r = xq + (size_t) tok * (size_t) N;
+                            const float* xsc_r = xsc + (size_t) tok * (size_t) (N / 64);
+                            for (int f = 0; f < FF; f += 16) {
+                                const uint8_t* wg_raw = host_blobs[(size_t) exp_id].data() + (size_t) f * geo.gu_row;
+                                const uint8_t* wu_raw = host_blobs[(size_t) exp_id].data() + geo.up_off + (size_t) f * geo.gu_row;
+                                ggml_get_type_traits(pr.gu)->to_float(wg_raw, gu_w.data(), N);
+                                const double gv = check_iq3_sb_int32(pr.gu, wg_raw, gu_w.data(), N, xq_r, xsc_r, max_rel_gu_sb);
+                                ggml_get_type_traits(pr.gu)->to_float(wu_raw, gu_w.data(), N);
+                                const double uv = check_iq3_sb_int32(pr.gu, wu_raw, gu_w.data(), N, xq_r, xsc_r, max_rel_gu_sb);
+                                const double h_ref_v = (gv / (1.0 + std::exp(-gv))) * uv;
+                                const double h_gpu_v = (double) hq[row * (size_t) FF + (size_t) f] *
+                                                       (double) hsc[row * (size_t) (FF / 64) + (size_t) (f / 64)];
+                                const double hd = h_gpu_v - h_ref_v;
+                                gu_err2 += hd * hd;
+                                gu_ref2 += h_ref_v * h_ref_v;
+                            }
                             for (int k = 0; k < FF; ++k) {
                                 x_dec[(size_t) k] = (float) hq[row * (size_t) FF + (size_t) k] *
                                                     hsc[row * (size_t) (FF / 64) + (size_t) (k / 64)];
                             }
+                            const int8_t* hq_r = hq + row * (size_t) FF;
+                            const float* hsc_r = hsc + row * (size_t) (FF / 64);
                             for (int o = 0; o < N; ++o) {
-                                ggml_get_type_traits(pr.d)->to_float(
-                                    host_blobs[(size_t) ids[i]].data() + geo.down_off + (size_t) o * geo.d_row,
-                                    weight.data(), FF);
+                                const uint8_t* wd_raw = host_blobs[(size_t) exp_id].data() + geo.down_off + (size_t) o * geo.d_row;
+                                ggml_get_type_traits(pr.d)->to_float(wd_raw, weight.data(), FF);
                                 double ref_v = 0.0;
-                                for (int k = 0; k < FF; ++k) ref_v += (double) x_dec[(size_t) k] * (double) weight[(size_t) k];
+                                if ((o & 31) == 0) {
+                                    ref_v = check_iq3_sb_int32(pr.d, wd_raw, weight.data(), FF, hq_r, hsc_r, max_rel_d_sb);
+                                } else {
+                                    for (int k = 0; k < FF; ++k) ref_v += (double) x_dec[(size_t) k] * (double) weight[(size_t) k];
+                                }
                                 const double got_v = (double) got_wide[row * (size_t) N + (size_t) o];
                                 const double delta = got_v - ref_v;
                                 err2 += delta * delta;
@@ -1770,8 +1878,16 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
                                 max_abs = std::max(max_abs, std::fabs(delta));
                             }
                         }
+                        const double gu_h_rel = gu_ref2 > 0.0 ? std::sqrt(gu_err2 / gu_ref2) : std::sqrt(gu_err2);
                         const double rel = std::sqrt(err2 / ref2), cosine = dot / std::sqrt(ref2 * got2);
-                        std::printf("  down alone (planar Q8_64): max abs %.8g  rel L2 %.8g  cosine %.12f\n", max_abs, rel, cosine);
+                        std::printf("  sb_int32_id(GU=%.3e, D=%.3e)  gu_H(Q8_64->Q8_64)=%.4e  down(Q8_64): max_abs %.6g rel_L2 %.6g cos %.10f\n",
+                                    max_rel_gu_sb, max_rel_d_sb, gu_h_rel, max_abs, rel, cosine);
+                        if (!(max_rel_gu_sb < 1e-11 && max_rel_d_sb < 1e-11)) {
+                            throw std::runtime_error(std::string(pr.name) + ": IQ3_I8TC-v4 K=64 integer identity failed (>= 1e-11)");
+                        }
+                        if (!(gu_h_rel < 1.5e-2)) {
+                            throw std::runtime_error(std::string(pr.name) + ": IQ3_I8TC-v4 GU Q8_64->Q8_64 H drift");
+                        }
                         if (!(rel < 1e-5 && cosine > 0.999999)) {
                             throw std::runtime_error(std::string(pr.name) + ": IQ3_I8TC planar Q8_64 down differs from ggml reference");
                         }
@@ -1797,7 +1913,7 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
                     const double rel_rms = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
                     std::printf("  [PASS] IQ3_I8TC(%s) %-18s %-7s T=%-4d rel_rms=%.4e nans=%d zero_bad=%d\n",
                                 mode_v, pr.name, small_d ? "small-d" : "std-d", T, rel_rms, nans, zero_bad);
-                    if (nans != 0 || zero_bad != 0 || den == 0.0 || rel_rms > 3.0e-2) {
+                    if (nans != 0 || zero_bad != 0 || den == 0.0 || rel_rms > 2.5e-2) {
                         throw std::runtime_error(std::string(pr.name) + " T=" + std::to_string(T) +
                                                  ": IQ3_I8TC parity fail (rel_rms=" + std::to_string(rel_rms) + ")");
                     }
@@ -1833,7 +1949,7 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
                             if (got_mut[i] != got_wide[i]) any_diff = true;
                         }
                         const double mrel = mden > 0.0 ? std::sqrt(mnum / mden) : std::sqrt(mnum);
-                        if (!any_diff || mrel > 3.0e-2) {
+                        if (!any_diff || mrel > 2.5e-2) {
                             throw std::runtime_error(std::string(pr.name) + ": IQ3_I8TC stale xa cache after x16 update");
                         }
                         // Verify omitted q4_f16a_set_tokens does NOT overwrite xa when g_q4_f16a_tokens == 0.
@@ -1862,7 +1978,7 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
                 }
             }
 
-            if (do_timing && (pr.gu == GGML_TYPE_IQ3_XXS && pr.d == GGML_TYPE_IQ3_XXS)) {
+            if (do_timing && !racecheck_smoke && (pr.gu == GGML_TYPE_IQ3_XXS && pr.d == GGML_TYPE_IQ3_XXS)) {
                 const int T = 2048;
                 const int E_bench = (int) strata::core::kCompiledGeometry.n_expert;
                 const int64_t rows = (int64_t) T * K;
@@ -2127,7 +2243,11 @@ int main(int argc, char** argv) {
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (iq3_i8tc) {
-            iq3_i8tc_part(timing, only, s);
+            bool racecheck_smoke = false;
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--racecheck-smoke") == 0) racecheck_smoke = true;
+            }
+            iq3_i8tc_part(timing, only, racecheck_smoke, s);
             ck(cudaStreamDestroy(s), "destroy");
             std::printf("prefill fused MoE IQ3_I8TC parity passed\n");
             return 0;
