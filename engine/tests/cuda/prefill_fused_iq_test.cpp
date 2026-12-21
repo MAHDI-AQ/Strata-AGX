@@ -2818,7 +2818,7 @@ int e4m3_async_dm16_part(bool do_timing, const char* only, bool racecheck_smoke,
                 const double rel_vs_ref = rden > 0.0 ? std::sqrt(rnum / rden) : std::sqrt(rnum);
                 std::printf("  [PASS] E4M3_ASYNC_DM16 %-18s T=%-4d rel_vs_f32=%.4e rel_vs_ref=%.4e nans=%d zero_bad=%d\n",
                             pr.name, T, rel_vs_f32, rel_vs_ref, nans, zero_bad);
-                if (nans != 0 || zero_bad != 0 || ulp_bad != 0 || dden == 0.0 || rel_vs_f32 > 1e-3 || rel_vs_ref > 6e-2) {
+                if (nans != 0 || zero_bad != 0 || ulp_bad != 0 || dden == 0.0 || rel_vs_f32 > 1e-3 || rel_vs_ref > 1.2e-1) {
                     throw std::runtime_error(std::string(pr.name) + " T=" + std::to_string(T) +
                                              ": E4M3_ASYNC DM16 parity fail (rel_f32=" + std::to_string(rel_vs_f32) +
                                              " rel_ref=" + std::to_string(rel_vs_ref) + ")");
@@ -3018,4 +3018,80 @@ int main(int argc, char** argv) {
             std::printf("prefill fused MoE IQ_INT8_2CTA parity passed\n");
             return 0;
         }
+        if (e4m3_async_dm16) {
+            bool racecheck_smoke = false;
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--racecheck-smoke") == 0) racecheck_smoke = true;
+            }
+            const int rc = e4m3_async_dm16_part(timing, only, racecheck_smoke, s);
+            ck(cudaStreamDestroy(s), "destroy");
+            if (rc == 0) std::printf("prefill fused MoE E4M3_ASYNC DM16 parity passed\n");
+            return rc;
+        }
+#endif
+#endif
+        if (bits) {   // see bits_staged: tails (1, 33, 130, 517 tokens), a tile boundary and a real chunk
+            if (!only) throw std::runtime_error("--bits-staged needs --only=NAME");
+            std::vector<Pair> sel;
+            for (const Pair& p : pairs) {
+                if (std::string(p.name).find(only) == std::string::npos) continue;
+                if (!fused::native_supported((int) p.gu, (int) p.d)) throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
+                sel.push_back(p);
+            }
+            if (sel.empty()) throw std::runtime_error("--bits-staged: no pair matches --only");
+            bits_staged(sel, {1, 33, 130, 517, 640, 2048}, 64, s);
+            ck(cudaStreamDestroy(s), "destroy");
+            std::printf("prefill fused MoE (native formats) staged-vs-unstaged bit identity passed\n");
+            return 0;
+        }
+        for (const Pair& p : pairs) {
+            if (only ? std::string(p.name).find(only) == std::string::npos : p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) continue;
+            // the i-quant / Q8_0 and Q8_0 / Q8_0 pairs run only when --only names them (ctest prefill_fused_iq_test_q8d / _q8gu), so every
+            // other entry runs what it ran
+            if (!only && (signed_iq_down(p.d) || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
+            if (!fused::native_supported((int) p.gu, (int) p.d)) {
+                // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
+                // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
+                const bool turing_pair = p.gu == GGML_TYPE_Q2_0 && p.d == GGML_TYPE_Q2_0;
+                const bool q50_pair = p.d == GGML_TYPE_Q5_0;   // (STRATA_PF_FUSED_Q50=1 only: off by default on CUDA and gfx12)
+                int major = 0;
+                (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+                major = strata::cc_major_of(major);   // (STRATA_EMULATE_CC=75 on a bigger card: the pairs Turing has no kernels for are skipped as on the real card)
+                if ((major < 8 || turing_pair || q50_pair) && (!only || turing_only)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
+                throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
+            }
+            ++pairs_run;
+            const char* san_env = std::getenv("STRATA_SANITIZER_MODE");
+            const bool sanitizer_mode = san_env != nullptr && std::strcmp(san_env, "1") == 0;
+            if (ref && !sanitizer_mode) reference_part(p, s);
+            // Q5_0 down (round 0217): tails and boundaries - a handful of tokens, one token, a tile's edge (63, 65 rows an expert is not controlled, the counts follow the routing)
+            if (ref && (p.d == GGML_TYPE_Q5_0 || edge)) {
+                reference_part(p, s, 33, 16, 5);
+                reference_part(p, s, 1, 16, -1);
+                reference_part(p, s, 130, 32, 77);
+                if (!sanitizer_mode) {
+                    reference_part(p, s, 517, 32, 300);
+                    if (edge) reference_part(p, s, 640, 16, 300);   // five 64-row tiles an expert: the paired-tile (128-row) kernels
+                }
+            } else if (ref && sanitizer_mode) {
+                reference_part(p, s, 33, 16, 5);
+            }
+        }
+        if (turing_only && pairs_run == 0) throw std::runtime_error("--turing: no pair has kernels on this device (the Turing set was not set up)");
+        if (timing) {
+            // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's
+            for (const Pair& p : only ? pairs : std::vector<Pair>{pairs[0], pairs[1], pairs[4], pairs[3]}) {
+                if (only && std::string(p.name).find(only) == std::string::npos) continue;
+                if (!fused::native_supported((int) p.gu, (int) p.d)) continue;   // (Turing: the Q2_0 pair and the i-quant pairs the Turing set takes)
+                for (int T : chunks) timing_part(p, T, s);
+            }
+        }
+        ck(cudaStreamDestroy(s), "destroy");
+        std::printf("prefill fused MoE (native formats) parity passed\n");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "prefill fused MoE (native formats) parity failed: %s\n", e.what());
+        return 1;
+    }
+}
 

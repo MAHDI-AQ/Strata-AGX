@@ -10834,6 +10834,9 @@ int main(int argc, char** argv) {
                 if (piped_mtp) d->set_force_capture(true);
                 d->set_hnorm_per_stream(o.mtp_hnorm_stream);
                 d->set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");
+#ifdef STRATA_Q4_OPT
+                if (!o.mtp_draft_vocab.empty()) d->set_draft_vocab(o.mtp_draft_vocab);
+#endif
                 // Round-robin across stages if distributed MTP, group-coherent 2-pool if STRATA_GROUP_DISTRIBUTED_MTP=1,
                 // else on the last stage (or stage 0 if mtp_first)
 #ifdef STRATA_Q4_OPT
