@@ -39289,6 +39289,9 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_h(hist_dev);
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
+#ifdef STRATA_Q4_OPT
+                    ver.set_history_host(hist_stage.data(), T, hist_n);
+#endif
                 }
                 // the elastic K/V or lazy host copy: the window's cells and the drafter's beyond them
                 if (((kvg.on && p + T + 64 > kvg.cells) ||
@@ -39348,6 +39351,9 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on_h(hist_dev);
                         cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                    cudaMemcpyHostToDevice);
+#ifdef STRATA_Q4_OPT
+                        ver.set_history_host(hist_stage.data(), T, hist_n);
+#endif
                     }
                     run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }

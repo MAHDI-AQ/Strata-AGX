@@ -5613,16 +5613,23 @@ gr_down_q8_soa128_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
 #endif
 }
 
-// K1b Winner: UP_COLS=4 (512 CTAs, 4 warps = 128 threads), MINBLK=4, SoA16_DIRECT (0 weight SMEM),
-// EVICT=1 (__ldcs before pdl_wait), LO_CACHE=0 (direct L2 read of mid_* after pdl_wait),
-// + 8-CTA DSM cluster Q8_1 epilogue (or 4-warp fallback). 0-ULP bitwise identical to gr_up_q8_tc_kernel.
+// K1b Winner (2-kernel fused mid+up): UP_COLS=4 (512 CTAs, 4 warps = 128 threads), MINBLK=4, SoA16_DIRECT
+// (0 weight SMEM), EVICT=1 (__ldcs before pdl_wait), inline per-warp mid reduction of only its 2 blocks
+// (b0=kh*2, b1=kh*2+1) -> eliminates the separate gr_mid launch at T<=8 (-60/-80 graph nodes across PP4),
+// + 8-CTA DSM cluster Q8_1 epilogue (or 4-warp fallback). 0-ULP bitwise identical to gr_mid + gr_up_q8_soa4.
 template <int T, bool CLUSTER_Q8>
 __global__ void __launch_bounds__(128, 4)
 gr_up_q8_soa4_kernel(GrMulti m, const float* part, const float* ssg) {
 #if STRATA_GR_Q8_TC_SM80
-    (void) part;
-    constexpr int NB_UP = LR / 32;  // 8
-    __shared__ float p_acc[4][HC][T][4];
+    static_assert(T * HC <= 128, "gr_up_q8_soa4_kernel inline rs/inject assumes T * HC <= 128");
+    __shared__ float rsS[T][HC];
+    __shared__ alignas(16) union {
+        struct {
+            int8_t q[T][32];
+            float d[T];
+        } lo;
+        float p_acc[HC][T][4];
+    } w_smem[4];
     __shared__ float s_mix[CLUSTER_Q8 ? T : 1][CLUSTER_Q8 ? 4 : 1];
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -5643,39 +5650,92 @@ gr_up_q8_soa4_kernel(GrMulti m, const float* part, const float* ssg) {
 
     pdl_wait();
 
-    // 2. Direct L2 reads of mid_rs / mid_lod / mid_loq (non-__ldg so compiler never hoists above pdl_wait!).
-    const float* STRATA_PDL_RESTRICT mid_rs = ssg + (size_t) T * Q8_NKC;
-    const float* STRATA_PDL_RESTRICT mid_lod = mid_rs + (size_t) T * HC;
-    const int8_t* STRATA_PDL_RESTRICT mid_loq = reinterpret_cast<const int8_t*>(mid_lod + (size_t) T * NB_UP);
+    // 2. Inline mid reduction of rsS (and block 0 writes m.a[k].rs & inject_out) directly from L2-resident ssg/part.
+    const float* STRATA_PDL_RESTRICT part_p = part;
+    const float* STRATA_PDL_RESTRICT ssg_p = ssg;
+    if (t < T * HC) {
+        const int k = t / HC, c = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q8_CPS; ++j) ss += ssg_p[k * Q8_NKC + c * Q8_CPS + j];
+        const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
+        rsS[k][c] = r;
+        if (blockIdx.x == 0) m.a[k].rs[c] = r;
+    }
+    __syncthreads();
+    if (blockIdx.x == 0 && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr) && t < T * HC) {
+        const int k = t / HC, ir = t - k * HC;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) p += part_p[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        m.a[k].inject_out[ir] = sum;
+    }
 
     const float dw0_b0 = __shfl_sync(0xffffffffu, my_d, g);
     const float dw1_b0 = __shfl_sync(0xffffffffu, my_d, 8 + g);
     const float dw0_b1 = __shfl_sync(0xffffffffu, my_d, 16 + g);
     const float dw1_b1 = __shfl_sync(0xffffffffu, my_d, 24 + g);
 
+    // Each warp reduces ONLY its own 2 blocks (b0, b1) into warp-private w_smem[kh].lo (0 extra __syncthreads).
+    auto compute_lo_block = [&](int b) {
+        const int r = b * 32 + lane;
+#pragma unroll 1
+        for (int k = 0; k < T; ++k) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Q8_CPS; ++j) p += part_p[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+                sum = fmaf(rsS[k][c], p, sum);
+            }
+            const float x = sum / (float) HC;
+            const float xv = x / (1.0f + __expf(-x));
+            float amax = fabsf(xv);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float dx = amax * (1.0f / 127.0f);
+            const float inv = dx > 0.0f ? (1.0f / dx) : 0.0f;
+            int qv = dx > 0.0f ? __float2int_rn(xv * inv) : 0;
+            qv = max(-127, min(127, qv));
+            w_smem[kh].lo.q[k][lane] = (int8_t) qv;
+            if (lane == 0) w_smem[kh].lo.d[k] = dx;
+        }
+        __syncwarp();
+    };
+
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     {
-        const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(mid_loq + (size_t) g * LR + b0 * 32 + tig * 4) : 0u;
-        const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(mid_loq + (size_t) g * LR + b0 * 32 + 16 + tig * 4) : 0u;
+        compute_lo_block(b0);
+        const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(&w_smem[kh].lo.q[g][tig * 4]) : 0u;
+        const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(&w_smem[kh].lo.q[g][16 + tig * 4]) : 0u;
         int32_t d[4] = {0, 0, 0, 0};
         gr_mma_s8_m16n8k32(d, frag_b0.x, frag_b0.y, frag_b0.z, frag_b0.w, bv0, bv1);
-        if (t0 < T) { const float dx0 = mid_lod[t0 * NB_UP + b0]; acc[0] = fmaf(dw0_b0 * dx0, (float) d[0], acc[0]); acc[2] = fmaf(dw1_b0 * dx0, (float) d[2], acc[2]); }
-        if (t1 < T) { const float dx1 = mid_lod[t1 * NB_UP + b0]; acc[1] = fmaf(dw0_b0 * dx1, (float) d[1], acc[1]); acc[3] = fmaf(dw1_b0 * dx1, (float) d[3], acc[3]); }
+        if (t0 < T) { const float dx0 = w_smem[kh].lo.d[t0]; acc[0] = fmaf(dw0_b0 * dx0, (float) d[0], acc[0]); acc[2] = fmaf(dw1_b0 * dx0, (float) d[2], acc[2]); }
+        if (t1 < T) { const float dx1 = w_smem[kh].lo.d[t1]; acc[1] = fmaf(dw0_b0 * dx1, (float) d[1], acc[1]); acc[3] = fmaf(dw1_b0 * dx1, (float) d[3], acc[3]); }
+        __syncwarp();
     }
     {
-        const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(mid_loq + (size_t) g * LR + b1 * 32 + tig * 4) : 0u;
-        const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(mid_loq + (size_t) g * LR + b1 * 32 + 16 + tig * 4) : 0u;
+        compute_lo_block(b1);
+        const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(&w_smem[kh].lo.q[g][tig * 4]) : 0u;
+        const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(&w_smem[kh].lo.q[g][16 + tig * 4]) : 0u;
         int32_t d[4] = {0, 0, 0, 0};
         gr_mma_s8_m16n8k32(d, frag_b1.x, frag_b1.y, frag_b1.z, frag_b1.w, bv0, bv1);
-        if (t0 < T) { const float dx0 = mid_lod[t0 * NB_UP + b1]; acc[0] = fmaf(dw0_b1 * dx0, (float) d[0], acc[0]); acc[2] = fmaf(dw1_b1 * dx0, (float) d[2], acc[2]); }
-        if (t1 < T) { const float dx1 = mid_lod[t1 * NB_UP + b1]; acc[1] = fmaf(dw0_b1 * dx1, (float) d[1], acc[1]); acc[3] = fmaf(dw1_b1 * dx1, (float) d[3], acc[3]); }
+        if (t0 < T) { const float dx0 = w_smem[kh].lo.d[t0]; acc[0] = fmaf(dw0_b1 * dx0, (float) d[0], acc[0]); acc[2] = fmaf(dw1_b1 * dx0, (float) d[2], acc[2]); }
+        if (t1 < T) { const float dx1 = w_smem[kh].lo.d[t1]; acc[1] = fmaf(dw0_b1 * dx1, (float) d[1], acc[1]); acc[3] = fmaf(dw1_b1 * dx1, (float) d[3], acc[3]); }
+        __syncwarp();
     }
 
     const int s0 = g >> 2;
     const int s1 = 2 + s0;
     const int dd_m = g & 3;
-    if (t0 < T) { p_acc[kh][s0][t0][dd_m] = acc[0]; p_acc[kh][s1][t0][dd_m] = acc[2]; }
-    if (t1 < T) { p_acc[kh][s0][t1][dd_m] = acc[1]; p_acc[kh][s1][t1][dd_m] = acc[3]; }
+    if (t0 < T) { w_smem[kh].p_acc[s0][t0][dd_m] = acc[0]; w_smem[kh].p_acc[s1][t0][dd_m] = acc[2]; }
+    if (t1 < T) { w_smem[kh].p_acc[s0][t1][dd_m] = acc[1]; w_smem[kh].p_acc[s1][t1][dd_m] = acc[3]; }
     __syncthreads();
 
     // 3. Epilogue: 1 half-warp (16 threads) per token (4 streams x 4 cols).
@@ -5684,8 +5744,8 @@ gr_up_q8_soa4_kernel(GrMulti m, const float* part, const float* ssg) {
         const int sc = (t >> 2) & 3;
         const int dd = t & 3;
         const int r_idx = sc * N + d0 + dd;
-        const float dot = (p_acc[0][sc][tk][dd] + p_acc[1][sc][tk][dd]) +
-                          (p_acc[2][sc][tk][dd] + p_acc[3][sc][tk][dd]);
+        const float dot = (w_smem[0].p_acc[sc][tk][dd] + w_smem[1].p_acc[sc][tk][dd]) +
+                          (w_smem[2].p_acc[sc][tk][dd] + w_smem[3].p_acc[sc][tk][dd]);
         const FusedGrArgs& a = m.a[tk];
         float rv = a.R[r_idx];
         if (a.apply) {
@@ -5694,7 +5754,7 @@ gr_up_q8_soa4_kernel(GrMulti m, const float* part, const float* ssg) {
             a.R_out[r_idx] = rv;
         }
         const float wn = __ldg(a.w_norm + r_idx);
-        const float rs = mid_rs[tk * HC + sc];
+        const float rs = rsS[tk][sc];
         const float g0 = (rv * wn * rs) * sigmoidf_(dot);
         const unsigned hm = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
         const float g1 = __shfl_down_sync(hm, g0, 4, 16);
@@ -7104,7 +7164,6 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
             gr_down_q8_soa128_kernel<T><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-            launch_pdl(gr_mid_q8_tc_q4_fast_kernel<T>, dim3(T), dim3(THREADS), 0, st, m, part, ssg);
             launch_gr_up_soa4<T>(m, part, ssg, st);
             return;
         }
@@ -9649,7 +9708,6 @@ template <int T>
 static void launch_q8_up_for_lowreg_wide(const GrMulti& m, float* part, float* ssg, cudaStream_t st,
                                          int up_route, bool use_up_3cta, int up_fast, bool use_amp_up) {
     if (up_route == 4) {
-        launch_pdl(gr_mid_q8_tc_q4_fast_kernel<T>, dim3(T), dim3(THREADS), 0, st, m, part, ssg);
         launch_gr_up_soa4<T>(m, part, ssg, st);
         return;
     }

@@ -324,7 +324,7 @@ int test_soa128_hc_wide_fused(cudaStream_t s) {
                     const bool inj_ok = (inj_mode == 0) || (std::memcmp(got.inj.data(), ref.inj.data(), ref.inj.size() * 4) == 0);
                     const bool mix_ok = std::memcmp(got.mixed.data(), ref.mixed.data(), ref.mixed.size() * 4) == 0;
                     const bool q8_ok = (!want_q8) || (got.wrote_q8 && std::memcmp(got.q8.data(), ref.q8.data(), ref.q8.size()) == 0);
-                    const bool nodes_ok = (got.graph_nodes == 3u && ref.graph_nodes == 6u);
+                    const bool nodes_ok = (got.graph_nodes == 3u && ref.graph_nodes == 4u);
                     if (!r_ok || !rs_ok || !inj_ok || !mix_ok || !q8_ok || !nodes_ok) {
                         std::fprintf(stderr,
                             "[FAIL] SoA128 HC_WIDE_FUSED T=%d apply=%d inj=%d qmode=%d: r=%d rs=%.3e inj=%.3e mix_ok=%d(%.3e) q8=%d nodes=%zu(ref=%zu)\n",
@@ -352,6 +352,80 @@ int test_soa128_hc_wide_fused(cudaStream_t s) {
         }
     }
 
+    // Verify T <= 8 SoA128 fused 2-kernel path (gr_down_q8_soa128 + gr_up_q8_soa4 with inline mid, 2 nodes)
+    // matches AoS Q8 reference bit-for-bit across T = {1, 4, 5, 8}!
+    {
+        uint8_t *d_qd_aos = nullptr, *d_qu_aos = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_qd_aos, qd_bytes));
+        CUDA_CHECK(cudaMalloc(&d_qu_aos, qu_bytes));
+        fused_gr_quantize_q8_0(d_down_bf, d_qd_aos, (int64_t) LR * D / 32, s);
+        fused_gr_quantize_q8_0(d_up_bf, d_qu_aos, (int64_t) D * LR / 32, s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+
+        const int small_ts[] = {1, 4, 5, 8};
+        for (int T : small_ts) {
+            for (int apply = 0; apply < 2; ++apply) {
+                for (int inj_mode = 0; inj_mode < 3; ++inj_mode) {
+                    const Snap got = run_case(T, apply != 0, inj_mode, true, true, true, true);
+                    std::vector<FusedGrArgs> a_aos((std::size_t) T);
+                    for (int t = 0; t < T; ++t) {
+                        a_aos[t].R = d_R + (std::size_t) t * D;
+                        a_aos[t].R_out = d_Rout + (std::size_t) t * D;
+                        a_aos[t].apply = (apply != 0);
+                        a_aos[t].bo_prev = d_bo + (std::size_t) t * N;
+                        a_aos[t].inj_prev = d_ip + (std::size_t) t * HC;
+                        a_aos[t].w_norm = d_norm;
+                        a_aos[t].w_down = d_down_bf;
+                        a_aos[t].w_up = d_up_bf;
+                        a_aos[t].q8_down = d_qd_aos;
+                        a_aos[t].q8_up = d_qu_aos;
+                        a_aos[t].w_inject = (inj_mode == 1) ? d_inj_bf : nullptr;
+                        a_aos[t].q8_inject = (inj_mode == 2) ? d_qi : nullptr;
+                        a_aos[t].inject_out = (inj_mode > 0) ? (d_inj_out + (std::size_t) t * HC) : nullptr;
+                        a_aos[t].eps = 1e-6f;
+                        a_aos[t].lo = d_lo + (std::size_t) t * LR;
+                        a_aos[t].rs = d_rs + (std::size_t) t * HC;
+                        a_aos[t].mixed = d_mixed + (std::size_t) t * N;
+                        a_aos[t].q8_mixed = d_qref + (std::size_t) t * kQ8RowBytes;
+                        a_aos[t].q8_cnt = d_cnt;
+                        a_aos[t].q8_ieee = true;
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_R, h_R.data(), (std::size_t) T * D * 4, cudaMemcpyHostToDevice, s));
+                    CUDA_CHECK(cudaMemsetAsync(d_Rout, 0x3c, (std::size_t) T * D * 4, s));
+                    CUDA_CHECK(cudaMemsetAsync(d_mixed, 0xff, (std::size_t) T * N * 4, s));
+                    CUDA_CHECK(cudaMemsetAsync(d_qref, 0x5a, (std::size_t) T * kQ8RowBytes, s));
+                    (void) fused_gr_read_multi(a_aos.data(), T, d_xn, s);
+                    CUDA_CHECK(cudaStreamSynchronize(s));
+                    std::vector<float> ref_r((std::size_t) T * D), ref_rs((std::size_t) T * HC),
+                        ref_mix((std::size_t) T * N), ref_inj((std::size_t) T * HC);
+                    std::vector<uint8_t> ref_q8((std::size_t) T * kQ8RowBytes);
+                    CUDA_CHECK(cudaMemcpy(ref_r.data(), d_Rout, ref_r.size() * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(ref_rs.data(), d_rs, ref_rs.size() * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(ref_mix.data(), d_mixed, ref_mix.size() * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(ref_q8.data(), d_qref, ref_q8.size(), cudaMemcpyDeviceToHost));
+                    if (inj_mode > 0) CUDA_CHECK(cudaMemcpy(ref_inj.data(), d_inj_out, ref_inj.size() * 4, cudaMemcpyDeviceToHost));
+                    ++checks;
+                    const bool r_ok = !apply || (std::memcmp(got.r_out.data(), ref_r.data(), ref_r.size() * 4) == 0);
+                    const bool rs_ok = std::memcmp(got.rs.data(), ref_rs.data(), ref_rs.size() * 4) == 0;
+                    const bool inj_ok = (inj_mode == 0) || (std::memcmp(got.inj.data(), ref_inj.data(), ref_inj.size() * 4) == 0);
+                    const bool mix_ok = std::memcmp(got.mixed.data(), ref_mix.data(), ref_mix.size() * 4) == 0;
+                    const bool q8_ok = got.wrote_q8 && (std::memcmp(got.q8.data(), ref_q8.data(), ref_q8.size()) == 0);
+                    const bool nodes_ok = (got.graph_nodes == 2u);
+                    if (!r_ok || !rs_ok || !inj_ok || !mix_ok || !q8_ok || !nodes_ok) {
+                        std::fprintf(stderr,
+                            "[FAIL] SoA128 T<=8 2-kernel T=%d apply=%d inj=%d: r=%d rs=%.3e inj=%.3e mix_ok=%d(%.3e) q8=%d nodes=%zu(want=2)\n",
+                            T, apply, inj_mode, (int) r_ok, max_abs_diff(got.rs, ref_rs),
+                            max_abs_diff(got.inj, ref_inj), (int) mix_ok, max_abs_diff(got.mixed, ref_mix),
+                            (int) q8_ok, got.graph_nodes);
+                        ++failures;
+                    }
+                }
+            }
+        }
+        CUDA_CHECK(cudaFree(d_qd_aos));
+        CUDA_CHECK(cudaFree(d_qu_aos));
+    }
+
     fused_gr_hc_soa128_unregister(d_qd);
     fused_gr_hc_soa128_unregister(d_qu);
     set_env_val("STRATA_HC_WIDE_FUSED", "0");
@@ -366,7 +440,7 @@ int test_soa128_hc_wide_fused(cudaStream_t s) {
     CUDA_CHECK(cudaFree(d_cnt));
 
     if (failures == 0) {
-        std::printf("[PASS] (a) SoA128 HC_WIDE_FUSED T={9,12,16}: %d/%d 0-ULP checks (nodes 6 -> 3, apply/inj/q8/null-cnt)\n",
+        std::printf("[PASS] (a) SoA128 HC (T<=8: 2-node, T={9,12,16}: 3-node): %d/%d 0-ULP checks (apply/inj/q8/null-cnt)\n",
                     checks, checks);
     }
     return failures;
