@@ -715,13 +715,15 @@ __global__ void __launch_bounds__(1024, 1) ple_postops_meta_batch_fast_kernel(
     __shared__ float s_sums[32];
     __shared__ float s_prod[N];
     __shared__ float s_gate;
-    __shared__ float s_hist_tile[1024 * HISTORY];
+    constexpr int kHistTileElems = (N == 2048) ? (1024 * HISTORY) : 1;
+    __shared__ float s_hist_tile[kHistTileElems];
 
     const float* gn_k = w_norm_key + (size_t) h * N;
     const float* gn_q = w_norm_query + (size_t) h * N;
     const float* gn_c = w_norm_conv + (size_t) h * N;
 
-    if (!seq_fallback && N == 2048 && n_cols == 2048) {
+    if constexpr (N == 2048) {
+    if (!seq_fallback && n_cols == 2048) {
         const int slot = meta->run_slot[ri];
         float* const slot_hist = slot_hists[slot];
         float* const hist_h0 = slot_hist + (size_t) h * (size_t) N * (size_t) HISTORY;
@@ -923,6 +925,7 @@ __global__ void __launch_bounds__(1024, 1) ple_postops_meta_batch_fast_kernel(
             }
         }
         return;
+    }
     }
 
     // General geometry or meta->n_runs == 0 fallback (exact 0-ULP semantics).

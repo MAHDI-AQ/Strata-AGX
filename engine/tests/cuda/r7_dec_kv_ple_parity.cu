@@ -363,6 +363,12 @@ int test_shared_kv_zero_and_batch_prep(cudaStream_t s) {
             std::fprintf(stderr, "[FAIL] shared_kv_create_arena failed: %s\n", err.c_str());
             ++fails;
         } else {
+            // Verify P2 pre-init: arena plane tables already allocated at arena creation under BATCH_PREP=1.
+            ++checks;
+            if (arena->dev_plane_bases == nullptr || arena->dev_plane_pbytes == nullptr || arena->n_active_planes == 0) {
+                std::fprintf(stderr, "[FAIL] arena plane tables were not pre-initialized under BATCH_PREP=1\n");
+                ++fails;
+            }
             // Poison entire physical arena VRAM with 0x5A before allocations!
             CUDA_CHECK(cudaMemsetAsync(arena->device_buf, 0x5A, (std::size_t) arena->device_bytes, s));
             CUDA_CHECK(cudaStreamSynchronize(s));
@@ -512,6 +518,142 @@ int test_shared_kv_zero_and_batch_prep(cudaStream_t s) {
             for (int b = 0; b < kBSlots; ++b) binds[b].reset();
             arena.reset();
             for (int b = 0; b < kBSlots; ++b) CUDA_CHECK(cudaFree(dev_pts[b]));
+        }
+
+        // A3: Mid-batch OOM and mid-batch OOB atomicity (zero partial mutation on items 0..k-1).
+        {
+            int dev = 0;
+            CUDA_CHECK(cudaGetDevice(&dev));
+            const strata::core::ModelGeometry& g = strata::core::kCompiledGeometry;
+            std::string err;
+            auto arena = strata::core::shared_kv_create_arena(
+                g, /*n_qsa_layers=*/2, /*qsa_ord0=*/0, /*total_cells=*/128,
+                strata::kernels::kKvQ4, /*kv_rot=*/false, /*idx_pooled_fp16=*/true, dev, err, /*idx_pooled_fp8=*/false);
+            ++checks;
+            if (!arena) {
+                std::fprintf(stderr, "[FAIL] A3 shared_kv_create_arena failed: %s\n", err.c_str());
+                ++fails;
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(arena->device_buf, 0x5A, (std::size_t) arena->device_bytes, s));
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                const int64_t ps = arena->page_size;
+                const int64_t total_p = arena->core.total_pages;
+                const int64_t kOomMaxPages = total_p + 4;
+                constexpr int kOomSlots = 4;
+                int32_t* dev_pts[kOomSlots] = {};
+                std::shared_ptr<strata::core::SharedKvBinding> binds[kOomSlots];
+                for (int b = 0; b < kOomSlots; ++b) {
+                    CUDA_CHECK(cudaMalloc(&dev_pts[b], (std::size_t) kOomMaxPages * sizeof(int32_t)));
+                    binds[b] = strata::core::shared_kv_create_binding(arena, dev_pts[b], kOomMaxPages, err);
+                }
+                // Consume (total_p - 2) pages on slot 0 so exactly 2 free pages remain.
+                const int64_t seed_pages = total_p - 2;
+                ++checks;
+                if (seed_pages <= 0 ||
+                    !strata::core::shared_kv_prepare_write(*binds[0], 0, seed_pages * ps, s, err) ||
+                    arena->free_pages() != 2) {
+                    std::fprintf(stderr, "[FAIL] A3 seed to 2 free pages failed (free=%lld err=%s)\n",
+                                 (long long) arena->free_pages(), err.c_str());
+                    ++fails;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(s));
+
+                const auto st_before = arena->stats();
+                uint64_t ep_before[kOomSlots] = {};
+                for (int b = 1; b < kOomSlots; ++b) ep_before[b] = binds[b]->pt_epoch;
+
+                // Batch needs 3 pages (slots 1,2,3 each need 1 page), only 2 free -> MUST fail atomically!
+                strata::core::SharedKvBatchWriteItem oom_items[3];
+                oom_items[0] = {binds[1].get(), 0, ps};
+                oom_items[1] = {binds[2].get(), 0, ps};
+                oom_items[2] = {binds[3].get(), 0, ps};
+                err.clear();
+                const bool oom_ok = strata::core::shared_kv_prepare_write_batch(oom_items, 3, s, err);
+                ++checks;
+                if (oom_ok || !strata::core::shared_kv_is_pool_oom_error(err)) {
+                    std::fprintf(stderr, "[FAIL] A3 mid-batch OOM did not reject with OOM error (ok=%d err=%s)\n",
+                                 (int) oom_ok, err.c_str());
+                    ++fails;
+                }
+                const auto st_after_oom = arena->stats();
+                ++checks;
+                if (st_after_oom.used_pages != st_before.used_pages ||
+                    arena->free_pages() != 2 ||
+                    st_after_oom.alloc_ops != st_before.alloc_ops) {
+                    std::fprintf(stderr, "[FAIL] A3 mid-batch OOM mutated arena stats (used %lld->%lld free=%lld)\n",
+                                 (long long) st_before.used_pages, (long long) st_after_oom.used_pages,
+                                 (long long) arena->free_pages());
+                    ++fails;
+                }
+                for (int b = 1; b < kOomSlots; ++b) {
+                    std::vector<int32_t> dpt((std::size_t) kOomMaxPages, 0);
+                    CUDA_CHECK(cudaMemcpy(dpt.data(), dev_pts[b], (std::size_t) kOomMaxPages * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    bool clean = (binds[b]->active_pages == 0 && binds[b]->pt_epoch == ep_before[b]);
+                    for (int64_t p = 0; p < kOomMaxPages && clean; ++p) {
+                        if (binds[b]->host_page_table[p] != -1 || dpt[(std::size_t) p] != -1) clean = false;
+                    }
+                    ++checks;
+                    if (!clean) {
+                        std::fprintf(stderr, "[FAIL] A3 mid-batch OOM partially mutated slot %d!\n", b);
+                        ++fails;
+                    }
+                }
+
+                // Mid-batch OOB: item 0 valid (needs 1 <= 2 free), item 1 OOB -> MUST reject atomically!
+                strata::core::SharedKvBatchWriteItem oob_items[2];
+                oob_items[0] = {binds[1].get(), 0, ps};
+                oob_items[1] = {binds[2].get(), kOomMaxPages * ps, ps};
+                err.clear();
+                const bool oob_ok = strata::core::shared_kv_prepare_write_batch(oob_items, 2, s, err);
+                ++checks;
+                if (oob_ok || arena->free_pages() != 2 || binds[1]->host_page_table[0] != -1 ||
+                    binds[1]->active_pages != 0 || binds[1]->pt_epoch != ep_before[1]) {
+                    std::fprintf(stderr, "[FAIL] A3 mid-batch OOB partially mutated slot 1 (ok=%d free=%lld hpt0=%d)\n",
+                                 (int) oob_ok, (long long) arena->free_pages(), binds[1]->host_page_table[0]);
+                    ++fails;
+                }
+
+                // Recovery: fitting 2-item batch (2 == 2 free) MUST succeed cleanly with 0-ULP zeroing!
+                strata::core::SharedKvBatchWriteItem fit_items[2];
+                fit_items[0] = {binds[1].get(), 0, ps};
+                fit_items[1] = {binds[2].get(), 0, ps};
+                err.clear();
+                ++checks;
+                if (!strata::core::shared_kv_prepare_write_batch(fit_items, 2, s, err) || arena->free_pages() != 0) {
+                    std::fprintf(stderr, "[FAIL] A3 recovery 2-item batch failed (free=%lld err=%s)\n",
+                                 (long long) arena->free_pages(), err.c_str());
+                    ++fails;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                for (int b = 1; b <= 2; ++b) {
+                    int32_t dpt0 = -999;
+                    CUDA_CHECK(cudaMemcpy(&dpt0, dev_pts[b], sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    const int32_t phys = binds[b]->host_page_table[0];
+                    bool zero_ok = (phys >= 0 && dpt0 == phys);
+                    for (int64_t l = 0; l < arena->n_qsa_layers && zero_ok; ++l) {
+                        for (int arr = 0; arr < 5 && zero_ok; ++arr) {
+                            const std::size_t pb = arena->array_page_bytes[arr];
+                            if (pb == 0) continue;
+                            uint8_t* base = static_cast<uint8_t*>(arena->layer_array_ptr(l, arr));
+                            if (!base) continue;
+                            std::vector<uint8_t> buf(pb, 0xFFu);
+                            CUDA_CHECK(cudaMemcpy(buf.data(), base + (std::size_t) phys * pb, pb, cudaMemcpyDeviceToHost));
+                            for (std::size_t bi = 0; bi < pb; ++bi) {
+                                if (buf[bi] != 0u) { zero_ok = false; break; }
+                            }
+                        }
+                    }
+                    ++checks;
+                    if (!zero_ok) {
+                        std::fprintf(stderr, "[FAIL] A3 recovery slot %d page %d not zeroed or dev_pt mismatch\n", b, phys);
+                        ++fails;
+                    }
+                }
+
+                for (int b = 0; b < kOomSlots; ++b) binds[b].reset();
+                arena.reset();
+                for (int b = 0; b < kOomSlots; ++b) CUDA_CHECK(cudaFree(dev_pts[b]));
+            }
         }
         set_env_val("STRATA_SHARED_KV_BATCH_PREP", "0");
     }
@@ -758,7 +900,7 @@ int test_bf16_gemm_tc_n4_to_n8(cudaStream_t s) {
         {"idx/router (256x2048)",      2048, 256}
     };
     const int ntoks[] = {4, 6, 8};
-    constexpr int MAX_T = 12;
+    constexpr int MAX_T = (STRATA_VERIFY_MAX_T >= 36) ? 36 : 12;
 
     std::mt19937 rng(20261225u);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -792,10 +934,10 @@ int test_bf16_gemm_tc_n4_to_n8(cudaStream_t s) {
             CUDA_CHECK(cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
 
             set_env_val("STRATA_QWEN4_PLE_POSTOPS_FAST", "0");
-            CUDA_CHECK(cudaMemsetAsync(d_y_tc12, 0xFF, (std::size_t) MAX_T * (std::size_t) sh.n_out * 4, s));
-            bf16_gemv_fp32_mmvf_multi(d_x, sh.n_in, d_w, d_y_tc12, sh.n_out, sh.n_in, sh.n_out, MAX_T, s);
+            CUDA_CHECK(cudaMemsetAsync(d_y_tc12, 0xFF, (std::size_t) 12 * (std::size_t) sh.n_out * 4, s));
+            bf16_gemv_fp32_mmvf_multi(d_x, sh.n_in, d_w, d_y_tc12, sh.n_out, sh.n_in, sh.n_out, 12, s);
             CUDA_CHECK(cudaStreamSynchronize(s));
-            std::vector<float> y_tc12((std::size_t) MAX_T * (std::size_t) sh.n_out);
+            std::vector<float> y_tc12((std::size_t) 12 * (std::size_t) sh.n_out);
             CUDA_CHECK(cudaMemcpy(y_tc12.data(), d_y_tc12, y_tc12.size() * 4, cudaMemcpyDeviceToHost));
 
             for (int nt : ntoks) {
@@ -838,6 +980,73 @@ int test_bf16_gemm_tc_n4_to_n8(cudaStream_t s) {
                 }
             }
         }
+
+        // Verify hardware-level graph kernel-func dispatch isolation:
+        //   - FAST=0 at n_tok=12 -> bf16_gemm_tc_kernel<2>
+        //   - FAST=1 at n_tok=4,8 -> bf16_gemm_tc_kernel<1> (distinct from <2>)
+        //   - FAST=0 at n_tok=8 -> baseline MMVF (neither <1> nor <2>)
+        //   - On wide builds (STRATA_VERIFY_MAX_T >= 36), n_tok=36 (32+4 tail):
+        //     FAST=0 tail MUST hit <2> (never <1>); FAST=1 tail hits <1> with 0-ULP identity.
+        auto capture_kernel_funcs = [&](int nt, bool fast_on, float* dy_out) -> std::vector<void*> {
+            set_env_val("STRATA_QWEN4_PLE_POSTOPS_FAST", fast_on ? "1" : "0");
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ex = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            bf16_gemv_fp32_mmvf_multi(d_x, sh.n_in, d_w, dy_out, sh.n_out, sh.n_in, sh.n_out, nt, s);
+            CUDA_CHECK(cudaStreamEndCapture(s, &gr));
+            std::size_t nn = 0;
+            CUDA_CHECK(cudaGraphGetNodes(gr, nullptr, &nn));
+            std::vector<cudaGraphNode_t> nodes(nn);
+            if (nn > 0) CUDA_CHECK(cudaGraphGetNodes(gr, nodes.data(), &nn));
+            std::vector<void*> funcs;
+            for (std::size_t i = 0; i < nn; ++i) {
+                cudaGraphNodeType ntype = cudaGraphNodeTypeEmpty;
+                CUDA_CHECK(cudaGraphNodeGetType(nodes[i], &ntype));
+                if (ntype == cudaGraphNodeTypeKernel) {
+                    cudaKernelNodeParams kp{};
+                    CUDA_CHECK(cudaGraphKernelNodeGetParams(nodes[i], &kp));
+                    funcs.push_back(kp.func);
+                }
+            }
+            CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphLaunch(ex, s));
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            CUDA_CHECK(cudaGraphExecDestroy(ex));
+            CUDA_CHECK(cudaGraphDestroy(gr));
+            return funcs;
+        };
+        CUDA_CHECK(cudaMemcpy(d_x, h_x_f32.data(), h_x_f32.size() * 4, cudaMemcpyHostToDevice));
+        const auto f_tc2 = capture_kernel_funcs(12, false, d_y_tc12);
+        const auto f_tc1 = capture_kernel_funcs(4, true, d_y_tc);
+        const auto f_8_off = capture_kernel_funcs(8, false, d_y_ref);
+        const auto f_8_on = capture_kernel_funcs(8, true, d_y_tc);
+        ++checks;
+        if (f_tc2.size() != 1u || f_tc1.size() != 1u || f_8_off.size() != 1u || f_8_on.size() != 1u ||
+            f_tc1[0] == f_tc2[0] || f_8_on[0] != f_tc1[0] ||
+            f_8_off[0] == f_tc1[0] || f_8_off[0] == f_tc2[0]) {
+            std::fprintf(stderr,
+                "[FAIL] bf16_gemm_tc n_tok={4,8,12} kernel-func dispatch isolation failed on %s\n", sh.name);
+            ++fails;
+        }
+#if STRATA_VERIFY_MAX_T >= 36
+        const auto f_36_off = capture_kernel_funcs(36, false, d_y_ref);
+        const auto f_36_on = capture_kernel_funcs(36, true, d_y_tc);
+        const std::size_t out36 = (std::size_t) 36 * (std::size_t) sh.n_out;
+        std::vector<float> y36_off(out36), y36_on(out36);
+        CUDA_CHECK(cudaMemcpy(y36_off.data(), d_y_ref, out36 * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(y36_on.data(), d_y_tc, out36 * 4, cudaMemcpyDeviceToHost));
+        ++checks;
+        if (f_36_off.size() != 2u || f_36_on.size() != 2u ||
+            (f_36_off[0] != f_tc2[0] && f_36_off[1] != f_tc2[0]) ||
+            (f_36_off[0] == f_tc1[0] || f_36_off[1] == f_tc1[0]) ||
+            (f_36_on[0] != f_tc1[0] && f_36_on[1] != f_tc1[0]) ||
+            std::memcmp(y36_off.data(), y36_on.data(), out36 * 4) != 0) {
+            std::fprintf(stderr,
+                "[FAIL] bf16_gemm_tc n_tok=36 dispatch isolation/0-ULP failed on %s (n=%zu,%zu)\n",
+                sh.name, f_36_off.size(), f_36_on.size());
+            ++fails;
+        }
+#endif
 
         // Verify default=0 produces exact MMVF when STRATA_QWEN4_PLE_POSTOPS_FAST=0
         set_env_val("STRATA_QWEN4_PLE_POSTOPS_FAST", "0");

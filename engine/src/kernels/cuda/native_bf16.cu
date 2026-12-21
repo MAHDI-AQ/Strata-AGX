@@ -2204,7 +2204,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
                 const float* xp = x + (size_t) t0 * (size_t) ldx;
                 float* yp = y + (size_t) t0 * (size_t) ldy;
 #ifdef STRATA_Q4_OPT
-                if (nt <= 8) bf16_gemm_tc_kernel<1><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
+                if (bf16_tc_fast4 && nt <= 8) bf16_gemm_tc_kernel<1><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
                 else
 #endif
                 if (nt <= 16) bf16_gemm_tc_kernel<2><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);

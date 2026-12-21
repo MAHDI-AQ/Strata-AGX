@@ -1231,9 +1231,9 @@ void PleVramCache::maybe_install_promoted(void* stream) {
     if (!active() || stream == nullptr) return;
     if (strata::core::shared_kv_batch_prep_enabled()) {
         const bool has_pending =
-            impl_->ready_buf.load(std::memory_order_relaxed) >= 0 ||
-            impl_->buf_state[0].load(std::memory_order_relaxed) == Impl::kBufInFlight ||
-            impl_->buf_state[1].load(std::memory_order_relaxed) == Impl::kBufInFlight;
+            impl_->ready_buf.load(std::memory_order_acquire) >= 0 ||
+            impl_->buf_state[0].load(std::memory_order_acquire) == Impl::kBufInFlight ||
+            impl_->buf_state[1].load(std::memory_order_acquire) == Impl::kBufInFlight;
         if (!has_pending && (impl_->step_counter & 7u) != 0u) {
             ++impl_->step_counter;
             return;

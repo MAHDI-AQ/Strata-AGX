@@ -1327,9 +1327,9 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
 
     arena->core.init(total_pages, s.page_size);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (no_hot_dev_sync_enabled()) {
+    if (no_hot_dev_sync_enabled() || shared_kv_batch_prep_enabled()) {
         std::string ptx_err;
-        (void) SharedKvBulkD2dPtx::ensure_arena_planes(*arena, nullptr, ptx_err);
+        (void) ensure_shared_kv_arena_planes(*arena, nullptr, ptx_err);
     }
 #endif
     return arena;
@@ -1600,7 +1600,41 @@ bool shared_kv_prepare_write_batch(const SharedKvBatchWriteItem* items, int n_it
     bool prep_ok = true;
     {
         std::lock_guard<std::mutex> lk(a.mu);
+        // Atomic read-only pre-flight pass: reject OOM or out-of-range before mutating ANY item's
+        // host_page_table, refcounts, active_pages, or epochs (prevents mid-batch partial mutation).
+        int64_t total_need = 0;
         for (int i = 0; i < n_items; ++i) {
+            SharedKvBinding* bp = items[i].binding;
+            const int64_t pos0 = items[i].pos0;
+            const int64_t n_tokens = items[i].n_tokens;
+            if (bp == nullptr || n_tokens <= 0 || !bp->arena) continue;
+            const SharedKvBinding& b = *bp;
+            if (pos0 < 0 || b.host_page_table == nullptr) {
+                err = "shared_kv_pool: negative pos0 or null page_table";
+                prep_ok = false;
+                break;
+            }
+            const int64_t p1 = (pos0 + n_tokens - 1) / a.core.page_size;
+            if (p1 >= b.max_pages) {
+                err = "shared_kv_pool: logical page out of range";
+                prep_ok = false;
+                break;
+            }
+            const int64_t need = a.core.estimate_write_pages(b.host_page_table, b.max_pages, pos0, n_tokens);
+            if (need < 0) {
+                err = "shared_kv_pool: logical page out of range";
+                prep_ok = false;
+                break;
+            }
+            total_need += need;
+        }
+        if (prep_ok && total_need > (int64_t) a.core.free_list.size()) {
+            err = "shared_kv_pool: out of physical pages (" + std::to_string(a.core.used_pages) + "/" +
+                  std::to_string(a.core.total_pages) + " used, need " + std::to_string(total_need) +
+                  "; increase STRATA_SHARED_KV_CELLS)";
+            prep_ok = false;
+        }
+        for (int i = 0; prep_ok && i < n_items; ++i) {
             SharedKvBinding* bp = items[i].binding;
             const int64_t pos0 = items[i].pos0;
             const int64_t n_tokens = items[i].n_tokens;
