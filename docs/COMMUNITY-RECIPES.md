@@ -1,0 +1,138 @@
+# Strata-AGX Community Multi-GPU Recipes
+
+Run `Qwen4-35B-A3B` across **consumer `1×` to `4×` 24 GiB NVIDIA GPUs** — both Ampere (`RTX 3090`, `sm_86`) and Ada Lovelace (`RTX 4090`, `sm_89`) — with schema-validated recipes, automatic hardware detection, explicit VRAM/RAM budgets, and zero magic-flag guesswork.
+
+Every recipe lives under [`recipes/community/`](../recipes/community/) and is validated against [`recipes/community/schema.json`](../recipes/community/schema.json).
+
+---
+
+## 1. Quickstart: Auto-Detect Your Rig in 10 Seconds
+
+```bash
+# Auto-detect GPUs via nvidia-smi + host RAM and print exact build & serve commands
+python3 scripts/recommend_recipe.py --goal balanced
+
+# Offline / CI dry-run example
+python3 scripts/recommend_recipe.py --gpu-model "RTX 3090" --gpu-count 2 --ram-gb 64 --goal concurrency
+
+# Machine-readable JSON for scripts and coding agents
+python3 scripts/recommend_recipe.py --gpu-model "RTX 4090" --gpu-count 4 --ram-gb 96 --goal quality --json
+```
+
+> **Copy-Paste Prompt for Coding Agents:**
+> *"Inspect my GPUs and RAM with `python3 scripts/recommend_recipe.py --goal balanced --json`, build the printed `recommended_build` target, start `terminal/serve/server.py` with the recommended `recipes/community/*.json` config on `127.0.0.1:8080`, and confirm `/health` plus a streaming chat completion."*
+
+---
+
+## 2. Hardware Sizing & Recipe Matrix (`Qwen4-35B-A3B`)
+
+Only `2× RTX 3090` (`sm_86`, `300 W`/GPU cap) and `4× RTX 4090` (`sm_89`) are currently benchmarked in this repository. All `1× 3090`, `1× 4090`, `2× 4090`, and `3× 4090` performance cells are marked honestly as **`TBD (pending multi-GPU sweep)`**.
+
+| Topology | Arch / VRAM | Single-Agent Quality (`Q3_K_XXS`) | Multi-Agent Concurrency (`IQ3_XXS`) | Layer Split / Devices | Target Slots × Max Context | Est. Peak RAM (`Q8_0` / `BF16` PLE) | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`1× RTX 3090`** | `sm_86` (`24 GiB`, `300 W`) | [`1x3090-24gb-quality.json`](../recipes/community/1x3090-24gb-quality.json) | [`1x3090-24gb-concurrency.json`](../recipes/community/1x3090-24gb-concurrency.json) | *(single GPU)* | `1–2 × 128K` | `32.9 GiB` (`Q8_0`, direct on `32 GB`) | **TBD (pending multi-GPU sweep)** |
+| **`2× RTX 3090`** | `sm_86` (`48 GiB`, `300 W`/GPU) | [`2x3090-48gb-quality.json`](../recipes/community/2x3090-48gb-quality.json) | [`2x3090-48gb-concurrency.json`](../recipes/community/2x3090-48gb-concurrency.json) | `12` (`Q3_K`) / `14` (`IQ3`) · dev `1` | `2–4 × 512K` | `36.9 GiB` / `54.8 GiB` | **Verified** (`M-I1` / `M-Q3`) |
+| **`1× RTX 4090`** | `sm_89` (`24 GiB`) | [`1x4090-24gb-quality.json`](../recipes/community/1x4090-24gb-quality.json) | [`1x4090-24gb-concurrency.json`](../recipes/community/1x4090-24gb-concurrency.json) | *(single GPU)* | `1 × 256K` / `2 × 128K` | `32.9 GiB` (`Q8_0`, direct on `32 GB`) | **TBD (pending multi-GPU sweep)** |
+| **`2× RTX 4090`** | `sm_89` (`48 GiB`) | [`2x4090-48gb-quality.json`](../recipes/community/2x4090-48gb-quality.json) | [`2x4090-48gb-concurrency.json`](../recipes/community/2x4090-48gb-concurrency.json) | `20` · dev `1` | `2 × 512K` / `6 × 256K` | `38.9 GiB` / `56.8 GiB` | **TBD (pending multi-GPU sweep)** |
+| **`3× RTX 4090`** | `sm_89` (`72 GiB`) | [`3x4090-72gb-quality.json`](../recipes/community/3x4090-72gb-quality.json) | [`3x4090-72gb-concurrency.json`](../recipes/community/3x4090-72gb-concurrency.json) | `14,27` · dev `2,1` | `2–12 × 512K` | `42.9 GiB` / `60.8 GiB` | **TBD (pending multi-GPU sweep)** |
+| **`4× RTX 4090`** | `sm_89` (`96 GiB`) | [`4x4090-96gb-quality.json`](../recipes/community/4x4090-96gb-quality.json) | [`4x4090-96gb-concurrency.json`](../recipes/community/4x4090-96gb-concurrency.json) | `11,22,32` · dev `3,2,1` | `2–16 × 512K` | `52.9 GiB` / `70.8 GiB` | **Verified** (`A-I1` / `A-Q3`) |
+
+> **Power Safety (Dual `RTX 3090`):** Keep both Ampere cards power-capped at **`300 W`/GPU** (`sudo nvidia-smi -pl 300`) on `1000 W` consumer PSUs. See [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) for full details.
+
+---
+
+## 3. Verified Benchmark Reference (Only Measured Rigs)
+
+All verified metrics below are copied verbatim from [`docs/results/2026-12-21/dual_rig_showcase_summary.json`](results/2026-12-21/dual_rig_showcase_summary.json) (`512`-token steady decode, cold HTTP prompt processing).
+
+| Topology & Arm | Quant / PLE | `c=1` Decode (tok/s) | `c=4` Decode (tok/s) | `c=16` Decode (tok/s) | `64K` Cold Prefill (tok/s) | `256K` Cold Prefill (tok/s) | Boot Free VRAM (MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`4× RTX 4090` Vanilla (`A-V1`)** | `IQ3_XXS` / `Q8_0` | 126.90 | 451.79 | 1,548.58 | 20,343.93 | Fail | 4,930 |
+| **`4× RTX 4090` AGX (`A-I1`)** | `IQ3_XXS` / `Q8_0` | 337.23 | 1,023.41 | **2,537.37** | **52,352.03** | **50,651.94** | 3,066 |
+| **`4× RTX 4090` AGX (`A-I3`)** | `IQ3_XXS` / `BF16` | **344.94** | 822.46 | 2,376.81 | 52,190.48 | 50,309.95 | 3,066 |
+| **`4× RTX 4090` AGX (`A-Q1`)** | `Q3_K_XXS` / `Q8_0` | 278.05 | 903.53 | 2,262.00 | 46,026.04 | 45,323.62 | 2,308 |
+| **`4× RTX 4090` AGX (`A-Q3`)** | `Q3_K_XXS` / `BF16` | 313.14 | **1,033.38** | 2,234.36 | 45,959.10 | 45,230.75 | 3,376 |
+| **`2× RTX 3090` Vanilla (`M-V1`)** | `Q3_K_XXS` / `Q8_0` | 119.98 | 293.26 | — | 5,596.63 | 5,456.01 | 4,128 |
+| **`2× RTX 3090` AGX (`M-I1`)** | `IQ3_XXS` / `Q8_0` | **184.58** | 392.48 | — | 9,239.64 | 8,430.98 | 2,242 |
+| **`2× RTX 3090` AGX (`M-I3`)** | `IQ3_XXS` / `BF16` | 168.66 | **398.00** | — | **9,765.53** | **8,852.99** | 2,856 |
+| **`2× RTX 3090` AGX (`M-Q1`)** | `Q3_K_XXS` / `Q8_0` | 138.72 | 309.06 | — | 8,875.86 | 7,910.65 | 2,746 |
+| **`2× RTX 3090` AGX (`M-Q3`)** | `Q3_K_XXS` / `BF16` | 145.16 | 313.77 | — | 9,059.75 | 8,304.46 | 3,370 |
+| **`1× RTX 3090`** | `IQ3_XXS` / `Q3_K_XXS` | TBD | TBD | — | TBD | TBD | TBD |
+| **`1× RTX 4090`** | `IQ3_XXS` / `Q3_K_XXS` | TBD | TBD | — | TBD | TBD | TBD |
+| **`2× RTX 4090`** | `IQ3_XXS` / `Q3_K_XXS` | TBD | TBD | TBD | TBD | TBD | TBD |
+| **`3× RTX 4090`** | `IQ3_XXS` / `Q3_K_XXS` | TBD | TBD | TBD | TBD | TBD | TBD |
+
+<sub>All `TBD` rows are pending multi-GPU sweep qualification. `2× RTX 3090` runs at `c=1..4` (`300 W`/GPU cap, `2.5 GiB` GPU 0 display reserve).</sub>
+
+---
+
+## 4. Single-Agent Max-Quality vs. Multi-Agent High-Concurrency
+
+| Tradeoff | `*-quality.json` (`Q3_K_XXS` + `BF16 PLE`) | `*-concurrency.json` (`IQ3_XXS` + `Q8_0 PLE`) |
+| :--- | :--- | :--- |
+| **Best For** | `c=1–2` coding, math, complex tool calls, max fidelity | `c=4–16` parallel coding agents, IDE swarms, fastest prefill |
+| **N-Gram PLE Table** | `BF16` (`~38.8 GiB` locked RAM; `Q8_0` on `1×` 24 GiB) | `Q8_0` (`~20.9 GiB` locked RAM) |
+| **Host RAM Sweet Spot** | **`96 GiB+`** (`64 GiB` is tight) | **`64 GiB`** (`32 GiB` works with `--ple-io direct`) |
+| **Ada Prefill Precision** | `STRATA_QWEN4_QSA_IDX_Q32=0`, `STRATA_SELECT_F16=1`, `STRATA_QWEN4_W8_SAFE=3` | `STRATA_QWEN4_QSA_IDX_Q32=1`, `STRATA_QWEN4_PF_MOE_ASYNC_PIPE=1`, `STRATA_QWEN4_W8_SAFE=3` |
+
+### Host RAM Tier Overrides (`32 GB` / `64 GB` / `96 GB+`)
+
+When `scripts/recommend_recipe.py` detects **`< 48 GiB` host RAM** (e.g., `32 GiB` gaming PCs or WSL2), it automatically emits NVMe-direct PLE overrides to avoid swapping:
+
+```bash
+export STRATA_PLE_HUGEPAGE_RAM=0
+export STRATA_KV_HOST_LAZY=1
+export STRATA_CONV_NO_MLOCK=1
+export STRATA_CONV_MADV_DONTNEED=1
+export STRATA_DROP_GGUF_PAGECACHE=1
+# CLI overrides: --ple-io direct --conversation-cache-mib 2048 --conversation-cache-min-free-mib 4096
+```
+
+---
+
+## 5. Key Opt-In Flags & LoRA Zero-Tax Fusion
+
+All community recipes enable the core opt-in switches while keeping every lossy or unsafe combination forced to `0`:
+
+| Flag | Value | Purpose |
+| :--- | :--- | :--- |
+| `STRATA_Q4_OPT` | `1` | Master opt-in switch for `Qwen4` CUDA optimizations (`0` = upstream byte-identical baseline). |
+| `STRATA_LORA_STATIC_MERGE_Q8` | `1` | Statically merges active LoRA weights into Q8 paths to remove per-token decode overhead. |
+| `STRATA_LORA_FAST_BF16` | `1` | Enables fast BF16 LoRA projection path when dynamic/unfused adapter scaling is active. |
+| `STRATA_CACHE_COMPAT_NS` | `1` | Namespaces persisted NVMe sessions by model + config fingerprint; returns clean `MISS` on mismatch. |
+| `STRATA_VISION_GPU_DEV` | `0` (`1–2` GPU) / `auto` (`3–4` GPU) | Pins lazy `strata-vision` sidecar to GPU 0 on 1–2 GPU rigs (or max-free GPU on 3–4 GPU rigs); unloads after `STRATA_VISION_IDLE_S=300` s. |
+| `STRATA_QWEN4_W8_SAFE` | `3` | Ada (`sm_89`) FP8 dense prefill cache safety guard. |
+| `STRATA_RTX30_Q4` + `STRATA_RTX30_Q4_PF_DENSE_MODE` | `1` / `i8` | Ampere (`sm_86`) master switch + INT8 Tensor Core dense prefill (`STRATA_AMPERE_SM86_STAGE=8`, `STRATA_Q8_BM64_DEC=1`). |
+
+### Enabling Zero-Tax LoRA Fusion
+
+Add your adapter to the recipe's `"args"` (both fusion flags are already pre-enabled in every community recipe):
+
+```json
+"--lora", "./models/qwen4-35b-a3b/loras/my-adapter.gguf:1.0"
+```
+
+Keep these hard safety bans at `0` (verified automatically by `terminal/tests/benchmarks/test_community_recipes.py`): `STRATA_HANDOFF_FP8=0`, `STRATA_LM_HEAD_FP8=0`, `STRATA_SPLIT_MTP_BATCH=0`, `STRATA_PREFILL_HELP=0`, `STRATA_BATCH_SELF_COMMIT=0`, `STRATA_QSA_TAU_PRUNE=0`, `STRATA_QWEN4_GDN_STATE_BF16=0`, `STRATA_READ_WIN_MAX_T=0`.
+
+---
+
+## 6. One-Command Community Verification & Benchmarking
+
+Run the public-safe smoke and gateway verification runner against your running server:
+
+```bash
+# Docs & recipe link validation (no GPU needed)
+./scripts/reproduce_showcase.sh --tier docs
+
+# Unit tests + live gateway contract gate
+./scripts/reproduce_showcase.sh --rig 4x4090 --config recipes/community/4x4090-96gb-concurrency.json --tier smoke
+
+# Contract + scheduler fairness gates
+./scripts/reproduce_showcase.sh --rig 2x3090 --config recipes/community/2x3090-48gb-concurrency.json --tier perf
+```
+
+Validate all community recipes and the hardware recommender CLI offline at any time:
+
+```bash
+pytest terminal/tests/benchmarks/test_community_recipes.py -v
+```

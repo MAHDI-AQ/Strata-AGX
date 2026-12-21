@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/MAHDI-AQ/Strata-AGX/recipes/community/schema.json",
+  "title": "Strata-AGX Community Recipe",
+  "description": "Schema for drop-in Strata-AGX consumer multi-GPU serving recipes.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "recipe",
+    "exe",
+    "cwd",
+    "tokenizer",
+    "gpu",
+    "host",
+    "port",
+    "model_name",
+    "log",
+    "arch",
+    "env",
+    "args"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "recipe": {
+      "type": "object",
+      "required": [
+        "id",
+        "tier",
+        "gpu_arch",
+        "gpu_model",
+        "gpu_count",
+        "vram_per_gpu_gib",
+        "vram_total_gib",
+        "goal",
+        "quant",
+        "ple",
+        "batch",
+        "max_context",
+        "min_ram_gb",
+        "recommended_ram_gb",
+        "measurement_status",
+        "recommended_build",
+        "budget_math",
+        "env_notes",
+        "ram_tier_notes"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "tier": { "type": "string" },
+        "gpu_arch": { "type": "string", "enum": ["sm_86", "sm_89"] },
+        "gpu_model": { "type": "string", "enum": ["RTX 3090", "RTX 4090"] },
+        "gpu_count": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "vram_per_gpu_gib": { "type": "integer", "minimum": 24 },
+        "vram_total_gib": { "type": "integer", "minimum": 24 },
+        "goal": { "type": "string", "enum": ["quality", "concurrency"] },
+        "quant": { "type": "string", "enum": ["IQ3_XXS", "Q3_K_XXS"] },
+        "ple": { "type": "string", "enum": ["Q8_0", "BF16"] },
+        "batch": { "type": "integer", "minimum": 1 },
+        "max_context": { "type": "integer", "minimum": 65536 },
+        "min_ram_gb": { "type": "integer", "minimum": 32 },
+        "recommended_ram_gb": { "type": "integer", "minimum": 32 },
+        "power_cap_w_per_gpu": { "type": ["integer", "null"] },
+        "measurement_status": { "type": "string", "enum": ["measured", "tbd"] },
+        "measurement_basis": { "type": ["string", "null"] },
+        "recommended_build": { "type": "string" },
+        "budget_math": {
+          "type": "object",
+          "required": [
+            "vram_total_mib",
+            "vram_weights_and_runtime_mib",
+            "vram_kv_pool_mib",
+            "vram_display_and_safety_reserve_mib",
+            "vram_expected_min_free_mib",
+            "ram_ple_mib",
+            "ram_conv_cache_mib",
+            "ram_runtime_overhead_mib",
+            "ram_total_estimated_gib",
+            "notes"
+          ],
+          "properties": {
+            "vram_total_mib": { "type": "integer", "minimum": 24576 },
+            "vram_weights_and_runtime_mib": { "type": "integer", "minimum": 1 },
+            "vram_kv_pool_mib": { "type": "integer", "minimum": 1 },
+            "vram_display_and_safety_reserve_mib": { "type": "integer", "minimum": 0 },
+            "vram_expected_min_free_mib": { "type": "integer", "minimum": 600 },
+            "ram_ple_mib": { "type": "integer", "minimum": 0 },
+            "ram_conv_cache_mib": { "type": "integer", "minimum": 0 },
+            "ram_runtime_overhead_mib": { "type": "integer", "minimum": 1024 },
+            "ram_total_estimated_gib": { "type": "number", "minimum": 1 },
+            "notes": { "type": "string" }
+          }
+        },
+        "env_notes": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "ram_tier_notes": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "exe": { "type": "string" },
+    "cwd": { "type": "string" },
+    "tokenizer": { "type": "string" },
+    "gpu": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0 },
+      "minItems": 1
+    },
+    "host": { "type": "string" },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "model_name": { "type": "string" },
+    "log": { "type": "string" },
+    "arch": { "type": "string" },
+    "env": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "args": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
