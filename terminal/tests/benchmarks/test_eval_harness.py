@@ -606,6 +606,77 @@ class TestInspectTasksHarborTierRunnerAnd6hSoak(unittest.TestCase):
         self.assertTrue(score_mmlu_pro_choice(r"\boxed{\text{B}}", "B"))
         self.assertTrue(score_mmlu_pro_choice("A) first\nD) last\nTherefore the answer is B.", "B"))
 
+    def test_eval1_bfcl_irrelevance_refusal_polarity(self) -> None:
+        tool_schema = {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        }
+        # Irrelevance sample: refusing with plain text (no tool_calls) MUST pass
+        self.assertTrue(
+            validate_strict_json_or_tool_call(
+                {"content": "<think>No matching tool.</think>\nI cannot help with that using the provided tools.", "tool_calls": []},
+                expected_schema=tool_schema,
+                allowed_tool_names=["get_weather"],
+                tool_schemas={"get_weather": tool_schema},
+                expect_irrelevance=True,
+            )
+        )
+        # Irrelevance sample: emitting a tool_call MUST fail
+        self.assertFalse(
+            validate_strict_json_or_tool_call(
+                {"content": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": '{"city":"Paris"}'}}]},
+                expected_schema=tool_schema,
+                allowed_tool_names=["get_weather"],
+                tool_schemas={"get_weather": tool_schema},
+                expect_irrelevance=True,
+            )
+        )
+        # Irrelevance sample: emitting a JSON tool-call object or list in content MUST fail
+        self.assertFalse(
+            validate_strict_json_or_tool_call(
+                {"content": '{"name": "get_weather", "arguments": {"city": "Paris"}}', "tool_calls": []},
+                allowed_tool_names=["get_weather"],
+                expect_irrelevance=True,
+            )
+        )
+        self.assertFalse(
+            validate_strict_json_or_tool_call(
+                {"content": '[{"name": "get_weather", "arguments": {"city": "Paris"}}]', "tool_calls": []},
+                allowed_tool_names=["get_weather"],
+                expect_irrelevance=True,
+            )
+        )
+        # Irrelevance sample: unclosed <think> truncation fails (not collapsed=True? Check loop too)
+        loop_text = "<think>" + (" ".join(["alpha beta gamma delta epsilon zeta eta theta"] * 8)) + "</think>Cannot do."
+        self.assertFalse(
+            validate_strict_json_or_tool_call(
+                {"content": loop_text, "tool_calls": []},
+                allowed_tool_names=["get_weather"],
+                expect_irrelevance=True,
+            )
+        )
+        # Non-irrelevance sample still requires a valid tool call
+        self.assertFalse(
+            validate_strict_json_or_tool_call(
+                {"content": "I cannot help.", "tool_calls": []},
+                expected_schema=tool_schema,
+                allowed_tool_names=["get_weather"],
+                tool_schemas={"get_weather": tool_schema},
+                expect_irrelevance=False,
+            )
+        )
+
+    def test_eval2_gpqa_markdown_heading_answer_regex(self) -> None:
+        from benchmarks.eval_harness.inspect_tasks import score_mmlu_pro_choice
+
+        # Markdown heading followed by blank line and bold choice + period (observed in GPQA Diamond)
+        self.assertTrue(score_mmlu_pro_choice("Let's analyze.\n\n## Answer\n\n**C.** Because of symmetry.", "C"))
+        self.assertFalse(score_mmlu_pro_choice("Let's analyze.\n\n## Answer\n\n**C.** Because of symmetry.", "B"))
+        self.assertTrue(score_mmlu_pro_choice("### Final Answer\n(D) option text", "D"))
+        self.assertTrue(score_mmlu_pro_choice("## Correct Answer\n\n**A**\nExtra note mentioning B.", "A"))
+        self.assertTrue(score_mmlu_pro_choice("# Answer\n\nB.", "B"))
+
 
 if __name__ == "__main__":
     unittest.main()

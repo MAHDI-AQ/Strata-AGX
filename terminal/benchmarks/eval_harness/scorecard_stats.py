@@ -287,6 +287,7 @@ def validate_strict_json_or_tool_call(
     expected_schema: Mapping[str, Any] | None = None,
     allowed_tool_names: Sequence[str] | None = None,
     tool_schemas: Mapping[str, Mapping[str, Any]] | None = None,
+    expect_irrelevance: bool = False,
 ) -> bool:
     """Deterministic Draft 2020-12 JSON Schema & OpenAI tool-call argument validator."""
     raw_text_for_loop = str(output_payload.get("content") or "")
@@ -294,6 +295,24 @@ def validate_strict_json_or_tool_call(
         return False
 
     tool_calls = output_payload.get("tool_calls")
+    if expect_irrelevance:
+        if isinstance(tool_calls, list) and len(tool_calls) > 0:
+            return False
+        _, body_no_think, collapsed = extract_thinking_tokens_and_body(raw_text_for_loop)
+        if collapsed:
+            return False
+        cand = body_no_think.strip()
+        if cand:
+            try:
+                parsed = json.loads(cand)
+                if isinstance(parsed, Mapping) and parsed.get("name"):
+                    return False
+                if isinstance(parsed, list) and parsed and any(isinstance(x, Mapping) and x.get("name") for x in parsed):
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+
     if allowed_tool_names:
         if not isinstance(tool_calls, list) or not tool_calls:
             return False

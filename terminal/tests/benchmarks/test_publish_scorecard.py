@@ -345,9 +345,15 @@ class TestPublishScorecard(unittest.TestCase):
             )
 
         stems = (
-            "serving_prefill_and_bursts",
-            "serving_decode_and_footprint",
-            "verified_quality_and_capability",
+            "fig1_ada_prefill_and_decode",
+            "fig2_multi_agent_chaos_and_latency",
+            "fig3_quality_lift_pareto_and_parity",
+            "fig4_ampere_dual_3090_serving",
+            "fig5_systems_memory_nvme_and_energy",
+            "fig6_head_to_head_capability_grid",
+            "fig7_tokens_per_case_solved_vs_failed",
+            "fig8_reasoning_anatomy_and_token_efficiency",
+            "fig9_agentic_trajectories_and_energy_per_solve",
         )
         for stem in stems:
             for th in ("dark", "light"):
@@ -396,12 +402,12 @@ class TestPublishScorecard(unittest.TestCase):
         self.assertNotIn("rotate(", html_doc)
         self.assertNotIn("perspective(", html_doc)
 
-        # Verified metrics derived from wave3_summary.json
+        # Verified metrics derived from wave3_summary.json (legacy schema still supported)
         for expected in (
-            "MULTI-GPU ADA INFERENCE ENGINE",
+            "MULTI-GPU LLM INFERENCE ENGINE",
             "Strata-",
             "AGX",
-            "4× RTX 4090 · Qwen4 &amp; Qwen3.8",
+            "4× RTX 4090 &amp; 2× RTX 3090 · Qwen4",
             "131K COLD PREFILL",
             "45.4K",
             "2.24×",
@@ -420,6 +426,14 @@ class TestPublishScorecard(unittest.TestCase):
             "Coding 80.5% · LiveBench 87% · MRCR 86.5%",
         ):
             self.assertIn(expected, html_doc, f"Missing expected social preview content: {expected}")
+
+        # Verify current dual-rig 2026-12-21 summary contract as well
+        dual_rig_path = _REPO_ROOT / "docs" / "results" / "2026-12-21" / "dual_rig_showcase_summary.json"
+        self.assertTrue(dual_rig_path.is_file(), f"Missing dual-rig summary JSON: {dual_rig_path}")
+        dual_html = render_social_preview_html(json.loads(dual_rig_path.read_text(encoding="utf-8")))
+        for expected in ("2,537", "52.4K", "73.3%", "398", "7.1 ms ITL p50"):
+            self.assertIn(expected, dual_html, f"Missing expected dual-rig social preview content: {expected}")
+        validate_no_banned_strings(dual_html, context="test_social_preview_dual_rig")
 
         # Zero banned strings or file-path leaks
         validate_no_banned_strings(html_doc, context="test_social_preview")

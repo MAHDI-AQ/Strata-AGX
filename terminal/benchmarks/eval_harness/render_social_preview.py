@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible flat 0-degree 1280x640 OpenGraph social preview generator for Strata-AGX.
 
-Reads verified public benchmark metrics from `docs/results/2026-12-17/wave3_summary.json`
+Reads verified public benchmark metrics from `docs/results/2026-12-21/dual_rig_showcase_summary.json`
 (or a user-supplied JSON file), enforces the pre-render banned-string integrity gate,
 and renders a crisp 1280x640 billboard PNG via headless Chromium/Chrome/Edge with an
 isolated `--user-data-dir` (or emits HTML via `--html-only` for browser-free checks).
@@ -36,14 +36,14 @@ SOCIAL_HEIGHT = 640
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_SUMMARY_PATH = _REPO_ROOT / "docs" / "results" / "2026-12-17" / "wave3_summary.json"
+DEFAULT_SUMMARY_PATH = _REPO_ROOT / "docs" / "results" / "2026-12-21" / "dual_rig_showcase_summary.json"
 DEFAULT_OUT_PATH = _REPO_ROOT / "docs" / "assets" / "strata-agx-social-preview.png"
 
-DEFAULT_EYEBROW = "MULTI-GPU ADA INFERENCE ENGINE"
+DEFAULT_EYEBROW = "MULTI-GPU LLM INFERENCE ENGINE"
 DEFAULT_TITLE_PREFIX = "Strata-"
 DEFAULT_TITLE_ACCENT = "AGX"
-DEFAULT_SUBTITLE = "Multi-agent LLM serving with exact logit parity"
-DEFAULT_HARDWARE_BADGE = "4× RTX 4090 · Qwen4 & Qwen3.8"
+DEFAULT_SUBTITLE = "Ada & Ampere multi-agent serving · 512K context · Verified parity"
+DEFAULT_HARDWARE_BADGE = "4× RTX 4090 & 2× RTX 3090 · Qwen4"
 
 
 def _round_dec(val: float | int, places: int = 1) -> Decimal:
@@ -73,8 +73,69 @@ def _find_prefill_rung(summary: Mapping[str, Any], label: str = "131K") -> Mappi
     raise ValueError(f"Missing {label!r} entry in 'prefill_curve_qwen4'")
 
 
+def _extract_dual_rig_metrics(summary: Mapping[str, Any]) -> dict[str, str]:
+    """Derive 4 dual-rig billboard card metrics strictly from dual_rig_showcase_summary.json."""
+    rigs = summary["rigs"]
+    ada_p1 = rigs["ada"]["phase1"]
+    ada_p3 = rigs["ada"]["phase3"]
+    amp_p1 = rigs["ampere"]["phase1"]
+
+    # Card 1: 16-Agent Decode (Ada IQ3_XXS vs Vanilla IQ3_XXS)
+    agx_c16 = float(ada_p1["A-I1"]["b2_decode_512"]["c=16"]["agg_tok_s"])
+    van_c16 = float(ada_p1["A-V1"]["b2_decode_512"]["c=16"]["agg_tok_s"])
+    agx_itl_p95 = float(ada_p1["A-I1"]["b2_decode_512"]["c=16"]["itl_p95_ms"])
+    dec_ratio = agx_c16 / van_c16
+
+    # Card 2: 64K Cold Prefill / 512K Context (Ada IQ3_XXS vs Vanilla IQ3_XXS)
+    agx_64k = float(ada_p1["A-I1"]["b1_cold_prefill"]["rungs"]["64K"]["http_tok_s"])
+    van_64k = float(ada_p1["A-V1"]["b1_cold_prefill"]["rungs"]["64K"]["http_tok_s"])
+    prefill_ratio = agx_64k / van_64k
+
+    # Card 3: Terminal-Bench 2.0 (Ada IQ3_XXS vs Vanilla IQ3_XXS)
+    tb_agx = ada_p3["A-I1"]["harbor_tb2"]
+    tb_van = ada_p3["A-V1"]["harbor_tb2"]
+    tb_agx_pct = float(tb_agx["pass_rate"]) * 100.0
+    tb_van_pct = float(tb_van["pass_rate"]) * 100.0
+    tb_delta_pp = tb_agx_pct - tb_van_pct
+    tb_passed = int(tb_agx["passed"])
+    tb_n = int(tb_agx["n"])
+
+    # Card 4: Dual RTX 3090 (Ampere M-I3 vs Vanilla M-V2)
+    amp_c4 = float(amp_p1["M-I3"]["b2_decode_512"]["c=4"]["agg_tok_s"])
+    amp_van_c4 = float(amp_p1["M-V2"]["b2_decode_512"]["c=4"]["agg_tok_s"])
+    amp_itl = float(amp_p1["M-I3"]["b2_decode_512"]["c=4"]["itl_p50_ms"])
+    amp_480k = float(amp_p1["M-I3"]["b1_cold_prefill"]["rungs"]["480K"]["http_tok_s"])
+    amp_ratio = amp_c4 / amp_van_c4
+
+    return {
+        "decode_label": "16-AGENT DECODE (4×4090)",
+        "decode_value": f"{int(_round_dec(agx_c16, 0)):,}",
+        "decode_unit": "tok/s",
+        "decode_callout": f"{_fmt_num(dec_ratio, 2)}×",
+        "decode_footer": f"vs {int(_round_dec(van_c16, 0)):,} Vanilla · {_fmt_num(agx_itl_p95, 1)} ms ITL p95",
+        "prefill_label": "64K PREFILL · 512K CTX",
+        "prefill_value": f"{_fmt_num(agx_64k / 1000.0, 1)}K",
+        "prefill_unit": "tok/s",
+        "prefill_callout": f"{_fmt_num(prefill_ratio, 2)}×",
+        "prefill_footer": f"vs {_fmt_num(van_64k / 1000.0, 1)}K Vanilla · 0% cache · 512K safe",
+        "tb_label": "TERMINAL-BENCH 2.0",
+        "tb_value": f"{_fmt_num(tb_agx_pct, 1)}%",
+        "tb_unit": "",
+        "tb_callout": f"+{int(_round_dec(tb_delta_pp, 0))} pp",
+        "tb_footer": f"{tb_passed}/{tb_n} Docker tasks vs {int(tb_van['passed'])}/{int(tb_van['n'])} Vanilla",
+        "ampere_label": "DUAL RTX 3090 (2×3090)",
+        "ampere_value": f"{int(_round_dec(amp_c4, 0)):,}",
+        "ampere_unit": "tok/s",
+        "ampere_callout": f"{_fmt_num(amp_ratio, 2)}×",
+        "ampere_footer": f"vs {int(_round_dec(amp_van_c4, 0)):,} Vanilla · {_fmt_num(amp_itl, 1)} ms ITL p50 · {_fmt_num(amp_480k / 1000.0, 1)}K @ 480K",
+    }
+
+
 def extract_social_preview_metrics(summary: Mapping[str, Any]) -> dict[str, str]:
     """Derive all 4 billboard card metrics strictly from verified summary JSON fields."""
+    if str(summary.get("schema_version", "")).startswith("dual-rig-showcase-summary"):
+        return _extract_dual_rig_metrics(summary)
+
     p131 = _find_prefill_rung(summary, "131K")
     agx_131k = float(p131["agx_tok_s"])
     van_131k = float(p131["vanilla_320k_tok_s"])
@@ -150,17 +211,25 @@ def render_social_preview_html(
     m = extract_social_preview_metrics(summary)
     e = _html.escape
 
-    cards = [
-        ("emerald", m["prefill_label"], m["prefill_value"], m["prefill_unit"], m["prefill_callout"], m["prefill_footer"]),
-        ("sky", m["shared_label"], m["shared_value"], m["shared_unit"], m["shared_callout"], m["shared_footer"]),
-        ("sky", m["decode_label"], m["decode_value"], m["decode_unit"], m["decode_callout"], m["decode_footer"]),
-        ("emerald", m["parity_label"], m["parity_value"], m["parity_unit"], m["parity_callout"], m["parity_footer"]),
-    ]
+    if "ampere_label" in m:
+        cards = [
+            ("emerald", m["decode_label"], m["decode_value"], m["decode_unit"], m["decode_callout"], m["decode_footer"]),
+            ("sky", m["prefill_label"], m["prefill_value"], m["prefill_unit"], m["prefill_callout"], m["prefill_footer"]),
+            ("emerald", m["tb_label"], m["tb_value"], m["tb_unit"], m["tb_callout"], m["tb_footer"]),
+            ("amber", m["ampere_label"], m["ampere_value"], m["ampere_unit"], m["ampere_callout"], m["ampere_footer"]),
+        ]
+    else:
+        cards = [
+            ("emerald", m["prefill_label"], m["prefill_value"], m["prefill_unit"], m["prefill_callout"], m["prefill_footer"]),
+            ("sky", m["shared_label"], m["shared_value"], m["shared_unit"], m["shared_callout"], m["shared_footer"]),
+            ("sky", m["decode_label"], m["decode_value"], m["decode_unit"], m["decode_callout"], m["decode_footer"]),
+            ("emerald", m["parity_label"], m["parity_value"], m["parity_unit"], m["parity_callout"], m["parity_footer"]),
+        ]
 
     card_html_parts: list[str] = []
     for accent, label, value, unit, callout, footer in cards:
         unit_span = f'<span class="unit">{e(unit)}</span>' if unit else ""
-        callout_cls = "callout emerald" if accent == "emerald" else "callout sky"
+        callout_cls = f"callout {accent}"
         card_html_parts.append(
             f"""      <section class="card accent-{accent}">
         <div class="card-label">{e(label)}</div>
@@ -199,13 +268,13 @@ def render_social_preview_html(
     position: relative;
     width: {SOCIAL_WIDTH}px;
     height: {SOCIAL_HEIGHT}px;
-    padding: 44px 66px 42px 66px;
+    padding: 48px 56px 48px 56px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     background:
-      radial-gradient(640px 420px at 8% 10%, rgba(16, 185, 129, 0.22), transparent 72%),
-      radial-gradient(680px 440px at 94% 88%, rgba(14, 165, 233, 0.22), transparent 74%),
+      radial-gradient(640px 420px at 8% 10%, rgba(16, 185, 129, 0.20), transparent 72%),
+      radial-gradient(680px 440px at 94% 88%, rgba(14, 165, 233, 0.20), transparent 74%),
       linear-gradient(135deg, #081018 0%, #0A131E 54%, #0A1624 100%);
   }}
   .canvas::before {{
@@ -254,11 +323,12 @@ def render_social_preview_html(
   }}
   .subtitle {{
     margin-top: 4px;
-    font-size: 25px;
+    font-size: 24px;
     font-weight: 500;
     color: #CBD5E1;
     letter-spacing: -0.005em;
     line-height: 1.25;
+    white-space: nowrap;
   }}
   .hw-pill {{
     margin-top: 4px;
@@ -304,6 +374,9 @@ def render_social_preview_html(
   }}
   .card.accent-sky::before {{
     background: linear-gradient(90deg, #0EA5E9 0%, #38BDF8 100%);
+  }}
+  .card.accent-amber::before {{
+    background: linear-gradient(90deg, #F59E0B 0%, #FBBF24 100%);
   }}
   .card-label {{
     font-size: 18px;
@@ -353,6 +426,9 @@ def render_social_preview_html(
   }}
   .callout.sky {{
     color: #38BDF8;
+  }}
+  .callout.amber {{
+    color: #FBBF24;
   }}
   .card-footer {{
     font-size: 20px;
@@ -444,7 +520,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--summary",
         type=Path,
         default=DEFAULT_SUMMARY_PATH,
-        help="Verified benchmark summary JSON (default: docs/results/2026-12-17/wave3_summary.json)",
+        help="Verified benchmark summary JSON (default: docs/results/2026-12-21/dual_rig_showcase_summary.json)",
     )
     parser.add_argument(
         "--out",

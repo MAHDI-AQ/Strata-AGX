@@ -8,240 +8,211 @@
 <h2 align="center">Strata-AGX</h2>
 
 <p align="center">
-  Opt-in Ada Lovelace (<code>sm_89</code>) multi-GPU CUDA serving engine forked from <a href="https://github.com/Niko1221/Strata">Niko1221/Strata</a>. Built for 4× NVIDIA RTX 4090 Linux servers with FP8/INT8 Tensor Core prefill, opt-in Merkle prefix caching, bounded direct-NVMe session persistence, exact teacher-forced logit parity (<code>KL = 0.0</code>), and verified evaluation parity.
+  Opt-in multi-GPU CUDA serving engine forked from <a href="https://github.com/Niko1221/Strata">Niko1221/Strata</a> for <strong>Ada Lovelace (<code>sm_89</code>)</strong> and <strong>Ampere (<code>sm_86</code>)</strong> Linux servers and workstations. Delivers Tensor Core prefill, wide speculative decode with CUDA graphs, Merkle prefix caching, bounded direct-NVMe session persistence, optional BF16 PLE and LoRA adapters, and full-reasoning benchmark certification.
 </p>
 
 <p align="center">
-  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#ada-benchmarks">4× RTX 4090</a> ·
+  <a href="#ampere-benchmarks">2× RTX 3090</a> ·
+  <a href="#quality-and-efficiency">Quality &amp; Token Efficiency</a> ·
   <a href="#head-to-head">Head-to-Head</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#verification">Verification</a> ·
   <a href="#quickstart">Quickstart</a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/MAHDI-AQ/Strata-AGX" alt="MIT license"></a>
-  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/sm__89_Verified-4%C3%97_RTX_4090-059669" alt="sm_89 Verified 4x RTX 4090"></a>
+  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Verified-4%C3%97_RTX_4090_%26_2%C3%97_RTX_3090-059669" alt="Verified on 4x RTX 4090 and 2x RTX 3090"></a>
   <a href="https://github.com/MAHDI-AQ/Strata-AGX/releases"><img src="https://img.shields.io/github/v/release/MAHDI-AQ/Strata-AGX?label=release&color=2563eb" alt="Latest Release"></a>
 </p>
 
 ---
 
-<a id="benchmarks"></a>
+<a id="ada-benchmarks"></a>
 
-## Benchmarks
+## Flagship: `Qwen4-35B-A3B` on `4× RTX 4090` (`96 GiB`, Ada `sm_89`)
 
-All results below were measured on `4× NVIDIA RTX 4090` (`96 GiB` VRAM, Ada Lovelace `sm_89`, `AMD Ryzen 9 5950X`, `91.9 GiB` RAM, PCIe Gen4 `0` P2P / MRRS `4096 B`, uniform GPU clocks across Upstream Vanilla and Strata-AGX) through the OpenAI-compatible TLS gateway. Full hardware disclosures, scaling tables, and provenance artifacts live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+All Ada measurements run on `4× NVIDIA RTX 4090` (`96 GiB` VRAM, `AMD Ryzen 9 5950X`, `91.9 GiB` RAM, PCIe Gen4 `0` P2P, uniform clocks, `VmSwap = 0 MiB`) through the OpenAI-compatible gateway. Full tables, confidence intervals, and provenance live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-![Cold Prompt Processing and Multi-Agent Burst Latency](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/serving_prefill_and_bursts_dark.png#gh-dark-mode-only)![Cold Prompt Processing and Multi-Agent Burst Latency](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/serving_prefill_and_bursts_light.png#gh-light-mode-only)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig1_ada_prefill_and_decode_dark.png">
+  <img src="docs/assets/fig1_ada_prefill_and_decode_light.png" alt="Ada 4x RTX 4090 Cold Prompt Processing and Multi-User Decode Scaling">
+</picture>
 
-### 1. `Qwen4-35B-A3B` Standalone (`Upstream Vanilla` vs. `Strata-AGX`)
+<sub>Identical `Qwen4-35B-A3B` weights (`16` slots, `512K` resident context on Strata-AGX). Best Safe Upstream Vanilla caps at `320K` (`4,930 MiB` free VRAM); at matched `512K`, Upstream Vanilla drops to `268 MiB` boot min free VRAM and fails the `600 MiB` hardware safety floor. All accuracy figures include the committed offline scorer fixes documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#methodology-and-scorer-disclosures).</sub>
 
-<sub>Identical `IQ3_XXS + mmproj-BF16 + ngram-Q8_0` weights (`16` slots, `512K` resident KV on Strata-AGX). Primary comparator is Upstream Vanilla `320K` (`2,194 MiB` boot min free VRAM); at matched `512K`, Upstream Vanilla drops to `132 MiB` active free VRAM and fails the `600 MiB` hardware safety floor.</sub>
-
-| Metric | Upstream Vanilla (320K) | Upstream Vanilla (512K, VRAM Fail) | Strata-AGX (512K) | Improvement vs. 320K |
+| Metric (`4× RTX 4090`, `96 GiB`) | Upstream Vanilla (`IQ3_XXS`, `320K`) | Strata-AGX (`IQ3_XXS`, `512K`) | Strata-AGX (`Q3_K_XXS`, `512K`) | Gain vs. Vanilla `IQ3_XXS` |
 | --- | ---: | ---: | ---: | ---: |
-| **Peak Cold Prompt Processing (`131K`)** | 20,328 tok/s | 3,350 tok/s | **45,445 tok/s** | **2.24×** (13.6× vs. 512K) |
-| **Short-Reply Decode (`128`-tok, `1 / 16` users)** | 148 / 712 tok/s | 88 / 518 tok/s | **232 / 1,926 tok/s** | **1.57× / 2.71×** |
-| **Long-Reply Decode (`512`-tok, `1 / 16` users)** | 178 / 1,388 tok/s | 125 / 859 tok/s | **308 / 2,550 tok/s** | **1.73× / 1.84×** |
-| **16-Agent Shared-Prefix Fan-Out (`0` bleed)** | 16.70 s (4.5K eff) | VRAM Fail | **1.43 s (52.4K eff tok/s)** | **11.7× faster** |
-| **16-Agent Cold Bursts (`2K+128` / `8K+128`)** | 7.45 s / 15.25 s | VRAM Fail | **3.42 s / 7.03 s** | **2.17× / 2.17× faster** |
-| **16-User Interactive Chat (`16K` context)** | 0.819 req/s (43% pass) | VRAM Fail | **1.688 req/s (100% pass)** | **2.06× · 5.86 vs. 48.4 ms ITL p95** |
-| **Cold Boot · Idle Host RAM · Min Free VRAM** | 84.8 s · 61.4 GiB · 2,194 MiB | 70.0 s · 13.7 GiB · 132 MiB | **40.3 s · 36.2 GiB · 2,478 MiB** | **-52.5% boot · -41.1% RAM · 18.8× VRAM vs. 512K** |
-| **Paired Accuracy (`HumanEval+` / `LiveBench` / `GPQA` / `AIME`)** | 79.3 / 86.5 / 81.3 / 73.3% | VRAM Fail | **80.5 / 87.0 / 82.8 / 73.3%** | **KL = 0.0 · 9/9 Needle · 0 sig. regressions**† |
+| **Peak Cold Prompt Processing** | 21,040 tok/s (`128K`) | **52,352 tok/s** (`64K`) | **46,026 tok/s** (`64K`) | **2.49×** (peak vs. `128K` · **2.57×** matched `64K` · `256K`/`320K` pass) |
+| **128K / 256K / 320K Cold Prefill** | 21,040 / Fail / Fail | **50,980 / 50,652 / 47,166 tok/s** | **45,441 / 45,324 / 42,653 tok/s** | **2.42×** at `128K` · full `320K` |
+| **512-tok Decode (`1 / 4 / 8 / 16` users)** | 126.9 / 451.8 / 867.1 / 1,548.6 tok/s | **337.2 / 1,023.4 / 1,788.7 / 2,537.4 tok/s** | **278.1 / 903.5 / 1,450.6 / 2,262.0 tok/s** | **2.66× / 2.27× / 2.06× / 1.64×** |
+| **128-tok Decode (`1 / 16` users)** | 142.3 / 1,082.2 tok/s | **256.9 / 1,689.9 tok/s** | **199.9 / 1,515.7 tok/s** | **1.81× / 1.56×** |
+| **Decode Latency (`16` users, `TTFT p50` / `ITL p95`)** | 459.4 ms / 17.66 ms | **323.6 ms / 9.88 ms** | **344.8 ms / 10.37 ms** | **-29.6% TTFT / -44.1% ITL** |
+| **Energy Efficiency (`16` users, `512`-tok)** | 1.384 tok/J (`200.8 Wh/1M`) | **1.763 tok/J** (`157.6 Wh/1M`) | **2.057 tok/J** (`135.0 Wh/1M`) | **1.27×** (`1.49×` on `Q3_K_XXS`) |
+| **Realistic Async Multi-Agent Chaos** | FAIL (`30` stalls > 2s) | **PASS** (`0` stalls) | **PASS** (`0` stalls) | **Pass vs. Stall Fail** |
+| **Host RAM (`VmSwap = 0`) · THP · Min Free VRAM** | 40.3 GiB · 0.0% · 4,930 MiB | **34.5 GiB · 85.7% · 3,066 MiB** | **42.4 GiB · 64.6% · 2,308 MiB** | **2 MiB THP · `512K` safe** |
+| **Terminal-Bench 2.0 (`n=30` Docker tasks)** | 63.33% (`19/30`) | **73.33% (`22/30`)** | **73.33% (`22/30`)** | **+10.00 pp** (`94.0%–94.5%` cache hit) |
+| **MRCR Long-Context (`avg@3`, `n=288`)** | 69.44% (`200/288`) | **83.33% (`240/288`)** | **89.24% (`257/288`)** | **+13.89 pp** (`q = 1.7e-6`) |
+| **RULER Long-Context (Within-Ceiling / Raw 54)** | 100.0% (`30/30`) / 55.6% (`30/54`) | **100.0% (`48/48`) / 88.9% (`48/54`)** | **100.0% (`48/48`) / 88.9% (`48/54`)** | **+33.33 pp raw** (`q = 7.2e-5`) |
 
-<sub>†LiveCodeBench Lite (`n=400`, `6K` cap, `T=0`) shows `54.25% (217/400)` vs. `58.25% (233/400)` (`-4.00 pp`, disclosed) while teacher-forced logit parity holds (`KL = 0.0`, `30/30` top-1). Standalone Qwen4 full-suite scores: **Terminal-Bench 2.0** `83.33% (25/30)`, **BFCL Full Schema** `83.51% (4,218/5,051)`, **RULER** `88.89% (48/54)`.</sub>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig2_multi_agent_chaos_and_latency_dark.png">
+  <img src="docs/assets/fig2_multi_agent_chaos_and_latency_light.png" alt="Multi-Agent Chaos Stress and Tail Latency Smoothness">
+</picture>
 
-![Multi-User Decode Scaling and System Footprint](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/serving_decode_and_footprint_dark.png#gh-dark-mode-only)![Multi-User Decode Scaling and System Footprint](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/serving_decode_and_footprint_light.png#gh-light-mode-only)
+---
 
-### 2. `Qwen3.8-Flash-Next` Standalone (`Upstream Vanilla` vs. `Strata-AGX`)
+<a id="ampere-benchmarks"></a>
 
-<sub>Identical `125B IQ3_S` weights (`8` slots, `512K` max context). Full serving matrix and 9-suite paired McNemar table in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#2-qwen38-flash-next-standalone-benchmarks-upstream-vanilla-vs-strata-agx).</sub>
+## Consumer Workstation: `Qwen4-35B-A3B` on `2× RTX 3090` (`48 GiB`, Ampere `sm_86`)
 
-| Metric | Upstream Vanilla | Strata-AGX | Improvement |
+Dedicated Ampere support with INT8 Tensor Core prefill, `cp.async` stage-8 decode, and asymmetric desktop display headroom (`2.5 GiB` reserved on GPU 0). Runs on a `1000 W` PSU with both GPUs **power-capped at `300 W`/GPU**. See [docs/AMPERE-DUAL-3090.md](docs/AMPERE-DUAL-3090.md) for the complete matrix, hybrid RAM/NVMe study, and desktop setup.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig4_ampere_dual_3090_serving_dark.png">
+  <img src="docs/assets/fig4_ampere_dual_3090_serving_light.png" alt="Ampere 2x RTX 3090 Serving Throughput and Context Scaling">
+</picture>
+
+| Metric (`2× RTX 3090`, `48 GiB`, `300 W`/GPU cap) | Upstream Vanilla (`IQ3_XXS`, `320K`) | Strata-AGX (`IQ3_XXS`, `512K`) | Strata-AGX (`IQ3_XXS + BF16 PLE`, `512K`) | Strata-AGX (`Q3_K_XXS`, `512K`) |
+| --- | ---: | ---: | ---: | ---: |
+| **Peak Cold Prefill (`480K` support)** | 5,728 tok/s (`320K`/`480K` Fail) | **9,346 tok/s** (`480K`: 6,640) | **9,766 tok/s** (`480K`: 7,684) | **8,876 tok/s** (`480K`: 6,630) |
+| **512-tok Decode (`1 / 2 / 4` users)** | 132.5 / 205.9 / 306.0 tok/s | **184.6 / 288.2 / 392.5 tok/s** | **168.7 / 233.1 / 398.0 tok/s** | **138.7 / 239.6 / 309.1 tok/s** |
+| **Energy Efficiency (`4` users, `512`-tok)** | 0.460 tok/J (`603.4 Wh/1M`) | **0.626 tok/J** (`444.0 Wh/1M`) | **0.642 tok/J** (`432.7 Wh/1M`) | **0.512 tok/J** (`542.4 Wh/1M`) |
+| **Realistic Async Chaos (`turns/min`)** | 22.4 tpm (`64.3 s`, PASS) | 47.5 tpm (`30.4 s`, PASS) | 38.3 tpm (`37.7 s`, PASS) | **79.8 tpm (`18.1 s`, PASS)** |
+| **Teacher-Forced Parity (`30` prompts)** | Reference | `mean KL 0.062`, `30/30` top-1 | `mean KL 0.079`, `30/30` top-1 | **`mean KL 0.011`, `30/30` top-1 (`6/6` gen)** |
+
+---
+
+<a id="quality-and-efficiency"></a>
+
+## Quality-Lift, Token Efficiency & Energy per Solve
+
+We evaluate `2` quantizations × `4` treatments (`Q8_0 PLE`, `BF16 PLE`, `jamesarslan` Apache-2.0 LoRA, and both) in full reasoning mode across ~`7,500` items per certified arm. Explore the complete Pareto matrix, McNemar tests, and published `BF16` / Western historical peer context in [docs/QUALITY-LIFT.md](docs/QUALITY-LIFT.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig3_quality_lift_pareto_and_parity_dark.png">
+  <img src="docs/assets/fig3_quality_lift_pareto_and_parity_light.png" alt="Quality-Lift Pareto Frontier and Paired Accuracy Forest Plot">
+</picture>
+
+- **Best Quality-Lift Combo on Ada (`IQ3_XXS + BF16 PLE + LoRA`):** Leads the Pareto screen (`76.32%` pooled) and lifts **BFCL Schema irrelevance refusal by `+17.74 pp`** (`28.07%` vs. `10.34%`, `q = 1.94e-30`) and **MRCR by `+15.28 pp`** (`84.72%` vs. `69.44%`, `q = 6.66e-8`), with a disclosed LoRA decode tax (`1,824.2` vs. `2,537.4 tok/s` at `16` users).
+- **Failed Attempts Burn `2.7×–12.7×` More Tokens on Hard Reasoning & Coding (`1.1×–12.7×` overall):** On `Strata-AGX (IQ3_XXS)`, solved `AIME 2025` traces have a median of `2,180` output tokens (`11.6 s`) versus `10,566` tokens (`54.3 s`) for failed attempts (`4.85×`, `86.6%` reasoning share); `GPQA-Diamond` median failed-to-solved ratio is `7.73×` (`1,197` vs. `9,248`) and `LiveCodeBench` is `12.66×` (`803` vs. `10,161`). Cutting wasted generation and serving at `16`-user concurrency drops energy per solved problem from **`30.40 kJ` (`c=1` Vanilla) → `3.80 kJ` (`c=16` Strata-AGX)** on `AIME 2025`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig6_head_to_head_capability_grid_dark.png">
+  <img src="docs/assets/fig6_head_to_head_capability_grid_light.png" alt="Ada 4x RTX 4090: Complete Matched 7-Domain Capability Grid across all 5 Qwen4-35B-A3B arms">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig7_tokens_per_case_solved_vs_failed_dark.png">
+  <img src="docs/assets/fig7_tokens_per_case_solved_vs_failed_light.png" alt="Output Tokens per Case: Solved vs Failed">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig8_reasoning_anatomy_and_token_efficiency_dark.png">
+  <img src="docs/assets/fig8_reasoning_anatomy_and_token_efficiency_light.png" alt="Reasoning Share Anatomy and Effective Tokens per Solve">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig9_agentic_trajectories_and_energy_per_solve_dark.png">
+  <img src="docs/assets/fig9_agentic_trajectories_and_energy_per_solve_light.png" alt="Agentic Terminal-Bench 2.0 Trajectories and Energy per Solve">
+</picture>
+
+---
+
+## `Qwen3.8-Flash-Next` (`125B IQ3_S`) on `4× RTX 4090`
+
+Standing standalone reference on identical `125B IQ3_S` weights (`8` slots, `512K` max context). Full 9-suite paired McNemar table in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4a-qwen38-flash-next-125b-iq3_s-standalone-upstream-vanilla-vs-strata-agx).
+
+| Metric (`4× RTX 4090`, `96 GiB`) | Upstream Vanilla | Strata-AGX | Improvement |
 | --- | ---: | ---: | ---: |
 | **Cold Prompt Processing (`4K → 131K Peak`)** | 1,523 → 2,818 tok/s | **7,937 → 18,252 tok/s** | **5.21× → 6.48×** |
 | **262K Cold First-Token Latency** | 95.21 s | **14.84 s** | **-84.4%** |
 | **16K Interactive Chat (`8` users)** | 0.003 req/s (1% pass) | **0.372 req/s (89% pass)** | **113.5×** |
 | **16K Chat Latency (`TTFT p95` / `ITL p95`)** | 135,941 ms / 178.9 ms | **1,040 ms / 9.78 ms** | **-99.2% / -94.5%** |
-| **Shared-Prefix Fan-Out (`4×100K`) & Mixed Fairness** | Timed out | **960.8 ms (8.30×) · Pass (`J=0.996`)** | **Pass vs. Timeout** |
-| **Idle / Peak Host RAM (`0` Swap) & Cold Boot** | 49.1 / 67.6 GiB · 107.9 s | **14.5 / 28.6 GiB · 82.8 s** | **-70.4% RAM · -23.3% boot** |
-| **9-Suite Paired Accuracy (`n=1,160`, `T=0`)** | 90.17% (1,046/1,160) | **91.21% (1,058/1,160)** | **+1.03 pp · 0/9 sig. regressions** |
+| **Idle / Peak Host RAM (`0` Swap) · Cold Boot** | 49.1 / 67.6 GiB · 107.9 s | **14.5 / 28.6 GiB · 82.8 s** | **-70.4% RAM · -23.3% boot** |
+| **9-Suite Paired Accuracy (`n=1,160`, `T=0`)** | 90.17% (`1,046/1,160`) | **91.21% (`1,058/1,160`)** | **+1.03 pp · `0` sig. regressions** |
 
 ---
 
 <a id="head-to-head"></a>
 
-### 3. `Qwen4-35B-A3B` vs. `Qwen3.8-Flash-Next` Head-to-Head (Identical Benchmarks Only)
+## Head-to-Head: `Qwen4-35B-A3B` vs. `Qwen3.8-Flash-Next` (Matched Only)
 
-Every row below uses the **exact same benchmark, harness, and sample count** on both models (zero empty cells). See the [complete 43-row head-to-head table in docs/BENCHMARKS.md](docs/BENCHMARKS.md#3-head-to-head-comparison-qwen4-35b-a3b-vs-qwen38-flash-next).
+Every row below runs the **exact same benchmark, harness, and sample count** on both models on `4× RTX 4090` (zero empty cells). See the complete matched comparison in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4b-head-to-head-qwen4-35b-a3b-vs-qwen38-flash-next-matched-benchmarks-only).
 
-| Category | Benchmark | Regime | Strata-AGX `Qwen4` (35B) | Strata-AGX `Qwen3.8` (125B) | Comparison |
+| Category | Benchmark | Sample Size / Regime | Strata-AGX `Qwen4` (`35B`) | Strata-AGX `Qwen3.8` (`125B`) | Delta / Ratio |
 | --- | --- | --- | ---: | ---: | ---: |
-| **Speed & Latency** | **Cold Prompt Processing (`8K / 64K / 256K`)** | Matched gateway | **22.2K / 42.9K / 41.0K tok/s** | 10.7K / 16.9K / 14.8K tok/s | **2.08×–2.78×** |
-| **Speed & Latency** | **Long-Reply Decode (`1 / 4 / 8` users, `512`-tok)** | Matched gateway | **308 / 1,010 / 1,523 tok/s** | 173 / 502 / 888 tok/s | **1.71×–2.01×** |
-| **Knowledge** | **GPQA-Diamond** (PhD science Q&A) | `n=198`, `16K` cap, `T=0` | 82.83% (164/198) | **88.38% (175/198)** | -5.55 pp |
-| **Knowledge** | **MMLU-Pro** (College & professional exams) | `n=1,000`, `T=0` | 72.30% (723/1,000) | **87.00% (870/1,000)** | -14.70 pp |
-| **Knowledge** | **BIG-Bench Hard** (Multi-step logic) | `n=500`, `T=0` | **91.60% (458/500)** | 78.20% (391/500) | **+13.40 pp** |
-| **Knowledge** | **LiveBench Reasoning** (Logic puzzles) | `n=200`, `T=0` | 87.00% (174/200) | **94.50% (189/200)** | -7.50 pp |
-| **Mathematics** | **AIME 2025** (Competition olympiad math) | `n=30`, `16K` cap, `T=0` | 73.33% (22/30) | **90.00% (27/30)** | -16.67 pp |
-| **Mathematics** | **GSM8K** (Multi-step arithmetic) | `n=500`, `T=0` | 96.80% (484/500) | **98.00% (490/500)** | -1.20 pp |
-| **Coding** | **HumanEval+** (Python with edge tests) | `n=164`, `T=0` | 80.49% (132/164) | **93.29% (153/164)** | -12.80 pp |
-| **Coding** | **MultiPL-E C++17** (Compiled `g++` code) | `n=160`, `T=0` | 86.88% (139/160) | **93.75% (150/160)** | -6.87 pp |
-| **Coding** | **LiveCodeBench Lite** (Competitive coding) | `n=400`, `6K` cap, `T=0` | 54.25% (217/400) | **71.50% (286/400)** | -17.25 pp |
-| **Agentic / Tool Use** | **Terminal-Bench 2.0 (Shared Docker Slice)** | `n=10` identical tasks | **100.00% (10/10)** | **100.00% (10/10)** | **Tie** |
-| **Agentic / Tool Use** | **BFCL Multi-Turn** (Multi-step API calls) | `n=150`, AST/schema | **98.67% (148/150)** | 97.33% (146/150) | **+1.34 pp** |
-| **Multimodal / Vision** | **Vision-5 Micro Average** (`5` image suites) | `n=630` images | 83.97% (529/630) | **85.40% (538/630)** | -1.43 pp |
-| **Long Context** | **GraphWalks** (Long-document graph traversal) | `n=100` | **99.00% (99/100)** | 82.00% (82/100) | **+17.00 pp** |
-| **Long Context** | **BABILong** (Multi-hop long-text fact tracking) | `n=120` | **86.67% (104/120)** | 74.17% (89/120) | **+12.50 pp** |
-| **Multi-Agent Concurrency** | **16K Interactive Chat (`8` users)** | Matched load test | **1.640 req/s (5.56 ms ITL p95)** | 0.372 req/s (9.78 ms ITL p95) | **4.41× throughput** |
-| **Multi-Agent Concurrency** | **Mixed-Load Fairness (`4` Chat + `4` Long)** | Matched fairness gate | **519.8 tok/s (`J=0.998`)** | 285.3 tok/s (`J=0.996`) | **1.82× faster** |
-
-![Paired Evaluation Parity and 5-Domain Matched Capability](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/verified_quality_and_capability_dark.png#gh-dark-mode-only)![Paired Evaluation Parity and 5-Domain Matched Capability](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/verified_quality_and_capability_light.png#gh-light-mode-only)
+| **Speed** | **Cold Prefill (`8K / 64K / 256K`)** | Matched gateway | **22.2K / 42.9K / 41.0K tok/s** | 10.7K / 16.9K / 14.8K tok/s | **2.08×–2.78×** |
+| **Speed** | **512-tok Decode (`1 / 4 / 8` users)** | Matched gateway | **308 / 1,010 / 1,523 tok/s** | 173 / 502 / 888 tok/s | **1.71×–2.01×** |
+| **Knowledge** | **GPQA-Diamond** (PhD science) | `n=198`, `16K` cap | 82.83% (`164/198`) | **88.38% (`175/198`)** | -5.55 pp |
+| **Knowledge** | **MMLU-Pro** (Professional exams) | `n=1,000` | 72.30% (`723/1,000`) | **87.00% (`870/1,000`)** | -14.70 pp |
+| **Knowledge** | **BIG-Bench Hard** (Logic) | `n=500` | **91.60% (`458/500`)** | 78.20% (`391/500`) | **+13.40 pp** |
+| **Math** | **AIME 2025** (Olympiad math) | `n=30`, `16K` cap | 73.33% (`22/30`) | **90.00% (`27/30`)** | -16.67 pp |
+| **Coding** | **HumanEval+** (Python edge tests) | `n=164` | 80.49% (`132/164`) | **93.29% (`153/164`)** | -12.80 pp |
+| **Coding** | **MultiPL-E C++17** (Compiled) | `n=160` | 86.88% (`139/160`) | **93.75% (`150/160`)** | -6.87 pp |
+| **Agentic** | **BFCL Multi-Turn** (API trajectories) | `n=150` | **98.67% (`148/150`)** | 97.33% (`146/150`) | **+1.34 pp** |
+| **Long Context** | **GraphWalks** (Graph traversal) | `n=100` | **99.00% (`99/100`)** | 82.00% (`82/100`) | **+17.00 pp** |
+| **Long Context** | **BABILong** (Multi-hop tracking) | `n=120` | **86.67% (`104/120`)** | 74.17% (`89/120`) | **+12.50 pp** |
+| **Concurrency** | **16K Interactive Chat (`8` users)** | Matched load test | **1.640 req/s** (`5.56 ms` ITL p95) | 0.372 req/s (`9.78 ms` ITL p95) | **4.41×** |
 
 ---
 
 <a id="architecture"></a>
 
-## Architecture
+## Architecture & Honest Tradeoffs
 
-Strata-AGX builds `build-q4lite/strata` (`Qwen4-35B-A3B`) and `build/strata` (`Qwen3.8-Flash-Next`) from one unified C++/CUDA tree. Every optimization is opt-in (default path stays byte-identical to upstream); full details live in [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) and [docs/SETTINGS.md](docs/SETTINGS.md).
+Strata-AGX builds `build-q4lite/strata` (`Qwen4-35B-A3B`) and `build/strata` (`Qwen3.8-Flash-Next`) from one unified C++/CUDA tree. Every optimization is opt-in (`STRATA_Q4_OPT=0` restores upstream defaults).
 
-| Subsystem | Key Ada Lovelace (`sm_89`) Mechanisms | Impact (`4× RTX 4090`) |
+| Subsystem | Key Mechanisms | Target Hardware |
 | --- | --- | --- |
-| **Tensor Core Prefill & MoE Async Pipeline** | `W8I8` / FP8 Tensor Core GEMM, grouped MoE `TR=128` split-64 async pipeline, swizzled `gr_upmix_xn16` high-capacity LM upmix, FP16 Tensor Core prompt attention & Pass-1 QSA scorer, and 4-stage async ring overlap. | **Qwen4:** `45,445 tok/s` peak (`131K`) · **Qwen3.8:** `18,252 tok/s` (`6.48×`) |
-| **Wide Decode, Paged QSA & CUDA Graphs** | Fused IQ grouped MoE decode, paged QSA Tensor Core attention, per-batch-group coalesced CUDA graphs, `72 MiB` L2 residency pinning, shared 4-bit MTP drafting, and compact Q8 PLE rows. | **Qwen4:** `2,550 tok/s` (`512`-tok, `16` users), `308 tok/s` solo (`512`-tok) |
-| **Interactive-First Cohort Scheduler** | Adaptive prefill yield (`1024`-tok active micro-chunks), cold-burst cohort admission (`7/2.5/14 ms` coalescing), Highest Response Ratio Next (HRRN) priority, short-first admission (`<= 2048` tok), and `70%` decode airtime over binary delta IPC. | **Qwen4:** `3.42 s` vs. `7.45 s` Vanilla 16-agent `2K+128` burst (`2.17×`) |
-| **Opt-In Merkle Prefix Cache & Bounded NVMe** | Gated DeltaNet (GDN)-safe Merkle prefix caching with read-only resume lookups and `O(1)` base captures, `1024 MiB` bounded Tier-0 shared KV index, hard-capped NVMe write queue (`2048/4096 MiB`), and `K=2` async GDN checkpoints. | **Qwen4:** `1.43 s` vs. `16.70 s` Vanilla 16-agent fan-out (`11.7×`, `0` bleed) |
+| **Tensor Core Prefill** | FP8 E4M3 (`sm_89`) and INT8 TC (`sm_80+`) dense & grouped MoE prefill, FP16 prompt attention & Pass-1 QSA scorer, 4-stage async ring overlap. | Ada `sm_89` (`52.4K tok/s`) & Ampere `sm_86` (`9.8K tok/s`) |
+| **Wide Decode & Graphs** | Fused IQ / K-scalar MoE decode, `cp.async` stage-8 MMVQ (`sm_86`), paged QSA attention, coalesced CUDA graphs, `72 MiB` L2 residency (`sm_89`), shared 4-bit MTP drafting. | `2,537 tok/s` (`16` users, Ada) · `398 tok/s` (`4` users, Ampere) |
+| **Prefix Cache & NVMe** | GDN-safe Merkle prefix caching, bounded Tier-0 shared KV pool, `O_DIRECT` Delta V2 NVMe persistence, async GDN checkpoints, `2 MiB` THP PLE RAM lock. | `94.0%–94.5%` Terminal-Bench 2.0 cache hit · `0` cross-session leaks |
+| **Quality-Lift Stack** | `Q8_0` / `BF16` PLE tables, single-pass `--lora` adapters, `tool_call_recovery` (`+5.4 pp` valid tool parse rate). | `76.32%` pooled Pareto screen · `+17.7 pp` BFCL irrelevance |
 
----
+### Honest Tradeoffs & Known Limits
 
-<a id="verification"></a>
-
-## Verification & Hardware Safety
-
-- **Logit & Behavioral Parity:** Teacher-forced logit parity `KL = 0.0` (`30/30` top-1), `9/9` long-context needle recall (`1K / 32K / 128K`), `5/5` thinking/coding/tool smoke checks, and `4/4` core frontier evaluations (`HumanEval+`, `LiveBench Reasoning`, `BFCL`, and `MRCR 400K` — `5,511/5,511` samples scored, `0` errors).
-- **CUDA Correctness & Zero Spills:** `68/68` NVIDIA `compute-sanitizer` matrix runs (`memcheck`, `racecheck`, `initcheck`, `synccheck`) with `0` errors and `0` disallowed `sm_89` CUDA register spills (`tools/check_cuda_spills.py`).
-- **Memory & Thermal Envelope:** `0 GiB` host swap (`VmSwap = 0`), `0` GPU driver faults (`Xids`), `2,478 MiB` minimum free VRAM on Qwen4 (`1,008 MiB` on Qwen3.8, `>= 600 MiB` floor), and `<= 65°C` peak GPU temperature (`<= 75°C` cap).
+1. **Known `Q3_K_XXS` `HumanEval+` Regression:** On `4× RTX 4090`, `Strata-AGX (Q3_K_XXS)` scored `75.20%` vs. `80.89%` on Vanilla `Q3_K_XXS` (`-5.69 pp`, `q = 0.0126`). `IQ3_XXS` showed `+4.47 pp` (`82.52%` vs. `78.05%`).
+2. **LoRA Decode Tax:** Unfused single-pass LoRA lowers `16`-user decode by `~28%–38%` on Ada (`2,537 → 1,824 tok/s` on `IQ3_XXS`; `2,262 → 1,388 tok/s` on `Q3_K_XXS`) and `~8%` on Ampere (`392 → 360 tok/s`).
+3. **Ada Precision-Gate Bypass Found in Audit:** In this snapshot, `STRATA_QWEN4_W8_SAFE=3` was bypassed under `STRATA_SHARED_KV_POOL=1` on Ada (`mean KL = 1.725`, `max KL = 4.411` at `T = 80..545`). Ampere INT8 TC remained clean (`mean KL = 0.011–0.079`, `30/30` top-1). Surgical fixes are queued for the next precision release.
+4. **`LoCoDiff` Completion Cap:** `68.3%` (`41/60`) of `LoCoDiff` prompts hit the `4,096`-token completion cap across all arms.
+5. **Ampere `BF16 PLE` & Host RAM:** `BF16 PLE` adds `+17.9 GiB` locked PLE RAM over `Q8_0 PLE` (`38.8 GiB` vs. `20.9 GiB` locked `VmLck`; `47.4 GiB` vs. `26.9–27.0 GiB` boot RSS). On the `64 GiB` dual-3090 host, post-stress swap rose (`1.6–10.9 GiB`, `1,631–11,180 MiB`); all 13 Ampere quality suites completed `100%` cleanly (including full `288/288` `MRCR` at `84.38%`).
+6. **Non-P2P PCIe & Model Scale:** Consumer `4× RTX 4090` (`0` P2P) uses pipeline parallelism (`PP4`), and `Qwen3.8-Flash-Next (125B)` retains the edge on PhD science and olympiad math while `Qwen4-35B-A3B` leads throughput and long-context multi-agent density.
 
 ---
 
 <a id="quickstart"></a>
 
-## Quickstart
+## Quickstart & Reproduction
 
-**Prerequisites:** Linux (`x86_64`), CUDA 12.4, `g++-13`, CMake 3.24+, Python 3.10+, and `4× RTX 4090` (see [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) for `1×` and `2×` GPU profiles).
+**Prerequisites:** Linux (`x86_64`), CUDA 12.4, `g++-13`, CMake 3.24+, Python 3.10+. See [docs/STRATA-AGX-GUIDE.md](docs/STRATA-AGX-GUIDE.md) for all curated profiles and [docs/AMPERE-DUAL-3090.md](docs/AMPERE-DUAL-3090.md) for `sm_86` builds.
 
 ```sh
 git clone https://github.com/MAHDI-AQ/Strata-AGX.git && cd Strata-AGX
 
-# Build Qwen4-35B-A3B binary (build-q4lite/strata)
+# Build Qwen4-35B-A3B (Ada sm_89 + Ampere sm_86)
 cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86;89" \
-  -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON \
-  -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON
+  -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON \
+  -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON
 cmake --build build-q4lite -j
 
-# Launch OpenAI-compatible server & run smoke check
-export CUDA_DEVICE_ORDER=PCI_BUS_ID
-python3 terminal/serve/server.py --engine strata --config strata-4x4090.json --host 127.0.0.1 --port 8096
-curl -sS http://127.0.0.1:8096/v1/chat/completions -H "Content-Type: application/json" \
-  -d '{"model":"Qwen4-35B-A3B-IQ3_XXS","max_tokens":32,"temperature":0.0,"messages":[{"role":"user","content":"Reply with OK."}]}'
+# Launch with a curated turnkey config (STRATA_THP_DISABLE=0, 2 MiB THP enabled)
+python3 terminal/serve/server.py --config configs/qwen4-35b-iq3xxs-4x4090.json
+# Or dual RTX 3090 desktop-safe config:
+python3 terminal/serve/server.py --config configs/qwen4-35b-q3kxxs-2x3090-asym.json
+
+# Run reproducible smoke/benchmark checks
+./scripts/reproduce_showcase.sh --rig 4x4090 --config configs/qwen4-35b-iq3xxs-4x4090.json --tier smoke
 ```
-
-<details>
-<summary>Reproducible 4× RTX 4090 Server Profiles (<code>Qwen4-35B-A3B</code> &amp; <code>Qwen3.8-Flash-Next</code>)</summary>
-
-**Profile A — `Qwen4-35B-A3B` (`IQ3_XXS`, `16×512K` production profile with Merkle prefix cache & async MoE prefill):**
-```json
-{
-  "exe": "./build-q4lite/strata", "tokenizer": "<TOKENIZER_DIR>", "model_name": "Qwen4-35B-A3B-IQ3_XXS",
-  "arch": "qwen4exp", "gpu": [0, 1, 2, 3],
-  "env": {
-    "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_BINARY_IPC": "1", "STRATA_IPC_DELTA": "1",
-    "STRATA_L2_PERSIST": "1", "STRATA_ADMIT_SHORT_FIRST": "2048", "STRATA_BATCH_DECODE_SHARE": "0.70",
-    "STRATA_ADMIT_MAX_WAIT_S": "30", "STRATA_BATCH_ADMIT_MAX": "16", "STRATA_KV_HOST_LAZY": "1",
-    "STRATA_CONV_NO_MLOCK": "1", "STRATA_CONV_MADV_DONTNEED": "1", "STRATA_THP_DISABLE": "1",
-    "STRATA_NVME_PERSIST": "1", "STRATA_CONVERSATION_CACHE_DIR": "<NVME_CACHE_DIR>",
-    "STRATA_NVME_PERSIST_DIR": "<NVME_CACHE_DIR>/v2", "STRATA_NVME_HYDRATE_PUSH": "1",
-    "STRATA_NVME_REAPER": "1", "STRATA_BASE_PREFIX_CLONE": "1", "STRATA_MERKLE_CACHE": "1",
-    "STRATA_SHARED_KV_POOL": "1", "STRATA_PREFIX_COW": "1", "STRATA_SHARED_KV_TIER0_MAX_MIB": "1024",
-    "STRATA_GDN_TC_TILES4": "1", "STRATA_VISION_LAZY": "1", "STRATA_VISION_IDLE_S": "300",
-    "STRATA_QWEN4_GRAPH_COALESCE": "1", "STRATA_QWEN4_GRAPH_PARALLEL_LAUNCH": "1",
-    "STRATA_QWEN4_BATCH_GROUP_GRAPHS": "1", "STRATA_QWEN4_GDN_INLINE_COMMIT": "1",
-    "STRATA_QWEN4_MOE_NC8": "1", "STRATA_QWEN4_MOE_NC8_DOWN_ONLY": "1",
-    "STRATA_QWEN4_DECODE_MOE_FUSED_IQ": "1", "STRATA_QWEN4_FRONTIER_ZERO": "1",
-    "STRATA_QWEN4_PP4_GROUP_BALANCE": "1", "STRATA_QWEN4_SCHED_HRRN_LREM": "1",
-    "STRATA_QWEN4_PF_PREALLOC_HOST": "1", "STRATA_QWEN4_PF_MOE_GROUPED": "1",
-    "STRATA_QWEN4_PF_MOE_ASYNC_PIPE": "1", "STRATA_QWEN4_PF_LM_HC_UPMIX": "2",
-    "STRATA_QWEN4_PA_FP16_TC": "1", "STRATA_QWEN4_PA_FP16_TC_MIN_NQ": "256",
-    "STRATA_QWEN4_PA_F16TC_FAST": "1", "STRATA_QWEN4_QSA_TPSCORE_FP16_TC": "1",
-    "STRATA_QWEN4_QSA_PAGED_TC": "1", "STRATA_QWEN4_W8_SAFE": "3",
-    "STRATA_QWEN4_QSA_IDX_Q32": "1", "STRATA_QWEN4_PF_W8I8": "1", "STRATA_QWEN4_PF_W8I8_T256": "1",
-    "STRATA_QWEN4_PLE_COMPACT_Q8": "1", "STRATA_QWEN4_HANDOFF_Q8": "1", "STRATA_QWEN4_PF_DOUBLE_BUF": "1",
-    "STRATA_QWEN4_DEDUP_QSA_PROJ": "1", "STRATA_QWEN4_C1_ROUTE_PLAN": "1", "STRATA_QWEN4_MTP_HC_Q8": "1",
-    "STRATA_QWEN4_MTP_QUAD_FAST": "1", "STRATA_QWEN4_PMTP_LAUNCH_FIRST": "1",
-    "STRATA_QWEN4_PF_ASYNC_PP4": "1", "STRATA_QWEN4_PF_ASYNC_RING_WINS": "2",
-    "STRATA_QWEN4_PF_COMBINE_GR_FUSE": "1", "STRATA_QWEN4_PF_NOBLOCK_SYNC": "1",
-    "STRATA_QWEN4_PF_F16A_OPT": "1", "STRATA_QWEN4_PF_F16A_FAST": "2", "STRATA_QWEN4_PF_GDN_FUSE": "1",
-    "STRATA_QWEN4_SPLIT_HEAD_HOST": "1", "STRATA_QWEN4_GR_UP_ZERO_ULP": "1",
-    "STRATA_QWEN4_PF_PIPELINE_OVERLAP": "1", "STRATA_QWEN4_PF_POOL_BARRIERS": "1",
-    "STRATA_QWEN4_PF_MICRO_CHUNK": "2048", "STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE": "1024",
-    "STRATA_QWEN4_ADAPTIVE_BYIELD": "1", "STRATA_QWEN4_PF_CKPT_ASYNC_D2H": "1",
-    "STRATA_QWEN4_SHORT_CKPT_GATE": "1", "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
-    "STRATA_QWEN4_BADMIT_COLD_CAP": "16", "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "8704",
-    "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "34816"
-  },
-  "args": [
-    "--mmap-experts", "--pack", "<PACK_DIR>", "--native", "<MODEL_GGUF>", "--native-dense-gguf", "<MODEL_GGUF>",
-    "--ple-gguf", "<PLE_GGUF>", "--ple-io", "ram", "--ple-row-cache", "16777216", "--resident-experts-only",
-    "--kv", "q4_0", "--layer-split", "11,22,32", "--split-device", "3,2,1", "--trim-stage-weights",
-    "--batch", "16", "--batch-groups", "4", "--batch-mtp", "--batch-mtp-mode", "shared", "--group-spread-mtp",
-    "--concurrent-prefill", "--prefill", "4096", "--prefill-pipe", "1", "--pipeline-windows", "1",
-    "--max-context", "524288", "--kv-resident", "524288", "--share-batch-rope", "--no-solo-buffers",
-    "--parallel-stage-checkpoints", "--prefill-slim-workspace", "--skip-redundant-park",
-    "--conversation-cache-mib", "16384", "--conversation-cache-slots", "24", "--conversation-cache-min-free-mib", "16384",
-    "--mtp", "<MTP_DIR>", "--mtp-q4", "all", "--mtp-draft-vocab", "<DRAFT_VOCAB>",
-    "--spec", "4", "--mtp-max-t", "4", "--suffix-draft", "3", "--spec-min-p", "0.50", "--lookup-chain", "3", "--lookup-chain-min", "3"
-  ]
-}
-```
-
-**Profile B — `Qwen3.8-Flash-Next` (`125B IQ3_S`, `8×512K`, `build/strata` built with `-DSTRATA_GEOMETRY=flash_next`):**
-```json
-{
-  "exe": "./build/strata", "tokenizer": "<TOKENIZER_DIR>", "model_name": "Qwen3.8-Flash-Next-IQ3_S",
-  "gpu": [0, 1, 2, 3],
-  "env": {
-    "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_PF_W8_CACHE": "1", "STRATA_PF_FP8_PER_TOKEN": "1",
-    "STRATA_LM_STAGE_R_VRAM": "1", "STRATA_LM_HANDOFF_BF16": "1", "STRATA_L2_PERSIST": "1",
-    "STRATA_QSA_ATTN_FAST": "1", "STRATA_MMVQ_IL_89_WIDE": "1", "STRATA_MTP_Q4_SHARED": "1",
-    "STRATA_MTP_T2_BATCH_KERNELS": "1", "STRATA_GRAPH_KEY_COLLAPSE": "1", "STRATA_BATCH_ADMIT_WAKE": "1",
-    "STRATA_ADMIT_SHORT_FIRST": "2048", "STRATA_BATCH_DECODE_SHARE": "0.70", "STRATA_BINARY_IPC": "1",
-    "STRATA_KV_HOST_LAZY": "1", "STRATA_CONV_NO_MLOCK": "1", "STRATA_THP_DISABLE": "1",
-    "STRATA_PARALLEL_STAGE_PARK": "1", "STRATA_KV_PARK_RING": "1", "STRATA_NVME_PERSIST": "1",
-    "STRATA_NVME_PERSIST_DIR": "<NVME_CACHE_DIR>", "STRATA_NVME_HYDRATE_PUSH": "1", "STRATA_BASE_PREFIX_CLONE": "1"
-  },
-  "args": [
-    "--mmap-experts", "--pack", "<PACK_DIR>", "--native", "<MODEL_GGUF>", "--ple-gguf", "<PLE_GGUF>",
-    "--ple-io", "direct", "--ple-row-cache", "16777216", "--prefill", "2048", "--prefill-pipe", "1",
-    "--max-context", "524288", "--rope-scaling", "yarn", "--rope-scale", "2.0", "--yarn-orig-ctx", "262144",
-    "--kv", "q4_0", "--kv-resident", "327680", "--layer-split", "14,27,39", "--split-device", "3,2,1",
-    "--batch", "8", "--batch-groups", "auto", "--batch-mtp", "--batch-mtp-mode", "shared", "--group-spread-mtp",
-    "--concurrent-prefill", "--mtp-q4", "all", "--spec", "4", "--mtp-max-t", "4", "--suffix-draft", "3",
-    "--spec-min-p", "0.50", "--mtp-window", "32768", "--conversation-cache-mib", "24576", "--conversation-cache-slots", "16",
-    "--share-batch-rope", "--no-solo-buffers", "--parallel-stage-checkpoints", "--resident-experts-only"
-  ]
-}
-```
-
-</details>
 
 ---
 
 ## Documentation & Attribution
 
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Hardware disclosure, full serving curves, paired accuracy tables, 43-row head-to-head comparison, and provenance receipts.
-- [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) — `sm_89` architecture, topology profiles (`1×`/`2×`/`4×` GPU), verification gates, and upstream sync protocol.
-- [docs/STRATA-AGX-GUIDE.md](docs/STRATA-AGX-GUIDE.md) — Operator & AI agent guide: curated Ada (`sm_89`) and Ampere (`sm_86`) profiles ([configs/agx-profiles.json](configs/agx-profiles.json)), architecture-specific flags, safety bans, and prompt-cache telemetry.
-- [docs/SETTINGS.md](docs/SETTINGS.md) — Complete opt-in engine and server switch reference.
-- Built on [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT) — see [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md#7-upstream--community-attribution](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md#7-upstream--community-attribution) for full upstream and community attributions.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Dual-rig disclosures, full serving/energy curves, paired McNemar tables, scorer fixes, ROI & Western peer context, and provenance.
+- [docs/AMPERE-DUAL-3090.md](docs/AMPERE-DUAL-3090.md) — Consumer `2× RTX 3090` (`sm_86`, `300 W`/GPU cap) architecture, benchmarks, and hybrid RAM/NVMe study.
+- [docs/QUALITY-LIFT.md](docs/QUALITY-LIFT.md) — `IQ3_XXS` / `Q3_K_XXS` × `PLE` × `LoRA` Pareto study, `BF16` & historical peer anchors, and 4-profile operator guide.
+- [docs/STRATA-AGX-GUIDE.md](docs/STRATA-AGX-GUIDE.md) — Curated configs, architecture flags, safety bans, and prompt-cache HTTP headers.
+- [docs/SETTINGS.md](docs/SETTINGS.md) — Complete auto-generated engine and server flag register.
+- [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md) & [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md) — Upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT), model, quantization, LoRA, and benchmark attributions.

@@ -724,11 +724,15 @@ def deterministic_schema_scorer():
                         payload["tool_calls"] = [dict(x) for x in parsed]
                 except (TypeError, ValueError):
                     pass
+        is_irrelevance = bool(meta.get("expect_irrelevance")) or (
+            "irrelevance" in str(getattr(state, "sample_id", "") or "").lower()
+        )
         ok = validate_strict_json_or_tool_call(
             payload,
             expected_schema=meta.get("json_schema"),
             allowed_tool_names=meta.get("allowed_tools"),
             tool_schemas=meta.get("tool_schemas"),
+            expect_irrelevance=is_irrelevance,
         )
         return Score(value=CORRECT if ok else INCORRECT, answer=raw_out[:256])
 
@@ -1065,6 +1069,7 @@ def agx_tier2_bfcl_schema_task(cache_dir: str | None = None) -> Task:
             metadata={
                 "json_schema": r["json_schema"],
                 "tool_schemas": r.get("tool_schemas") or {},
+                "expect_irrelevance": "irrelevance" in str(r["task_id"]).lower(),
                 "allowed_tools": [
                     str(t["name"]) for t in (r.get("tools") or ()) if isinstance(t, Mapping) and t.get("name")
                 ],
@@ -1532,6 +1537,7 @@ def run_inspect_suite(
 _MMLU_CHOICE_PATTERNS = (
     re.compile(r"\\boxed\{\s*(?:\\text\{)?\*{0,2}\(?([A-J])\)?\*{0,2}\}?\s*\}", re.IGNORECASE),
     re.compile(r"(?:final\s+|correct\s+)?answer\s*(?:is|:)\s*\*{0,2}\(?([A-J])\)?\*{0,2}(?:\b|[.)])", re.IGNORECASE),
+    re.compile(r"#{1,4}\s*(?:final\s+|correct\s+)?answer\s*\n+\s*\*{0,2}\(?([A-J])\)?\*{0,2}(?:[.)\s*]|$)", re.IGNORECASE),
     re.compile(r"^\s*\*{0,2}\(?([A-J])\)?\*{0,2}\s*$", re.MULTILINE),
 )
 
