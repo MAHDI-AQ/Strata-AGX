@@ -291,9 +291,11 @@ class BaselineFile(unittest.TestCase):
             targets = CS.discover_build_targets(d, include_tests=False)
             by_name = {os.path.basename(p): opt for p, opt in targets}
             for req in ("libstrata_kernels.a", "libstrata_pf_own.a", "libstrata_prefill.a",
-                        "libstrata_core.a", "libstrata_engine.a", "libstrata_qwen35.a"):
+                        "libstrata_core.a", "libstrata_engine.a"):
                 self.assertIn(req, by_name)
                 self.assertFalse(by_name[req], "%s must be required (optional_no_sass=False)" % req)
+            self.assertIn("libstrata_qwen35.a", by_name)
+            self.assertTrue(by_name["libstrata_qwen35.a"])
             self.assertIn("libstrata_pf_fp4.a", by_name)
             self.assertTrue(by_name["libstrata_pf_fp4.a"])
             self.assertNotIn("libstrata_mmq.a", by_name)
@@ -306,10 +308,9 @@ class BaselineFile(unittest.TestCase):
                 "build/Release/strata_kernels.lib",
                 "build/Release/strata_pf_own.lib",
                 "build/Release/strata_prefill.lib",
-                "build/Release/strata_qwen35.lib",
             ]
             self.assertEqual(CS.missing_required_archives(msvc_libs), [])
-            self.assertEqual(CS.missing_required_archives(msvc_libs[:-2]), ["libstrata_prefill.a", "libstrata_qwen35.a"])
+            self.assertEqual(CS.missing_required_archives(msvc_libs[:-2]), ["libstrata_pf_own.a", "libstrata_prefill.a"])
 
     def test_zero_spill_rule_blocks_spills_on_both_sm89_and_sm86(self):
         iq3 = "strata::prefill::fused::{anonymous}::native_iq3_i8tc_tr128_kernel<21, true>"
@@ -330,6 +331,88 @@ class BaselineFile(unittest.TestCase):
                             names, base, None, False, (), pat)
             self.assertEqual(rc, 1, out)
             self.assertIn("zero-spill rule violation", out)
+
+
+class FiveArchiveDiscoveryAndHotPrefillGate(unittest.TestCase):
+    """5-archive CUDA discovery (including libstrata_pf_own.a & libstrata_prefill.a) and zero-spill hot prefill gate."""
+
+    def test_discover_build_targets_includes_all_five_core_archives_without_optional_qwen35(self):
+        with tempfile.TemporaryDirectory() as d:
+            core = (
+                "libstrata_kernels.a",
+                "libstrata_core.a",
+                "libstrata_engine.a",
+                "libstrata_pf_own.a",
+                "libstrata_prefill.a",
+            )
+            for name in core:
+                Path(d, name).write_bytes(b"")
+            # Stale retired MMQ archive must be ignored
+            Path(d, "libstrata_mmq.a").write_bytes(b"")
+            targets = CS.discover_build_targets(d, include_tests=False)
+            names = [os.path.basename(p) for p, _ in targets]
+            opt_flags = {os.path.basename(p): opt for p, opt in targets}
+            self.assertEqual(names, list(core))
+            for name in core:
+                self.assertFalse(opt_flags[name], name)
+            self.assertNotIn("libstrata_mmq.a", names)
+
+    def test_discover_build_targets_appends_optional_cuda_archives_when_present(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in (*CS.CORE_CUDA_ARCHIVES, "libstrata_qwen35.a", "libstrata_pf_fp4.a"):
+                Path(d, name).write_bytes(b"")
+            targets = CS.discover_build_targets(d, include_tests=False)
+            opt_flags = {os.path.basename(p): opt for p, opt in targets}
+            self.assertIn("libstrata_pf_own.a", opt_flags)
+            self.assertIn("libstrata_prefill.a", opt_flags)
+            self.assertIn("libstrata_qwen35.a", opt_flags)
+            self.assertIn("libstrata_pf_fp4.a", opt_flags)
+            self.assertTrue(opt_flags["libstrata_qwen35.a"])
+            self.assertTrue(opt_flags["libstrata_pf_fp4.a"])
+
+    def test_pf_own_and_prefill_spills_audited_on_sm86_and_sm89(self):
+        base = CS.load_baseline(CS.BASELINE_FILE)
+        m_nat = "_ZN6strata7prefill5fused12_GLOBAL__N_113native_kernelILi12ELb0ELi2ELi512ELb0EEEvv"
+        d_nat = "void strata::prefill::fused::(anonymous namespace)::native_kernel<12, false, 2, 512, false>()"
+        m_rms = "_ZN6strata7prefill12_GLOBAL__N_120rms_rope_rows_kernelILb0EEEvv"
+        d_rms = "void strata::prefill::(anonymous namespace)::rms_rope_rows_kernel<false>()"
+        m_gdn = "_ZN6strata7prefill12_GLOBAL__N_118gdn_tc_scan_kernelILb0ELb1ELi3ELi1EEEvv"
+        d_gdn = "void strata::prefill::(anonymous namespace)::gdn_tc_scan_kernel<false, true, 3, 1>()"
+        names = {m_nat: d_nat, m_rms: d_rms, m_gdn: d_gdn}
+        # Clean (0 B) rows pass on both sm_86 and sm_89
+        clean_rows = [
+            ("moe_fused_iq.cu.o", "sm_86", m_nat, {"REG": 128, "STACK": 0, "LOCAL": 0}),
+            ("kernels.cu.o", "sm_86", m_rms, {"REG": 40, "STACK": 0, "LOCAL": 0}),
+            ("kernels.cu.o", "sm_89", m_gdn, {"REG": 200, "STACK": 0, "LOCAL": 0}),
+        ]
+        rc, out = quiet(lambda: CS.check("libstrata_prefill.a", clean_rows, names, base, None, False, ("sm_89",), zero_spill_kernels=CS.HOT_PREFILL_ZERO_SPILL_KERNELS))
+        self.assertEqual(rc, 0, out)
+        # Grown native_kernel in libstrata_pf_own.a fails on both sm_86 and sm_89
+        for sm in ("sm_86", "sm_89"):
+            strict = ("sm_89",) if sm == "sm_89" else ()
+            grown = [("moe_fused_iq.cu.o", sm, m_nat, {"REG": 128, "STACK": 96, "LOCAL": 0})]
+            rc, out = quiet(CS.check, "libstrata_pf_own.a", grown, names, base, None, False, strict)
+            self.assertEqual(rc, 1, (sm, out))
+
+    def test_enforce_zero_spill_prefill_rejects_hot_prefill_spills_even_when_baselined(self):
+        base = CS.load_baseline(CS.BASELINE_FILE)
+        m_rms = "_ZN6strata7prefill12_GLOBAL__N_120rms_rope_rows_kernelILb0EEEvv"
+        d_rms = "void strata::prefill::(anonymous namespace)::rms_rope_rows_kernel<false>()"
+        m_gdn = "_ZN6strata7prefill12_GLOBAL__N_118gdn_tc_scan_kernelILb0ELb1ELi3ELi1EEEvv"
+        d_gdn = "void strata::prefill::(anonymous namespace)::gdn_tc_scan_kernel<false, true, 3, 1>()"
+        names = {m_rms: d_rms, m_gdn: d_gdn}
+        for sm, mangled, stack in (("sm_86", m_rms, 32), ("sm_89", m_rms, 32), ("sm_86", m_gdn, 128), ("sm_89", m_gdn, 128)):
+            strict = ("sm_89",) if sm == "sm_89" else ()
+            rows = [("kernels.cu.o", sm, mangled, {"REG": 128, "STACK": stack, "LOCAL": 0})]
+            # Without zero-spill flag, legacy/baseline allows inherited stack frame (flash_next compat)
+            rc_compat, out_compat = quiet(CS.check, "libstrata_prefill.a", rows, names, base, None, False, strict)
+            self.assertEqual(rc_compat, 0, (sm, mangled, out_compat))
+            # With zero-spill hot prefill gate, any > 0 B spill MUST fail
+            rc_strict, out_strict = quiet(
+                lambda: CS.check("libstrata_prefill.a", rows, names, base, None, False, strict, zero_spill_kernels=CS.HOT_PREFILL_ZERO_SPILL_KERNELS)
+            )
+            self.assertEqual(rc_strict, 1, (sm, mangled, out_strict))
+            self.assertIn("zero-spill hot prefill gate", out_strict)
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script; Windows cannot run it as a program (needs a POSIX shell and exec of a shebang file)")

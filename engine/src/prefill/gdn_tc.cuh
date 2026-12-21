@@ -274,6 +274,36 @@ __device__ __forceinline__ void gtc_prod_state(const float (&s)[16][4], float sA
     }
 }
 
+#ifdef STRATA_Q4_OPT
+// Single-product state helper for NTL == 1: computes S0^T * B^T (B = K or Q) into `out` without keeping both
+// X^T and QS^T live simultaneously across phases (a)-(c), eliminating the 104-128 B local stack spill on sm_86/sm_89
+// while preserving bit-for-bit identical f16x3 MMA arithmetic and accumulation order.
+template <int NPB = 3>
+__device__ __forceinline__ void gtc_prod_state_one(const float (&s)[16][4], float sA, const uint16_t* bh_img,
+                                                   const uint16_t* bl_img, float (&out)[4][4]) {
+    const int lane = threadIdx.x & 31;
+    const int off = (8 * (lane >> 4) + (lane & 7)) * GTC_KP + 8 * ((lane >> 3) & 1);
+#pragma unroll
+    for (int kk = 0; kk < S / 16; ++kk) {
+        uint32_t ah[4], al[4];
+        gtc_split_f16x2(s[2 * kk][0] * sA, s[2 * kk][1] * sA, ah[0], al[0]);
+        gtc_split_f16x2(s[2 * kk][2] * sA, s[2 * kk][3] * sA, ah[1], al[1]);
+        gtc_split_f16x2(s[2 * kk + 1][0] * sA, s[2 * kk + 1][1] * sA, ah[2], al[2]);
+        gtc_split_f16x2(s[2 * kk + 1][2] * sA, s[2 * kk + 1][3] * sA, ah[3], al[3]);
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const int o = off + 16 * hf * GTC_KP + 16 * kk;
+            uint32_t bh[4], bl[4] = {0u, 0u, 0u, 0u};
+            gtc_ldsm_x4(bh, bh_img + o);
+            if constexpr (NPB == 3) gtc_ldsm_x4(bl, bl_img + o);
+            gtc_mmaN<NPB>(out[2 * hf], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            gtc_mmaN<NPB>(out[2 * hf + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+        asm volatile("" : "+f"(out[0][0]), "+f"(out[1][0]), "+f"(out[2][0]), "+f"(out[3][0]));
+    }
+}
+#endif
+
 // NTL == 2 (the 128-thread split plan): qs lives in the reclaimed sv tail of dynamic shared memory, not local
 // memory.  A lane holds only one 4-float mma result at a time and writes it to qsm[(nt * 4 + q) * NT + tid]
 // (row stride NT => consecutive lanes hit distinct banks).  The caller zeroes all 16 slots at the start of every
@@ -1071,6 +1101,129 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             for (int q = 0; q < 4; ++q) m8[(2 * j + (q >> 1)) & 7] = fmaxf(m8[(2 * j + (q >> 1)) & 7], fabsf(s[j][q]));
         const float m = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         const int es = gtc_scale_exp(gtc_warp_max(m));
+#ifdef STRATA_Q4_OPT
+        if constexpr (NTL == 1) {
+            // Register-lean NTL == 1 schedule (0-ULP bit-exact): compute X^T in (a), transform in-place to Y^T in (b),
+            // compute D^T in (c), then compute QS^T directly into ot at the start of (d) (S0 and buffer b's qh/ql are
+            // unchanged until (e)), and defer NORM z/gamma reads until after __syncthreads(). Eliminates 104-128 B
+            // local stack spills on <false,{false,true},3,1> and 8 B on <true,true,3,1> on both sm_86 and sm_89.
+            const float sA = gtc_pow2(es);
+            float yt[4][4] = {};
+            gtc_prod_state_one<(NP == 1 ? 1 : 3)>(s, sA, bkh, bkl, yt);
+            __syncwarp();
+            // (b) Y^T = beta_i (V^T - e'_i X^T), in-place over yt
+            const float eS = gtc_pow2(-(8 + es));
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const float4 s0 = gtc_lds128(bsc + 8 * nt + 2 * tig), s1 = gtc_lds128(bsc + 8 * nt + 2 * tig + 1);
+                const float* v = bsv + (8 * nt + 2 * tig) * VP + c0 + gid;
+                const float e0 = s0.y * eS, e1 = s1.y * eS;
+                yt[nt][0] = s0.x * fmaf(-e0, yt[nt][0], v[0]);
+                yt[nt][1] = s1.x * fmaf(-e1, yt[nt][1], v[VP]);
+                yt[nt][2] = s0.x * fmaf(-e0, yt[nt][2], v[8]);
+                yt[nt][3] = s1.x * fmaf(-e1, yt[nt][3], v[VP + 8]);
+            }
+            // (c) D^T = Y^T T^T on f16x3
+            float my4[4] = {};
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(yt[nt][q]));
+            const int ey = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3]))));
+            float dt[4][4] = {};
+            gtc_prod_dt<true, (NP == 1 ? 1 : 3)>(yt, gtc_pow2(ey), bth, btl, dt);
+            const float sYT = gtc_pow2(-ey) * ste[b];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) dt[nt][q] *= sYT;
+            __syncwarp();
+            // (d) o^T = e_t QS^T + D^T P^T: compute QS^T directly into ot while yt is dead, scale in-place, then add D^T P^T
+            float md4[4] = {};
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) md4[q] = fmaxf(md4[q], fabsf(dt[nt][q]));
+            const int ed = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(md4[0], md4[1]), fmaxf(md4[2], md4[3]))));
+            const float sD = gtc_pow2(ed), sO = gtc_pow2(ed + 8), sOi = gtc_pow2(-(ed + 8)), eO = gtc_pow2(ed - es);
+            float ot[4][4] = {};
+            gtc_prod_state_one<(NP == 3 ? 3 : 1)>(s, sA, bqh, bql, ot);
+            __syncwarp();
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const float e0 = gtc_lds128(bsc + 8 * nt + 2 * tig).y * eO, e1 = gtc_lds128(bsc + 8 * nt + 2 * tig + 1).y * eO;
+                ot[nt][0] *= e0; ot[nt][1] *= e1;
+                ot[nt][2] *= e0; ot[nt][3] *= e1;
+            }
+            gtc_prod_dt<true, (NP == 3 ? 3 : 1)>(dt, sD, bph, bpl, ot);
+            if constexpr (NORM) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) ot[nt][q] = (ot[nt][q] * sOi) * out_scale;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        float ps = ot[nt][e] * ot[nt][e] + ot[nt][e + 2] * ot[nt][e + 2];
+                        ps += __shfl_xor_sync(0xffffffffu, ps, 4);
+                        ps += __shfl_xor_sync(0xffffffffu, ps, 8);
+                        ps += __shfl_xor_sync(0xffffffffu, ps, 16);
+                        if (gid == 0) rss[warp * GCH + 8 * nt + 2 * tig + e] = ps;
+                    }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int t = 8 * nt + 2 * tig + (q & 1);
+                        if (t < n) oc_out[(c_t0 + t) * rs + (size_t) vh * S + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
+                    }
+            }
+            if (SPLIT) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)
+                __syncthreads();
+                if (ch + 1 < nch) stage(ch + 1, 0, 2);
+            }
+            if constexpr (NORM) {
+                const float gm0 = gamma[c0 + gid], gm1 = gamma[c0 + gid + 8];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int t = 8 * nt + 2 * tig + e;
+                        if (t >= n) continue;
+                        float ss = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < GTC_CW; ++w) ss += rss[w * GCH + t];
+                        const float rn = rsqrtf(ss / (float) S + eps);
+#pragma unroll
+                        for (int hc = 0; hc < 2; ++hc) {
+                            const int col = c0 + gid + 8 * hc;
+                            const float zz = zg[(c_t0 + t) * rs + (size_t) vh * S + col];
+                            const float v = ot[nt][e + 2 * hc] * rn * (hc ? gm1 : gm0) * (1.0f / (1.0f + __expf(-zz)));
+                            y16[(c_t0 + t) * ld16 + (size_t) vh * S + col] = __half_as_ushort(__float2half_rn(v));
+                        }
+                    }
+            }
+            __syncwarp();
+            // (e) S^T = eL S0^T + Dd^T K, in-place scaling dt -> dd
+            const float sPre = gtc_lds128(bsc + GCH - 1).y * sO;   // exp(gL)
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) s[j][q] *= sPre;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const float f0 = gtc_lds128(bsc + 8 * nt + 2 * tig).z * sD, f1 = gtc_lds128(bsc + 8 * nt + 2 * tig + 1).z * sD;
+                dt[nt][0] *= f0; dt[nt][1] *= f1; dt[nt][2] *= f0; dt[nt][3] *= f1;
+            }
+            gtc_update_state<(NP == 1 ? 1 : 3)>(s, dt, bkh, bkl);
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) s[j][q] *= sOi;
+        } else {
+#endif
         float xt[4][4] = {};
         float qs_reg[4][4];                 // NTL == 1 only; NTL == 2 keeps qs in the SMEM tail
         auto qs_at = [&](int nt, int q) -> float& {
@@ -1209,6 +1362,9 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         for (int j = 0; j < 16; ++j)
 #pragma unroll
             for (int q = 0; q < 4; ++q) s[j][q] *= sOi;
+#ifdef STRATA_Q4_OPT
+        }
+#endif
     }
 #pragma unroll
     for (int j = 0; j < 16; ++j) {

@@ -461,16 +461,21 @@ def find_tools(cuobjdump_hint):
     return cuobjdump, None
 
 
-REQUIRED_CUDA_ARCHIVES = (
+# Core release CUDA static archives present in every CUDA engine build (including build-q4lite).
+CORE_CUDA_ARCHIVES = (
+    "libstrata_kernels.a",
     "libstrata_core.a",
     "libstrata_engine.a",
-    "libstrata_kernels.a",
     "libstrata_pf_own.a",
     "libstrata_prefill.a",
-    "libstrata_qwen35.a",
 )
 
+# Alias kept for callers/tests importing REQUIRED_CUDA_ARCHIVES.
+REQUIRED_CUDA_ARCHIVES = CORE_CUDA_ARCHIVES
+
+# Optional CUDA archives audited automatically whenever present in --build-dir.
 OPTIONAL_CUDA_ARCHIVES = (
+    "libstrata_qwen35.a",
     "libstrata_pf_fp4.a",
 )
 
@@ -479,6 +484,15 @@ OPTIONAL_HOST_ARCHIVES = (
     "libstrata_quant.a",
     "libstrata_spec.a",
 )
+
+# Hot prefill kernels fixed to 0 B stack/local under STRATA_Q4_OPT (enforced when --enforce-zero-spill-prefill is set).
+HOT_PREFILL_ZERO_SPILL_KERNELS = frozenset({
+    "strata::prefill::{anonymous}::rms_rope_rows_kernel",
+    "strata::prefill::{anonymous}::rope_kernel",
+    "strata::prefill::{anonymous}::gr_write_cvec_norm_rs_kernel",
+    "strata::prefill::{anonymous}::gdn_tc_scan_kernel",
+    "{anonymous}::gdn_tc_scan_kernel",
+})
 
 # Stale pre-zero-GGML Nov 9 MMQ archives/test binaries ignored if lingering in an old build tree
 RETIRED_MMQ_ARTIFACTS = frozenset({
@@ -493,9 +507,10 @@ RETIRED_MMQ_ARTIFACTS = frozenset({
 
 
 def discover_build_targets(build_dir, include_tests=True):
-    """Return [(path, optional_no_sass)] for all 6 live zero-GGML CUDA static archives, optional host
-    `libstrata_*.a` archives, plus built test binaries under `build_dir`."""
-    targets = [(os.path.join(build_dir, name), False) for name in REQUIRED_CUDA_ARCHIVES]
+    """Return [(path, optional_no_sass)] for all 5 core release CUDA static archives
+    (libstrata_kernels.a, libstrata_core.a, libstrata_engine.a, libstrata_pf_own.a, libstrata_prefill.a),
+    present optional CUDA/host `libstrata_*.a` archives, plus built test binaries under `build_dir`."""
+    targets = [(os.path.join(build_dir, name), False) for name in CORE_CUDA_ARCHIVES]
     seen = {os.path.abspath(p) for p, _ in targets}
     if os.path.isdir(build_dir):
         for name in OPTIONAL_CUDA_ARCHIVES + OPTIONAL_HOST_ARCHIVES:
@@ -696,12 +711,14 @@ def missing_required_archives(targets):
     return [name for name in REQUIRED_CUDA_ARCHIVES if _archive_stem(name) not in present]
 
 
-def find_violations(rows, names, strict_archs=(), zero_spill_re=None):
+def find_violations(rows, names, strict_archs=(), zero_spill_re=None, zero_spill_kernels=()):
     """(gated entries, entries that use stack or local memory, [violation]) for the rows of one library: a violation is an entry over
     ALLOWED (or not in it), any stack/local user on `sm in strict_archs` (judged strictly per template instance against baseline),
-    or any kernel matching `zero_spill_re` (enforced strictly at STACK 0 LOCAL 0 on every sm_)."""
+    any kernel matching `zero_spill_re` (enforced strictly at STACK 0 LOCAL 0 on every sm_),
+    or any stack/local user whose kernel_key is in `zero_spill_kernels`."""
     strict_set = _normalize_strict_archs(strict_archs)
     zre = re.compile(zero_spill_re) if isinstance(zero_spill_re, str) else zero_spill_re
+    zero_set = frozenset(zero_spill_kernels) if zero_spill_kernels else frozenset()
     gated = [(obj, sm, func, cols) for obj, sm, func, cols in rows if not vendored(kernel_key(names[func]))]
     held, viols = 0, []
     for obj, sm, func, cols in gated:
@@ -710,13 +727,15 @@ def find_violations(rows, names, strict_archs=(), zero_spill_re=None):
             continue
         held += 1
         inst = instance_key(names[func])
+        kkey = kernel_key(names[func])
         if zre is not None and zre.search(inst):
-            viols.append((names[func], inst, sm, stack, local, "zero-spill rule violation (must have STACK 0 LOCAL 0)", obj))
-            continue
-        if sm in strict_set:
+            why = "zero-spill rule violation (must have STACK 0 LOCAL 0)"
+        elif kkey in zero_set:
+            why = "must have STACK 0 LOCAL 0 (zero-spill hot prefill gate)"
+        elif sm in strict_set:
             why = "not in %s per-template baseline (strict cap STACK 0 LOCAL 0)" % sm
         else:
-            allow = ALLOWED.get(kernel_key(names[func]), {}).get(sm)
+            allow = ALLOWED.get(kkey, {}).get(sm)
             if allow is None:
                 why = "not in ALLOWED"
             elif stack > allow[0] or local > allow[1]:
@@ -727,18 +746,19 @@ def find_violations(rows, names, strict_archs=(), zero_spill_re=None):
     return gated, held, viols
 
 
-def check(path, rows, names, baseline=None, seen=None, verbose=False, strict_archs=(), zero_spill_re=None):
+def check(path, rows, names, baseline=None, seen=None, verbose=False, strict_archs=(), zero_spill_re=None, zero_spill_kernels=()):
     """Judge one library.  `baseline` is load_baseline's result (default: the file beside this script); `seen`, when given, collects
     {sm: {instance names}} of the known instances found, for the caller's count over several libraries."""
     if baseline is None:
         baseline = default_baseline()
     strict_set = _normalize_strict_archs(strict_archs)
     zre = re.compile(zero_spill_re) if isinstance(zero_spill_re, str) else zero_spill_re
+    zero_set = frozenset(zero_spill_kernels) if zero_spill_kernels else frozenset()
     archs = sorted({sm for _, sm, _, _ in rows})
-    gated, held, viols = find_violations(rows, names, strict_archs=strict_set, zero_spill_re=zre)
+    gated, held, viols = find_violations(rows, names, strict_archs=strict_set, zero_spill_re=zre, zero_spill_kernels=zero_set)
     known, bad, no_base = [], [], {}
     for name, inst, sm, stack, local, why, obj in viols:
-        if zre is not None and zre.search(inst):
+        if (zre is not None and zre.search(inst)) or kernel_key(name) in zero_set:
             bad.append((name, sm, stack, local, why, obj))
             continue
         base = baseline.get(sm)
@@ -784,7 +804,7 @@ def toolkit_line(cuobjdump):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("library", nargs="*",
-                    help="static library, object, shared library or executable with SASS (default: all 6 required CUDA archives + optional libstrata_*.a + test binaries in --build-dir)")
+                    help="static library, object, shared library or executable with SASS (default: all 5 core CUDA archives + optional libstrata_*.a + test binaries in --build-dir)")
     ap.add_argument("--build-dir", default="build", help="build directory for default full-archive + test binary scan")
     ap.add_argument("--no-tests", action="store_true",
                     help="when discovering targets in --build-dir, scan all CUDA/optional archives only (skip test binaries)")
@@ -794,10 +814,14 @@ def main():
                     help="enforce STACK=0, LOCAL=0 for any kernel whose demangled instance matches REGEX on every sm_ (bypasses ALLOWED and baseline)")
     ap.add_argument("--include-test-binaries", action="store_true",
                     help="also append discovered CUDA test binaries from --build-dir when explicit libraries are given")
+    ap.add_argument("--no-test-binaries", action="store_true",
+                    help="skip scanning test binaries when discovering targets from --build-dir (audit static archives only)")
     ap.add_argument("--allow-no-sass", action="store_true",
                     help="skip binaries/archives without CUDA SASS device code instead of exiting 77 (as long as >=1 target has SASS)")
     ap.add_argument("--strict-per-template", action="append", default=[], metavar="SM",
                     help="bypass coarse ALLOWED for SM (e.g. sm_89) and enforce exact per-template (stack, local) baseline caps")
+    ap.add_argument("--enforce-zero-spill-prefill", action="store_true",
+                    help="require STACK 0 LOCAL 0 (bypassing ALLOWED and baseline) for hot prefill kernels fixed under STRATA_Q4_OPT")
     ap.add_argument("--list", action="store_true", help="print every kernel on every sm_ as CSV, judge nothing")
     ap.add_argument("--cuobjdump", help="the toolkit's cuobjdump (default: on PATH)")
     ap.add_argument("--baseline", help="the known-violations file (default: cuda_spill_baseline.json beside this script)")
@@ -815,6 +839,7 @@ def main():
             return 2
 
     strict_set = _normalize_strict_archs(a.strict_per_template)
+    zero_spill = HOT_PREFILL_ZERO_SPILL_KERNELS if a.enforce_zero_spill_prefill else ()
     if a.library:
         targets = [(lib, bool(a.allow_no_sass)) for lib in a.library]
         if a.include_test_binaries:
@@ -823,7 +848,7 @@ def main():
                 if opt and os.path.abspath(p) not in existing:
                     targets.append((p, True))
     else:
-        targets = discover_build_targets(a.build_dir, include_tests=not a.no_tests)
+        targets = discover_build_targets(a.build_dir, include_tests=not (a.no_tests or a.no_test_binaries))
         if not strict_set:
             strict_set.add("sm_89")
 
@@ -878,12 +903,12 @@ def main():
                               cols.get("LOCAL", 0), cols.get("SHARED", 0), names[func], func,
                               0 if vendored(kernel_key(names[func])) else 1])
         elif a.print_baseline:
-            for _, inst, sm, stack, local, _, _ in find_violations(rows, names, strict_archs=strict_set, zero_spill_re=zero_spill_re)[2]:
+            for _, inst, sm, stack, local, _, _ in find_violations(rows, names, strict_archs=strict_set, zero_spill_re=zero_spill_re, zero_spill_kernels=zero_spill)[2]:
                 old = found.setdefault(sm, {}).get(inst, (0, 0))
                 found[sm][inst] = (max(stack, old[0]), max(local, old[1]))
         else:
             archs_seen.update(sm for _, sm, _, _ in rows)
-            rc = max(rc, check(lib, rows, names, baseline, seen, a.verbose, strict_archs=strict_set, zero_spill_re=zero_spill_re))
+            rc = max(rc, check(lib, rows, names, baseline, seen, a.verbose, strict_archs=strict_set, zero_spill_re=zero_spill_re, zero_spill_kernels=zero_spill))
     if checked_sass_targets == 0:
         print("check_cuda_spills: no SASS entry function found across %d target(s)" % len(targets))
         return 77

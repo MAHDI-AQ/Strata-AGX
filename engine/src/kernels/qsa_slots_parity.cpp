@@ -412,6 +412,284 @@ int main(int argc, char** argv) {
         for (int sl = 0; sl < kSlots; ++sl) { ck(cudaFree(d_pooled[sl])); ck(cudaFree(d_pooled16[sl])); ck(cudaFree(d_dead[sl])); }
     }
 
+#ifdef STRATA_Q4_OPT
+    // STRATA_QWEN4_QSA_IDX_I8=1: sm_80+ INT8 IMMA.16832.S8.S8 32-query QSA block scorer parity test.
+    // Verifies odd/tail query and block shapes (nq in {1, 7, 31, 32, 33, 65}, max_blocks in {97, 320}),
+    // FP32 and FP16 pooled keys, zero query/key rows (no NaN/Inf), dual-canary OOB protection, independent
+    // CPU exact INT8 oracle (max_rel <= 5e-3), FP32 reference NMSE (<= 2e-3), and CUDA Graph capture/replay.
+    {
+        int dev = 0, major = 0, minor = 0;
+        ck(cudaGetDevice(&dev));
+        ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+        ck(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+        if (major >= 8) {
+            auto f16_to_f32_host = [](uint16_t h) -> float {
+                const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+                const uint32_t exp = (h >> 10) & 0x1fu;
+                const uint32_t mant = h & 0x3ffu;
+                uint32_t bits = 0u;
+                if (exp == 0u) {
+                    if (mant != 0u) {
+                        const float v = std::ldexp((float) mant, -24);
+                        return (h & 0x8000u) ? -v : v;
+                    }
+                    bits = sign;
+                } else if (exp == 31u) {
+                    bits = sign | 0x7f800000u | (mant << 13);
+                } else {
+                    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                float f = 0.0f;
+                std::memcpy(&f, &bits, 4);
+                return f;
+            };
+            auto set_i8_env = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_QWEN4_QSA_IDX_I8", val);
+#else
+                setenv("STRATA_QWEN4_QSA_IDX_I8", val, 1);
+#endif
+            };
+
+            const k::QsaShapes s = k::qsa_real_shapes();
+            const int64_t D = s.idx_dim;
+            const int64_t H = s.idx_n_head;
+            const int64_t R = s.idx_block;
+            constexpr size_t kCanary = 64;
+            const uint32_t kCanaryBits = 0xDEADC0DEu;
+            float kCanaryVal = 0.0f;
+            std::memcpy(&kCanaryVal, &kCanaryBits, 4);
+
+            std::mt19937 rng(20261221u);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            cudaStream_t st_i8 = nullptr;
+            ck(cudaStreamCreateWithFlags(&st_i8, cudaStreamNonBlocking));
+
+            struct ShapeCase { int64_t nq; int64_t max_blocks; bool fp16; };
+            const ShapeCase shape_cases[] = {
+                {1,  97,  false},
+                {7,  97,  true},
+                {31, 97,  false},
+                {32, 320, false},
+                {33, 320, true},
+                {65, 320, false},
+            };
+
+            for (const ShapeCase& sc : shape_cases) {
+                const int64_t nq = sc.nq, mb = sc.max_blocks;
+                std::vector<float> h_pooled((size_t) (mb * D));
+                std::vector<uint16_t> h_pooled16((size_t) (mb * D));
+                std::vector<float> h_dead((size_t) D);
+                std::vector<float> h_q((size_t) (nq * H * D));
+                for (size_t i = 0; i < h_pooled.size(); ++i) {
+                    if (sc.fp16) {
+                        h_pooled16[i] = rnd_half(rng);
+                        h_pooled[i] = f16_to_f32_host(h_pooled16[i]);
+                    } else {
+                        h_pooled[i] = nd(rng);
+                    }
+                }
+                // Inject an all-zero key block (block 3 when mb > 4) to verify 0-amax safety
+                if (mb > 4) {
+                    for (int64_t d = 0; d < D; ++d) {
+                        h_pooled[(size_t) (3 * D + d)] = 0.0f;
+                        if (sc.fp16) h_pooled16[(size_t) (3 * D + d)] = 0u;
+                    }
+                }
+                for (auto& v : h_dead) v = nd(rng);
+                for (auto& v : h_q) v = nd(rng);
+                // Inject an all-zero query head row (row 0, head 1) to verify 0-amax safety
+                for (int64_t d = 0; d < D; ++d) h_q[(size_t) (1 * D + d)] = 0.0f;
+
+                std::vector<int32_t> h_steps((size_t) (nq * k::kStepCount), 0);
+                int64_t active_blocks = 0;
+                for (int64_t qi = 0; qi < nq; ++qi) {
+                    // Mix odd contexts spanning partial and multi-tile block counts
+                    const int64_t pos = std::min<int64_t>((mb - 1) * R - 1, 25 + qi * 19 + (qi % 3));
+                    k::qsa_step_fill(h_steps.data() + qi * k::kStepCount, pos, s);
+                    const int64_t nb = h_steps[(size_t) (qi * k::kStepCount + k::kStepNBid)] + 1;
+                    if (nb > active_blocks) active_blocks = nb;
+                }
+
+                // Independent CPU exact symmetric INT8 oracle matching block_scores_tc_q32_i8_kernel
+                std::vector<float> h_oracle((size_t) (nq * mb), 0.0f);
+                std::vector<int8_t> k_q8((size_t) (mb * D), 0);
+                std::vector<float> k_sc((size_t) mb, 0.0f);
+                for (int64_t b = 0; b < mb; ++b) {
+                    float amax = 0.0f;
+                    for (int64_t d = 0; d < D; ++d) amax = std::max(amax, std::fabs(h_pooled[(size_t) (b * D + d)]));
+                    const float inv = (amax > 1e-35f) ? (127.0f / amax) : 0.0f;
+                    k_sc[(size_t) b] = (amax > 1e-35f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                    for (int64_t d = 0; d < D; ++d) {
+                        const long qv = std::lrintf(h_pooled[(size_t) (b * D + d)] * inv);
+                        k_q8[(size_t) (b * D + d)] = (int8_t) std::max(-127L, std::min(127L, qv));
+                    }
+                }
+                for (int64_t qi = 0; qi < nq; ++qi) {
+                    const int64_t n_kv = h_steps[(size_t) (qi * k::kStepCount + k::kStepNKv)];
+                    const int64_t n_bid = h_steps[(size_t) (qi * k::kStepCount + k::kStepNBid)];
+                    std::vector<int8_t> q_q8((size_t) (H * D), 0);
+                    std::vector<float> q_sc((size_t) H, 0.0f);
+                    for (int64_t h = 0; h < H; ++h) {
+                        float amax = 0.0f;
+                        for (int64_t d = 0; d < D; ++d)
+                            amax = std::max(amax, std::fabs(h_q[(size_t) ((qi * H + h) * D + d)]));
+                        const float inv = (amax > 1e-35f) ? (127.0f / amax) : 0.0f;
+                        q_sc[(size_t) h] = (amax > 1e-35f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                        for (int64_t d = 0; d < D; ++d) {
+                            const long qv = std::lrintf(h_q[(size_t) ((qi * H + h) * D + d)] * inv);
+                            q_q8[(size_t) (h * D + d)] = (int8_t) std::max(-127L, std::min(127L, qv));
+                        }
+                    }
+                    for (int64_t b = 0; b < n_bid; ++b) {
+                        float score = 0.0f;
+                        for (int64_t h = 0; h < H; ++h) {
+                            int32_t acc = 0;
+                            for (int64_t d = 0; d < D; ++d)
+                                acc += (int32_t) q_q8[(size_t) (h * D + d)] * (int32_t) k_q8[(size_t) (b * D + d)];
+                            score += (float) (acc > 0 ? acc : 0) * (q_sc[(size_t) h] * k_sc[(size_t) b]);
+                        }
+                        h_oracle[(size_t) (qi * mb + b)] = score;
+                    }
+                    // Tail block n_bid: exact FP32 dot against dead + 1e9 when partial
+                    float tscore = 0.0f;
+                    for (int64_t h = 0; h < H; ++h) {
+                        float acc = 0.0f;
+                        for (int64_t d = 0; d < D; ++d)
+                            acc += h_dead[(size_t) d] * h_q[(size_t) ((qi * H + h) * D + d)];
+                        tscore += acc > 0.0f ? acc : 0.0f;
+                    }
+                    if (n_kv % R != 0) tscore += 1e9f;
+                    h_oracle[(size_t) (qi * mb + n_bid)] = tscore;
+                }
+
+                float* d_p = sc.fp16 ? reinterpret_cast<float*>(up(h_pooled16)) : up(h_pooled);
+                float* d_d = up(h_dead);
+                float* d_q = up(h_q);
+                int32_t* d_st = up(h_steps);
+                const size_t sc_elems = (size_t) (nq * mb);
+                std::vector<float> h_can(sc_elems + 2 * kCanary, kCanaryVal);
+                float* d_sc_i8_raw = up(h_can);
+                float* d_sc_ref = nullptr;
+                ck(cudaMalloc(&d_sc_ref, sc_elems * sizeof(float)));
+                ck(cudaMemsetAsync(d_sc_ref, 0, sc_elems * sizeof(float), st_i8));
+                ck(cudaMemsetAsync(d_sc_i8_raw + kCanary, 0, sc_elems * sizeof(float), st_i8));
+
+                // Reference exact FP32 GPU scores
+                set_i8_env("0");
+                k::qsa_block_scores(d_p, d_d, d_q, d_st, nq, mb, s, d_sc_ref, st_i8, active_blocks, sc.fp16);
+
+                // Opt-in INT8 IMMA scorer
+                set_i8_env("1");
+                const bool ok_launch = k::qsa_block_scores_tc(d_p, d_d, d_q, d_st, nq, mb, s, d_sc_i8_raw + kCanary,
+                                                              st_i8, active_blocks, sc.fp16, false);
+                ck(cudaStreamSynchronize(st_i8));
+                if (!ok_launch) {
+                    set_i8_env("0");
+                    std::fprintf(stderr, "FAIL qsa_idx_i8: qsa_block_scores_tc returned false on sm_%d%d\n", major, minor);
+                    return 1;
+                }
+                const auto got_all = down(d_sc_i8_raw, sc_elems + 2 * kCanary);
+                const auto ref_f32 = down(d_sc_ref, sc_elems);
+                for (size_t c = 0; c < kCanary; ++c) {
+                    uint32_t b0 = 0, b1 = 0;
+                    std::memcpy(&b0, &got_all[c], 4);
+                    std::memcpy(&b1, &got_all[kCanary + sc_elems + c], 4);
+                    if (b0 != kCanaryBits || b1 != kCanaryBits) {
+                        set_i8_env("0");
+                        std::fprintf(stderr, "FAIL qsa_idx_i8: canary corrupted (nq=%lld mb=%lld fp16=%d)\n",
+                                     (long long) nq, (long long) mb, (int) sc.fp16);
+                        return 1;
+                    }
+                }
+                double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+                float max_rel_oracle = 0.0f;
+                for (int64_t qi = 0; qi < nq; ++qi) {
+                    const int64_t n_bid = h_steps[(size_t) (qi * k::kStepCount + k::kStepNBid)];
+                    for (int64_t b = 0; b <= n_bid; ++b) {
+                        const float g = got_all[kCanary + (size_t) (qi * mb + b)];
+                        const float o = h_oracle[(size_t) (qi * mb + b)];
+                        const float r = ref_f32[(size_t) (qi * mb + b)];
+                        if (!std::isfinite(g)) {
+                            set_i8_env("0");
+                            std::fprintf(stderr, "FAIL qsa_idx_i8: non-finite output qi=%lld b=%lld\n",
+                                         (long long) qi, (long long) b);
+                            return 1;
+                        }
+                        const float rel = std::fabs(g - o) / std::max(1.0f, std::fabs(o));
+                        if (rel > max_rel_oracle) max_rel_oracle = rel;
+                        if (rel > 5e-3f) {
+                            set_i8_env("0");
+                            std::fprintf(stderr,
+                                         "FAIL qsa_idx_i8 oracle drift (nq=%lld mb=%lld fp16=%d qi=%lld b=%lld): "
+                                         "got=%.6f oracle=%.6f ref=%.6f rel=%.6f\n",
+                                         (long long) nq, (long long) mb, (int) sc.fp16, (long long) qi, (long long) b,
+                                         g, o, r, rel);
+                            return 1;
+                        }
+                        if (b < n_bid) {
+                            const double diff = (double) g - (double) r;
+                            sum_sq_err += diff * diff;
+                            sum_sq_ref += (double) r * (double) r;
+                        }
+                    }
+                }
+                const double nmse = sum_sq_ref > 0.0 ? (sum_sq_err / sum_sq_ref) : 0.0;
+                if (!(nmse <= 2e-3)) {
+                    set_i8_env("0");
+                    std::fprintf(stderr, "FAIL qsa_idx_i8 FP32 NMSE too high (nq=%lld mb=%lld fp16=%d): nmse=%.6e\n",
+                                 (long long) nq, (long long) mb, (int) sc.fp16, nmse);
+                    return 1;
+                }
+
+                // CUDA Graph capture + replay parity on the largest case
+                if (nq == 65 && mb == 320) {
+                    float* d_sc_graph = nullptr;
+                    ck(cudaMalloc(&d_sc_graph, sc_elems * sizeof(float)));
+                    ck(cudaMemsetAsync(d_sc_graph, 0, sc_elems * sizeof(float), st_i8));
+                    cudaGraph_t gr = nullptr;
+                    cudaGraphExec_t gexec = nullptr;
+                    ck(cudaStreamBeginCapture(st_i8, cudaStreamCaptureModeThreadLocal));
+                    const bool g_ok = k::qsa_block_scores_tc(d_p, d_d, d_q, d_st, nq, mb, s, d_sc_graph, st_i8,
+                                                             active_blocks, sc.fp16, false);
+                    ck(cudaStreamEndCapture(st_i8, &gr));
+                    if (!g_ok) {
+                        set_i8_env("0");
+                        std::fprintf(stderr, "FAIL qsa_idx_i8: graph capture returned false\n");
+                        return 1;
+                    }
+                    ck(cudaGraphInstantiate(&gexec, gr, 0));
+                    ck(cudaGraphDestroy(gr));
+                    ck(cudaGraphLaunch(gexec, st_i8));
+                    ck(cudaStreamSynchronize(st_i8));
+                    const auto g_out = down(d_sc_graph, sc_elems);
+                    for (int64_t qi = 0; qi < nq; ++qi) {
+                        const int64_t nb = h_steps[(size_t) (qi * k::kStepCount + k::kStepNBid)] + 1;
+                        if (std::memcmp(&got_all[kCanary + (size_t) (qi * mb)], &g_out[(size_t) (qi * mb)],
+                                        (size_t) nb * sizeof(float)) != 0) {
+                            set_i8_env("0");
+                            std::fprintf(stderr, "FAIL qsa_idx_i8: captured graph replay differs on row %lld\n",
+                                         (long long) qi);
+                            return 1;
+                        }
+                    }
+                    ck(cudaGraphExecDestroy(gexec));
+                    ck(cudaFree(d_sc_graph));
+                }
+
+                ck(cudaFree(d_sc_ref));
+                ck(cudaFree(d_sc_i8_raw));
+                ck(cudaFree(d_st));
+                ck(cudaFree(d_q));
+                ck(cudaFree(d_d));
+                ck(cudaFree(d_p));
+            }
+            set_i8_env("0");
+            ck(cudaStreamDestroy(st_i8));
+        }
+    }
+#endif
+
     std::printf("PASS: %d cases (4 KV formats x 1/2/4/8 rows of different slots + scores_meta run_share%s, %d declined): scores, ids and "
                 "attention bitwise identical to one call per row\n", cases,
                 std::getenv("STRATA_ATTN_LANECELL") ? ", lane-cell" : "", skipped);

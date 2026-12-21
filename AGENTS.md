@@ -40,8 +40,10 @@ cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITEC
   -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON
 cmake --build build-q4lite -j
 
-# Check CUDA register spills (0 disallowed spills required)
-python3 tools/check_cuda_spills.py build-q4lite/libstrata_kernels.a build-q4lite/libstrata_core.a build-q4lite/libstrata_engine.a
+# Check CUDA register spills across all 5 core archives (0 disallowed spills required)
+python3 tools/check_cuda_spills.py --strict-per-template sm_89 --enforce-zero-spill-prefill \
+  build-q4lite/libstrata_kernels.a build-q4lite/libstrata_core.a build-q4lite/libstrata_engine.a \
+  build-q4lite/libstrata_pf_own.a build-q4lite/libstrata_prefill.a
 python3 -m unittest tools.test_check_cuda_spills
 
 # Launch server locally (bind 127.0.0.1 by default)

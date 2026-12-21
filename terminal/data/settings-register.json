@@ -80099,6 +80099,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_QSA_IDX_I8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 1316,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    "engine/src/kernels/qsa_slots_parity.cpp"
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "engine",
+   "note": "Opt-in (STRATA_Q4_OPT, default=0): sm_80+ 32-query INT8 Tensor Core (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32) QSA indexer block scorer with per-row symmetric INT8 scaling (284 TOPS on Ampere sm_86 vs 71 TF HMMA.F32, 660.6 TOPS on Ada sm_89).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_QSA_IDX_Q32",
    "backends": [
     "cuda-hip"

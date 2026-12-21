@@ -1474,6 +1474,17 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     const bool steer = *on != 0 && s != 0.0f;
     float x[GRW_PER];
     float dot = 0.0f;
+#ifdef STRATA_Q4_OPT
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = threadIdx.x + k * 256;
+        if (d < N) {
+            const float xv = fmaf(bo[t * N + d], sc, r[d]);
+            x[k] = xv;
+            if (steer && mode == 0) dot = fmaf(xv, v_l[d], dot);
+        }
+    }
+#else
     int k = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
@@ -1481,6 +1492,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         x[k] = xv;
         if (steer && mode == 0) dot = fmaf(xv, v_l[d], dot);
     }
+#endif
     if (steer && mode == 0) {
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
@@ -1496,6 +1508,19 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         dot = part[0] * s;
     }
     float ss = 0.0f;
+#ifdef STRATA_Q4_OPT
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = threadIdx.x + k * 256;
+        if (d < N) {
+            float xv = x[k];
+            if (steer) xv = mode == 0 ? fmaf(-dot, v_l[d], xv) : xv + v_l[d];
+            r[d] = xv;
+            x[k] = xv;
+            ss += xv * xv;
+        }
+    }
+#else
     k = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
@@ -1505,9 +1530,24 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         x[k] = xv;
         ss += xv * xv;
     }
+#endif
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
     float amax = 0.0f;
+#ifdef STRATA_Q4_OPT
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = threadIdx.x + k * 256;
+        if (d < N) {
+            const float y = x[k] * rs * w[c * N + d];
+            const uint16_t h = act16(y);
+            const uint16_t stored = f16img ? bf_to_hf_conv(h) : h;
+            xn16[t * ldx + (int64_t) c * N + d] = stored;
+            if (xn16_lo) xn16_lo[t * ldx + (int64_t) c * N + d] = bf_lo(y, h);
+            if (d_block_max) amax = fmaxf(amax, f16_amax_abs(stored));
+        }
+    }
+#else
     k = 0;
 #pragma unroll
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
@@ -1518,6 +1558,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         if (xn16_lo) xn16_lo[t * ldx + (int64_t) c * N + d] = bf_lo(y, h);
         if (d_block_max) amax = fmaxf(amax, f16_amax_abs(stored));
     }
+#endif
     if (d_block_max) {
         __shared__ float amax_sh[32];
         const float bm = block_reduce_max(amax, amax_sh);
@@ -4603,14 +4644,27 @@ template <bool TAB>
 __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
                             float theta_scale, float freq_scale, float corr_low, float corr_high,
                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
+#ifdef STRATA_Q4_OPT
+                            const float* __restrict__ rt_cos, const float* __restrict__ rt_sin, int rt_max_pos) {
+#else
                             strata::kernels::RopeTab rt) {
+#endif
     const int64_t row = blockIdx.x;             // t * heads + h
     const int pair = threadIdx.x;               // 0..31
     const int64_t t = row / heads, h = row % heads;
     float* p = x + t * ld + h * dim;
     float c, s;
+#ifdef STRATA_Q4_OPT
+    bool hit = false;
+    if constexpr (TAB) {
+        hit = strata::kernels::rope_tab_cs_ptrs(rt_cos, rt_sin, rt_max_pos,
+                                                strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c, s);
+    }
+    if (!hit) {
+#else
     if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
                                               s))) {
+#endif
         const float theta_extrap =
             (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
         strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
@@ -4635,7 +4689,12 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
                                                             int64_t dim, float eps, int64_t pos0, float theta_scale,
                                                             float freq_scale, float corr_low, float corr_high,
                                                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
+#ifdef STRATA_Q4_OPT
+                                                            const float* __restrict__ rt_cos,
+                                                            const float* __restrict__ rt_sin, int rt_max_pos) {
+#else
                                                             strata::kernels::RopeTab rt) {
+#endif
     __shared__ float sh[32];
     __shared__ float sv[256];
     const int64_t row = blockIdx.x;             // t * heads + h
@@ -4657,8 +4716,17 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
         const int pair = tid;
         float c, s;
+#ifdef STRATA_Q4_OPT
+        bool hit = false;
+        if constexpr (TAB) {
+            hit = strata::kernels::rope_tab_cs_ptrs(rt_cos, rt_sin, rt_max_pos,
+                                                    strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c, s);
+        }
+        if (!hit) {
+#else
         if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
                                                   s))) {
+#endif
             const float theta_extrap =
                 (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
             strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
@@ -7941,6 +8009,16 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+#ifdef STRATA_Q4_OPT
+    if (rt.cos != nullptr)
+        rope_kernel<true><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
+            x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            strata::kernels::mrope_table(), rt.cos, rt.sin, rt.max_pos);
+    else
+        rope_kernel<false><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
+            x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            strata::kernels::mrope_table(), rt.cos, rt.sin, rt.max_pos);
+#else
     if (rt.cos != nullptr)
         rope_kernel<true><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
@@ -7949,6 +8027,7 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
         rope_kernel<false><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
             strata::kernels::mrope_table(), rt);
+#endif
     check("rope");
 }
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
@@ -7966,6 +8045,16 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+#ifdef STRATA_Q4_OPT
+    if (rt.cos != nullptr)
+        rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt.cos, rt.sin, rt.max_pos);
+    else
+        rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt.cos, rt.sin, rt.max_pos);
+#else
     if (rt.cos != nullptr)
         rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
@@ -7974,6 +8063,7 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
         rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
             k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+#endif
     check("rms_rope_rows");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {

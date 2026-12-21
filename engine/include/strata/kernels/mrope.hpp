@@ -61,6 +61,17 @@ __device__ __forceinline__ bool rope_tab_cs(const RopeTab& t, int p, int pair, f
     s = __ldg(t.sin + (size_t) p * 32 + pair);
     return true;
 }
+#ifdef STRATA_Q4_OPT
+/// Scalar-argument overload of rope_tab_cs: avoids taking a generic reference to a by-value
+/// RopeTab kernel parameter struct (eliminates 32 B local stack copies in prefill RoPE kernels).
+__device__ __forceinline__ bool rope_tab_cs_ptrs(const float* cos_tab, const float* sin_tab, int max_pos,
+                                                 int p, int pair, float& c, float& s) {
+    if (cos_tab == nullptr || p < 0 || p >= max_pos) return false;
+    c = __ldg(cos_tab + (size_t) p * 32 + pair);
+    s = __ldg(sin_tab + (size_t) p * 32 + pair);
+    return true;
+}
+#endif
 #endif
 
 }  // namespace strata::kernels
