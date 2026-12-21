@@ -87,6 +87,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/mtp_group_dist.hpp"
 #include "strata/core/pinned_pool.hpp"
 #include "strata/core/prewarm_vram_guard.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -10441,6 +10442,9 @@ int main(int argc, char** argv) {
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
+#ifdef STRATA_Q4_OPT
+    strata::core::GroupDistMtpPlan group_dist_plan{};
+#endif
     // KVA (0.2.7: opt-in with STRATA_KVA=1; unset is the exact 0.2.6 path): what only the engine knows.  A layer split and
     // the batch slots read their prompts in pieces and in stages, which the one-device, one-cold-read rule of the
     // approximate prompt read cannot follow, so they stay on the exact path (and say so here, once).  The draft layer
@@ -10701,6 +10705,98 @@ int main(int argc, char** argv) {
                              mtp_mode.c_str(), dist_mtp ? 1 : 0);
             }
             const bool do_dist = dist_mtp && (num_stages > 1);
+#ifdef STRATA_Q4_OPT
+            {
+                const bool group_dist_req = strata::core::qwen4_group_distributed_mtp_enabled();
+                const int home_st = mtp_first ? 0 : (num_stages - 1);
+                const int peer_st = mtp_first ? (num_stages - 1) : 0;
+                const int home_dev = (home_st == 0) ? primary_device : stages[(size_t) home_st - 1]->dev;
+                const int peer_dev = (peer_st == 0) ? primary_device : stages[(size_t) peer_st - 1]->dev;
+                uint64_t peer_free_est = 0;
+                bool peer_has_qsa = false;
+                if (group_dist_req && !do_dist && num_stages >= 2 && peer_dev != home_dev) {
+                    size_t peer_fb = 0, peer_tb = 0;
+                    {
+                        const strata::core::OnDevice on_peer(peer_dev);
+                        if (cudaMemGetInfo(&peer_fb, &peer_tb) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            peer_fb = 0;
+                        }
+                    }
+                    uint64_t unalloc_experts = 0;
+                    {
+                        const auto& lay = strata::kernels::cpu::expert_layout();
+                        const int64_t lb = (peer_st == 0) ? 0 : stages[(size_t) peer_st - 1]->lb;
+                        const int64_t le = (peer_st == 0) ? (multi_gpu && !split_at.empty() ? split_at[0] : g.n_layers)
+                                                          : stages[(size_t) peer_st - 1]->le;
+                        for (int64_t l = lb; l < le; ++l) {
+#if defined(STRATA_HAVE_Q4S)
+                            if (lay.sk) {
+                                for (int64_t e = 0; e < g.n_expert; ++e)
+                                    unalloc_experts += (uint64_t) strata::core::ExpertCache::slot_stride(
+                                        (int64_t) lay.blob_bytes(l, e), slot_guard);
+                                continue;
+                            }
+#endif
+                            const uint64_t sb = native_pack
+                                ? (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard)
+                                : (uint64_t) lay.max_blob;
+                            unalloc_experts += sb * (uint64_t) g.n_expert;
+                        }
+                        if (peer_st == 0 && o.expert_cache > 0) {
+                            const uint64_t cap_b = (uint64_t) o.expert_cache * nibble_max_slot_bytes();
+                            if (cap_b < unalloc_experts) unalloc_experts = cap_b;
+                        }
+                    }
+                    uint64_t unalloc_ple_vram = 0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (peer_st == 0 && ple_table.is_open() && strata::core::ple_vram_cache_mib() > 0) {
+                        unalloc_ple_vram = (strata::core::ple_vram_cache_mib() + 64ull) << 20;
+                    }
+#endif
+                    const uint64_t unalloc_stage_oh =
+                        ((uint64_t) std::max<int64_t>(0, split_pf_mib) +
+                         (uint64_t) std::max<int64_t>(0, kPipeWindowMib) +
+                         (uint64_t) strata::core::kLateAllocMib) << 20;
+                    peer_free_est = strata::core::estimate_peer_post_load_free_bytes(
+                        (uint64_t) peer_fb, unalloc_experts, unalloc_ple_vram, unalloc_stage_oh);
+                    peer_has_qsa = ((size_t) peer_st < bslot_ss.size() && !bslot_ss[(size_t) peer_st].empty() &&
+                                    bslot_ss[(size_t) peer_st][0]->qsa_alloc > 0);
+                }
+                strata::core::GroupDistMtpInputs gdin{};
+                gdin.flag_enabled = group_dist_req;
+                gdin.explicit_distributed_mode = do_dist;
+                gdin.num_stages = num_stages;
+                gdin.batch_size = o.batch;
+                gdin.batch_groups = o.batch_groups;
+                gdin.home_stage = home_st;
+                gdin.peer_stage = peer_st;
+                gdin.home_dev = home_dev;
+                gdin.peer_dev = peer_dev;
+                gdin.draft_vocab_ok = mtp_first_ok;
+                gdin.peer_has_qsa = peer_has_qsa;
+                gdin.peer_free_est_bytes = peer_free_est;
+                group_dist_plan = strata::core::plan_group_distributed_mtp(gdin);
+                if (group_dist_req) {
+                    if (group_dist_plan.active) {
+                        std::fprintf(stderr,
+                                     "strata generate: STRATA_GROUP_DISTRIBUTED_MTP=1 active (%d groups x %d slots): "
+                                     "even groups -> CUDA%d, odd groups -> CUDA%d (peer post-load est free %.0f MiB >= %llu MiB)\n",
+                                     group_dist_plan.n_groups, group_dist_plan.group_size,
+                                     group_dist_plan.home_dev, group_dist_plan.peer_dev,
+                                     (double) group_dist_plan.peer_free_est_bytes / 1048576.0,
+                                     (unsigned long long) strata::core::kGroupDistMtpMinHeadroomMib);
+                    } else {
+                        std::fprintf(stderr,
+                                     "strata generate: STRATA_GROUP_DISTRIBUTED_MTP=1 fallback to CUDA%d-only (%s; "
+                                     "peer CUDA%d post-load est free %.0f MiB)\n",
+                                     home_dev,
+                                     group_dist_plan.fallback_reason ? group_dist_plan.fallback_reason : "ineligible",
+                                     peer_dev, (double) group_dist_plan.peer_free_est_bytes / 1048576.0);
+                    }
+                }
+            }
+#endif
 
             if (do_dist) {
                 // Remediation 5: Enable peer access between all drafter GPUs when STRATA_DISTRIBUTED_MTP=1 is enabled
@@ -10736,15 +10832,28 @@ int main(int argc, char** argv) {
                 if (piped_mtp) d->set_force_capture(true);
                 d->set_hnorm_per_stream(o.mtp_hnorm_stream);
                 d->set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");
-                // Round-robin across stages if distributed MTP, else on the last stage (or stage 0 if mtp_first)
+                // Round-robin across stages if distributed MTP, group-coherent 2-pool if STRATA_GROUP_DISTRIBUTED_MTP=1,
+                // else on the last stage (or stage 0 if mtp_first)
+#ifdef STRATA_Q4_OPT
+                const bool use_multi_pool = do_dist || group_dist_plan.active;
+                const int st_idx = group_dist_plan.active
+                    ? group_dist_plan.stage_for_slot(b)
+                    : (do_dist ? (b % num_stages) : (mtp_first ? 0 : (num_stages - 1)));
+                const int dev_b = (st_idx == 0) ? primary_device : stages[(size_t) st_idx - 1]->dev;
+#else
                 const int st_idx = do_dist ? (b % num_stages) : (mtp_first ? 0 : (num_stages - 1));
                 const int dev_b = (st_idx == 0) ? 0 : stages[(size_t) st_idx - 1]->dev;
+#endif
                 const strata::core::OnDevice on_b(dev_b);
 
                 strata::core::SessionState& slot_s = *bslot_ss[(size_t) st_idx][(size_t) b];
 
                 strata::core::MtpDrafter* share_from = nullptr;
+#ifdef STRATA_Q4_OPT
+                if (!use_multi_pool) {
+#else
                 if (!do_dist) {
+#endif
                     share_from = &mtp;
                 } else {
                     if (dev_b == mtp.device()) {
@@ -10766,12 +10875,33 @@ int main(int argc, char** argv) {
 #endif
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
 
+#ifdef STRATA_Q4_OPT
+                if (use_multi_pool && stage_templates[(size_t) st_idx] == nullptr) {
+#else
                 if (do_dist && stage_templates[(size_t) st_idx] == nullptr) {
+#endif
                     stage_templates[(size_t) st_idx] = d.get();
                 }
                 slot_mtp.push_back(std::move(d));
             }
             if (!slot_mtp.empty()) {
+#ifdef STRATA_Q4_OPT
+                if (group_dist_plan.active) {
+                    int n_home = 0, n_peer = 0;
+                    for (const auto& sd : slot_mtp) {
+                        if (sd->device() == group_dist_plan.home_dev) ++n_home;
+                        else if (sd->device() == group_dist_plan.peer_dev) ++n_peer;
+                    }
+                    size_t fb_home = 0, tb_home = 0, fb_peer = 0, tb_peer = 0;
+                    { const strata::core::OnDevice on_h(group_dist_plan.home_dev); cudaMemGetInfo(&fb_home, &tb_home); }
+                    { const strata::core::OnDevice on_p(group_dist_plan.peer_dev); cudaMemGetInfo(&fb_peer, &tb_peer); }
+                    std::fprintf(stderr,
+                                 "strata generate: --batch-mtp (group-distributed): %d slots on CUDA%d (even groups, %.2f GiB free) + "
+                                 "%d slots on CUDA%d (odd groups, %.2f GiB free)\n",
+                                 n_home, group_dist_plan.home_dev, (double) fb_home / 1073741824.0,
+                                 n_peer, group_dist_plan.peer_dev, (double) fb_peer / 1073741824.0);
+                } else
+#endif
                 if (do_dist) {
                     std::fprintf(stderr, "strata generate: --batch-mtp (distributed): %d slot drafters distributed across %d stages\n",
                                  (int) slot_mtp.size(), num_stages);
@@ -11726,10 +11856,25 @@ int main(int argc, char** argv) {
         int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
                                ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                                : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
-        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
-        if (stages.empty())
+        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there;
+        // under STRATA_GROUP_DISTRIBUTED_MTP=1 odd groups also bind on primary_device, so price their draft head + logits here)
+        if (stages.empty()) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+        }
+#ifdef STRATA_Q4_OPT
+        else if (group_dist_plan.active && last_st != nullptr && last_st->head.loaded()) {
+            int n_dev0_slots = 0;
+            for (const auto& d : slot_mtp) {
+                if (d->device() == primary_device) {
+                    mtp_bind += (int64_t) d->bind_bytes(last_st->head.row_bytes(), n_vocab);
+                    mtp_bind += (int64_t) pm_drafter_rows() * (int64_t) g.hc * (int64_t) g.n_embd * (int64_t) sizeof(float);
+                    ++n_dev0_slots;
+                }
+            }
+            if (n_dev0_slots > 0) mtp_bind += (64ll << 20);   // wide/quad workspace headroom on peer pool leader
+        }
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
@@ -17366,8 +17511,17 @@ int main(int argc, char** argv) {
                     }
                 }
 
+#ifdef STRATA_Q4_OPT
+                const strata::core::WeightTable& mtp_bind_wt =
+                    (group_dist_plan.active && dev_b == primary_device)
+                        ? wt
+                        : (last_st && !mtp_first ? last_st->wt : wt);
+                if (!slot_mtp[(size_t) b]->bind(mtp_bind_wt, last_st ? &last_st->head : &native_head, r, err,
+                                                share_bind) ||
+#else
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 share_bind) ||
+#endif
                     (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
@@ -23189,16 +23343,30 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     strata::core::ConversationKv image;
-                    if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                        !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+#ifdef STRATA_Q4_OPT
+                    bool saved_mtp = false;
+                    if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e)) return false;
+                    {
+                        const strata::core::OnDevice on_solo_mtp(mtp.device());
+                        saved_mtp = strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e);
+                    }
+                    if (!saved_mtp ||
                         !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
                                                                draft_geometry, upto, false, e) ||
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                         !sync_mtp_targeted(&mtp, slot_mtp[(size_t) b].get(), e))
 #else
                         cudaDeviceSynchronize() != cudaSuccess)
 #endif
                         return false;
+#else
+                    if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
+                        !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
+                                                               draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+#endif
                 }
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
@@ -23414,16 +23582,30 @@ int main(int argc, char** argv) {
                         return false;
                 } else {
                     strata::core::ConversationKv image;
-                    if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                        !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
-                                                            draft_geometry, upto, false, e, 0, nullptr, b + 1) ||
+#ifdef STRATA_Q4_OPT
+                    bool saved_slot_mtp = false;
+                    if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e)) return false;
+                    {
+                        const strata::core::OnDevice on_slot_mtp_dev(dev_b);
+                        saved_slot_mtp = strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
+                                                                            draft_geometry, upto, false, e, 0, nullptr, b + 1);
+                    }
+                    if (!saved_slot_mtp ||
                         !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                         !sync_mtp_targeted(slot_mtp[(size_t) b].get(), &mtp, e))
 #else
                         cudaDeviceSynchronize() != cudaSuccess)
 #endif
                         return false;
+#else
+                    if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
+                        !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
+                                                            draft_geometry, upto, false, e, 0, nullptr, b + 1) ||
+                        !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+#endif
                 }
                 mtp.set_prompt_len(upto);
             }
@@ -23978,6 +24160,12 @@ int main(int argc, char** argv) {
                             const strata::core::QsaState* dk =
                                 (!mtp_first && batch_mtp && !batch_df2 && k + 1 == n_st)
                                 ? &slot_mtp[(size_t) b]->kv_state() : nullptr;
+#ifdef STRATA_Q4_OPT
+                            if (dk != nullptr && slot_mtp[(size_t) b] != nullptr &&
+                                !slot_mtp[(size_t) b]->idle(stage_errs[k])) {
+                                return;
+                            }
+#endif
                             stage_ok[k] = strata::core::conversation_snapshot_save(
                                 parts[k], view_k, *bslot_ss[k + 1][(size_t) b], g, dk, stage_errs[k]) ? 1 : 0;
                         }
@@ -25812,13 +26000,180 @@ int main(int argc, char** argv) {
         (void) env_flag("STRATA_MTP_P2P_STREAM");   // retained no-op parse for config compatibility
         if (pmtp) {
             const int last_dev = stage_verifier(n_pipe - 1).device();
+#ifdef STRATA_Q4_OPT
+            for (size_t b = 0; b < pm_copied.size(); ++b) {
+                const int ev_dev = (group_dist_plan.active && b < slot_mtp.size() && slot_mtp[b] != nullptr)
+                    ? slot_mtp[b]->device()
+                    : last_dev;
+                const strata::core::OnDevice on_ev(ev_dev);
+                if (cudaEventCreateWithFlags(&pm_copied[b], cudaEventDisableTiming) != cudaSuccess) {
+                    std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP: event creation failed\n");
+                    return 1;
+                }
+            }
+#else
             const strata::core::OnDevice on_last(last_dev);
             for (cudaEvent_t& e : pm_copied)
                 if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP: event creation failed\n");
                     return 1;
                 }
+#endif
         }
+#ifdef STRATA_Q4_OPT
+        // STRATA_GROUP_DISTRIBUTED_MTP=1: single-copy per-group `group_mtp_R[gi]` staging +
+        // async pinned host-bounce (X570-safe, zero P2P assumption) for cross-device groups.
+        const bool q4_group_mtp_single_copy = pmtp && strata::core::qwen4_group_distributed_mtp_enabled() && !pg.empty();
+        struct GroupMtpStageState {
+            int last_dev = -1;
+            int peer_dev = -1;
+            size_t grp_bytes = 0;
+            std::vector<int> grp_dev;
+            std::vector<uint8_t> grp_homogeneous;
+            std::vector<float*> grp_R;           // on grp_dev[gi]
+            std::vector<float*> grp_src_R;       // on last_dev (cross-device groups only)
+            std::vector<float*> grp_host_R;      // pinned portable host bounce (cross-device groups only)
+            std::vector<cudaEvent_t> ev_copied;  // on grp_dev[gi]
+            std::vector<cudaEvent_t> ev_s3;      // on last_dev (cross-device groups only)
+            std::vector<cudaEvent_t> ev_d2h;     // on last_dev (cross-device groups only)
+            std::vector<uint8_t> h2d_recorded;
+            std::vector<uint8_t> active_copy;
+            cudaStream_t d2h_stream = nullptr;   // non-blocking on last_dev
+            cudaStream_t h2d_stream = nullptr;   // non-blocking on peer_dev
+            // Fallback per-slot host-bounce scratch (e.g. rare G.forced read-ahead on odd-group slot)
+            float* slot_src_R = nullptr;         // on last_dev
+            float* slot_host_R = nullptr;        // pinned portable
+            cudaEvent_t ev_slot_s3 = nullptr;    // on last_dev
+            cudaEvent_t ev_slot_d2h = nullptr;   // on last_dev
+            cudaEvent_t ev_slot_h2d = nullptr;   // on peer_dev
+            bool slot_h2d_recorded = false;
+            const std::vector<std::unique_ptr<strata::core::MtpDrafter>>* slot_mtp_ref = nullptr;
+            ~GroupMtpStageState() {
+                if (slot_mtp_ref != nullptr) {
+                    for (const auto& d : *slot_mtp_ref) {
+                        if (d != nullptr) {
+                            std::string ignore_err;
+                            (void) d->idle(ignore_err);
+                        }
+                    }
+                }
+                if (d2h_stream && last_dev >= 0) {
+                    const strata::core::OnDevice on_l(last_dev);
+                    (void) cudaStreamSynchronize(d2h_stream);
+                    (void) cudaStreamDestroy(d2h_stream);
+                }
+                if (h2d_stream && peer_dev >= 0) {
+                    const strata::core::OnDevice on_p(peer_dev);
+                    (void) cudaStreamSynchronize(h2d_stream);
+                    (void) cudaStreamDestroy(h2d_stream);
+                }
+                for (size_t i = 0; i < grp_R.size(); ++i) {
+                    if (grp_R[i] && grp_dev[i] >= 0) {
+                        const strata::core::OnDevice on_g(grp_dev[i]);
+                        (void) cudaFree(grp_R[i]);
+                    }
+                    if (ev_copied[i] && grp_dev[i] >= 0) {
+                        const strata::core::OnDevice on_g(grp_dev[i]);
+                        (void) cudaEventDestroy(ev_copied[i]);
+                    }
+                    if (grp_src_R[i] && last_dev >= 0) {
+                        const strata::core::OnDevice on_l(last_dev);
+                        (void) cudaFree(grp_src_R[i]);
+                    }
+                    if (ev_s3[i] && last_dev >= 0) {
+                        const strata::core::OnDevice on_l(last_dev);
+                        (void) cudaEventDestroy(ev_s3[i]);
+                    }
+                    if (ev_d2h[i] && last_dev >= 0) {
+                        const strata::core::OnDevice on_l(last_dev);
+                        (void) cudaEventDestroy(ev_d2h[i]);
+                    }
+                    if (grp_host_R[i]) (void) cudaFreeHost(grp_host_R[i]);
+                }
+                if (slot_src_R && last_dev >= 0) { const strata::core::OnDevice on_l(last_dev); (void) cudaFree(slot_src_R); }
+                if (ev_slot_s3 && last_dev >= 0) { const strata::core::OnDevice on_l(last_dev); (void) cudaEventDestroy(ev_slot_s3); }
+                if (ev_slot_d2h && last_dev >= 0) { const strata::core::OnDevice on_l(last_dev); (void) cudaEventDestroy(ev_slot_d2h); }
+                if (ev_slot_h2d && peer_dev >= 0) { const strata::core::OnDevice on_p(peer_dev); (void) cudaEventDestroy(ev_slot_h2d); }
+                if (slot_host_R) (void) cudaFreeHost(slot_host_R);
+            }
+        } grp_mtp;
+        if (q4_group_mtp_single_copy) {
+            const int last_dev = stage_verifier(n_pipe - 1).device();
+            const size_t r_stride = (size_t) g.hc * (size_t) g.n_embd;
+            const size_t grp_bytes = (size_t) strata::kernels::kVerifyMaxT * r_stride * sizeof(float);
+            grp_mtp.last_dev = last_dev;
+            grp_mtp.grp_bytes = grp_bytes;
+            grp_mtp.slot_mtp_ref = &slot_mtp;
+            grp_mtp.grp_dev.assign(pg.size(), last_dev);
+            grp_mtp.grp_homogeneous.assign(pg.size(), 0);
+            grp_mtp.grp_R.assign(pg.size(), nullptr);
+            grp_mtp.grp_src_R.assign(pg.size(), nullptr);
+            grp_mtp.grp_host_R.assign(pg.size(), nullptr);
+            grp_mtp.ev_copied.assign(pg.size(), nullptr);
+            grp_mtp.ev_s3.assign(pg.size(), nullptr);
+            grp_mtp.ev_d2h.assign(pg.size(), nullptr);
+            grp_mtp.h2d_recorded.assign(pg.size(), 0);
+            grp_mtp.active_copy.assign(pg.size(), 0);
+            bool any_xdev = false;
+            for (size_t gi = 0; gi < pg.size(); ++gi) {
+                const int b0 = (int) gi * GS;
+                if (b0 >= (int) slot_mtp.size() || slot_mtp[(size_t) b0] == nullptr) continue;
+                const int d0 = slot_mtp[(size_t) b0]->device();
+                bool hom = true;
+                for (int t = 1; t < GS; ++t) {
+                    const int bt = b0 + t;
+                    if (bt >= (int) slot_mtp.size() || slot_mtp[(size_t) bt] == nullptr || slot_mtp[(size_t) bt]->device() != d0) {
+                        hom = false;
+                        break;
+                    }
+                }
+                grp_mtp.grp_dev[gi] = d0;
+                grp_mtp.grp_homogeneous[gi] = hom ? 1 : 0;
+                if (!hom) continue;
+                {
+                    const strata::core::OnDevice on_g(d0);
+                    if (cudaMalloc((void**) &grp_mtp.grp_R[gi], grp_bytes) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&grp_mtp.ev_copied[gi], cudaEventDisableTiming) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: STRATA_GROUP_DISTRIBUTED_MTP: group %zu staging alloc failed\n", gi);
+                        return 1;
+                    }
+                }
+                if (d0 != last_dev) {
+                    any_xdev = true;
+                    if (grp_mtp.peer_dev < 0) grp_mtp.peer_dev = d0;
+                    const strata::core::OnDevice on_l(last_dev);
+                    if (cudaMalloc((void**) &grp_mtp.grp_src_R[gi], grp_bytes) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&grp_mtp.ev_s3[gi], cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&grp_mtp.ev_d2h[gi], cudaEventDisableTiming) != cudaSuccess ||
+                        cudaHostAlloc((void**) &grp_mtp.grp_host_R[gi], grp_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: STRATA_GROUP_DISTRIBUTED_MTP: group %zu host-bounce alloc failed\n", gi);
+                        return 1;
+                    }
+                }
+            }
+            if (any_xdev && grp_mtp.peer_dev >= 0) {
+                {
+                    const strata::core::OnDevice on_l(last_dev);
+                    if (cudaStreamCreateWithFlags(&grp_mtp.d2h_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                        cudaMalloc((void**) &grp_mtp.slot_src_R, grp_bytes) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&grp_mtp.ev_slot_s3, cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&grp_mtp.ev_slot_d2h, cudaEventDisableTiming) != cudaSuccess ||
+                        cudaHostAlloc((void**) &grp_mtp.slot_host_R, grp_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: STRATA_GROUP_DISTRIBUTED_MTP: cross-device D2H stream init failed\n");
+                        return 1;
+                    }
+                }
+                {
+                    const strata::core::OnDevice on_p(grp_mtp.peer_dev);
+                    if (cudaStreamCreateWithFlags(&grp_mtp.h2d_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&grp_mtp.ev_slot_h2d, cudaEventDisableTiming) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: STRATA_GROUP_DISTRIBUTED_MTP: cross-device H2D stream init failed\n");
+                        return 1;
+                    }
+                }
+            }
+        }
+#endif
         static const bool adaptive_nout_on = [] {
             const char* v = std::getenv("STRATA_MTP_PAIR_ADAPTIVE_NOUT");
             return v != nullptr && std::atoi(v) != 0;
@@ -26126,8 +26481,124 @@ int main(int argc, char** argv) {
         std::vector<PmtpBlk> pmtp_blks_buf;
         std::vector<int> pmtp_keep_buf;
 #ifdef STRATA_Q4_OPT
-        auto pmtp_verdict = [&](PGroup& G, strata::core::Verifier& vk, const int32_t* outb,
+        auto stage_group_mtp_R = [&](int gi, const PGroup& G, strata::core::Verifier& vk, bool& used_grp) -> bool {
+            used_grp = false;
+            if (!q4_group_mtp_single_copy || gi < 0 || (size_t) gi >= pg.size() || G.forced ||
+                !grp_mtp.grp_homogeneous[(size_t) gi] || G.S <= 0 || G.S > strata::kernels::kVerifyMaxT) {
+                return true;
+            }
+            const int grp_dev = grp_mtp.grp_dev[(size_t) gi];
+            for (int t = 0; t < G.S; ++t) {
+                const int b = G.rows[t];
+                if (b < 0 || (size_t) b >= slot_mtp.size() || slot_mtp[(size_t) b]->device() != grp_dev) {
+                    return true;
+                }
+            }
+            // Drain all slots in this group before overwriting group_mtp_R[gi] or re-recording leader ev_chain_.
+            for (int t = 0; t < GS; ++t) {
+                if (pmtp_poll_draft(gi * GS + t, true) < 0) return false;
+            }
+            for (int t = 0; t < G.S; ++t) {
+                if (pmtp_poll_draft(G.rows[t], true) < 0) return false;
+            }
+            const size_t r_stride = (size_t) g.hc * (size_t) g.n_embd;
+            const auto tp = strata::core::plan_group_residual_transfer(
+                vk.device(), grp_dev, G.S, r_stride * sizeof(float));
+            if (tp.kind == strata::core::GroupResidualTransferKind::SameDeviceSingleD2D) {
+                const strata::core::OnDevice on_last(vk.device());
+                if (cudaMemcpyAsync(grp_mtp.grp_R[(size_t) gi], vk.final_R_all(), tp.copy_bytes,
+                                    cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
+                    cudaEventRecord(grp_mtp.ev_copied[(size_t) gi], vk.stream()) != cudaSuccess) {
+                    serve_printf("ERR batch MTP group %d: single-copy D2D residual staging failed\n", gi);
+                    return false;
+                }
+            } else {
+                // Async pinned host-bounce (X570-safe, zero P2P assumption):
+                // 1) S3 vk.stream(): 1 local D2D -> grp_src_R[gi] + ev_s3[gi] (~0.38 us on S3)
+                // 2) last_dev d2h_stream: wait(ev_copied_prev, ev_s3) -> D2H -> grp_host_R[gi] + ev_d2h[gi]
+                // 3) peer_dev h2d_stream: wait(ev_d2h) -> H2D -> grp_R[gi] + ev_copied[gi]
+                {
+                    const strata::core::OnDevice on_last(vk.device());
+                    if (grp_mtp.h2d_recorded[(size_t) gi] &&
+                        cudaStreamWaitEvent(vk.stream(), grp_mtp.ev_d2h[(size_t) gi], 0) != cudaSuccess) {
+                        serve_printf("ERR batch MTP group %d: S3 src-buffer reuse wait failed\n", gi);
+                        return false;
+                    }
+                    if (cudaMemcpyAsync(grp_mtp.grp_src_R[(size_t) gi], vk.final_R_all(), tp.copy_bytes,
+                                        cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
+                        cudaEventRecord(grp_mtp.ev_s3[(size_t) gi], vk.stream()) != cudaSuccess) {
+                        serve_printf("ERR batch MTP group %d: S3 residual capture failed\n", gi);
+                        return false;
+                    }
+                    if (grp_mtp.h2d_recorded[(size_t) gi] &&
+                        cudaStreamWaitEvent(grp_mtp.d2h_stream, grp_mtp.ev_copied[(size_t) gi], 0) != cudaSuccess) {
+                        serve_printf("ERR batch MTP group %d: D2H bounce reuse wait failed\n", gi);
+                        return false;
+                    }
+                    if (cudaStreamWaitEvent(grp_mtp.d2h_stream, grp_mtp.ev_s3[(size_t) gi], 0) != cudaSuccess ||
+                        cudaMemcpyAsync(grp_mtp.grp_host_R[(size_t) gi], grp_mtp.grp_src_R[(size_t) gi], tp.copy_bytes,
+                                        cudaMemcpyDeviceToHost, grp_mtp.d2h_stream) != cudaSuccess ||
+                        cudaEventRecord(grp_mtp.ev_d2h[(size_t) gi], grp_mtp.d2h_stream) != cudaSuccess) {
+                        serve_printf("ERR batch MTP group %d: async pinned host-bounce D2H failed\n", gi);
+                        return false;
+                    }
+                }
+                {
+                    const strata::core::OnDevice on_peer(grp_dev);
+                    if (cudaStreamWaitEvent(grp_mtp.h2d_stream, grp_mtp.ev_d2h[(size_t) gi], 0) != cudaSuccess ||
+                        cudaMemcpyAsync(grp_mtp.grp_R[(size_t) gi], grp_mtp.grp_host_R[(size_t) gi], tp.copy_bytes,
+                                        cudaMemcpyHostToDevice, grp_mtp.h2d_stream) != cudaSuccess ||
+                        cudaEventRecord(grp_mtp.ev_copied[(size_t) gi], grp_mtp.h2d_stream) != cudaSuccess) {
+                        serve_printf("ERR batch MTP group %d: async pinned host-bounce H2D failed\n", gi);
+                        return false;
+                    }
+                }
+                grp_mtp.h2d_recorded[(size_t) gi] = 1;
+            }
+            grp_mtp.active_copy[(size_t) gi] = 1;
+            used_grp = true;
+            return true;
+        };
+        auto copy_slot_mtp_R_xdev_safe = [&](int b, const float* src, size_t copy_bytes, strata::core::Verifier& vk) -> bool {
+            const int dst_dev = slot_mtp[(size_t) b]->device();
+            if (dst_dev == vk.device() || !q4_group_mtp_single_copy) {
+                const strata::core::OnDevice on_dst(dst_dev);
+                return cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(), src, copy_bytes,
+                                       cudaMemcpyDeviceToDevice, vk.stream()) == cudaSuccess &&
+                       cudaEventRecord(pm_copied[(size_t) b], vk.stream()) == cudaSuccess;
+            }
+            if (!grp_mtp.d2h_stream || !grp_mtp.h2d_stream || !grp_mtp.slot_src_R || !grp_mtp.slot_host_R) return false;
+            {
+                const strata::core::OnDevice on_last(vk.device());
+                if (grp_mtp.slot_h2d_recorded &&
+                    cudaStreamWaitEvent(vk.stream(), grp_mtp.ev_slot_d2h, 0) != cudaSuccess) return false;
+                if (cudaMemcpyAsync(grp_mtp.slot_src_R, src, copy_bytes, cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
+                    cudaEventRecord(grp_mtp.ev_slot_s3, vk.stream()) != cudaSuccess) return false;
+                if (grp_mtp.slot_h2d_recorded &&
+                    cudaStreamWaitEvent(grp_mtp.d2h_stream, grp_mtp.ev_slot_h2d, 0) != cudaSuccess) return false;
+                if (cudaStreamWaitEvent(grp_mtp.d2h_stream, grp_mtp.ev_slot_s3, 0) != cudaSuccess ||
+                    cudaMemcpyAsync(grp_mtp.slot_host_R, grp_mtp.slot_src_R, copy_bytes,
+                                    cudaMemcpyDeviceToHost, grp_mtp.d2h_stream) != cudaSuccess ||
+                    cudaEventRecord(grp_mtp.ev_slot_d2h, grp_mtp.d2h_stream) != cudaSuccess) return false;
+            }
+            {
+                const strata::core::OnDevice on_peer(dst_dev);
+                if (cudaStreamWaitEvent(grp_mtp.h2d_stream, grp_mtp.ev_slot_d2h, 0) != cudaSuccess ||
+                    cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(), grp_mtp.slot_host_R, copy_bytes,
+                                    cudaMemcpyHostToDevice, grp_mtp.h2d_stream) != cudaSuccess ||
+                    cudaEventRecord(grp_mtp.ev_slot_h2d, grp_mtp.h2d_stream) != cudaSuccess ||
+                    cudaEventRecord(pm_copied[(size_t) b], grp_mtp.h2d_stream) != cudaSuccess) return false;
+            }
+            grp_mtp.slot_h2d_recorded = true;
+            return true;
+        };
+        auto pmtp_verdict = [&](int gi, PGroup& G, strata::core::Verifier& vk, const int32_t* outb,
                                 bool pre_fast = false) -> bool {
+            struct ClearGrpActive {
+                std::vector<uint8_t>& flags;
+                int idx;
+                ~ClearGrpActive() { if (idx >= 0 && (size_t) idx < flags.size()) flags[(size_t) idx] = 0; }
+            } clear_grp_active{grp_mtp.active_copy, gi};
 #else
         auto pmtp_verdict = [&](PGroup& G, strata::core::Verifier& vk, const int32_t* outb) -> bool {
 #endif
@@ -26206,8 +26677,21 @@ int main(int argc, char** argv) {
             // there, so the drafters' chains (below) wait for the copy only, not for the stage's commit.
             const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
 #ifdef STRATA_Q4_OPT
-            if (!pre_fast)
-#endif
+            if (!pre_fast) {
+                bool used_grp_copy = false;
+                if (!stage_group_mtp_R(gi, G, vk, used_grp_copy)) return false;
+                if (!used_grp_copy) {
+                    for (const Blk& blk : blks) {
+                        if (pmtp_poll_draft(blk.b, true) < 0) return false;
+                        const float* src = vk.final_R_all() + (size_t) blk.f * stride;
+                        if (!copy_slot_mtp_R_xdev_safe(blk.b, src, (size_t) blk.n * stride * sizeof(float), vk)) {
+                            serve_printf("ERR batch MTP slot %d: the copy of its rows did not start\n", blk.b);
+                            return false;
+                        }
+                    }
+                }
+            }
+#else
             for (const Blk& blk : blks) {
                 // (a lookup window may have started before the chain behind the window before it had landed; it has by
                 // now, and it is collected before the rows it read are written again)
@@ -26221,6 +26705,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
             }
+#endif
             // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
 #ifdef STRATA_Q4_OPT
             const int commit_end = pre_fast ? (n_pipe - 1) : n_pipe;
@@ -26407,6 +26892,10 @@ int main(int argc, char** argv) {
                     }
                 }
 #ifdef STRATA_Q4_OPT
+            const bool use_grp_buf = (gi >= 0 && (size_t) gi < grp_mtp.active_copy.size() &&
+                                      grp_mtp.active_copy[(size_t) gi] != 0);
+            const float* const grp_R_ptr = use_grp_buf ? grp_mtp.grp_R[(size_t) gi] : nullptr;
+            const cudaEvent_t grp_ev = use_grp_buf ? grp_mtp.ev_copied[(size_t) gi] : nullptr;
             int eff_pm_nout = pm_drafts;
             if (q4_ragged_active || q4_adaptive_active) {
                 int g_act_next = 0;
@@ -26459,8 +26948,11 @@ int main(int argc, char** argv) {
                             const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
                             int32_t nxt[strata::kernels::kVerifyMaxT] = {};
                             const int32_t* toks = blk_toks(blk, nxt);
-                            if (!slot_mtp[(size_t) blk.b]->chain_kv_catchup_launch(blk.keep, toks, G.pos[blk.f],
-                                                                                   pm_copied[(size_t) blk.b], err)) {
+                            if (use_grp_buf) slot_mtp[(size_t) blk.b]->set_source_R(grp_R_ptr + (size_t) blk.f * stride);
+                            const bool kc_ok = slot_mtp[(size_t) blk.b]->chain_kv_catchup_launch(
+                                blk.keep, toks, G.pos[blk.f], use_grp_buf ? grp_ev : pm_copied[(size_t) blk.b], err);
+                            if (use_grp_buf) slot_mtp[(size_t) blk.b]->set_source_R(nullptr);
+                            if (!kc_ok) {
                                 serve_printf("ERR batch MTP slot %d: %s\n", blk.b,
                                              err.empty() ? "the KV catch-up did not start" : err.c_str());
                                 return false;
@@ -26557,10 +27049,18 @@ int main(int argc, char** argv) {
                             }
                         }
                         bool wait_ok = true;
-                        for (int s = 0; s < n_wide && wait_ok; ++s)
-                            wait_ok = cudaStreamWaitEvent(dw[0]->stream(), pm_copied[(size_t) bw[s]->b], 0) == cudaSuccess;
+                        int src_off_w[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        if (use_grp_buf) {
+                            wait_ok = cudaStreamWaitEvent(dw[0]->stream(), grp_ev, 0) == cudaSuccess;
+                            for (int s = 0; s < n_wide; ++s) src_off_w[s] = bw[s]->f;
+                        } else {
+                            for (int s = 0; s < n_wide && wait_ok; ++s)
+                                wait_ok = cudaStreamWaitEvent(dw[0]->stream(), pm_copied[(size_t) bw[s]->b], 0) == cudaSuccess;
+                        }
                         if (!wait_ok ||
-                            !dw[0]->chain_wide_launch(dw, n_wide, T_in, toks_w, p_in, a_in, wide_n_out, err)) {
+                            !dw[0]->chain_wide_launch(dw, n_wide, T_in, toks_w, p_in, a_in, wide_n_out, err,
+                                                      use_grp_buf ? grp_R_ptr : nullptr,
+                                                      use_grp_buf ? src_off_w : nullptr)) {
                             serve_printf("ERR batch MTP wide (%d slots): %s\n", n_wide,
                                          err.empty() ? "the wide proposal chain did not start" : err.c_str());
                             return false;
@@ -26629,10 +27129,18 @@ int main(int argc, char** argv) {
                             }
                         }
                         bool wait_ok = true;
-                        for (int s = 0; s < 4 && wait_ok; ++s)
-                            wait_ok = cudaStreamWaitEvent(dq[0]->stream(), pm_copied[(size_t) bq[s]->b], 0) == cudaSuccess;
+                        int src_off_q[4] = {};
+                        if (use_grp_buf) {
+                            wait_ok = cudaStreamWaitEvent(dq[0]->stream(), grp_ev, 0) == cudaSuccess;
+                            for (int s = 0; s < 4; ++s) src_off_q[s] = bq[s]->f;
+                        } else {
+                            for (int s = 0; s < 4 && wait_ok; ++s)
+                                wait_ok = cudaStreamWaitEvent(dq[0]->stream(), pm_copied[(size_t) bq[s]->b], 0) == cudaSuccess;
+                        }
                         if (!wait_ok ||
-                            !dq[0]->chain_quad_launch(*dq[1], *dq[2], *dq[3], T_in, toks_q, p_in, a_in, quad_n_out, err)) {
+                            !dq[0]->chain_quad_launch(*dq[1], *dq[2], *dq[3], T_in, toks_q, p_in, a_in, quad_n_out, err,
+                                                      use_grp_buf ? grp_R_ptr : nullptr,
+                                                      use_grp_buf ? src_off_q : nullptr)) {
                             serve_printf("ERR batch MTP quad slots %d+%d+%d+%d: %s\n",
                                          bq[0]->b, bq[1]->b, bq[2]->b, bq[3]->b,
                                          err.empty() ? "the quad proposal chain did not start" : err.c_str());
@@ -26705,10 +27213,30 @@ int main(int argc, char** argv) {
                         }
                     }
 #endif
+#ifdef STRATA_Q4_OPT
+                    bool pair_wait_ok = false;
+                    if (use_grp_buf) {
+                        pair_wait_ok = cudaStreamWaitEvent(d0.stream(), grp_ev, 0) == cudaSuccess;
+                        d0.set_source_R(grp_R_ptr + (size_t) blk0.f * stride);
+                        d1.set_source_R(grp_R_ptr + (size_t) blk1.f * stride);
+                    } else {
+                        pair_wait_ok = cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk0.b], 0) == cudaSuccess &&
+                                       cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk1.b], 0) == cudaSuccess;
+                    }
+                    const bool pair_ok = pair_wait_ok &&
+                        d0.chain_pair_launch(d1, blk0.n, toks0, G.pos[blk0.f], blk0.keep - 1,
+                                             blk1.n, toks1, G.pos[blk1.f], blk1.keep - 1, pair_n_out, err);
+                    if (use_grp_buf) {
+                        d0.set_source_R(nullptr);
+                        d1.set_source_R(nullptr);
+                    }
+                    if (!pair_ok) {
+#else
                     if (cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk0.b], 0) != cudaSuccess ||
                         cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk1.b], 0) != cudaSuccess ||
                         !d0.chain_pair_launch(d1, blk0.n, toks0, G.pos[blk0.f], blk0.keep - 1,
                                               blk1.n, toks1, G.pos[blk1.f], blk1.keep - 1, pair_n_out, err)) {
+#endif
                         serve_printf("ERR batch MTP slots %d+%d: %s\n", blk0.b, blk1.b,
                                     err.empty() ? "the paired proposal chain did not start" : err.c_str());
                         return false;
@@ -26739,9 +27267,20 @@ int main(int argc, char** argv) {
 #else
                 const int n_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
 #endif
+#ifdef STRATA_Q4_OPT
+                if (use_grp_buf) slot_mtp[(size_t) blk.b]->set_source_R(grp_R_ptr + (size_t) blk.f * stride);
+                const bool solo_ok =
+                    cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(),
+                                        use_grp_buf ? grp_ev : pm_copied[(size_t) blk.b], 0) == cudaSuccess &&
+                    slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
+                                                           n_out, 0, err);
+                if (use_grp_buf) slot_mtp[(size_t) blk.b]->set_source_R(nullptr);
+                if (!solo_ok) {
+#else
                 if (cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
                     !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
                                                             n_out, 0, err)) {
+#endif
                     serve_printf("ERR batch MTP slot %d: %s\n", blk.b,
                                 err.empty() ? "the proposal's chain did not start" : err.c_str());
                     return false;
@@ -26756,6 +27295,22 @@ int main(int argc, char** argv) {
             if (!pmtp) return true;
             for (int b = 0; b < (int) bs.size(); ++b)   // (a chain in flight would refuse the drafter's next use)
                 if (pmtp_poll_draft(b, true) < 0) return false;
+#ifdef STRATA_Q4_OPT
+            if (grp_mtp.d2h_stream && grp_mtp.last_dev >= 0) {
+                const strata::core::OnDevice on_l(grp_mtp.last_dev);
+                if (cudaStreamSynchronize(grp_mtp.d2h_stream) != cudaSuccess) {
+                    serve_printf("ERR batch MTP cross-device D2H stream failed\n");
+                    return false;
+                }
+            }
+            if (grp_mtp.h2d_stream && grp_mtp.peer_dev >= 0) {
+                const strata::core::OnDevice on_p(grp_mtp.peer_dev);
+                if (cudaStreamSynchronize(grp_mtp.h2d_stream) != cudaSuccess) {
+                    serve_printf("ERR batch MTP cross-device H2D stream failed\n");
+                    return false;
+                }
+            }
+#endif
             for (int k = 0; k < n_pipe; ++k) {
                 strata::core::Verifier& vk = stage_verifier(k);
 #ifdef STRATA_Q4_OPT
@@ -26928,7 +27483,7 @@ int main(int argc, char** argv) {
                 // the last stage: the group's picks
                 const int32_t* outb = deferred ? done_out.data() : vk.batch_out();
 #ifdef STRATA_Q4_OPT
-                if (pmtp && !pmtp_verdict(G, vk, outb, deferred && done_pmtp_fast)) return false;
+                if (pmtp && !pmtp_verdict(gi, G, vk, outb, deferred && done_pmtp_fast)) return false;
 #else
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
 #endif
@@ -27049,16 +27604,16 @@ int main(int argc, char** argv) {
                             pmtp_blks_buf.push_back({b, f, n, kp});
                         }
                         const size_t r_stride = (size_t) g.hc * (size_t) g.n_embd;
-                        for (const PmtpBlk& blk : pmtp_blks_buf) {
-                            if (pmtp_poll_draft(blk.b, true) < 0) return false;
-                            const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
-                            const float* src = vk.final_R_all() + (size_t) blk.f * r_stride;
-                            if (cudaMemcpyAsync(slot_mtp_rows[(size_t) blk.b].get(), src,
-                                                (size_t) blk.n * r_stride * sizeof(float),
-                                                cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
-                                cudaEventRecord(pm_copied[(size_t) blk.b], vk.stream()) != cudaSuccess) {
-                                serve_printf("ERR batch MTP slot %d: the copy of its rows did not start\n", blk.b);
-                                return false;
+                        bool used_grp_copy = false;
+                        if (!stage_group_mtp_R(gi, G, vk, used_grp_copy)) return false;
+                        if (!used_grp_copy) {
+                            for (const PmtpBlk& blk : pmtp_blks_buf) {
+                                if (pmtp_poll_draft(blk.b, true) < 0) return false;
+                                const float* src = vk.final_R_all() + (size_t) blk.f * r_stride;
+                                if (!copy_slot_mtp_R_xdev_safe(blk.b, src, (size_t) blk.n * r_stride * sizeof(float), vk)) {
+                                    serve_printf("ERR batch MTP slot %d: the copy of its rows did not start\n", blk.b);
+                                    return false;
+                                }
                             }
                         }
                         if (!vk.batch_commit_rows(G.rows, G.S, G.hbase, pmtp_keep_buf.data(), G.tok, G.pos, err)) {
@@ -28316,6 +28871,12 @@ int main(int argc, char** argv) {
             if (!all_stages_ar_on()) return ensure_pipe_drained();
             if (!pmtp) return true;
             if (pmtp_poll_draft(b, true) < 0) return false;
+            if (q4_group_mtp_single_copy) {
+                for (int t = 0; t < GS; ++t) {
+                    const int sb = (int) gi * GS + t;
+                    if (sb != b && sb >= 0 && (size_t) sb < bs.size() && pmtp_poll_draft(sb, true) < 0) return false;
+                }
+            }
             if ((size_t) b < slot_commit_dirty.size() && slot_commit_dirty[(size_t) b])
                 return pmtp_settle_commits();
             return true;
@@ -29420,6 +29981,18 @@ int main(int argc, char** argv) {
                         for (const BaTicket& t : tk) {
                             if (!t.ok || t.b < 0 || (size_t) t.b >= bs.size()) continue;
                             if (pmtp_poll_draft(t.b, true) < 0) { poll_ok = false; break; }
+                            if (q4_group_mtp_single_copy && GS > 0) {
+                                const int t_gi = t.b / GS;
+                                for (int s = 0; s < GS; ++s) {
+                                    const int sb = t_gi * GS + s;
+                                    if (sb != t.b && sb >= 0 && (size_t) sb < bs.size() &&
+                                        pmtp_poll_draft(sb, true) < 0) {
+                                        poll_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!poll_ok) break;
+                            }
                             if (slot_commit_dirty[(size_t) t.b]) any_dirty = true;
                         }
                         if (!poll_ok) { badmit_err("draft settlement failed"); serve_fflush_stdout(); continue; }

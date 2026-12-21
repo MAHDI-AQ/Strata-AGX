@@ -179,6 +179,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GRAPH_S_TIERS` | number | NVIDIA and AMD | - |
 | `STRATA_GREEN_PREFILL_MIN_TOKENS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_GREEN_PREFILL_SMS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
+| `STRATA_GROUP_DISTRIBUTED_MTP` | on / off | NVIDIA | - |
 | `STRATA_GROUP_SPREAD_MTP` | text | NVIDIA and AMD | - |
 | `STRATA_GR_DOWN_LOWREG` | on / off | NVIDIA and AMD | - |
 | `STRATA_GR_DOWN_NOSPILL` | on / off | NVIDIA and AMD | - |

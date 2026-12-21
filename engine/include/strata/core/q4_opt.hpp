@@ -980,6 +980,21 @@ inline bool qwen4_ple_batch_gather_enabled() {
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
+
+/// Opt-in (STRATA_GROUP_DISTRIBUTED_MTP=1, default 0): group-coherent 2-pool distributed MTP
+/// across {last_dev (even groups), first_dev (odd groups)} under --batch-mtp-mode shared when
+/// n_devices >= 2 and peer post-load VRAM headroom >= 1,200 MiB (graceful fallback to last_dev-only
+/// otherwise), paired with single-copy per-group group_mtp_R[gi] staging (async X570 pinned
+/// host-bounce for cross-device groups) and packed WideLaunchBundle H2D + single leader event
+/// (0-ULP exact, KL = 0.0).
+inline bool qwen4_group_distributed_mtp_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_GROUP_DISTRIBUTED_MTP");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
 #endif
 
 }  // namespace strata::core

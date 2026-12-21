@@ -1,6 +1,7 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/mtp_group_dist.hpp"
 namespace strata::kernels {
 void window_ids_ring_sink(int32_t* steps, int n, int window, int sink_tokens, int32_t* ids, int64_t ids_stride,
                           const int32_t* floor_cell, void* stream);
@@ -405,6 +406,13 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
 namespace { void flush_mtp_profile_and_timing(); }  // defined below with g_mp / g_dt
 
 MtpDrafter::~MtpDrafter() {
+#ifdef STRATA_Q4_OPT
+    const OnDevice on_device(device_);
+    // Only clear chain_poll_ev_ here (a follower's chain_poll_ev_ may alias a leader's ev_chain_
+    // already destroyed earlier during vector teardown; the leader's cs_ sync below drains ev_chain_,
+    // and GroupMtpStageState::~GroupMtpStageState idles all slot_mtp drafters prior to teardown).
+    chain_poll_ev_ = nullptr;
+#endif
     if (cs_) cudaStreamSynchronize(cs_);
     cs_busy_ = false;
     flush_mtp_profile_and_timing();
@@ -448,13 +456,11 @@ MtpDrafter::~MtpDrafter() {
     if (h_q4_step_) strata::core::PinnedPool::global().free_or_cuda_free(h_q4_step_);
     if (h_q4_pos_) strata::core::PinnedPool::global().free_or_cuda_free(h_q4_pos_);
     if (h_q4_row_) strata::core::PinnedPool::global().free_or_cuda_free(h_q4_row_);
+    if (h_quad_src_row_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_quad_src_row_ring_);
     for (auto& wg : wide_chain_exec_) if (wg.exec) cudaGraphExecDestroy(wg.exec);
     wide_chain_exec_.clear();
     if (q4_wide_arena_) cudaFree(q4_wide_arena_);
-    if (h_wide_meta_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_wide_meta_ring_);
-    if (h_wide_qsa_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_wide_qsa_ring_);
-    if (h_wide_coupled_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_wide_coupled_ring_);
-    if (h_wide_sel_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_wide_sel_ring_);
+    if (h_wide_bundle_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_wide_bundle_ring_);
     if (h_wf_tok_) strata::core::PinnedPool::global().free_or_cuda_free(h_wf_tok_);
     if (h_wf_step_) strata::core::PinnedPool::global().free_or_cuda_free(h_wf_step_);
     if (h_wf_pos_) strata::core::PinnedPool::global().free_or_cuda_free(h_wf_pos_);
@@ -1438,6 +1444,13 @@ void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t 
 
 bool MtpDrafter::drain_pending(std::string& err) {
 #ifdef STRATA_Q4_OPT
+    if (chain_poll_ev_ != nullptr) {
+        if (cudaEventSynchronize(chain_poll_ev_) != cudaSuccess) {
+            err = std::string("mtp: shared chain event sync: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        chain_poll_ev_ = nullptr;
+    }
     if (chain_live_ && kv_catchup_only_) {
         chain_live_ = false;
         kv_catchup_only_ = false;
@@ -1459,6 +1472,13 @@ bool MtpDrafter::drain_pending(std::string& err) {
 }
 
 void MtpDrafter::drain_pending_const() const {
+#ifdef STRATA_Q4_OPT
+    if (chain_poll_ev_ != nullptr) {
+        const OnDevice on_device(device_);
+        (void) cudaEventSynchronize(chain_poll_ev_);
+        chain_poll_ev_ = nullptr;
+    }
+#endif
     if (!cs_busy_ || cs_ == nullptr) return;
 #if !defined(STRATA_GPU_METAL)
     const OnDevice on_device(device_);
@@ -1641,7 +1661,25 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                         ok_x = cudaDeviceSynchronize() == cudaSuccess;
                     }
                 }
+#ifdef STRATA_Q4_OPT
+                {
+                    int can_peer = 0;
+                    (void) cudaDeviceCanAccessPeer(&can_peer, device_, head_dev);
+                    (void) cudaGetLastError();
+                    if (ok_x && !can_peer) {
+                        std::vector<uint8_t> h_bounce((size_t) (n_dvocab_ * row_bytes));
+                        {
+                            const OnDevice on_head(head_dev);
+                            ok_x = cudaMemcpy(h_bounce.data(), tmp, h_bounce.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+                        }
+                        ok_x = ok_x && cudaMemcpy(dhead_, h_bounce.data(), h_bounce.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+                    } else {
+                        ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
+                    }
+                }
+#else
                 ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
+#endif
                 {
                     const OnDevice on_head(head_dev);
                     if (tmp) cudaFree(tmp);
@@ -3529,6 +3567,134 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // in hipGraphLaunch or the final sync until the watchdog ends the engine.  R9700, full IQ3_XXS, --kv-resident
     // 32768, mixed load (chats, 32K and 7K prompts, deep follow-ups): E-4 hung in the first round on 2 of 2 tries,
     // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
+#ifdef STRATA_Q4_OPT
+    int r_src_dev = device_;
+    bool r_host_bounce = false;
+    if (R_rows != nullptr && n > 0) {
+        cudaPointerAttributes attr{};
+        if (cudaPointerGetAttributes(&attr, R_rows) == cudaSuccess) {
+            if (attr.type == cudaMemoryTypeDevice && attr.device >= 0 && attr.device != device_) {
+                int can_peer = 0;
+                (void) cudaDeviceCanAccessPeer(&can_peer, device_, attr.device);
+                (void) cudaGetLastError();
+                if (!can_peer) {
+                    r_src_dev = attr.device;
+                    r_host_bounce = true;
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (r_host_bounce) {
+        // X570-safe cross-device prefill bounce: D2H on r_src_dev -> pinned host -> H2D on device_.
+        constexpr int64_t kBounceChunkRows = 256;
+        const int64_t chunk_cap = std::min<int64_t>(n, kBounceChunkRows);
+        const size_t bounce_bytes = (size_t) chunk_cap * (size_t) HCN * sizeof(float);
+        float* h_bounce_pin = nullptr;
+        std::vector<float> h_bounce_vec;
+        const bool pinned_ok = strata::core::PinnedPool::global().alloc(
+            (void**) &h_bounce_pin, bounce_bytes, cudaHostAllocPortable) == cudaSuccess;
+        if (!pinned_ok) {
+            (void) cudaGetLastError();
+            h_bounce_pin = nullptr;
+            h_bounce_vec.resize((size_t) chunk_cap * (size_t) HCN);
+        }
+        struct PinFree {
+            float* p;
+            ~PinFree() { if (p) strata::core::PinnedPool::global().free_or_cuda_free(p); }
+        } pin_guard{h_bounce_pin};
+        float* const h_bounce = h_bounce_pin ? h_bounce_pin : h_bounce_vec.data();
+
+        const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
+        if (pf_cap_ < n * per_row) {
+            if (pf_dev_) {
+                if (cs_) (void) cudaStreamSynchronize(cs_);
+                cudaFree(pf_dev_);
+            }
+            pf_dev_ = nullptr;
+            pf_cap_ = 0;
+            if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
+                err = "mtp prefill: the input records do not fit";
+                return false;
+            }
+            pf_cap_ = n * per_row;
+        }
+        std::vector<int32_t> rec((size_t) (n * per_row));
+        int32_t* tk = rec.data();
+        int32_t* stp = tk + n;
+        int32_t* ps = stp + 4 * n;
+        for (int64_t i = 0; i < n; ++i) {
+            if (n_vocab_ > 0 && (next_tokens[i] < 0 || next_tokens[i] >= n_vocab_)) {
+                err = "mtp prefill: token id out of range";
+                return false;
+            }
+            const int64_t cell = cell0 + i;
+            tk[i] = next_tokens[i];
+            stp[i * 4 + 0] = (int32_t) cell;
+            stp[i * 4 + 1] = (int32_t) (cell + 1);
+            stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
+            stp[i * 4 + 3] = (int32_t) (cell + 1);
+            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
+        }
+        if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
+            err = "mtp prefill: the input records upload failed";
+            return false;
+        }
+        const int32_t* d_tk = pf_dev_;
+        const int32_t* d_stp = d_tk + n;
+        const int32_t* d_ps = d_stp + 4 * n;
+        for (int64_t c0 = 0; c0 < n; c0 += chunk_cap) {
+            const int64_t chunk_n = std::min<int64_t>(chunk_cap, n - c0);
+            if (cell0 + c0 + chunk_n <= first_needed && !(rs_on && rs_sink_tok > 0 && cell0 + c0 < rs_sink_tok)) {
+                if (rs_on) strata::core::mtp_ring_note_skipped(st_, cell0 + c0 + chunk_n, false);
+                continue;
+            }
+            {
+                const OnDevice on_src(r_src_dev);
+                if (cudaMemcpy(h_bounce, R_rows + (size_t) c0 * HCN, (size_t) chunk_n * (size_t) HCN * sizeof(float),
+                               cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = std::string("mtp prefill (host bounce D2H): ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            for (int64_t off = 0; off < chunk_n; off += max_t_) {
+                const int64_t c = c0 + off;
+                int T = (int) std::min<int64_t>(max_t_, chunk_n - off);
+                const int64_t b_start = cell0 + c;
+                const int64_t b_end = b_start + T;
+                if (b_end <= first_needed) {
+                    if (rs_on && rs_sink_tok > 0 && b_start < rs_sink_tok) {
+                        const int T_sink = (int) std::min<int64_t>(T, rs_sink_tok - b_start);
+                        if (b_start + T_sink < b_end) strata::core::mtp_ring_note_skipped(st_, b_end, false);
+                        T = T_sink;
+                    } else {
+                        if (rs_on) strata::core::mtp_ring_note_skipped(st_, b_end, false);
+                        continue;
+                    }
+                }
+                if (!capture_prefill_dev(T, err)) return false;
+                if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                    cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                    cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                    cudaMemcpyAsync(Rin_, h_bounce + (size_t) off * HCN, (size_t) T * (size_t) HCN * sizeof(float),
+                                    cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                    cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
+                    err = std::string("mtp prefill (host bounce H2D): ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (rs_on) strata::core::mtp_ring_note_write(st_, cell0 + c, cell0 + c + T, false);
+            }
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = std::string("mtp prefill (host bounce sync): ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        if (rs_on) (void) strata::core::mtp_ring_pre_launch_floor(st_, 0, cell_floor_);
+        ms_prefill += ms_since(t0);
+        return true;
+    }
+#endif
     const bool per_group_sync = prefill_per_group_sync();
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
@@ -4285,6 +4451,9 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
+#ifdef STRATA_Q4_OPT
+    chain_poll_ev_ = nullptr;
+#endif
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
@@ -4363,6 +4532,7 @@ bool MtpDrafter::chain_kv_catchup_launch(int T, const int32_t* tokens, int64_t p
     (void) cudaStreamQuery(cs_);
 #endif
     strata::core::mtp_ring_note_write(st_, p, p + T, false);
+    chain_poll_ev_ = nullptr;
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = 0;
@@ -4600,6 +4770,10 @@ bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, 
     d1.chain_live_ = true;
     d1.chain_n_ = n_out;
     d1.chain_early_ = 0;
+#ifdef STRATA_Q4_OPT
+    chain_poll_ev_ = nullptr;
+    d1.chain_poll_ev_ = nullptr;
+#endif
     ms_draft += ms_since(t0);
     ++rounds;
     ++d1.rounds;
@@ -4655,10 +4829,16 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
 int MtpDrafter::chain_poll(std::string& err) {
     if (!chain_live_) return 1;
     const OnDevice on_device(device_);
+#ifdef STRATA_Q4_OPT
+    const cudaEvent_t poll_ev = (chain_poll_ev_ != nullptr) ? chain_poll_ev_ : ev_chain_;
+    const cudaError_t q = cudaEventQuery(poll_ev);
+#else
     const cudaError_t q = cudaEventQuery(ev_chain_);
+#endif
     if (q == cudaErrorNotReady) return 0;
     chain_live_ = false;
 #ifdef STRATA_Q4_OPT
+    chain_poll_ev_ = nullptr;
     if (kv_catchup_only_) {
         kv_catchup_only_ = false;
         cs_busy_ = false;
@@ -4694,6 +4874,43 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
         const char* v = std::getenv("STRATA_ASYNC_STAGE_WAIT");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
+#ifdef STRATA_Q4_OPT
+    int r_src_dev = device_;
+    bool r_host_bounce = false;
+    if (R_row != nullptr) {
+        cudaPointerAttributes attr{};
+        if (cudaPointerGetAttributes(&attr, R_row) == cudaSuccess) {
+            if (attr.type == cudaMemoryTypeDevice && attr.device >= 0 && attr.device != device_) {
+                int can_peer = 0;
+                (void) cudaDeviceCanAccessPeer(&can_peer, device_, attr.device);
+                (void) cudaGetLastError();
+                if (!can_peer) {
+                    r_src_dev = attr.device;
+                    r_host_bounce = true;
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (r_host_bounce) {
+        std::vector<float> h_row((size_t) HCN);
+        {
+            const OnDevice on_src(r_src_dev);
+            if (cudaMemcpy(h_row.data(), R_row, (size_t) HCN * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = "mtp: staging the first residual (host bounce D2H) failed";
+                return false;
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            if (cudaMemcpy((void*) (window_R_ + (size_t) t * HCN), h_row.data(), (size_t) HCN * sizeof(float),
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "mtp: staging the first residual (host bounce H2D) failed";
+                return false;
+            }
+        }
+    } else
+#endif
     for (int t = 0; t < T; ++t) {
         const cudaError_t me = async_wait
             ? cudaMemcpyAsync((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
@@ -6142,14 +6359,18 @@ bool MtpDrafter::ensure_quad_buffers(std::string& err) {
         if (h_q4_step_) { strata::core::PinnedPool::global().free_or_cuda_free(h_q4_step_); h_q4_step_ = m_q4_step_ = nullptr; }
         if (h_q4_pos_) { strata::core::PinnedPool::global().free_or_cuda_free(h_q4_pos_); h_q4_pos_ = m_q4_pos_ = nullptr; }
         if (h_q4_row_) { strata::core::PinnedPool::global().free_or_cuda_free(h_q4_row_); h_q4_row_ = m_q4_row_ = nullptr; }
+        if (h_quad_src_row_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_quad_src_row_ring_); h_quad_src_row_ring_ = nullptr; }
     };
 
     const cudaError_t hqc_err =
         strata::core::qwen4_batch_group_graphs_enabled()
             ? strata::core::PinnedPool::global().alloc((void**) &h_quad_ctrl_ring_, ctrl_ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable)
             : cudaMallocHost(&h_quad_ctrl_ring_, ctrl_ring_bytes);
+    const size_t qsrc_ring_bytes = (size_t) strata::kernels::kMetaRingSlots * 8u * sizeof(int32_t);
     const bool ok_ctrl = cudaMalloc(&d_quad_ctrl_, sizeof(strata::kernels::QuadChainCtrl)) == cudaSuccess &&
-                         hqc_err == cudaSuccess;
+                         hqc_err == cudaSuccess &&
+                         strata::core::PinnedPool::global().alloc(
+                             (void**) &h_quad_src_row_ring_, qsrc_ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
     const bool ok_map = ok_ctrl &&
                         mapped((size_t) (kQuadSlots * kMaxSteps * 4 * 4 + 64), (void**) &h_q4_step_, (void**) &m_q4_step_) &&
                         mapped((size_t) (kQuadSlots * kMaxSteps * NH * 4 + 64), (void**) &h_q4_pos_, (void**) &m_q4_pos_) &&
@@ -6160,11 +6381,13 @@ bool MtpDrafter::ensure_quad_buffers(std::string& err) {
         return false;
     }
     std::memset(h_quad_ctrl_ring_, 0, ctrl_ring_bytes);
+    std::memset(h_quad_src_row_ring_, 0, qsrc_ring_bytes);
 
     auto carve = [&](Bump& b) {
         q4_step_ = b.take<int32_t>(kQuadSlots * kMaxSteps * 4);
         q4_pos_ = b.take<int32_t>(kQuadSlots * kMaxSteps * NH);
         q4_row_ = b.take<int32_t>(8);
+        d_quad_src_row_ = b.take<int32_t>(8);
         q4_attn_scratch_ = b.take<float>(kQuadSlots * row_scratch);
         q4_sh_gate_ = b.take<float>(kQuadSlots * FF);
         q4_sh_up_ = b.take<float>(kQuadSlots * FF);
@@ -6646,7 +6869,8 @@ bool MtpDrafter::capture_quad_chain(int front_tier, int attn_tier, int64_t activ
 
 bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d3,
                                    const int T_in[4], const int32_t* const toks[4], const int64_t p_in[4],
-                                   const int a_in[4], int n_out, std::string& err) {
+                                   const int a_in[4], int n_out, std::string& err,
+                                   const float* group_R, const int* src_row_off) {
     const OnDevice on_device(device_);
     MtpDrafter* ds[4] = {this, &d1, &d2, &d3};
     for (int s = 0; s < 4; ++s) {
@@ -6745,16 +6969,40 @@ bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    for (int s = 0; s < 4; ++s) {
-        const float* src = (ds[s]->src_R_ != nullptr) ? ds[s]->src_R_ : ds[s]->window_R_;
-        if (cudaMemcpyAsync(p8_Rin_ + (size_t) off[s] * HCN, src, (size_t) lT[s] * HCN * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-            err = "mtp quad: staging residual rows failed";
-            return false;
-        }
-    }
+    const bool packed_mode = strata::core::qwen4_group_distributed_mtp_enabled();
     const int rslot = quad_ctrl_ring_idx_;
     quad_ctrl_ring_idx_ = (quad_ctrl_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+    if (packed_mode && group_R != nullptr && src_row_off != nullptr) {
+        int base_row = 0, tot_rows = 0;
+        if (strata::core::wide_rows_contiguous(src_row_off, lT, 4, base_row, tot_rows) && tot_rows == T_total) {
+            if (cudaMemcpyAsync(p8_Rin_, group_R + (size_t) base_row * HCN, (size_t) T_total * HCN * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "mtp quad: single-copy group residual staging failed";
+                return false;
+            }
+        } else {
+            int32_t* h_src_rows = h_quad_src_row_ring_ + (size_t) rslot * 8u;
+            for (int s = 0; s < 4; ++s)
+                for (int t = 0; t < lT[s]; ++t) h_src_rows[off[s] + t] = src_row_off[s] + t;
+            if (cudaMemcpyAsync(d_quad_src_row_, h_src_rows, (size_t) T_total * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                err = "mtp quad: group gather index upload failed";
+                return false;
+            }
+            strata::kernels::gather_rows(reinterpret_cast<const uint8_t*>(group_R),
+                                         (int64_t) (HCN * sizeof(float)), d_quad_src_row_, T_total,
+                                         reinterpret_cast<uint8_t*>(p8_Rin_), cs_);
+        }
+    } else {
+        for (int s = 0; s < 4; ++s) {
+            const float* src = (ds[s]->src_R_ != nullptr) ? ds[s]->src_R_ : ds[s]->window_R_;
+            if (cudaMemcpyAsync(p8_Rin_ + (size_t) off[s] * HCN, src, (size_t) lT[s] * HCN * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "mtp quad: staging residual rows failed";
+                return false;
+            }
+        }
+    }
     strata::kernels::QuadChainCtrl& qc = h_quad_ctrl_ring_[rslot];
     for (int s = 0; s < 4; ++s) {
         qc.st_pools[s] = qsa_attn_pools(ds[s]->st_);
@@ -6780,19 +7028,23 @@ bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d
         err = "mtp quad: QuadChainCtrl staging copy failed";
         return false;
     }
-    if (cudaGraphLaunch(exec, cs_) != cudaSuccess ||
-        cudaEventRecord(ev_chain_, cs_) != cudaSuccess ||
-        cudaStreamWaitEvent(d1.cs_, ev_chain_, 0) != cudaSuccess ||
-        cudaEventRecord(d1.ev_chain_, d1.cs_) != cudaSuccess ||
-        cudaStreamWaitEvent(d2.cs_, ev_chain_, 0) != cudaSuccess ||
-        cudaEventRecord(d2.ev_chain_, d2.cs_) != cudaSuccess ||
-        cudaStreamWaitEvent(d3.cs_, ev_chain_, 0) != cudaSuccess ||
-        cudaEventRecord(d3.ev_chain_, d3.cs_) != cudaSuccess) {
+    bool launch_ok = cudaGraphLaunch(exec, cs_) == cudaSuccess && cudaEventRecord(ev_chain_, cs_) == cudaSuccess;
+    if (!packed_mode) {
+        launch_ok = launch_ok &&
+            cudaStreamWaitEvent(d1.cs_, ev_chain_, 0) == cudaSuccess &&
+            cudaEventRecord(d1.ev_chain_, d1.cs_) == cudaSuccess &&
+            cudaStreamWaitEvent(d2.cs_, ev_chain_, 0) == cudaSuccess &&
+            cudaEventRecord(d2.ev_chain_, d2.cs_) == cudaSuccess &&
+            cudaStreamWaitEvent(d3.cs_, ev_chain_, 0) == cudaSuccess &&
+            cudaEventRecord(d3.ev_chain_, d3.cs_) == cudaSuccess;
+    }
+    if (!launch_ok) {
         err = std::string("mtp quad chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
 #ifdef _WIN32
-    for (int s = 0; s < 4; ++s) (void) cudaStreamQuery(ds[s]->cs_);
+    if (packed_mode) (void) cudaStreamQuery(cs_);
+    else for (int s = 0; s < 4; ++s) (void) cudaStreamQuery(ds[s]->cs_);
 #endif
     for (int s = 0; s < 4; ++s) {
         const int64_t q_end = std::max<int64_t>(p_in[s] + lT[s], p_in[s] + a_in[s] + std::max(1, n_out));
@@ -6801,6 +7053,7 @@ bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d
         ds[s]->chain_live_ = true;
         ds[s]->chain_n_ = n_out;
         ds[s]->chain_early_ = 0;
+        ds[s]->chain_poll_ev_ = packed_mode ? ev_chain_ : nullptr;
         ++ds[s]->rounds;
     }
     ms_draft += ms_since(t0);
@@ -6826,10 +7079,7 @@ bool MtpDrafter::ensure_wide_buffers(std::string& err) {
 
     auto cleanup = [&]() {
         if (q4_wide_arena_) { cudaFree(q4_wide_arena_); q4_wide_arena_ = nullptr; }
-        if (h_wide_meta_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_wide_meta_ring_); h_wide_meta_ring_ = nullptr; }
-        if (h_wide_qsa_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_wide_qsa_ring_); h_wide_qsa_ring_ = nullptr; }
-        if (h_wide_coupled_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_wide_coupled_ring_); h_wide_coupled_ring_ = nullptr; }
-        if (h_wide_sel_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_wide_sel_ring_); h_wide_sel_ring_ = nullptr; }
+        if (h_wide_bundle_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_wide_bundle_ring_); h_wide_bundle_ring_ = nullptr; }
         if (h_wf_tok_) { strata::core::PinnedPool::global().free_or_cuda_free(h_wf_tok_); h_wf_tok_ = m_wf_tok_ = nullptr; }
         if (h_wf_step_) { strata::core::PinnedPool::global().free_or_cuda_free(h_wf_step_); h_wf_step_ = m_wf_step_ = nullptr; }
         if (h_wf_pos_) { strata::core::PinnedPool::global().free_or_cuda_free(h_wf_pos_); h_wf_pos_ = m_wf_pos_ = nullptr; }
@@ -6841,14 +7091,8 @@ bool MtpDrafter::ensure_wide_buffers(std::string& err) {
 
     const unsigned int pflags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
     const bool ok_rings =
-        strata::core::PinnedPool::global().alloc((void**) &h_wide_meta_ring_,
-                                                 2 * n_ring * sizeof(strata::kernels::BatchStepMeta), pflags) == cudaSuccess &&
-        strata::core::PinnedPool::global().alloc((void**) &h_wide_qsa_ring_,
-                                                 n_ring * (size_t) WS * sizeof(strata::kernels::SlotQsaPtrs), pflags) == cudaSuccess &&
-        strata::core::PinnedPool::global().alloc((void**) &h_wide_coupled_ring_,
-                                                 n_ring * sizeof(strata::kernels::CoupledQuadDesc), pflags) == cudaSuccess &&
-        strata::core::PinnedPool::global().alloc((void**) &h_wide_sel_ring_,
-                                                 n_ring * sizeof(strata::kernels::MtpWideSelectCtrl), pflags) == cudaSuccess;
+        strata::core::PinnedPool::global().alloc((void**) &h_wide_bundle_ring_,
+                                                 n_ring * sizeof(MtpWideLaunchBundle), pflags) == cudaSuccess;
     const bool ok_map = ok_rings &&
                         mapped((size_t) (WF * 4 + 64), (void**) &h_wf_tok_, (void**) &m_wf_tok_) &&
                         mapped((size_t) (WF * 4 * 4 + 64), (void**) &h_wf_step_, (void**) &m_wf_step_) &&
@@ -6862,18 +7106,17 @@ bool MtpDrafter::ensure_wide_buffers(std::string& err) {
         err = "mtp wide: mapped/ring staging allocation failed";
         return false;
     }
-    std::memset(static_cast<void*>(h_wide_meta_ring_), 0, 2 * n_ring * sizeof(strata::kernels::BatchStepMeta));
-    std::memset(static_cast<void*>(h_wide_qsa_ring_), 0, n_ring * (size_t) WS * sizeof(strata::kernels::SlotQsaPtrs));
-    std::memset(static_cast<void*>(h_wide_coupled_ring_), 0, n_ring * sizeof(strata::kernels::CoupledQuadDesc));
-    std::memset(static_cast<void*>(h_wide_sel_ring_), 0, n_ring * sizeof(strata::kernels::MtpWideSelectCtrl));
+    std::memset(static_cast<void*>(h_wide_bundle_ring_), 0, n_ring * sizeof(MtpWideLaunchBundle));
     std::memset(h_ws_floors_, 0, 64);
 
     auto carve = [&](Bump& b) {
-        d_wide_front_meta_ = b.take<strata::kernels::BatchStepMeta>(1);
-        d_wide_step_meta_ = b.take<strata::kernels::BatchStepMeta>(1);
-        d_wide_qsa_table_ = b.take<strata::kernels::SlotQsaPtrs>(WS);
-        d_wide_coupled_desc_ = b.take<strata::kernels::CoupledQuadDesc>(1);
-        d_wide_sel_ctrl_ = b.take<strata::kernels::MtpWideSelectCtrl>(1);
+        d_wide_bundle_ = b.take<MtpWideLaunchBundle>(1);
+        d_wide_front_meta_ = d_wide_bundle_ ? &d_wide_bundle_->front_meta : nullptr;
+        d_wide_step_meta_ = d_wide_bundle_ ? &d_wide_bundle_->step_meta : nullptr;
+        d_wide_qsa_table_ = d_wide_bundle_ ? d_wide_bundle_->qsa_table : nullptr;
+        d_wide_coupled_desc_ = d_wide_bundle_ ? &d_wide_bundle_->coupled_desc : nullptr;
+        d_wide_sel_ctrl_ = d_wide_bundle_ ? &d_wide_bundle_->sel_ctrl : nullptr;
+        d_wide_src_row_ = d_wide_bundle_ ? d_wide_bundle_->wf_src_row : nullptr;
         // Front catch-up buffers (up to 16 rows)
         wf_tok_ = b.take<int32_t>(WF);
         wf_step_ = b.take<int32_t>(WF * 4);
@@ -7475,7 +7718,8 @@ bool MtpDrafter::capture_wide_chain(int n_slots, int front_tier, int attn_tier, 
 
 bool MtpDrafter::chain_wide_launch(MtpDrafter* const* ds, int n_slots,
                                    const int* T_in, const int32_t* const* toks, const int64_t* p_in,
-                                   const int* a_in, int n_out, std::string& err) {
+                                   const int* a_in, int n_out, std::string& err,
+                                   const float* group_R, const int* src_row_off) {
     const OnDevice on_device(device_);
     if (!ds || ds[0] != this || n_slots < 5 || n_slots > kMtpWideMaxSlots || !T_in || !toks || !p_in || !a_in) {
         err = "mtp wide: invalid arguments";
@@ -7585,75 +7829,97 @@ bool MtpDrafter::chain_wide_launch(MtpDrafter* const* ds, int n_slots,
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
+    const bool packed_mode = strata::core::qwen4_group_distributed_mtp_enabled();
+    const int rslot = wide_ctrl_ring_idx_;
+    wide_ctrl_ring_idx_ = (wide_ctrl_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+    MtpWideLaunchBundle& bundle = h_wide_bundle_ring_[rslot];
+    MtpWidePackSlotView slot_views[kMtpWideMaxSlots]{};
     for (int s = 0; s < n_slots; ++s) {
-        const float* src = (ds[s]->src_R_ != nullptr) ? ds[s]->src_R_ : ds[s]->window_R_;
-        if (cudaMemcpyAsync(wf_Rin_ + (size_t) off[s] * HCN, src, (size_t) lT[s] * HCN * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-            err = "mtp wide: staging residual rows failed";
+        slot_views[s].attn_pools = qsa_attn_pools(ds[s]->st_);
+        slot_views[s].map = ds[s]->st_.map;
+        slot_views[s].host = ds[s]->st_.host;
+        slot_views[s].max_cells = ds[s]->st_.max_cells;
+        slot_views[s].kv_mode = ds[s]->st_.kv_mode;
+        slot_views[s].m_out = ds[s]->m_out_;
+        slot_views[s].m_prob = ds[s]->m_prob_;
+        if (coupled_active_) {
+            slot_views[s].m_cparams = ds[s]->m_cparams_;
+            slot_views[s].m_chist = ds[s]->m_chist_;
+            slot_views[s].dp = ds[s]->cparams_;
+            slot_views[s].ring = ds[s]->cring_;
+            slot_views[s].scratch = ds[s]->cscratch_;
+            slot_views[s].out_max_prob = ds[s]->m_max_prob_;
+            slot_views[s].qrows = ds[s]->m_q_;
+        }
+    }
+    pack_wide_launch_bundle(bundle, n_slots, T_total, T_front_cap, off, lT, slot_views, coupled_active_, src_row_off);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    if (packed_mode) {
+        // Upload the entire packed control bundle (front_meta, step_meta, qsa_table, coupled_desc,
+        // sel_ctrl, wf_src_row) in a SINGLE H2D DMA call before optional gather_rows reads wf_src_row.
+        if (cudaMemcpyAsync(d_wide_bundle_, &bundle, sizeof(MtpWideLaunchBundle),
+                            cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "mtp wide: packed control bundle upload failed";
+            return false;
+        }
+        if (group_R != nullptr && src_row_off != nullptr) {
+            int base_row = 0, tot_rows = 0;
+            if (strata::core::wide_rows_contiguous(src_row_off, lT, n_slots, base_row, tot_rows) && tot_rows == T_total) {
+                if (cudaMemcpyAsync(wf_Rin_, group_R + (size_t) base_row * HCN, (size_t) T_total * HCN * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                    err = "mtp wide: single-copy group residual staging failed";
+                    return false;
+                }
+            } else {
+                strata::kernels::gather_rows(reinterpret_cast<const uint8_t*>(group_R),
+                                             (int64_t) (HCN * sizeof(float)), d_wide_src_row_, T_total,
+                                             reinterpret_cast<uint8_t*>(wf_Rin_), cs_);
+            }
+        } else {
+            for (int s = 0; s < n_slots; ++s) {
+                const float* src = (ds[s]->src_R_ != nullptr) ? ds[s]->src_R_ : ds[s]->window_R_;
+                if (cudaMemcpyAsync(wf_Rin_ + (size_t) off[s] * HCN, src, (size_t) lT[s] * HCN * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                    err = "mtp wide: staging residual rows failed";
+                    return false;
+                }
+            }
+        }
+    } else {
+        for (int s = 0; s < n_slots; ++s) {
+            const float* src = (ds[s]->src_R_ != nullptr) ? ds[s]->src_R_ : ds[s]->window_R_;
+            if (cudaMemcpyAsync(wf_Rin_ + (size_t) off[s] * HCN, src, (size_t) lT[s] * HCN * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "mtp wide: staging residual rows failed";
+                return false;
+            }
+        }
+        if (cudaMemcpyAsync(d_wide_front_meta_, &bundle.front_meta, sizeof(bundle.front_meta), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(d_wide_step_meta_, &bundle.step_meta, sizeof(bundle.step_meta), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(d_wide_qsa_table_, bundle.qsa_table, (size_t) n_slots * sizeof(strata::kernels::SlotQsaPtrs),
+                            cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(d_wide_sel_ctrl_, &bundle.sel_ctrl, sizeof(bundle.sel_ctrl), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+            (coupled_active_ &&
+             cudaMemcpyAsync(d_wide_coupled_desc_, &bundle.coupled_desc, sizeof(bundle.coupled_desc), cudaMemcpyHostToDevice, cs_) != cudaSuccess)) {
+            err = "mtp wide: control staging copy failed";
             return false;
         }
     }
-    const int rslot = wide_ctrl_ring_idx_;
-    wide_ctrl_ring_idx_ = (wide_ctrl_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
-    strata::kernels::BatchStepMeta& fm = h_wide_meta_ring_[2 * rslot];
-    strata::kernels::BatchStepMeta& sm = h_wide_meta_ring_[2 * rslot + 1];
-    fm = {};
-    fm.active_S = T_total;
-    fm.cap_S = T_front_cap;
-    for (int s = 0; s < n_slots; ++s)
-        for (int t = 0; t < lT[s]; ++t) fm.row_slot[off[s] + t] = s;
-    for (int t = T_total; t < T_front_cap; ++t) fm.row_slot[t] = 0;
-    sm = {};
-    sm.active_S = n_slots;
-    sm.cap_S = n_slots;
-    for (int s = 0; s < n_slots; ++s) sm.row_slot[s] = s;
-
-    strata::kernels::SlotQsaPtrs* qrow = h_wide_qsa_ring_ + (size_t) rslot * (size_t) kMtpWideMaxSlots;
-    strata::kernels::CoupledQuadDesc& cd = h_wide_coupled_ring_[rslot];
-    strata::kernels::MtpWideSelectCtrl& sc = h_wide_sel_ring_[rslot];
-    cd = {};
-    sc = {};
-    for (int s = 0; s < n_slots; ++s) {
-        qrow[s] = {};
-        qrow[s].attn_pools = qsa_attn_pools(ds[s]->st_);
-        qrow[s].map = ds[s]->st_.map;
-        qrow[s].host = ds[s]->st_.host;
-        qrow[s].max_cells = ds[s]->st_.max_cells;
-        qrow[s].kv_mode = ds[s]->st_.kv_mode;
-        sc.m_out[s] = ds[s]->m_out_;
-        sc.m_prob[s] = ds[s]->m_prob_;
-        if (coupled_active_) {
-            cd.m_cparams[s] = ds[s]->m_cparams_;
-            cd.m_chist[s] = ds[s]->m_chist_;
-            cd.dp[s] = ds[s]->cparams_;
-            cd.ring[s] = ds[s]->cring_;
-            cd.scratch[s] = ds[s]->cscratch_;
-            cd.out_max_prob[s] = ds[s]->m_max_prob_;
-            cd.qrows[s] = ds[s]->m_q_;
-        }
-    }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (cudaMemcpyAsync(d_wide_front_meta_, &fm, sizeof(fm), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(d_wide_step_meta_, &sm, sizeof(sm), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(d_wide_qsa_table_, qrow, (size_t) n_slots * sizeof(strata::kernels::SlotQsaPtrs),
-                        cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(d_wide_sel_ctrl_, &sc, sizeof(sc), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        (coupled_active_ &&
-         cudaMemcpyAsync(d_wide_coupled_desc_, &cd, sizeof(cd), cudaMemcpyHostToDevice, cs_) != cudaSuccess)) {
-        err = "mtp wide: control staging copy failed";
-        return false;
-    }
     bool launch_ok = cudaGraphLaunch(exec, cs_) == cudaSuccess && cudaEventRecord(ev_chain_, cs_) == cudaSuccess;
-    for (int s = 1; s < n_slots && launch_ok; ++s) {
-        launch_ok = cudaStreamWaitEvent(ds[s]->cs_, ev_chain_, 0) == cudaSuccess &&
-                    cudaEventRecord(ds[s]->ev_chain_, ds[s]->cs_) == cudaSuccess;
+    if (!packed_mode) {
+        for (int s = 1; s < n_slots && launch_ok; ++s) {
+            launch_ok = cudaStreamWaitEvent(ds[s]->cs_, ev_chain_, 0) == cudaSuccess &&
+                        cudaEventRecord(ds[s]->ev_chain_, ds[s]->cs_) == cudaSuccess;
+        }
     }
     if (!launch_ok) {
         err = std::string("mtp wide chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
 #ifdef _WIN32
-    for (int s = 0; s < n_slots; ++s) (void) cudaStreamQuery(ds[s]->cs_);
+    if (packed_mode) (void) cudaStreamQuery(cs_);
+    else for (int s = 0; s < n_slots; ++s) (void) cudaStreamQuery(ds[s]->cs_);
 #endif
     for (int s = 0; s < n_slots; ++s) {
         const int64_t q_end = std::max<int64_t>(p_in[s] + lT[s], p_in[s] + a_in[s] + std::max(1, n_out));
@@ -7662,6 +7928,7 @@ bool MtpDrafter::chain_wide_launch(MtpDrafter* const* ds, int n_slots,
         ds[s]->chain_live_ = true;
         ds[s]->chain_n_ = n_out;
         ds[s]->chain_early_ = 0;
+        ds[s]->chain_poll_ev_ = packed_mode ? ev_chain_ : nullptr;
         ++ds[s]->rounds;
     }
     ms_draft += ms_since(t0);
