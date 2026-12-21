@@ -10828,9 +10828,14 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
     // batch window keeps kVerifyMaxT rows (the row tables below) when max_t is longer (--lookup-max-t)
-    if (const char* why = batch_rows_error(rows, S, pos, (int) slots_.size(), std::min(max_t_, kVerifyMaxT), hbase,
-                                           next_ != nullptr || lb_ > 0, handoff_rows_ > 0 ? handoff_rows_ : kVerifyNarrowT)) {
-        err = why;
+    const int n_slots = (int) slots_.size();
+    const int eff_max_t = std::min(max_t_, kVerifyMaxT);
+    const bool via_handoff = next_ != nullptr || lb_ > 0;
+    const int eff_handoff = handoff_rows_ > 0 ? handoff_rows_ : kVerifyNarrowT;
+    if (const char* why = batch_rows_error(rows, S, pos, n_slots, eff_max_t, hbase, via_handoff, eff_handoff)) {
+        err = std::string(why) + " [S=" + std::to_string(S) + " max_t=" + std::to_string(eff_max_t) +
+              " hbase=" + std::to_string(hbase) + " handoff_rows=" + std::to_string(eff_handoff) +
+              " n_slots=" + std::to_string(n_slots) + "]";
         return false;
     }
     batch_ple_pending_ = false;

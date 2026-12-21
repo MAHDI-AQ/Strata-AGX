@@ -5288,18 +5288,110 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
 #if defined(STRATA_Q4_OPT)
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.
 // t1 and w64 kernels use zero __match_any_sync and work identically (0-ULP) on HIP gfx1201 (R9700)!
-__device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
-                                                    int32_t* STRATA_PDL_RESTRICT ids,
-                                                    float* STRATA_PDL_RESTRICT weights) {
-    const int lane = threadIdx.x;
-    float values[8];
-#pragma unroll
+// Exact FP64 full-256 softmax + FP64 renorm matching router_top10.cu bit-for-bit (0 __shared__, 0 spills):
+// uses router_top10_fast's monotone-bracket warp reduction (5 shuffles, proven bit-identical to ascending
+// serial sum when [tot*(1-2^-40), tot*(1+2^-40)] rounds to one float) with rare ascending serial fallback.
+__device__ __forceinline__ double q4_shfl_double_lane(double v, int src_lane) {
+#if defined(__HIPCC__)
+    uint64_t bits = 0;
+    __builtin_memcpy(&bits, &v, sizeof(bits));
+    const uint32_t lo = __shfl_sync(0xffffffffu, static_cast<uint32_t>(bits & 0xffffffffull), src_lane, 32);
+    const uint32_t hi = __shfl_sync(0xffffffffu, static_cast<uint32_t>(bits >> 32), src_lane, 32);
+    const uint64_t out = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    double res = 0.0;
+    __builtin_memcpy(&res, &out, sizeof(res));
+    return res;
+#else
+    const int lo = __shfl_sync(0xffffffffu, __double2loint(v), src_lane, 32);
+    const int hi = __shfl_sync(0xffffffffu, __double2hiint(v), src_lane, 32);
+    return __hiloint2double(hi, lo);
+#endif
+}
+
+template <bool CG>
+__device__ __forceinline__ int32_t topk_256x8_warp_exact_fp64(const float* STRATA_PDL_RESTRICT logits,
+                                                              int32_t* STRATA_PDL_RESTRICT ids,
+                                                              float* STRATA_PDL_RESTRICT weights,
+                                                              int lane) {
+    // Pass 1: exact order-independent warp-wide max over all 256 logits (no local-array dynamic indexing).
+    float mx = -INFINITY;
+#pragma unroll 1
     for (int i = 0; i < 8; ++i) {
-        float v = logits[lane + i * 32];
-        values[i] = __isnanf(v) ? -3.402823466e+38f : v;
+        float v;
+        if constexpr (CG) v = __ldcg(logits + lane + i * 32);
+        else v = logits[lane + i * 32];
+        const float clean = __isnanf(v) ? -3.402823466e+38f : v;
+        mx = fmaxf(mx, clean);
     }
-    float sel_logit = -3.402823466e+38f;
-    float top0_logit = -3.402823466e+38f;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, mask, 32));
+    }
+
+    // Pass 2: compute exp((double)l[e] - (double)mx) ONCE per element (1 loop body -> 0 spills)
+    // and keep all 8 scalar doubles in registers until converted to probabilities.
+    double ex0 = 0.0, ex1 = 0.0, ex2 = 0.0, ex3 = 0.0;
+    double ex4 = 0.0, ex5 = 0.0, ex6 = 0.0, ex7 = 0.0;
+    double part = 0.0;
+#pragma unroll 1
+    for (int i = 0; i < 8; ++i) {
+        float v;
+        if constexpr (CG) v = __ldcg(logits + lane + i * 32);
+        else v = logits[lane + i * 32];
+        const float clean = __isnanf(v) ? -3.402823466e+38f : v;
+        const double ex_i = exp((double) clean - (double) mx);
+        part += ex_i;
+        if (i == 0) ex0 = ex_i;
+        else if (i == 1) ex1 = ex_i;
+        else if (i == 2) ex2 = ex_i;
+        else if (i == 3) ex3 = ex_i;
+        else if (i == 4) ex4 = ex_i;
+        else if (i == 5) ex5 = ex_i;
+        else if (i == 6) ex6 = ex_i;
+        else ex7 = ex_i;
+    }
+
+    // Fast monotone-bracket check matching router_top10_fast_kernel: 5 warp shuffles prove
+    // inv == (float)(1.0 / sum_ascending) bit-for-bit on >99.9% of rows.
+    double tot = part;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        tot += __shfl_xor_sync(0xffffffffu, tot, mask, 32);
+    }
+    const double lo = tot * (1.0 - 0x1p-40), hi = tot * (1.0 + 0x1p-40);
+    const float f_lo = (float) (1.0 / hi), f_hi = (float) (1.0 / lo);
+    float inv;
+    if (tot >= 1.0 && hi < 1e300 && f_lo == f_hi) {
+        inv = f_lo;
+    } else {
+        // Rare (<0.1%) fallback: exact ascending e = 0..255 FP64 sum on lane 0.
+        double sum = 0.0;
+#pragma unroll 1
+        for (int i = 0; i < 8; ++i) {
+            const double ex_i = (i == 0) ? ex0 : (i == 1) ? ex1 : (i == 2) ? ex2
+                              : (i == 3) ? ex3 : (i == 4) ? ex4 : (i == 5) ? ex5
+                              : (i == 6) ? ex6 : ex7;
+#pragma unroll 1
+            for (int src = 0; src < 32; ++src) {
+                const double lane_ex = q4_shfl_double_lane(ex_i, src);
+                if (lane == 0) sum += lane_ex;
+            }
+        }
+        inv = __shfl_sync(0xffffffffu, (lane == 0) ? (float) (1.0 / sum) : 0.0f, 0, 32);
+    }
+
+    // Exact router_top10.cu:128 expression: (float)(s_ex[e] * inv) with inv as float promoted to double.
+    float values[8];
+    values[0] = (float) (ex0 * inv);
+    values[1] = (float) (ex1 * inv);
+    values[2] = (float) (ex2 * inv);
+    values[3] = (float) (ex3 * inv);
+    values[4] = (float) (ex4 * inv);
+    values[5] = (float) (ex5 * inv);
+    values[6] = (float) (ex6 * inv);
+    values[7] = (float) (ex7 * inv);
+
+    float sel_p = 0.0f;
     int32_t sel_eid = -1;
 #pragma unroll
     for (int rank = 0; rank < 8; ++rank) {
@@ -5315,25 +5407,33 @@ __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTR
             const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
-        if (rank == 0) top0_logit = best;
         if ((expert & 31) == lane) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 if (lane + i * 32 == expert) values[i] = -INFINITY;
             }
         }
-        if (rank == lane) { sel_logit = best; sel_eid = expert; }
+        if (rank == lane) { sel_p = best; sel_eid = expert; }
     }
-    const float w_raw = (lane < 8) ? expf(sel_logit - top0_logit) : 0.0f;
-    float selected_sum = w_raw;
+
+    // Exact FP64 rank-ordered renorm matching router_top10.cu:182-186.
+    double s = 0.0;
 #pragma unroll
-    for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
-    selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
+    for (int r = 0; r < 8; ++r) {
+        s += (double) __shfl_sync(0xffffffffu, sel_p, r, 32);
+    }
+    const double sc = fmax(s, 6.103515625e-05);
     if (lane < 8) {
         ids[lane] = sel_eid;
-        weights[lane] = w_raw / selected_sum;
+        weights[lane] = (float) ((double) sel_p / sc);
     }
     return sel_eid;
+}
+
+__device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
+                                                    int32_t* STRATA_PDL_RESTRICT ids,
+                                                    float* STRATA_PDL_RESTRICT weights) {
+    return topk_256x8_warp_exact_fp64<false>(logits, ids, weights, threadIdx.x);
 }
 
 __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
@@ -6057,50 +6157,8 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* STRATA_PDL_RE
                                                       int32_t* STRATA_PDL_RESTRICT ids,
                                                       float* STRATA_PDL_RESTRICT weights,
                                                       int lane) {
-    float values[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float v = __ldcg(logits + lane + i * 32);
-        values[i] = __isnanf(v) ? -3.402823466e+38f : v;
-    }
-    float sel_logit = -3.402823466e+38f;
-    float top0_logit = -3.402823466e+38f;
-    int32_t sel_eid = -1;
-#pragma unroll
-    for (int rank = 0; rank < 8; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < 8; ++i) {
-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
-        }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
-        if (rank == 0) top0_logit = best;
-        if ((expert & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (lane + i * 32 == expert) values[i] = -INFINITY;
-            }
-        }
-        if (rank == lane) { sel_logit = best; sel_eid = expert; }
-    }
-    const float w_raw = (lane < 8)
-        ? (FAST_MATH ? __expf(sel_logit - top0_logit) : expf(sel_logit - top0_logit))
-        : 0.0f;
-    float selected_sum = w_raw;
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
-    selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
-    if (lane < 8) {
-        ids[lane] = sel_eid;
-        weights[lane] = FAST_MATH ? q81_div(w_raw, selected_sum) : (w_raw / selected_sum);
-    }
-    return sel_eid;
+    (void) FAST_MATH;
+    return topk_256x8_warp_exact_fp64<true>(logits, ids, weights, lane);
 }
 
 template <int NT, int R, bool PLAN>

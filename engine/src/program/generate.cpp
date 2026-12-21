@@ -27216,82 +27216,105 @@ int main(int argc, char** argv) {
                             }
                         } else
 #endif
-                        for (int t = 0; t < GS && ahead_b < 0; ++t) {
-                            const int b = pick * GS + t;
-                            const BSlot& sl = bs[(size_t) b];
-                            if (!sl.active) continue;   // an idle slot carries no row (its state is left untouched)
-                            ++G.active;
-                            if (sl.rd_on) {   // STRATA_SLOT_READ: the next prompt tokens of its turn, as pmtp_plan counted
-                                read_rows(b, sl.w_rd + (b == wide_b ? sl.w_rd_x : 0));
-                                continue;
-                            }
-                            G.rows[G.S] = b;
-                            G.tok[G.S] = sl.x;
-                            G.pos[G.S] = sl.p;
-                            ++G.S;
-                            // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
-                            const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                                sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
-                            for (int j = 0; j < nd; ++j) {
-                                G.rows[G.S] = b;
-                                G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
-                                G.pos[G.S] = sl.p + 1 + j;
-                                ++G.S;
-                            }
-                            // STRATA_PIPED_SUFFIX: suffix tokens after the MTP drafts, in this slot's prefix.
-                            // pm_drafts is unchanged. Flag off leaves the loop above as the whole prefix.
-                            if (piped_suffix && (size_t) b < slot_sfx.size()) {
-                                const int cap = std::min<int>(strata::kernels::kVerifyNarrowT, pmtp_rows_per_group);
-                                // Suffix rows only. later_rows is each following active slot's target
-                                // plus its drafts, so a suffix cannot push the group past cap.
+                        {
+                            const int hrows = std::max<int>(
+                                strata::kernels::kVerifyNarrowT,
+                                std::max(pm_group_rows() * std::max(1, o.batch_groups), piped_saved_rows()));
+                            const int group_cap = std::min<int>((int) strata::kernels::kVerifyMaxT,
+                                                                std::min(pmtp_group_cap, batch_max_t()));
+                            const int row_budget = std::min(group_cap, std::max(0, hrows - G.hbase));
+                            for (int t = 0; t < GS && ahead_b < 0; ++t) {
+                                const int b = pick * GS + t;
+                                const BSlot& sl = bs[(size_t) b];
+                                if (!sl.active) continue;   // an idle slot carries no row (its state is left untouched)
+                                if (G.S >= row_budget) break;
+                                int later_active = 0;
                                 int later_rows = 0;
                                 for (int u = t + 1; u < GS; ++u) {
                                     const BSlot& nx = bs[(size_t) (pick * GS + u)];
                                     if (!nx.active) continue;
-                                    int ndn = nx.draft_ready && !nx.stop ? nx.n_drafts : 0;
-                                    ndn = (int) std::min<int64_t>(ndn, std::min<int64_t>(nx.max_new - nx.produced - 1,
-                                                                                         o.max_context - nx.p - 2));
-                                    if (ndn < 0) ndn = 0;
-                                    later_rows += 1 + ndn;
+                                    ++later_active;
+                                    strata::core::PipedSlotPlan np{};
+                                    np.active = true;
+                                    np.rd_on = nx.rd_on;
+                                    np.stop = nx.stop;
+                                    np.w_lk = nx.w_lk;
+                                    np.w_rd = nx.w_rd;
+                                    np.w_n = nx.w_n;
+                                    np.slot_limit = strata::core::slot_cap(nx.max_new, nx.hold);
+                                    np.produced = nx.produced;
+                                    np.pos = nx.p;
+                                    later_rows += strata::core::piped_slot_planned_rows(np, o.max_context);
                                 }
-                                int room = cap - G.S - later_rows;
-                                if (room < 0) room = 0;
-                                const int64_t left = std::min<int64_t>(sl.max_new - sl.produced - 1 - nd,
-                                                                       o.max_context - sl.p - 2 - nd);
-                                if (left < room) room = (int) std::max<int64_t>(left, 0);
-                                if (o.lookup_chain > 0) room = std::min(room, o.lookup_chain);
-                                if (room > 8) room = 8;
-                                if (room > 0 && G.S < (int) strata::kernels::kVerifyMaxT) {
-                                    int32_t pending[8];
-                                    const int npend = std::min(nd, 8);
-                                    for (int j = 0; j < npend; ++j) pending[j] = sl.draft[(size_t) j];
-                                    std::vector<int32_t> tail;
-                                    int32_t sfx_out[8];
-                                    int match = 0, src = -1, k = 0;
-                                    strata::spec::SuffixDrafter& sfxs = slot_sfx[(size_t) b];
-                                    if (npend > 0) {
-                                        strata::spec::PromptLookupSource own(sfxs);
-                                        const int nt = chain_tail(sfxs, pending, npend, tail);
-                                        const int min_match = o.lookup_chain > 0 ? o.lookup_chain_min
-                                                                                : std::max(3, o.suffix_draft);
-                                        k = strata::spec::propose_from_sources(own, tail.data(), nt, npend, room,
-                                                                               min_match, sfx_out, &match, &src);
-                                    } else {
-                                        k = sfxs.propose(room, sfx_out);
-                                        match = sfxs.last_match();
-                                    }
-                                    if (k > 0) {
-                                        double p_mtp = 1.0;
-                                        for (int j = 0; j < npend; ++j) p_mtp *= (double) sl.dprob[(size_t) j];
-                                        k = policy.chain(1 + npend, p_mtp, k, match);
-                                    }
-                                    if (k > room) k = room;
-                                    for (int j = 0; j < k && G.S + later_rows < cap && G.S < (int) strata::kernels::kVerifyMaxT; ++j) {
-                                        G.rows[G.S] = b;
-                                        G.tok[G.S] = sfx_out[j];
-                                        G.pos[G.S] = sl.p + 1 + nd + j;
-                                        ++G.S;
+                                ++G.active;
+                                if (sl.rd_on) {   // STRATA_SLOT_READ: the next prompt tokens of its turn, as pmtp_plan counted
+                                    const int n_rd = strata::core::piped_clamp_slot_drafts(
+                                        sl.w_rd + (b == wide_b ? sl.w_rd_x : 0), G.S + 1, row_budget, later_active);
+                                    read_rows(b, n_rd);
+                                    continue;
+                                }
+                                G.rows[G.S] = b;
+                                G.tok[G.S] = sl.x;
+                                G.pos[G.S] = sl.p;
+                                ++G.S;
+                                // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
+                                const int nd_planned = strata::core::piped_slot_planned_drafts(
+                                    sl.stop, sl.w_n, strata::core::slot_cap(sl.max_new, sl.hold),
+                                    sl.produced, o.max_context, sl.p);
+                                const int nd = strata::core::piped_clamp_slot_drafts(
+                                    nd_planned, G.S, row_budget, later_active);
+                                for (int j = 0; j < nd; ++j) {
+                                    G.rows[G.S] = b;
+                                    G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
+                                    G.pos[G.S] = sl.p + 1 + j;
+                                    ++G.S;
+                                }
+                                // STRATA_PIPED_SUFFIX: suffix tokens after the MTP drafts, in this slot's prefix.
+                                // pm_drafts is unchanged. Flag off leaves the loop above as the whole prefix.
+                                // Guard on !sl.w_lk so suffix drafts never chain off stale sl.draft on a lookup window.
+                                if (piped_suffix && !sl.w_lk && (size_t) b < slot_sfx.size()) {
+                                    const int cap = std::min<int>(strata::kernels::kVerifyNarrowT,
+                                                                  std::min(pmtp_rows_per_group, row_budget));
+                                    // Suffix rows only. later_rows is each following active slot's actual planned
+                                    // target plus its drafts/reads, so a suffix cannot push the group past cap.
+                                    int room = strata::core::piped_suffix_room(sl.w_lk, G.S, cap, later_rows);
+                                    const int64_t left = std::min<int64_t>(
+                                        strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1 - nd,
+                                        o.max_context - sl.p - 2 - nd);
+                                    if (left < room) room = (int) std::max<int64_t>(left, 0);
+                                    if (o.lookup_chain > 0) room = std::min(room, o.lookup_chain);
+                                    if (room > 8) room = 8;
+                                    if (room > 0 && G.S < row_budget) {
+                                        int32_t pending[8];
+                                        const int npend = std::min(nd, 8);
+                                        for (int j = 0; j < npend; ++j) pending[j] = sl.draft[(size_t) j];
+                                        std::vector<int32_t> tail;
+                                        int32_t sfx_out[8];
+                                        int match = 0, src = -1, k = 0;
+                                        strata::spec::SuffixDrafter& sfxs = slot_sfx[(size_t) b];
+                                        if (npend > 0) {
+                                            strata::spec::PromptLookupSource own(sfxs);
+                                            const int nt = chain_tail(sfxs, pending, npend, tail);
+                                            const int min_match = o.lookup_chain > 0 ? o.lookup_chain_min
+                                                                                    : std::max(3, o.suffix_draft);
+                                            k = strata::spec::propose_from_sources(own, tail.data(), nt, npend, room,
+                                                                                   min_match, sfx_out, &match, &src);
+                                        } else {
+                                            k = sfxs.propose(room, sfx_out);
+                                            match = sfxs.last_match();
+                                        }
+                                        if (k > 0) {
+                                            double p_mtp = 1.0;
+                                            for (int j = 0; j < npend; ++j) p_mtp *= (double) sl.dprob[(size_t) j];
+                                            k = policy.chain(1 + npend, p_mtp, k, match);
+                                        }
+                                        if (k > room) k = room;
+                                        for (int j = 0; j < k && G.S + later_rows < cap && G.S < row_budget; ++j) {
+                                            G.rows[G.S] = b;
+                                            G.tok[G.S] = sfx_out[j];
+                                            G.pos[G.S] = sl.p + 1 + nd + j;
+                                            ++G.S;
+                                        }
                                     }
                                 }
                             }

@@ -9799,7 +9799,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool fused_nat = (use_mmq || fused_only) && known_all && no_peer && lay.native &&
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
-                                           (!q4_moe_grp_f128 || T >= 128 || q4_dec_moe_fz_f) &&
+                                           (!(q4_moe_grp_f128 && fused::native_wide()) || T >= 128 || q4_dec_moe_fz_f) &&
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                            ((m.fused_bufs && (T >= stream_all_min() || (m.tail_req >= 0 && T > m.tail_req))) ||
@@ -10651,7 +10651,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                !nib_l.on &&
 #endif
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
-                                               (!q4_moe_grp_t128 || T >= 128 || decode_moe_fused_iq_enabled()) &&
+                                               (!(q4_moe_grp_t128 && fused::native_wide()) || T >= 128 || decode_moe_fused_iq_enabled()) &&
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                                ((m.fused_bufs && (m.tail_req >= 0 && T > m.tail_req)) ||
@@ -16197,7 +16197,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return v != nullptr && v[0] == '1';
         }();
         static const bool q4_dec_moe_fz_lm = decode_moe_fused_iq_enabled();
-        const bool q4_lm_t_ok = (!q4_moe_grp_lm_t128 || Sn >= 128 || q4_dec_moe_fz_lm)
+        const bool q4_lm_t_ok = (!(q4_moe_grp_lm_t128 && fused::native_wide()) || Sn >= 128 || q4_dec_moe_fz_lm)
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                 && q4_ks_lm_ok
 #endif
@@ -16839,12 +16839,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (l_cur + 1 >= LE) return false;
             if (l_cur + 1 == 1 && ple_on) return false;
             if (strata::kernels::cvec().covers(l_cur)) return false;
-#if defined(STRATA_PF_OWN_ONLY)
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
             static const bool q4_moe_grp_chk = [] {
                 const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
                 return v != nullptr && v[0] == '1';
             }();
-            if (q4_moe_grp_chk && Sn < 128) return false;
+            if (q4_moe_grp_chk && fused::native_wide() && Sn < 128 && !decode_moe_fused_iq_enabled()) return false;
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (lay.native && l_cur >= 0 && (size_t) l_cur < lay.fmt.size() &&

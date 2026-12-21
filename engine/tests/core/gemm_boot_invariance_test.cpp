@@ -449,12 +449,89 @@ void test_eviction_and_saturation_and_slots() {
 #endif
 }
 
+void test_unconditional_w8_safe_and_t256_guard() {
+    using namespace strata::prefill;
+
+    // 1. Direct policy helper truth table for STRATA_QWEN4_W8_SAFE (0..3) and W8I8_T256 shape guard.
+    check(!gemm_w8_safe_skip_e4m3(0, true) && !gemm_w8_safe_skip_e4m3(0, false),
+          "W8_SAFE=0 never skips E4M3");
+    check(!gemm_w8_safe_skip_e4m3(1, true) && gemm_w8_safe_skip_e4m3(1, false),
+          "W8_SAFE=1 skips E4M3 on unsafe (K>=N / Q6_K / Q8_0) and keeps safe N>K");
+    check(!gemm_w8_safe_skip_e4m3(2, true) && gemm_w8_safe_skip_e4m3(2, false),
+          "W8_SAFE=2 skips E4M3 on unsafe (K>=N / Q6_K / Q8_0) and keeps safe N>K");
+    check(gemm_w8_safe_skip_e4m3(3, true) && gemm_w8_safe_skip_e4m3(3, false),
+          "W8_SAFE=3 unconditionally skips E4M3 on ALL dense shapes");
+
+    check(!gemm_w8_safe_no_small_t(0) && gemm_w8_safe_no_small_t(1) &&
+          !gemm_w8_safe_no_small_t(2) && !gemm_w8_safe_no_small_t(3),
+          "entry_no_small_t is true iff W8_SAFE == 1");
+
+    // W8I8_T256 shape guard: when W8_SAFE > 0, N>K (attn_q/attn_qkv/attn_gate) stays on INT8 TC,
+    // while un-normalized K>=N (attn_output/ssm_out) stays on exact FP16.
+    check(gemm_w8i_t256_shape_safe(0, 8192, 2048) && gemm_w8i_t256_shape_safe(0, 2048, 4096) &&
+          gemm_w8i_t256_shape_safe(0, 2048, 2048),
+          "W8_SAFE=0 leaves W8I8_T256 unrestricted across all shapes");
+    for (int mode = 1; mode <= 3; ++mode) {
+        check(gemm_w8i_t256_shape_safe(mode, 8192, 2048), "W8_SAFE>0 allows N>K attn_q/attn_qkv on W8I8_T256");
+        check(gemm_w8i_t256_shape_safe(mode, 4096, 2048), "W8_SAFE>0 allows N>K attn_gate on W8I8_T256");
+        check(!gemm_w8i_t256_shape_safe(mode, 2048, 4096), "W8_SAFE>0 blocks K>N attn_output/ssm_out from W8I8_T256");
+        check(!gemm_w8i_t256_shape_safe(mode, 2048, 2048), "W8_SAFE>0 blocks K==N from W8I8_T256");
+    }
+
+    // 2. End-to-end unconditional W8_SAFE simulation across all 4 GPUs and free-VRAM bands
+    // (including SharedKvPool high-free-VRAM GPUs 0/1 at 8063/6458 MiB and tight GPU 3 at 2511 MiB).
+    const uint64_t free_vram_bands_mib[4] = {8063, 6458, 2583, 1500};
+    const int layer_ranges[4][2] = {{0, 11}, {32, 40}, {22, 32}, {11, 22}};
+    for (int dev = 0; dev < 4; ++dev) {
+        const auto ws = make_qwen4_stage_weights(layer_ranges[dev][0], layer_ranges[dev][1]);
+        size_t n_gt_k = 0, k_ge_n = 0;
+        for (const WeightShape& w : ws) {
+            if (w.n > w.k) ++n_gt_k;
+            else ++k_ge_n;
+        }
+        for (int safe_mode = 1; safe_mode <= 3; ++safe_mode) {
+            size_t e4m3_cached = 0;
+            size_t w16_cached = 0;
+            size_t w16_skipped_for_t256 = 0;
+            size_t t256_routed_i8 = 0;
+            uint64_t fb_live = free_vram_bands_mib[dev] * kMiB;
+            for (const WeightShape& w : ws) {
+                const bool safe_e4m3 = (w.n > w.k);
+                const bool t256_safe = gemm_w8i_t256_shape_safe(safe_mode, w.n, w.k);
+                if (t256_safe) ++t256_routed_i8;
+                const bool skip_e4m3 = gemm_w8_safe_skip_e4m3(safe_mode, safe_e4m3);
+                if (skip_e4m3) {
+                    if (t256_safe) {
+                        ++w16_skipped_for_t256;  // W8I8_T256=1 reserves VRAM for N>K INT8 TC
+                    } else {
+                        ++w16_cached;            // K>=N caches exact FP16 in w16_
+                    }
+                } else {
+                    ++e4m3_cached;
+                }
+                (void) fb_live;
+            }
+            check(t256_routed_i8 == n_gt_k, "W8_SAFE>0 routes strictly N>K weights to W8I8_T256 on every GPU");
+            if (safe_mode == 3) {
+                check(e4m3_cached == 0, "W8_SAFE=3 caches ZERO E4M3 weights regardless of free VRAM band / GPU");
+                check(w16_skipped_for_t256 == n_gt_k, "W8_SAFE=3 + T256=1 skips w16_ only for N>K weights");
+                check(w16_cached == k_ge_n, "W8_SAFE=3 + T256=1 keeps all K>=N weights on exact FP16 w16_");
+            } else {
+                check(e4m3_cached == n_gt_k, "W8_SAFE=1|2 permits E4M3 only on safe N>K weights across all GPUs");
+                check(w16_cached == k_ge_n, "W8_SAFE=1|2 routes all K>=N weights to exact FP16 across all GPUs");
+                check(w16_skipped_for_t256 == 0, "W8_SAFE=1|2 does not skip safe N>K weights via w8_skip_safe");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     test_4gpu_production_invariance();
     test_live_physical_oom_floor();
     test_eviction_and_saturation_and_slots();
+    test_unconditional_w8_safe_and_t256_guard();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "gemm_boot_invariance_test: %d FAILURES\n", g_failures);

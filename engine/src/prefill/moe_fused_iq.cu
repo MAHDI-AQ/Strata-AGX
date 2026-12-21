@@ -1795,6 +1795,12 @@ __host__ __device__ constexpr int q4_f16a_block_bytes(int t) {
 __host__ __device__ constexpr bool q4_kscalar_fp8_type(int) { return false; }
 __host__ __device__ constexpr int q4_f16a_block_bytes(int t) { return block_bytes(t); }
 #endif
+// Prescale signed IQ + K-scalar weights by K_W_SCALE=64.0f before E4M3 conversion so realistic
+// small super-scales (d ~ 5e-4..2e-3) stay in E4M3's full-mantissa normal range.
+// Strictly excludes T_IQ1_M (whose super-scale d is applied in FP32 on the MMA accumulator).
+__host__ __device__ constexpr bool q4_fp8_w_prescale(int t) {
+    return q4_kscalar_fp8_type(t) || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S;
+}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -2256,6 +2262,7 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;
     constexpr int ACT_LD_H = GU ? GU_ROWS_K : D_ROWS_K;
     constexpr bool IS_KSCALAR = q4_kscalar_fp8_type(WT);
+    constexpr bool USE_W_PRESCALE = q4_fp8_w_prescale(WT);
     constexpr bool IS_BLK64 = (WT == T_Q2_0);
     constexpr int BS = q4_f16a_block_bytes(WT);
     constexpr int RAW = IS_KSCALAR ? 1 : (raw_words(WT) > 5 ? raw_words(WT) : 5);
@@ -2358,6 +2365,10 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
                 uint32_t q[8];
                 float s0, s1;
                 convert<WT>(raw, sgrid, kv, q, s0, s1);
+                if constexpr (USE_W_PRESCALE) {
+                    s0 *= 64.0f;
+                    s1 *= 64.0f;
+                }
                 uint4* d = reinterpret_cast<uint4*>(wt + buf * WT_BYTES + ur * WLD_E8 + 32 * uj);
                 d[0] = make_uint4(q4_i8x4_f32_e4m3x4(q[0], s0), q4_i8x4_f32_e4m3x4(q[1], s0),
                                   q4_i8x4_f32_e4m3x4(q[2], s0), q4_i8x4_f32_e4m3x4(q[3], s0));
@@ -2483,7 +2494,7 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
                         if (r < nrows) {
                             uint16_t* oh = out + (size_t) (row0 + r) * D_ROWS_K + (WR / 2) * fb + 32 * wf + g;
 #pragma unroll
-                            constexpr float kGuScale = IS_KSCALAR ? 0.03125f : 2.0f;
+                            constexpr float kGuScale = USE_W_PRESCALE ? 0.03125f : 2.0f;
                             for (int i = 0; i < 4; ++i) {
                                 const float gt = acc[i][n][c] * kGuScale, up = acc[i][n][2 + c] * kGuScale;
                                 const float hv = (gt / (1.0f + expf(-gt))) * up;
@@ -2493,7 +2504,7 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
                     }
                 }
             } else {
-                down_epilogue_coalesced_rowscale<2, 2, IS_KSCALAR>(smem, dm, acc, row0, nrows, rbase, act_u8);
+                down_epilogue_coalesced_rowscale<2, 2, USE_W_PRESCALE>(smem, dm, acc, row0, nrows, rbase, act_u8);
             }
         }
         if constexpr (!GU) __syncthreads();
@@ -2596,7 +2607,7 @@ __device__ __forceinline__ uint4 q4_iq_e4m3_half(const uint32_t (&w)[NW], const 
         u3 = g[ww >> 24];
         s_a = q4_ksign8(w[2] >> (7 * L0));
         s_b = q4_ksign8(w[2] >> (7 * L1));
-        sc = half_at(w[3]) * (float) (2 * (w[2] >> 28) + 1) * 0.25f;
+        sc = half_at(w[3]) * (float) (2 * (w[2] >> 28) + 1) * 16.0f;
     } else if constexpr (WT == T_IQ3_S) {
         const uint32_t* g = reinterpret_cast<const uint32_t*>(grid);
         const uint32_t ww = w[HALF];
@@ -2607,7 +2618,7 @@ __device__ __forceinline__ uint4 q4_iq_e4m3_half(const uint32_t (&w)[NW], const 
         u3 = g[(ww >> 24) | ((qh << (7 - 2 * L1)) & 256u)];
         s_a = (w[2] >> (8 * L0)) & 255u;
         s_b = (w[2] >> (8 * L1)) & 255u;
-        sc = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
+        sc = (half_at(w[3]) * 64.0f) * (float) (1 + 2 * (w[3] >> 24));
     } else if constexpr (WT == T_IQ2_XXS) {
         const uint2* g = reinterpret_cast<const uint2*>(grid);
         const uint2 ea = g[(w[0] >> (8 * L0)) & 255u];
@@ -2615,7 +2626,7 @@ __device__ __forceinline__ uint4 q4_iq_e4m3_half(const uint32_t (&w)[NW], const 
         u0 = ea.x; u1 = ea.y; u2 = eb.x; u3 = eb.y;
         s_a = q4_ksign8(w[1] >> (7 * L0));
         s_b = q4_ksign8(w[1] >> (7 * L1));
-        sc = half_at(w[2]) * (float) ((w[1] >> 27) | 1u) * 0.125f;
+        sc = half_at(w[2]) * (float) ((w[1] >> 27) | 1u) * 8.0f;
     } else if constexpr (WT == T_IQ2_XS) {
         const uint2* g = reinterpret_cast<const uint2*>(grid);
         const uint32_t ca = w[HALF] & 0xFFFFu;
@@ -2626,7 +2637,7 @@ __device__ __forceinline__ uint4 q4_iq_e4m3_half(const uint32_t (&w)[NW], const 
         s_a = q4_ksign8(ca >> 9);
         s_b = q4_ksign8(cb >> 9);
         const uint32_t sc4 = (w[2] >> (16 + 4 * HALF)) & 15u;
-        sc = half_at(w[2]) * (float) (2 * sc4 + 1) * 0.125f;
+        sc = half_at(w[2]) * (float) (2 * sc4 + 1) * 8.0f;
     } else {  // T_IQ2_S
         const uint2* g = reinterpret_cast<const uint2*>(grid);
         const uint32_t qh = (w[2] >> 16) & 255u;
@@ -2636,7 +2647,7 @@ __device__ __forceinline__ uint4 q4_iq_e4m3_half(const uint32_t (&w)[NW], const 
         s_a = (w[1] >> (8 * L0)) & 255u;
         s_b = (w[1] >> (8 * L1)) & 255u;
         const uint32_t sc4 = (w[2] >> (24 + 4 * HALF)) & 15u;
-        sc = half_at(w[2]) * (float) (2 * sc4 + 1) * 0.125f;
+        sc = half_at(w[2]) * (float) (2 * sc4 + 1) * 8.0f;
     }
     const float neg_bias_sc = sc * -8388608.0f;
     return make_uint4(q4_u8x4_f32_e4m3x4_sign(u0, sc, neg_bias_sc, s_a),
@@ -2727,6 +2738,7 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;
     constexpr bool IS_KSCALAR = q4_kscalar_fp8_type(WT);
+    constexpr bool USE_W_PRESCALE = q4_fp8_w_prescale(WT);
     constexpr bool IS_BLK64 = (WT == T_Q2_0);
     constexpr int BS = q4_f16a_block_bytes(WT);
     constexpr int RAW = IS_KSCALAR ? 1 : (WT == T_IQ1_M ? raw_words(WT) : (raw_words(WT) > 5 ? raw_words(WT) : 5));
@@ -3089,7 +3101,7 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
                         if (r < nrows) {
                             uint16_t* oh = out + (size_t) (row0 + r) * D_ROWS_K + (WR / 2) * fb + 32 * ep_wf + ep_g;
 #pragma unroll
-                            constexpr float kGuScale = IS_KSCALAR ? 0.03125f : 2.0f;
+                            constexpr float kGuScale = USE_W_PRESCALE ? 0.03125f : 2.0f;
                             for (int i = 0; i < 4; ++i) {
                                 const float gt = acc[i][n][c] * kGuScale, up = acc[i][n][2 + c] * kGuScale;
                                 const float hv = (gt / (1.0f + expf(-gt))) * up;
@@ -3099,7 +3111,7 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
                     }
                 }
             } else {
-                down_epilogue_coalesced_rowscale_split64<2, IS_KSCALAR>(smem, dm, acc, row0, nrows, fb * WR, act_u8);
+                down_epilogue_coalesced_rowscale_split64<2, USE_W_PRESCALE>(smem, dm, acc, row0, nrows, fb * WR, act_u8);
             }
         }
         if constexpr (!GU) __syncthreads();

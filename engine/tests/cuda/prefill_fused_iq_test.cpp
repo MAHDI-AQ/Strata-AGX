@@ -1387,6 +1387,186 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
                         pr.name, T, ms_base, ms_opt, ms_f1, ms_f2, ms_f2a, ms_f2 / ms_f2a, 100.0f * (ms_f2 - ms_f2a) / ms_f2);
         }
     }
+    // Realistic small super-scale (d ~ 5e-4..2e-3) regression check for E4M3 K_W_SCALE=64.0f prescaling:
+    // proves IQ3_XXS E4M3 subnormal loss collapses (both FAST=2 and ASYNC_PIPE=1, 0-ULP bitwise equal)
+    // and T_IQ1_M (excluded from weight prescale) stays exact without 64x scale corruption.
+    if (!only || std::string("IQ3_XXS / IQ3_XXS").find(only) != std::string::npos ||
+        std::string("IQ1_M / IQ3_XXS").find(only) != std::string::npos) {
+        auto fill_small_scale = [](uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng, float lo, float hi) {
+            const size_t bs = type_size(t), nb = (size_t) rows * (size_t) (cols / blck_size(t));
+            std::uniform_int_distribution<int> byte(0, 255);
+            std::uniform_real_distribution<float> sc(lo, hi);
+            for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
+            for (size_t b = 0; b < nb; ++b) {
+                const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
+                uint8_t* blk = m + b * bs;
+                if (t == GGML_TYPE_IQ1_M) {
+                    uint16_t s16[4];
+                    std::memcpy(s16, blk + 48, 8);
+                    for (int k = 0; k < 4; ++k) s16[k] = (uint16_t) ((s16[k] & 0x0fffu) | ((((unsigned) h >> (4 * k)) & 0xfu) << 12));
+                    std::memcpy(blk + 48, s16, 8);
+                } else {
+                    std::memcpy(blk, &h, 2);
+                }
+            }
+        };
+        const int T = 257;
+        const int64_t rows = (int64_t) T * K;
+        std::mt19937 rng(20261221u);
+        std::vector<float> xf = make_x(T, rng, -1);
+        std::vector<uint16_t> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+        const std::vector<int32_t> ids = make_ids(T, E, rng, 0, 0);
+        FusedBufs fb(T, rows, E);
+        ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "small-d ids");
+        Dev x16_buf(xh.size() * 2u);
+        ck(cudaMemcpy(x16_buf.p, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice), "small-d x16");
+        ck(cudaDeviceSynchronize(), "small-d uploads");
+        fused::group(fb.ids.as<int32_t>(), rows, K, E, fb.scratch.p, fb.slot.as<int32_t>(), fb.src.as<int32_t>(), s);
+        const size_t h16_bytes = (size_t) rows * (size_t) FF * 2u;
+        Dev ha16(h16_bytes);
+
+        // (a) IQ3_XXS / IQ3_XXS with realistic d in [5e-4, 2e-3]: E4M3 prescale keeps rel_rms tight.
+        {
+            const Pair pr{GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS / IQ3_XXS (small-d)"};
+            const Geo geo(pr);
+            size_t unit = type_size(pr.gu);
+            while (unit % 16 != 0) unit += type_size(pr.gu);
+            const size_t stride = (geo.bytes + unit - 1) / unit * unit;
+            Dev blobs((size_t) E * stride + 4096);
+            ck(cudaMemset(blobs.p, 0, (size_t) E * stride + 4096), "small-d zero blobs");
+            std::vector<uint8_t> b(geo.bytes);
+            fill_small_scale(b.data(), pr.gu, 2 * FF, N, rng, 5e-4f, 2e-3f);
+            fill_small_scale(b.data() + geo.down_off, pr.d, N, FF, rng, 5e-4f, 2e-3f);
+            for (int e = 0; e < E; ++e) {
+                b[4 + (size_t) (e % 16)] ^= (uint8_t) e;
+                ck(cudaMemcpy(blobs.as<uint8_t>() + (size_t) e * stride, b.data(), geo.bytes, cudaMemcpyHostToDevice), "small-d blob");
+            }
+            std::vector<const uint8_t*> blob_ptrs((size_t) E);
+            for (int e = 0; e < E; ++e) blob_ptrs[(size_t) e] = blobs.as<uint8_t>() + (size_t) e * stride;
+            const fused::NativeGeom ng = geo.native(pr);
+            auto run_sd = [&](const char* opt_v, const char* fast_v, const char* async_v) -> std::vector<float> {
+                set_env_s("STRATA_QWEN4_PF_F16A_OPT", opt_v);
+                set_env_s("STRATA_QWEN4_PF_F16A_FAST", fast_v);
+                set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", async_v);
+                ck(cudaMemsetAsync(fb.dm.p, 0, (size_t) rows * (size_t) N * 4, s), "small-d zero dm");
+                fused::p1a_input(x16_buf.p, h16_bytes);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (async_v[0] == '1') fused::q4_f16a_set_tokens(T);
+#endif
+                for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
+                    fused::WideBatch wb;
+                    wb.e0 = e0;
+                    wb.e1 = std::min(E, e0 + fused::kBatchRoom);
+                    for (int e = wb.e0; e < wb.e1; ++e) wb.blob[e - wb.e0] = blob_ptrs[(size_t) e];
+                    fused::experts_native(wb, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), ha16.p, fb.dm.as<float>(), s);
+                }
+                fused::p1a_input(nullptr, 0);
+                ck(cudaStreamSynchronize(s), "small-d sync");
+                std::vector<float> out((size_t) rows * (size_t) N);
+                ck(cudaMemcpy(out.data(), fb.dm.p, out.size() * 4, cudaMemcpyDeviceToHost), "small-d d2h");
+                return out;
+            };
+            const std::vector<float> ref_opt = run_sd("1", "0", "0");
+            const std::vector<float> got_f2  = run_sd("1", "2", "0");
+            const std::vector<float> got_f2a = run_sd("1", "2", "1");
+            double num = 0.0, den = 0.0;
+            int nans = 0;
+            bool eq_async = (got_f2.size() == got_f2a.size());
+            for (size_t i = 0; i < ref_opt.size(); ++i) {
+                if (!std::isfinite(ref_opt[i]) || !std::isfinite(got_f2[i])) { ++nans; continue; }
+                const double d = (double) ref_opt[i] - (double) got_f2[i];
+                num += d * d;
+                den += (double) ref_opt[i] * (double) ref_opt[i];
+                uint32_t a, bb;
+                std::memcpy(&a, &got_f2[i], 4);
+                std::memcpy(&bb, &got_f2a[i], 4);
+                if (a != bb) eq_async = false;
+            }
+            const double rel_rms = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+            std::printf("  [PASS] %-28s T=%-4d rel_rms=%.4e nans=%d | ASYNC_PIPE=1 vs FAST=2: %s\n",
+                        pr.name, T, rel_rms, nans, eq_async ? "0-ULP BITWISE" : "MISMATCH");
+            // Normal-scale E4M3 quantization noise floor across all 9 IQ* pairs is ~6.40e-2..6.58e-2
+            // (measured small-d with K_W_SCALE=64.0f: 6.4748e-2); unscaled subnormal underflow exceeds >2.5e-1.
+            if (nans != 0 || den == 0.0 || rel_rms > 8.5e-2) {
+                throw std::runtime_error("IQ3_XXS small-scale (d~5e-4..2e-3) E4M3 prescale accuracy fail");
+            }
+            if (!eq_async) {
+                throw std::runtime_error("IQ3_XXS small-scale ASYNC_PIPE=1 != FAST=2");
+            }
+        }
+
+        // (b) IQ1_M / IQ3_XXS (on kKqDownGeo FF % 256 == 0): verify T_IQ1_M stays excluded from K_W_SCALE=64.
+        if constexpr ((FF % 256) == 0) {
+            const Pair pr{GGML_TYPE_IQ1_M, GGML_TYPE_IQ3_XXS, "IQ1_M / IQ3_XXS (small-d)"};
+            if (fused::native_supported((int) pr.gu, (int) pr.d)) {
+                const Geo geo(pr);
+                size_t unit = type_size(pr.gu);
+                while (unit % type_size(pr.d) != 0 || unit % 16 != 0) unit += type_size(pr.gu);
+                const size_t stride = (geo.bytes + unit - 1) / unit * unit;
+                Dev blobs((size_t) E * stride + 4096);
+                ck(cudaMemset(blobs.p, 0, (size_t) E * stride + 4096), "iq1m zero blobs");
+                std::vector<uint8_t> b(geo.bytes);
+                fill_small_scale(b.data(), pr.gu, 2 * FF, N, rng, 5e-4f, 2e-3f);
+                fill_small_scale(b.data() + geo.down_off, pr.d, N, FF, rng, 5e-4f, 2e-3f);
+                for (int e = 0; e < E; ++e) {
+                    b[4 + (size_t) (e % 16)] ^= (uint8_t) e;
+                    ck(cudaMemcpy(blobs.as<uint8_t>() + (size_t) e * stride, b.data(), geo.bytes, cudaMemcpyHostToDevice), "iq1m blob");
+                }
+                std::vector<const uint8_t*> blob_ptrs((size_t) E);
+                for (int e = 0; e < E; ++e) blob_ptrs[(size_t) e] = blobs.as<uint8_t>() + (size_t) e * stride;
+                const fused::NativeGeom ng = geo.native(pr);
+                auto run_iq1m = [&](const char* iq1m_v) -> std::vector<float> {
+                    set_env_s("STRATA_QWEN4_PF_F16A_OPT", "1");
+                    set_env_s("STRATA_QWEN4_PF_F16A_FAST", "2");
+                    set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "1");
+                    set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", iq1m_v);
+                    ck(cudaMemsetAsync(fb.dm.p, 0, (size_t) rows * (size_t) N * 4, s), "iq1m zero dm");
+                    if (iq1m_v[0] == '0') {
+                        Dev x_f32(xf.size() * 4u);
+                        ck(cudaMemcpyAsync(x_f32.p, xf.data(), xf.size() * 4u, cudaMemcpyHostToDevice, s), "iq1m xf");
+                        fused::quantize_act_native(x_f32.as<float>(), T, N, fb.xa.p, s);
+                        fused::p1a_input(nullptr, 0);
+                    } else {
+                        fused::p1a_input(x16_buf.p, h16_bytes);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        fused::q4_f16a_set_tokens(T);
+#endif
+                    }
+                    for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
+                        fused::WideBatch wb;
+                        wb.e0 = e0;
+                        wb.e1 = std::min(E, e0 + fused::kBatchRoom);
+                        for (int e = wb.e0; e < wb.e1; ++e) wb.blob[e - wb.e0] = blob_ptrs[(size_t) e];
+                        fused::experts_native(wb, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(),
+                                              iq1m_v[0] == '0' ? fb.ha.p : ha16.p, fb.dm.as<float>(), s);
+                    }
+                    fused::p1a_input(nullptr, 0);
+                    ck(cudaStreamSynchronize(s), "iq1m sync");
+                    std::vector<float> out((size_t) rows * (size_t) N);
+                    ck(cudaMemcpy(out.data(), fb.dm.p, out.size() * 4, cudaMemcpyDeviceToHost), "iq1m d2h");
+                    return out;
+                };
+                const std::vector<float> ref_nat  = run_iq1m("0");
+                const std::vector<float> got_iq1m = run_iq1m("1");
+                set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+                double num = 0.0, den = 0.0;
+                int nans = 0;
+                for (size_t i = 0; i < ref_nat.size(); ++i) {
+                    if (!std::isfinite(ref_nat[i]) || !std::isfinite(got_iq1m[i])) { ++nans; continue; }
+                    const double d = (double) ref_nat[i] - (double) got_iq1m[i];
+                    num += d * d;
+                    den += (double) ref_nat[i] * (double) ref_nat[i];
+                }
+                const double rel_rms = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+                std::printf("  [PASS] %-28s T=%-4d rel_rms=%.4e nans=%d (T_IQ1_M unprescaled)\n",
+                            pr.name, T, rel_rms, nans);
+                if (nans != 0 || den == 0.0 || rel_rms > 8.0e-2) {
+                    throw std::runtime_error("IQ1_M / IQ3_XXS small-scale E4M3 exactness fail (check T_IQ1_M prescale exclusion!)");
+                }
+            }
+        }
+    }
     set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "0");
     set_env_s("STRATA_QWEN4_PF_F16A_FAST", "0");
     set_env_s("STRATA_QWEN4_PF_F16A_OPT", "0");

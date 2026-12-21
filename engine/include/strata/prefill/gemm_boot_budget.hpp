@@ -93,4 +93,24 @@ inline bool live_physical_floor_ok(size_t fb_live,
     return live >= floor_b && (live - floor_b) >= need;
 }
 
+/// Unconditional STRATA_QWEN4_W8_SAFE E4M3-skip policy applied across all GPUs and all free-VRAM bands:
+///   mode 0 -> disabled (never skips E4M3)
+///   mode 1|2 -> skip E4M3 (use exact FP16) whenever !safe_for_e4m3 (K >= N, Q6_K, or Q8_0)
+///   mode 3 -> unconditionally skip E4M3 for all dense projections (exact FP16 across all GPUs/bands)
+inline bool gemm_w8_safe_skip_e4m3(int w8_safe_mode, bool safe_for_e4m3) noexcept {
+    return (w8_safe_mode == 3) || ((w8_safe_mode == 1 || w8_safe_mode == 2) && !safe_for_e4m3);
+}
+
+/// Unconditional STRATA_QWEN4_W8_SAFE small-T guard: mode 1 disables pad_small_t E4M3 on cached weights.
+inline bool gemm_w8_safe_no_small_t(int w8_safe_mode) noexcept {
+    return w8_safe_mode == 1;
+}
+
+/// Shape guard for STRATA_QWEN4_PF_W8I8_T256: when STRATA_QWEN4_W8_SAFE > 0, restrict T>=256 INT8 TC
+/// dense caching to RMSNorm-input N > K projections and keep un-normalized K >= N (attn_output / ssm_out)
+/// on exact FP16 (matching STRATA_QWEN4_PF_W8I8=1's hybrid invariant).
+inline bool gemm_w8i_t256_shape_safe(int w8_safe_mode, int64_t N, int64_t K) noexcept {
+    return (w8_safe_mode == 0) || (N > K);
+}
+
 }  // namespace strata::prefill

@@ -79593,7 +79593,7 @@
    "last_date": "2026-12-13",
    "status": "opt-in",
    "owner": "",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): route T>=256 dense prefill GEMMs (N>K + K>=N) onto 660 TOPS INT8 TC (w8i_mode=2, 800 MiB VRAM floor) across all GPUs while keeping T<256 (Suite A) 0-ULP bit-identical to baseline (=1 reserves Zone-2 w16_ VRAM for W8I8; =2 retains w16_).",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): route T>=256 dense prefill GEMMs onto 660 TOPS INT8 TC (800 MiB VRAM floor) across all GPUs while keeping T<256 0-ULP bit-identical to baseline. When STRATA_QWEN4_W8_SAFE > 0, restricts INT8 TC to RMSNorm-input N>K projections and keeps un-normalized K>=N (attn_output, ssm_out) on exact FP16 (=1 reserves w16_ VRAM for N>K W8I8; =2 retains w16_).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80028,7 +80028,7 @@
    "last_date": "2026-12-13",
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Q4_OPT only (default 0=off): Zone-2 (<1400 MiB reserve band) safe W8/W16 hybrid cache. 1=E4M3 on safe RMSNorm-input projections (N>K, !Q6_K/!Q8_0) for T>=min_t + exact FP16 W16_CACHE on residual-out (K>=N) / Q6_K / Q8_0; 2=same filter keeping pad_small_t; 3=pure exact FP16 W16_CACHE in Zone-2.",
+   "note": "Q4_OPT only (default 0=off): unconditional safe W8/W16 dense prefill cache policy across all GPUs and all free-VRAM bands (including SharedKvPool). 1=E4M3 on safe RMSNorm-input projections (N>K, !Q6_K/!Q8_0) for T>=min_t + exact FP16 W16_CACHE on residual-out (K>=N) / Q6_K / Q8_0; 2=same filter keeping pad_small_t; 3=pure exact FP16 W16_CACHE on all GPUs and bands (zero E4M3 dense weight caching; also guards STRATA_QWEN4_PF_W8I8_T256 to N>K only).",
    "retire_after": "",
    "retired_in": ""
   },

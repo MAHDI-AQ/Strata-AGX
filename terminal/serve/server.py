@@ -11468,8 +11468,21 @@ class Service:
         num_sys = 0
         while num_sys < len(filtered) and isinstance(filtered[num_sys], dict) and filtered[num_sys].get("role") in ("system", "developer"):
             num_sys += 1
-        base_kw = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")} if self.effort_end else kwargs
-        effort_key = None if self.effort_end else (kwargs.get("enable_thinking"), kwargs.get("reasoning_effort"))
+        if getattr(self, "hy4", False):
+            norm_kw = hy4_dialect.template_kwargs(kwargs)
+            use_effort_end = False
+        elif getattr(self, "ling32", False):
+            norm_kw = ling32_dialect.template_kwargs(kwargs)
+            use_effort_end = False
+        elif getattr(self, "family", None) == "qwen4":
+            norm_kw = qwen4_dialect.template_kwargs(kwargs)
+            use_effort_end = False
+        else:
+            norm_kw = dict(kwargs or {})
+            use_effort_end = bool(self.effort_end)
+        norm_kw.pop("add_generation_prompt", None)
+        base_kw = {k: v for k, v in norm_kw.items() if k not in ("reasoning_effort", "enable_thinking")} if use_effort_end else norm_kw
+        effort_key = None if use_effort_end else (norm_kw.get("enable_thinking"), norm_kw.get("reasoning_effort"))
         extra_kw = tuple(sorted((k, repr(v)) for k, v in base_kw.items()))
         fast_v2 = os.environ.get("STRATA_MSG_PREFIX_CACHE") == "2"
         def _fast_dumps_bytes(obj) -> bytes:
@@ -11478,7 +11491,7 @@ class Service:
             return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
         h = hashlib.blake2b(digest_size=16)
-        h.update(f"{id(self.template)}:{int(self.effort_end)}:{int(keep_empty)}:{effort_key!r}:{extra_kw!r}:".encode("utf-8"))
+        h.update(f"{id(self.template)}:{int(use_effort_end)}:{int(keep_empty)}:{effort_key!r}:{extra_kw!r}:".encode("utf-8"))
         h.update(_fast_dumps_bytes(tools or []))
         cum_hashes = [h.digest()]
         for m in filtered:
@@ -11590,7 +11603,8 @@ class Service:
             self._prep_hint_tls.hint = None
         if (os.environ.get("STRATA_MSG_PREFIX_CACHE") in ("1", "2") and self.prompts is not None
                 and messages and kwargs.get("preserve_thinking") is not False
-                and not kwargs.get("add_vision_id")):
+                and not kwargs.get("add_vision_id")
+                and not getattr(self, "inkling", False)):
             cached_ids = self._encode_prompt_msg_cache(messages, tools, kwargs, store)
             if cached_ids is not None:
                 return cached_ids
