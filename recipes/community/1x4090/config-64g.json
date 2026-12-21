@@ -12,7 +12,7 @@
     "batch": 2,
     "max_context": 131072,
     "power_cap_w_per_gpu": null,
-    "measurement_status": "tbd",
+    "measurement_status": "measured",
     "recommended_build": "cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"89\" -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON && cmake --build build-q4lite -j"
   },
   "exe": "./build-q4lite/strata",
@@ -47,7 +47,7 @@
     "STRATA_BASE_CLONE_CACHE": "1",
     "STRATA_BASE_CLONE_DIRECT": "1",
     "STRATA_BASE_PREFIX_CLONE": "1",
-    "STRATA_BATCH_ADMIT": "1",
+    "STRATA_BATCH_ADMIT": "0",
     "STRATA_BATCH_ADMIT_MAX": "2",
     "STRATA_BATCH_MTP": "1",
     "STRATA_BATCH_MTP_MODE": "shared",

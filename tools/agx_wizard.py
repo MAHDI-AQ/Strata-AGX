@@ -438,6 +438,7 @@ def compose_config(
         env["STRATA_PIPED_CONCURRENT"] = "0"
         env["STRATA_PIPED_LOOKUP"] = "0"
         env["STRATA_PIPED_SUFFIX"] = "0"
+        env["STRATA_BATCH_ADMIT"] = "0"
         env["STRATA_SHARED_KV_TIER0_MAX_MIB"] = "512"
     if arch == "sm_86":
         env["STRATA_QWEN4_PLE_POSTOPS_FAST"] = "0"

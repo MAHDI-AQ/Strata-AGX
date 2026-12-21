@@ -4,7 +4,7 @@ Generated deterministically from [`configs/agx-profiles.json`](../../../configs/
 
 - **Default Split (headless):** Single GPU (no `--layer-split`)
 - **Default Capacity:** `2 × 128K` (`--kv q4_0`)
-- **Status:** Pending live multi-GPU sweep (no performance numbers published yet).
+- **Status:** Verified baseline available in [`docs/COMMUNITY-RECIPES.md`](../../../docs/COMMUNITY-RECIPES.md).
 
 ## Files in This Folder
 

@@ -250,6 +250,10 @@ def svg_text(
     baseline: str = "alphabetic",
     italic: bool = False,
     tracking: str | None = None,
+    word_spacing: str | None = None,
+    halo_bg: str | None = None,
+    halo_width: float = 5.0,
+    rotate: float | None = None,
     role: str | None = None,
     inside: str | None = None,
 ) -> str:
@@ -264,6 +268,10 @@ def svg_text(
         style_parts.append("font-variant-numeric:tabular-nums")
     if tracking:
         style_parts.append(f"letter-spacing:{tracking}")
+    if word_spacing:
+        style_parts.append(f"word-spacing:{word_spacing}")
+    if halo_bg:
+        style_parts.append(f"paint-order:stroke;stroke:{halo_bg};stroke-width:{halo_width:.1f}px;stroke-linejoin:round")
     attrs = [
         f'x="{x:.2f}"',
         f'y="{y:.2f}"',
@@ -272,6 +280,8 @@ def svg_text(
         f'dominant-baseline="{baseline}"',
         f'style="{";".join(style_parts)}"',
     ]
+    if rotate is not None:
+        attrs.append(f'transform="rotate({rotate:.1f} {x:.2f} {y:.2f})"')
     if role:
         attrs.append(f'data-role="{role}"')
     if inside:
@@ -288,6 +298,7 @@ def svg_mixed_text(
     baseline: str = "alphabetic",
     role: str | None = None,
     halo_bg: str | None = None,
+    word_spacing: str | None = None,
     inside: str | None = None,
 ) -> str:
     """Single <text> element with multiple styled <tspan> runs (preserves exact spacing)."""
@@ -316,6 +327,8 @@ def svg_mixed_text(
         parts.append(f"<tspan {' '.join(a)}>{esc(txt)}</tspan>")
     extra = ['xml:space="preserve"']
     text_css = ["white-space:pre"]
+    if word_spacing:
+        text_css.append(f"word-spacing:{word_spacing}")
     if halo_bg:
         text_css.append(f"paint-order:stroke;stroke:{halo_bg};stroke-width:6px;stroke-linejoin:round")
     extra.append(f'style="{";".join(text_css)}"')
@@ -2756,8 +2769,8 @@ def render_fig7(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
 # ===========================================================================
 def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, int, int, int]:
     p = PALETTES[theme]
-    W, H = 1200, 512
-    svg_h = 332
+    W, H = 1200, 524
+    svg_h = 334
 
     # Darker, sharper inner-card body ink in light mode so 830px GitHub rendering stays razor sharp
     body_ink = "#1F2937" if theme == "light" else p["ink_secondary"]
@@ -2776,6 +2789,7 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
     ada_slots = ada_v["context_capacity"]["agx_slots"]
     ada_pool_m = ada_v["context_capacity"]["agx_total_pool_tokens"] / 1e6
     amp_slots = amp_v["context_capacity"]["agx_slots"]
+    amp_pool_m = amp_v["context_capacity"]["agx_total_pool_tokens"] / 1e6
     ada_dec = ada_v["agx"]["decode_cmax"]["agg_tok_s"]
     ada_itl = ada_v["agx"]["decode_cmax"]["itl_p95_ms"]
     amp_dec_e2e = amp_v["agx"]["decode_cmax"]["agg_tok_s"]
@@ -2787,16 +2801,19 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
 
     headline = "One unified C++/CUDA tree scaling 1×–4× Ada and Ampere GPUs with tiered KV persistence"
     subtitle = (
-        "Opt-in execution pipeline from zero-copy OpenAI gateway through dual-silicon Tensor Core prefill, "
-        "coalesced CUDA-graph decode, and tiered PLE & KV hierarchy."
+        "Opt-in Qwen4-35B-A3B (3B active, IQ3_XXS) pipeline: HTTP gateway, dual-silicon prefill, graph decode, and 3-tier cache."
     )
     footer = (
-        "Source: Strata-AGX unified Ada/Ampere C++/CUDA source tree (2026-12-22 verified 4× RTX 4090 and 2× RTX 3090 production receipts). "
-        "Every optimization is opt-in; STRATA_Q4_OPT=0 restores upstream defaults cleanly."
+        "Source: Strata-AGX unified Ada/Ampere source tree for Qwen4-35B-A3B (3B active, IQ3_XXS; 2026-12-22 verified 1×–4× RTX 4090 "
+        "& 1×–2× RTX 3090 receipts; full 1×–4× scaling in Fig 10). Terminal-Bench 2.0 prefix-cache hit rate measured over n=30 Docker tasks "
+        "(4× 4090). Every optimization is opt-in; STRATA_Q4_OPT=0 restores upstream defaults cleanly."
     )
 
     def chevron_right(x: float, y: float, col: str) -> str:
         return f'<polygon points="{x - 6:.2f},{y - 4.2:.2f} {x:.2f},{y:.2f} {x - 6:.2f},{y + 4.2:.2f}" fill="{col}" />'
+
+    def chevron_left(x: float, y: float, col: str) -> str:
+        return f'<polygon points="{x + 6:.2f},{y - 4.2:.2f} {x:.2f},{y:.2f} {x + 6:.2f},{y + 4.2:.2f}" fill="{col}" />'
 
     def chevron_up(x: float, y: float, col: str) -> str:
         return f'<polygon points="{x - 4.2:.2f},{y + 6:.2f} {x:.2f},{y:.2f} {x + 4.2:.2f},{y + 6:.2f}" fill="{col}" />'
@@ -2810,27 +2827,27 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
     top_y, top_h = 4.0, 176.0
     mid_y = top_y + top_h / 2.0
 
-    # Block 0: Gateway (x=0..228)
-    g_x, g_w = 0.0, 228.0
+    # Block 0: Gateway (x=0..232) — strictly HTTP, vision routing, and scoped topology capacities
+    g_x, g_w = 0.0, 232.0
     svg.append(f'<rect x="{g_x}" y="{top_y}" width="{g_w}" height="{top_h}" rx="3" fill="{p["surface"]}" stroke="{p["rule_strong"]}" stroke-width="1.2" data-box-id="blk_gw" />')
     svg.append(f'<rect x="{g_x}" y="{top_y}" width="3.5" height="{top_h}" rx="1.5" fill="{p["vanilla_neutral"]}" />')
-    svg.append(svg_text(g_x + 15, top_y + 22, "GATEWAY  —  API", fill=p["ink_primary"], size=13.0, weight=700, tracking="0.01em", inside="blk_gw"))
-    svg.append(svg_text(g_x + 15, top_y + 46, "Zero-copy HTTP + vision", fill=body_ink, size=12.8, weight=700, inside="blk_gw"))
-    svg.append(svg_text(g_x + 15, top_y + 69, "1×–4× consumer GPUs", fill=body_ink, size=12.6, family="IBM Plex Mono", inside="blk_gw"))
-    svg.append(svg_text(g_x + 15, top_y + 90, f"{ada_slots}×512K ({ada_pool_m:.1f}M ctx)", fill=body_ink, size=12.6, family="IBM Plex Mono", inside="blk_gw"))
-    svg.append(f'<line x1="{g_x + 15}" y1="{top_y + 104}" x2="{g_x + g_w - 15}" y2="{top_y + 104}" stroke="{p["grid"]}" stroke-width="1" />')
-    svg.append(svg_text(g_x + 15, top_y + 123, "Opt-in quality & speed", fill=p["ink_primary"], size=12.2, weight=700, inside="blk_gw"))
-    svg.append(svg_text(g_x + 15, top_y + 143, f"{hot_ple_gib} GiB hot VRAM BF16 PLE", fill=body_ink, size=12.4, inside="blk_gw"))
-    svg.append(svg_text(g_x + 15, top_y + 163, f"{lora_merged}/{lora_merged} static LoRA merge", fill=body_ink, size=12.4, inside="blk_gw"))
+    svg.append(svg_text(g_x + 15, top_y + 22, "GATEWAY  —  API", fill=p["ink_primary"], size=13.0, weight=700, tracking="0.01em", word_spacing="0.06em", inside="blk_gw"))
+    svg.append(svg_text(g_x + 15, top_y + 46, "Zero-copy HTTP + vision", fill=body_ink, size=12.6, weight=700, word_spacing="0.04em", inside="blk_gw"))
+    svg.append(svg_text(g_x + 15, top_y + 67, "OpenAI & tool recovery", fill=body_ink, size=12.2, word_spacing="0.04em", inside="blk_gw"))
+    svg.append(svg_text(g_x + 15, top_y + 88, "1×–4× consumer GPU rigs", fill=sub_ink, size=11.8, family="IBM Plex Mono", inside="blk_gw"))
+    svg.append(f'<line x1="{g_x + 15}" y1="{top_y + 103}" x2="{g_x + g_w - 15}" y2="{top_y + 103}" stroke="{p["grid"]}" stroke-width="1" />')
+    svg.append(svg_text(g_x + 15, top_y + 122, "Verified pool capacities", fill=p["ink_primary"], size=12.0, weight=700, word_spacing="0.04em", inside="blk_gw"))
+    svg.append(svg_text(g_x + 15, top_y + 143, f"4× 4090: {ada_slots}×512K ({ada_pool_m:.1f}M)", fill=p["strata_primary"], size=11.6, weight=700, family="IBM Plex Mono", inside="blk_gw"))
+    svg.append(svg_text(g_x + 15, top_y + 163, f"2× 3090: {amp_slots}×256K ({amp_pool_m:.1f}M)", fill=p["ampere_ochre"], size=11.6, weight=700, family="IBM Plex Mono", inside="blk_gw"))
 
     # Arrow Gateway -> Stage 1
-    s1_x, s1_w = 258.0, 412.0
+    s1_x, s1_w = 260.0, 412.0
     svg.append(f'<line x1="{g_x + g_w}" y1="{mid_y}" x2="{s1_x - 4}" y2="{mid_y}" stroke="{p["rule_strong"]}" stroke-width="1.6" />')
     svg.append(chevron_right(s1_x - 1, mid_y, body_ink))
 
-    # Block 1: Stage 1 Dual-Silicon Tensor Core Prefill (x=258..670)
+    # Block 1: Stage 1 Dual-Silicon Tensor Core Prefill (x=260..672)
     svg.append(f'<rect x="{s1_x}" y="{top_y}" width="{s1_w}" height="{top_h}" rx="3" fill="{p["surface"]}" stroke="{p["rule_strong"]}" stroke-width="1.2" data-box-id="blk_s1" />')
-    svg.append(svg_text(s1_x + 16, top_y + 22, "STAGE 1  —  DUAL-SILICON TENSOR CORE PREFILL", fill=p["ink_primary"], size=13.0, weight=700, tracking="0.01em", inside="blk_s1"))
+    svg.append(svg_text(s1_x + 16, top_y + 22, "STAGE 1  —  DUAL-SILICON TENSOR CORE PREFILL", fill=p["ink_primary"], size=13.0, weight=700, tracking="0.01em", word_spacing="0.06em", inside="blk_s1"))
 
     # Sub-track 1A: Ada sm_89
     t1a_y, t1_h = top_y + 35, 62.0
@@ -2841,12 +2858,13 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
             s1_x + 25,
             t1a_y + 22,
             [
-                ("Ada", {"size": 12.6, "weight": 700, "fill": p["strata_primary"]}),
-                ("sm_89", {"size": 12.6, "weight": 700, "fill": p["strata_primary"], "dx": "5"}),
-                ("·", {"size": 12.6, "weight": 700, "fill": p["strata_primary"], "dx": "4"}),
-                ("1×–4× 4090", {"size": 12.6, "weight": 700, "fill": p["strata_primary"], "dx": "4"}),
-                ("FP8 E4M3 DM16 + GDN", {"size": 12.2, "fill": body_ink, "dx": "14"}),
+                ("Ada", {"size": 12.2, "weight": 700, "fill": p["strata_primary"]}),
+                ("sm_89", {"size": 12.2, "weight": 700, "fill": p["strata_primary"], "dx": "5"}),
+                ("·", {"size": 12.2, "weight": 700, "fill": p["strata_primary"], "dx": "4"}),
+                ("1×–4× 4090", {"size": 12.0, "weight": 700, "fill": p["strata_primary"], "dx": "4"}),
+                ("FP8 E4M3 TC + Gated DeltaNet", {"size": 11.6, "fill": body_ink, "dx": "10"}),
             ],
+            word_spacing="0.04em",
             inside="blk_ada",
         )
     )
@@ -2855,8 +2873,8 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
             s1_x + 25,
             t1a_y + 46,
             [
-                (f"{ada_http_pk:.1f}K HTTP / {ada_eng_pk:.1f}K eng", {"family": "IBM Plex Mono", "size": 12.4, "weight": 700, "fill": p["strata_primary"]}),
-                ("(64K cold, 4× 4090)", {"family": "IBM Plex Mono", "size": 11.4, "fill": sub_ink, "dx": "10"}),
+                (f"{ada_http_pk:.1f}K HTTP / {ada_eng_pk:.1f}K eng", {"family": "IBM Plex Mono", "size": 12.2, "weight": 700, "fill": p["strata_primary"]}),
+                ("(64K cold, 4× 4090)", {"family": "IBM Plex Mono", "size": 11.2, "fill": sub_ink, "dx": "10"}),
             ],
             inside="blk_ada",
         )
@@ -2871,12 +2889,13 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
             s1_x + 25,
             t1b_y + 22,
             [
-                ("Ampere", {"size": 12.6, "weight": 700, "fill": p["ampere_ochre"]}),
-                ("sm_86", {"size": 12.6, "weight": 700, "fill": p["ampere_ochre"], "dx": "5"}),
-                ("·", {"size": 12.6, "weight": 700, "fill": p["ampere_ochre"], "dx": "4"}),
-                ("1×–2× 3090", {"size": 12.6, "weight": 700, "fill": p["ampere_ochre"], "dx": "4"}),
-                ("INT8 TC dense & MoE", {"size": 12.2, "fill": body_ink, "dx": "14"}),
+                ("Ampere", {"size": 12.2, "weight": 700, "fill": p["ampere_ochre"]}),
+                ("sm_86", {"size": 12.2, "weight": 700, "fill": p["ampere_ochre"], "dx": "5"}),
+                ("·", {"size": 12.2, "weight": 700, "fill": p["ampere_ochre"], "dx": "4"}),
+                ("1×–2× 3090", {"size": 12.0, "weight": 700, "fill": p["ampere_ochre"], "dx": "4"}),
+                ("INT8 Tensor Core dense & MoE", {"size": 11.6, "fill": body_ink, "dx": "10"}),
             ],
+            word_spacing="0.04em",
             inside="blk_amp",
         )
     )
@@ -2885,8 +2904,8 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
             s1_x + 25,
             t1b_y + 46,
             [
-                (f"{amp_http_pk:.1f}K wall / {amp_eng_pk:.1f}K eng", {"family": "IBM Plex Mono", "size": 12.4, "weight": 700, "fill": p["ampere_ochre"]}),
-                ("(64K cold, 2× 3090)", {"family": "IBM Plex Mono", "size": 11.4, "fill": sub_ink, "dx": "10"}),
+                (f"{amp_http_pk:.1f}K HTTP / {amp_eng_pk:.1f}K eng", {"family": "IBM Plex Mono", "size": 12.2, "weight": 700, "fill": p["ampere_ochre"]}),
+                ("(64K cold, 2× 3090)", {"family": "IBM Plex Mono", "size": 11.2, "fill": sub_ink, "dx": "10"}),
             ],
             inside="blk_amp",
         )
@@ -2900,11 +2919,11 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
     # Block 2: Stage 2 Wide Speculative Decode (x=700..1112)
     svg.append(f'<rect x="{s2_x}" y="{top_y}" width="{s2_w}" height="{top_h}" rx="3" fill="{p["surface"]}" stroke="{p["rule_strong"]}" stroke-width="1.2" data-box-id="blk_s2" />')
     svg.append(f'<rect x="{s2_x}" y="{top_y}" width="3.5" height="{top_h}" rx="1.5" fill="{p["strata_primary"]}" />')
-    svg.append(svg_text(s2_x + 16, top_y + 22, "STAGE 2  —  WIDE SPECULATIVE DECODE", fill=p["ink_primary"], size=13.0, weight=700, tracking="0.01em", inside="blk_s2"))
+    svg.append(svg_text(s2_x + 16, top_y + 22, "STAGE 2  —  WIDE SPECULATIVE DECODE", fill=p["ink_primary"], size=13.0, weight=700, tracking="0.01em", word_spacing="0.06em", inside="blk_s2"))
 
-    svg.append(svg_text(s2_x + 16, top_y + 47, "Fused IQ / K-scalar MoE + shared-KV batch prep", fill=body_ink, size=12.8, inside="blk_s2"))
-    svg.append(svg_text(s2_x + 16, top_y + 68, "Coalesced CUDA graphs & shared 4-bit MTP drafting", fill=body_ink, size=12.8, inside="blk_s2"))
-    svg.append(svg_text(s2_x + 16, top_y + 89, "72 MiB Ada L2 pinning  /  cp.async stage-8 (Ampere)", fill=body_ink, size=12.8, inside="blk_s2"))
+    svg.append(svg_text(s2_x + 16, top_y + 47, f"Fused IQ3/Q3_K MoE · {lora_merged}/{lora_merged} LoRA tensors fused (4× 4090)", fill=body_ink, size=12.2, word_spacing="0.03em", inside="blk_s2"))
+    svg.append(svg_text(s2_x + 16, top_y + 68, "Coalesced CUDA graphs & shared 4-bit MTP drafting", fill=body_ink, size=12.4, word_spacing="0.03em", inside="blk_s2"))
+    svg.append(svg_text(s2_x + 16, top_y + 89, "72 MiB Ada L2 pinning  /  8-stage cp.async (Ampere)", fill=body_ink, size=12.4, word_spacing="0.03em", inside="blk_s2"))
 
     svg.append(f'<line x1="{s2_x + 16}" y1="{top_y + 105}" x2="{s2_x + s2_w - 16}" y2="{top_y + 105}" stroke="{p["grid"]}" stroke-width="1" />')
     svg.append(
@@ -2912,8 +2931,8 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
             s2_x + 16,
             top_y + 130,
             [
-                (f"{fmt_int(ada_dec)} tok/s", {"family": "IBM Plex Mono", "size": 12.8, "weight": 700, "fill": p["strata_primary"]}),
-                (f"Ada {ada_slots}×512K ({ada_itl:.1f} ms ITL)", {"family": "IBM Plex Mono", "size": 11.6, "fill": body_ink, "dx": "10"}),
+                (f"{fmt_int(ada_dec)} tok/s", {"family": "IBM Plex Mono", "size": 12.4, "weight": 700, "fill": p["strata_primary"]}),
+                (f"4× 4090 · {ada_slots}×512K ({ada_itl:.1f} ms p95 ITL)", {"family": "IBM Plex Mono", "size": 11.2, "fill": body_ink, "dx": "8"}),
             ],
             inside="blk_s2",
         )
@@ -2923,68 +2942,72 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
             s2_x + 16,
             top_y + 155,
             [
-                (f"{amp_dec_e2e:.0f} / {amp_dec_win:.0f} tok/s", {"family": "IBM Plex Mono", "size": 12.8, "weight": 700, "fill": p["ampere_ochre"]}),
-                (f"Ampere {amp_slots}×256K (e2e/win)", {"family": "IBM Plex Mono", "size": 11.4, "fill": body_ink, "dx": "10"}),
+                (f"{amp_dec_e2e:.0f} tok/s", {"family": "IBM Plex Mono", "size": 12.4, "weight": 700, "fill": p["ampere_ochre"]}),
+                (f"2× 3090 · {amp_slots}×256K (HTTP; {amp_dec_win:.0f} dec-win)", {"family": "IBM Plex Mono", "size": 11.0, "fill": body_ink, "dx": "8"}),
             ],
             inside="blk_s2",
         )
     )
 
-    # ---- ORTHOGONAL BUS CONNECTORS TO STAGE 3 (y=180..216; generous 36px vertical breathing room) ----
-    s3_y, s3_h = 216.0, 112.0
+    # ---- BIDIRECTIONAL ORTHOGONAL BUS CONNECTORS TO STAGE 3 (y=180..216) ----
+    s3_y, s3_h = 216.0, 114.0
     gx_bus = g_x + g_w / 2.0
-    svg.append(f'<line x1="{gx_bus}" y1="{top_y + top_h}" x2="{gx_bus}" y2="{s3_y - 5}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
+    svg.append(f'<line x1="{gx_bus}" y1="{top_y + top_h + 5}" x2="{gx_bus}" y2="{s3_y - 5}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
+    svg.append(chevron_up(gx_bus, top_y + top_h + 1, body_ink))
     svg.append(chevron_down(gx_bus, s3_y - 1, body_ink))
 
     s1_bus = s1_x + s1_w / 2.0
     s2_bus = s2_x + s2_w / 2.0
     bus_mid_y = (top_y + top_h + s3_y) / 2.0
     bus_trunk_x = (s1_bus + s2_bus) / 2.0
-    svg.append(f'<line x1="{bus_trunk_x}" y1="{s3_y}" x2="{bus_trunk_x}" y2="{bus_mid_y}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
+    svg.append(f'<line x1="{bus_trunk_x}" y1="{s3_y - 5}" x2="{bus_trunk_x}" y2="{bus_mid_y}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
+    svg.append(chevron_down(bus_trunk_x, s3_y - 1, body_ink))
     svg.append(f'<line x1="{s1_bus}" y1="{bus_mid_y}" x2="{s2_bus}" y2="{bus_mid_y}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
     svg.append(f'<line x1="{s1_bus}" y1="{bus_mid_y}" x2="{s1_bus}" y2="{top_y + top_h + 6}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
     svg.append(f'<line x1="{s2_bus}" y1="{bus_mid_y}" x2="{s2_bus}" y2="{top_y + top_h + 6}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
-    svg.append(chevron_up(s1_bus, top_y + top_h + 2, body_ink))
-    svg.append(chevron_up(s2_bus, top_y + top_h + 2, body_ink))
+    svg.append(chevron_up(s1_bus, top_y + top_h + 1, body_ink))
+    svg.append(chevron_up(s2_bus, top_y + top_h + 1, body_ink))
 
     # ---- BOTTOM ROW: Stage 3 Merkle Prefix Cache & 3-Tier Memory Hierarchy ----
     svg.append(f'<rect x="0" y="{s3_y}" width="1112" height="{s3_h}" rx="3" fill="{p["surface"]}" stroke="{p["rule_strong"]}" stroke-width="1.2" data-box-id="blk_s3" />')
     svg.append(f'<rect x="0" y="{s3_y}" width="3.5" height="{s3_h}" rx="1.5" fill="{p["strata_cobalt"]}" />')
-    svg.append(svg_text(18, s3_y + 22, "STAGE 3  —  GDN-SAFE MERKLE PREFIX CACHE & 3-TIER MEMORY HIERARCHY", fill=p["ink_primary"], size=13.0, weight=700, tracking="0.01em", inside="blk_s3"))
+    svg.append(svg_text(18, s3_y + 22, "STAGE 3  —  MERKLE PREFIX CACHE & 3-TIER MEMORY HIERARCHY", fill=p["ink_primary"], size=13.0, weight=700, tracking="0.01em", word_spacing="0.06em", inside="blk_s3"))
 
-    tier_w = 342.0
-    tier_gap = 25.0
+    tier_w = 340.0
+    tier_gap = 28.0
     tier_y = s3_y + 34
-    tier_h = 68.0
+    tier_h = 69.0
     tiers = [
-        ("tier0", "Tier 0: Shared VRAM Pool", f"Paged QSA + {hot_ple_gib} GiB hot BF16 PLE", None, p["strata_primary"]),
-        ("tier1", "Tier 1: 2 MiB THP Host RAM", "Locked Q8_0 / BF16 PLE tables", "Zero cross-session cache leaks", p["strata_cobalt"]),
-        ("tier2", "Tier 2: O_DIRECT NVMe Store", "Incremental prefix persistence", "Async GDN state checkpoints", body_ink),
+        ("tier0", "Tier 0: Shared VRAM Pool", f"Paged Q4_0 KV + {hot_ple_gib} GiB hot PLE (4× 4090)", None, p["strata_primary"]),
+        ("tier1", "Tier 1: 2 MiB THP Host RAM", "Locked Q8_0 / BF16 PLE tables", "mlock'd prefix & PLE spillover", p["strata_cobalt"]),
+        ("tier2", "Tier 2: O_DIRECT NVMe Store", "Incremental prefix persistence", "Async Gated DeltaNet checkpoints", body_ink),
     ]
     for i, (tid, t_title, t_sub, t_metric, m_col) in enumerate(tiers):
         tx = 18.0 + i * (tier_w + tier_gap)
         svg.append(f'<rect x="{tx:.2f}" y="{tier_y:.2f}" width="{tier_w:.2f}" height="{tier_h:.2f}" rx="2" fill="{p["ground"]}" stroke="{p["grid"]}" stroke-width="1" data-box-id="{tid}" />')
-        svg.append(svg_text(tx + 12, tier_y + 19, t_title, fill=p["ink_primary"], size=13.0, weight=700, inside=tid))
-        svg.append(svg_text(tx + 12, tier_y + 39, t_sub, fill=sub_ink, size=12.4, inside=tid))
+        svg.append(svg_text(tx + 12, tier_y + 19, t_title, fill=p["ink_primary"], size=12.8, weight=700, word_spacing="0.06em", inside=tid))
+        svg.append(svg_text(tx + 12, tier_y + 39, t_sub, fill=sub_ink, size=12.0, word_spacing="0.03em", inside=tid))
         if i == 0:
             svg.append(
                 svg_mixed_text(
                     tx + 12,
-                    tier_y + 58,
+                    tier_y + 59,
                     [
-                        (f"{tb_lo:.1f}%–{tb_hi:.1f}% ", {"family": "IBM Plex Mono", "size": 12.0, "weight": 700, "fill": m_col}),
-                        ("Terminal-Bench 2.0 prefix cache hit", {"size": 11.6, "weight": 700, "fill": m_col}),
+                        (f"{tb_lo:.1f}%–{tb_hi:.1f}% ", {"family": "IBM Plex Mono", "size": 11.6, "weight": 700, "fill": m_col}),
+                        ("TB 2.0 prefix-cache hit (n=30)", {"size": 11.2, "weight": 700, "fill": m_col}),
                     ],
+                    word_spacing="0.03em",
                     inside=tid,
                 )
             )
         else:
-            svg.append(svg_text(tx + 12, tier_y + 58, t_metric, fill=m_col, size=12.2, weight=400, family="IBM Plex Mono", inside=tid))
+            svg.append(svg_text(tx + 12, tier_y + 59, t_metric, fill=m_col, size=11.8, weight=400, family="IBM Plex Mono", inside=tid))
         if i < 2:
             ax0 = tx + tier_w
             ax1 = ax0 + tier_gap
             ay = tier_y + tier_h / 2.0
-            svg.append(f'<line x1="{ax0:.2f}" y1="{ay:.2f}" x2="{ax1 - 4:.2f}" y2="{ay:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
+            svg.append(f'<line x1="{ax0 + 5:.2f}" y1="{ay:.2f}" x2="{ax1 - 5:.2f}" y2="{ay:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.5" />')
+            svg.append(chevron_left(ax0 + 1, ay, body_ink))
             svg.append(chevron_right(ax1 - 1, ay, body_ink))
 
     html_doc = build_plate_html(
@@ -3617,8 +3640,8 @@ def _fmt_ctx_tokens(tokens: int) -> str:
 
 def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, int, int, int]:
     p = PALETTES[theme]
-    W, H = 1200, 692
-    svg_h = 476
+    W, H = 1200, 712
+    svg_h = 478
 
     cs = data.get("community_scaling")
     if not isinstance(cs, dict) or not cs.get("topologies"):
@@ -3649,12 +3672,13 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         f"{fmt_int(max_agg)} tok/s and {_fmt_ctx_tokens(max_pool_tok)} context"
     )
     subtitle = (
-        "Matched Qwen4-35B-A3B (IQ3_XXS) cold prompt processing, solo vs. peak concurrent decode, "
-        "resident context capacity, and per-GPU efficiency versus Upstream Vanilla."
+        "Matched Qwen4-35B-A3B (3B active, IQ3_XXS): 64K cold HTTP prefill, solo vs. max-agent decode, context pool, and per-GPU efficiency."
     )
     footer = (
-        "Source: Verified consumer multi-GPU scaling suite (2026-12-22; HTTP end-to-end tok/s, 512-token decode, 0% prefix cache for cold prefill). "
-        "RTX 3090 workstation runs under its power-limited thermal budget; 4× RTX 4090 serves 24 × 512K slots with BF16 PLE, 4 GiB hot VRAM PLE, and static LoRA fusion."
+        "Source: Verified 1×–4× RTX 4090 & 1×–2× RTX 3090 scaling suite (2026-12-22; 64K cold HTTP prefill, 512-tok HTTP decode, BF16 PLE). "
+        "1×3090/1×4090 benchmarked at 2×128K (1×256K solo also verified; 1×4090 top rung 90K* in 131K ctx). "
+        "2×4090 verified 4×512K; 3×4090 verified 8×512K; 4×4090 (24×512K, 4 GiB hot PLE, static LoRA) & 2×3090 (12×256K) Vanilla refs from 2026-12-21 320K ceiling. "
+        "Panel D tok/J uses active NVML GPU power."
     )
 
     svg: list[str] = [
@@ -3707,7 +3731,7 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             xs[k] = x0 + 22.0 + idx * step
         return xs, None
 
-    # PANEL A (Top-Left, x=0..548): Cold Prompt Processing (K tok/s)
+    # PANEL A (Top-Left, x=0..548): Cold Prompt Processing (64K cold HTTP, K tok/s)
     ax0, ax1 = 48.0, 538.0
     ay0, ay1 = 48.0, 180.0
     pf_ymax = max(60.0, math.ceil((max_pf_k * 1.18) / 10.0) * 10.0)
@@ -3715,7 +3739,7 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     def asy(kval: float) -> float:
         return ay1 - (kval / pf_ymax) * (ay1 - ay0)
 
-    svg.append(svg_text(0, 15, "Cold prompt processing (K tok/s, 64K / 32K)", fill=p["ink_primary"], size=14.8, weight=700, tracking="-0.01em", role="panel-title"))
+    svg.append(svg_text(0, 15, "Cold prompt processing (64K HTTP, K tok/s)", fill=p["ink_primary"], size=14.6, weight=700, tracking="-0.01em", role="panel-title"))
     svg.append(
         svg_mixed_text(
             538,
@@ -3772,16 +3796,16 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             else:
                 svg.append(marker_circle(x, y, 4.8, col, p["ground"], 1.6))
             tag = f"{av:.1f}K" + ("*" if arung == "32K" else "")
-            svg.append(svg_text(x, y - 11, tag, fill=col, size=11.0, weight=700, family="IBM Plex Mono", anchor="middle"))
+            svg.append(svg_text(x, y - 12, tag, fill=col, size=10.8, weight=700, family="IBM Plex Mono", anchor="middle", halo_bg=p["ground"]))
         if van_pts:
             _, vx, vy, vv = van_pts[-1]
             if vy > ay1 - 24.0:
-                svg.append(svg_text(vx + 9.0, vy, f"{vv:.1f}K", fill=p["vanilla_neutral"], size=10.4, family="IBM Plex Mono", anchor="start", baseline="central"))
+                svg.append(svg_text(vx + 9.0, vy, f"{vv:.1f}K", fill=p["vanilla_neutral"], size=10.2, family="IBM Plex Mono", anchor="start", baseline="central", halo_bg=p["ground"]))
             else:
-                svg.append(svg_text(vx, vy + 16.0, f"{vv:.1f}K", fill=p["vanilla_neutral"], size=10.4, family="IBM Plex Mono", anchor="middle"))
+                svg.append(svg_text(vx, vy + 16.0, f"{vv:.1f}K", fill=p["vanilla_neutral"], size=10.2, family="IBM Plex Mono", anchor="middle", halo_bg=p["ground"]))
 
     for k in order:
-        svg.append(svg_text(a_xs[k], ay1 + 17, short_labels[k], fill=p["ink_primary"], size=11.4, weight=700, family="IBM Plex Mono", anchor="middle"))
+        svg.append(svg_text(a_xs[k], ay1 + 17, short_labels[k], fill=p["ink_primary"], size=11.2, weight=700, family="IBM Plex Mono", anchor="middle"))
     if amp_keys:
         svg.append(svg_text((a_xs[amp_keys[0]] + a_xs[amp_keys[-1]]) / 2.0, ay1 + 35, "Ampere (sm_86)", fill=p["ampere_ochre"], size=11.0, weight=700, anchor="middle"))
     if ada_keys:
@@ -3795,7 +3819,7 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     def bsy(val: float) -> float:
         return by1 - (val / dec_ymax) * (by1 - by0)
 
-    svg.append(svg_text(578, 15, "Decode throughput: solo vs. max agents (tok/s)", fill=p["ink_primary"], size=14.8, weight=700, tracking="-0.01em", role="panel-title"))
+    svg.append(svg_text(578, 15, "Decode throughput: solo vs. max agents (tok/s)", fill=p["ink_primary"], size=14.6, weight=700, tracking="-0.01em", role="panel-title"))
     svg.append(
         svg_mixed_text(
             1112,
@@ -3809,6 +3833,7 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                 ("Vanilla", {"size": 11.2, "fill": p["ink_muted"]}),
             ],
             anchor="end",
+            word_spacing="0.06em",
         )
     )
 
@@ -3839,7 +3864,7 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         van = t.get("vanilla")
         if isinstance(van, dict) and isinstance(van.get("decode_cmax"), dict) and van["decode_cmax"].get("agg_tok_s") is not None:
             v_cm = van["decode_cmax"]["agg_tok_s"]
-            svg.append(marker_circle(cx + 9.0, bsy(v_cm), 4.0, p["ground"], p["vanilla_neutral"], 1.7))
+            svg.append(marker_circle(cx + 10.0, bsy(v_cm), 4.0, p["ground"], p["vanilla_neutral"], 1.7))
 
         svg.append(marker_diamond(cx, y_c1, 4.0, p["strata_cobalt"], p["ground"], 1.2))
         if t["family"] == "ampere":
@@ -3848,12 +3873,12 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             svg.append(marker_circle(cx, y_cm, 5.0, col, p["ground"], 1.6))
 
         top_lbl = f"{fmt_int(cmax_v)}" if cmax_v >= 1000 else f"{cmax_v:.0f}"
-        svg.append(svg_text(cx, y_cm - 27, top_lbl, fill=col, size=11.2, weight=700, family="IBM Plex Mono", anchor="middle"))
+        svg.append(svg_text(cx, y_cm - 28, top_lbl, fill=col, size=11.0, weight=700, family="IBM Plex Mono", anchor="middle", halo_bg=p["ground"]))
         if cmax_n:
-            svg.append(svg_text(cx, y_cm - 10, f"c={cmax_n}", fill=p["ink_muted"], size=10.0, family="IBM Plex Mono", anchor="middle"))
+            svg.append(svg_text(cx, y_cm - 11, f"c={cmax_n}", fill=p["ink_muted"], size=10.0, family="IBM Plex Mono", anchor="middle", halo_bg=p["ground"]))
 
-        svg.append(svg_text(cx, by1 + 17, short_labels[k], fill=p["ink_primary"], size=11.4, weight=700, family="IBM Plex Mono", anchor="middle"))
-        svg.append(svg_text(cx, by1 + 35, f"c1:{c1_v:.0f}", fill=p["strata_cobalt"], size=10.4, family="IBM Plex Mono", anchor="middle"))
+        svg.append(svg_text(cx, by1 + 17, short_labels[k], fill=p["ink_primary"], size=11.2, weight=700, family="IBM Plex Mono", anchor="middle"))
+        svg.append(svg_text(cx, by1 + 35, f"c1:{c1_v:.0f}", fill=p["strata_cobalt"], size=10.2, family="IBM Plex Mono", anchor="middle"))
 
     svg.append(f'<line x1="0" y1="234" x2="1112" y2="234" stroke="{p["grid"]}" stroke-width="1.2" />')
 
@@ -3862,21 +3887,22 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     row_y0, row_step = 286.0, 26.5
     row_ybot = row_y0 + (len(bot_order) - 1) * row_step + 14.0
 
-    cx0, cx1 = 112.0, 408.0
+    cx0, cx1 = 112.0, 398.0
     cl_min, cl_max = math.log10(100_000.0), math.log10(20_000_000.0)
 
     def csx(tok: float) -> float:
         clamped = max(100_000.0, min(20_000_000.0, tok))
         return cx0 + (math.log10(clamped) - cl_min) / (cl_max - cl_min) * (cx1 - cx0)
 
-    svg.append(svg_text(0, 258, "Resident context pool (tokens, log10 rail)", fill=p["ink_primary"], size=14.6, weight=700, tracking="-0.01em", role="panel-title"))
-    svg.append(svg_text(548, 258, "○ Vanilla  →  ●/▲ Strata-AGX", fill=p["ink_muted"], size=11.0, anchor="end"))
+    svg.append(svg_text(0, 258, "Resident context pool (tokens, log10 scale)", fill=p["ink_primary"], size=14.4, weight=700, tracking="-0.01em", role="panel-title"))
+    svg.append(svg_text(548, 258, "○ Vanilla ceiling  →  ●/▲ AGX pool", fill=p["ink_muted"], size=10.6, anchor="end", word_spacing="0.04em"))
 
     for tv, tlbl in [(100_000, "100K"), (300_000, "300K"), (1_000_000, "1M"), (3_000_000, "3M"), (10_000_000, "10M")]:
         xx = csx(tv)
         svg.append(f'<line x1="{xx:.2f}" y1="{row_y0 - 11:.2f}" x2="{xx:.2f}" y2="{row_ybot:.2f}" stroke="{p["grid"]}" stroke-width="1.0" />')
         svg.append(svg_text(xx, row_ybot + 16, tlbl, fill=p["ink_muted"], size=11.0, family="IBM Plex Mono", anchor="middle"))
     svg.append(f'<line x1="{cx0:.2f}" y1="{row_ybot:.2f}" x2="{cx1:.2f}" y2="{row_ybot:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.3" />')
+    svg.append(svg_text((cx0 + cx1) / 2.0, row_ybot + 34, "Total resident KV slots × context (log10 tokens)", fill=p["ink_secondary"], size=11.2, anchor="middle"))
 
     for idx, k in enumerate(bot_order):
         cy = row_y0 + idx * row_step
@@ -3888,10 +3914,10 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         slots = cc.get("agx_slots")
         slot_ctx = cc.get("agx_max_ctx_per_slot")
 
-        svg.append(svg_text(cx0 - 10, cy, row_labels[k], fill=p["ink_primary"], size=11.4, weight=700, family="IBM Plex Mono", anchor="end", baseline="central"))
+        svg.append(svg_text(cx0 - 10, cy, row_labels[k], fill=p["ink_primary"], size=11.2, weight=700, family="IBM Plex Mono", anchor="end", baseline="central"))
         x_agx = csx(agx_pool)
         svg.append(f'<line x1="{cx0:.2f}" y1="{cy:.2f}" x2="{x_agx:.2f}" y2="{cy:.2f}" stroke="{p["grid"]}" stroke-width="1.4" />')
-        if van_pool and van_pool > 0:
+        if van_pool and van_pool > 0 and agx_pool > van_pool:
             x_van = csx(van_pool)
             svg.append(f'<line x1="{x_van:.2f}" y1="{cy:.2f}" x2="{x_agx:.2f}" y2="{cy:.2f}" stroke="{col}" stroke-width="2.6" />')
             svg.append(marker_circle(x_van, cy, 3.8, p["ground"], p["vanilla_neutral"], 1.7))
@@ -3906,17 +3932,19 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         detail = f"{_fmt_ctx_tokens(agx_pool)}"
         if slots and slot_ctx:
             detail += f" ({slots}×{_fmt_ctx_tokens(slot_ctx)})"
-        svg.append(svg_text(cx1 + 12, cy, detail, fill=col, size=11.0, weight=700, family="IBM Plex Mono", baseline="central"))
+        if van_pool and agx_pool > van_pool:
+            detail += f" vs {_fmt_ctx_tokens(van_pool)}"
+        svg.append(svg_text(cx1 + 10, cy, detail, fill=col, size=10.6, weight=700, family="IBM Plex Mono", baseline="central"))
 
-    # PANEL D (Bottom-Right, x=578..1112): Per-GPU Scaling & Energy (linear 0-origin)
-    dx0, dx1 = 686.0, 954.0
+    # PANEL D (Bottom-Right, x=578..1112): Per-GPU Scaling & GPU Energy (linear 0-origin)
+    dx0, dx1 = 682.0, 944.0
     pgpu_xmax = max(700.0, math.ceil((max_pgpu * 1.15) / 100.0) * 100.0)
 
     def dsx(val: float) -> float:
         return dx0 + (val / pgpu_xmax) * (dx1 - dx0)
 
-    svg.append(svg_text(578, 258, "Per-GPU throughput & wall efficiency (c=max)", fill=p["ink_primary"], size=14.6, weight=700, tracking="-0.01em", role="panel-title"))
-    svg.append(svg_text(1112, 258, "| Vanilla ref", fill=p["ink_muted"], size=11.0, anchor="end"))
+    svg.append(svg_text(578, 258, "Per-GPU decode & GPU energy (c=max)", fill=p["ink_primary"], size=14.4, weight=700, tracking="-0.01em", role="panel-title"))
+    svg.append(svg_text(1112, 258, "| Vanilla ref · NVML GPU tok/J", fill=p["ink_muted"], size=10.6, anchor="end"))
 
     pgpu_step = 200
     for xv in range(0, int(pgpu_xmax) + 1, pgpu_step):
@@ -3927,7 +3955,7 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         )
         svg.append(svg_text(xx, row_ybot + 16, str(xv), fill=p["ink_muted"], size=11.0, family="IBM Plex Mono", anchor="middle"))
     svg.append(f'<line x1="{dx0:.2f}" y1="{row_ybot:.2f}" x2="{dx1:.2f}" y2="{row_ybot:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.3" />')
-    svg.append(svg_text((dx0 + dx1) / 2.0, row_ybot + 34, "Aggregate decode tok/s per GPU (zero-origin)", fill=p["ink_secondary"], size=11.4, anchor="middle"))
+    svg.append(svg_text((dx0 + dx1) / 2.0, row_ybot + 34, "Aggregate decode tok/s per GPU (zero-origin)", fill=p["ink_secondary"], size=11.2, anchor="middle"))
 
     for idx, k in enumerate(bot_order):
         cy = row_y0 + idx * row_step
@@ -3935,9 +3963,10 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         col = p["ampere_ochre"] if t["family"] == "ampere" else p["strata_primary"]
         cm = t["agx"]["decode_cmax"]
         pgpu = cm["tok_s_per_gpu"]
-        tok_j = cm.get("tok_per_joule")
+        tok_j_gpu = cm.get("tok_per_j_gpu")
+        cmax_n = cm.get("concurrency")
 
-        svg.append(svg_text(dx0 - 10, cy, short_labels[k], fill=p["ink_primary"], size=11.4, weight=700, family="IBM Plex Mono", anchor="end", baseline="central"))
+        svg.append(svg_text(dx0 - 10, cy, short_labels[k], fill=p["ink_primary"], size=11.2, weight=700, family="IBM Plex Mono", anchor="end", baseline="central"))
         bar_w = max(2.0, dsx(pgpu) - dx0)
         svg.append(f'<rect x="{dx0:.2f}" y="{cy - 6.0:.2f}" width="{bar_w:.2f}" height="12.0" rx="1.6" fill="{col}" fill-opacity="0.88" />')
 
@@ -3947,10 +3976,11 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             xv = dsx(v_pgpu)
             svg.append(f'<line x1="{xv:.2f}" y1="{cy - 8.0:.2f}" x2="{xv:.2f}" y2="{cy + 8.0:.2f}" stroke="{p["ink_primary"]}" stroke-width="2.0" />')
 
-        readout = f"{pgpu:.0f} /GPU"
-        if tok_j is not None:
-            readout += f" · {tok_j:.2f} tok/J"
-        svg.append(svg_text(dx1 + 10, cy, readout, fill=col, size=11.0, weight=700, family="IBM Plex Mono", baseline="central"))
+        if tok_j_gpu is not None:
+            readout = f"{pgpu:.0f} /GPU · {tok_j_gpu:.2f} tok/J"
+        else:
+            readout = f"{pgpu:.0f} /GPU (c={cmax_n})"
+        svg.append(svg_text(dx1 + 10, cy, readout, fill=col, size=10.6, weight=700, family="IBM Plex Mono", baseline="central"))
 
     html_doc = build_plate_html(
         font_css=font_css,
@@ -3967,18 +3997,20 @@ def render_fig10(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
 
 
 # ---------------------------------------------------------------------------
-# FIGURE 11: Tokens-to-Answer & Quality-Throughput Pareto (1200 x 676)
+# FIGURE 11: Tokens-to-Answer & Quality-Throughput Pareto (1200 x 752)
 # ---------------------------------------------------------------------------
 def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, int, int, int]:
     p = PALETTES[theme]
-    W, H = 1200, 708
-    svg_h = 490
+    W, H = 1200, 756
+    svg_h = 532
 
     te = data["token_eff"]["arms"]
     f26 = data["frontier_2026"]
     by_id = {m["id"]: m for m in f26["models"]}
-    ada_c24 = data["prod_verified"]["topologies"]["4x4090"]["agx"]["decode_cmax"]["agg_tok_s"]
-    ada_c1 = data["dual_rig"]["rigs"]["ada"]["phase1"]["A-I1"]["b2_decode_512"]["c=1"]["agg_tok_s"]
+    # Matched single-config 2026-12-22 4x4090 prod build (BF16 PLE + 4 GiB hot VRAM + 310/310 Static LoRA)
+    ada_prod = data["prod_verified"]["topologies"]["4x4090"]["agx"]
+    ada_c1 = ada_prod["decode_c1"]["agg_tok_s"]
+    ada_c24 = ada_prod["decode_cmax"]["agg_tok_s"]
 
     core6 = [
         "gpqa_diamond_avg3",
@@ -4014,6 +4046,7 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             "sol_reas_per_sol": sol_reas / n_sol,
             "sol_ans_per_sol": sol_ans / n_sol,
             "fail_per_sol": fail_tot / n_sol,
+            "fail_pct": (fail_tot / tot_out) * 100.0,
             "think_pct": (tot_reas / tot_out) * 100.0,
         }
 
@@ -4042,30 +4075,33 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     c6 = {aid: _summarize_core6(aid) for aid in ("A-I1", "A-I4", "A-Q1", "A-V1", "A-V2")}
     bf = {aid: _summarize_bfcl(aid) for aid in ("A-I4", "A-I1", "A-V1")}
 
-    bfcl_cut_pct = (1.0 - bf["A-I4"]["eff_tok"] / bf["A-V1"]["eff_tok"]) * 100.0
+    bfcl_cut_van = (1.0 - bf["A-I4"]["eff_tok"] / bf["A-V1"]["eff_tok"]) * 100.0
+    bfcl_cut_agx = (1.0 - bf["A-I4"]["eff_tok"] / bf["A-I1"]["eff_tok"]) * 100.0
     lat_speedup = c6["A-V1"]["macro_wall"] / c6["A-I1"]["macro_wall"]
 
     headline = (
-        f"Strata-AGX cuts time-to-answer {lat_speedup:.1f}× without token bloat; "
-        f"LoRA reduces tool-calling tokens by {bfcl_cut_pct:.0f}%"
+        f"Strata-AGX cuts time-to-answer up to {lat_speedup:.1f}×; "
+        f"BF16 + LoRA trims tool-calling tokens {bfcl_cut_van:.0f}–{bfcl_cut_agx:.0f}%"
     )
     subtitle = (
-        "Left: local Qwen4-35B quality vs. solve latency and effective tokens per solved problem "
-        "(n=2,666 Core-6 and n=5,051 BFCL). Right: Dec 2026 open peers on Artificial Analysis v5.1."
+        "Left: local Qwen4-35B-A3B Core-6 accuracy, latency & effective tokens/solve (n=2,666 Core-6, n=5,051 BFCL). "
+        "Right: Dec 2026 open peers (AA v5.1)."
     )
     footer = (
-        "Source: Verified 4× RTX 4090 per-case traces (2026-12-21; Core-6 = GPQA, AIME 2025, HMMT, LiveCodeBench, HumanEval+, MMLU-Pro; 72,508 tuples) "
-        "& Artificial Analysis v5.1 (2026-12-21). Effective tokens/solve = total output tokens ÷ solved count (includes failures). Local Inspect-AI and AA v5.1 use separate harnesses."
+        f"Source: 4× RTX 4090 traces (2026-12-21; 28,483 plotted cases across Core-6 & BFCL; 45,725 total 4× 4090 tuples), "
+        f"2026-12-22 4× 4090 prod receipt ({ada_c1:.0f} c=1 / {fmt_int(ada_c24)} c=24 tok/s, BF16 PLE + 310/310 static LoRA), "
+        f"& Artificial Analysis v5.1 (2026-12-21). Pooled effective tokens/solve = total output tokens ÷ solved count (incl. failures; "
+        f"*total <think> share includes 86%–89% <think> inside failures). Local Inspect-AI and AA v5.1 use separate harnesses."
     )
 
     svg: list[str] = []
     open_col = "#A2B0C0" if theme == "dark" else p["vanilla_neutral"]
 
-    # LEFT PANEL TOP (x=0..608, y=0..236): Local Quality vs. Solve Latency
-    lx0, lx1 = 52.0, 594.0
-    ly0, ly1 = 46.0, 192.0
+    # LEFT PANEL TOP (x=0..612, y=0..226): Local Quality vs. Solved Latency
+    lx0, lx1 = 52.0, 598.0
+    ly0, ly1 = 44.0, 184.0
     x_min, x_max = 6.0, 18.0
-    y_min, y_max = 67.5, 73.2
+    y_min, y_max = 67.5, 73.6
 
     def lsx(sec: float) -> float:
         return lx0 + (sec - x_min) / (x_max - x_min) * (lx1 - lx0)
@@ -4073,147 +4109,196 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     def lsy(acc: float) -> float:
         return ly1 - (acc - y_min) / (y_max - y_min) * (ly1 - ly0)
 
-    svg.append(svg_text(0, 14, "Local arms: Core-6 accuracy vs. solve latency", fill=p["ink_primary"], size=14.8, weight=700, tracking="-0.01em", role="panel-title"))
-    svg.append(svg_text(0, 32, "67.5–73% zoomed scale · position encodes accuracy", fill=p["ink_muted"], size=11.0, italic=True))
-    svg.append(svg_text(lx1, 32, "◄ Faster answer · Higher accuracy ▲", fill=p["strata_primary"], size=11.0, weight=700, anchor="end"))
+    svg.append(svg_text(0, 14, "Local arms: Core-6 accuracy vs. solved latency", fill=p["ink_primary"], size=14.6, weight=700, tracking="-0.01em", role="panel-title"))
+    svg.append(svg_text(0, 31, "67.5–73.6% zoomed scale · position encodes accuracy", fill=p["ink_muted"], size=10.8))
+    svg.append(svg_text(lx1, 31, "◄ Faster answer · Higher accuracy ▲", fill=p["strata_primary"], size=10.8, weight=700, anchor="end"))
 
     for yv in [68, 69, 70, 71, 72, 73]:
         yy = lsy(yv)
         svg.append(f'<line x1="{lx0:.2f}" y1="{yy:.2f}" x2="{lx1:.2f}" y2="{yy:.2f}" stroke="{p["grid"]}" stroke-width="1.0" />')
-        svg.append(svg_text(lx0 - 9, yy, f"{yv}%", fill=p["ink_muted"], size=11.0, family="IBM Plex Mono", anchor="end", baseline="central"))
+        svg.append(svg_text(lx0 - 9, yy, f"{yv}%", fill=p["ink_muted"], size=10.8, family="IBM Plex Mono", anchor="end", baseline="central"))
     svg.append(f'<line x1="{lx0:.2f}" y1="{ly1:.2f}" x2="{lx1:.2f}" y2="{ly1:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.3" />')
 
     for xv in [6, 8, 10, 12, 14, 16, 18]:
         xx = lsx(xv)
         svg.append(f'<line x1="{xx:.2f}" y1="{ly1:.2f}" x2="{xx:.2f}" y2="{ly1 + 5:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.2" />')
-        svg.append(svg_text(xx, ly1 + 17, f"{xv}s", fill=p["ink_muted"], size=11.0, family="IBM Plex Mono", anchor="middle"))
-    svg.append(svg_text((lx0 + lx1) / 2.0, ly1 + 35, "Macro median wall time per solved problem (s)", fill=p["ink_secondary"], size=11.8, anchor="middle"))
+        svg.append(svg_text(xx, ly1 + 16, f"{xv}s", fill=p["ink_muted"], size=10.8, family="IBM Plex Mono", anchor="middle"))
+    svg.append(svg_text((lx0 + lx1) / 2.0, ly1 + 33, "Macro median solved latency (s, solved cases)", fill=p["ink_secondary"], size=11.4, anchor="middle"))
 
     pf_pts = [(lsx(c6[k]["macro_wall"]), lsy(c6[k]["macro_acc"])) for k in ("A-I1", "A-I4")]
     svg.append(
         f'<polyline points="{" ".join(f"{x:.2f},{y:.2f}" for x, y in pf_pts)}" '
-        f'fill="none" stroke="{p["strata_cobalt"]}" stroke-opacity="0.60" stroke-width="1.6" stroke-dasharray="4 3" data-role="frontier" />'
+        f'fill="none" stroke="{p["strata_cobalt"]}" stroke-opacity="0.62" stroke-width="1.6" stroke-dasharray="4 3" data-role="frontier" />'
+    )
+    svg.append(
+        svg_text(
+            pf_pts[0][0] - 12.0,
+            pf_pts[0][1] - 6.0,
+            "Local Pareto",
+            fill=p["strata_cobalt"],
+            size=9.8,
+            weight=700,
+            anchor="end",
+            halo_bg=p["ground"],
+        )
     )
 
     arm_plot_specs = [
-        ("A-I1", "IQ3_XXS", p["strata_primary"], "circle", 12, 12, "start", True),
+        ("A-I1", "IQ3_XXS", p["strata_primary"], "circle", 12, 16, "start", True),
         ("A-I4", "IQ3 + BF16 + LoRA", p["strata_cobalt"], "diamond", -12, -24, "end", True),
-        ("A-Q1", "Q3_K_XXS", p["strata_cobalt"], "square", 12, -4, "start", True),
-        ("A-V2", "Vanilla Q3_K", p["vanilla_neutral"], "hollow", -10, 22, "end", False),
-        ("A-V1", "Vanilla IQ3", p["vanilla_neutral"], "hollow", 10, -10, "start", False),
+        ("A-Q1", "Q3_K_XXS", p["strata_cobalt"], "square", 12, -1, "start", True),
+        ("A-V2", "Vanilla Q3_K", p["vanilla_neutral"], "hollow", -16, 20, "start", False),
+        ("A-V1", "Vanilla IQ3", p["vanilla_neutral"], "hollow", 116, -32, "end", False),
     ]
+    # Subtle leader line connecting A-V1 dot to its upper-right label so A-V1 vs A-V2 dots are unmistakable
+    v1_cx, v1_cy = lsx(c6["A-V1"]["macro_wall"]), lsy(c6["A-V1"]["macro_acc"])
+    svg.append(
+        f'<line x1="{v1_cx + 3.5:.2f}" y1="{v1_cy - 4.5:.2f}" x2="{v1_cx + 22.0:.2f}" y2="{v1_cy - 13.0:.2f}" '
+        f'stroke="{p["vanilla_neutral"]}" stroke-opacity="0.65" stroke-width="1.1" />'
+    )
     for aid, lbl, col, shp, dx, dy, anc, bold in arm_plot_specs:
         d = c6[aid]
         cx, cy = lsx(d["macro_wall"]), lsy(d["macro_acc"])
         if shp == "circle":
-            svg.append(marker_circle(cx, cy, 5.6, col, p["ground"], 1.7))
+            svg.append(marker_circle(cx, cy, 5.4, col, p["ground"], 1.7))
         elif shp == "diamond":
-            svg.append(marker_diamond(cx, cy, 6.2, col, p["ground"], 1.6))
+            svg.append(marker_diamond(cx, cy, 6.0, col, p["ground"], 1.6))
         elif shp == "square":
-            svg.append(marker_square(cx, cy, 9.0, col, p["ground"], 1.5))
+            svg.append(marker_square(cx, cy, 8.8, col, p["ground"], 1.5))
         else:
-            svg.append(marker_circle(cx, cy, 4.6, p["ground"], col, 1.9))
-        svg.append(svg_text(cx + dx, cy + dy, lbl, fill=col, size=11.4, weight=700 if bold else 400, anchor=anc))
-        sub_txt = (
-            f"{d['macro_acc']:.1f}% · {fmt_int(d['eff_tok'])} tok · {d['macro_wall']:.1f}s"
-            if bold
-            else f"{d['macro_acc']:.1f}% · {d['macro_wall']:.1f}s"
-        )
-        svg.append(svg_text(cx + dx, cy + dy + 18, sub_txt, fill=p["ink_secondary"] if bold else p["ink_muted"], size=10.3, family="IBM Plex Mono", anchor=anc))
+            svg.append(marker_circle(cx, cy, 4.5, p["ground"], col, 1.9))
+        svg.append(svg_text(cx + dx, cy + dy, lbl, fill=col, size=11.0, weight=700 if bold else 400, anchor=anc, halo_bg=p["ground"]))
+        sub_txt = f"{d['macro_acc']:.2f}% · {fmt_int(d['eff_tok'])} tok · {d['macro_wall']:.1f}s"
+        svg.append(svg_text(cx + dx, cy + dy + 16, sub_txt, fill=p["ink_secondary"] if bold else p["ink_muted"], size=9.8, family="IBM Plex Mono", anchor=anc, halo_bg=p["ground"]))
 
-    # LEFT PANEL BOTTOM (x=0..608, y=248..486): Stacked Token Budget per Solve
-    svg.append(f'<line x1="0" y1="244" x2="608" y2="244" stroke="{p["grid"]}" stroke-width="1.1" />')
-    svg.append(svg_text(0, 263, "Output tokens spent per solved problem (zero-origin)", fill=p["ink_primary"], size=14.4, weight=700, tracking="-0.01em", role="panel-title"))
+    # LEFT PANEL BOTTOM (x=0..612, y=230..530): Stacked Token Budget with TWO Independent Zero-Origin X-Axes
+    svg.append(f'<line x1="0" y1="229" x2="612" y2="229" stroke="{p["grid"]}" stroke-width="1.1" />')
+    svg.append(svg_text(0, 248, "Pooled effective tokens / solve (incl. failures)", fill=p["ink_primary"], size=14.2, weight=700, tracking="-0.01em", role="panel-title"))
+    svg.append(svg_text(612, 248, "Independent zero-origin scales", fill=p["ink_muted"], size=10.4, anchor="end"))
     svg.append(
         svg_mixed_text(
             0,
-            281,
+            266,
             [
-                ("■ ", {"size": 11.0, "fill": p["strata_primary"]}),
-                ("Solved <think>   ", {"size": 11.0, "fill": p["ink_secondary"]}),
-                ("■ ", {"size": 11.0, "fill": p["strata_cobalt"]}),
-                ("Solved answer   ", {"size": 11.0, "fill": p["ink_secondary"]}),
-                ("■ ", {"size": 11.0, "fill": p["signal_vermilion"]}),
-                ("Wasted on failures", {"size": 11.0, "fill": p["ink_secondary"]}),
+                ("■ ", {"size": 10.8, "fill": p["strata_primary"]}),
+                ("Solved <think>   ", {"size": 10.8, "fill": p["ink_secondary"]}),
+                ("■ ", {"size": 10.8, "fill": p["strata_cobalt"]}),
+                ("Solved answer   ", {"size": 10.8, "fill": p["ink_secondary"]}),
+                ("■ ", {"size": 10.8, "fill": p["signal_vermilion"]}),
+                ("Wasted on failures   ", {"size": 10.8, "fill": p["ink_secondary"]}),
+                ("(muted = Vanilla)", {"size": 10.4, "fill": p["ink_muted"]}),
             ],
         )
     )
 
-    bx0, bx1 = 122.0, 444.0
-    svg.append(svg_text(0, 300, "CORE-6 REASONING & CODING (n=2,666)", fill=p["ink_muted"], size=10.2, weight=700, tracking="0.04em"))
-    svg.append(f'<line x1="{bx0:.2f}" y1="308" x2="{bx0:.2f}" y2="391" stroke="{p["rule_strong"]}" stroke-width="1.2" />')
+    bx0, bx1 = 132.0, 408.0
+    bar_h = 9.5
+
+    # Sub-chart 1: CORE-6 (0..3,500 independent zero-origin axis)
+    c6_xmax = 3500.0
+    svg.append(svg_text(0, 286, "CORE-6 REASONING & CODING (n=2,666 · 0–3.5K token scale)", fill=p["ink_muted"], size=10.0, weight=700, tracking="0.03em"))
+    c6_y0, c6_step = 301.0, 18.0
     c6_bar_rows = [
         ("A-I1", "IQ3_XXS"),
-        ("A-I4", "IQ3+BF16+LoRA"),
+        ("A-I4", "IQ3 + BF16 + LoRA"),
         ("A-Q1", "Q3_K_XXS"),
         ("A-V1", "Vanilla IQ3"),
+        ("A-V2", "Vanilla Q3_K"),
     ]
-    c6_xmax = 3600.0
-    bar_h = 11.0
+    c6_axis_y = c6_y0 + (len(c6_bar_rows) - 1) * c6_step + 11.0
+    for tv, tlbl in [(0, "0"), (1000, "1K"), (2000, "2K"), (3000, "3K")]:
+        xx = bx0 + (tv / c6_xmax) * (bx1 - bx0)
+        svg.append(f'<line x1="{xx:.2f}" y1="{c6_y0 - 8:.2f}" x2="{xx:.2f}" y2="{c6_axis_y:.2f}" stroke="{p["rule_strong"] if tv == 0 else p["grid"]}" stroke-width="{1.2 if tv == 0 else 0.9}" />')
+        svg.append(svg_text(xx, c6_axis_y + 13, tlbl, fill=p["ink_muted"], size=9.8, family="IBM Plex Mono", anchor="middle"))
+    svg.append(f'<line x1="{bx0:.2f}" y1="{c6_axis_y:.2f}" x2="{bx1:.2f}" y2="{c6_axis_y:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.2" />')
+
     for idx, (aid, lbl) in enumerate(c6_bar_rows):
-        cy = 318.0 + idx * 21.0
+        cy = c6_y0 + idx * c6_step
         d = c6[aid]
         is_van = aid.startswith("A-V")
-        c_think = p["vanilla_neutral"] if is_van else p["strata_primary"]
+        op = "0.52" if is_van else "0.90"
         w_tr = (d["sol_reas_per_sol"] / c6_xmax) * (bx1 - bx0)
         w_an = (d["sol_ans_per_sol"] / c6_xmax) * (bx1 - bx0)
         w_fl = (d["fail_per_sol"] / c6_xmax) * (bx1 - bx0)
-        svg.append(svg_text(bx0 - 10, cy, lbl, fill=p["ink_muted"] if is_van else p["ink_primary"], size=11.0, weight=400 if is_van else 700, anchor="end", baseline="central"))
-        svg.append(f'<rect x="{bx0:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_tr:.2f}" height="{bar_h:.2f}" fill="{c_think}" fill-opacity="0.90" />')
-        svg.append(f'<rect x="{bx0 + w_tr:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_an:.2f}" height="{bar_h:.2f}" fill="{p["strata_cobalt"]}" fill-opacity="0.88" />')
-        svg.append(f'<rect x="{bx0 + w_tr + w_an:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_fl:.2f}" height="{bar_h:.2f}" fill="{p["signal_vermilion"]}" fill-opacity="0.85" />')
+        svg.append(svg_text(bx0 - 9, cy, lbl, fill=p["ink_muted"] if is_van else p["ink_primary"], size=10.6, weight=400 if is_van else 700, anchor="end", baseline="central"))
+        svg.append(f'<rect x="{bx0:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_tr:.2f}" height="{bar_h:.2f}" fill="{p["strata_primary"]}" fill-opacity="{op}" />')
+        svg.append(f'<rect x="{bx0 + w_tr:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_an:.2f}" height="{bar_h:.2f}" fill="{p["strata_cobalt"]}" fill-opacity="{op}" />')
+        svg.append(f'<rect x="{bx0 + w_tr + w_an:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_fl:.2f}" height="{bar_h:.2f}" fill="{p["signal_vermilion"]}" fill-opacity="{op}" />')
         svg.append(
             svg_text(
-                bx1 + 10,
+                bx1 + 9,
                 cy,
-                f"{fmt_int(d['eff_tok'])} ({d['think_pct']:.0f}% think)",
+                f"{fmt_int(d['eff_tok'])} ({d['fail_pct']:.0f}% fail; {d['think_pct']:.0f}% think*)",
                 fill=p["ink_muted"] if is_van else p["ink_secondary"],
-                size=10.6,
+                size=9.8,
                 weight=700 if aid == "A-I1" else 400,
                 family="IBM Plex Mono",
                 baseline="central",
             )
         )
 
-    svg.append(svg_text(0, 405, f"BFCL TOOL-CALLING (n=5,051) — LoRA cuts burn −{bfcl_cut_pct:.1f}%", fill=p["strata_primary"], size=10.2, weight=700, tracking="0.04em"))
-    svg.append(f'<line x1="{bx0:.2f}" y1="413" x2="{bx0:.2f}" y2="475" stroke="{p["rule_strong"]}" stroke-width="1.2" />')
+    # Explicit scale-change divider between CORE-6 (0–3.5K) and BFCL (0–500)
+    div_y = c6_axis_y + 24.0
+    svg.append(f'<line x1="0" y1="{div_y:.2f}" x2="612" y2="{div_y:.2f}" stroke="{p["grid"]}" stroke-width="1.0" stroke-dasharray="4 3" data-role="ref-line" />')
+
+    # Sub-chart 2: BFCL (0..500 independent zero-origin axis)
+    bf_xmax = 500.0
+    bf_hdr_y = div_y + 16.0
+    svg.append(
+        svg_text(
+            0,
+            bf_hdr_y,
+            f"BFCL TOOL-CALLING (n=5,051 · 0–500 token scale) — LoRA −{bfcl_cut_van:.1f}% vs. Vanilla",
+            fill=p["strata_primary"],
+            size=10.0,
+            weight=700,
+            tracking="0.03em",
+        )
+    )
+    bf_y0, bf_step = bf_hdr_y + 16.0, 18.0
     bf_bar_rows = [
-        ("A-I4", "IQ3+BF16+LoRA"),
+        ("A-I4", "IQ3 + BF16 + LoRA"),
         ("A-I1", "IQ3_XXS"),
         ("A-V1", "Vanilla IQ3"),
     ]
-    bf_xmax = 500.0
+    bf_axis_y = bf_y0 + (len(bf_bar_rows) - 1) * bf_step + 11.0
+    for tv in [0, 100, 200, 300, 400, 500]:
+        xx = bx0 + (tv / bf_xmax) * (bx1 - bx0)
+        svg.append(f'<line x1="{xx:.2f}" y1="{bf_y0 - 8:.2f}" x2="{xx:.2f}" y2="{bf_axis_y:.2f}" stroke="{p["rule_strong"] if tv == 0 else p["grid"]}" stroke-width="{1.2 if tv == 0 else 0.9}" />')
+        svg.append(svg_text(xx, bf_axis_y + 13, str(tv), fill=p["ink_muted"], size=9.8, family="IBM Plex Mono", anchor="middle"))
+    svg.append(f'<line x1="{bx0:.2f}" y1="{bf_axis_y:.2f}" x2="{bx1:.2f}" y2="{bf_axis_y:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.2" />')
+
     for idx, (aid, lbl) in enumerate(bf_bar_rows):
-        cy = 423.0 + idx * 21.0
+        cy = bf_y0 + idx * bf_step
         d = bf[aid]
         is_van = aid.startswith("A-V")
         is_hero = aid == "A-I4"
-        c_think = p["vanilla_neutral"] if is_van else p["strata_primary"]
+        op = "0.52" if is_van else "0.90"
         w_tr = (d["sol_reas_per_sol"] / bf_xmax) * (bx1 - bx0)
         w_an = (d["sol_ans_per_sol"] / bf_xmax) * (bx1 - bx0)
         w_fl = (d["fail_per_sol"] / bf_xmax) * (bx1 - bx0)
-        svg.append(svg_text(bx0 - 10, cy, lbl, fill=p["strata_primary"] if is_hero else (p["ink_muted"] if is_van else p["ink_primary"]), size=11.0, weight=700 if not is_van else 400, anchor="end", baseline="central"))
-        svg.append(f'<rect x="{bx0:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_tr:.2f}" height="{bar_h:.2f}" fill="{c_think}" fill-opacity="0.90" />')
-        svg.append(f'<rect x="{bx0 + w_tr:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_an:.2f}" height="{bar_h:.2f}" fill="{p["strata_cobalt"]}" fill-opacity="0.88" />')
-        svg.append(f'<rect x="{bx0 + w_tr + w_an:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_fl:.2f}" height="{bar_h:.2f}" fill="{p["signal_vermilion"]}" fill-opacity="0.85" />')
+        svg.append(svg_text(bx0 - 9, cy, lbl, fill=p["strata_primary"] if is_hero else (p["ink_muted"] if is_van else p["ink_primary"]), size=10.6, weight=700 if not is_van else 400, anchor="end", baseline="central"))
+        svg.append(f'<rect x="{bx0:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_tr:.2f}" height="{bar_h:.2f}" fill="{p["strata_primary"]}" fill-opacity="{op}" />')
+        svg.append(f'<rect x="{bx0 + w_tr:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_an:.2f}" height="{bar_h:.2f}" fill="{p["strata_cobalt"]}" fill-opacity="{op}" />')
+        svg.append(f'<rect x="{bx0 + w_tr + w_an:.2f}" y="{cy - bar_h / 2:.2f}" width="{w_fl:.2f}" height="{bar_h:.2f}" fill="{p["signal_vermilion"]}" fill-opacity="{op}" />')
         svg.append(
             svg_text(
-                bx1 + 10,
+                bx1 + 9,
                 cy,
-                f"{d['eff_tok']:.0f} tok · {d['acc']:.1f}%",
+                f"{d['eff_tok']:.0f} tok · {d['acc']:.1f}% acc",
                 fill=p["strata_primary"] if is_hero else (p["ink_muted"] if is_van else p["ink_secondary"]),
-                size=10.6,
+                size=10.2,
                 weight=700 if is_hero else 400,
                 family="IBM Plex Mono",
                 baseline="central",
             )
         )
 
-    svg.append(f'<line x1="624" y1="6" x2="624" y2="478" stroke="{p["grid"]}" stroke-width="1.2" />')
+    svg.append(f'<line x1="628" y1="6" x2="628" y2="520" stroke="{p["grid"]}" stroke-width="1.2" />')
 
-    # RIGHT PANEL (x=642..1112, y=0..486): Grounded Dec 2026 Peers (AA v5.1)
-    rx0, rx1 = 688.0, 1096.0
-    ry0, ry1 = 56.0, 368.0
+    # RIGHT PANEL (x=644..1112, y=0..526): Grounded Dec 2026 Peers (AA v5.1, TRUE 0M X-origin!)
+    rx0, rx1 = 696.0, 1098.0
+    ry0, ry1 = 56.0, 412.0
 
     peer_records = []
     for m in f26["models"]:
@@ -4225,8 +4310,8 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     max_tok_m = max(m["benchmarks"]["aa_output_tokens_m"] for m in peer_records)
     ry_min = 8.0
     ry_max = max(38.0, math.ceil((max_aa + 4.0) / 5.0) * 5.0)
-    rx_min = 60.0
-    rx_max = max(235.0, math.ceil((max_tok_m + 20.0) / 20.0) * 20.0)
+    rx_min = 0.0
+    rx_max = max(240.0, math.ceil((max_tok_m + 20.0) / 20.0) * 20.0)
 
     def rsx(tok_m: float) -> float:
         return rx0 + (tok_m - rx_min) / (rx_max - rx_min) * (rx1 - rx0)
@@ -4234,24 +4319,24 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     def rsy(aa_idx: float) -> float:
         return ry1 - (aa_idx - ry_min) / (ry_max - ry_min) * (ry1 - ry0)
 
-    svg.append(svg_text(642, 14, "Dec 2026 open peers: AA v5.1 vs. output tokens", fill=p["ink_primary"], size=14.8, weight=700, tracking="-0.01em", role="panel-title"))
-    svg.append(svg_text(642, 32, "Separate Artificial Analysis v5.1 harness (BF16)", fill=p["ink_muted"], size=11.0, italic=True))
-    svg.append(svg_text(rx1, 32, "◄ More concise · Smarter ▲", fill=p["strata_primary"], size=11.0, weight=700, anchor="end"))
+    svg.append(svg_text(644, 14, "Dec 2026 open peers: AA v5.1 vs. output tokens", fill=p["ink_primary"], size=14.6, weight=700, tracking="-0.01em", role="panel-title"))
+    svg.append(svg_text(644, 32, "Separate Artificial Analysis v5.1 harness (native precision)", fill=p["ink_muted"], size=10.6))
+    svg.append(svg_text(rx1, 32, "◄ Concise · Smarter ▲", fill=p["strata_primary"], size=10.6, weight=700, anchor="end"))
 
     aa_step = 5 if ry_max <= 40 else 10
     for yv in range(10, int(ry_max) + 1, aa_step):
         yy = rsy(yv)
         svg.append(f'<line x1="{rx0:.2f}" y1="{yy:.2f}" x2="{rx1:.2f}" y2="{yy:.2f}" stroke="{p["grid"]}" stroke-width="1.0" />')
-        svg.append(svg_text(rx0 - 9, yy, str(yv), fill=p["ink_muted"], size=11.0, family="IBM Plex Mono", anchor="end", baseline="central"))
+        svg.append(svg_text(rx0 - 9, yy, str(yv), fill=p["ink_muted"], size=10.8, family="IBM Plex Mono", anchor="end", baseline="central"))
     svg.append(f'<line x1="{rx0:.2f}" y1="{ry1:.2f}" x2="{rx1:.2f}" y2="{ry1:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.3" />')
+    svg.append(svg_text(650.0, (ry0 + ry1) / 2.0, "AA Intelligence Index v5.1", fill=p["ink_secondary"], size=11.0, anchor="middle", rotate=-90.0))
 
-    for xv in [80, 120, 160, 200]:
-        if rx_min <= xv <= rx_max:
-            xx = rsx(xv)
-            svg.append(f'<line x1="{xx:.2f}" y1="{ry0:.2f}" x2="{xx:.2f}" y2="{ry1:.2f}" stroke="{p["grid"]}" stroke-width="1.0" />')
-            svg.append(f'<line x1="{xx:.2f}" y1="{ry1:.2f}" x2="{xx:.2f}" y2="{ry1 + 5:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.2" />')
-            svg.append(svg_text(xx, ry1 + 17, f"{xv}M", fill=p["ink_muted"], size=11.0, family="IBM Plex Mono", anchor="middle"))
-    svg.append(svg_text((rx0 + rx1) / 2.0, ry1 + 35, "Total output tokens emitted across AA v5.1 suite (millions)", fill=p["ink_secondary"], size=11.5, anchor="middle"))
+    for xv in [0, 50, 100, 150, 200]:
+        xx = rsx(xv)
+        svg.append(f'<line x1="{xx:.2f}" y1="{ry0:.2f}" x2="{xx:.2f}" y2="{ry1:.2f}" stroke="{p["rule_strong"] if xv == 0 else p["grid"]}" stroke-width="{1.2 if xv == 0 else 1.0}" />')
+        svg.append(f'<line x1="{xx:.2f}" y1="{ry1:.2f}" x2="{xx:.2f}" y2="{ry1 + 5:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.2" />')
+        svg.append(svg_text(xx, ry1 + 17, f"{xv}M" if xv > 0 else "0", fill=p["ink_muted"], size=10.8, family="IBM Plex Mono", anchor="middle"))
+    svg.append(svg_text((rx0 + rx1) / 2.0, ry1 + 35, "Total output tokens across AA v5.1 suite (millions, 0-origin)", fill=p["ink_secondary"], size=11.2, anchor="middle"))
 
     if "muse-glimmer-1-5" in by_id and "mistral-5-0-nano" in by_id:
         g_m, n_m = by_id["muse-glimmer-1-5"]["benchmarks"], by_id["mistral-5-0-nano"]["benchmarks"]
@@ -4263,13 +4348,24 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             f'<polyline points="{" ".join(f"{x:.2f},{y:.2f}" for x, y in ef_pts)}" '
             f'fill="none" stroke="{open_col}" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="4 3" data-role="frontier" />'
         )
+        svg.append(
+            svg_text(
+                (ef_pts[0][0] + ef_pts[1][0]) / 2.0 - 4.0,
+                (ef_pts[0][1] + ef_pts[1][1]) / 2.0 - 15.0,
+                "Open-peer frontier",
+                fill=p["ink_muted"],
+                size=9.8,
+                anchor="middle",
+                halo_bg=p["ground"],
+            )
+        )
 
     peer_layout = {
         "mistral-5-0-nano": ("Mistral 5 Nano (95B/7B)", 11, -3, "start"),
-        "muse-glimmer-1-5": ("Muse Glimmer 1.5 (30B)", 11, 12, "start"),
-        "qwen4-35b-a3b-official": ("Qwen4-35B-A3B (BF16)", -12, -4, "end"),
-        "inkling-2-mini": ("Inkling 2 Mini (26B/5B)", -11, 4, "end"),
-        "nemotron-3-5-super-vl": ("Nemotron 3.5 Super", 11, 0, "start"),
+        "muse-glimmer-1-5": ("Muse Glimmer 1.5 (30B)", -6, 22, "start"),
+        "qwen4-35b-a3b-official": ("Qwen4-35B-A3B (35B/3B)", -12, -8, "end"),
+        "inkling-2-mini": ("Inkling 2 Mini (26B/5B)", -11, 2, "end"),
+        "nemotron-3-5-super-vl": ("Nemotron 3.5 Super (120B/12B)", 11, -4, "start"),
     }
 
     qwen_m = by_id["qwen4-35b-a3b-official"]["benchmarks"]["aa_output_tokens_m"]
@@ -4286,31 +4382,33 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         lbl, dx, dy, anc = peer_layout.get(mid, (m["name"], 10, 0, "start"))
         if is_hero:
             svg.append(f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="10.0" fill="{rgba(p["strata_primary"], 0.18 if theme == "dark" else 0.14)}" />')
-            svg.append(marker_circle(cx, cy, 5.8, p["strata_primary"], p["ground"], 1.7))
+            svg.append(marker_circle(cx, cy, 5.6, p["strata_primary"], p["ground"], 1.7))
         else:
             svg.append(marker_triangle(cx, cy, 5.2, open_col, p["ground"], 1.3))
         col = p["strata_primary"] if is_hero else p["ink_primary"]
-        svg.append(svg_text(cx + dx, cy + dy, lbl, fill=col, size=11.4 if is_hero else 11.0, weight=700 if is_hero else 400, anchor=anc))
+        svg.append(svg_text(cx + dx, cy + dy, lbl, fill=col, size=11.0 if is_hero else 10.6, weight=700 if is_hero else 400, anchor=anc, halo_bg=p["ground"]))
         extra = f"{aa:.1f} · {tok_m:.0f}M" + (f" ({verb_ratio:.1f}× leaner)" if mid == "muse-glimmer-1-5" else " tok")
-        svg.append(svg_text(cx + dx, cy + dy + 18, extra, fill=p["strata_primary"] if is_hero else p["ink_muted"], size=10.4, weight=700 if is_hero else 400, family="IBM Plex Mono", anchor=anc))
+        svg.append(svg_text(cx + dx, cy + dy + 17, extra, fill=p["strata_primary"] if is_hero else p["ink_muted"], size=10.0, weight=700 if is_hero else 400, family="IBM Plex Mono", anchor=anc, halo_bg=p["ground"]))
 
     svg.append(
         svg_mixed_text(
-            642,
-            436,
+            644,
+            482,
             [
-                ("Engine-speed takeaway: ", {"size": 11.5, "weight": 700, "fill": p["ink_primary"]}),
-                (f"Qwen4-35B emits {verb_ratio:.1f}× more tokens than Glimmer 1.5,", {"size": 11.5, "fill": p["ink_secondary"]}),
+                ("Engine-speed takeaway: ", {"size": 11.4, "weight": 700, "fill": p["ink_primary"]}),
+                (f"Qwen4-35B emits {verb_ratio:.1f}× more tokens than Glimmer 1.5,", {"size": 11.4, "fill": p["ink_secondary"]}),
             ],
+            word_spacing="0.04em",
         )
     )
     svg.append(
         svg_text(
-            642,
-            455,
-            f"making 3B-active decode ({ada_c1:.0f} c=1 / {fmt_int(ada_c24)} c=24 tok/s) decisive in practice.",
+            644,
+            501,
+            f"making 3B-active decode ({ada_c1:.0f} c=1 / {fmt_int(ada_c24)} c=24 tok/s on 4× 4090) decisive.",
             fill=p["ink_secondary"],
-            size=11.5,
+            size=11.4,
+            word_spacing="0.04em",
         )
     )
 

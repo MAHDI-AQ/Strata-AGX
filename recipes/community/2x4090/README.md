@@ -3,8 +3,8 @@
 Generated deterministically from [`configs/agx-profiles.json`](../../../configs/agx-profiles.json) by `python3 tools/agx_wizard.py --render-community-recipes`.
 
 - **Default Split (headless):** `--layer-split 20 --split-device 1`
-- **Default Capacity:** `6 × 256K` (`--kv q4_0`)
-- **Status:** Pending live multi-GPU sweep (no performance numbers published yet).
+- **Default Capacity:** `4 × 512K` (`--kv q4_0`)
+- **Status:** Verified baseline available in [`docs/COMMUNITY-RECIPES.md`](../../../docs/COMMUNITY-RECIPES.md).
 
 ## Files in This Folder
 

@@ -94,6 +94,17 @@ class TestBuildCommunityScalingSummary(unittest.TestCase):
                 allow_partial=False,
             )
 
+    def test_committed_community_scaling_summary_is_complete_and_valid(self) -> None:
+        committed = REPO_ROOT / "docs" / "results" / "2026-12-22" / "community_scaling_summary.json"
+        self.assertTrue(committed.is_file(), f"Missing {committed}")
+        data = json.loads(committed.read_text(encoding="utf-8"))
+        self.assertEqual(bcs.validate_summary(data, require_complete=True), [])
+        self.assertEqual(data["topology_order"], list(bcs.TOPOLOGY_ORDER))
+        for tk in bcs.TOPOLOGY_ORDER:
+            self.assertEqual(data["topologies"][tk]["agx"]["engine_git_sha"], "4be7c9604")
+            self.assertIsNotNone(data["topologies"][tk]["agx"]["prefill_http_tok_s"].get("64K"))
+            self.assertIsNotNone(data["topologies"][tk]["vanilla"]["prefill_http_tok_s"].get("64K"))
+
 
 if __name__ == "__main__":
     unittest.main()
