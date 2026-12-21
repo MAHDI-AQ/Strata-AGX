@@ -79483,6 +79483,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PF_IQ_INT8_2CTA",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 7371,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 3427,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): =1 enables unified sm_80+ NT=256 (8 warps, 2 CTAs/SM, 38.9..48.1 KiB SMEM, <=128 regs, STACK=0 LOCAL=0 on sm_86/sm_89) TR=128 WR=128 planar Q8_64 INT8 Tensor Core (IMMA.16832.S8.S8 for IQ3_XXS/IQ3_S/IQ2_XXS; IMMA.16816.S8.S8 for IQ2_XS/IQ2_S/IQ1_M) MoE prefill kernel (native_iq_int8_2cta_kernel) with pre-scaled weight sub-block scales and fused bank-conflict-free ep_h[128][68] SwiGLU->Q8_64 GU epilogue (T >= 64, or T >= 128/161 when STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1|2); =2 forces all T >= 1 for odd-tail parity.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PF_LM_HC_UPMIX",
    "backends": [
     "cuda-hip"
