@@ -2735,8 +2735,10 @@ int e4m3_fp16acc_part(bool do_timing, const char* only, bool racecheck_smoke, cu
                                 std::fill(xf.begin() + (size_t) t * (size_t) N, xf.begin() + (size_t) (t + 1) * (size_t) N, 0.0f);
                                 continue;
                             }
-                            for (int c : outlier_cols) {
-                                if (c < N) xf[(size_t) t * (size_t) N + (size_t) c] = ((t + c) & 1 ? 9.0f : -9.0f);
+                            for (int ci = 0; ci < 4; ++ci) {
+                                const int c = outlier_cols[ci];
+                                const float peak = (t == 0 && t != zero_tok && ci == 0) ? 128.0f : 9.0f;  // BOS/sink |X|=128 channel on t=0
+                                if (c < N) xf[(size_t) t * (size_t) N + (size_t) c] = ((t + c) & 1 ? peak : -peak);
                             }
                         }
                     }

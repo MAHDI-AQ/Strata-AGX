@@ -2191,9 +2191,10 @@ __device__ __forceinline__ void down_epilogue_coalesced_rowscale(uint8_t* __rest
 // In-place FP16 -> per-row-scaled E4M3 quantization of H ([rows][D_ROWS_K] at 2*D_ROWS_K-byte row stride).
 // Each CTA (128 threads) owns one row exclusively: loads all D_ROWS_K FP16s into registers, computes exact row amax,
 // writes D_ROWS_K E4M3 bytes at offset 0 and float row_scale = amax/kHMax at offset D_ROWS_K. Zero extra VRAM!
-template <float kHMax>
+template <int kHMaxInt>
 __device__ __forceinline__ void q4_h16_inplace_e4m3_body(uint8_t* __restrict__ h_buf, const int32_t* __restrict__ off, int e0, int e1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    constexpr float kHMax = (float) kHMaxInt;
     const int64_t r_start = (int64_t) off[e0];
     const int64_t r_end = (int64_t) off[e1];
     constexpr int ELEMS = D_ROWS_K;
@@ -2259,7 +2260,7 @@ __device__ __forceinline__ void q4_h16_inplace_e4m3_body(uint8_t* __restrict__ h
 
 __global__ void __launch_bounds__(128, 4)
 q4_h16_inplace_e4m3_kernel(uint8_t* __restrict__ h_buf, const int32_t* __restrict__ off, int e0, int e1) {
-    q4_h16_inplace_e4m3_body<448.0f>(h_buf, off, e0, e1);
+    q4_h16_inplace_e4m3_body<448>(h_buf, off, e0, e1);
 }
 
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -2268,7 +2269,7 @@ q4_h16_inplace_e4m3_kernel(uint8_t* __restrict__ h_buf, const int32_t* __restric
 // while guaranteeing Down FP16 accumulators stay >>16x below 65504 across all 6 IQ formats (zero INF/NaN).
 __global__ void __launch_bounds__(128, 4)
 q4_h16_inplace_e4m3_fp16acc_kernel(uint8_t* __restrict__ h_buf, const int32_t* __restrict__ off, int e0, int e1) {
-    q4_h16_inplace_e4m3_body<7.0f>(h_buf, off, e0, e1);
+    q4_h16_inplace_e4m3_body<7>(h_buf, off, e0, e1);
 }
 #endif
 
@@ -3283,14 +3284,16 @@ native_f16a_i8tc_async_body(const WideBatch b, const NativeGeom geo, const Table
                                 const float2 gt01 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[i][n][0]));
                                 const float2 up01 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[i][n][1]));
                                 if (oh0 != nullptr) {
-                                    const float gt = gt01.x * kGuScale, up = up01.x * kGuScale;
+                                    const float gt = (isnan(gt01.x) ? 0.0f : fminf(fmaxf(gt01.x, -65504.0f), 65504.0f)) * kGuScale;
+                                    const float up = (isnan(up01.x) ? 0.0f : fminf(fmaxf(up01.x, -65504.0f), 65504.0f)) * kGuScale;
                                     const float hv = (gt / (1.0f + expf(-gt))) * up;
-                                    oh0[8 * i] = __half_as_ushort(__float2half(isfinite(hv) ? fminf(fmaxf(hv, -65504.0f), 65504.0f) : 0.0f));
+                                    oh0[8 * i] = __half_as_ushort(__float2half(isnan(hv) ? 0.0f : fminf(fmaxf(hv, -65504.0f), 65504.0f)));
                                 }
                                 if (oh1 != nullptr) {
-                                    const float gt = gt01.y * kGuScale, up = up01.y * kGuScale;
+                                    const float gt = (isnan(gt01.y) ? 0.0f : fminf(fmaxf(gt01.y, -65504.0f), 65504.0f)) * kGuScale;
+                                    const float up = (isnan(up01.y) ? 0.0f : fminf(fmaxf(up01.y, -65504.0f), 65504.0f)) * kGuScale;
                                     const float hv = (gt / (1.0f + expf(-gt))) * up;
-                                    oh1[8 * i] = __half_as_ushort(__float2half(isfinite(hv) ? fminf(fmaxf(hv, -65504.0f), 65504.0f) : 0.0f));
+                                    oh1[8 * i] = __half_as_ushort(__float2half(isnan(hv) ? 0.0f : fminf(fmaxf(hv, -65504.0f), 65504.0f)));
                                 }
                             }
                         }
