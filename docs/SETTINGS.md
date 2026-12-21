@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (997)
+## Switches you can turn on (998)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -818,6 +818,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_CKPT_ASYNC_D2H` | number | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_QWEN4_PF_COMBINE_GR_FUSE` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QWEN4_PF_DOUBLE_BUF` | on / off | NVIDIA | - |
+| `STRATA_QWEN4_PF_E4M3_FP16ACC` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_F16A_FAST` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QWEN4_PF_F16A_OPT` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QWEN4_PF_GDN_FUSE` | on / off | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |

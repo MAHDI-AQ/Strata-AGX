@@ -3426,9 +3426,11 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const char* iq_2cta_v = std::getenv("STRATA_QWEN4_PF_IQ_INT8_2CTA");
     const bool iq_2cta_on = iq_2cta_v != nullptr && (iq_2cta_v[0] == '1' || iq_2cta_v[0] == '2') && iq_2cta_v[1] == '\0';
+    const char* e4m3_fp16acc_v = std::getenv("STRATA_QWEN4_PF_E4M3_FP16ACC");
+    const bool e4m3_fp16acc_on = e4m3_fp16acc_v != nullptr && (e4m3_fp16acc_v[0] == '1' || e4m3_fp16acc_v[0] == '2') && e4m3_fp16acc_v[1] == '\0';
     if (strata::core::q4_opt_enabled() &&
-        (env_exactly_1("STRATA_QWEN4_PF_MOE_KSCALAR_FP8") || env_exactly_1("STRATA_QWEN4_PF_MOE_IQ1M_FUSED") || iq_2cta_on)) {
-        // K-scalar FP8 E4M3, IQ1_M E4M3, and IQ_INT8_2CTA MoE prefill write full FP16 H (T * K * kFF * 2 B) across every T in
+        (env_exactly_1("STRATA_QWEN4_PF_MOE_KSCALAR_FP8") || env_exactly_1("STRATA_QWEN4_PF_MOE_IQ1M_FUSED") || iq_2cta_on || e4m3_fp16acc_on)) {
+        // K-scalar FP8 E4M3, IQ1_M E4M3, IQ_INT8_2CTA, and E4M3_FP16ACC MoE prefill write full FP16 H (T * K * kFF * 2 B) across every T in
         // fused_layout (including T=512..4096 and tail=0 lent layouts); moe_set_bytes() calls moe_bufs() so both stay in sync.
         h_p1a = std::max<size_t>(h_p1a, (T * K * kFF * sizeof(uint16_t) + 3) / 4);
     }
@@ -3445,9 +3447,9 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
 // Fail-safe scratch readiness check for opt-in IQ1_M E4M3 MoE prefill: if a lent/undersized/rotated/unaligned
 // scratch buffer cannot hold full FP16 H (need_rows * kFF * 2 B), decline fused routing cleanly to MMQ/FP16
 // instead of triggering experts_native's fail-closed abort.
-inline bool q4_iq1m_scratch_ready(int gu_type, size_t need_rows, size_t h_bytes,
+inline bool q4_iq1m_scratch_ready(int gu_type, int d_type, size_t need_rows, size_t h_bytes,
                                   const void* x16_p, const void* xa_p, const void* h_p, bool rotated) noexcept {
-    if (gu_type != (int) strata::quant::Type::IQ1_M) return true;
+    if (gu_type != (int) strata::quant::Type::IQ1_M && d_type != (int) strata::quant::Type::IQ1_M) return true;
     if (rotated || x16_p == nullptr || xa_p == nullptr || xa_p == x16_p || h_p == nullptr) return false;
     if (((reinterpret_cast<uintptr_t>(x16_p) | reinterpret_cast<uintptr_t>(xa_p) | reinterpret_cast<uintptr_t>(h_p)) & 15u) != 0)
         return false;
@@ -10075,7 +10077,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                            ((m.fused_bufs && (T >= stream_all_min() || (m.tail_req >= 0 && T > m.tail_req))) ||
                                             fused::q4_kscalar_prefill_t_ok(mmq_gt, mmq_dt, T)) &&
-                                           q4_iq1m_scratch_ready(mmq_gt, (size_t) T * (size_t) K, m.H_bytes, m.mixed_h, m.Xq, m.H, had_gu || had_d) &&
+                                           q4_iq1m_scratch_ready(mmq_gt, mmq_dt, (size_t) T * (size_t) K, m.H_bytes, m.mixed_h, m.Xq, m.H, had_gu || had_d) &&
 #endif
                                            ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
@@ -10927,7 +10929,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                                ((m.fused_bufs && (m.tail_req >= 0 && T > m.tail_req)) ||
                                                 fused::q4_kscalar_prefill_t_ok(mmq_gt, mmq_dt, T)) &&
-                                               q4_iq1m_scratch_ready(mmq_gt, (size_t) T * (size_t) K, m.H_bytes, m.mixed_h, m.Xq, m.H, had_gu || had_d) &&
+                                               q4_iq1m_scratch_ready(mmq_gt, mmq_dt, (size_t) T * (size_t) K, m.H_bytes, m.mixed_h, m.Xq, m.H, had_gu || had_d) &&
 #endif
                                                (fused::native_supported(mmq_gt, mmq_dt) || fp8_supported);
                         // OWN-I8 (STRATA_EXPERT_I8=1 on any card; unset: the default of the HIP cards gfx1030 / 1031 / 1032, i8_expert_rule.hpp; =0 off): the MMQ groups of a native layer on our own
@@ -16987,7 +16989,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool q4_ks_lm_ok = !lay.native || l < 0 || (size_t) l >= lay.fmt.size() ||
                                  (((m.fused_bufs && m.tail_req >= 0 && Sn > m.tail_req) ||
                                    fused::q4_kscalar_prefill_t_ok(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, Sn)) &&
-                                  q4_iq1m_scratch_ready(lay.fmt[(size_t) l].gu_type, (size_t) std::min(m.T, Sn) * (size_t) K,
+                                  q4_iq1m_scratch_ready(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type,
+                                                        (size_t) std::min(m.T, Sn) * (size_t) K,
                                                         m.H_bytes, lb.mixed_h, lb.xa, m.H,
                                                         lay.fmt[(size_t) l].had_gu || lay.fmt[(size_t) l].had_d));
 #endif
