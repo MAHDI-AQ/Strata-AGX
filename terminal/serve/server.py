@@ -882,7 +882,9 @@ try:
     _ic_raw = os.environ.get("STRATA_BADMIT_IDLE_COALESCE_MS", "").strip()
     BADMIT_IDLE_COALESCE_MS = max(0.0, min(20.0, float(_ic_raw) if _ic_raw != "" else 0.0))
     _ps_raw = os.environ.get("STRATA_BADMIT_PREP_SLIDE_MAX_MS", "").strip()
-    BADMIT_PREP_SLIDE_MAX_MS = max(0.0, min(24.0, float(_ps_raw) if _ps_raw != "" else 0.0))
+    BADMIT_PREP_SLIDE_MAX_MS = max(0.0, min(60.0, float(_ps_raw) if _ps_raw != "" else 0.0))
+    _pg_raw = os.environ.get("STRATA_BADMIT_PREP_SLIDE_GAP_MS", "").strip()
+    BADMIT_PREP_SLIDE_GAP_MS = max(1.0, min(25.0, float(_pg_raw) if _pg_raw != "" else 4.0))
     FAST_BINARY_PREFIX = os.environ.get("STRATA_FAST_BINARY_PREFIX", "0").strip() == "1"
     NVME_SINGLEFLIGHT = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
     SINGLEFLIGHT_HIERARCHY = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
@@ -915,6 +917,7 @@ except ValueError:
     BADMIT_ZERO_WAIT_BYPASS = False
     BADMIT_IDLE_COALESCE_MS = 0.0
     BADMIT_PREP_SLIDE_MAX_MS = 0.0
+    BADMIT_PREP_SLIDE_GAP_MS = 4.0
     FAST_BINARY_PREFIX = False
     NVME_SINGLEFLIGHT = False
     SINGLEFLIGHT_HIERARCHY = False
@@ -1097,10 +1100,21 @@ def _badmit_prep_slide_max_ms() -> float:
         raw = os.environ["STRATA_BADMIT_PREP_SLIDE_MAX_MS"].strip()
         if raw != "":
             try:
-                return max(0.0, min(24.0, float(raw)))
+                return max(0.0, min(60.0, float(raw)))
             except ValueError:
                 return 0.0
     return float(BADMIT_PREP_SLIDE_MAX_MS)
+
+
+def _badmit_prep_slide_gap_ms() -> float:
+    if "STRATA_BADMIT_PREP_SLIDE_GAP_MS" in os.environ:
+        raw = os.environ["STRATA_BADMIT_PREP_SLIDE_GAP_MS"].strip()
+        if raw != "":
+            try:
+                return max(1.0, min(25.0, float(raw)))
+            except ValueError:
+                return _BADMIT_PREP_SLIDE_GAP_MS
+    return float(BADMIT_PREP_SLIDE_GAP_MS)
 
 
 def _fast_binary_prefix_on() -> bool:
@@ -1225,7 +1239,7 @@ def _refresh_env_settings() -> None:
     global BADMIT_STEAL_IDLE_LEASE, BATCH_ADMIT_PREP_WINDOW_MS, BADMIT_HEAVY_MAX_DELTA, BADMIT_HEAVY_PREP_WINDOW_MS
     global SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
     global BADMIT_THINK_REWIND, BADMIT_ZERO_WAIT_BYPASS, FAST_BINARY_PREFIX, NVME_SINGLEFLIGHT, SINGLEFLIGHT_HIERARCHY
-    global BADMIT_IDLE_COALESCE_MS, BADMIT_PREP_SLIDE_MAX_MS
+    global BADMIT_IDLE_COALESCE_MS, BADMIT_PREP_SLIDE_MAX_MS, BADMIT_PREP_SLIDE_GAP_MS
     global QWEN4_PP4_GROUP_BALANCE, QWEN4_SCHED_HRRN_LREM, QWEN4_BADMIT_CONC_PREFILL
     global QWEN4_BADMIT_COLD_CAP, QWEN4_BADMIT_COLD_MAX_DELTA
     global QWEN4_BADMIT_COLD_COHORT_BUDGET, QWEN4_BADMIT_MIXED_COLD_BUDGET
@@ -1256,7 +1270,9 @@ def _refresh_env_settings() -> None:
         _ic_raw = os.environ.get("STRATA_BADMIT_IDLE_COALESCE_MS", "").strip()
         BADMIT_IDLE_COALESCE_MS = max(0.0, min(20.0, float(_ic_raw) if _ic_raw != "" else 0.0))
         _ps_raw = os.environ.get("STRATA_BADMIT_PREP_SLIDE_MAX_MS", "").strip()
-        BADMIT_PREP_SLIDE_MAX_MS = max(0.0, min(24.0, float(_ps_raw) if _ps_raw != "" else 0.0))
+        BADMIT_PREP_SLIDE_MAX_MS = max(0.0, min(60.0, float(_ps_raw) if _ps_raw != "" else 0.0))
+        _pg_raw = os.environ.get("STRATA_BADMIT_PREP_SLIDE_GAP_MS", "").strip()
+        BADMIT_PREP_SLIDE_GAP_MS = max(1.0, min(25.0, float(_pg_raw) if _pg_raw != "" else 4.0))
         FAST_BINARY_PREFIX = os.environ.get("STRATA_FAST_BINARY_PREFIX", "0").strip() == "1"
         NVME_SINGLEFLIGHT = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
         SINGLEFLIGHT_HIERARCHY = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
@@ -1289,6 +1305,7 @@ def _refresh_env_settings() -> None:
         BADMIT_ZERO_WAIT_BYPASS = False
         BADMIT_IDLE_COALESCE_MS = 0.0
         BADMIT_PREP_SLIDE_MAX_MS = 0.0
+        BADMIT_PREP_SLIDE_GAP_MS = 4.0
         FAST_BINARY_PREFIX = False
         NVME_SINGLEFLIGHT = False
         SINGLEFLIGHT_HIERARCHY = False
@@ -5031,7 +5048,7 @@ class StrataEngine:
         heavy_prep_ms = _badmit_heavy_prep_window_ms() if BATCH_ADMIT_WAKE else 0
         idle_coalesce_ms = _badmit_idle_coalesce_ms()
         slide_max_ms = _badmit_prep_slide_max_ms() if BATCH_ADMIT_WAKE else 0.0
-        slide_gap_s = _BADMIT_PREP_SLIDE_GAP_MS / 1000.0
+        slide_gap_s = _badmit_prep_slide_gap_ms() / 1000.0
         started = time.monotonic()
         deadline = started + window
         prep_deadline = started + max(window, prep_ms / 1000.0) if prep_ms > 0 else deadline
@@ -5107,10 +5124,11 @@ class StrataEngine:
                         eff_deadline = started      # 0 ms hold when active_decode > 0, full, over-delta, or init=0
                     if idle_waiters_now > 0 and idle_coalesce_ms > 0.0:
                         eff_deadline = max(eff_deadline, started + idle_coalesce_ms / 1000.0)
-                elif (slide_max_ms > 0.0 and pre_admit > 0 and cand
+                elif (slide_max_ms > 0.0 and cand and (pre_admit > 0 or len(cand) >= 2)
                       and all(t.plen <= BATCH_ADMIT_MAX_DELTA and not _is_heavy_turn(t, t.plen) for t in cand)):
                     slide_deadline = min(slide_cap_deadline, last_enqueue + slide_gap_s)
-                    eff_deadline = max(deadline, prep_deadline if prep_ms > 0 else deadline, slide_deadline)
+                    base_prep = prep_deadline if (prep_ms > 0 and pre_admit > 0) else deadline
+                    eff_deadline = max(deadline, base_prep, slide_deadline)
                 elif prep_ms > 0 and pre_admit > 0:
                     eff_deadline = prep_deadline
                 elif heavy_prep_ms > 0 and pre_admit > 0 and cand:
@@ -10533,10 +10551,28 @@ class Service:
             return None
         return h
 
-    def begin_admission_prep(self, cancel: threading.Event | None) -> AdmissionPrepGuard:
-        """Start an AdmissionPrepGuard spanning prepare -> resolve -> base_prefix -> _pre_admit_nvme
+    def begin_admission_prep_early(self) -> AdmissionPrepGuard:
+        """Start an AdmissionPrepGuard in do_POST right after reserve_inference() (before body read/JSON parse)
         when STRATA_BATCH_ADMIT_PREP_WINDOW_MS > 0 or STRATA_BADMIT_PREP_SLIDE_MAX_MS > 0; no-op when disabled."""
         eng = getattr(self, "engine", None)
+        guard = AdmissionPrepGuard(eng)
+        if _batch_admit_prep_window_ms() > 0 or _badmit_prep_slide_max_ms() > 0.0:
+            guard.enter()
+        return guard
+
+    def begin_admission_prep(self, cancel: threading.Event | None,
+                             existing_guard: AdmissionPrepGuard | None = None) -> AdmissionPrepGuard:
+        """Start (or adopt an active early) AdmissionPrepGuard spanning prepare -> resolve -> base_prefix ->
+        _pre_admit_nvme when STRATA_BATCH_ADMIT_PREP_WINDOW_MS > 0 or STRATA_BADMIT_PREP_SLIDE_MAX_MS > 0;
+        no-op when disabled."""
+        eng = getattr(self, "engine", None)
+        if (isinstance(existing_guard, AdmissionPrepGuard) and existing_guard.active
+                and existing_guard.engine is eng):
+            if cancel is not None:
+                setattr(cancel, "_strata_prep_guard", existing_guard)
+            return existing_guard
+        if isinstance(existing_guard, AdmissionPrepGuard) and existing_guard.active:
+            existing_guard.release()
         guard = AdmissionPrepGuard(eng)
         if cancel is not None and (_batch_admit_prep_window_ms() > 0 or _badmit_prep_slide_max_ms() > 0.0):
             guard.enter()
@@ -15018,6 +15054,17 @@ def make_handler(svc: Service):
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
             reserved = False
+            post_prep_guard = None
+            self._post_prep_guard = None
+
+            def _release_early_prep_guard():
+                nonlocal post_prep_guard
+                g = post_prep_guard
+                post_prep_guard = None
+                self._post_prep_guard = None
+                if g is not None:
+                    g.release()
+
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     reserved = svc.reserve_inference()
@@ -15035,6 +15082,9 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
+                    if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                        post_prep_guard = svc.begin_admission_prep_early()
+                        self._post_prep_guard = post_prep_guard
                 req = _json_loads_body(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
@@ -15121,6 +15171,7 @@ def make_handler(svc: Service):
                     if callable(check_model):
                         model_err = check_model(req)
                         if model_err is not None:
+                            _release_early_prep_guard()
                             self._json(404, responses_error_body(model_err["message"], "invalid_request_error",
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
@@ -15149,35 +15200,43 @@ def make_handler(svc: Service):
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:
+                    _release_early_prep_guard()
                     self._json(404, {"error": {"message": "not found"}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
+                _release_early_prep_guard()
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
             except ValueError as e:
+                _release_early_prep_guard()
                 print(f"[strata] 400 invalid request: {e}", flush=True)
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:
+                _release_early_prep_guard()
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except QueueWaitExpired as e:
+                _release_early_prep_guard()
                 error = {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}
                 self._note(error=error)
                 body = responses_error_body(str(e), "server_error", code="queue_wait_timeout") \
                     if path == "/v1/responses" else {"error": error}
                 self._json(429, body, retry_after=1)
             except StructuredOutputError as e:
+                _release_early_prep_guard()
                 self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
                                           "message": str(e)}})
             except (GpuBusy, EngineStarting) as e:
+                _release_early_prep_guard()
                 ra = getattr(e, "retry_after", None)       # #1997 / #1994: a refusal that is worth retrying
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}},
                            headers={"Retry-After": int(ra)} if ra else None)
             except (TypeError, KeyError, AttributeError, IndexError, UnicodeError) as e:
                 # a body that is JSON but the wrong shape ("messages": 5, a content part that is a number): a 400 that
                 # says so, with the traceback in the log, instead of a dropped connection - unless the answer began
+                _release_early_prep_guard()
                 if getattr(self, "answer_started", False):
                     raise
                 import traceback
@@ -15187,18 +15246,24 @@ def make_handler(svc: Service):
                                   "message": f"the request is malformed ({type(e).__name__}: {e})"}}
                 self._json(400, responses_error_body(body["error"]["message"]) if path == "/v1/responses" else body)
             except EngineDied as e:                          # before the answer started (not streamed)
+                _release_early_prep_guard()
                 self._json(503, {"error": {"type": "server_error", "message": died_note(e)}})
             except EngineStuck as e:                         # an unload or restart that could not end the engine
+                _release_early_prep_guard()
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
 
             except ClientGone:                               # #1999: the client left while the request was prepared
+                _release_early_prep_guard()
                 self._note(outcome="disconnected")
             except (ConnectionError, TimeoutError):
+                _release_early_prep_guard()
                 self._note(outcome="disconnected")
                 raise                                        # as before #332: the server's own handling
             except BadBody:
+                _release_early_prep_guard()
                 raise
             except Exception as e:
+                _release_early_prep_guard()
                 if getattr(self, "answer_started", False):
                     raise
                 import traceback
@@ -15208,6 +15273,7 @@ def make_handler(svc: Service):
                 self._json(500, responses_error_body(message, "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": message}})
             finally:
+                _release_early_prep_guard()
                 if reserved:
                     svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
@@ -15601,7 +15667,9 @@ def make_handler(svc: Service):
             eff_tools = _canonicalize_tools(tools) if (tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0")) else tools
             svc.validate_loop_request(req)
             cancel = threading.Event()
-            prep_guard = svc.begin_admission_prep(cancel)
+            early_guard = getattr(self, "_post_prep_guard", None)
+            self._post_prep_guard = None
+            prep_guard = svc.begin_admission_prep(cancel, existing_guard=early_guard)
             try:
                 if use_router:
                     sres = _resolve_and_acquire_session(
@@ -16670,7 +16738,9 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
-            resp_guard = svc.begin_admission_prep(cancel)
+            early_guard = getattr(self, "_post_prep_guard", None)
+            self._post_prep_guard = None
+            resp_guard = svc.begin_admission_prep(cancel, existing_guard=early_guard)
             try:
                 if use_router and sres is not None and not sres.session_id and _hash_v2_prehydrate_on():
                     sres = _resolve_and_acquire_session(
@@ -16836,7 +16906,9 @@ def make_handler(svc: Service):
             eff_tools = _canonicalize_tools(tools) if (tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0")) else tools
             svc.validate_loop_request(req)
             cancel = threading.Event()
-            anth_guard = svc.begin_admission_prep(cancel)
+            early_guard = getattr(self, "_post_prep_guard", None)
+            self._post_prep_guard = None
+            anth_guard = svc.begin_admission_prep(cancel, existing_guard=early_guard)
             sres = None
             try:
                 if use_router:

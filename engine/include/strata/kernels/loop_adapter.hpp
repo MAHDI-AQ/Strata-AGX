@@ -350,11 +350,24 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
 
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 /// Opt-in Zero-Tax LoRA switches (default 0 = byte-identical legacy path):
-///   STRATA_LORA_STATIC_MERGE_Q8=1 : in-place post-load GPU merge into Q8_0 (incl. separate packed Q8_0) & pure-BF16
-///                                   dense weights (ssm_alpha/ssm_beta/ffn_gate_inp; 0% tax on merged hooks)
-///   STRATA_LORA_FAST_BF16=1       : stage-sharded BF16 online LoRA (untransposed B[out,r], fast r=8/16/32 + MMA)
+///   STRATA_LORA_STATIC_MERGE_Q8=1         : in-place post-load GPU merge into Q8_0 (incl. separate packed Q8_0) &
+///                                           pure-BF16 dense weights (ssm_alpha/ssm_beta/ffn_gate_inp; 0% tax)
+///   STRATA_LORA_STATIC_MERGE_PROMOTE_Q8=1 : single-pass boot-time host dequant + LoRA merge + Q8_0 promotion inside
+///                                           NativeDense::load() for 4-to-6-bit LoRA dense weights (implies static Q8 merge)
+///   STRATA_LORA_FAST_BF16=1               : stage-sharded BF16 online LoRA (untransposed B[out,r], fast r=8/16/32 + MMA)
 bool loop_lora_static_merge_q8_enabled();
+bool loop_lora_static_merge_promote_q8_enabled();
 bool loop_lora_fast_bf16_enabled();
+
+/// Query host LoRA bundle for (layer, target) matching (in_dim, out_dim).
+/// Returns true and fills non-owning pointers into g_host_lora_bundle (valid until loop_adapter_free()).
+bool loop_lora_host_matrix_view(int64_t layer, LoopTarget target, int in_dim, int out_dim,
+                                const float** a_out, const float** b_eff_out, int* rank_out);
+
+/// Mark (layer, target) as already statically merged into `dev_ptr` during NativeDense::load()
+/// so loop_lora_prepare_stage() skips it (prevents double-merge and drops online_hooks to 0).
+void loop_lora_mark_premerged(int dev, int64_t layer, LoopTarget target, const void* dev_ptr);
+void loop_lora_clear_premerged_device(int dev);
 
 /// Per-hook weight descriptor for post-load in-place GPU static merge (Q8_0 or pure-BF16).
 struct LoraWeightTargetDesc {

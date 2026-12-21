@@ -13,6 +13,7 @@
 //   4. BADMIT multi-slot cohort concatenation invariance (S=1..16 concatenated Sn rows vs independent per-slot).
 //   5. collect_stage_lora_targets() 310/310 (Q3_K_XXS) vs 200/310 (IQ3_XXS) accounting & stage sharding [lb, le),
 //      plus flash_next (!STRATA_Q4_OPT) build invariance.
+#include "strata/core/lora_promote_q8.hpp"
 #include "strata/core/lora_stage_prepare.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -588,6 +589,232 @@ void test_stage_target_collection_and_invariance() {
 #endif
 }
 
+#if defined(STRATA_Q4_OPT) && defined(STRATA_WITH_LOOP) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
+    !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+void pack_k4_scales(const uint8_t sc[8], const uint8_t m[8], uint8_t out[12]) {
+    std::memset(out, 0, 12);
+    for (int j = 0; j < 4; ++j) {
+        out[j] = (uint8_t) ((sc[j] & 63u) | (((sc[j + 4] >> 4) & 3u) << 6));
+        out[j + 4] = (uint8_t) ((m[j] & 63u) | (((m[j + 4] >> 4) & 3u) << 6));
+        out[j + 8] = (uint8_t) ((sc[j + 4] & 15u) | ((m[j + 4] & 15u) << 4));
+    }
+}
+
+std::vector<uint8_t> synth_quant_matrix(int ggml_type, int in_dim, int out_dim, std::mt19937& rng) {
+    int be = 0, bb = 0;
+    CHECK(strata::core::lora_promote_type_geometry(ggml_type, be, bb), "invalid promote type geometry");
+    CHECK((in_dim % be) == 0, "in_dim must be a multiple of block elements");
+    const size_t nblk = (size_t) out_dim * (size_t) (in_dim / be);
+    std::vector<uint8_t> buf(nblk * (size_t) bb, 0u);
+    std::uniform_int_distribution<int> d_sc4(10, 50);
+    std::uniform_int_distribution<int> d_nib(0, 15);
+    std::uniform_int_distribution<int> d_bit(0, 1);
+    std::uniform_int_distribution<int> d_q6(0, 63);
+    std::uniform_int_distribution<int> d_sc6(8, 36);
+    std::uniform_int_distribution<int> d_iqs(12, 52);
+
+    for (size_t b = 0; b < nblk; ++b) {
+        uint8_t* p = buf.data() + b * (size_t) bb;
+        if (ggml_type == 12) {  // Q4_K (144 B / 256)
+            const uint16_t dh = strata::kernels::f16_from_f32(0.0045f);
+            const uint16_t dmh = strata::kernels::f16_from_f32(0.0040f);
+            std::memcpy(p, &dh, 2);
+            std::memcpy(p + 2, &dmh, 2);
+            uint8_t sc[8], m[8];
+            for (int j = 0; j < 8; ++j) { sc[j] = (uint8_t) d_sc4(rng); m[j] = (uint8_t) d_sc4(rng); }
+            pack_k4_scales(sc, m, p + 4);
+            for (int i = 0; i < 128; ++i) p[16 + i] = (uint8_t) (d_nib(rng) | (d_nib(rng) << 4));
+        } else if (ggml_type == 13) {  // Q5_K (176 B / 256)
+            const uint16_t dh = strata::kernels::f16_from_f32(0.0024f);
+            const uint16_t dmh = strata::kernels::f16_from_f32(0.0040f);
+            std::memcpy(p, &dh, 2);
+            std::memcpy(p + 2, &dmh, 2);
+            uint8_t sc[8], m[8];
+            for (int j = 0; j < 8; ++j) { sc[j] = (uint8_t) d_sc4(rng); m[j] = (uint8_t) d_sc4(rng); }
+            pack_k4_scales(sc, m, p + 4);
+            for (int l = 0; l < 32; ++l) {
+                uint8_t hb = 0;
+                for (int bit = 0; bit < 8; ++bit) hb |= (uint8_t) (d_bit(rng) << bit);
+                p[16 + l] = hb;
+            }
+            for (int i = 0; i < 128; ++i) p[48 + i] = (uint8_t) (d_nib(rng) | (d_nib(rng) << 4));
+        } else if (ggml_type == 14) {  // Q6_K (210 B / 256)
+            uint8_t* ql = p;
+            uint8_t* qh = p + 128;
+            int8_t* sc = reinterpret_cast<int8_t*>(p + 192);
+            const uint16_t dh = strata::kernels::f16_from_f32(0.00055f);
+            std::memcpy(p + 208, &dh, 2);
+            for (int i = 0; i < 16; ++i) {
+                const int mag = d_sc6(rng);
+                sc[i] = (int8_t) (d_bit(rng) ? mag : -mag);
+            }
+            for (int n = 0; n < 2; ++n) {
+                for (int l = 0; l < 32; ++l) {
+                    const int q0 = d_q6(rng), q1 = d_q6(rng), q2 = d_q6(rng), q3 = d_q6(rng);
+                    ql[64 * n + l] = (uint8_t) ((q0 & 15) | ((q2 & 15) << 4));
+                    ql[64 * n + 32 + l] = (uint8_t) ((q1 & 15) | ((q3 & 15) << 4));
+                    qh[32 * n + l] = (uint8_t) (((q0 >> 4) & 3) | (((q1 >> 4) & 3) << 2) |
+                                                (((q2 >> 4) & 3) << 4) | (((q3 >> 4) & 3) << 6));
+                }
+            }
+        } else if (ggml_type == 23) {  // IQ4_XS (136 B / 256)
+            const uint16_t dh = strata::kernels::f16_from_f32(0.00025f);
+            std::memcpy(p, &dh, 2);
+            uint16_t sh = 0;
+            uint8_t sl[4] = {0, 0, 0, 0};
+            for (int ib = 0; ib < 8; ++ib) {
+                int ls = d_iqs(rng);
+                if (ls == 32) ls = 33;  // keep sub-block non-zero
+                sl[ib >> 1] |= (uint8_t) ((ls & 15) << (4 * (ib & 1)));
+                sh |= (uint16_t) (((ls >> 4) & 3) << (2 * ib));
+            }
+            std::memcpy(p + 2, &sh, 2);
+            std::memcpy(p + 4, sl, 4);
+            for (int i = 0; i < 128; ++i) p[8 + i] = (uint8_t) (d_nib(rng) | (d_nib(rng) << 4));
+        }
+    }
+    return buf;
+}
+
+void test_promote_q8_host_merge_and_contract() {
+    using strata::kernels::LoopTarget;
+
+    // 1. Name parser & type gate checks
+    int64_t l_out = -1;
+    LoopTarget t_out = LoopTarget::kCount;
+    CHECK(strata::core::parse_lora_dense_target("blk.0.attn_qkv.weight", l_out, t_out) &&
+              l_out == 0 && t_out == LoopTarget::kGdnQkv, "parse attn_qkv failed");
+    CHECK(strata::core::parse_lora_dense_target("blk.29.attn_gate.weight", l_out, t_out) &&
+              l_out == 29 && t_out == LoopTarget::kGdnZ, "parse attn_gate failed");
+    CHECK(strata::core::parse_lora_dense_target("blk.38.ssm_out.weight", l_out, t_out) &&
+              l_out == 38 && t_out == LoopTarget::kGdnOut, "parse ssm_out failed");
+    CHECK(strata::core::parse_lora_dense_target("blk.39.attn_q.weight", l_out, t_out) &&
+              l_out == 39 && t_out == LoopTarget::kQsaQ, "parse attn_q failed");
+    CHECK(strata::core::parse_lora_dense_target("blk.3.attn_output.weight", l_out, t_out) &&
+              l_out == 3 && t_out == LoopTarget::kQsaO, "parse attn_output failed");
+    CHECK(strata::core::parse_lora_dense_target("blk.15.ffn_down_shexp.weight", l_out, t_out) &&
+              l_out == 15 && t_out == LoopTarget::kShDown, "parse ffn_down_shexp failed");
+    CHECK(!strata::core::parse_lora_dense_target("blk.0.ssm_alpha.weight", l_out, t_out),
+          "pure-BF16 ssm_alpha must not match quantized dense promote parser");
+    CHECK(!strata::core::parse_lora_dense_target("blk.1.ple_key.weight", l_out, t_out),
+          "ple_key must not match quantized dense promote parser");
+    CHECK(!strata::core::parse_lora_dense_target("output.weight", l_out, t_out),
+          "output.weight must not match quantized dense promote parser");
+    CHECK(strata::core::can_dequant_promote_type(12) && strata::core::can_dequant_promote_type(13) &&
+              strata::core::can_dequant_promote_type(14) && strata::core::can_dequant_promote_type(23),
+          "Q4_K/Q5_K/Q6_K/IQ4_XS must be promotable");
+    CHECK(!strata::core::can_dequant_promote_type(8) && !strata::core::can_dequant_promote_type(30) &&
+              !strata::core::can_dequant_promote_type(0),
+          "Q8_0/BF16/F32 must not match quantized promote types");
+
+    // 2. Numerical parity across IQ4_XS (23), Q4_K (12), Q5_K (13), Q6_K (14) at [256,256] and [512,512]
+    std::mt19937 rng(20261221 + 8);
+    const int types[] = {23, 12, 13, 14};
+    const int dims[] = {256, 512};
+    const int rank = 8;
+    const float eff_scale = 2.0f;
+
+    for (int ggml_type : types) {
+        int be = 0, bb = 0;
+        CHECK(strata::core::lora_promote_type_geometry(ggml_type, be, bb), "geometry lookup failed");
+        for (int dim : dims) {
+            const int in_dim = dim, out_dim = dim;
+            const auto src = synth_quant_matrix(ggml_type, in_dim, out_dim, rng);
+
+            // Dequantize base weight to FP32 to measure ||W|| and scale LoRA so ||D|| / ||W|| ~= 0.005
+            std::vector<float> w0((size_t) out_dim * (size_t) in_dim);
+            const size_t nblk_row = (size_t) (in_dim / be);
+            for (int o = 0; o < out_dim; ++o) {
+                for (size_t sb = 0; sb < nblk_row; ++sb) {
+                    strata::core::dequant_lora_promote_block(
+                        ggml_type,
+                        src.data() + ((size_t) o * nblk_row + sb) * (size_t) bb,
+                        w0.data() + (size_t) o * (size_t) in_dim + sb * (size_t) be);
+                }
+            }
+            double w_rms2 = 0.0;
+            for (float v : w0) w_rms2 += (double) v * (double) v;
+            const float w_rms = (float) std::sqrt(w_rms2 / (double) w0.size());
+            const float ab_amp = std::sqrt(std::max(1e-6f, 0.005f * w_rms / (eff_scale * std::sqrt((float) rank))));
+            const auto a = rand_vec((size_t) rank * (size_t) in_dim, rng, ab_amp * 1.732f);
+            auto b_eff = rand_vec((size_t) out_dim * (size_t) rank, rng, ab_amp * 1.732f);
+            for (float& v : b_eff) v *= eff_scale;
+
+            const auto q8 = strata::core::q8_0_merge_quantized_host(
+                ggml_type, src.data(), in_dim, out_dim, a.data(), b_eff.data(), rank);
+            CHECK(q8.size() == (size_t) out_dim * (size_t) (in_dim / 32) * 34u,
+                  "promoted Q8_0 byte count mismatch");
+
+            // Dequantize merged Q8_0 and compare against exact FP32 reference W_deq + B_eff @ A
+            std::vector<float> w_ref((size_t) out_dim * (size_t) in_dim);
+            std::vector<float> w_got((size_t) out_dim * (size_t) in_dim);
+            const size_t nb32 = (size_t) (in_dim / 32);
+            for (int o = 0; o < out_dim; ++o) {
+                for (size_t b = 0; b < nb32; ++b) {
+                    strata::dequantize_q8_0(
+                        q8.data() + ((size_t) o * nb32 + b) * 34u,
+                        w_got.data() + (size_t) o * (size_t) in_dim + b * 32u);
+                }
+                for (int k = 0; k < in_dim; ++k) {
+                    double d = 0.0;
+                    for (int r = 0; r < rank; ++r) {
+                        d += (double) b_eff[(size_t) o * (size_t) rank + (size_t) r] *
+                             (double) a[(size_t) r * (size_t) in_dim + (size_t) k];
+                    }
+                    w_ref[(size_t) o * (size_t) in_dim + (size_t) k] = (float) ((double) w0[(size_t) o * (size_t) in_dim + (size_t) k] + d);
+                }
+            }
+            const auto w_es = compare_rows(w_ref, w_got, out_dim, in_dim, in_dim);
+            CHECK(w_es.non_finite == 0, "promoted Q8_0 weight had non-finite elements");
+            CHECK(w_es.sqnr_db >= 42.0, "promoted Q8_0 weight SQNR < 42 dB");
+            CHECK(w_es.nmse <= 1.0e-4, "promoted Q8_0 weight NMSE > 1e-4");
+
+            // Activation-level parity Y = X @ W_merged^T vs X @ (W_deq + B_eff @ A)^T (T=16)
+            const int T = 16;
+            const auto x = rand_vec((size_t) T * (size_t) in_dim, rng, 1.0f);
+            std::vector<float> y_ref((size_t) T * (size_t) out_dim, 0.0f);
+            std::vector<float> y_got((size_t) T * (size_t) out_dim, 0.0f);
+            double max_ref_abs = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int o = 0; o < out_dim; ++o) {
+                    double sr = 0.0, sg = 0.0;
+                    for (int k = 0; k < in_dim; ++k) {
+                        const double xv = (double) x[(size_t) t * (size_t) in_dim + (size_t) k];
+                        sr += xv * (double) w_ref[(size_t) o * (size_t) in_dim + (size_t) k];
+                        sg += xv * (double) w_got[(size_t) o * (size_t) in_dim + (size_t) k];
+                    }
+                    y_ref[(size_t) t * (size_t) out_dim + (size_t) o] = (float) sr;
+                    y_got[(size_t) t * (size_t) out_dim + (size_t) o] = (float) sg;
+                    max_ref_abs = std::max(max_ref_abs, std::fabs(sr));
+                }
+            }
+            const auto y_es = compare_rows(y_ref, y_got, T, out_dim, out_dim);
+            const double y_max_rel = y_es.max_abs / std::max(max_ref_abs, 1e-12);
+            CHECK(y_es.non_finite == 0, "promoted Q8_0 activation had non-finite elements");
+            CHECK(y_es.nmse <= 1.0e-4, "promoted Q8_0 activation Y_NMSE > 1e-4");
+            CHECK(y_max_rel <= 1.5e-2, "promoted Q8_0 activation Y_max_rel > 1.5e-2");
+        }
+    }
+
+    // 3. Non-finite guard check on promoted Q8_0 merge
+    {
+        const auto src = synth_quant_matrix(12, 256, 4, rng);
+        std::vector<float> a_bad(256, std::numeric_limits<float>::quiet_NaN());
+        std::vector<float> b_bad(4, 1.0f);
+        const auto q8 = strata::core::q8_0_merge_quantized_host(12, src.data(), 256, 4, a_bad.data(), b_bad.data(), 1);
+        CHECK(q8.size() == 4u * 8u * 34u, "NaN-guard promoted Q8_0 byte count mismatch");
+        float out32[32];
+        for (size_t blk = 0; blk < 4u * 8u; ++blk) {
+            strata::dequantize_q8_0(q8.data() + blk * 34u, out32);
+            for (int j = 0; j < 32; ++j) {
+                CHECK(std::isfinite(out32[j]) && out32[j] == 0.0f,
+                      "promoted Q8_0 merge failed to clamp NaN/Inf to 0.0f");
+            }
+        }
+    }
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -595,6 +822,10 @@ int main() {
     test_packed_q8_dual_update_parity();
     test_fast_r8_r16_online_and_badmit_cohort_parity();
     test_stage_target_collection_and_invariance();
+#if defined(STRATA_Q4_OPT) && defined(STRATA_WITH_LOOP) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
+    !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    test_promote_q8_host_merge_and_contract();
+#endif
     if (g_failed != 0) {
         std::fprintf(stderr, "lora_zero_tax_cpu_test: %d/%d checks FAILED\n", g_failed, g_checks);
         return 1;

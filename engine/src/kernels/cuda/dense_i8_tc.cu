@@ -479,6 +479,9 @@ __device__ __forceinline__ void eval_kchunk_tc(
             }
         }
     } else if constexpr (GTYPE == kTypeIQ4_NL) {
+#ifdef STRATA_Q4_OPT
+#pragma unroll 1
+#endif
         for (int b = 0; b < nb_here; ++b) {
             const uint8_t* blk0 = w0 + (size_t) (k_blk0 + b) * 18u;
             const uint8_t* blk1 = w1 + (size_t) (k_blk0 + b) * 18u;
@@ -1956,6 +1959,20 @@ __global__ void __launch_bounds__((BM / 16) * 32) dense_i8_tc_decode_wide_kernel
     const int g = lane >> 2;
     const int tig = lane & 3;
 
+#ifdef STRATA_Q4_OPT
+    const bool warp_active = ((int) blockIdx.x * BM + warp * 16) < n_out;
+    const bool v0 = ((int) blockIdx.x * BM + warp * 16 + g) < n_out;
+    const bool v1 = ((int) blockIdx.x * BM + warp * 16 + g + 8) < n_out;
+
+    const int nb32 = n_in >> 5;
+    const int t_off = (int) blockIdx.y * BN;
+    if (t_off >= T) return;
+    xq += (size_t) t_off * (size_t) nb32;
+    T = min(BN, T - t_off);
+    const size_t rbytes = row_bytes_of(GTYPE, n_in);
+    const uint8_t* w0 = weights + (size_t) (v0 ? ((int) blockIdx.x * BM + warp * 16 + g) : 0) * rbytes;
+    const uint8_t* w1 = weights + (size_t) (v1 ? ((int) blockIdx.x * BM + warp * 16 + g + 8) : 0) * rbytes;
+#else
     const int m0 = (int) blockIdx.x * BM;
     const int r0 = m0 + warp * 16 + g;
     const int r1 = r0 + 8;
@@ -1971,6 +1988,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) dense_i8_tc_decode_wide_kernel
     const size_t rbytes = row_bytes_of(GTYPE, n_in);
     const uint8_t* w0 = weights + (size_t) (v0 ? r0 : 0) * rbytes;
     const uint8_t* w1 = weights + (size_t) (v1 ? r1 : 0) * rbytes;
+#endif
 
     __shared__ alignas(16) int8_t s_xq[BN * 256];
     __shared__ float s_dx[BN * 8];
@@ -2029,12 +2047,39 @@ __global__ void __launch_bounds__((BM / 16) * 32) dense_i8_tc_decode_wide_kernel
             }
         }
         __syncthreads();
+#ifdef STRATA_Q4_OPT
+        if (warp_active) {
+#else
         if (m0 + warp * 16 < n_out) {
+#endif
             eval_kchunk_tc<GTYPE, NTILES>(w0, w1, v0, v1, nb_here, k_blk0, s_xq, s_dx, s_xs, g, tig, acc, s_grid);
         }
         __syncthreads();
     }
 
+#ifdef STRATA_Q4_OPT
+    {
+        const int r0_ep = (int) blockIdx.x * BM + warp * 16 + g;
+        const int r1_ep = r0_ep + 8;
+        float* const y_ep = y + (size_t) ((int) blockIdx.y * BN) * (size_t) n_out;
+        if (r0_ep < n_out) {
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int t0 = nt * 8 + 2 * tig;
+                if (t0 < T) y_ep[(size_t) t0 * (size_t) n_out + (size_t) r0_ep] = acc[nt][0];
+                if (t0 + 1 < T) y_ep[(size_t) (t0 + 1) * (size_t) n_out + (size_t) r0_ep] = acc[nt][1];
+            }
+        }
+        if (r1_ep < n_out) {
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int t0 = nt * 8 + 2 * tig;
+                if (t0 < T) y_ep[(size_t) t0 * (size_t) n_out + (size_t) r1_ep] = acc[nt][2];
+                if (t0 + 1 < T) y_ep[(size_t) (t0 + 1) * (size_t) n_out + (size_t) r1_ep] = acc[nt][3];
+            }
+        }
+    }
+#else
     if (v0) {
 #pragma unroll
         for (int nt = 0; nt < NTILES; ++nt) {
@@ -2051,6 +2096,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) dense_i8_tc_decode_wide_kernel
             if (t0 + 1 < T) y[(size_t) (t0 + 1) * (size_t) n_out + (size_t) r1] = acc[nt][3];
         }
     }
+#endif
 #else
     (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
 #endif

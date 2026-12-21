@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (996)
+## Switches you can turn on (997)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -438,6 +438,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_LOGPOS_TOPK` | number | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
 | `STRATA_LOOKUP_MAX_T` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_LORA_FAST_BF16` | number | NVIDIA and AMD | [COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md) |
+| `STRATA_LORA_STATIC_MERGE_PROMOTE_Q8` | number | NVIDIA and AMD | - |
 | `STRATA_LORA_STATIC_MERGE_Q8` | number | NVIDIA and AMD | [COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md) |
 | `STRATA_MAIN_SS_AUTO_RELEASE` | number | NVIDIA | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
@@ -1375,7 +1376,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--lora FILE[:SCALE] (engine)` | Single-pass (passes=1) PEFT Safetensors LoRA loader for dense projections (GDN, QSA, shared expert, router gate) on q4_lite CUDA builds; compatible with --batch, CUDA graphs, --pipeline-windows, and MTP (default off). | engine-flag | opt-in |
 
 
-## Serve-side scheduling, session, vision & NVMe switches (Terminal) (56)
+## Serve-side scheduling, session, vision & NVMe switches (Terminal) (59)
 
 Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.
 
@@ -1428,6 +1429,9 @@ Environment variables read by the Python serving frontend (`terminal/serve/`). A
 | `STRATA_LINEAGE_MAX_ROWS` | Maximum retained rows per table in response_lineage.sqlite enforced by the background reaper (default 50000). | env | opt-in |
 | `STRATA_BADMIT_THINK_REWIND` | Enable `<think>`-aware turn-checkpoint (`turn_k`) prefix matching inside batch admission (`BADMIT`) so stripped multi-turn prompts join cohorts cleanly (default 0). | env | opt-in |
 | `STRATA_BADMIT_ZERO_WAIT_BYPASS` | Bypass the `BADMIT` coalescing wait (`0 ms`) for over-delta leaders and idle single-request arrivals when no cohort can form (default 0). | env | opt-in |
+| `STRATA_BADMIT_IDLE_COALESCE_MS` | Micro-coalesce wait in milliseconds (`0.0..20.0`) before an idle arrival takes the serial bypass so concurrent burst siblings coalesce into one `BADMIT` wave (default 0). | env | opt-in |
+| `STRATA_BADMIT_PREP_SLIDE_GAP_MS` | Sliding inter-arrival gap in milliseconds (`1.0..25.0`) keeping an active multi-request `BADMIT` burst cohort open across proxy/TLS micro-gaps (default 4.0). | env | opt-in |
+| `STRATA_BADMIT_PREP_SLIDE_MAX_MS` | Maximum bounded sliding-window ceiling in milliseconds (`0.0..60.0`) for `BADMIT` burst/preparation coalescing (breaks immediately when cohort reaches `cand_cap`; default 0). | env | opt-in |
 | `STRATA_FAST_BINARY_PREFIX` | Use zero-copy `memoryview(array('i'))` `O(log N)` binary-search prefix matching in scheduler and slot admission (default 0). | env | opt-in |
 | `STRATA_NVME_SINGLEFLIGHT` | Coalesce concurrent inflight `NVME_HYDRATE_START` and `NVME_CLONE_BASE` IPC requests with single-sibling leader promotion (default 0). | env | opt-in |
 | `STRATA_SINGLEFLIGHT_HIERARCHY` | Deduplicate concurrent `L0 -> L1 -> L2` forked-agent prefix captures via hierarchical singleflight with single-sibling promotion (default 0). | env | opt-in |

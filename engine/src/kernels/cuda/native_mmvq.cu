@@ -3186,6 +3186,53 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
             }
         };
         int m0 = 0;
+#if defined(STRATA_Q4_OPT) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 860)
+        constexpr bool kIlQ5KCol3R4Split = (DB == 0 && !FAST && std::is_same_v<I, IlQ5K> && NC == 3 && R == 4);
+        if constexpr (kIlQ5KCol3R4Split) {
+            // 0-ULP bit-exact 1-chunk staging fenced by __syncwarp() eliminates WR[4][4] (144 regs)
+            // completely from this instantiation while keeping acc[4][4][3] compile-time indexed in registers.
+            auto run_one = [&](int m_cur, int v, bool pred) {
+                const int kbx = SUB * (m_cur + v) + sub;
+                WR w1[R];
+                if (!pred) {
+#pragma unroll
+                    for (int i = 0; i < R; ++i) w1[i] = I::loadr(I::at(wr[i], kbx), 0);
+                } else {
+                    const int kbx_c = min(kbx, bpr - 1);
+#pragma unroll
+                    for (int i = 0; i < R; ++i) w1[i] = I::loadr(I::at(wr[i], kbx_c), 0);
+                }
+                if (!pred || kbx < bpr) {
+#pragma unroll
+                    for (int i = 0; i < R; ++i) {
+                        float o[NC];
+                        I::template applyr_col1<NC>(w1[i], x, kbx * F::KBY, kqs, o);
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
+                    }
+                }
+            };
+            for (; m0 + 4 <= m_full; m0 += 4) {
+                run_one(m0, 0, false);
+                __syncwarp(0xffffffffu);
+                run_one(m0, 1, false);
+                __syncwarp(0xffffffffu);
+                run_one(m0, 2, false);
+                __syncwarp(0xffffffffu);
+                run_one(m0, 3, false);
+                __syncwarp(0xffffffffu);
+            }
+            if (m0 < nm) {
+                run_one(m0, 0, true);
+                __syncwarp(0xffffffffu);
+                run_one(m0, 1, true);
+                __syncwarp(0xffffffffu);
+                run_one(m0, 2, true);
+                __syncwarp(0xffffffffu);
+                run_one(m0, 3, true);
+            }
+        } else
+#endif
         if constexpr (DB == 0) {
             for (; m0 + 4 <= m_full; m0 += 4) {
                 WR wv[4][R];
@@ -3243,6 +3290,9 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
                 m0 += 4;
             }
         }
+#if defined(STRATA_Q4_OPT) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 860)
+        if constexpr (!kIlQ5KCol3R4Split)
+#endif
         if (m0 < nm) {
             WR wv[4][R];
             load_group(m0, true, wv);

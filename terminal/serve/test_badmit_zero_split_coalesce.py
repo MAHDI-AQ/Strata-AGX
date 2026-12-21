@@ -1,6 +1,7 @@
 """serve/test_badmit_zero_split_coalesce.py - Unit tests for opt-in BADMIT zero-split admission:
 - STRATA_BADMIT_IDLE_COALESCE_MS (micro-coalesce wait before idle bypass; default 0)
-- STRATA_BADMIT_PREP_SLIDE_MAX_MS (bounded <= 24 ms sliding pre_admit extension; default 0)
+- STRATA_BADMIT_PREP_SLIDE_MAX_MS (bounded <= 60 ms sliding burst/pre_admit extension; default 0)
+- STRATA_BADMIT_PREP_SLIDE_GAP_MS (configurable 1..25 ms burst inter-arrival gap; default 4.0)
 
 No live engine process or GPU required.
 """
@@ -117,6 +118,7 @@ class BadmitZeroSplitCoalesceTest(unittest.TestCase):
                 "STRATA_BADMIT_ZERO_WAIT_BYPASS",
                 "STRATA_BADMIT_IDLE_COALESCE_MS",
                 "STRATA_BADMIT_PREP_SLIDE_MAX_MS",
+                "STRATA_BADMIT_PREP_SLIDE_GAP_MS",
                 "STRATA_QWEN4_BADMIT_CONC_PREFILL",
             )
         }
@@ -135,22 +137,33 @@ class BadmitZeroSplitCoalesceTest(unittest.TestCase):
     def test_defaults_and_clamping(self) -> None:
         self.assertEqual(server._badmit_idle_coalesce_ms(), 0.0)
         self.assertEqual(server._badmit_prep_slide_max_ms(), 0.0)
+        self.assertEqual(server._badmit_prep_slide_gap_ms(), 4.0)
         self.assertEqual(server.BADMIT_IDLE_COALESCE_MS, 0.0)
         self.assertEqual(server.BADMIT_PREP_SLIDE_MAX_MS, 0.0)
+        self.assertEqual(server.BADMIT_PREP_SLIDE_GAP_MS, 4.0)
 
         with mock.patch.dict(os.environ, {
             "STRATA_BADMIT_IDLE_COALESCE_MS": "99",
             "STRATA_BADMIT_PREP_SLIDE_MAX_MS": "80",
+            "STRATA_BADMIT_PREP_SLIDE_GAP_MS": "99",
         }):
             self.assertEqual(server._badmit_idle_coalesce_ms(), 20.0)
-            self.assertEqual(server._badmit_prep_slide_max_ms(), 24.0)
+            self.assertEqual(server._badmit_prep_slide_max_ms(), 60.0)
+            self.assertEqual(server._badmit_prep_slide_gap_ms(), 25.0)
 
         with mock.patch.dict(os.environ, {
             "STRATA_BADMIT_IDLE_COALESCE_MS": "-5",
             "STRATA_BADMIT_PREP_SLIDE_MAX_MS": "off",
+            "STRATA_BADMIT_PREP_SLIDE_GAP_MS": "0.1",
         }):
             self.assertEqual(server._badmit_idle_coalesce_ms(), 0.0)
             self.assertEqual(server._badmit_prep_slide_max_ms(), 0.0)
+            self.assertEqual(server._badmit_prep_slide_gap_ms(), 1.0)
+
+        with mock.patch.dict(os.environ, {
+            "STRATA_BADMIT_PREP_SLIDE_GAP_MS": "bad",
+        }):
+            self.assertEqual(server._badmit_prep_slide_gap_ms(), 4.0)
 
     def test_default_zero_preserves_instant_idle_bypass_and_noop_prep_guard(self) -> None:
         eng = _make_batch_engine(batch=16)
@@ -666,6 +679,241 @@ class BadmitZeroSplitCoalesceTest(unittest.TestCase):
             eng.ctl.release()
             cw.join(timeout=1.0)
             self.assertGreaterEqual(elapsed_ms, 8.0)
+
+    def test_burst_c16_and_c24_staggered_micro_gaps_with_pre_admit_zero_coalesce_single_wave(self) -> None:
+        """Simulate reverse-proxy/TLS bursts where pre_admit drops to 0 during 5-10 ms micro-gaps
+        between arrival clusters.  len(cand) >= 2 keeps the sliding window armed up to slide_max_ms
+        with configurable slide_gap_ms and breaks immediately on len(cand) == cand_cap."""
+        for batch_n, clusters in (
+            (16, [(3, 0.0), (5, 0.006), (8, 0.013)]),
+            (24, [(4, 0.0), (6, 0.006), (7, 0.014), (7, 0.022)]),
+        ):
+            with self.subTest(batch_n=batch_n):
+                eng = _make_batch_engine(batch=batch_n)
+                os.environ.update({
+                    "STRATA_BATCH_ADMIT": "1",
+                    "STRATA_BATCH_ADMIT_WAKE": "1",
+                    "STRATA_BATCH_ADMIT_WINDOW_MS": "12",
+                    "STRATA_BATCH_ADMIT_MAX": str(batch_n),
+                    "STRATA_BATCH_ADMIT_MAX_DELTA": "2048",
+                    "STRATA_BATCH_ADMIT_PREP_WINDOW_MS": "0",
+                    "STRATA_BADMIT_ZERO_WAIT_BYPASS": "1",
+                    "STRATA_BADMIT_IDLE_COALESCE_MS": "5",
+                    "STRATA_BADMIT_PREP_SLIDE_GAP_MS": "14",
+                    "STRATA_BADMIT_PREP_SLIDE_MAX_MS": "55",
+                    "STRATA_QWEN4_BADMIT_CONC_PREFILL": "0",
+                })
+                server._refresh_env_settings()
+
+                sent_waves: list[int] = []
+                eng._send_batch_admit = lambda recs: sent_waves.append(len(recs))  # type: ignore[method-assign]
+
+                def fake_drain(chosen, born, lines_q, ownership=None):
+                    for t in chosen:
+                        eng._set_admit_outcome(t, "cohort")
+                    if False:
+                        yield None
+
+                eng._drain_admit_outcomes = fake_drain  # type: ignore[method-assign]
+
+                outcomes: list[bool] = []
+                outcomes_lock = threading.Lock()
+                errors: list[BaseException] = []
+
+                def run_req(idx: int, delay_s: float) -> None:
+                    try:
+                        if delay_s > 0.0:
+                            time.sleep(delay_s)
+                        # Deliberately NO AdmissionPrepGuard here -> pre_admit == 0 across every 6-8 ms gap!
+                        c = threading.Event()
+                        ok = _exhaust_gen(eng._take_control(c, 64, new=True, prompt=[idx + 1] * 64))
+                        with outcomes_lock:
+                            outcomes.append(ok)
+                        if ok:
+                            _release_if_serial(eng, c)
+                    except BaseException as exc:  # pragma: no cover
+                        with outcomes_lock:
+                            errors.append(exc)
+
+                threads: list[threading.Thread] = []
+                req_idx = 0
+                for count, delay_s in clusters:
+                    for k in range(count):
+                        threads.append(
+                            threading.Thread(
+                                target=run_req,
+                                args=(req_idx, delay_s + k * 0.0002),
+                                daemon=True,
+                            )
+                        )
+                        req_idx += 1
+
+                t0 = time.monotonic()
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=3.0)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+                self.assertEqual(errors, [])
+                self.assertEqual(len(outcomes), batch_n)
+                self.assertTrue(all(outcomes))
+                self.assertEqual(sent_waves, [batch_n], f"expected single [{batch_n}] wave, got {sent_waves}")
+                self.assertEqual(eng._pre_admit, 0)
+                self.assertEqual(eng._idle_coalesce_waiters, 0)
+                # Breaks immediately on cand_cap rather than waiting the full 55 ms + gap.
+                self.assertLess(elapsed_ms, 120.0)
+
+    def test_solo_c1_zero_extra_latency_with_burst_slide_enabled(self) -> None:
+        """Solo c=1 must NOT trigger len(cand) >= 2 burst sliding (0.0 ms extra latency when idle_coalesce=0)."""
+        eng = _make_batch_engine(batch=24)
+        svc = Service.__new__(Service)
+        svc.engine = eng
+        os.environ.update({
+            "STRATA_BATCH_ADMIT": "1",
+            "STRATA_BATCH_ADMIT_WAKE": "1",
+            "STRATA_BATCH_ADMIT_WINDOW_MS": "12",
+            "STRATA_BATCH_ADMIT_MAX": "24",
+            "STRATA_BATCH_ADMIT_PREP_WINDOW_MS": "0",
+            "STRATA_BADMIT_ZERO_WAIT_BYPASS": "1",
+            "STRATA_BADMIT_IDLE_COALESCE_MS": "0",
+            "STRATA_BADMIT_PREP_SLIDE_GAP_MS": "15",
+            "STRATA_BADMIT_PREP_SLIDE_MAX_MS": "60",
+        })
+        server._refresh_env_settings()
+
+        cohort_calls: list[int] = []
+        eng._admit_cohort = lambda *a, **kw: cohort_calls.append(1)  # type: ignore[method-assign]
+        early = svc.begin_admission_prep_early()
+        self.assertTrue(early.active)
+        self.assertEqual(eng._pre_admit, 1)
+        cancel = threading.Event()
+        adopted = svc.begin_admission_prep(cancel, existing_guard=early)
+        self.assertIs(adopted, early)
+        self.assertEqual(eng._pre_admit, 1)  # adopted without double increment!
+        try:
+            t0 = time.monotonic()
+            ok = _exhaust_gen(eng._take_control(cancel, 64, new=True, prompt=[1] * 64))
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertTrue(ok)
+            self.assertEqual(cohort_calls, [])
+            self.assertLess(elapsed_ms, 5.0)
+            self.assertEqual(eng._pre_admit, 0)
+            eng._release_control()
+        finally:
+            adopted.release()
+
+    def test_early_do_post_guard_releases_cleanly_on_400_and_500(self) -> None:
+        """Entering AdmissionPrepGuard in do_POST right after reserve_inference() must release cleanly
+        in finally: on malformed JSON 400 and internal 500 without leaking engine._pre_admit."""
+        import http.client
+        import socketserver
+
+        eng = _make_batch_engine(batch=16)
+        os.environ.update({
+            "STRATA_BATCH_ADMIT": "1",
+            "STRATA_BATCH_ADMIT_WAKE": "1",
+            "STRATA_BADMIT_PREP_SLIDE_MAX_MS": "48",
+            "STRATA_BADMIT_PREP_SLIDE_GAP_MS": "10",
+        })
+        server._refresh_env_settings()
+
+        class _StubService:
+            def __init__(self) -> None:
+                self.engine = eng
+                self.model = "stub-model"
+                self.api_key = ""
+                self.api_keys: dict = {}
+                self.host_names = {"127.0.0.1", "localhost"}
+                self.allowed_hosts = {"*"}
+                self.trusted_origins: list = []
+                self.cors_origins: list = []
+                self.status_lock = threading.Lock()
+                self.active_cancels: set = set()
+                self.request_trace = threading.local()
+                self.reserved_count = 0
+                self.released_count = 0
+                self.release_ev = threading.Event()
+                self.pre_admit_seen_in_body: list[int] = []
+
+            def reserve_inference(self):
+                self.reserved_count += 1
+                return True
+
+            def release_inference(self):
+                self.released_count += 1
+                self.release_ev.set()
+
+            def begin_admission_prep_early(self):
+                return Service.begin_admission_prep_early(self)
+
+            def begin_admission_prep(self, cancel, existing_guard=None):
+                return Service.begin_admission_prep(self, cancel, existing_guard=existing_guard)
+
+            def drop_embeddings(self):
+                pass
+
+            def begin_request(self, path, req):
+                return None
+
+            def check_model(self, req):
+                return None
+
+            def with_shared(self, req, kind):
+                raise RuntimeError("boom-500")
+
+            def load(self):
+                raise RuntimeError("boom-500")
+
+        svc = _StubService()
+        handler_cls = server.make_handler(svc)
+
+        class _ObservedHandler(handler_cls):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def _body(self):
+                svc.pre_admit_seen_in_body.append(eng._pre_admit)
+                return super()._body()
+
+        class _TCPServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        srv = _TCPServer(("127.0.0.1", 0), _ObservedHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # 1. Malformed JSON -> 400 (guard released BEFORE writing 400 response, zero race/hold!)
+            svc.release_ev.clear()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+            conn.request("POST", "/v1/chat/completions", body=b"{not-valid-json", headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 400)
+            self.assertEqual(eng._pre_admit, 0)
+            self.assertTrue(svc.release_ev.wait(timeout=2.0))
+
+            # 2. Internal exception inside _openai -> 500 (guard released BEFORE writing 500 response!)
+            svc.release_ev.clear()
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+            conn2.request("POST", "/v1/chat/completions", body=b'{"messages":[{"role":"user","content":"hi"}]}',
+                          headers={"Content-Type": "application/json"})
+            resp2 = conn2.getresponse()
+            resp2.read()
+            conn2.close()
+            self.assertEqual(resp2.status, 500)
+            self.assertEqual(eng._pre_admit, 0)
+            self.assertTrue(svc.release_ev.wait(timeout=2.0))
+
+            self.assertEqual(svc.pre_admit_seen_in_body, [1, 1])
+            self.assertEqual(svc.reserved_count, 2)
+            self.assertEqual(svc.released_count, 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
 
 
 if __name__ == "__main__":

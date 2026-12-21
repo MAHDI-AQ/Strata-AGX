@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -280,6 +281,7 @@ struct LoopAdapterStore {
     std::vector<LoopLoraPairBf16> single_pass_bf16;
     std::vector<uint8_t> merged_mask;
     std::vector<const void*> merged_ptrs;
+    std::vector<const void*> premerged_ptrs;
     std::vector<uint8_t> prepared_layers;
     bool fast_bf16 = false;
     int online_hooks = 0;
@@ -352,6 +354,7 @@ struct LoopAdapterStore {
         single_pass_bf16.clear();
         merged_mask.clear();
         merged_ptrs.clear();
+        premerged_ptrs.clear();
         prepared_layers.clear();
         fast_bf16 = false;
         online_hooks = 0;
@@ -593,6 +596,7 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
 
 static peft_lora::PeftLoraBundle g_host_lora_bundle;
 static bool g_host_bundle_loaded = false;
+static std::mutex g_premerged_mu;
 static int g_dev_cc_cache[kMaxDevices] = {0};
 
 static int device_cc_for(int dev) {
@@ -1736,6 +1740,7 @@ static bool upload_single_pass_stage(LoopAdapterStore& st, int dev, const peft_l
                                      bool mark_stage_prepared, std::string& err) {
     const std::vector<uint8_t> saved_merged = st.merged_mask;
     const std::vector<const void*> saved_ptrs = st.merged_ptrs;
+    const std::vector<const void*> saved_premerged_ptrs = st.premerged_ptrs;
     std::vector<uint8_t> saved_prepared = st.prepared_layers;
     const int64_t n_layers = g_pub.n_layers;
     const int64_t lo = std::max<int64_t>(0, layer_lo);
@@ -1750,6 +1755,7 @@ static bool upload_single_pass_stage(LoopAdapterStore& st, int dev, const peft_l
     st.fast_bf16 = use_bf16;
     st.merged_mask = saved_merged;
     st.merged_ptrs = saved_ptrs;
+    st.premerged_ptrs = saved_premerged_ptrs;
     st.prepared_layers = saved_prepared;
 
     const size_t n_tgt = (size_t) LoopTarget::kCount;
@@ -1850,6 +1856,7 @@ static bool upload_single_pass_stage(LoopAdapterStore& st, int dev, const peft_l
 }
 
 static void ensure_single_pass_ready_lazy(LoopAdapterStore& st, int dev) {
+    std::lock_guard<std::mutex> lk(g_premerged_mu);
     if (st.ready || !g_host_bundle_loaded || !g_pub.has_single_pass_lora()) return;
     std::string ignore_err;
     const bool use_bf16 = loop_lora_fast_bf16_enabled();
@@ -2560,6 +2567,9 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
 static LoraGeometrySpec g_lora_geo{};
 
 void loop_adapter_free() {
+#ifdef STRATA_LORA_FAST_CUDA
+    std::lock_guard<std::mutex> lk(g_premerged_mu);
+#endif
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
     g_pub = LoopAdapter{};
     g_lora_geo = LoraGeometrySpec{};
@@ -2739,7 +2749,8 @@ bool loop_lora_load(const std::string& spec, const LoraGeometrySpec& geo,
     cfg.ckpt_path = bundle.safetensors_path;
 
 #ifdef STRATA_LORA_FAST_CUDA
-    if (loop_lora_static_merge_q8_enabled() || loop_lora_fast_bf16_enabled()) {
+    if (loop_lora_static_merge_q8_enabled() || loop_lora_fast_bf16_enabled() ||
+        loop_lora_static_merge_promote_q8_enabled()) {
         // Defer GPU upload until per-stage loop_lora_prepare_stage() so each GPU only merges/uploads its own [lb, le)
         // layers (eliminates 4x whole-adapter replication and frees ~600-648 MiB VRAM before split/session sizing!).
         cfg.total_lora_hooks = (int) bundle.matrices.size();
@@ -2789,7 +2800,8 @@ bool loop_adapter_replicate(std::string& err) {
     if (g_stores[dev].ready) return true;
     if (g_pub.has_single_pass_lora()) {
 #ifdef STRATA_LORA_FAST_CUDA
-        if (g_host_bundle_loaded && (loop_lora_static_merge_q8_enabled() || loop_lora_fast_bf16_enabled())) {
+        if (g_host_bundle_loaded && (loop_lora_static_merge_q8_enabled() || loop_lora_fast_bf16_enabled() ||
+                                     loop_lora_static_merge_promote_q8_enabled())) {
             // Stage-sharded mode: each stage uploads/merges only its own [lb, le) layers in loop_lora_prepare_stage().
             return true;
         }
@@ -3355,7 +3367,13 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
 }
 
 #ifdef STRATA_LORA_FAST_CUDA
+bool loop_lora_static_merge_promote_q8_enabled() {
+    const char* v = std::getenv("STRATA_LORA_STATIC_MERGE_PROMOTE_Q8");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
 bool loop_lora_static_merge_q8_enabled() {
+    if (loop_lora_static_merge_promote_q8_enabled()) return true;
     const char* v = std::getenv("STRATA_LORA_STATIC_MERGE_Q8");
     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
 }
@@ -3363,6 +3381,68 @@ bool loop_lora_static_merge_q8_enabled() {
 bool loop_lora_fast_bf16_enabled() {
     const char* v = std::getenv("STRATA_LORA_FAST_BF16");
     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+bool loop_lora_host_matrix_view(int64_t layer, LoopTarget target, int in_dim, int out_dim,
+                                const float** a_out, const float** b_eff_out, int* rank_out) {
+    if (!g_host_bundle_loaded || !g_pub.has_single_pass_lora()) return false;
+    if (layer < 0 || layer >= g_pub.n_layers || in_dim <= 0 || out_dim <= 0) return false;
+    for (const auto& m : g_host_lora_bundle.matrices) {
+        if (m.layer == layer && m.target == target) {
+            if (m.in_dim != in_dim || m.out_dim != out_dim || m.rank <= 0 || m.rank > kMaxRank) return false;
+            if (m.a.size() != (size_t) m.rank * (size_t) m.in_dim ||
+                m.b_eff.size() != (size_t) m.out_dim * (size_t) m.rank) return false;
+            if (a_out != nullptr) *a_out = m.a.data();
+            if (b_eff_out != nullptr) *b_eff_out = m.b_eff.data();
+            if (rank_out != nullptr) *rank_out = m.rank;
+            return true;
+        }
+    }
+    return false;
+}
+
+void loop_lora_mark_premerged(int dev, int64_t layer, LoopTarget target, const void* dev_ptr) {
+    if (dev < 0 || dev >= kMaxDevices || !g_pub.has_single_pass_lora()) return;
+    if (layer < 0 || layer >= g_pub.n_layers) return;
+    const int ti = (int) target;
+    if (ti < 0 || ti >= (int) LoopTarget::kCount) return;
+    std::lock_guard<std::mutex> lk(g_premerged_mu);
+    LoopAdapterStore& st = g_stores[dev];
+    const size_t n_tgt = (size_t) LoopTarget::kCount;
+    const size_t total_slots = (size_t) g_pub.n_layers * n_tgt;
+    if (st.merged_mask.size() < total_slots) st.merged_mask.resize(total_slots, 0u);
+    st.merged_mask[(size_t) layer * n_tgt + (size_t) ti] = 2u;
+    if (dev_ptr != nullptr) {
+        if (std::find(st.merged_ptrs.begin(), st.merged_ptrs.end(), dev_ptr) == st.merged_ptrs.end()) {
+            st.merged_ptrs.push_back(dev_ptr);
+        }
+        if (std::find(st.premerged_ptrs.begin(), st.premerged_ptrs.end(), dev_ptr) == st.premerged_ptrs.end()) {
+            st.premerged_ptrs.push_back(dev_ptr);
+        }
+    }
+}
+
+void loop_lora_clear_premerged_device(int dev) {
+    if (dev < 0 || dev >= kMaxDevices) return;
+    std::lock_guard<std::mutex> lk(g_premerged_mu);
+    LoopAdapterStore& st = g_stores[dev];
+    bool any_cleared = false;
+    for (uint8_t& flag : st.merged_mask) {
+        if (flag == 2u) {
+            flag = 0u;
+            any_cleared = true;
+        }
+    }
+    if (!st.premerged_ptrs.empty()) {
+        for (const void* p : st.premerged_ptrs) {
+            st.merged_ptrs.erase(std::remove(st.merged_ptrs.begin(), st.merged_ptrs.end(), p), st.merged_ptrs.end());
+        }
+        st.premerged_ptrs.clear();
+        any_cleared = true;
+    }
+    if (any_cleared) {
+        st.prepared_layers.clear();
+    }
 }
 
 bool loop_lora_prepare_stage(int64_t layer_lo, int64_t layer_hi,
@@ -3379,105 +3459,113 @@ bool loop_lora_prepare_stage(int64_t layer_lo, int64_t layer_hi,
     const int64_t lo = std::max<int64_t>(0, layer_lo);
     const int64_t hi = std::min<int64_t>(g_pub.n_layers, layer_hi);
     if (lo >= hi) return true;
-    bool all_prepared = st.ready && st.prepared_layers.size() >= (size_t) hi;
-    if (all_prepared) {
-        for (int64_t l = lo; l < hi; ++l) {
-            if (st.prepared_layers[(size_t) l] == 0u) {
-                all_prepared = false;
-                break;
-            }
-        }
-    }
-    if (all_prepared) {
-        return true;  // idempotent across multiple Verifier::init() on already-prepared stage layers
-    }
 
     const size_t n_tgt = (size_t) LoopTarget::kCount;
     const size_t total_slots = (size_t) g_pub.n_layers * n_tgt;
-    if (st.merged_mask.size() < total_slots) st.merged_mask.assign(total_slots, 0u);
+
+    struct MergeItem {
+        size_t idx = 0;
+        const peft_lora::PeftLoraMatrix* m = nullptr;
+        LoraWeightTargetDesc td{};
+        bool is_bf16_only = false;
+        int8_t* pk_qs_mut = nullptr;
+        __half* pk_d_mut = nullptr;
+    };
+    std::vector<MergeItem> merge_items;
 
     int newly_merged_q8 = 0;
     int newly_merged_bf16 = 0;
     int dual_packed = 0;
     int skipped_packed = 0;
-    if (do_merge && targets != nullptr && n_targets > 0) {
-        std::vector<const peft_lora::PeftLoraMatrix*> bmap(total_slots, nullptr);
-        for (const auto& m : g_host_lora_bundle.matrices) {
-            if (m.layer >= lo && m.layer < hi) {
-                const size_t idx = (size_t) m.layer * n_tgt + (size_t) m.target;
-                if (idx < bmap.size()) bmap[idx] = &m;
+    {
+        std::lock_guard<std::mutex> lk(g_premerged_mu);
+        bool all_prepared = st.ready && st.prepared_layers.size() >= (size_t) hi;
+        if (all_prepared) {
+            for (int64_t l = lo; l < hi; ++l) {
+                if (st.prepared_layers[(size_t) l] == 0u) {
+                    all_prepared = false;
+                    break;
+                }
             }
         }
+        if (all_prepared) {
+            return true;  // idempotent across multiple Verifier::init() on already-prepared stage layers
+        }
 
-        struct MergeItem {
-            size_t idx = 0;
-            const peft_lora::PeftLoraMatrix* m = nullptr;
-            LoraWeightTargetDesc td{};
-            bool is_bf16_only = false;
-            int8_t* pk_qs_mut = nullptr;
-            __half* pk_d_mut = nullptr;
-        };
-        std::vector<MergeItem> merge_items;
-        std::vector<const void*> batch_ptrs;
-        std::vector<uint8_t> batch_idx_seen(total_slots, 0u);
-        auto ptr_already_seen = [&](const void* p) -> bool {
-            if (p == nullptr) return false;
-            for (const void* s : st.merged_ptrs) if (s == p) return true;
-            for (const void* s : batch_ptrs) if (s == p) return true;
-            return false;
-        };
+        if (st.merged_mask.size() < total_slots) st.merged_mask.resize(total_slots, 0u);
 
-        for (size_t i = 0; i < n_targets; ++i) {
-            const LoraWeightTargetDesc& td = targets[i];
-            if (td.layer < lo || td.layer >= hi) continue;
-            const bool is_bf16_only = (td.native_q8_data == nullptr && td.bf16_mut_data != nullptr);
-            if (!is_bf16_only && td.native_q8_data == nullptr) continue;
-            if (td.in_dim <= 0 || td.out_dim <= 0) continue;
-            if (!is_bf16_only && (td.in_dim & 31) != 0) continue;
-            const size_t idx = (size_t) td.layer * n_tgt + (size_t) td.target;
-            if (idx >= total_slots || bmap[idx] == nullptr) continue;
-            if (st.merged_mask[idx] != 0 || batch_idx_seen[idx] != 0) continue;
-
-            const void* key_ptr = is_bf16_only ? td.bf16_mut_data : td.native_q8_data;
-            if (ptr_already_seen(key_ptr)) continue;
-            if (!is_bf16_only && td.bf16_mut_data != nullptr && ptr_already_seen(td.bf16_mut_data)) continue;
-
-            const peft_lora::PeftLoraMatrix& m = *bmap[idx];
-            if (m.in_dim != td.in_dim || m.out_dim != td.out_dim || m.rank <= 0 || m.rank > kMaxRank) continue;
-
-            int8_t* pk_qs_mut = nullptr;
-            __half* pk_d_mut = nullptr;
-            if (is_bf16_only) {
-                const uint64_t expected_bf16_bytes = (uint64_t) m.out_dim * (uint64_t) m.in_dim * sizeof(uint16_t);
-                if (td.native_bytes != 0 && td.native_bytes != expected_bf16_bytes) continue;
-            } else {
-                const uint64_t expected_q8_bytes = (uint64_t) m.out_dim * ((uint64_t) m.in_dim / 32u) * 34u;
-                if (td.native_bytes != expected_q8_bytes) continue;
-                const int8_t* pk_qs = nullptr;
-                const void* pk_d = nullptr;
-                int pk_in = 0, pk_out = 0;
-                if (native_q8_0_packed_lookup(td.native_q8_data, &pk_qs, &pk_d, &pk_in, &pk_out)) {
-                    // Only separate packed copies (STRATA_Q8_PACKED=1) keep intact GGUF blocks for dual-update;
-                    // in-place packed matrices (STRATA_Q8_INPLACE=1: pk_qs == native_q8_data) stay online.
-                    if ((const void*) pk_qs == td.native_q8_data || pk_qs == nullptr || pk_d == nullptr ||
-                        pk_in != td.in_dim || pk_out != td.out_dim || ptr_already_seen(pk_qs)) {
-                        ++skipped_packed;
-                        continue;
-                    }
-                    pk_qs_mut = const_cast<int8_t*>(pk_qs);
-                    pk_d_mut = const_cast<__half*>(static_cast<const __half*>(pk_d));
+        if (do_merge && targets != nullptr && n_targets > 0) {
+            std::vector<const peft_lora::PeftLoraMatrix*> bmap(total_slots, nullptr);
+            for (const auto& m : g_host_lora_bundle.matrices) {
+                if (m.layer >= lo && m.layer < hi) {
+                    const size_t idx = (size_t) m.layer * n_tgt + (size_t) m.target;
+                    if (idx < bmap.size()) bmap[idx] = &m;
                 }
             }
 
-            batch_idx_seen[idx] = 1u;
-            batch_ptrs.push_back(key_ptr);
-            if (!is_bf16_only && td.bf16_mut_data != nullptr) batch_ptrs.push_back(td.bf16_mut_data);
-            if (pk_qs_mut != nullptr) batch_ptrs.push_back(pk_qs_mut);
-            merge_items.push_back(MergeItem{idx, &m, td, is_bf16_only, pk_qs_mut, pk_d_mut});
-        }
+            std::vector<const void*> batch_ptrs;
+            std::vector<uint8_t> batch_idx_seen(total_slots, 0u);
+            auto ptr_already_seen = [&](const void* p) -> bool {
+                if (p == nullptr) return false;
+                for (const void* s : st.merged_ptrs) if (s == p) return true;
+                for (const void* s : batch_ptrs) if (s == p) return true;
+                return false;
+            };
 
+            for (size_t i = 0; i < n_targets; ++i) {
+                const LoraWeightTargetDesc& td = targets[i];
+                if (td.layer < lo || td.layer >= hi) continue;
+                const bool is_bf16_only = (td.native_q8_data == nullptr && td.bf16_mut_data != nullptr);
+                if (!is_bf16_only && td.native_q8_data == nullptr) continue;
+                if (td.in_dim <= 0 || td.out_dim <= 0) continue;
+                if (!is_bf16_only && (td.in_dim & 31) != 0) continue;
+                const size_t idx = (size_t) td.layer * n_tgt + (size_t) td.target;
+                if (idx >= total_slots || bmap[idx] == nullptr) continue;
+                if (st.merged_mask[idx] != 0 || batch_idx_seen[idx] != 0) continue;
+
+                const void* key_ptr = is_bf16_only ? td.bf16_mut_data : td.native_q8_data;
+                if (ptr_already_seen(key_ptr)) continue;
+                if (!is_bf16_only && td.bf16_mut_data != nullptr && ptr_already_seen(td.bf16_mut_data)) continue;
+
+                const peft_lora::PeftLoraMatrix& m = *bmap[idx];
+                if (m.in_dim != td.in_dim || m.out_dim != td.out_dim || m.rank <= 0 || m.rank > kMaxRank) continue;
+
+                int8_t* pk_qs_mut = nullptr;
+                __half* pk_d_mut = nullptr;
+                if (is_bf16_only) {
+                    const uint64_t expected_bf16_bytes = (uint64_t) m.out_dim * (uint64_t) m.in_dim * sizeof(uint16_t);
+                    if (td.native_bytes != 0 && td.native_bytes != expected_bf16_bytes) continue;
+                } else {
+                    const uint64_t expected_q8_bytes = (uint64_t) m.out_dim * ((uint64_t) m.in_dim / 32u) * 34u;
+                    if (td.native_bytes != expected_q8_bytes) continue;
+                    const int8_t* pk_qs = nullptr;
+                    const void* pk_d = nullptr;
+                    int pk_in = 0, pk_out = 0;
+                    if (native_q8_0_packed_lookup(td.native_q8_data, &pk_qs, &pk_d, &pk_in, &pk_out)) {
+                        // Only separate packed copies (STRATA_Q8_PACKED=1) keep intact GGUF blocks for dual-update;
+                        // in-place packed matrices (STRATA_Q8_INPLACE=1: pk_qs == native_q8_data) stay online.
+                        if ((const void*) pk_qs == td.native_q8_data || pk_qs == nullptr || pk_d == nullptr ||
+                            pk_in != td.in_dim || pk_out != td.out_dim || ptr_already_seen(pk_qs)) {
+                            ++skipped_packed;
+                            continue;
+                        }
+                        pk_qs_mut = const_cast<int8_t*>(pk_qs);
+                        pk_d_mut = const_cast<__half*>(static_cast<const __half*>(pk_d));
+                    }
+                }
+
+                batch_idx_seen[idx] = 1u;
+                batch_ptrs.push_back(key_ptr);
+                if (!is_bf16_only && td.bf16_mut_data != nullptr) batch_ptrs.push_back(td.bf16_mut_data);
+                if (pk_qs_mut != nullptr) batch_ptrs.push_back(pk_qs_mut);
+                merge_items.push_back(MergeItem{idx, &m, td, is_bf16_only, pk_qs_mut, pk_d_mut});
+            }
+        }
+    }
+
+    if (!merge_items.empty()) {
         std::vector<strata::core::BootCrcDeviceRange> crc_ranges;
-        if (!merge_items.empty() && strata::core::boot_weight_crc_enabled()) {
+        if (strata::core::boot_weight_crc_enabled()) {
             crc_ranges.reserve(merge_items.size() * 3);
             for (const MergeItem& it : merge_items) {
                 if (!it.is_bf16_only) {
@@ -3555,17 +3643,24 @@ bool loop_lora_prepare_stage(int64_t layer_lo, int64_t layer_hi,
                 err = std::string("loop_lora_prepare_stage: merge kernel launch failed: ") + cudaGetErrorString(ke);
                 return false;
             }
-            st.merged_mask[it.idx] = 1u;
+            {
+                std::lock_guard<std::mutex> lk(g_premerged_mu);
+                if (st.merged_mask.size() <= it.idx) st.merged_mask.resize(total_slots, 0u);
+                st.merged_mask[it.idx] = 1u;
+                if (it.is_bf16_only) {
+                    st.merged_ptrs.push_back(td.bf16_mut_data);
+                } else {
+                    st.merged_ptrs.push_back(td.native_q8_data);
+                    if (td.bf16_mut_data != nullptr) st.merged_ptrs.push_back(td.bf16_mut_data);
+                    if (it.pk_qs_mut != nullptr) {
+                        st.merged_ptrs.push_back(it.pk_qs_mut);
+                    }
+                }
+            }
             if (it.is_bf16_only) {
-                st.merged_ptrs.push_back(td.bf16_mut_data);
                 ++newly_merged_bf16;
             } else {
-                st.merged_ptrs.push_back(td.native_q8_data);
-                if (td.bf16_mut_data != nullptr) st.merged_ptrs.push_back(td.bf16_mut_data);
-                if (it.pk_qs_mut != nullptr) {
-                    st.merged_ptrs.push_back(it.pk_qs_mut);
-                    ++dual_packed;
-                }
+                if (it.pk_qs_mut != nullptr) ++dual_packed;
                 ++newly_merged_q8;
             }
         }
@@ -3587,17 +3682,31 @@ bool loop_lora_prepare_stage(int64_t layer_lo, int64_t layer_hi,
         }
     }
 
-    if (!upload_single_pass_stage(st, dev, g_host_lora_bundle, lo, hi, do_bf16, &st.merged_mask,
-                                  /*mark_stage_prepared=*/true, err)) {
-        return false;
+    int premerged_q8 = 0;
+    int online_hooks_out = 0;
+    size_t vram_bytes_out = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_premerged_mu);
+        if (!upload_single_pass_stage(st, dev, g_host_lora_bundle, lo, hi, do_bf16, &st.merged_mask,
+                                      /*mark_stage_prepared=*/true, err)) {
+            return false;
+        }
+        for (int64_t l = lo; l < hi; ++l) {
+            for (size_t t = 0; t < n_tgt; ++t) {
+                const size_t idx = (size_t) l * n_tgt + t;
+                if (idx < st.merged_mask.size() && st.merged_mask[idx] == 2u) ++premerged_q8;
+            }
+        }
+        online_hooks_out = st.online_hooks;
+        vram_bytes_out = st.vram_bytes;
     }
 
     std::fprintf(stderr,
-                 "strata lora: CUDA%d stage [%lld, %lld): static_merged_q8=%d static_merged_bf16=%d "
+                 "strata lora: CUDA%d stage [%lld, %lld): premerged_q8=%d static_merged_q8=%d static_merged_bf16=%d "
                  "(dual_packed=%d skipped_packed=%d) online_hooks=%d (%s, %.2f MiB VRAM)\n",
-                 dev, (long long) lo, (long long) hi, newly_merged_q8, newly_merged_bf16,
-                 dual_packed, skipped_packed, st.online_hooks,
-                 do_bf16 ? "bf16-fast" : "f32", (double) st.vram_bytes / (1024.0 * 1024.0));
+                 dev, (long long) lo, (long long) hi, premerged_q8, newly_merged_q8, newly_merged_bf16,
+                 dual_packed, skipped_packed, online_hooks_out,
+                 do_bf16 ? "bf16-fast" : "f32", (double) vram_bytes_out / (1024.0 * 1024.0));
     return true;
 }
 

@@ -8,7 +8,9 @@
 //      CUDA Graph capture + replay, and strict stage-sharding [lb, le).
 //   3. Legacy default (=0) byte-identical FP32 path verification.
 #include "strata/core/boot_weight_crc.hpp"
+#include "strata/core/lora_promote_q8.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -1292,6 +1294,327 @@ void test_fast_r8_and_r16_online_bf16(const std::filesystem::path& tmp_root) {
     std::printf("  [PASS TEST 5]\n");
 }
 
+void pack_k4_scales_gpu(const uint8_t sc[8], const uint8_t m[8], uint8_t out[12]) {
+    std::memset(out, 0, 12);
+    for (int j = 0; j < 4; ++j) {
+        out[j] = (uint8_t) ((sc[j] & 63u) | (((sc[j + 4] >> 4) & 3u) << 6));
+        out[j + 4] = (uint8_t) ((m[j] & 63u) | (((m[j + 4] >> 4) & 3u) << 6));
+        out[j + 8] = (uint8_t) ((sc[j + 4] & 15u) | ((m[j + 4] & 15u) << 4));
+    }
+}
+
+std::vector<uint8_t> synth_quant_blocks(int ggml_type, int in_dim, int out_dim, std::mt19937& rng) {
+    int be = 0, bb = 0;
+    CHECK(strata::core::lora_promote_type_geometry(ggml_type, be, bb), "invalid promote type geometry");
+    CHECK((in_dim % be) == 0, "in_dim multiple of block elems");
+    const size_t nblk = (size_t) out_dim * (size_t) (in_dim / be);
+    std::vector<uint8_t> buf(nblk * (size_t) bb, 0u);
+    std::uniform_int_distribution<int> d_sc4(10, 50);
+    std::uniform_int_distribution<int> d_nib(0, 15);
+    std::uniform_int_distribution<int> d_bit(0, 1);
+    std::uniform_int_distribution<int> d_q6(0, 63);
+    std::uniform_int_distribution<int> d_sc6(8, 36);
+    std::uniform_int_distribution<int> d_iqs(12, 52);
+
+    for (size_t b = 0; b < nblk; ++b) {
+        uint8_t* p = buf.data() + b * (size_t) bb;
+        if (ggml_type == 12) {
+            const uint16_t dh = strata::kernels::f16_from_f32(0.0045f);
+            const uint16_t dmh = strata::kernels::f16_from_f32(0.0040f);
+            std::memcpy(p, &dh, 2);
+            std::memcpy(p + 2, &dmh, 2);
+            uint8_t sc[8], m[8];
+            for (int j = 0; j < 8; ++j) { sc[j] = (uint8_t) d_sc4(rng); m[j] = (uint8_t) d_sc4(rng); }
+            pack_k4_scales_gpu(sc, m, p + 4);
+            for (int i = 0; i < 128; ++i) p[16 + i] = (uint8_t) (d_nib(rng) | (d_nib(rng) << 4));
+        } else if (ggml_type == 13) {
+            const uint16_t dh = strata::kernels::f16_from_f32(0.0024f);
+            const uint16_t dmh = strata::kernels::f16_from_f32(0.0040f);
+            std::memcpy(p, &dh, 2);
+            std::memcpy(p + 2, &dmh, 2);
+            uint8_t sc[8], m[8];
+            for (int j = 0; j < 8; ++j) { sc[j] = (uint8_t) d_sc4(rng); m[j] = (uint8_t) d_sc4(rng); }
+            pack_k4_scales_gpu(sc, m, p + 4);
+            for (int l = 0; l < 32; ++l) {
+                uint8_t hb = 0;
+                for (int bit = 0; bit < 8; ++bit) hb |= (uint8_t) (d_bit(rng) << bit);
+                p[16 + l] = hb;
+            }
+            for (int i = 0; i < 128; ++i) p[48 + i] = (uint8_t) (d_nib(rng) | (d_nib(rng) << 4));
+        } else if (ggml_type == 14) {
+            uint8_t* ql = p;
+            uint8_t* qh = p + 128;
+            int8_t* sc = reinterpret_cast<int8_t*>(p + 192);
+            const uint16_t dh = strata::kernels::f16_from_f32(0.00055f);
+            std::memcpy(p + 208, &dh, 2);
+            for (int i = 0; i < 16; ++i) {
+                const int mag = d_sc6(rng);
+                sc[i] = (int8_t) (d_bit(rng) ? mag : -mag);
+            }
+            for (int n = 0; n < 2; ++n) {
+                for (int l = 0; l < 32; ++l) {
+                    const int q0 = d_q6(rng), q1 = d_q6(rng), q2 = d_q6(rng), q3 = d_q6(rng);
+                    ql[64 * n + l] = (uint8_t) ((q0 & 15) | ((q2 & 15) << 4));
+                    ql[64 * n + 32 + l] = (uint8_t) ((q1 & 15) | ((q3 & 15) << 4));
+                    qh[32 * n + l] = (uint8_t) (((q0 >> 4) & 3) | (((q1 >> 4) & 3) << 2) |
+                                                (((q2 >> 4) & 3) << 4) | (((q3 >> 4) & 3) << 6));
+                }
+            }
+        } else if (ggml_type == 23) {
+            const uint16_t dh = strata::kernels::f16_from_f32(0.00025f);
+            std::memcpy(p, &dh, 2);
+            uint16_t sh = 0;
+            uint8_t sl[4] = {0, 0, 0, 0};
+            for (int ib = 0; ib < 8; ++ib) {
+                int ls = d_iqs(rng);
+                if (ls == 32) ls = 33;
+                sl[ib >> 1] |= (uint8_t) ((ls & 15) << (4 * (ib & 1)));
+                sh |= (uint16_t) (((ls >> 4) & 3) << (2 * ib));
+            }
+            std::memcpy(p + 2, &sh, 2);
+            std::memcpy(p + 4, sl, 4);
+            for (int i = 0; i < 128; ++i) p[8 + i] = (uint8_t) (d_nib(rng) | (d_nib(rng) << 4));
+        }
+    }
+    return buf;
+}
+
+void run_native_mmvq_sliced(int ggml_type, const void* d_w, const void* d_xq, float* d_y,
+                            int n_in, int n_out, int T, cudaStream_t stream) {
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int nc = std::min(8, T - t0);
+        const auto* xq_off = static_cast<const uint8_t*>(d_xq) + strata::kernels::native_q8_1_bytes(n_in, t0);
+        float* y_off = d_y + (size_t) t0 * (size_t) n_out;
+        switch (ggml_type) {
+        case 8:  strata::kernels::native_q8_0_mmvq(d_w, xq_off, y_off, n_in, n_out, nc, stream); break;
+        case 12: strata::kernels::native_q4_k_mmvq(d_w, xq_off, y_off, n_in, n_out, nc, stream); break;
+        case 13: strata::kernels::native_q5_k_mmvq(d_w, xq_off, y_off, n_in, n_out, nc, stream); break;
+        case 14: strata::kernels::native_q6_k_mmvq(d_w, xq_off, y_off, n_in, n_out, nc, stream); break;
+        case 23: strata::kernels::native_iq4_xs_mmvq(d_w, xq_off, y_off, n_in, n_out, nc, stream); break;
+        default: CHECK(false, "unsupported mmvq type in Test 6");
+        }
+    }
+}
+
+void test_static_merge_promote_q8_parity(const std::filesystem::path& tmp_root) {
+    std::printf("[TEST 6] Static Q8_0 Promotion + LoRA Merge (IQ4_XS/Q4_K/Q5_K/Q6_K, T=1,8,16 + 5x Graph Replay)...\n");
+    std::mt19937 rng(20261221 + 6);
+    int cur_dev = 0;
+    CHECK_CUDA(cudaGetDevice(&cur_dev));
+    cudaStream_t stream = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&stream));
+
+    struct CaseSpec {
+        const char* label;
+        int ggml_type;
+        int in_dim;
+        int out_dim;
+        strata::kernels::LoopTarget target;
+        const char* peft_prefix;
+    };
+    const CaseSpec cases[] = {
+        {"IQ4_XS_qkv", 23, 2048, 8192, strata::kernels::LoopTarget::kGdnQkv,
+         "base_model.model.model.layers.0.linear_attn.in_proj_qkv"},
+        {"Q4_K_gate",  12, 2048, 4096, strata::kernels::LoopTarget::kGdnZ,
+         "base_model.model.model.layers.0.linear_attn.in_proj_z"},
+        {"Q5_K_out",   13, 4096, 2048, strata::kernels::LoopTarget::kGdnOut,
+         "base_model.model.model.layers.0.linear_attn.out_proj"},
+        {"Q6_K_qsa_o", 14, 4096, 2048, strata::kernels::LoopTarget::kQsaO,
+         "base_model.model.model.layers.0.self_attn.o_proj"},
+    };
+    const int rank = 8;
+    const float alpha = 16.0f;  // eff_scale = 2.0f
+    const int T_list[] = {1, 8, 16};
+
+    std::vector<TensorSpec> lora_tensors;
+    std::vector<std::vector<uint8_t>> h_orig_list(4);
+    std::vector<std::vector<float>> a_list(4), b_list(4);
+    for (int ci = 0; ci < 4; ++ci) {
+        const auto& cs = cases[ci];
+        h_orig_list[ci] = synth_quant_blocks(cs.ggml_type, cs.in_dim, cs.out_dim, rng);
+        a_list[ci] = rand_vec((size_t) rank * (size_t) cs.in_dim, rng, 0.025f);
+        b_list[ci] = rand_vec((size_t) cs.out_dim * (size_t) rank, rng, 0.025f);
+        lora_tensors.push_back({std::string(cs.peft_prefix) + ".lora_A.weight", {rank, cs.in_dim}, a_list[ci]});
+        lora_tensors.push_back({std::string(cs.peft_prefix) + ".lora_B.weight", {cs.out_dim, rank}, b_list[ci]});
+    }
+    const auto dir = tmp_root / "lora_promote_q8";
+    write_safetensors_dir(dir, rank, alpha, lora_tensors);
+
+    strata::kernels::LoraGeometrySpec geo;
+    geo.n_layers = 2;
+    geo.n_embd = 2048;
+    geo.hc = 4;
+    geo.validate_geometry = false;
+
+    // Step 1: Load with STRATA_LORA_STATIC_MERGE_PROMOTE_Q8=1 (implies static Q8 merge & deferred host bundle)
+    setenv("STRATA_LORA_STATIC_MERGE_Q8", "0", 1);
+    setenv("STRATA_LORA_FAST_BF16", "0", 1);
+    setenv("STRATA_LORA_STATIC_MERGE_PROMOTE_Q8", "1", 1);
+    CHECK(strata::kernels::loop_lora_static_merge_promote_q8_enabled(), "promote_q8 env must be enabled");
+    CHECK(strata::kernels::loop_lora_static_merge_q8_enabled(), "promote_q8 must auto-imply static_merge_q8");
+
+    std::string sum, err;
+    CHECK(strata::kernels::loop_lora_load(dir.string(), geo, sum, err), ("promote_q8 load failed: " + err).c_str());
+
+    std::vector<void*> d_orig(4, nullptr), d_q8(4, nullptr);
+    std::vector<std::vector<uint8_t>> h_q8_list(4);
+    std::vector<strata::kernels::LoraWeightTargetDesc> stage_descs;
+
+    for (int ci = 0; ci < 4; ++ci) {
+        const auto& cs = cases[ci];
+        const float* a_view = nullptr;
+        const float* b_eff_view = nullptr;
+        int r_view = 0;
+        CHECK(strata::kernels::loop_lora_host_matrix_view(0, cs.target, cs.in_dim, cs.out_dim,
+                                                          &a_view, &b_eff_view, &r_view),
+              ("host_matrix_view failed for " + std::string(cs.label)).c_str());
+        CHECK(a_view != nullptr && b_eff_view != nullptr && r_view == rank, "invalid host_matrix_view outputs");
+
+        h_q8_list[ci] = strata::core::q8_0_merge_quantized_host(
+            cs.ggml_type, h_orig_list[ci].data(), cs.in_dim, cs.out_dim, a_view, b_eff_view, r_view);
+        CHECK(h_q8_list[ci].size() == (size_t) cs.out_dim * (size_t) (cs.in_dim / 32) * 34u,
+              "promoted Q8_0 host buffer size mismatch");
+
+        CHECK_CUDA(cudaMalloc(&d_orig[ci], h_orig_list[ci].size()));
+        CHECK_CUDA(cudaMalloc(&d_q8[ci], h_q8_list[ci].size()));
+        CHECK_CUDA(cudaMemcpy(d_orig[ci], h_orig_list[ci].data(), h_orig_list[ci].size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_q8[ci], h_q8_list[ci].data(), h_q8_list[ci].size(), cudaMemcpyHostToDevice));
+
+        strata::kernels::loop_lora_mark_premerged(cur_dev, 0, cs.target, d_q8[ci]);
+        stage_descs.push_back({0, cs.target, d_q8[ci], h_q8_list[ci].size(), nullptr, nullptr, cs.in_dim, cs.out_dim});
+    }
+
+    // Step 2: loop_lora_prepare_stage MUST skip all 4 premerged weights (no double-merge!) and drop online_hooks to 0!
+    CHECK(strata::kernels::loop_lora_prepare_stage(0, 1, stage_descs.data(), stage_descs.size(), err),
+          ("promote_q8 prepare_stage failed: " + err).c_str());
+    CHECK(!strata::kernels::loop_lora_stage_has_online_hooks(0, 1), "promote_q8 stage must have 0 online hooks");
+    CHECK(!strata::kernels::loop_lora_any_online_hooks(), "promote_q8 must report 0 online hooks globally");
+    for (int ci = 0; ci < 4; ++ci) {
+        std::vector<uint8_t> after_prep(h_q8_list[ci].size());
+        CHECK_CUDA(cudaMemcpy(after_prep.data(), d_q8[ci], after_prep.size(), cudaMemcpyDeviceToHost));
+        CHECK(after_prep == h_q8_list[ci], "loop_lora_prepare_stage mutated a premerged Q8_0 matrix (double-merge!)");
+    }
+
+    // Verify clear_premerged_device cleans up cleanly before loading legacy online reference!
+    strata::kernels::loop_lora_clear_premerged_device(cur_dev);
+    strata::kernels::loop_adapter_free();
+
+    // Step 3: Load legacy online LoRA reference (default=0) to compare GPU native_mmvq(orig)+loop_lora_add
+    // against GPU native_mmvq(Q8_0) & dense_i8_tc_mmvq(Q8_0) across T={1,8,16} + 5x CUDA Graph replay!
+    setenv("STRATA_LORA_STATIC_MERGE_PROMOTE_Q8", "0", 1);
+    setenv("STRATA_LORA_STATIC_MERGE_Q8", "0", 1);
+    setenv("STRATA_LORA_FAST_BF16", "0", 1);
+    CHECK(strata::kernels::loop_lora_load(dir.string(), geo, sum, err), ("promote_q8 online ref load failed: " + err).c_str());
+
+    const int max_in = 4096, max_out = 8192, max_T = 16;
+    float *d_x = nullptr, *d_y_ref = nullptr, *d_y_mmvq = nullptr, *d_y_tc = nullptr;
+    void* d_xq = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_x, (size_t) max_T * (size_t) max_in * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_xq, strata::kernels::native_q8_1_bytes(max_in, max_T)));
+    CHECK_CUDA(cudaMalloc(&d_y_ref, (size_t) max_T * (size_t) max_out * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y_mmvq, (size_t) max_T * (size_t) max_out * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y_tc, (size_t) max_T * (size_t) max_out * sizeof(float)));
+
+    const bool tc_ok = strata::kernels::dense_i8_tc_supported();
+    for (int ci = 0; ci < 4; ++ci) {
+        const auto& cs = cases[ci];
+        double worst_mmvq_nmse = 0.0, worst_mmvq_rel = 0.0;
+        double worst_tc_nmse = 0.0, worst_tc_rel = 0.0;
+        for (int T : T_list) {
+            const auto h_x = rand_vec((size_t) T * (size_t) cs.in_dim, rng, 1.0f);
+            CHECK_CUDA(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+            strata::kernels::native_quantize_q8_1(d_x, d_xq, cs.in_dim, T, stream);
+
+            // Reference: native_mmvq(orig_type) + online loop_lora_add
+            run_native_mmvq_sliced(cs.ggml_type, d_orig[ci], d_xq, d_y_ref, cs.in_dim, cs.out_dim, T, stream);
+            strata::kernels::loop_lora_add(d_x, cs.in_dim, d_y_ref, cs.out_dim, 0, 0, cs.target, T, stream);
+
+            // Promoted path A: native_q8_0_mmvq
+            run_native_mmvq_sliced(8, d_q8[ci], d_xq, d_y_mmvq, cs.in_dim, cs.out_dim, T, stream);
+
+            // Promoted path B: dense_i8_tc_mmvq(Q8_0) + 5x CUDA Graph capture/replay determinism
+            bool launched_tc = false;
+            if (tc_ok) {
+                launched_tc = strata::kernels::dense_i8_tc_mmvq(8, d_q8[ci], d_xq, d_y_tc, cs.in_dim, cs.out_dim, T, stream);
+                CHECK(launched_tc, ("dense_i8_tc_mmvq(Q8_0) failed to launch for " + std::string(cs.label)).c_str());
+            }
+
+            std::vector<float> h_ref((size_t) T * (size_t) cs.out_dim);
+            std::vector<float> h_mmvq((size_t) T * (size_t) cs.out_dim);
+            std::vector<float> h_tc((size_t) T * (size_t) cs.out_dim);
+            CHECK_CUDA(cudaMemcpyAsync(h_ref.data(), d_y_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CHECK_CUDA(cudaMemcpyAsync(h_mmvq.data(), d_y_mmvq, h_mmvq.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            if (launched_tc) {
+                CHECK_CUDA(cudaMemcpyAsync(h_tc.data(), d_y_tc, h_tc.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            }
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+
+            double max_ref_abs = 0.0;
+            for (float v : h_ref) max_ref_abs = std::max(max_ref_abs, (double) std::fabs(v));
+
+            const auto es_m = compare_vecs(h_ref, h_mmvq, T, cs.out_dim, cs.out_dim);
+            const double rel_m = es_m.max_abs / std::max(max_ref_abs, 1e-12);
+            worst_mmvq_nmse = std::max(worst_mmvq_nmse, es_m.nmse);
+            worst_mmvq_rel = std::max(worst_mmvq_rel, rel_m);
+            CHECK(es_m.nmse <= 1.0e-4 && rel_m <= 1.5e-2,
+                  ("promote_q8 native_mmvq parity failed for " + std::string(cs.label) + " T=" + std::to_string(T)).c_str());
+
+            if (launched_tc) {
+                const auto es_t = compare_vecs(h_ref, h_tc, T, cs.out_dim, cs.out_dim);
+                const double rel_t = es_t.max_abs / std::max(max_ref_abs, 1e-12);
+                worst_tc_nmse = std::max(worst_tc_nmse, es_t.nmse);
+                worst_tc_rel = std::max(worst_tc_rel, rel_t);
+                CHECK(es_t.nmse <= 1.0e-4 && rel_t <= 1.5e-2,
+                      ("promote_q8 dense_i8_tc parity failed for " + std::string(cs.label) + " T=" + std::to_string(T)).c_str());
+
+                // 5x CUDA Graph capture + replay determinism (0-ULP bitwise identical!)
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+                strata::kernels::native_quantize_q8_1(d_x, d_xq, cs.in_dim, T, stream);
+                CHECK(strata::kernels::dense_i8_tc_mmvq(8, d_q8[ci], d_xq, d_y_tc, cs.in_dim, cs.out_dim, T, stream),
+                      "graph-captured dense_i8_tc_mmvq(Q8_0) failed");
+                CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+                CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                std::vector<float> first_replay;
+                for (int rep = 0; rep < 5; ++rep) {
+                    CHECK_CUDA(cudaMemsetAsync(d_y_tc, 0, h_tc.size() * sizeof(float), stream));
+                    CHECK_CUDA(cudaGraphLaunch(exec, stream));
+                    std::vector<float> cur_replay(h_tc.size());
+                    CHECK_CUDA(cudaMemcpyAsync(cur_replay.data(), d_y_tc, cur_replay.size() * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream));
+                    CHECK_CUDA(cudaStreamSynchronize(stream));
+                    if (rep == 0) {
+                        first_replay = cur_replay;
+                        const auto es_g = compare_vecs(h_ref, first_replay, T, cs.out_dim, cs.out_dim);
+                        const double rel_g = es_g.max_abs / std::max(max_ref_abs, 1e-12);
+                        CHECK(es_g.nmse <= 1.0e-4 && rel_g <= 1.5e-2, "promote_q8 graph replay parity failed");
+                    } else {
+                        CHECK(cur_replay == first_replay, "promote_q8 graph replay drifted (>0-ULP nondeterminism!)");
+                    }
+                }
+                CHECK_CUDA(cudaGraphExecDestroy(exec));
+                CHECK_CUDA(cudaGraphDestroy(graph));
+            }
+        }
+        std::printf("  %-11s (%dx%d): mmvq NMSE=%.3e rel=%.3e | dense_i8_tc NMSE=%.3e rel=%.3e (5x Graph 0-ULP PASS)\n",
+                    cs.label, cs.in_dim, cs.out_dim, worst_mmvq_nmse, worst_mmvq_rel, worst_tc_nmse, worst_tc_rel);
+    }
+
+    for (int ci = 0; ci < 4; ++ci) {
+        CHECK_CUDA(cudaFree(d_orig[ci]));
+        CHECK_CUDA(cudaFree(d_q8[ci]));
+    }
+    CHECK_CUDA(cudaFree(d_x));
+    CHECK_CUDA(cudaFree(d_xq));
+    CHECK_CUDA(cudaFree(d_y_ref));
+    CHECK_CUDA(cudaFree(d_y_mmvq));
+    CHECK_CUDA(cudaFree(d_y_tc));
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    strata::kernels::loop_adapter_free();
+    std::printf("  [PASS TEST 6]\n");
+}
+
 int main() {
     // Enable STRATA_BOOT_WEIGHT_CRC before the first boot_weight_crc_enabled() static init
     setenv("STRATA_BOOT_WEIGHT_CRC", "1", 1);
@@ -1308,6 +1631,7 @@ int main() {
     test_online_bf16_and_legacy(tmp_root);
     test_split_same_two_stages(tmp_root);
     test_fast_r8_and_r16_online_bf16(tmp_root);
+    test_static_merge_promote_q8_parity(tmp_root);
     std::filesystem::remove_all(tmp_root);
     std::printf("ALL LORA ZERO-TAX PARITY TESTS PASSED!\n");
     return 0;
