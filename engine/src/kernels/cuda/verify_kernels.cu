@@ -4090,7 +4090,7 @@ __global__ void mtp_select_quad_ctrl_kernel(const float* __restrict__ R_src, int
 void copy_rows_gather_quad(const int32_t* row_dev, int n_slots, const float* R_src, float* R_dst, int64_t R_stride,
                            const float* inj_src, float* inj_dst, int64_t inj_stride, const float* mix_src,
                            float* mix_dst, int64_t mix_stride, void* stream) {
-    if (n_slots < 1 || n_slots > 4) return;
+    if (n_slots < 1 || n_slots > 8) return;
     copy_rows_gather_quad_kernel<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(
         row_dev, R_src, R_dst, R_stride, inj_src, inj_dst, inj_stride, mix_src, mix_dst, mix_stride);
     check("copy_rows_gather_quad");
@@ -4102,6 +4102,34 @@ void mtp_select_quad_ctrl(const float* R_src, int64_t R_stride, const int32_t* i
     mtp_select_quad_ctrl_kernel<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(
         R_src, R_stride, ids, R_dst, tok_dst, ctrl, j, probs);
     check("mtp_select_quad_ctrl");
+}
+
+__global__ void __launch_bounds__(256) mtp_select_wide_ctrl_kernel(
+    const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
+    float* __restrict__ R_dst, int32_t* __restrict__ tok_dst,
+    const MtpWideSelectCtrl* __restrict__ ctrl, int j, const float* __restrict__ probs) {
+    const int s = (int) blockIdx.x;
+    const float* rs = R_src + (size_t) s * (size_t) stride;
+    float* rd = R_dst + (size_t) s * (size_t) stride;
+    for (int64_t i = threadIdx.x; i < stride; i += blockDim.x) rd[i] = rs[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int32_t tok = ids[s];
+        tok_dst[s] = tok;
+        float* op = ctrl->m_prob[s];
+        int32_t* oo = ctrl->m_out[s];
+        if (probs != nullptr && op != nullptr) ((volatile float*) op)[j] = probs[s];
+        __threadfence_system();
+        if (oo != nullptr) ((volatile int32_t*) oo)[j] = tok;
+    }
+}
+
+void mtp_select_wide_ctrl(const float* R_src, int64_t R_stride, const int32_t* ids, float* R_dst, int32_t* tok_dst,
+                          const MtpWideSelectCtrl* ctrl, int n_slots, int j, void* stream, const float* probs) {
+    if (n_slots < 1 || n_slots > MtpWideSelectCtrl::kMaxSlots || !ctrl) return;
+    mtp_select_wide_ctrl_kernel<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(
+        R_src, R_stride, ids, R_dst, tok_dst, ctrl, j, probs);
+    check("mtp_select_wide_ctrl");
 }
 
 #ifdef STRATA_Q4_OPT
@@ -5050,6 +5078,426 @@ void handoff_consume_u64(float* a, long long na, float* b, long long nb, float* 
         a, na, b, nb, c, nc, src0, src1, row_off, wait_seq);
     check("handoff_consume_u64");
 }
+
+#ifdef STRATA_Q4_OPT
+namespace {
+__device__ uint32_t g_dec_handoff_pack_counters[64];
+
+__device__ __forceinline__ uint16_t dh_f32_to_bf16_rn(float v) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t out;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(v));
+    return out;
+#else
+    const uint32_t u = __float_as_uint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+#endif
+}
+
+__device__ __forceinline__ float dh_bf16_to_f32(uint16_t h) {
+    return __uint_as_float((uint32_t) h << 16);
+}
+
+__device__ __forceinline__ uint2 dh_pack4_bf16(float4 v) {
+    const uint32_t a0 = (uint32_t) dh_f32_to_bf16_rn(v.x);
+    const uint32_t a1 = (uint32_t) dh_f32_to_bf16_rn(v.y);
+    const uint32_t a2 = (uint32_t) dh_f32_to_bf16_rn(v.z);
+    const uint32_t a3 = (uint32_t) dh_f32_to_bf16_rn(v.w);
+    return make_uint2(a0 | (a1 << 16), a2 | (a3 << 16));
+}
+
+__device__ __forceinline__ float4 dh_unpack4_bf16(uint2 p) {
+    return make_float4(dh_bf16_to_f32((uint16_t) p.x),
+                       dh_bf16_to_f32((uint16_t) (p.x >> 16)),
+                       dh_bf16_to_f32((uint16_t) p.y),
+                       dh_bf16_to_f32((uint16_t) (p.y >> 16)));
+}
+
+__device__ __forceinline__ void dh_bf16_pack_rows(
+    uint8_t* dst_base, const float* __restrict__ R, const float* __restrict__ bo,
+    const float* __restrict__ inj2, int active_rows, DecHandoffLayout lay) {
+    const uint32_t r4 = (uint32_t) (lay.r_elems >> 2);
+    const uint32_t bo4 = (uint32_t) (lay.bo_elems >> 2);
+    const uint32_t rb4 = r4 + bo4;
+    const uint32_t total_rb4 = (uint32_t) active_rows * rb4;
+    const uint32_t tid = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
+    const float4* R4 = reinterpret_cast<const float4*>(R);
+    const float4* B4 = reinterpret_cast<const float4*>(bo);
+    for (uint32_t idx = tid; idx < total_rb4; idx += stride) {
+        const uint32_t row = idx / rb4;
+        const uint32_t loc = idx - row * rb4;
+        uint8_t* rp = dst_base + (size_t) row * (size_t) lay.row_bytes;
+        if (loc < r4) {
+            reinterpret_cast<uint2*>(rp)[loc] = dh_pack4_bf16(R4[(size_t) row * r4 + loc]);
+        } else {
+            const uint32_t b4 = loc - r4;
+            reinterpret_cast<uint2*>(rp + lay.bo_off)[b4] = dh_pack4_bf16(B4[(size_t) row * bo4 + b4]);
+        }
+    }
+    const uint32_t hc = (uint32_t) lay.inj_elems;
+    const uint32_t total_inj = (uint32_t) active_rows * hc;
+    for (uint32_t j = tid; j < total_inj; j += stride) {
+        const uint32_t row = j / hc;
+        const uint32_t c = j - row * hc;
+        reinterpret_cast<float*>(dst_base + (size_t) row * (size_t) lay.row_bytes + lay.inj_off)[c] = inj2[j];
+    }
+}
+
+__device__ __forceinline__ void dh_bf16_unpack_rows(
+    const uint8_t* src_base, float* __restrict__ R, float* __restrict__ bo,
+    float* __restrict__ inj2, int active_rows, DecHandoffLayout lay) {
+    const uint32_t r4 = (uint32_t) (lay.r_elems >> 2);
+    const uint32_t bo4 = (uint32_t) (lay.bo_elems >> 2);
+    const uint32_t rb4 = r4 + bo4;
+    const uint32_t total_rb4 = (uint32_t) active_rows * rb4;
+    const uint32_t tid = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
+    float4* R4 = reinterpret_cast<float4*>(R);
+    float4* B4 = reinterpret_cast<float4*>(bo);
+    for (uint32_t idx = tid; idx < total_rb4; idx += stride) {
+        const uint32_t row = idx / rb4;
+        const uint32_t loc = idx - row * rb4;
+        const uint8_t* rp = src_base + (size_t) row * (size_t) lay.row_bytes;
+        if (loc < r4) {
+            R4[(size_t) row * r4 + loc] = dh_unpack4_bf16(reinterpret_cast<const uint2*>(rp)[loc]);
+        } else {
+            const uint32_t b4 = loc - r4;
+            B4[(size_t) row * bo4 + b4] = dh_unpack4_bf16(reinterpret_cast<const uint2*>(rp + lay.bo_off)[b4]);
+        }
+    }
+    const uint32_t hc = (uint32_t) lay.inj_elems;
+    const uint32_t total_inj = (uint32_t) active_rows * hc;
+    for (uint32_t j = tid; j < total_inj; j += stride) {
+        const uint32_t row = j / hc;
+        const uint32_t c = j - row * hc;
+        inj2[j] = reinterpret_cast<const float*>(src_base + (size_t) row * (size_t) lay.row_bytes + lay.inj_off)[c];
+    }
+}
+
+__device__ __forceinline__ void dh_q8_pack_rows(
+    uint8_t* dst_base, const float* __restrict__ R, const float* __restrict__ bo,
+    const float* __restrict__ inj2, int active_rows, DecHandoffLayout lay) {
+    const uint32_t r_blks = (uint32_t) (lay.r_elems >> 5);
+    const uint32_t bo_blks = (uint32_t) (lay.bo_elems >> 5);
+    const uint32_t rb_blks = r_blks + bo_blks;
+    const uint32_t total_blks = (uint32_t) active_rows * rb_blks;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp_g = ((uint32_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const uint32_t n_warps = ((uint32_t) gridDim.x * blockDim.x) >> 5;
+    for (uint32_t b = warp_g; b < total_blks; b += n_warps) {
+        const uint32_t row = b / rb_blks;
+        const uint32_t lb = b - row * rb_blks;
+        uint8_t* rp = dst_base + (size_t) row * (size_t) lay.row_bytes;
+        const float* src_blk;
+        uint32_t* qs_dst;
+        uint16_t* sc_dst;
+        if (lb < r_blks) {
+            src_blk = R + ((size_t) row * r_blks + lb) * 32u;
+            qs_dst = reinterpret_cast<uint32_t*>(rp) + lb * 8u;
+            sc_dst = reinterpret_cast<uint16_t*>(rp + lay.r_sc_off) + lb;
+        } else {
+            const uint32_t bb = lb - r_blks;
+            src_blk = bo + ((size_t) row * bo_blks + bb) * 32u;
+            qs_dst = reinterpret_cast<uint32_t*>(rp + lay.bo_off) + bb * 8u;
+            sc_dst = reinterpret_cast<uint16_t*>(rp + lay.bo_sc_off) + bb;
+        }
+        const float v = src_blk[lane];
+        float a = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
+        const float raw_scale = fminf(a * (1.0f / 127.0f), 65504.0f);
+        const uint16_t d_bits = __half_as_ushort(__float2half_rn(raw_scale));
+        const float d = __half2float(__ushort_as_half(d_bits));
+        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        int q = __float2int_rn(v * inv_d);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) q;
+        const uint32_t b1 = __shfl_down_sync(0xffffffffu, b0, 1);
+        const uint32_t b2 = __shfl_down_sync(0xffffffffu, b0, 2);
+        const uint32_t b3 = __shfl_down_sync(0xffffffffu, b0, 3);
+        if ((lane & 3u) == 0u) {
+            qs_dst[lane >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        if (lane == 0u) *sc_dst = d_bits;
+    }
+    const uint32_t tid = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
+    const uint32_t hc = (uint32_t) lay.inj_elems;
+    const uint32_t total_inj = (uint32_t) active_rows * hc;
+    for (uint32_t j = tid; j < total_inj; j += stride) {
+        const uint32_t row = j / hc;
+        const uint32_t c = j - row * hc;
+        reinterpret_cast<float*>(dst_base + (size_t) row * (size_t) lay.row_bytes + lay.inj_off)[c] = inj2[j];
+    }
+}
+
+__device__ __forceinline__ void dh_q8_unpack_rows(
+    const uint8_t* src_base, float* __restrict__ R, float* __restrict__ bo,
+    float* __restrict__ inj2, int active_rows, DecHandoffLayout lay) {
+    const uint32_t r4 = (uint32_t) (lay.r_elems >> 2);
+    const uint32_t bo4 = (uint32_t) (lay.bo_elems >> 2);
+    const uint32_t rb4 = r4 + bo4;
+    const uint32_t total_rb4 = (uint32_t) active_rows * rb4;
+    const uint32_t tid = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
+    float4* R4 = reinterpret_cast<float4*>(R);
+    float4* B4 = reinterpret_cast<float4*>(bo);
+    for (uint32_t idx = tid; idx < total_rb4; idx += stride) {
+        const uint32_t row = idx / rb4;
+        const uint32_t loc = idx - row * rb4;
+        const uint8_t* rp = src_base + (size_t) row * (size_t) lay.row_bytes;
+        uint32_t packed;
+        float d;
+        if (loc < r4) {
+            packed = reinterpret_cast<const uint32_t*>(rp)[loc];
+            d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(rp + lay.r_sc_off)[loc >> 3]));
+            R4[(size_t) row * r4 + loc] = make_float4(
+                d * (float) (int8_t) (packed & 0xffu),
+                d * (float) (int8_t) ((packed >> 8) & 0xffu),
+                d * (float) (int8_t) ((packed >> 16) & 0xffu),
+                d * (float) (int8_t) ((packed >> 24) & 0xffu));
+        } else {
+            const uint32_t b4 = loc - r4;
+            packed = reinterpret_cast<const uint32_t*>(rp + lay.bo_off)[b4];
+            d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(rp + lay.bo_sc_off)[b4 >> 3]));
+            B4[(size_t) row * bo4 + b4] = make_float4(
+                d * (float) (int8_t) (packed & 0xffu),
+                d * (float) (int8_t) ((packed >> 8) & 0xffu),
+                d * (float) (int8_t) ((packed >> 16) & 0xffu),
+                d * (float) (int8_t) ((packed >> 24) & 0xffu));
+        }
+    }
+    const uint32_t hc = (uint32_t) lay.inj_elems;
+    const uint32_t total_inj = (uint32_t) active_rows * hc;
+    for (uint32_t j = tid; j < total_inj; j += stride) {
+        const uint32_t row = j / hc;
+        const uint32_t c = j - row * hc;
+        inj2[j] = reinterpret_cast<const float*>(src_base + (size_t) row * (size_t) lay.row_bytes + lay.inj_off)[c];
+    }
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(256) handoff_pack_compressed_kernel(
+    uint8_t* hand_base, int64_t hb_bytes, int64_t hrow0, int n_rows, DecHandoffLayout lay,
+    const float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj2,
+    const BatchStepMeta* __restrict__ meta, uint32_t* d_seq, uint32_t counter_slot) {
+    const int64_t r0 = meta != nullptr ? (int64_t) meta->hbase : hrow0;
+    const int active = meta != nullptr ? meta->active_S : n_rows;
+    if (active > 0) {
+        uint8_t* dst = hand_base + (size_t) r0 * (size_t) hb_bytes;
+        if constexpr (MODE == 2) dh_q8_pack_rows(dst, R, bo, inj2, active, lay);
+        else dh_bf16_pack_rows(dst, R, bo, inj2, active, lay);
+    }
+    if (d_seq != nullptr) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t* ctr = &g_dec_handoff_pack_counters[counter_slot & 63u];
+            if (atomicAdd(ctr, 1u) == gridDim.x - 1u) {
+                *(volatile uint32_t*) ctr = 0u;
+                __threadfence_system();
+                *(volatile uint32_t*) d_seq = *(volatile uint32_t*) d_seq + 1u;
+            }
+        }
+    }
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(256) handoff_unpack_compressed_kernel(
+    const uint8_t* hand_base, int64_t hb_bytes, int64_t hrow0, int n_rows, DecHandoffLayout lay,
+    float* __restrict__ R, float* __restrict__ bo, float* __restrict__ inj2,
+    const BatchStepMeta* __restrict__ meta) {
+    const int64_t r0 = meta != nullptr ? (int64_t) meta->hbase : hrow0;
+    const int active = meta != nullptr ? meta->active_S : n_rows;
+    if (active <= 0) return;
+    const uint8_t* src = hand_base + (size_t) r0 * (size_t) hb_bytes;
+    if constexpr (MODE == 2) dh_q8_unpack_rows(src, R, bo, inj2, active, lay);
+    else dh_bf16_unpack_rows(src, R, bo, inj2, active, lay);
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(256) handoff_publish_compressed_kernel(
+    uint8_t* hand_base, int64_t hb_bytes, int64_t hrow0, int n_rows, DecHandoffLayout lay,
+    const float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj2,
+    uint32_t* counter, uint32_t* flag, const volatile uint32_t* drop) {
+    if (n_rows > 0) {
+        uint8_t* dst = hand_base + (size_t) hrow0 * (size_t) hb_bytes;
+        if constexpr (MODE == 2) dh_q8_pack_rows(dst, R, bo, inj2, n_rows, lay);
+        else dh_bf16_pack_rows(dst, R, bo, inj2, n_rows, lay);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t prev = atomicAdd(counter, 1u);
+        if (prev == gridDim.x - 1u) {
+            *(volatile uint32_t*) counter = 0u;
+            __threadfence_system();
+            if (drop == nullptr || *drop == 0u) {
+                *(volatile uint32_t*) flag = 1u;
+                __threadfence_system();
+            }
+        }
+    }
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(256) handoff_publish_u64_compressed_kernel(
+    uint8_t* dst0, uint8_t* dst1, int64_t hb_bytes, int64_t hrow0, int n_rows, DecHandoffLayout lay,
+    const float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj2,
+    uint32_t* counter, uint64_t* flag, const volatile uint64_t* pub_seq, const volatile uint32_t* drop) {
+    const uint64_t seq = *pub_seq;
+    if (n_rows > 0) {
+        uint8_t* dst = ((seq & 1ull) ? dst1 : dst0) + (size_t) hrow0 * (size_t) hb_bytes;
+        if constexpr (MODE == 2) dh_q8_pack_rows(dst, R, bo, inj2, n_rows, lay);
+        else dh_bf16_pack_rows(dst, R, bo, inj2, n_rows, lay);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t prev = atomicAdd(counter, 1u);
+        if (prev == gridDim.x - 1u) {
+            *(volatile uint32_t*) counter = 0u;
+            __threadfence_system();
+            if (drop == nullptr || *drop == 0u) {
+                *(volatile uint64_t*) flag = seq;
+                __threadfence_system();
+            }
+        }
+    }
+}
+
+template <int MODE>
+__global__ void __launch_bounds__(256) handoff_consume_u64_compressed_kernel(
+    const uint8_t* src0, const uint8_t* src1, int64_t hb_bytes, int64_t hrow0, int n_rows, DecHandoffLayout lay,
+    float* __restrict__ R, float* __restrict__ bo, float* __restrict__ inj2,
+    const volatile uint64_t* wait_seq) {
+    if (n_rows <= 0) return;
+    const uint64_t seq = *wait_seq;
+    const uint8_t* src = ((seq & 1ull) ? src1 : src0) + (size_t) hrow0 * (size_t) hb_bytes;
+    if constexpr (MODE == 2) dh_q8_unpack_rows(src, R, bo, inj2, n_rows, lay);
+    else dh_bf16_unpack_rows(src, R, bo, inj2, n_rows, lay);
+}
+}  // namespace
+
+void handoff_pack_compressed(void* hand_base, int64_t hb_floats, int64_t hrow0, int n_rows, int64_t N, int64_t HC,
+                             int mode, const float* R, const float* bo, const float* inj2,
+                             const BatchStepMeta* meta, uint32_t* d_seq, void* stream) {
+    if (!hand_base || !R || !bo || !inj2 || N <= 0 || (N & 31) != 0 || HC <= 0 || (mode != 1 && mode != 2)) {
+        std::fprintf(stderr, "handoff_pack_compressed: invalid arguments\n");
+        std::exit(1);
+    }
+    const DecHandoffLayout lay = dec_handoff_layout(N, HC, mode);
+    const int64_t hb_bytes = hb_floats * 4ll;
+    if (lay.row_bytes > hb_bytes || (hb_bytes & 15ll) != 0) {
+        std::fprintf(stderr, "handoff_pack_compressed: layout overflow or alignment error\n");
+        std::exit(1);
+    }
+    const uint32_t slot = d_seq ? (uint32_t) ((((uintptr_t) d_seq >> 2) ^ ((uintptr_t) d_seq >> 12)) & 63u) : 0u;
+    constexpr int kBlocks = 64;
+    if (mode == 2) {
+        handoff_pack_compressed_kernel<2><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<uint8_t*>(hand_base), hb_bytes, hrow0, n_rows, lay, R, bo, inj2, meta, d_seq, slot);
+    } else {
+        handoff_pack_compressed_kernel<1><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<uint8_t*>(hand_base), hb_bytes, hrow0, n_rows, lay, R, bo, inj2, meta, d_seq, slot);
+    }
+    check("handoff_pack_compressed");
+}
+
+void handoff_unpack_compressed(const void* hand_base, int64_t hb_floats, int64_t hrow0, int n_rows, int64_t N,
+                               int64_t HC, int mode, float* R, float* bo, float* inj2,
+                               const BatchStepMeta* meta, void* stream) {
+    if (!hand_base || !R || !bo || !inj2 || N <= 0 || (N & 31) != 0 || HC <= 0 || (mode != 1 && mode != 2)) {
+        std::fprintf(stderr, "handoff_unpack_compressed: invalid arguments\n");
+        std::exit(1);
+    }
+    const DecHandoffLayout lay = dec_handoff_layout(N, HC, mode);
+    const int64_t hb_bytes = hb_floats * 4ll;
+    if (lay.row_bytes > hb_bytes || (hb_bytes & 15ll) != 0) {
+        std::fprintf(stderr, "handoff_unpack_compressed: layout overflow or alignment error\n");
+        std::exit(1);
+    }
+    constexpr int kBlocks = 64;
+    if (mode == 2) {
+        handoff_unpack_compressed_kernel<2><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<const uint8_t*>(hand_base), hb_bytes, hrow0, n_rows, lay, R, bo, inj2, meta);
+    } else {
+        handoff_unpack_compressed_kernel<1><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<const uint8_t*>(hand_base), hb_bytes, hrow0, n_rows, lay, R, bo, inj2, meta);
+    }
+    check("handoff_unpack_compressed");
+}
+
+void handoff_publish_compressed(void* hand_base, int64_t hb_floats, int64_t hrow0, int n_rows, int64_t N, int64_t HC,
+                                int mode, const float* R, const float* bo, const float* inj2,
+                                uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop) {
+    if (!hand_base || !R || !bo || !inj2 || !counter || !flag || N <= 0 || (N & 31) != 0 || HC <= 0 ||
+        (mode != 1 && mode != 2)) {
+        std::fprintf(stderr, "handoff_publish_compressed: invalid arguments\n");
+        std::exit(1);
+    }
+    const DecHandoffLayout lay = dec_handoff_layout(N, HC, mode);
+    const int64_t hb_bytes = hb_floats * 4ll;
+    constexpr int kBlocks = 64;
+    if (mode == 2) {
+        handoff_publish_compressed_kernel<2><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<uint8_t*>(hand_base), hb_bytes, hrow0, n_rows, lay, R, bo, inj2, counter, flag, drop);
+    } else {
+        handoff_publish_compressed_kernel<1><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<uint8_t*>(hand_base), hb_bytes, hrow0, n_rows, lay, R, bo, inj2, counter, flag, drop);
+    }
+    check("handoff_publish_compressed");
+}
+
+void handoff_publish_u64_compressed(void* dst0, void* dst1, int64_t hb_floats, int64_t hrow0, int n_rows, int64_t N,
+                                    int64_t HC, int mode, const float* R, const float* bo, const float* inj2,
+                                    uint32_t* counter, uint64_t* flag, const uint64_t* pub_seq, void* stream,
+                                    const uint32_t* drop) {
+    if (!dst0 || !dst1 || !R || !bo || !inj2 || !counter || !flag || !pub_seq || N <= 0 || (N & 31) != 0 || HC <= 0 ||
+        (mode != 1 && mode != 2)) {
+        std::fprintf(stderr, "handoff_publish_u64_compressed: invalid arguments\n");
+        std::exit(1);
+    }
+    const DecHandoffLayout lay = dec_handoff_layout(N, HC, mode);
+    const int64_t hb_bytes = hb_floats * 4ll;
+    constexpr int kBlocks = 64;
+    if (mode == 2) {
+        handoff_publish_u64_compressed_kernel<2><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<uint8_t*>(dst0), static_cast<uint8_t*>(dst1), hb_bytes, hrow0, n_rows, lay,
+            R, bo, inj2, counter, flag, pub_seq, drop);
+    } else {
+        handoff_publish_u64_compressed_kernel<1><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<uint8_t*>(dst0), static_cast<uint8_t*>(dst1), hb_bytes, hrow0, n_rows, lay,
+            R, bo, inj2, counter, flag, pub_seq, drop);
+    }
+    check("handoff_publish_u64_compressed");
+}
+
+void handoff_consume_u64_compressed(const void* src0, const void* src1, int64_t hb_floats, int64_t hrow0, int n_rows,
+                                    int64_t N, int64_t HC, int mode, float* R, float* bo, float* inj2,
+                                    const uint64_t* wait_seq, void* stream) {
+    if (!src0 || !src1 || !R || !bo || !inj2 || !wait_seq || N <= 0 || (N & 31) != 0 || HC <= 0 ||
+        (mode != 1 && mode != 2)) {
+        std::fprintf(stderr, "handoff_consume_u64_compressed: invalid arguments\n");
+        std::exit(1);
+    }
+    const DecHandoffLayout lay = dec_handoff_layout(N, HC, mode);
+    const int64_t hb_bytes = hb_floats * 4ll;
+    constexpr int kBlocks = 64;
+    if (mode == 2) {
+        handoff_consume_u64_compressed_kernel<2><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<const uint8_t*>(src0), static_cast<const uint8_t*>(src1), hb_bytes, hrow0, n_rows, lay,
+            R, bo, inj2, wait_seq);
+    } else {
+        handoff_consume_u64_compressed_kernel<1><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
+            static_cast<const uint8_t*>(src0), static_cast<const uint8_t*>(src1), hb_bytes, hrow0, n_rows, lay,
+            R, bo, inj2, wait_seq);
+    }
+    check("handoff_consume_u64_compressed");
+}
+#endif
 
 namespace {
 // one thread per window entry: up to kVerifyNarrowT tokens x 10 routed experts (80), so 128 (#646 had 64: a window of
@@ -6172,9 +6620,9 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     const int32_t* res_, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob,
     int32_t* pl_, long long capx, volatile uint32_t* plan_err,
-    uint32_t* ctr_) {
+    uint32_t* ctr_, const int32_t* d_active_S, int row_off) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
-    static_assert(NT == 1 || (NT >= 5 && NT <= 8), "router_gemv_and_plan_256x8_kernel: NT in {1, 5..8}");
+    static_assert(NT == 1 || (NT >= 5 && NT <= 16), "router_gemv_and_plan_256x8_kernel: NT in {1, 5..16}");
     static_assert(R == 4, "router_gemv_and_plan_256x8_kernel: R=4 (65 CTAs)");
 
     const float* STRATA_PDL_RESTRICT x = x_;
@@ -6183,16 +6631,21 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     const uint16_t* __restrict__ w_aux = w_aux_;
     float* STRATA_PDL_RESTRICT y_aux = y_aux_;
 
+    constexpr int kTile0 = (NT <= 8) ? NT : 8;
+    constexpr int kMaxEnt = (NT <= 8) ? 64 : 128;
+    constexpr int kMaskWords = (NT <= 8) ? 2 : 4;
+    constexpr int kPlanWarps = kMaxEnt / 32;
+
     struct PlanSmem {
-        int32_t s_ids[64];
+        int32_t s_ids[kMaxEnt];
         int32_t s_first[256];
-        uint32_t s_mask[64][2];
-        int32_t s_grp_start[64];
-        int32_t s_w0_tot;
+        uint32_t s_mask[kMaxEnt][kMaskWords];
+        int32_t s_grp_start[kMaxEnt];
+        int32_t s_wsum[kPlanWarps];
         int32_t s_err;
     };
     union SharedBuf {
-        float partials[R][NT][8];
+        float partials[R][kTile0][8];
         PlanSmem plan;
     };
     __shared__ SharedBuf smem;
@@ -6204,7 +6657,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     constexpr int kRouterCtas = 256 / R;
     const bool is_aux = ((int) blockIdx.x >= kRouterCtas);
 
-    // Phase 1: Exact 0-ULP BF16 GEMV (scoped so NVCC frees all GEMV regs before Phase 2)
+    // Phase 1: Exact 0-ULP BF16 GEMV (2-tile 8 + (NT-8) for NT > 8 over the same preloaded BF16 weights -> 0 spills!)
     {
         if (is_aux) {
             const uint32_t* w2 = reinterpret_cast<const uint32_t*>(w_aux);
@@ -6212,32 +6665,41 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 #pragma unroll
             for (int qq = 0; qq < 4; ++qq) wv[qq] = __ldg(w2 + t + qq * 256);
             pdl_wait();
-            float acc[NT];
+            auto run_aux_tile = [&](auto k_start_tag, auto k_cnt_tag) {
+                constexpr int K0 = decltype(k_start_tag)::value;
+                constexpr int KC = decltype(k_cnt_tag)::value;
+                float acc[KC];
 #pragma unroll
-            for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+                for (int k = 0; k < KC; ++k) acc[k] = 0.0f;
 #pragma unroll
-            for (int qq = 0; qq < 4; ++qq) {
-                const float w0 = rf_f32_from_bf16((uint16_t) wv[qq]);
-                const float w1 = rf_f32_from_bf16((uint16_t) (wv[qq] >> 16));
+                for (int qq = 0; qq < 4; ++qq) {
+                    const float w0 = rf_f32_from_bf16((uint16_t) wv[qq]);
+                    const float w1 = rf_f32_from_bf16((uint16_t) (wv[qq] >> 16));
 #pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float2 in = *(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * 256));
-                    acc[k] = __fmaf_rn(w0, in.x, acc[k]);
-                    acc[k] = __fmaf_rn(w1, in.y, acc[k]);
+                    for (int k = 0; k < KC; ++k) {
+                        const float2 in = *(reinterpret_cast<const float2*>(x + (size_t) (K0 + k) * ldx) + (t + qq * 256));
+                        acc[k] = __fmaf_rn(w0, in.x, acc[k]);
+                        acc[k] = __fmaf_rn(w1, in.y, acc[k]);
+                    }
                 }
-            }
 #pragma unroll
-            for (int k = 0; k < NT; ++k) {
-                const float s = rf_warp_sum(acc[k]);
-                if (lane == 0) smem.partials[0][k][warp] = s;
-            }
-            __syncthreads();
-            if (warp == 0) {
-#pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float s = rf_warp_sum(lane < 8 ? smem.partials[0][k][lane] : 0.0f);
-                    if (lane == 0) y_aux[(size_t) k * ldy_aux] = s;
+                for (int k = 0; k < KC; ++k) {
+                    const float s = rf_warp_sum(acc[k]);
+                    if (lane == 0) smem.partials[0][k][warp] = s;
                 }
+                __syncthreads();
+                if (warp == 0) {
+#pragma unroll
+                    for (int k = 0; k < KC; ++k) {
+                        const float s = rf_warp_sum(lane < 8 ? smem.partials[0][k][lane] : 0.0f);
+                        if (lane == 0) y_aux[(size_t) (K0 + k) * ldy_aux] = s;
+                    }
+                }
+            };
+            run_aux_tile(std::integral_constant<int, 0>{}, std::integral_constant<int, kTile0>{});
+            if constexpr (NT > 8) {
+                __syncthreads();
+                run_aux_tile(std::integral_constant<int, 8>{}, std::integral_constant<int, NT - 8>{});
             }
         } else {
             const int row0 = (int) blockIdx.x * R;
@@ -6249,40 +6711,49 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
                 for (int qq = 0; qq < 4; ++qq) wv[r][qq] = __ldg(w2 + t + qq * 256);
             }
             pdl_wait();
-            float acc[R][NT];
+            auto run_router_tile = [&](auto k_start_tag, auto k_cnt_tag) {
+                constexpr int K0 = decltype(k_start_tag)::value;
+                constexpr int KC = decltype(k_cnt_tag)::value;
+                float acc[R][KC];
 #pragma unroll
-            for (int r = 0; r < R; ++r)
+                for (int r = 0; r < R; ++r)
 #pragma unroll
-                for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+                    for (int k = 0; k < KC; ++k) acc[r][k] = 0.0f;
 #pragma unroll
-            for (int qq = 0; qq < 4; ++qq) {
+                for (int qq = 0; qq < 4; ++qq) {
 #pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float2 in = *(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * 256));
+                    for (int k = 0; k < KC; ++k) {
+                        const float2 in = *(reinterpret_cast<const float2*>(x + (size_t) (K0 + k) * ldx) + (t + qq * 256));
 #pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const float w0 = rf_f32_from_bf16((uint16_t) wv[r][qq]);
-                        const float w1 = rf_f32_from_bf16((uint16_t) (wv[r][qq] >> 16));
-                        acc[r][k] = __fmaf_rn(w0, in.x, acc[r][k]);
-                        acc[r][k] = __fmaf_rn(w1, in.y, acc[r][k]);
+                        for (int r = 0; r < R; ++r) {
+                            const float w0 = rf_f32_from_bf16((uint16_t) wv[r][qq]);
+                            const float w1 = rf_f32_from_bf16((uint16_t) (wv[r][qq] >> 16));
+                            acc[r][k] = __fmaf_rn(w0, in.x, acc[r][k]);
+                            acc[r][k] = __fmaf_rn(w1, in.y, acc[r][k]);
+                        }
                     }
                 }
-            }
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
+                for (int r = 0; r < R; ++r) {
 #pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float s = rf_warp_sum(acc[r][k]);
-                    if (lane == 0) smem.partials[r][k][warp] = s;
+                    for (int k = 0; k < KC; ++k) {
+                        const float s = rf_warp_sum(acc[r][k]);
+                        if (lane == 0) smem.partials[r][k][warp] = s;
+                    }
                 }
-            }
-            __syncthreads();
-            if (warp < R) {
+                __syncthreads();
+                if (warp < R) {
 #pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float s = rf_warp_sum(lane < 8 ? smem.partials[warp][k][lane] : 0.0f);
-                    if (lane == 0) y[(size_t) k * ldy + row0 + warp] = s;
+                    for (int k = 0; k < KC; ++k) {
+                        const float s = rf_warp_sum(lane < 8 ? smem.partials[warp][k][lane] : 0.0f);
+                        if (lane == 0) y[(size_t) (K0 + k) * ldy + row0 + warp] = s;
+                    }
                 }
+            };
+            run_router_tile(std::integral_constant<int, 0>{}, std::integral_constant<int, kTile0>{});
+            if constexpr (NT > 8) {
+                __syncthreads();
+                run_router_tile(std::integral_constant<int, 8>{}, std::integral_constant<int, NT - 8>{});
             }
         }
     }
@@ -6305,13 +6776,19 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     // Phase 2: Last CTA executes exact top-8 (+ optional deterministic all-resident plan) via coherent __ldcg
     int32_t* STRATA_PDL_RESTRICT ids = ids_;
     float* STRATA_PDL_RESTRICT weights = weights_;
+    const int s_valid = (d_active_S != nullptr) ? max(0, min(NT, *d_active_S - row_off)) : NT;
 
     if constexpr (!PLAN) {
         (void) res_; (void) cache_base; (void) slot_off; (void) blob;
         (void) pl_; (void) capx; (void) plan_err;
-        if (warp < NT) {
-            topk_256x8_warp_cg<true>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
-                                     weights + (size_t) warp * 8, lane);
+        for (int tk = warp; tk < NT; tk += 8) {
+            if (tk < s_valid) {
+                topk_256x8_warp_cg<true>(y + (size_t) tk * ldy, ids + (size_t) tk * 8,
+                                         weights + (size_t) tk * 8, lane);
+            } else if (lane < 8) {
+                ids[(size_t) tk * 8 + lane] = -1;
+                weights[(size_t) tk * 8 + lane] = 0.0f;
+            }
         }
         return;
     } else {
@@ -6327,6 +6804,11 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 
         if constexpr (NT == 1) {
             if (warp != 0) return;
+            if (s_valid <= 0) {
+                if (lane < 8) { ids[lane] = -1; weights[lane] = 0.0f; }
+                if (lane == 0) { start[0] = 0; start2[0] = 0; counts[0] = 0; counts[1] = 0; counts[2] = 0; }
+                return;
+            }
             const int32_t eid = topk_256x8_warp_cg<false>(y, ids, weights, lane);
             const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
             if (__any_sync(0xffffffffu, lane < 8 && slot < 0)) {
@@ -6351,22 +6833,28 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
             }
             return;
         } else {
-            // NT in 5..8: 100% deterministic O(1)-rank SMEM bucket plan using atomicOr 64-bit bitmask
-            smem.plan.s_first[t] = 64;
-            if (t < 64) {
-                smem.plan.s_mask[t][0] = 0u;
-                smem.plan.s_mask[t][1] = 0u;
+            // NT in 5..16: 100% deterministic O(1)-rank SMEM bucket plan using atomicOr 64/128-bit bitmask
+            smem.plan.s_first[t] = kMaxEnt;
+            if (t < kMaxEnt) {
+#pragma unroll
+                for (int mw = 0; mw < kMaskWords; ++mw) smem.plan.s_mask[t][mw] = 0u;
             }
             if (t == 0) smem.plan.s_err = 0;
 
-            if (warp < NT) {
-                const int32_t sel_eid = topk_256x8_warp_cg<false>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
-                                                                   weights + (size_t) warp * 8, lane);
-                if (lane < 8) smem.plan.s_ids[warp * 8 + lane] = sel_eid;
+            for (int tk = warp; tk < NT; tk += 8) {
+                if (tk < s_valid) {
+                    const int32_t sel_eid = topk_256x8_warp_cg<false>(y + (size_t) tk * ldy, ids + (size_t) tk * 8,
+                                                                       weights + (size_t) tk * 8, lane);
+                    if (lane < 8) smem.plan.s_ids[tk * 8 + lane] = sel_eid;
+                } else if (lane < 8) {
+                    ids[(size_t) tk * 8 + lane] = -1;
+                    weights[(size_t) tk * 8 + lane] = 0.0f;
+                    smem.plan.s_ids[tk * 8 + lane] = -1;
+                }
             }
             __syncthreads();
 
-            constexpr int n = NT * 8;
+            const int n = s_valid * 8;
             int32_t eid = -1;
             int32_t slot = -1;
             if (t < n) {
@@ -6393,9 +6881,13 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 
             int my_pack = 0;
             int pref = 0;
-            if (t < 64) {
+            if (t < kMaxEnt) {
                 const bool is_first = (t < n) && (f == t);
-                const int cnt = is_first ? (__popc(smem.plan.s_mask[t][0]) + __popc(smem.plan.s_mask[t][1])) : 0;
+                int cnt = 0;
+                if (is_first) {
+#pragma unroll
+                    for (int mw = 0; mw < kMaskWords; ++mw) cnt += __popc(smem.plan.s_mask[t][mw]);
+                }
                 my_pack = is_first ? ((cnt << 16) | 1) : 0;
                 pref = my_pack;
 #pragma unroll
@@ -6403,12 +6895,15 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
                     const int up = __shfl_up_sync(0xffffffffu, pref, d);
                     if (lane >= d) pref += up;
                 }
-                if (t == 31) smem.plan.s_w0_tot = pref;
+                if (lane == 31) smem.plan.s_wsum[warp] = pref;
             }
             __syncthreads();
 
-            if (t < 64) {
-                if (warp == 1) pref += smem.plan.s_w0_tot;
+            if (t < kMaxEnt) {
+#pragma unroll
+                for (int w0 = 0; w0 < kPlanWarps - 1; ++w0) {
+                    if (warp > w0) pref += smem.plan.s_wsum[w0];
+                }
                 const int excl = pref - my_pack;
                 if (t < n && f == t) {
                     const int grp_idx = excl & 0xffff;
@@ -6417,7 +6912,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
                     ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
                     start[grp_idx] = ent_start;
                 }
-                if (t == 63) {
+                if (t == kMaxEnt - 1) {
                     const int n_grp = pref & 0xffff;
                     start[n_grp] = n;
                     start2[0] = n;
@@ -6429,10 +6924,14 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
             __syncthreads();
 
             if (t < n) {
-                const uint32_t m0 = smem.plan.s_mask[f][0];
-                const uint32_t m1 = smem.plan.s_mask[f][1];
-                const int rank_in_grp = (t < 32) ? __popc(m0 & ((1u << lane) - 1u))
-                                                 : (__popc(m0) + __popc(m1 & ((1u << lane) - 1u)));
+                const int my_w = t >> 5;
+                int rank_in_grp = 0;
+#pragma unroll
+                for (int mw = 0; mw < kMaskWords; ++mw) {
+                    const uint32_t m = smem.plan.s_mask[f][mw];
+                    if (mw < my_w) rank_in_grp += __popc(m);
+                    else if (mw == my_w) rank_in_grp += __popc(m & ((1u << lane) - 1u));
+                }
                 const int out_idx = smem.plan.s_grp_start[f] + rank_in_grp;
                 dst[out_idx] = t;
                 tok[out_idx] = t >> 3;
@@ -6444,6 +6943,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     (void) w_aux_; (void) y_aux_; (void) ldy_aux;
     (void) ids_; (void) weights_; (void) res_; (void) cache_base;
     (void) slot_off; (void) blob; (void) pl_; (void) capx; (void) plan_err; (void) ctr_;
+    (void) d_active_S; (void) row_off;
 #endif
 }
 #endif   // !__HIPCC__ for resident_plan_warp_kernel and router_gemv_and_plan_256x8_kernel
@@ -7121,9 +7621,15 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
                                 int32_t* ids, float* weights, int n_tok, bool do_plan,
                                 const int32_t* res_layer, const uint8_t* cache_base,
                                 const unsigned long long* slot_off, long long blob, int32_t* plan,
-                                long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream) {
+                                long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream,
+                                const int32_t* d_active_S, int row_off) {
     if (!router_gemv_and_plan_256x8_enabled()) return false;
-    if (!(n_tok == 1 || (n_tok >= 5 && n_tok <= 8))) return false;
+#if STRATA_VERIFY_MAX_T >= 16
+    constexpr int kRfMaxT = 16;
+#else
+    constexpr int kRfMaxT = 8;
+#endif
+    if (!(n_tok == 1 || (n_tok >= 5 && n_tok <= kRfMaxT))) return false;
     if (!x || !w || !logits || !ids || !weights || !ctr || !stream) return false;
     if (n_tok > 1 && ldy < 256) return false;
     if ((ldx & 1) != 0 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0) return false;
@@ -7139,19 +7645,60 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
         switch (n_tok) {
             case 1: launch_pdl(router_gemv_and_plan_256x8_kernel<1, 4, P>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                               d_active_S, row_off); break;
             case 5: launch_pdl(router_gemv_and_plan_256x8_kernel<5, 4, P>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                               d_active_S, row_off); break;
             case 6: launch_pdl(router_gemv_and_plan_256x8_kernel<6, 4, P>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                               d_active_S, row_off); break;
             case 7: launch_pdl(router_gemv_and_plan_256x8_kernel<7, 4, P>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            default: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P>, grid, block, 0, st,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                               d_active_S, row_off); break;
+            case 8: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                               d_active_S, row_off); break;
+#if STRATA_VERIFY_MAX_T >= 16
+            case 9: launch_pdl(router_gemv_and_plan_256x8_kernel<9, 4, P>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                               d_active_S, row_off); break;
+            case 10: launch_pdl(router_gemv_and_plan_256x8_kernel<10, 4, P>, grid, block, 0, st,
                                 x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                                d_active_S, row_off); break;
+            case 11: launch_pdl(router_gemv_and_plan_256x8_kernel<11, 4, P>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                                d_active_S, row_off); break;
+            case 12: launch_pdl(router_gemv_and_plan_256x8_kernel<12, 4, P>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                                d_active_S, row_off); break;
+            case 13: launch_pdl(router_gemv_and_plan_256x8_kernel<13, 4, P>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                                d_active_S, row_off); break;
+            case 14: launch_pdl(router_gemv_and_plan_256x8_kernel<14, 4, P>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                                d_active_S, row_off); break;
+            case 15: launch_pdl(router_gemv_and_plan_256x8_kernel<15, 4, P>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                                d_active_S, row_off); break;
+            default: launch_pdl(router_gemv_and_plan_256x8_kernel<16, 4, P>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr,
+                                d_active_S, row_off); break;
+#else
+            default: break;
+#endif
         }
     };
     if (do_plan) dispatch_t(std::true_type{});
@@ -7200,7 +7747,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
 bool router_gemv_and_plan_256x8_enabled() { return false; }
 bool router_gemv_and_plan_256x8(const float*, int64_t, const uint16_t*, float*, int64_t, const uint16_t*, float*, int64_t,
                                 int32_t*, float*, int, bool, const int32_t*, const uint8_t*, const unsigned long long*,
-                                long long, int32_t*, long long, uint32_t*, uint32_t*, void*) { return false; }
+                                long long, int32_t*, long long, uint32_t*, uint32_t*, void*, const int32_t*, int) { return false; }
 #endif
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,

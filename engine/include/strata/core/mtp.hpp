@@ -38,6 +38,12 @@
 #include <string>
 #include <vector>
 
+#ifdef STRATA_Q4_OPT
+namespace strata::kernels {
+struct MtpWideSelectCtrl;
+}
+#endif
+
 namespace strata::core {
 
 // STRATA_MTP_PAIR_T2_COUPLED=1: allow a pair chain when both drafters are sampled-coupled.
@@ -283,6 +289,26 @@ public:
     bool chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d3,
                            const int T_in[4], const int32_t* const toks[4], const int64_t p_in[4],
                            const int a_in[4], int n_out, std::string& err);
+    /// STRATA_MTP_CHAIN_WIDE=1: single-pass 5..8-slot wide MTP chain (sum_lT <= kFusedGrWideT, up to 16 on WT16).
+    static constexpr int kMtpWideMaxSlots = 8;
+    static constexpr int kMtpWideMaxFrontT = 16;
+    bool can_wide_chain_with(MtpDrafter* const* others, int n_others) const {
+        if (!others || n_others < 4 || n_others >= kMtpWideMaxSlots) return false;
+        if (!(st_.kv_q4 || st_.kv_int8) || st_.kv_hybrid) return false;
+#if defined(STRATA_HAVE_Q4S)
+        if (q4s_experts_) return false;
+#endif
+        for (int i = 0; i < n_others; ++i) {
+            if (!others[i] || !can_pair_chain_with(*others[i]) || native_experts_ != others[i]->native_experts_)
+                return false;
+            for (int j = 0; j < i; ++j)
+                if (others[i] == others[j]) return false;
+        }
+        return true;
+    }
+    bool chain_wide_launch(MtpDrafter* const* ds, int n_slots,
+                           const int* T_in, const int32_t* const* toks, const int64_t* p_in,
+                           const int* a_in, int n_out, std::string& err);
 #endif
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
     /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
@@ -425,6 +451,59 @@ private:
                           cudaStream_t cs, std::string& err);
     bool capture_quad_chain(int front_tier, int attn_tier, int64_t active_cap, int n_out, bool coupled, int vocab_tier,
                             cudaGraphExec_t& out_exec, std::string& err);
+
+    // STRATA_MTP_CHAIN_WIDE=1: lazy 5..8-slot single-pass wide chain buffers & graph cache.
+    struct WideChainGraph { int n_slots; int front_tier; int attn_tier; int n_out; bool coupled; int vocab_tier; cudaGraphExec_t exec; };
+    std::vector<WideChainGraph> wide_chain_exec_;
+    bool q4_wide_ready_ = false;
+    void* q4_wide_arena_ = nullptr;
+    int32_t *h_wf_tok_ = nullptr, *m_wf_tok_ = nullptr;
+    int32_t *h_wf_step_ = nullptr, *m_wf_step_ = nullptr;
+    int32_t *h_wf_pos_ = nullptr, *m_wf_pos_ = nullptr;
+    int32_t *h_ws_row_ = nullptr, *m_ws_row_ = nullptr;
+    int32_t *h_ws_step_ = nullptr, *m_ws_step_ = nullptr;
+    int32_t *h_ws_pos_ = nullptr, *m_ws_pos_ = nullptr;
+    int32_t *h_ws_floors_ = nullptr, *m_ws_floors_ = nullptr;
+    strata::kernels::BatchStepMeta* d_wide_front_meta_ = nullptr;
+    strata::kernels::BatchStepMeta* d_wide_step_meta_ = nullptr;
+    strata::kernels::BatchStepMeta* h_wide_meta_ring_ = nullptr;
+    strata::kernels::SlotQsaPtrs* d_wide_qsa_table_ = nullptr;
+    strata::kernels::SlotQsaPtrs* h_wide_qsa_ring_ = nullptr;
+    strata::kernels::CoupledQuadDesc* d_wide_coupled_desc_ = nullptr;
+    strata::kernels::CoupledQuadDesc* h_wide_coupled_ring_ = nullptr;
+    strata::kernels::MtpWideSelectCtrl* d_wide_sel_ctrl_ = nullptr;
+    strata::kernels::MtpWideSelectCtrl* h_wide_sel_ring_ = nullptr;
+    int wide_ctrl_ring_idx_ = 0;
+    // Front catch-up device buffers (up to kMtpWideMaxFrontT=16 rows)
+    int32_t *wf_tok_ = nullptr, *wf_step_ = nullptr, *wf_pos_ = nullptr;
+    float *wf_Rin_ = nullptr, *wf_R_ = nullptr, *wf_emb_ = nullptr, *wf_en_ = nullptr, *wf_e2_ = nullptr;
+    float *wf_hn_ = nullptr, *wf_h2_ = nullptr, *wf_mixed_ = nullptr, *wf_inj_ = nullptr;
+    float *wf_lo_ = nullptr, *wf_rs_ = nullptr, *wf_xn_ = nullptr, *wf_kcur_ = nullptr, *wf_vcur_ = nullptr;
+    uint8_t* wf_xq_ = nullptr;
+    // Rest & draft-step device buffers (up to kMtpWideMaxSlots=8 slots)
+    int32_t *ws_tok_ = nullptr, *ws_step_ = nullptr, *ws_pos_ = nullptr, *ws_row_ = nullptr, *ws_ident_ = nullptr;
+    float *ws_Rin_ = nullptr, *ws_R_ = nullptr, *ws_emb_ = nullptr, *ws_en_ = nullptr, *ws_e2_ = nullptr;
+    float *ws_hn_ = nullptr, *ws_h2_ = nullptr, *ws_mixed_ = nullptr, *ws_inj_ = nullptr, *ws_inj2_ = nullptr;
+    float *ws_lo_ = nullptr, *ws_rs_ = nullptr, *ws_xn_ = nullptr, *ws_bo_ = nullptr;
+    float *ws_qfull_ = nullptr, *ws_qcur_ = nullptr, *ws_kcur_ = nullptr, *ws_vcur_ = nullptr;
+    float *ws_attn_ = nullptr, *ws_attn32_ = nullptr, *ws_attn_scratch_ = nullptr;
+    float *ws_logits_ = nullptr, *ws_w_ = nullptr, *ws_shared_ = nullptr, *ws_parts_ = nullptr, *ws_y_ = nullptr;
+    float *ws_sample_ = nullptr, *ws_head_logits_ = nullptr, *ws_probs_ = nullptr;
+    float *ws_sh_gate_ = nullptr, *ws_sh_up_ = nullptr, *ws_sh_g_ = nullptr, *ws_dummy_inj_ = nullptr;
+    float* ws_hit_xs_ = nullptr;
+    uint16_t* ws_x_bf16_ = nullptr;
+    int32_t *ws_ids_ = nullptr, *ws_out_ids_ = nullptr, *ws_hit_slot_ = nullptr, *ws_hit_dst_ = nullptr;
+    int32_t *ws_grp_start_ = nullptr, *ws_grp_counts_ = nullptr;
+    unsigned long long* ws_grp_ptr_ = nullptr;
+    uint8_t *ws_xq_ = nullptr, *ws_fc_xq_ = nullptr, *ws_hit_xq_ = nullptr, *ws_hit_scratch_ = nullptr;
+    uint8_t *ws_arg_scratch_ = nullptr, *ws_top_scratch_ = nullptr;
+    bool ensure_wide_buffers(std::string& err);
+    bool record_front_wide(int T_cap, cudaStream_t cs, std::string& err);
+    bool record_front_wide_step(int n_slots, const int32_t* step_d, const int32_t* pos_d, cudaStream_t cs, std::string& err);
+    bool record_rest_wide(int n_slots, int32_t* step_d, const int32_t* pos_d, int64_t active_cap, bool coupled, int j,
+                          cudaStream_t cs, std::string& err);
+    bool capture_wide_chain(int n_slots, int front_tier, int attn_tier, int64_t active_cap, int n_out, bool coupled,
+                            int vocab_tier, cudaGraphExec_t& out_exec, std::string& err);
 #endif
     // STRATA_BATCH_MTP_FUSED=1: 8-row front staging for tier-2 pipelined pair chains + multi-slot draft_slots()
     bool ensure_pair8_front_buffers(std::string& err);

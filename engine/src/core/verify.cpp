@@ -811,6 +811,71 @@ const int64_t g_test_drop = [] {
     const char* e = std::getenv("STRATA_TEST_HANDOFF_DROP");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
+
+#ifdef STRATA_Q4_OPT
+// Opt-in Round-4 decode levers (all default=0; flash_next 0-byte diff):
+//   STRATA_QWEN4_DEC_T16_FUSE=1      : lift lfuse_on, sh9_want, and router_gemv_and_plan_256x8 from n<=8 to n<=16
+//   STRATA_QWEN4_DEC_T8_BATCH_FUSE=1 : allow dense Q8_0 QKVZ / QKV multi-proj fusion under batch_rec_ at n<=8
+//   STRATA_QWEN4_DEC_HANDOFF_BF16=1  : 2.00x BF16 inter-stage decode handoff (R+bo BF16, inj2 exact FP32)
+//   STRATA_QWEN4_DEC_HANDOFF_Q8=1    : 3.76x Block-32 Q8_0 inter-stage decode handoff (R+bo Q8_0, inj2 exact FP32)
+inline bool qwen4_dec_t16_fuse_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_DEC_T16_FUSE");
+        return strata::core::q4_opt_enabled() && v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+inline bool qwen4_dec_t8_batch_fuse_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_DEC_T8_BATCH_FUSE");
+        return strata::core::q4_opt_enabled() && v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+inline int qwen4_dec_handoff_mode(const strata::core::ModelGeometry& g) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    static const int env_mode = [] {
+        if (!strata::core::q4_opt_enabled()) return 0;
+        const char* q8 = std::getenv("STRATA_QWEN4_DEC_HANDOFF_Q8");
+        if (q8 != nullptr && q8[0] != '\0' && std::atoi(q8) != 0) return 2;
+        const char* bf = std::getenv("STRATA_QWEN4_DEC_HANDOFF_BF16");
+        if (bf != nullptr && bf[0] != '\0' && std::atoi(bf) != 0) return 1;
+        return 0;
+    }();
+    if (env_mode <= 0) return 0;
+    const int64_t hb_bytes = strata::core::Verifier::handoff_floats(g) * 4ll;
+    if (g.n_embd <= 0 || (g.n_embd & 31) != 0 || g.hc <= 0 || (hb_bytes & 15ll) != 0) return 0;
+    const auto lay = strata::kernels::dec_handoff_layout(g.n_embd, g.hc, env_mode);
+    return (lay.row_bytes <= hb_bytes) ? env_mode : 0;
+#else
+    (void) g;
+    return 0;
+#endif
+}
+
+inline bool qwen4_sh9_wide16_supported() {
+    if (!qwen4_dec_t16_fuse_enabled() || strata::kernels::kVerifyMaxT < 16) return false;
+    auto nz = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    };
+    if (nz("STRATA_QWEN4_DECODE_MOE_KSCALAR") || nz("STRATA_SH9_IQ3S")) return true;
+    const char* vec = std::getenv("STRATA_SH9_VEC128");
+    if (vec != nullptr && vec[0] != '\0') {
+        const int m = std::atoi(vec);
+        if (m == 1 || m == 2) return true;
+    }
+    const char* iq = std::getenv("STRATA_IQ3_SH9");
+    if (iq != nullptr && iq[0] != '\0') return std::atoi(iq) != 0;
+#ifdef STRATA_RTX30_CUDA
+    return strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_IQ3_SH9", true);
+#else
+    return false;
+#endif
+}
+#endif
 }  // namespace
 
 bool Verifier::release_gpu_waits(int timeout_ms) {
@@ -2288,7 +2353,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
 #endif
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite shape also fuses a one-row window (n >= 1; the gate / up pair bit stays n > 1)
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && (n > 1 || strata::core::q4_opt_enabled()) && n <= 8 &&
+        const int lfuse_max_n = (qwen4_dec_t16_fuse_enabled() && strata::kernels::kVerifyMaxT >= 16) ? 16 : 8;
+        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && (n > 1 || strata::core::q4_opt_enabled()) && n <= lfuse_max_n &&
                shared_expert_native_bf16_enabled();
 #else
         return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
@@ -2442,21 +2508,33 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     const int64_t HB = Verifier::handoff_floats(g);
+#ifdef STRATA_Q4_OPT
+    const int dec_hmode = qwen4_dec_handoff_mode(g);
+#endif
 #ifdef STRATA_WITH_LOOP
     const bool cyc = cyclic() && !bypass_loaded_ && !batch_rec_;
     const strata::kernels::LoopVisit* cvis = cyc ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
     if (cyc ? !cvis->embed : lb_ > 0) {
-        const float* hin = (cyc ? cyc_hand_in_ : hand_in_) + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
 #else
     if (lb_ > 0) {
 #endif
         if (batch_rec_ && batch_handoff_on() && hflag64_in_d_ != nullptr &&
             hand_in_2_[0] != nullptr && hand_in_2_[1] != nullptr && m_hwait_seq_ != nullptr) {
             wait_handoff_u64(hflag64_in_d_, m_hwait_seq_, herr_d_, g_split_wait_ns, cs);
+#ifdef STRATA_Q4_OPT
+            if (dec_hmode > 0) {
+                handoff_consume_u64_compressed(hand_in_2_[0], hand_in_2_[1], HB, hrow0, T, N, HC, dec_hmode,
+                                               R_, bo_, inj2_, m_hwait_seq_, cs);
+            } else
+#endif
             handoff_consume_u64(R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC,
                                 hand_in_2_[0], hand_in_2_[1], (int64_t) hrow0 * HB, m_hwait_seq_, cs);
         } else {
+#ifdef STRATA_WITH_LOOP
+            const float* hin = (cyc ? cyc_hand_in_ : hand_in_) + (size_t) hrow0 * HB;
+#else
             const float* hin = hand_in_ + (size_t) hrow0 * HB;
+#endif
 #ifdef STRATA_WITH_LOOP
             if (hflag_in_d_ != nullptr && !batch_rec_ && !cyc && solo_handoff_on())
                 wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
@@ -2466,6 +2544,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             else if (hflag_in_d_ != nullptr && batch_rec_ && batch_handoff_on())
                 wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+#ifdef STRATA_Q4_OPT
+            const bool use_comp_in = dec_hmode > 0
+#ifdef STRATA_WITH_LOOP
+                                     && !cyc
+#endif
+                                     ;
+            if (use_comp_in) {
+                handoff_unpack_compressed(hand_in_, HB, hrow0, T, N, HC, dec_hmode, R_, bo_, inj2_,
+                                          batch_meta_collapsed_ ? d_batch_step_meta_ : nullptr, cs);
+            } else
+#endif
             if (batch_meta_collapsed_) {
                 copy_mapped_handoff_meta(R_, hand_in_, HB, 0, (int64_t) HC * N, d_batch_step_meta_, false, cs);
                 copy_mapped_handoff_meta(bo_, hand_in_, HB, (int64_t) T * HC * N, (int64_t) N, d_batch_step_meta_, false, cs);
@@ -2920,15 +3009,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool dense_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
                 static const int dense_fuse_min_t = [] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+#ifdef STRATA_Q4_OPT
+                    if (e != nullptr && e[0] != '\0') return std::max(1, std::atoi(e));
+                    return qwen4_dec_t8_batch_fuse_enabled() ? 4 : 9;
+#else
                     return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+#endif
                 }();
+#ifdef STRATA_Q4_OPT
+                const bool gdn_batch_fuse_ok = !batch_rec_ || qwen4_dec_t8_batch_fuse_enabled();
+#else
+                const bool gdn_batch_fuse_ok = !batch_rec_;
+#endif
 #ifdef STRATA_WITH_LOOP
-                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !has_gdn_l && !batch_rec_ && !tree_rec_ &&
+                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !has_gdn_l && gdn_batch_fuse_ok && !tree_rec_ &&
                                                n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                wqkv->native_type == 8 && wg->native_type == 8 &&
                                                dense_i8_tc_decode_enabled();
 #else
-                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !batch_rec_ && !tree_rec_ &&
+                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && gdn_batch_fuse_ok && !tree_rec_ &&
                                                n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                wqkv->native_type == 8 && wg->native_type == 8 &&
                                                dense_i8_tc_decode_enabled();
@@ -3503,6 +3602,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             cs);
                     }
 #endif
+#ifdef STRATA_Q4_OPT
+                    if (!qsa_qkv_fused && !qbr && qwen4_dec_t8_batch_fuse_enabled() && !tree_rec_ &&
+                        strata::kernels::dense_i8_tc_q8_small_fuse_enabled() && dense_i8_tc_decode_enabled() &&
+                        (N % 512 == 0) && wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {
+                        static const int qsa_bt_min_t = [] {
+                            const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+                            return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 4;
+                        }();
+                        if (n >= qsa_bt_min_t && n <= 8) {
+                            const strata::kernels::DenseI8TcQ8Out outs[3] = {
+                                {wq->native_data, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD)},
+                                {wk->native_data, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD)},
+                                {wv->native_data, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD)},
+                            };
+                            qsa_qkv_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(xq_, (int) N, n, outs, 3, cs);
+                        }
+                    }
+#endif
 #endif
                 };
                 if (qbr) {
@@ -3511,9 +3628,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const bool qsa_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
                     static const int qsa_fuse_min_t = [] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+#ifdef STRATA_Q4_OPT
+                        if (e != nullptr && e[0] != '\0') return std::max(1, std::atoi(e));
+                        return qwen4_dec_t8_batch_fuse_enabled() ? 4 : 9;
+#else
                         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+#endif
                     }();
-                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && !batch_rec_ && !tree_rec_ && !STRATA_QSA_SIDE_PROJ &&
+#ifdef STRATA_Q4_OPT
+                    const bool qsa_batch_fuse_ok = !batch_rec_ || qwen4_dec_t8_batch_fuse_enabled();
+#else
+                    const bool qsa_batch_fuse_ok = !batch_rec_;
+#endif
+                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && qsa_batch_fuse_ok && !tree_rec_ && !STRATA_QSA_SIDE_PROJ &&
                                                   n >= qsa_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                   wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
                                                   dense_i8_tc_decode_enabled();
@@ -4968,7 +5095,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sh9_want = false;
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
-            if (ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+            const int sh9_max_n = qwen4_sh9_wide16_supported() ? 16 : 8;
+            if (ar_on() && n >= 1 && n <= sh9_max_n && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
 #if defined(STRATA_HAVE_Q4S)
                 lay_sh9.fmt[(size_t) l].gu_type != strata::core::kNativeTypeQ4s &&
@@ -5152,7 +5280,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
 #ifdef STRATA_Q4_OPT
                 bool router_fused_done = false;
-                if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
+                const int rf_max_n = (qwen4_dec_t16_fuse_enabled() && strata::kernels::kVerifyMaxT >= 16) ? 16 : 8;
+                const int32_t* rf_act_S =
+                    (batch_meta_collapsed_ && strata::core::qwen4_batch_group_graphs_enabled() && d_batch_step_meta_ != nullptr)
+                        ? &d_batch_step_meta_->active_S
+                        : nullptr;
+                if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= rf_max_n)) &&
                     router_gemv_and_plan_256x8_enabled()) {
                     const bool want_plan = ar_on() && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported();
                     const uint16_t* w_aux_ptr = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
@@ -5166,7 +5299,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ids_ + tb * K, w_ + tb * K, n, want_plan,
                         want_plan ? (hits_.d_res + l * g.n_expert) : nullptr,
                         hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                        pl_slot, (long long) max_t_ * K, m_plan_err_, rf_ctr, cs);
+                        pl_slot, (long long) max_t_ * K, m_plan_err_, rf_ctr, cs, rf_act_S, (int) tb);
                     if (router_fused_done) {
                         sg_ready = (w_aux_ptr != nullptr);
                         plan_fused = want_plan;
@@ -5824,6 +5957,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         if (batch_rec_ && batch_handoff_on() && hflag64_out_d_ != nullptr &&
             hand_out_2_[0] != nullptr && hand_out_2_[1] != nullptr && m_hpub_seq_ != nullptr) {
+#ifdef STRATA_Q4_OPT
+            if (dec_hmode > 0) {
+                handoff_publish_u64_compressed(hand_out_2_[0], hand_out_2_[1], HB, hrow0, T, N, HC, dec_hmode,
+                                               R_, bo_, inj2_, hcount_d_, hflag64_out_d_, m_hpub_seq_, cs,
+                                               g_test_drop > 0 ? hdrop_d_ : nullptr);
+            } else
+#endif
             handoff_publish_u64(hand_out_2_[0], hand_out_2_[1], (int64_t) hrow0 * HB,
                                 R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC,
                                 hcount_d_, hflag64_out_d_, m_hpub_seq_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);
@@ -5835,11 +5975,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool solo_pub = hflag_out_d_ != nullptr && !batch_rec_ && solo_handoff_on();
         const bool batch_pub = hflag_out_d_ != nullptr && batch_rec_ && batch_handoff_on();
         if (solo_pub || batch_pub) {   // payload + the next stage's flag
+#ifdef STRATA_Q4_OPT
+            if (dec_hmode > 0) {
+                handoff_publish_compressed(hand_out_, HB, hrow0, T, N, HC, dec_hmode, R_, bo_, inj2_,
+                                           hcount_d_, hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);
+            } else
+#endif
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
                             hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
             ring_batch_window();
             return true;
         }
+#ifdef STRATA_Q4_OPT
+        if (dec_hmode > 0) {
+            uint32_t* const fused_seq = (batch_rec_ && ar_on() && batch_doorbell_on()) ? m_seq_ : nullptr;
+            handoff_pack_compressed(hand_out_, HB, hrow0, T, N, HC, dec_hmode, R_, bo_, inj2_,
+                                    batch_meta_collapsed_ ? d_batch_step_meta_ : nullptr, fused_seq, cs);
+            return true;
+        }
+#endif
         if (batch_meta_collapsed_) {
             copy_mapped_handoff_meta(hand_out_, R_, HB, 0, (int64_t) HC * N, d_batch_step_meta_, true, cs);
             copy_mapped_handoff_meta(hand_out_, bo_, HB, (int64_t) T * HC * N, (int64_t) N, d_batch_step_meta_, true, cs);
@@ -5875,10 +6029,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   T <= kVerifyMaxT && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
 #ifdef STRATA_Q4_OPT
-        const bool split_host_single = head_ != nullptr && head_->loaded() && head_->is_split() &&
-                                       head_->is_host_bounce_split() && T <= head_->max_split_t();
+        const bool split_single = head_ != nullptr && head_->loaded() && head_->is_split() &&
+                                  T <= head_->max_split_t() &&
+                                  (head_->is_host_bounce_split() || strata::core::q4_opt_enabled());
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
-                                      (!(head_->is_split() && T <= head_->max_split_t()) || split_host_single);
+                                      (!(head_->is_split() && T <= head_->max_split_t()) || split_single);
 #else
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
@@ -6019,7 +6174,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
 #ifdef STRATA_Q4_OPT
-                if (split_host_single) {
+                if (split_single) {
                     const bool skip_argmax = strata::core::qwen4_split_head_dist_topk_enabled();
                     if (skip_argmax) split_head_argmax_skipped_ = true;
                     head_->run_verify_split(xq_, xil_, head_logits_, 0, T, g_mmvq_il(), arg_scratch_, m_out_, nf_dst, cs,
@@ -12121,6 +12276,22 @@ bool Verifier::batch_repack_rows(const int* rows, int S, int hbase, const int* s
         // Only the last completed stage still has a live handoff. It can be mapped host
         // memory or peer VRAM. Use one idle residual row as scratch for overlapping moves.
         float* hand = hand_out_ + hbase * handoff_floats(g);
+#ifdef STRATA_Q4_OPT
+        const int comp_hmode = qwen4_dec_handoff_mode(g);
+        if (comp_hmode > 0) {
+            const auto lay = strata::kernels::dec_handoff_layout(g.n_embd, g.hc, comp_hmode);
+            auto* hbytes = reinterpret_cast<uint8_t*>(hand);
+            for (int i = 0; i < S; ++i) {
+                if (source[i] == i) continue;
+                if (status == cudaSuccess)
+                    status = cudaMemcpyAsync(R_, hbytes + (size_t) source[i] * (size_t) lay.row_bytes,
+                                             (size_t) lay.row_bytes, cudaMemcpyDefault, cs_);
+                if (status == cudaSuccess)
+                    status = cudaMemcpyAsync(hbytes + (size_t) i * (size_t) lay.row_bytes, R_,
+                                             (size_t) lay.row_bytes, cudaMemcpyDefault, cs_);
+            }
+        } else
+#endif
         batch_repack_handoff(old_S, S, source, g.n_embd, g.hc, [&](int64_t dst, int64_t src, int64_t width) {
             copy(R_, hand + src, width);
             copy(hand + dst, R_, width);

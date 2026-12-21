@@ -223,7 +223,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           long long capx, void* stream, uint32_t* plan_err = nullptr,
                           const int32_t* d_active_S = nullptr, int row_off = 0);
 /// Opt-in single-launch 65-CTA fused BF16 router GEMV (+ optional shared-expert gate aux CTA) + top-8 (+ optional
-/// all-resident deterministic plan) for N=2048, NE=256, K=8, n_tok in {1, 5, 6, 7, 8} (STRATA_ROUTER_FUSED=1).
+/// all-resident deterministic plan) for N=2048, NE=256, K=8, n_tok in {1, 5..8} (or 5..16 on wide builds; STRATA_ROUTER_FUSED=1).
 /// `ctr` is a zero-initialized device word (reset to 0 by the last CTA on every launch). CUDA sm_70+ only.
 bool router_gemv_and_plan_256x8_enabled();
 bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
@@ -231,7 +231,8 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
                                 int32_t* ids, float* weights, int n_tok, bool do_plan,
                                 const int32_t* res_layer, const uint8_t* cache_base,
                                 const unsigned long long* slot_off, long long blob, int32_t* plan,
-                                long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream);
+                                long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream,
+                                const int32_t* d_active_S = nullptr, int row_off = 0);
 /// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,
@@ -419,6 +420,14 @@ void copy_rows_gather_quad(const int32_t* row_dev, int n_slots, const float* R_s
                            float* mix_dst, int64_t mix_stride, void* stream);
 void mtp_select_quad_ctrl(const float* R_src, int64_t R_stride, const int32_t* ids, float* R_dst, int32_t* tok_dst,
                           const QuadChainCtrl* ctrl, int n_slots, int j, void* stream, const float* probs);
+/// STRATA_MTP_CHAIN_WIDE=1: device-resident output pointers for 5..8-slot single-pass MTP chains.
+struct alignas(16) MtpWideSelectCtrl {
+    static constexpr int kMaxSlots = 8;
+    int32_t* m_out[kMaxSlots] = {};
+    float* m_prob[kMaxSlots] = {};
+};
+void mtp_select_wide_ctrl(const float* R_src, int64_t R_stride, const int32_t* ids, float* R_dst, int32_t* tok_dst,
+                          const MtpWideSelectCtrl* ctrl, int n_slots, int j, void* stream, const float* probs);
 /// STRATA_QWEN4_BATCH_GROUP_GRAPHS=1: single-kernel indirect gather of catch-up + accepted R rows into bm_Rin_{cu,acc}_,
 /// zeroing dummy rows [n_cu..n_cu_tier) and [n_acc..n_acc_tier) without dereferencing nullptr.
 void mtp_gather_R_meta(float* dst_cu, float* dst_acc, const MtpBatchMeta* meta, int n_cu_tier, int n_acc_tier,
@@ -459,6 +468,55 @@ void gdn_pingpong_register_slot(const float* state_alt_base, float* conv_alt_bas
 void gdn_pingpong_unregister_slot(const float* state_alt_base);
 /// STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1: 1 single-CTA uint4 zeroing kernel node inside captured CUDA graphs.
 void ingraph_zero_ranges(const InGraphZeroDesc* d_desc, uint32_t* d_epoch_done, void* stream);
+
+/// STRATA_QWEN4_DEC_HANDOFF_BF16=1 (mode 1, 2.00x shrink) / STRATA_QWEN4_DEC_HANDOFF_Q8=1 (mode 2, 3.76x shrink):
+/// Row-major 16-byte-aligned compressed inter-stage decode handoff (R + bo compressed, inj2 kept exact FP32).
+/// Every compressed row fits strictly inside the existing FP32 handoff row allocation (hb_floats * 4 bytes).
+struct DecHandoffLayout {
+    int64_t r_elems = 0;       ///< HC * N
+    int64_t bo_elems = 0;      ///< N
+    int64_t inj_elems = 0;     ///< HC
+    int64_t r_sc_off = 0;      ///< mode 2 only: byte offset of R FP16 scales within one row
+    int64_t bo_off = 0;        ///< byte offset of bo (BF16 or Q8_0 codes) within one row
+    int64_t bo_sc_off = 0;     ///< mode 2 only: byte offset of bo FP16 scales within one row
+    int64_t inj_off = 0;       ///< byte offset of exact FP32 inj2 within one row
+    int64_t row_bytes = 0;     ///< 16-byte aligned total bytes per row
+};
+inline DecHandoffLayout dec_handoff_layout(int64_t N, int64_t HC, int mode) noexcept {
+    auto a16 = [](int64_t v) noexcept -> int64_t { return (v + 15ll) & ~15ll; };
+    DecHandoffLayout l{};
+    l.r_elems = HC * N;
+    l.bo_elems = N;
+    l.inj_elems = HC;
+    if (mode == 2) {
+        l.r_sc_off = a16(l.r_elems);
+        l.bo_off = a16(l.r_sc_off + (l.r_elems / 32ll) * 2ll);
+        l.bo_sc_off = a16(l.bo_off + l.bo_elems);
+        l.inj_off = a16(l.bo_sc_off + (l.bo_elems / 32ll) * 2ll);
+        l.row_bytes = a16(l.inj_off + l.inj_elems * 4ll);
+    } else {
+        l.bo_off = a16(l.r_elems * 2ll);
+        l.inj_off = a16(l.bo_off + l.bo_elems * 2ll);
+        l.row_bytes = a16(l.inj_off + l.inj_elems * 4ll);
+    }
+    return l;
+}
+void handoff_pack_compressed(void* hand_base, int64_t hb_floats, int64_t hrow0, int n_rows, int64_t N, int64_t HC,
+                             int mode, const float* R, const float* bo, const float* inj2,
+                             const BatchStepMeta* meta, uint32_t* d_seq, void* stream);
+void handoff_unpack_compressed(const void* hand_base, int64_t hb_floats, int64_t hrow0, int n_rows, int64_t N,
+                               int64_t HC, int mode, float* R, float* bo, float* inj2,
+                               const BatchStepMeta* meta, void* stream);
+void handoff_publish_compressed(void* hand_base, int64_t hb_floats, int64_t hrow0, int n_rows, int64_t N, int64_t HC,
+                                int mode, const float* R, const float* bo, const float* inj2,
+                                uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop = nullptr);
+void handoff_publish_u64_compressed(void* dst0, void* dst1, int64_t hb_floats, int64_t hrow0, int n_rows, int64_t N,
+                                    int64_t HC, int mode, const float* R, const float* bo, const float* inj2,
+                                    uint32_t* counter, uint64_t* flag, const uint64_t* pub_seq, void* stream,
+                                    const uint32_t* drop = nullptr);
+void handoff_consume_u64_compressed(const void* src0, const void* src1, int64_t hb_floats, int64_t hrow0, int n_rows,
+                                    int64_t N, int64_t HC, int mode, float* R, float* bo, float* inj2,
+                                    const uint64_t* wait_seq, void* stream);
 #endif
 
 }  // namespace strata::kernels

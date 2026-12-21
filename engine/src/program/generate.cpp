@@ -26476,7 +26476,11 @@ int main(int argc, char** argv) {
             std::vector<char> paired;
 #ifdef STRATA_Q4_OPT
             const bool q4_quad_fast = strata::core::qwen4_mtp_quad_fast_enabled();
-            if ((pair_t2 || q4_quad_fast) && eff_pm_nout >= 1 && eff_pm_nout <= 8) {
+            static const bool q4_chain_wide = [] {
+                const char* v = std::getenv("STRATA_MTP_CHAIN_WIDE");
+                return strata::core::q4_opt_enabled() && v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+            }();
+            if ((pair_t2 || q4_quad_fast || q4_chain_wide) && eff_pm_nout >= 1 && eff_pm_nout <= 8) {
 #else
             if (pair_t2 && pm_drafts >= 1 && pm_drafts <= 8) {
 #endif
@@ -26490,6 +26494,89 @@ int main(int argc, char** argv) {
                         pair_idx.push_back(i);
                 }
 #ifdef STRATA_Q4_OPT
+                if (q4_chain_wide && pair_idx.size() >= 5) {
+                    static const bool wide_catchup_all_env = [] {
+                        const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
+                        return v != nullptr && std::atoi(v) != 0;
+                    }();
+                    const int wide_max_front_t = std::min<int>(strata::core::MtpDrafter::kMtpWideMaxFrontT,
+                                                               strata::kernels::kVerifyMaxT);
+                    for (size_t wk = 0; wk + 4 < pair_idx.size(); ) {
+                        int n_wide = (int) std::min<size_t>((size_t) strata::core::MtpDrafter::kMtpWideMaxSlots,
+                                                            pair_idx.size() - wk);
+                        size_t iw[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        const Blk* bw[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        strata::core::MtpDrafter* dw[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        int sum_lT = 0;
+                        for (int s = 0; s < n_wide; ++s) {
+                            iw[s] = pair_idx[wk + (size_t) s];
+                            bw[s] = &blks[iw[s]];
+                            dw[s] = slot_mtp[(size_t) bw[s]->b].get();
+                            sum_lT += wide_catchup_all_env ? bw[s]->n : bw[s]->keep;
+                        }
+                        while (n_wide > 5 && sum_lT > wide_max_front_t) {
+                            --n_wide;
+                            sum_lT -= wide_catchup_all_env ? bw[n_wide]->n : bw[n_wide]->keep;
+                        }
+                        if (eff_pm_nout > dw[0]->max_t() - 1 || sum_lT > wide_max_front_t ||
+                            !dw[0]->can_wide_chain_with(dw + 1, n_wide - 1)) {
+                            ++wk;
+                            continue;
+                        }
+                        const strata::core::OnDevice on_slot_mtp(dw[0]->device());
+                        int T_in[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        int64_t p_in[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        int a_in[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        int32_t nxt_w[strata::core::MtpDrafter::kMtpWideMaxSlots][strata::kernels::kVerifyMaxT] = {};
+                        const int32_t* toks_w[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        for (int s = 0; s < n_wide; ++s) {
+                            bs[(size_t) bw[s]->b].draft_ready = false;
+                            T_in[s] = bw[s]->n;
+                            p_in[s] = G.pos[bw[s]->f];
+                            a_in[s] = bw[s]->keep - 1;
+                            toks_w[s] = blk_toks(*bw[s], nxt_w[s]);
+                        }
+                        int wide_n_out = eff_pm_nout;
+                        if (adaptive_nout_on && eff_pm_nout > 1) {
+                            int active_slots = 0;
+                            for (const BSlot& ab : bs)
+                                if (ab.active && !ab.rd_on) ++active_slots;
+                            float a_max = 0.0f, a_sum = 0.0f;
+                            for (int s = 0; s < n_wide; ++s) {
+                                const float al = bs[(size_t) bw[s]->b].ema_alpha;
+                                if (al > a_max) a_max = al;
+                                a_sum += al;
+                            }
+                            const float a_mean = a_sum / (float) n_wide;
+                            if (active_slots >= 6) {
+                                if (a_max < 0.40f) wide_n_out = 1;
+                                else if (a_mean < 0.68f) wide_n_out = std::min(2, eff_pm_nout);
+                            } else if (active_slots >= 3) {
+                                if (a_max < 0.30f) wide_n_out = 1;
+                                else if (a_max < 0.50f) wide_n_out = std::min(2, eff_pm_nout);
+                            }
+                        }
+                        bool wait_ok = true;
+                        for (int s = 0; s < n_wide && wait_ok; ++s)
+                            wait_ok = cudaStreamWaitEvent(dw[0]->stream(), pm_copied[(size_t) bw[s]->b], 0) == cudaSuccess;
+                        if (!wait_ok ||
+                            !dw[0]->chain_wide_launch(dw, n_wide, T_in, toks_w, p_in, a_in, wide_n_out, err)) {
+                            serve_printf("ERR batch MTP wide (%d slots): %s\n", n_wide,
+                                         err.empty() ? "the wide proposal chain did not start" : err.c_str());
+                            return false;
+                        }
+                        for (int s = 0; s < n_wide; ++s) {
+                            pm_drafting[(size_t) bw[s]->b] = 1;
+                            paired[iw[s]] = 1;
+                        }
+                        wk += (size_t) n_wide;
+                    }
+                    std::vector<size_t> rem_idx;
+                    rem_idx.reserve(pair_idx.size());
+                    for (size_t idx : pair_idx)
+                        if (!paired[idx]) rem_idx.push_back(idx);
+                    pair_idx.swap(rem_idx);
+                }
                 if (q4_quad_fast && pair_idx.size() >= 4) {
                     static const bool catchup_all_env = [] {
                         const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
@@ -26562,7 +26649,7 @@ int main(int argc, char** argv) {
                         if (!paired[idx]) rem_idx.push_back(idx);
                     pair_idx.swap(rem_idx);
                 }
-                if (pair_t2 || q4_quad_fast)
+                if (pair_t2 || q4_quad_fast || q4_chain_wide)
 #endif
                 for (size_t k = 0; k + 1 < pair_idx.size(); k += 2) {
                     const size_t i0 = pair_idx[k], i1 = pair_idx[k + 1];

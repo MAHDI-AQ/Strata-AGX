@@ -1400,6 +1400,8 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     const int aux_max_t =
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         strata::core::r9700_q4_active() ? 16 : 8;
+#elif !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16)
+        strata::core::q4_opt_enabled() ? 16 : 8;
 #else
         8;
 #endif
@@ -1477,6 +1479,16 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                 case 6: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 6>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 7: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 7>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 8: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 8>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16)
+                case 9:  launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 9>,  dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 10: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 10>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 11: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 11>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 12: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 12>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 13: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 13>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 14: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 14>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 15: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 15>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 16: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 16>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+#endif
             }
         } else {
             switch (n_tok) {
@@ -1487,8 +1499,8 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                 case 6: bf16_f32_mmvf_multi_aux_cta_kernel<256, 6><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 7: bf16_f32_mmvf_multi_aux_cta_kernel<256, 7><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 8: bf16_f32_mmvf_multi_aux_cta_kernel<256, 8><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-                case 9: bf16_f32_mmvf_multi_aux_cta_kernel<256, 9> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+#if (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)) || (!defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16))
+                case 9:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 9> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 10: bf16_f32_mmvf_multi_aux_cta_kernel<256, 10><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 11: bf16_f32_mmvf_multi_aux_cta_kernel<256, 11><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 12: bf16_f32_mmvf_multi_aux_cta_kernel<256, 12><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
@@ -1506,20 +1518,40 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     }
 #endif
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
-    if (!rows || n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
+#if defined(STRATA_Q4_OPT) && (STRATA_VERIFY_MAX_T >= 16)
+    const int rows_max_t = strata::core::q4_opt_enabled() ? 16 : 8;
+#else
+    const int rows_max_t = 8;
+#endif
+    if (!rows || n_out < 64 || n_tok < 2 || n_tok > rows_max_t || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
     const int ni = (int) n_in, no = (int) n_out;
-    switch (mmvf_block_size(n_in)) {
-        case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+    auto dispatch_rows_chunk = [&](const float* xc, float* yc, float* yac, int nt) {
+        switch (mmvf_block_size(n_in)) {
+            case 32: launch_rows<32>(xc, ldx, w, yc, ldy, ni, no, nt, st, w_aux, yac, ldy_aux); break;
+            case 64: launch_rows<64>(xc, ldx, w, yc, ldy, ni, no, nt, st, w_aux, yac, ldy_aux); break;
+            case 96: launch_rows<96>(xc, ldx, w, yc, ldy, ni, no, nt, st, w_aux, yac, ldy_aux); break;
+            case 128: launch_rows<128>(xc, ldx, w, yc, ldy, ni, no, nt, st, w_aux, yac, ldy_aux); break;
+            case 160: launch_rows<160>(xc, ldx, w, yc, ldy, ni, no, nt, st, w_aux, yac, ldy_aux); break;
+            case 192: launch_rows<192>(xc, ldx, w, yc, ldy, ni, no, nt, st, w_aux, yac, ldy_aux); break;
+            case 224: launch_rows<224>(xc, ldx, w, yc, ldy, ni, no, nt, st, w_aux, yac, ldy_aux); break;
+            default: launch_rows<256>(xc, ldx, w, yc, ldy, ni, no, nt, st, w_aux, yac, ldy_aux); break;
+        }
+    };
+#if defined(STRATA_Q4_OPT) && (STRATA_VERIFY_MAX_T >= 16)
+    if (n_tok > 8) {
+        // 0-ULP 2-chunk split (4..8 + 5..8 tokens): reuses existing <=8 rows kernels with zero register growth.
+        const int n0 = n_tok / 2;
+        const int n1 = n_tok - n0;
+        dispatch_rows_chunk(x, y, y_aux, n0);
+        dispatch_rows_chunk(x + (size_t) n0 * (size_t) ldx, y + (size_t) n0 * (size_t) ldy,
+                            y_aux + (size_t) n0 * (size_t) ldy_aux, n1);
+    } else
+#endif
+    {
+        dispatch_rows_chunk(x, y, y_aux, n_tok);
     }
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
