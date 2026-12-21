@@ -1,4 +1,7 @@
 #include "strata/tp/nccl_session.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #include <stdexcept>
 #include <thread>
 
@@ -18,7 +21,11 @@ NcclSession::NcclSession(MpiRuntime& runtime, std::chrono::milliseconds timeout)
     int devices = 0;
     cuda_check(cudaGetDeviceCount(&devices), "local GPU count");
     if (runtime.local_rank() >= devices) throw std::runtime_error("MPI requires one distinct GPU per local rank");
+#ifdef STRATA_Q4_OPT
+    cuda_check(strata::core::tls_cuda_set_device_force(runtime.local_rank()), "select local GPU");
+#else
     cuda_check(cudaSetDevice(runtime.local_rank()), "select local GPU");
+#endif
     ncclUniqueId id{};
     if (rank_ == 0) ready(ncclGetUniqueId(&id), "NCCL unique ID");
     runtime.broadcast(std::as_writable_bytes(std::span(&id, 1)));

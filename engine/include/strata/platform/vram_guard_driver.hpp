@@ -12,6 +12,12 @@
 #include <cstring>
 
 #include "strata/platform/vram_guard.hpp"
+#if (defined(__CUDACC__) || defined(__CUDA_RUNTIME_H__) || defined(CUDART_VERSION)) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "strata/core/cuda_capture_guard.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
+#endif
 
 #if (defined(__CUDACC__) || defined(__CUDA_RUNTIME_H__) || defined(CUDART_VERSION)) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 namespace strata::platform {
@@ -22,8 +28,13 @@ inline bool vram_cuda_mem(void* ctx, size_t* free_b, size_t* total_b) {
     const int dev = static_cast<VramCudaDev*>(ctx)->dev;
     int prev = -1;
     if (cudaGetDevice(&prev) != cudaSuccess) prev = -1;
+#ifdef STRATA_Q4_OPT
+    bool ok = strata::core::tls_cuda_set_device_force(dev) == cudaSuccess && cudaMemGetInfo(free_b, total_b) == cudaSuccess;
+    if (prev >= 0 && prev != dev) (void) strata::core::tls_cuda_set_device_force(prev);
+#else
     bool ok = cudaSetDevice(dev) == cudaSuccess && cudaMemGetInfo(free_b, total_b) == cudaSuccess;
     if (prev >= 0 && prev != dev) cudaSetDevice(prev);
+#endif
     return ok;
 }
 
@@ -37,6 +48,7 @@ inline VramGuardConfig make_cuda_config(int dev) {
         c.driver_ctx = &devs[dev];
         c.driver_mem = &vram_cuda_mem;
     }
+    strata::core::ScopedCaptureRelaxed capture_guard;
     cudaDeviceProp p;
     if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
         std::memcpy(c.luid, p.luid, 8);        // valid on Windows only; all zero elsewhere (the guard then reads the driver alone)

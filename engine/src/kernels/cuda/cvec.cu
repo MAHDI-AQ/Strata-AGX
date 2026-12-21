@@ -110,7 +110,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].dir == nullptr) continue;
 #ifdef STRATA_Q4_OPT
-        (void) strata::core::tls_cuda_set_device(d);
+        (void) strata::core::tls_cuda_set_device_force(d);
 #else
         cudaSetDevice(d);
 #endif
@@ -121,7 +121,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
         g_dev[d] = DevTables{};
     }
 #ifdef STRATA_Q4_OPT
-    (void) strata::core::tls_cuda_set_device(prev);
+    (void) strata::core::tls_cuda_set_device_force(prev);
 #else
     cudaSetDevice(prev);
 #endif
@@ -153,7 +153,7 @@ void cvec_set_enabled(bool on) {
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
 #ifdef STRATA_Q4_OPT
-        (void) strata::core::tls_cuda_set_device(d);
+        (void) strata::core::tls_cuda_set_device_force(d);
 #else
         cudaSetDevice(d);
 #endif
@@ -161,7 +161,7 @@ void cvec_set_enabled(bool on) {
         cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
     }
 #ifdef STRATA_Q4_OPT
-    (void) strata::core::tls_cuda_set_device(prev);
+    (void) strata::core::tls_cuda_set_device_force(prev);
 #else
     cudaSetDevice(prev);
 #endif

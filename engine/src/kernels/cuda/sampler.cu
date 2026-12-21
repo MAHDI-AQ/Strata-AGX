@@ -27,6 +27,7 @@
 #include "strata/core/emulate.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/cuda_capture_guard.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -1572,6 +1573,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     cfg.attrs = at;
     cfg.numAttrs = 1;
     if (ok[dev] == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int major = 0, clusters = 0;
         cudaFuncAttributes fa{};
         const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -2759,6 +2761,7 @@ bool mtp_cond_pick_cluster_ok(cudaStream_t stream, cudaLaunchConfig_t& cfg, cuda
     cfg.numAttrs = 1;
     int cur = ok[dev].load(std::memory_order_relaxed);
     if (cur == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int major = 0, clusters = 0;
         cudaFuncAttributes fa{};
         const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&

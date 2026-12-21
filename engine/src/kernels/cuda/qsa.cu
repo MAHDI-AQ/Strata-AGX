@@ -49,6 +49,7 @@
 #include "strata/kernels/mrope.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/cuda_capture_guard.hpp"
 
 #include <cfloat>
 #include <cmath>
@@ -735,8 +736,10 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
                          (long long) max_ids, smem, max_shared);
             std::exit(1);
         }
-        const cudaError_t e =
-            cudaFuncSetAttribute(qsa_attend_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        const cudaError_t e = [&]() {
+            strata::core::ScopedCaptureRelaxed capture_guard;
+            return cudaFuncSetAttribute(qsa_attend_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        }();
         if (e != cudaSuccess) {
             std::fprintf(stderr, "qsa: qsa_attend: shared opt-in: %s\n", cudaGetErrorString(e));
             std::exit(1);

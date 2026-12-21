@@ -22,6 +22,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/mtp_head_rule.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/kernels/batch_meta.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
@@ -334,6 +335,7 @@ public:
     int64_t cell_floor() const { return cell_floor_; }
     int device() const { return device_; }
     bool idle(std::string& err) {
+        const OnDevice on_device(device_);
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
         cs_busy_ = false;
 #ifdef STRATA_Q4_OPT

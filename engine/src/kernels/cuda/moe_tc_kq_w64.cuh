@@ -1108,6 +1108,7 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
     static std::atomic<int> sm_cache[64];
     int c = cap[dev].load(std::memory_order_acquire);
     if (c == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int maj = 0, mnr = 0, sms = 0;
         cudaFuncAttributes fa0{}, fa1{};
         const bool ok_bin = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&

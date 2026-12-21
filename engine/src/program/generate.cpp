@@ -36,6 +36,10 @@
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#endif
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/rdna23_opt.hpp"
@@ -5410,7 +5414,16 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             // REVIEW-NV M4: ask the #8211 card table (strata/core/nv8211.hpp) for every card now, after the off switches above are set, so no kernel path
             // reads the device properties for the first time inside a graph capture
-            for (int d = 0; d < nd; ++d) (void) strata::nv8211_device(d);
+            for (int d = 0; d < nd; ++d) {
+                (void) strata::nv8211_device(d);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_SYCL)
+                strata::kernels::qsa_select_prewarm_device_props(d);
+                strata::kernels::fused_gr_prewarm_device_props(d);
+#endif
+#ifdef STRATA_RTX30_CUDA
+                (void) strata::core::rtx30_q4_mode(d);
+#endif
+            }
             {
                 const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
                 const int pd = pv != nullptr ? std::atoi(pv) : 0;
@@ -22617,11 +22630,22 @@ int main(int argc, char** argv) {
             return cudaStreamSynchronize(nullptr) == cudaSuccess;
         };
         auto sync_mtp_targeted = [&](strata::core::MtpDrafter* d1, strata::core::MtpDrafter* d2, std::string& serr) -> bool {
-            if (!no_hot_dev_sync_on) return cudaDeviceSynchronize() == cudaSuccess;
-            if (d1 != nullptr && !d1->idle(serr)) return false;
-            if (d2 != nullptr && d2 != d1 && !d2->idle(serr)) return false;
-            if (!strata::core::conversation_sync_copy_stream(serr)) return false;
-            return cudaStreamSynchronize(nullptr) == cudaSuccess;
+            auto sync_one = [&](strata::core::MtpDrafter* d) -> bool {
+                if (d == nullptr) return true;
+                const strata::core::OnDevice on_d(d->device());
+                if (!no_hot_dev_sync_on) return cudaDeviceSynchronize() == cudaSuccess;
+                if (!d->idle(serr)) return false;
+                if (!strata::core::conversation_sync_copy_stream(serr)) return false;
+                return cudaStreamSynchronize(nullptr) == cudaSuccess;
+            };
+            if (d1 == nullptr && d2 == nullptr) {
+                if (!no_hot_dev_sync_on) return cudaDeviceSynchronize() == cudaSuccess;
+                if (!strata::core::conversation_sync_copy_stream(serr)) return false;
+                return cudaStreamSynchronize(nullptr) == cudaSuccess;
+            }
+            if (!sync_one(d1)) return false;
+            if (d2 != d1 && !sync_one(d2)) return false;
+            return true;
         };
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -23613,6 +23637,10 @@ int main(int argc, char** argv) {
                     const int dev_k = (idx == 0) ? primary_device : stages[idx - 1]->dev;
                     const strata::core::OnDevice on_k(dev_k);
                     if (!sync_stage_targeted(idx, true, st_errs[idx])) return;
+                    const strata::core::QsaState* dr = (idx == 0) ? d0_a : d_of_a(idx - 1);
+                    if (dr != nullptr && slot_mtp[(size_t) b] != nullptr) {
+                        if (!sync_mtp_targeted(slot_mtp[(size_t) b].get(), nullptr, st_errs[idx])) return;
+                    }
                     if (idx == 0) {
 #ifdef STRATA_WITH_LOOP
                         const strata::core::ConversationView v0{sl.ids, no_imgs_a, n_st_a > 0 ? cs_a.stage0 : checks_copy, sl.cvec, 0};

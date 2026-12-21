@@ -52,12 +52,12 @@ struct Meta {                           // one block, uploaded with one copy per
 struct On {
     int prev = 0;
 #ifdef STRATA_Q4_OPT
-    explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) tls_cuda_set_device(dev); }
+    explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) tls_cuda_set_device_force(dev); }
 #else
     explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) cudaSetDevice(dev); }
 #endif
 #ifdef STRATA_Q4_OPT
-    ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) tls_cuda_set_device(prev); }
+    ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) tls_cuda_set_device_force(prev); }
 #else
     ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) cudaSetDevice(prev); }
 #endif

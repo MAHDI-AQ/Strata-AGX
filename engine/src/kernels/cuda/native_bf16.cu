@@ -10,6 +10,7 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/cuda_capture_guard.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -1943,6 +1944,7 @@ static bool bf16_tc_dsm_ks_launch(const float* x, int64_t ldx, const uint16_t* w
     static std::atomic<int> cap[64];
     int v = cap[dev].load(std::memory_order_acquire);
     if (v == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncAttributes fa{};
         cudaLaunchConfig_t probe{};
         cudaLaunchAttribute pattr{};
@@ -2015,6 +2017,7 @@ static bool bf16_tc_enabled() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     int st = ok[dev].load(std::memory_order_relaxed);
     if (st == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int ma = 0;
         cudaFuncAttributes fa{};
         const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&

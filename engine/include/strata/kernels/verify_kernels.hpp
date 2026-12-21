@@ -437,6 +437,12 @@ void gdn_state_bf16_to_f32_copy(const float* src_gdn_state, const int32_t* parit
                                 int64_t n_layers, int64_t ssm_elems, int64_t layer_stride_floats, void* stream);
 void gdn_state_f32_to_bf16_copy(const float* src_f32_gdn_state, float* dst_gdn_state, int32_t* parity,
                                 int64_t n_layers, int64_t ssm_elems, int64_t layer_stride_floats, void* stream);
+/// Pure policy predicate: true iff syncing `synced_layers` starting at `layer_idx` out of a slot's
+/// `total_layers` GDN layers canonicalizes the entire slot into primary buffer 0 (and is outside capture).
+inline constexpr bool gdn_sync_should_clear_host_cur_buf(
+    int64_t layer_idx, int64_t synced_layers, int64_t total_layers, bool is_capturing) noexcept {
+    return !is_capturing && total_layers > 0 && layer_idx == 0 && synced_layers >= total_layers;
+}
 /// STRATA_QWEN4_GDN_T2_SKIP=1: sync active FP32 ping-pong state into primary `state` and reset `*parity = 0`.
 void gdn_state_t2_sync_to_primary(float* state, const float* state_alt, int32_t* parity,
                                   int64_t ssm_elems, void* stream);

@@ -413,7 +413,7 @@ public:
             bool dev_ok = false;
             if (cuda_alive) {
 #ifdef STRATA_Q4_OPT
-                const cudaError_t se = tls_cuda_set_device(static_cast<int>(d));
+                const cudaError_t se = tls_cuda_set_device_force(static_cast<int>(d));
 #else
                 const cudaError_t se = cudaSetDevice(static_cast<int>(d));
 #endif
@@ -442,7 +442,7 @@ public:
             }
         }
 #ifdef STRATA_Q4_OPT
-        if (cuda_alive && had_prev && prev >= 0) (void) tls_cuda_set_device(prev);
+        if (cuda_alive && had_prev && prev >= 0) (void) tls_cuda_set_device_force(prev);
 #else
         if (cuda_alive && had_prev && prev >= 0) (void) cudaSetDevice(prev);
 #endif

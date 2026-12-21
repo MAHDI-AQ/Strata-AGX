@@ -1188,6 +1188,7 @@ void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8Smem<T, TM, GG>::bytes;
 #if !defined(__HIPCC__)
     if (smem > 48 * 1024) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncSetAttribute(i8_kernel<T, GU, TM, false, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         cudaFuncSetAttribute(i8_kernel<T, GU, TM, true, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     }
@@ -1217,7 +1218,10 @@ template <int T, bool GU>
 void i8b_launch(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8BSmem<T>::bytes;
 #if !defined(__HIPCC__)
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (smem > 48 * 1024) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
+        cudaFuncSetAttribute(i8b_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    }
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 64 : a.L.n_embd / 128));
     if constexpr (GU)
@@ -1280,7 +1284,10 @@ size_t i8_smem_limit() {
 template <int T, bool GU>
 void i8h_launch(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8HSmem<T>::bytes;
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8h_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (smem > 48 * 1024) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
+        cudaFuncSetAttribute(i8h_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    }
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
     if constexpr (GU)
         i8h_kernel<T, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L);

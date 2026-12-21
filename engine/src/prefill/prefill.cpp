@@ -8272,13 +8272,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             int pd = 0;
             cudaGetDevice(&pd);
 #ifdef STRATA_Q4_OPT
-            strata::core::tls_cuda_set_device(m.pp->dev);
+            strata::core::tls_cuda_set_device_force(m.pp->dev);
 #else
             cudaSetDevice(m.pp->dev);
 #endif
             p_issue_until((size_t) m.pp->RP);
 #ifdef STRATA_Q4_OPT
-            strata::core::tls_cuda_set_device(pd);
+            strata::core::tls_cuda_set_device_force(pd);
 #else
             cudaSetDevice(pd);
 #endif
@@ -8332,6 +8332,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const char* v = std::getenv("STRATA_STOP_LAYERS");
             return v == nullptr || std::atoi(v) != 0;
         }();
+#ifdef STRATA_Q4_OPT
+        // Canonicalize all GDN ping-pong / t2_skip layers on this stage into primary buffer 0 upfront
+        // before entering the layer loop so a mid-stage abort/preemption can never strand layers 1..N-1.
+        if (ss.gdn_t2_parity != nullptr && ss.gdn_state_alt != nullptr && ss.gdn_alloc > 0) {
+            const int64_t ssm_elems_t2 = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            const int64_t gdn_stride_t2 = ssm_elems_t2 + (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+            kernels::gdn_state_t2_sync_to_primary_layers(
+                ss.gdn_state, gdn_stride_t2, ss.gdn_state_alt, ssm_elems_t2, ss.gdn_t2_parity, ss.gdn_alloc, m.cs);
+        }
+#endif
 #ifdef STRATA_WITH_LOOP
         for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx) {
             const strata::kernels::LoopStep& stp = loop_plan[sidx];
@@ -9013,17 +9023,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     int32_t* bf16_par = bf16_st ? (ss.gdn_bf16_parity + (size_t) (gdn_index - ss.gdn_ord0)) : nullptr;
 #endif
-                    // Sync ping-pong / t2_skip (S + conv4) to primary strictly BEFORE gdn_conv / fused GDN reads conv4.
-                    if (ss.gdn_t2_parity != nullptr && ss.gdn_state_alt != nullptr) {
-#ifdef STRATA_WITH_LOOP
-                        const size_t gl_t2 = (size_t) (gi - ss.gdn_ord0);
-#else
-                        const size_t gl_t2 = (size_t) (gdn_index - ss.gdn_ord0);
-#endif
-                        kernels::gdn_state_t2_sync_to_primary(
-                            state, ss.gdn_state_alt + gl_t2 * (size_t) ssm_elems_bf16,
-                            ss.gdn_t2_parity + gl_t2, ssm_elems_bf16, m.cs);
-                    }
 #if !defined(STRATA_USE_HIP)
                     bool q4_state_synced = false;
                     if (!kva_state_only) {
@@ -10299,7 +10298,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         pt.fold();
                         if (pe.on) {   // the peer's marks so far are done: the primary waited for its last rows
 #ifdef STRATA_Q4_OPT
-                            int pd = 0; cudaGetDevice(&pd); strata::core::tls_cuda_set_device(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); strata::core::tls_cuda_set_device(pd);
+                            int pd = 0; cudaGetDevice(&pd); strata::core::tls_cuda_set_device_force(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); strata::core::tls_cuda_set_device_force(pd);
 #else
                             int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
 #endif
@@ -14526,7 +14525,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
         if (pe.on) {
 #ifdef STRATA_Q4_OPT
-            int pd = 0; cudaGetDevice(&pd); strata::core::tls_cuda_set_device(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); strata::core::tls_cuda_set_device(pd);
+            int pd = 0; cudaGetDevice(&pd); strata::core::tls_cuda_set_device_force(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); strata::core::tls_cuda_set_device_force(pd);
 #else
             int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
 #endif
@@ -17028,6 +17027,30 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
         ++lm_supers;
         lm_mid_ = true;
+#ifdef STRATA_Q4_OPT
+        // Canonicalize all GDN ping-pong / t2_skip layers once upfront per distinct session in this super-chunk
+        // before entering the layer loop so a mid-stage abort/preemption never strands layers 1..N-1.
+        {
+            const int64_t ssm_elems_lm_pre = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            const int64_t gdn_stride_lm_pre = ssm_elems_lm_pre + (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+            std::vector<core::SessionState*> synced_ss;
+            synced_ss.reserve((size_t) nc);
+            for (int64_t c = 0; c < nc; ++c) {
+                core::SessionState* ssg = ss_of((size_t) subs[(size_t) c].seg);
+                if (ssg == nullptr || ssg->gdn_t2_parity == nullptr || ssg->gdn_state_alt == nullptr || ssg->gdn_alloc <= 0)
+                    continue;
+                bool seen = false;
+                for (const core::SessionState* prev_ss : synced_ss) {
+                    if (prev_ss == ssg) { seen = true; break; }
+                }
+                if (seen) continue;
+                synced_ss.push_back(ssg);
+                kernels::gdn_state_t2_sync_to_primary_layers(
+                    ssg->gdn_state, gdn_stride_lm_pre, ssg->gdn_state_alt, ssm_elems_lm_pre,
+                    ssg->gdn_t2_parity, ssg->gdn_alloc, cs);
+            }
+        }
+#endif
         for (int64_t l = LB; l <= LE; ++l) {
             const auto ta = Clock::now();
             if (l < LE && !lm_prefetch(l)) return false;
@@ -17620,15 +17643,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
 #ifdef STRATA_Q4_OPT
                             const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                            for (int64_t c = 0; c < nc; ++c) {
-                                core::SessionState* ssg = ss_of((size_t) subs[(size_t) c].seg);
-                                if (ssg->gdn_t2_parity != nullptr && ssg->gdn_state_alt != nullptr) {
-                                    const size_t gl = (size_t) (gdn_index - ssg->gdn_ord0);
-                                    kernels::gdn_state_t2_sync_to_primary(
-                                        gd.state[c], ssg->gdn_state_alt + gl * (size_t) ssm_elems_lm,
-                                        ssg->gdn_t2_parity + gl, ssm_elems_lm, cs);
-                                }
-                            }
 #endif
                             gdn_conv_ragged(gd, m.qkv, (const float*) wc->data, m.hbuf, Sn, EPS, cs);
                             pt.mark(kPfGdnRec, cs);
@@ -17682,12 +17696,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
 #ifdef STRATA_Q4_OPT
                                 const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                                if (ssg->gdn_t2_parity != nullptr && ssg->gdn_state_alt != nullptr) {
-                                    const size_t gl = (size_t) (gdn_index - ssg->gdn_ord0);
-                                    kernels::gdn_state_t2_sync_to_primary(
-                                        state, ssg->gdn_state_alt + gl * (size_t) ssm_elems_lm,
-                                        ssg->gdn_t2_parity + gl, ssm_elems_lm, cs);
-                                }
 #endif
                                 gdn_conv(conv, m.qkv + t0 * C, (const float*) wc->data, m.hbuf + t0 * C, T, EPS, cs);
 #ifdef STRATA_Q4_OPT
@@ -18813,12 +18821,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                             kernels::gdn_state_bf16_to_f32_inplace(state, par_p, m.gdn_bf16_scratch, ssm_elems_p, cs);
                         }
-                        if (ssp->gdn_t2_parity != nullptr && ssp->gdn_state_alt != nullptr) {
-                            const size_t gl = (size_t) (gdn_index - ssp->gdn_ord0);
-                            kernels::gdn_state_t2_sync_to_primary(
-                                state, ssp->gdn_state_alt + gl * (size_t) ssm_elems_p,
-                                ssp->gdn_t2_parity + gl, ssm_elems_p, cs);
-                        }
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
 #endif
@@ -18826,12 +18828,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool bf16_p = core::q4_gdn_state_bf16_enabled() && ssp->gdn_bf16_parity != nullptr;
                         const int64_t ssm_elems_p = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         int32_t* par_p = bf16_p ? (ssp->gdn_bf16_parity + (size_t) (gdn_index - ssp->gdn_ord0)) : nullptr;
-                        if (ssp->gdn_t2_parity != nullptr && ssp->gdn_state_alt != nullptr) {
-                            const size_t gl = (size_t) (gdn_index - ssp->gdn_ord0);
-                            kernels::gdn_state_t2_sync_to_primary(
-                                state, ssp->gdn_state_alt + gl * (size_t) ssm_elems_p,
-                                ssp->gdn_t2_parity + gl, ssm_elems_p, cs);
-                        }
 #endif
                         if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
                         pt.mark(kPfGdnRec, cs);

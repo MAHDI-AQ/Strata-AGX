@@ -34,6 +34,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/cuda_capture_guard.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -611,6 +612,7 @@ static int mode() {
     static std::atomic<int> cap[64]{};   // 0=unknown, -1=unsupported, 1=sm80+ opt-in, 2=desktop sm_120 default ON
     int c = cap[dev].load(std::memory_order_acquire);
     if (c == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int maj = 0, mnr = 0;
         cudaFuncAttributes fa{};
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&

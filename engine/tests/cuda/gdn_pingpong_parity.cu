@@ -1,7 +1,7 @@
 // Parity, graph-replay, and safety test for:
 //   1. STRATA_QWEN4_GDN_PINGPONG=1: 2-buffer (S + conv4) GDN ping-pong across 20 alternating
 //      n_acc==1 vs n_acc==2 steps (plus T==1 and T==3 mixed runs), 0-ULP bitwise exact vs baseline,
-//      including SAVE (gdn_state_t2_active_copy) and BYIELD/prefill sync (gdn_state_t2_sync_to_primary).
+//      including SAVE (gdn_state_t2_active_copy) and BYIELD/prefill sync (gdn_state_t2_sync_to_primary_layers).
 //   2. Inactive/paused slot preservation (slot_n_tok[slot] == 0 and gi >= n_runs).
 //   3. Static CUDA Graph capture + 20-step multi-replay flipping BatchStepMeta.gdn_cur_buf
 //      (both pure BatchStepMeta mode and SlotGdnPtrs.parity + simulated RESTORE mode).
@@ -358,16 +358,17 @@ static bool test_pingpong_20_steps_and_external_interop(cudaStream_t stream) {
                       "Test2a omitted paused slot " + std::to_string(paused) + " (S+conv4) untouched");
             }
 
-            // Verify BYIELD / delta-prefill sync (gdn_state_t2_sync_to_primary) canonicalizes BOTH S & conv4 into buf[0]
-            // and resets parity=0 AND host_cur_buf=0!
+            // Verify BYIELD / delta-prefill whole-slot sync (gdn_state_t2_sync_to_primary_layers)
+            // canonicalizes BOTH S & conv4 into buf[0] and resets parity=0 AND host_cur_buf=0!
+            // (Single-layer non-clearing on multi-layer slots is covered separately by Test8 c4.)
             for (int sl = 0; sl < D.n_slots; ++sl) {
-                for (int ly = 0; ly < D.n_layers; ++ly) {
-                    gdn_state_t2_sync_to_primary(
-                        d_st + ((size_t) sl * D.n_layers + ly) * D.layer_elems(),
-                        d_s_alt + ((size_t) sl * D.n_layers + ly) * D.ssm_elems(),
-                        d_par + (size_t) sl * D.n_layers + ly,
-                        (int64_t) D.ssm_elems(), stream);
-                }
+                gdn_state_t2_sync_to_primary_layers(
+                    d_st + (size_t) sl * D.n_layers * D.layer_elems(),
+                    (int64_t) D.layer_elems(),
+                    d_s_alt + (size_t) sl * D.n_layers * D.ssm_elems(),
+                    (int64_t) D.ssm_elems(),
+                    d_par + (size_t) sl * D.n_layers,
+                    (int64_t) D.n_layers, stream);
             }
             std::vector<float> h_synced(h_st_init.size());
             std::vector<int32_t> h_par_after((size_t) D.n_slots * D.n_layers, -1);
@@ -375,11 +376,11 @@ static bool test_pingpong_20_steps_and_external_interop(cudaStream_t stream) {
             ck_cuda(cudaMemcpyAsync(h_par_after.data(), d_par, h_par_after.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "par_d2h");
             ck_cuda(cudaStreamSynchronize(stream), "sync_fin");
             check(std::memcmp(ref_final_state.data(), h_synced.data(), ref_final_state.size() * sizeof(float)) == 0,
-                  "Test1 BYIELD/prefill gdn_state_t2_sync_to_primary (S+conv4) 0-ULP exact");
+                  "Test1 BYIELD/prefill gdn_state_t2_sync_to_primary_layers (S+conv4) 0-ULP exact");
             bool all_par_zero = true;
             for (int32_t p : h_par_after) if (p != 0) all_par_zero = false;
             for (uint8_t b : host_cur_buf) if (b != 0u) all_par_zero = false;
-            check(all_par_zero, "Test1 sync_to_primary cleared device parity and host_cur_buf");
+            check(all_par_zero, "Test1 sync_to_primary_layers cleared device parity and host_cur_buf");
 
             for (int sl = 0; sl < D.n_slots; ++sl) {
                 gdn_pingpong_unregister_slot(d_s_alt + (size_t) sl * D.n_layers * D.ssm_elems());
@@ -1339,6 +1340,42 @@ static bool test_reg_tls_external_set_device_and_capture_guard(cudaStream_t stre
     ck_cuda(cudaFree(d_alt), "t8 falt");
     ck_cuda(cudaFree(d_calt), "t8 fcalt");
     ck_cuda(cudaFree(d_par), "t8 fpar");
+
+    // (c4) Multi-layer slot: single-layer sync on layer 0 must NOT zero host_cur_buf (which would
+    //      strand layers 1..N-1 in buffer 1 on a mid-stage abort); whole-stage sync DOES zero it.
+    {
+        constexpr int kMultiLayers = 4;
+        constexpr int64_t kLayerState = 256;
+        constexpr int64_t kLayerConv = 256;
+        constexpr int64_t kLayerStride = kLayerState + kLayerConv;
+        float *m_pri = nullptr, *m_alt = nullptr, *m_calt = nullptr;
+        int32_t* m_par = nullptr;
+        ck_cuda(cudaMalloc(&m_pri, (size_t) kMultiLayers * (size_t) kLayerStride * sizeof(float)), "t8m pri");
+        ck_cuda(cudaMalloc(&m_alt, (size_t) kMultiLayers * (size_t) kLayerState * sizeof(float)), "t8m alt");
+        ck_cuda(cudaMalloc(&m_calt, (size_t) kMultiLayers * (size_t) kLayerConv * sizeof(float)), "t8m calt");
+        ck_cuda(cudaMalloc(&m_par, (size_t) kMultiLayers * sizeof(int32_t)), "t8m par");
+        ck_cuda(cudaMemset(m_pri, 0, (size_t) kMultiLayers * (size_t) kLayerStride * sizeof(float)), "t8m zpri");
+        ck_cuda(cudaMemset(m_alt, 0, (size_t) kMultiLayers * (size_t) kLayerState * sizeof(float)), "t8m zalt");
+        ck_cuda(cudaMemset(m_calt, 0, (size_t) kMultiLayers * (size_t) kLayerConv * sizeof(float)), "t8m zcalt");
+        const int32_t ones[kMultiLayers] = {1, 1, 1, 1};
+        ck_cuda(cudaMemcpy(m_par, ones, sizeof(ones), cudaMemcpyHostToDevice), "t8m p1");
+        uint8_t multi_cur_buf = 1u;
+        gdn_pingpong_register_slot(m_alt, m_calt, kMultiLayers, kLayerState, kLayerConv, &multi_cur_buf);
+
+        gdn_state_t2_sync_to_primary(m_pri, m_alt, m_par, kLayerState, stream);
+        ck_cuda(cudaStreamSynchronize(stream), "t8m sync0");
+        check(multi_cur_buf == 1u, "Test8 multi-layer single-layer sync on layer 0 preserves host_cur_buf == 1");
+
+        gdn_state_t2_sync_to_primary_layers(m_pri, kLayerStride, m_alt, kLayerState, m_par, kMultiLayers, stream);
+        ck_cuda(cudaStreamSynchronize(stream), "t8m sync_all");
+        check(multi_cur_buf == 0u, "Test8 multi-layer whole-stage sync resets host_cur_buf == 0");
+
+        gdn_pingpong_unregister_slot(m_alt);
+        ck_cuda(cudaFree(m_pri), "t8m fpri");
+        ck_cuda(cudaFree(m_alt), "t8m falt");
+        ck_cuda(cudaFree(m_calt), "t8m fcalt");
+        ck_cuda(cudaFree(m_par), "t8m fpar");
+    }
     return g_fails == 0;
 }
 

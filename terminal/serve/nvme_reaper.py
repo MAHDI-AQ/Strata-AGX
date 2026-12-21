@@ -23,6 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 import hashlib
+import json
 import logging
 import os
 import re
@@ -38,8 +39,13 @@ from typing import Callable, Iterable, Sequence
 logger = logging.getLogger("strata.nvme_reaper")
 
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 _HEX2_RE = re.compile(r"^[0-9a-fA-F]{2}$")
 _GIB = 1024 ** 3
+_COMPAT_KEY_DOMAIN = b"strata-compat-v1\x00"
+_TBW_STATE_FILENAME = "tbw_governor_state.json"
+_TBW_WINDOW_SEC = 86400.0
+_TBW_BUCKET_SEC = 3600.0
 
 _SH_P1 = 0x9E3779B185EBCA87
 _SH_P2 = 0xC2B2AE3D27D4EB4F
@@ -227,6 +233,8 @@ class StrsessV2HeaderInfo:
     total_file_bytes: int
     token_hash64: int
     prefix64_hash64: int
+    model_fp: int = 0
+    config_fp: int = 0
 
 
 def probe_strsess_v2_header(path: str, *, verify_checksum: bool = True) -> StrsessV2HeaderInfo | None:
@@ -250,6 +258,8 @@ def probe_strsess_v2_header(path: str, *, verify_checksum: bool = True) -> Strse
     version, hsize = struct.unpack_from("<II", hdr, 8)
     if version != STRSESS_V2_VERSION or hsize != STRSESS_V2_HEADER_BYTES:
         return None
+    (model_fp,) = struct.unpack_from("<Q", hdr, 24)
+    (config_fp,) = struct.unpack_from("<Q", hdr, 32)
     (seq_len,) = struct.unpack_from("<Q", hdr, 40)
     (total_file_bytes,) = struct.unpack_from("<Q", hdr, 64)
     (token_h64,) = struct.unpack_from("<Q", hdr, 184)
@@ -266,6 +276,8 @@ def probe_strsess_v2_header(path: str, *, verify_checksum: bool = True) -> Strse
         total_file_bytes=int(total_file_bytes),
         token_hash64=int(token_h64),
         prefix64_hash64=int(prefix64_h64),
+        model_fp=int(model_fp),
+        config_fp=int(config_fp),
     )
 
 
@@ -320,29 +332,120 @@ def normalize_nvme_key(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def session_path(root: str, raw_key: str) -> str:
+def normalize_compat_key(raw: str | None) -> str:
+    """Return lowercase 16-hex compatibility namespace key, or empty string if invalid."""
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    if "/" in s or "\\" in s or ".." in s:
+        return ""
+    return s.lower() if _HEX16_RE.match(s) else ""
+
+
+def compute_compat_config_fingerprint(
+    *,
+    snapshot_format_version: int = 3,
+    backend: str = "cuda",
+    kv: str = "",
+    max_context: int = 0,
+    kv_resident: int = 0,
+    mtp_window: int = 0,
+    kv_rot: int = 0,
+    qsa_idx_fp16: bool = False,
+    gdn_state_dtype: int = 0,
+    head_dim: int = 0,
+    n_layers: int = 0,
+    rope: dict | None = None,
+    cvec: str = "",
+    layer_split: Sequence[int] = (),
+    switches: dict[str, object] | Sequence[tuple[str, object]] = (),
+    lora_stack: Sequence[tuple[str, int]] = (),
+) -> int:
+    """Compute Class-A-only 64-bit compatibility config fingerprint.
+
+    Strictly excludes Class B runtime knobs (TTLs, budgets, batch sizes, sampling,
+    power limits, logging) and decouples from engine_version string whenever
+    snapshot_format_version > 0.
+    """
+    h = hashlib.sha256()
+    h.update(b"COMPAT01")
+    def _u64(v: int) -> None:
+        h.update(struct.pack("<Q", int(v) & _U64))
+    def _str(s: str) -> None:
+        b = str(s).encode("utf-8")
+        _u64(len(b))
+        h.update(b)
+    _u64(snapshot_format_version)
+    _str(backend)
+    _str(kv)
+    _u64(max_context)
+    _u64(kv_resident)
+    _u64(mtp_window)
+    _u64(kv_rot)
+    _u64(1 if qsa_idx_fp16 else 0)
+    _u64(gdn_state_dtype)
+    _u64(head_dim)
+    _u64(n_layers)
+    rope_items = sorted((str(k), str(v)) for k, v in (rope or {}).items())
+    _u64(len(rope_items))
+    for rk, rv in rope_items:
+        _str(rk)
+        _str(rv)
+    _str(cvec)
+    _u64(len(layer_split))
+    for ls in layer_split:
+        _u64(int(ls))
+    if isinstance(switches, dict):
+        sw_items = sorted((str(k), str(v)) for k, v in switches.items())
+    else:
+        sw_items = sorted((str(k), str(v)) for k, v in switches)
+    _u64(len(sw_items))
+    for sk, sv in sw_items:
+        _str(sk)
+        _str(sv)
+    # Canonicalize multi-LoRA stack lexicographically by (sha256_hex, scale_f32_bits).
+    lora_items = sorted((str(sha).lower(), int(bits) & 0xFFFFFFFF) for sha, bits in lora_stack)
+    _u64(len(lora_items))
+    for lsha, lbits in lora_items:
+        _str(lsha)
+        _u64(lbits)
+    return struct.unpack_from("<Q", h.digest(), 0)[0]
+
+
+def compute_cache_compat_key_hex16(model_fp: int, compat_config_fp: int) -> str:
+    """Compute lowercase 16-hex compatibility namespace key matching C++."""
+    payload = _COMPAT_KEY_DOMAIN + struct.pack("<QQ", int(model_fp) & _U64, int(compat_config_fp) & _U64)
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def namespace_root(root: str, compat_key: str = "") -> str:
+    ck = normalize_compat_key(compat_key)
+    return os.path.join(root, ck) if ck else root
+
+
+def session_path(root: str, raw_key: str, compat_key: str = "") -> str:
     k = normalize_nvme_key(raw_key)
     if not k:
         return ""
-    return os.path.join(root, "sessions", k[:2], f"{k}.strsess")
+    return os.path.join(namespace_root(root, compat_key), "sessions", k[:2], f"{k}.strsess")
 
 
-def base_path(root: str, raw_key: str) -> str:
+def base_path(root: str, raw_key: str, compat_key: str = "") -> str:
     k = normalize_nvme_key(raw_key)
     if not k:
         return ""
-    return os.path.join(root, "bases", f"b_{k}.strsess")
+    return os.path.join(namespace_root(root, compat_key), "bases", f"b_{k}.strsess")
 
 
-def session_shard_lock(root: str, raw_key: str) -> str:
+def session_shard_lock(root: str, raw_key: str, compat_key: str = "") -> str:
     k = normalize_nvme_key(raw_key)
     if not k:
         return ""
-    return os.path.join(root, "sessions", k[:2], ".shard.lock")
+    return os.path.join(namespace_root(root, compat_key), "sessions", k[:2], ".shard.lock")
 
 
-def base_shard_lock(root: str) -> str:
-    return os.path.join(root, "bases", ".shard.lock")
+def base_shard_lock(root: str, compat_key: str = "") -> str:
+    return os.path.join(namespace_root(root, compat_key), "bases", ".shard.lock")
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -372,6 +475,221 @@ class NvmeCatalogEntry:
     mtime: float
     ino: int
     extra_files: tuple[tuple[str, str, int, int], ...] = ()  # linked delta V2 sidecars: ((name, path, size, ino), ...)
+    compat_key: str = ""  # empty for legacy flat layout; 16-hex for namespaced dir
+
+
+class DailyTbwBudget:
+    """Atomic rolling-24h NVMe TBW token bucket persisted at <base_root>/tbw_governor_state.json.
+
+    Background writes ('idle_shadow', 'base') pause cleanly once rolling 24h bytes plus
+    in-flight reservations would exceed the daily budget. Urgent writes ('eviction',
+    'shutdown') always bypass the pause gate and still debit actual written bytes.
+    """
+
+    def __init__(
+        self,
+        base_root: str,
+        *,
+        daily_budget_gib: int | None = None,
+        state_path: str | None = None,
+    ) -> None:
+        self.base_root = base_root
+        self.state_path = state_path or os.path.join(base_root, _TBW_STATE_FILENAME)
+        if daily_budget_gib is None:
+            raw_gib = os.environ.get("STRATA_NVME_DAILY_BUDGET_GIB", "").strip()
+            gib = int(raw_gib) if raw_gib.isdigit() else 0
+        else:
+            gib = max(0, int(daily_budget_gib))
+        self.daily_budget_bytes = gib * _GIB
+        self._lock = threading.Lock()
+        self._buckets: dict[int, int] = {}
+        self._reserved_bytes: int = 0
+        self._paused_count: int = 0
+        self._base_written_bytes: int = 0
+        self.load_state()
+
+    def _prune_locked(self, now_s: float) -> None:
+        cur_bucket = int(now_s // _TBW_BUCKET_SEC)
+        min_bucket = cur_bucket - int(_TBW_WINDOW_SEC // _TBW_BUCKET_SEC) + 1
+        stale = [b for b in self._buckets if b < min_bucket]
+        for b in stale:
+            self._buckets.pop(b, None)
+
+    def load_state(self) -> None:
+        if not self.state_path or not os.path.isfile(self.state_path):
+            return
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            raw_buckets = data.get("buckets")
+            loaded: dict[int, int] = {}
+            if isinstance(raw_buckets, dict):
+                for bk, bv in raw_buckets.items():
+                    try:
+                        bki = int(bk)
+                        bvi = int(bv)
+                        if bvi > 0:
+                            loaded[bki] = bvi
+                    except (TypeError, ValueError):
+                        continue
+            with self._lock:
+                self._buckets = loaded
+                self._paused_count = max(0, int(data.get("paused_count", 0) or 0))
+                self._base_written_bytes = max(0, int(data.get("base_written_bytes", 0) or 0))
+        except Exception:
+            # Corrupt or unreadable ledger never blocks startup or writes.
+            return
+
+    def save_state(self) -> bool:
+        if not self.state_path:
+            return False
+        with self._lock:
+            payload = {
+                "version": 1,
+                "daily_budget_bytes": self.daily_budget_bytes,
+                "buckets": {str(k): v for k, v in sorted(self._buckets.items())},
+                "paused_count": self._paused_count,
+                "base_written_bytes": self._base_written_bytes,
+            }
+        try:
+            parent = os.path.dirname(self.state_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self.state_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, sort_keys=True)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, self.state_path)
+            return True
+        except OSError:
+            return False
+
+    def rolling_used_bytes(self, now_s: float | None = None) -> int:
+        cur = time.time() if now_s is None else float(now_s)
+        with self._lock:
+            self._prune_locked(cur)
+            return sum(self._buckets.values())
+
+    def try_reserve(self, reason: str, est_bytes: int, now_s: float | None = None) -> bool:
+        cur = time.time() if now_s is None else float(now_s)
+        est = max(0, int(est_bytes))
+        r = str(reason or "").strip().lower()
+        bypass = r in ("eviction", "shutdown")
+        with self._lock:
+            self._prune_locked(cur)
+            if not bypass and self.daily_budget_bytes > 0:
+                used = sum(self._buckets.values())
+                if used + self._reserved_bytes + est > self.daily_budget_bytes:
+                    self._paused_count += 1
+                    return False
+            self._reserved_bytes += est
+            return True
+
+    def commit_reservation(
+        self,
+        reserved_est: int,
+        actual_written: int,
+        now_s: float | None = None,
+        *,
+        is_base: bool = False,
+        persist: bool = True,
+    ) -> None:
+        cur = time.time() if now_s is None else float(now_s)
+        rel = max(0, int(reserved_est))
+        act = max(0, int(actual_written))
+        with self._lock:
+            self._prune_locked(cur)
+            self._reserved_bytes = max(0, self._reserved_bytes - rel)
+            if act > 0:
+                b = int(cur // _TBW_BUCKET_SEC)
+                self._buckets[b] = self._buckets.get(b, 0) + act
+                if is_base:
+                    self._base_written_bytes += act
+        if persist and act > 0:
+            self.save_state()
+
+    def status(self, now_s: float | None = None) -> dict:
+        cur = time.time() if now_s is None else float(now_s)
+        with self._lock:
+            self._prune_locked(cur)
+            used = sum(self._buckets.values())
+            reserved = self._reserved_bytes
+            budget = self.daily_budget_bytes
+            paused = self._paused_count
+        return {
+            "used_bytes": used,
+            "reserved_bytes": reserved,
+            "budget_bytes": budget,
+            "paused_count": paused,
+            "utilization": (float(used) / float(budget)) if budget > 0 else 0.0,
+        }
+
+
+def idle_shadow_sync_enabled() -> bool:
+    return env_flag("STRATA_IDLE_SHADOW_SYNC", "0")
+
+
+def shadow_idle_threshold_sec() -> float:
+    return float(max(0, env_int("STRATA_NVME_SHADOW_IDLE_SEC", 1500)))
+
+
+def shadow_min_delta_tokens() -> int:
+    return max(1, env_int("STRATA_NVME_SHADOW_MIN_DELTA_TOKENS", 16384))
+
+
+def validate_or_quarantine_session_file(
+    path: str,
+    *,
+    root_dir: str = "",
+    compat_key: str = "",
+    expected_model_fp: int | None = None,
+    expected_config_fp: int | None = None,
+    now: float | None = None,
+) -> tuple[str, StrsessV2HeaderInfo | None]:
+    """Validate a STRSESS v2 checkpoint file without ever crashing.
+
+    Returns:
+      ("ok", info)       - valid and compatible
+      ("miss", None)     - file does not exist
+      ("mismatch", info) - valid CRC/magic, but model_fp/config_fp differs (left untouched!)
+      ("corrupt", None)  - bad magic/version/size/header checksum (quarantined to <ns>/tmp/ or unlinked)
+    """
+    if not path or not os.path.exists(path):
+        return "miss", None
+    info = probe_strsess_v2_header(path, verify_checksum=True)
+    if info is None:
+        cur = int(time.time() if now is None else now)
+        ns = namespace_root(root_dir, compat_key) if root_dir else os.path.dirname(os.path.dirname(os.path.dirname(path)))
+        tmp_dir = os.path.join(ns, "tmp") if ns else ""
+        quarantined = False
+        if tmp_dir:
+            try:
+                os.makedirs(tmp_dir, exist_ok=True)
+                q_path = os.path.join(tmp_dir, f"corrupt_{os.path.basename(path)}_{cur}")
+                os.replace(path, q_path)
+                quarantined = True
+            except OSError:
+                quarantined = False
+        if not quarantined:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        logger.warning("Quarantined corrupt NVMe session checkpoint: %s", path)
+        return "corrupt", None
+    if expected_model_fp is not None and info.model_fp != int(expected_model_fp):
+        logger.info("NVMe session model_fp mismatch (leaving untouched, returning MISS): %s", path)
+        return "mismatch", info
+    if expected_config_fp is not None and info.config_fp != int(expected_config_fp):
+        logger.info("NVMe session config_fp mismatch (leaving untouched, returning MISS): %s", path)
+        return "mismatch", info
+    return "ok", info
 
 
 
@@ -608,8 +926,19 @@ class NvmeReaper:
         lineage_ttl_sec: float | None = None,
         lineage_max_rows: int | None = None,
         lineage_vacuum_pages: int = 500,
+        compat_key: str = "",
+        inactive_ns_ttl_sec: float | None = None,
+        daily_budget_gib: int | None = None,
     ) -> None:
         self.root_dir = root_dir or resolve_nvme_v2_dir()
+        self.active_compat_key = normalize_compat_key(compat_key)
+        self._explicit_lineage_db_path = lineage_db_path is not None
+        self.inactive_ns_ttl_sec = (
+            float(inactive_ns_ttl_sec)
+            if inactive_ns_ttl_sec is not None
+            else float(env_int("STRATA_NVME_INACTIVE_NS_TTL_SEC", 2592000))
+        )
+        self.tbw_budget = DailyTbwBudget(self.root_dir, daily_budget_gib=daily_budget_gib)
         self.ttl_sec = float(ttl_sec) if ttl_sec is not None else float(env_int("STRATA_NVME_TTL_SEC", 604800))
         _p1_watermarks = (
             os.environ.get("STRATA_NVME_DELTA_V2", "0").strip() == "1"
@@ -655,7 +984,10 @@ class NvmeReaper:
         )
         self._pid_alive = pid_alive_fn or is_pid_alive
         self._active_keys_fn = active_keys_fn
-        self.lineage_db_path = lineage_db_path or os.path.join(self.root_dir, "response_lineage.sqlite")
+        self.lineage_db_path = lineage_db_path or os.path.join(
+            namespace_root(self.root_dir, self.active_compat_key),
+            "response_lineage.sqlite",
+        )
         if lineage_ttl_sec is not None:
             self.lineage_ttl_sec = float(lineage_ttl_sec)
         elif os.environ.get("STRATA_LINEAGE_TTL_SEC", "").strip():
@@ -690,24 +1022,27 @@ class NvmeReaper:
             "reaped_bytes": 0,
         }
 
+    def set_active_compat_key(self, compat_key: str) -> None:
+        """Bind reaper to an active 16-hex compatibility namespace without touching siblings."""
+        ck = normalize_compat_key(compat_key)
+        with self._hdr_lock:
+            self.active_compat_key = ck
+            self._hdr_cache.clear()
+        if not self._explicit_lineage_db_path:
+            self.lineage_db_path = os.path.join(namespace_root(self.root_dir, ck), "response_lineage.sqlite")
+
     def ensure_dirs(self) -> None:
         for sub in ("sessions", "bases", "tmp"):
             os.makedirs(os.path.join(self.root_dir, sub), exist_ok=True)
+        if self.active_compat_key:
+            ns = namespace_root(self.root_dir, self.active_compat_key)
+            for sub in ("sessions", "bases", "tmp"):
+                os.makedirs(os.path.join(ns, sub), exist_ok=True)
 
-    def sweep_tmp_orphans(self, now: float | None = None, *, min_tmp_age_sec: float | None = None) -> int:
-        """Sweep dead-PID or stale (mtime > 30m) orphan *.tmp files in <v2_root>/tmp/
-        using .shard.lock + flock + fstat inode guard (zero race with live O_DIRECT writers)."""
-        tmp_dir = os.path.join(self.root_dir, "tmp")
+    def _sweep_tmp_dir(self, tmp_dir: str, *, cur: float, min_age_sec: float, min_tmp_age_sec: float | None) -> int:
         if not os.path.isdir(tmp_dir):
             return 0
         swept = 0
-        cur = time.time() if now is None else now
-        if min_tmp_age_sec is not None:
-            min_age_sec = float(min_tmp_age_sec)
-        elif "STRATA_NVME_TMP_MIN_AGE_SEC" in os.environ:
-            min_age_sec = env_float("STRATA_NVME_TMP_MIN_AGE_SEC", 1800.0)
-        else:
-            min_age_sec = env_float("STRATA_NVME_TMP_ORPHAN_AGE_S", 1800.0)  # 30 minutes
         shard_lock = os.path.join(tmp_dir, ".shard.lock")
         try:
             with os.scandir(tmp_dir) as it:
@@ -754,13 +1089,35 @@ class NvmeReaper:
             pass
         return swept
 
-    def scan_catalog(self) -> tuple[list[NvmeCatalogEntry], int]:
-        """Fast os.scandir + stat catalog across v2/sessions/<2hex>/ and v2/bases/."""
-        t0 = time.perf_counter()
-        entries: list[NvmeCatalogEntry] = []
-        total_bytes = 0
+    def sweep_tmp_orphans(self, now: float | None = None, *, min_tmp_age_sec: float | None = None) -> int:
+        """Sweep dead-PID or stale (mtime > 30m) orphan *.tmp files in active root/tmp/ ONLY
+        using .shard.lock + flock + fstat inode guard (never touches sibling compat namespaces)."""
+        cur = time.time() if now is None else now
+        if min_tmp_age_sec is not None:
+            min_age_sec = float(min_tmp_age_sec)
+        elif "STRATA_NVME_TMP_MIN_AGE_SEC" in os.environ:
+            min_age_sec = env_float("STRATA_NVME_TMP_MIN_AGE_SEC", 1800.0)
+        else:
+            min_age_sec = env_float("STRATA_NVME_TMP_ORPHAN_AGE_S", 1800.0)  # 30 minutes
+        swept = self._sweep_tmp_dir(
+            os.path.join(self.root_dir, "tmp"),
+            cur=cur,
+            min_age_sec=min_age_sec,
+            min_tmp_age_sec=min_tmp_age_sec,
+        )
+        if self.active_compat_key:
+            ns_tmp = os.path.join(namespace_root(self.root_dir, self.active_compat_key), "tmp")
+            swept += self._sweep_tmp_dir(
+                ns_tmp,
+                cur=cur,
+                min_age_sec=min_age_sec,
+                min_tmp_age_sec=min_tmp_age_sec,
+            )
+        return swept
 
-        sessions_dir = os.path.join(self.root_dir, "sessions")
+    def _scan_namespace(self, ns_root: str, compat_key: str, entries: list[NvmeCatalogEntry]) -> int:
+        total_bytes = 0
+        sessions_dir = os.path.join(ns_root, "sessions")
         if os.path.isdir(sessions_dir):
             try:
                 with os.scandir(sessions_dir) as shard_it:
@@ -774,7 +1131,7 @@ class NvmeReaper:
                             continue
                         lock_path = os.path.join(shard.path, ".shard.lock")
                         try:
-                            # Group legacy .strsess and Delta V2 (.strsess.gdn.slots, .strsess.qsa.delta)
+                            # Group legacy .strsess and Delta V2/V3 (.strsess.gdn.slots, .strsess.qsa.delta)
                             # files by normalized 64-hex session key so disk accounting, TTL, and LRU
                             # reaping treat all linked files for a session atomically.
                             grouped: dict[str, list[tuple[int, str, str, int, float, int]]] = {}
@@ -818,6 +1175,7 @@ class NvmeReaper:
                                         mtime=grp_mtime,
                                         ino=p_ino,
                                         extra_files=extras,
+                                        compat_key=compat_key,
                                     )
                                 )
                                 total_bytes += grp_size
@@ -826,7 +1184,7 @@ class NvmeReaper:
             except OSError:
                 pass
 
-        bases_dir = os.path.join(self.root_dir, "bases")
+        bases_dir = os.path.join(ns_root, "bases")
         if os.path.isdir(bases_dir):
             lock_path = os.path.join(bases_dir, ".shard.lock")
             try:
@@ -853,14 +1211,106 @@ class NvmeReaper:
                                 size=int(st.st_size),
                                 mtime=float(st.st_mtime),
                                 ino=int(st.st_ino),
+                                compat_key=compat_key,
                             )
                         )
                         total_bytes += int(st.st_size)
             except OSError:
                 pass
+        return total_bytes
+
+    def scan_catalog(self) -> tuple[list[NvmeCatalogEntry], int]:
+        """Fast os.scandir + stat catalog across legacy flat root and every <16hex>/ compat namespace."""
+        t0 = time.perf_counter()
+        entries: list[NvmeCatalogEntry] = []
+        total_bytes = self._scan_namespace(self.root_dir, "", entries)
+
+        if os.path.isdir(self.root_dir):
+            try:
+                with os.scandir(self.root_dir) as ns_it:
+                    for ns in ns_it:
+                        if not _HEX16_RE.match(ns.name):
+                            continue
+                        try:
+                            if not ns.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        total_bytes += self._scan_namespace(ns.path, ns.name.lower(), entries)
+            except OSError:
+                pass
 
         self.last_scan_ms = (time.perf_counter() - t0) * 1000.0
         return entries, total_bytes
+
+    def _prune_empty_inactive_namespace(self, compat_key: str) -> bool:
+        """Remove an inactive <16hex>/ directory only after all its sessions/bases aged out."""
+        ck = normalize_compat_key(compat_key)
+        if not ck or ck == self.active_compat_key:
+            return False
+        ns_dir = os.path.join(self.root_dir, ck)
+        if not os.path.isdir(ns_dir):
+            return False
+        sub_entries: list[NvmeCatalogEntry] = []
+        self._scan_namespace(ns_dir, ck, sub_entries)
+        if sub_entries:
+            return False
+        sessions_dir = os.path.join(ns_dir, "sessions")
+        if os.path.isdir(sessions_dir):
+            try:
+                for shard in list(os.scandir(sessions_dir)):
+                    if shard.is_dir(follow_symlinks=False) and _HEX2_RE.match(shard.name):
+                        names = set(os.listdir(shard.path))
+                        if names <= {".shard.lock"}:
+                            if ".shard.lock" in names:
+                                try:
+                                    os.unlink(os.path.join(shard.path, ".shard.lock"))
+                                except OSError:
+                                    pass
+                            try:
+                                os.rmdir(shard.path)
+                            except OSError:
+                                pass
+                if not os.listdir(sessions_dir):
+                    os.rmdir(sessions_dir)
+            except OSError:
+                pass
+        bases_dir = os.path.join(ns_dir, "bases")
+        if os.path.isdir(bases_dir):
+            try:
+                names = set(os.listdir(bases_dir))
+                if names <= {".shard.lock"}:
+                    if ".shard.lock" in names:
+                        try:
+                            os.unlink(os.path.join(bases_dir, ".shard.lock"))
+                        except OSError:
+                            pass
+                    os.rmdir(bases_dir)
+            except OSError:
+                pass
+        tmp_dir = os.path.join(ns_dir, "tmp")
+        if os.path.isdir(tmp_dir):
+            try:
+                names = set(os.listdir(tmp_dir))
+                if names <= {".shard.lock", ".tmp.lock"}:
+                    for lf in names:
+                        try:
+                            os.unlink(os.path.join(tmp_dir, lf))
+                        except OSError:
+                            pass
+                    os.rmdir(tmp_dir)
+            except OSError:
+                pass
+        try:
+            remaining = set(os.listdir(ns_dir))
+            if remaining <= {"compat_meta.json"}:
+                if "compat_meta.json" in remaining:
+                    os.unlink(os.path.join(ns_dir, "compat_meta.json"))
+                os.rmdir(ns_dir)
+                return True
+        except OSError:
+            pass
+        return False
 
     def touch_key(self, raw_key: str, *, is_base: bool = False, now: float | None = None) -> bool:
         """Throttled (<= 1/60s) mtime touch on RAM/VRAM/NVMe hits for ext4 noatime LRU."""
@@ -879,7 +1329,11 @@ class NvmeReaper:
                 oldest = next(iter(self._last_touch))
                 self._last_touch.pop(oldest, None)
 
-        path = base_path(self.root_dir, k) if is_base else session_path(self.root_dir, k)
+        path = (
+            base_path(self.root_dir, k, compat_key=self.active_compat_key)
+            if is_base
+            else session_path(self.root_dir, k, compat_key=self.active_compat_key)
+        )
         if not path:
             return False
         candidates = (path,) if is_base else (path, f"{path}.gdn.slots", f"{path}.qsa.delta")
@@ -899,7 +1353,11 @@ class NvmeReaper:
         k = normalize_nvme_key(raw_key)
         if not k:
             return None
-        path = base_path(self.root_dir, k) if is_base else session_path(self.root_dir, k)
+        path = (
+            base_path(self.root_dir, k, compat_key=self.active_compat_key)
+            if is_base
+            else session_path(self.root_dir, k, compat_key=self.active_compat_key)
+        )
         if not path:
             return None
         try:
@@ -1048,20 +1506,30 @@ class NvmeReaper:
             reaped_session_keys: set[str] = set()
             surviving: list[NvmeCatalogEntry] = []
 
-            # Pass 1: 7-day TTL (skip pinned keys).
-            cutoff = cur - self.ttl_sec if self.ttl_sec > 0 else None
+            # Pass 1: Active namespace uses ttl_sec (default 7d) + respects pinned keys;
+            # inactive namespaces use inactive_ns_ttl_sec (default 30d) so prod->test->prod
+            # never deletes valid sibling caches on startup.
+            active_cutoff = cur - self.ttl_sec if self.ttl_sec > 0 else None
+            inactive_cutoff = cur - self.inactive_ns_ttl_sec if self.inactive_ns_ttl_sec > 0 else None
+            touched_inactive_ns: set[str] = set()
             for e in entries:
-                if cutoff is not None and e.key not in pinned and e.mtime < cutoff:
+                is_active_ns = e.compat_key == self.active_compat_key
+                cutoff = active_cutoff if is_active_ns else inactive_cutoff
+                is_pinned = is_active_ns and e.key in pinned
+                if cutoff is not None and not is_pinned and e.mtime < cutoff:
                     if self._safe_unlink(e, verify_expired_before=cutoff):
                         reaped_ttl += 1
                         reaped_bytes += e.size
                         total_bytes = max(0, total_bytes - e.size)
-                        if e.kind == "session":
+                        if e.kind == "session" and is_active_ns:
                             reaped_session_keys.add(e.key)
+                        if not is_active_ns and e.compat_key:
+                            touched_inactive_ns.add(e.compat_key)
                         continue
                 surviving.append(e)
 
-            # Pass 2: High/Low watermark LRU + statvfs free-space floor (sessions before bases).
+            # Pass 2: High/Low watermark LRU + statvfs free-space floor
+            # Evict inactive namespaces BEFORE active namespace, and sessions before bases.
             sv_fn = statvfs_fn if statvfs_fn is not None else getattr(os, "statvfs", None)
             free_bytes: int | None = None
             if sv_fn is not None:
@@ -1076,8 +1544,18 @@ class NvmeReaper:
             unlinked_paths: set[str] = set()
 
             if over_high or under_floor:
-                candidates = [e for e in surviving if e.key not in pinned]
-                candidates.sort(key=lambda e: (0 if e.kind == "session" else 1, e.mtime, e.name))
+                candidates = [
+                    e for e in surviving
+                    if not (e.compat_key == self.active_compat_key and e.key in pinned)
+                ]
+                candidates.sort(
+                    key=lambda e: (
+                        0 if e.compat_key != self.active_compat_key else 1,
+                        0 if e.kind == "session" else 1,
+                        e.mtime,
+                        e.name,
+                    )
+                )
                 for e in candidates:
                     need_water = self.high_bytes > 0 and total_bytes > self.low_bytes
                     need_floor = free_bytes is not None and self.min_free_bytes > 0 and free_bytes < self.min_free_bytes
@@ -1088,13 +1566,21 @@ class NvmeReaper:
                         reaped_lru += 1
                         reaped_bytes += e.size
                         total_bytes = max(0, total_bytes - e.size)
-                        if e.kind == "session":
+                        if e.kind == "session" and e.compat_key == self.active_compat_key:
                             reaped_session_keys.add(e.key)
+                        if e.compat_key != self.active_compat_key and e.compat_key:
+                            touched_inactive_ns.add(e.compat_key)
                         if free_bytes is not None:
                             free_bytes += e.size
 
+            for ns_ck in touched_inactive_ns:
+                self._prune_empty_inactive_namespace(ns_ck)
+
             remaining = [e for e in surviving if e.path not in unlinked_paths]
-            surviving_session_keys = {e.key for e in remaining if e.kind == "session"}
+            surviving_session_keys = {
+                e.key for e in remaining
+                if e.kind == "session" and e.compat_key == self.active_compat_key
+            }
             lineage_pruned = None
             if self.lineage_db_path and os.path.exists(self.lineage_db_path):
                 try:

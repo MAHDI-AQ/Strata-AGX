@@ -303,6 +303,11 @@ void qsa_block_topk_long_meta(const BatchStepMeta* meta, const float* scores, co
 ///          compacting surviving (score, block_id) pairs to global shortlist (40 GiB -> ~250 MiB HBM writes at 1M!).
 ///   Pass 3 (k_qsa_radix64_expand): 4-pass 8-bit radix cutoff on (ordered_fp32(score) << 32) | (~block_id) emitting
 ///          <= 2,051 cell indices without full sort, with automatic on-GPU fallback on shortlist overflow/underflow.
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+/// Eagerly cache cudaDeviceProp for `dev` outside graph capture.
+void qsa_select_prewarm_device_props(int dev);
+#endif
+
 bool qsa_lsa_scan_enabled();
 bool qsa_lsa_exact_mode();
 int64_t qsa_lsa_min_blocks();

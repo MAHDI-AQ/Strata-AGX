@@ -111,6 +111,60 @@ struct alignas(16) SlotQsaPtrs {
 #endif
 };
 
+inline bool qsa_attn_pools_equal(const QsaAttnPools& a, const QsaAttnPools& b) noexcept {
+    return a.k_pool == b.k_pool && a.v_pool == b.v_pool &&
+           a.k_q == b.k_q && a.v_q == b.v_q &&
+           a.k_scale == b.k_scale && a.v_scale == b.v_scale &&
+           a.k_q4 == b.k_q4 && a.v_q4 == b.v_q4 &&
+           a.page_table == b.page_table
+#if defined(STRATA_KV_FP8)
+           && a.fp8 == b.fp8
+#endif
+        ;
+}
+
+inline bool kv_stream_map_equal(const KvStreamMap& a, const KvStreamMap& b) noexcept {
+    return a.page_table == b.page_table && a.slot_block == b.slot_block &&
+           a.slot_stamp == b.slot_stamp && a.slot_ref == b.slot_ref &&
+           a.ctl == b.ctl && a.miss_block == b.miss_block && a.miss_slot == b.miss_slot &&
+           a.n_blocks == b.n_blocks && a.n_slots == b.n_slots;
+}
+
+inline bool kv_host_pools_equal(const KvHostPools& a, const KvHostPools& b) noexcept {
+    return a.k_pool == b.k_pool && a.v_pool == b.v_pool &&
+           a.k_q == b.k_q && a.v_q == b.v_q &&
+           a.k_scale == b.k_scale && a.v_scale == b.v_scale &&
+           a.k_q4 == b.k_q4 && a.v_q4 == b.v_q4;
+}
+
+inline bool slot_qsa_ptrs_equal(const SlotQsaPtrs& a, const SlotQsaPtrs& b) noexcept {
+    return qsa_attn_pools_equal(a.attn_pools, b.attn_pools) &&
+           kv_stream_map_equal(a.map, b.map) &&
+           kv_host_pools_equal(a.host, b.host) &&
+           a.idx_pooled == b.idx_pooled &&
+           a.idx_dead == b.idx_dead &&
+           a.idx_tail == b.idx_tail &&
+           a.idx_block_pos == b.idx_block_pos &&
+           a.tail_snap == b.tail_snap &&
+           a.max_cells == b.max_cells &&
+           a.idx_pooled_fp16 == b.idx_pooled_fp16 &&
+           a.kv_hybrid == b.kv_hybrid &&
+           a.kv_mode == b.kv_mode
+#ifdef STRATA_Q4_OPT
+           && a.idx_pooled_paged == b.idx_pooled_paged &&
+           a.idx_pooled_fp8 == b.idx_pooled_fp8
+#endif
+        ;
+}
+
+/// Updates `cur` with `next` if any pointer, pool, index buffer, or capacity field changed.
+/// Returns true iff `cur` was modified (and device table `d_slot_qsa_table_` must be re-uploaded).
+inline bool slot_qsa_ptrs_sync_entry(SlotQsaPtrs& cur, const SlotQsaPtrs& next) noexcept {
+    if (slot_qsa_ptrs_equal(cur, next)) return false;
+    cur = next;
+    return true;
+}
+
 struct alignas(16) PairChainCtrl {
     QsaAttnPools st0_pools{};
     QsaAttnPools st1_pools{};

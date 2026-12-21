@@ -947,7 +947,7 @@ Gemm::~Gemm() {
     if (dev_ >= 0) {
         if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_) {
 #ifdef STRATA_Q4_OPT
-            if (strata::core::tls_cuda_set_device(dev_) == cudaSuccess) switched_dev = true;
+            if (strata::core::tls_cuda_set_device_force(dev_) == cudaSuccess) switched_dev = true;
 #else
             if (cudaSetDevice(dev_) == cudaSuccess) switched_dev = true;
 #endif
@@ -1017,7 +1017,7 @@ Gemm::~Gemm() {
     }
     if (switched_dev && prev_dev >= 0) {
 #ifdef STRATA_Q4_OPT
-        (void) strata::core::tls_cuda_set_device(prev_dev);
+        (void) strata::core::tls_cuda_set_device_force(prev_dev);
 #else
         (void) cudaSetDevice(prev_dev);
 #endif
@@ -4437,7 +4437,7 @@ void Gemm::log_cache_summary_once() {
     const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
     if (!have_saved) (void) cudaGetLastError();
 #ifdef STRATA_Q4_OPT
-    if (strata::core::tls_cuda_set_device(dev_) != cudaSuccess) (void) cudaGetLastError();
+    if (strata::core::tls_cuda_set_device_force(dev_) != cudaSuccess) (void) cudaGetLastError();
 #else
     if (cudaSetDevice(dev_) != cudaSuccess) (void) cudaGetLastError();
 #endif
@@ -4445,7 +4445,7 @@ void Gemm::log_cache_summary_once() {
     if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) (void) cudaGetLastError();
     if (have_saved && saved_dev >= 0 && saved_dev != dev_) {
 #ifdef STRATA_Q4_OPT
-        if (strata::core::tls_cuda_set_device(saved_dev) != cudaSuccess) (void) cudaGetLastError();
+        if (strata::core::tls_cuda_set_device_force(saved_dev) != cudaSuccess) (void) cudaGetLastError();
 #else
         if (cudaSetDevice(saved_dev) != cudaSuccess) (void) cudaGetLastError();
 #endif

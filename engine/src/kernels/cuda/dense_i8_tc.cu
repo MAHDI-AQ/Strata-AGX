@@ -23,6 +23,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/core/cuda_capture_guard.hpp"
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -2189,6 +2190,7 @@ static bool dense_i8_tc_l2act_ok(int type, const void* w, const void* xq, int n_
     static std::atomic<int> ready[64]{};
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncAttributes attr{};
         const bool ok = cudaFuncGetAttributes(&attr, dense_i8_tc_l2act_kernel<8>) == cudaSuccess &&
                         attr.ptxVersion >= 80 && attr.binaryVersion >= 80;
@@ -5230,6 +5232,7 @@ static bool dense_i8_tc_q8_bm64_cpasync_ok() {
     static std::atomic<int> ready[64];
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncAttributes fa0{}, fa1{};
         const bool ok =
             cudaFuncGetAttributes(&fa0, dense_i8_tc_q8_bm64_t8_cpasync_kernel<true>) == cudaSuccess &&
@@ -5670,6 +5673,7 @@ static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
     static std::atomic<int> ready[64];
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncAttributes fa{};
         bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_q8_cpasync_kernel<8, 1, 1, false>) == cudaSuccess &&
                   fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
@@ -6122,6 +6126,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
             int dev = 0;
             if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
             return flag.get(dev, [](int) {
+                strata::core::ScopedCaptureRelaxed capture_guard;
                 cudaFuncAttributes fa{};
                 const bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_decode_wide_kernel<kTypeQ6_K, 64, 2>) == cudaSuccess &&
                                 fa.binaryVersion >= 80 && fa.ptxVersion >= 80;

@@ -570,11 +570,16 @@ from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
 from serve.nvme_reaper import (  # noqa: E402
+    DailyTbwBudget,
     NvmeReaper,
     env_flag as _nvme_env_flag,
     env_int as _nvme_env_int,
+    idle_shadow_sync_enabled as _idle_shadow_sync_enabled,
+    normalize_compat_key as _normalize_compat_key,
     normalize_nvme_key as _normalize_nvme_key,
     session_path as _nvme_session_path,
+    shadow_idle_threshold_sec as _shadow_idle_threshold_sec,
+    shadow_min_delta_tokens as _shadow_min_delta_tokens,
     tokens_hash64 as _tokens_hash64,
     tokens_prefix64_hash64 as _tokens_prefix64_hash64,
 )
@@ -1678,22 +1683,98 @@ class SessionLeaseRegistry:
     Tier 2: Warm Host RAM (Displaced or expired VRAM leases stay cached in 32 GiB RAM)
     Tier 3: Cold Persistent NVMe (<cache_dir>/<session_id>.bin via direct O_DIRECT IO)
     """
-    def __init__(self, default_ttl: float = 600.0, cache_dir: str | None = None):
+    def __init__(self, default_ttl: float = 600.0, cache_dir: str | None = None, compat_key: str = ""):
         if cache_dir is None:
             cache_dir = os.environ.get("STRATA_CONVERSATION_CACHE_DIR") or os.path.join(
                 os.path.expanduser("~"), ".cache", "strata", "conversation_cache"
             )
         self.lock = threading.Lock()
         self.default_ttl = 600.0   # Standardized 10-minute VRAM lease TTL (Owner mandate 2026-11-12)
-        self.ram_ttl = 1800.0      # 30 minutes in RAM before spilling to NVMe
+        default_ram_ttl = 604800.0 if _idle_shadow_sync_enabled() else 1800.0
+        self.ram_ttl = float(_nvme_env_int("STRATA_RAM_TTL_SEC", int(default_ram_ttl)))
+        self.compat_key = _normalize_compat_key(compat_key)
         self.cache_dir = cache_dir
         self.leases: dict[str, dict] = {}
         self._key_to_sid: dict[str, str] = {}
         self._hydrating_keys: set[str] = set()
+        self.tbw_budget = DailyTbwBudget(cache_dir)
         try:
             os.makedirs(self.cache_dir, exist_ok=True)
         except Exception:
             pass
+
+    def set_compat_key(self, compat_key: str) -> None:
+        ck = _normalize_compat_key(compat_key)
+        with self.lock:
+            self.compat_key = ck
+
+    def record_shadow_activity(self, session_id: str, seq_len: int, *, now: float | None = None) -> None:
+        cur = time.time() if now is None else float(now)
+        with self.lock:
+            lease = self.leases.get(session_id)
+            if lease is None:
+                return
+            lease["last_active_ts"] = cur
+            lease["current_seq"] = max(int(lease.get("current_seq", 0)), int(seq_len))
+            if int(seq_len) > int(lease.get("held_count", 0)):
+                lease["held_count"] = int(seq_len)
+
+    def eligible_shadow_sync_sessions(
+        self,
+        *,
+        now: float | None = None,
+        idle_sec: float | None = None,
+        min_delta_tokens: int | None = None,
+    ) -> list[dict]:
+        """Return dirty Tier-2 RAM sessions eligible for idle shadow sync (oldest-idle first)."""
+        if not _idle_shadow_sync_enabled():
+            return []
+        cur = time.time() if now is None else float(now)
+        req_idle = _shadow_idle_threshold_sec() if idle_sec is None else float(idle_sec)
+        req_delta = _shadow_min_delta_tokens() if min_delta_tokens is None else int(min_delta_tokens)
+        out: list[dict] = []
+        with self.lock:
+            for sid, lease in self.leases.items():
+                if lease.get("tier") != "ram":
+                    continue
+                cur_seq = int(lease.get("current_seq", lease.get("held_count", 0)) or 0)
+                clean_seq = int(lease.get("nvme_clean_seq", 0) or 0)
+                if cur_seq <= clean_seq or (cur_seq - clean_seq) < req_delta:
+                    continue
+                last_act = float(lease.get("last_active_ts", lease.get("last_accessed", 0.0)) or 0.0)
+                if last_act <= 0.0 or cur < last_act or (cur - last_act) < req_idle:
+                    continue
+                out.append({
+                    "session_id": sid,
+                    "session_key": lease.get("session_key", ""),
+                    "current_seq": cur_seq,
+                    "nvme_clean_seq": clean_seq,
+                    "delta_tokens": cur_seq - clean_seq,
+                    "last_active_ts": last_act,
+                    "est_bytes": int(lease.get("est_bytes", 0) or 0),
+                })
+        out.sort(key=lambda item: item["last_active_ts"])
+        return out
+
+    def mark_shadow_synced(
+        self,
+        session_id: str,
+        synced_seq: int,
+        *,
+        reserved_est: int = 0,
+        actual_written: int = 0,
+        now: float | None = None,
+    ) -> bool:
+        """Record completed shadow sync while keeping the session HOT in Tier-2 RAM."""
+        with self.lock:
+            lease = self.leases.get(session_id)
+            if lease is None:
+                return False
+            lease["nvme_clean_seq"] = max(int(lease.get("nvme_clean_seq", 0) or 0), int(synced_seq))
+            lease["clean_on_nvme"] = True
+            # Explicitly remain in RAM tier (never demote on shadow sync!).
+        self.tbw_budget.commit_reservation(reserved_est, actual_written, now_s=now)
+        return True
 
     def mark_hydrating(self, session_key: str, active: bool) -> None:
         k = _normalize_nvme_key(session_key)
@@ -1721,7 +1802,7 @@ class SessionLeaseRegistry:
                 if lease is not None and lease.get("tier") == "ram":
                     lease["tier"] = "nvme"
                     lease["slot"] = None
-                    lease["expires_at"] = now + 86400.0 * 7
+                    lease["expires_at"] = now + float(_nvme_env_int("STRATA_NVME_TTL_SEC", 604800))
                     lease["last_accessed"] = now
                     updated += 1
         return updated
@@ -1816,7 +1897,11 @@ class SessionLeaseRegistry:
                 lease["slot"] = None
                 if _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
                     lease["token_ids"] = []
-                lease["expires_at"] = now + 86400.0 * (7 if _nvme_env_flag("STRATA_NVME_PERSIST", "0") else 30)
+                lease["expires_at"] = now + (
+                    float(_nvme_env_int("STRATA_NVME_TTL_SEC", 604800))
+                    if _nvme_env_flag("STRATA_NVME_PERSIST", "0")
+                    else 86400.0 * 30
+                )
                 lease["last_accessed"] = now
                 if not _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_NVME_DEBUG", "0"):
                     logger.info(f"[strata 3-tier] Spilled session {session_id} to Tier 3 (NVMe Overflow): tokens={tokens}")
@@ -1891,7 +1976,11 @@ class SessionLeaseRegistry:
                         info["tier"] = "nvme"
                         if persist_v2:
                             info["token_ids"] = []
-                        info["expires_at"] = now + 86400.0 * (7 if persist_v2 else 30)
+                        info["expires_at"] = now + (
+                            float(_nvme_env_int("STRATA_NVME_TTL_SEC", 604800))
+                            if persist_v2
+                            else 86400.0 * 30
+                        )
                         cleaned += 1
                         if not persist_v2:
                             def _spill_nvme(_sid=sid, _tokens=tokens, _tids=token_ids):
@@ -1973,9 +2062,12 @@ class SessionLeaseRegistry:
                 for probe_key in (session_key, lease_key, session_id):
                     if not probe_key:
                         continue
-                    v2_path = _nvme_session_path(v2_dir, probe_key)
-                    if v2_path and os.path.isfile(v2_path):
-                        return "nvme", {"file_path": v2_path}
+                    v2_path = _nvme_session_path(v2_dir, probe_key, compat_key=self.compat_key)
+                    if not v2_path:
+                        continue
+                    for cand in (v2_path, f"{v2_path}.gdn.slots", f"{v2_path}.qsa.delta"):
+                        if os.path.isfile(cand):
+                            return "nvme", {"file_path": cand, "compat_key": self.compat_key}
             elif session_id:
                 from serve import nvme_session_streamer
                 if nvme_session_streamer.has_session(session_id):
@@ -1994,8 +2086,33 @@ class SessionLeaseRegistry:
             return True
         try:
             from serve import nvme_session_streamer
+            compat_ns_on = _nvme_env_flag("STRATA_CACHE_COMPAT_NS", "0")
+            if compat_ns_on:
+                pre_meta = nvme_session_streamer.get_session_metadata(session_id)
+                if (
+                    not isinstance(pre_meta, dict)
+                    or not self.compat_key
+                    or pre_meta.get("compat_key") != self.compat_key
+                    or pre_meta.get("has_real_kv_state") is not True
+                ):
+                    logger.info(
+                        "[strata 3-tier] Refusing legacy/incompatible NVMe promotion for %s "
+                        "(returning MISS to avoid crash).",
+                        session_id,
+                    )
+                    return False
             res = nvme_session_streamer.read_session_checkpoint(session_id)
             meta = res.get("metadata") or {}
+            if compat_ns_on and (
+                not self.compat_key
+                or meta.get("compat_key") != self.compat_key
+                or meta.get("has_real_kv_state") is not True
+            ):
+                logger.info(
+                    "[strata 3-tier] Refusing incompatible checkpoint payload for %s (MISS).",
+                    session_id,
+                )
+                return False
             tokens = meta.get("tokens", 0)
             token_ids = meta.get("token_ids", [])
             dur_ms = res.get("duration_s", 0) * 1000.0
@@ -6383,6 +6500,17 @@ class StrataEngine:
             else:
                 out[k] = v
         leases = getattr(self, "session_leases", None)
+        ck_raw = out.get("compat_key")
+        ck = _normalize_compat_key(str(ck_raw)) if ck_raw else ""
+        if ck:
+            if leases is not None and hasattr(leases, "set_compat_key"):
+                leases.set_compat_key(ck)
+            reaper = getattr(self, "nvme_reaper", None)
+            if reaper is not None and hasattr(reaper, "set_active_compat_key"):
+                reaper.set_active_compat_key(ck)
+            lstore = getattr(self, "lineage_store", None)
+            if lstore is not None and hasattr(lstore, "set_compat_key"):
+                lstore.set_compat_key(ck)
         if leases is not None and evicted and hasattr(leases, "sync_cpp_evictions"):
             leases.sync_cpp_evictions(evicted)
         if evicted and _sched_fair_max_cold_on():
@@ -8592,7 +8720,12 @@ class StrataEngine:
                             except (OSError, AttributeError, ValueError):
                                 pass
                         try:
-                            self._nvme_ipc("NVME_FLUSH_ALL", timeout=15.0)
+                            # Phase 2: Pure host-RAM sequential NVMe flush bounded inside TimeoutStopSec=120.
+                            flush_timeout = min(
+                                100.0,
+                                max(1.0, float(_nvme_env_int("STRATA_NVME_SHUTDOWN_FLUSH_TIMEOUT_S", 90))),
+                            )
+                            self._nvme_ipc("NVME_FLUSH_ALL", timeout=flush_timeout)
                         except Exception:
                             pass
                         self.proc.stdin.write("QUIT\n")
@@ -8600,7 +8733,15 @@ class StrataEngine:
                         self.proc.stdin.write("STOP\nQUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                    # Phase 3: PID wait only (never poll NVML/nvidia-smi while multi-GPU CUDA exits).
+                    quit_env = os.environ.get("STRATA_ENGINE_QUIT_WAIT_S", "").strip()
+                    if quit_env.isdigit():
+                        quit_wait = max(1, int(quit_env))
+                    elif _nvme_env_flag("STRATA_NVME_PERSIST", "0") and ENGINE_QUIT_WAIT_S == 20:
+                        quit_wait = 30
+                    else:
+                        quit_wait = ENGINE_QUIT_WAIT_S
+                    self.proc.wait(timeout=quit_wait)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
                     self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
@@ -9982,6 +10123,7 @@ class Service:
         if self.engine is not None:
             try:
                 self.engine.nvme_reaper = self.nvme_reaper
+                self.engine.lineage_store = self.lineage_store
                 self.engine.base_singleflight = self.base_singleflight
             except Exception:
                 pass
@@ -17157,9 +17299,9 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
 
 
-def _pick_max_free_vram_gpu() -> int | None:
+def _pick_max_free_vram_gpu(visible_raw: str | None = None) -> int | None:
     """Query nvidia-smi for the CUDA device index with the highest free VRAM (MiB), respecting CUDA_VISIBLE_DEVICES."""
-    cvd_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    cvd_raw = os.environ.get("CUDA_VISIBLE_DEVICES") if visible_raw is None else visible_raw
     visible_tokens: list[str] | None = None
     need_uuid = False
     if cvd_raw is not None:
@@ -17235,7 +17377,42 @@ def _pick_max_free_vram_gpu() -> int | None:
     return best_dev
 
 
-def _resolve_vision_gpu_dev(raw: str | None) -> int | None:
+def _detect_visible_gpu_count(cfg: dict, visible_raw: str | None) -> int | None:
+    """Best-effort logical GPU count from CUDA_VISIBLE_DEVICES, --layer-split, or nvidia-smi."""
+    if visible_raw is not None:
+        s = visible_raw.strip()
+        if not s or s.lower() == "nodevfiles" or s == "-1":
+            return None
+        tokens = [tok.strip() for tok in s.split(",") if tok.strip()]
+        if tokens:
+            return len(tokens)
+    args = list(cfg.get("args") or []) if isinstance(cfg, dict) else []
+    for i, a in enumerate(args):
+        split_val = None
+        if a == "--layer-split" and i + 1 < len(args):
+            split_val = str(args[i + 1])
+        elif isinstance(a, str) and a.startswith("--layer-split="):
+            split_val = a.split("=", 1)[1]
+        if split_val is not None:
+            parts = [p.strip() for p in split_val.split(",") if p.strip()]
+            if parts:
+                return len(parts) + 1
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            text=True,
+        )
+        idxs = [line.strip() for line in out.splitlines() if line.strip().isdigit()]
+        if idxs:
+            return len(idxs)
+    except Exception:  # noqa: BLE001 - optional host probe
+        pass
+    return None
+
+
+def _resolve_vision_gpu_dev(raw: str | None, *, visible_raw: str | None = None) -> int | None:
     """Parse STRATA_VISION_GPU_DEV: non-negative GPU index, or 'auto'/'max_free' to pick max-free-VRAM GPU."""
     if raw is None:
         return None
@@ -17243,7 +17420,7 @@ def _resolve_vision_gpu_dev(raw: str | None) -> int | None:
     if not s:
         return None
     if s.lower() in ("auto", "max_free"):
-        return _pick_max_free_vram_gpu()
+        return _pick_max_free_vram_gpu(visible_raw=visible_raw)
     try:
         dev = int(s)
     except ValueError:
@@ -17254,28 +17431,53 @@ def _resolve_vision_gpu_dev(raw: str | None) -> int | None:
 def apply_vision_lazy_env(cfg: dict) -> dict:
     """Opt-in (default OFF): STRATA_VISION_LAZY=1 makes the image reader elastic with a long idle
     (STRATA_VISION_IDLE_S, default 300 s) so a tool-image turn does not unload it on the next idle poll.
+    Reads STRATA_VISION_* and CUDA_VISIBLE_DEVICES from os.environ first, then cfg['env'].
     STRATA_VISION_GPU_DEV (default unset) optionally pins GPU vision encoding to an explicit CUDA device
     index (e.g. '0') or 'auto'/'max_free' (picks the GPU with maximum free VRAM).
-    When vision.gpu is True under STRATA_VISION_LAZY=1, pins strata-vision to STRATA_VISION_GPU_DEV if set
-    (falling back to cuda_device=2 when unset) and passes --vision-reserve-mib 1280 (strata-q4-lite) or
+    When vision.gpu is True under STRATA_VISION_LAZY=1, respects explicit vision.cuda_device /
+    STRATA_VISION_GPU_DEV (clamping out-of-range devices to 0 when GPU count is known), defaults to 0 on
+    <= 2-GPU rigs (2 on >= 3-GPU rigs), and passes --vision-reserve-mib 1280 (strata-q4-lite) or
     --vram-reserve-mib 1280 (strata / strata-q4lite) unless already overridden; when gpu is False, reserve
     stays untouched (0)."""
-    gpu_dev = _resolve_vision_gpu_dev(os.environ.get("STRATA_VISION_GPU_DEV"))
-    if os.environ.get("STRATA_VISION_LAZY") != "1":
+    cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+
+    def _vis_env(name: str, default: str | None = None) -> str | None:
+        if name in os.environ:
+            return os.environ.get(name)
+        if name in cfg_env and cfg_env[name] is not None:
+            return str(cfg_env[name])
+        return default
+
+    visible_raw = _vis_env("CUDA_VISIBLE_DEVICES")
+    gpu_dev = _resolve_vision_gpu_dev(_vis_env("STRATA_VISION_GPU_DEV"), visible_raw=visible_raw)
+    n_gpus = None
+    if _vis_env("STRATA_VISION_LAZY") != "1":
         if gpu_dev is not None and isinstance(cfg.get("vision"), dict) and cfg["vision"].get("gpu") is True:
+            n_gpus = _detect_visible_gpu_count(cfg, visible_raw)
+            if n_gpus is not None and n_gpus > 0 and gpu_dev >= n_gpus:
+                gpu_dev = 0
             cfg["vision"] = {**cfg["vision"], "cuda_device": gpu_dev}
         return cfg
     try:
-        idle = float(os.environ.get("STRATA_VISION_IDLE_S", "300.0"))
+        idle = float(_vis_env("STRATA_VISION_IDLE_S", "300.0"))
     except (TypeError, ValueError):
         idle = 300.0
     v = cfg.get("vision") or {}
     nv = {**v, "elastic": True, "elastic_idle_s": idle}
     if nv.get("gpu") is True:
+        n_gpus = _detect_visible_gpu_count(cfg, visible_raw)
         if gpu_dev is not None:
+            if n_gpus is not None and n_gpus > 0 and gpu_dev >= n_gpus:
+                gpu_dev = 0
             nv["cuda_device"] = gpu_dev
-        else:
-            nv.setdefault("cuda_device", 2)
+        elif "cuda_device" not in nv or nv["cuda_device"] is None:
+            nv["cuda_device"] = 0 if (n_gpus is not None and n_gpus <= 2) else 2
+        elif n_gpus is not None and n_gpus > 0:
+            try:
+                if int(nv["cuda_device"]) >= n_gpus:
+                    nv["cuda_device"] = 0
+            except (TypeError, ValueError):
+                nv["cuda_device"] = 0 if n_gpus <= 2 else 2
         flag = "--vision-reserve-mib" if qwen4_kind.is_strata_build(cfg) else "--vram-reserve-mib"
         args = list(cfg.get("args") or [])
         if flag not in args and not any(isinstance(a, str) and a.startswith(f"{flag}=") for a in args):
@@ -18229,8 +18431,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             httpd.shutdown,
             getattr(getattr(svc, "nvme_reaper", None), "stop", None),
             getattr(getattr(svc, "lineage_store", None), "close", None),
+            vision.shutdown if vision else None,  # stop GPU vision reader BEFORE multi-GPU engine teardown (Anti-Xid)
             getattr(engine, "close", None),
-            vision.shutdown if vision else None,
             hub.close if hub is not None else None,
         ]
         try:

@@ -833,6 +833,14 @@ if(STRATA_BUILD_TESTS)
   target_compile_features(batch_admit_test PRIVATE cxx_std_17)
   target_link_libraries(batch_admit_test PRIVATE Threads::Threads)
   add_test(NAME batch_admit_test COMMAND batch_admit_test)
+  # Runtime hardening invariants: SlotQsaPtrs dirty-check & copy, GDN multi-layer sync policy,
+  # OnDevice TLS device cache, and ScopedCaptureRelaxed capture-mode guard (CPU-only, mock CUDA).
+  add_executable(runtime_hardening_invariants_test tests/core/runtime_hardening_invariants_test.cpp)
+  target_include_directories(runtime_hardening_invariants_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/fake_cuda
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(runtime_hardening_invariants_test PRIVATE cxx_std_20)
+  add_test(NAME runtime_hardening_invariants_test COMMAND runtime_hardening_invariants_test)
 endif()
 endmacro()
 

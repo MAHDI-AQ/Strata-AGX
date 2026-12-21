@@ -23,6 +23,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/core/cuda_capture_guard.hpp"
 
 #include <algorithm>
 #include <type_traits>
@@ -4712,6 +4713,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             }
             int c = cache[dev].load(std::memory_order_relaxed);
             if (c == 0) {
+                strata::core::ScopedCaptureRelaxed capture_guard;
                 int resolved = 0;
                 cudaFuncAttributes fa{};
                 const bool bin_ok = cudaFuncGetAttributes(&fa, gdn_step_split8_kernel<true, true>) == cudaSuccess &&
@@ -6996,6 +6998,7 @@ bool mtp_pick_cluster_ok(cudaStream_t stream, cudaLaunchConfig_t& cfg, cudaLaunc
     cfg.numAttrs = 1;
     int cur = ok[dev].load(std::memory_order_relaxed);
     if (cur == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int major = 0, clusters = 0;
         cudaFuncAttributes fa{};
         const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -7452,6 +7455,7 @@ bool pdl_supported() {
         // that off), where the verifier asks for it for the all-resident graph only (BW-MEASURE, E21: +0.3..+0.5% decode there, bit-identical;
         // -1.6% .. -4.5% in the doorbell graph of a partly resident cache)
         static const int env_mode = [] { const char* v = std::getenv("STRATA_DF_PDL"); return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0); }();
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int major = 0, minor = 0;
         cudaFuncAttributes fa{};
         const bool on_attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -7486,6 +7490,7 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
         for (const auto& e : seen)
             if (e.first.first == kernel && e.first.second == dev) { found = true; ok = e.second; break; }
         if (!found) {
+            strata::core::ScopedCaptureRelaxed capture_guard;
             cudaFuncAttributes fa{};
             ok = cudaFuncGetAttributes(&fa, kernel) == cudaSuccess && fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
             cudaGetLastError();
@@ -7586,10 +7591,12 @@ std::vector<GdnPingPongSlotReg>& gdn_pp_reg() {
 }
 
 bool gdn_pp_lookup_layer(const float* state_alt_ptr, float*& out_conv_alt, int64_t& out_conv_elems,
-                         uint8_t*& out_host_cur_buf) {
+                         uint8_t*& out_host_cur_buf, int64_t* out_layer_idx = nullptr, int64_t* out_n_layers = nullptr) {
     out_conv_alt = nullptr;
     out_conv_elems = 0;
     out_host_cur_buf = nullptr;
+    if (out_layer_idx) *out_layer_idx = -1;
+    if (out_n_layers) *out_n_layers = 0;
     if (!state_alt_ptr) return false;
     std::lock_guard<std::mutex> lk(gdn_pp_reg_mu());
     for (const auto& e : gdn_pp_reg()) {
@@ -7603,6 +7610,8 @@ bool gdn_pp_lookup_layer(const float* state_alt_ptr, float*& out_conv_alt, int64
                                        : nullptr;
                     out_conv_elems = e.conv_elems;
                     out_host_cur_buf = e.host_cur_buf;
+                    if (out_layer_idx) *out_layer_idx = layer_idx;
+                    if (out_n_layers) *out_n_layers = e.n_layers;
                     return out_conv_alt != nullptr;
                 }
             }
@@ -7659,14 +7668,18 @@ void gdn_state_t2_sync_to_primary(float* state, const float* state_alt, int32_t*
     float* conv_alt = nullptr;
     int64_t conv_elems = 0;
     uint8_t* host_cur_buf = nullptr;
-    if (gdn_pp_lookup_layer(state_alt, conv_alt, conv_elems, host_cur_buf) && conv_elems > 0) {
+    int64_t reg_layer_idx = -1;
+    int64_t reg_n_layers = 0;
+    if (gdn_pp_lookup_layer(state_alt, conv_alt, conv_elems, host_cur_buf, &reg_layer_idx, &reg_n_layers) && conv_elems > 0) {
         const unsigned cblocks = (unsigned) (((size_t) conv_elems + 1023u) / 1024u);
         k_gdn_t2_copy_if_odd<<<cblocks, 256, 0, st>>>(state + ssm_elems, conv_alt, parity, (size_t) conv_elems);
     }
     k_gdn_clear_parity<<<1, 1, 0, st>>>(parity, 1);
     if (host_cur_buf != nullptr) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (st == nullptr || cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st == cudaStreamCaptureStatusNone) {
+        const bool is_cap = (st != nullptr && cudaStreamIsCapturing(st, &cap_st) == cudaSuccess &&
+                             cap_st != cudaStreamCaptureStatusNone);
+        if (gdn_sync_should_clear_host_cur_buf(reg_layer_idx, 1, reg_n_layers, is_cap)) {
             *host_cur_buf = 0u;
         }
     }
@@ -7683,7 +7696,9 @@ void gdn_state_t2_sync_to_primary_layers(float* state, int64_t state_stride, con
     float* conv_alt = nullptr;
     int64_t conv_elems = 0;
     uint8_t* host_cur_buf = nullptr;
-    if (gdn_pp_lookup_layer(state_alt, conv_alt, conv_elems, host_cur_buf) && conv_elems > 0) {
+    int64_t reg_layer_idx = -1;
+    int64_t reg_n_layers = 0;
+    if (gdn_pp_lookup_layer(state_alt, conv_alt, conv_elems, host_cur_buf, &reg_layer_idx, &reg_n_layers) && conv_elems > 0) {
         const unsigned cblocks = (unsigned) (((size_t) conv_elems + 1023u) / 1024u);
         k_gdn_t2_copy_if_odd_layers<<<dim3(cblocks, (unsigned) n_layers), 256, 0, st>>>(
             state + ssm_elems, (size_t) state_stride, conv_alt, (size_t) conv_elems, parity);
@@ -7691,7 +7706,9 @@ void gdn_state_t2_sync_to_primary_layers(float* state, int64_t state_stride, con
     k_gdn_clear_parity<<<(unsigned) ((n_layers + 255) / 256), 256, 0, st>>>(parity, n_layers);
     if (host_cur_buf != nullptr) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (st == nullptr || cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st == cudaStreamCaptureStatusNone) {
+        const bool is_cap = (st != nullptr && cudaStreamIsCapturing(st, &cap_st) == cudaSuccess &&
+                             cap_st != cudaStreamCaptureStatusNone);
+        if (gdn_sync_should_clear_host_cur_buf(reg_layer_idx, n_layers, reg_n_layers, is_cap)) {
             *host_cur_buf = 0u;
         }
     }

@@ -13,6 +13,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/core/cuda_capture_guard.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -1045,6 +1046,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
         int maj = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             strata::cc_major_of(maj) >= 8) {
+            strata::core::ScopedCaptureRelaxed capture_guard;
             (void) cudaFuncSetAttribute(gdn_tree_dfs_split8_kernel<2>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 65);
             (void) cudaGetLastError();

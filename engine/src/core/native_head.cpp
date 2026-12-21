@@ -931,13 +931,13 @@ NativeEmbed::~NativeEmbed() {
                 int prev = 0;
                 cudaGetDevice(&prev);
 #ifdef STRATA_Q4_OPT
-                (void) tls_cuda_set_device(d);
+                (void) tls_cuda_set_device_force(d);
 #else
                 cudaSetDevice(d);
 #endif
                 cudaFree(const_cast<void*>(dev_weights_[d]));
 #ifdef STRATA_Q4_OPT
-                (void) tls_cuda_set_device(prev);
+                (void) tls_cuda_set_device_force(prev);
 #else
                 cudaSetDevice(prev);
 #endif
@@ -1144,7 +1144,7 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
 #ifdef STRATA_Q4_OPT
-    (void) tls_cuda_set_device(dev);
+    (void) tls_cuda_set_device_force(dev);
 #else
     cudaSetDevice(dev);
 #endif
@@ -1170,7 +1170,7 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
                 void* dp = nullptr;
                 if (cudaHostAlloc(&hp, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                     cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
-                    (void) tls_cuda_set_device(primary_dev_);
+                    (void) tls_cuda_set_device_force(primary_dev_);
                     if (cudaMemcpy(hp, dev_weights_[primary_dev_], bytes_, cudaMemcpyDeviceToHost) == cudaSuccess) {
                         entry.host_ptr = hp;
                         entry.dev_aliases[dev] = dp;
@@ -1193,7 +1193,7 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
                 }
             }
             if (entry.host_ptr == nullptr) g_embed_peer_host.erase(this);
-            (void) tls_cuda_set_device(prev_dev);
+            (void) tls_cuda_set_device_force(prev_dev);
             if (mapped_dp != nullptr) {
                 dev_weights_[dev] = mapped_dp;
                 std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_IN_VRAM=1 CUDA%d below %llu MiB guard "
@@ -1206,7 +1206,7 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
                   " and mapped host fallback failed for " + std::to_string(bytes_ >> 20) + " MiB";
             return false;
         }
-        (void) tls_cuda_set_device(prev_dev);
+        (void) tls_cuda_set_device_force(prev_dev);
 #else
         cudaSetDevice(prev_dev);
 #endif
@@ -1216,14 +1216,14 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
     }
     std::vector<uint8_t> staging((size_t) bytes_);
 #ifdef STRATA_Q4_OPT
-    (void) tls_cuda_set_device(primary_dev_);
+    (void) tls_cuda_set_device_force(primary_dev_);
 #else
     cudaSetDevice(primary_dev_);
 #endif
     if (cudaMemcpy(staging.data(), dev_weights_[primary_dev_], bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
         cudaGetLastError();
 #ifdef STRATA_Q4_OPT
-        (void) tls_cuda_set_device(prev_dev);
+        (void) tls_cuda_set_device_force(prev_dev);
 #else
         cudaSetDevice(prev_dev);
 #endif
@@ -1231,7 +1231,7 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
         return false;
     }
 #ifdef STRATA_Q4_OPT
-    (void) tls_cuda_set_device(dev);
+    (void) tls_cuda_set_device_force(dev);
 #else
     cudaSetDevice(dev);
 #endif
@@ -1241,7 +1241,7 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
         if (d_new) cudaFree(d_new);
         cudaGetLastError();
 #ifdef STRATA_Q4_OPT
-        (void) tls_cuda_set_device(prev_dev);
+        (void) tls_cuda_set_device_force(prev_dev);
 #else
         cudaSetDevice(prev_dev);
 #endif
@@ -1253,7 +1253,7 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
     std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1 replicated %llu MiB to CUDA%d (%llu MiB free)\n",
                  (unsigned long long) (bytes_ >> 20), dev, (unsigned long long) ((free_b - bytes_) >> 20));
 #ifdef STRATA_Q4_OPT
-    (void) tls_cuda_set_device(prev_dev);
+    (void) tls_cuda_set_device_force(prev_dev);
 #else
     cudaSetDevice(prev_dev);
 #endif

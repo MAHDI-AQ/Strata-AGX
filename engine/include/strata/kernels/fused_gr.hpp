@@ -107,5 +107,9 @@ int fused_gr_variant();
 /// runs `fused_gr_read_multi`.  Only for reads on a stream no other persistent read runs on concurrently (the verifier's).
 void fused_gr_persist_init();
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+/// Eagerly cache cudaDeviceProp for `dev` outside graph capture.
+void fused_gr_prewarm_device_props(int dev);
+#endif
 
 }  // namespace strata::kernels

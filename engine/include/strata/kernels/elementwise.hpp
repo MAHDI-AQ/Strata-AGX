@@ -170,5 +170,9 @@ struct MappedCopy {
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream);
 void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, int64_t sub_off,
                               int64_t row_elems, const BatchStepMeta* meta, bool dst_at_hbase, void* stream);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+/// Discard any buffered thread-local fused handoff state at CUDA graph capture entry/exit boundaries.
+void reset_tls_handoff_state();
+#endif
 
 }  // namespace strata::kernels

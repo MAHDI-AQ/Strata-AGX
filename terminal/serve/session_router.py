@@ -694,9 +694,17 @@ class ResponseLineageStore:
         *,
         max_mem_response_bytes: int | None = None,
         ttl_sec: float | None = None,
+        compat_key: str = "",
     ) -> None:
+        from serve.nvme_reaper import namespace_root, normalize_compat_key
+
         self.root_dir = root_dir or resolve_nvme_v2_dir()
-        self.db_path = db_path or os.path.join(self.root_dir, "response_lineage.sqlite")
+        self.compat_key = normalize_compat_key(compat_key)
+        self._explicit_db_path = db_path is not None
+        self.db_path = db_path or os.path.join(
+            namespace_root(self.root_dir, self.compat_key),
+            "response_lineage.sqlite",
+        )
         if max_mem_response_bytes is not None:
             self.max_mem_response_bytes = max(0, int(max_mem_response_bytes))
         else:
@@ -721,6 +729,39 @@ class ResponseLineageStore:
         self._write_q: queue.Queue = queue.Queue(maxsize=self._QUEUE_MAX)
         self._worker: threading.Thread | None = None
         self._closed = False
+
+    def set_compat_key(self, compat_key: str) -> None:
+        """Rebind lineage SQLite DB to <root>/<compat_key>/response_lineage.sqlite cleanly.
+
+        Flushes queued writes and clears in-memory overlays so prod -> test -> prod
+        switches keep each namespace's lineage completely isolated and intact.
+        """
+        from serve.nvme_reaper import namespace_root, normalize_compat_key
+
+        ck = normalize_compat_key(compat_key)
+        if ck == self.compat_key:
+            return
+        if not self._closed:
+            self.flush(timeout=2.0)
+        with self._lock:
+            if self._closed:
+                return
+            self.compat_key = ck
+            if not self._explicit_db_path:
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                self.db_path = os.path.join(namespace_root(self.root_dir, ck), "response_lineage.sqlite")
+        if not self._explicit_db_path:
+            with self._mem_lock:
+                self._mem_responses.clear()
+                self._mem_response_sizes.clear()
+                self._mem_response_bytes = 0
+                self._mem_conversations.clear()
+                self._mem_aliases.clear()
 
     @property
     def mem_response_bytes(self) -> int:

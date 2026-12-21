@@ -38,6 +38,7 @@ void mtp_ring_set_restored(const QsaState& st, int64_t upto, int64_t valid_floor
 #include "strata/core/spec_prob.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/progress.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -2625,6 +2626,9 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp prefill capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
@@ -2635,6 +2639,9 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (prefill_dev_exec_[T]) return true;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp prefill_dev capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
@@ -2646,6 +2653,9 @@ bool MtpDrafter::capture_pair_round(const MtpDrafter& d1, int T0, int T1, bool c
     const int T = T0 + T1;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int64_t N = g_->n_embd, NH = g_->n_head;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp pair_round capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp: begin pair capture";
         return false;
@@ -2728,6 +2738,9 @@ bool MtpDrafter::capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, b
     const int64_t N = g_->n_embd, NH = g_->n_head;
     const int sr0 = max_t_;
     g_mp.init();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp pair_chain capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp: begin pair chain capture";
         return false;
@@ -3030,6 +3043,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err) 
     cudaGraphExec_t& exec = coupled ? round_exec_c_[tier][T] : round_exec_[tier][T];
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp round capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     tier_rec_ = tier;
     have_pre_rec_ = false;
@@ -3070,6 +3086,9 @@ bool MtpDrafter::capture_chain(int T, int n_out, bool coupled, std::string& err)
     const int64_t HCN = g_->hc * g_->n_embd;
     const int64_t N = g_->n_embd, NH = g_->n_head;
     g_mp.init();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp chain capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     g_mp.base = 0;
     if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
@@ -3119,6 +3138,9 @@ cudaGraphExec_t MtpDrafter::get_or_capture_chain_nout(int T, int n_out, bool cou
     const int64_t HCN = g_->hc * g_->n_embd;
     const int64_t N = g_->n_embd, NH = g_->n_head;
     g_mp.init();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp chain_nout capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp: begin collapsed chain capture";
         return nullptr;
@@ -3169,6 +3191,9 @@ bool MtpDrafter::capture_step(int j, bool coupled, int tier, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[tier][j] : step_exec_[tier][j];
     if (exec) return true;
     g_mp.init();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp step capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     tier_rec_ = tier;
     have_pre_rec_ = dual_stream_active() && !top2_env();
@@ -4258,6 +4283,9 @@ bool MtpDrafter::capture_kv_catchup(int T, std::string& err) {
     const int64_t HCN = g_->hc * g_->n_embd;
     const int64_t NH = g_->n_head;
     g_mp.init();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp kv_catchup capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp: begin kv_catchup capture";
         return false;
@@ -5573,6 +5601,9 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
     using namespace strata::kernels;
     const int64_t NH = g_->n_head;
     const int M = bm_max_t_;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp batch_slots capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp batch: begin capture";
         return false;
@@ -5623,6 +5654,9 @@ bool MtpDrafter::capture_batch_slots_meta(int n_cu_tier, int n_acc_tier, cudaGra
     const int64_t NH = g_->n_head;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int M = bm_max_t_;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp batch_slots_meta capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp batch meta: begin capture";
         return false;
@@ -6453,6 +6487,9 @@ bool MtpDrafter::capture_quad_chain(int front_tier, int attn_tier, int64_t activ
     const int T_front_cap = (front_tier == 0) ? 4 : ((front_tier == 1) ? 6 : 8);
     const int64_t HCN = g_->hc * g_->n_embd;
     const int64_t N = g_->n_embd, NH = g_->n_head;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    (void) strata::core::take_pending_cuda_error("mtp quad_chain capture");
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp: begin quad chain capture";
         return false;

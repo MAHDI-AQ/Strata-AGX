@@ -2,6 +2,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
+#include "strata/core/cuda_capture_guard.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/halo_env.hpp"
@@ -46,6 +47,7 @@ namespace {
     }
     int expected = 0;
     if (state[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaDeviceProp tmp{};
         if (cudaGetDeviceProperties(&tmp, dev) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -1699,7 +1701,11 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 #pragma unroll
     for (int h = 0; h < IDX_HEADS; ++h) {
         const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+#ifdef STRATA_Q4_OPT
+        float d = qsa_dot4_fma(k4, q4);
+#else
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#endif
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
         score += d > 0.0f ? d : 0.0f;
@@ -3807,7 +3813,11 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_r97_n16_kernel(
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+#ifdef STRATA_Q4_OPT
+                float d = qsa_dot4_fma(k4, q4);
+#else
                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#endif
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
                 score += d > 0.0f ? d : 0.0f;
@@ -3821,7 +3831,11 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_r97_n16_kernel(
 }
 #endif
 __device__ __forceinline__ float wide_l8_part4(const float4 k4, const float4 q4) {
+#ifdef STRATA_Q4_OPT
+    return qsa_dot4_fma(k4, q4);
+#else
     return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#endif
 }
 
 __device__ __forceinline__ float wide_l8_dot4_rs(const float4* row_k, const float4 qv[IDX_HEADS][4],
@@ -4288,7 +4302,11 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = qr[qi][h];
+#ifdef STRATA_Q4_OPT
+                d[h] = qsa_dot4_fma(k4, q4);
+#else
                 d[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#endif
             }
             // reduce-scatter: after xor 16 the lane keeps heads {0,1} (bit 4 clear) or {2,3}; after xor 8 one head
             float r2[2];
@@ -4411,7 +4429,11 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_smem_kerne
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = s_q[qi][h][lane];
+#ifdef STRATA_Q4_OPT
+                d[h] = qsa_dot4_fma(k4, q4);
+#else
                 d[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#endif
             }
             float r2[2];
 #pragma unroll
@@ -4475,7 +4497,11 @@ constexpr int TS_KB = 32;    // key blocks per shared-memory tile
 constexpr int TS_BR = 512;   // key blocks per CTA
 
 __device__ __forceinline__ float ts_part(const float4 k4, const float4 q4) {
+#ifdef STRATA_Q4_OPT
+    return qsa_dot4_fma(k4, q4);
+#else
     return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;   // block_scores_kernel's per-lane expression
+#endif
 }
 
 #ifdef STRATA_Q4_OPT
@@ -4616,7 +4642,11 @@ constexpr int TS_KB = 32;    // key blocks per shared-memory tile
 constexpr int TS_BR = 512;   // key blocks per CTA
 
 __device__ __forceinline__ float ts_part(const float4 k4, const float4 q4) {
+#ifdef STRATA_Q4_OPT
+    return qsa_dot4_fma(k4, q4);
+#else
     return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;   // block_scores_kernel's per-lane expression
+#endif
 }
 
 #ifdef STRATA_Q4_OPT
@@ -5071,7 +5101,11 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
 #pragma unroll
                 for (int q = 0; q < NQ; ++q) {
                     const float4 q4 = *reinterpret_cast<const float4*>(Qs + (q * IDX_HEADS + h) * IDX_DIM + L * 4);
+#ifdef STRATA_Q4_OPT
+                    const float d = qsa_dot4_fma(k4, q4);
+#else
                     const float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#endif
                     // the depth-first tree over the slice's 8 leaves (pairs, quads, the octet), then the octets
                     if (jj == 0 || jj == 2 || jj == 4 || jj == 6) l0[q] = d;
                     else if (jj == 1 || jj == 5) l1[q] = l0[q] + d;
@@ -5528,7 +5562,11 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
                 float4 q4;
                 if constexpr (QREG) q4 = qr[qi * IDX_HEADS + h];
                 else q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+#ifdef STRATA_Q4_OPT
+                v[qi * IDX_HEADS + h] = qsa_dot4_fma(k4, q4);
+#else
                 v[qi * IDX_HEADS + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#endif
             }
         }
         // recursive halving over offsets 16, 8, ... while more than one value is left, then the plain butterfly
@@ -6229,6 +6267,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     static std::atomic<int> v2_bin_ok[64];
     int bok = v2_bin_ok[adev].load(std::memory_order_acquire);
     if (bok == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncAttributes fa{};
         const bool ok80 = cudaFuncGetAttributes(&fa, block_scores_tc_v2_kernel) == cudaSuccess && fa.binaryVersion >= 80;
         cudaGetLastError();
@@ -6246,6 +6285,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         static std::atomic<int> q32_bin_ok[64];
         int qok = q32_bin_ok[adev].load(std::memory_order_acquire);
         if (qok == 0) {
+            strata::core::ScopedCaptureRelaxed capture_guard;
             cudaFuncAttributes fa{};
             const bool ok89 =
                 cudaFuncGetAttributes(&fa, block_scores_tc_q32_fp8_kernel<false>) == cudaSuccess &&
@@ -6259,6 +6299,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         if (qok > 0 && btiles_q32 <= 65535 && (nq + Q32_QT - 1) / Q32_QT <= 65535) {
             static std::atomic<bool> carve_q32[64];
             if (!carve_q32[adev].load(std::memory_order_acquire)) {
+                strata::core::ScopedCaptureRelaxed capture_guard;
                 cudaFuncSetAttribute(block_scores_tc_q32_fp8_kernel<false, false>,
                                      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(block_scores_tc_q32_fp8_kernel<true, false>,
@@ -6300,6 +6341,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         if (btiles_v2 <= 65535 && (nq + TC_QT - 1) / TC_QT <= 65535) {
             static std::atomic<bool> carve_fp16x3[64];
             if (!carve_fp16x3[adev].load(std::memory_order_acquire)) {
+                strata::core::ScopedCaptureRelaxed capture_guard;
                 cudaFuncSetAttribute(block_scores_tc_v2_fp16x3_kernel,
                                      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaGetLastError();
@@ -6325,6 +6367,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         if (btiles_f16 <= 65535 && (nq + TCF_QT - 1) / TCF_QT <= 65535) {
             static std::atomic<bool> carve_f16[64];
             if (!carve_f16[adev].load(std::memory_order_acquire)) {
+                strata::core::ScopedCaptureRelaxed capture_guard;
                 cudaFuncSetAttribute(block_scores_tc_v2_f16_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(block_scores_tc_v2_f16_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaGetLastError();
@@ -6353,6 +6396,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 #endif
         static std::atomic<bool> carve_v2[64];
         if (!carve_v2[adev].load(std::memory_order_acquire)) {
+            strata::core::ScopedCaptureRelaxed capture_guard;
             cudaFuncSetAttribute(block_scores_tc_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaGetLastError();
             carve_v2[adev].store(true, std::memory_order_release);
@@ -6370,6 +6414,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
     const int fidx = pooled_fp8 ? 2 : (pooled_fp16 ? 1 : 0);
     if (!attr[adev][fidx]) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         const auto kptr = pooled_fp8 ? block_scores_tc_kernel<false, true>
                         : (pooled_fp16 ? block_scores_tc_kernel<true, false> : block_scores_tc_kernel<false, false>);
         if (cudaFuncSetAttribute(kptr, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
@@ -6391,6 +6436,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
     const int fidx = pooled_fp16 ? 1 : 0;
     if (!attr[adev][fidx]) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         const auto kptr = pooled_fp16 ? block_scores_tc_kernel<true> : block_scores_tc_kernel<false>;
         if (cudaFuncSetAttribute(kptr, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
             cudaGetLastError();
@@ -6462,6 +6508,7 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (ok[dev] == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int major = 0;
         cudaFuncAttributes fa{};
         const bool code = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -6473,6 +6520,7 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
     }
     if (ok[dev] != 1) return false;
     if (smem > opt[dev]) {   // a larger capacity: opt in, and check that a cluster of CL_N such CTAs can be resident
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int clusters = 0;
         cudaLaunchConfig_t q{};
         cudaLaunchAttribute qa[1];
@@ -8454,6 +8502,7 @@ bool tp_device_ok() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (ok[dev] == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         int major = 0;
         bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
         const char* w = std::getenv("STRATA_QSA_WARP");
@@ -8627,6 +8676,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
             static std::atomic<int> tp_f16_bin_ok[64];
             int fok = tp_f16_bin_ok[dev].load(std::memory_order_acquire);
             if (fok == 0) {
+                strata::core::ScopedCaptureRelaxed capture_guard;
                 cudaFuncAttributes fa0{}, fa1{};
                 const bool ok80 =
                     cudaFuncGetAttributes(&fa0, tp_score1_fp16tc_kernel<true>) == cudaSuccess &&
@@ -8661,6 +8711,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
             if (fok > 0 && btiles_f16 > 0 && btiles_f16 <= 65535 && qtiles_f16 <= 65535 && iters_f16 <= 65535) {
                 static std::atomic<bool> carve_tp_f16[64];
                 if (!carve_tp_f16[dev].load(std::memory_order_acquire)) {
+                    strata::core::ScopedCaptureRelaxed capture_guard;
                     cudaFuncSetAttribute(tp_score1_fp16tc_kernel<true, false>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                     cudaFuncSetAttribute(tp_score1_fp16tc_kernel<false, false>,
@@ -8701,6 +8752,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
                 static std::atomic<int> tp4_bin_ok[64];
                 int fok = tp4_bin_ok[dev].load(std::memory_order_acquire);
                 if (fok == 0) {
+                    strata::core::ScopedCaptureRelaxed capture_guard;
                     cudaFuncAttributes fa0{}, fa1{}, fa2{};
                     const bool ok80 =
                         cudaFuncGetAttributes(&fa0, tp_score1_4cta_kernel<false, false>) == cudaSuccess &&
@@ -12864,10 +12916,13 @@ bool qsa_tp_score1_direct_test(const float* pooled, const float* q_idx, const in
     if (use_4cta) {
         if ((reinterpret_cast<uintptr_t>(pooled) & 15u) != 0 || (reinterpret_cast<uintptr_t>(q_idx) & 15u) != 0)
             return false;
-        cudaFuncSetAttribute(tp_score1_4cta_kernel<false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(tp_score1_4cta_kernel<true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(tp_score1_4cta_kernel<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaGetLastError();
+        {
+            strata::core::ScopedCaptureRelaxed capture_guard;
+            cudaFuncSetAttribute(tp_score1_4cta_kernel<false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(tp_score1_4cta_kernel<true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(tp_score1_4cta_kernel<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaGetLastError();
+        }
         if (pooled_fp8)
             tp_score1_4cta_kernel<false, true><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
         else if (pooled_fp16)
@@ -12883,6 +12938,13 @@ bool qsa_tp_score1_direct_test(const float* pooled, const float* q_idx, const in
             tp_score1_kernel<false, false><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
     }
     return cudaGetLastError() == cudaSuccess;
+}
+#endif
+
+#if !defined(__HIPCC__)
+void qsa_select_prewarm_device_props(int dev) {
+    const cudaDeviceProp* p = nullptr;
+    (void) per_dev_cuda_props_sel(dev, p);
 }
 #endif
 

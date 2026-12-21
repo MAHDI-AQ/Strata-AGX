@@ -296,13 +296,13 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
     gdn_defer_owner = std::shared_ptr<void>(p, [device](void* x) {
         int previous = 0; (void)cudaGetDevice(&previous);
 #ifdef STRATA_Q4_OPT
-        if (previous != device) (void)tls_cuda_set_device(device);
+        if (previous != device) (void)tls_cuda_set_device_force(device);
 #else
         if (previous != device) (void)cudaSetDevice(device);
 #endif
         (void)cudaFree(x);
 #ifdef STRATA_Q4_OPT
-        if (previous != device) (void)tls_cuda_set_device(previous);
+        if (previous != device) (void)tls_cuda_set_device_force(previous);
 #else
         if (previous != device) (void)cudaSetDevice(previous);
 #endif

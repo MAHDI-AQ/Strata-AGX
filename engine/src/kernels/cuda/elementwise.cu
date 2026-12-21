@@ -352,6 +352,9 @@ struct PendingHandoff3State {
     int count = 0;
     long long sum_row_elems = 0;
     void* stream = nullptr;
+    int device = -1;
+    bool has_capture_id = false;
+    unsigned long long capture_id = 0;
     FusedHandoff3Args args{};
     bool has_egress_node = false;
     void* egress_stream = nullptr;
@@ -369,6 +372,15 @@ inline bool pp4_fused_handoff_enabled() {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
+inline void clear_pending_handoff_entries(PendingHandoff3State& st) noexcept {
+    st.count = 0;
+    st.sum_row_elems = 0;
+    st.stream = nullptr;
+    st.device = -1;
+    st.has_capture_id = false;
+    st.capture_id = 0;
+}
+
 inline void flush_pending_handoff_individually() {
     auto& st = g_tls_handoff;
     for (int i = 0; i < st.count; ++i) {
@@ -376,9 +388,7 @@ inline void flush_pending_handoff_individually() {
             st.args.dst[i], st.args.src[i], st.args.hb_stride, st.args.sub_off[i], st.args.row_elems[i],
             st.args.meta, st.args.dst_at_hbase);
     }
-    st.count = 0;
-    st.sum_row_elems = 0;
-    st.stream = nullptr;
+    clear_pending_handoff_entries(st);
 }
 #endif
 
@@ -776,6 +786,12 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
     check_launch("copy_i32_from_mapped");
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+void reset_tls_handoff_state() {
+    g_tls_handoff = PendingHandoff3State{};
+}
+#endif
+
 void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, int64_t sub_off,
                               int64_t row_elems, const BatchStepMeta* meta, bool dst_at_hbase, void* stream) {
     if (!meta || row_elems <= 0) return;
@@ -788,15 +804,42 @@ void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, i
     if (pp4_fused_handoff_enabled()) {
         auto& st = g_tls_handoff;
         st.has_egress_node = false;
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cur_dev = -1;
+        }
+        cudaStreamCaptureStatus cur_cap_st = cudaStreamCaptureStatusNone;
+        unsigned long long cur_cap_id = 0;
+        if (cudaStreamGetCaptureInfo_v2((cudaStream_t) stream, &cur_cap_st, &cur_cap_id, nullptr, nullptr, nullptr) !=
+            cudaSuccess) {
+            (void) cudaGetLastError();
+            cur_cap_st = cudaStreamCaptureStatusNone;
+            cur_cap_id = 0;
+        }
+        const bool cur_capturing =
+            (cur_cap_st == cudaStreamCaptureStatusActive || cur_cap_st == cudaStreamCaptureStatusInvalidated);
         const int dir = dst_at_hbase ? 1 : 0;
         if (st.count > 0) {
-            const bool same_base = dir ? (dst == st.args.dst[0]) : (src == st.args.src[0]);
-            const bool compat = (st.stream == stream) && (st.args.hb_stride == (long long) hb_stride) &&
-                                (st.args.meta == meta) && (st.args.dst_at_hbase == dir) && same_base &&
-                                (st.count < 3) && ((long long) sub_off > st.args.sub_off[st.count - 1]);
-            if (!compat) {
-                flush_pending_handoff_individually();
-                check_launch("copy_mapped_handoff_meta");
+            const bool stale_boundary =
+                (st.stream != stream) || (st.device >= 0 && cur_dev >= 0 && st.device != cur_dev) ||
+                (st.has_capture_id != cur_capturing) ||
+                (st.has_capture_id && cur_capturing && st.capture_id != cur_cap_id);
+            if (stale_boundary) {
+                std::fprintf(stderr,
+                             "strata: copy_mapped_handoff_meta discarding %d stale buffered handoff entries across "
+                             "stream/capture/device boundary (prev_dev=%d cur_dev=%d prev_cap=%llu cur_cap=%llu)\n",
+                             st.count, st.device, cur_dev, st.capture_id, cur_cap_id);
+                clear_pending_handoff_entries(st);
+            } else {
+                const bool same_base = dir ? (dst == st.args.dst[0]) : (src == st.args.src[0]);
+                const bool compat = (st.args.hb_stride == (long long) hb_stride) &&
+                                    (st.args.meta == meta) && (st.args.dst_at_hbase == dir) && same_base &&
+                                    (st.count < 3) && ((long long) sub_off > st.args.sub_off[st.count - 1]);
+                if (!compat) {
+                    flush_pending_handoff_individually();
+                    check_launch("copy_mapped_handoff_meta");
+                }
             }
         }
         if (st.count == 0 && (long long) row_elems >= (long long) hb_stride) {
@@ -809,6 +852,9 @@ void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, i
         const int idx = st.count;
         if (idx == 0) {
             st.stream = stream;
+            st.device = cur_dev;
+            st.has_capture_id = cur_capturing;
+            st.capture_id = cur_capturing ? cur_cap_id : 0;
             st.args = FusedHandoff3Args{};
             st.args.hb_stride = (long long) hb_stride;
             st.args.meta = meta;
@@ -823,9 +869,7 @@ void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, i
         st.count = idx + 1;
         if (st.count == 3) {
             const FusedHandoff3Args launch_args = st.args;
-            st.count = 0;
-            st.sum_row_elems = 0;
-            st.stream = nullptr;
+            clear_pending_handoff_entries(st);
             copy_mapped_handoff_meta_fused3_kernel<<<kFusedHandoffBlocks, THREADS, 0, (cudaStream_t) stream>>>(
                 launch_args);
             check_launch("copy_mapped_handoff_meta_fused3");
@@ -835,14 +879,17 @@ void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, i
                 cudaGraph_t cap_graph = nullptr;
                 const cudaGraphNode_t* deps = nullptr;
                 size_t num_deps = 0;
-                if (cudaStreamGetCaptureInfo_v2((cudaStream_t) stream, &cap_st, &cap_id, &cap_graph, &deps,
-                                                &num_deps) == cudaSuccess &&
+                const cudaError_t cap_err = cudaStreamGetCaptureInfo_v2(
+                    (cudaStream_t) stream, &cap_st, &cap_id, &cap_graph, &deps, &num_deps);
+                if (cap_err == cudaSuccess &&
                     cap_st == cudaStreamCaptureStatusActive && num_deps == 1 && deps != nullptr) {
                     st.has_egress_node = true;
                     st.egress_stream = stream;
                     st.egress_capture_id = cap_id;
                     st.egress_node = deps[0];
                     st.egress_args = launch_args;
+                } else if (cap_err != cudaSuccess) {
+                    (void) cudaGetLastError();
                 }
             }
         }
@@ -887,9 +934,32 @@ void doorbell_ring(uint32_t* d_seq, void* stream) {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     if (pp4_fused_handoff_enabled()) {
         auto& st = g_tls_handoff;
-        if (st.count > 0 && st.stream == stream) {
-            flush_pending_handoff_individually();
-            check_launch("copy_mapped_handoff_meta");
+        if (st.count > 0) {
+            int cur_dev = -1;
+            if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cur_dev = -1;
+            }
+            cudaStreamCaptureStatus cur_cap_st = cudaStreamCaptureStatusNone;
+            unsigned long long cur_cap_id = 0;
+            if (cudaStreamGetCaptureInfo_v2((cudaStream_t) stream, &cur_cap_st, &cur_cap_id, nullptr, nullptr, nullptr) !=
+                cudaSuccess) {
+                (void) cudaGetLastError();
+                cur_cap_st = cudaStreamCaptureStatusNone;
+                cur_cap_id = 0;
+            }
+            const bool cur_capturing =
+                (cur_cap_st == cudaStreamCaptureStatusActive || cur_cap_st == cudaStreamCaptureStatusInvalidated);
+            const bool same_ctx = (st.stream == stream) &&
+                                  (st.device < 0 || cur_dev < 0 || st.device == cur_dev) &&
+                                  (st.has_capture_id == cur_capturing) &&
+                                  (!st.has_capture_id || st.capture_id == cur_cap_id);
+            if (same_ctx) {
+                flush_pending_handoff_individually();
+                check_launch("copy_mapped_handoff_meta");
+            } else {
+                clear_pending_handoff_entries(st);
+            }
         }
         if (st.has_egress_node && st.egress_stream == stream) {
             const cudaGraphNode_t prev_node = st.egress_node;
@@ -903,22 +973,30 @@ void doorbell_ring(uint32_t* d_seq, void* stream) {
             cudaGraph_t cap_graph = nullptr;
             const cudaGraphNode_t* deps = nullptr;
             size_t num_deps = 0;
-            if (cudaStreamGetCaptureInfo_v2((cudaStream_t) stream, &cap_st, &cap_id, &cap_graph, &deps, &num_deps) ==
-                    cudaSuccess &&
+            const cudaError_t cap_err = cudaStreamGetCaptureInfo_v2(
+                (cudaStream_t) stream, &cap_st, &cap_id, &cap_graph, &deps, &num_deps);
+            if (cap_err == cudaSuccess &&
                 cap_st == cudaStreamCaptureStatusActive && cap_id == prev_cap_id && num_deps == 1 &&
                 deps != nullptr && deps[0] == prev_node) {
                 cudaKernelNodeParams knp{};
-                if (cudaGraphKernelNodeGetParams(prev_node, &knp) == cudaSuccess &&
+                const cudaError_t get_err = cudaGraphKernelNodeGetParams(prev_node, &knp);
+                if (get_err == cudaSuccess &&
                     knp.func == reinterpret_cast<void*>(copy_mapped_handoff_meta_fused3_kernel)) {
                     patched.d_seq = d_seq;
                     patched.counter_slot = (uint32_t) ((((uintptr_t) d_seq >> 2) ^ ((uintptr_t) d_seq >> 12)) & 63u);
                     void* kparams[1] = {&patched};
                     knp.kernelParams = kparams;
-                    if (cudaGraphKernelNodeSetParams(prev_node, &knp) == cudaSuccess) {
+                    const cudaError_t set_err = cudaGraphKernelNodeSetParams(prev_node, &knp);
+                    if (set_err == cudaSuccess) {
                         sync_if_needed(stream, "doorbell_ring");
                         return;
                     }
+                    (void) cudaGetLastError();
+                } else if (get_err != cudaSuccess) {
+                    (void) cudaGetLastError();
                 }
+            } else if (cap_err != cudaSuccess) {
+                (void) cudaGetLastError();
             }
         }
     }

@@ -960,6 +960,7 @@ static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n
     static std::atomic<int> ready[64];
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncAttributes fa0{}, fa1{}, fa2{};
 #ifdef STRATA_Q4_OPT
         cudaFuncAttributes fa3{}, fa4{};

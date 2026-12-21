@@ -66,7 +66,7 @@ public:
 
         // 2. Setup Source GPU (Producer)
 #ifdef STRATA_Q4_OPT
-        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device(dev_src));
+        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device_force(dev_src));
 #else
         STRATA_CUDA_CHECK(cudaSetDevice(dev_src));
 #endif
@@ -80,7 +80,7 @@ public:
 
         // 3. Setup Destination GPU (Consumer)
 #ifdef STRATA_Q4_OPT
-        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device(dev_dst));
+        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device_force(dev_dst));
 #else
         STRATA_CUDA_CHECK(cudaSetDevice(dev_dst));
 #endif
@@ -93,7 +93,7 @@ public:
         }
 
 #ifdef STRATA_Q4_OPT
-        strata::core::tls_cuda_set_device(prev_dev);
+        strata::core::tls_cuda_set_device_force(prev_dev);
 #else
         cudaSetDevice(prev_dev);
 #endif
@@ -104,13 +104,13 @@ public:
         cudaGetDevice(&prev_dev);
 
 #ifdef STRATA_Q4_OPT
-        strata::core::tls_cuda_set_device(dev_src);
+        strata::core::tls_cuda_set_device_force(dev_src);
 #else
         cudaSetDevice(dev_src);
 #endif
         cudaDeviceSynchronize();
 #ifdef STRATA_Q4_OPT
-        strata::core::tls_cuda_set_device(dev_dst);
+        strata::core::tls_cuda_set_device_force(dev_dst);
 #else
         cudaSetDevice(dev_dst);
 #endif
@@ -120,7 +120,7 @@ public:
             if (h_staging[i]) cudaFreeHost(h_staging[i]);
             if (d_src_act[i]) {
 #ifdef STRATA_Q4_OPT
-                strata::core::tls_cuda_set_device(dev_src);
+                strata::core::tls_cuda_set_device_force(dev_src);
 #else
                 cudaSetDevice(dev_src);
 #endif
@@ -128,14 +128,14 @@ public:
             }
             if (d_dst_recv[i]) {
 #ifdef STRATA_Q4_OPT
-                strata::core::tls_cuda_set_device(dev_dst);
+                strata::core::tls_cuda_set_device_force(dev_dst);
 #else
                 cudaSetDevice(dev_dst);
 #endif
                 cudaFree(d_dst_recv[i]);
             }
 #ifdef STRATA_Q4_OPT
-            strata::core::tls_cuda_set_device(dev_src);
+            strata::core::tls_cuda_set_device_force(dev_src);
 #else
             cudaSetDevice(dev_src);
 #endif
@@ -143,7 +143,7 @@ public:
             cudaEventDestroy(ev_src_d2h_done[i]);
 
 #ifdef STRATA_Q4_OPT
-            strata::core::tls_cuda_set_device(dev_dst);
+            strata::core::tls_cuda_set_device_force(dev_dst);
 #else
             cudaSetDevice(dev_dst);
 #endif
@@ -152,7 +152,7 @@ public:
         }
 
 #ifdef STRATA_Q4_OPT
-        strata::core::tls_cuda_set_device(dev_src);
+        strata::core::tls_cuda_set_device_force(dev_src);
 #else
         cudaSetDevice(dev_src);
 #endif
@@ -160,7 +160,7 @@ public:
         cudaStreamDestroy(stream_src_dma_tx);
 
 #ifdef STRATA_Q4_OPT
-        strata::core::tls_cuda_set_device(dev_dst);
+        strata::core::tls_cuda_set_device_force(dev_dst);
 #else
         cudaSetDevice(dev_dst);
 #endif
@@ -168,7 +168,7 @@ public:
         cudaStreamDestroy(stream_dst_compute);
 
 #ifdef STRATA_Q4_OPT
-        strata::core::tls_cuda_set_device(prev_dev);
+        strata::core::tls_cuda_set_device_force(prev_dev);
 #else
         cudaSetDevice(prev_dev);
 #endif
@@ -188,7 +188,7 @@ public:
         // Producer GPU (Stage i)
         // -----------------------------------------------------------------
 #ifdef STRATA_Q4_OPT
-        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device(dev_src));
+        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device_force(dev_src));
 #else
         STRATA_CUDA_CHECK(cudaSetDevice(dev_src));
 #endif
@@ -218,7 +218,7 @@ public:
         // Consumer GPU (Stage i + 1)
         // -----------------------------------------------------------------
 #ifdef STRATA_Q4_OPT
-        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device(dev_dst));
+        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device_force(dev_dst));
 #else
         STRATA_CUDA_CHECK(cudaSetDevice(dev_dst));
 #endif
@@ -242,7 +242,7 @@ public:
         STRATA_CUDA_CHECK(cudaStreamWaitEvent(stream_dst_compute, ev_dst_h2d_done[s], 0));
 
 #ifdef STRATA_Q4_OPT
-        strata::core::tls_cuda_set_device(prev_dev);
+        strata::core::tls_cuda_set_device_force(prev_dev);
 #else
         cudaSetDevice(prev_dev);
 #endif

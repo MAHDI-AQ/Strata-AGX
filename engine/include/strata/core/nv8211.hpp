@@ -25,6 +25,7 @@
 // A HIP, SYCL or Metal build (a gfx12 card reports 12.0 too) never takes them.
 #pragma once
 
+#include "strata/core/cuda_capture_guard.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -116,6 +117,7 @@ inline bool nv8211_device(int dev) {
 #else
     static core::PerDeviceFlag<> flag;
     return flag.get(dev, [](int d) {
+        core::ScopedCaptureRelaxed capture_guard;
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         return nv8211_card(false, p.major, p.minor, p.name, p.multiProcessorCount, (double) p.totalGlobalMem, p.integrated != 0);
