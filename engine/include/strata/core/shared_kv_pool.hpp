@@ -127,6 +127,8 @@ struct SharedKvArena {
     PrefixLenCacheEntry prefix_len_cache[kPrefixLenCacheSize]{};
     size_t prefix_len_cache_next = 0;
     uint64_t prefix_cache_epoch = 1;
+    uint64_t prefix_len_cache_hits = 0;
+    uint64_t prefix_len_cache_misses = 0;
     // Batched inline-PTX bulk D2D plane descriptors (allocated once when STRATA_NO_HOT_DEV_SYNC=1).
     uint64_t* dev_plane_bases = nullptr;
     uint32_t* dev_plane_pbytes = nullptr;
@@ -163,6 +165,9 @@ struct SharedKvBinding {
     // split boundary pages are NEVER included in cross-slot shared-prefix indexer dedup.
     int64_t cow_safe_prefix_pages = 0;
     uint64_t pt_epoch = 1;
+    // Bumped ONLY when shared prefix blocks are created, mutated, CoW-split, cloned, truncated, or evicted
+    // (never on exclusive tail-page appends), keeping prefix_len_cache warm under STRATA_SHARED_KV_PREFIX_EPOCH=1.
+    uint64_t prefix_epoch = 1;
 #endif
 
     SharedKvBinding() = default;

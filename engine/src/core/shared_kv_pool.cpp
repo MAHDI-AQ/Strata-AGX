@@ -1139,7 +1139,12 @@ int64_t SharedKvArena::free_pages() {
 void SharedKvArena::note_eviction(int64_t pages_freed) {
     std::lock_guard<std::mutex> lk(mu);
     ++core.evict_ops;
-    if (pages_freed > 0) core.evicted_pages += (uint64_t) pages_freed;
+    if (pages_freed > 0) {
+        core.evicted_pages += (uint64_t) pages_freed;
+#ifdef STRATA_Q4_OPT
+        ++prefix_cache_epoch;
+#endif
+    }
 }
 
 void* SharedKvArena::layer_array_ptr(int64_t local_layer, int array_idx) const {
@@ -1364,12 +1369,30 @@ void shared_kv_release_from(SharedKvBinding& b, int64_t first_logical_page, void
     {
         std::lock_guard<std::mutex> lk(a.mu);
         old_active = b.active_pages;
-        a.core.release_from(b.host_page_table, b.active_pages, first_logical_page);
 #ifdef STRATA_Q4_OPT
         const int64_t lo_safe = first_logical_page < 0 ? 0 : first_logical_page;
+        bool shared_released = (lo_safe < b.cow_safe_prefix_pages);
+        if (!shared_released && lo_safe < old_active) {
+            const int64_t hi_chk = std::min<int64_t>(old_active, b.max_pages);
+            for (int64_t p = lo_safe; p < hi_chk; ++p) {
+                const int32_t phys = b.host_page_table[p];
+                if (phys >= 0 && (size_t) phys < a.core.refcount.size() && a.core.refcount[(size_t) phys] > 1u) {
+                    shared_released = true;
+                    break;
+                }
+            }
+        }
+#endif
+        a.core.release_from(b.host_page_table, b.active_pages, first_logical_page);
+#ifdef STRATA_Q4_OPT
         if (lo_safe < b.cow_safe_prefix_pages) b.cow_safe_prefix_pages = lo_safe;
         ++b.pt_epoch;
-        ++a.prefix_cache_epoch;
+        if (shared_released) {
+            ++b.prefix_epoch;
+            ++a.prefix_cache_epoch;
+        } else if (!shared_kv_prefix_epoch_enabled()) {
+            ++a.prefix_cache_epoch;
+        }
 #endif
     }
     // Clear released dev_page_table entries to -1 so any out-of-range paged read observes unmapped safely.
@@ -1418,9 +1441,13 @@ bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens,
             const int64_t p0 = pos0 / a.page_size;
             const bool clamped = (p0 < b.cow_safe_prefix_pages);
             if (clamped) b.cow_safe_prefix_pages = p0;
-            if (clamped || !res.cow_copies.empty() || res.dirty_hi >= res.dirty_lo || !res.fresh_pages.empty()) {
+            const bool prefix_mutated = clamped || !res.cow_copies.empty() || res.had_shared_split;
+            if (prefix_mutated || res.dirty_hi >= res.dirty_lo || !res.fresh_pages.empty()) {
                 ++b.pt_epoch;
-                if (clamped || !res.cow_copies.empty()) ++a.prefix_cache_epoch;
+                if (prefix_mutated) {
+                    ++b.prefix_epoch;
+                    ++a.prefix_cache_epoch;
+                }
             }
         }
 #endif
@@ -1482,6 +1509,8 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
         if (full_pages > from.cow_safe_prefix_pages) from.cow_safe_prefix_pages = full_pages;
         ++from.pt_epoch;
         ++to.pt_epoch;
+        ++from.prefix_epoch;
+        ++to.prefix_epoch;
         ++a.prefix_cache_epoch;
 #endif
     }
@@ -1518,6 +1547,7 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
 #ifdef STRATA_Q4_OPT
         to.cow_safe_prefix_pages = 0;
         ++to.pt_epoch;
+        ++to.prefix_epoch;
         ++a.prefix_cache_epoch;
 #endif
     }
@@ -1696,6 +1726,7 @@ void shared_kv_fill_prefix_dedup_meta(const std::vector<SessionState*>& slots,
         for (int k = 0; k < g_n; ++k) used[grp[k]] = true;
 
         SharedKvArena& arena = *cands[i].arena;
+        const bool use_prefix_epoch = shared_kv_prefix_epoch_enabled();
         int64_t shared_blocks = 0;
         {
             std::lock_guard<std::mutex> lk(arena.mu);
@@ -1712,7 +1743,7 @@ void shared_kv_fill_prefix_dedup_meta(const std::vector<SessionState*>& slots,
                 const int64_t lim = std::min<int64_t>({rc.bind->cow_safe_prefix_pages, rc.bind->active_pages, rc.b_comm});
                 if (lim < l_cap) l_cap = lim;
                 mix((uint64_t) rc.slot);
-                mix(rc.bind->pt_epoch);
+                mix(use_prefix_epoch ? rc.bind->prefix_epoch : rc.bind->pt_epoch);
                 mix((uint64_t) lim);
             }
             if (l_cap >= min_blocks) {
@@ -1724,7 +1755,10 @@ void shared_kv_fill_prefix_dedup_meta(const std::vector<SessionState*>& slots,
                         break;
                     }
                 }
-                if (!hit) {
+                if (hit) {
+                    ++arena.prefix_len_cache_hits;
+                } else {
+                    ++arena.prefix_len_cache_misses;
                     const int32_t* leader_pt = cands[grp[0]].bind->host_page_table;
                     const size_t rc_sz = arena.core.refcount.size();
                     const uint32_t min_rc = (uint32_t) g_n;
@@ -2174,6 +2208,7 @@ void SharedKvBasePin::release() noexcept {
     if (arena != nullptr && !phys_pages.empty()) {
         std::lock_guard<std::mutex> lk(arena->mu);
         arena->core.unpin_pages(phys_pages);
+        ++arena->prefix_cache_epoch;
     }
     phys_pages.clear();
     arena.reset();
@@ -2279,6 +2314,7 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
 #ifdef STRATA_Q4_OPT
         b.cow_safe_prefix_pages = anchor.prefix_tokens > 0 ? (anchor.prefix_tokens / a.page_size) : 0;
         ++b.pt_epoch;
+        ++b.prefix_epoch;
         ++a.prefix_cache_epoch;
 #endif
     }

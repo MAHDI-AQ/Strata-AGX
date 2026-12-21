@@ -80163,6 +80163,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_SPLIT_HEAD_DIST_TOPK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 829,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "Opt-in (Qwen4 CUDA, default 0): when split-head verify is active on sampled decoding (top_k <= 64, no logit_bias/grammar), runs per-block Top-K reduction locally on each split-head GPU, transfers only partial int2 candidates (31x+ less PCIe than full FP32 materialize_logits), skips wasted in-graph greedy argmax, and merges all <= 64 blocks on dev0 at 0-ULP parity; falls back cleanly to materialize_logits when full logits are required.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_SPLIT_HEAD_GPU0",
    "backends": [
     "cuda-hip"
@@ -90834,6 +90862,34 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in Qwen4 Phase 2 per-stage SharedKvArena with refcounted KV pages and co-paged idx_pooled (2,560 B/page under q4_0 + FP16 idx). Default 0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SHARED_KV_PREFIX_EPOCH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 842,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core/shared_kv_pool",
+   "note": "Opt-in (Qwen4 CUDA, default 0): splits SharedKvBinding::prefix_epoch (bumped only when shared prefix blocks are created, mutated, CoW-split, cloned, truncated, or evicted) from tail-only pt_epoch appends so prefix_len_cache stays warm across tail decode tokens and avoids O(131K * g_n) CPU scans while holding SharedKvArena::mu.",
    "retire_after": "",
    "retired_in": ""
   },

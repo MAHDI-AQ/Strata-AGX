@@ -1127,6 +1127,9 @@ private:
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
     mutable bool split_logits_materialized_ = false;
+#ifdef STRATA_Q4_OPT
+    bool split_head_argmax_skipped_ = false;
+#endif
     void ensure_full_logits(int T, bool sync) const;
     int max_t_ = 0;
     float* ple_key_ = nullptr;   ///< STRATA_PLE_BATCH: the window rows' PLE key / value projections

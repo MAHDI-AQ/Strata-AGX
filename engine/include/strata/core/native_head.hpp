@@ -8,6 +8,10 @@
 
 namespace strata::kernels {
 struct BitplaneHeadHandle;
+#ifdef STRATA_Q4_OPT
+struct SamplerParams;
+struct SamplerSlotRow;
+#endif
 }
 
 namespace strata::core {
@@ -58,8 +62,35 @@ public:
     const void* peer_weights() const { return peer_weights_; }
     bool gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_dev, uint8_t* dst, std::string& err) const;
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
-                          void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
+                          void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0
+#ifdef STRATA_Q4_OPT
+                          , bool skip_argmax = false
+#endif
+                          ) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
+#ifdef STRATA_Q4_OPT
+    /// Distributed greedy argmax across both split-head GPUs without materializing full FP32 logits.
+    void run_split_argmax(const float* head_logits_dev0, int T, void* arg_scratch0, int32_t* out_dev,
+                          void* stream0) const;
+    /// Distributed split-head Top-K (k <= 64) for heterogeneous slot rows (sampled and/or greedy +
+    /// optional penalties). Returns false (clean fallback to materialize_logits) whenever top_k > 64,
+    /// logit_bias != nullptr, nb0 + nb1 > 64, or non-split sampler paths are active.
+    bool sample_split_dist_topk_slots(const float* head_logits_dev0, int T,
+                                      const strata::kernels::SamplerSlotRow* rows_host, int n_rows,
+                                      const int32_t* host_hist, const int32_t* dev0_hist_base, int hist_stride,
+                                      int32_t* out_dev, void* stream0, void* merged_topk_out = nullptr) const;
+    /// Distributed split-head Top-K for uniform-parameter solo verify windows.
+    bool sample_split_dist_topk_uniform(const float* head_logits_dev0, int T,
+                                        const int32_t* dev0_hist, int hist_len,
+                                        const strata::kernels::SamplerParams& p, int32_t* out_dev,
+                                        void* stream0, void* merged_topk_out = nullptr) const;
+    /// Distributed split-head Top-K for speculative rejection / proposal verification.
+    bool sample_split_dist_topk_spec(const float* head_logits_dev0, int T,
+                                     const int32_t* dev0_hist, int hist_len,
+                                     const strata::kernels::SamplerParams& p,
+                                     const int32_t* dtok, const int32_t* qbuf, int n_q, bool augmented,
+                                     int32_t* out_dev, void* stream0) const;
+#endif
 #ifdef STRATA_RTX30_CUDA
     /// Lazily build exact bit-plane LM head after expert residency is known (only if >= min_free_bytes VRAM free).
     bool ensure_bitplane(uint64_t min_free_bytes = 2048ull << 20) const;
@@ -95,6 +126,11 @@ private:
     friend struct NativeHeadSplitTestPeer;
     bool init_host_bounce_split_from_raw(int dev0, int peer_device, const uint8_t* raw, int type, int n_in, int n_out,
                                          uint64_t bytes, bool allow_same_device = false);
+    bool ensure_dist_topk_buffers(int n_rows, int nb0, int nb1, size_t hist_elems) const;
+    bool run_dist_split_part_halves(const float* head_logits_dev0, int T,
+                                    const strata::kernels::SamplerSlotRow* rows_host, int n_rows,
+                                    const int32_t* host_hist, const int32_t* dev0_hist_base, int hist_stride,
+                                    int& nb0_out, int& nb1_out, int& k_stride_out, void* stream0) const;
     bool peer_host_bounce_ = false;
     uint8_t* h_xq_ = nullptr;
     uint8_t* h_meta_buf_ = nullptr;
@@ -102,6 +138,23 @@ private:
     uint8_t* peer_meta_buf_ = nullptr;
     size_t meta_buf_bytes_ = 0;
     float* h_peer_logits_ = nullptr;
+    mutable void* dist_cand0_ = nullptr;
+    mutable void* dist_cand1_ = nullptr;
+    mutable void* dist_peer_cand_ = nullptr;
+    mutable void* h_dist_peer_cand_ = nullptr;
+    mutable size_t dist_cand_rows_cap_ = 0;
+    mutable int dist_nb0_cap_ = 0;
+    mutable int dist_nb1_cap_ = 0;
+    mutable void* dist_rows0_ = nullptr;
+    mutable void* dist_peer_rows_ = nullptr;
+    mutable void* h_dist_rows0_ = nullptr;
+    mutable void* h_dist_peer_rows_ = nullptr;
+    mutable size_t dist_rows_cap_ = 0;
+    mutable int32_t* dist_peer_hist_ = nullptr;
+    mutable int32_t* h_dist_peer_hist_ = nullptr;
+    mutable size_t dist_hist_cap_ = 0;
+    mutable void* ev_dist_host_done_ = nullptr;
+    mutable bool dist_host_busy_ = false;
 #endif
 };
 

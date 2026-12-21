@@ -26,6 +26,9 @@ struct SharedKvPrepareResult {
     int64_t dirty_hi = -1;
     std::vector<SharedKvCowCopy> cow_copies;
     std::vector<int32_t> fresh_pages;  // Newly allocated physical pages needing zero-cleanse before partial use
+#ifdef STRATA_Q4_OPT
+    bool had_shared_split = false;     // True if any written logical page split a shared (refcount > 1) physical page
+#endif
 };
 
 struct SharedKvPageRun {
@@ -199,6 +202,9 @@ struct SharedKvPageCore {
             if (used_pages > peak_used_pages) peak_used_pages = used_pages;
             ++alloc_ops;
             if (old_phys >= 0) {
+#ifdef STRATA_Q4_OPT
+                res.had_shared_split = true;
+#endif
                 const bool partial_head = (p == p0) && ((pos0 % page_size) != 0);
                 const bool partial_tail = (p == p1) && (((pos0 + n_tokens) % page_size) != 0);
                 if (partial_head || partial_tail) {

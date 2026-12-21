@@ -3,6 +3,7 @@
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/co_read.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #endif
 
@@ -247,6 +248,34 @@ void run_agx_tests() {
         const uint64_t freed2 = idx.evict_to_budget(0);
         REQUIRE(freed2 == entry_4m);
         REQUIRE(idx.size() == 0 && idx.total_bytes() == 0);
+    }
+
+    // 6. Breakthrough #7b: SharedKvPrepareResult::had_shared_split distinguishes exclusive tail appends
+    //    from full-page aligned shared splits (for STRATA_SHARED_KV_PREFIX_EPOCH=1).
+    {
+        SharedKvPageCore core;
+        core.init(64, 4);
+        std::vector<int32_t> pt0(64, -1), pt1(64, -1);
+        int64_t act0 = 0, act1 = 0, n_sh = 0;
+        REQUIRE(core.prepare_write(pt0.data(), 64, act0, 0, 32, err).ok);
+        REQUIRE(core.share_prefix(pt0.data(), 64, pt1.data(), 64, act1, 32, n_sh, err));
+
+        // 100 exclusive tail-token appends past shared prefix: had_shared_split must stay false.
+        int64_t pos = 32;
+        for (int s = 0; s < 100; ++s) {
+            auto rt = core.prepare_write(pt1.data(), 64, act1, pos++, 1, err);
+            REQUIRE(rt.ok && !rt.had_shared_split && rt.cow_copies.empty());
+        }
+        // Full page-aligned overwrite of shared page 0: cow_copies is empty, had_shared_split MUST be true!
+        auto r_aligned = core.prepare_write(pt1.data(), 64, act1, 0, 4, err);
+        REQUIRE(r_aligned.ok && r_aligned.cow_copies.empty() && r_aligned.had_shared_split);
+        // Partial CoW split on shared page 1: both cow_copies and had_shared_split MUST be true!
+        auto r_partial = core.prepare_write(pt1.data(), 64, act1, 5, 1, err);
+        REQUIRE(r_partial.ok && r_partial.cow_copies.size() == 1 && r_partial.had_shared_split);
+
+        core.release_from(pt0.data(), act0, 0);
+        core.release_from(pt1.data(), act1, 0);
+        REQUIRE(core.used_pages == 0);
     }
 #endif
 

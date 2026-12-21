@@ -832,6 +832,34 @@ inline bool qwen4_mtp_quad_opt_enabled() {
     return q4_opt_enabled() && on;
 #endif
 }
+
+/// Opt-in (STRATA_QWEN4_SPLIT_HEAD_DIST_TOPK=1, default 0): when split-head verify is active on
+/// sampled decoding, run per-block Top-K (k <= 64) reduction locally on each split-head GPU,
+/// transfer only partial int2 candidates (31x+ less PCIe than full FP32 materialize_logits), skip
+/// wasted in-graph greedy argmax, and merge all <= 64 blocks on dev0 at 0-ULP parity. Cleanly falls
+/// back to full materialize_logits whenever top_k > 64, logit_bias/grammar, logprobs, or non-split
+/// sampler paths require full logits.
+inline bool qwen4_split_head_dist_topk_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_SPLIT_HEAD_DIST_TOPK");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_SHARED_KV_PREFIX_EPOCH=1, default 0): split SharedKvBinding::prefix_epoch
+/// (bumped only when shared prefix blocks are created, mutated, CoW-split, cloned, truncated, or
+/// evicted) from tail-only pt_epoch appends so prefix_len_cache stays warm across decode tail
+/// tokens and avoids O(131K * g_n) CPU scans while holding SharedKvArena::mu.
+inline bool shared_kv_prefix_epoch_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_SHARED_KV_PREFIX_EPOCH");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
 #endif
 
 }  // namespace strata::core

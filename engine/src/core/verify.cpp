@@ -5970,8 +5970,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                  ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                                  : nullptr;
                     if (head_->is_split() && T <= head_->max_split_t()) {
+#ifdef STRATA_Q4_OPT
+                        const bool skip_argmax = strata::core::qwen4_split_head_dist_topk_enabled();
+                        if (skip_argmax) split_head_argmax_skipped_ = true;
+                        head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
+                                                nf_dst, cs, skip_argmax);
+#else
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
+#endif
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
                         rec_bitplane = true;
@@ -5995,7 +6002,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
 #ifdef STRATA_Q4_OPT
                 if (split_host_single) {
-                    head_->run_verify_split(xq_, xil_, head_logits_, 0, T, g_mmvq_il(), arg_scratch_, m_out_, nf_dst, cs);
+                    const bool skip_argmax = strata::core::qwen4_split_head_dist_topk_enabled();
+                    if (skip_argmax) split_head_argmax_skipped_ = true;
+                    head_->run_verify_split(xq_, xil_, head_logits_, 0, T, g_mmvq_il(), arg_scratch_, m_out_, nf_dst, cs,
+                                            skip_argmax);
                 } else
 #endif
                 if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
@@ -7610,14 +7620,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // record_window forces zero_dram=false so host sample_tokens always runs when sampling/penalties are active.
     const bool spec_gumbel_fused = false;
 
+    bool sampled_host = false;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         if (!spec_gumbel_fused) {
-            ensure_full_logits(T, false);
-            ensure_head_logits(T, false);
             SamplerParams sp = sampling_;
             sp.counter = (uint64_t) pos0;
             // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
             bool judged = false;
+            bool dist_done = false;
+#ifdef STRATA_Q4_OPT
+            const bool dist_topk_on = strata::core::qwen4_split_head_dist_topk_enabled() &&
+                                      !split_logits_materialized_ &&
+                                      head_ != nullptr && head_->loaded() && head_->is_split() &&
+                                      T > 0 && T <= head_->max_split_t();
+#endif
             if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
                 if (d_spec_ == nullptr &&
                     cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
@@ -7631,12 +7647,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     if ((T == 1 || cudaMemcpyAsync(d_spec_, tokens + 1, (size_t) (T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) ==
                             cudaSuccess) &&
                         (nq == 0 || cudaMemcpyAsync(d_q, spec_q_, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
-                                                   cudaMemcpyHostToDevice, cs_) == cudaSuccess))
-                        judged = measure
-                            ? sample_tokens_proposal(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
-                                                     d_spec_, d_q, nq, m_out_, cs_)
-                            : sample_tokens_spec(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
-                                                 d_spec_, d_q, nq, m_out_, cs_);
+                                                   cudaMemcpyHostToDevice, cs_) == cudaSuccess)) {
+#ifdef STRATA_Q4_OPT
+                        if (dist_topk_on) {
+                            judged = head_->sample_split_dist_topk_spec(head_logits_, T, hist_d_, hist_len_, sp,
+                                                                        d_spec_, d_q, nq, measure, m_out_, cs_);
+                            dist_done = judged;
+                        }
+#endif
+                        if (!judged) {
+                            ensure_full_logits(T, false);
+                            ensure_head_logits(T, false);
+                            judged = measure
+                                ? sample_tokens_proposal(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
+                                                         d_spec_, d_q, nq, m_out_, cs_)
+                                : sample_tokens_spec(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
+                                                     d_spec_, d_q, nq, m_out_, cs_);
+                        }
+                    }
                 }
             }
             spec_q_ = nullptr;
@@ -7646,20 +7674,45 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 err = "verify: proposal sampler unavailable or allocation/copy/launch failed";
                 return false;
             }
-            if (judged) ++spec_windows;
-            else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            if (judged) {
+                ++spec_windows;
+            } else {
+#ifdef STRATA_Q4_OPT
+                if (dist_topk_on) {
+                    dist_done = head_->sample_split_dist_topk_uniform(head_logits_, T, hist_d_, hist_len_, sp,
+                                                                      m_out_, cs_);
+                }
+#endif
+                if (!dist_done) {
+                    ensure_full_logits(T, false);
+                    ensure_head_logits(T, false);
+                    sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+                }
+            }
             if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
                 err = "verify: the head sampling failed";
                 return false;
             }
+            sampled_host = true;
         } else {
             // STRATA_SPEC_GUMBEL=1 / STRATA_ZERO_DRAM_SAMPLER=1:
             // Zero-DRAM Gumbel sampler already populated target_out_tokens (m_out_) directly in registers.
             // Bypasses sampler_split_part_kernel and sampler_split_merge_kernel.
             spec_q_ = nullptr;
             spec_nq_ = 0;
+            sampled_host = true;
         }
     }
+#ifdef STRATA_Q4_OPT
+    if (!sampled_host && split_head_argmax_skipped_ && !use_no_head_graph() && !split_logits_materialized_ &&
+        head_ != nullptr && head_->loaded() && head_->is_split() && T > 0 && T <= head_->max_split_t()) {
+        head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "verify: the split-head argmax failed";
+            return false;
+        }
+    }
+#endif
     if (measure) {
         for (int t = 0; t < T; ++t)
             if (((volatile int32_t*) h_out_)[t] == strata::core::proposal::kProposalSamplerErrorToken) {
@@ -11536,10 +11589,30 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
     std::vector<SamplerSlotRow> draws;
     draws.reserve(S);
     int max_hlen = 0;
+#ifdef STRATA_Q4_OPT
+    const bool need_plain_greedy = split_head_argmax_skipped_ && !split_logits_materialized_ &&
+                                   head_ != nullptr && head_->loaded() && head_->is_split() &&
+                                   S > 0 && S <= head_->max_split_t();
+    bool any_non_plain = false;
+#endif
     for (int t = 0; t < S; ++t) {
         auto sp = slot_sp_[(size_t) last_rows_[t]];
         const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) {
+#ifdef STRATA_Q4_OPT
+            if (need_plain_greedy) {
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                sp.penalty_last_n = 0;
+                SamplerSlotRow row{}; row.params = sp; row.logits_row = t; row.out_idx = t;
+                draws.push_back(row);
+            }
+#endif
+            continue;
+        }
+#ifdef STRATA_Q4_OPT
+        any_non_plain = true;
+#endif
         sp.counter = (uint64_t) last_pos_b_[t];
         if (!pen) sp.penalty_last_n = 0;
         else max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
@@ -11547,6 +11620,13 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
         draws.push_back(row);
     }
     if (draws.empty()) return true;
+#ifdef STRATA_Q4_OPT
+    if (need_plain_greedy && !any_non_plain) {
+        head_->run_split_argmax(head_logits_, S, arg_scratch_, m_out_, cs_);
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the split-head argmax failed"; return false; }
+        return true;
+    }
+#endif
     std::vector<int32_t> hrows;
     if (max_hlen > 0) {
         std::vector<const int32_t*> tails(slots_.size(), nullptr);
@@ -11572,6 +11652,18 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
             row.history = slot_hist_d_ + (size_t) row.logits_row * max_hlen; row.history_len = max_hlen;
         }
     }
+#ifdef STRATA_Q4_OPT
+    if (strata::core::qwen4_split_head_dist_topk_enabled() && !split_logits_materialized_ &&
+        head_ != nullptr && head_->loaded() && head_->is_split() && S > 0 && S <= head_->max_split_t()) {
+        if (head_->sample_split_dist_topk_slots(head_logits_, S, draws.data(), (int) draws.size(),
+                                                max_hlen > 0 ? hrows.data() : nullptr,
+                                                max_hlen > 0 ? slot_hist_d_ : nullptr,
+                                                max_hlen, m_out_, cs_)) {
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+            return true;
+        }
+    }
+#endif
     ensure_full_logits(S, false);
     ensure_head_logits(S, false);
     std::vector<SamplerSlotRow> sampled;
@@ -12639,17 +12731,38 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     // record_window forces zero_dram=false so host sample_tokens always runs when sampling/penalties are active.
     const bool spec_gumbel_fused = false;
 
+    bool sampled_host = false;
     if (head_sampling_ && !spec_gumbel_fused && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
-        ensure_full_logits(T, false);
-        ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
-        sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        bool dist_done = false;
+#ifdef STRATA_Q4_OPT
+        if (strata::core::qwen4_split_head_dist_topk_enabled() && !split_logits_materialized_ &&
+            head_ != nullptr && head_->loaded() && head_->is_split() && T > 0 && T <= head_->max_split_t()) {
+            dist_done = head_->sample_split_dist_topk_uniform(head_logits_, T, hist_d_, hist_len_, sp, m_out_, cs_);
+        }
+#endif
+        if (!dist_done) {
+            ensure_full_logits(T, false);
+            ensure_head_logits(T, false);
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = "verify: the head sampling failed";
             return false;
         }
+        sampled_host = true;
     }
+#ifdef STRATA_Q4_OPT
+    if (!sampled_host && split_head_argmax_skipped_ && !use_no_head_graph() && !split_logits_materialized_ &&
+        head_ != nullptr && head_->loaded() && head_->is_split() && T > 0 && T <= head_->max_split_t()) {
+        head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "verify: the split-head argmax failed";
+            return false;
+        }
+    }
+#endif
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);

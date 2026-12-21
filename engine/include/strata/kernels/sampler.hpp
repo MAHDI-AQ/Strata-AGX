@@ -59,6 +59,45 @@ struct SamplerSlotRow {
 };
 bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream);
 
+#ifdef STRATA_Q4_OPT
+constexpr int kDistSplitBlockSpan = 4096;
+constexpr int kDistSplitMaxBlocks = 64;
+constexpr int kDistSplitMaxK = 64;
+constexpr int kDistSplitMaxRows = 64;
+
+/// True iff distributed split-head top-k can serve `rows[0..n_rows)` bit-identically without
+/// materializing full logits (split sampler active, nb0 + nb1 <= 64, no logit_bias/grammar,
+/// every sampled row has top_k <= 64, valid history when penalty_last_n > 0, not capturing).
+bool sample_dist_split_supported(int split_rows0, int split_rows1, const SamplerSlotRow* rows, int n_rows,
+                                 int& nb0_out, int& nb1_out, int& k_stride_out, void* stream);
+
+/// Stage 1 (per-GPU local top-k): compute per-block top-k candidates over half vocabulary
+/// [vocab_offset, vocab_offset + half_rows) into `cand_half` ([n_rows, nb_half, k_stride] int2).
+/// `logits_half` has row stride `half_rows`; `rows_dev` resides on the current device.
+bool sample_dist_split_part_slots(const float* logits_half, int half_rows, int vocab_offset, int full_n_vocab,
+                                  const SamplerSlotRow* rows_dev, int n_rows, int k_stride, int nb_half,
+                                  void* cand_half, void* stream);
+
+/// Stage 2 (merge GPU): merge `cand0` ([n_rows, nb0, k_stride]) + `cand1` ([n_rows, nb1, k_stride])
+/// (nb0 + nb1 <= 64) into `out[row.out_idx]`. Optional `merged_topk_out` ([n_rows, k_stride] int2)
+/// receives the merged sorted top-k (id, float_bits) candidates for parity verification.
+bool sample_dist_split_merge_slots(const void* cand0, int nb0, const void* cand1, int nb1, int k_stride,
+                                   int full_n_vocab, const SamplerSlotRow* rows_dev, int n_rows, int* out,
+                                   void* stream, void* merged_topk_out = nullptr);
+
+/// Stage 2 (merge GPU, speculative verification): merge `cand0` + `cand1` for uniform-params
+/// `n_tokens` rows under rejection sampling (`augmented == false`: spec, `augmented == true`: proposal).
+bool sample_dist_split_merge_spec(const void* cand0, int nb0, const void* cand1, int nb1, int k_stride,
+                                  int full_n_vocab, const SamplerParams& p, int n_tokens,
+                                  const int32_t* dtok, const int32_t* qbuf, int n_q, bool augmented,
+                                  int* out, void* stream);
+
+/// Parity test helper: extracts merged top-k (id, float_bits) candidates and sampled tokens from
+/// full contiguous [n_rows x full_n_vocab] logits on a single GPU.
+bool sample_full_topk_slots_for_test(const float* logits_full, int full_n_vocab, const SamplerSlotRow* rows_host,
+                                     int n_rows, int k_stride, int* out, void* merged_topk_out, void* stream);
+#endif
+
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
 // sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
 // cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.
