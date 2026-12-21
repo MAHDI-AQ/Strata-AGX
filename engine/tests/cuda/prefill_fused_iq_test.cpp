@@ -1739,8 +1739,43 @@ void iq3_i8tc_part(bool do_timing, const char* only, cudaStream_t s) {
                     const std::vector<float> got_wide = run_iq3_wide(false);
                     const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows);
 
-                    // Down alone against ggml dequantized weights must match exact int8->FP32 dot (< 1e-5 rel L2).
-                    check_down(pr, geo, fb, host_blobs, ids, slot, got_wide);
+                    // Down alone against ggml dequantized weights must match exact planar Q8_64 int8->FP32 dot (< 1e-5 rel L2).
+                    {
+                        const size_t q_bytes = (size_t) rows * (size_t) FF;
+                        const size_t sc_cnt = (size_t) rows * (size_t) (FF / 64);
+                        std::vector<uint8_t> h_buf(q_bytes + sc_cnt * sizeof(float));
+                        ck(cudaMemcpy(h_buf.data(), fb.ha.p, h_buf.size(), cudaMemcpyDeviceToHost), "iq3_i8tc download H");
+                        const int8_t* hq = reinterpret_cast<const int8_t*>(h_buf.data());
+                        const float* hsc = reinterpret_cast<const float*>(h_buf.data() + q_bytes);
+                        std::vector<float> x_dec((size_t) FF), weight((size_t) FF);
+                        double err2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0, max_abs = 0.0;
+                        for (size_t i = 0; i < slot.size(); i += 127) {
+                            const size_t row = (size_t) slot[i];
+                            for (int k = 0; k < FF; ++k) {
+                                x_dec[(size_t) k] = (float) hq[row * (size_t) FF + (size_t) k] *
+                                                    hsc[row * (size_t) (FF / 64) + (size_t) (k / 64)];
+                            }
+                            for (int o = 0; o < N; ++o) {
+                                ggml_get_type_traits(pr.d)->to_float(
+                                    host_blobs[(size_t) ids[i]].data() + geo.down_off + (size_t) o * geo.d_row,
+                                    weight.data(), FF);
+                                double ref_v = 0.0;
+                                for (int k = 0; k < FF; ++k) ref_v += (double) x_dec[(size_t) k] * (double) weight[(size_t) k];
+                                const double got_v = (double) got_wide[row * (size_t) N + (size_t) o];
+                                const double delta = got_v - ref_v;
+                                err2 += delta * delta;
+                                ref2 += ref_v * ref_v;
+                                got2 += got_v * got_v;
+                                dot += ref_v * got_v;
+                                max_abs = std::max(max_abs, std::fabs(delta));
+                            }
+                        }
+                        const double rel = std::sqrt(err2 / ref2), cosine = dot / std::sqrt(ref2 * got2);
+                        std::printf("  down alone (planar Q8_64): max abs %.8g  rel L2 %.8g  cosine %.12f\n", max_abs, rel, cosine);
+                        if (!(rel < 1e-5 && cosine > 0.999999)) {
+                            throw std::runtime_error(std::string(pr.name) + ": IQ3_I8TC planar Q8_64 down differs from ggml reference");
+                        }
+                    }
 
                     // Full GU+SwiGLU+Down against independent CPU FP64/FP32 ggml reference.
                     const std::vector<float> ref = cpu_fp32_ref(pr, geo, host_blobs, x_fp16_ref, ids, slot, E, rows);
