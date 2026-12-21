@@ -3943,8 +3943,8 @@ native_kscalar_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const 
 // - Both formats are exact signed int8 (min == 0, 32-elem sub-block scales -> zero s16 offset terms, zero E4M3 drift).
 // - Full-rate 660.6 TOPS INT8 on Ada sm_89 (2x vs 330 TF E4M3) and 284 TOPS INT8 on Ampere sm_86 (4x vs 71 TF HMMA.F32).
 // - Planar per-64 Q8_64 activations (68 B/64-elem <= 80 B act_bytes(), 64B-aligned cp.async.cg + 4B cp.async.ca scales),
-//   pipelined 1-stage-ahead LDG.U16 pc[] weight preloading (0 global load stalls in decode), branchless 0x00204081u
-//   two's-complement sign decode, fused H=0+H=1 dx-factored FP32 accumulation (hoisted on1/on2/on3, float2 LDS.64 scales),
+//   split H0/H1 pipelined LDG.U16 pc[5|6] weight preloading (0 global load stalls in decode), branchless 0x00204081u
+//   two's-complement sign decode, low-register mma_half<0|1> (12 LDSM.X4/stage, hoisted on1/on2/on3, float2 dx LDS.64),
 //   and bank-conflict-free ep_h[128][68] + LDS.128 + coalesced STG.32 GU epilogue.
 // - SMEM = 38,928 B (IQ3_XXS) / 39,952 B (IQ3_S) <= 48 KiB -> 2 resident CTAs/SM and 0 spills on BOTH sm_86 and sm_89.
 __host__ __device__ constexpr size_t q4_q8_64_planar_bytes(int64_t rows, int64_t cols) {
@@ -3982,22 +3982,28 @@ __device__ __forceinline__ void q4_signed8_parity(uint32_t gx, uint32_t gy, uint
     q4_signed8_fast(gx, gy, v, qx, qy);
 }
 template <int WT, int NP_IQ>
-__device__ __forceinline__ void q4_iq3_i8_issue(const uint8_t* __restrict__ bp, int ib, uint32_t (&pc)[NP_IQ]) {
-    static_assert(WT == T_IQ3_XXS || WT == T_IQ3_S, "q4_iq3_i8_issue supports T_IQ3_XXS and T_IQ3_S only");
+__device__ __forceinline__ void q4_iq3_i8_issue_h0(const uint8_t* __restrict__ bp, int ib, uint32_t (&pc)[NP_IQ]) {
+    static_assert(WT == T_IQ3_XXS || WT == T_IQ3_S, "q4_iq3_i8_issue_h0 supports T_IQ3_XXS and T_IQ3_S only");
     pc[0] = *(const uint16_t*) (bp + 2 + 8 * ib);
     pc[1] = *(const uint16_t*) (bp + 4 + 8 * ib);
-    pc[2] = *(const uint16_t*) (bp + 6 + 8 * ib);
-    pc[3] = *(const uint16_t*) (bp + 8 + 8 * ib);
     if constexpr (WT == T_IQ3_XXS) {
-        pc[4] = *(const uint16_t*) (bp + 66 + 4 * ib);
-        pc[5] = *(const uint16_t*) (bp + 68 + 4 * ib);
-        pc[6] = *(const uint16_t*) (bp);
+        pc[2] = *(const uint16_t*) (bp + 66 + 4 * ib);
+        pc[3] = *(const uint16_t*) (bp + 68 + 4 * ib);
+        pc[4] = *(const uint16_t*) (bp);
     } else {  // T_IQ3_S
-        pc[4] = *(const uint16_t*) (bp + 74 + 4 * ib);
-        pc[5] = *(const uint16_t*) (bp + 76 + 4 * ib);
-        pc[6] = *(const uint16_t*) (bp);
-        pc[7] = (uint32_t) bp[66 + ib];
-        pc[8] = (uint32_t) bp[106 + (ib >> 1)];
+        pc[2] = *(const uint16_t*) (bp + 74 + 4 * ib);
+        pc[3] = (uint32_t) bp[66 + ib];
+        pc[4] = *(const uint16_t*) (bp);
+        pc[5] = (uint32_t) bp[106 + (ib >> 1)];
+    }
+}
+template <int WT, int NP_IQ>
+__device__ __forceinline__ void q4_iq3_i8_issue_h1(const uint8_t* __restrict__ bp, int ib, uint32_t (&pc)[NP_IQ]) {
+    // Reuses pc[2..3] (aux for IQ3_XXS) or pc[3] (qh for IQ3_S) already loaded by issue_h0!
+    pc[0] = *(const uint16_t*) (bp + 6 + 8 * ib);
+    pc[1] = *(const uint16_t*) (bp + 8 + 8 * ib);
+    if constexpr (WT == T_IQ3_S) {
+        pc[2] = *(const uint16_t*) (bp + 76 + 4 * ib);
     }
 }
 template <int WT, int NP_IQ>
@@ -4010,21 +4016,21 @@ __device__ __forceinline__ void q4_iq3_i8_put_h0(const uint32_t (&pc)[NP_IQ], in
     const uint32_t ww = pc[0] | (pc[1] << 16);
     uint32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
     if constexpr (WT == T_IQ3_XXS) {
-        const uint32_t aux0 = pc[4];
+        const uint32_t aux0 = pc[2];
         q4_signed8_parity(g[ww & 255u], g[(ww >> 8) & 255u], aux0, q0, q1);
         q4_signed8_parity(g[(ww >> 16) & 255u], g[ww >> 24], aux0 >> 7, q2, q3);
-        ws_buf[ur * 2 + uj] = half_at(pc[6]) * fmaf((float) (pc[5] >> 12), 0.5f, 0.25f);
+        ws_buf[ur * 2 + uj] = half_at(pc[4]) * fmaf((float) (pc[3] >> 12), 0.5f, 0.25f);
     } else {  // T_IQ3_S
-        const uint32_t qh = pc[7];
-        const uint32_t sg2 = pc[4];
+        const uint32_t qh = pc[3];
+        const uint32_t sg2 = pc[2];
         const uint32_t i0 = (ww & 255u) | ((qh << 8) & 256u);
         const uint32_t i1 = ((ww >> 8) & 255u) | ((qh << 7) & 256u);
         const uint32_t i2 = ((ww >> 16) & 255u) | ((qh << 6) & 256u);
         const uint32_t i3 = (ww >> 24) | ((qh << 5) & 256u);
         q4_signed8_fast(g[i0], g[i1], sg2, q0, q1);
         q4_signed8_fast(g[i2], g[i3], sg2 >> 8, q2, q3);
-        const uint32_t sc4 = (pc[8] >> (4 * uj)) & 15u;
-        ws_buf[ur * 2 + uj] = half_at(pc[6]) * fmaf((float) sc4, 2.0f, 1.0f);
+        const uint32_t sc4 = (pc[5] >> (4 * uj)) & 15u;
+        ws_buf[ur * 2 + uj] = half_at(pc[4]) * fmaf((float) sc4, 2.0f, 1.0f);
     }
     *reinterpret_cast<uint4*>(wt_buf + wt_off0) = make_uint4(q0, q1, q2, q3);
 }
@@ -4034,15 +4040,15 @@ __device__ __forceinline__ void q4_iq3_i8_put_h1(const uint32_t (&pc)[NP_IQ],
                                                  uint8_t* __restrict__ wt_buf,
                                                  int wt_off0) {
     const uint32_t* g = reinterpret_cast<const uint32_t*>(sgrid);
-    const uint32_t ww = pc[2] | (pc[3] << 16);
+    const uint32_t ww = pc[0] | (pc[1] << 16);
     uint32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
     if constexpr (WT == T_IQ3_XXS) {
-        const uint32_t aux_hi = (pc[4] >> 14) | (pc[5] << 2);
+        const uint32_t aux_hi = (pc[2] >> 14) | (pc[3] << 2);
         q4_signed8_parity(g[ww & 255u], g[(ww >> 8) & 255u], aux_hi, q0, q1);
         q4_signed8_parity(g[(ww >> 16) & 255u], g[ww >> 24], aux_hi >> 7, q2, q3);
     } else {  // T_IQ3_S
-        const uint32_t qh = pc[7];
-        const uint32_t sg2 = pc[5];
+        const uint32_t qh = pc[3];
+        const uint32_t sg2 = pc[2];
         const uint32_t i0 = (ww & 255u) | ((qh << 4) & 256u);
         const uint32_t i1 = ((ww >> 8) & 255u) | ((qh << 3) & 256u);
         const uint32_t i2 = ((ww >> 16) & 255u) | ((qh << 2) & 256u);
@@ -4118,7 +4124,7 @@ native_iq3_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const Tabl
     constexpr int NS = KD / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;
     constexpr int BS = block_bytes(WT);
-    constexpr int NP_IQ = (WT == T_IQ3_XXS) ? 7 : 9;
+    constexpr int NP_IQ = (WT == T_IQ3_XXS) ? 5 : 6;
     constexpr int WT_BYTES = WR * WLD_E8;      //  8,192 B (2x = 16 KiB)
     constexpr int ACT_HALF = 64 * AB_E8;       //  4,096 B
     constexpr int ACT_STAGE = 2 * ACT_HALF;    //  8,192 B (2x = 16 KiB)
@@ -4281,10 +4287,11 @@ native_iq3_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const Tabl
         uint32_t pc[NP_IQ];
         load_act(0);
         cp_commit();
-        q4_iq3_i8_issue<WT>(unit(0), sub(0), pc);
+        q4_iq3_i8_issue_h0<WT>(unit(0), sub(0), pc);
         q4_iq3_i8_put_h0<WT>(pc, ur, uj, sgrid_base, wt_base, ws_base, wt_off0_fn());
+        q4_iq3_i8_issue_h1<WT>(unit(0), sub(0), pc);
         q4_iq3_i8_put_h1<WT>(pc, sgrid_base, wt_base, wt_off0_fn());
-        if (1 < NS) q4_iq3_i8_issue<WT>(unit(1), sub(1), pc);
+        if (1 < NS) q4_iq3_i8_issue_h0<WT>(unit(1), sub(1), pc);
 
         float acc[4][4][4];
 #pragma unroll
@@ -4307,172 +4314,98 @@ native_iq3_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const Tabl
             }
             const int cur_buf = s & 1;
             const int nxt_buf = cur_buf ^ 1;
-            const uint8_t* W0 = wt_base + cur_buf * WT_BYTES + a_off0;
-            const uint8_t* W1 = wt_base + cur_buf * WT_BYTES + (a_off0 ^ 32);
-            const float2* Sbuf2 = reinterpret_cast<const float2*>(ws_base + cur_buf * WS_FLOATS);
+            const float* Sbuf = ws_base + cur_buf * WS_FLOATS;
             const uint8_t* Abuf0 = aq_base + cur_buf * ACT_STAGE;
             const float2* Mbuf2 = reinterpret_cast<const float2*>(am_base + cur_buf * AM_STAGE);
 
-            // Pass 1: lo rows [0..63] (n_slot = 0, 1) with fused H=0+H=1 dx-factored accumulation.
-            if (on0) {
-                const float2 dx0 = Mbuf2[(nb0 >> 1) + tig];
-                uint32_t b0[4], b1[4];
-                ldsm4(b0, Abuf0 + b_off0);
-                ldsm4(b1, Abuf0 + (b_off0 ^ 32));
-                if (on1) {
-                    const float2 dx1 = Mbuf2[((nb0 + 8) >> 1) + tig];
+            auto mma_half = [&](auto tag_h) {
+                constexpr int H = decltype(tag_h)::value;
+                if (!on0) return;
+                const uint8_t* W = wt_base + cur_buf * WT_BYTES + (H == 0 ? a_off0 : (a_off0 ^ 32));
+                const int b_off_h = (H == 0) ? b_off0 : (b_off0 ^ 32);
+                uint32_t bq0[4];
+                ldsm4(bq0, Abuf0 + b_off_h);
+                auto emit_tile = [&](int i, int n_slot, float dwa, float dwb, const float2* Mptr, int m_idx,
+                                     const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+                    const float2 dx = Mptr[m_idx];
+                    int d[4];
+                    mma32(d, a, b0, b1);
+                    const float s0 = dwa * dx.x;
+                    const float s1 = dwa * dx.y;
+                    const float s2 = dwb * dx.x;
+                    const float s3 = dwb * dx.y;
+                    acc[i][n_slot][0] = fmaf(s0, dotf(d[0]), acc[i][n_slot][0]);
+                    acc[i][n_slot][1] = fmaf(s1, dotf(d[1]), acc[i][n_slot][1]);
+                    acc[i][n_slot][2] = fmaf(s2, dotf(d[2]), acc[i][n_slot][2]);
+                    acc[i][n_slot][3] = fmaf(s3, dotf(d[3]), acc[i][n_slot][3]);
+                };
+                const int m0 = (nb0 >> 1) + tig;
+                const int m1 = ((nb0 + 8) >> 1) + tig;
+                if (on2) {
+                    uint32_t bq1[4];
+                    ldsm4(bq1, Abuf0 + ACT_HALF + b_off_h);
+                    const float2* Mbuf2_hi = Mbuf2 + (AM_HALF >> 1);
+                    if (on3) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int ra = 64 * wf + 16 * i + g;
+                            const float dwa = Sbuf[ra * 2 + H];
+                            const float dwb = Sbuf[(ra + 8) * 2 + H];
+                            uint32_t a[4];
+                            ldsm4(a, W + 16 * i * WLD_E8);
+                            emit_tile(i, 0, dwa, dwb, Mbuf2, m0, a, bq0[0], bq0[1]);
+                            emit_tile(i, 1, dwa, dwb, Mbuf2, m1, a, bq0[2], bq0[3]);
+                            emit_tile(i, 2, dwa, dwb, Mbuf2_hi, m0, a, bq1[0], bq1[1]);
+                            emit_tile(i, 3, dwa, dwb, Mbuf2_hi, m1, a, bq1[2], bq1[3]);
+                        }
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int ra = 64 * wf + 16 * i + g;
+                            const float dwa = Sbuf[ra * 2 + H];
+                            const float dwb = Sbuf[(ra + 8) * 2 + H];
+                            uint32_t a[4];
+                            ldsm4(a, W + 16 * i * WLD_E8);
+                            emit_tile(i, 0, dwa, dwb, Mbuf2, m0, a, bq0[0], bq0[1]);
+                            emit_tile(i, 1, dwa, dwb, Mbuf2, m1, a, bq0[2], bq0[3]);
+                            emit_tile(i, 2, dwa, dwb, Mbuf2_hi, m0, a, bq1[0], bq1[1]);
+                        }
+                    }
+                } else if (on1) {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const int ra = 64 * wf + 16 * i + g;
-                        const float2 dwa = Sbuf2[ra];
-                        const float2 dwb = Sbuf2[ra + 8];
+                        const float dwa = Sbuf[ra * 2 + H];
+                        const float dwb = Sbuf[(ra + 8) * 2 + H];
                         uint32_t a[4];
-                        int d[4];
-                        ldsm4(a, W0 + 16 * i * WLD_E8);
-                        mma32(d, a, b0[0], b0[1]);
-                        float t00 = dwa.x * dotf(d[0]);
-                        float t01 = dwa.x * dotf(d[1]);
-                        float t02 = dwb.x * dotf(d[2]);
-                        float t03 = dwb.x * dotf(d[3]);
-                        mma32(d, a, b0[2], b0[3]);
-                        float t10 = dwa.x * dotf(d[0]);
-                        float t11 = dwa.x * dotf(d[1]);
-                        float t12 = dwb.x * dotf(d[2]);
-                        float t13 = dwb.x * dotf(d[3]);
-                        ldsm4(a, W1 + 16 * i * WLD_E8);
-                        mma32(d, a, b1[0], b1[1]);
-                        t00 = fmaf(dwa.y, dotf(d[0]), t00);
-                        t01 = fmaf(dwa.y, dotf(d[1]), t01);
-                        t02 = fmaf(dwb.y, dotf(d[2]), t02);
-                        t03 = fmaf(dwb.y, dotf(d[3]), t03);
-                        acc[i][0][0] = fmaf(dx0.x, t00, acc[i][0][0]);
-                        acc[i][0][1] = fmaf(dx0.y, t01, acc[i][0][1]);
-                        acc[i][0][2] = fmaf(dx0.x, t02, acc[i][0][2]);
-                        acc[i][0][3] = fmaf(dx0.y, t03, acc[i][0][3]);
-                        mma32(d, a, b1[2], b1[3]);
-                        t10 = fmaf(dwa.y, dotf(d[0]), t10);
-                        t11 = fmaf(dwa.y, dotf(d[1]), t11);
-                        t12 = fmaf(dwb.y, dotf(d[2]), t12);
-                        t13 = fmaf(dwb.y, dotf(d[3]), t13);
-                        acc[i][1][0] = fmaf(dx1.x, t10, acc[i][1][0]);
-                        acc[i][1][1] = fmaf(dx1.y, t11, acc[i][1][1]);
-                        acc[i][1][2] = fmaf(dx1.x, t12, acc[i][1][2]);
-                        acc[i][1][3] = fmaf(dx1.y, t13, acc[i][1][3]);
+                        ldsm4(a, W + 16 * i * WLD_E8);
+                        emit_tile(i, 0, dwa, dwb, Mbuf2, m0, a, bq0[0], bq0[1]);
+                        emit_tile(i, 1, dwa, dwb, Mbuf2, m1, a, bq0[2], bq0[3]);
                     }
                 } else {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const int ra = 64 * wf + 16 * i + g;
-                        const float2 dwa = Sbuf2[ra];
-                        const float2 dwb = Sbuf2[ra + 8];
+                        const float dwa = Sbuf[ra * 2 + H];
+                        const float dwb = Sbuf[(ra + 8) * 2 + H];
                         uint32_t a[4];
-                        int d[4];
-                        ldsm4(a, W0 + 16 * i * WLD_E8);
-                        mma32(d, a, b0[0], b0[1]);
-                        float t00 = dwa.x * dotf(d[0]);
-                        float t01 = dwa.x * dotf(d[1]);
-                        float t02 = dwb.x * dotf(d[2]);
-                        float t03 = dwb.x * dotf(d[3]);
-                        ldsm4(a, W1 + 16 * i * WLD_E8);
-                        mma32(d, a, b1[0], b1[1]);
-                        t00 = fmaf(dwa.y, dotf(d[0]), t00);
-                        t01 = fmaf(dwa.y, dotf(d[1]), t01);
-                        t02 = fmaf(dwb.y, dotf(d[2]), t02);
-                        t03 = fmaf(dwb.y, dotf(d[3]), t03);
-                        acc[i][0][0] = fmaf(dx0.x, t00, acc[i][0][0]);
-                        acc[i][0][1] = fmaf(dx0.y, t01, acc[i][0][1]);
-                        acc[i][0][2] = fmaf(dx0.x, t02, acc[i][0][2]);
-                        acc[i][0][3] = fmaf(dx0.y, t03, acc[i][0][3]);
+                        ldsm4(a, W + 16 * i * WLD_E8);
+                        emit_tile(i, 0, dwa, dwb, Mbuf2, m0, a, bq0[0], bq0[1]);
                     }
                 }
-            }
+            };
 
-            // Interleave next-stage H=0 register->SMEM decode (0 global loads) between lo and hi passes.
+            // Interleave H=0 MMA with next-stage H=0 decode + H=1 non-blocking issue, then H=1 MMA with H=1 decode + s+2 H=0 issue.
+            mma_half(std::integral_constant<int, 0>{});
             if (s + 1 < NS) {
                 q4_iq3_i8_put_h0<WT>(pc, ur, uj, sgrid_base, wt_base + nxt_buf * WT_BYTES, ws_base + nxt_buf * WS_FLOATS, wt_off0_fn());
+                q4_iq3_i8_issue_h1<WT>(unit(s + 1), sub(s + 1), pc);
             }
-
-            // Pass 2: hi rows [64..127] (n_slot = 2, 3) with fused H=0+H=1 dx-factored accumulation.
-            if (on2) {
-                const uint8_t* Abuf1 = Abuf0 + ACT_HALF;
-                const float2* Mbuf2_hi = Mbuf2 + (AM_HALF >> 1);
-                const float2 dx2 = Mbuf2_hi[(nb0 >> 1) + tig];
-                uint32_t b0[4], b1[4];
-                ldsm4(b0, Abuf1 + b_off0);
-                ldsm4(b1, Abuf1 + (b_off0 ^ 32));
-                if (on3) {
-                    const float2 dx3 = Mbuf2_hi[((nb0 + 8) >> 1) + tig];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int ra = 64 * wf + 16 * i + g;
-                        const float2 dwa = Sbuf2[ra];
-                        const float2 dwb = Sbuf2[ra + 8];
-                        uint32_t a[4];
-                        int d[4];
-                        ldsm4(a, W0 + 16 * i * WLD_E8);
-                        mma32(d, a, b0[0], b0[1]);
-                        float t00 = dwa.x * dotf(d[0]);
-                        float t01 = dwa.x * dotf(d[1]);
-                        float t02 = dwb.x * dotf(d[2]);
-                        float t03 = dwb.x * dotf(d[3]);
-                        mma32(d, a, b0[2], b0[3]);
-                        float t10 = dwa.x * dotf(d[0]);
-                        float t11 = dwa.x * dotf(d[1]);
-                        float t12 = dwb.x * dotf(d[2]);
-                        float t13 = dwb.x * dotf(d[3]);
-                        ldsm4(a, W1 + 16 * i * WLD_E8);
-                        mma32(d, a, b1[0], b1[1]);
-                        t00 = fmaf(dwa.y, dotf(d[0]), t00);
-                        t01 = fmaf(dwa.y, dotf(d[1]), t01);
-                        t02 = fmaf(dwb.y, dotf(d[2]), t02);
-                        t03 = fmaf(dwb.y, dotf(d[3]), t03);
-                        acc[i][2][0] = fmaf(dx2.x, t00, acc[i][2][0]);
-                        acc[i][2][1] = fmaf(dx2.y, t01, acc[i][2][1]);
-                        acc[i][2][2] = fmaf(dx2.x, t02, acc[i][2][2]);
-                        acc[i][2][3] = fmaf(dx2.y, t03, acc[i][2][3]);
-                        mma32(d, a, b1[2], b1[3]);
-                        t10 = fmaf(dwa.y, dotf(d[0]), t10);
-                        t11 = fmaf(dwa.y, dotf(d[1]), t11);
-                        t12 = fmaf(dwb.y, dotf(d[2]), t12);
-                        t13 = fmaf(dwb.y, dotf(d[3]), t13);
-                        acc[i][3][0] = fmaf(dx3.x, t10, acc[i][3][0]);
-                        acc[i][3][1] = fmaf(dx3.y, t11, acc[i][3][1]);
-                        acc[i][3][2] = fmaf(dx3.x, t12, acc[i][3][2]);
-                        acc[i][3][3] = fmaf(dx3.y, t13, acc[i][3][3]);
-                    }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int ra = 64 * wf + 16 * i + g;
-                        const float2 dwa = Sbuf2[ra];
-                        const float2 dwb = Sbuf2[ra + 8];
-                        uint32_t a[4];
-                        int d[4];
-                        ldsm4(a, W0 + 16 * i * WLD_E8);
-                        mma32(d, a, b0[0], b0[1]);
-                        float t00 = dwa.x * dotf(d[0]);
-                        float t01 = dwa.x * dotf(d[1]);
-                        float t02 = dwb.x * dotf(d[2]);
-                        float t03 = dwb.x * dotf(d[3]);
-                        ldsm4(a, W1 + 16 * i * WLD_E8);
-                        mma32(d, a, b1[0], b1[1]);
-                        t00 = fmaf(dwa.y, dotf(d[0]), t00);
-                        t01 = fmaf(dwa.y, dotf(d[1]), t01);
-                        t02 = fmaf(dwb.y, dotf(d[2]), t02);
-                        t03 = fmaf(dwb.y, dotf(d[3]), t03);
-                        acc[i][2][0] = fmaf(dx2.x, t00, acc[i][2][0]);
-                        acc[i][2][1] = fmaf(dx2.y, t01, acc[i][2][1]);
-                        acc[i][2][2] = fmaf(dx2.x, t02, acc[i][2][2]);
-                        acc[i][2][3] = fmaf(dx2.y, t03, acc[i][2][3]);
-                    }
-                }
-            }
-
-            // Finish next-stage H=1 decode and issue non-blocking LDG.U16 for stage s+2.
+            mma_half(std::integral_constant<int, 1>{});
             if (s + 1 < NS) {
                 q4_iq3_i8_put_h1<WT>(pc, sgrid_base, wt_base + nxt_buf * WT_BYTES, wt_off0_fn());
                 if (s + 2 < NS) {
-                    q4_iq3_i8_issue<WT>(unit(s + 2), sub(s + 2), pc);
+                    q4_iq3_i8_issue_h0<WT>(unit(s + 2), sub(s + 2), pc);
                 }
             }
         }
