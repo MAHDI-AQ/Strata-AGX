@@ -8,11 +8,16 @@
 //  2. STRATA_QWEN4_PF_HC_IMMA=1 (direct Q8_0 AoS / SOA128 / BF16 -> IMMA.16832 HC down+SiLU, upmix, fused transition):
 //     - Verifies gr_down_silu_imma, gr_upmix_imma (both FP32 R and STRATA_PF_R16=1 R16), and
 //       gr_write_norm_rs_fused_upmix_imma (both FP32 R and R16, padded ldx = D + 64 for HCDOWN_CUDA compat,
-//       and fuse_combine=false/true) across T = 17, 65, 257, 512: rel_rms < 1.5e-2, 0 NaNs.
-//  3. STRATA_QWEN4_PF_SHEXP_IMMA=1 (shared-expert Q8_0 MIN_MIB=1 + fused gate+up + fused y_i32_to_f32):
-//     - Verifies Gemm::native_i8_cat2 + swiglu_pair_interleaved vs split FP16 native_proj + swiglu_pair across
-//       T = 17, 65, 257, 512 (rel_rms < 1.5e-2, 0 NaNs), MIN_MIB=1 admission for 1 MiB Q8_0 ffn_down_shexp (2048x512),
-//       and act_ticket isolation between kgrp=0 and kgrp=256.
+//       and fuse_combine=false/true) across T = 17, 65, 257, 512: rel_rms < 1.5e-2, cosine >= 0.9998, 0 NaNs.
+//     - Explicitly asserts SOA128 (W_LAYOUT == 1) executes (never silently skipped) and matches AoS Q8_0 < 1e-4,
+//       and tests adversarial negative Q8_0 scales + 60x-crest weights + 120x-sink residuals + odd T=79 +
+//       win==nullptr (write_full_xn16=true) + mixed==nullptr (WRITE_MIXED=false).
+//  3. STRATA_QWEN4_PF_SHEXP_IMMA=1 (shared-expert Q8_0 K_GRP=256 MIN_MIB=1 + fused gate+up + W8_SAFE down guard):
+//     - Uses adversarial 50x-60x weight crests + negative Q8_0 scales (catches single-scale per-row KL drift).
+//     - Verifies Gemm::native_i8_cat2 (K_GRP=256) + swiglu_pair_interleaved across T = 17, 65, 257, 512
+//       (rel_rms < 1.5e-2, cosine >= 0.9998, 0 NaNs), W8_SAFE=3 protection keeping un-normalized SwiGLU
+//       ffn_down_shexp (2048x512) bitwise FP16 while admitting 1 MiB Q8_0 gate (512x2048) via K_GRP=256,
+//       direct K_GRP=256 ffn_down_shexp parity (rel_rms < 2.2e-2, cosine >= 0.9998), and act_ticket isolation.
 // Exit 77 without a CUDA sm_80+ device or when STRATA_Q4_OPT is not compiled in.
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -113,15 +118,15 @@ uint16_t sane_half(std::mt19937& rng) {
 
 struct ErrStats {
     double rel_rms = 0.0;
-    double max_abs = 0.0;
     double cosine = 1.0;
+    double max_abs = 0.0;
     int nans = 0;
 };
 
 ErrStats compare_f32(const std::vector<float>& ref, const std::vector<float>& got,
                      int64_t rows, int64_t cols, int64_t ldy) {
     ErrStats st{};
-    double e2 = 0.0, r2 = 0.0, g2 = 0.0, rg = 0.0;
+    double e2 = 0.0, r2 = 0.0, g2 = 0.0, dot = 0.0;
     for (int64_t r = 0; r < rows; ++r) {
         for (int64_t c = 0; c < cols; ++c) {
             const float a = ref[static_cast<size_t>(r * ldy + c)];
@@ -136,18 +141,18 @@ ErrStats compare_f32(const std::vector<float>& ref, const std::vector<float>& go
             e2 += d * d;
             r2 += da * da;
             g2 += db * db;
-            rg += da * db;
+            dot += da * db;
             st.max_abs = std::max(st.max_abs, std::fabs(d));
         }
     }
     st.rel_rms = std::sqrt(e2 / std::max(r2, 1e-30));
-    st.cosine = rg / std::sqrt(std::max(r2 * g2, 1e-30));
+    st.cosine = dot / std::sqrt(std::max(r2, 1e-30) * std::max(g2, 1e-30));
     return st;
 }
 
 ErrStats compare_bf16(const std::vector<uint16_t>& ref, const std::vector<uint16_t>& got, int64_t n) {
     ErrStats st{};
-    double e2 = 0.0, r2 = 0.0;
+    double e2 = 0.0, r2 = 0.0, g2 = 0.0, dot = 0.0;
     for (int64_t i = 0; i < n; ++i) {
         const float a = bf16_to_f32(ref[static_cast<size_t>(i)]);
         const float b = bf16_to_f32(got[static_cast<size_t>(i)]);
@@ -155,18 +160,23 @@ ErrStats compare_bf16(const std::vector<uint16_t>& ref, const std::vector<uint16
             ++st.nans;
             continue;
         }
-        const double d = static_cast<double>(a) - static_cast<double>(b);
+        const double da = static_cast<double>(a);
+        const double db = static_cast<double>(b);
+        const double d = da - db;
         e2 += d * d;
-        r2 += static_cast<double>(a) * static_cast<double>(a);
+        r2 += da * da;
+        g2 += db * db;
+        dot += da * db;
         st.max_abs = std::max(st.max_abs, std::fabs(d));
     }
     st.rel_rms = std::sqrt(e2 / std::max(r2, 1e-30));
+    st.cosine = dot / std::sqrt(std::max(r2, 1e-30) * std::max(g2, 1e-30));
     return st;
 }
 
 ErrStats compare_f16(const std::vector<uint16_t>& ref, const std::vector<uint16_t>& got, int64_t n) {
     ErrStats st{};
-    double e2 = 0.0, r2 = 0.0;
+    double e2 = 0.0, r2 = 0.0, g2 = 0.0, dot = 0.0;
     for (int64_t i = 0; i < n; ++i) {
         const float a = f16_to_f32(ref[static_cast<size_t>(i)]);
         const float b = f16_to_f32(got[static_cast<size_t>(i)]);
@@ -174,12 +184,17 @@ ErrStats compare_f16(const std::vector<uint16_t>& ref, const std::vector<uint16_
             ++st.nans;
             continue;
         }
-        const double d = static_cast<double>(a) - static_cast<double>(b);
+        const double da = static_cast<double>(a);
+        const double db = static_cast<double>(b);
+        const double d = da - db;
         e2 += d * d;
-        r2 += static_cast<double>(a) * static_cast<double>(a);
+        r2 += da * da;
+        g2 += db * db;
+        dot += da * db;
         st.max_abs = std::max(st.max_abs, std::fabs(d));
     }
     st.rel_rms = std::sqrt(e2 / std::max(r2, 1e-30));
+    st.cosine = dot / std::sqrt(std::max(r2, 1e-30) * std::max(g2, 1e-30));
     return st;
 }
 
@@ -187,16 +202,17 @@ bool bitwise_f32(const std::vector<float>& a, const std::vector<float>& b, int64
     return std::memcmp(a.data(), b.data(), static_cast<size_t>(n) * sizeof(float)) == 0;
 }
 
-std::vector<uint8_t> make_synthetic_q8_0(const std::vector<float>& f, int64_t n_elems) {
+std::vector<uint8_t> make_synthetic_q8_0(const std::vector<float>& f, int64_t n_elems, bool flip_odd_sign = false) {
     const int64_t nb = n_elems / 32;
     std::vector<uint8_t> out(static_cast<size_t>(nb) * 34u, 0u);
     for (int64_t b = 0; b < nb; ++b) {
         float amax = 0.0f;
         for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(f[static_cast<size_t>(b * 32 + j)]));
-        const float d = amax / 127.0f;
+        const float sign = (flip_odd_sign && ((b & 1) != 0)) ? -1.0f : 1.0f;
+        const float d = sign * (amax / 127.0f);
         const uint16_t dh = f32_to_f16_rne(d);
         const float df = f16_to_f32(dh);
-        const float inv = (df > 0.0f) ? (1.0f / df) : 0.0f;
+        const float inv = (std::fabs(df) > 0.0f) ? (1.0f / df) : 0.0f;
         uint8_t* dst = out.data() + static_cast<size_t>(b) * 34u;
         std::memcpy(dst, &dh, 2);
         for (int j = 0; j < 32; ++j) {
@@ -641,10 +657,14 @@ int test_hc_q8_imma(cudaStream_t st) {
                     pass ? "PASS" : "FAIL", es.rel_rms, es.nans);
         if (!pass) ++bad;
 
-        // Also test SOA128 Q8_0 direct path (W_LAYOUT == 1) against AoS Q8_0 (must match to < 1e-5)!
+        // Also test SOA128 Q8_0 direct path (W_LAYOUT == 1) against AoS Q8_0 (MUST execute, never silently skip!).
         set_env_var("STRATA_HC_SOA128", "1");
         set_env_var("STRATA_HC_Q8_TC", "1");
-        if (strata::kernels::fused_gr_hc_soa128_enabled()) {
+        const bool soa_enabled = strata::kernels::fused_gr_hc_soa128_enabled();
+        if (!soa_enabled) {
+            std::printf("  [FAIL] HC SOA128->IMMA: fused_gr_hc_soa128_enabled() returned false (expected true with STRATA_HC_WIDE=0)\n");
+            ++bad;
+        } else {
             const bool rep_d = strata::kernels::fused_gr_hc_soa128_repack_inplace(d_wd_soa, D, LR, false, st);
             const bool rep_u = strata::kernels::fused_gr_hc_soa128_repack_inplace(d_wu_soa, LR, D, true, st);
             const bool kind_ok = (strata::kernels::fused_gr_hc_soa128_kind(d_wd_soa) == 1) &&
@@ -656,9 +676,9 @@ int test_hc_q8_imma(cudaStream_t st) {
             cudaMemcpy(hm_got.data(), d_mix_got, hm_got.size() * 4, cudaMemcpyDeviceToHost);
             const ErrStats es_soa = compare_f32(hm_ref, hm_got, T, N, N);
             const bool pass_soa = rep_d && rep_u && kind_ok && d_soa && u_soa &&
-                                  es_soa.nans == 0 && es_soa.rel_rms < 1e-4;
-            std::printf("  [%s] HC SOA128->IMMA vs AoS Q8_0->IMMA T=257: rel_rms=%.3e max_abs=%.3e nans=%d\n",
-                        pass_soa ? "PASS" : "FAIL", es_soa.rel_rms, es_soa.max_abs, es_soa.nans);
+                                  es_soa.nans == 0 && es_soa.rel_rms < 1e-4 && es_soa.cosine >= 0.999999;
+            std::printf("  [%s] HC SOA128->IMMA vs AoS Q8_0->IMMA T=257: rel_rms=%.3e cos=%.6f max_abs=%.3e nans=%d\n",
+                        pass_soa ? "PASS" : "FAIL", es_soa.rel_rms, es_soa.cosine, es_soa.max_abs, es_soa.nans);
             if (!pass_soa) ++bad;
         }
         set_env_var("STRATA_HC_SOA128", "0");
@@ -757,6 +777,94 @@ int test_hc_q8_imma(cudaStream_t st) {
         fc_free();
     }
 
+    // 5. Adversarial regression: negative Q8_0 scales + 60x-crest weights + 120x-sink residuals + odd T=79 +
+    //    win==nullptr (write_full_xn16=true) + mixed==nullptr (WRITE_MIXED=false).
+    {
+        const int64_t T = 79;
+        const int64_t ldx = D + XN_PAD;
+        std::vector<float> h_R_adv(static_cast<size_t>(T * D));
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t c = 0; c < HC; ++c) {
+                for (int64_t j = 0; j < N; ++j) {
+                    const float base = dist(rng);
+                    const bool is_sink = (j == 0 || j == 513 || j == 1025 || j == 1537);
+                    h_R_adv[static_cast<size_t>(t * D + c * N + j)] = is_sink ? (base * 120.0f) : base;
+                }
+            }
+        }
+        std::vector<float> h_wd_adv = h_wd_f;
+        std::vector<float> h_wu_adv = h_wu_f;
+        for (int64_t r = 0; r < LR; ++r) {
+            h_wd_adv[static_cast<size_t>(r * D + ((r * 97 + 13) % D))] = ((r & 1) ? 1.0f : -1.0f) * 3.0f;
+        }
+        for (int64_t r = 0; r < D; ++r) {
+            h_wu_adv[static_cast<size_t>(r * LR + ((r * 37 + 5) % LR))] = ((r & 1) ? -1.0f : 1.0f) * 6.0f;
+        }
+        const auto h_wd_neg = make_synthetic_q8_0(h_wd_adv, LR * D, /*flip_odd_sign=*/true);
+        const auto h_wu_neg = make_synthetic_q8_0(h_wu_adv, D * LR, /*flip_odd_sign=*/true);
+        const auto h_wd_neg_bf = strata::kernels::hc_soa128_contract::dequant_aos_q8_0(h_wd_neg, (LR * D) / 32);
+        const auto h_wu_neg_bf = strata::kernels::hc_soa128_contract::dequant_aos_q8_0(h_wu_neg, (D * LR) / 32);
+
+        cudaMemcpyAsync(d_wd_aos, h_wd_neg.data(), h_wd_neg.size(), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_wu_aos, h_wu_neg.data(), h_wu_neg.size(), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_wd_bf16, h_wd_neg_bf.data(), h_wd_neg_bf.size() * 2, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_wu_bf16, h_wu_neg_bf.data(), h_wu_neg_bf.size() * 2, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_R_ref, h_R_adv.data(), h_R_adv.size() * 4, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_R_got, h_R_adv.data(), h_R_adv.size() * 4, cudaMemcpyHostToDevice, st);
+        cudaMemsetAsync(d_xn_ref, 0, static_cast<size_t>(T * ldx) * 2, st);
+        cudaMemsetAsync(d_xn_got, 0, static_cast<size_t>(T * ldx) * 2, st);
+
+        const bool ok_ref = gr_write_norm_rs_fused_upmix(
+            d_R_ref, d_bo, nullptr, nullptr, nullptr, nullptr, nullptr, false, false,
+            d_inj, HC, d_wn, /*w_inj=*/nullptr, d_wd_bf16, d_wu_bf16, EPS, d_rs_ref, d_xn_ref, ldx,
+            d_lo_ref, /*inj_out=*/nullptr, /*mixed=*/nullptr, d_mixbf_ref, d_mixh_ref, T, st, false);
+        const bool ok_q8 = gr_write_norm_rs_fused_upmix_imma(
+            d_R_got, /*r16=*/false, d_bo, nullptr, nullptr, nullptr, nullptr, nullptr, false, false,
+            d_inj, HC, d_wn, /*w_inj=*/nullptr, d_wd_aos, /*wd_is_q8=*/true, d_wu_aos, /*wu_is_q8=*/true,
+            EPS, d_rs_got, d_xn_got, ldx, d_lo_got, /*inj_out=*/nullptr, /*mixed=*/nullptr,
+            d_mixbf_got, d_mixh_got, T, st, false);
+        cudaStreamSynchronize(st);
+
+        std::vector<uint16_t> hxn_ref(static_cast<size_t>(T * ldx)), hxn_got(static_cast<size_t>(T * ldx));
+        std::vector<uint16_t> hbf_ref(static_cast<size_t>(T * N)), hbf_got(static_cast<size_t>(T * N));
+        std::vector<uint16_t> hh_ref(static_cast<size_t>(T * N)), hh_got(static_cast<size_t>(T * N));
+        cudaMemcpy(hxn_ref.data(), d_xn_ref, hxn_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hxn_got.data(), d_xn_got, hxn_got.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hbf_ref.data(), d_mixbf_ref, hbf_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hbf_got.data(), d_mixbf_got, hbf_got.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hh_ref.data(), d_mixh_ref, hh_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hh_got.data(), d_mixh_got, hh_got.size() * 2, cudaMemcpyDeviceToHost);
+
+        // Compare active [T, D] slice of xn16 (skipping XN_PAD tail columns).
+        std::vector<uint16_t> hxn_ref_d(static_cast<size_t>(T * D)), hxn_got_d(static_cast<size_t>(T * D));
+        for (int64_t t = 0; t < T; ++t) {
+            std::memcpy(hxn_ref_d.data() + t * D, hxn_ref.data() + t * ldx, static_cast<size_t>(D) * 2);
+            std::memcpy(hxn_got_d.data() + t * D, hxn_got.data() + t * ldx, static_cast<size_t>(D) * 2);
+        }
+        const ErrStats es_xn = compare_bf16(hxn_ref_d, hxn_got_d, T * D);
+        const ErrStats es_bf = compare_bf16(hbf_ref, hbf_got, T * N);
+        const ErrStats es_h = compare_f16(hh_ref, hh_got, T * N);
+        const bool pass_adv = ok_ref && ok_q8 &&
+                              es_xn.nans == 0 && es_xn.rel_rms < 1e-5 &&
+                              es_bf.nans == 0 && es_bf.rel_rms < 1.5e-2 && es_bf.cosine >= 0.9998 &&
+                              es_h.nans == 0 && es_h.rel_rms < 1.5e-2 && es_h.cosine >= 0.9998;
+        std::printf("  [%s] HC adversarial (d<0, 60x crest, 120x sink, T=79, win=null, mixed=null): xn=%.3e bf16=%.3e(cos=%.6f) f16=%.3e(cos=%.6f)\n",
+                    pass_adv ? "PASS" : "FAIL", es_xn.rel_rms, es_bf.rel_rms, es_bf.cosine, es_h.rel_rms, es_h.cosine);
+        if (!pass_adv) ++bad;
+
+        // Also test standalone gr_down_silu_imma + gr_upmix_imma (mixed=nullptr, WRITE_MIXED=false) on negative-scale Q8_0.
+        const bool d_neg_q8 = gr_down_silu_imma(d_xn_ref, ldx, d_wd_aos, true, d_lo_got, T, st);
+        const bool u_neg_q8 = gr_upmix_imma(d_lo_got, d_wu_aos, true, d_R_ref, false, d_rs_ref, d_wn,
+                                            /*mixed=*/nullptr, d_mixbf_got, d_mixh_got, T, st);
+        cudaStreamSynchronize(st);
+        cudaMemcpy(hbf_got.data(), d_mixbf_got, hbf_got.size() * 2, cudaMemcpyDeviceToHost);
+        const ErrStats es_sa = compare_bf16(hbf_ref, hbf_got, T * N);
+        const bool pass_sa = d_neg_q8 && u_neg_q8 && es_sa.nans == 0 && es_sa.rel_rms < 1.5e-2 && es_sa.cosine >= 0.9998;
+        std::printf("  [%s] HC standalone negative-scale Q8_0->IMMA (T=79, mixed=null): bf16=%.3e cos=%.6f nans=%d\n",
+                    pass_sa ? "PASS" : "FAIL", es_sa.rel_rms, es_sa.cosine, es_sa.nans);
+        if (!pass_sa) ++bad;
+    }
+
     cleanup();
     return bad;
 }
@@ -773,27 +881,39 @@ int test_shexp_imma(cudaStream_t st) {
     std::vector<uint16_t> h_x(static_cast<size_t>(Tmax * N));
     for (auto& h : h_x) h = f32_to_f16_rne(dist(rng));
 
+    // Inject realistic 50x-60x crest factors + negative Q8_0 scales matching real Qwen4 shared-expert Q8_0 tensors.
+    // Single-scale per-row INT8 quantization degrades >3-4% here, while K_GRP=256 holds < 1.5e-2 (gate/up) / < 2.2e-2 (down).
     std::vector<float> h_wg_f(static_cast<size_t>(FF * N));
     std::vector<float> h_wu_f(static_cast<size_t>(FF * N));
     std::vector<float> h_wd_f(static_cast<size_t>(N * FF));
-    for (auto& v : h_wg_f) v = dist(rng) * 0.25f;
-    for (auto& v : h_wu_f) v = dist(rng) * 0.25f;
-    for (auto& v : h_wd_f) v = dist(rng) * 0.25f;
+    for (auto& v : h_wg_f) v = dist(rng) * 0.04f;
+    for (auto& v : h_wu_f) v = dist(rng) * 0.04f;
+    for (auto& v : h_wd_f) v = dist(rng) * 0.04f;
+    for (int64_t r = 0; r < FF; ++r) {
+        h_wg_f[static_cast<size_t>(r * N + ((r * 41 + 7) % N))] = ((r & 1) ? 1.0f : -1.0f) * 1.15f;
+        h_wu_f[static_cast<size_t>(r * N + ((r * 67 + 19) % N))] = ((r & 1) ? -1.0f : 1.0f) * 1.15f;
+    }
+    for (int64_t r = 0; r < N; ++r) {
+        h_wd_f[static_cast<size_t>(r * FF + ((r * 29 + 11) % FF))] = ((r & 1) ? 1.0f : -1.0f) * 1.15f;
+    }
 
-    const auto h_wg_q8 = make_synthetic_q8_0(h_wg_f, FF * N);
-    const auto h_wu_q8 = make_synthetic_q8_0(h_wu_f, FF * N);
-    const auto h_wd_q8 = make_synthetic_q8_0(h_wd_f, N * FF);
+    const auto h_wg_q8 = make_synthetic_q8_0(h_wg_f, FF * N, /*flip_odd_sign=*/true);
+    const auto h_wu_q8 = make_synthetic_q8_0(h_wu_f, FF * N, /*flip_odd_sign=*/true);
+    const auto h_wd_q8 = make_synthetic_q8_0(h_wd_f, N * FF, /*flip_odd_sign=*/true);
 
     uint16_t *d_x = nullptr, *d_sh_ref = nullptr, *d_sh_got = nullptr;
     void *d_wg = nullptr, *d_wu = nullptr, *d_wd = nullptr;
     float *d_sgate = nullptr, *d_sup = nullptr, *d_cat = nullptr;
     float *d_down_ref = nullptr, *d_down_got = nullptr;
+    int8_t* d_wd_i8 = nullptr;
+    float* d_wd_sw = nullptr;
 
     auto cleanup = [&]() {
         cudaFree(d_x); cudaFree(d_sh_ref); cudaFree(d_sh_got);
         cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_wd);
         cudaFree(d_sgate); cudaFree(d_sup); cudaFree(d_cat);
         cudaFree(d_down_ref); cudaFree(d_down_got);
+        cudaFree(d_wd_i8); cudaFree(d_wd_sw);
     };
 
     if (!ck(cudaMalloc(&d_x, h_x.size() * 2), "sh d_x") ||
@@ -806,7 +926,9 @@ int test_shexp_imma(cudaStream_t st) {
         !ck(cudaMalloc(&d_sup, static_cast<size_t>(Tmax * FF) * 4), "sh d_sup") ||
         !ck(cudaMalloc(&d_cat, static_cast<size_t>(Tmax * 2 * FF) * 4), "sh d_cat") ||
         !ck(cudaMalloc(&d_down_ref, static_cast<size_t>(Tmax * N) * 4), "sh d_down_ref") ||
-        !ck(cudaMalloc(&d_down_got, static_cast<size_t>(Tmax * N) * 4), "sh d_down_got")) {
+        !ck(cudaMalloc(&d_down_got, static_cast<size_t>(Tmax * N) * 4), "sh d_down_got") ||
+        !ck(cudaMalloc(&d_wd_i8, static_cast<size_t>(N * FF)), "sh d_wd_i8") ||
+        !ck(cudaMalloc(&d_wd_sw, static_cast<size_t>((FF / 256) * N) * 4), "sh d_wd_sw")) {
         cleanup();
         return 1;
     }
@@ -831,7 +953,7 @@ int test_shexp_imma(cudaStream_t st) {
     }
     gm_sh.set_w8i8_ignore_zone2_for_test(true);
 
-    // 1. Fused gate+up (native_i8_cat2 + swiglu_pair_interleaved) across odd & serving T = 17, 65, 257, 512!
+    // 1. Fused gate+up (K_GRP=256 native_i8_cat2 + swiglu_pair_interleaved) across odd & serving T = 17, 65, 257, 512!
     for (int64_t T : {int64_t(17), int64_t(65), int64_t(257), int64_t(512)}) {
         set_env_var("STRATA_QWEN4_PF_SHEXP_IMMA", "0");
         gm_ref.native(d_x, 8, d_wg, d_sgate, T, FF, N);
@@ -848,20 +970,18 @@ int test_shexp_imma(cudaStream_t st) {
         cudaMemcpy(href.data(), d_sh_ref, href.size() * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(hgot.data(), d_sh_got, hgot.size() * 2, cudaMemcpyDeviceToHost);
         const ErrStats es = compare_f16(href, hgot, T * FF);
-        const bool pass = (gm_ref.w8i_cache_count() == 0) && cat_ok && es.nans == 0 && es.rel_rms < 1.5e-2;
-        std::printf("  [%s] shexp fused gate+up IMMA T=%-3lld: rel_rms=%.3e max_abs=%.4f nans=%d wcat=%zu ref_w8i=%zu\n",
-                    pass ? "PASS" : "FAIL", (long long) T, es.rel_rms, es.max_abs, es.nans,
-                    gm_sh.wcat_i8_cache_count(), gm_ref.w8i_cache_count());
+        const bool pass = (gm_ref.w8i_cache_count() == 0) && cat_ok && (ticket.i8_kgrp == 256) &&
+                          es.nans == 0 && es.rel_rms < 1.5e-2 && es.cosine >= 0.9998;
+        std::printf("  [%s] shexp fused gate+up K_GRP=256 IMMA (60x crest, d<0) T=%-3lld: rel_rms=%.3e cos=%.6f kgrp=%d wcat=%zu\n",
+                    pass ? "PASS" : "FAIL", (long long) T, es.rel_rms, es.cosine, ticket.i8_kgrp,
+                    gm_sh.wcat_i8_cache_count());
         if (!pass) ++bad;
     }
 
-    // 2. ffn_down_shexp (2048x512 native Q8_0, 1 MiB) routed through Gemm::native with SHEXP_IMMA=1 + fused epilogue!
-    // Analytical INT8 quantization bound for heavy-tailed SwiGLU activations (silu(Z1)*Z2 over FF=512):
-    //   - SwiGLU product-normal crest factor E[max|x|/rms(x)] ~= 7.33 (vs sqrt(3) ~= 1.73 for uniform activations).
-    //   - Per-row symmetric INT8 quantization (K=512, kgrp=0) yields
-    //     rel_rms ~= sqrt((7.33 / (127 * sqrt(12)))^2 + (1.73 / (127 * sqrt(12)))^2) ~= 1.73e-2 (cosine ~= 0.99985).
-    //   - Gate with tight analytical ceiling rel_rms < 2.2e-2 alongside cosine >= 0.9998 and nans == 0.
-    for (int64_t T : {int64_t(257), int64_t(512)}) {
+    // 2. W8_SAFE=3 policy enforcement: un-normalized SwiGLU ffn_down_shexp (2048x512) MUST stay bitwise FP16,
+    //    while RMSNorm-input ffn_gate_shexp (512x2048, 1 MiB under MIN_MIB=8) admits via K_GRP=256!
+    {
+        const int64_t T = 257;
         set_env_var("STRATA_QWEN4_PF_SHEXP_IMMA", "0");
         gm_ref.native(d_sh_ref, 8, d_wd, d_down_ref, T, N, FF);
         set_env_var("STRATA_QWEN4_PF_SHEXP_IMMA", "1");
@@ -870,15 +990,78 @@ int test_shexp_imma(cudaStream_t st) {
         std::vector<float> href(static_cast<size_t>(T * N)), hgot(static_cast<size_t>(T * N));
         cudaMemcpy(href.data(), d_down_ref, href.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(hgot.data(), d_down_got, hgot.size() * 4, cudaMemcpyDeviceToHost);
-        const ErrStats es = compare_f32(href, hgot, T, N, N);
-        const bool pass = (gm_ref.w8i_cache_count() == 0) && (gm_sh.w8i_cache_count() >= 1) &&
-                          es.nans == 0 && es.rel_rms < 2.2e-2 && es.cosine >= 0.9998;
-        std::printf("  [%s] shexp down IMMA (1 MiB Q8_0) T=%-3lld: rel_rms=%.3e cos=%.6f max_abs=%.4f nans=%d w8i=%zu\n",
-                    pass ? "PASS" : "FAIL", (long long) T, es.rel_rms, es.cosine, es.max_abs, es.nans, gm_sh.w8i_cache_count());
-        if (!pass) ++bad;
+        const bool down_exact = bitwise_f32(href, hgot, T * N) && (gm_sh.w8i_cache_count() == 0);
+        std::printf("  [%s] W8_SAFE=3 + SHEXP_IMMA=1 protects ffn_down_shexp (2048x512) bitwise FP16 (w8i=%zu)\n",
+                    down_exact ? "PASS" : "FAIL", gm_sh.w8i_cache_count());
+        if (!down_exact) ++bad;
+
+        set_env_var("STRATA_QWEN4_PF_SHEXP_IMMA", "0");
+        gm_ref.native(d_x, 8, d_wg, d_sgate, T, FF, N);
+        set_env_var("STRATA_QWEN4_PF_SHEXP_IMMA", "1");
+        gm_sh.native(d_x, 8, d_wg, d_sup, T, FF, N);
+        cudaStreamSynchronize(st);
+        std::vector<float> hg_ref(static_cast<size_t>(T * FF)), hg_got(static_cast<size_t>(T * FF));
+        cudaMemcpy(hg_ref.data(), d_sgate, hg_ref.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hg_got.data(), d_sup, hg_got.size() * 4, cudaMemcpyDeviceToHost);
+        const ErrStats es_g = compare_f32(hg_ref, hg_got, T, FF, FF);
+        const bool gate_ok = (gm_sh.w8i_cache_count() == 1) && es_g.nans == 0 &&
+                             es_g.rel_rms < 1.5e-2 && es_g.cosine >= 0.9998;
+        std::printf("  [%s] shexp gate K_GRP=256 IMMA (1 MiB Q8_0, MIN_MIB=8 override) T=257: rel_rms=%.3e cos=%.6f w8i=%zu\n",
+                    gate_ok ? "PASS" : "FAIL", es_g.rel_rms, es_g.cosine, gm_sh.w8i_cache_count());
+        if (!gate_ok) ++bad;
     }
 
-    // 3. act_ticket kgrp isolation check: kgrp=0 ticket must NOT match kgrp=256!
+    // 3. Direct K_GRP=256 ffn_down_shexp (2048x512) IMMA parity on 60x-crest Q8_0 + SwiGLU output (W8_SAFE=0 opt-in path).
+    {
+        const int64_t n_grp = FF / 256;
+        std::vector<int8_t> h_wd_i8(static_cast<size_t>(N * FF));
+        std::vector<float> h_wd_sw(static_cast<size_t>(n_grp * N));
+        for (int64_t r = 0; r < N; ++r) {
+            for (int64_t g = 0; g < n_grp; ++g) {
+                float amax = 0.0f;
+                for (int64_t j = 0; j < 256; ++j) {
+                    const int64_t blk = (r * FF + g * 256 + j) / 32;
+                    const int64_t off = (r * FF + g * 256 + j) % 32;
+                    uint16_t dh = 0;
+                    std::memcpy(&dh, h_wd_q8.data() + static_cast<size_t>(blk) * 34u, 2);
+                    const int8_t q = static_cast<int8_t>(h_wd_q8[static_cast<size_t>(blk) * 34u + 2u + static_cast<size_t>(off)]);
+                    amax = std::max(amax, std::fabs(f16_to_f32(dh) * static_cast<float>(q)));
+                }
+                const float sw = amax * (1.0f / 127.0f);
+                h_wd_sw[static_cast<size_t>(g * N + r)] = sw;
+                const float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+                for (int64_t j = 0; j < 256; ++j) {
+                    const int64_t blk = (r * FF + g * 256 + j) / 32;
+                    const int64_t off = (r * FF + g * 256 + j) % 32;
+                    uint16_t dh = 0;
+                    std::memcpy(&dh, h_wd_q8.data() + static_cast<size_t>(blk) * 34u, 2);
+                    const int8_t q = static_cast<int8_t>(h_wd_q8[static_cast<size_t>(blk) * 34u + 2u + static_cast<size_t>(off)]);
+                    const float v = f16_to_f32(dh) * static_cast<float>(q);
+                    int qi = static_cast<int>(std::nearbyintf(v * inv));
+                    qi = std::max(-127, std::min(127, qi));
+                    h_wd_i8[static_cast<size_t>(r * FF + g * 256 + j)] = static_cast<int8_t>(qi);
+                }
+            }
+        }
+        cudaMemcpy(d_wd_i8, h_wd_i8.data(), h_wd_i8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wd_sw, h_wd_sw.data(), h_wd_sw.size() * 4, cudaMemcpyHostToDevice);
+        for (int64_t T : {int64_t(257), int64_t(512)}) {
+            set_env_var("STRATA_QWEN4_PF_SHEXP_IMMA", "0");
+            gm_ref.native(d_sh_ref, 8, d_wd, d_down_ref, T, N, FF);
+            const bool k_ok = gm_sh.int8_kgrp256(d_sh_ref, d_wd_i8, d_wd_sw, d_down_got, T, N, FF, N, 0.0f);
+            cudaStreamSynchronize(st);
+            std::vector<float> href(static_cast<size_t>(T * N)), hgot(static_cast<size_t>(T * N));
+            cudaMemcpy(href.data(), d_down_ref, href.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hgot.data(), d_down_got, hgot.size() * 4, cudaMemcpyDeviceToHost);
+            const ErrStats es = compare_f32(href, hgot, T, N, N);
+            const bool pass = k_ok && es.nans == 0 && es.rel_rms < 2.2e-2 && es.cosine >= 0.9998;
+            std::printf("  [%s] shexp down K_GRP=256 IMMA (60x crest, d<0) T=%-3lld: rel_rms=%.3e cos=%.6f max_abs=%.4f nans=%d\n",
+                        pass ? "PASS" : "FAIL", (long long) T, es.rel_rms, es.cosine, es.max_abs, es.nans);
+            if (!pass) ++bad;
+        }
+    }
+
+    // 4. act_ticket kgrp isolation check: kgrp=0 ticket must NOT match kgrp=256!
     {
         PrefillFp8Activation tk;
         tk.i8_X = d_x; tk.i8_T = 256; tk.i8_K = 2048; tk.i8_ldx = 2048;
@@ -913,7 +1096,11 @@ int main() {
     cudaStream_t st = nullptr;
     if (!ck(cudaStreamCreate(&st), "stream")) return 1;
 
-    // Test MIN_MIB=1 override explicitly under STRATA_PF_W8_MIN_WEIGHT_MIB=8 before Gemm::native reads static env.
+    // Set static-cached env toggles before any kernel/Gemm initialization:
+    // - STRATA_HC_WIDE=0 + STRATA_HC_Q8_TC=1 ensures SOA128 (W_LAYOUT==1) actually executes instead of skipping.
+    // - STRATA_PF_W8_MIN_WEIGHT_MIB=8 explicitly tests the shared-expert MIN_MIB=1 override.
+    set_env_var("STRATA_HC_WIDE", "0");
+    set_env_var("STRATA_HC_Q8_TC", "1");
     set_env_var("STRATA_PF_W8_MIN_WEIGHT_MIB", "8");
 
     int bad = 0;

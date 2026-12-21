@@ -2714,11 +2714,13 @@ __global__ void __launch_bounds__(256) f16_per_row_quantize_i8_kernel(
 
 // Per-K_GRP=256 head-grouped symmetric INT8 quantizer for FP16 weights (R=N, ld=K) and activations (R=T, ld=ldx).
 // 1 warp per 256-element group (32 lanes x 8 halfs = 1 uint4/lane): single-pass register-cached, 0 SMEM, 0 spills.
-// Writes group-major scales d_scale[grp * R + r] for coalesced warp loads in i8_gemm_kgrp256_fused_scale_epilogue_kernel.
+// Writes group-major scales d_scale[grp * eff_scale_ld + scale_r0 + r] for coalesced warp loads in
+// i8_gemm_kgrp256_fused_scale_epilogue_kernel (default scale_ld=0 -> R, scale_r0=0).
 __global__ void __launch_bounds__(256) f16_per_kgrp256_quantize_i8_kernel(
     const half* __restrict__ src, int8_t* __restrict__ dst, float* __restrict__ d_scale,
-    int64_t R, int64_t K, int64_t ld) {
+    int64_t R, int64_t K, int64_t ld, int64_t scale_ld = 0, int64_t scale_r0 = 0) {
     const int64_t n_grp = K >> 8;
+    const int64_t eff_sld = (scale_ld > 0) ? scale_ld : R;
     const int64_t wg = (static_cast<int64_t>(blockIdx.x) << 3) + static_cast<int64_t>(threadIdx.x >> 5);
     if (wg >= R * n_grp) return;
 
@@ -2740,8 +2742,8 @@ __global__ void __launch_bounds__(256) f16_per_kgrp256_quantize_i8_kernel(
             local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
         }
         const float gmax = warpReduceMax(local_max);
-        const float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
-        if (lane == 0) d_scale[g * R + r] = gmax * (1.0f / 127.0f);
+        const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
+        if (lane == 0) d_scale[g * eff_sld + scale_r0 + r] = gmax * (1.0f / 127.0f);
         reinterpret_cast<uint2*>(grp_out)[lane] = pack8_half_to_i8(v, inv);
     } else {
         const int base = lane << 3;
@@ -2756,8 +2758,8 @@ __global__ void __launch_bounds__(256) f16_per_kgrp256_quantize_i8_kernel(
         float local_max = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
                                 fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
         const float gmax = warpReduceMax(local_max);
-        const float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
-        if (lane == 0) d_scale[g * R + r] = gmax * (1.0f / 127.0f);
+        const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
+        if (lane == 0) d_scale[g * eff_sld + scale_r0 + r] = gmax * (1.0f / 127.0f);
         grp_out[base + 0] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f0 * inv))));
         grp_out[base + 1] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f1 * inv))));
         grp_out[base + 2] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f2 * inv))));
@@ -4600,16 +4602,24 @@ bool Gemm::native_i8_cat2(const uint16_t* X, int t1, const void* W1, int t2, con
     const int64_t Ntot = N1 + N2;
     if ((Ntot & 3) != 0 || (K & 15) != 0) return false;
     if (N1 * K > scratch_elems_ || N2 * K > scratch_elems_) return false;
-    if (dev_ >= 0) {
+    int eff_dev = dev_;
+    if (eff_dev >= 0) {
         int cur_dev = -1;
-        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) return false;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != eff_dev) return false;
+    } else if (cudaGetDevice(&eff_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
     }
+
+    // Prefer per-K_GRP=256 group scaling for high-crest native Q8_0 shared-expert weights (cuts error >2x vs
+    // single per-row scale while reusing 0-spill i8_gemm_kgrp256_fused_scale_epilogue_kernel).
+    const int want_k_grp = (K >= 256 && (K & 255) == 0 && device_supports_sm80_i8_kgrp256(eff_dev)) ? 256 : 0;
 
     int8_t* cw8i = nullptr;
     float* d_scale_w = nullptr;
     for (const WCatI8Entry& e : wcat_i8_) {
         if (e.p1 == W1 && e.p2 == W2 && e.t1 == t1 && e.t2 == t2 &&
-            e.n1 == N1 && e.n2 == N2 && e.k == K) {
+            e.n1 == N1 && e.n2 == N2 && e.k == K && e.k_grp == want_k_grp) {
             cw8i = e.d;
             d_scale_w = e.scale_w;
             break;
@@ -4619,7 +4629,9 @@ bool Gemm::native_i8_cat2(const uint16_t* X, int t1, const void* W1, int t2, con
         static constexpr int64_t kW8IDataGuardBytes = 64ll << 10;
         static constexpr int64_t kW8IScaleGuardBytes = 4ll << 10;
         const int64_t bytes = Ntot * K;
-        const int64_t scale_bytes = Ntot * (int64_t) sizeof(float);
+        const int64_t scale_bytes = (want_k_grp == 256)
+            ? ((K >> 8) * Ntot * (int64_t) sizeof(float))
+            : (Ntot * (int64_t) sizeof(float));
         const int64_t alloc_bytes = bytes + kW8IDataGuardBytes;
         const int64_t alloc_scale_bytes = scale_bytes + kW8IScaleGuardBytes;
         const int64_t total_bytes = alloc_bytes + alloc_scale_bytes;
@@ -4638,14 +4650,26 @@ bool Gemm::native_i8_cat2(const uint16_t* X, int t1, const void* W1, int t2, con
                     if (side_scratch_)
                         (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
                     strata::kernels::dequant_f16(t1, W1, 0, N1, K, scratch_, stream_);
-                    f16_per_row_quantize_i8_kernel<<<(unsigned) N1, 256, 0, (cudaStream_t) stream_>>>(
-                        (const half*) scratch_, cw8i, d_scale_w, N1, K, K);
+                    if (want_k_grp == 256) {
+                        const unsigned q_blocks1 = static_cast<unsigned>(((N1 * (K >> 8)) + 7) / 8);
+                        f16_per_kgrp256_quantize_i8_kernel<<<q_blocks1, 256, 0, (cudaStream_t) stream_>>>(
+                            (const half*) scratch_, cw8i, d_scale_w, N1, K, K, Ntot, 0);
+                    } else {
+                        f16_per_row_quantize_i8_kernel<<<(unsigned) N1, 256, 0, (cudaStream_t) stream_>>>(
+                            (const half*) scratch_, cw8i, d_scale_w, N1, K, K);
+                    }
                     strata::kernels::dequant_f16(t2, W2, 0, N2, K, scratch_, stream_);
-                    f16_per_row_quantize_i8_kernel<<<(unsigned) N2, 256, 0, (cudaStream_t) stream_>>>(
-                        (const half*) scratch_, cw8i + N1 * K, d_scale_w + N1, N2, K, K);
+                    if (want_k_grp == 256) {
+                        const unsigned q_blocks2 = static_cast<unsigned>(((N2 * (K >> 8)) + 7) / 8);
+                        f16_per_kgrp256_quantize_i8_kernel<<<q_blocks2, 256, 0, (cudaStream_t) stream_>>>(
+                            (const half*) scratch_, cw8i + N1 * K, d_scale_w, N2, K, K, Ntot, N1);
+                    } else {
+                        f16_per_row_quantize_i8_kernel<<<(unsigned) N2, 256, 0, (cudaStream_t) stream_>>>(
+                            (const half*) scratch_, cw8i + N1 * K, d_scale_w + N1, N2, K, K);
+                    }
                     if (side_scratch_)
                         (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
-                    wcat_i8_.push_back({W1, W2, t1, t2, N1, N2, K, cw8i, d_scale_w, total_bytes});
+                    wcat_i8_.push_back({W1, W2, t1, t2, N1, N2, K, cw8i, d_scale_w, total_bytes, want_k_grp});
                     wcat_i8_used_ += total_bytes;
                     w8i_used_ += total_bytes;
                 } else {
@@ -4661,6 +4685,10 @@ bool Gemm::native_i8_cat2(const uint16_t* X, int t1, const void* W1, int t2, con
         }
     }
     if (cw8i == nullptr) return false;
+
+    if (want_k_grp == 256) {
+        return int8_kgrp256(X, cw8i, d_scale_w, Y, T, Ntot, K, Ntot, 0.0f, K, act_ticket);
+    }
 
     static constexpr int64_t kXI8TailGuardBytes = 64ll << 10;
     const bool pool_barriers = pf_pool_barriers_enabled();
@@ -5543,21 +5571,24 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     const bool w8i_kgrp_on = strata::core::qwen4_pf_w8i8_kgrp_enabled();
     const bool shexp_imma_on = strata::core::qwen4_pf_shexp_imma_enabled();
     const int64_t eff_w8i_min_weight_bytes = strata::prefill::gemm_w8i_effective_min_weight_bytes(
-        w8_min_weight_bytes, shexp_imma_on, ggml_type);
+        w8_min_weight_bytes, shexp_imma_on, ggml_type, w8_safe_mode, N, K);
     const bool use_kgrp256 = strata::prefill::gemm_w8i_kgrp_eligible(w8i_kgrp_on, N, K);
     const bool shape_i8_ok_top = N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0);
     const bool w8i_t256_safe = strata::prefill::gemm_w8i_t256_shape_safe_ex(
         w8_safe_mode, w8i_kgrp_on, shexp_imma_on, ggml_type, N, K);
-    const bool shexp_direct_i8 = shexp_imma_on && (ggml_type == 8) &&
-                                 ((N == 512 && K == 2048) || (N == 2048 && K == 512));
+    const bool shexp_q8_gate_up = strata::prefill::gemm_w8i_shexp_q8_eligible(shexp_imma_on, ggml_type, N, K);
+    const bool shexp_q8_down_unsafe = shexp_imma_on && (w8_safe_mode == 0) &&
+                                      strata::prefill::gemm_w8i_shexp_down_shape(ggml_type, N, K);
+    const bool shexp_direct_i8 = shexp_q8_gate_up || shexp_q8_down_unsafe;
+    const bool shexp_use_kgrp256 = shexp_direct_i8 && K >= 256 && ((K & 255) == 0);
     // PF-9 (STRATA_QWEN4_PF_W8I8_T256=1|2, opt-in): route T>=256 dense GEMMs onto 660 TOPS INT8 TC
     // (800 MiB VRAM floor), leaving T<256 0-ULP identical to baseline. When STRATA_QWEN4_W8_SAFE > 0,
     // keep un-normalized K>=N projections (attn_output, ssm_out) on exact FP16 unless STRATA_QWEN4_PF_W8I8_KGRP=1
     // enables per-K_GRP=256 head-grouped scaling. STRATA_QWEN4_PF_SHEXP_IMMA=1 also admits native Q8_0 shared-expert
-    // projections at MIN_MIB=1.
+    // gate/up projections via K_GRP=256 at MIN_MIB=1 while protecting un-normalized SwiGLU ffn_down_shexp under W8_SAFE>0.
     if (((w8i_t256_active && w8i_t256_safe) || use_kgrp256 || shexp_direct_i8) &&
         w8_dev_ok && T >= 256 && shape_i8_ok_top && N * K <= scratch_elems_) {
-        const int want_k_grp = use_kgrp256 ? 256 : 0;
+        const int want_k_grp = (use_kgrp256 || shexp_use_kgrp256) ? 256 : 0;
         int8_t* cw8i = nullptr;
         float* d_scale_w = nullptr;
         for (const W8IEntry& e : w8i_) {
@@ -5984,11 +6015,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             }
         }
         if (!in_w8 && N * K <= scratch_elems_) {
-            const bool want_w8i = (eff_w8i_mode == 2) || (N > K) || use_kgrp256 ||
-                                  strata::prefill::gemm_w8i_shexp_q8_eligible(shexp_imma_on, ggml_type, N, K);
+            const bool block_shexp_down_safe = (w8_safe_mode > 0) &&
+                                               strata::prefill::gemm_w8i_shexp_down_shape(ggml_type, N, K);
+            const bool want_w8i = !block_shexp_down_safe &&
+                                  ((eff_w8i_mode == 2) || (N > K) || use_kgrp256 || shexp_direct_i8);
             const bool shape_i8_ok = N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0);
             if (want_w8i && shape_i8_ok) {
-                const int want_k_grp = use_kgrp256 ? 256 : 0;
+                const int want_k_grp = (use_kgrp256 || shexp_use_kgrp256) ? 256 : 0;
                 int8_t* cw8i = nullptr;
                 float* d_scale_w = nullptr;
                 for (const W8IEntry& e : w8i_) {

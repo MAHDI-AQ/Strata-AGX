@@ -8630,7 +8630,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-                const bool hc_imma_on = strata::core::qwen4_pf_hc_imma_enabled();
+                // Gate HC IMMA on T >= 256 so short prompts keep cuBLAS Split-K (0-ULP identical, no small-grid starvation).
+                const bool hc_imma_on = strata::core::qwen4_pf_hc_imma_enabled() && (T >= 256);
                 const bool defer_hc_q8_view = hc_imma_on && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8 &&
                                               !gr_unfused() && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo &&
                                               !m.f16_io && wd->q8_scale == nullptr && wu->q8_scale == nullptr;
@@ -12756,7 +12757,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 pf_fuse_inject_mode() == 1;
 #ifdef STRATA_Q4_OPT
                         if (!wrote && !want_xnfp8 && !cv_fused && !steered && !kva_moe_only &&
-                            !gr_unfused() && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
+                            !gr_unfused() && hc_upmix() && T >= std::max<int64_t>(256, std::max(pf_switch_min_t(), hc_upmix_min_t())) &&
                             !pf8_fused_amax() && !pf_hcdown() &&
                             !m.f16_io && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !xf16 &&
                             pf_fuse_inject_mode() != 2 && hc_upmix_check_env <= 0 &&
@@ -12925,18 +12926,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     {
-                    const bool want_fused_imma = strata::core::qwen4_pf_hc_imma_enabled();
+                    const bool want_fused_imma = strata::core::qwen4_pf_hc_imma_enabled() && (T >= 256);
                     const bool want_fused_bf16 = strata::core::pf_gr_fused_upmix_enabled();
                     const bool wdn_ok = wdn != nullptr && wdn->q8_scale == nullptr && wdn->ne0 == D && wdn->ne1 == LR &&
-                                        (want_fused_imma
-                                             ? (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr))
-                                             : (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr));
+                                        (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr));
                     const bool wun_ok = wun != nullptr && wun->q8_scale == nullptr && wun->ne0 == LR && wun->ne1 == D &&
-                                        (want_fused_imma
-                                             ? (wun->hc_q8 != nullptr || (wun->kind == core::WeightKind::Bf16InF32 && wun->data != nullptr))
-                                             : (wun->kind == core::WeightKind::Bf16InF32 && wun->data != nullptr));
+                                        (wun->hc_q8 != nullptr || (wun->kind == core::WeightKind::Bf16InF32 && wun->data != nullptr));
                     // Note: STRATA_PF_HCDOWN_CUDA=1 uses padded ldx = D + XN_PAD which both gr_write_norm_rs_fused_upmix
                     // and gr_write_norm_rs_fused_upmix_imma handle natively (no longer blocking fused upmix).
+                    // Under STRATA_HC_Q8=1 (wdn/wun->data==nullptr, hc_q8!=nullptr), want_fused_bf16 materializes
+                    // transient BF16 views via NativeDense::hc_bf16_view + hc_bf16_release so exact-FP32 fused upmix runs.
                     if (!wrote && !r16_ok && !r16_live && !use_r16 && !cv_fused && !steered && !kva_moe_only &&
                         !gr_unfused() && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
                         !pf8_fused_amax() && !pf_hcdown() &&
@@ -13008,8 +13007,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                out_safe_vs(m.sg, (size_t) T * sizeof(float)))
                             : out_safe_vs(m.bo, (size_t) T * N * sizeof(float)));
                         if (no_alias) {
-                            const bool fuse_ok = want_fused_imma
-                                ? gr_write_norm_rs_fused_upmix_imma(
+                            bool fuse_ok = false;
+                            if (want_fused_imma) {
+                                fuse_ok = gr_write_norm_rs_fused_upmix_imma(
                                     m.R, /*r16=*/false, m.bo,
                                     fc ? (const void*) m.Dm : nullptr,
                                     fc ? m.slot_dev : nullptr,
@@ -13025,24 +13025,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     EPS, m.grs, m.xn16, ldx,
                                     m.lo16, next_inj_out,
                                     next_mixed_out, m.mixed_bf, next_mixed_h_out,
-                                    T, m.cs, /*write_full_xn16=*/win == nullptr)
-                                : gr_write_norm_rs_fused_upmix(
-                                    m.R, m.bo,
-                                    fc ? (const void*) m.Dm : nullptr,
-                                    fc ? m.slot_dev : nullptr,
-                                    fc ? m.w : nullptr,
-                                    fc ? m.shared : nullptr,
-                                    fc ? m.sg : nullptr,
-                                    fc, moe_combine_dm16,
-                                    inj_cur, HC,
-                                    (const float*) wnn->data,
-                                    win ? (const uint16_t*) win->data : nullptr,
-                                    (const uint16_t*) wdn->data,
-                                    (const uint16_t*) wun->data,
-                                    EPS, m.grs, m.xn16, ldx,
-                                    m.lo16, next_inj_out,
-                                    next_mixed_out, m.mixed_bf, next_mixed_h_out,
                                     T, m.cs, /*write_full_xn16=*/win == nullptr);
+                            } else {
+                                const bool deq_next = (!wdn->data && wdn->hc_q8) || (!wun->data && wun->hc_q8);
+                                const uint16_t* const wdn_bf = wdn->data
+                                    ? reinterpret_cast<const uint16_t*>(wdn->data)
+                                    : core::NativeDense::hc_bf16_view(*wdn, m.cs, 0, 0);
+                                const uint16_t* const wun_bf = wun->data
+                                    ? reinterpret_cast<const uint16_t*>(wun->data)
+                                    : core::NativeDense::hc_bf16_view(*wun, m.cs, 1, 0);
+                                if (wdn_bf && wun_bf) {
+                                    fuse_ok = gr_write_norm_rs_fused_upmix(
+                                        m.R, m.bo,
+                                        fc ? (const void*) m.Dm : nullptr,
+                                        fc ? m.slot_dev : nullptr,
+                                        fc ? m.w : nullptr,
+                                        fc ? m.shared : nullptr,
+                                        fc ? m.sg : nullptr,
+                                        fc, moe_combine_dm16,
+                                        inj_cur, HC,
+                                        (const float*) wnn->data,
+                                        win ? (const uint16_t*) win->data : nullptr,
+                                        wdn_bf, wun_bf,
+                                        EPS, m.grs, m.xn16, ldx,
+                                        m.lo16, next_inj_out,
+                                        next_mixed_out, m.mixed_bf, next_mixed_h_out,
+                                        T, m.cs, /*write_full_xn16=*/win == nullptr);
+                                }
+                                if (deq_next) {
+                                    if (!wdn->data && wdn_bf) core::NativeDense::hc_bf16_release(m.cs, 0, 0);
+                                    if (!wun->data && wun_bf) core::NativeDense::hc_bf16_release(m.cs, 1, 0);
+                                }
+                            }
                             if (fuse_ok) {
                                 wrote = true;
                                 upmixed_ready = true;
@@ -17993,7 +18007,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!wn || !wd || !wu || !wi) return false;
                     core::WeightRef wd_q8, wu_q8;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                    const bool bd_hc_imma_on = strata::core::qwen4_pf_hc_imma_enabled();
+                    const bool bd_hc_imma_on = strata::core::qwen4_pf_hc_imma_enabled() && (Sn >= 256);
                     const bool bd_defer_q8 = bd_hc_imma_on && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8 &&
                                              !gr_unfused() && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo &&
                                              !m.f16_io && wd->q8_scale == nullptr && wu->q8_scale == nullptr;
@@ -19220,7 +19234,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // are dequantized per half
                     core::WeightRef wd_q8, wu_q8;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                    const bool pb_hc_imma_on = strata::core::qwen4_pf_hc_imma_enabled();
+                    const bool pb_hc_imma_on = strata::core::qwen4_pf_hc_imma_enabled() && (T >= 256);
                     const bool pb_defer_q8 = pb_hc_imma_on && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8 &&
                                              !gr_unfused() && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo &&
                                              !m.f16_io && wd->q8_scale == nullptr && wu->q8_scale == nullptr;

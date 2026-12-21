@@ -121,28 +121,42 @@ inline bool gemm_w8i_kgrp_eligible(bool kgrp_enabled, int64_t N, int64_t K) noex
 }
 
 /// Opt-in (STRATA_QWEN4_PF_SHEXP_IMMA=1, default 0): allow small RMSNorm-input native Q8_0
-/// projections (shared-expert gate/up 512x2048, fused 1024x2048, QSA K/V 512x2048) onto INT8 TC
-/// without relaxing the K>=N guard on ssm_out/attn_output (2048x4096).
+/// projections (shared-expert gate/up 512x2048, fused 1024x2048) onto K_GRP=256 INT8 TC
+/// without relaxing the K>=N guard on ssm_out/attn_output (2048x4096) or exposing un-normalized
+/// SwiGLU ffn_down_shexp (2048x512) under W8_SAFE > 0.
 inline bool gemm_w8i_shexp_q8_eligible(bool shexp_imma_enabled, int ggml_type, int64_t N, int64_t K) noexcept {
-    return shexp_imma_enabled && (ggml_type == 8) && (N >= 512) && (K >= 512) && (N <= 1024) && (K <= 2048);
+    return shexp_imma_enabled && (ggml_type == 8) && (N >= 512) && (K >= 2048) && (N <= 1024) && (K <= 2048);
+}
+
+/// True when a native Q8_0 shape is the un-normalized SwiGLU shared-expert down projection (2048x512).
+inline bool gemm_w8i_shexp_down_shape(int ggml_type, int64_t N, int64_t K) noexcept {
+    return (ggml_type == 8) && (N == 2048) && (K == 512);
 }
 
 /// Extended T>=256 INT8 TC shape guard preserving gemm_w8i_t256_shape_safe identically when both
-/// STRATA_QWEN4_PF_W8I8_KGRP and STRATA_QWEN4_PF_SHEXP_IMMA are off.
+/// STRATA_QWEN4_PF_W8I8_KGRP and STRATA_QWEN4_PF_SHEXP_IMMA are off. When STRATA_QWEN4_W8_SAFE > 0,
+/// un-normalized SwiGLU ffn_down_shexp (2048x512 Q8_0) stays on exact FP16 even if MIN_MIB=1.
 inline bool gemm_w8i_t256_shape_safe_ex(int w8_safe_mode, bool kgrp_enabled, bool shexp_imma_enabled,
                                         int ggml_type, int64_t N, int64_t K) noexcept {
+    if (w8_safe_mode > 0 && gemm_w8i_shexp_down_shape(ggml_type, N, K)) return false;
     return gemm_w8i_t256_shape_safe(w8_safe_mode, N, K) ||
            gemm_w8i_kgrp_eligible(kgrp_enabled, N, K) ||
            gemm_w8i_shexp_q8_eligible(shexp_imma_enabled, ggml_type, N, K);
 }
 
 /// Effective minimum cached weight size for INT8 TC admission: when STRATA_QWEN4_PF_SHEXP_IMMA=1,
-/// cap the threshold at 1 MiB for native Q8_0 (type 8) projections so 1 MiB shared-expert weights
-/// are admitted even when STRATA_PF_W8_MIN_WEIGHT_MIB=8.
+/// cap the threshold at 1 MiB for eligible native Q8_0 (type 8) shared-expert projections so 1 MiB
+/// gate/up weights are admitted even when STRATA_PF_W8_MIN_WEIGHT_MIB=8, while keeping un-normalized
+/// SwiGLU ffn_down_shexp (2048x512) protected under STRATA_QWEN4_W8_SAFE > 0.
 inline int64_t gemm_w8i_effective_min_weight_bytes(int64_t base_min_bytes, bool shexp_imma_enabled,
-                                                   int ggml_type) noexcept {
+                                                   int ggml_type, int w8_safe_mode = 0,
+                                                   int64_t N = 512, int64_t K = 2048) noexcept {
     if (shexp_imma_enabled && ggml_type == 8) {
-        return std::min<int64_t>(base_min_bytes, 1ll << 20);
+        if (w8_safe_mode > 0 && gemm_w8i_shexp_down_shape(ggml_type, N, K)) return base_min_bytes;
+        if (gemm_w8i_shexp_q8_eligible(true, ggml_type, N, K) ||
+            (w8_safe_mode == 0 && gemm_w8i_shexp_down_shape(ggml_type, N, K))) {
+            return std::min<int64_t>(base_min_bytes, 1ll << 20);
+        }
     }
     return base_min_bytes;
 }

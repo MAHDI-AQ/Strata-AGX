@@ -377,6 +377,7 @@ private:
         int8_t* d;
         float* scale_w;
         int64_t total_bytes;
+        int k_grp;
     };
     std::vector<WCatI8Entry> wcat_i8_;
     int64_t wcat_i8_used_ = 0;

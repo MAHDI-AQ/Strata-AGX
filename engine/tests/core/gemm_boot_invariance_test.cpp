@@ -537,14 +537,17 @@ void test_kgrp256_and_shexp_imma_policy() {
     check(!gemm_w8i_kgrp_eligible(true, 512, 640), "KGRP=1 rejects non-256-aligned K");
     check(!gemm_w8i_kgrp_eligible(true, 128, 128), "KGRP=1 rejects K < 256");
 
-    // 2. Shared-expert Q8_0 eligibility: strictly native Q8_0 (type 8) small RMSNorm projections, never 2048x4096.
+    // 2. Shared-expert Q8_0 eligibility: strictly native Q8_0 (type 8) small RMSNorm gate/up projections, never 2048x4096 or 2048x512 SwiGLU down.
     check(!gemm_w8i_shexp_q8_eligible(false, 8, 512, 2048), "SHEXP_IMMA=0 disables shexp Q8 admission");
-    check(gemm_w8i_shexp_q8_eligible(true, 8, 512, 2048), "SHEXP_IMMA=1 admits 512x2048 Q8_0 gate/up/kv");
+    check(gemm_w8i_shexp_q8_eligible(true, 8, 512, 2048), "SHEXP_IMMA=1 admits 512x2048 Q8_0 gate/up");
     check(gemm_w8i_shexp_q8_eligible(true, 8, 1024, 2048), "SHEXP_IMMA=1 admits 1024x2048 Q8_0 fused gate+up");
     check(!gemm_w8i_shexp_q8_eligible(true, 13, 512, 2048), "SHEXP_IMMA=1 rejects non-Q8_0 (Q5_K)");
     check(!gemm_w8i_shexp_q8_eligible(true, 8, 2048, 4096), "SHEXP_IMMA=1 never bypasses K>=N guard on 2048x4096");
+    check(!gemm_w8i_shexp_q8_eligible(true, 8, 2048, 512), "SHEXP_IMMA=1 never treats un-normalized 2048x512 SwiGLU down as RMSNorm gate/up");
+    check(gemm_w8i_shexp_down_shape(8, 2048, 512), "identifies 2048x512 Q8_0 SwiGLU down_shexp");
+    check(!gemm_w8i_shexp_down_shape(8, 512, 2048), "does not flag 512x2048 gate/up as down_shexp");
 
-    // 3. Extended T256 shape guard matches baseline when both new flags are 0, and unlocks selectively when on.
+    // 3. Extended T256 shape guard matches baseline when both new flags are 0, and protects un-normalized 2048x512 SwiGLU down under W8_SAFE>0.
     for (int mode = 0; mode <= 3; ++mode) {
         check(gemm_w8i_t256_shape_safe_ex(mode, false, false, 14, 2048, 4096) ==
               gemm_w8i_t256_shape_safe(mode, 2048, 4096),
@@ -558,17 +561,21 @@ void test_kgrp256_and_shexp_imma_policy() {
     check(!gemm_w8i_t256_shape_safe_ex(3, false, true, 14, 2048, 4096),
           "W8_SAFE=3 + SHEXP=1 (KGRP=0) keeps 2048x4096 blocked");
     check(gemm_w8i_t256_shape_safe_ex(3, false, true, 8, 512, 2048),
-          "W8_SAFE=3 + SHEXP=1 unlocks 512x2048 Q8_0 shexp/kv");
-    check(gemm_w8i_t256_shape_safe_ex(3, false, true, 8, 2048, 512),
-          "W8_SAFE=3 + SHEXP=1 allows 2048x512 Q8_0 down_shexp (N>K)");
+          "W8_SAFE=3 + SHEXP=1 unlocks 512x2048 Q8_0 shexp gate/up");
+    check(!gemm_w8i_t256_shape_safe_ex(3, false, true, 8, 2048, 512),
+          "W8_SAFE=3 + SHEXP=1 keeps un-normalized 2048x512 Q8_0 down_shexp on exact FP16");
+    check(gemm_w8i_t256_shape_safe_ex(0, false, true, 8, 2048, 512),
+          "W8_SAFE=0 + SHEXP=1 permits explicit K_GRP=256 opt-in on 2048x512 Q8_0 down_shexp");
 
-    // 4. Effective MIN_MIB threshold: 8 MiB -> 1 MiB strictly for Q8_0 when SHEXP_IMMA=1.
+    // 4. Effective MIN_MIB threshold: 8 MiB -> 1 MiB strictly for eligible Q8_0 shapes when SHEXP_IMMA=1.
     constexpr int64_t k8MiB = 8ll << 20;
     constexpr int64_t k1MiB = 1ll << 20;
-    check(gemm_w8i_effective_min_weight_bytes(k8MiB, false, 8) == k8MiB, "SHEXP=0 keeps 8 MiB threshold");
-    check(gemm_w8i_effective_min_weight_bytes(k8MiB, true, 13) == k8MiB, "SHEXP=1 keeps 8 MiB for non-Q8_0");
-    check(gemm_w8i_effective_min_weight_bytes(k8MiB, true, 8) == k1MiB, "SHEXP=1 caps Q8_0 threshold to 1 MiB");
-    check(gemm_w8i_effective_min_weight_bytes(0, true, 8) == 0, "SHEXP=1 preserves explicit 0 MiB threshold");
+    check(gemm_w8i_effective_min_weight_bytes(k8MiB, false, 8, 3, 512, 2048) == k8MiB, "SHEXP=0 keeps 8 MiB threshold");
+    check(gemm_w8i_effective_min_weight_bytes(k8MiB, true, 13, 3, 512, 2048) == k8MiB, "SHEXP=1 keeps 8 MiB for non-Q8_0");
+    check(gemm_w8i_effective_min_weight_bytes(k8MiB, true, 8, 3, 512, 2048) == k1MiB, "SHEXP=1 caps 512x2048 Q8_0 gate/up threshold to 1 MiB under W8_SAFE=3");
+    check(gemm_w8i_effective_min_weight_bytes(k8MiB, true, 8, 3, 2048, 512) == k8MiB, "SHEXP=1 keeps 2048x512 Q8_0 down_shexp blocked under W8_SAFE=3");
+    check(gemm_w8i_effective_min_weight_bytes(k8MiB, true, 8, 0, 2048, 512) == k1MiB, "SHEXP=1 caps 2048x512 Q8_0 down_shexp to 1 MiB under W8_SAFE=0");
+    check(gemm_w8i_effective_min_weight_bytes(0, true, 8, 3, 512, 2048) == 0, "SHEXP=1 preserves explicit 0 MiB threshold");
 }
 
 }  // namespace
