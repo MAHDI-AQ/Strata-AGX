@@ -2763,7 +2763,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif  // STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
-                                  (ple_post_env || tree_rec_);
+                                  (ple_post_env || tree_rec_)
+#ifdef STRATA_Q4_OPT
+                                  && !batch_meta_collapsed_
+#endif
+                                  ;
 #else
             const bool ple_r97 = strata::core::r9700_q4_active() &&
                                  strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_PLE_POST", true);
@@ -2823,6 +2827,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = std::string("verify PLE (window): ") + e.what();
                     return false;
                 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            } else if (batch_meta_collapsed_ && ple_batch_kv && strata::core::qwen4_ple_batch_gather_enabled()) {
+                if (pending && !multi_write) {
+                    for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                }
+                try {
+                    native_ple_postops_meta_batch(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N,
+                                                  tb, n, d_batch_step_meta_, d_slot_ple_hist_, ss.ple.w,
+                                                  keep_rows ? nullptr : hist_snap_, HS, cs);
+                } catch (const std::exception& e) {
+                    err = std::string("verify PLE (meta batch): ") + e.what();
+                    return false;
+                }
+#endif
             } else
             for (int t = tb; t < te; ++t) {
                 if (batched) { pw.pre_key = ple_key_ + (size_t) t * NG_HC_DIM; pw.pre_value = ple_val_ + t * N; }

@@ -967,6 +967,19 @@ inline bool qwen4_pf_shexp_imma_enabled() {
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
+
+/// Opt-in (STRATA_QWEN4_PLE_BATCH_GATHER=1, default 0): collapse Stage-0 per-token PLE meta
+/// postops + history advance + snapshot loops (8 nodes/token: 96 nodes at T=12, 128 at T=16)
+/// into a single CUDA-graph-capturable kernel covering all T=1..16 tokens at 0-ULP parity,
+/// compatible with both the 4 GiB hot VRAM BF16/Q8_0 PLE cache and host-UVA/mapped fallback.
+inline bool qwen4_ple_batch_gather_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PLE_BATCH_GATHER");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
 #endif
 
 }  // namespace strata::core
