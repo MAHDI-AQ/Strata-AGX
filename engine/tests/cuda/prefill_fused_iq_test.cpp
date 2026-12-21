@@ -3034,6 +3034,294 @@ int e4m3_fp16acc_part(bool do_timing, const char* only, bool racecheck_smoke, cu
         return 0;
     }
 }
+
+// Parity + odd-tail + Batch==WideBatch check for sm_89+ E4M3_ASYNC DM16 FP16 down-projection stores
+// across IQ (F16A_FAST=2 + MOE_ASYNC_PIPE=1), IQ1_M (IQ1M_FUSED=1), and K-scalar (KSCALAR_FP8=1).
+// Returns 0 on pass, 77 on sm < 89 (after verifying clean decline on Ampere sm_86).
+int e4m3_async_dm16_part(bool do_timing, const char* only, bool racecheck_smoke, cudaStream_t s) {
+    (void) do_timing;
+    if constexpr ((FF % 256) != 0) {
+        std::printf("  [SKIP] --e4m3-async-dm16 requires FF %% 256 == 0 (kKqDownGeo)\n");
+        return 77;
+    } else {
+        auto set_env_s = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v);
+#else
+            setenv(k, v, 1);
+#endif
+        };
+        int cc_maj = 0, cc_min = 0;
+        (void) cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+        (void) cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, 0);
+        const bool is_sm89 = (cc_maj * 10 + cc_min) >= 89;
+        set_env_s("STRATA_QWEN4_PF_E4M3_FP16ACC", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
+        set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_KSCALAR_TR128", "0");
+        set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "0");
+        set_env_s("STRATA_QWEN4_PF_F16A_OPT", "0");
+        set_env_s("STRATA_QWEN4_PF_F16A_FAST", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "0");
+        if (!is_sm89) {
+            set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "1");
+            if (fused::native_supported((int) GGML_TYPE_IQ1_M, (int) GGML_TYPE_IQ3_XXS)) {
+                set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+                throw std::runtime_error("E4M3_ASYNC IQ1M_FUSED must decline on sm < 89");
+            }
+            set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+            std::printf("  [SKIP] --e4m3-async-dm16 requires sm_89+ (detected sm_%d%d; clean decline verified)\n", cc_maj, cc_min);
+            return 77;
+        }
+        const char* grp_e = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
+        if (!fused::native_wide() || grp_e == nullptr || grp_e[0] != '1') {
+            std::printf("  [SKIP] --e4m3-async-dm16 requires STRATA_QWEN4_PF_MOE_GROUPED=1 and STRATA_PF_FUSED_NT=256\n");
+            return 77;
+        }
+
+        enum class AsyncKind { IQ_F16A, IQ1M, KSCALAR };
+        struct Case { Pair pr; AsyncKind kind; };
+        const std::vector<Case> cases = {
+            {{GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS/IQ3_XXS"}, AsyncKind::IQ_F16A},
+            {{GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S,   "IQ3_S/IQ3_S"},     AsyncKind::IQ_F16A},
+            {{GGML_TYPE_IQ2_S,   GGML_TYPE_IQ2_S,   "IQ2_S/IQ2_S"},     AsyncKind::IQ_F16A},
+            {{GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ2_XS,  "IQ2_XS/IQ2_XS"},   AsyncKind::IQ_F16A},
+            {{GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, "IQ2_XXS/IQ2_XXS"}, AsyncKind::IQ_F16A},
+            {{GGML_TYPE_IQ1_M,   GGML_TYPE_IQ3_XXS, "IQ1_M/IQ3_XXS"},   AsyncKind::IQ1M},
+            {{GGML_TYPE_Q4_K,    GGML_TYPE_Q4_K,    "Q4_K/Q4_K"},       AsyncKind::KSCALAR},
+            {{GGML_TYPE_Q2_0,    GGML_TYPE_Q2_0,    "Q2_0/Q2_0"},       AsyncKind::KSCALAR},
+        };
+        auto fill_iq1m_matrix = [](uint8_t* m, int64_t rows, int64_t cols, std::mt19937& rng) {
+            const size_t bs = type_size(GGML_TYPE_IQ1_M);
+            const size_t nb = (size_t) rows * (size_t) (cols / blck_size(GGML_TYPE_IQ1_M));
+            std::uniform_int_distribution<int> byte(0, 255);
+            std::uniform_real_distribution<float> sc(0.0008f, 0.0048f);
+            for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
+            for (size_t b = 0; b < nb; ++b) {
+                const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
+                uint8_t* bp = m + b * bs;
+                for (int k = 0; k < 4; ++k) {
+                    uint16_t sv = 0;
+                    std::memcpy(&sv, bp + 48 + 2 * k, 2);
+                    sv = (uint16_t) ((sv & 0x0FFFu) | ((((uint16_t) h >> (4 * k)) & 0x000Fu) << 12));
+                    std::memcpy(bp + 48 + 2 * k, &sv, 2);
+                }
+            }
+        };
+        auto cpu_fp32_ref = [](const Pair& pr, const Geo& geo, const std::vector<std::vector<uint8_t>>& host_blobs,
+                               const std::vector<float>& xf_in, const std::vector<int32_t>& ids,
+                               const std::vector<int32_t>& slot, int E, int64_t rows, int64_t row_step = 1) -> std::vector<float> {
+            std::vector<int> cnt((size_t) E, 0);
+            for (int64_t i = 0; i < rows; i += row_step) ++cnt[(size_t) ids[(size_t) i]];
+            std::vector<float> ref((size_t) rows * (size_t) N, 0.0f);
+            const int nth = std::max(1, std::min(16, (int) std::thread::hardware_concurrency()));
+            std::vector<std::thread> th;
+            for (int w = 0; w < nth; ++w) {
+                th.emplace_back([&, w] {
+                    std::vector<float> gu, dn, h((size_t) FF);
+                    for (int e = w; e < E; e += nth) {
+                        if (cnt[(size_t) e] == 0) continue;
+                        dequant(pr, geo, host_blobs[(size_t) e], gu, dn);
+                        for (int64_t i = 0; i < rows; i += row_step) {
+                            if (ids[(size_t) i] != e) continue;
+                            const float* xr = xf_in.data() + (size_t) (i / K) * (size_t) N;
+                            for (int f = 0; f < FF; ++f) {
+                                double gt = 0.0, up = 0.0;
+                                const float* wg = gu.data() + (size_t) f * (size_t) N;
+                                const float* wu = gu.data() + (size_t) (FF + f) * (size_t) N;
+                                for (int k = 0; k < N; ++k) {
+                                    gt += (double) wg[k] * (double) xr[k];
+                                    up += (double) wu[k] * (double) xr[k];
+                                }
+                                h[(size_t) f] = (float) ((gt / (1.0 + std::exp(-gt))) * up);
+                            }
+                            float* dst = ref.data() + (size_t) slot[(size_t) i] * (size_t) N;
+                            for (int o = 0; o < N; ++o) {
+                                double a = 0.0;
+                                const float* wd = dn.data() + (size_t) o * (size_t) FF;
+                                for (int k = 0; k < FF; ++k) a += (double) wd[k] * (double) h[(size_t) k];
+                                dst[o] = (float) a;
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& t : th) t.join();
+            return ref;
+        };
+        constexpr int E = 32;
+        for (const Case& cs : cases) {
+            const Pair& pr = cs.pr;
+            if (only && std::string(pr.name).find(only) == std::string::npos) continue;
+            if (racecheck_smoke && !only &&
+                !(pr.gu == GGML_TYPE_IQ3_XXS || pr.gu == GGML_TYPE_IQ1_M || pr.gu == GGML_TYPE_Q4_K)) continue;
+
+            set_env_s("STRATA_QWEN4_PF_F16A_OPT", cs.kind == AsyncKind::IQ_F16A ? "1" : "0");
+            set_env_s("STRATA_QWEN4_PF_F16A_FAST", cs.kind == AsyncKind::IQ_F16A ? "2" : "0");
+            set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "1");
+            set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", cs.kind == AsyncKind::IQ1M ? "1" : "0");
+            set_env_s("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", cs.kind == AsyncKind::KSCALAR ? "1" : "0");
+            if (!fused::native_supported((int) pr.gu, (int) pr.d)) {
+                throw std::runtime_error(std::string(pr.name) + ": E4M3_ASYNC not supported on sm_89+ device");
+            }
+            const Geo geo(pr);
+            const fused::NativeGeom ng = geo.native(pr);
+            std::mt19937 rng(20261221u ^ ((unsigned) pr.gu << 7) ^ ((unsigned) pr.d << 2));
+            std::vector<std::vector<uint8_t>> host_blobs((size_t) E);
+            std::vector<std::unique_ptr<Dev>> dev_blobs;
+            std::vector<const uint8_t*> blob_ptrs((size_t) E);
+            for (int e = 0; e < E; ++e) {
+                host_blobs[(size_t) e] = make_blob(pr, geo, rng);
+                if (pr.gu == GGML_TYPE_IQ1_M) fill_iq1m_matrix(host_blobs[(size_t) e].data(), 2 * FF, N, rng);
+                dev_blobs.push_back(std::make_unique<Dev>(geo.bytes + 64u));
+                uint8_t* dst = dev_blobs.back()->as<uint8_t>() + 2u * (size_t) (e & 1);
+                ck(cudaMemcpy(dst, host_blobs[(size_t) e].data(), geo.bytes, cudaMemcpyHostToDevice), "dm16 blob");
+                blob_ptrs[(size_t) e] = dst;
+            }
+            std::vector<int> case_ts;
+            if (racecheck_smoke) case_ts = {257};
+            else if (cs.kind == AsyncKind::IQ1M) case_ts = {17, 65, 257};
+            else if (pr.gu == GGML_TYPE_IQ3_XXS) case_ts = {257, 513};
+            else case_ts = {257};
+
+            for (int T : case_ts) {
+                const int zero_tok = (T > 5) ? 5 : 0;
+                const int64_t rows = (int64_t) T * K;
+                std::vector<float> xf = make_x(T, rng, zero_tok);
+                std::vector<uint16_t> xh(xf.size());
+                std::vector<float> x_fp16_ref(xf.size());
+                for (size_t i = 0; i < xf.size(); ++i) {
+                    xh[i] = ggml_fp32_to_fp16(xf[i]);
+                    x_fp16_ref[i] = ggml_fp16_to_fp32(xh[i]);
+                }
+                const std::vector<int32_t> ids = make_ids(T, E, rng, 2, 4);
+                FusedBufs fb(T, rows, E);
+                ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "dm16 ids");
+                Dev x16_buf(xh.size() * 2u);
+                ck(cudaMemcpy(x16_buf.p, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice), "dm16 x16");
+                const size_t h16_bytes = (size_t) rows * (size_t) FF * sizeof(uint16_t);
+                Dev h16_buf(h16_bytes);
+                ck(cudaDeviceSynchronize(), "dm16 upload");
+                fused::group(fb.ids.as<int32_t>(), rows, K, E, fb.scratch.p, fb.slot.as<int32_t>(), fb.src.as<int32_t>(), s);
+
+                auto run_f32 = [&]() -> std::vector<float> {
+                    ck(cudaMemsetAsync(fb.dm.p, 0xff, (size_t) rows * (size_t) N * 4, s), "dm16 zero f32");
+                    fused::want_dm_f16(false);
+                    fused::p1a_input(x16_buf.p, h16_bytes);
+                    fused::q4_f16a_set_tokens(T);
+                    for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
+                        fused::WideBatch wb;
+                        wb.e0 = e0;
+                        wb.e1 = std::min(E, e0 + fused::kBatchRoom);
+                        for (int e = wb.e0; e < wb.e1; ++e) wb.blob[e - wb.e0] = blob_ptrs[(size_t) e];
+                        fused::experts_native(wb, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), h16_buf.p, fb.dm.as<float>(), s);
+                        if (fused::dm_f16_used()) throw std::runtime_error(std::string(pr.name) + ": dm_f16_used() true when disabled");
+                    }
+                    fused::p1a_input(nullptr, 0);
+                    ck(cudaStreamSynchronize(s), "dm16 f32 sync");
+                    std::vector<float> out((size_t) rows * (size_t) N);
+                    ck(cudaMemcpy(out.data(), fb.dm.p, out.size() * 4, cudaMemcpyDeviceToHost), "dm16 f32 d2h");
+                    return out;
+                };
+                auto run_dm16 = [&](bool use_batch_api) -> std::vector<uint16_t> {
+                    ck(cudaMemsetAsync(fb.dm.p, 0xff, (size_t) rows * (size_t) N * 2, s), "dm16 zero f16");
+                    fused::want_dm_f16(true);
+                    fused::p1a_input(x16_buf.p, h16_bytes);
+                    fused::q4_f16a_set_tokens(T);
+                    bool any_dm16 = false;
+                    if (use_batch_api) {
+                        for (int e0 = 0; e0 < E; e0 += fused::kMaxBatch) {
+                            fused::Batch bt;
+                            bt.e0 = e0;
+                            bt.e1 = std::min(E, e0 + fused::kMaxBatch);
+                            for (int e = bt.e0; e < bt.e1; ++e) bt.blob[e - bt.e0] = blob_ptrs[(size_t) e];
+                            fused::experts_native(bt, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), h16_buf.p, fb.dm.as<float>(), s);
+                            any_dm16 = any_dm16 || fused::dm_f16_used();
+                        }
+                    } else {
+                        for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
+                            fused::WideBatch wb;
+                            wb.e0 = e0;
+                            wb.e1 = std::min(E, e0 + fused::kBatchRoom);
+                            for (int e = wb.e0; e < wb.e1; ++e) wb.blob[e - wb.e0] = blob_ptrs[(size_t) e];
+                            fused::experts_native(wb, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), h16_buf.p, fb.dm.as<float>(), s);
+                            any_dm16 = any_dm16 || fused::dm_f16_used();
+                        }
+                    }
+                    fused::p1a_input(nullptr, 0);
+                    fused::want_dm_f16(false);
+                    if (!any_dm16) throw std::runtime_error(std::string(pr.name) + ": dm_f16_used() remained false on E4M3_ASYNC");
+                    ck(cudaStreamSynchronize(s), "dm16 f16 sync");
+                    std::vector<uint16_t> out((size_t) rows * (size_t) N);
+                    ck(cudaMemcpy(out.data(), fb.dm.p, out.size() * 2, cudaMemcpyDeviceToHost), "dm16 f16 d2h");
+                    return out;
+                };
+
+                const std::vector<float> got_f32 = run_f32();
+                const std::vector<uint16_t> got_dm16 = run_dm16(false);
+                const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows);
+
+                double dnum = 0.0, dden = 0.0;
+                int nans = 0, zero_bad = 0, ulp_bad = 0;
+                for (int64_t i = 0; i < rows; ++i) {
+                    const int tok = (int) (i / K);
+                    const size_t r = (size_t) slot[(size_t) i];
+                    for (int o = 0; o < N; ++o) {
+                        const size_t idx = r * (size_t) N + (size_t) o;
+                        const float v16 = ggml_fp16_to_fp32(got_dm16[idx]);
+                        const float vf = got_f32[idx];
+                        if (!std::isfinite(v16) || !std::isfinite(vf)) { ++nans; continue; }
+                        if (tok == zero_tok && v16 != 0.0f) ++zero_bad;
+                        const float clamped = std::fmin(std::fmax(vf, -65504.0f), 65504.0f);
+                        const float expect = ggml_fp16_to_fp32(ggml_fp32_to_fp16(clamped));
+                        if (std::fabs(v16 - expect) > 1e-4f * std::fmax(1.0f, std::fabs(expect))) ++ulp_bad;
+                        const double diff = (double) v16 - (double) vf;
+                        dnum += diff * diff;
+                        dden += (double) vf * (double) vf;
+                    }
+                }
+                const double rel_vs_f32 = dden > 0.0 ? std::sqrt(dnum / dden) : std::sqrt(dnum);
+                const int64_t ref_step = (T >= 512) ? 7 : 1;
+                const std::vector<float> ref = cpu_fp32_ref(pr, geo, host_blobs, x_fp16_ref, ids, slot, E, rows, ref_step);
+                double rnum = 0.0, rden = 0.0;
+                for (int64_t i = 0; i < rows; i += ref_step) {
+                    const size_t r = (size_t) slot[(size_t) i];
+                    for (int o = 0; o < N; ++o) {
+                        const float v16 = ggml_fp16_to_fp32(got_dm16[r * (size_t) N + (size_t) o]);
+                        const float rv = ref[r * (size_t) N + (size_t) o];
+                        const double diff = (double) v16 - (double) rv;
+                        rnum += diff * diff;
+                        rden += (double) rv * (double) rv;
+                    }
+                }
+                const double rel_vs_ref = rden > 0.0 ? std::sqrt(rnum / rden) : std::sqrt(rnum);
+                std::printf("  [PASS] E4M3_ASYNC_DM16 %-18s T=%-4d rel_vs_f32=%.4e rel_vs_ref=%.4e nans=%d zero_bad=%d\n",
+                            pr.name, T, rel_vs_f32, rel_vs_ref, nans, zero_bad);
+                if (nans != 0 || zero_bad != 0 || ulp_bad != 0 || dden == 0.0 || rel_vs_f32 > 1e-3 || rel_vs_ref > 6e-2) {
+                    throw std::runtime_error(std::string(pr.name) + " T=" + std::to_string(T) +
+                                             ": E4M3_ASYNC DM16 parity fail (rel_f32=" + std::to_string(rel_vs_f32) +
+                                             " rel_ref=" + std::to_string(rel_vs_ref) + ")");
+                }
+                if (T == 257) {
+                    const std::vector<uint16_t> got_batch = run_dm16(true);
+                    if (got_batch != got_dm16) {
+                        throw std::runtime_error(std::string(pr.name) + ": E4M3_ASYNC DM16 Batch != WideBatch");
+                    }
+                }
+            }
+        }
+        fused::want_dm_f16(false);
+        set_env_s("STRATA_QWEN4_PF_F16A_OPT", "0");
+        set_env_s("STRATA_QWEN4_PF_F16A_FAST", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "0");
+        return 0;
+    }
+}
 #endif
 #endif
 
@@ -3176,13 +3464,14 @@ int main(int argc, char** argv) {
         int pairs_run = 0;   // (the pairs whose kernels this device has; --turing insists on at least one)
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
-        bool bits = false, f16a_fast = false, iq3_i8tc = false, iq_int8_2cta = false, e4m3_fp16acc = false;
+        bool bits = false, f16a_fast = false, iq3_i8tc = false, iq_int8_2cta = false, e4m3_fp16acc = false, e4m3_async_dm16 = false;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--bits-staged") == 0) bits = true;
             if (std::strcmp(argv[i], "--f16a-fast") == 0) f16a_fast = true;
             if (std::strcmp(argv[i], "--iq3-i8tc") == 0) iq3_i8tc = true;
             if (std::strcmp(argv[i], "--iq-int8-2cta") == 0) iq_int8_2cta = true;
             if (std::strcmp(argv[i], "--e4m3-fp16acc") == 0) e4m3_fp16acc = true;
+            if (std::strcmp(argv[i], "--e4m3-async-dm16") == 0) e4m3_async_dm16 = true;
         }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
         if (f16a_fast) {
@@ -3220,6 +3509,16 @@ int main(int argc, char** argv) {
             const int rc = e4m3_fp16acc_part(timing, only, racecheck_smoke, s);
             ck(cudaStreamDestroy(s), "destroy");
             if (rc == 0) std::printf("prefill fused MoE E4M3_FP16ACC parity passed\n");
+            return rc;
+        }
+        if (e4m3_async_dm16) {
+            bool racecheck_smoke = false;
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--racecheck-smoke") == 0) racecheck_smoke = true;
+            }
+            const int rc = e4m3_async_dm16_part(timing, only, racecheck_smoke, s);
+            ck(cudaStreamDestroy(s), "destroy");
+            if (rc == 0) std::printf("prefill fused MoE E4M3_ASYNC DM16 parity passed\n");
             return rc;
         }
 #endif

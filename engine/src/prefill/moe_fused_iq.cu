@@ -2689,7 +2689,7 @@ __device__ __forceinline__ uint4 q4_iq_e4m3_half(const uint32_t (&w)[NW], const 
                       q4_u8x4_f32_e4m3x4_sign(u3, sc, neg_bias_sc, s_b >> 4));
 }
 
-template <int WW, bool K_W_INV = false>
+template <int WW, bool K_W_INV = false, bool DM16 = false>
 __device__ __forceinline__ void down_epilogue_coalesced_rowscale_split64(
     uint8_t* __restrict__ smem_base, float* __restrict__ dm, const float (&acc)[4][4][4],
     int row0, int nrows, int rbase, const uint8_t* __restrict__ h_e8_base) {
@@ -2733,7 +2733,19 @@ __device__ __forceinline__ void down_epilogue_coalesced_rowscale_split64(
                     const int r = rbase_n + lr;
                     if (r < nrows) {
                         const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
-                        *reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * kMoeEmbd + col) = v4;
+                        if constexpr (DM16) {
+                            auto clamp_f16 = [](float x) -> float {
+                                return (x > 65504.0f) ? 65504.0f : ((x < -65504.0f) ? -65504.0f : x);
+                            };
+                            const __half2 lo = __floats2half2_rn(clamp_f16(v4.x), clamp_f16(v4.y));
+                            const __half2 hi = __floats2half2_rn(clamp_f16(v4.z), clamp_f16(v4.w));
+                            uint2 pk;
+                            pk.x = *reinterpret_cast<const uint32_t*>(&lo);
+                            pk.y = *reinterpret_cast<const uint32_t*>(&hi);
+                            *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(dm) + (size_t) (row0 + r) * kMoeEmbd + col) = pk;
+                        } else {
+                            *reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * kMoeEmbd + col) = v4;
+                        }
                     }
                 }
                 __syncwarp();
@@ -2886,7 +2898,7 @@ q4_x16_to_e4m3_kernel(const uint16_t* __restrict__ x16, uint8_t* __restrict__ x_
 #endif
 }
 
-template <int WT, bool GU, bool FP16_ACC>
+template <int WT, bool GU, bool FP16_ACC, bool DM16 = false>
 __device__ __forceinline__ void
 native_f16a_i8tc_async_body(const WideBatch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act_u8,
                             const int32_t* __restrict__ src, uint16_t* __restrict__ out, float* __restrict__ dm) {
@@ -3479,7 +3491,7 @@ native_f16a_i8tc_async_body(const WideBatch b, const NativeGeom geo, const Table
                     }
                 }
             } else {
-                down_epilogue_coalesced_rowscale_split64<2, USE_W_PRESCALE>(smem, dm, acc, row0, nrows, fb * WR, act_u8);
+                down_epilogue_coalesced_rowscale_split64<2, USE_W_PRESCALE, DM16>(smem, dm, acc, row0, nrows, fb * WR, act_u8);
             }
         }
         if constexpr (!GU) __syncthreads();
@@ -3494,10 +3506,17 @@ template <int WT, bool GU>
 __global__ void __launch_bounds__(256, 2)
 native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act_u8,
                               const int32_t* __restrict__ src, uint16_t* __restrict__ out, float* __restrict__ dm) {
-    native_f16a_i8tc_async_body<WT, GU, false>(b, geo, tb, act_u8, src, out, dm);
+    native_f16a_i8tc_async_body<WT, GU, false, false>(b, geo, tb, act_u8, src, out, dm);
 }
 
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+template <int WT>
+__global__ void __launch_bounds__(256, 2)
+native_f16a_i8tc_async_dm16_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act_u8,
+                                   const int32_t* __restrict__ src, uint16_t* __restrict__ out, float* __restrict__ dm) {
+    native_f16a_i8tc_async_body<WT, false, false, true>(b, geo, tb, act_u8, src, out, dm);
+}
+
 template <int WT, bool GU>
 __global__ void __launch_bounds__(256, 2)
 native_f16a_e4m3_fp16acc_async_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act_u8,
@@ -7516,6 +7535,7 @@ struct DevInfo {
     int occ_iq_int8_2cta = 0;       // min blocks/SM for sm_80+ NT=256 (2 CTA/SM) TR=128 WR=64 Q8_256_BFP IQ INT8 TC (STRATA_QWEN4_PF_IQ_INT8_2CTA=1)
     int occ_iq_int8_2cta_type[64][2] = {};
     int occ_f16a_iq1m_async = 0;    // blocks/SM for sm_89+ IQ1_M e4m3 async GU kernel (STRATA_QWEN4_PF_MOE_IQ1M_FUSED=1)
+    int occ_f16a_i8tc_async_dm16_type[64] = {};     // blocks/SM for sm_89+ DM16 FP16-down E4M3 async kernels (STRATA_PF_DM16=1)
     int occ_f16a_e4m3_fp16acc = 0;  // min blocks/SM for sm_89+ 660.6 TFLOPS FP16-accum E4M3 async IQ kernels (STRATA_QWEN4_PF_E4M3_FP16ACC=1)
     int occ_f16a_e4m3_fp16acc_type[64][2] = {};
 #endif
@@ -8022,6 +8042,31 @@ template <int T, bool GU> bool setup_f16a_e4m3_fp16acc(int& occ, DevInfo* d = nu
     return true;
 #endif
 }
+template <int T> bool setup_f16a_i8tc_async_dm16(DevInfo* d) {
+#if !STRATA_PF_WIDE_PARAMS
+    (void) d;
+    return false;
+#else
+    const size_t sm = q4_f16a_i8tc_async_smem_bytes(T);
+    int cc_maj = 0, cc_min = 0, cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, cur_dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, cur_dev) != cudaSuccess ||
+        (cc_maj * 10 + cc_min) < 89)
+        return false;
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, native_f16a_i8tc_async_dm16_kernel<T>) != cudaSuccess || fa.binaryVersion < 89) return false;
+    (void) cudaFuncSetAttribute(native_f16a_i8tc_async_dm16_kernel<T>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxShared);
+    if (sm > 49152 && cudaFuncSetAttribute(native_f16a_i8tc_async_dm16_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
+        return false;
+    int o = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_f16a_i8tc_async_dm16_kernel<T>, 256, sm) != cudaSuccess || o < 1)
+        return false;
+    if (d != nullptr && T >= 0 && T < 64) d->occ_f16a_i8tc_async_dm16_type[T] = o;
+    return true;
+#endif
+}
 template <int T, bool GU> bool setup_kscalar_i8tc(int& occ, DevInfo* d = nullptr) {
 #if !STRATA_PF_WIDE_PARAMS
     (void) occ; (void) d;
@@ -8444,6 +8489,13 @@ const DevInfo& dev_info() {
                     setup_f16a_i8tc_async<T_IQ2_S, false>(of16_i8tc_async, &d) && setup_f16a_i8tc_async<T_IQ3_XXS, false>(of16_i8tc_async, &d) &&
                     setup_f16a_i8tc_async<T_IQ3_S, false>(of16_i8tc_async, &d);
                 d.occ_f16a_i8tc_async = ok_f16a_i8tc_async ? of16_i8tc_async : 0;
+                if (ok_f16a_i8tc_async) {
+                    (void) setup_f16a_i8tc_async_dm16<T_IQ2_XXS>(&d);
+                    (void) setup_f16a_i8tc_async_dm16<T_IQ2_XS>(&d);
+                    (void) setup_f16a_i8tc_async_dm16<T_IQ2_S>(&d);
+                    (void) setup_f16a_i8tc_async_dm16<T_IQ3_XXS>(&d);
+                    (void) setup_f16a_i8tc_async_dm16<T_IQ3_S>(&d);
+                }
 #endif
                 int of16_sm = 1 << 20;
                 const bool ok_f16a_sm =
@@ -8488,6 +8540,13 @@ const DevInfo& dev_info() {
                 setup_f16a_i8tc_async<T_Q2_0, false>(oks_async, &d) && setup_f16a_i8tc_async<T_Q4_K, false>(oks_async, &d) &&
                 setup_f16a_i8tc_async<T_Q5_K, false>(oks_async, &d);
             d.occ_kscalar_fp8_async = ok_ks_async ? oks_async : 0;
+            if (ok_ks_async) {
+                (void) setup_f16a_i8tc_async_dm16<T_Q2_K>(&d);
+                (void) setup_f16a_i8tc_async_dm16<T_Q3_K>(&d);
+                (void) setup_f16a_i8tc_async_dm16<T_Q2_0>(&d);
+                (void) setup_f16a_i8tc_async_dm16<T_Q4_K>(&d);
+                (void) setup_f16a_i8tc_async_dm16<T_Q5_K>(&d);
+            }
             int oks_i8 = 1 << 20;
             const bool ok_ks_i8 =
                 setup_kscalar_i8tc<T_Q2_K, true>(oks_i8, &d) && setup_kscalar_i8tc<T_Q3_K, true>(oks_i8, &d) &&
@@ -8527,6 +8586,13 @@ const DevInfo& dev_info() {
                 setup_f16a_i8tc_async<T_IQ2_S, false>(oiq1m_async, &d) && setup_f16a_i8tc_async<T_IQ3_XXS, false>(oiq1m_async, &d) &&
                 setup_f16a_i8tc_async<T_IQ3_S, false>(oiq1m_async, &d);
             d.occ_f16a_iq1m_async = ok_iq1m_async ? oiq1m_async : 0;
+            if (ok_iq1m_async) {
+                (void) setup_f16a_i8tc_async_dm16<T_IQ2_XXS>(&d);
+                (void) setup_f16a_i8tc_async_dm16<T_IQ2_XS>(&d);
+                (void) setup_f16a_i8tc_async_dm16<T_IQ2_S>(&d);
+                (void) setup_f16a_i8tc_async_dm16<T_IQ3_XXS>(&d);
+                (void) setup_f16a_i8tc_async_dm16<T_IQ3_S>(&d);
+            }
             int oe4_fp16acc = 1 << 20;
             const bool ok_e4_fp16acc =
                 setup_f16a_e4m3_fp16acc<T_IQ3_XXS, true>(oe4_fp16acc, &d) && setup_f16a_e4m3_fp16acc<T_IQ3_S, true>(oe4_fp16acc, &d) &&
@@ -8883,13 +8949,26 @@ void launch_nt_iq_down(unsigned grid, const WideBatch& b, const NativeGeom& g, c
 }
 template <int T, bool GU>
 void launch_f16a(unsigned grid, const WideBatch& b, const NativeGeom& g, const Tables& tb, const uint16_t* act,
-                 const int32_t* src, uint16_t* out, float* dm, cudaStream_t s, int f16a_mode = 0, unsigned grid2 = 0) {
+                 const int32_t* src, uint16_t* out, float* dm, cudaStream_t s, int f16a_mode = 0, unsigned grid2 = 0,
+                 bool dm16 = false) {
 #if STRATA_PF_WIDE_PARAMS
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (f16a_mode == 7) {
-        native_f16a_i8tc_async_kernel<T, GU><<<grid, 256, q4_f16a_i8tc_async_smem_bytes(T), s>>>(
-            b, g, tb, reinterpret_cast<const uint8_t*>(act), src, out, dm);
+        if constexpr (!GU) {
+            if (dm16) {
+                native_f16a_i8tc_async_dm16_kernel<T><<<grid, 256, q4_f16a_i8tc_async_smem_bytes(T), s>>>(
+                    b, g, tb, reinterpret_cast<const uint8_t*>(act), src, out, dm);
+            } else {
+                native_f16a_i8tc_async_kernel<T, GU><<<grid, 256, q4_f16a_i8tc_async_smem_bytes(T), s>>>(
+                    b, g, tb, reinterpret_cast<const uint8_t*>(act), src, out, dm);
+            }
+        } else {
+            native_f16a_i8tc_async_kernel<T, GU><<<grid, 256, q4_f16a_i8tc_async_smem_bytes(T), s>>>(
+                b, g, tb, reinterpret_cast<const uint8_t*>(act), src, out, dm);
+        }
     } else
+#else
+    (void) dm16;
 #endif
     if (f16a_mode == 6) {
         native_f16a_smallm_kernel<T, GU><<<grid, 256, q4_f16a_smallm_smem_bytes(T), s>>>(b, g, tb, act, src, out, dm, 1);
@@ -10460,9 +10539,14 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             const int occ_gu_f = use_async
                 ? (d.occ_f16a_i8tc_async_type[g.gu_type][1] > 0 ? d.occ_f16a_i8tc_async_type[g.gu_type][1] : d.occ_kscalar_fp8_async)
                 : (d.occ_f16a_i8tc_type[g.gu_type][1] > 0 ? d.occ_f16a_i8tc_type[g.gu_type][1] : d.occ_kscalar_fp8_sync);
-            const int occ_d_f = use_async
-                ? (d.occ_f16a_i8tc_async_type[g.d_type][0] > 0 ? d.occ_f16a_i8tc_async_type[g.d_type][0] : d.occ_kscalar_fp8_async)
-                : (d.occ_f16a_i8tc_type[g.d_type][0] > 0 ? d.occ_f16a_i8tc_type[g.d_type][0] : d.occ_kscalar_fp8_sync);
+            const bool use_dm16_ks =
+                use_async && g_dm16_want && ((reinterpret_cast<uintptr_t>(dm) & 7u) == 0) &&
+                g.d_type >= 0 && g.d_type < 64 && d.occ_f16a_i8tc_async_dm16_type[g.d_type] > 0;
+            const int occ_d_f = use_dm16_ks
+                ? d.occ_f16a_i8tc_async_dm16_type[g.d_type]
+                : (use_async
+                    ? (d.occ_f16a_i8tc_async_type[g.d_type][0] > 0 ? d.occ_f16a_i8tc_async_type[g.d_type][0] : d.occ_kscalar_fp8_async)
+                    : (d.occ_f16a_i8tc_type[g.d_type][0] > 0 ? d.occ_f16a_i8tc_type[g.d_type][0] : d.occ_kscalar_fp8_sync));
             const bool preempt_np_fp8 = q4_pf_moe_preempt_active();
             const int64_t tiles_fp8 = use_async ? ((n + 127) / 128 + (b.e1 - b.e0)) : tilesf;
             const int64_t work_gu_fp8 = tiles_fp8 * (GU_ROWS_N / weight_rows(2));
@@ -10498,6 +10582,13 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                 constexpr int WT = decltype(tag_wt)::value;
                 constexpr bool GU = decltype(tag_gu)::value;
                 if (use_async) {
+                    if constexpr (!GU) {
+                        if (use_dm16_ks) {
+                            native_f16a_i8tc_async_dm16_kernel<WT><<<grid_k, 256, q4_f16a_i8tc_async_smem_bytes(WT), sf>>>(
+                                b, g, tbf, reinterpret_cast<const uint8_t*>(act_k), src, out_k, dm_k);
+                            return;
+                        }
+                    }
                     native_f16a_i8tc_async_kernel<WT, GU><<<grid_k, 256, q4_f16a_i8tc_async_smem_bytes(WT), sf>>>(
                         b, g, tbf, reinterpret_cast<const uint8_t*>(act_k), src, out_k, dm_k);
                 } else {
@@ -10523,6 +10614,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                 case T_Q4_K: launch_ks(std::integral_constant<int, T_Q4_K>{}, std::false_type{}, g_d_f, h16, nullptr, dm); break;
                 default:     launch_ks(std::integral_constant<int, T_Q5_K>{}, std::false_type{}, g_d_f, h16, nullptr, dm); break;
             }
+            g_dm16_used = use_dm16_ks;
             ck(cudaGetLastError(), "experts_native (KSCALAR_FP8)");
             return;
             }
@@ -10622,8 +10714,13 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             const Tables tbf = tables(const_cast<void*>(scratch), n_expert);
             const bool preempt_np_iq1m = q4_pf_moe_preempt_active();
             const int64_t tiles_iq1m = (n + 127) / 128 + (b.e1 - b.e0);
+            const bool use_dm16_iq1m =
+                g_dm16_want && ((reinterpret_cast<uintptr_t>(dm) & 7u) == 0) &&
+                g.d_type >= 0 && g.d_type < 64 && d.occ_f16a_i8tc_async_dm16_type[g.d_type] > 0;
             const int occ_gu_iq1m = d.occ_f16a_i8tc_async_type[T_IQ1_M][1] > 0 ? d.occ_f16a_i8tc_async_type[T_IQ1_M][1] : d.occ_f16a_iq1m_async;
-            const int occ_d_iq1m = d.occ_f16a_i8tc_async_type[g.d_type][0] > 0 ? d.occ_f16a_i8tc_async_type[g.d_type][0] : d.occ_f16a_iq1m_async;
+            const int occ_d_iq1m = use_dm16_iq1m
+                ? d.occ_f16a_i8tc_async_dm16_type[g.d_type]
+                : (d.occ_f16a_i8tc_async_type[g.d_type][0] > 0 ? d.occ_f16a_i8tc_async_type[g.d_type][0] : d.occ_f16a_iq1m_async);
             const int64_t work_gu_iq1m = tiles_iq1m * (GU_ROWS_N / weight_rows(2));
             const int64_t work_d_iq1m = tiles_iq1m * (D_ROWS_N / weight_rows(2));
             const unsigned g_gu_iq1m = preempt_np_iq1m
@@ -10655,12 +10752,23 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                 const unsigned qgrid = (unsigned) std::min<int64_t>(n, (int64_t) d.sms * 16);
                 q4_h16_inplace_e4m3_kernel<<<qgrid, 128, 0, sf>>>(reinterpret_cast<uint8_t*>(h16), tbf.off, b.e0, b.e1);
             }
-            switch (g.d_type) {
-                case T_IQ2_XXS: native_f16a_i8tc_async_kernel<T_IQ2_XXS, false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_XXS), sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
-                case T_IQ2_XS:  native_f16a_i8tc_async_kernel<T_IQ2_XS,  false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_XS),  sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
-                case T_IQ2_S:   native_f16a_i8tc_async_kernel<T_IQ2_S,   false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_S),   sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
-                case T_IQ3_XXS: native_f16a_i8tc_async_kernel<T_IQ3_XXS, false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ3_XXS), sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
-                default:        native_f16a_i8tc_async_kernel<T_IQ3_S,   false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ3_S),   sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+            if (use_dm16_iq1m) {
+                switch (g.d_type) {
+                    case T_IQ2_XXS: native_f16a_i8tc_async_dm16_kernel<T_IQ2_XXS><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_XXS), sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                    case T_IQ2_XS:  native_f16a_i8tc_async_dm16_kernel<T_IQ2_XS> <<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_XS),  sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                    case T_IQ2_S:   native_f16a_i8tc_async_dm16_kernel<T_IQ2_S>  <<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_S),   sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                    case T_IQ3_XXS: native_f16a_i8tc_async_dm16_kernel<T_IQ3_XXS><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ3_XXS), sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                    default:        native_f16a_i8tc_async_dm16_kernel<T_IQ3_S>  <<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ3_S),   sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                }
+                g_dm16_used = true;
+            } else {
+                switch (g.d_type) {
+                    case T_IQ2_XXS: native_f16a_i8tc_async_kernel<T_IQ2_XXS, false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_XXS), sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                    case T_IQ2_XS:  native_f16a_i8tc_async_kernel<T_IQ2_XS,  false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_XS),  sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                    case T_IQ2_S:   native_f16a_i8tc_async_kernel<T_IQ2_S,   false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ2_S),   sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                    case T_IQ3_XXS: native_f16a_i8tc_async_kernel<T_IQ3_XXS, false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ3_XXS), sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                    default:        native_f16a_i8tc_async_kernel<T_IQ3_S,   false><<<g_d_iq1m, 256, q4_f16a_i8tc_async_smem_bytes(T_IQ3_S),   sf>>>(b, g, tbf, reinterpret_cast<const uint8_t*>(h16), src, nullptr, dm); break;
+                }
             }
             ck(cudaGetLastError(), "experts_native (IQ1_M)");
             return;
@@ -10752,8 +10860,19 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                 if (mode_sel == 5) return d.occ_f16a_exact;
                 return (mode_sel == 4 || mode_sel == 6) ? d.occ_f16a_smallm : d.occ_f16a;
             };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            const bool use_dm16_f16a =
+                (f16a_mode == 7) && g_dm16_want && ((reinterpret_cast<uintptr_t>(dm) & 7u) == 0) &&
+                g.d_type >= 0 && g.d_type < 64 && d.occ_f16a_i8tc_async_dm16_type[g.d_type] > 0;
+#else
+            constexpr bool use_dm16_f16a = false;
+#endif
             const int occ_gu_f = pick_occ(g.gu_type, 1, f16a_mode);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            const int occ_d_f = use_dm16_f16a ? d.occ_f16a_i8tc_async_dm16_type[g.d_type] : pick_occ(g.d_type, 0, f16a_mode);
+#else
             const int occ_d_f = pick_occ(g.d_type, 0, f16a_mode);
+#endif
             const int64_t nfb_gu = (f16a_mode == 4 || f16a_mode == 6) ? (D_ROWS_K / 16) : (GU_ROWS_N / weight_rows(2));
             const int64_t nfb_d = (f16a_mode == 4 || f16a_mode == 6) ? (D_ROWS_N / 32) : (D_ROWS_N / weight_rows(2));
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -10809,12 +10928,13 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                 q4_h16_inplace_e4m3_kernel<<<qgrid, 128, 0, sf>>>(reinterpret_cast<uint8_t*>(h16), tbf.off, b.e0, b.e1);
             }
             switch (g.d_type) {
-                case T_IQ2_XXS: launch_f16a<T_IQ2_XXS, false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm); break;
-                case T_IQ2_XS:  launch_f16a<T_IQ2_XS,  false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm); break;
-                case T_IQ2_S:   launch_f16a<T_IQ2_S,   false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm); break;
-                case T_IQ3_XXS: launch_f16a<T_IQ3_XXS, false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm); break;
-                default:        launch_f16a<T_IQ3_S,   false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm); break;
+                case T_IQ2_XXS: launch_f16a<T_IQ2_XXS, false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm, use_dm16_f16a); break;
+                case T_IQ2_XS:  launch_f16a<T_IQ2_XS,  false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm, use_dm16_f16a); break;
+                case T_IQ2_S:   launch_f16a<T_IQ2_S,   false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm, use_dm16_f16a); break;
+                case T_IQ3_XXS: launch_f16a<T_IQ3_XXS, false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm, use_dm16_f16a); break;
+                default:        launch_f16a<T_IQ3_S,   false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf, f16a_mode, g_d_sm, use_dm16_f16a); break;
             }
+            if (use_dm16_f16a) g_dm16_used = true;
             ck(cudaGetLastError(), "experts_native (F16A)");
             return;
         }
