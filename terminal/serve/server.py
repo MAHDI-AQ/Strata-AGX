@@ -33,6 +33,7 @@ if sys.platform == "win32":
 
 import argparse
 import array
+import weakref
 import zlib
 import logging
 logger = logging.getLogger("strata.serve")
@@ -12089,8 +12090,12 @@ class Service:
             return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
         h = hashlib.blake2b(digest_size=16)
-        h.update(f"{id(self.template)}:{int(use_effort_end)}:{int(keep_empty)}:{effort_key!r}:{extra_kw!r}:".encode("utf-8"))
-        h.update(_fast_dumps_bytes(tools or []))
+        _tpl_src_h = getattr(self.template, "source", None)
+        _tpl_tag = hash(_tpl_src_h) if isinstance(_tpl_src_h, str) else 0
+        h.update(f"{id(self.template)}:{_tpl_tag}:{int(use_effort_end)}:{int(keep_empty)}:{effort_key!r}:{extra_kw!r}:".encode("utf-8"))
+        tools_bytes = _fast_dumps_bytes(tools or [])
+        tools_fp = hashlib.blake2b(tools_bytes, digest_size=12).digest() if tools else b""
+        h.update(tools_bytes)
         cum_hashes = [h.digest()]
         for m in filtered:
             h.update(b"\x00")
@@ -12119,39 +12124,57 @@ class Service:
         )
 
         _UNSET = object()
-        last_role = filtered[-1].get("role") if isinstance(filtered[-1], dict) else None
+        last_msg = filtered[-1] if filtered and isinstance(filtered[-1], dict) else None
+        last_role = last_msg.get("role") if last_msg is not None else None
+        last_has_complex = bool(
+            last_msg is not None and (
+                last_msg.get("tool_calls")
+                or not isinstance(last_msg.get("content", ""), str)
+            )
+        )
+        add_gen = (kwargs or {}).get("add_generation_prompt", True) is not False
 
-        def _resolve_gen_tail(role: str | None) -> str | None:
-            if use_effort_end or role not in ("user", "assistant", "system", "developer"):
+        def _resolve_gen_tail(role: str | None, probe_tools=None, probe_tools_fp: bytes = b"") -> str | None:
+            if use_effort_end or not add_gen or last_has_complex or role not in ("user", "assistant", "system", "developer"):
+                return None
+            tpl_obj = self.template
+            tpl_src = getattr(tpl_obj, "source", None)
+            tpl_src_key = tpl_src if isinstance(tpl_src, str) else None
+            try:
+                tpl_wref = weakref.ref(tpl_obj)
+            except TypeError:
+                tpl_wref = None
+            if tpl_wref is None and tpl_src_key is None:
                 return None
             gt_cache = getattr(self, "_gen_tail_cache", None)
             if gt_cache is None:
                 gt_cache = {}
                 self._gen_tail_cache = gt_cache
             rp_id = id(getattr(self.render_prompt, "__func__", self.render_prompt))
-            gt_key = (id(self.template), rp_id, role, effort_key, extra_kw)
+            gt_key = (id(tpl_obj), tpl_src_key, rp_id, role, add_gen, effort_key, extra_kw, probe_tools_fp)
             with self._msg_prefix_lock:
-                cached_gt = gt_cache.pop(gt_key, _UNSET)
-                if cached_gt is not _UNSET:
-                    gt_cache[gt_key] = cached_gt
-            if cached_gt is not _UNSET:
-                return cached_gt
+                cached_entry = gt_cache.pop(gt_key, _UNSET)
+                if cached_entry is not _UNSET:
+                    c_tail, c_wref = cached_entry
+                    if c_wref is None or c_wref() is tpl_obj:
+                        gt_cache[gt_key] = cached_entry
+                        return c_tail
             if role == "assistant":
                 probe_msgs = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]
             else:
                 probe_msgs = [{"role": role, "content": "x"}]
             try:
-                p_hist = self.template.render(probe_msgs, tools=None, add_generation_prompt=False, **base_kw)
-                p_full = self.render_prompt(probe_msgs, None, kwargs)
+                p_hist = tpl_obj.render(probe_msgs, tools=probe_tools, add_generation_prompt=False, **base_kw)
+                p_full = self.render_prompt(probe_msgs, probe_tools, kwargs)
             except Exception:
                 tail_val = None
             else:
-                tail_val = p_full[len(p_hist):] if p_full.startswith(p_hist) else None
+                tail_val = p_full[len(p_hist):] if (p_full.startswith(p_hist) and len(p_full) > len(p_hist)) else None
             with self._msg_prefix_lock:
                 gt_cache.pop(gt_key, None)
                 if len(gt_cache) >= 128:
                     gt_cache.pop(next(iter(gt_cache)))
-                gt_cache[gt_key] = tail_val
+                gt_cache[gt_key] = (tail_val, tpl_wref)
             return tail_val
 
         if hit_val is not None:
@@ -12177,12 +12200,9 @@ class Service:
                 dummy_prefix = self.template.render([dummy], tools=None, add_generation_prompt=False, **base_kw)
             cached_tail = _resolve_gen_tail(last_role) if fast_v2 else None
             hit_single_pass = False
-            if cached_tail is not None:
+            if cached_tail:
                 full_both = self.render_prompt([dummy] + marked_suffix, None, kwargs)
-                if cached_tail == "":
-                    hist_both = full_both
-                    hit_single_pass = True
-                elif full_both.endswith(cached_tail):
+                if full_both.endswith(cached_tail):
                     hist_both = full_both[:-len(cached_tail)]
                     hit_single_pass = True
                 else:
@@ -12242,14 +12262,11 @@ class Service:
             return None
 
         marked, marked_tools, changed = mark_think_literals(filtered, tools, self.literals)
-        cached_tail = _resolve_gen_tail(last_role)
+        cached_tail = _resolve_gen_tail(last_role, tools, tools_fp) if fast_v2 else None
         miss_single_pass = False
-        if cached_tail is not None:
+        if cached_tail:
             full_str = self.render_prompt(marked, marked_tools, kwargs)
-            if cached_tail == "":
-                hist_str = full_str
-                miss_single_pass = True
-            elif full_str.endswith(cached_tail):
+            if full_str.endswith(cached_tail):
                 hist_str = full_str[:-len(cached_tail)]
                 miss_single_pass = True
             else:
@@ -12390,6 +12407,8 @@ class Service:
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
+            if isinstance(ids, array.array):
+                ids = ids.tolist()
             self.prompts.forget(ids)
 
 

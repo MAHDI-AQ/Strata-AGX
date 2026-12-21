@@ -194,6 +194,8 @@ def focused_recovery_prompt(tok, ids, generated):
     every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
     `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
     tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
+    if not isinstance(ids, list):
+        ids = list(ids)
     end = tok.encode(IM_END, parse_special=True)
     if len(end) != 1 or end[0] not in ids:
         return None

@@ -1205,6 +1205,9 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #endif
             for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
+#ifdef STRATA_Q4_OPT
+                if ((NP == 2 && im == 3) || (NP == 1 && (im == 1 || im == 3))) continue;
+#endif
                 uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
                 gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
             }

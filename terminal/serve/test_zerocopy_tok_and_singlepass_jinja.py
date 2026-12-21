@@ -347,6 +347,103 @@ class TestZeroCopyArrayTokenizationAndIpc(unittest.TestCase):
         self.assertIsInstance(appended, array.array)
         self.assertEqual(appended.tolist(), [10, 20, 30, server.StrataEngine.TURN_ID, 40, 50, 60, 70, 80, 90, 100])
 
+    def test_add_generation_prompt_false_and_tools_tail_never_poison_cache(self):
+        # Regression: add_generation_prompt=False must never poison _gen_tail_cache or _msg_prefix_cache.
+        svc = _make_qwen4_service()
+        svc_ref = _make_qwen4_service()
+        m1 = [{"role": "system", "content": "Sys."}, {"role": "user", "content": "First."}]
+        m2 = m1 + [{"role": "assistant", "content": "Reply."}, {"role": "user", "content": "Second."}]
+        with mock.patch.dict(os.environ, {"STRATA_MSG_PREFIX_CACHE": "2"}):
+            got_false = svc.encode_prompt(m1, None, {"add_generation_prompt": False}, store=True)
+            got_true = svc.encode_prompt(m1, None, {}, store=True)
+            got_m2 = svc.encode_prompt(m2, None, {}, store=True)
+        with mock.patch.dict(os.environ, {"STRATA_MSG_PREFIX_CACHE": "0"}):
+            ref_false = svc_ref.encode_prompt(m1, None, {"add_generation_prompt": False}, store=False)
+            ref_true = svc_ref.encode_prompt(m1, None, {}, store=False)
+            ref_m2 = svc_ref.encode_prompt(m2, None, {}, store=False)
+        self.assertEqual(got_false, ref_false)
+        self.assertEqual(got_true, ref_true)
+        self.assertEqual(got_m2, ref_m2)
+
+        # Regression: tool-dependent gen tail, STRATA_MSG_PREFIX_CACHE=1 gating, and template swap.
+        class _ToolTailTemplate:
+            def __init__(self, tag: str) -> None:
+                self.source = f"tool-tail:{tag}"
+                self._tag = tag
+
+            def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+                out = "".join(f"<|im_start|>{m['role']}\n{m.get('content', '')}<|im_end|>\n" for m in messages)
+                if add_generation_prompt and tools:
+                    out += f"<|im_start|>assistant\n[{self._tag}]\n"
+                return out
+
+        svc2 = _make_qwen4_service()
+        svc2.family = None
+        svc2.template = _ToolTailTemplate("A")
+        tools = [{"type": "function", "function": {"name": "ping", "parameters": {}}}]
+        m1_alt = [{"role": "system", "content": "Other sys."}, {"role": "user", "content": "Another turn."}]
+        for mode in ("1", "2"):
+            with mock.patch.dict(os.environ, {"STRATA_MSG_PREFIX_CACHE": mode}):
+                got_no_tools = svc2.encode_prompt(m1, None, {}, store=True)
+                got_with_tools = svc2.encode_prompt(m1, tools, {}, store=True)
+                got_alt_tools = svc2.encode_prompt(m1_alt, tools, {}, store=True)
+            with mock.patch.dict(os.environ, {"STRATA_MSG_PREFIX_CACHE": "0"}):
+                ref_no_tools = svc2.encode_prompt(m1, None, {}, store=False)
+                ref_with_tools = svc2.encode_prompt(m1, tools, {}, store=False)
+                ref_alt_tools = svc2.encode_prompt(m1_alt, tools, {}, store=False)
+            self.assertEqual(got_no_tools, ref_no_tools)
+            self.assertEqual(got_with_tools, ref_with_tools)
+            self.assertEqual(got_alt_tools, ref_alt_tools)
+
+        # Swap template source on the same Service instance -> cache key must not alias.
+        svc2.template = _ToolTailTemplate("B")
+        with mock.patch.dict(os.environ, {"STRATA_MSG_PREFIX_CACHE": "2"}):
+            got_b = svc2.encode_prompt(m1, tools, {}, store=True)
+        with mock.patch.dict(os.environ, {"STRATA_MSG_PREFIX_CACHE": "0"}):
+            ref_b = svc2.encode_prompt(m1, tools, {}, store=False)
+        self.assertEqual(got_b, ref_b)
+
+    def test_focused_recovery_prompt_and_forget_prompt_accept_array_ids(self):
+        from serve.server_parts.base import HIGH_EFFORT, IM_END, LOW_EFFORT, focused_recovery_prompt
+
+        class _CodecTok:
+            def __init__(self) -> None:
+                self._vocab = {
+                    "<|im_start|>": 1,
+                    "system\n": 2,
+                    HIGH_EFFORT: 3,
+                    LOW_EFFORT: 4,
+                    IM_END: 5,
+                    "\nuser": 6,
+                }
+                self._rev = {v: k for k, v in self._vocab.items()}
+
+            def encode(self, text: str, parse_special: bool = True):
+                if text in self._vocab:
+                    return [self._vocab[text]]
+                return [ord(c) + 100 for c in text]
+
+            def decode(self, ids):
+                return "".join(self._rev[int(x)] for x in ids if int(x) in self._rev)
+
+        ctok = _CodecTok()
+        prompt_list = [1, 2, 3, 5, 6]
+        gen_list = [200, 201]
+        ref = focused_recovery_prompt(ctok, prompt_list, gen_list)
+        got = focused_recovery_prompt(ctok, array.array("i", prompt_list), array.array("i", gen_list))
+        self.assertEqual(ref, [1, 2, 4, 5, 6, 200, 201])
+        self.assertEqual(got, ref)
+
+        # PromptEncoder.forget + Service.forget_prompt must evict when given array('i')
+        svc = _make_qwen4_service()
+        msgs = [{"role": "user", "content": "refuse me on context overflow"}]
+        with mock.patch.dict(os.environ, {"STRATA_MSG_PREFIX_CACHE": "0"}):
+            ids_arr = svc.encode_prompt(msgs, None, {}, store=True, as_array=True)
+        self.assertIsInstance(ids_arr, array.array)
+        self.assertEqual(len(svc.prompts.entries), 1)
+        svc.forget_prompt(ids_arr)
+        self.assertEqual(len(svc.prompts.entries), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
