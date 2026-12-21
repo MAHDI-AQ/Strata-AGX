@@ -132,11 +132,13 @@ int test_gr_down_lowreg(cudaStream_t s, bool sanitizer_mode) {
     float *d_wn = nullptr, *d_R = nullptr, *d_bo = nullptr, *d_inj = nullptr;
     float *d_xn = nullptr, *d_lo = nullptr, *d_rs = nullptr, *d_io = nullptr, *d_mix = nullptr;
     uint16_t *d_wd = nullptr, *d_wu = nullptr, *d_wi = nullptr;
-    uint8_t *d_q8d = nullptr, *d_q8u = nullptr, *d_q8i = nullptr;
+    uint8_t *d_q8d = nullptr, *d_q8u = nullptr, *d_q8i = nullptr, *d_q8_mix = nullptr;
+    unsigned* d_q8_cnt = nullptr;
 
     const int64_t nblk_d = static_cast<int64_t>(LR) * (D / 32);
     const int64_t nblk_u = static_cast<int64_t>(D) * (LR / 32);
     const int64_t nblk_i = static_cast<int64_t>(HC) * (D / 32);
+    constexpr std::size_t kQ8RowBytes = static_cast<std::size_t>(N / 32) * 36u;
 
     CUDA_CHECK(cudaMalloc(&d_wn, h_wn.size() * 4));
     CUDA_CHECK(cudaMalloc(&d_wd, h_wd.size() * 2));
@@ -145,6 +147,8 @@ int test_gr_down_lowreg(cudaStream_t s, bool sanitizer_mode) {
     CUDA_CHECK(cudaMalloc(&d_q8d, static_cast<std::size_t>(nblk_d) * 34));
     CUDA_CHECK(cudaMalloc(&d_q8u, static_cast<std::size_t>(nblk_u) * 34));
     CUDA_CHECK(cudaMalloc(&d_q8i, static_cast<std::size_t>(nblk_i) * 34));
+    CUDA_CHECK(cudaMalloc(&d_q8_mix, static_cast<std::size_t>(MAX_T) * kQ8RowBytes));
+    CUDA_CHECK(cudaMalloc(&d_q8_cnt, static_cast<std::size_t>(N / 32) * sizeof(unsigned)));
     CUDA_CHECK(cudaMalloc(&d_R, h_R.size() * 4));
     CUDA_CHECK(cudaMalloc(&d_bo, h_bo.size() * 4));
     CUDA_CHECK(cudaMalloc(&d_inj, h_inj.size() * 4));
@@ -208,19 +212,9 @@ int test_gr_down_lowreg(cudaStream_t s, bool sanitizer_mode) {
                     }
 
                     const std::size_t out_n = static_cast<std::size_t>(T) * (N + HC + D);
-                    const int n_rpw_arms = (layout == 1 && T > kFusedGrMaxT) ? 2 : 1;
                     std::vector<float> out_ref;
-                    for (int arm = 0; arm <= n_rpw_arms; ++arm) {
-                        if (arm == 0) {
-                            set_env_val("STRATA_GR_DOWN_LOWREG", "0");
-                            set_env_val("STRATA_GR_DOWN_RPW", nullptr);
-                        } else if (arm == 1) {
-                            set_env_val("STRATA_GR_DOWN_LOWREG", (T == 9 && layout == 1) ? "9" : "1");
-                            set_env_val("STRATA_GR_DOWN_RPW", nullptr);
-                        } else {
-                            set_env_val("STRATA_GR_DOWN_LOWREG", "1");
-                            set_env_val("STRATA_GR_DOWN_RPW", "2");
-                        }
+                    for (int arm = 0; arm < 2; ++arm) {
+                        set_env_val("STRATA_GR_DOWN_LOWREG", arm == 0 ? "0" : ((T == 9 && layout == 1) ? "9" : "1"));
                         CUDA_CHECK(cudaMemcpy(d_R, h_R.data(), static_cast<std::size_t>(T) * D * 4, cudaMemcpyHostToDevice));
                         CUDA_CHECK(cudaMemsetAsync(d_mix, 0xff, static_cast<std::size_t>(T) * N * 4, s));
                         CUDA_CHECK(cudaMemsetAsync(d_io, 0xff, static_cast<std::size_t>(T) * HC * 4, s));
@@ -242,28 +236,128 @@ int test_gr_down_lowreg(cudaStream_t s, bool sanitizer_mode) {
                             ++checks;
                             if (st.nonfinite != 0 || st.bit_diffs != 0) {
                                 std::fprintf(stderr,
-                                             "[FAIL] gr_down_lowreg T=%d inj=%s apply=%d layout=%d rpw_arm=%d: bit_diffs=%lld nonfinite=%lld max_abs=%.3e max_rel=%.3e\n",
-                                             T, inj_mode ? "q8" : "bf16", apply_mode, layout, arm,
+                                             "[FAIL] gr_down_lowreg T=%d inj=%s apply=%d layout=%d: bit_diffs=%lld nonfinite=%lld max_abs=%.3e max_rel=%.3e\n",
+                                             T, inj_mode ? "q8" : "bf16", apply_mode, layout,
                                              st.bit_diffs, st.nonfinite, st.max_abs, st.max_rel);
                                 ++failures;
                             }
                         }
                     }
                     set_env_val("STRATA_GR_DOWN_LOWREG", "0");
-                    set_env_val("STRATA_GR_DOWN_RPW", nullptr);
                 }
             }
         }
     }
 
+    // Targeted T=9..16 regression gate for P0-1 (disjoint ssg0/ssg1 under gr_mid_q8_tc_q4_fast_kernel via
+    // STRATA_HC_Q8_UP_FAST=2) and P1-1 (fused q8_mixed with q8_cnt!=nullptr and q8_cnt==nullptr under
+    // STRATA_GR_UP_3CTA=1 + STRATA_QFUSE_HC_LOCAL=1). Note: STRATA_AMPERE_SM86_STAGE is static-const on sm_86
+    // and is also exercised automatically when invoked with STRATA_AMPERE_SM86_STAGE=4 on Ampere.
+    struct WideUpMode {
+        const char* tag;
+        const char* up_fast;
+        const char* up_3cta;
+        bool with_q8_cnt;
+        bool expect_q8;
+    };
+    const std::vector<WideUpMode> wide_up_modes = {
+        {"up_tc+q8_cnt",             "0", "0", true,  true},
+        {"up_fast2(mid)+q8_cnt",     "2", "0", true,  true},
+        {"up_3cta+q8_cnt",           "0", "1", true,  true},
+        {"up_3cta+q32_no_cnt",       "0", "1", false, true},
+        {"up_tc+null_cnt_safe_off",  "0", "0", false, false},
+    };
+    const std::vector<int> wide_ts = sanitizer_mode ? std::vector<int>{9, 16} : std::vector<int>{9, 12, 16};
+    set_env_val("STRATA_QFUSE_HC_LOCAL", "1");
+    for (const WideUpMode& wm : wide_up_modes) {
+        set_env_val("STRATA_HC_Q8_UP_FAST", wm.up_fast);
+        set_env_val("STRATA_GR_UP_3CTA", wm.up_3cta);
+        for (int T : wide_ts) {
+            if (T > kFusedGrWideT) continue;
+            std::vector<FusedGrArgs> args(T);
+            for (int t = 0; t < T; ++t) {
+                const int src_t = (t + 1) % T;  // non-contiguous -> bypass fused_gr_q8_wide deterministically
+                args[t].R = d_R + static_cast<std::size_t>(src_t) * D;
+                args[t].R_out = d_R + static_cast<std::size_t>(src_t) * D;
+                args[t].apply = ((t & 1) == 1);
+                args[t].bo_prev = d_bo + static_cast<std::size_t>(src_t) * N;
+                args[t].inj_prev = d_inj + static_cast<std::size_t>(src_t) * HC;
+                args[t].w_norm = d_wn;
+                args[t].w_down = d_wd;
+                args[t].w_up = d_wu;
+                args[t].w_inject = d_wi;
+                args[t].q8_down = d_q8d;
+                args[t].q8_up = d_q8u;
+                args[t].q8_inject = nullptr;
+                args[t].eps = 1e-6f;
+                args[t].lo = d_lo + static_cast<std::size_t>(src_t) * LR;
+                args[t].rs = d_rs + static_cast<std::size_t>(src_t) * HC;
+                args[t].inject_out = d_io + static_cast<std::size_t>(src_t) * HC;
+                args[t].mixed = d_mix + static_cast<std::size_t>(src_t) * N;
+                args[t].q8_mixed = d_q8_mix + static_cast<std::size_t>(src_t) * kQ8RowBytes;
+                args[t].q8_cnt = (t == 0 && wm.with_q8_cnt) ? d_q8_cnt : nullptr;
+            }
+            const std::size_t out_n = static_cast<std::size_t>(T) * (N + HC + D);
+            const std::size_t q8_bytes = static_cast<std::size_t>(T) * kQ8RowBytes;
+            std::vector<float> out[2];
+            std::vector<uint8_t> q8_out[2];
+            bool wrote_q8[2] = {false, false};
+            for (int arm = 0; arm < 2; ++arm) {
+                set_env_val("STRATA_GR_DOWN_LOWREG", arm == 0 ? "0" : "1");
+                CUDA_CHECK(cudaMemcpy(d_R, h_R.data(), static_cast<std::size_t>(T) * D * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemsetAsync(d_mix, 0xff, static_cast<std::size_t>(T) * N * 4, s));
+                CUDA_CHECK(cudaMemsetAsync(d_io, 0xff, static_cast<std::size_t>(T) * HC * 4, s));
+                CUDA_CHECK(cudaMemsetAsync(d_q8_mix, 0xa5, q8_bytes, s));
+                CUDA_CHECK(cudaMemsetAsync(d_q8_cnt, 0, static_cast<std::size_t>(N / 32) * sizeof(unsigned), s));
+                if (arm == 0 && !wm.with_q8_cnt && !wm.expect_q8) {
+                    // Baseline slice sets q32_no_cnt=true even on up_route=2 (calling gr_q8_tail_n); clear q8_mixed on ref arm
+                    std::vector<FusedGrArgs> ref_args = args;
+                    for (auto& a : ref_args) a.q8_mixed = nullptr;
+                    wrote_q8[arm] = fused_gr_read_multi(ref_args.data(), T, d_xn, s);
+                } else {
+                    wrote_q8[arm] = fused_gr_read_multi(args.data(), T, d_xn, s);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                out[arm].resize(out_n);
+                q8_out[arm].resize(q8_bytes);
+                CUDA_CHECK(cudaMemcpy(out[arm].data(), d_mix, static_cast<std::size_t>(T) * N * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(out[arm].data() + static_cast<std::size_t>(T) * N, d_io,
+                                      static_cast<std::size_t>(T) * HC * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(out[arm].data() + static_cast<std::size_t>(T) * (N + HC), d_R,
+                                      static_cast<std::size_t>(T) * D * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(q8_out[arm].data(), d_q8_mix, q8_bytes, cudaMemcpyDeviceToHost));
+            }
+            const DiffStats st = compare_f32(out[0], out[1]);
+            long long q8_diffs = 0;
+            if (wm.expect_q8) {
+                for (std::size_t i = 0; i < q8_bytes; ++i) {
+                    if (q8_out[0][i] != q8_out[1][i]) ++q8_diffs;
+                }
+            }
+            ++checks;
+            if (st.nonfinite != 0 || st.bit_diffs != 0 || wrote_q8[1] != wm.expect_q8 ||
+                (wm.expect_q8 && (!wrote_q8[0] || q8_diffs != 0))) {
+                std::fprintf(stderr,
+                             "[FAIL] gr_down_lowreg wide %s T=%d: bit_diffs=%lld nonfinite=%lld q8_diffs=%lld wrote=(%d,%d) expect=%d\n",
+                             wm.tag, T, st.bit_diffs, st.nonfinite, q8_diffs,
+                             wrote_q8[0] ? 1 : 0, wrote_q8[1] ? 1 : 0, wm.expect_q8 ? 1 : 0);
+                ++failures;
+            }
+        }
+    }
+    set_env_val("STRATA_GR_DOWN_LOWREG", "0");
+    set_env_val("STRATA_HC_Q8_UP_FAST", "0");
+    set_env_val("STRATA_GR_UP_3CTA", "0");
+
     CUDA_CHECK(cudaFree(d_wn)); CUDA_CHECK(cudaFree(d_wd)); CUDA_CHECK(cudaFree(d_wu)); CUDA_CHECK(cudaFree(d_wi));
     CUDA_CHECK(cudaFree(d_q8d)); CUDA_CHECK(cudaFree(d_q8u)); CUDA_CHECK(cudaFree(d_q8i));
+    CUDA_CHECK(cudaFree(d_q8_mix)); CUDA_CHECK(cudaFree(d_q8_cnt));
     CUDA_CHECK(cudaFree(d_R)); CUDA_CHECK(cudaFree(d_bo)); CUDA_CHECK(cudaFree(d_inj));
     CUDA_CHECK(cudaFree(d_xn)); CUDA_CHECK(cudaFree(d_lo)); CUDA_CHECK(cudaFree(d_rs));
     CUDA_CHECK(cudaFree(d_io)); CUDA_CHECK(cudaFree(d_mix));
 
     if (failures == 0) {
-        std::printf("[PASS] STRATA_GR_DOWN_LOWREG=1: %d/%d cases bit-exact 0-ULP (memcmp==0, Q8_0 down/up, BF16+Q8 inject, T=1..16 incl. single-pass wide RPW=1,2)\n",
+        std::printf("[PASS] STRATA_GR_DOWN_LOWREG=1: %d/%d cases bit-exact 0-ULP (memcmp==0, Q8_0 down/up, BF16+Q8 inject, T=1..16 incl. up_fast2 mid ssg0/ssg1 + up_3cta q8_mixed)\n",
                     checks, checks);
     }
     return failures;

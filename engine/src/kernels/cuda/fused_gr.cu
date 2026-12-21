@@ -2952,10 +2952,13 @@ static_assert(sizeof(GrDownWide16) <= 512, "GrDownWide16 compact constant param 
 // Opt-in single-pass low-register 0-ULP Q8_0 hyper-connection down kernel for T = 9..16 (STRATA_GR_DOWN_LOWREG):
 // Tiles Q8_KC (1024) into two 512-float halves so xs[T][512] <= 32 KiB (2 CTAs/SM = 33.3% occupancy on sm_89 & sm_86),
 // reads q8_down ONCE across all T tokens (halving DRAM weight traffic vs 8+8 slicing), reduces ssp per 2-token wave via
-// tsum<2> (2 regs), and keeps peak registers <= 88..108 (STACK:0 LOCAL:0) with exact 0-ULP parity vs gr_down_q8_fast_kernel.
+// tsum<2> (2 regs), and writes slice-0 (t < 8) and slice-1 (t >= 8) ssg into disjoint 16B-aligned regions (ssg0 / ssg1)
+// so mid kernels (gr_mid_q8_tc_q4{,_fast}_kernel) cannot overwrite slice-1 ssg. Keeps peak regs <= 88..108 (STACK:0 LOCAL:0)
+// with exact 0-ULP parity vs gr_down_q8_fast_kernel.
 template <int T, int RPW = 1>
 __global__ void __launch_bounds__(THREADS, 2)
-gr_down_q8_lowreg_wide_kernel(STRATA_GR_GRID_CONSTANT GrDownWide16 m, float* __restrict__ part, float* __restrict__ ssg) {
+gr_down_q8_lowreg_wide_kernel(STRATA_GR_GRID_CONSTANT GrDownWide16 m, float* __restrict__ part,
+                              float* __restrict__ ssg0, float* __restrict__ ssg1) {
     if constexpr (Q8_KC == 1024 && Q8_SPB == 8 && (Q8_KC / 8) == (THREADS / 2)) {
         constexpr int P = pow2_ceil(T);
         constexpr int RG_ = LR / (WARPS * RPW);
@@ -3077,7 +3080,8 @@ gr_down_q8_lowreg_wide_kernel(STRATA_GR_GRID_CONSTANT GrDownWide16 m, float* __r
         if (rg == 0 && t < T) {
             float s = 0.0f;
             for (int w = 0; w < WARPS; ++w) s += red[w][t];
-            ssg[t * Q8_NKC + kc] = s;
+            if (t < kFusedGrMaxT) ssg0[t * Q8_NKC + kc] = s;
+            else ssg1[(t - kFusedGrMaxT) * Q8_NKC + kc] = s;
         }
         if (nrows == 0) return;
 
@@ -3090,7 +3094,7 @@ gr_down_q8_lowreg_wide_kernel(STRATA_GR_GRID_CONSTANT GrDownWide16 m, float* __r
             }
         }
     } else {
-        (void) m; (void) part; (void) ssg;
+        (void) m; (void) part; (void) ssg0; (void) ssg1;
     }
 }
 #endif
@@ -9172,7 +9176,12 @@ static bool fused_gr_q8_lowreg_wide(const FusedGrArgs* a, int n_tok, float* xn_s
             return false;
         }
 
-        bool q8 = a[0].q8_cnt != nullptr;
+#if !STRATA_GR_FAST_BUILD
+        const bool q32_no_cnt = (up_route == 1) && qfuse_hc_local() && a[0].s_down == nullptr && !rdna_gr_enabled();
+#else
+        const bool q32_no_cnt = false;
+#endif
+        bool q8 = (a[0].q8_cnt != nullptr) || q32_no_cnt;
         for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
 
         GrDownWide16 dw{};
@@ -9188,10 +9197,20 @@ static bool fused_gr_q8_lowreg_wide(const FusedGrArgs* a, int n_tok, float* xn_s
             if (a[t].apply) dw.apply_mask |= (uint16_t) (1u << t);
         }
 
+        // Disjoint 16B-aligned ssg + mid scratch per 8-token slice:
+        // Each slice needs T*(Q8_NKC + HC + LR/32 + LR/4) <= 8*84 = 672 floats; 768 floats keeps ssg1 16B-aligned
+        // and completely disjoint from m0's gr_mid_q8_tc_q4{,_fast}_kernel writes (ssg0 + 64..671).
+        constexpr size_t kLowregWideSsgSliceFloats = 768;
+        static_assert(kLowregWideSsgSliceFloats >= (size_t) kFusedGrMaxT * (Q8_NKC + HC + (LR / 32) + (LR / 4)) &&
+                          (kLowregWideSsgSliceFloats % 4u) == 0u,
+                      "kLowregWideSsgSliceFloats must cover slice ssg + mid workspace with 16B alignment");
+        static_assert((size_t) 16 * Q8_NKC * PR + 2u * kLowregWideSsgSliceFloats <= (size_t) 16 * D,
+                      "wide lowreg part + 2*ssg slices must fit in xn_scratch");
         float* part = xn_scratch;
-        float* ssg = xn_scratch + (size_t) n_tok * Q8_NKC * PR;
+        float* ssg0 = xn_scratch + (size_t) n_tok * Q8_NKC * PR;
+        float* ssg1 = ssg0 + kLowregWideSsgSliceFloats;
         cudaStream_t st = (cudaStream_t) stream;
-        const int rpw_env = [] {
+        static const int rpw_env = [] {
             const char* v = std::getenv("STRATA_GR_DOWN_RPW");
             if (v == nullptr || v[0] == '\0') return -1;
             const int x = std::atoi(v);
@@ -9200,10 +9219,10 @@ static bool fused_gr_q8_lowreg_wide(const FusedGrArgs* a, int n_tok, float* xn_s
         const int rpw = (rpw_env == 2) ? 2 : 1;
 
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-#define STRATA_GR_LR16(TT)                                                                                                      \
-    case TT:                                                                                                                    \
-        if (rpw == 2) gr_down_q8_lowreg_wide_kernel<TT, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg); \
-        else gr_down_q8_lowreg_wide_kernel<TT, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg);        \
+#define STRATA_GR_LR16(TT)                                                                                                               \
+    case TT:                                                                                                                             \
+        if (rpw == 2) gr_down_q8_lowreg_wide_kernel<TT, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg0, ssg1); \
+        else gr_down_q8_lowreg_wide_kernel<TT, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg0, ssg1);         \
         break;
         switch (n_tok) {
             STRATA_GR_LR16(9)
@@ -9214,8 +9233,8 @@ static bool fused_gr_q8_lowreg_wide(const FusedGrArgs* a, int n_tok, float* xn_s
             STRATA_GR_LR16(14)
             STRATA_GR_LR16(15)
             default:
-                if (rpw == 2) gr_down_q8_lowreg_wide_kernel<16, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg);
-                else gr_down_q8_lowreg_wide_kernel<16, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg);
+                if (rpw == 2) gr_down_q8_lowreg_wide_kernel<16, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg0, ssg1);
+                else gr_down_q8_lowreg_wide_kernel<16, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg0, ssg1);
                 break;
         }
 #undef STRATA_GR_LR16
@@ -9228,7 +9247,7 @@ static bool fused_gr_q8_lowreg_wide(const FusedGrArgs* a, int n_tok, float* xn_s
         }
         m0.xn = xn_scratch;
         m0.T = kFusedGrMaxT;
-        dispatch_q8_up_for_lowreg_wide(m0, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up);
+        dispatch_q8_up_for_lowreg_wide(m0, part, ssg0, st, up_route, use_up_3cta, up_fast, use_amp_up);
 
         GrMulti m1{};
         const int rem = n_tok - kFusedGrMaxT;
@@ -9240,7 +9259,7 @@ static bool fused_gr_q8_lowreg_wide(const FusedGrArgs* a, int n_tok, float* xn_s
         m1.xn = xn_scratch + (size_t) kFusedGrMaxT * D;
         m1.T = rem;
         dispatch_q8_up_for_lowreg_wide(m1, part + (size_t) kFusedGrMaxT * Q8_NKC * PR,
-                                       ssg + (size_t) kFusedGrMaxT * Q8_NKC, st, up_route, use_up_3cta, up_fast, use_amp_up);
+                                       ssg1, st, up_route, use_up_3cta, up_fast, use_amp_up);
 
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) handle_fused_gr_launch_error("fused_gr_read_multi q8 lowreg_wide", eq, st, n_tok);
