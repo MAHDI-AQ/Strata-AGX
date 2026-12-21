@@ -42,6 +42,9 @@
 namespace strata::kernels {
 struct MtpWideSelectCtrl;
 }
+namespace strata::core {
+struct MtpWideLaunchBundle;
+}
 #endif
 
 namespace strata::core {
@@ -288,7 +291,8 @@ public:
     }
     bool chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d3,
                            const int T_in[4], const int32_t* const toks[4], const int64_t p_in[4],
-                           const int a_in[4], int n_out, std::string& err);
+                           const int a_in[4], int n_out, std::string& err,
+                           const float* group_R = nullptr, const int* src_row_off = nullptr);
     /// STRATA_MTP_CHAIN_WIDE=1: single-pass 5..8-slot wide MTP chain (sum_lT <= kFusedGrWideT, up to 16 on WT16).
     static constexpr int kMtpWideMaxSlots = 8;
     static constexpr int kMtpWideMaxFrontT = 16;
@@ -308,7 +312,8 @@ public:
     }
     bool chain_wide_launch(MtpDrafter* const* ds, int n_slots,
                            const int* T_in, const int32_t* const* toks, const int64_t* p_in,
-                           const int* a_in, int n_out, std::string& err);
+                           const int* a_in, int n_out, std::string& err,
+                           const float* group_R = nullptr, const int* src_row_off = nullptr);
 #endif
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
     /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
@@ -362,6 +367,15 @@ public:
     int device() const { return device_; }
     bool idle(std::string& err) {
         const OnDevice on_device(device_);
+#ifdef STRATA_Q4_OPT
+        if (chain_poll_ev_ != nullptr) {
+            if (cudaEventSynchronize(chain_poll_ev_) != cudaSuccess) {
+                err = "mtp: shared chain event sync failed";
+                return false;
+            }
+            chain_poll_ev_ = nullptr;
+        }
+#endif
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
         cs_busy_ = false;
 #ifdef STRATA_Q4_OPT
@@ -426,6 +440,8 @@ private:
     int32_t *h_q4_pos_ = nullptr, *m_q4_pos_ = nullptr;
     int32_t *h_q4_row_ = nullptr, *m_q4_row_ = nullptr;
     int32_t *q4_step_ = nullptr, *q4_pos_ = nullptr, *q4_row_ = nullptr;
+    int32_t* d_quad_src_row_ = nullptr;
+    int32_t* h_quad_src_row_ring_ = nullptr;
     float* q4_attn_scratch_ = nullptr;
     float *q4_sh_gate_ = nullptr, *q4_sh_up_ = nullptr, *q4_sh_g_ = nullptr;
     uint16_t* q4_x_bf16_ = nullptr;
@@ -464,16 +480,16 @@ private:
     int32_t *h_ws_step_ = nullptr, *m_ws_step_ = nullptr;
     int32_t *h_ws_pos_ = nullptr, *m_ws_pos_ = nullptr;
     int32_t *h_ws_floors_ = nullptr, *m_ws_floors_ = nullptr;
+    MtpWideLaunchBundle* d_wide_bundle_ = nullptr;
+    MtpWideLaunchBundle* h_wide_bundle_ring_ = nullptr;
+    int32_t* d_wide_src_row_ = nullptr;
     strata::kernels::BatchStepMeta* d_wide_front_meta_ = nullptr;
     strata::kernels::BatchStepMeta* d_wide_step_meta_ = nullptr;
-    strata::kernels::BatchStepMeta* h_wide_meta_ring_ = nullptr;
     strata::kernels::SlotQsaPtrs* d_wide_qsa_table_ = nullptr;
-    strata::kernels::SlotQsaPtrs* h_wide_qsa_ring_ = nullptr;
     strata::kernels::CoupledQuadDesc* d_wide_coupled_desc_ = nullptr;
-    strata::kernels::CoupledQuadDesc* h_wide_coupled_ring_ = nullptr;
     strata::kernels::MtpWideSelectCtrl* d_wide_sel_ctrl_ = nullptr;
-    strata::kernels::MtpWideSelectCtrl* h_wide_sel_ring_ = nullptr;
     int wide_ctrl_ring_idx_ = 0;
+    mutable cudaEvent_t chain_poll_ev_ = nullptr;
     // Front catch-up device buffers (up to kMtpWideMaxFrontT=16 rows)
     int32_t *wf_tok_ = nullptr, *wf_step_ = nullptr, *wf_pos_ = nullptr;
     float *wf_Rin_ = nullptr, *wf_R_ = nullptr, *wf_emb_ = nullptr, *wf_en_ = nullptr, *wf_e2_ = nullptr;

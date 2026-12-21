@@ -16992,6 +16992,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GROUP_DISTRIBUTED_MTP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 994,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): group-coherent 2-pool distributed MTP across {last_dev (even groups), first_dev (odd groups)} under --batch-mtp-mode shared when n_devices >= 2 and peer post-load VRAM headroom >= 1200 MiB (graceful fallback to last_dev-only otherwise), paired with single-copy per-group group_mtp_R[gi] staging (async pinned host-bounce across non-P2P GPUs) and packed WideLaunchBundle H2D + single leader event (0-ULP exact).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GROUP_SPREAD_MTP",
    "backends": [
     "cuda-hip"
