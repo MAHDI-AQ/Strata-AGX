@@ -568,6 +568,49 @@ int main() {
             }
         }
 
+        // 1h. Async back-to-back distributed Top-64 calls without manual stream sync + immediate unload()
+        //     Exercises post-merge ev_dist_host_done_ fencing (P1-B) and top-of-unload() sync ordering (P1-A).
+        {
+            const int T_async = std::min(max_t, 8);
+            strata::kernels::native_quantize_q8_1(d_mixed, d_xq, kNIn, T_async, cs);
+            if (T_async >= 2 && strata::kernels::native_mmvq_il_supported(kTypeQ6K, T_async, kNOut)) {
+                strata::kernels::native_q8_1_interleave(d_xq, d_xil, kNIn, T_async, cs);
+            }
+            split_head.run_verify_split(d_xq, d_xil, d_split_logits, 0, T_async, true, d_arg_scratch, d_graph_out,
+                                        d_split_nf, cs, /*skip_argmax=*/true);
+            strata::kernels::SamplerParams pa{};
+            pa.greedy = false;
+            pa.temperature = 0.7f;
+            pa.top_k = 40;
+            pa.top_p = 0.95f;
+            pa.min_p = 0.05f;
+            pa.penalty_last_n = 16;
+            pa.penalty_repeat = 1.1f;
+            pa.seed = 0x55aa1234u;
+            pa.counter = 7u;
+            if (!split_head.sample_split_dist_topk_uniform(d_split_logits, T_async, d_hist, kHistLen, pa, d_dist_out, cs)) {
+                std::fprintf(stderr, "FAIL 1h first async sample_split_dist_topk_uniform returned false\n");
+                return 1;
+            }
+            // Immediately enqueue a second async call with different counter (NO manual cudaStreamSynchronize!)
+            pa.counter = 107u;
+            if (!split_head.sample_split_dist_topk_uniform(d_split_logits, T_async, d_hist, kHistLen, pa, d_dist_out, cs)) {
+                std::fprintf(stderr, "FAIL 1h second async sample_split_dist_topk_uniform returned false\n");
+                return 1;
+            }
+            // Immediately unload() WITHOUT manual cudaStreamSynchronize(cs) — unload() must drain ev_dist_host_done_ & peer_stream_ first!
+            split_head.unload();
+            CK(cudaStreamSynchronize(cs));
+            std::vector<int32_t> h_async_out((size_t) T_async, -1);
+            CK(cudaMemcpy(h_async_out.data(), d_dist_out, (size_t) T_async * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T_async; ++t) {
+                if (h_async_out[(size_t) t] < 0 || h_async_out[(size_t) t] >= kNOut) {
+                    std::fprintf(stderr, "FAIL 1h async unload out[%d]=%d out of range\n", t, h_async_out[(size_t) t]);
+                    return 1;
+                }
+            }
+        }
+
         CK(cudaFree(d_ref_weights));
         CK(cudaFree(d_mixed));
         CK(cudaFree(d_xq));
@@ -583,7 +626,6 @@ int main() {
         CK(cudaFree(d_split_nf));
         CK(cudaFree(d_dist_topk));
         CK(cudaFree(d_ref_topk));
-        split_head.unload();
     }
 
     // =========================================================================

@@ -87,6 +87,19 @@ void NativeHead::unload() {
     if (device_ >= 0 && boot_weight_crc_enabled()) boot_crc_clear_holder(device_, "head");
     free_native_head_fp8(fp8_);
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
+#ifdef STRATA_Q4_OPT
+    if (device_ >= 0 && dist_host_busy_ && ev_dist_host_done_) {
+        ScopedDev on0(device_);
+        (void) cudaEventSynchronize((cudaEvent_t) ev_dist_host_done_);
+        (void) cudaGetLastError();
+        dist_host_busy_ = false;
+    }
+    if (peer_device_ >= 0 && peer_stream_) {
+        ScopedDev on1(peer_device_);
+        (void) cudaStreamSynchronize((cudaStream_t) peer_stream_);
+        (void) cudaGetLastError();
+    }
+#endif
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
         if (ev_done_) cudaEventDestroy((cudaEvent_t) ev_done_);
@@ -127,7 +140,6 @@ void NativeHead::unload() {
             if (max_idx1_) cudaFree(max_idx1_);
             if (nf1_) cudaFree(nf1_);
         }
-        if (dist_host_busy_ && ev_dist_host_done_) (void) cudaEventSynchronize((cudaEvent_t) ev_dist_host_done_);
         if (ev_dist_host_done_) cudaEventDestroy((cudaEvent_t) ev_dist_host_done_);
         if (dist_cand0_) cudaFree(dist_cand0_);
         if (dist_cand1_) cudaFree(dist_cand1_);
@@ -1152,6 +1164,21 @@ bool NativeHead::run_dist_split_part_halves(const float* head_logits_dev0, int T
     const size_t rows_bytes = (size_t) n_rows * sizeof(strata::kernels::SamplerSlotRow);
     const size_t peer_cand_bytes = (size_t) n_rows * (size_t) nb1 * (size_t) k_stride * sizeof(int2);
 
+    auto drain_on_error = [&](bool peer_started) {
+        (void) cudaGetLastError();
+        if (peer_started) {
+            ScopedDev on1_sync(peer_device_);
+            (void) cudaStreamSynchronize(ps);
+            (void) cudaGetLastError();
+        }
+        {
+            ScopedDev on0_sync(device_);
+            (void) cudaStreamSynchronize(cs0);
+            (void) cudaGetLastError();
+        }
+        dist_host_busy_ = false;
+    };
+
     ScopedDev on0(device_);
     if (cudaMemcpyAsync(dist_rows0_, h_dist_rows0_, rows_bytes, cudaMemcpyHostToDevice, cs0) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -1159,12 +1186,12 @@ bool NativeHead::run_dist_split_part_halves(const float* head_logits_dev0, int T
     }
     if (hist_bytes > 0 && host_hist == nullptr && peer_host_bounce_) {
         if (cudaMemcpyAsync(h_dist_peer_hist_, dev0_hist_base, hist_bytes, cudaMemcpyDeviceToHost, cs0) != cudaSuccess) {
-            (void) cudaGetLastError();
+            drain_on_error(false);
             return false;
         }
     }
     if (cudaEventRecord((cudaEvent_t) ev_in_, cs0) != cudaSuccess) {
-        (void) cudaGetLastError();
+        drain_on_error(false);
         return false;
     }
 
@@ -1172,7 +1199,7 @@ bool NativeHead::run_dist_split_part_halves(const float* head_logits_dev0, int T
         ScopedDev on1(peer_device_);
         if (cudaStreamWaitEvent(ps, (cudaEvent_t) ev_in_, 0) != cudaSuccess ||
             cudaMemcpyAsync(dist_peer_rows_, h_dist_peer_rows_, rows_bytes, cudaMemcpyHostToDevice, ps) != cudaSuccess) {
-            (void) cudaGetLastError();
+            drain_on_error(true);
             return false;
         }
         if (hist_bytes > 0) {
@@ -1182,7 +1209,7 @@ bool NativeHead::run_dist_split_part_halves(const float* head_logits_dev0, int T
                                        : cudaMemcpyAsync(dist_peer_hist_, dev0_hist_base, hist_bytes,
                                                          cudaMemcpyDefault, ps);
             if (he != cudaSuccess) {
-                (void) cudaGetLastError();
+                drain_on_error(true);
                 return false;
             }
         }
@@ -1190,6 +1217,7 @@ bool NativeHead::run_dist_split_part_halves(const float* head_logits_dev0, int T
                 peer_logits_, split_rows1_, split_rows0_, n_out_,
                 static_cast<const strata::kernels::SamplerSlotRow*>(dist_peer_rows_), n_rows, k_stride, nb1,
                 dist_peer_cand_, ps)) {
+            drain_on_error(true);
             return false;
         }
         const cudaError_t ce = peer_host_bounce_
@@ -1198,7 +1226,7 @@ bool NativeHead::run_dist_split_part_halves(const float* head_logits_dev0, int T
                                    : cudaMemcpyAsync(dist_cand1_, dist_peer_cand_, peer_cand_bytes,
                                                      cudaMemcpyDefault, ps);
         if (ce != cudaSuccess || cudaEventRecord((cudaEvent_t) ev_done_, ps) != cudaSuccess) {
-            (void) cudaGetLastError();
+            drain_on_error(true);
             return false;
         }
     }
@@ -1207,23 +1235,19 @@ bool NativeHead::run_dist_split_part_halves(const float* head_logits_dev0, int T
             head_logits_dev0, split_rows0_, 0, n_out_,
             static_cast<const strata::kernels::SamplerSlotRow*>(dist_rows0_), n_rows, k_stride, nb0,
             dist_cand0_, cs0)) {
+        drain_on_error(true);
         return false;
     }
     if (cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0) != cudaSuccess) {
-        (void) cudaGetLastError();
+        drain_on_error(true);
         return false;
     }
     if (peer_host_bounce_) {
         if (cudaMemcpyAsync(dist_cand1_, h_dist_peer_cand_, peer_cand_bytes, cudaMemcpyHostToDevice, cs0) != cudaSuccess) {
-            (void) cudaGetLastError();
+            drain_on_error(true);
             return false;
         }
     }
-    if (cudaEventRecord((cudaEvent_t) ev_dist_host_done_, cs0) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    dist_host_busy_ = true;
     nb0_out = nb0;
     nb1_out = nb1;
     k_stride_out = k_stride;
@@ -1242,9 +1266,24 @@ bool NativeHead::sample_split_dist_topk_slots(const float* head_logits_dev0, int
         return false;
     }
     ScopedDev on0(device_);
-    return strata::kernels::sample_dist_split_merge_slots(
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    const bool ok = strata::kernels::sample_dist_split_merge_slots(
         dist_cand0_, nb0, dist_cand1_, nb1, k_stride, n_out_,
         static_cast<const strata::kernels::SamplerSlotRow*>(dist_rows0_), n_rows, out_dev, stream0, merged_topk_out);
+    if (!ok || cudaEventRecord((cudaEvent_t) ev_dist_host_done_, cs0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        {
+            ScopedDev on1_sync(peer_device_);
+            if (peer_stream_) (void) cudaStreamSynchronize((cudaStream_t) peer_stream_);
+            (void) cudaGetLastError();
+        }
+        (void) cudaStreamSynchronize(cs0);
+        (void) cudaGetLastError();
+        dist_host_busy_ = false;
+        return false;
+    }
+    dist_host_busy_ = true;
+    return true;
 }
 
 bool NativeHead::sample_split_dist_topk_uniform(const float* head_logits_dev0, int T,
@@ -1298,8 +1337,23 @@ bool NativeHead::sample_split_dist_topk_spec(const float* head_logits_dev0, int 
         return false;
     }
     ScopedDev on0(device_);
-    return strata::kernels::sample_dist_split_merge_spec(dist_cand0_, nb0, dist_cand1_, nb1, k_stride, n_out_,
-                                                         p, T, dtok, qbuf, n_q, augmented, out_dev, stream0);
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    const bool ok = strata::kernels::sample_dist_split_merge_spec(
+        dist_cand0_, nb0, dist_cand1_, nb1, k_stride, n_out_, p, T, dtok, qbuf, n_q, augmented, out_dev, stream0);
+    if (!ok || cudaEventRecord((cudaEvent_t) ev_dist_host_done_, cs0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        {
+            ScopedDev on1_sync(peer_device_);
+            if (peer_stream_) (void) cudaStreamSynchronize((cudaStream_t) peer_stream_);
+            (void) cudaGetLastError();
+        }
+        (void) cudaStreamSynchronize(cs0);
+        (void) cudaGetLastError();
+        dist_host_busy_ = false;
+        return false;
+    }
+    dist_host_busy_ = true;
+    return true;
 }
 #endif
 
