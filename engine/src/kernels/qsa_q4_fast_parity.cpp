@@ -193,8 +193,10 @@ int main(int argc, char** argv) {
     const int merge_split_min = (split_env && *split_env) ? std::max(16, std::atoi(split_env)) : 64;
     const char* wave_env = std::getenv("STRATA_QSA_WAVE_ALIGN");
     const bool wave_align = (wave_env && *wave_env && std::atoi(wave_env) != 0);
-    std::printf("qsa_q4_fast_parity on device %d (%s, %d.%d), STRATA_QSA_ATTN_FAST=%d\n",
-                device, prop.name, prop.major, prop.minor, fast_mode);
+    const char* coal_env = std::getenv("STRATA_QSA_Q4_COALESCE");
+    const int q4_coalesce = (coal_env && *coal_env) ? std::atoi(coal_env) : 0;
+    std::printf("qsa_q4_fast_parity on device %d (%s, %d.%d), STRATA_QSA_ATTN_FAST=%d, STRATA_QSA_Q4_COALESCE=%d\n",
+                device, prop.name, prop.major, prop.minor, fast_mode, q4_coalesce);
     if (fast_mode == 0) {
         std::puts("NOTE: STRATA_QSA_ATTN_FAST is 0/unset; set STRATA_QSA_ATTN_FAST=1 to exercise fast path.");
     }
@@ -204,7 +206,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(20261123u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    const int64_t max_q = 8, max_cap = 32768;
+    const int64_t max_q = std::max<int64_t>(8, k::kAttnRowsMax), max_cap = 32768;
     const size_t scr_floats = (size_t) k::qsa_decode_attn_scratch_floats(max_cap, s);
     float* d_q = dalloc<float>((size_t) (max_q * NH * HD));
     float* d_q_full = dalloc<float>((size_t) (max_q * NH * 2 * HD));
@@ -305,19 +307,25 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Check qsa_decode_attn_batch_rows & qsa_decode_attn_slots with Q4_0 pools across n_q=1,2,4,8
-        for (int n_q : {1, 2, 4, 8}) {
+        // Check qsa_decode_attn_batch_rows & qsa_decode_attn_slots with Q4_0 pools across n_q=1,2,4,8,kAttnRowsMax
+        std::vector<int> row_nqs = {1, 2, 4, 8};
+        if (k::kAttnRowsMax > 8) row_nqs.push_back(k::kAttnRowsMax);
+        for (int n_q : row_nqs) {
+            if (shift == 2 && n_q > 8) continue;
             const int64_t cap = 2051;
             std::vector<Q4Buffers> row_bufs;
             k::QsaAttnPoolsRows pr;
             k::QsaAttnSlotPools spx;
             pr.n = n_q;
-            for (int r = 0; r < n_q; ++r) {
+            const int n_distinct = std::min(n_q, 8);
+            for (int r = 0; r < n_distinct; ++r) {
                 row_bufs.push_back(make_q4_buffers(s, rng, (r % 2 == 1 && shift == 2) ? 2 : 0));
+            }
+            for (int r = 0; r < n_q; ++r) {
                 k::QsaAttnPools pl;
-                pl.k_q4 = row_bufs.back().k4;
-                pl.v_q4 = row_bufs.back().v4;
-                pl.page_table = row_bufs.back().table;
+                pl.k_q4 = row_bufs[(size_t) (r % n_distinct)].k4;
+                pl.v_q4 = row_bufs[(size_t) (r % n_distinct)].v4;
+                pl.page_table = row_bufs[(size_t) (r % n_distinct)].table;
                 pr.p[r] = pl;
                 spx.p[r] = pl;
             }
@@ -326,9 +334,10 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(d_q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q rows");
             std::vector<int32_t> hid((size_t) (n_q * cap));
             std::vector<int32_t> hst((size_t) (n_q * k::kStepCount), 0);
+            const int32_t row_odd_w[] = {2051, 0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 256, 1025, 2051};
             for (int r = 0; r < n_q; ++r) {
-                const int32_t w = (r == 0 ? 2051 : (r * 317 + 65) % 2051);
-                fill_selection(hid.data() + (size_t) r * cap, cap, w, r % 3, rng);
+                const int32_t w = row_odd_w[r % (int) (sizeof(row_odd_w) / sizeof(row_odd_w[0]))];
+                fill_selection(hid.data() + (size_t) r * cap, cap, w, r % 4, rng);
                 hst[(size_t) r * k::kStepCount + k::kStepWidth] = w;
             }
             ck(cudaMemcpy(d_ids, hid.data(), hid.size() * 4, cudaMemcpyHostToDevice), "ids rows");
@@ -365,6 +374,37 @@ int main(int argc, char** argv) {
                                        : (dss.nonfinite == 0 && dss.diffs == 0);
                 if (!ok_sl) {
                     std::printf("FAIL slots shift=%zu n_q=%d: diffs=%zu bad_tol=%zu max_abs=%.3e\n", shift, n_q, dss.diffs, dss.bad_tol, dss.max_abs);
+                    ++failed;
+                }
+                ++cases;
+            }
+            if (shift == 0 && n_q == row_nqs.back()) {
+                // Also verify chunk256=true (cap=4096) on qsa_decode_attn_batch_rows against chunks_only+merge_only
+                const int64_t cap256 = 4096;
+                std::vector<int32_t> hid256((size_t) (n_q * cap256));
+                std::vector<int32_t> hst256((size_t) (n_q * k::kStepCount), 0);
+                for (int r = 0; r < n_q; ++r) {
+                    const int32_t w = (r == 0 ? 4096 : (r * 257 + 63) % 4096);
+                    fill_selection(hid256.data() + (size_t) r * cap256, cap256, w, r % 4, rng);
+                    hst256[(size_t) r * k::kStepCount + k::kStepWidth] = w;
+                }
+                ck(cudaMemcpy(d_ids, hid256.data(), hid256.size() * 4, cudaMemcpyHostToDevice), "ids rows256");
+                ck(cudaMemcpy(d_steps, hst256.data(), hst256.size() * 4, cudaMemcpyHostToDevice), "steps rows256");
+                for (int r = 0; r < n_q; ++r) {
+                    k::qsa_decode_attn_chunks_only(d_q + (size_t) r * NH * HD, pr.p[r], d_ids + (size_t) r * cap256,
+                                                   d_steps + (size_t) r * k::kStepCount, cap256, s,
+                                                   d_scratch + (size_t) r * scr_floats, 1, 0, stream);
+                    k::qsa_decode_attn_merge_only(d_steps + (size_t) r * k::kStepCount, cap256, s,
+                                                  d_scratch + (size_t) r * scr_floats, d_ref + (size_t) r * NH * HD, 1, 1, stream);
+                }
+                k::qsa_decode_attn_batch_rows(d_q, pr, d_ids, d_steps, cap256, s, d_scratch, d_got, n_q, stream, true);
+                ck(cudaStreamSynchronize(stream), "rows256 sync");
+                const auto href256 = download(d_ref, (size_t) (n_q * NH * HD));
+                const auto hgot256 = download(d_got, (size_t) (n_q * NH * HD));
+                const DiffStats dsr256 = compare_vecs(href256, hgot256);
+                if (dsr256.nonfinite != 0 || dsr256.bad_tol != 0 || dsr256.l1_rel > 1e-5f) {
+                    std::printf("FAIL batch_rows_chunk256 n_q=%d: bad_tol=%zu max_abs=%.3e l1_rel=%.3e nan=%zu\n",
+                                n_q, dsr256.bad_tol, dsr256.max_abs, dsr256.l1_rel, dsr256.nonfinite);
                     ++failed;
                 }
                 ++cases;
@@ -457,9 +497,11 @@ int main(int argc, char** argv) {
             ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
             return 1000.0 * ms / iters;
         };
-        std::puts("\n--bench (Q4_0 KV): baseline (chunks_only(0)+merge_only(1)) vs production entry (STRATA_QSA_ATTN_FAST)");
+        std::puts("\n--bench (Q4_0 KV): baseline (chunks_only(0)+merge_only(1)) vs production entry (STRATA_QSA_ATTN_FAST / STRATA_QSA_Q4_COALESCE)");
+        std::vector<int> bench_nqs = {1, 2, 4, 8};
+        if (max_q > 8) bench_nqs.push_back((int) max_q);
         for (int64_t cap : {(int64_t) 32768, (int64_t) 2051}) {
-            for (int n_q : {1, 2, 4}) {
+            for (int n_q : bench_nqs) {
                 if (cap == 32768 && n_q > 2) continue;
                 std::vector<int32_t> hid((size_t) (n_q * cap));
                 std::vector<int32_t> hst((size_t) (n_q * k::kStepCount), 0);
@@ -480,9 +522,19 @@ int main(int argc, char** argv) {
                     k::qsa_decode_attn_batch(d_q, pools, d_ids, d_steps, cap, s, d_scratch, d_got, n_q, stream);
                 }, iters);
                 const double bytes_kv = (double) cap * (double) s.n_head_kv * 2.0 * 144.0 * (double) n_q;
-                std::printf("  cap=%5lld n_q=%d | base_chunk=%6.2f us base_merge=%6.2f us (tot=%6.2f us) | fast_tot=%6.2f us (%.2fx, eff KV BW=%.1f GB/s)\n",
+                std::printf("  cap=%5lld n_q=%2d | base_chunk=%6.2f us base_merge=%6.2f us (tot=%6.2f us) | fast_tot=%6.2f us (%.2fx, eff KV BW=%.1f GB/s)\n",
                             (long long) cap, n_q, base_ch, base_mg, base_ch + base_mg, fast_tot,
                             (base_ch + base_mg) / fast_tot, bytes_kv / (fast_tot * 1e3));
+                if (cap == 2051 && n_q >= 8) {
+                    k::QsaAttnPoolsRows pr{};
+                    pr.n = n_q;
+                    for (int r = 0; r < n_q; ++r) pr.p[r] = pools;
+                    const double rows_tot = time_us([&] {
+                        k::qsa_decode_attn_batch_rows(d_q, pr, d_ids, d_steps, cap, s, d_scratch, d_got, n_q, stream);
+                    }, iters);
+                    std::printf("  cap=%5lld n_q=%2d (batch_rows) | rows_tot=%6.2f us (%.2fx vs base, eff KV BW=%.1f GB/s)\n",
+                                (long long) cap, n_q, rows_tot, (base_ch + base_mg) / rows_tot, bytes_kv / (rows_tot * 1e3));
+                }
             }
         }
         ck(cudaEventDestroy(e0), "d0");

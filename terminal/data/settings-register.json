@@ -17150,7 +17150,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6229,
+     "line": 6395,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17173,11 +17173,11 @@
    "first_commit": "4cc9fcebfb",
    "first_date": "2026-12-18",
    "since": null,
-   "last_commit": "dce2d3cedf",
-   "last_date": "2026-12-18",
+   "last_commit": "5bd74591fd",
+   "last_date": "2026-12-21",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): low-register Q8_0 hyper-connection down kernel that stages activations in 2-token waves before software-pipelined Q8_0 row loads, keeping REG<=128 (2 CTAs/SM on sm_86 and sm_89) with STACK:0 LOCAL:0 and 0-ULP parity vs gr_down_q8_fast_kernel.",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): 1 enables low-register Q8_0 hyper-connection down kernels for all T=1..16 (2..16 sets minimum T threshold), staging activations in 2-token waves with immediate tsum<2> ssp reduction (defaulting to rpw=2 on q4_lite T=2..8 for full SM fill) and single-pass 512-float half-tiled gr_down_q8_lowreg_wide_kernel for T=9..16 (REG<=128, 2 CTAs/SM = 33.3% occ on sm_86 and sm_89, STACK:0 LOCAL:0, 0-ULP parity vs gr_down_q8_fast_kernel).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -17266,7 +17266,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6462,
+     "line": 6628,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 9195,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75736,7 +75742,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 3226,
+     "line": 3729,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -76516,6 +76522,42 @@
    "status": "opt-in",
    "owner": "",
    "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_Q4_COALESCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 2698,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/qsa_q4_fast_parity.cpp",
+     "line": 196,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_date": "2026-12-21",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT, sm_80+, requires STRATA_QSA_ATTN_FAST>0): double-buffered cp.async.cg Q4_0 K-score pipeline, 3-stage ring-buffered cp.async.cg Q4_0 V-accumulation pipeline (1 __syncthreads() per 8 cells), vectorized float4 swizzled query staging, power-of-2 shift/mask page-table lookup, and branch-reduced load8_q4_smem_opt across batch_rows/slots/batch/step/meta/pair/quad (4 CTAs/SM = 66.7% occ on sm_86 and sm_89, STACK:0 LOCAL:0, 0-ULP parity).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -90781,10 +90823,10 @@
    "first_date": "2026-12-18",
    "since": null,
    "last_commit": "4e9721cc05",
-   "last_date": "2026-12-18",
+   "last_date": "2026-12-21",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): 1 enables aligned 128-bit LDG.128 + branchless __funnelshift_r sh9 decode loads on Q3_K only (+12% Cold-L2); 2 enables all 6 supported formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS + Q8_0 shared expert) with 0-ULP bit-exact parity.",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): 1 enables aligned 128-bit LDG.128 + branchless __funnelshift_r sh9 decode loads with restored SMEM sgrid LUT staging, 8-token DOWN hq reuse (T<=16), warp-uniform LDS.U16, and fast aligned Q8_0 shared-expert staging on Q3_K, IQ3_XXS, and IQ3_S (+ Q8_0 sh9); 2 enables all 6 supported formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS + Q8_0 shared expert) with 0-ULP bit-exact parity.",
    "retire_after": "",
    "retired_in": ""
   },

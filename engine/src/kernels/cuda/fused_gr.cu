@@ -2807,16 +2807,19 @@ gr_down_q8_lowreg_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
     const bool owner = lane == tsum_lane<P>(tk) && tk < T;
 
     // Phase 1: 2-token streaming PFS staging before weight loads (disjoint register live ranges).
+    // Reduces each 2-token wave's ssp immediately via tsum<2> (bitwise identical o=16,8,4,2,1 butterfly
+    // to tsum<P>), cutting live ssp registers from up to 8 -> 2 on both sm_86 and sm_89!
     {
-        float ssp[P];
-#pragma unroll
-        for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
         static_assert(Q8_KC / 4 <= THREADS, "one staging chunk a thread");
-        if (t < Q8_KC / 4) {
-            const int col = kc * Q8_KC + 4 * t;
-            const float4 g = __ldg(reinterpret_cast<const float4*>(m.a[0].w_norm + col));
+        const int tk2 = tsum_token<2>(lane);
+        const bool owner2 = (lane == tsum_lane<2>(tk2));
+        const int col = kc * Q8_KC + 4 * t;
+        float4 g = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (t < Q8_KC / 4) g = __ldg(reinterpret_cast<const float4*>(m.a[0].w_norm + col));
 #pragma unroll
-            for (int k0 = 0; k0 < T; k0 += 2) {
+        for (int k0 = 0; k0 < T; k0 += 2) {
+            float ssp2[2] = {0.0f, 0.0f};
+            if (t < Q8_KC / 4) {
                 float4 rr[2], bb[2];
                 float gwk[2];
 #pragma unroll
@@ -2844,20 +2847,20 @@ gr_down_q8_lowreg_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
                         }
                         if (rg == 0) {
 #if STRATA_GR_FAST_SSP_LOCKED
-                            ssp[k] = gr_ssp4_locked(r);
+                            ssp2[j] = gr_ssp4_locked(r);
 #else
-                            if constexpr (T == 1) ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, __fmul_rn(r.x, r.x))));
-                            else ssp[k] = gr_ssp4_locked(r);
+                            if constexpr (T == 1) ssp2[j] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, __fmul_rn(r.x, r.x))));
+                            else ssp2[j] = gr_ssp4_locked(r);
 #endif
                         }
                         *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
                     }
                 }
             }
-        }
-        if (rg == 0) {
-            const float v = tsum<P>(ssp, lane);
-            if (owner) red[warp][tk] = v;
+            if (rg == 0) {
+                const float v = tsum<2>(ssp2, lane);
+                if (owner2 && (k0 + tk2) < T) red[warp][k0 + tk2] = v;
+            }
         }
     }
     __syncthreads();
@@ -2925,6 +2928,169 @@ gr_down_q8_lowreg_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
             if (!inj_bf16 && (r + 2) < nrows) load_row_q8(r + 2, q0, dq0);
             compute_row(r + 1, q1, dq1);
         }
+    }
+}
+
+#if defined(STRATA_EXPERIMENTAL_SM60) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700)
+#define STRATA_GR_GRID_CONSTANT const
+#else
+#define STRATA_GR_GRID_CONSTANT const __grid_constant__
+#endif
+
+struct GrDownWide16 {
+    const float* w_norm;
+    const uint8_t* q8_down;
+    const uint8_t* q8_inject;
+    const uint16_t* w_inject;
+    const float* R[16];
+    const float* bo_prev[16];
+    const float* inj_prev[16];
+    uint16_t apply_mask;
+};
+static_assert(sizeof(GrDownWide16) <= 512, "GrDownWide16 compact constant param block");
+
+// Opt-in single-pass low-register 0-ULP Q8_0 hyper-connection down kernel for T = 9..16 (STRATA_GR_DOWN_LOWREG):
+// Tiles Q8_KC (1024) into two 512-float halves so xs[T][512] <= 32 KiB (2 CTAs/SM = 33.3% occupancy on sm_89 & sm_86),
+// reads q8_down ONCE across all T tokens (halving DRAM weight traffic vs 8+8 slicing), reduces ssp per 2-token wave via
+// tsum<2> (2 regs), and keeps peak registers <= 88..108 (STACK:0 LOCAL:0) with exact 0-ULP parity vs gr_down_q8_fast_kernel.
+template <int T, int RPW = 1>
+__global__ void __launch_bounds__(THREADS, 2)
+gr_down_q8_lowreg_wide_kernel(STRATA_GR_GRID_CONSTANT GrDownWide16 m, float* __restrict__ part, float* __restrict__ ssg) {
+    if constexpr (Q8_KC == 1024 && Q8_SPB == 8 && (Q8_KC / 8) == (THREADS / 2)) {
+        constexpr int P = pow2_ceil(T);
+        constexpr int RG_ = LR / (WARPS * RPW);
+        constexpr int HALF_KC = Q8_KC / 2;       // 512
+        constexpr int HALF_SPB = Q8_SPB / 2;     // 4
+        __shared__ __align__(16) float xs[T][HALF_KC];
+        __shared__ float red[WARPS][T];
+        const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+        const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+        const bool inj = rg == RG_;
+        const bool inj_bf16 = inj && m.q8_inject == nullptr;
+        const int nrows = inj ? (((m.q8_inject != nullptr || m.w_inject != nullptr) && warp < HC) ? 1 : 0) : RPW;
+        const int row0 = inj ? warp : (rg * WARPS + warp) * RPW;
+        const uint8_t* wb = inj ? m.q8_inject : m.q8_down;
+        const int sub = lane & 7, bl = lane >> 3;
+        const int tk = tsum_token<P>(lane);
+        const bool owner = lane == tsum_lane<P>(tk) && tk < T;
+        const int tk2 = tsum_token<2>(lane);
+        const bool owner2 = (lane == tsum_lane<2>(tk2));
+
+        float acc[RPW][P];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+            for (int k = 0; k < P; ++k) acc[r][k] = 0.0f;
+        }
+
+#pragma unroll 1
+        for (int h = 0; h < 2; ++h) {
+            const bool stage_active = (h == 0) ? (t < HALF_KC / 4) : (t >= HALF_KC / 4);
+            const int t_loc = (h == 0) ? t : (t - HALF_KC / 4);
+            const int col = kc * Q8_KC + 4 * t;
+            float4 g = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (stage_active) g = __ldg(reinterpret_cast<const float4*>(m.w_norm + col));
+
+#pragma unroll 1
+            for (int k0 = 0; k0 < T; k0 += 2) {
+                float ssp2[2] = {0.0f, 0.0f};
+                if (stage_active) {
+                    float4 rr[2], bb[2];
+                    float gwk[2];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int k = k0 + j;
+                        if (k < T) {
+                            rr[j] = *reinterpret_cast<const float4*>(m.R[k] + col);
+                            gwk[j] = 0.0f;
+                            if ((m.apply_mask >> k) & 1u) {
+                                bb[j] = *reinterpret_cast<const float4*>(m.bo_prev[k] + (col - c * N));
+                                gwk[j] = 2.0f * sigmoidf_(m.inj_prev[k][c] / (float) HC);
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int k = k0 + j;
+                        if (k < T) {
+                            float4 r = rr[j];
+                            if ((m.apply_mask >> k) & 1u) {
+                                const float4 b = bb[j];
+                                r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
+                                r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
+                            }
+                            if (rg == 0) ssp2[j] = gr_ssp4_locked(r);
+                            *reinterpret_cast<float4*>(&xs[k][4 * t_loc]) =
+                                make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+                        }
+                    }
+                }
+                if (rg == 0 && stage_active) {
+                    const float v = tsum<2>(ssp2, lane);
+                    if (owner2 && (k0 + tk2) < T) red[warp][k0 + tk2] = v;
+                }
+            }
+            __syncthreads();
+
+            if (nrows > 0) {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    if (r < nrows) {
+                        uint32_t qr[HALF_SPB];
+                        float dqr[HALF_SPB];
+                        if (!inj_bf16) {
+                            const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B +
+                                                 (size_t) kc * (Q8_KC / 32) * Q8B;
+#pragma unroll
+                            for (int s = 0; s < HALF_SPB; ++s) {
+                                const uint8_t* blk = row + (4 * (h * HALF_SPB + s) + bl) * Q8B;
+                                dqr[s] = q8_half(q8_ld16(blk));
+                                qr[s] = q8_ld16(blk + 2 + 4 * sub) | (q8_ld16(blk + 4 + 4 * sub) << 16);
+                            }
+                        }
+#pragma unroll
+                        for (int s = 0; s < HALF_SPB; ++s) {
+                            const int v_loc = 32 * (4 * s + bl) + 4 * sub;
+                            float4 w;
+                            if (inj_bf16) {
+                                const uint2 b = *reinterpret_cast<const uint2*>(
+                                    m.w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC +
+                                    h * HALF_KC + v_loc);
+                                w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                                __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+                            } else {
+                                w = q8_four(qr[s], dqr[s]);
+                            }
+#pragma unroll
+                            for (int k = 0; k < T; ++k) {
+                                const float4 x = *reinterpret_cast<const float4*>(&xs[k][v_loc]);
+                                acc[r][k] = fmaf(w.x, x.x, acc[r][k]); acc[r][k] = fmaf(w.y, x.y, acc[r][k]);
+                                acc[r][k] = fmaf(w.z, x.z, acc[r][k]); acc[r][k] = fmaf(w.w, x.w, acc[r][k]);
+                            }
+                        }
+                    }
+                }
+            }
+            if (h == 0) __syncthreads();
+        }
+
+        if (rg == 0 && t < T) {
+            float s = 0.0f;
+            for (int w = 0; w < WARPS; ++w) s += red[w][t];
+            ssg[t * Q8_NKC + kc] = s;
+        }
+        if (nrows == 0) return;
+
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (r < nrows) {
+                const int prow = inj ? LR + warp : row0 + r;
+                const float v = tsum<P>(acc[r], lane);
+                if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
+            }
+        }
+    } else {
+        (void) m; (void) part; (void) ssg;
     }
 }
 #endif
@@ -6223,7 +6389,7 @@ gr_up_q8_zero_ulp_kernel(GrMulti m, const float* __restrict__ part, const float*
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
-// Supports STRATA_GR_DOWN_LOWREG=1 (all T, backwards-compatible) and STRATA_GR_DOWN_LOWREG=<2..8> (T >= threshold).
+// Supports STRATA_GR_DOWN_LOWREG=1 (all T, backwards-compatible) and STRATA_GR_DOWN_LOWREG=<2..16> (T >= threshold).
 [[maybe_unused]] static inline int gr_down_lowreg_min_t() {
     if (!strata::core::q4_opt_enabled()) return 0;
     const char* v = std::getenv("STRATA_GR_DOWN_LOWREG");
@@ -6468,7 +6634,9 @@ static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cuda
     {
         const int lowreg_min_t = gr_down_lowreg_min_t();
         if (lowreg_min_t > 0 && T >= lowreg_min_t) {
-            const int rpw = (rpw_env > 0) ? rpw_env : (T == 1 ? 1 : 4);
+            // On q4_lite (Q8_NKC=8), rpw=4 launches only 72 CTAs (leaving 44% of 4090 SMs idle);
+            // default to rpw=2 (136 CTAs -> 100% SMs active on 4090 & 1.66 waves on 3090) when unset.
+            const int rpw = (rpw_env > 0) ? rpw_env : (T == 1 ? 1 : (Q8_NKC <= 8 ? 2 : 4));
             if (rpw == 2) gr_down_q8_lowreg_kernel<T, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
             else if (rpw == 1) gr_down_q8_lowreg_kernel<T, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
             else gr_down_q8_lowreg_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -8862,6 +9030,225 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     if (out_q8) *out_q8 = want_q8;
     return true;
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+
+template <int T>
+static void launch_q8_up_for_lowreg_wide(const GrMulti& m, float* part, float* ssg, cudaStream_t st,
+                                         int up_route, bool use_up_3cta, int up_fast, bool use_amp_up) {
+    if (up_route == 1) {
+        if (use_up_3cta) {
+            if constexpr (T > 4) gr_up_q8_3cta_kernel<T, true><<<dim3(N / 32, 2), THREADS, 0, st>>>(m, part, ssg);
+            else gr_up_q8_3cta_kernel<T, false><<<dim3(N / 32, 1), THREADS, 0, st>>>(m, part, ssg);
+        } else {
+            if constexpr (T > 4) gr_up_q8_zero_ulp_kernel<T, true><<<dim3(N / 32, 2), THREADS, 0, st>>>(m, part, ssg);
+            else gr_up_q8_zero_ulp_kernel<T, false><<<dim3(N / 32, 1), THREADS, 0, st>>>(m, part, ssg);
+        }
+        return;
+    }
+    if (up_route == 2) {
+        if (use_amp_up) {
+            if constexpr (T <= 2) {
+                gr_up_q8_tc_q4_8_kernel<T, false><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+            } else {
+                gr_mid_q8_tc_q4_kernel<T><<<T, THREADS, 0, st>>>(m, part, ssg);
+                gr_up_q8_tc_q4_8_kernel<T, true><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+            }
+            return;
+        }
+        if (up_fast > 0) {
+            const bool use_cl = (up_fast == 1);
+            if constexpr (T == 1) {
+                launch_hc_q8_up_fast<1, false>(m, part, ssg, st, use_cl);
+            } else {
+                gr_mid_q8_tc_q4_fast_kernel<T><<<T, THREADS, 0, st>>>(m, part, ssg);
+                launch_hc_q8_up_fast<T, true>(m, part, ssg, st, use_cl);
+            }
+            return;
+        }
+        gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+        return;
+    }
+    gr_up_q8_bf16tc_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+}
+
+static void dispatch_q8_up_for_lowreg_wide(const GrMulti& m, float* part, float* ssg, cudaStream_t st,
+                                           int up_route, bool use_up_3cta, int up_fast, bool use_amp_up) {
+    switch (m.T) {
+        case 1: launch_q8_up_for_lowreg_wide<1>(m, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up); break;
+        case 2: launch_q8_up_for_lowreg_wide<2>(m, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up); break;
+        case 3: launch_q8_up_for_lowreg_wide<3>(m, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up); break;
+        case 4: launch_q8_up_for_lowreg_wide<4>(m, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up); break;
+        case 5: launch_q8_up_for_lowreg_wide<5>(m, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up); break;
+        case 6: launch_q8_up_for_lowreg_wide<6>(m, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up); break;
+        case 7: launch_q8_up_for_lowreg_wide<7>(m, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up); break;
+        default: launch_q8_up_for_lowreg_wide<8>(m, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up); break;
+    }
+}
+
+static bool fused_gr_q8_lowreg_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
+                                    unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
+    if constexpr (!(N == 2048 && HC == 4 && LR == 256 && Q8_KC == 1024 && Q8_SPB == 8)) {
+        (void) a; (void) n_tok; (void) xn_scratch; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
+        return false;
+    } else {
+        if (n_tok <= kFusedGrMaxT || n_tok > 16 || a == nullptr || xn_scratch == nullptr) return false;
+        if (a[0].q8_down == nullptr || a[0].q8_up == nullptr) return false;
+        const int lowreg_min_t = gr_down_lowreg_min_t();
+        if (lowreg_min_t <= 0 || n_tok < lowreg_min_t) return false;
+        if ((reinterpret_cast<uintptr_t>(xn_scratch) & 15u) != 0) return false;
+        if (hc_soa128_lookup(a[0].q8_down) != 0 || hc_soa128_lookup(a[0].q8_up) != 0) return false;
+
+        for (int t = 0; t < n_tok; ++t) {
+            const FusedGrArgs& x = a[t];
+            if (!x.R || !x.w_norm || !x.q8_down || !x.q8_up || !x.lo || !x.rs || !x.mixed ||
+                ((x.w_inject || x.q8_inject) && !x.inject_out) ||
+                (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) ||
+                x.w_down != a[0].w_down || x.w_up != a[0].w_up || x.w_inject != a[0].w_inject ||
+                x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down || x.q8_up != a[0].q8_up ||
+                x.q8_inject != a[0].q8_inject) {
+                return false;
+            }
+        }
+
+        const int tc_mode = hc_q8_tc_mode();
+        const int bf_mode = hc_q8_bf16tc_mode();
+        const bool q4_sm80_bin = []() -> bool {
+            static std::atomic<int> bin_ok[64]{};
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+            int cur = bin_ok[dev].load(std::memory_order_acquire);
+            if (cur == 0) {
+                cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+                const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+                cudaFuncAttributes fa{};
+                const bool ok = cudaFuncGetAttributes(&fa, gr_up_q8_tc_q4_8_kernel<1, false>) == cudaSuccess &&
+                                fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+                if (!ok) (void) cudaGetLastError();
+                if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+                cur = ok ? 1 : -1;
+                bin_ok[dev].store(cur, std::memory_order_release);
+            }
+            return cur > 0;
+        }();
+
+        int up_route = 0;
+        bool use_up_3cta = false;
+        int up_fast = 0;
+        bool use_amp_up = false;
+        if (tc_mode >= 2) return false;
+        if (tc_mode == 1) {
+            const unsigned amp_gr = ampere_sm86_stage_mask() & 22u;
+            if (q4_sm80_bin && amp_gr) {
+                if (amp_gr & 18u) return false;   // q4/sm70_v2 down overrides launch_down_fast_pfs
+                up_route = 2;
+                use_amp_up = (amp_gr & 4u) != 0u;
+            } else {
+                const bool up_3cta = gr_up_3cta_enabled();
+                if ((up_3cta || strata::core::qwen4_gr_up_zero_ulp_enabled()) && q4_sm80_bin &&
+                    (reinterpret_cast<uintptr_t>(a[0].q8_up) & 15u) == 0 &&
+                    !(up_3cta && strata::core::qwen4_gr_fuse_zero_ulp_enabled() && !strata::core::qwen4_gr_up_zero_ulp_enabled())) {
+                    up_route = 1;
+                    use_up_3cta = up_3cta;
+                } else {
+                    if (strata::core::qwen4_gr_fuse_zero_ulp_enabled() && q4_sm80_bin &&
+                        (reinterpret_cast<uintptr_t>(a[0].q8_down) & 15u) == 0 &&
+                        (reinterpret_cast<uintptr_t>(a[0].q8_up) & 15u) == 0 &&
+                        (a[0].q8_inject == nullptr || (reinterpret_cast<uintptr_t>(a[0].q8_inject) & 15u) == 0)) {
+                        return false;
+                    }
+                    if (hc_q8_fast_mode() > 0 && q4_sm80_bin && (reinterpret_cast<uintptr_t>(a[0].q8_up) & 15u) == 0)
+                        return false;
+                    if (q4_sm80_bin && hc_q8_sm120_q4_opt()) return false;
+                    up_route = 2;
+                    const int uf = hc_q8_up_fast_mode();
+                    if (uf > 0 && hc_q8_up_fast_sm80_ok() && (reinterpret_cast<uintptr_t>(a[0].q8_up) & 15u) == 0) {
+                        up_fast = uf;
+                    }
+                }
+            }
+        } else if (bf_mode == 1) {
+            up_route = 3;
+        } else {
+            return false;
+        }
+
+        bool q8 = a[0].q8_cnt != nullptr;
+        for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
+
+        GrDownWide16 dw{};
+        dw.w_norm = a[0].w_norm;
+        dw.q8_down = a[0].q8_down;
+        dw.q8_inject = a[0].q8_inject;
+        dw.w_inject = a[0].w_inject;
+        dw.apply_mask = 0u;
+        for (int t = 0; t < n_tok; ++t) {
+            dw.R[t] = a[t].R;
+            dw.bo_prev[t] = a[t].bo_prev;
+            dw.inj_prev[t] = a[t].inj_prev;
+            if (a[t].apply) dw.apply_mask |= (uint16_t) (1u << t);
+        }
+
+        float* part = xn_scratch;
+        float* ssg = xn_scratch + (size_t) n_tok * Q8_NKC * PR;
+        cudaStream_t st = (cudaStream_t) stream;
+        const int rpw_env = [] {
+            const char* v = std::getenv("STRATA_GR_DOWN_RPW");
+            if (v == nullptr || v[0] == '\0') return -1;
+            const int x = std::atoi(v);
+            return (x == 1 || x == 2) ? x : 4;
+        }();
+        const int rpw = (rpw_env == 2) ? 2 : 1;
+
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+#define STRATA_GR_LR16(TT)                                                                                                      \
+    case TT:                                                                                                                    \
+        if (rpw == 2) gr_down_q8_lowreg_wide_kernel<TT, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg); \
+        else gr_down_q8_lowreg_wide_kernel<TT, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg);        \
+        break;
+        switch (n_tok) {
+            STRATA_GR_LR16(9)
+            STRATA_GR_LR16(10)
+            STRATA_GR_LR16(11)
+            STRATA_GR_LR16(12)
+            STRATA_GR_LR16(13)
+            STRATA_GR_LR16(14)
+            STRATA_GR_LR16(15)
+            default:
+                if (rpw == 2) gr_down_q8_lowreg_wide_kernel<16, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg);
+                else gr_down_q8_lowreg_wide_kernel<16, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(dw, part, ssg);
+                break;
+        }
+#undef STRATA_GR_LR16
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+
+        GrMulti m0{};
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            m0.a[k] = a[k];
+            if (!q8) m0.a[k].q8_mixed = nullptr;
+        }
+        m0.xn = xn_scratch;
+        m0.T = kFusedGrMaxT;
+        dispatch_q8_up_for_lowreg_wide(m0, part, ssg, st, up_route, use_up_3cta, up_fast, use_amp_up);
+
+        GrMulti m1{};
+        const int rem = n_tok - kFusedGrMaxT;
+        for (int k = 0; k < rem; ++k) {
+            m1.a[k] = a[kFusedGrMaxT + k];
+            if (!q8) m1.a[k].q8_mixed = nullptr;
+        }
+        m1.a[0].q8_cnt = a[0].q8_cnt;
+        m1.xn = xn_scratch + (size_t) kFusedGrMaxT * D;
+        m1.T = rem;
+        dispatch_q8_up_for_lowreg_wide(m1, part + (size_t) kFusedGrMaxT * Q8_NKC * PR,
+                                       ssg + (size_t) kFusedGrMaxT * Q8_NKC, st, up_route, use_up_3cta, up_fast, use_amp_up);
+
+        const cudaError_t eq = cudaGetLastError();
+        if (eq != cudaSuccess) handle_fused_gr_launch_error("fused_gr_read_multi q8 lowreg_wide", eq, st, n_tok);
+        if (out_q8) *out_q8 = q8;
+        return true;
+    }
+}
+#endif
 }  // namespace
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
@@ -10918,6 +11305,9 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     }
     bool q8 = false;
     if (fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8)) return q8;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (fused_gr_q8_lowreg_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8)) return q8;
+#endif
     for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
         const int ct = n_tok - c0 < kFusedGrMaxT ? n_tok - c0 : kFusedGrMaxT;
         FusedGrArgs s[kFusedGrMaxT];

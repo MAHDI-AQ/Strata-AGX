@@ -6,6 +6,9 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -2198,6 +2201,505 @@ __global__ void __launch_bounds__(THREADS, (CHUNK_SZ > CHUNK ? 2 : 4)) attn_chun
                                                                      part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Opt-in STRATA_QSA_Q4_COALESCE=1 (default 0, CUDA sm_80+):
+//   - Vectorized float4 (LDG.128) swizzled query staging (4x fewer LDG/STS instructions)
+//   - Power-of-2 shift/mask page-table walk (eliminates ~20-ins software integer division per cell)
+//   - Double-buffered cp.async.cg (LDGSTS) Q4_0 K-score pipeline (overlaps b_idx+1 DRAM fetches with b_idx scoring, 0 prefetch regs)
+//   - Branch-reduced load8_q4_smem_opt (eliminates inner hi_half 4-way branch divergence)
+//   - 3-stage ring-buffered cp.async.cg Q4_0 V-accumulation pipeline (halves __syncthreads() barriers, 2 batches in flight, 0 prefetch regs)
+//   - SMEM <= 19,968 B (+1 KiB rsv = 21.0 KiB -> 4 CTAs/SM = 66.7% occ on sm_89 & sm_86 at G=8, CHUNK=64), 0-ULP bitwise exact!
+__device__ __forceinline__ void qsa_cp_async16(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gmem) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem) = __ldg(reinterpret_cast<const uint4*>(gmem));
+#endif
+}
+__device__ __forceinline__ void qsa_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void qsa_cp_async_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void qsa_cp_async_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void load8_q4_smem_opt(const uint32_t* sk, int lane, float* out) {
+    const int kp = lane >> 3;
+    const int sub = lane & 7;
+    const int base_w = kp * 9;
+    const int odd_blk = (sub >> 2) & 1;
+    const int hi_nib = (sub >> 1) & 1;
+    const int hi_half = sub & 1;
+    const uint32_t d_word = sk[base_w + (odd_blk << 2)];
+    const uint16_t d_bits = (uint16_t) (odd_blk ? (d_word >> 16) : (d_word & 0xFFFFu));
+    uint32_t wa, wb;
+    if (!odd_blk) {
+        const int w_idx = base_w + (hi_half << 1);
+        const uint32_t w0 = sk[w_idx + 0];
+        const uint32_t w1 = sk[w_idx + 1];
+        const uint32_t w2 = sk[w_idx + 2];
+        wa = qsa_shf_r16(w0, w1);
+        wb = qsa_shf_r16(w1, w2);
+    } else {
+        const int w_idx = base_w + 5 + (hi_half << 1);
+        wa = sk[w_idx + 0];
+        wb = sk[w_idx + 1];
+    }
+    const float d = __half2float(__ushort_as_half(d_bits));
+    const int sh = hi_nib << 2;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int q0 = (int) ((wa >> (k * 8 + sh)) & 0xFu) - 8;
+        const int q1 = (int) ((wb >> (k * 8 + sh)) & 0xFu) - 8;
+        out[k] = (float) q0 * d;
+        out[k + 4] = (float) q1 * d;
+    }
+}
+
+template <bool SPLIT_HEAD, bool ROT, int CHUNK_SZ = CHUNK, typename PoolSrc>
+__device__ __forceinline__ void attn_chunk_q4_coalesce_body(
+    const float* __restrict__ q_base, PoolSrc pool_src, const int32_t* __restrict__ ids_base,
+    const int32_t* __restrict__ step_base, int n_kv_heads, int page_size, float scale,
+    float* __restrict__ part_acc_base, float* __restrict__ part_m_base, float* __restrict__ part_l_base,
+    int n_chunks, int cap, long long scratch_stride) {
+    constexpr int G_ACT = SPLIT_HEAD ? (G / 2) : G;
+    constexpr int SPT_STRIDE = (G_ACT + 3) & ~3;
+    constexpr int kSkBufs = (G_ACT <= 8) ? 2 : 1;
+
+    union SharedMem {
+        struct {
+            __align__(16) float sq[G_ACT][HD];
+            __align__(16) uint32_t sk[kSkBufs][WARPS][4][36];
+        } score;
+        struct {
+            __align__(16) float spt[CHUNK_SZ][SPT_STRIDE];
+            __align__(16) uint32_t sv[3][8][36];
+        } val;
+    };
+    __shared__ SharedMem sm;
+    __shared__ float sp[G_ACT][CHUNK_SZ];
+    __shared__ long long srow[CHUNK_SZ];
+
+    const float* q = q_base + (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    const int32_t* ids = ids_base + (size_t) blockIdx.z * (size_t) cap;
+    const int32_t* step = step_base + (size_t) blockIdx.z * kStepCount;
+    float* part_acc = part_acc_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* part_m = part_m_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* part_l = part_l_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+    const QsaAttnPools p = pool_src();
+    const int kvh = SPLIT_HEAD ? (blockIdx.y / 2) : blockIdx.y;
+    const int sub_head = SPLIT_HEAD ? (blockIdx.y % 2) : 0;
+    const int head_offset = sub_head * G_ACT;
+    const int n_ids = __ldg(step + kStepWidth);
+    const int chunk = blockIdx.x;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int c0 = chunk * CHUNK_SZ;
+    const int n_here = min(CHUNK_SZ, n_ids - c0);
+    const int slot = kvh * n_chunks + chunk;
+    if (n_here <= 0) {
+        if (t < G_ACT) {
+            part_m[slot * G + head_offset + t] = -FLT_MAX;
+            part_l[slot * G + head_offset + t] = 0.0f;
+        }
+        return;
+    }
+
+    const float* q_sub = q + ((size_t) (kvh * G + head_offset)) * HD;
+    if constexpr (ROT) {
+        for (int h_rot = warp; h_rot < G_ACT; h_rot += WARPS) {
+            const float* q_head = q_sub + (size_t) h_rot * HD;
+            float reg[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) reg[i] = q_head[i * 32 + lane] * (1.0f / 16.0f);
+#pragma unroll
+            for (int h = 1; h < 32; h *= 2) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float val = reg[j];
+                    const float val2 = __shfl_xor_sync(0xffffffffu, val, h, 32);
+                    reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+                }
+            }
+#pragma unroll
+            for (int h = 32; h < 256; h *= 2) {
+                const int step_fwht = h / 32;
+#pragma unroll
+                for (int j = 0; j < 8; j += 2 * step_fwht) {
+#pragma unroll
+                    for (int k = 0; k < step_fwht; ++k) {
+                        const float x = reg[j + k];
+                        const float y = reg[j + k + step_fwht];
+                        reg[j + k] = x + y;
+                        reg[j + k + step_fwht] = x - y;
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = i * 32 + lane;
+                const int sd = d ^ ((d >> 3) & 4);
+                sm.score.sq[h_rot][sd] = reg[i];
+            }
+        }
+    } else if ((reinterpret_cast<uintptr_t>(q_sub) & 15u) == 0u) {
+        const float4* q4 = reinterpret_cast<const float4*>(q_sub);
+        constexpr int N_Q4 = (G_ACT * HD) / 4;
+        for (int i = t; i < N_Q4; i += THREADS) {
+            const int h = i >> 6;
+            const int d = (i & 63) << 2;
+            const int sd = d ^ ((d >> 3) & 4);
+            *reinterpret_cast<float4*>(&sm.score.sq[h][sd]) = __ldg(q4 + i);
+        }
+    } else {
+        for (int i = t; i < G_ACT * HD; i += THREADS) {
+            const int d = i % HD;
+            const int sd = d ^ ((d >> 3) & 4);
+            sm.score.sq[i / HD][sd] = __ldg(&q_sub[i]);
+        }
+    }
+
+    const bool ps_pow2 = (page_size > 0) && ((page_size & (page_size - 1)) == 0);
+    const int ps_shift = ps_pow2 ? (__ffs(page_size) - 1) : 0;
+    const int ps_mask = page_size - 1;
+    for (int idx = t; idx < CHUNK_SZ; idx += THREADS) {
+        long long r = -1;
+        if (idx < n_here) {
+            const int cell = __ldg(&ids[c0 + idx]);
+            if (cell >= 0) {
+                const int pg_idx = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
+                const int pg_rem = ps_pow2 ? (cell & ps_mask) : (cell % page_size);
+                const long long page = (long long) __ldg(&p.page_table[pg_idx]);
+                if (page >= 0) r = (page * n_kv_heads + kvh) * (long long) page_size + (long long) pg_rem;
+            }
+        }
+        srow[idx] = r;
+    }
+    __syncthreads();
+
+    // Score phase: double-buffered cp.async.cg Q4_0 K-row staging overlapped with scoring (0 prefetch regs).
+    const int hd = head_of_lane(lane);
+    const bool k_aligned16 = ((reinterpret_cast<uintptr_t>(p.k_q4) & 15u) == 0u);
+    auto score_q_head = [&](int h, const float (&k8)[8]) __attribute__((always_inline)) {
+        const int qflip = lane & 4;
+        const float4 qa = *reinterpret_cast<const float4*>(&sm.score.sq[h][lane * 8 + qflip]);
+        const float4 qb = *reinterpret_cast<const float4*>(&sm.score.sq[h][lane * 8 + (qflip ^ 4)]);
+        return k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+    };
+    auto score_4cells = [&](int buf_idx, int base_c, unsigned valid_mask) __attribute__((always_inline)) {
+#pragma unroll 1
+        for (int j = 0; j < 4; ++j) {
+            if ((valid_mask & (1u << j)) == 0u) continue;
+            float k8[8];
+            load8_q4_smem_opt(sm.score.sk[buf_idx][warp][j], lane, k8);
+            float part[16];
+            if constexpr (G_ACT == 12) {
+#pragma unroll
+                for (int hb = 0; hb < 12; hb += 2) {
+                    if (hb > 0) __syncwarp();
+                    part[hb + 0] = score_q_head(hb + 0, k8);
+                    part[hb + 1] = score_q_head(hb + 1, k8);
+                }
+            } else if constexpr (G_ACT == 8) {
+#pragma unroll
+                for (int hb = 0; hb < 8; hb += 2) {
+                    if (hb > 0) __syncwarp();
+                    part[hb + 0] = score_q_head(hb + 0, k8);
+                    part[hb + 1] = score_q_head(hb + 1, k8);
+                }
+            } else {
+#pragma unroll
+                for (int h = 0; h < G_ACT; ++h) part[h] = score_q_head(h, k8);
+            }
+#pragma unroll
+            for (int h = G_ACT; h < 16; ++h) part[h] = 0.0f;
+            const float sj = reduce12<false>(part, lane);
+            if ((lane & 1) == 0 && hd < G_ACT) sp[hd][base_c + j * 8] = sj * scale;
+        }
+    };
+
+    const int n_score_batches = (CHUNK_SZ == 64) ? 2 : ((n_here + 31) >> 5);
+    if (k_aligned16 && kSkBufs == 2) {
+        auto stage_k_async = [&](int buf_idx, int bi) __attribute__((always_inline)) -> unsigned {
+            const int base_c = bi * 32 + warp;
+            const long long r0 = srow[base_c + 0];
+            const long long r1 = srow[base_c + 8];
+            const long long r2 = srow[base_c + 16];
+            const long long r3 = srow[base_c + 24];
+            if ((r0 | r1 | r2 | r3) >= 0) {
+                const int j_a = lane / 9;
+                const int w4_a = lane % 9;
+                const long long r_a = (j_a == 0) ? r0 : (j_a == 1) ? r1 : (j_a == 2) ? r2 : r3;
+                uint4* sk4 = reinterpret_cast<uint4*>(&sm.score.sk[buf_idx][warp][0][0]);
+                qsa_cp_async16(sk4 + lane, p.k_q4 + r_a * 144 + w4_a * 16);
+                if (lane < 4) qsa_cp_async16(sk4 + 32 + lane, p.k_q4 + r3 * 144 + (5 + lane) * 16);
+                qsa_cp_async_commit();
+                return 0xFu;
+            }
+            unsigned vm = 0u;
+#pragma unroll 1
+            for (int j = 0; j < 4; ++j) {
+                const int c = base_c + j * 8;
+                const long long rc = srow[c];
+                if (rc >= 0) {
+                    if (lane < 9) qsa_cp_async16(&sm.score.sk[buf_idx][warp][j][lane * 4], p.k_q4 + rc * 144 + lane * 16);
+                    vm |= (1u << j);
+                } else if (lane < G_ACT) {
+                    sp[lane][c] = -FLT_MAX;
+                }
+            }
+            qsa_cp_async_commit();
+            return vm;
+        };
+
+        unsigned cur_vm = stage_k_async(0, 0);
+        for (int b_idx = 0; b_idx < n_score_batches; ++b_idx) {
+            const int cur = b_idx & 1;
+            const bool has_next = (b_idx + 1) < n_score_batches;
+            unsigned nxt_vm = 0u;
+            if (has_next) nxt_vm = stage_k_async(cur ^ 1, b_idx + 1);
+            if (has_next) qsa_cp_async_wait1();
+            else qsa_cp_async_wait0();
+            __syncwarp();
+            score_4cells(cur, b_idx * 32 + warp, cur_vm);
+            if (has_next) __syncwarp();
+            cur_vm = nxt_vm;
+        }
+    } else {
+        for (int b_idx = 0; b_idx < n_score_batches; ++b_idx) {
+            const int base_c = b_idx * 32 + warp;
+            unsigned valid_mask = 0u;
+#pragma unroll 1
+            for (int j = 0; j < 4; ++j) {
+                const int c = base_c + j * 8;
+                const long long rc = srow[c];
+                if (rc >= 0) {
+                    load_q4_row_smem36(p.k_q4 + rc * 144, sm.score.sk[0][warp][j], lane);
+                    valid_mask |= (1u << j);
+                } else if (lane < G_ACT) {
+                    sp[lane][c] = -FLT_MAX;
+                }
+            }
+            __syncwarp();
+            score_4cells(0, base_c, valid_mask);
+            if (b_idx + 1 < n_score_batches) __syncwarp();
+        }
+    }
+    __syncthreads();
+
+    // Softmax phase: writes cell-major probabilities into sm.val.spt (leaving sq/sk dead)
+    for (int h = warp; h < G_ACT; h += WARPS) {
+        if constexpr (CHUNK_SZ == 64) {
+            const float a = sp[h][lane], b = sp[h][lane + 32];
+            const float m = warp_max(fmaxf(a, b));
+            const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
+            const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+            sm.val.spt[lane][h] = ea;
+            sm.val.spt[lane + 32][h] = eb;
+            const float l = warp_sum(ea + eb);
+            if (lane == 0) {
+                part_m[slot * G + head_offset + h] = m;
+                part_l[slot * G + head_offset + h] = l;
+            }
+        } else {
+            float m_loc = -FLT_MAX;
+#pragma unroll
+            for (int k = 0; k < CHUNK_SZ / 32; ++k) {
+                const int c = lane + 32 * k;
+                if (c < n_here && srow[c] >= 0) m_loc = fmaxf(m_loc, sp[h][c]);
+            }
+            const float m = warp_max(m_loc);
+            float l_loc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < CHUNK_SZ / 32; ++k) {
+                const int c = lane + 32 * k;
+                const float e = (c < n_here && srow[c] >= 0 && !(m == -FLT_MAX)) ? __expf(sp[h][c] - m) : 0.0f;
+                sm.val.spt[c][h] = e;
+                l_loc += e;
+            }
+            const float l = warp_sum(l_loc);
+            if (lane == 0) {
+                part_m[slot * G + head_offset + h] = m;
+                part_l[slot * G + head_offset + h] = l;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Value phase: 3-stage ring-buffered cp.async.cg (2 batches in flight, 1 __syncthreads() per 8 cells, 0 prefetch regs)
+    float acc[G_ACT];
+#pragma unroll
+    for (int h = 0; h < G_ACT; ++h) acc[h] = 0.0f;
+
+    const int b_v = t >> 5;
+    const int rem_v = t & 31;
+    const int kp_v = b_v >> 1;
+    const int odd_v = b_v & 1;
+    const int base_wv = kp_v * 9;
+    const int d_word_idx = base_wv + (odd_v ? 4 : 0);
+    const int d_shift = odd_v ? 16 : 0;
+    const int byte_off = (odd_v ? 20 : 2) + (rem_v & 15);
+    const int q_word_idx = base_wv + (byte_off >> 2);
+    const int q_shift = (byte_off & 3) * 8 + (rem_v >= 16 ? 4 : 0);
+
+    if ((reinterpret_cast<uintptr_t>(p.v_q4) & 15u) == 0u) {
+        auto stage_v_async = [&](int slot_idx, int cb) __attribute__((always_inline)) {
+            const int c_row = cb + warp;
+            if (c_row < n_here && srow[c_row] >= 0 && lane < 9) {
+                qsa_cp_async16(&sm.val.sv[slot_idx][warp][lane * 4], p.v_q4 + srow[c_row] * 144 + lane * 16);
+            }
+            qsa_cp_async_commit();
+        };
+
+        stage_v_async(0, 0);
+        if (8 < n_here) {
+            stage_v_async(1, 8);
+            qsa_cp_async_wait1();
+        } else {
+            qsa_cp_async_wait0();
+        }
+        __syncthreads();
+
+        int v_buf = 0;
+        for (int c_beg = 0; c_beg < n_here; c_beg += 8) {
+            const bool has_nxt = (c_beg + 8) < n_here;
+            const bool has_nxt2 = (c_beg + 16) < n_here;
+            if (has_nxt2) {
+                const int nxt2_buf = (v_buf == 0) ? 2 : (v_buf == 1 ? 0 : 1);
+                stage_v_async(nxt2_buf, c_beg + 16);
+            }
+            if (c_beg + 8 <= n_here &&
+                (srow[c_beg] | srow[c_beg + 1] | srow[c_beg + 2] | srow[c_beg + 3] |
+                 srow[c_beg + 4] | srow[c_beg + 5] | srow[c_beg + 6] | srow[c_beg + 7]) >= 0) {
+#pragma unroll 2
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t* sv = sm.val.sv[v_buf][k];
+                    const uint16_t d_bits = (uint16_t) ((sv[d_word_idx] >> d_shift) & 0xFFFFu);
+                    const float dd = __half2float(__ushort_as_half(d_bits));
+                    const int nibble = (int) ((sv[q_word_idx] >> q_shift) & 0xFu) - 8;
+                    fold_cell_fast<G_ACT>(acc, sm.val.spt[c_beg + k], (float) nibble * dd);
+                }
+            } else {
+                const int klim = min(8, n_here - c_beg);
+#pragma unroll 1
+                for (int k = 0; k < klim; ++k) {
+                    if (srow[c_beg + k] < 0) continue;
+                    const uint32_t* sv = sm.val.sv[v_buf][k];
+                    const uint16_t d_bits = (uint16_t) ((sv[d_word_idx] >> d_shift) & 0xFFFFu);
+                    const float dd = __half2float(__ushort_as_half(d_bits));
+                    const int nibble = (int) ((sv[q_word_idx] >> q_shift) & 0xFu) - 8;
+                    fold_cell_fast<G_ACT>(acc, sm.val.spt[c_beg + k], (float) nibble * dd);
+                }
+            }
+            if (has_nxt) {
+                if (has_nxt2) qsa_cp_async_wait1();
+                else qsa_cp_async_wait0();
+                __syncthreads();
+                v_buf = (v_buf == 2) ? 0 : (v_buf + 1);
+            }
+        }
+    } else {
+        for (int c_beg = 0; c_beg < n_here; c_beg += 8) {
+            const int c_cur = c_beg + warp;
+            if (c_cur < n_here && srow[c_cur] >= 0) {
+                load_q4_row_smem36(p.v_q4 + srow[c_cur] * 144, sm.val.sv[0][warp], lane);
+            }
+            __syncthreads();
+            const int klim = min(8, n_here - c_beg);
+#pragma unroll 1
+            for (int k = 0; k < klim; ++k) {
+                if (srow[c_beg + k] < 0) continue;
+                const uint32_t* sv = sm.val.sv[0][k];
+                const uint16_t d_bits = (uint16_t) ((sv[d_word_idx] >> d_shift) & 0xFFFFu);
+                const float dd = __half2float(__ushort_as_half(d_bits));
+                const int nibble = (int) ((sv[q_word_idx] >> q_shift) & 0xFu) - 8;
+                fold_cell_fast<G_ACT>(acc, sm.val.spt[c_beg + k], (float) nibble * dd);
+            }
+            if (c_beg + 8 < n_here) __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int h = 0; h < G_ACT; ++h)
+        part_acc[((size_t) slot * G + head_offset + h) * HD + t] = acc[h];
+}
+
+template <bool SPLIT_HEAD, bool ROT, int CHUNK_SZ = CHUNK>
+__global__ void __launch_bounds__(THREADS, (CHUNK_SZ > CHUNK ? 2 : 4)) attn_chunk_q4_coalesce_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    auto src = [&]() __attribute__((always_inline)) -> QsaAttnPools { return p; };
+    attn_chunk_q4_coalesce_body<SPLIT_HEAD, ROT, CHUNK_SZ>(q, src, ids, step, n_kv_heads, page_size, scale,
+                                                           part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
+template <bool SPLIT_HEAD>
+__global__ void __launch_bounds__(THREADS, 4) attn_chunk_slots_q4_coalesce_kernel(
+    const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
+    auto src = [&]() __attribute__((always_inline)) -> QsaAttnPools { return unpack_attn_slot<2>(ps.p[blockIdx.z]); };
+    attn_chunk_q4_coalesce_body<SPLIT_HEAD, false, CHUNK>(q, src, ids, step, n_kv_heads, page_size, scale,
+                                                          part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
+template <bool SPLIT_HEAD, int CHUNK_SZ = CHUNK>
+__global__ void __launch_bounds__(THREADS, (CHUNK_SZ > CHUNK ? 2 : 4)) attn_chunk_rows_q4_coalesce_kernel(
+    const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnPoolsRows rows, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride,
+    const BatchStepMeta* __restrict__ meta = nullptr, const SlotQsaPtrs* __restrict__ slot_qsa = nullptr,
+    const PairChainCtrl* __restrict__ pair_ctrl = nullptr, const QuadChainCtrl* __restrict__ quad_ctrl = nullptr) {
+    if (meta != nullptr && (int) blockIdx.z >= meta->active_S) return;
+    auto src = [&]() __attribute__((always_inline)) -> QsaAttnPools {
+        if (quad_ctrl != nullptr) return quad_ctrl->st_pools[blockIdx.z];
+        return pair_ctrl != nullptr ? (blockIdx.z == 0 ? pair_ctrl->st0_pools : pair_ctrl->st1_pools)
+                                    : (meta != nullptr ? slot_qsa[meta->row_slot[blockIdx.z]].attn_pools : rows.p[blockIdx.z]);
+    };
+    attn_chunk_q4_coalesce_body<SPLIT_HEAD, false, CHUNK_SZ>(q, src, ids, step, n_kv_heads, page_size, scale,
+                                                             part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
+inline bool qsa_q4_coalesce_sm80_ok() {
+    static std::atomic<int> bin_ok[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int cur = bin_ok[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+        cudaFuncAttributes fa{};
+        const bool ok = cudaFuncGetAttributes(&fa, attn_chunk_rows_q4_coalesce_kernel<false, CHUNK>) == cudaSuccess &&
+                        fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+        if (!ok) (void) cudaGetLastError();
+        if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+        cur = ok ? 1 : -1;
+        bin_ok[dev].store(cur, std::memory_order_release);
+    }
+    return cur > 0;
+}
+
+inline bool qsa_q4_coalesce_enabled() {
+    if (!strata::core::q4_opt_enabled()) return false;
+    const char* v = std::getenv("STRATA_QSA_Q4_COALESCE");
+    if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
+    return qsa_q4_coalesce_sm80_ok();
+}
+#endif
 
 __device__ __forceinline__ void fwht256_warp_inplace(float* smem, int lane) {
     constexpr float scale = 1.0f / 16.0f;
@@ -3340,6 +3842,18 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     if (use_c256) {
         const dim3 grid256((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            if (qsa_q4_coalesce_enabled()) {
+                if (rot_q)
+                    attn_chunk_q4_coalesce_kernel<false, true, CHUNK_MTP256><<<grid256, THREADS, 0, st>>>(
+                        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+                else
+                    attn_chunk_q4_coalesce_kernel<false, false, CHUNK_MTP256><<<grid256, THREADS, 0, st>>>(
+                        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            } else
+#endif
             if (rot_q)
                 attn_chunk_q4_fast_kernel<false, true, false, CHUNK_MTP256><<<grid256, THREADS, 0, st>>>(
                     q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -3471,6 +3985,12 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                 attn_chunk_q4_fast_kernel<false, false, true><<<grid_ns, THREADS, 0, st>>>(
                     q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            else if (qsa_q4_coalesce_enabled())
+                attn_chunk_q4_coalesce_kernel<false, false><<<grid_ns, THREADS, 0, st>>>(
+                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#endif
             else
                 attn_chunk_q4_fast_kernel<false, false><<<grid_ns, THREADS, 0, st>>>(
                     q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -3486,6 +4006,17 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                     attn_chunk_q4_fast_kernel<true, false, true><<<grid_split, THREADS, 0, st>>>(
                         q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                         part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            } else if (qsa_q4_coalesce_enabled()) {
+                if (rot_q)
+                    attn_chunk_q4_coalesce_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
+                        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+                else
+                    attn_chunk_q4_coalesce_kernel<true, false><<<grid_split, THREADS, 0, st>>>(
+                        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#endif
             } else if (rot_q)
                 attn_chunk_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
                     q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -3898,6 +4429,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
                     attn_chunk_slots_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
                         q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                         part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                else if (qsa_q4_coalesce_enabled())
+                    attn_chunk_slots_q4_coalesce_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                        q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#endif
                 else
                     attn_chunk_slots_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
                         q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -3908,6 +4445,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
                     attn_chunk_slots_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
                         q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                         part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                else if (qsa_q4_coalesce_enabled())
+                    attn_chunk_slots_q4_coalesce_kernel<false><<<grid_ns, THREADS, 0, st>>>(
+                        q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#endif
                 else
                     attn_chunk_slots_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
                         q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -3975,6 +4518,13 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     }
     if (use_c256) {
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            if (qsa_q4_coalesce_enabled())
+                attn_chunk_rows_q4_coalesce_kernel<false, CHUNK_MTP256><<<grid, THREADS, 0, st>>>(
+                    q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            else
+#endif
             attn_chunk_rows_q4_fast_kernel<false, false, CHUNK_MTP256><<<grid, THREADS, 0, st>>>(
                 q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                 part_acc, part_m, part_l, n_chunks, (int) cap, stride);
@@ -4003,6 +4553,12 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                     attn_chunk_rows_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
                         q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                         part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                else if (qsa_q4_coalesce_enabled())
+                    attn_chunk_rows_q4_coalesce_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                        q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#endif
                 else
                     attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
                         q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -4013,6 +4569,12 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                     attn_chunk_rows_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
                         q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                         part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                else if (qsa_q4_coalesce_enabled())
+                    attn_chunk_rows_q4_coalesce_kernel<false><<<grid_ns, THREADS, 0, st>>>(
+                        q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+#endif
                 else
                     attn_chunk_rows_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
                         q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -4091,6 +4653,12 @@ void qsa_decode_attn_batch_meta(const float* q, const BatchStepMeta* meta, const
                 attn_chunk_rows_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
                     q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            else if (qsa_q4_coalesce_enabled())
+                attn_chunk_rows_q4_coalesce_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+#endif
             else
                 attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
                     q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -4101,6 +4669,12 @@ void qsa_decode_attn_batch_meta(const float* q, const BatchStepMeta* meta, const
                 attn_chunk_rows_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
                     q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            else if (qsa_q4_coalesce_enabled())
+                attn_chunk_rows_q4_coalesce_kernel<false><<<grid_ns, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+#endif
             else
                 attn_chunk_rows_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
                     q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -4157,6 +4731,13 @@ void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const 
     QsaAttnPoolsRows dummy_rows{};
     if (use_c256) {
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            if (qsa_q4_coalesce_enabled())
+                attn_chunk_rows_q4_coalesce_kernel<false, CHUNK_MTP256><<<grid, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+            else
+#endif
             attn_chunk_rows_q4_fast_kernel<false, false, CHUNK_MTP256><<<grid, THREADS, 0, st>>>(
                 q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                 part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
@@ -4190,6 +4771,12 @@ void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const 
                     attn_chunk_rows_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
                         q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                         part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                else if (qsa_q4_coalesce_enabled())
+                    attn_chunk_rows_q4_coalesce_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                        q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+#endif
                 else
                     attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
                         q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -4200,6 +4787,12 @@ void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const 
                     attn_chunk_rows_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
                         q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                         part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                else if (qsa_q4_coalesce_enabled())
+                    attn_chunk_rows_q4_coalesce_kernel<false><<<grid_ns, THREADS, 0, st>>>(
+                        q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+#endif
                 else
                     attn_chunk_rows_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
                         q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -4251,6 +4844,13 @@ void qsa_decode_attn_pair_ctrl_clamped(const float* q, const PairChainCtrl* ctrl
     QsaAttnPoolsRows dummy_rows{};
     if (use_c256) {
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+#if !defined(__HIPCC__)
+            if (qsa_q4_coalesce_enabled())
+                attn_chunk_rows_q4_coalesce_kernel<false, CHUNK_MTP256><<<grid, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl, nullptr);
+            else
+#endif
             attn_chunk_rows_q4_fast_kernel<false, false, CHUNK_MTP256><<<grid, THREADS, 0, st>>>(
                 q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                 part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl, nullptr);
@@ -4278,10 +4878,24 @@ void qsa_decode_attn_pair_ctrl_clamped(const float* q, const PairChainCtrl* ctrl
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
             if ((long long) n_chunks * s.n_head_kv * 2 < 128) {
                 const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), 2u);
+#if !defined(__HIPCC__)
+                if (qsa_q4_coalesce_enabled())
+                    attn_chunk_rows_q4_coalesce_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                        q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl, nullptr);
+                else
+#endif
                 attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
                     q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl, nullptr);
             } else {
+#if !defined(__HIPCC__)
+                if (qsa_q4_coalesce_enabled())
+                    attn_chunk_rows_q4_coalesce_kernel<false><<<grid, THREADS, 0, st>>>(
+                        q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl, nullptr);
+                else
+#endif
                 attn_chunk_rows_q4_fast_kernel<false><<<grid, THREADS, 0, st>>>(
                     q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl, nullptr);
@@ -4323,6 +4937,13 @@ void qsa_decode_attn_quad_ctrl(const float* q, const QuadChainCtrl* ctrl, const 
     QsaAttnPoolsRows dummy_rows{};
     if (use_c256) {
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+#if !defined(__HIPCC__)
+            if (qsa_q4_coalesce_enabled())
+                attn_chunk_rows_q4_coalesce_kernel<false, CHUNK_MTP256><<<grid, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, nullptr, ctrl);
+            else
+#endif
             attn_chunk_rows_q4_fast_kernel<false, false, CHUNK_MTP256><<<grid, THREADS, 0, st>>>(
                 q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                 part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, nullptr, ctrl);
@@ -4350,10 +4971,24 @@ void qsa_decode_attn_quad_ctrl(const float* q, const QuadChainCtrl* ctrl, const 
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
             if ((long long) n_chunks * s.n_head_kv * n_slots < 128) {
                 const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), (unsigned) n_slots);
+#if !defined(__HIPCC__)
+                if (qsa_q4_coalesce_enabled())
+                    attn_chunk_rows_q4_coalesce_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                        q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, nullptr, ctrl);
+                else
+#endif
                 attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
                     q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, nullptr, ctrl);
             } else {
+#if !defined(__HIPCC__)
+                if (qsa_q4_coalesce_enabled())
+                    attn_chunk_rows_q4_coalesce_kernel<false><<<grid, THREADS, 0, st>>>(
+                        q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, nullptr, ctrl);
+                else
+#endif
                 attn_chunk_rows_q4_fast_kernel<false><<<grid, THREADS, 0, st>>>(
                     q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, nullptr, ctrl);
@@ -4417,6 +5052,12 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                 attn_chunk_q4_fast_kernel<false, false, true><<<grid_ns, THREADS, 0, st>>>(
                     q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, 0, 0);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            else if (qsa_q4_coalesce_enabled())
+                attn_chunk_q4_coalesce_kernel<false, false><<<grid_ns, THREADS, 0, st>>>(
+                    q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, 0, 0);
+#endif
             else
                 attn_chunk_q4_fast_kernel<false, false><<<grid_ns, THREADS, 0, st>>>(
                     q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
@@ -4432,6 +5073,17 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                     attn_chunk_q4_fast_kernel<true, false, true><<<grid_split, THREADS, 0, st>>>(
                         q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
                         part_acc, part_m, part_l, n_chunks, 0, 0);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            } else if (qsa_q4_coalesce_enabled()) {
+                if (rot_q)
+                    attn_chunk_q4_coalesce_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
+                        q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, 0, 0);
+                else
+                    attn_chunk_q4_coalesce_kernel<true, false><<<grid_split, THREADS, 0, st>>>(
+                        q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, 0, 0);
+#endif
             } else if (rot_q)
                 attn_chunk_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
                     q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,

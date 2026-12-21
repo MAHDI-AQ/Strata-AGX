@@ -1,12 +1,15 @@
 // tests/cuda/decode_xray_kernels_parity.cu - Parity and odd-tail gate for opt-in decode kernels:
-//   1. STRATA_GR_DOWN_LOWREG=1  (gr_down_q8_lowreg_kernel vs gr_down_q8_fast_kernel, Q8_0, 0-ULP)
+//   1. STRATA_GR_DOWN_LOWREG=1  (gr_down_q8_lowreg_kernel T=1..8 & gr_down_q8_lowreg_wide_kernel T=9..16 vs baseline, 0-ULP)
 //   2. STRATA_GDN_AB_SPLIT_T=1  (gdn_ab_split_t_kernel vs gdn_ab_multi_kernel / wide_kburst, 0-ULP)
 //   3. STRATA_MMVQ_IL_V2_EXT=1  (native_mmvq_il_v2 n_in <= 4096 and Q4_K / Q5_K / Q6_K / IQ4_XS)
+//   4. STRATA_QSA_Q4_COALESCE=1 (cp.async.cg Q4_0 K/V decode attention across batch_rows/batch/step/slots, 0-ULP)
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_mmvq_il_v2.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -164,8 +167,8 @@ int test_gr_down_lowreg(cudaStream_t s, bool sanitizer_mode) {
     CUDA_CHECK(cudaStreamSynchronize(s));
 
     const std::vector<int> ts = sanitizer_mode
-        ? std::vector<int>{1, 2, 4, 7, 8, 16}
-        : std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 16};
+        ? std::vector<int>{1, 2, 4, 7, 8, 9, 16}
+        : std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16};
 
     int failures = 0;
     int checks = 0;
@@ -176,55 +179,78 @@ int test_gr_down_lowreg(cudaStream_t s, bool sanitizer_mode) {
             if (sanitizer_mode && inj_mode == 1 && apply_mode != 2) continue;
             // apply_mode 0: all false, 1: all true, 2: alternating per token
             for (int T : ts) {
-                std::vector<FusedGrArgs> args(T);
-                for (int t = 0; t < T; ++t) {
-                    args[t].R = d_R + static_cast<std::size_t>(t) * D;
-                    args[t].R_out = d_R + static_cast<std::size_t>(t) * D;
-                    args[t].apply = (apply_mode == 1) || (apply_mode == 2 && (t & 1) == 1);
-                    args[t].bo_prev = d_bo + static_cast<std::size_t>(t) * N;
-                    args[t].inj_prev = d_inj + static_cast<std::size_t>(t) * HC;
-                    args[t].w_norm = d_wn;
-                    args[t].w_down = d_wd;
-                    args[t].w_up = d_wu;
-                    args[t].w_inject = (inj_mode == 0) ? d_wi : nullptr;
-                    args[t].q8_down = d_q8d;
-                    args[t].q8_up = d_q8u;
-                    args[t].q8_inject = (inj_mode == 1) ? d_q8i : nullptr;
-                    args[t].eps = 1e-6f;
-                    args[t].lo = d_lo + static_cast<std::size_t>(t) * LR;
-                    args[t].rs = d_rs + static_cast<std::size_t>(t) * HC;
-                    args[t].inject_out = d_io + static_cast<std::size_t>(t) * HC;
-                    args[t].mixed = d_mix + static_cast<std::size_t>(t) * N;
-                }
-
-                const std::size_t out_n = static_cast<std::size_t>(T) * (N + HC + D);
-                std::vector<float> out[2];
-                for (int arm = 0; arm < 2; ++arm) {
-                    set_env_val("STRATA_GR_DOWN_LOWREG", arm == 0 ? "0" : "1");
-                    CUDA_CHECK(cudaMemcpy(d_R, h_R.data(), static_cast<std::size_t>(T) * D * 4, cudaMemcpyHostToDevice));
-                    CUDA_CHECK(cudaMemsetAsync(d_mix, 0xff, static_cast<std::size_t>(T) * N * 4, s));
-                    CUDA_CHECK(cudaMemsetAsync(d_io, 0xff, static_cast<std::size_t>(T) * HC * 4, s));
-                    for (int t0 = 0; t0 < T; t0 += kFusedGrWideT) {
-                        const int nt = std::min(kFusedGrWideT, T - t0);
-                        fused_gr_read_multi(args.data() + t0, nt, d_xn, s);
+                // For T > 8, test both contiguous args (where apply_mode=2 forces lowreg_wide) and
+                // permuted-order non-contiguous args (which ALWAYS bypass fused_gr_q8_wide so
+                // gr_down_q8_lowreg_wide_kernel is verified across all apply_mode=0,1,2 and RPW=1,2).
+                const int n_layouts = (T > kFusedGrMaxT) ? 2 : 1;
+                for (int layout = 0; layout < n_layouts; ++layout) {
+                    if (sanitizer_mode && layout == 0 && T > kFusedGrMaxT && apply_mode != 2) continue;
+                    std::vector<FusedGrArgs> args(T);
+                    for (int t = 0; t < T; ++t) {
+                        const int src_t = (layout == 1) ? ((t + 1) % T) : t;
+                        args[t].R = d_R + static_cast<std::size_t>(src_t) * D;
+                        args[t].R_out = d_R + static_cast<std::size_t>(src_t) * D;
+                        args[t].apply = (apply_mode == 1) || (apply_mode == 2 && (t & 1) == 1);
+                        args[t].bo_prev = d_bo + static_cast<std::size_t>(src_t) * N;
+                        args[t].inj_prev = d_inj + static_cast<std::size_t>(src_t) * HC;
+                        args[t].w_norm = d_wn;
+                        args[t].w_down = d_wd;
+                        args[t].w_up = d_wu;
+                        args[t].w_inject = (inj_mode == 0) ? d_wi : nullptr;
+                        args[t].q8_down = d_q8d;
+                        args[t].q8_up = d_q8u;
+                        args[t].q8_inject = (inj_mode == 1) ? d_q8i : nullptr;
+                        args[t].eps = 1e-6f;
+                        args[t].lo = d_lo + static_cast<std::size_t>(src_t) * LR;
+                        args[t].rs = d_rs + static_cast<std::size_t>(src_t) * HC;
+                        args[t].inject_out = d_io + static_cast<std::size_t>(src_t) * HC;
+                        args[t].mixed = d_mix + static_cast<std::size_t>(src_t) * N;
                     }
-                    CUDA_CHECK(cudaStreamSynchronize(s));
-                    out[arm].resize(out_n);
-                    CUDA_CHECK(cudaMemcpy(out[arm].data(), d_mix, static_cast<std::size_t>(T) * N * 4, cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(out[arm].data() + static_cast<std::size_t>(T) * N, d_io,
-                                          static_cast<std::size_t>(T) * HC * 4, cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(out[arm].data() + static_cast<std::size_t>(T) * (N + HC), d_R,
-                                          static_cast<std::size_t>(T) * D * 4, cudaMemcpyDeviceToHost));
-                }
-                set_env_val("STRATA_GR_DOWN_LOWREG", "0");
 
-                const DiffStats st = compare_f32(out[0], out[1]);
-                ++checks;
-                if (st.nonfinite != 0 || st.bit_diffs != 0) {
-                    std::fprintf(stderr,
-                                 "[FAIL] gr_down_lowreg T=%d inj=%s apply=%d: bit_diffs=%lld nonfinite=%lld max_abs=%.3e max_rel=%.3e\n",
-                                 T, inj_mode ? "q8" : "bf16", apply_mode, st.bit_diffs, st.nonfinite, st.max_abs, st.max_rel);
-                    ++failures;
+                    const std::size_t out_n = static_cast<std::size_t>(T) * (N + HC + D);
+                    const int n_rpw_arms = (layout == 1 && T > kFusedGrMaxT) ? 2 : 1;
+                    std::vector<float> out_ref;
+                    for (int arm = 0; arm <= n_rpw_arms; ++arm) {
+                        if (arm == 0) {
+                            set_env_val("STRATA_GR_DOWN_LOWREG", "0");
+                            set_env_val("STRATA_GR_DOWN_RPW", nullptr);
+                        } else if (arm == 1) {
+                            set_env_val("STRATA_GR_DOWN_LOWREG", (T == 9 && layout == 1) ? "9" : "1");
+                            set_env_val("STRATA_GR_DOWN_RPW", nullptr);
+                        } else {
+                            set_env_val("STRATA_GR_DOWN_LOWREG", "1");
+                            set_env_val("STRATA_GR_DOWN_RPW", "2");
+                        }
+                        CUDA_CHECK(cudaMemcpy(d_R, h_R.data(), static_cast<std::size_t>(T) * D * 4, cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemsetAsync(d_mix, 0xff, static_cast<std::size_t>(T) * N * 4, s));
+                        CUDA_CHECK(cudaMemsetAsync(d_io, 0xff, static_cast<std::size_t>(T) * HC * 4, s));
+                        for (int t0 = 0; t0 < T; t0 += kFusedGrWideT) {
+                            const int nt = std::min(kFusedGrWideT, T - t0);
+                            fused_gr_read_multi(args.data() + t0, nt, d_xn, s);
+                        }
+                        CUDA_CHECK(cudaStreamSynchronize(s));
+                        std::vector<float> cur(out_n);
+                        CUDA_CHECK(cudaMemcpy(cur.data(), d_mix, static_cast<std::size_t>(T) * N * 4, cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(cur.data() + static_cast<std::size_t>(T) * N, d_io,
+                                              static_cast<std::size_t>(T) * HC * 4, cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(cur.data() + static_cast<std::size_t>(T) * (N + HC), d_R,
+                                              static_cast<std::size_t>(T) * D * 4, cudaMemcpyDeviceToHost));
+                        if (arm == 0) {
+                            out_ref = std::move(cur);
+                        } else {
+                            const DiffStats st = compare_f32(out_ref, cur);
+                            ++checks;
+                            if (st.nonfinite != 0 || st.bit_diffs != 0) {
+                                std::fprintf(stderr,
+                                             "[FAIL] gr_down_lowreg T=%d inj=%s apply=%d layout=%d rpw_arm=%d: bit_diffs=%lld nonfinite=%lld max_abs=%.3e max_rel=%.3e\n",
+                                             T, inj_mode ? "q8" : "bf16", apply_mode, layout, arm,
+                                             st.bit_diffs, st.nonfinite, st.max_abs, st.max_rel);
+                                ++failures;
+                            }
+                        }
+                    }
+                    set_env_val("STRATA_GR_DOWN_LOWREG", "0");
+                    set_env_val("STRATA_GR_DOWN_RPW", nullptr);
                 }
             }
         }
@@ -237,7 +263,7 @@ int test_gr_down_lowreg(cudaStream_t s, bool sanitizer_mode) {
     CUDA_CHECK(cudaFree(d_io)); CUDA_CHECK(cudaFree(d_mix));
 
     if (failures == 0) {
-        std::printf("[PASS] STRATA_GR_DOWN_LOWREG=1: %d/%d cases bit-exact 0-ULP (memcmp==0, Q8_0 down/up, BF16+Q8 inject, T=1..16)\n",
+        std::printf("[PASS] STRATA_GR_DOWN_LOWREG=1: %d/%d cases bit-exact 0-ULP (memcmp==0, Q8_0 down/up, BF16+Q8 inject, T=1..16 incl. single-pass wide RPW=1,2)\n",
                     checks, checks);
     }
     return failures;
@@ -521,6 +547,287 @@ int test_mmvq_il_v2_ext(cudaStream_t s, bool sanitizer_mode) {
     return failures;
 }
 
+// -----------------------------------------------------------------------------
+// 4. STRATA_QSA_Q4_COALESCE=1 (cp.async.cg Q4_0 K/V decode attention, 0-ULP)
+// -----------------------------------------------------------------------------
+int test_qsa_q4_coalesce(cudaStream_t s, bool sanitizer_mode) {
+#ifndef STRATA_Q4_OPT
+    (void) s;
+    (void) sanitizer_mode;
+    std::printf("[SKIP] test_qsa_q4_coalesce: requires STRATA_Q4_OPT build\n");
+    return 0;
+#else
+    if (!strata::core::q4_opt_enabled()) {
+        std::printf("[SKIP] test_qsa_q4_coalesce: STRATA_Q4_OPT disabled at runtime\n");
+        return 0;
+    }
+    // Set STRATA_QSA_ATTN_FAST=2 before first qsa_decode_attn_* call so 1-stage merge is locked in (exact 0-ULP).
+    set_env_val("STRATA_QSA_ATTN_FAST", "2");
+    set_env_val("STRATA_QSA_WAVE_ALIGN", "0");
+
+    const QsaShapes sh = qsa_real_shapes();
+    const int64_t NH = sh.n_head;
+    const int64_t HKV = sh.n_head_kv;
+    const int64_t HD = sh.head_dim;
+    const int64_t PS = sh.page_size;
+    constexpr int64_t kPages = 256;
+    const int64_t kCells = kPages * PS;
+    const int64_t kMaxQ = kAttnRowsMax;
+    const int64_t kMaxCap = 4096;
+
+    std::mt19937 rng(20261221u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    struct PoolBuf {
+        uint8_t* k_raw = nullptr;
+        uint8_t* v_raw = nullptr;
+        uint8_t* k = nullptr;
+        uint8_t* v = nullptr;
+        int32_t* table = nullptr;
+    };
+    auto make_pool = [&](std::size_t byte_shift) -> PoolBuf {
+        std::vector<int32_t> tab(static_cast<std::size_t>(kPages));
+        for (int64_t i = 0; i < kPages; ++i) tab[static_cast<std::size_t>(i)] = static_cast<int32_t>(i);
+        std::shuffle(tab.begin(), tab.end(), rng);
+        for (int64_t i = 0; i < kPages; ++i) {
+            if ((rng() % 29u) == 0u) tab[static_cast<std::size_t>(i)] = -1;
+        }
+        tab[0] = -1;  // force an unresident page hole in page 0
+        const std::size_t rows = static_cast<std::size_t>(kPages * HKV * PS);
+        const std::size_t nblk = rows * static_cast<std::size_t>(HD / QK4_0);
+        const std::size_t bytes = nblk * sizeof(block_q4_0);
+        std::vector<uint8_t> hk(bytes + byte_shift, 0), hv(bytes + byte_shift, 0);
+        for (int side = 0; side < 2; ++side) {
+            auto& dst = (side == 0) ? hk : hv;
+            for (std::size_t i = 0; i < nblk; ++i) {
+                block_q4_0 blk{};
+                blk.d = static_cast<uint16_t>((13u << 10) | (rng() & 0x3FFu));
+                for (auto& q : blk.qs) q = static_cast<uint8_t>(rng() & 0xFFu);
+                std::memcpy(dst.data() + byte_shift + i * sizeof(block_q4_0), &blk, sizeof(blk));
+            }
+        }
+        PoolBuf b{};
+        CUDA_CHECK(cudaMalloc(&b.table, tab.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&b.k_raw, hk.size()));
+        CUDA_CHECK(cudaMalloc(&b.v_raw, hv.size()));
+        CUDA_CHECK(cudaMemcpy(b.table, tab.data(), tab.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(b.k_raw, hk.data(), hk.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(b.v_raw, hv.data(), hv.size(), cudaMemcpyHostToDevice));
+        b.k = b.k_raw + byte_shift;
+        b.v = b.v_raw + byte_shift;
+        return b;
+    };
+    auto free_pool = [&](PoolBuf& b) {
+        CUDA_CHECK(cudaFree(b.table));
+        CUDA_CHECK(cudaFree(b.k_raw));
+        CUDA_CHECK(cudaFree(b.v_raw));
+    };
+
+    const std::size_t scr_floats = static_cast<std::size_t>(qsa_decode_attn_scratch_floats(kMaxCap, sh));
+    float *d_q = nullptr, *d_scratch = nullptr, *d_ref = nullptr, *d_got = nullptr;
+    int32_t *d_ids = nullptr, *d_steps = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_q, static_cast<std::size_t>(kMaxQ * NH * HD) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ids, static_cast<std::size_t>(kMaxQ * kMaxCap) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_steps, static_cast<std::size_t>(kMaxQ * kStepCount) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_scratch, scr_floats * static_cast<std::size_t>(kMaxQ) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ref, static_cast<std::size_t>(kMaxQ * NH * HD) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_got, static_cast<std::size_t>(kMaxQ * NH * HD) * sizeof(float)));
+
+    int failures = 0;
+    int checks = 0;
+
+    const std::vector<std::size_t> shifts = sanitizer_mode ? std::vector<std::size_t>{0, 2} : std::vector<std::size_t>{0, 2};
+    const std::vector<int> row_counts = sanitizer_mode
+        ? std::vector<int>{1, std::min(4, kAttnRowsMax), kAttnRowsMax}
+        : std::vector<int>{1, 2, 4, 8, kAttnRowsMax};
+    const int32_t odd_widths[] = {0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 256, 2051};
+
+    for (std::size_t shift : shifts) {
+        // 4a. qsa_decode_attn_batch_rows & qsa_decode_attn_slots across n_q up to kAttnRowsMax (c=16!)
+        for (int idx_rc = 0; idx_rc < static_cast<int>(row_counts.size()); ++idx_rc) {
+            const int n_q = row_counts[idx_rc];
+            if (idx_rc > 0 && n_q == row_counts[idx_rc - 1]) continue;
+            if (shift == 2 && n_q > 4) continue;
+
+            // Create 2 distinct pools and assign round-robin to keep memory small even at n_q=16
+            const int n_distinct = std::min(n_q, 2);
+            std::vector<PoolBuf> pbufs;
+            pbufs.reserve(static_cast<std::size_t>(n_distinct));
+            for (int p = 0; p < n_distinct; ++p) pbufs.push_back(make_pool((p == 1 && shift == 2) ? 2u : shift));
+
+            QsaAttnPoolsRows rows{};
+            QsaAttnSlotPools slots{};
+            rows.n = n_q;
+            for (int r = 0; r < n_q; ++r) {
+                QsaAttnPools pl{};
+                pl.k_q4 = pbufs[static_cast<std::size_t>(r % n_distinct)].k;
+                pl.v_q4 = pbufs[static_cast<std::size_t>(r % n_distinct)].v;
+                pl.page_table = pbufs[static_cast<std::size_t>(r % n_distinct)].table;
+                rows.p[r] = pl;
+                slots.p[r] = pl;
+            }
+
+            std::vector<float> hq(static_cast<std::size_t>(n_q * NH * HD));
+            for (auto& v : hq) v = nd(rng);
+            CUDA_CHECK(cudaMemcpy(d_q, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            for (bool chunk256 : {false, true}) {
+                if (chunk256 && (shift == 2 || (sanitizer_mode && n_q != kAttnRowsMax))) continue;
+                const int64_t cap = chunk256 ? 4096 : 2051;
+                std::vector<int32_t> hid(static_cast<std::size_t>(n_q * cap));
+                std::vector<int32_t> hst(static_cast<std::size_t>(n_q * kStepCount), 0);
+                for (int r = 0; r < n_q; ++r) {
+                    const int32_t w = chunk256
+                        ? (r == 0 ? 4096 : (r == 1 ? 257 : (r * 251 + 17) % 4096))
+                        : odd_widths[(r + static_cast<int>(shift)) % (sizeof(odd_widths) / sizeof(odd_widths[0]))];
+                    for (int64_t j = 0; j < cap; ++j) {
+                        // Inject -1 sentinels & an all-hole chunk [64..128) on row 0 to stress hole paths
+                        if ((r == 0 && j >= 64 && j < 128) || ((r & 1) == 1 && (j % 19) == 0)) {
+                            hid[static_cast<std::size_t>(r * cap + j)] = -1;
+                        } else {
+                            hid[static_cast<std::size_t>(r * cap + j)] = static_cast<int32_t>(rng() % static_cast<uint32_t>(kCells));
+                        }
+                    }
+                    hst[static_cast<std::size_t>(r * kStepCount + kStepWidth)] = w;
+                }
+                CUDA_CHECK(cudaMemcpy(d_ids, hid.data(), hid.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_steps, hst.data(), hst.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+                const std::size_t sb = static_cast<std::size_t>(qsa_decode_attn_scratch_floats(cap, sh)) *
+                                       static_cast<std::size_t>(n_q) * sizeof(float);
+                std::vector<float> href(static_cast<std::size_t>(n_q * NH * HD));
+                std::vector<float> hgot(href.size());
+
+                // Reference: STRATA_QSA_Q4_COALESCE=0 (q4_fast 1-stage merge; for chunk256=false also exact vs chunks_only(0)+merge_only(1))
+                set_env_val("STRATA_QSA_Q4_COALESCE", "0");
+                CUDA_CHECK(cudaMemsetAsync(d_scratch, 0xff, sb, s));
+                CUDA_CHECK(cudaMemsetAsync(d_ref, 0xff, href.size() * sizeof(float), s));
+                if (!chunk256) {
+                    for (int r = 0; r < n_q; ++r) {
+                        qsa_decode_attn_chunks_only(d_q + static_cast<std::size_t>(r * NH * HD), rows.p[r],
+                                                    d_ids + static_cast<std::size_t>(r * cap),
+                                                    d_steps + static_cast<std::size_t>(r * kStepCount),
+                                                    cap, sh, d_scratch + static_cast<std::size_t>(r) * scr_floats, 1, 0, s);
+                        qsa_decode_attn_merge_only(d_steps + static_cast<std::size_t>(r * kStepCount),
+                                                   cap, sh, d_scratch + static_cast<std::size_t>(r) * scr_floats,
+                                                   d_ref + static_cast<std::size_t>(r * NH * HD), 1, 1, s);
+                    }
+                } else {
+                    qsa_decode_attn_batch_rows(d_q, rows, d_ids, d_steps, cap, sh, d_scratch, d_ref, n_q, s, true);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                CUDA_CHECK(cudaMemcpy(href.data(), d_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                // Candidate: STRATA_QSA_Q4_COALESCE=1
+                set_env_val("STRATA_QSA_Q4_COALESCE", "1");
+                CUDA_CHECK(cudaMemsetAsync(d_scratch, 0xff, sb, s));
+                CUDA_CHECK(cudaMemsetAsync(d_got, 0xff, hgot.size() * sizeof(float), s));
+                qsa_decode_attn_batch_rows(d_q, rows, d_ids, d_steps, cap, sh, d_scratch, d_got, n_q, s, chunk256);
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                CUDA_CHECK(cudaMemcpy(hgot.data(), d_got, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                const DiffStats dsr = compare_f32(href, hgot);
+                ++checks;
+                if (dsr.nonfinite != 0 || dsr.bit_diffs != 0) {
+                    std::fprintf(stderr,
+                                 "[FAIL] qsa_q4_coalesce batch_rows shift=%zu n_q=%d chunk256=%d: bit_diffs=%lld nonfinite=%lld max_abs=%.3e\n",
+                                 shift, n_q, chunk256 ? 1 : 0, dsr.bit_diffs, dsr.nonfinite, dsr.max_abs);
+                    ++failures;
+                }
+
+                // Also verify qsa_decode_attn_slots for chunk256=false
+                if (!chunk256 && n_q <= 8) {
+                    CUDA_CHECK(cudaMemsetAsync(d_scratch, 0xff, sb, s));
+                    CUDA_CHECK(cudaMemsetAsync(d_got, 0xff, hgot.size() * sizeof(float), s));
+                    if (qsa_decode_attn_slots(d_q, slots, d_ids, d_steps, cap, sh, d_scratch, d_got, n_q, s)) {
+                        CUDA_CHECK(cudaStreamSynchronize(s));
+                        CUDA_CHECK(cudaMemcpy(hgot.data(), d_got, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        const DiffStats dss = compare_f32(href, hgot);
+                        ++checks;
+                        if (dss.nonfinite != 0 || dss.bit_diffs != 0) {
+                            std::fprintf(stderr,
+                                         "[FAIL] qsa_q4_coalesce slots shift=%zu n_q=%d: bit_diffs=%lld nonfinite=%lld max_abs=%.3e\n",
+                                         shift, n_q, dss.bit_diffs, dss.nonfinite, dss.max_abs);
+                            ++failures;
+                        }
+                    }
+                }
+            }
+
+            // 4b. Verify qsa_decode_attn_step and qsa_decode_attn_batch (rot=false and rot=true) on single shared pool
+            if (n_q == 1 || (n_q == 4 && shift == 0)) {
+                const int64_t cap = 2051;
+                std::vector<int32_t> hid4b(static_cast<std::size_t>(n_q * cap));
+                std::vector<int32_t> hst4b(static_cast<std::size_t>(n_q * kStepCount), 0);
+                for (int r = 0; r < n_q; ++r) {
+                    const int32_t w = (r == 0) ? 2051 : odd_widths[(r * 3 + 5) % (sizeof(odd_widths) / sizeof(odd_widths[0]))];
+                    for (int64_t j = 0; j < cap; ++j) {
+                        hid4b[static_cast<std::size_t>(r * cap + j)] =
+                            ((j % 17) == 0) ? -1 : static_cast<int32_t>(rng() % static_cast<uint32_t>(kCells));
+                    }
+                    hst4b[static_cast<std::size_t>(r * kStepCount + kStepWidth)] = w;
+                }
+                CUDA_CHECK(cudaMemcpy(d_ids, hid4b.data(), hid4b.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_steps, hst4b.data(), hst4b.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                const std::size_t sb = static_cast<std::size_t>(qsa_decode_attn_scratch_floats(cap, sh)) *
+                                       static_cast<std::size_t>(n_q) * sizeof(float);
+                std::vector<float> href(static_cast<std::size_t>(n_q * NH * HD));
+                std::vector<float> hgot(href.size());
+                for (bool rot : {false, true}) {
+                    if (rot && shift == 2) continue;
+                    set_env_val("STRATA_QSA_Q4_COALESCE", "0");
+                    CUDA_CHECK(cudaMemsetAsync(d_scratch, 0xff, sb, s));
+                    CUDA_CHECK(cudaMemsetAsync(d_ref, 0xff, href.size() * sizeof(float), s));
+                    if (n_q == 1) {
+                        qsa_decode_attn_step(d_q, rows.p[0], d_ids, d_steps, cap, sh, d_scratch, d_ref, s, nullptr, nullptr, rot, rot);
+                    } else {
+                        qsa_decode_attn_batch(d_q, rows.p[0], d_ids, d_steps, cap, sh, d_scratch, d_ref, n_q, s, nullptr, nullptr, rot, rot);
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(s));
+                    CUDA_CHECK(cudaMemcpy(href.data(), d_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                    set_env_val("STRATA_QSA_Q4_COALESCE", "1");
+                    CUDA_CHECK(cudaMemsetAsync(d_scratch, 0xff, sb, s));
+                    CUDA_CHECK(cudaMemsetAsync(d_got, 0xff, hgot.size() * sizeof(float), s));
+                    if (n_q == 1) {
+                        qsa_decode_attn_step(d_q, rows.p[0], d_ids, d_steps, cap, sh, d_scratch, d_got, s, nullptr, nullptr, rot, rot);
+                    } else {
+                        qsa_decode_attn_batch(d_q, rows.p[0], d_ids, d_steps, cap, sh, d_scratch, d_got, n_q, s, nullptr, nullptr, rot, rot);
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(s));
+                    CUDA_CHECK(cudaMemcpy(hgot.data(), d_got, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                    const DiffStats ds = compare_f32(href, hgot);
+                    ++checks;
+                    if (ds.nonfinite != 0 || ds.bit_diffs != 0) {
+                        std::fprintf(stderr,
+                                     "[FAIL] qsa_q4_coalesce %s shift=%zu n_q=%d rot=%d: bit_diffs=%lld nonfinite=%lld max_abs=%.3e\n",
+                                     n_q == 1 ? "step" : "batch", shift, n_q, rot ? 1 : 0, ds.bit_diffs, ds.nonfinite, ds.max_abs);
+                        ++failures;
+                    }
+                }
+            }
+
+            for (auto& pb : pbufs) free_pool(pb);
+        }
+    }
+
+    set_env_val("STRATA_QSA_Q4_COALESCE", "0");
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_ids));
+    CUDA_CHECK(cudaFree(d_steps));
+    CUDA_CHECK(cudaFree(d_scratch));
+    CUDA_CHECK(cudaFree(d_ref));
+    CUDA_CHECK(cudaFree(d_got));
+
+    if (failures == 0) {
+        std::printf("[PASS] STRATA_QSA_Q4_COALESCE=1: %d/%d cases bit-exact 0-ULP (memcmp==0, batch_rows/slots/batch/step, n_q=1..%d, chunk64+256, aligned+shift2, -1/page holes, rot=0/1)\n",
+                    checks, checks, kAttnRowsMax);
+    }
+    return failures;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -551,6 +858,7 @@ int main(int argc, char** argv) {
     failures += test_gr_down_lowreg(s, sanitizer_mode);
     failures += test_gdn_ab_split_t(s, sanitizer_mode);
     failures += test_mmvq_il_v2_ext(s, sanitizer_mode);
+    failures += test_qsa_q4_coalesce(s, sanitizer_mode);
 
     CUDA_CHECK(cudaStreamDestroy(s));
     if (failures != 0) {

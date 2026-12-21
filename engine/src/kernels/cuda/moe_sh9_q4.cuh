@@ -1011,7 +1011,7 @@ __global__ void __launch_bounds__(512) native_down_lds_iq_sh9_kernel(const unsig
 // ============================================================================
 // STRATA_SH9_VEC128 mode (default 0):
 //   0 = disabled (default upstream sh9 path)
-//   1 = selective Q3_K(11) only (+12% Cold-L2 win without IQ/Q2_K staging drag)
+//   1 = selective proven formats: Q3_K(11), IQ3_XXS(18), IQ3_S(21) (+ Q8_0 sh9) with SMEM sgrid & 8-tok DOWN reuse
 //   2 = all 6 supported formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS + Q8_0 sh9)
 inline int moe_sh9_vec128_mode() {
     if (!strata::core::q4_opt_enabled()) return 0;
@@ -1037,6 +1037,9 @@ __device__ __forceinline__ int2 sh9_smem_ld_i32x2(const uint32_t* __restrict__ s
 }
 
 __device__ __forceinline__ uint16_t sh9_smem_ld_u16(const uint32_t* __restrict__ s_u32, uint32_t pos) {
+    if (__builtin_expect((pos & 1u) == 0u, 1)) {
+        return reinterpret_cast<const uint16_t*>(s_u32)[pos >> 1];
+    }
     const uint32_t w = pos >> 2;
     const uint32_t sh = (pos & 3u) << 3;
     return static_cast<uint16_t>(__funnelshift_r(s_u32[w], s_u32[w + 1], sh));
@@ -1366,10 +1369,11 @@ __global__ void __launch_bounds__(512) native_gu_fused_sh9_vec128_kernel(
     constexpr uint32_t kSh8ChunkBytes = 8u * (uint32_t) sizeof(block_q8_0);  // 272 B
     constexpr uint32_t kGuStageBytes = (WITH_SH9 && kSh8ChunkBytes > kHalfBytes) ? kSh8ChunkBytes : kHalfBytes;
     constexpr uint32_t kGuWarpVec16 = ((kGuStageBytes + 15u + 15u) >> 4) + 1u;
-    constexpr bool kStageSplit = false;
+    constexpr bool kStageSplit = (TG == 18 || TG == 21 || TG == 22);
+    constexpr int kGridN = (TG == 22) ? 2048 : (TG == 21) ? 1024 : (TG == 18) ? 512 : 1;
     constexpr bool kGuSingleWave = ((kHalfBytes + 15u + 15u) >> 4) <= 32u;
 
-    const uint32_t* sg_ptr = nullptr;
+    __shared__ uint32_t sgrid[kGridN];
     __shared__ float res[LDS_NT][64];
     __shared__ short2 s_q2k_sum16[(TG == 10) ? (LDS_NT * 64) : 1];
     __shared__ uint4 s_w[kWarps][kGuWarpVec16];
@@ -1402,6 +1406,7 @@ __global__ void __launch_bounds__(512) native_gu_fused_sh9_vec128_kernel(
                     const uint8_t* w0 = w_base + (size_t) (r0 + (i0 & 31)) * row_bytes8;
                     const uintptr_t b_beg = reinterpret_cast<uintptr_t>(w_base);
                     const uintptr_t b_end = b_beg + sh_mat_bytes;
+                    const bool sh_aligned = ((b_beg & 15u) == 0u);
                     auto pass1 = [&](auto ntc) {
                         constexpr int NTC = decltype(ntc)::value;
                         float s0[NTC];
@@ -1412,8 +1417,10 @@ __global__ void __launch_bounds__(512) native_gu_fused_sh9_vec128_kernel(
                             const int kbx1 = kbx0 + 32;
                             float t[NTC];
                             {
-                                const uint32_t mis = sh9_warp_stage_128(
-                                    my_sw, w0 + (size_t) (8 * w) * sizeof(block_q8_0), kSh8ChunkBytes, b_beg, b_end, lane);
+                                const uint8_t* w0a = w0 + (size_t) (8 * w) * sizeof(block_q8_0);
+                                const uint32_t mis = sh_aligned
+                                    ? sh9_warp_stage_128_inbounds<true>(my_sw, w0a, kSh8ChunkBytes, lane)
+                                    : sh9_warp_stage_128(my_sw, w0a, kSh8ChunkBytes, b_beg, b_end, lane);
                                 const auto rw0a = Sh9VecLoad<8>::load_smem(
                                     my_sw32, mis + (uint32_t) kbx_base * (uint32_t) sizeof(block_q8_0), iqs);
 #pragma unroll
@@ -1421,8 +1428,10 @@ __global__ void __launch_bounds__(512) native_gu_fused_sh9_vec128_kernel(
                                     t[j] = __fadd_rn(0.0f, Split<8>::apply(rw0a, sx + (size_t) j * xb + kbx0, iqs));
                             }
                             {
-                                const uint32_t mis = sh9_warp_stage_128(
-                                    my_sw, w0 + (size_t) (8 * w + 32) * sizeof(block_q8_0), kSh8ChunkBytes, b_beg, b_end, lane);
+                                const uint8_t* w0b = w0 + (size_t) (8 * w + 32) * sizeof(block_q8_0);
+                                const uint32_t mis = sh_aligned
+                                    ? sh9_warp_stage_128_inbounds<true>(my_sw, w0b, kSh8ChunkBytes, lane)
+                                    : sh9_warp_stage_128(my_sw, w0b, kSh8ChunkBytes, b_beg, b_end, lane);
                                 const auto rw0b = Sh9VecLoad<8>::load_smem(
                                     my_sw32, mis + (uint32_t) kbx_base * (uint32_t) sizeof(block_q8_0), iqs);
 #pragma unroll
@@ -1479,7 +1488,8 @@ __global__ void __launch_bounds__(512) native_gu_fused_sh9_vec128_kernel(
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
 
-
+    sh9_stage_iq_grid<TG, NT>(sgrid, tid);
+    const uint32_t* sg_ptr = kStageSplit ? (const uint32_t*) sgrid : nullptr;
 
     using F = Fmt<TG>;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
@@ -1616,14 +1626,18 @@ __global__ void __launch_bounds__(512) native_down_lds_sh9_vec128_kernel(
     constexpr uint32_t kSh8RowBytes = 16u * (uint32_t) sizeof(block_q8_0);    // 544 B
     constexpr uint32_t kDnStageBytes = (WITH_SH9 && kSh8RowBytes > kPairRowBytes) ? kSh8RowBytes : kPairRowBytes;
     constexpr uint32_t kDnWarpVec16 = ((kDnStageBytes + 15u + 15u) >> 4) + 1u;
-    constexpr bool kStageSplit = false;
+    constexpr bool kStageSplit = (TD == 18 || TD == 21 || TD == 22);
+    constexpr int kGridN = (TD == 22) ? 2048 : (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
     constexpr bool kDnSingleWave = ((kPairRowBytes + 15u + 15u) >> 4) <= 32u;
+    constexpr int kDnTileT = 2 * LDS_NT;      // 8 tokens per weight load (0 extra regs, 2x DRAM reuse at c=16!)
 
-    const uint32_t* sg_ptr = nullptr;
-    __shared__ short2 s_q2k_sum16[(TD == 10) ? (LDS_NT * 16) : 1];
+    __shared__ uint32_t sgrid[kGridN];
+    __shared__ short2 s_q2k_sum16[(TD == 10) ? (kDnTileT * hb) : 1];
     __shared__ uint4 s_w[kWarps][kDnWarpVec16];
+    __shared__ alignas(16) int s_hq_hi[LDS_NT * hb * 9];
     extern __shared__ int sh_raw[];
     const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(sh_raw);
+    const block_q8_1* s_hq1 = reinterpret_cast<const block_q8_1*>(s_hq_hi);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     uint4* my_sw = s_w[warp];
     const uint32_t* my_sw32 = reinterpret_cast<const uint32_t*>(my_sw);
@@ -1637,30 +1651,38 @@ __global__ void __launch_bounds__(512) native_down_lds_sh9_vec128_kernel(
             float* __restrict__ sh_out = sh_out_;
             const uintptr_t b_beg = reinterpret_cast<uintptr_t>(w_down);
             const uintptr_t b_end = b_beg + sh_mat_bytes;
+            const bool sh_aligned = ((b_beg & 15u) == 0u);
             const int kbx0 = lane >> 2;       // 0..7
             const int kbx1 = kbx0 + 8;        // 8..15
             const int iqs = 2 * (lane & 3);   // 0, 2, 4, 6
-            for (int c0 = 0; c0 < sh_ntok; c0 += LDS_NT) {
-                const int cn = min(LDS_NT, sh_ntok - c0);
+            for (int c0 = 0; c0 < sh_ntok; c0 += kDnTileT) {
+                const int cn = min(kDnTileT, sh_ntok - c0);
+                const int cn0 = min(LDS_NT, cn);
+                const int cn1 = cn - cn0;
                 __syncthreads();
-                sh9_cta_stage_ints_128(sh_raw, reinterpret_cast<const int*>(sh_hq + (size_t) c0 * hb), cn * hb * 9, tid, NT);
+                sh9_cta_stage_ints_128(sh_raw, reinterpret_cast<const int*>(sh_hq + (size_t) c0 * hb), cn0 * hb * 9, tid, NT);
+                if (cn1 > 0) {
+                    sh9_cta_stage_ints_128(s_hq_hi, reinterpret_cast<const int*>(sh_hq + (size_t) (c0 + LDS_NT) * hb), cn1 * hb * 9, tid, NT);
+                }
                 __syncthreads();
 #pragma unroll 1
                 for (int p = 0; p < 4; ++p) {
                     const int r0 = (int) blockIdx.x * 64 + p * kWarps + warp;
                     const uint8_t* w0 = w_down + (size_t) r0 * row_bytes8;
-                    const uint32_t mis = sh9_warp_stage_128(my_sw, w0, kSh8RowBytes, b_beg, b_end, lane);
+                    const uint32_t mis = sh_aligned
+                        ? sh9_warp_stage_128_inbounds<false>(my_sw, w0, kSh8RowBytes, lane)
+                        : sh9_warp_stage_128(my_sw, w0, kSh8RowBytes, b_beg, b_end, lane);
                     const auto rw0a = Sh9VecLoad<8>::load_smem(
                         my_sw32, mis + (uint32_t) kbx0 * (uint32_t) sizeof(block_q8_0), iqs);
                     const auto rw0b = Sh9VecLoad<8>::load_smem(
                         my_sw32, mis + (uint32_t) kbx1 * (uint32_t) sizeof(block_q8_0), iqs);
-                    auto pass1 = [&](auto ntc) {
+                    auto pass1 = [&](const block_q8_1* hq_buf, int tok_base, auto ntc) {
                         constexpr int NTC = decltype(ntc)::value;
                         float s0[NTC];
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            const block_q8_1* xk0 = s_hq + (size_t) j * hb + kbx0;
-                            const block_q8_1* xk1 = s_hq + (size_t) j * hb + kbx1;
+                            const block_q8_1* xk0 = hq_buf + (size_t) j * hb + kbx0;
+                            const block_q8_1* xk1 = hq_buf + (size_t) j * hb + kbx1;
                             const float p0 = __fadd_rn(0.0f, Split<8>::apply(rw0a, xk0, iqs));
                             const float p1 = __fadd_rn(0.0f, Split<8>::apply(rw0b, xk1, iqs));
                             s0[j] = __fadd_rn(p0, p1);
@@ -1668,14 +1690,22 @@ __global__ void __launch_bounds__(512) native_down_lds_sh9_vec128_kernel(
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
                             const float a = warp_sum(s0[j]);
-                            if (lane == 0) sh_out[(size_t) (c0 + j) * 2048 + r0] = a;
+                            if (lane == 0) sh_out[(size_t) (tok_base + j) * 2048 + r0] = a;
                         }
                     };
-                    switch (cn) {
-                        case 1: pass1(std::integral_constant<int, 1>{}); break;
-                        case 2: pass1(std::integral_constant<int, 2>{}); break;
-                        case 3: pass1(std::integral_constant<int, 3>{}); break;
-                        default: pass1(std::integral_constant<int, 4>{}); break;
+                    switch (cn0) {
+                        case 1: pass1(s_hq, c0, std::integral_constant<int, 1>{}); break;
+                        case 2: pass1(s_hq, c0, std::integral_constant<int, 2>{}); break;
+                        case 3: pass1(s_hq, c0, std::integral_constant<int, 3>{}); break;
+                        default: pass1(s_hq, c0, std::integral_constant<int, 4>{}); break;
+                    }
+                    if (cn1 > 0) {
+                        switch (cn1) {
+                            case 1: pass1(s_hq1, c0 + LDS_NT, std::integral_constant<int, 1>{}); break;
+                            case 2: pass1(s_hq1, c0 + LDS_NT, std::integral_constant<int, 2>{}); break;
+                            case 3: pass1(s_hq1, c0 + LDS_NT, std::integral_constant<int, 3>{}); break;
+                            default: pass1(s_hq1, c0 + LDS_NT, std::integral_constant<int, 4>{}); break;
+                        }
                     }
                 }
             }
@@ -1690,6 +1720,9 @@ __global__ void __launch_bounds__(512) native_down_lds_sh9_vec128_kernel(
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
 
+    sh9_stage_iq_grid<TD, NT>(sgrid, tid);
+    const uint32_t* sg_ptr = kStageSplit ? (const uint32_t*) sgrid : nullptr;
+
     using F = Fmt<TD>;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
     const uintptr_t blob_beg = reinterpret_cast<uintptr_t>(blob);
@@ -1700,14 +1733,20 @@ __global__ void __launch_bounds__(512) native_down_lds_sh9_vec128_kernel(
     const int kbx = il >> 3;               // 0..1
     const int iqs = F::step * (il & 7);    // sub-block offset within super-block
 
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += kDnTileT) {
+        const int cn = min(kDnTileT, e1 - c0);
+        const int cn0 = min(LDS_NT, cn);
+        const int cn1 = cn - cn0;
         __syncthreads();
-        sh9_cta_stage_ints_128(sh_raw, reinterpret_cast<const int*>(hq + (size_t) c0 * hb), cn * hb * 9, tid, NT);
+        sh9_cta_stage_ints_128(sh_raw, reinterpret_cast<const int*>(hq + (size_t) c0 * hb), cn0 * hb * 9, tid, NT);
+        if (cn1 > 0) {
+            sh9_cta_stage_ints_128(s_hq_hi, reinterpret_cast<const int*>(hq + (size_t) (c0 + LDS_NT) * hb), cn1 * hb * 9, tid, NT);
+        }
         __syncthreads();
         if constexpr (TD == 10) {
             if (tid < cn * hb) {
-                const int* u = reinterpret_cast<const int*>(s_hq[tid].qs);
+                const block_q8_1& blk = (tid < LDS_NT * hb) ? s_hq[tid] : s_hq1[tid - LDS_NT * hb];
+                const int* u = reinterpret_cast<const int*>(blk.qs);
                 int s0 = ggml_cuda_dp4a(0x01010101, u[0], 0);
                 s0 = ggml_cuda_dp4a(0x01010101, u[1], s0);
                 s0 = ggml_cuda_dp4a(0x01010101, u[2], s0);
@@ -1737,27 +1776,35 @@ __global__ void __launch_bounds__(512) native_down_lds_sh9_vec128_kernel(
             const int row_sel = (half_warp < n_pair) ? half_warp : 0;
             const auto rw = Sh9VecLoad<TD>::template load_smem<kStageSplit>(
                 my_sw32, mis + (uint32_t) row_sel * (uint32_t) L.d_row + (uint32_t) kbx * kBlkBytes, iqs, sg_ptr);
-            auto pass16 = [&](auto ntc) {
+            auto pass16 = [&](const block_q8_1* hq_buf, int tok_base, int sum16_base, auto ntc) {
                 constexpr int NTC = decltype(ntc)::value;
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
-                    const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
+                    const block_q8_1* xk = hq_buf + (size_t) j * hb + kbx * (F::qk / 32);
                     float v;
                     if constexpr (TD == 10) {
-                        v = sh9_q2k_apply_s16(rw, xk, iqs, s_q2k_sum16[j * hb + kbx * 8 + iqs]);
+                        v = sh9_q2k_apply_s16(rw, xk, iqs, s_q2k_sum16[sum16_base + j * hb + kbx * 8 + iqs]);
                     } else {
                         v = Split<TD>::apply(rw, xk, iqs);
                     }
 #pragma unroll
                     for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                    if (il == 0 && r < (int) L.n_embd) out[(size_t) ent_dst[c0 + j] * 2048 + r] = v;
+                    if (il == 0 && r < (int) L.n_embd) out[(size_t) ent_dst[tok_base + j] * 2048 + r] = v;
                 }
             };
-            switch (cn) {
-                case 1: pass16(std::integral_constant<int, 1>{}); break;
-                case 2: pass16(std::integral_constant<int, 2>{}); break;
-                case 3: pass16(std::integral_constant<int, 3>{}); break;
-                default: pass16(std::integral_constant<int, 4>{}); break;
+            switch (cn0) {
+                case 1: pass16(s_hq, c0, 0, std::integral_constant<int, 1>{}); break;
+                case 2: pass16(s_hq, c0, 0, std::integral_constant<int, 2>{}); break;
+                case 3: pass16(s_hq, c0, 0, std::integral_constant<int, 3>{}); break;
+                default: pass16(s_hq, c0, 0, std::integral_constant<int, 4>{}); break;
+            }
+            if (cn1 > 0) {
+                switch (cn1) {
+                    case 1: pass16(s_hq1, c0 + LDS_NT, LDS_NT * hb, std::integral_constant<int, 1>{}); break;
+                    case 2: pass16(s_hq1, c0 + LDS_NT, LDS_NT * hb, std::integral_constant<int, 2>{}); break;
+                    case 3: pass16(s_hq1, c0 + LDS_NT, LDS_NT * hb, std::integral_constant<int, 3>{}); break;
+                    default: pass16(s_hq1, c0 + LDS_NT, LDS_NT * hb, std::integral_constant<int, 4>{}); break;
+                }
             }
         }
     }
@@ -1806,7 +1853,12 @@ inline void sh9_dispatch_gu_pdl(
         const bool with_sh9 = (sh_g != nullptr && sh_u != nullptr && sh_hq != nullptr);
         Sh9GuKernelFn vec_k = nullptr;
         if (vec_mode == 1) {
-            if (L.gu_type == 11 && with_sh9) vec_k = native_gu_fused_sh9_vec128_kernel<11, true>;
+            switch (L.gu_type) {
+                case 11: if (with_sh9) vec_k = native_gu_fused_sh9_vec128_kernel<11, true>; break;
+                case 18: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<18, true> : native_gu_fused_sh9_vec128_kernel<18, false>; break;
+                case 21: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<21, true> : native_gu_fused_sh9_vec128_kernel<21, false>; break;
+                default: break;
+            }
         } else {
             switch (L.gu_type) {
                 case 10: if (with_sh9) vec_k = native_gu_fused_sh9_vec128_kernel<10, true>; break;
@@ -1838,7 +1890,12 @@ inline void sh9_dispatch_dn_pdl(
         const bool with_sh9 = (sh_d != nullptr && sh_hq != nullptr && sh_out != nullptr);
         Sh9DnKernelFn vec_k = nullptr;
         if (vec_mode == 1) {
-            if (L.d_type == 11 && with_sh9) vec_k = native_down_lds_sh9_vec128_kernel<11, true>;
+            switch (L.d_type) {
+                case 11: if (with_sh9) vec_k = native_down_lds_sh9_vec128_kernel<11, true>; break;
+                case 18: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<18, true> : native_down_lds_sh9_vec128_kernel<18, false>; break;
+                case 21: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<21, true> : native_down_lds_sh9_vec128_kernel<21, false>; break;
+                default: break;
+            }
         } else {
             switch (L.d_type) {
                 case 10: if (with_sh9) vec_k = native_down_lds_sh9_vec128_kernel<10, true>; break;

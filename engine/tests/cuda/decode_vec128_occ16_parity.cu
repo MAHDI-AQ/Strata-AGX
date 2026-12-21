@@ -1,6 +1,6 @@
 // engine/tests/cuda/decode_vec128_occ16_parity.cu - Parity, odd-tail, misaligned-block/pointer stress,
 // compute-sanitizer gate, and Cold-L2 ABBA micro-bench for opt-in decode CUDA vectorization and occupancy kernels:
-//   1. STRATA_SH9_VEC128=1       (moe_sh9_q4.cuh aligned LDG.128 + __funnelshift_r, 0-ULP)
+//   1. STRATA_SH9_VEC128=1|2     (moe_sh9_q4.cuh aligned LDG.128 + __funnelshift_r + SMEM sgrid + 8-tok DOWN reuse, T<=16, 0-ULP)
 //   2. STRATA_GDN_AB_OCC16=1     (gdn_ab_multi / split_t __launch_bounds__(64,16), 0-ULP)
 //   3. STRATA_GDN_STEP_VEC128=1  (gdn_step_norm_multi / groups / meta / pingpong LDG.128/STG.128, 0-ULP)
 //
@@ -240,13 +240,15 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
 
     constexpr int64_t N_EMBD = 2048;
     constexpr int64_t N_FF = 512;
-    const std::vector<int> token_counts = sanitizer_mode ? std::vector<int>{1, 5} : std::vector<int>{1, 2, 3, 4, 5, 7, 8};
+    const std::vector<int> token_counts = sanitizer_mode
+        ? std::vector<int>{1, 5, 9}
+        : std::vector<int>{1, 2, 3, 4, 5, 7, 8, 9, 12, 16};
 
     std::mt19937 rng(20261218u);
     std::normal_distribution<float> nd(0.0f, 0.45f);
 
-    // Prepare max 8 tokens of activations (quantized to q8_1 on GPU).
-    constexpr int MAX_TOK = 8;
+    // Prepare max 16 tokens of activations (quantized to q8_1 on GPU).
+    constexpr int MAX_TOK = 16;
     std::vector<float> h_x((std::size_t) MAX_TOK * N_EMBD);
     for (auto& v : h_x) v = nd(rng);
     float* d_xf = nullptr;
@@ -273,9 +275,9 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
     CUDA_CHECK(cudaMemcpy(d_sh_u, h_sh_u.data(), sh_gu_bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_sh_d, h_sh_d.data(), sh_dn_bytes, cudaMemcpyHostToDevice));
 
-    // Scratch & outputs (up to 3 groups, max 16 entries so hot expert has >4 tokens -> multi-wave c0 reuse!)
+    // Scratch & outputs (up to 3 groups, max 24 entries so hot expert has up to 16 entries -> 8-tok s_hq_hi + multi-tile c0!)
     constexpr int MAX_GROUPS = 3;
-    constexpr int MAX_ENTRIES = 16;
+    constexpr int MAX_ENTRIES = 24;
     const std::size_t scratch_bytes = native_expert_scratch_bytes(MAX_ENTRIES, N_FF);
     const std::size_t sh_hq_bytes = (std::size_t) MAX_TOK * (std::size_t) (N_FF / 32) * 36u;
     void* d_scratch = nullptr;
@@ -357,8 +359,13 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
 
             std::vector<float> out_arm[2], sh_out_arm[2];
             std::vector<uint8_t> sh_hq_arm[2];
+            const bool mode1_fmt =
+                (L.gu_type == 11 && L.d_type == 11) ||
+                (L.gu_type == 18 && L.d_type == 18) ||
+                (L.gu_type == 21 && L.d_type == 21);
+            const char* active_mode = (mode1_fmt && (ntok == 1 || (ntok & 1) == 0)) ? "1" : "2";
             for (int arm = 0; arm < 2; ++arm) {
-                set_env_val("STRATA_SH9_VEC128", arm == 0 ? "0" : ((L.gu_type == 11 && L.d_type == 11 && (ntok & 1) == 0) ? "1" : "2"));
+                set_env_val("STRATA_SH9_VEC128", arm == 0 ? "0" : active_mode);
                 CUDA_CHECK(cudaMemsetAsync(d_out, 0xff, (std::size_t) n_ent * N_EMBD * 4, s));
                 CUDA_CHECK(cudaMemsetAsync(d_sh_out, 0xff, (std::size_t) ntok * N_EMBD * 4, s));
                 CUDA_CHECK(cudaMemsetAsync(d_sh_hq, 0xff, (std::size_t) ntok * (N_FF / 32) * 36u, s));
@@ -394,21 +401,27 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
             }
         }
 
-        // Also verify WITH_SH9=false path (native_expert_grouped) for IQ types!
+        // Also verify WITH_SH9=false path (native_expert_grouped) for IQ types across 8-tok reuse + 2nd tile!
         if (tc.use_iq_sh9) {
-            const int n_ent = 5;
-            const int32_t h_gs[3] = {0, 3, 5};
+            const int g0_n = sanitizer_mode ? 5 : 10;
+            const int g1_n = 3;
+            const int n_ent = g0_n + g1_n;
+            const int32_t h_gs[3] = {0, g0_n, n_ent};
             const int32_t h_ng = 2;
-            const int32_t h_dst[5] = {0, 1, 2, 3, 4};
-            const int32_t h_tok[5] = {0, 1, 2, 0, 1};
+            std::vector<int32_t> h_dst(n_ent), h_tok(n_ent);
+            for (int e = 0; e < n_ent; ++e) {
+                h_dst[e] = e;
+                h_tok[e] = e % MAX_TOK;
+            }
             CUDA_CHECK(cudaMemcpy(d_grp_start, h_gs, 3 * sizeof(int32_t), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_n_groups, &h_ng, sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(d_ent_dst, h_dst, 5 * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(d_ent_tok, h_tok, 5 * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ent_dst, h_dst.data(), n_ent * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ent_tok, h_tok.data(), n_ent * sizeof(int32_t), cudaMemcpyHostToDevice));
 
+            const char* iq_mode = (L.gu_type == 18 || L.gu_type == 21) ? "1" : "2";
             std::vector<float> out_arm[2];
             for (int arm = 0; arm < 2; ++arm) {
-                set_env_val("STRATA_SH9_VEC128", arm == 0 ? "0" : "2");
+                set_env_val("STRATA_SH9_VEC128", arm == 0 ? "0" : iq_mode);
                 CUDA_CHECK(cudaMemsetAsync(d_out, 0xff, (std::size_t) n_ent * N_EMBD * 4, s));
                 native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                                       2, n_ent, d_xq, d_scratch, d_out, s);
@@ -420,8 +433,8 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
             const DiffStats ds = compare_f32(out_arm[0], out_arm[1]);
             ++checks;
             if (ds.nonfinite || ds.bit_diffs) {
-                std::fprintf(stderr, "[FAIL] sh9_vec128(WITH_SH9=false) %s: bits=%lld max=%.3e nf=%lld\n",
-                             tc.name, ds.bit_diffs, ds.max_abs, ds.nonfinite);
+                std::fprintf(stderr, "[FAIL] sh9_vec128(WITH_SH9=false, mode=%s) %s: bits=%lld max=%.3e nf=%lld\n",
+                             iq_mode, tc.name, ds.bit_diffs, ds.max_abs, ds.nonfinite);
                 ++failures;
             }
         }
@@ -444,7 +457,7 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
     CUDA_CHECK(cudaFree(d_n_groups)); CUDA_CHECK(cudaFree(d_ent_dst)); CUDA_CHECK(cudaFree(d_ent_tok));
 
     if (failures == 0) {
-        std::printf("[PASS] STRATA_SH9_VEC128={1(Q3_K),2(all6)}: %d/%d cases bit-exact 0-ULP (0 bit diffs across IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS/Q3_K/Q2_K + Q8_0 sh9 + misaligned + tight-edge)\n",
+        std::printf("[PASS] STRATA_SH9_VEC128={1(Q3_K/IQ3_XXS/IQ3_S),2(all6)}: %d/%d cases bit-exact 0-ULP (0 bit diffs across IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS/Q3_K/Q2_K + Q8_0 sh9 + 8-tok reuse + T=1..16 + misaligned + tight-edge)\n",
                     checks, checks);
     }
     return failures;
@@ -875,7 +888,7 @@ void run_cold_l2_abba_bench(cudaStream_t s) {
                                               d_sh_g, d_sh_u, d_sh_d, d_sh_hq, d_sh_out, N_TOK, s);
                 },
                 [&]() {
-                    set_env_val("STRATA_SH9_VEC128", (bc.ty == 11) ? "1" : "2");
+                    set_env_val("STRATA_SH9_VEC128", (bc.ty == 11 || bc.ty == 18 || bc.ty == 21) ? "1" : "2");
                     native_expert_grouped_sh9(L, d_grp_ptr, d_gs, d_ng, d_dst, d_tok, 32, cur, d_xq, d_scratch, d_out,
                                               d_sh_g, d_sh_u, d_sh_d, d_sh_hq, d_sh_out, N_TOK, s);
                 });
