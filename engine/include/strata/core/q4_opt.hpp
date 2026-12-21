@@ -929,15 +929,37 @@ inline bool piped_mtp_wide_enabled() {
 #endif
 }
 
-/// Opt-in (STRATA_QWEN4_PF_W8I8_KGRP=1, default 0): enable per-K_GRP=32 fine-grained INT8
+/// Opt-in (STRATA_QWEN4_PF_W8I8_KGRP=1|2, default 0): enable per-K_GRP fine-grained INT8
 /// IMMA.16832 (660.6/284.7 TOPS) for un-normalized K>=N output projections (ssm_out, attn_output),
-/// matching native Q8_0 32-element block granularity with independent FP32 scales per MMA K-step
-/// while leaving STRATA_QWEN4_W8_SAFE N>K protection intact when off.
+/// while leaving STRATA_QWEN4_W8_SAFE N>K protection intact when off:
+///   =1     -> K_GRP=32 (native Q8_0 32-element granularity)
+///   =2|128 -> K_GRP=128 (exact 1 GDN head S=128 / half QSA head, 4x fewer rescales than K_GRP=32)
+inline int qwen4_pf_w8i8_kgrp_size() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return 0;
+#else
+    if (!q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_PF_W8I8_KGRP");
+    if (v == nullptr || v[0] == '\0') return 0;
+    if (v[0] == '1' && v[1] == '\0') return 32;
+    if ((v[0] == '2' && v[1] == '\0') ||
+        (v[0] == '1' && v[1] == '2' && v[2] == '8' && v[3] == '\0')) return 128;
+    return 0;
+#endif
+}
+
 inline bool qwen4_pf_w8i8_kgrp_enabled() {
+    return qwen4_pf_w8i8_kgrp_size() > 0;
+}
+
+/// Opt-in (STRATA_QWEN4_PF_GDN_BF16OUT=1, default 0): emit BF16 qkv/z from INT8 TC GDN input
+/// projections (and online LoRA B add when active) and FP16 recurrence output y into gdn_out_norm,
+/// halving GDN DRAM traffic while keeping all 3 recurrent state-path products (K.S, T.Y, S+) in FP32.
+inline bool qwen4_pf_gdn_bf16out_enabled() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
     return false;
 #else
-    const char* v = std::getenv("STRATA_QWEN4_PF_W8I8_KGRP");
+    const char* v = std::getenv("STRATA_QWEN4_PF_GDN_BF16OUT");
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }

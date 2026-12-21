@@ -9046,6 +9046,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     if (!qkvz_cat_done) {
                         PrefillFp8Activation fp8_act;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        if (core::qwen4_pf_gdn_bf16out_enabled() && !m.f16_io && !kva_state_only &&
+                            T >= 256 && wqkv->native_data && wg->native_data &&
+                            wqkv->ne1 == C && wg->ne1 == ZV && wqkv->ne0 == N && wg->ne0 == N &&
+                            gdn_conv_recurrence_fused_bf16_ready(m.qkv, wc->data, m.hbuf, state, m.y, T)) {
+                            qkv_is_bf16 = m.gemm.native_i8_bf16_out(m.mixed_h, wqkv->native_type, wqkv->native_data,
+                                                                    reinterpret_cast<uint16_t*>(m.qkv), T, C, N, 0, &fp8_act);
+                            if (qkv_is_bf16 && (!kva_state_only || kva_gdn_norm)) {
+                                z_is_bf16 = m.gemm.native_i8_bf16_out(m.mixed_h, wg->native_type, wg->native_data,
+                                                                      reinterpret_cast<uint16_t*>(m.z), T, ZV, N, 0, &fp8_act);
+                            }
+                        }
+#endif
                         if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
 #if defined(STRATA_WITH_LOOP) && !(defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL))
                         if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
@@ -9059,13 +9072,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool need_z = (!kva_state_only || kva_gdn_norm);
                         const bool h_qkv = la_pf.has_lora(pass, l, strata::kernels::LoopTarget::kGdnQkv);
                         const bool h_z = need_z && la_pf.has_lora(pass, l, strata::kernels::LoopTarget::kGdnZ);
-                        if (lora_fast_bf16 && h_qkv && h_z) {
+                        if (qkv_is_bf16 && z_is_bf16) {
+                            if (lora_fast_bf16 && h_qkv && h_z) {
+                                strata::kernels::loop_lora_add_pair_bf16_out(
+                                    m.mixed, (int) N, reinterpret_cast<uint16_t*>(m.qkv), (int) C,
+                                    reinterpret_cast<uint16_t*>(m.z), (int) ZV, pass, l,
+                                    strata::kernels::LoopTarget::kGdnQkv,
+                                    strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
+                            } else {
+                                if (h_qkv) strata::kernels::loop_lora_add_bf16_out(m.mixed, (int) N, reinterpret_cast<uint16_t*>(m.qkv), (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
+                                if (h_z) strata::kernels::loop_lora_add_bf16_out(m.mixed, (int) N, reinterpret_cast<uint16_t*>(m.z), (int) ZV, pass, l, strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
+                            }
+                        } else if (!qkv_is_bf16 && !z_is_bf16 && lora_fast_bf16 && h_qkv && h_z) {
                             strata::kernels::loop_lora_add_pair(m.mixed, (int) N, m.qkv, (int) C, m.z, (int) ZV, pass, l,
                                                                 strata::kernels::LoopTarget::kGdnQkv,
                                                                 strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
                         } else {
-                            if (h_qkv) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
-                            if (h_z) strata::kernels::loop_lora_add(m.mixed, (int) N, m.z, (int) ZV, pass, l, strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
+                            if (h_qkv) {
+                                if (qkv_is_bf16) strata::kernels::loop_lora_add_bf16_out(m.mixed, (int) N, reinterpret_cast<uint16_t*>(m.qkv), (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
+                                else strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
+                            }
+                            if (h_z) {
+                                if (z_is_bf16) strata::kernels::loop_lora_add_bf16_out(m.mixed, (int) N, reinterpret_cast<uint16_t*>(m.z), (int) ZV, pass, l, strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
+                                else strata::kernels::loop_lora_add(m.mixed, (int) N, m.z, (int) ZV, pass, l, strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
+                            }
                         }
                     }
 #else
@@ -9162,7 +9192,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         q4_state_synced = true;
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
+                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y,
+                                                              nullptr, 0, 0, qkv_is_bf16, z_is_bf16);
+                        if (!fused_gdn && (qkv_is_bf16 || z_is_bf16)) {
+                            err = "prefill: STRATA_QWEN4_PF_GDN_BF16OUT fused GDN path rejected BF16 qkv/z";
+                            return false;
+                        }
                     }
 #else
                     const bool q4_state_synced = false;
@@ -19514,15 +19549,46 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         PrefillFp8Activation fp8_act;
-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, gdn_qkvz_on() && m.gemm.fp8_image_ready(), &fp8_act, m.mixed_bf)) return false;
+                        bool lm_qkv_bf16 = false, lm_z_bf16 = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        if (core::qwen4_pf_gdn_bf16out_enabled() && !m.f16_io &&
+                            T >= 256 && wqkv->native_data && wg->native_data &&
+                            wqkv->ne1 == C && wg->ne1 == ZV && wqkv->ne0 == N && wg->ne0 == N &&
+                            gdn_conv_recurrence_fused_bf16_ready(m.qkv, wc->data, m.hbuf, state, m.y, T)) {
+                            lm_qkv_bf16 = m.gemm.native_i8_bf16_out(m.mixed_h, wqkv->native_type, wqkv->native_data,
+                                                                    reinterpret_cast<uint16_t*>(m.qkv), T, C, N, 0, &fp8_act);
+                            if (lm_qkv_bf16) {
+                                lm_z_bf16 = m.gemm.native_i8_bf16_out(m.mixed_h, wg->native_type, wg->native_data,
+                                                                      reinterpret_cast<uint16_t*>(m.z), T, ZV, N, 0, &fp8_act);
+                            }
+                        }
+#endif
+                        if (!lm_qkv_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
+                        if (!lm_z_bf16 && !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, gdn_qkvz_on() && m.gemm.fp8_image_ready(), &fp8_act, m.mixed_bf)) return false;
 #if defined(STRATA_Q4_OPT) && defined(STRATA_WITH_LOOP) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-                        if (lm_lora_online &&
-                            (la_lm.has_lora(0, l, strata::kernels::LoopTarget::kGdnQkv) ||
-                             la_lm.has_lora(0, l, strata::kernels::LoopTarget::kGdnZ))) {
-                            strata::kernels::loop_lora_add_pair(m.mixed, (int) N, m.qkv, (int) C, m.z, (int) ZV, 0, l,
-                                                                strata::kernels::LoopTarget::kGdnQkv,
-                                                                strata::kernels::LoopTarget::kGdnZ, (int) T, cs);
+                        if (lm_lora_online) {
+                            const bool h_qkv = la_lm.has_lora(0, l, strata::kernels::LoopTarget::kGdnQkv);
+                            const bool h_z = la_lm.has_lora(0, l, strata::kernels::LoopTarget::kGdnZ);
+                            if (lm_qkv_bf16 && lm_z_bf16 && (h_qkv || h_z)) {
+                                strata::kernels::loop_lora_add_pair_bf16_out(
+                                    m.mixed, (int) N, reinterpret_cast<uint16_t*>(m.qkv), (int) C,
+                                    reinterpret_cast<uint16_t*>(m.z), (int) ZV, 0, l,
+                                    strata::kernels::LoopTarget::kGdnQkv,
+                                    strata::kernels::LoopTarget::kGdnZ, (int) T, cs);
+                            } else if (!lm_qkv_bf16 && !lm_z_bf16 && (h_qkv || h_z)) {
+                                strata::kernels::loop_lora_add_pair(m.mixed, (int) N, m.qkv, (int) C, m.z, (int) ZV, 0, l,
+                                                                    strata::kernels::LoopTarget::kGdnQkv,
+                                                                    strata::kernels::LoopTarget::kGdnZ, (int) T, cs);
+                            } else {
+                                if (h_qkv) {
+                                    if (lm_qkv_bf16) strata::kernels::loop_lora_add_bf16_out(m.mixed, (int) N, reinterpret_cast<uint16_t*>(m.qkv), (int) C, 0, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, cs);
+                                    else strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, 0, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, cs);
+                                }
+                                if (h_z) {
+                                    if (lm_z_bf16) strata::kernels::loop_lora_add_bf16_out(m.mixed, (int) N, reinterpret_cast<uint16_t*>(m.z), (int) ZV, 0, l, strata::kernels::LoopTarget::kGdnZ, (int) T, cs);
+                                    else strata::kernels::loop_lora_add(m.mixed, (int) N, m.z, (int) ZV, 0, l, strata::kernels::LoopTarget::kGdnZ, (int) T, cs);
+                                }
+                            }
                         }
 #endif
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
@@ -19569,7 +19635,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             kernels::gdn_state_bf16_to_f32_inplace(state, par_p, m.gdn_bf16_scratch, ssm_elems_p, cs);
                         }
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
+                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0,
+                                                              nullptr, 0, 0, lm_qkv_bf16, lm_z_bf16);
+                        if (!fused_gdn && (lm_qkv_bf16 || lm_z_bf16)) {
+                            err = "prefill: STRATA_QWEN4_PF_GDN_BF16OUT fused GDN path rejected BF16 qkv/z";
+                            return false;
+                        }
 #endif
 #if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
                         const bool bf16_p = core::q4_gdn_state_bf16_enabled() && ssp->gdn_bf16_parity != nullptr;

@@ -25,6 +25,9 @@
 #include <cuda_runtime.h>
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 #include <cublasLt.h>
+#ifdef STRATA_Q4_OPT
+#include <cuda_bf16.h>
+#endif
 #include <cuda_fp8.h>
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -2771,6 +2774,78 @@ __global__ void __launch_bounds__(256) f16_per_kgrp256_quantize_i8_kernel(
     }
 }
 
+// Per-K_GRP=128 single-head symmetric INT8 quantizer for FP16 weights (R=N, ld=K) and activations (R=T, ld=ldx).
+// 16 lanes per 128-element group (2 groups/warp, 16 groups/CTA): single-pass register-cached, 0 SMEM, 0 spills.
+// Uses warp-convergent 16-lane half-warp XOR max-reduce (no divergent early return before __shfl_xor_sync).
+// Writes group-major scales d_scale[grp * eff_scale_ld + scale_r0 + r] for coalesced cp.async loads in
+// i8_gemm_kgrp128_fused_scale_epilogue_kernel (default scale_ld=0 -> R, scale_r0=0).
+__global__ void __launch_bounds__(256) f16_per_kgrp128_quantize_i8_kernel(
+    const half* __restrict__ src, int8_t* __restrict__ dst, float* __restrict__ d_scale,
+    int64_t R, int64_t K, int64_t ld, int64_t scale_ld = 0, int64_t scale_r0 = 0) {
+    const int64_t n_grp = K >> 7;
+    const int64_t total_grps = R * n_grp;
+    const int64_t eff_sld = (scale_ld > 0) ? scale_ld : R;
+    const int64_t grp_id = (static_cast<int64_t>(blockIdx.x) << 4) + static_cast<int64_t>(threadIdx.x >> 4);
+    const int sub = threadIdx.x & 15;
+    const bool active = grp_id < total_grps;
+
+    int64_t r = 0, g = 0;
+    const half* grp_in = nullptr;
+    int8_t* grp_out = nullptr;
+    bool can_vec = false;
+    uint4 v_vec{};
+    float f_sc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float local_max = 0.0f;
+
+    if (active) {
+        r = grp_id / n_grp;
+        g = grp_id - r * n_grp;
+        grp_in = src + r * ld + (g << 7);
+        grp_out = dst + r * K + (g << 7);
+        can_vec = ((reinterpret_cast<uintptr_t>(grp_in) & 15u) == 0u) &&
+                  ((reinterpret_cast<uintptr_t>(grp_out) & 7u) == 0u);
+        if (can_vec) {
+            v_vec = reinterpret_cast<const uint4*>(grp_in)[sub];
+            const half2* h2 = reinterpret_cast<const half2*>(&v_vec);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f2 = __half22float2(h2[j]);
+                local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+            }
+        } else {
+            const int base = sub << 3;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                f_sc[j] = __half2float(grp_in[base + j]);
+                local_max = fmaxf(local_max, fabsf(f_sc[j]));
+            }
+        }
+    }
+
+    // 16-lane half-warp isolated reduction (XOR 1, 2, 4, 8 never cross 16-lane group boundaries).
+    float gmax = local_max;
+    gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 1));
+    gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 2));
+    gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 4));
+    gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 8));
+
+    if (!active) return;
+
+    const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
+    if (sub == 0) {
+        d_scale[g * eff_sld + scale_r0 + r] = gmax * (1.0f / 127.0f);
+    }
+    if (can_vec) {
+        reinterpret_cast<uint2*>(grp_out)[sub] = pack8_half_to_i8(v_vec, inv);
+    } else {
+        const int base = sub << 3;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            grp_out[base + j] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f_sc[j] * inv))));
+        }
+    }
+}
+
 // Per-K_GRP=32 symmetric INT8 quantizer for FP16 weights (R=N, ld=K) and activations (R=T, ld=ldx).
 // 4 lanes per 32-element group (8 groups/warp, 64 groups/CTA): single-pass register-cached, 0 SMEM, 0 spills.
 // Uses warp-convergent 4-lane XOR max-reduce (no divergent early return before __shfl_xor_sync).
@@ -2993,14 +3068,14 @@ __device__ __forceinline__ uint32_t i8_smem_swizzle_off(int row, int chunk16) {
     return static_cast<uint32_t>((row << 6) | (sw_chunk << 4));
 }
 
-template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA>
+template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA, bool OUT_BF16 = false>
 __global__ void __launch_bounds__(WM * WN * 32, MIN_CTA)
 i8_gemm_fused_scale_epilogue_kernel(
     const int8_t* __restrict__ X,
     const int8_t* __restrict__ W,
     const float* __restrict__ d_sx,
     const float* __restrict__ d_sw,
-    float* __restrict__ Y,
+    void* __restrict__ Y_raw,
     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int BK = 64;
@@ -3186,7 +3261,11 @@ i8_gemm_fused_scale_epilogue_kernel(
     // Direct register fused scale epilogue (zero extra sync/SMEM round-trip, 0-ULP bit-exact to y_i32_to_f32_scale_*).
     const int g = lane >> 2;
     const int t = lane & 3;
-    const bool vec2_ok = ((ldy & 1) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 7u) == 0);
+    float* const Y = reinterpret_cast<float*>(Y_raw);
+    uint16_t* const Y_bf = reinterpret_cast<uint16_t*>(Y_raw);
+    const bool vec2_ok = OUT_BF16
+        ? (((ldy & 1) == 0) && ((reinterpret_cast<uintptr_t>(Y_raw) & 3u) == 0))
+        : (((ldy & 1) == 0) && ((reinterpret_cast<uintptr_t>(Y_raw) & 7u) == 0));
 
     float sw0[WN_TILES], sw1[WN_TILES];
 #pragma unroll
@@ -3204,72 +3283,106 @@ i8_gemm_fused_scale_epilogue_kernel(
         const float sx1 = (r1 < T) ? d_sx[r1] : 0.0f;
 
         if (r0 < T) {
-            float* row_y0 = Y + r0 * ldy;
+            if constexpr (OUT_BF16) {
+                uint16_t* row_y0 = Y_bf + r0 * ldy;
 #pragma unroll
-            for (int ni = 0; ni < WN_TILES; ++ni) {
-                const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
-                if (c0 + 1 < N && vec2_ok) {
-                    float v0, v1;
-                    if constexpr (HAS_BETA) {
-                        const float2 old = *reinterpret_cast<const float2*>(row_y0 + c0);
-                        v0 = beta * old.x + static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
-                        v1 = beta * old.y + static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                for (int ni = 0; ni < WN_TILES; ++ni) {
+                    const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
+                    const float v0 = static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                    const float v1 = static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                    if (c0 + 1 < N && vec2_ok) {
+                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(v0, v1);
+                        *reinterpret_cast<uint32_t*>(row_y0 + c0) = *reinterpret_cast<const uint32_t*>(&b2);
                     } else {
-                        v0 = static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
-                        v1 = static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                        if (c0 < N) row_y0[c0] = __bfloat16_as_ushort(__float2bfloat16_rn(v0));
+                        if (c0 + 1 < N) row_y0[c0 + 1] = __bfloat16_as_ushort(__float2bfloat16_rn(v1));
                     }
-                    *reinterpret_cast<float2*>(row_y0 + c0) = make_float2(v0, v1);
-                } else {
-                    if (c0 < N) {
-                        if constexpr (HAS_BETA) row_y0[c0] = beta * row_y0[c0] + static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
-                        else row_y0[c0] = static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
-                    }
-                    if (c0 + 1 < N) {
-                        if constexpr (HAS_BETA) row_y0[c0 + 1] = beta * row_y0[c0 + 1] + static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
-                        else row_y0[c0 + 1] = static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                }
+            } else {
+                float* row_y0 = Y + r0 * ldy;
+#pragma unroll
+                for (int ni = 0; ni < WN_TILES; ++ni) {
+                    const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
+                    if (c0 + 1 < N && vec2_ok) {
+                        float v0, v1;
+                        if constexpr (HAS_BETA) {
+                            const float2 old = *reinterpret_cast<const float2*>(row_y0 + c0);
+                            v0 = beta * old.x + static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                            v1 = beta * old.y + static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                        } else {
+                            v0 = static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                            v1 = static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                        }
+                        *reinterpret_cast<float2*>(row_y0 + c0) = make_float2(v0, v1);
+                    } else {
+                        if (c0 < N) {
+                            if constexpr (HAS_BETA) row_y0[c0] = beta * row_y0[c0] + static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                            else row_y0[c0] = static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                        }
+                        if (c0 + 1 < N) {
+                            if constexpr (HAS_BETA) row_y0[c0 + 1] = beta * row_y0[c0 + 1] + static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                            else row_y0[c0 + 1] = static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                        }
                     }
                 }
             }
         }
         if (r1 < T) {
-            float* row_y1 = Y + r1 * ldy;
+            if constexpr (OUT_BF16) {
+                uint16_t* row_y1 = Y_bf + r1 * ldy;
 #pragma unroll
-            for (int ni = 0; ni < WN_TILES; ++ni) {
-                const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
-                if (c0 + 1 < N && vec2_ok) {
-                    float v0, v1;
-                    if constexpr (HAS_BETA) {
-                        const float2 old = *reinterpret_cast<const float2*>(row_y1 + c0);
-                        v0 = beta * old.x + static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
-                        v1 = beta * old.y + static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                for (int ni = 0; ni < WN_TILES; ++ni) {
+                    const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
+                    const float v0 = static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                    const float v1 = static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                    if (c0 + 1 < N && vec2_ok) {
+                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(v0, v1);
+                        *reinterpret_cast<uint32_t*>(row_y1 + c0) = *reinterpret_cast<const uint32_t*>(&b2);
                     } else {
-                        v0 = static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
-                        v1 = static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                        if (c0 < N) row_y1[c0] = __bfloat16_as_ushort(__float2bfloat16_rn(v0));
+                        if (c0 + 1 < N) row_y1[c0 + 1] = __bfloat16_as_ushort(__float2bfloat16_rn(v1));
                     }
-                    *reinterpret_cast<float2*>(row_y1 + c0) = make_float2(v0, v1);
-                } else {
-                    if (c0 < N) {
-                        if constexpr (HAS_BETA) row_y1[c0] = beta * row_y1[c0] + static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
-                        else row_y1[c0] = static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
-                    }
-                    if (c0 + 1 < N) {
-                        if constexpr (HAS_BETA) row_y1[c0 + 1] = beta * row_y1[c0 + 1] + static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
-                        else row_y1[c0 + 1] = static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                }
+            } else {
+                float* row_y1 = Y + r1 * ldy;
+#pragma unroll
+                for (int ni = 0; ni < WN_TILES; ++ni) {
+                    const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
+                    if (c0 + 1 < N && vec2_ok) {
+                        float v0, v1;
+                        if constexpr (HAS_BETA) {
+                            const float2 old = *reinterpret_cast<const float2*>(row_y1 + c0);
+                            v0 = beta * old.x + static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                            v1 = beta * old.y + static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                        } else {
+                            v0 = static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                            v1 = static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                        }
+                        *reinterpret_cast<float2*>(row_y1 + c0) = make_float2(v0, v1);
+                    } else {
+                        if (c0 < N) {
+                            if constexpr (HAS_BETA) row_y1[c0] = beta * row_y1[c0] + static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                            else row_y1[c0] = static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                        }
+                        if (c0 + 1 < N) {
+                            if constexpr (HAS_BETA) row_y1[c0 + 1] = beta * row_y1[c0 + 1] + static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                            else row_y1[c0 + 1] = static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                        }
                     }
                 }
             }
         }
     }
 #else
-    (void) X; (void) W; (void) d_sx; (void) d_sw; (void) Y;
+    (void) X; (void) W; (void) d_sx; (void) d_sw; (void) Y_raw;
     (void) T; (void) N; (void) K; (void) ldy; (void) beta;
 #endif
 }
 
-template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA>
+template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA, bool OUT_BF16 = false>
 static bool launch_i8_fused_tile(
     const int8_t* X, const int8_t* W, const float* d_sx, const float* d_sw,
-    float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+    void* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
     int dev, cudaStream_t stream) {
     constexpr size_t kSmem = static_cast<size_t>(STAGES) * static_cast<size_t>(BM + BN) * 64u;
     constexpr int kThreads = WM * WN * 32;
@@ -3279,10 +3392,10 @@ static bool launch_i8_fused_tile(
         cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
         const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
         const cudaError_t e1 = cudaFuncSetAttribute(
-            i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>,
+            i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA, OUT_BF16>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
         const cudaError_t e2 = cudaFuncSetAttribute(
-            i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>,
+            i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA, OUT_BF16>,
             cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         if (e1 != cudaSuccess || e2 != cudaSuccess) (void) cudaGetLastError();
         if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
@@ -3293,7 +3406,7 @@ static bool launch_i8_fused_tile(
     const int64_t grid_n = (N + BN - 1) / BN;
     const int64_t total_tiles = grid_m * grid_n;
     if (total_tiles <= 0 || total_tiles > 2147483647ll) return false;
-    i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>
+    i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA, OUT_BF16>
         <<<static_cast<unsigned>(total_tiles), kThreads, kSmem, stream>>>(
             X, W, d_sx, d_sw, Y, T, N, K, ldy, beta);
     const cudaError_t le = cudaPeekAtLastError();
@@ -3379,6 +3492,50 @@ static bool launch_i8_gemm_fused_scale_epilogue(
     return has_beta
         ? launch_i8_fused_tile<32, 64, 2, 2, 3, 4, true>(X, W, d_sx, d_sw, Y, T, N, K, ldy, beta, dev, stream)
         : launch_i8_fused_tile<32, 64, 2, 2, 3, 4, false>(X, W, d_sx, d_sw, Y, T, N, K, ldy, beta, dev, stream);
+}
+
+static bool launch_i8_gemm_fused_scale_epilogue_bf16(
+    const int8_t* X, const int8_t* W, const float* d_sx, const float* d_sw,
+    uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K, int64_t ldy,
+    int dev, cudaStream_t stream) {
+    if (T <= 0 || N <= 0 || K <= 0 || ldy < N) return false;
+    if (X == nullptr || W == nullptr || d_sx == nullptr || d_sw == nullptr || Y_bf16 == nullptr) return false;
+    if ((K & 15) != 0 || (N & 3) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(X) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(W) & 15u) != 0u) return false;
+    if (dev < 0 || dev >= 64) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        int cur = -1;
+        const cudaError_t e = cudaGetDevice(&cur);
+        if (e != cudaSuccess) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (e != cudaSuccess || cur < 0 || cur >= 64) return false;
+        dev = cur;
+    }
+    if (!device_supports_sm80_i8_fused(dev)) return false;
+
+    const cudaError_t pre_err = cudaPeekAtLastError();
+    if (is_sticky_fatal_cuda_error(pre_err)) {
+        std::fprintf(stderr,
+            "strata int8 bf16out prefill: sticky fatal CUDA error before fused scale GEMM: %d (%s) "
+            "(dev=%d T=%lld N=%lld K=%lld ldy=%lld)\n",
+            (int) pre_err, cudaGetErrorString(pre_err), dev,
+            (long long) T, (long long) N, (long long) K, (long long) ldy);
+        std::fflush(stderr);
+        std::exit(1);
+    }
+    if (pre_err != cudaSuccess) return false;
+
+    const int64_t ctas_128x128 = ((T + 127) / 128) * ((N + 127) / 128);
+    const int64_t ctas_64x128 = ((T + 63) / 64) * ((N + 127) / 128);
+    if (T >= 256 && N >= 256 && ctas_128x128 >= 128) {
+        return launch_i8_fused_tile<128, 128, 2, 4, 3, 2, false, true>(X, W, d_sx, d_sw, Y_bf16, T, N, K, ldy, 0.0f, dev, stream);
+    }
+    if (T >= 64 && N >= 128 && ctas_64x128 >= 64) {
+        return launch_i8_fused_tile<64, 128, 2, 4, 3, 2, false, true>(X, W, d_sx, d_sw, Y_bf16, T, N, K, ldy, 0.0f, dev, stream);
+    }
+    return launch_i8_fused_tile<32, 64, 2, 2, 3, 4, false, true>(X, W, d_sx, d_sw, Y_bf16, T, N, K, ldy, 0.0f, dev, stream);
 }
 
 // Opt-in (STRATA_QWEN4_PF_W8I8_KGRP=1, default 0):
@@ -4277,6 +4434,529 @@ static bool exec_gemm_i8_kgrp32(
     return launch_i8_gemm_kgrp32_fused(
         d_x_i8, W8I, d_sx_i8, d_scale_w_grp, Y, T, N, K, ldy, beta, dev, (cudaStream_t) stream);
 }
+
+// Opt-in (STRATA_QWEN4_PF_W8I8_KGRP=2|128, default 0):
+// Ampere/Ada (sm_80+) cp.async + XOR-swizzled ldmatrix + mma.m16n8k32 INT8 Tensor Core GEMM
+// with per-K_GRP=128 single-head FP32 rescaling (1 rescale per 2 BK=64 stages = 4 K32 MMAs):
+//   Y[t, n] = (beta == 0 ? 0 : beta * Y[t, n]) + sum_{g=0..K/128-1} float(gacc_i32[g, t, n]) * (d_sx[g, t] * d_sw[g, n]).
+// Matches exact 1 GDN head (S=128) and exact half QSA head (256/2=128), stages scales via cp.async.ca
+// on odd kb stages, hoists A fragments across np pairs, and achieves 0 spills on BOTH sm_86 and sm_89.
+template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA>
+__global__ void __launch_bounds__(WM * WN * 32, MIN_CTA)
+i8_gemm_kgrp128_fused_scale_epilogue_kernel(
+    const int8_t* __restrict__ X,
+    const int8_t* __restrict__ W,
+    const float* __restrict__ d_sx_grp,
+    const float* __restrict__ d_sw_grp,
+    float* __restrict__ Y,
+    int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BK = 64;
+    constexpr int NT = WM * WN * 32;
+    constexpr int WARP_M = BM / WM;
+    constexpr int WARP_N = BN / WN;
+    constexpr int WM_TILES = WARP_M / 16;
+    constexpr int WN_TILES = WARP_N / 8;
+    constexpr int WN_PAIRS = WN_TILES / 2;
+    constexpr int A_ITERS = (BM * 4) / NT;
+    constexpr int B_ITERS = (BN * 4) / NT;
+    constexpr int ROW_STRIDE = NT >> 2;
+    constexpr uint32_t STAGE_A_BYTES = static_cast<uint32_t>(BM * BK);
+    constexpr uint32_t STAGE_B_BYTES = static_cast<uint32_t>(BN * BK);
+    constexpr uint32_t STAGE_SX_BYTES = static_cast<uint32_t>(BM * static_cast<int>(sizeof(float)));
+    constexpr uint32_t STAGE_SW_BYTES = static_cast<uint32_t>(BN * static_cast<int>(sizeof(float)));
+    constexpr uint32_t STAGE_BYTES = STAGE_A_BYTES + STAGE_B_BYTES + STAGE_SX_BYTES + STAGE_SW_BYTES;
+
+    static_assert(WARP_M % 16 == 0 && WARP_N % 16 == 0, "warp tile dims must align to m16n16");
+    static_assert((BM * 4) % NT == 0 && (BN * 4) % NT == 0, "cp.async load chunks must divide NT");
+    static_assert(BM + BN <= NT, "scale staging assumes BM + BN <= NT");
+    static_assert(STAGES >= 3, "pipeline assumes at least 3 stages");
+
+    const int grid_m = static_cast<int>((T + BM - 1) / BM);
+    const int grid_n = static_cast<int>((N + BN - 1) / BN);
+    const int linear_id = static_cast<int>(blockIdx.x);
+    if (linear_id >= grid_m * grid_n) return;
+
+    constexpr int kGroupM = 8;
+    const int group_tiles = kGroupM * grid_n;
+    const int group_id = linear_id / group_tiles;
+    const int first_m = group_id * kGroupM;
+    const int rem_m = grid_m - first_m;
+    const int group_m_size = rem_m < kGroupM ? rem_m : kGroupM;
+    const int rem = linear_id - group_id * group_tiles;
+    const int tile_n = rem / group_m_size;
+    const int tile_m = first_m + (rem - tile_n * group_m_size);
+    const int m0 = tile_m * BM;
+    const int n0 = tile_n * BN;
+
+    extern __shared__ uint8_t smem_raw[];
+    const uint32_t smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int warp_m0 = (warp_id / WN) * WARP_M;
+    const int warp_n0 = (warp_id % WN) * WARP_N;
+    const int T32 = static_cast<int>(T);
+    const int N32 = static_cast<int>(N);
+    const int K32 = static_cast<int>(K);
+
+    int32_t gacc[WM_TILES][WN_TILES][4];
+    float facc[WM_TILES][WN_TILES][4];
+#pragma unroll
+    for (int mi = 0; mi < WM_TILES; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < WN_TILES; ++ni) {
+            gacc[mi][ni][0] = 0;
+            gacc[mi][ni][1] = 0;
+            gacc[mi][ni][2] = 0;
+            gacc[mi][ni][3] = 0;
+            facc[mi][ni][0] = 0.0f;
+            facc[mi][ni][1] = 0.0f;
+            facc[mi][ni][2] = 0.0f;
+            facc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const int kbt = K32 / BK;  // K is guaranteed a positive multiple of 128 -> kbt even.
+
+    auto issue_stage = [&](int kb, int stage) {
+        const uint32_t stage_a = smem_base + static_cast<uint32_t>(stage) * STAGE_BYTES;
+        const uint32_t stage_b = stage_a + STAGE_A_BYTES;
+        const int ld_row0 = tid >> 2;
+        const int ld_chunk = tid & 3;
+        const int gk = kb * BK + (ld_chunk << 4);
+#pragma unroll
+        for (int it = 0; it < A_ITERS; ++it) {
+            const int r = ld_row0 + it * ROW_STRIDE;
+            const int gr = m0 + r;
+            const bool ok = gr < T32;
+            const int8_t* src = ok ? (X + static_cast<size_t>(gr) * static_cast<size_t>(K32) + static_cast<size_t>(gk)) : X;
+            const unsigned sz = ok ? 16u : 0u;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(stage_a + i8_smem_swizzle_off(r, ld_chunk)), "l"(src), "r"(sz) : "memory");
+        }
+#pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            const int r = ld_row0 + it * ROW_STRIDE;
+            const int gr = n0 + r;
+            const bool ok = gr < N32;
+            const int8_t* src = ok ? (W + static_cast<size_t>(gr) * static_cast<size_t>(K32) + static_cast<size_t>(gk)) : W;
+            const unsigned sz = ok ? 16u : 0u;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(stage_b + i8_smem_swizzle_off(r, ld_chunk)), "l"(src), "r"(sz) : "memory");
+        }
+        if ((kb & 1) != 0) {
+            const int grp = kb >> 1;
+            const uint32_t stage_sx = stage_b + STAGE_B_BYTES;
+            const uint32_t stage_sw = stage_sx + STAGE_SX_BYTES;
+            if (tid < BM) {
+                const int gr = m0 + tid;
+                const bool ok = gr < T32;
+                const float* src = ok ? (d_sx_grp + static_cast<size_t>(grp) * static_cast<size_t>(T32) + static_cast<size_t>(gr))
+                                      : d_sx_grp;
+                const unsigned sz = ok ? 4u : 0u;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                             :: "r"(stage_sx + static_cast<uint32_t>(tid << 2)), "l"(src), "r"(sz) : "memory");
+            } else if (tid < BM + BN) {
+                const int c_ld = tid - BM;
+                const int gc = n0 + c_ld;
+                const bool ok = gc < N32;
+                const float* src = ok ? (d_sw_grp + static_cast<size_t>(grp) * static_cast<size_t>(N32) + static_cast<size_t>(gc))
+                                      : d_sw_grp;
+                const unsigned sz = ok ? 4u : 0u;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                             :: "r"(stage_sw + static_cast<uint32_t>(c_ld << 2)), "l"(src), "r"(sz) : "memory");
+            }
+        }
+    };
+
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < kbt) {
+            issue_stage(s, s);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+
+    const int a_lane_row = lane & 15;
+    const int a_lane_c = (lane >> 4) & 1;
+    const int b_lane_row = ((lane >> 4) << 3) | (lane & 7);
+    const int b_lane_c = (lane >> 3) & 1;
+    const int ep_g = lane >> 2;
+    const int ep_t = lane & 3;
+
+#pragma unroll 1
+    for (int kb = 0; kb < kbt; ++kb) {
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(STAGES - 2) : "memory");
+        __syncthreads();
+
+        const int cur_stage = kb % STAGES;
+        const int next_kb = kb + (STAGES - 1);
+        if (next_kb < kbt) {
+            issue_stage(next_kb, next_kb % STAGES);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        const uint32_t stage_off = static_cast<uint32_t>(cur_stage) * STAGE_BYTES;
+        const uint32_t stage_a = smem_base + stage_off;
+        const uint32_t stage_b = stage_a + STAGE_A_BYTES;
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            uint32_t a_frags[WM_TILES][4];
+#pragma unroll
+            for (int mi = 0; mi < WM_TILES; ++mi) {
+                const int r_a = warp_m0 + mi * 16 + a_lane_row;
+                const uint32_t addr_a = stage_a + i8_smem_swizzle_off(r_a, (ks << 1) | a_lane_c);
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                    : "=r"(a_frags[mi][0]), "=r"(a_frags[mi][1]), "=r"(a_frags[mi][2]), "=r"(a_frags[mi][3])
+                    : "r"(addr_a));
+            }
+#pragma unroll
+            for (int np = 0; np < WN_PAIRS; ++np) {
+                uint32_t b_frag[4];
+                const int r_b = warp_n0 + np * 16 + b_lane_row;
+                const uint32_t addr_b = stage_b + i8_smem_swizzle_off(r_b, (ks << 1) | b_lane_c);
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                    : "=r"(b_frag[0]), "=r"(b_frag[1]), "=r"(b_frag[2]), "=r"(b_frag[3])
+                    : "r"(addr_b));
+                const int ni0 = np * 2;
+                const int ni1 = ni0 + 1;
+#pragma unroll
+                for (int mi = 0; mi < WM_TILES; ++mi) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+r"(gacc[mi][ni0][0]), "+r"(gacc[mi][ni0][1]),
+                          "+r"(gacc[mi][ni0][2]), "+r"(gacc[mi][ni0][3])
+                        : "r"(a_frags[mi][0]), "r"(a_frags[mi][1]), "r"(a_frags[mi][2]), "r"(a_frags[mi][3]),
+                          "r"(b_frag[0]), "r"(b_frag[1]));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+r"(gacc[mi][ni1][0]), "+r"(gacc[mi][ni1][1]),
+                          "+r"(gacc[mi][ni1][2]), "+r"(gacc[mi][ni1][3])
+                        : "r"(a_frags[mi][0]), "r"(a_frags[mi][1]), "r"(a_frags[mi][2]), "r"(a_frags[mi][3]),
+                          "r"(b_frag[2]), "r"(b_frag[3]));
+                }
+            }
+        }
+
+        // Rescale completed K_GRP=128 (2 x BK=64) INT32 accumulator into FP32 once per group.
+        if ((kb & 1) != 0) {
+            const float* stage_sx_ptr = reinterpret_cast<const float*>(smem_raw + stage_off + STAGE_A_BYTES + STAGE_B_BYTES);
+            const float* stage_sw_ptr = reinterpret_cast<const float*>(smem_raw + stage_off + STAGE_A_BYTES + STAGE_B_BYTES + STAGE_SX_BYTES);
+            float sx_v[WM_TILES][2];
+#pragma unroll
+            for (int mi = 0; mi < WM_TILES; ++mi) {
+                const int sr0 = warp_m0 + mi * 16 + ep_g;
+                sx_v[mi][0] = stage_sx_ptr[sr0];
+                sx_v[mi][1] = stage_sx_ptr[sr0 + 8];
+            }
+#pragma unroll
+            for (int ni = 0; ni < WN_TILES; ++ni) {
+                const int sc0 = warp_n0 + ni * 8 + ep_t * 2;
+                const float2 sw = *reinterpret_cast<const float2*>(stage_sw_ptr + sc0);
+#pragma unroll
+                for (int mi = 0; mi < WM_TILES; ++mi) {
+                    const float sx0 = sx_v[mi][0];
+                    const float sx1 = sx_v[mi][1];
+                    facc[mi][ni][0] = fmaf(static_cast<float>(gacc[mi][ni][0]), sx0 * sw.x, facc[mi][ni][0]);
+                    facc[mi][ni][1] = fmaf(static_cast<float>(gacc[mi][ni][1]), sx0 * sw.y, facc[mi][ni][1]);
+                    facc[mi][ni][2] = fmaf(static_cast<float>(gacc[mi][ni][2]), sx1 * sw.x, facc[mi][ni][2]);
+                    facc[mi][ni][3] = fmaf(static_cast<float>(gacc[mi][ni][3]), sx1 * sw.y, facc[mi][ni][3]);
+                    gacc[mi][ni][0] = 0;
+                    gacc[mi][ni][1] = 0;
+                    gacc[mi][ni][2] = 0;
+                    gacc[mi][ni][3] = 0;
+                }
+            }
+        }
+    }
+
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+
+    const bool vec2_ok = ((ldy & 1) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 7u) == 0);
+#pragma unroll
+    for (int mi = 0; mi < WM_TILES; ++mi) {
+        const int r0 = m0 + warp_m0 + mi * 16 + ep_g;
+        const int r1 = r0 + 8;
+        if (r0 < T32) {
+            float* row_y0 = Y + static_cast<int64_t>(r0) * ldy;
+#pragma unroll
+            for (int ni = 0; ni < WN_TILES; ++ni) {
+                const int c0 = n0 + warp_n0 + ni * 8 + ep_t * 2;
+                if (c0 + 1 < N32 && vec2_ok) {
+                    float v0 = facc[mi][ni][0], v1 = facc[mi][ni][1];
+                    if constexpr (HAS_BETA) {
+                        const float2 old = *reinterpret_cast<const float2*>(row_y0 + c0);
+                        v0 = fmaf(beta, old.x, v0);
+                        v1 = fmaf(beta, old.y, v1);
+                    }
+                    *reinterpret_cast<float2*>(row_y0 + c0) = make_float2(v0, v1);
+                } else {
+                    if (c0 < N32) {
+                        if constexpr (HAS_BETA) row_y0[c0] = fmaf(beta, row_y0[c0], facc[mi][ni][0]);
+                        else row_y0[c0] = facc[mi][ni][0];
+                    }
+                    if (c0 + 1 < N32) {
+                        if constexpr (HAS_BETA) row_y0[c0 + 1] = fmaf(beta, row_y0[c0 + 1], facc[mi][ni][1]);
+                        else row_y0[c0 + 1] = facc[mi][ni][1];
+                    }
+                }
+            }
+        }
+        if (r1 < T32) {
+            float* row_y1 = Y + static_cast<int64_t>(r1) * ldy;
+#pragma unroll
+            for (int ni = 0; ni < WN_TILES; ++ni) {
+                const int c0 = n0 + warp_n0 + ni * 8 + ep_t * 2;
+                if (c0 + 1 < N32 && vec2_ok) {
+                    float v0 = facc[mi][ni][2], v1 = facc[mi][ni][3];
+                    if constexpr (HAS_BETA) {
+                        const float2 old = *reinterpret_cast<const float2*>(row_y1 + c0);
+                        v0 = fmaf(beta, old.x, v0);
+                        v1 = fmaf(beta, old.y, v1);
+                    }
+                    *reinterpret_cast<float2*>(row_y1 + c0) = make_float2(v0, v1);
+                } else {
+                    if (c0 < N32) {
+                        if constexpr (HAS_BETA) row_y1[c0] = fmaf(beta, row_y1[c0], facc[mi][ni][2]);
+                        else row_y1[c0] = facc[mi][ni][2];
+                    }
+                    if (c0 + 1 < N32) {
+                        if constexpr (HAS_BETA) row_y1[c0 + 1] = fmaf(beta, row_y1[c0 + 1], facc[mi][ni][3]);
+                        else row_y1[c0 + 1] = facc[mi][ni][3];
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void) X; (void) W; (void) d_sx_grp; (void) d_sw_grp; (void) Y;
+    (void) T; (void) N; (void) K; (void) ldy; (void) beta;
+#endif
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA>
+static bool launch_i8_kgrp128_tile(
+    const int8_t* X, const int8_t* W, const float* d_sx_grp, const float* d_sw_grp,
+    float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+    int dev, cudaStream_t stream) {
+    constexpr size_t kStageBytes = static_cast<size_t>(BM + BN) * 64u +
+                                   static_cast<size_t>(BM + BN) * sizeof(float);
+    constexpr size_t kSmem = static_cast<size_t>(STAGES) * kStageBytes;
+    constexpr int kThreads = WM * WN * 32;
+    static std::atomic<uint64_t> attr_set_mask{0};
+    const uint64_t bit = (dev >= 0 && dev < 64) ? (uint64_t{1} << dev) : uint64_t{0};
+    if (bit != 0u && (attr_set_mask.load(std::memory_order_acquire) & bit) == 0u) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        const cudaError_t e1 = cudaFuncSetAttribute(
+            i8_gemm_kgrp128_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
+        const cudaError_t e2 = cudaFuncSetAttribute(
+            i8_gemm_kgrp128_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (kSmem > 49152u && e1 != cudaSuccess) return false;
+        attr_set_mask.fetch_or(bit, std::memory_order_release);
+    }
+    const int64_t grid_m = (T + BM - 1) / BM;
+    const int64_t grid_n = (N + BN - 1) / BN;
+    const int64_t total_tiles = grid_m * grid_n;
+    if (total_tiles <= 0 || total_tiles > 2147483647ll) return false;
+    i8_gemm_kgrp128_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>
+        <<<static_cast<unsigned>(total_tiles), kThreads, kSmem, stream>>>(
+            X, W, d_sx_grp, d_sw_grp, Y, T, N, K, ldy, beta);
+    const cudaError_t le = cudaPeekAtLastError();
+    if (le != cudaSuccess) {
+        if (!is_sticky_fatal_cuda_error(le)) (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+static bool device_supports_sm80_i8_kgrp128(int dev) {
+    static std::atomic<int> cached_cc[64]{};
+    if (dev < 0 || dev >= 64) return false;
+    int cc = cached_cc[dev].load(std::memory_order_acquire);
+    if (cc == 0) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        int maj = 0, min = 0;
+        const cudaError_t e1 = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        const cudaError_t e2 = (e1 == cudaSuccess)
+            ? cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev)
+            : e1;
+        cudaFuncAttributes fa{};
+        const cudaError_t e3 = (e1 == cudaSuccess && e2 == cudaSuccess)
+            ? cudaFuncGetAttributes(&fa, i8_gemm_kgrp128_fused_scale_epilogue_kernel<32, 64, 2, 2, 3, 4, false>)
+            : e2;
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) return false;
+        const bool bin_ok = (fa.binaryVersion >= 80 && fa.ptxVersion >= 80);
+        cc = bin_ok ? (maj * 10 + min) : -1;
+        cached_cc[dev].store(cc, std::memory_order_release);
+    }
+    return cc >= 80;
+}
+
+static bool launch_i8_gemm_kgrp128_fused(
+    const int8_t* X, const int8_t* W, const float* d_sx_grp, const float* d_sw_grp,
+    float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+    int dev, cudaStream_t stream) {
+    if (T <= 0 || N <= 0 || K < 128 || ldy < N) return false;
+    if (T > 2147483647ll || N > 2147483647ll || K > 2147483647ll) return false;
+    if (X == nullptr || W == nullptr || d_sx_grp == nullptr || d_sw_grp == nullptr || Y == nullptr) return false;
+    if ((K & 127) != 0 || (N & 3) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(X) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(W) & 15u) != 0u) return false;
+    if (dev < 0 || dev >= 64) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        int cur = -1;
+        const cudaError_t e = cudaGetDevice(&cur);
+        if (e != cudaSuccess) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (e != cudaSuccess || cur < 0 || cur >= 64) return false;
+        dev = cur;
+    }
+    if (!device_supports_sm80_i8_kgrp128(dev)) return false;
+
+    const cudaError_t pre_err = cudaPeekAtLastError();
+    if (is_sticky_fatal_cuda_error(pre_err)) {
+        std::fprintf(stderr,
+            "strata int8 kgrp128 prefill: sticky fatal CUDA error before GEMM: %d (%s) "
+            "(dev=%d T=%lld N=%lld K=%lld ldy=%lld)\n",
+            (int) pre_err, cudaGetErrorString(pre_err), dev,
+            (long long) T, (long long) N, (long long) K, (long long) ldy);
+        std::fflush(stderr);
+        std::exit(1);
+    }
+    if (pre_err != cudaSuccess) return false;
+
+    const bool has_beta = (beta != 0.0f);
+    const int64_t ctas_64x128 = ((T + 63) / 64) * ((N + 127) / 128);
+    if (T >= 64 && N >= 128 && ctas_64x128 >= 64) {
+        return has_beta
+            ? launch_i8_kgrp128_tile<64, 128, 2, 4, 3, 2, true>(X, W, d_sx_grp, d_sw_grp, Y, T, N, K, ldy, beta, dev, stream)
+            : launch_i8_kgrp128_tile<64, 128, 2, 4, 3, 2, false>(X, W, d_sx_grp, d_sw_grp, Y, T, N, K, ldy, beta, dev, stream);
+    }
+    return has_beta
+        ? launch_i8_kgrp128_tile<32, 64, 2, 2, 3, 4, true>(X, W, d_sx_grp, d_sw_grp, Y, T, N, K, ldy, beta, dev, stream)
+        : launch_i8_kgrp128_tile<32, 64, 2, 2, 3, 4, false>(X, W, d_sx_grp, d_sw_grp, Y, T, N, K, ldy, beta, dev, stream);
+}
+
+template <typename RetireFn, typename FlushFn>
+static bool exec_gemm_i8_kgrp128(
+    int8_t*& d_x_i8, int64_t& d_x_i8_bytes, float*& d_sx_i8, size_t& d_sx_i8_cap,
+    uint64_t& x_i8_gen, bool& x_i8_padded, bool has_retired,
+    RetireFn&& retire_or_free, FlushFn&& flush_retired,
+    int dev, void* stream,
+    const uint16_t* X, const int8_t* W8I, const float* d_scale_w_grp, float* Y,
+    int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx,
+    PrefillFp8Activation* act_ticket) {
+    if (T <= 0 || N <= 0 || K < 128) return false;
+    if ((N & 3) != 0 || (K & 127) != 0) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldx <= 0) ldx = K;
+    if (dev >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev) return false;
+    }
+
+    static constexpr int64_t kXI8TailGuardBytes = 64ll << 10;
+    const bool pool_barriers = pf_pool_barriers_enabled();
+    const int64_t want_bytes = T * K;
+    if (d_x_i8_bytes < want_bytes) {
+        if (stream_capturing(stream)) return false;
+        if (d_x_i8) retire_or_free(d_x_i8, pool_barriers);
+        d_x_i8 = nullptr;
+        d_x_i8_bytes = 0;
+        x_i8_padded = false;
+        ++x_i8_gen;
+        int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+        if (pool_barriers && T >= 1024) {
+            alloc_bytes = std::max<int64_t>(alloc_bytes, T * 8192ll);
+        }
+        if (cudaMalloc((void**) &d_x_i8, (size_t) alloc_bytes + (size_t) kXI8TailGuardBytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_x_i8 = nullptr;
+            const int64_t fallback_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+            if (alloc_bytes > fallback_bytes &&
+                cudaMalloc((void**) &d_x_i8, (size_t) fallback_bytes + (size_t) kXI8TailGuardBytes) == cudaSuccess) {
+                alloc_bytes = fallback_bytes;
+            } else {
+                (void) cudaGetLastError();
+                d_x_i8 = nullptr;
+                if (pool_barriers && has_retired) {
+                    flush_retired();
+                    alloc_bytes = fallback_bytes;
+                    if (cudaMalloc((void**) &d_x_i8, (size_t) alloc_bytes + (size_t) kXI8TailGuardBytes) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        d_x_i8 = nullptr;
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        (void) cudaMemsetAsync(d_x_i8 + alloc_bytes, 0, (size_t) kXI8TailGuardBytes, (cudaStream_t) stream);
+        d_x_i8_bytes = alloc_bytes;
+    }
+
+    const int64_t n_grp = K >> 7;
+    const size_t want_scales = static_cast<size_t>(T) * static_cast<size_t>(n_grp);
+    if (d_sx_i8_cap < want_scales) {
+        if (stream_capturing(stream)) return false;
+        if (d_sx_i8) retire_or_free(d_sx_i8, pool_barriers);
+        d_sx_i8 = nullptr;
+        d_sx_i8_cap = 0;
+        x_i8_padded = false;
+        ++x_i8_gen;
+        static constexpr size_t kScaleGuardBytes = 4096u;
+        const size_t alloc_elems = std::max<size_t>(want_scales, 4096u);
+        const size_t usable_bytes = alloc_elems * sizeof(float);
+        if (cudaMalloc((void**) &d_sx_i8, usable_bytes + kScaleGuardBytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_sx_i8 = nullptr;
+            return false;
+        }
+        (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_sx_i8) + usable_bytes, 0,
+                               kScaleGuardBytes, (cudaStream_t) stream);
+        d_sx_i8_cap = alloc_elems;
+    }
+
+    const bool ticket_reuse = act_ticket != nullptr &&
+                              act_ticket->matches_i8(X, T, K, ldx, x_i8_gen, 128);
+    if (!ticket_reuse) {
+        ++x_i8_gen;
+        x_i8_padded = false;
+        const int64_t total_grps = T * n_grp;
+        const unsigned q_blocks = static_cast<unsigned>((total_grps + 15) / 16);
+        f16_per_kgrp128_quantize_i8_kernel<<<q_blocks, 256, 0, (cudaStream_t) stream>>>(
+            (const half*) X, d_x_i8, d_sx_i8, T, K, ldx);
+        if (act_ticket != nullptr) {
+            act_ticket->i8_X = X;
+            act_ticket->i8_T = T;
+            act_ticket->i8_K = K;
+            act_ticket->i8_ldx = ldx;
+            act_ticket->x_i8_gen = x_i8_gen;
+            act_ticket->i8_kgrp = 128;
+            act_ticket->i8_valid = true;
+        }
+    }
+
+    return launch_i8_gemm_kgrp128_fused(
+        d_x_i8, W8I, d_sx_i8, d_scale_w_grp, Y, T, N, K, ldy, beta, dev, (cudaStream_t) stream);
+}
 #endif
 } // namespace
 
@@ -5126,6 +5806,220 @@ bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_sca
             Y, reinterpret_cast<const int32_t*>(y_tmp_), d_sx_i8_, d_scale_w, T, N, ldy, beta);
     }
     return true;
+}
+
+bool Gemm::int8_per_row_bf16_out(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, uint16_t* Y_bf16,
+                                 int64_t T, int64_t N, int64_t K, int64_t ldy, int64_t ldx,
+                                 PrefillFp8Activation* act_ticket) {
+    if (T <= 0 || N <= 0 || K <= 0) return false;
+    if ((N & 3) != 0 || (K & 15) != 0) return false;
+    if (!X || !W8I || !d_scale_w || !Y_bf16) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldx <= 0) ldx = K;
+    if (dev_ >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) return false;
+    }
+
+    static constexpr int64_t kXI8TailGuardBytes = 64ll << 10;
+    const bool pool_barriers = pf_pool_barriers_enabled();
+    const int64_t T_pad = (T + 3) & ~3ll;
+    const int64_t want_bytes = T_pad * K;
+    if (d_x_i8_bytes_ < want_bytes) {
+        if (stream_capturing(stream_)) return false;
+        if (d_x_i8_) retire_or_free_(d_x_i8_, pool_barriers);
+        d_x_i8_ = nullptr;
+        d_x_i8_bytes_ = 0;
+        x_i8_padded_ = false;
+        ++x_i8_gen_;
+        int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+        if (pool_barriers && T_pad >= 1024) {
+            alloc_bytes = std::max<int64_t>(alloc_bytes, T_pad * 8192ll);
+        }
+        if (cudaMalloc((void**) &d_x_i8_, (size_t) alloc_bytes + (size_t) kXI8TailGuardBytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_x_i8_ = nullptr;
+            const int64_t fallback_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+            if (alloc_bytes > fallback_bytes &&
+                cudaMalloc((void**) &d_x_i8_, (size_t) fallback_bytes + (size_t) kXI8TailGuardBytes) == cudaSuccess) {
+                alloc_bytes = fallback_bytes;
+            } else {
+                (void) cudaGetLastError();
+                d_x_i8_ = nullptr;
+                if (pool_barriers && !retired_ptrs_.empty()) {
+                    flush_retired_();
+                    alloc_bytes = fallback_bytes;
+                    if (cudaMalloc((void**) &d_x_i8_, (size_t) alloc_bytes + (size_t) kXI8TailGuardBytes) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        d_x_i8_ = nullptr;
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        (void) cudaMemsetAsync(d_x_i8_ + alloc_bytes, 0, (size_t) kXI8TailGuardBytes, (cudaStream_t) stream_);
+        d_x_i8_bytes_ = alloc_bytes;
+    }
+
+    if (d_sx_i8_cap_ < (size_t) T_pad) {
+        if (stream_capturing(stream_)) return false;
+        if (d_sx_i8_) retire_or_free_(d_sx_i8_, pool_barriers);
+        d_sx_i8_ = nullptr;
+        d_sx_i8_cap_ = 0;
+        x_i8_padded_ = false;
+        ++x_i8_gen_;
+        static constexpr size_t kScaleGuardBytes = 4096u;
+        const size_t alloc_elems = std::max<size_t>((size_t) T_pad, 4096u);
+        const size_t usable_bytes = alloc_elems * sizeof(float);
+        if (cudaMalloc((void**) &d_sx_i8_, usable_bytes + kScaleGuardBytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_sx_i8_ = nullptr;
+            return false;
+        }
+        (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_sx_i8_) + usable_bytes, 0,
+                               kScaleGuardBytes, (cudaStream_t) stream_);
+        d_sx_i8_cap_ = alloc_elems;
+    }
+
+    const bool ticket_reuse = act_ticket != nullptr &&
+                              act_ticket->matches_i8(X, T, K, ldx, x_i8_gen_, 0);
+    if (!ticket_reuse) {
+        ++x_i8_gen_;
+        x_i8_padded_ = false;
+        f16_per_row_quantize_i8_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+            (const half*) X, d_x_i8_, d_sx_i8_, T, K, ldx);
+        if (act_ticket != nullptr) {
+            act_ticket->i8_X = X;
+            act_ticket->i8_T = T;
+            act_ticket->i8_K = K;
+            act_ticket->i8_ldx = ldx;
+            act_ticket->x_i8_gen = x_i8_gen_;
+            act_ticket->i8_kgrp = 0;
+            act_ticket->i8_valid = true;
+        }
+    }
+    return launch_i8_gemm_fused_scale_epilogue_bf16(
+        d_x_i8_, W8I, d_sx_i8_, d_scale_w, Y_bf16, T, N, K, ldy, dev_, (cudaStream_t) stream_);
+}
+
+bool Gemm::native_i8_bf16_out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_bf16,
+                              int64_t T, int64_t N, int64_t K, int64_t ldx,
+                              PrefillFp8Activation* act_ticket) {
+    if (!X || !W_blocks || !Y_bf16 || T < 256 || N < 512 || K < 512) return false;
+    if ((N & 3) != 0 || (K & 15) != 0 || N * K > scratch_elems_) return false;
+    if (dev_ >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) return false;
+    }
+    const int eff_dev = (dev_ >= 0) ? dev_ : [] {
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess) { (void) cudaGetLastError(); cur = -1; }
+        return cur;
+    }();
+    if (!device_supports_sm80_i8_fused(eff_dev)) return false;
+
+    if (w8i_g3_mode_ < 0) {
+        if (!strata::core::q4_opt_enabled()) {
+            w8i_g3_mode_ = 0;
+        } else {
+            const char* vg3 = std::getenv("STRATA_QWEN4_PF_W8I8_G3");
+            w8i_g3_mode_ = (vg3 != nullptr && vg3[0] == '1' && vg3[1] == '\0') ? 1 : 0;
+        }
+    }
+    if (w8i_t256_mode_ < 0) {
+        if (!strata::core::q4_opt_enabled()) {
+            w8i_t256_mode_ = 0;
+        } else {
+            const char* vt = std::getenv("STRATA_QWEN4_PF_W8I8_T256");
+            w8i_t256_mode_ = (vt != nullptr && vt[0] != '\0') ? std::atoi(vt) : 0;
+            if (w8i_t256_mode_ < 0 || w8i_t256_mode_ > 2) w8i_t256_mode_ = 0;
+        }
+    }
+    if (w8i_mode_ < 0) {
+        if (!strata::core::q4_opt_enabled()) {
+            w8i_mode_ = 0;
+        } else {
+            const char* v = std::getenv("STRATA_QWEN4_PF_W8I8");
+            w8i_mode_ = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+            if (w8i_mode_ < 0 || w8i_mode_ > 2) w8i_mode_ = 0;
+        }
+    }
+    const bool w8i_t256_active = (w8i_t256_mode_ > 0);
+    const bool w8i_g3_active = (w8i_g3_mode_ == 1) && (dev_ == 3 || w8i_ignore_zone2_);
+    const int w8_safe_mode = [] {
+        const char* v = std::getenv("STRATA_QWEN4_W8_SAFE");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const int m = std::atoi(v);
+        return (m >= 1 && m <= 3) ? m : 0;
+    }();
+    if (!strata::prefill::gemm_w8i_t256_shape_safe(w8_safe_mode, N, K)) return false;
+    if (!w8i_t256_active && w8i_mode_ <= 0 && !w8i_g3_active) return false;
+
+    int8_t* cw8i = nullptr;
+    float* d_scale_w = nullptr;
+    for (const W8IEntry& e : w8i_) {
+        if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.k_grp == 0) {
+            cw8i = e.d;
+            d_scale_w = e.scale_w;
+            break;
+        }
+    }
+    if (cw8i == nullptr && !w8i_frozen_ && !stream_capturing_safe(stream_)) {
+        static const int64_t w8_min_weight_bytes = [] {
+            const char* v = std::getenv("STRATA_PF_W8_MIN_WEIGHT_MIB");
+            if (v == nullptr || v[0] == '\0') return int64_t{0};
+            const long long mib = std::strtoll(v, nullptr, 10);
+            return mib > 0 ? int64_t{mib} << 20 : int64_t{0};
+        }();
+        static constexpr int64_t kW8IDataGuardBytes = 64ll << 10;
+        static constexpr int64_t kW8IScaleGuardBytes = 4ll << 10;
+        const int64_t bytes = N * K;
+        const int64_t scale_bytes = N * (int64_t) sizeof(float);
+        const int64_t logical_bytes = bytes + scale_bytes;
+        const int64_t alloc_bytes = bytes + kW8IDataGuardBytes;
+        const int64_t alloc_scale_bytes = scale_bytes + kW8IScaleGuardBytes;
+        const int64_t total_bytes = alloc_bytes + alloc_scale_bytes;
+        if (logical_bytes >= w8_min_weight_bytes) {
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                const size_t prewarm_credit = strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
+                const size_t fb_eff = fb + prewarm_credit;
+                const int64_t eff_w8i_reserve = w8i_ignore_zone2_ ? (64ll << 20) : kW8IReserve;
+                const bool phys_ok = w8i_ignore_zone2_ || (fb >= (size_t) total_bytes + (800ull << 20));
+                if (phys_ok && fb_eff > (size_t) total_bytes + (size_t) eff_w8i_reserve) {
+                    if (cudaMalloc((void**) &cw8i, (size_t) alloc_bytes) == cudaSuccess &&
+                        cudaMalloc((void**) &d_scale_w, (size_t) alloc_scale_bytes) == cudaSuccess) {
+                        (void) cudaMemsetAsync(cw8i + bytes, 0, (size_t) kW8IDataGuardBytes, (cudaStream_t) stream_);
+                        (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_scale_w) + scale_bytes, 0,
+                                               (size_t) kW8IScaleGuardBytes, (cudaStream_t) stream_);
+                        if (side_scratch_) {
+                            (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                        }
+                        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                        f16_per_row_quantize_i8_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
+                            (const half*) scratch_, cw8i, d_scale_w, N, K, K);
+                        if (side_scratch_) {
+                            (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                        }
+                        w8i_.push_back({W_blocks, ggml_type, N, K, cw8i, d_scale_w, total_bytes, 0});
+                        w8i_used_ += total_bytes;
+                    } else {
+                        (void) cudaGetLastError();
+                        if (cw8i) { (void) cudaFree(cw8i); cw8i = nullptr; }
+                        if (d_scale_w) { (void) cudaFree(d_scale_w); d_scale_w = nullptr; }
+                        if (w8i_used_ + w16_used_ > 0) w8i_frozen_ = true;
+                    }
+                } else if (fb_eff <= (size_t) eff_w8i_reserve + (size_t) (8ll << 20) ||
+                           (!w8i_ignore_zone2_ && fb < (size_t) total_bytes + (800ull << 20))) {
+                    w8i_frozen_ = true;
+                }
+            }
+        }
+    }
+    if (cw8i == nullptr) return false;
+    return int8_per_row_bf16_out(X, cw8i, d_scale_w, Y_bf16, T, N, K, N, ldx, act_ticket);
 }
 
 bool Gemm::int8_kgrp256(const uint16_t* X, const int8_t* W8I, const float* d_scale_w_grp, float* Y,
@@ -6227,11 +7121,15 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         return cur;
     }();
     const bool dev_kgrp32_ok = device_supports_sm80_i8_kgrp32(eff_dev_k32);
-    const bool w8i_kgrp_on = dev_kgrp32_ok && strata::core::qwen4_pf_w8i8_kgrp_enabled();
+    const bool dev_kgrp128_ok = device_supports_sm80_i8_kgrp128(eff_dev_k32);
+    const int w8i_kgrp_req = strata::core::qwen4_pf_w8i8_kgrp_size();
+    const int w8i_kgrp_sz = (w8i_kgrp_req == 128 && dev_kgrp128_ok) ? 128
+                          : (w8i_kgrp_req == 32 && dev_kgrp32_ok) ? 32 : 0;
+    const bool w8i_kgrp_on = (w8i_kgrp_sz > 0);
     const bool shexp_imma_on = dev_kgrp32_ok && strata::core::qwen4_pf_shexp_imma_enabled();
     const int64_t eff_w8i_min_weight_bytes = strata::prefill::gemm_w8i_effective_min_weight_bytes(
         w8_min_weight_bytes, shexp_imma_on, ggml_type, w8_safe_mode, N, K);
-    const bool use_kgrp32 = strata::prefill::gemm_w8i_kgrp_eligible(w8i_kgrp_on, N, K);
+    const bool use_kgrp = strata::prefill::gemm_w8i_kgrp_eligible(w8i_kgrp_on, N, K);
     const bool shape_i8_ok_top = N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0);
     const bool w8i_t256_safe = strata::prefill::gemm_w8i_t256_shape_safe_ex(
         w8_safe_mode, w8i_kgrp_on, shexp_imma_on, ggml_type, N, K);
@@ -6240,15 +7138,15 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                       strata::prefill::gemm_w8i_shexp_down_shape(ggml_type, N, K);
     const bool shexp_direct_i8 = shexp_q8_gate_up || shexp_q8_down_unsafe;
     const bool shexp_use_kgrp32 = shexp_direct_i8 && K >= 64 && ((K & 63) == 0);
-    // Opt-in INT8 Tensor Core dense GEMM path (STRATA_QWEN4_PF_W8I8_T256=1|2, STRATA_QWEN4_PF_W8I8_KGRP=1,
+    // Opt-in INT8 Tensor Core dense GEMM path (STRATA_QWEN4_PF_W8I8_T256=1|2, STRATA_QWEN4_PF_W8I8_KGRP=1|2,
     // STRATA_QWEN4_PF_SHEXP_IMMA=1): keeps T<256 0-ULP identical to baseline. When STRATA_QWEN4_W8_SAFE > 0,
     // un-normalized K>=N projections (attn_output, ssm_out) stay on exact FP16 unless STRATA_QWEN4_PF_W8I8_KGRP=1
-    // enables per-K_GRP=32 fine-grained scaling. STRATA_QWEN4_PF_SHEXP_IMMA=1 unpacks native Q8_0 shared-expert
-    // weights directly at native K_GRP=32 granularity (0 re-quantization loss) while protecting un-normalized
-    // SwiGLU ffn_down_shexp under W8_SAFE>0.
-    if (((w8i_t256_active && w8i_t256_safe) || use_kgrp32 || shexp_direct_i8) &&
+    // (K_GRP=32) or =2|128 (K_GRP=128, exact 1 GDN head / half QSA head) enables grouped scaling.
+    // STRATA_QWEN4_PF_SHEXP_IMMA=1 unpacks native Q8_0 shared-expert weights directly at native K_GRP=32
+    // granularity (0 re-quantization loss) while protecting un-normalized SwiGLU ffn_down_shexp under W8_SAFE>0.
+    if (((w8i_t256_active && w8i_t256_safe) || use_kgrp || shexp_direct_i8) &&
         w8_dev_ok && T >= 256 && shape_i8_ok_top && N * K <= scratch_elems_) {
-        const int want_k_grp = (use_kgrp32 || shexp_use_kgrp32) ? 32 : 0;
+        const int want_k_grp = shexp_use_kgrp32 ? 32 : (use_kgrp ? w8i_kgrp_sz : 0);
         int8_t* cw8i = nullptr;
         float* d_scale_w = nullptr;
         for (const W8IEntry& e : w8i_) {
@@ -6263,7 +7161,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         const int64_t bytes = N * K;
         const int64_t scale_bytes = (want_k_grp == 32)
             ? ((K >> 5) * N * (int64_t) sizeof(float))
-            : (N * (int64_t) sizeof(float));
+            : (want_k_grp == 128)
+                ? ((K >> 7) * N * (int64_t) sizeof(float))
+                : (N * (int64_t) sizeof(float));
         const int64_t logical_bytes = bytes + scale_bytes;
         const int64_t alloc_bytes = bytes + kW8IDataGuardBytes;
         const int64_t alloc_scale_bytes = scale_bytes + kW8IScaleGuardBytes;
@@ -6295,6 +7195,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                 const unsigned q_blocks = static_cast<unsigned>(((N * (K >> 5)) + 63) / 64);
                                 f16_per_kgrp32_quantize_i8_kernel<<<q_blocks, 256, 0, (cudaStream_t) stream_>>>(
                                     (const half*) scratch_, cw8i, d_scale_w, N, K, K);
+                            } else if (want_k_grp == 128) {
+                                const unsigned q_blocks = static_cast<unsigned>(((N * (K >> 7)) + 15) / 16);
+                                f16_per_kgrp128_quantize_i8_kernel<<<q_blocks, 256, 0, (cudaStream_t) stream_>>>(
+                                    (const half*) scratch_, cw8i, d_scale_w, N, K, K);
                             } else {
                                 f16_per_row_quantize_i8_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
                                     (const half*) scratch_, cw8i, d_scale_w, N, K, K);
@@ -6310,7 +7214,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                             std::fprintf(stderr,
                                 "strata prefill: T>=256 all-GPU W8I8 dense cache active "
                                 "(dev=%d, mode=%d, kgrp=%d, shexp=%d, reserve=%lld MiB; STRATA_QWEN4_PF_W8I8_T256=0 turns it off)\n",
-                                dev_, w8i_t256_mode_, w8i_kgrp_on ? 32 : 0, shexp_imma_on ? 1 : 0,
+                                dev_, w8i_t256_mode_, w8i_kgrp_sz, shexp_imma_on ? 1 : 0,
                                 (long long) (eff_w8i_reserve >> 20));
                         }
                     } else {
@@ -6328,6 +7232,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         if (cw8i != nullptr) {
             if (want_k_grp == 32) {
                 if (exec_gemm_i8_kgrp32(
+                        d_x_i8_, d_x_i8_bytes_, d_sx_i8_, d_sx_i8_cap_, x_i8_gen_, x_i8_padded_,
+                        !retired_ptrs_.empty(), [&](void* p, bool pb) { retire_or_free_(p, pb); },
+                        [&]() { flush_retired_(); }, dev_, stream_,
+                        X, cw8i, d_scale_w, Y, T, N, K, ldy, beta, ldx, act_ticket)) {
+                    return;
+                }
+            } else if (want_k_grp == 128) {
+                if (exec_gemm_i8_kgrp128(
                         d_x_i8_, d_x_i8_bytes_, d_sx_i8_, d_sx_i8_cap_, x_i8_gen_, x_i8_padded_,
                         !retired_ptrs_.empty(), [&](void* p, bool pb) { retire_or_free_(p, pb); },
                         [&]() { flush_retired_(); }, dev_, stream_,
@@ -6690,10 +7602,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             const bool block_shexp_down_safe = (w8_safe_mode > 0) &&
                                                strata::prefill::gemm_w8i_shexp_down_shape(ggml_type, N, K);
             const bool want_w8i = !block_shexp_down_safe &&
-                                  ((eff_w8i_mode == 2) || (N > K) || use_kgrp32 || shexp_direct_i8);
+                                  ((eff_w8i_mode == 2) || (N > K) || use_kgrp || shexp_direct_i8);
             const bool shape_i8_ok = N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0);
             if (want_w8i && shape_i8_ok) {
-                const int want_k_grp = (use_kgrp32 || shexp_use_kgrp32) ? 32 : 0;
+                const int want_k_grp = shexp_use_kgrp32 ? 32 : (use_kgrp ? w8i_kgrp_sz : 0);
                 int8_t* cw8i = nullptr;
                 float* d_scale_w = nullptr;
                 for (const W8IEntry& e : w8i_) {
@@ -6708,7 +7620,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 const int64_t bytes = N * K;
                 const int64_t scale_bytes = (want_k_grp == 32)
                     ? ((K >> 5) * N * (int64_t) sizeof(float))
-                    : (N * (int64_t) sizeof(float));
+                    : (want_k_grp == 128)
+                        ? ((K >> 7) * N * (int64_t) sizeof(float))
+                        : (N * (int64_t) sizeof(float));
                 const int64_t logical_bytes = bytes + scale_bytes;
                 const int64_t alloc_bytes = bytes + kW8IDataGuardBytes;
                 const int64_t alloc_scale_bytes = scale_bytes + kW8IScaleGuardBytes;
@@ -6746,6 +7660,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                         const unsigned q_blocks = static_cast<unsigned>(((N * (K >> 5)) + 63) / 64);
                                         f16_per_kgrp32_quantize_i8_kernel<<<q_blocks, 256, 0, (cudaStream_t) stream_>>>(
                                             (const half*) scratch_, cw8i, d_scale_w, N, K, K);
+                                    } else if (want_k_grp == 128) {
+                                        const unsigned q_blocks = static_cast<unsigned>(((N * (K >> 7)) + 15) / 16);
+                                        f16_per_kgrp128_quantize_i8_kernel<<<q_blocks, 256, 0, (cudaStream_t) stream_>>>(
+                                            (const half*) scratch_, cw8i, d_scale_w, N, K, K);
                                     } else {
                                         f16_per_row_quantize_i8_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
                                             (const half*) scratch_, cw8i, d_scale_w, N, K, K);
@@ -6761,7 +7679,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                     std::fprintf(stderr,
                                         "strata prefill: Zone-2 hybrid W8I8+W16 dense cache active "
                                         "(dev=%d, mode=%d, g3=%d, kgrp=%d, reserve=%lld MiB; STRATA_QWEN4_PF_W8I8=0 turns it off)\n",
-                                        dev_, eff_w8i_mode, w8i_g3_active ? 1 : 0, w8i_kgrp_on ? 32 : 0,
+                                        dev_, eff_w8i_mode, w8i_g3_active ? 1 : 0, w8i_kgrp_sz,
                                         (long long) (eff_w8i_reserve >> 20));
                                 }
                             } else {
@@ -6779,6 +7697,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 if (cw8i != nullptr && T >= pf_fp8_min_t()) {
                     if (want_k_grp == 32) {
                         if (exec_gemm_i8_kgrp32(
+                                d_x_i8_, d_x_i8_bytes_, d_sx_i8_, d_sx_i8_cap_, x_i8_gen_, x_i8_padded_,
+                                !retired_ptrs_.empty(), [&](void* p, bool pb) { retire_or_free_(p, pb); },
+                                [&]() { flush_retired_(); }, dev_, stream_,
+                                X, cw8i, d_scale_w, Y, T, N, K, ldy, beta, ldx, act_ticket)) {
+                            return;
+                        }
+                    } else if (want_k_grp == 128) {
+                        if (exec_gemm_i8_kgrp128(
                                 d_x_i8_, d_x_i8_bytes_, d_sx_i8_, d_sx_i8_cap_, x_i8_gen_, x_i8_padded_,
                                 !retired_ptrs_.empty(), [&](void* p, bool pb) { retire_or_free_(p, pb); },
                                 [&]() { flush_retired_(); }, dev_, stream_,
@@ -7199,6 +8125,75 @@ bool gemm_int8_kgrp32_direct_test(const uint16_t* X, const int8_t* W8I, const fl
         (const half*) X, d_xi, d_sx, T, K, ldx);
     const bool ok = launch_i8_gemm_kgrp32_fused(
         d_xi, W8I, d_sx, d_scale_w_grp, Y, T, N, K, ldy, beta, dev, (cudaStream_t) stream);
+    (void) cudaStreamSynchronize((cudaStream_t) stream);
+    (void) cudaFree(d_xi);
+    (void) cudaFree(d_sx);
+    return ok;
+}
+
+// Standalone unit-test entry point (forward-declared by parity tests) to exercise
+// f16_per_kgrp128_quantize_i8_kernel + i8_gemm_kgrp128_fused_scale_epilogue_kernel directly.
+bool gemm_int8_kgrp128_direct_test(const uint16_t* X, const int8_t* W8I, const float* d_scale_w_grp, float* Y,
+                                   int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx,
+                                   void* stream) {
+    if (!X || !W8I || !d_scale_w_grp || !Y) return false;
+    if (T <= 0 || N <= 0 || K < 128 || (N & 3) != 0 || (K & 127) != 0) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldx <= 0) ldx = K;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    int8_t* d_xi = nullptr;
+    float* d_sx = nullptr;
+    const size_t x_bytes = static_cast<size_t>(T) * static_cast<size_t>(K);
+    const size_t n_grp = static_cast<size_t>(K >> 7);
+    const size_t sx_bytes = static_cast<size_t>(T) * n_grp * sizeof(float);
+    if (cudaMalloc((void**) &d_xi, x_bytes + 65536u) != cudaSuccess ||
+        cudaMalloc((void**) &d_sx, sx_bytes + 4096u) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (d_xi) (void) cudaFree(d_xi);
+        if (d_sx) (void) cudaFree(d_sx);
+        return false;
+    }
+    (void) cudaMemsetAsync(d_xi + x_bytes, 0, 65536u, (cudaStream_t) stream);
+    (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_sx) + sx_bytes, 0, 4096u, (cudaStream_t) stream);
+    const unsigned q_blocks = static_cast<unsigned>(((T * (K >> 7)) + 15) / 16);
+    f16_per_kgrp128_quantize_i8_kernel<<<q_blocks, 256, 0, (cudaStream_t) stream>>>(
+        (const half*) X, d_xi, d_sx, T, K, ldx);
+    const bool ok = launch_i8_gemm_kgrp128_fused(
+        d_xi, W8I, d_sx, d_scale_w_grp, Y, T, N, K, ldy, beta, dev, (cudaStream_t) stream);
+    (void) cudaStreamSynchronize((cudaStream_t) stream);
+    (void) cudaFree(d_xi);
+    (void) cudaFree(d_sx);
+    return ok;
+}
+
+// Standalone unit-test entry point to exercise per-row INT8 TC GEMM with BF16 output epilogue.
+bool gemm_int8_bf16out_direct_test(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, uint16_t* Y_bf16,
+                                   int64_t T, int64_t N, int64_t K, int64_t ldy, int64_t ldx,
+                                   void* stream) {
+    if (!X || !W8I || !d_scale_w || !Y_bf16) return false;
+    if (T <= 0 || N <= 0 || K <= 0 || (N & 3) != 0 || (K & 15) != 0) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldx <= 0) ldx = K;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    int8_t* d_xi = nullptr;
+    float* d_sx = nullptr;
+    const size_t x_bytes = static_cast<size_t>(T) * static_cast<size_t>(K);
+    const size_t sx_bytes = static_cast<size_t>(T) * sizeof(float);
+    if (cudaMalloc((void**) &d_xi, x_bytes + 65536u) != cudaSuccess ||
+        cudaMalloc((void**) &d_sx, sx_bytes + 4096u) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (d_xi) (void) cudaFree(d_xi);
+        if (d_sx) (void) cudaFree(d_sx);
+        return false;
+    }
+    (void) cudaMemsetAsync(d_xi + x_bytes, 0, 65536u, (cudaStream_t) stream);
+    (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_sx) + sx_bytes, 0, 4096u, (cudaStream_t) stream);
+    f16_per_row_quantize_i8_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        (const half*) X, d_xi, d_sx, T, K, ldx);
+    const bool ok = launch_i8_gemm_fused_scale_epilogue_bf16(
+        d_xi, W8I, d_sx, d_scale_w, Y_bf16, T, N, K, ldy, dev, (cudaStream_t) stream);
     (void) cudaStreamSynchronize((cudaStream_t) stream);
     (void) cudaFree(d_xi);
     (void) cudaFree(d_sx);

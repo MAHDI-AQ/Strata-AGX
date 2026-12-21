@@ -115,6 +115,17 @@ public:
     bool int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, float* Y,
                       int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f,
                       int64_t ldx = 0, PrefillFp8Activation* act_ticket = nullptr);
+    /// STRATA_QWEN4_PF_GDN_BF16OUT=1: per-row INT8 TC GEMM with fused BF16 output epilogue
+    /// (writes Y_bf16[T, N] directly from INT32 accumulators, halving qkv/z DRAM writes).
+    bool int8_per_row_bf16_out(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, uint16_t* Y_bf16,
+                               int64_t T, int64_t N, int64_t K, int64_t ldy = 0, int64_t ldx = 0,
+                               PrefillFp8Activation* act_ticket = nullptr);
+    /// STRATA_QWEN4_PF_GDN_BF16OUT=1: populate/lookup cached per-row W8I8 dense weight and run
+    /// int8_per_row_bf16_out into Y_bf16 (reuses act_ticket across attn_qkv and attn_gate).
+    /// Returns true iff Y_bf16 was written; false leaves Y_bf16 untouched so caller falls back to FP32.
+    bool native_i8_bf16_out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_bf16,
+                            int64_t T, int64_t N, int64_t K, int64_t ldx = 0,
+                            PrefillFp8Activation* act_ticket = nullptr);
     /// STRATA_QWEN4_PF_W8I8_KGRP=1: Y = X . W^T with per-K_GRP=256 head-grouped INT8 IMMA.16832
     /// and fused FP32 rescale epilogue (W8I[N, K], d_scale_w_grp[K/256, N], X quantized per K_GRP=256).
     bool int8_kgrp256(const uint16_t* X, const int8_t* W8I, const float* d_scale_w_grp, float* Y,
