@@ -9562,7 +9562,7 @@ class Vision:
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
         /tmp that is RAM) goes with it instead of piling up with every start.  unload() keeps it for the restart."""
         self.close()
-        if self._owns_dir:
+        if getattr(self, "_owns_dir", True):
             shutil.rmtree(self.dir, ignore_errors=True)
 
 
@@ -15083,7 +15083,8 @@ def make_handler(svc: Service):
                         self._json(429, body, retry_after=1)
                         return
                     if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
-                        post_prep_guard = svc.begin_admission_prep_early()
+                        begin_early = getattr(svc, "begin_admission_prep_early", None)
+                        post_prep_guard = begin_early() if begin_early is not None else None
                         self._post_prep_guard = post_prep_guard
                 req = _json_loads_body(self._body() or b"{}")
                 if not isinstance(req, dict):
