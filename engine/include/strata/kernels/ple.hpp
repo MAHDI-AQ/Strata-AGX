@@ -243,8 +243,8 @@ struct PleVramCacheDev {
     uint32_t        set_mask = 0;            // N_sets - 1
     uint32_t        log2_sets = 0;           // e.g. 21, 22, or 23
     uint64_t        n_rows = 0;              // e.g. 160,003,584
-    uint32_t        rb_dev = 0;              // 256 (BF16) or 144 (Q8_0 padded)
-    uint32_t        rb_host = 0;             // 256 (BF16) or 136 (Q8_0 packed)
+    uint32_t        rb_dev = 0;              // PLE_HEAD_DIM*2 (BF16: 256/320) or align16(Q8_0: 144/176)
+    uint32_t        rb_host = 0;             // PLE_HEAD_DIM*2 (BF16: 256/320) or packed Q8_0 (136/170)
     PleVramFormat   fmt = PleVramFormat::BF16;
 };
 
@@ -447,6 +447,11 @@ public:
 
     bool init(PleTable& table, int device, uint64_t budget_mib, const PleConsts& consts,
               std::string& err, uint64_t vram_headroom_bytes = 512ull << 20);
+    /// Initialize against a raw caller-owned host buffer (for standalone parity & stress tests).
+    /// `raw_ptr` must remain mapped until `shutdown()` returns.
+    bool init_raw_for_test(const uint8_t* raw_ptr, uint64_t n_rows, PleVramFormat fmt, int device,
+                           uint32_t log2_sets, uint64_t bigram_end, std::string& err,
+                           bool register_uva = true);
     void shutdown();
 
     bool active() const noexcept;

@@ -10397,8 +10397,11 @@ int main(int argc, char** argv) {
             why = "it does not combine with STRATA_BATCH_SELF_COMMIT (the window would keep its rows itself)";
 #ifdef STRATA_Q4_OPT
         } else if ((o.batch / o.batch_groups) * (1 + pm_drafts) >
-                   ((q4_piped_ragged_suffix || q4_piped_adaptive) ? q4_piped_win_cap : (int) strata::kernels::kVerifyNarrowT)) {
-            const int lim_rows = (q4_piped_ragged_suffix || q4_piped_adaptive) ? q4_piped_win_cap : (int) strata::kernels::kVerifyNarrowT;
+                   std::max(piped_win_lim,
+                            (q4_piped_ragged_suffix || q4_piped_adaptive) ? q4_piped_win_cap : piped_win_lim)) {
+            const int lim_rows = std::max(
+                piped_win_lim,
+                (q4_piped_ragged_suffix || q4_piped_adaptive) ? q4_piped_win_cap : piped_win_lim);
             std::snprintf(buf, sizeof buf, "a group's window would hold %d rows (%d slots x %d), more than %d",
                           (o.batch / o.batch_groups) * (1 + pm_drafts), o.batch / o.batch_groups, 1 + pm_drafts,
                           lim_rows);

@@ -687,8 +687,12 @@ struct PleVramCache::Impl {
     uint32_t* h_prom_tag4[2] = {};
     uint32_t  prom_count[2] = {};
     cudaEvent_t ev_prom_done[2] = {};
-    std::atomic<bool> buf_in_flight[2]{};
-    std::atomic<int> ready_buf{-1};
+    static constexpr int kBufIdle = 0;
+    static constexpr int kBufReady = 1;
+    static constexpr int kBufInFlight = 2;
+
+    std::atomic<int> buf_state[2]{};   // kBufIdle -> kBufReady -> kBufInFlight -> kBufIdle
+    std::atomic<int> ready_buf{-1};    // -1 or buffer index strictly in kBufReady
 
     // Promoter thread synchronization & telemetry
     std::mutex mu;
@@ -740,11 +744,13 @@ struct PleVramCache::Impl {
             }
             if (stop_promoter.load(std::memory_order_acquire)) break;
 
-            // Find an idle staging buffer (neither in-flight on GPU nor already waiting in ready_buf).
+            // Strict 1-pending-batch FIFO invariant: never mutate host `dir` or stage a new batch
+            // while an earlier batch is still waiting in `ready_buf` to be installed on GPU.
+            if (ready_buf.load(std::memory_order_acquire) >= 0) continue;
+
             int free_b = -1;
-            const int cur_ready = ready_buf.load(std::memory_order_acquire);
             for (int b = 0; b < 2; ++b) {
-                if (b != cur_ready && !buf_in_flight[b].load(std::memory_order_acquire)) {
+                if (buf_state[b].load(std::memory_order_acquire) == kBufIdle) {
                     free_b = b;
                     break;
                 }
@@ -753,36 +759,117 @@ struct PleVramCache::Impl {
 
             cands.clear();
             const uint32_t head_snap = h_miss_head ? *(volatile uint32_t*) h_miss_head : miss_tail;
-            const uint32_t delta = head_snap - miss_tail;
-            if (delta > kPleVramMissRingCap) {
-                // Ring wrapped under a massive cold burst; jump to the newest 2048 entries.
+            // Signed delta avoids uint32_t underflow when `miss_tail` runs ahead of lagged `h_miss_head`.
+            const int32_t signed_delta = static_cast<int32_t>(head_snap - miss_tail);
+            if (signed_delta > static_cast<int32_t>(kPleVramMissRingCap)) {
+                // Ring genuinely wrapped forward under a massive cold burst; jump to newest 2048 entries.
                 miss_tail = head_snap - 2048u;
             }
             constexpr uint32_t kDrainMax = 2048u;
             volatile uint32_t* const ring = h_miss_ring;
-            for (uint32_t scanned = 0; scanned < kDrainMax; ++scanned) {
+            uint32_t scanned = 0u;
+            for (; scanned < kDrainMax; ++scanned) {
                 const uint32_t idx = (miss_tail + scanned) & (kPleVramMissRingCap - 1u);
                 const uint32_t r = ring[idx];
-                if (r == kPleVramMissEmpty) {
-                    miss_tail += scanned;
-                    goto drained;
-                }
+                if (r == kPleVramMissEmpty) break;
                 ring[idx] = kPleVramMissEmpty;
                 cands.push_back(r);
             }
-            miss_tail += kDrainMax;
-        drained:
+            miss_tail += scanned;
             if (cands.empty()) continue;
             misses_observed.fetch_add(cands.size(), std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> dlk(dir_mu);
+                if (stop_promoter.load(std::memory_order_acquire)) break;
+                if (ready_buf.load(std::memory_order_acquire) >= 0) continue;
+                free_b = -1;
+                for (int b = 0; b < 2; ++b) {
+                    if (buf_state[b].load(std::memory_order_acquire) == kBufIdle) {
+                        free_b = b;
+                        break;
+                    }
+                }
+                if (free_b < 0) continue;
                 dir.pack_promote_batch(cands.data(), cands.size(), items, kPleVramPromoteMax, false);
                 if (items.empty()) continue;
                 stage_items_to_buf(free_b, items);
-                buf_in_flight[free_b].store(true, std::memory_order_release);
+                buf_state[free_b].store(kBufReady, std::memory_order_release);
                 ready_buf.store(free_b, std::memory_order_release);
             }
         }
+    }
+
+    // Caller MUST hold `dir_mu` and have `OnDevice(device)` active.
+    // On failure, leaves `ready_buf == b` and `buf_state[b] == kBufReady` so host `dir` never desyncs from GPU.
+    bool submit_buf_locked(int b, cudaStream_t cs, bool sync_stream, std::string* err) {
+        const uint32_t k = prom_count[b];
+        if (k == 0u) {
+            ready_buf.store(-1, std::memory_order_release);
+            buf_state[b].store(kBufIdle, std::memory_order_release);
+            return true;
+        }
+        // Preserve strict cross-stream ordering if the other staging buffer is still in flight on another stream.
+        const int other = 1 - b;
+        if (buf_state[other].load(std::memory_order_acquire) == kBufInFlight && ev_prom_done[other] != nullptr) {
+            if (sync_stream) {
+                (void) cudaEventSynchronize(ev_prom_done[other]);
+                int exp = kBufInFlight;
+                (void) buf_state[other].compare_exchange_strong(exp, kBufIdle, std::memory_order_acq_rel);
+            } else {
+                const cudaError_t we = cudaStreamWaitEvent(cs, ev_prom_done[other], 0);
+                if (we != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    if (err) *err = std::string("ple_vram_cache: stream wait failed: ") + cudaGetErrorString(we);
+                    return false;
+                }
+            }
+        }
+        const uint32_t rb_d = dev_desc.rb_dev;
+        const bool copy_ok =
+            cudaMemcpyAsync(d_prom_rows, h_prom_rows[b], (size_t) k * (size_t) rb_d,
+                            cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+            cudaMemcpyAsync(d_prom_set, h_prom_set[b], (size_t) k * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+            cudaMemcpyAsync(d_prom_way, h_prom_way[b], (size_t) k * sizeof(uint8_t),
+                            cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+            cudaMemcpyAsync(d_prom_tag4, h_prom_tag4[b], (size_t) k * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, cs) == cudaSuccess;
+        if (!copy_ok) {
+            const cudaError_t e = cudaGetLastError();
+            if (err) *err = std::string("ple_vram_cache: promote H2D failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        ple_install_promoted(d_prom_rows, d_prom_set, d_prom_way, d_prom_tag4,
+                             d_vram_pool, d_tag4, rb_d, k, (void*) cs);
+        const cudaError_t launch_e = cudaGetLastError();
+        if (launch_e != cudaSuccess) {
+            if (err) *err = std::string("ple_vram_cache: install kernel launch failed: ") + cudaGetErrorString(launch_e);
+            return false;
+        }
+        if (sync_stream) {
+            const cudaError_t se = cudaStreamSynchronize(cs);
+            if (se != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (err) *err = std::string("ple_vram_cache: sync promote stream sync failed: ") + cudaGetErrorString(se);
+                return false;
+            }
+            ready_buf.store(-1, std::memory_order_release);
+            buf_state[b].store(kBufIdle, std::memory_order_release);
+        } else {
+            const cudaError_t re = cudaEventRecord(ev_prom_done[b], cs);
+            if (re != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaStreamSynchronize(cs);
+                ready_buf.store(-1, std::memory_order_release);
+                buf_state[b].store(kBufIdle, std::memory_order_release);
+                promoted_rows.fetch_add(k, std::memory_order_relaxed);
+                return true;
+            }
+            buf_state[b].store(kBufInFlight, std::memory_order_release);
+            ready_buf.store(-1, std::memory_order_release);
+        }
+        promoted_rows.fetch_add(k, std::memory_order_relaxed);
+        return true;
     }
 
     void shutdown_internal(bool from_table_hook) {
@@ -802,15 +889,15 @@ struct PleVramCache::Impl {
             uva_registered;
         if (had_resources) {
             const strata::core::OnDevice on_dev(device);
+            // Anti-Xid teardown guard: drain ALL streams on this device (including Verifier/Prefill
+            // streams on early/error exit) before freeing GPU buffers or calling cudaHostUnregister.
+            (void) cudaDeviceSynchronize();
             for (int b = 0; b < 2; ++b) {
                 if (ev_prom_done[b] != nullptr) {
-                    if (buf_in_flight[b].load(std::memory_order_acquire)) {
-                        (void) cudaEventSynchronize(ev_prom_done[b]);
-                    }
                     (void) cudaEventDestroy(ev_prom_done[b]);
                     ev_prom_done[b] = nullptr;
                 }
-                buf_in_flight[b].store(false, std::memory_order_relaxed);
+                buf_state[b].store(kBufIdle, std::memory_order_relaxed);
                 if (h_prom_rows[b]) { (void) cudaFreeHost(h_prom_rows[b]); h_prom_rows[b] = nullptr; }
                 if (h_prom_set[b])  { (void) cudaFreeHost(h_prom_set[b]);  h_prom_set[b] = nullptr; }
                 if (h_prom_way[b])  { (void) cudaFreeHost(h_prom_way[b]);  h_prom_way[b] = nullptr; }
@@ -840,6 +927,130 @@ struct PleVramCache::Impl {
         dev_desc = {};
         ready_buf.store(-1, std::memory_order_relaxed);
     }
+    bool init_common(const uint8_t* raw_ptr, uint64_t n_rows, PleVramFormat fmt, int dev_idx,
+                     uint32_t log2_s, uint64_t bigram_end, PleTable* table_ptr, bool register_uva,
+                     std::string& err) {
+        const uint32_t rb_host = ple_vram_row_stride_host(fmt);
+        const uint32_t rb_dev = ple_vram_row_stride_dev(fmt);
+        if (raw_ptr == nullptr || n_rows == 0 || log2_s == 0u || !ple_vram_bijective_ok(n_rows, log2_s)) {
+            err = "ple_vram_cache: invalid geometry or non-bijective set count";
+            return false;
+        }
+        if (fmt == PleVramFormat::BF16 && (reinterpret_cast<uintptr_t>(raw_ptr) & 7u) != 0u) {
+            err = "ple_vram_cache: BF16 table base is not 8-byte aligned for uint2 UVA loads";
+            return false;
+        }
+        const uint64_t tbl_bytes = n_rows * (uint64_t) rb_host;
+        const uint64_t n_sets = 1ull << log2_s;
+        const uint64_t p_bytes = (uint64_t) kPleVramWays * n_sets * (uint64_t) rb_dev;
+        const uint64_t t_bytes = n_sets * sizeof(uint32_t);
+
+        const strata::core::OnDevice on_dev(dev_idx);
+        bool did_register = false;
+        if (register_uva) {
+            unsigned int reg_flags = cudaHostRegisterMapped | cudaHostRegisterPortable;
+#ifdef cudaHostRegisterReadOnly
+            cudaError_t reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes,
+                                                 reg_flags | cudaHostRegisterReadOnly);
+            if (reg_e != cudaSuccess) {
+                (void) cudaGetLastError();
+                reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes, reg_flags);
+            }
+#else
+            cudaError_t reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes, reg_flags);
+#endif
+            if (reg_e != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = std::string("ple_vram_cache: cudaHostRegister UVA failed: ") + cudaGetErrorString(reg_e);
+                return false;
+            }
+            did_register = true;
+        }
+
+        device = dev_idx;
+        table = table_ptr;
+        host_raw = raw_ptr;
+        table_bytes = tbl_bytes;
+        uva_registered = did_register;
+        pool_bytes = p_bytes;
+        tag_bytes = t_bytes;
+
+        void* uva_dev_ptr = nullptr;
+        const cudaError_t dp_e = cudaHostGetDevicePointer(&uva_dev_ptr, const_cast<uint8_t*>(raw_ptr), 0);
+        if (dp_e != cudaSuccess || uva_dev_ptr == nullptr) {
+            (void) cudaGetLastError();
+            err = std::string("ple_vram_cache: cudaHostGetDevicePointer failed: ") + cudaGetErrorString(dp_e);
+            shutdown_internal(false);
+            return false;
+        }
+
+        if (!dir.init(log2_s, n_rows, bigram_end)) {
+            err = "ple_vram_cache: host directory initialization failed";
+            shutdown_internal(false);
+            return false;
+        }
+
+        const size_t prom_rows_bytes = (size_t) kPleVramPromoteMax * (size_t) rb_dev;
+        const size_t prom_u32_bytes = (size_t) kPleVramPromoteMax * sizeof(uint32_t);
+        const size_t prom_u8_bytes = (size_t) kPleVramPromoteMax * sizeof(uint8_t);
+        const size_t ring_bytes = (size_t) kPleVramMissRingCap * sizeof(uint32_t);
+
+        bool ok = cudaMalloc((void**) &d_tag4, (size_t) t_bytes) == cudaSuccess &&
+                  cudaMemset(d_tag4, 0xFF, (size_t) t_bytes) == cudaSuccess &&
+                  cudaMalloc((void**) &d_vram_pool, (size_t) p_bytes) == cudaSuccess &&
+                  cudaMalloc((void**) &d_miss_head, sizeof(uint32_t)) == cudaSuccess &&
+                  cudaMemset(d_miss_head, 0, sizeof(uint32_t)) == cudaSuccess &&
+                  cudaMalloc((void**) &d_prom_rows, prom_rows_bytes) == cudaSuccess &&
+                  cudaMalloc((void**) &d_prom_set, prom_u32_bytes) == cudaSuccess &&
+                  cudaMalloc((void**) &d_prom_way, prom_u8_bytes) == cudaSuccess &&
+                  cudaMalloc((void**) &d_prom_tag4, prom_u32_bytes) == cudaSuccess &&
+                  cudaHostAlloc((void**) &h_miss_ring, ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                  cudaHostGetDevicePointer((void**) &m_miss_ring, h_miss_ring, 0) == cudaSuccess &&
+                  cudaHostAlloc((void**) &h_miss_head, sizeof(uint32_t), cudaHostAllocPortable) == cudaSuccess;
+
+        for (int b = 0; ok && b < 2; ++b) {
+            ok = cudaHostAlloc((void**) &h_prom_rows[b], prom_rows_bytes, cudaHostAllocPortable) == cudaSuccess &&
+                 cudaHostAlloc((void**) &h_prom_set[b], prom_u32_bytes, cudaHostAllocPortable) == cudaSuccess &&
+                 cudaHostAlloc((void**) &h_prom_way[b], prom_u8_bytes, cudaHostAllocPortable) == cudaSuccess &&
+                 cudaHostAlloc((void**) &h_prom_tag4[b], prom_u32_bytes, cudaHostAllocPortable) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&ev_prom_done[b], cudaEventDisableTiming) == cudaSuccess;
+            buf_state[b].store(kBufIdle, std::memory_order_relaxed);
+        }
+
+        if (!ok) {
+            err = std::string("ple_vram_cache: CUDA allocation failed: ") + cudaGetErrorString(cudaGetLastError());
+            shutdown_internal(false);
+            return false;
+        }
+
+        std::memset(h_miss_ring, 0xFF, ring_bytes);
+        *h_miss_head = 0u;
+        miss_tail = 0u;
+        step_counter = 0u;
+        ready_buf.store(-1, std::memory_order_relaxed);
+        promoted_rows.store(0, std::memory_order_relaxed);
+        misses_observed.store(0, std::memory_order_relaxed);
+
+        dev_desc.tag4 = d_tag4;
+        dev_desc.vram_pool = d_vram_pool;
+        dev_desc.host_uva_ple = static_cast<const uint8_t*>(uva_dev_ptr);
+        dev_desc.miss_ring = m_miss_ring;
+        dev_desc.miss_head = d_miss_head;
+        dev_desc.set_mask = (uint32_t) (n_sets - 1ull);
+        dev_desc.log2_sets = log2_s;
+        dev_desc.n_rows = n_rows;
+        dev_desc.rb_dev = rb_dev;
+        dev_desc.rb_host = rb_host;
+        dev_desc.fmt = fmt;
+
+        if (table_ptr != nullptr) {
+            table_ptr->set_pre_close_hook(&PleVramCache::Impl::pre_close_trampoline, this);
+        }
+        stop_promoter.store(false, std::memory_order_relaxed);
+        active = true;
+        promoter = std::thread([p = this] { p->promoter_loop(); });
+        return true;
+    }
 };
 
 PleVramCache::PleVramCache() : impl_(new Impl) {}
@@ -865,13 +1076,7 @@ bool PleVramCache::init(PleTable& table, int device, uint64_t budget_mib, const 
         err = "ple_vram_cache: row byte stride mismatch";
         return false;
     }
-    const uint8_t* raw_ptr = table.raw_data_ptr();
-    if (fmt == PleVramFormat::BF16 && (reinterpret_cast<uintptr_t>(raw_ptr) & 7u) != 0u) {
-        err = "ple_vram_cache: BF16 table base is not 8-byte aligned for uint2 UVA loads";
-        return false;
-    }
     const uint64_t n_rows = table.rows();
-    const uint64_t tbl_bytes = table.table_bytes();
     uint32_t log2_s = ple_vram_select_log2_sets(budget_mib, fmt, n_rows);
     if (log2_s == 0u) {
         err = "ple_vram_cache: budget too small for bijective 4-way quotient tagging";
@@ -900,112 +1105,18 @@ bool PleVramCache::init(PleTable& table, int device, uint64_t budget_mib, const 
         (void) cudaGetLastError();
     }
 
-    const uint64_t n_sets = 1ull << log2_s;
-    const uint64_t p_bytes = (uint64_t) kPleVramWays * n_sets * (uint64_t) rb_dev;
-    const uint64_t t_bytes = n_sets * sizeof(uint32_t);
-
     if (table.is_hugetlb_backed()) {
         std::fprintf(stderr, "strata ple_vram_cache: note: PLE table uses MAP_HUGETLB; attempting cudaHostRegister (falls back cleanly if kernel rejects hugetlb pinning)\n");
     }
-    unsigned int reg_flags = cudaHostRegisterMapped | cudaHostRegisterPortable;
-#ifdef cudaHostRegisterReadOnly
-    cudaError_t reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes,
-                                         reg_flags | cudaHostRegisterReadOnly);
-    if (reg_e != cudaSuccess) {
-        (void) cudaGetLastError();
-        reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes, reg_flags);
-    }
-#else
-    cudaError_t reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes, reg_flags);
-#endif
-    if (reg_e != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = std::string("ple_vram_cache: cudaHostRegister UVA failed: ") + cudaGetErrorString(reg_e);
-        return false;
-    }
-
-    impl_->device = device;
-    impl_->table = &table;
-    impl_->host_raw = raw_ptr;
-    impl_->table_bytes = tbl_bytes;
-    impl_->uva_registered = true;
-    impl_->pool_bytes = p_bytes;
-    impl_->tag_bytes = t_bytes;
-
-    void* uva_dev_ptr = nullptr;
-    const cudaError_t dp_e = cudaHostGetDevicePointer(&uva_dev_ptr, const_cast<uint8_t*>(raw_ptr), 0);
-    if (dp_e != cudaSuccess || uva_dev_ptr == nullptr) {
-        (void) cudaGetLastError();
-        err = std::string("ple_vram_cache: cudaHostGetDevicePointer failed: ") + cudaGetErrorString(dp_e);
-        shutdown();
-        return false;
-    }
-
     const uint64_t bigram_end = (PLE_N_HEADS > HEADS_PER_NGRAM) ? consts.offset[HEADS_PER_NGRAM] : (n_rows / 2ull);
-    if (!impl_->dir.init(log2_s, n_rows, bigram_end)) {
-        err = "ple_vram_cache: host directory initialization failed";
-        shutdown();
-        return false;
-    }
+    return impl_->init_common(table.raw_data_ptr(), n_rows, fmt, device, log2_s, bigram_end, &table, true, err);
+}
 
-    const size_t prom_rows_bytes = (size_t) kPleVramPromoteMax * (size_t) rb_dev;
-    const size_t prom_u32_bytes = (size_t) kPleVramPromoteMax * sizeof(uint32_t);
-    const size_t prom_u8_bytes = (size_t) kPleVramPromoteMax * sizeof(uint8_t);
-    const size_t ring_bytes = (size_t) kPleVramMissRingCap * sizeof(uint32_t);
-
-    bool ok = cudaMalloc((void**) &impl_->d_tag4, (size_t) t_bytes) == cudaSuccess &&
-              cudaMemset(impl_->d_tag4, 0xFF, (size_t) t_bytes) == cudaSuccess &&
-              cudaMalloc((void**) &impl_->d_vram_pool, (size_t) p_bytes) == cudaSuccess &&
-              cudaMalloc((void**) &impl_->d_miss_head, sizeof(uint32_t)) == cudaSuccess &&
-              cudaMemset(impl_->d_miss_head, 0, sizeof(uint32_t)) == cudaSuccess &&
-              cudaMalloc((void**) &impl_->d_prom_rows, prom_rows_bytes) == cudaSuccess &&
-              cudaMalloc((void**) &impl_->d_prom_set, prom_u32_bytes) == cudaSuccess &&
-              cudaMalloc((void**) &impl_->d_prom_way, prom_u8_bytes) == cudaSuccess &&
-              cudaMalloc((void**) &impl_->d_prom_tag4, prom_u32_bytes) == cudaSuccess &&
-              cudaHostAlloc((void**) &impl_->h_miss_ring, ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-              cudaHostGetDevicePointer((void**) &impl_->m_miss_ring, impl_->h_miss_ring, 0) == cudaSuccess &&
-              cudaHostAlloc((void**) &impl_->h_miss_head, sizeof(uint32_t), cudaHostAllocPortable) == cudaSuccess;
-
-    for (int b = 0; ok && b < 2; ++b) {
-        ok = cudaHostAlloc((void**) &impl_->h_prom_rows[b], prom_rows_bytes, cudaHostAllocPortable) == cudaSuccess &&
-             cudaHostAlloc((void**) &impl_->h_prom_set[b], prom_u32_bytes, cudaHostAllocPortable) == cudaSuccess &&
-             cudaHostAlloc((void**) &impl_->h_prom_way[b], prom_u8_bytes, cudaHostAllocPortable) == cudaSuccess &&
-             cudaHostAlloc((void**) &impl_->h_prom_tag4[b], prom_u32_bytes, cudaHostAllocPortable) == cudaSuccess &&
-             cudaEventCreateWithFlags(&impl_->ev_prom_done[b], cudaEventDisableTiming) == cudaSuccess;
-        impl_->buf_in_flight[b].store(false, std::memory_order_relaxed);
-    }
-
-    if (!ok) {
-        err = std::string("ple_vram_cache: CUDA allocation failed: ") + cudaGetErrorString(cudaGetLastError());
-        shutdown();
-        return false;
-    }
-
-    std::memset(impl_->h_miss_ring, 0xFF, ring_bytes);
-    *impl_->h_miss_head = 0u;
-    impl_->miss_tail = 0u;
-    impl_->step_counter = 0u;
-    impl_->ready_buf.store(-1, std::memory_order_relaxed);
-    impl_->promoted_rows.store(0, std::memory_order_relaxed);
-    impl_->misses_observed.store(0, std::memory_order_relaxed);
-
-    impl_->dev_desc.tag4 = impl_->d_tag4;
-    impl_->dev_desc.vram_pool = impl_->d_vram_pool;
-    impl_->dev_desc.host_uva_ple = static_cast<const uint8_t*>(uva_dev_ptr);
-    impl_->dev_desc.miss_ring = impl_->m_miss_ring;
-    impl_->dev_desc.miss_head = impl_->d_miss_head;
-    impl_->dev_desc.set_mask = (uint32_t) (n_sets - 1ull);
-    impl_->dev_desc.log2_sets = log2_s;
-    impl_->dev_desc.n_rows = n_rows;
-    impl_->dev_desc.rb_dev = rb_dev;
-    impl_->dev_desc.rb_host = rb_host;
-    impl_->dev_desc.fmt = fmt;
-
-    table.set_pre_close_hook(&PleVramCache::Impl::pre_close_trampoline, impl_);
-    impl_->stop_promoter.store(false, std::memory_order_relaxed);
-    impl_->active = true;
-    impl_->promoter = std::thread([p = impl_] { p->promoter_loop(); });
-    return true;
+bool PleVramCache::init_raw_for_test(const uint8_t* raw_ptr, uint64_t n_rows, PleVramFormat fmt, int device,
+                                     uint32_t log2_sets, uint64_t bigram_end, std::string& err,
+                                     bool register_uva) {
+    shutdown();
+    return impl_->init_common(raw_ptr, n_rows, fmt, device, log2_sets, bigram_end, nullptr, register_uva, err);
 }
 
 void PleVramCache::shutdown() {
@@ -1028,52 +1139,37 @@ void PleVramCache::maybe_install_promoted(void* stream) {
         (void) cudaGetLastError();
         return;
     }
+    const strata::core::OnDevice on_dev(impl_->device);
 
-    // Reap completed H2D staging buffers without ever blocking the decode/prefill thread.
+    // Reap ONLY buffers strictly in kBufInFlight (guaranteed to have a recorded ev_prom_done[b]).
     for (int b = 0; b < 2; ++b) {
-        if (impl_->buf_in_flight[b].load(std::memory_order_acquire) &&
-            impl_->ready_buf.load(std::memory_order_acquire) != b) {
+        if (impl_->buf_state[b].load(std::memory_order_acquire) == Impl::kBufInFlight) {
             const cudaError_t q = cudaEventQuery(impl_->ev_prom_done[b]);
             if (q == cudaSuccess) {
-                impl_->buf_in_flight[b].store(false, std::memory_order_release);
+                int exp = Impl::kBufInFlight;
+                (void) impl_->buf_state[b].compare_exchange_strong(exp, Impl::kBufIdle, std::memory_order_acq_rel);
             } else if (q != cudaErrorNotReady) {
                 (void) cudaGetLastError();
-                impl_->buf_in_flight[b].store(false, std::memory_order_release);
+                int exp = Impl::kBufInFlight;
+                (void) impl_->buf_state[b].compare_exchange_strong(exp, Impl::kBufIdle, std::memory_order_acq_rel);
             }
         }
     }
 
-    const int b = impl_->ready_buf.exchange(-1, std::memory_order_acquire);
-    if (b >= 0) {
-        const uint32_t k = impl_->prom_count[b];
-        if (k > 0u) {
-            const uint32_t rb_d = impl_->dev_desc.rb_dev;
-            const bool copy_ok =
-                cudaMemcpyAsync(impl_->d_prom_rows, impl_->h_prom_rows[b], (size_t) k * (size_t) rb_d,
-                                cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-                cudaMemcpyAsync(impl_->d_prom_set, impl_->h_prom_set[b], (size_t) k * sizeof(uint32_t),
-                                cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-                cudaMemcpyAsync(impl_->d_prom_way, impl_->h_prom_way[b], (size_t) k * sizeof(uint8_t),
-                                cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-                cudaMemcpyAsync(impl_->d_prom_tag4, impl_->h_prom_tag4[b], (size_t) k * sizeof(uint32_t),
-                                cudaMemcpyHostToDevice, cs) == cudaSuccess;
-            if (copy_ok) {
-                ple_install_promoted(impl_->d_prom_rows, impl_->d_prom_set, impl_->d_prom_way,
-                                     impl_->d_prom_tag4, impl_->d_vram_pool, impl_->d_tag4,
-                                     rb_d, k, stream);
-                (void) cudaEventRecord(impl_->ev_prom_done[b], cs);
-                impl_->promoted_rows.fetch_add(k, std::memory_order_relaxed);
-            } else {
-                (void) cudaGetLastError();
-                impl_->buf_in_flight[b].store(false, std::memory_order_release);
+    bool installed = false;
+    if (impl_->ready_buf.load(std::memory_order_acquire) >= 0) {
+        // Non-blocking try_to_lock keeps hot decode/prefill latency at zero if promoter_loop is staging.
+        std::unique_lock<std::mutex> dlk(impl_->dir_mu, std::try_to_lock);
+        if (dlk.owns_lock()) {
+            const int b = impl_->ready_buf.load(std::memory_order_acquire);
+            if (b >= 0 && impl_->buf_state[b].load(std::memory_order_acquire) == Impl::kBufReady) {
+                installed = impl_->submit_buf_locked(b, cs, false, nullptr);
             }
-        } else {
-            impl_->buf_in_flight[b].store(false, std::memory_order_release);
         }
     }
 
     // Periodically mirror GPU miss head (4 B async D2H) and nudge the off-hot-path promoter.
-    if ((++impl_->step_counter & 7u) == 0u || b >= 0) {
+    if ((impl_->step_counter++ & 7u) == 0u || installed) {
         (void) cudaMemcpyAsync(impl_->h_miss_head, impl_->d_miss_head, sizeof(uint32_t),
                                cudaMemcpyDeviceToHost, cs);
         std::unique_lock<std::mutex> lk(impl_->mu, std::try_to_lock);
@@ -1098,43 +1194,32 @@ bool PleVramCache::promote_rows_sync(const uint32_t* row_ids, size_t count, void
     while (pos < count) {
         const size_t chunk = std::min<size_t>(count - pos, kPleVramPromoteMax);
         std::lock_guard<std::mutex> dlk(impl_->dir_mu);
-        int exp = 0;
-        (void) impl_->ready_buf.compare_exchange_strong(exp, -1, std::memory_order_acq_rel);
-        if (impl_->ev_prom_done[0] != nullptr && impl_->buf_in_flight[0].load(std::memory_order_acquire)) {
-            (void) cudaEventSynchronize(impl_->ev_prom_done[0]);
-            impl_->buf_in_flight[0].store(false, std::memory_order_release);
+
+        // Strict FIFO drain: install any pending async batch FIRST before mutating `dir` again.
+        const int pend = impl_->ready_buf.load(std::memory_order_acquire);
+        if (pend >= 0 && !impl_->submit_buf_locked(pend, cs, true, &err)) {
+            return false;
         }
+        for (int b = 0; b < 2; ++b) {
+            if (impl_->buf_state[b].load(std::memory_order_acquire) == Impl::kBufInFlight) {
+                if (impl_->ev_prom_done[b] != nullptr) {
+                    (void) cudaEventSynchronize(impl_->ev_prom_done[b]);
+                }
+                int exp = Impl::kBufInFlight;
+                (void) impl_->buf_state[b].compare_exchange_strong(exp, Impl::kBufIdle, std::memory_order_acq_rel);
+            }
+        }
+
         impl_->dir.pack_promote_batch(row_ids + pos, chunk, items, kPleVramPromoteMax, force_admit);
         pos += chunk;
         if (items.empty()) continue;
-        impl_->buf_in_flight[0].store(true, std::memory_order_release);
+
         impl_->stage_items_to_buf(0, items);
-        const uint32_t k = impl_->prom_count[0];
-        const uint32_t rb_d = impl_->dev_desc.rb_dev;
-        const bool ok =
-            cudaMemcpyAsync(impl_->d_prom_rows, impl_->h_prom_rows[0], (size_t) k * (size_t) rb_d,
-                            cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-            cudaMemcpyAsync(impl_->d_prom_set, impl_->h_prom_set[0], (size_t) k * sizeof(uint32_t),
-                            cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-            cudaMemcpyAsync(impl_->d_prom_way, impl_->h_prom_way[0], (size_t) k * sizeof(uint8_t),
-                            cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-            cudaMemcpyAsync(impl_->d_prom_tag4, impl_->h_prom_tag4[0], (size_t) k * sizeof(uint32_t),
-                            cudaMemcpyHostToDevice, cs) == cudaSuccess;
-        if (!ok) {
-            impl_->buf_in_flight[0].store(false, std::memory_order_release);
-            err = std::string("ple_vram_cache: sync promote H2D failed: ") + cudaGetErrorString(cudaGetLastError());
+        impl_->buf_state[0].store(Impl::kBufReady, std::memory_order_release);
+        impl_->ready_buf.store(0, std::memory_order_release);
+        if (!impl_->submit_buf_locked(0, cs, true, &err)) {
             return false;
         }
-        ple_install_promoted(impl_->d_prom_rows, impl_->d_prom_set, impl_->d_prom_way,
-                             impl_->d_prom_tag4, impl_->d_vram_pool, impl_->d_tag4,
-                             rb_d, k, stream);
-        if (cudaStreamSynchronize(cs) != cudaSuccess) {
-            impl_->buf_in_flight[0].store(false, std::memory_order_release);
-            err = std::string("ple_vram_cache: sync promote stream sync failed: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        impl_->buf_in_flight[0].store(false, std::memory_order_release);
-        impl_->promoted_rows.fetch_add(k, std::memory_order_relaxed);
     }
     return true;
 }

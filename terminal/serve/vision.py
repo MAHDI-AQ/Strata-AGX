@@ -377,13 +377,15 @@ class VisionPool:
         while True:
             with self.cache_lock:
                 recreated = self._ensure_dir()
-                if recreated:
-                    for slot in self._slots:
-                        if slot.worker.alive():
-                            try:
-                                slot.worker.restart()
-                            except (RuntimeError, OSError):
+            if recreated:
+                for slot in self._slots:
+                    if slot.worker.alive():
+                        try:
+                            slot.worker.restart()
+                        except (RuntimeError, OSError):
+                            with self._dispatch_lock:
                                 slot.healthy = False
+            with self.cache_lock:
                 if key in self.cache:
                     self.cache[key] = self.cache.pop(key)
                     return self.cache[key]

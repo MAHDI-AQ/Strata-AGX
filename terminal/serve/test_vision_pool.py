@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
@@ -341,6 +342,31 @@ class TestVisionPoolAntiXidTeardownAndParallelFlag(unittest.TestCase):
         self.assertIn('getattr(self.vision, "parallel_capable", False)', src)
         self.assertIn('with (self._turn(cancel) if (images and not vision_parallel) else contextlib.nullcontext())', src)
         self.assertIsNotNone(svc)
+
+    def test_non_owning_vision_shutdown_preserves_shared_pool_dir(self):
+        """Regression test: if worker #1 fails _start() in a shared VisionPool.dir, Vision.shutdown()
+        MUST NOT delete the shared work_dir out from under live worker #0."""
+        from serve.server import Vision
+
+        shared_dir = Path(tempfile.mkdtemp(prefix="strata-vision-shared-"))
+        marker = shared_dir / "worker0-alive.sve"
+        marker.write_bytes(b"ok")
+        cfg = {"exe": "strata-vision", "mmproj": "mm.gguf", "model": "m.gguf", "gpu": True}
+        try:
+            with mock.patch.object(Vision, "_start", side_effect=RuntimeError("simulated GPU1 start failure")):
+                with self.assertRaises(RuntimeError):
+                    Vision(cfg, lazy=False, work_dir=shared_dir)
+            self.assertTrue(shared_dir.exists(), "non-owning Vision.shutdown() wiped shared pool dir!")
+            self.assertTrue(marker.exists(), "shared pool dir contents vanished!")
+
+            # Meanwhile an owning Vision (work_dir=None) MUST still delete its own temp dir on shutdown().
+            v_owned = Vision(cfg, lazy=True)
+            owned_dir = v_owned.dir
+            self.assertTrue(owned_dir.exists())
+            v_owned.shutdown()
+            self.assertFalse(owned_dir.exists())
+        finally:
+            shutil.rmtree(shared_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

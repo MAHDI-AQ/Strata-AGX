@@ -17,12 +17,15 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -340,6 +343,142 @@ void run_format_suite(PleVramFormat fmt, const char* tag_name) {
     cudaFree(d_tag4);
     cudaFreeHost(h_table);
 }
+
+// End-to-end PleVramCache stress test exercising the live background promoter_loop(),
+// double-buffered strict FIFO staging, maybe_install_promoted(), interleaved promote_rows_sync(),
+// stale h_miss_head (signed forward-wrap guard), CUDA graph replay, and Anti-Xid shutdown().
+void run_e2e_async_cache_stress(PleVramFormat fmt, const char* tag_name) {
+    constexpr uint32_t kLog2Sets = 9;    // 512 sets x 4 ways = 2048 resident rows
+    constexpr uint64_t kNRows = 65536;   // quotient tags in [0, 127] < 0xFF
+    constexpr uint64_t kBigramEnd = 32768;
+    constexpr size_t kBatch = 512;
+    const uint32_t rb_h = ple_vram_row_stride_host(fmt);
+    const size_t table_bytes = static_cast<size_t>(kNRows) * rb_h;
+
+    std::vector<uint8_t> raw_backing(table_bytes + 4096u, 0u);
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(raw_backing.data());
+    const uintptr_t aligned_addr = (base_addr + 4095u) & ~static_cast<uintptr_t>(4095u);
+    uint8_t* raw_ptr = reinterpret_cast<uint8_t*>(aligned_addr);
+    fill_synthetic_table(fmt, raw_ptr, kNRows);
+
+    int cur_dev = 0;
+    (void) cudaGetDevice(&cur_dev);
+    PleVramCache cache;
+    std::string err;
+    check_cond(cache.init_raw_for_test(raw_ptr, kNRows, fmt, cur_dev, kLog2Sets, kBigramEnd, err, true),
+               "PleVramCache::init_raw_for_test succeeded");
+    if (!cache.active()) {
+        std::fprintf(stderr, "FAIL: init_raw_for_test err=%s\n", err.c_str());
+        return;
+    }
+
+    cudaStream_t stream = nullptr;
+    check_cond(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess, "e2e stream create");
+
+    uint32_t* h_ids = nullptr;
+    uint32_t* m_ids = nullptr;
+    float* d_out = nullptr;
+    check_cond(cudaHostAlloc(reinterpret_cast<void**>(&h_ids), kBatch * sizeof(uint32_t),
+                             cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess, "e2e alloc h_ids");
+    check_cond(cudaHostGetDevicePointer(reinterpret_cast<void**>(&m_ids), h_ids, 0) == cudaSuccess, "e2e get m_ids");
+    check_cond(cudaMalloc(reinterpret_cast<void**>(&d_out), kBatch * PLE_HEAD_DIM * sizeof(float)) == cudaSuccess, "e2e alloc d_out");
+
+    // Capture a reusable CUDA graph against cache.dev() fixed pointers.
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    check_cond(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "e2e begin capture");
+    ple_gather_hybrid_vram_uva(m_ids, static_cast<int64_t>(kBatch), cache.dev(), d_out, stream);
+    check_cond(cudaStreamEndCapture(stream, &graph) == cudaSuccess, "e2e end capture");
+    check_cond(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess, "e2e instantiate graph");
+
+    std::vector<float> want(kBatch * PLE_HEAD_DIM);
+    std::vector<float> got(kBatch * PLE_HEAD_DIM);
+
+    // 24-step stress loop mixing colliding sets, multi-wakeup waits while ready_buf is pending,
+    // stale h_miss_head lag, maybe_install_promoted(), and interleaved promote_rows_sync().
+    for (uint32_t step = 0; step < 24u; ++step) {
+        for (size_t i = 0; i < 64u; ++i) {
+            // 8 colliding bigram rows per set across sets 0..7 -> forces 4-way collisions & evictions.
+            const uint32_t set = static_cast<uint32_t>(i & 7u);
+            const uint32_t tag = static_cast<uint32_t>(((i >> 3) + step) & 31u);
+            h_ids[i] = (tag << kLog2Sets) | set;
+        }
+        for (size_t i = 64u; i < kBatch - 3u; ++i) {
+            h_ids[i] = static_cast<uint32_t>((step * 193u + i * 7u) % kNRows);
+        }
+        h_ids[kBatch - 3u] = static_cast<uint32_t>(kNRows);
+        h_ids[kBatch - 2u] = static_cast<uint32_t>(kNRows + 5u);
+        h_ids[kBatch - 1u] = 0xFFFFFFFEu;
+
+        for (size_t i = 0; i < kBatch; ++i) {
+            decode_ref_row(fmt, raw_ptr, kNRows, h_ids[i], want.data() + i * PLE_HEAD_DIM);
+        }
+
+        // Force multiple promoter_loop() wakeups while ready_buf is pending and h_miss_head lags.
+        if (step % 3u == 0u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        }
+
+        // Interleave promote_rows_sync() directly over a pending async ready_buf (FIFO drain check).
+        if (step > 0u && step % 4u == 0u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::vector<uint32_t> sync_rows;
+            sync_rows.reserve(32u);
+            for (uint32_t j = 0; j < 32u; ++j) {
+                sync_rows.push_back(((step + 40u) << kLog2Sets) | (j & 7u));
+            }
+            std::string sync_err;
+            check_cond(cache.promote_rows_sync(sync_rows.data(), sync_rows.size(), stream, sync_err, true),
+                       "e2e interleaved promote_rows_sync");
+        }
+
+        cache.maybe_install_promoted(stream);
+        check_cond(cudaMemsetAsync(d_out, 0xFF, kBatch * PLE_HEAD_DIM * sizeof(float), stream) == cudaSuccess, "e2e poison d_out");
+        check_cond(cudaGraphLaunch(exec, stream) == cudaSuccess, "e2e graph launch");
+        check_cond(cudaStreamSynchronize(stream) == cudaSuccess, "e2e stream sync");
+        check_cond(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "e2e D2H");
+        compare_bitwise(fmt, got, want, tag_name);
+    }
+
+    // Drain any final async promotions and confirm promoter did not wedge (misses & promotions > 0).
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    cache.maybe_install_promoted(stream);
+    check_cond(cudaStreamSynchronize(stream) == cudaSuccess, "e2e final drain sync");
+    check_cond(cache.total_misses_observed() > 0ull, "e2e promoter observed misses");
+    check_cond(cache.promoted_rows() > 0ull, "e2e promoter installed rows (not wedged)");
+
+    // Synchronously promote 16 distinct-set rows and verify 0-ULP + 0 new misses on replay.
+    std::vector<uint32_t> hot16(16u);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        hot16[i] = (11u << kLog2Sets) | (200u + i);
+    }
+    check_cond(cache.promote_rows_sync(hot16.data(), hot16.size(), stream, err, true), "e2e hot16 sync promote");
+    uint32_t miss_before = 0;
+    check_cond(cudaMemcpy(&miss_before, cache.dev().miss_head, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess, "e2e miss_before");
+    std::memcpy(h_ids, hot16.data(), hot16.size() * sizeof(uint32_t));
+    for (size_t i = 0; i < hot16.size(); ++i) {
+        decode_ref_row(fmt, raw_ptr, kNRows, hot16[i], want.data() + i * PLE_HEAD_DIM);
+    }
+    ple_gather_hybrid_vram_uva(m_ids, static_cast<int64_t>(hot16.size()), cache.dev(), d_out, stream);
+    check_cond(cudaStreamSynchronize(stream) == cudaSuccess, "e2e hot16 sync");
+    check_cond(cudaMemcpy(got.data(), d_out, hot16.size() * PLE_HEAD_DIM * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "e2e hot16 D2H");
+    std::vector<float> got16(got.begin(), got.begin() + hot16.size() * PLE_HEAD_DIM);
+    std::vector<float> want16(want.begin(), want.begin() + hot16.size() * PLE_HEAD_DIM);
+    compare_bitwise(fmt, got16, want16, tag_name);
+    uint32_t miss_after = 0;
+    check_cond(cudaMemcpy(&miss_after, cache.dev().miss_head, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess, "e2e miss_after");
+    check_cond(miss_after == miss_before, "e2e hot16 hits logged 0 misses");
+
+    // Clean teardown including cudaDeviceSynchronize() + cudaHostUnregister().
+    cache.shutdown();
+    check_cond(!cache.active(), "e2e cache inactive after shutdown");
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+    cudaFree(d_out);
+    cudaFreeHost(h_ids);
+}
 #endif
 
 }  // namespace
@@ -364,6 +503,8 @@ int main() {
 
     run_format_suite(strata::kernels::PleVramFormat::BF16, "BF16 hybrid VRAM+UVA 0-ULP parity");
     run_format_suite(strata::kernels::PleVramFormat::Q8_0, "Q8_0 hybrid VRAM+UVA 0-ULP parity");
+    run_e2e_async_cache_stress(strata::kernels::PleVramFormat::BF16, "BF16 e2e PleVramCache async stress");
+    run_e2e_async_cache_stress(strata::kernels::PleVramFormat::Q8_0, "Q8_0 e2e PleVramCache async stress");
 
     std::printf("ple_vram_cache_parity: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;
