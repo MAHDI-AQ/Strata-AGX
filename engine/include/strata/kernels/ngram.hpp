@@ -275,6 +275,14 @@ public:
     /// Diagnostics for the persistent gather worker pool (`STRATA_PLE_GATHER_POOL=1`).
     unsigned gather_pool_workers() const;
     uint64_t gather_pool_dispatches() const;
+    /// Read-only raw table accessors for Stage-0 Hot VRAM + UVA hybrid PLE cache (zero CUDA header dependency here).
+    const uint8_t* raw_data_ptr() const;
+    PleFormat format_id() const;
+    uint32_t raw_row_bytes() const;
+    bool is_hugetlb_backed() const;
+    /// Anti-Xid teardown hook invoked inside `close()` strictly BEFORE `munlock`/`munmap`/`delete file`
+    /// so any `cudaHostRegister` UVA mapping is unregistered before host pages are freed.
+    void set_pre_close_hook(void (*fn)(void*), void* ctx);
 #endif
 
 private:

@@ -1089,6 +1089,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(gdn_pingpong_parity PROPERTIES
         ENVIRONMENT "STRATA_QWEN4_GDN_PINGPONG=1;STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1;STRATA_THREAD_LOCAL_CUDA_DEV=1;STRATA_VERIFY_TLS_DEV=1"
         SKIP_RETURN_CODE 77 TIMEOUT 180)
+      if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/ple_vram_cache_parity.cu")
+        add_executable(ple_vram_cache_parity tests/cuda/ple_vram_cache_parity.cu)
+        target_include_directories(ple_vram_cache_parity PRIVATE ${_strata_gpu_include_directories})
+        target_link_libraries(ple_vram_cache_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target} Threads::Threads)
+        add_test(NAME ple_vram_cache_parity COMMAND ple_vram_cache_parity)
+        set_tests_properties(ple_vram_cache_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+      endif()
     endif()
     if(STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/xid31_gdn_ckpt_madv_test.cu")
       add_executable(xid31_gdn_ckpt_madv_test tests/cuda/xid31_gdn_ckpt_madv_test.cu)

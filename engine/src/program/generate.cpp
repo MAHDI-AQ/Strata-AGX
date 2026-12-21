@@ -89,6 +89,9 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/pinned_pool.hpp"
 #include "strata/core/prewarm_vram_guard.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#include "strata/core/partial_p2p.hpp"
+#endif
 #endif
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
@@ -7763,6 +7766,36 @@ int main(int argc, char** argv) {
         return true;
     };
     strata::kernels::PleTable ple_table;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    // Declared AFTER ple_table so reverse-order teardown destroys ple_vram_cache (joining promoter +
+    // cudaHostUnregister) strictly BEFORE ple_table unmaps host RAM (paired with set_pre_close_hook).
+    std::unique_ptr<strata::kernels::PleVramCache> ple_vram_cache;
+    bool ple_vram_cache_tried = false;
+    auto init_ple_vram_cache_once = [&]() {
+        if (ple_vram_cache_tried) return;
+        ple_vram_cache_tried = true;
+        const uint64_t budget_mib = strata::core::ple_vram_cache_mib();
+        if (budget_mib == 0 || !ple_table.is_open() || ss.ple.table == nullptr) return;
+        auto cache = std::make_unique<strata::kernels::PleVramCache>();
+        std::string cache_err;
+        if (cache->init(ple_table, primary_device, budget_mib, ss.ple.consts, cache_err)) {
+            ple_vram_cache = std::move(cache);
+            ss.ple.vram_cache = ple_vram_cache.get();
+            std::fprintf(stderr,
+                         "strata generate: STRATA_PLE_VRAM_CACHE_MIB=%llu active on CUDA%d (%s): "
+                         "2^%u sets (%llu cached rows, %.1f MiB pool + %.1f MiB L2 tag4, zero-retry UVA miss path)\n",
+                         (unsigned long long) budget_mib, primary_device,
+                         ple_vram_cache->format() == strata::kernels::PleVramFormat::BF16 ? "BF16" : "Q8_0",
+                         ple_vram_cache->log2_sets(),
+                         (unsigned long long) ple_vram_cache->cached_capacity_rows(),
+                         (double) ple_vram_cache->pool_bytes() / 1048576.0,
+                         (double) ple_vram_cache->tag_bytes() / 1048576.0);
+        } else {
+            std::fprintf(stderr, "strata generate: STRATA_PLE_VRAM_CACHE_MIB=%llu disabled (%s); using host PLE path\n",
+                         (unsigned long long) budget_mib, cache_err.c_str());
+        }
+    };
+#endif
     bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
@@ -9738,10 +9771,18 @@ int main(int argc, char** argv) {
         const char* e = std::getenv("STRATA_PIPED_LOOKUP");
         return o.suffix_draft > 0 && e != nullptr && e[0] != '\0' && e[0] != '0';
     }();
+#ifdef STRATA_Q4_OPT
+    const bool piped_mtp_wide = strata::core::piped_mtp_wide_enabled() &&
+                                (strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT);
+    const int piped_win_lim = piped_mtp_wide ? (int) strata::kernels::kVerifyMaxT
+                                             : (int) strata::kernels::kVerifyNarrowT;
+#else
+    const int piped_win_lim = (int) strata::kernels::kVerifyNarrowT;
+#endif
     auto pm_slot_rows = [&]() -> int {
         const int gs = o.batch_groups > 1 && o.batch > 0 ? std::max(1, o.batch / o.batch_groups) : std::max(1, o.batch);
         int rows = 1 + pm_drafts;
-        if (pm_lookup) rows = std::max(rows, std::min<int>(o.spec, (int) strata::kernels::kVerifyNarrowT / gs));
+        if (pm_lookup) rows = std::max(rows, std::min<int>(o.spec, piped_win_lim / gs));
         return rows;
     };
 
@@ -9841,7 +9882,7 @@ int main(int argc, char** argv) {
                                  : (int) strata::kernels::kVerifyNarrowT;   // 0.1.75.1
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
-            ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
+            ? std::min<int>(piped_win_lim, pm_group_rows()) : 0;
         int rows = std::max(plain, group_rows);
 #ifdef STRATA_Q4_OPT
         if ((q4_piped_ragged_suffix || q4_piped_adaptive) && piped_mtp && o.batch_groups > 1 && o.batch > 0) {
@@ -16437,6 +16478,9 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            init_ple_vram_cache_once();
+#endif
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -16776,13 +16820,30 @@ int main(int argc, char** argv) {
                 const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
                 const int dev_to = split_same ? dev_from : stages[si]->dev;
                 bool p2p_allocated = false;
-                // STRATA_P2P_HANDOFF=1 (opt-in; #6023 did it whenever two cards can reach each other): the hand-off buffer sits in
-                // the next stage's VRAM and the stage before writes it over P2P; unset, it is pinned host memory as before
+                // STRATA_P2P_HANDOFF=1 / STRATA_PARTIAL_P2P=1 (opt-in): enable per-pair direct P2P only on
+                // peer-capable hops (e.g. direct CPU-root PCIe hops), cleanly falling back to pinned host RAM
+                // on non-peer hops (e.g. chipset-routed GPU0) instead of all-or-nothing fallback.
                 static const bool p2p_handoff = [] {
                     const char* v = std::getenv("STRATA_P2P_HANDOFF");
-                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                    if (v != nullptr && v[0] != '\0' && v[0] != '0') return true;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    return strata::core::partial_p2p_enabled();
+#else
+                    return false;
+#endif
                 }();
                 if (p2p_handoff && !split_same && dev_from != dev_to) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (strata::core::partial_p2p_try_enable(dev_from, dev_to, "decode")) {
+                        const strata::core::OnDevice on_dst(dev_to);
+                        if (cudaMalloc((void**) &h, hb) == cudaSuccess && cudaMemset(h, 0, hb) == cudaSuccess) {
+                            p2p_allocated = true;
+                        } else {
+                            (void) cudaGetLastError();
+                            if (h != nullptr) { cudaFree(h); h = nullptr; }
+                        }
+                    }
+#else
                     int can01 = 0, can10 = 0;
                     if (cudaDeviceCanAccessPeer(&can01, dev_from, dev_to) == cudaSuccess &&
                         cudaDeviceCanAccessPeer(&can10, dev_to, dev_from) == cudaSuccess && can01 && can10) {
@@ -16807,6 +16868,7 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+#endif
                 }
                 if (!p2p_allocated) {
                     float* hh = nullptr;
@@ -40815,6 +40877,9 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        init_ple_vram_cache_once();
+#endif
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -41222,6 +41287,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        init_ple_vram_cache_once();
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;

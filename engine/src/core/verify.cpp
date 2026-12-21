@@ -1209,6 +1209,9 @@ Verifier::~Verifier() {
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (h_ple_rows_) cudaFreeHost(h_ple_rows_);
+#endif
 }
 
 void Verifier::set_peer(PeerExperts* peer, int parity) {
@@ -1583,6 +1586,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
         ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
         if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
+    }
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (ok && ss.ple.vram_cache != nullptr && ss.ple.vram_cache->active()) {
+        const size_t pr_bytes = (size_t) T * (size_t) strata::kernels::PLE_N_HEADS * sizeof(uint32_t);
+        ok = mapped(pr_bytes, (void**) &h_ple_rows_, (void**) &m_ple_rows_);
+        if (ok && h_ple_rows_ != nullptr) std::memset(h_ple_rows_, 0, pr_bytes);
     }
 #endif
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
@@ -2564,8 +2574,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (l == 1 && ple_on) {
 #endif
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
-                copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (ple_vram_cache_on()) {
+                    strata::kernels::ple_gather_hybrid_vram_uva(
+                        m_ple_rows_, (int64_t) T * (int64_t) PLE_N_HEADS, ss.ple.vram_cache->dev(), ple_, cs);
+                } else
+#endif
+                {
+                    if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                    copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+                }
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             static const bool ple_batch_env = [] {
@@ -7175,6 +7193,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool do_ple = ss.ple.ready() && ple_stage();
 #endif
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    const bool ple_vram_hit = do_ple && ple_vram_cache_on();
+#else
+    const bool ple_vram_hit = false;
+#endif
+    const bool do_ple_cpu = do_ple && !ple_vram_hit;
     if (do_ple) {
         if (has_active_tree()) {
             const int32_t* tpar = active_tree16_ ? active_tree16_->parent : active_tree_->parent;
@@ -7190,7 +7214,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     prev[1] = tokens[p1];
                 }
                 ngram_rows(&tokens[u], prev, 1, ss.ple.consts, ple_rows + u * PLE_N_HEADS);
-                ss.ple.table->prefetch_rows(ple_rows + u * PLE_N_HEADS);
+                if (!ple_vram_hit) ss.ple.table->prefetch_rows(ple_rows + u * PLE_N_HEADS);
             }
         } else {
             int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -7198,9 +7222,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
-                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+                if (!ple_vram_hit) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
         }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (ple_vram_hit) {
+            std::memcpy(h_ple_rows_, ple_rows, (size_t) T * (size_t) PLE_N_HEADS * sizeof(uint32_t));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+        }
+#endif
     }
 #if defined(STRATA_VERIFY_HGL)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
@@ -7211,7 +7242,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ? (ar_off_ ? launched_tree_nr_[sel_long_][T] : launched_tree_[sel_long_][T])
         : (use_no_head_graph() ? launched_no_head_[sel_long_][T] : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]));
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
-        if (do_ple) {
+        if (do_ple_cpu) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7220,7 +7251,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         *(volatile uint32_t*) h_flag_ = 1;
         flag_raised = true;
-    } else if (!pre && peer_autonomous_ && do_ple) {
+    } else if (!pre && peer_autonomous_ && do_ple_cpu) {
         const Clock::time_point tp = Clock::now();
         if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7243,6 +7274,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (ple_vram_hit) ss.ple.vram_cache->maybe_install_promoted(cs_);
+#endif
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
@@ -7368,7 +7402,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (ar_on() && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
-        } else if (do_ple) {
+        } else if (do_ple_cpu) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
                 (void) release_gpu_waits(5000);
@@ -7472,7 +7506,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             !adapt_gate_wait((int32_t) l, err)) return false;
         cur_layer_ = want - 1;
         set_plan_slot(grp);
-        sink_.want_flag = (k == 0 && do_ple) ? 0u : want;
+        sink_.want_flag = (k == 0 && do_ple_cpu) ? 0u : want;
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
@@ -7508,7 +7542,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run
         // Layer 0's VRAM experts, and before raising *flag = 1), the NVMe PLE reads overlap with both
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
-        if (k == 0 && do_ple) {
+        if (k == 0 && do_ple_cpu) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -9979,9 +10013,12 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
         return false;
     }
 #ifdef STRATA_Q4_OPT
-    // stage_batch() already gathered h_ple_ synchronously; publish *h_flag_ = 1 before launch so an
-    // all-resident Stage-0 graph never stalls at layer 1 waiting for a later batch_poll()/batch_serve().
+    // stage_batch() already gathered h_ple_ synchronously (or published h_ple_rows_ for Hot VRAM PLE);
+    // publish *h_flag_ = 1 before launch so an all-resident Stage-0 graph never stalls at layer 1.
     publish_ar_ple_flag_if_ready();
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (ple_stage() && ple_vram_cache_on()) ss_->ple.vram_cache->maybe_install_promoted(cs_);
+#endif
     cudaError_t le = cudaSuccess;
     if (q4_graph_collapse_enabled()) {
         if (will_collapse_piggyback) {
@@ -11013,6 +11050,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             }
         }
         static const bool overlap = env_on("STRATA_BATCH_PLE_OVERLAP");
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (ple_vram_cache_on()) {
+            std::memcpy(h_ple_rows_, ple_rows, (size_t) cap_S * (size_t) PLE_N_HEADS * sizeof(uint32_t));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+        } else
+#endif
         if (overlap && allow_ple_overlap && ar_on() && lb_ == 0 && le_ >= g.n_layers && next_ == nullptr &&
             (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) cap_S * PLE_N_HEADS);
@@ -11223,6 +11267,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         err = "verify: run_slot_rows without captured window graph";
         return false;
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (ple_stage() && ple_vram_cache_on()) ss_->ple.vram_cache->maybe_install_promoted(cs_);
+#endif
     const cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     #ifdef _WIN32
@@ -12132,6 +12179,9 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
     }
 #ifdef STRATA_Q4_OPT
     publish_ar_ple_flag_if_ready();
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (ple_stage() && ple_vram_cache_on()) ss_->ple.vram_cache->maybe_install_promoted(cs_);
+#endif
 #endif
     cudaError_t le = cudaGraphLaunch(exec_graph, cs_);
     if (le == cudaSuccess && commit_graph != nullptr) {   // (else the window has kept its rows itself)
@@ -12494,12 +12544,25 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
     fl_ple_ = ss.ple.ready() && ple_stage();
     if (fl_ple_) {
         int32_t prev[2] = {ple_prev[0], ple_prev[1]};
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        const bool vram_hit = ple_vram_cache_on();
+#else
+        const bool vram_hit = false;
+#endif
         for (int t = 0; t < T; ++t) {
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, pl_ple_rows_.data() + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
+            if (!vram_hit) ss.ple.table->prefetch_rows(pl_ple_rows_.data() + t * PLE_N_HEADS);
         }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (vram_hit) {
+            std::memcpy(h_ple_rows_, pl_ple_rows_.data(), (size_t) T * (size_t) PLE_N_HEADS * sizeof(uint32_t));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+            fl_ple_ = false;
+        }
+#endif
     }
     pl_prev_[0] = ple_prev[0];
     pl_prev_[1] = ple_prev[1];
@@ -12564,6 +12627,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (ple_stage() && ple_vram_cache_on()) ss.ple.vram_cache->maybe_install_promoted(cs_);
+#endif
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }

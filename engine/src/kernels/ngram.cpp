@@ -711,6 +711,8 @@ struct PleTable::Impl {
     uint64_t anon_huge_bytes = 0;
     const char* ram_backing = "none";
 #endif
+    void (*pre_close_fn)(void*) = nullptr;
+    void* pre_close_ctx = nullptr;
 #endif
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
@@ -1072,6 +1074,13 @@ void PleTable::close() {
     impl_->batch_out_raw = nullptr;
 #endif
 #ifdef STRATA_Q4_OPT
+    if (impl_->pre_close_fn != nullptr) {
+        void (*fn)(void*) = impl_->pre_close_fn;
+        void* ctx = impl_->pre_close_ctx;
+        impl_->pre_close_fn = nullptr;
+        impl_->pre_close_ctx = nullptr;
+        fn(ctx);
+    }
     if (impl_->gather_pool) {
         impl_->gather_pool->shutdown();
         impl_->gather_pool.reset();
@@ -1157,6 +1166,27 @@ size_t PleTable::anon_mapping_len() const {
 }
 unsigned PleTable::gather_pool_workers() const {
     return impl_->gather_pool ? impl_->gather_pool->worker_count() : 0u;
+}
+const uint8_t* PleTable::raw_data_ptr() const {
+    return impl_->data;
+}
+PleFormat PleTable::format_id() const {
+    return impl_->fmt != nullptr ? impl_->fmt->id : PleFormat::IQ4_NL;
+}
+uint32_t PleTable::raw_row_bytes() const {
+    return impl_->rb;
+}
+bool PleTable::is_hugetlb_backed() const {
+#if !defined(_WIN32)
+    return impl_->anon_buf != nullptr && impl_->anon_is_hugetlb;
+#else
+    return false;
+#endif
+}
+void PleTable::set_pre_close_hook(void (*fn)(void*), void* ctx) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    impl_->pre_close_fn = fn;
+    impl_->pre_close_ctx = ctx;
 }
 uint64_t PleTable::gather_pool_dispatches() const {
     return impl_->gather_pool ? impl_->gather_pool->dispatches() : 0ull;

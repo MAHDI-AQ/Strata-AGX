@@ -848,6 +848,13 @@ if(STRATA_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_features(runtime_hardening_invariants_test PRIVATE cxx_std_20)
   add_test(NAME runtime_hardening_invariants_test COMMAND runtime_hardening_invariants_test)
+  # Hot VRAM PLE cache bijective 4-way quotient-tag math, CLOCK/Bloom admission, 0-ULP parity,
+  # and per-pair partial P2P matrix invariants (CPU-only, no GPU).
+  add_executable(ple_vram_cache_cpu_test tests/core/ple_vram_cache_cpu_test.cpp)
+  target_include_directories(ple_vram_cache_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(ple_vram_cache_cpu_test PRIVATE cxx_std_20)
+  target_link_libraries(ple_vram_cache_cpu_test PRIVATE Threads::Threads)
+  add_test(NAME ple_vram_cache_cpu_test COMMAND ple_vram_cache_cpu_test)
 endif()
 endmacro()
 

@@ -569,6 +569,7 @@ from serve.structured import StructuredOutputError, prepare_format, validated_js
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+from serve import vision as vision_pool_api  # noqa: E402
 from serve.nvme_reaper import (  # noqa: E402
     DailyTbwBudget,
     NvmeReaper,
@@ -9004,9 +9005,11 @@ class Vision:
                 pass
         return Path(tempfile.mkdtemp(prefix="strata-vision-"))
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False,
+                 work_dir: Path | None = None):
         args = self.reader_args(cfg)
-        self.dir = self.work_dir()
+        self._owns_dir = work_dir is None
+        self.dir = work_dir if work_dir is not None else self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
         # fall back on when it does not start; _start switches to it by itself
@@ -9420,6 +9423,39 @@ class Vision:
                 raise ClientGone()
             out.append(self.encode(src, keep=[p for p, _ in out]))
         return out
+
+    def encode_bytes_to(self, data: bytes, img_name: str, out_name: str) -> int:
+        """Encode already-normalized image bytes under this worker's lock into `self.dir / out_name`."""
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()
+            if self.proc is None or self.proc.stdin is None:
+                raise ValueError("the picture reader is not running")
+            img, out = self.dir / img_name, self.dir / out_name
+            img.write_bytes(data)
+            try:
+                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                self.proc.stdin.flush()
+                try:
+                    line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                    if line.startswith("ERR cannot read the image"):
+                        converted = self.normalize(data, force=True)
+                        if converted != data:
+                            img.write_bytes(converted)
+                            self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
+                            self.proc.stdin.flush()
+                            line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
+                    self.stopped = True                   # alive() is False, so the next request starts it again
+                    raise ValueError(str(e)) from None
+            finally:                                                   # #352: also when the encoder's pipe is gone
+                img.unlink(missing_ok=True)
+            if not line.startswith("OK"):
+                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                     "the vision encoder stopped"))
+            tokens = int(line.split()[1])
+            self.warn_if_over_limit(tokens)
+            return tokens
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
@@ -12251,7 +12287,14 @@ class Service:
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
-        with (self._turn(cancel) if images else contextlib.nullcontext()), \
+        vision_parallel = (
+            bool(images)
+            and os.environ.get("STRATA_VISION_PARALLEL_ENCODE") == "1"
+            and getattr(self.vision, "parallel_capable", False)
+            and not getattr(self.vision, "elastic", False)
+            and int(getattr(self.engine, "batch", 0) or getattr(self.engine, "parallel", 0) or 0) > 1
+        )
+        with (self._turn(cancel) if (images and not vision_parallel) else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
                 if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
@@ -17671,12 +17714,19 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
         return default
 
     visible_raw = _vis_env("CUDA_VISIBLE_DEVICES")
+    gpu_devs = vision_pool_api.parse_vision_gpu_devs(_vis_env("STRATA_VISION_GPU_DEVS"), visible_raw=visible_raw)
     gpu_dev = _resolve_vision_gpu_dev(_vis_env("STRATA_VISION_GPU_DEV"), visible_raw=visible_raw)
     n_gpus = None
     if _vis_env("STRATA_VISION_LAZY") != "1":
         if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("gpu") is True:
             nv_off = dict(cfg["vision"])
-            if gpu_dev is not None:
+            if len(gpu_devs) >= 2:
+                nv_off["cuda_devices"] = gpu_devs
+                cfg["vision"] = nv_off
+            elif len(gpu_devs) == 1:
+                nv_off["cuda_device"] = gpu_devs[0]
+                cfg["vision"] = nv_off
+            elif gpu_dev is not None:
                 n_gpus = _detect_visible_gpu_count(cfg, visible_raw)
                 if n_gpus is not None and n_gpus > 0 and gpu_dev >= n_gpus:
                     gpu_dev = 0
@@ -17694,7 +17744,11 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
     nv = {**v, "elastic": True, "elastic_idle_s": idle}
     if nv.get("gpu") is True:
         n_gpus = _detect_visible_gpu_count(cfg, visible_raw)
-        if gpu_dev is not None:
+        if len(gpu_devs) >= 2:
+            nv["cuda_devices"] = gpu_devs
+        elif len(gpu_devs) == 1:
+            nv["cuda_device"] = gpu_devs[0]
+        elif gpu_dev is not None:
             if n_gpus is not None and n_gpus > 0 and gpu_dev >= n_gpus:
                 gpu_dev = 0
             nv["cuda_device"] = gpu_dev
@@ -18272,8 +18326,23 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:
-                vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                                env=vision_env(cfg, env), lazy=lazy)
+                pool_devs = vcfg.get("cuda_devices")
+                if (isinstance(pool_devs, list) and len(pool_devs) >= 2 and vcfg.get("gpu") is True):
+                    vision = vision_pool_api.VisionPool(
+                        vcfg,
+                        [int(d) for d in pool_devs],
+                        worker_factory=Vision,
+                        base_env=env,
+                        log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
+                        lazy=lazy,
+                        backend=cfg.get("backend"),
+                        cancel_exc_cls=ClientGone,
+                    )
+                    print(f"[strata] vision pool: {len(vision.workers)} GPU worker(s) on devices "
+                          f"{[s.device for s in vision._slots]}", flush=True)
+                else:
+                    vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
+                                    env=vision_env(cfg, env), lazy=lazy)
             except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
                 cfg = text_only_after_reader_failure(cfg, e)
                 vision = None

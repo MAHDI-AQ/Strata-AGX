@@ -860,6 +860,61 @@ inline bool shared_kv_prefix_epoch_enabled() {
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
+
+/// Opt-in (STRATA_PLE_VRAM_CACHE_MIB=N, default 0): Stage-0 O(1) bijective 4-way quotient-tag
+/// hot VRAM PLE cache pool budget in MiB (e.g. 2048, 4096, 8192 for BF16; 2304, 4608 for Q8_0).
+/// 0 keeps the exact baseline host PLE gather path.
+inline uint64_t ple_vram_cache_mib() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return 0;
+#else
+    if (!q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_PLE_VRAM_CACHE_MIB");
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed <= 0) return 0;
+    return static_cast<uint64_t>(parsed);
+#endif
+}
+
+/// Opt-in (STRATA_PARTIAL_P2P=1, default 0): enable per-pair direct GPU-to-GPU P2P only on
+/// peer-capable stage hops (e.g. direct CPU-root PCIe hops), cleanly skipping non-peer hops
+/// (e.g. chipset-routed GPU0) with pinned host-bounce fallback instead of all-or-nothing refusal.
+inline bool partial_p2p_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_PARTIAL_P2P");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_HANDOFF_Q8_P2P=1, default 0): use per-pair direct cudaMemcpyPeerAsync
+/// on peer-capable hops for Path D Block-32 Q8_0 prefill handoffs (also enabled when
+/// STRATA_PARTIAL_P2P=1); non-peer hops automatically keep host-bounced async Q8_0 transfers.
+inline bool qwen4_handoff_q8_p2p_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    if (partial_p2p_enabled()) return true;
+    const char* v = std::getenv("STRATA_QWEN4_HANDOFF_Q8_P2P");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_PIPED_MTP_WIDE=1, default 0): lift the per-group piped MTP verify window clamp
+/// from kVerifyNarrowT (8) up to kVerifyMaxT (16 on -DSTRATA_WINDOW_MAX_T=16 builds) so high-
+/// concurrency batch groups (e.g. 20/24 slots across 4 groups, or 12 slots across 2 groups) run
+/// with --batch-mtp without clamping.
+inline bool piped_mtp_wide_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_PIPED_MTP_WIDE");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
 #endif
 
 }  // namespace strata::core
