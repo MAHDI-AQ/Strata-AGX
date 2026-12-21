@@ -28,8 +28,8 @@ Ampere GPUs lack Ada Lovelace's hardware FP8 E4M3 Tensor Cores and carry a `6 Mi
 - **FP8 Indexer Fallback:** `STRATA_QSA_IDX_FP8=1` uses a constant-memory lookup table on `sm_80`/`sm_86` (preserving low VRAM footprint with zero FP8 hardware required).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig4_ampere_dual_3090_serving_dark.png">
-  <img src="assets/fig4_ampere_dual_3090_serving_light.png" alt="Ampere 2x RTX 3090 Prefill, Decode, Chaos, and VRAM Profile">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig3_ampere_workstation_dark.png">
+  <img src="assets/fig3_ampere_workstation_light.png" alt="Standalone 2x RTX 3090 Ampere Workstation Benchmarks">
 </picture>
 
 ---

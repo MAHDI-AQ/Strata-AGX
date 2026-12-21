@@ -35,11 +35,11 @@
 All Ada measurements run on `4× NVIDIA RTX 4090` (`96 GiB` VRAM, `AMD Ryzen 9 5950X`, `91.9 GiB` RAM, PCIe Gen4 `0` P2P, uniform clocks, `VmSwap = 0 MiB`) through the OpenAI-compatible gateway. Full tables, confidence intervals, and provenance live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig1_ada_prefill_and_decode_dark.png">
-  <img src="docs/assets/fig1_ada_prefill_and_decode_light.png" alt="Ada 4x RTX 4090 Cold Prompt Processing and Multi-User Decode Scaling">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig1_ada_serving_scaling_dark.png">
+  <img src="docs/assets/fig1_ada_serving_scaling_light.png" alt="Ada 4x RTX 4090 Cold Prompt Processing, Multi-User Decode Scaling, and 16x512K Pool">
 </picture>
 
-<sub>Identical `Qwen4-35B-A3B` weights (`16` slots, `512K` resident context on Strata-AGX). Best Safe Upstream Vanilla caps at `320K` (`4,930 MiB` free VRAM); at matched `512K`, Upstream Vanilla drops to `268 MiB` boot min free VRAM and fails the `600 MiB` hardware safety floor. All accuracy figures include the committed offline scorer fixes documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#methodology-and-scorer-disclosures).</sub>
+<sub>Figure 1 — Matched `Qwen4-35B-A3B` 3-bit weights on `4× RTX 4090` (`96 GiB`): cold prompt processing peaks at `52.4K tok/s` with `0%` prefix cache, decode scales to `2,537 tok/s` across `16` concurrent agents, and Strata-AGX keeps `16 × 512K` resident versus Upstream Vanilla's `320K` safe ceiling. All accuracy figures include the committed offline scorer fixes documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#methodology-and-scorer-disclosures).</sub>
 
 | Metric (`4× RTX 4090`, `96 GiB`) | Upstream Vanilla (`IQ3_XXS`, `320K`) | Strata-AGX (`IQ3_XXS`, `512K`) | Strata-AGX (`Q3_K_XXS`, `512K`) | Gain vs. Vanilla `IQ3_XXS` |
 | --- | ---: | ---: | ---: | ---: |
@@ -56,9 +56,11 @@ All Ada measurements run on `4× NVIDIA RTX 4090` (`96 GiB` VRAM, `AMD Ryzen 9 5
 | **RULER Long-Context (Within-Ceiling / Raw 54)** | 100.0% (`30/30`) / 55.6% (`30/54`) | **100.0% (`48/48`) / 88.9% (`48/54`)** | **100.0% (`48/48`) / 88.9% (`48/54`)** | **+33.33 pp raw** (`q = 7.2e-5`) |
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig2_multi_agent_chaos_and_latency_dark.png">
-  <img src="docs/assets/fig2_multi_agent_chaos_and_latency_light.png" alt="Multi-Agent Chaos Stress and Tail Latency Smoothness">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig2_multi_agent_stability_and_latency_dark.png">
+  <img src="docs/assets/fig2_multi_agent_stability_and_latency_light.png" alt="16-Agent Stability and Sub-10 ms Inter-Token Tail Latency">
 </picture>
+
+<sub>Figure 2 — Zero stalls across realistic asynchronous multi-agent chaos and sub-10 ms inter-token tail latency (`ITL p95 = 9.88 ms`) at `16` concurrent streams on `4× RTX 4090`.</sub>
 
 ---
 
@@ -69,9 +71,11 @@ All Ada measurements run on `4× NVIDIA RTX 4090` (`96 GiB` VRAM, `AMD Ryzen 9 5
 Dedicated Ampere support with INT8 Tensor Core prefill, `cp.async` stage-8 decode, and asymmetric desktop display headroom (`2.5 GiB` reserved on GPU 0). Runs on a `1000 W` PSU with both GPUs **power-capped at `300 W`/GPU**. See [docs/AMPERE-DUAL-3090.md](docs/AMPERE-DUAL-3090.md) for the complete matrix, hybrid RAM/NVMe study, and desktop setup.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig4_ampere_dual_3090_serving_dark.png">
-  <img src="docs/assets/fig4_ampere_dual_3090_serving_light.png" alt="Ampere 2x RTX 3090 Serving Throughput and Context Scaling">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig3_ampere_workstation_dark.png">
+  <img src="docs/assets/fig3_ampere_workstation_light.png" alt="Standalone 2x RTX 3090 Ampere Workstation Benchmarks">
 </picture>
+
+<sub>Figure 3 — Standalone Ampere (`sm_86`) `2× RTX 3090` (`48 GiB`, `300 W`/GPU cap): dedicated INT8 Tensor Core kernels deliver `480K` cold prefill and up to `3×` faster multi-agent turns without FP8 hardware.</sub>
 
 | Metric (`2× RTX 3090`, `48 GiB`, `300 W`/GPU cap) | Upstream Vanilla (`IQ3_XXS`, `320K`) | Strata-AGX (`IQ3_XXS`, `512K`) | Strata-AGX (`IQ3_XXS + BF16 PLE`, `512K`) | Strata-AGX (`Q3_K_XXS`, `512K`) |
 | --- | ---: | ---: | ---: | ---: |
@@ -90,32 +94,28 @@ Dedicated Ampere support with INT8 Tensor Core prefill, `cp.async` stage-8 decod
 We evaluate `2` quantizations × `4` treatments (`Q8_0 PLE`, `BF16 PLE`, `jamesarslan` Apache-2.0 LoRA, and both) in full reasoning mode across ~`7,500` items per certified arm. Explore the complete Pareto matrix, McNemar tests, and published `BF16` / Western historical peer context in [docs/QUALITY-LIFT.md](docs/QUALITY-LIFT.md).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig3_quality_lift_pareto_and_parity_dark.png">
-  <img src="docs/assets/fig3_quality_lift_pareto_and_parity_light.png" alt="Quality-Lift Pareto Frontier and Paired Accuracy Forest Plot">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig4_quality_pareto_and_honesty_dark.png">
+  <img src="docs/assets/fig4_quality_pareto_and_honesty_light.png" alt="Quality-Lift Pareto Frontier and Matched Same-Quant Paired Deltas">
 </picture>
+
+<sub>Figure 4 — `2×4` quantization, PLE, and LoRA Pareto frontier (`n=549` screen) alongside same-quant paired deltas versus Upstream Vanilla across `7,500+` items (`95%` CIs), including the one disclosed `Q3_K_XXS` `HumanEval+` regression.</sub>
 
 - **Best Quality-Lift Combo on Ada (`IQ3_XXS + BF16 PLE + LoRA`):** Leads the Pareto screen (`76.32%` pooled) and lifts **BFCL Schema irrelevance refusal by `+17.74 pp`** (`28.07%` vs. `10.34%`, `q = 1.94e-30`) and **MRCR by `+15.28 pp`** (`84.72%` vs. `69.44%`, `q = 6.66e-8`), with a disclosed LoRA decode tax (`1,824.2` vs. `2,537.4 tok/s` at `16` users).
 - **Failed Attempts Burn `2.7×–12.7×` More Tokens on Hard Reasoning & Coding (`1.1×–12.7×` overall):** On `Strata-AGX (IQ3_XXS)`, solved `AIME 2025` traces have a median of `2,180` output tokens (`11.6 s`) versus `10,566` tokens (`54.3 s`) for failed attempts (`4.85×`, `86.6%` reasoning share); `GPQA-Diamond` median failed-to-solved ratio is `7.73×` (`1,197` vs. `9,248`) and `LiveCodeBench` is `12.66×` (`803` vs. `10,161`). Cutting wasted generation and serving at `16`-user concurrency drops energy per solved problem from **`30.40 kJ` (`c=1` Vanilla) → `3.80 kJ` (`c=16` Strata-AGX)** on `AIME 2025`.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig6_head_to_head_capability_grid_dark.png">
-  <img src="docs/assets/fig6_head_to_head_capability_grid_light.png" alt="Ada 4x RTX 4090: Complete Matched 7-Domain Capability Grid across all 5 Qwen4-35B-A3B arms">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig5_reasoning_failure_tax_and_energy_dark.png">
+  <img src="docs/assets/fig5_reasoning_failure_tax_and_energy_light.png" alt="Reasoning Failure Tax, Output Token Budget, and Wall-Socket Energy per Solve">
 </picture>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig7_tokens_per_case_solved_vs_failed_dark.png">
-  <img src="docs/assets/fig7_tokens_per_case_solved_vs_failed_light.png" alt="Output Tokens per Case: Solved vs Failed">
-</picture>
+<sub>Figure 5 — Per-case output tokens for solved versus failed traces (`7,000+` cases on `4× RTX 4090`) and wall-socket energy per solve (`(GPU + CPU) × 1.10` overhead): faster decode plus `16`-stream batching lowers energy per solve by `8×–10×`.</sub>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig8_reasoning_anatomy_and_token_efficiency_dark.png">
-  <img src="docs/assets/fig8_reasoning_anatomy_and_token_efficiency_light.png" alt="Reasoning Share Anatomy and Effective Tokens per Solve">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig6_terminal_bench_trajectories_dark.png">
+  <img src="docs/assets/fig6_terminal_bench_trajectories_light.png" alt="Terminal-Bench 2.0 Docker Agent Trajectories and Prefix Cache Hit Rate">
 </picture>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig9_agentic_trajectories_and_energy_per_solve_dark.png">
-  <img src="docs/assets/fig9_agentic_trajectories_and_energy_per_solve_light.png" alt="Agentic Terminal-Bench 2.0 Trajectories and Energy per Solve">
-</picture>
+<sub>Figure 6 — Harbor Terminal-Bench 2.0 (`n=30` live Docker engineering tasks, `4× RTX 4090`): `94%` KV prefix reuse solves `22/30` tasks in `10.8` minutes median (`46K` output tokens) versus `123K` median output tokens on failed runs.</sub>
 
 ---
 
@@ -140,6 +140,13 @@ Standing standalone reference on identical `125B IQ3_S` weights (`8` slots, `512
 
 Every row below runs the **exact same benchmark, harness, and sample count** on both models on `4× RTX 4090` (zero empty cells). See the complete matched comparison in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#4b-head-to-head-qwen4-35b-a3b-vs-qwen38-flash-next-matched-benchmarks-only).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig7_qwen4_vs_qwen38_head_to_head_dark.png">
+  <img src="docs/assets/fig7_qwen4_vs_qwen38_head_to_head_light.png" alt="Matched Head-to-Head: Qwen4-35B-A3B vs Qwen3.8-Flash-Next 125B on 4x RTX 4090">
+</picture>
+
+<sub>Figure 7 — Matched `4× RTX 4090` comparison under Strata-AGX: `Qwen4-35B-A3B` (`IQ3_XXS`) leads serving speed, multi-agent concurrency, and long-context tracking while `Qwen3.8-Flash-Next` (`125B IQ3_S`) holds the edge on PhD science, olympiad math, and coding benchmarks.</sub>
+
 | Category | Benchmark | Sample Size / Regime | Strata-AGX `Qwen4` (`35B`) | Strata-AGX `Qwen3.8` (`125B`) | Delta / Ratio |
 | --- | --- | --- | ---: | ---: | ---: |
 | **Speed** | **Cold Prefill (`8K / 64K / 256K`)** | Matched gateway | **22.2K / 42.9K / 41.0K tok/s** | 10.7K / 16.9K / 14.8K tok/s | **2.08×–2.78×** |
@@ -162,6 +169,13 @@ Every row below runs the **exact same benchmark, harness, and sample count** on 
 ## Architecture & Honest Tradeoffs
 
 Strata-AGX builds `build-q4lite/strata` (`Qwen4-35B-A3B`) and `build/strata` (`Qwen3.8-Flash-Next`) from one unified C++/CUDA tree. Every optimization is opt-in (`STRATA_Q4_OPT=0` restores upstream defaults).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig8_engine_pipeline_architecture_dark.png">
+  <img src="docs/assets/fig8_engine_pipeline_architecture_light.png" alt="Unified Ada FP8 and Ampere INT8 3-Tier Engine Pipeline Architecture">
+</picture>
+
+<sub>Figure 8 — Opt-in execution pipeline from OpenAI-compatible gateway through dual-silicon Tensor Core prefill (Ada `sm_89` FP8 / Ampere `sm_86` INT8), coalesced CUDA-graph decode, and tiered KV persistence.</sub>
 
 | Subsystem | Key Mechanisms | Target Hardware |
 | --- | --- | --- |

@@ -345,16 +345,21 @@ class TestPublishScorecard(unittest.TestCase):
             )
 
         stems = (
-            "fig1_ada_prefill_and_decode",
-            "fig2_multi_agent_chaos_and_latency",
-            "fig3_quality_lift_pareto_and_parity",
-            "fig4_ampere_dual_3090_serving",
-            "fig5_systems_memory_nvme_and_energy",
-            "fig6_head_to_head_capability_grid",
-            "fig7_tokens_per_case_solved_vs_failed",
-            "fig8_reasoning_anatomy_and_token_efficiency",
-            "fig9_agentic_trajectories_and_energy_per_solve",
+            "fig1_ada_serving_scaling",
+            "fig2_multi_agent_stability_and_latency",
+            "fig3_ampere_workstation",
+            "fig4_quality_pareto_and_honesty",
+            "fig5_reasoning_failure_tax_and_energy",
+            "fig6_terminal_bench_trajectories",
+            "fig7_qwen4_vs_qwen38_head_to_head",
+            "fig8_engine_pipeline_architecture",
         )
+        manifest_path = _REPO_ROOT / "docs" / "assets" / "showcase_manifest.json"
+        self.assertTrue(manifest_path.is_file(), f"Missing showcase manifest: {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertTrue(manifest.get("all_verified"), "showcase_manifest.json all_verified must be True")
+        self.assertEqual(manifest.get("asset_count"), 17)
+        manifest_by_name = {item["filename"]: item for item in manifest.get("assets", [])}
         for stem in stems:
             for th in ("dark", "light"):
                 png_path = _REPO_ROOT / "docs" / "assets" / f"{stem}_{th}.png"
@@ -363,7 +368,10 @@ class TestPublishScorecard(unittest.TestCase):
                 self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
                 w, h = struct.unpack(">II", raw[16:24])
                 self.assertEqual(w, 2400, f"{png_path.name} width={w} != 2400")
-                self.assertGreaterEqual(h, 1200)
+                self.assertGreaterEqual(h, 900)
+                entry = manifest_by_name.get(png_path.name)
+                self.assertIsNotNone(entry, f"Missing manifest entry for {png_path.name}")
+                self.assertEqual((w, h), (entry["pixel_width"], entry["pixel_height"]))
 
         # Ensure redundant welcome banners and 3 orphaned legacy SVGs stay deleted
         for removed in (

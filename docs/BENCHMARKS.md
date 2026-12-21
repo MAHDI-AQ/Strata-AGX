@@ -35,8 +35,8 @@ All metrics trace directly to [docs/results/2026-12-21/dual_rig_showcase_summary
 <sub>Best Safe Upstream Vanilla caps at `320K` (`4,930 MiB` boot min free VRAM); at matched `512K`, Upstream Vanilla drops to `268 MiB` boot min free VRAM and fails the `600 MiB` hardware safety floor.</sub>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig1_ada_prefill_and_decode_dark.png">
-  <img src="assets/fig1_ada_prefill_and_decode_light.png" alt="Ada 4x RTX 4090 Cold Prompt Processing and Multi-User Decode Scaling">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig1_ada_serving_scaling_dark.png">
+  <img src="assets/fig1_ada_serving_scaling_light.png" alt="Ada 4x RTX 4090 Cold Prompt Processing, Multi-User Decode Scaling, and 16x512K Pool">
 </picture>
 
 ### 1A. Cold Prompt Processing Curve (`4K–320K`, Single User, `0` Cached Tokens)
@@ -74,8 +74,8 @@ All metrics trace directly to [docs/results/2026-12-21/dual_rig_showcase_summary
 ### 1C. Chaos Stability, Memory Footprint & NVMe Endurance (`4× RTX 4090`)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig2_multi_agent_chaos_and_latency_dark.png">
-  <img src="assets/fig2_multi_agent_chaos_and_latency_light.png" alt="Multi-Agent Chaos Stress and Tail Latency Smoothness">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig2_multi_agent_stability_and_latency_dark.png">
+  <img src="assets/fig2_multi_agent_stability_and_latency_light.png" alt="16-Agent Stability and Sub-10 ms Inter-Token Tail Latency">
 </picture>
 
 | Arm (`4× RTX 4090`) | Realistic Async Chaos | Quick Chaos | Host RSS / Peak (GiB) | `2 MiB` THP | Boot / Post Free VRAM (MiB) | `VmSwap` (MiB) |
@@ -89,21 +89,11 @@ All metrics trace directly to [docs/results/2026-12-21/dual_rig_showcase_summary
 
 <sub>†Disclosed openly: `Strata-AGX (IQ3_XXS)` recorded `canary_corruption_count=1` on the quick chaos probe while passing realistic async chaos cleanly (`0` stalls). `NVMe temp max = 34.9°C` across all runs (`0` bytes written on Strata-AGX `IQ3_XXS` and `Q3_K_XXS` base arms).</sub>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig5_systems_memory_nvme_and_energy_dark.png">
-  <img src="assets/fig5_systems_memory_nvme_and_energy_light.png" alt="Systems Memory, Free VRAM, NVMe Endurance, and Energy Efficiency">
-</picture>
-
 ### 1D. Full Accuracy & Paired McNemar Tests (`4× RTX 4090`, Same-Quant)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig3_quality_lift_pareto_and_parity_dark.png">
-  <img src="assets/fig3_quality_lift_pareto_and_parity_light.png" alt="Quality-Lift Pareto Frontier and Paired Accuracy Forest Plot">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig6_head_to_head_capability_grid_dark.png">
-  <img src="assets/fig6_head_to_head_capability_grid_light.png" alt="Ada 4x RTX 4090: Complete Matched 7-Domain Capability Grid across all 5 Qwen4-35B-A3B arms">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig4_quality_pareto_and_honesty_dark.png">
+  <img src="assets/fig4_quality_pareto_and_honesty_light.png" alt="Quality-Lift Pareto Frontier and Matched Same-Quant Paired Deltas">
 </picture>
 
 Full 19-metric accuracy tables (including `EVAL-1`/`EVAL-2` raw vs. corrected flips, `BFCL` valid vs. irrelevance splits, `RULER` normalized vs. raw, and Wilson 95% CIs) live in [QUALITY-LIFT.md](QUALITY-LIFT.md#3-full-certification-results-4-rtx-4090-same-quant-paired-mcnemar). Key paired McNemar highlights (`BH-FDR q < 0.05` marked `*`):
@@ -119,8 +109,8 @@ Full 19-metric accuracy tables (including `EVAL-1`/`EVAL-2` raw vs. corrected fl
 Full standalone Ampere tables, Hybrid `BF16 PLE` NVMe-backed RAM-cap comparison, and paired McNemar certification live in [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig4_ampere_dual_3090_serving_dark.png">
-  <img src="assets/fig4_ampere_dual_3090_serving_light.png" alt="Ampere 2x RTX 3090 Serving Throughput and Context Scaling">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig3_ampere_workstation_dark.png">
+  <img src="assets/fig3_ampere_workstation_light.png" alt="Standalone 2x RTX 3090 Ampere Workstation Benchmarks">
 </picture>
 
 - **Peak Cold Prefill (`480K` verified):** `9,766 tok/s` (`IQ3_XXS + BF16 PLE`, `480K`: `7,684 tok/s`) and `9,346 tok/s` (`IQ3_XXS`, `Q8_0 PLE`) vs. `5,728 tok/s` Upstream Vanilla (`320K`/`480K` Fail).
@@ -135,13 +125,8 @@ Full standalone Ampere tables, Hybrid `BF16 PLE` NVMe-backed RAM-cap comparison,
 Extracted directly from `docs/results/2026-12-21/token_efficiency_summary.json` (using measured steady-state decode-ladder `J/tok` at `c=1` and `c=16`):
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig7_tokens_per_case_solved_vs_failed_dark.png">
-  <img src="assets/fig7_tokens_per_case_solved_vs_failed_light.png" alt="Output Tokens per Case: Solved vs Failed">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig8_reasoning_anatomy_and_token_efficiency_dark.png">
-  <img src="assets/fig8_reasoning_anatomy_and_token_efficiency_light.png" alt="Reasoning Share Anatomy and Effective Tokens per Solve">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig5_reasoning_failure_tax_and_energy_dark.png">
+  <img src="assets/fig5_reasoning_failure_tax_and_energy_light.png" alt="Reasoning Failure Tax, Output Token Budget, and Wall-Socket Energy per Solve">
 </picture>
 
 | Suite (`Strata-AGX IQ3_XXS`, `4× RTX 4090`) | Solved / Total | Solved Med. Out (Reason) | Failed Med. Out (Reason) | Reasoning Share | Eff. Out Tok / Solve | `kJ/Solve` (`c=1` → `c=16`) | Vanilla `kJ/Solve` (`c=1` → `c=16`) |
@@ -158,8 +143,8 @@ Extracted directly from `docs/results/2026-12-21/token_efficiency_summary.json` 
 <sub>†`LoCoDiff` hit the `4,096`-token completion cap on `68.3%` (`41/60`) of prompts across all Ada arms (`2,475` reasoning + `1,621` answer tokens).</sub>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig9_agentic_trajectories_and_energy_per_solve_dark.png">
-  <img src="assets/fig9_agentic_trajectories_and_energy_per_solve_light.png" alt="Agentic Terminal-Bench 2.0 Trajectories and Energy per Solve">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig6_terminal_bench_trajectories_dark.png">
+  <img src="assets/fig6_terminal_bench_trajectories_light.png" alt="Terminal-Bench 2.0 Docker Agent Trajectories and Prefix Cache Hit Rate">
 </picture>
 
 **Harbor Terminal-Bench 2.0 Agentic Trajectories (`n=30` Live Docker Tasks, `4× RTX 4090`):**
@@ -191,6 +176,11 @@ Extracted directly from `docs/results/2026-12-21/token_efficiency_summary.json` 
 ### 4B. Head-to-Head: `Qwen4-35B-A3B` vs. `Qwen3.8-Flash-Next` (Matched Benchmarks Only)
 
 Every row below runs the **exact same benchmark, harness, and sample count** on both models on `4× RTX 4090` (zero empty cells):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig7_qwen4_vs_qwen38_head_to_head_dark.png">
+  <img src="assets/fig7_qwen4_vs_qwen38_head_to_head_light.png" alt="Matched Head-to-Head: Qwen4-35B-A3B vs Qwen3.8-Flash-Next 125B on 4x RTX 4090">
+</picture>
 
 | Category | Benchmark | Sample Size / Regime | Strata-AGX `Qwen4` (`35B`) | Strata-AGX `Qwen3.8` (`125B`) | Comparison |
 | --- | --- | --- | ---: | ---: | ---: |

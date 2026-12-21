@@ -21,8 +21,8 @@ Three Apache-2.0 community LoRAs targeting only dense projections (`QSA`, `GDN`,
 All 8 Strata-AGX configurations were evaluated identically on `4× RTX 4090` (`96 GiB`, `512K` resident KV, `VmSwap = 0 MiB`):
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig3_quality_lift_pareto_and_parity_dark.png">
-  <img src="assets/fig3_quality_lift_pareto_and_parity_light.png" alt="Quality-Lift Pareto Frontier and Paired Accuracy Forest Plot">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig4_quality_pareto_and_honesty_dark.png">
+  <img src="assets/fig4_quality_pareto_and_honesty_light.png" alt="Quality-Lift Pareto Frontier and Matched Same-Quant Paired Deltas">
 </picture>
 
 | Configuration (`4× RTX 4090`) | Quant | PLE | LoRA | Pooled Acc. | Macro Acc. | `16`-User `512`-tok Decode | Host RSS (GiB) | Boot Min Free VRAM (MiB) |
@@ -45,12 +45,7 @@ All 8 Strata-AGX configurations were evaluated identically on `4× RTX 4090` (`9
 
 ## 3. Full Certification Results (`4× RTX 4090`, Same-Quant Paired McNemar)
 
-Every delta compares **exact matching quantizations** (`IQ3_XXS` vs. Vanilla `IQ3_XXS`; `Q3_K_XXS` vs. Vanilla `Q3_K_XXS`) with committed `EVAL-1` (BFCL irrelevance polarity) and `EVAL-2` (GPQA markdown heading regex) scorer fixes:
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/fig6_head_to_head_capability_grid_dark.png">
-  <img src="assets/fig6_head_to_head_capability_grid_light.png" alt="Ada 4x RTX 4090: Complete Matched 7-Domain Capability Grid across all 5 Qwen4-35B-A3B arms">
-</picture>
+Every delta compares **exact matching quantizations** (`IQ3_XXS` vs. Vanilla `IQ3_XXS`; `Q3_K_XXS` vs. Vanilla `Q3_K_XXS`) with committed `EVAL-1` (BFCL irrelevance polarity) and `EVAL-2` (GPQA markdown heading regex) scorer fixes (visualized alongside the Pareto screen in Figure 4 above):
 
 | Benchmark | Vanilla `IQ3_XXS` | Strata-AGX `IQ3_XXS` | Strata-AGX `IQ3_XXS + BF16 PLE + LoRA` | Vanilla `Q3_K_XXS` | Strata-AGX `Q3_K_XXS` |
 | --- | ---: | ---: | ---: | ---: | ---: |

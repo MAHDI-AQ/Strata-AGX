@@ -80,12 +80,8 @@ if [[ "$RENDER_CHARTS" == "1" ]]; then
     echo "Summary JSON not found: $SUMMARY_JSON" >&2
     exit 2
   fi
-  echo "[reproduce] rendering dual-theme showcase charts + social preview from ${SUMMARY_JSON}..."
-  TOKEN_JSON="$(dirname "$SUMMARY_JSON")/token_efficiency_summary.json"
-  PYTHONPATH=terminal python3 terminal/benchmarks/eval_harness/render_dual_rig_showcase.py \
-    --dual-rig-json "$SUMMARY_JSON" \
-    --token-eff-json "$TOKEN_JSON" \
-    --assets-dir docs/assets
+  echo "[reproduce] rendering v3 Silicon Monograph showcase charts + social preview into docs/assets/..."
+  python3 scripts/render_showcase_v3.py --out-dir docs/assets
 fi
 
 echo "[reproduce] completed cleanly."
