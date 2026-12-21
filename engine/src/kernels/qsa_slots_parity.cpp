@@ -11,6 +11,9 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/kernels/qsa_two_pass.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -688,6 +691,365 @@ int main(int argc, char** argv) {
             }
             set_i8_env("0");
             ck(cudaStreamDestroy(st_i8));
+
+            // Opt-in Pass-1 INT8 IMMA.16832 + FP16-out two-pass parity (STRATA_QWEN4_TP_SCORE1_I8=1):
+            // verifies raw Pass-1 FP16 scores vs CPU oracle + FP32 NMSE, 100% exact top-k match vs baseline
+            // tp_score1_fp16tc_kernel and 3xTF32 qsa_block_scores_tc across all 6 adversarial distributions
+            // (including near-duplicate, exact-tie, and wide-magnitude FP16 overflow fallback), plus graph capture.
+            auto set_env = [](const char* name, const char* val) {
+#if defined(_WIN32)
+                _putenv_s(name, val ? val : "");
+#else
+                if (val) setenv(name, val, 1);
+                else unsetenv(name);
+#endif
+            };
+            const char* prev_tp_i8 = std::getenv("STRATA_QWEN4_TP_SCORE1_I8");
+            char prev_tp_i8_buf[64] = {};
+            const bool had_prev_tp_i8 = prev_tp_i8 != nullptr;
+            if (had_prev_tp_i8) std::strncpy(prev_tp_i8_buf, prev_tp_i8, sizeof(prev_tp_i8_buf) - 1);
+
+            set_env("STRATA_SELECT_TWO_PASS", "1");
+            set_env("STRATA_SELECT_TWO_PASS_MIN", "0");
+            set_env("STRATA_QWEN4_QSA_TPSCORE_FP16_TC", "1");
+
+            if (k::qsa_two_pass_on()) {
+                cudaStream_t st_tp = nullptr;
+                ck(cudaStreamCreateWithFlags(&st_tp, cudaStreamNonBlocking));
+                const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+                auto f32_to_f16_rne_host = [](float x) -> uint16_t {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &x, 4);
+                    const uint32_t sign = (u >> 16) & 0x8000u;
+                    const uint32_t exp = (u >> 23) & 0xffu;
+                    const uint32_t mant = u & 0x7fffffu;
+                    if (exp == 255u) return (uint16_t) (sign | 0x7c00u | (mant ? 0x0200u : 0u));
+                    const int e = (int) exp - 127 + 15;
+                    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+                    if (e <= 0) {
+                        if (e < -10) return (uint16_t) sign;
+                        const uint32_t m = mant | 0x800000u;
+                        const int shift = 14 - e;
+                        const uint32_t half = 1u << (shift - 1);
+                        const uint32_t r = (m + half - 1u + ((m >> shift) & 1u)) >> shift;
+                        return (uint16_t) (sign | r);
+                    }
+                    const uint32_t round_bit = mant & 0x1fffu;
+                    uint32_t h = ((uint32_t) e << 10) | (mant >> 13);
+                    if (round_bit > 0x1000u || (round_bit == 0x1000u && (h & 1u))) ++h;
+                    return (uint16_t) (sign | h);
+                };
+
+                // Part A: Raw Pass-1 tp_score1_i8_kernel FP16 accuracy (n_kv <= width -> band exits without touching row_h).
+                for (bool fp16 : {false, true}) {
+                    const int64_t nq = 33, mb = 320, nq_cap = 256;
+                    std::vector<float> h_pooled((size_t) (mb * D)), h_dead((size_t) D), h_q((size_t) (nq * H * D));
+                    std::vector<uint16_t> h_pooled16((size_t) (mb * D));
+                    for (size_t i = 0; i < h_pooled.size(); ++i) {
+                        if (fp16) { h_pooled16[i] = rnd_half(rng); h_pooled[i] = f16_to_f32_host(h_pooled16[i]); }
+                        else h_pooled[i] = nd(rng);
+                    }
+                    for (int64_t d = 0; d < D; ++d) { h_pooled[(size_t) (5 * D + d)] = 0.0f; h_pooled16[(size_t) (5 * D + d)] = 0u; }
+                    for (auto& v : h_dead) v = nd(rng);
+                    for (auto& v : h_q) v = nd(rng);
+                    for (int64_t d = 0; d < D; ++d) h_q[(size_t) (2 * D + d)] = 0.0f;
+
+                    std::vector<int32_t> h_steps((size_t) (nq * k::kStepCount), 0);
+                    int64_t active = 0;
+                    for (int64_t qi = 0; qi < nq; ++qi) {
+                        const int64_t pos = 200 + qi * 23;   // n_kv <= 1024 <= width (2048): raw Pass-1 FP16 output preserved
+                        k::qsa_step_fill(h_steps.data() + qi * k::kStepCount, pos, s);
+                        active = std::max<int64_t>(active, h_steps[(size_t) (qi * k::kStepCount + k::kStepNBid)] + 1);
+                    }
+                    const int64_t last_nbid = active - 1;
+                    const uint64_t sbytes = k::qsa_two_pass_scratch_bytes(nq_cap, mb);
+                    float* d_p = fp16 ? reinterpret_cast<float*>(up(h_pooled16)) : up(h_pooled);
+                    float* d_d = up(h_dead);
+                    float* d_q = up(h_q);
+                    int32_t* d_st = up(h_steps);
+                    void* d_scr = nullptr;
+                    ck(cudaMalloc(&d_scr, sbytes));
+                    const size_t sc_elems = (size_t) (nq * mb);
+                    std::vector<float> h_can(sc_elems + 2 * kCanary, kCanaryVal);
+                    float* d_sc_i8_raw = up(h_can);
+                    float* d_sc_ref = nullptr;
+                    ck(cudaMalloc(&d_sc_ref, sc_elems * sizeof(float)));
+
+                    k::qsa_block_scores(d_p, d_d, d_q, d_st, nq, mb, s, d_sc_ref, st_tp, active, fp16);
+                    set_env("STRATA_QWEN4_TP_SCORE1_I8", "1");
+                    const bool ok_k = k::qsa_two_pass_keys(d_p, last_nbid, nq_cap, mb, d_scr, sbytes, st_tp, fp16);
+                    const bool ok_s = k::qsa_block_scores_two_pass(d_p, d_d, d_q, d_st, nq, nq_cap, mb, s,
+                                                                   d_sc_i8_raw + kCanary, d_scr, sbytes, st_tp, active, fp16);
+                    ck(cudaStreamSynchronize(st_tp));
+                    if (!ok_k || !ok_s) {
+                        set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                        std::fprintf(stderr, "FAIL tp_score1_i8 pass1: launch returned false (fp16=%d)\n", (int) fp16);
+                        return 1;
+                    }
+                    const auto got_raw = down(d_sc_i8_raw, sc_elems + 2 * kCanary);
+                    const auto ref_f32 = down(d_sc_ref, sc_elems);
+                    for (size_t c = 0; c < kCanary; ++c) {
+                        uint32_t b0 = 0, b1 = 0;
+                        std::memcpy(&b0, &got_raw[c], 4);
+                        std::memcpy(&b1, &got_raw[kCanary + sc_elems + c], 4);
+                        if (b0 != kCanaryBits || b1 != kCanaryBits) {
+                            set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                            std::fprintf(stderr, "FAIL tp_score1_i8 pass1: canary corrupted (fp16=%d)\n", (int) fp16);
+                            return 1;
+                        }
+                    }
+                    // Independent CPU exact INT8 IMMA + FP16 oracle
+                    std::vector<int8_t> k_q8((size_t) (mb * D), 0);
+                    std::vector<float> k_sc((size_t) mb, 0.0f);
+                    for (int64_t b = 0; b < mb; ++b) {
+                        float amax = 0.0f;
+                        for (int64_t d = 0; d < D; ++d) amax = std::max(amax, std::fabs(h_pooled[(size_t) (b * D + d)]));
+                        const float inv = (amax > 1e-35f) ? (127.0f / amax) : 0.0f;
+                        k_sc[(size_t) b] = (amax > 1e-35f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                        for (int64_t d = 0; d < D; ++d)
+                            k_q8[(size_t) (b * D + d)] = (int8_t) std::max(-127L, std::min(127L, std::lrintf(h_pooled[(size_t) (b * D + d)] * inv)));
+                    }
+                    double sse = 0.0, ssr = 0.0;
+                    for (int64_t qi = 0; qi < nq; ++qi) {
+                        const int64_t n_bid = h_steps[(size_t) (qi * k::kStepCount + k::kStepNBid)];
+                        std::vector<int8_t> q_q8((size_t) (H * D), 0);
+                        std::vector<float> q_sc((size_t) H, 0.0f);
+                        for (int64_t h = 0; h < H; ++h) {
+                            float amax = 0.0f;
+                            for (int64_t d = 0; d < D; ++d) amax = std::max(amax, std::fabs(h_q[(size_t) ((qi * H + h) * D + d)]));
+                            const float inv = (amax > 1e-35f) ? (127.0f / amax) : 0.0f;
+                            q_sc[(size_t) h] = (amax > 1e-35f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                            for (int64_t d = 0; d < D; ++d)
+                                q_q8[(size_t) (h * D + d)] = (int8_t) std::max(-127L, std::min(127L, std::lrintf(h_q[(size_t) ((qi * H + h) * D + d)] * inv)));
+                        }
+                        const uint16_t* row_h = reinterpret_cast<const uint16_t*>(&got_raw[kCanary + (size_t) (qi * mb)]);
+                        for (int64_t b = 0; b < n_bid; ++b) {
+                            float o = 0.0f;
+                            for (int64_t h = 0; h < H; ++h) {
+                                int32_t acc = 0;
+                                for (int64_t d = 0; d < D; ++d)
+                                    acc += (int32_t) q_q8[(size_t) (h * D + d)] * (int32_t) k_q8[(size_t) (b * D + d)];
+                                o += (float) (acc > 0 ? acc : 0) * (q_sc[(size_t) h] * k_sc[(size_t) b]);
+                            }
+                            const float o16 = f16_to_f32_host(f32_to_f16_rne_host(o));
+                            const float g = f16_to_f32_host(row_h[b]);
+                            const float r = ref_f32[(size_t) (qi * mb + b)];
+                            if (!std::isfinite(g) || std::fabs(g - o16) / std::max(1.0f, std::fabs(o16)) > 5e-3f) {
+                                set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                                std::fprintf(stderr, "FAIL tp_score1_i8 pass1 oracle drift (fp16=%d qi=%lld b=%lld): got=%.5f o16=%.5f ref=%.5f\n",
+                                             (int) fp16, (long long) qi, (long long) b, g, o16, r);
+                                return 1;
+                            }
+                            const double diff = (double) g - (double) r;
+                            sse += diff * diff;
+                            ssr += (double) r * (double) r;
+                        }
+                    }
+                    const double nmse = ssr > 0.0 ? (sse / ssr) : 0.0;
+                    if (!(nmse <= 2e-3)) {
+                        set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                        std::fprintf(stderr, "FAIL tp_score1_i8 pass1 NMSE=%.6e > 2e-3 (fp16=%d)\n", nmse, (int) fp16);
+                        return 1;
+                    }
+                    ck(cudaFree(d_sc_ref)); ck(cudaFree(d_sc_i8_raw)); ck(cudaFree(d_scr));
+                    ck(cudaFree(d_st)); ck(cudaFree(d_q)); ck(cudaFree(d_d)); ck(cudaFree(d_p));
+                }
+
+                // Part B: Full 2-pass top-k recall parity (100% exact match vs baseline tp_score1_fp16tc_kernel AND 3xTF32).
+                enum TpKind { kTpNormal, kTpIndexer, kTpSmall, kTpNear, kTpDup, kTpWide };
+                struct TpCase { int64_t ctx; int64_t nq; int64_t extra_stride; TpKind kind; bool fp16; bool graph; };
+                const TpCase tp_cases[] = {
+                    {16384, 33, 1, kTpNormal,  false, true},   // odd nq=33, odd max_blocks (4097), + CUDA Graph replay
+                    {16384, 33, 2, kTpIndexer, true,  false},  // pooled FP16, even max_blocks (4098)
+                    {16384, 32, 2, kTpSmall,   false, false},  // small integer exact ties
+                    {16384, 32, 2, kTpNear,    false, false},  // 1e-6 near-duplicates (tests exact FP32 band rescore!)
+                    {16384, 32, 2, kTpDup,     false, false},  // exact duplicate keys
+                    {16384, 32, 2, kTpWide,    false, false},  // wide magnitudes (>65504 FP16 overflow -> full tile fallback!)
+                    {65536, 64, 2, kTpIndexer, true,  false},  // full 64K (nb=16,384) serving regime!
+                };
+                for (size_t ci = 0; ci < sizeof(tp_cases) / sizeof(tp_cases[0]); ++ci) {
+                    const TpCase& tc = tp_cases[ci];
+                    const int64_t nq = tc.nq, nq_cap = 256;
+                    const int64_t mb = tc.ctx / R + tc.extra_stride;
+                    std::mt19937 trng(88001u + (unsigned) ci * 1009u);
+                    std::uniform_int_distribution<int> small(-3, 3), expo(-16, 16), coin(0, 9);
+                    std::vector<float> h_pooled((size_t) (mb * D), 0.0f), h_dead((size_t) D), h_q((size_t) (nq * H * D));
+                    std::vector<uint16_t> h_pooled16((size_t) (mb * D), 0u);
+                    auto unit = [&](float* v, int n, float norm) {
+                        double ss = 0.0;
+                        for (int i = 0; i < n; ++i) ss += (double) v[i] * v[i];
+                        const float f = ss > 0.0 ? (float) (norm / std::sqrt(ss)) : 0.0f;
+                        for (int i = 0; i < n; ++i) v[i] *= f;
+                    };
+                    for (int64_t b = 0; b < mb; ++b) {
+                        float* kb = h_pooled.data() + b * D;
+                        if (tc.kind == kTpIndexer) {
+                            for (int cell = 0; cell < 4; ++cell) {
+                                float ck_[128];
+                                for (int i = 0; i < D; ++i) ck_[i] = nd(trng);
+                                unit(ck_, (int) D, std::sqrt((float) D));
+                                for (int i = 0; i < D; ++i) kb[i] += 0.25f * ck_[i];
+                            }
+                        } else if (tc.kind == kTpNear && b > 0 && coin(trng) < 5) {
+                            for (int i = 0; i < D; ++i) kb[i] = kb[i - D] * (1.0f + 1e-6f * nd(trng));
+                        } else if (tc.kind == kTpDup && b >= 8 && coin(trng) < 5) {
+                            const int64_t src = (int64_t) (trng() % (uint32_t) b);
+                            std::memcpy(kb, h_pooled.data() + src * D, (size_t) D * 4);
+                        } else {
+                            for (int i = 0; i < D; ++i) {
+                                if (tc.kind == kTpWide) kb[i] = coin(trng) == 0 ? 0.0f : std::ldexp(nd(trng), expo(trng));
+                                else if (tc.kind == kTpSmall) kb[i] = (float) small(trng);
+                                else kb[i] = nd(trng);
+                            }
+                        }
+                        if (tc.fp16) {
+                            for (int i = 0; i < D; ++i) {
+                                h_pooled16[(size_t) (b * D + i)] = f32_to_f16_rne_host(kb[i]);
+                                kb[i] = f16_to_f32_host(h_pooled16[(size_t) (b * D + i)]);
+                            }
+                        }
+                    }
+                    for (auto& v : h_dead) v = nd(trng);
+                    for (int64_t i = 0; i < nq; ++i) {
+                        for (int64_t h = 0; h < H; ++h) {
+                            float* qh = h_q.data() + (i * H + h) * D;
+                            if (tc.kind == kTpIndexer) {
+                                for (int j = 0; j < D; ++j) qh[j] = nd(trng);
+                                for (int r = 0; r < 3; ++r) {
+                                    const float* kb = h_pooled.data() + (int64_t) (trng() % (uint32_t) (mb - 2)) * D;
+                                    for (int j = 0; j < D; ++j) qh[j] += 0.5f * kb[j];
+                                }
+                                unit(qh, (int) D, std::sqrt((float) D));
+                            } else {
+                                for (int j = 0; j < D; ++j) {
+                                    if (tc.kind == kTpWide) qh[j] = coin(trng) == 0 ? 0.0f : std::ldexp(nd(trng), expo(trng));
+                                    else if (tc.kind == kTpSmall) qh[j] = (float) small(trng);
+                                    else qh[j] = nd(trng);
+                                }
+                            }
+                        }
+                    }
+                    std::vector<int32_t> h_steps((size_t) (nq * k::kStepCount), 0);
+                    for (int64_t i = 0; i < nq; ++i) {
+                        const int64_t pos = tc.ctx - nq + i;
+                        k::qsa_step_fill(h_steps.data() + i * k::kStepCount, pos, s);
+                    }
+                    const int64_t last_nbid = h_steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)];
+                    const int64_t active = last_nbid + 1;
+                    const uint64_t sbytes = k::qsa_two_pass_scratch_bytes(nq_cap, mb);
+                    const size_t n_sc = (size_t) (nq * mb), n_id = (size_t) (nq * cap);
+
+                    float* d_p = tc.fp16 ? reinterpret_cast<float*>(up(h_pooled16)) : up(h_pooled);
+                    float* d_d = up(h_dead);
+                    float* d_q = up(h_q);
+                    int32_t* d_st = up(h_steps);
+                    float *d_ref_sc = nullptr, *d_base_sc = nullptr, *d_i8_sc = nullptr;
+                    int32_t *d_ref_ids = nullptr, *d_base_ids = nullptr, *d_i8_ids = nullptr;
+                    void *d_scr_base = nullptr, *d_scr_i8 = nullptr;
+                    ck(cudaMalloc(&d_ref_sc, n_sc * 4)); ck(cudaMalloc(&d_base_sc, n_sc * 4)); ck(cudaMalloc(&d_i8_sc, n_sc * 4));
+                    ck(cudaMalloc(&d_ref_ids, n_id * 4)); ck(cudaMalloc(&d_base_ids, n_id * 4)); ck(cudaMalloc(&d_i8_ids, n_id * 4));
+                    ck(cudaMalloc(&d_scr_base, sbytes)); ck(cudaMalloc(&d_scr_i8, sbytes));
+
+                    // 1. Exact 3xTF32 reference
+                    set_env("STRATA_QWEN4_TP_SCORE1_I8", "0");
+                    if (!k::qsa_block_scores_tc(d_p, d_d, d_q, d_st, nq, mb, s, d_ref_sc, st_tp, active, tc.fp16)) {
+                        set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                        std::fprintf(stderr, "FAIL tp_score1_i8: ref qsa_block_scores_tc declined\n");
+                        return 1;
+                    }
+                    k::qsa_block_topk(d_ref_sc, d_st, nq, mb, cap, s, d_ref_ids, st_tp, active);
+
+                    // 2. Baseline 2-pass (tp_score1_fp16tc_kernel)
+                    if (!k::qsa_two_pass_keys(d_p, last_nbid, nq_cap, mb, d_scr_base, sbytes, st_tp, tc.fp16) ||
+                        !k::qsa_block_scores_two_pass(d_p, d_d, d_q, d_st, nq, nq_cap, mb, s, d_base_sc, d_scr_base, sbytes, st_tp, active, tc.fp16)) {
+                        set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                        std::fprintf(stderr, "FAIL tp_score1_i8: baseline two-pass declined (case %zu)\n", ci);
+                        return 1;
+                    }
+                    k::qsa_block_topk(d_base_sc, d_st, nq, mb, cap, s, d_base_ids, st_tp, active);
+
+                    // 3. New tp_score1_i8 (IMMA.16832 + FP16 out)
+                    unsigned long long st0[k::two_pass::kStatCount];
+                    k::qsa_two_pass_stats(st0, true, st_tp);
+                    set_env("STRATA_QWEN4_TP_SCORE1_I8", "1");
+                    if (!k::qsa_two_pass_keys(d_p, last_nbid, nq_cap, mb, d_scr_i8, sbytes, st_tp, tc.fp16) ||
+                        !k::qsa_block_scores_two_pass(d_p, d_d, d_q, d_st, nq, nq_cap, mb, s, d_i8_sc, d_scr_i8, sbytes, st_tp, active, tc.fp16)) {
+                        set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                        std::fprintf(stderr, "FAIL tp_score1_i8: i8 two-pass declined (case %zu)\n", ci);
+                        return 1;
+                    }
+                    k::qsa_block_topk(d_i8_sc, d_st, nq, mb, cap, s, d_i8_ids, st_tp, active);
+                    k::qsa_two_pass_check(d_i8_sc, d_i8_ids, d_ref_sc, d_ref_ids, d_st, nq, nq_cap, mb, cap, d_scr_i8, st_tp);
+                    ck(cudaStreamSynchronize(st_tp));
+
+                    unsigned long long tp_st[k::two_pass::kStatCount];
+                    k::qsa_two_pass_stats(tp_st, true, st_tp);
+                    const auto h_ref_ids = down(d_ref_ids, n_id);
+                    const auto h_base_ids = down(d_base_ids, n_id);
+                    const auto h_i8_ids = down(d_i8_ids, n_id);
+                    int64_t diff_base = 0, diff_ref = 0;
+                    for (int64_t i = 0; i < nq; ++i) {
+                        const int64_t n_kv = h_steps[(size_t) (i * k::kStepCount + k::kStepNKv)];
+                        const int64_t w = std::min<int64_t>(n_kv, h_steps[(size_t) (i * k::kStepCount + k::kStepWidth)]);
+                        if (!std::equal(h_base_ids.begin() + i * cap, h_base_ids.begin() + i * cap + w, h_i8_ids.begin() + i * cap)) ++diff_base;
+                        if (!std::equal(h_ref_ids.begin() + i * cap, h_ref_ids.begin() + i * cap + w, h_i8_ids.begin() + i * cap)) ++diff_ref;
+                    }
+                    if (diff_base != 0 || diff_ref != 0 || tp_st[k::two_pass::kChkIdQueries] != 0 ||
+                        tp_st[k::two_pass::kChkRescoredDiff] != 0 || tp_st[k::two_pass::kChkKeptOut] != 0) {
+                        set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                        std::fprintf(stderr,
+                                     "FAIL tp_score1_i8 case %zu (ctx=%lld nq=%lld mb=%lld fp16=%d): diff_base=%lld diff_ref=%lld "
+                                     "chk_id=%llu chk_resc=%llu chk_out=%llu full=%llu band=%llu\n",
+                                     ci, (long long) tc.ctx, (long long) nq, (long long) mb, (int) tc.fp16,
+                                     (long long) diff_base, (long long) diff_ref, tp_st[k::two_pass::kChkIdQueries],
+                                     tp_st[k::two_pass::kChkRescoredDiff], tp_st[k::two_pass::kChkKeptOut],
+                                     tp_st[k::two_pass::kStFull], tp_st[k::two_pass::kStBand]);
+                        return 1;
+                    }
+
+                    // CUDA Graph capture + replay check
+                    if (tc.graph) {
+                        int32_t* d_gr_ids = nullptr;
+                        ck(cudaMalloc(&d_gr_ids, n_id * 4));
+                        ck(cudaMemsetAsync(d_gr_ids, 0, n_id * 4, st_tp));
+                        cudaGraph_t gr = nullptr;
+                        cudaGraphExec_t gexec = nullptr;
+                        ck(cudaStreamBeginCapture(st_tp, cudaStreamCaptureModeThreadLocal));
+                        const bool g1 = k::qsa_two_pass_keys(d_p, last_nbid, nq_cap, mb, d_scr_i8, sbytes, st_tp, tc.fp16);
+                        const bool g2 = k::qsa_block_scores_two_pass(d_p, d_d, d_q, d_st, nq, nq_cap, mb, s, d_i8_sc, d_scr_i8, sbytes, st_tp, active, tc.fp16);
+                        k::qsa_block_topk(d_i8_sc, d_st, nq, mb, cap, s, d_gr_ids, st_tp, active);
+                        ck(cudaStreamEndCapture(st_tp, &gr));
+                        if (!g1 || !g2) {
+                            set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                            std::fprintf(stderr, "FAIL tp_score1_i8: graph capture returned false\n");
+                            return 1;
+                        }
+                        ck(cudaGraphInstantiate(&gexec, gr, 0));
+                        ck(cudaGraphDestroy(gr));
+                        ck(cudaGraphLaunch(gexec, st_tp));
+                        ck(cudaStreamSynchronize(st_tp));
+                        const auto h_gr_ids = down(d_gr_ids, n_id);
+                        for (int64_t i = 0; i < nq; ++i) {
+                            const int64_t n_kv = h_steps[(size_t) (i * k::kStepCount + k::kStepNKv)];
+                            const int64_t w = std::min<int64_t>(n_kv, h_steps[(size_t) (i * k::kStepCount + k::kStepWidth)]);
+                            if (!std::equal(h_i8_ids.begin() + i * cap, h_i8_ids.begin() + i * cap + w, h_gr_ids.begin() + i * cap)) {
+                                set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
+                                std::fprintf(stderr, "FAIL tp_score1_i8: graph replay differs on row %lld\n", (long long) i);
+                                return 1;
+                            }
+                        }
+                        ck(cudaGraphExecDestroy(gexec));
+                        ck(cudaFree(d_gr_ids));
+                    }
+
+                    ck(cudaFree(d_scr_i8)); ck(cudaFree(d_scr_base));
+                    ck(cudaFree(d_i8_ids)); ck(cudaFree(d_base_ids)); ck(cudaFree(d_ref_ids));
+                    ck(cudaFree(d_i8_sc)); ck(cudaFree(d_base_sc)); ck(cudaFree(d_ref_sc));
+                    ck(cudaFree(d_st)); ck(cudaFree(d_q)); ck(cudaFree(d_d)); ck(cudaFree(d_p));
+                }
+                ck(cudaStreamDestroy(st_tp));
+            }
+            set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
         }
     }
 #endif

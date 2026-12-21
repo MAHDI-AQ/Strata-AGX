@@ -738,6 +738,275 @@ int run_q4_edges() {
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4); cudaFree((void*) pl.page_table);
     return pass ? 0 : 1;
 }
+
+int run_q4_imma_v4_parity() {
+    int dev = 0, major = 0;
+    ck(cudaGetDevice(&dev), "device");
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+    if (strata::cc_major_of(major) < 8) return 0;
+    const char* q4_opt_env = std::getenv("STRATA_Q4_OPT");
+    if (q4_opt_env != nullptr && q4_opt_env[0] == '0') return 0;
+
+    auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+    const char* prev_imma_ptr = std::getenv("STRATA_QWEN4_QSA_PA_IMMA");
+    const bool had_prev = prev_imma_ptr != nullptr;
+    char prev_imma[64] = {};
+    if (had_prev) std::strncpy(prev_imma, prev_imma_ptr, sizeof(prev_imma) - 1);
+
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
+    const int64_t row_bytes = (HD / k::QK4_0) * (int64_t) sizeof(k::block_q4_0);
+
+    struct V4Case {
+        const char* name;
+        int64_t ctx;
+        int64_t nq;
+        float sc_min;
+        float sc_max;
+        float hole_prob;
+        bool test_edges;
+        bool test_graph;
+    };
+    const V4Case cases[] = {
+        {"odd_edges_holes",   256,   257, 0.01f,  1.0f,  0.15f, true,  false},
+        {"small_scales_1e-4", 513,    33, 1e-5f,  1e-3f, 0.0f,  false, false},
+        {"ctx_4k_causal",    4096,    65, 0.01f,  1.0f,  0.0f,  false, true},
+        {"ctx_16k_holes",   16384,    33, 0.01f,  1.0f,  0.10f, false, false},
+        {"ctx_64k_causal",  65536,    17, 0.01f,  1.0f,  0.05f, false, false},
+    };
+
+    int fails = 0;
+    const char* pf_env = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+    const bool expect_gated = pf_env != nullptr && pf_env[0] == '1' && pf_env[1] == '\0';
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const V4Case& vc = cases[ci];
+        const int64_t ctx = vc.ctx, nq = vc.nq;
+        const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
+        const int64_t cap = vc.test_edges ? 96 : k::qsa_selection_width(ctx, s);
+        std::mt19937 rng(20261221u + (unsigned) ci * 997u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::uniform_int_distribution<int> q4b(0, 255);
+        std::uniform_real_distribution<float> lg(std::log(vc.sc_min), std::log(vc.sc_max));
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+        std::vector<uint8_t> k4((size_t) (rows * row_bytes)), v4((size_t) (rows * row_bytes));
+        for (auto* pool : {&k4, &v4}) {
+            for (int64_t b = 0; b < rows * (HD / k::QK4_0); ++b) {
+                const float sc = std::exp(lg(rng)) * ((q4b(rng) & 1) ? -1.0f : 1.0f);
+                const uint16_t d = f2h(sc);
+                uint8_t* blk = pool->data() + (size_t) (b * (int64_t) sizeof(k::block_q4_0));
+                std::memcpy(blk, &d, 2);
+                for (int j = 0; j < 16; ++j) blk[2 + j] = (uint8_t) q4b(rng);
+            }
+        }
+
+        std::vector<int32_t> table((size_t) pages);
+        for (int64_t i = 0; i < pages; ++i) table[(size_t) i] = (int32_t) i;
+        std::shuffle(table.begin(), table.end(), rng);
+        int32_t hole_page = -1;
+        if (vc.hole_prob > 0.0f) {
+            for (int64_t i = 0; i < pages; ++i) {
+                if (u01(rng) < vc.hole_prob) {
+                    table[(size_t) i] = -1;
+                    if (hole_page < 0) hole_page = (int32_t) i;
+                }
+            }
+            if (hole_page < 0 && pages > 1) { table[0] = -1; hole_page = 0; }
+        }
+
+        std::vector<float> q((size_t) (nq * NH * HD)), qf((size_t) (nq * NH * 2 * HD));
+        for (size_t i = 0; i < q.size(); ++i) q[i] = nd(rng) * 2.0f;
+        if (vc.test_edges && nq > 3) {
+            for (int64_t i = 0; i < NH * HD; ++i) q[(size_t) (2 * NH * HD + i)] = 0.0f;  // all-zero query
+        }
+        for (int64_t i = 0; i < nq * NH; ++i) {
+            for (int64_t d = 0; d < HD; ++d) {
+                qf[(size_t) (i * 2 * HD + d)] = q[(size_t) (i * HD + d)];
+                qf[(size_t) (i * 2 * HD + HD + d)] = nd(rng) * 3.0f;
+            }
+        }
+
+        std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
+        const int edge_widths[10] = {0, 1, 15, 16, 17, 31, 32, 33, 63, 65};
+        for (int64_t i = 0; i < nq; ++i) {
+            int32_t* sel = ids.data() + i * cap;
+            if (vc.test_edges) {
+                const int w = edge_widths[i % 10];
+                steps[(size_t) (i * k::kStepCount + k::kStepWidth)] = w;
+                if (i == 5 && hole_page >= 0) {
+                    // All-hole query: every selected cell lands on an unmapped page_table entry (-1)
+                    const int hw = 35;
+                    steps[(size_t) (i * k::kStepCount + k::kStepWidth)] = hw;
+                    for (int c = 0; c < hw; ++c) sel[c] = (int32_t) (hole_page * PS + (c % PS));
+                } else {
+                    for (int c = 0; c < w; ++c) sel[c] = (c * 3) % (int) ctx;
+                }
+            } else {
+                const int64_t pos = ctx - nq + i, nkv = pos + 1;
+                const int64_t w = k::qsa_selection_width(nkv, s);
+                steps[(size_t) (i * k::kStepCount + k::kStepWidth)] = (int32_t) w;
+                if (w == nkv) {
+                    for (int64_t c = 0; c < w; ++c) sel[c] = (int32_t) c;
+                } else {
+                    const int64_t recent = 512, older = w - recent;
+                    std::vector<int32_t> v;
+                    v.reserve((size_t) w);
+                    const int64_t stride_o = std::max<int64_t>(1, (nkv - recent) / older);
+                    for (int64_t c = 0; c < older; ++c) {
+                        const int64_t cell = std::min<int64_t>(nkv - recent - 1, c * stride_o + (i % stride_o));
+                        v.push_back((int32_t) cell);
+                    }
+                    for (int64_t c = nkv - recent; c < nkv; ++c) v.push_back((int32_t) c);
+                    std::sort(v.begin(), v.end());
+                    std::copy(v.begin(), v.end(), sel);
+                }
+            }
+        }
+
+        k::QsaAttnPools pl;
+        pl.k_q4 = up(k4); pl.v_q4 = up(v4); pl.page_table = up(table);
+        const int32_t* d_ids = up(ids);
+        const int32_t* d_steps = up(steps);
+        const float* d_q = up(q);
+        const float* d_qf = up(qf);
+        const int64_t ld_pad = NH * HD + 64;
+        float *d_ref = nullptr, *d_v4 = nullptr, *scratch = nullptr;
+        uint16_t *d_o16_0 = nullptr, *d_o16_1 = nullptr;
+        const int64_t ref_batch = std::min<int64_t>(nq, 32);
+        ck(cudaMalloc(&d_ref, q.size() * 4), "malloc ref");
+        ck(cudaMalloc(&d_v4, q.size() * 4), "malloc v4");
+        ck(cudaMalloc(&d_o16_0, (size_t) (nq * ld_pad) * 2), "malloc o16_0");
+        ck(cudaMalloc(&d_o16_1, (size_t) (nq * ld_pad) * 2), "malloc o16_1");
+        ck(cudaMemset(d_o16_0, 0x5a, (size_t) (nq * ld_pad) * 2), "memset o16_0");
+        ck(cudaMemset(d_o16_1, 0x5a, (size_t) (nq * ld_pad) * 2), "memset o16_1");
+        ck(cudaMalloc(&scratch, (size_t) ref_batch * k::qsa_decode_attn_scratch_floats(cap, s) * 4), "malloc scratch");
+
+        for (int64_t t0 = 0; t0 < nq; t0 += ref_batch) {
+            k::qsa_decode_attn_batch(d_q + t0 * NH * HD, pl, d_ids + t0 * cap, d_steps + t0 * k::kStepCount, cap, s,
+                                     scratch, d_ref + t0 * NH * HD, std::min(ref_batch, nq - t0), nullptr);
+        }
+
+        k::qsa_prompt_attn_set_q4_imma(-1);
+        set_env("STRATA_QWEN4_QSA_PA_IMMA", "1");
+        const bool ok_u = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_v4, nq, nullptr);
+        const bool ok_g0 = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16_0, ld_pad, nq,
+                                                          nullptr, nullptr, false);
+        const bool ok_g1 = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16_1, ld_pad, nq,
+                                                          nullptr, nullptr, true);
+        ck(cudaDeviceSynchronize(), "q4 imma v4 sync");
+
+        std::vector<float> h_ref(q.size()), h_v4(q.size());
+        std::vector<uint16_t> o16_0((size_t) (nq * ld_pad)), o16_1((size_t) (nq * ld_pad));
+        ck(cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost), "down ref");
+        ck(cudaMemcpy(h_v4.data(), d_v4, h_v4.size() * 4, cudaMemcpyDeviceToHost), "down v4");
+        ck(cudaMemcpy(o16_0.data(), d_o16_0, o16_0.size() * 2, cudaMemcpyDeviceToHost), "down o16_0");
+        ck(cudaMemcpy(o16_1.data(), d_o16_1, o16_1.size() * 2, cudaMemcpyDeviceToHost), "down o16_1");
+
+        double max_abs = 0.0, scale = 0.0, sse = 0.0, ssr = 0.0;
+        int64_t bad_nan = 0;
+        for (size_t i = 0; i < h_ref.size(); ++i) {
+            if (!std::isfinite(h_v4[i])) ++bad_nan;
+            const double e = std::fabs((double) h_v4[i] - (double) h_ref[i]);
+            max_abs = std::max(max_abs, e);
+            scale = std::max(scale, (double) std::fabs(h_ref[i]));
+            sse += e * e;
+            ssr += (double) h_ref[i] * (double) h_ref[i];
+        }
+        const double rel_rms = ssr > 0.0 ? std::sqrt(sse / ssr) : 0.0;
+
+        auto check_g = [&](const std::vector<uint16_t>& o16, bool rot_out, int& max_ulp, int64_t& pad_bad) {
+            max_ulp = 0;
+            pad_bad = 0;
+            std::vector<float> tmp((size_t) HD);
+            for (int64_t t = 0; t < nq; ++t) {
+                for (int64_t d = NH * HD; d < ld_pad; ++d) {
+                    if (o16[(size_t) (t * ld_pad + d)] != 0x5a5au) ++pad_bad;
+                }
+                for (int64_t h = 0; h < NH; ++h) {
+                    for (int64_t d = 0; d < HD; ++d) tmp[(size_t) d] = h_v4[(size_t) ((t * NH + h) * HD + d)];
+                    if (rot_out) {
+                        for (int64_t d = 0; d < HD; ++d) tmp[(size_t) d] *= (1.0f / 16.0f);
+                        for (int b = 1; b < (int) HD; b <<= 1) {
+                            for (int i = 0; i < (int) HD; i += 2 * b) {
+                                for (int kk = 0; kk < b; ++kk) {
+                                    const float u = tmp[(size_t) (i + kk)], v = tmp[(size_t) (i + kk + b)];
+                                    tmp[(size_t) (i + kk)] = u + v;
+                                    tmp[(size_t) (i + kk + b)] = u - v;
+                                }
+                            }
+                        }
+                    }
+                    for (int64_t d = 0; d < HD; ++d) {
+                        const float g = qf[(size_t) ((t * NH + h) * 2 * HD + HD + d)];
+                        const uint16_t ref_u = f2h(tmp[(size_t) d] * (1.0f / (1.0f + std::exp(-g))));
+                        const uint16_t got_u = o16[(size_t) (t * ld_pad + h * HD + d)];
+                        const int si_ref = (ref_u & 0x8000u) ? -(int) (ref_u & 0x7fffu) : (int) (ref_u & 0x7fffu);
+                        const int si_got = (got_u & 0x8000u) ? -(int) (got_u & 0x7fffu) : (int) (got_u & 0x7fffu);
+                        max_ulp = std::max(max_ulp, std::abs(si_ref - si_got));
+                    }
+                }
+            }
+        };
+        int ulp0 = 0, ulp1 = 0;
+        int64_t pad0 = 0, pad1 = 0;
+        if (ok_g0) check_g(o16_0, false, ulp0, pad0);
+        if (ok_g1) check_g(o16_1, true, ulp1, pad1);
+
+        bool graph_ok = true;
+        if (vc.test_graph) {
+            cudaStream_t gst = nullptr;
+            ck(cudaStreamCreateWithFlags(&gst, cudaStreamNonBlocking), "graph stream");
+            float* d_gr = nullptr;
+            ck(cudaMalloc(&d_gr, q.size() * 4), "malloc gr");
+            ck(cudaMemsetAsync(d_gr, 0, q.size() * 4, gst), "memset gr");
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gexec = nullptr;
+            ck(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal), "begin capture");
+            const bool g_launch = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_gr, nq, gst);
+            ck(cudaStreamEndCapture(gst, &gr), "end capture");
+            if (!g_launch) {
+                graph_ok = false;
+            } else {
+                ck(cudaGraphInstantiate(&gexec, gr, 0), "instantiate");
+                ck(cudaGraphDestroy(gr), "destroy graph");
+                ck(cudaGraphLaunch(gexec, gst), "launch graph");
+                ck(cudaStreamSynchronize(gst), "sync graph");
+                std::vector<float> h_gr(q.size());
+                ck(cudaMemcpy(h_gr.data(), d_gr, h_gr.size() * 4, cudaMemcpyDeviceToHost), "down gr");
+                if (std::memcmp(h_gr.data(), h_v4.data(), h_v4.size() * 4) != 0) graph_ok = false;
+                ck(cudaGraphExecDestroy(gexec), "destroy exec");
+            }
+            cudaFree(d_gr);
+            cudaStreamDestroy(gst);
+        }
+
+        const bool gate_ok = (!expect_gated || (ok_g0 && ok_g1)) && (!ok_g0 || (ulp0 <= 1 && pad0 == 0)) &&
+                             (!ok_g1 || (ulp1 <= 1 && pad1 == 0));
+        const bool pass = ok_u && bad_nan == 0 && max_abs <= std::max(2e-4 * scale, 1e-6) && rel_rms <= 1e-4 &&
+                          gate_ok && graph_ok;
+        std::printf("%s q4_imma_v4 %-18s (ctx=%5lld nq=%3lld holes=%.2f): max_abs=%.3g rel_max=%.3g rel_rms=%.3g "
+                    "nan=%lld g0=%d(ulp=%d,pad=%lld) g1=%d(ulp=%d,pad=%lld) graph=%d\n",
+                    pass ? "PASS" : "FAIL", vc.name, (long long) ctx, (long long) nq, (double) vc.hole_prob,
+                    max_abs, scale > 0.0 ? max_abs / scale : 0.0, rel_rms, (long long) bad_nan,
+                    (int) ok_g0, ulp0, (long long) pad0, (int) ok_g1, ulp1, (long long) pad1, (int) graph_ok);
+        if (!pass) ++fails;
+
+        cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree((void*) d_qf);
+        cudaFree(d_ref); cudaFree(d_v4); cudaFree(d_o16_0); cudaFree(d_o16_1); cudaFree(scratch);
+        cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4); cudaFree((void*) pl.page_table);
+    }
+
+    set_env("STRATA_QWEN4_QSA_PA_IMMA", had_prev ? prev_imma : nullptr);
+    return fails;
+}
 #endif
 #endif
 
@@ -788,6 +1057,7 @@ int main(int argc, char** argv) {
     fails += run(2, 33, 1, 1);                                 // n_q = 1; one full chunk + one-cell tail
 #ifdef STRATA_Q4_OPT
     fails += run_q4_edges();
+    fails += run_q4_imma_v4_parity();
 #endif
 #endif
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
