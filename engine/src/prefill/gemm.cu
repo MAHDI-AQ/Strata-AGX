@@ -2806,6 +2806,7 @@ __global__ void __launch_bounds__(256) bf16_per_kgrp64_quantize_i8_kernel(
     if (sg >= R * n_grp) return;
 
     const int slane = threadIdx.x & 7;
+    const unsigned smask = 0xffu << (threadIdx.x & 24);
     const int64_t r = sg / n_grp;
     const int64_t g = sg - r * n_grp;
     const uint16_t* grp_in = src + r * ld + (g << 6);
@@ -2820,9 +2821,9 @@ __global__ void __launch_bounds__(256) bf16_per_kgrp64_quantize_i8_kernel(
                   fmaxf(fabsf(__uint_as_float(v.y << 16)), fabsf(__uint_as_float(v.y & 0xffff0000u)))),
             fmaxf(fmaxf(fabsf(__uint_as_float(v.z << 16)), fabsf(__uint_as_float(v.z & 0xffff0000u))),
                   fmaxf(fabsf(__uint_as_float(v.w << 16)), fabsf(__uint_as_float(v.w & 0xffff0000u)))));
-        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 4));
-        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 2));
-        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 1));
+        gmax = fmaxf(gmax, __shfl_xor_sync(smask, gmax, 4));
+        gmax = fmaxf(gmax, __shfl_xor_sync(smask, gmax, 2));
+        gmax = fmaxf(gmax, __shfl_xor_sync(smask, gmax, 1));
         const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
         if (slane == 0) d_scale[g * eff_sld + r] = gmax * (1.0f / 127.0f);
         reinterpret_cast<uint2*>(grp_out)[slane] = pack8_bf16_to_i8(v, inv);
@@ -2838,9 +2839,9 @@ __global__ void __launch_bounds__(256) bf16_per_kgrp64_quantize_i8_kernel(
         const float f7 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 7]) << 16);
         float gmax = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
                            fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
-        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 4));
-        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 2));
-        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 1));
+        gmax = fmaxf(gmax, __shfl_xor_sync(smask, gmax, 4));
+        gmax = fmaxf(gmax, __shfl_xor_sync(smask, gmax, 2));
+        gmax = fmaxf(gmax, __shfl_xor_sync(smask, gmax, 1));
         const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
         if (slane == 0) d_scale[g * eff_sld + r] = gmax * (1.0f / 127.0f);
         grp_out[base + 0] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f0 * inv))));

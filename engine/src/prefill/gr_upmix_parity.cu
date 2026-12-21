@@ -540,7 +540,7 @@ int check_extra_kernels(strata::prefill::Gemm& gm, cudaStream_t st, int64_t Tmax
                 max_v128_err = std::max(max_v128_err, rel_rms_f(ix, ir, v128_nans));
             }
 
-            // (c) End-to-end hc_down (inline xni8 AND hc_quantize_x_bf16_kgrp256) + hc_up (FP32 R, null mixed, R16)
+            // (c) End-to-end hc_down (inline xni8 AND hc_quantize_x_bf16_kgrp64) + hc_up (FP32 R, null mixed, R16)
             cudaMemcpy(d_R_xni8, hR.data(), hR.size() * 4, cudaMemcpyHostToDevice);
             strata::prefill::gr_write_norm_rs_vec128_inject_xni8(
                 d_R_xni8, d_bo, d_inj, HC, d_wn, d_win, 1e-6f, d_rs_xni8, d_xn_i8, d_xn_sx, d_inj_xni8, T, st);
@@ -622,6 +622,53 @@ int check_extra_kernels(strata::prefill::Gemm& gm, cudaStream_t st, int64_t Tmax
             cudaFree(d_lo16_ref); cudaFree(d_lo16_i8); cudaFree(d_lo16_i8_q); cudaFree(d_gated_ref);
         }
         cudaFree(d_wd); cudaFree(d_wu); cudaFree(d_win);
+        // (d) Divergent partial-warp coverage for bf16_per_kgrp64_quantize_i8_kernel:
+        // R=3, K=64, ldx=66 puts aligned (can_vec=1), unaligned (can_vec=0), and exited (sg>=3)
+        // 8-lane sub-warps in the same 32-lane warp.
+        struct DivCfg { int64_t R, K, L; };
+        for (const DivCfg cfg : {DivCfg{1, 64, 64}, DivCfg{3, 64, 64}, DivCfg{3, 64, 66}, DivCfg{5, 128, 130}}) {
+            const int64_t Rq = cfg.R, Kq = cfg.K, Lq = cfg.L;
+            const int64_t n_grp = Kq / 64;
+            std::mt19937 gq(777 + (uint32_t) (Rq * 13 + Lq));
+            std::normal_distribution<float> ndq(0.0f, 1.5f);
+            std::vector<uint16_t> hx((size_t) Rq * (size_t) Lq, 0);
+            for (int64_t r = 0; r < Rq; ++r)
+                for (int64_t k = 0; k < Kq; ++k) hx[(size_t) r * (size_t) Lq + (size_t) k] = to_bf16(ndq(gq));
+            uint16_t* d_xq = dalloc<uint16_t>(hx.size());
+            cudaMemcpy(d_xq, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+            const int8_t* qx = nullptr;
+            const float* qsx = nullptr;
+            bool ok_q = gm.hc_quantize_x_bf16_kgrp64(d_xq, Rq, Kq, Lq, qx, qsx) &&
+                        ck(cudaStreamSynchronize(st), "kgrp64_div");
+            int q_bad = ok_q ? 0 : 1;
+            if (ok_q) {
+                std::vector<int8_t> got_q((size_t) Rq * (size_t) Kq);
+                std::vector<float> got_s((size_t) Rq * (size_t) n_grp);
+                cudaMemcpy(got_q.data(), qx, got_q.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(got_s.data(), qsx, got_s.size() * 4, cudaMemcpyDeviceToHost);
+                for (int64_t r = 0; r < Rq; ++r) {
+                    for (int64_t g = 0; g < n_grp; ++g) {
+                        float gmax = 0.0f;
+                        for (int i = 0; i < 64; ++i)
+                            gmax = std::max(gmax, std::fabs(from_bf16(hx[(size_t) r * (size_t) Lq + (size_t) g * 64 + i])));
+                        const float exp_s = gmax * (1.0f / 127.0f);
+                        const float got_sv = got_s[(size_t) g * (size_t) Rq + (size_t) r];
+                        if (!std::isfinite(got_sv) || std::fabs(got_sv - exp_s) > 1e-6f * std::max(1.0f, exp_s)) ++q_bad;
+                        const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
+                        for (int i = 0; i < 64; ++i) {
+                            const float xf = from_bf16(hx[(size_t) r * (size_t) Lq + (size_t) g * 64 + i]);
+                            const int exp_i = std::max(-127, std::min(127, (int) std::nearbyint(xf * inv)));
+                            const int got_i = (int) got_q[(size_t) r * (size_t) Kq + (size_t) g * 64 + i];
+                            if (std::abs(got_i - exp_i) > 1) ++q_bad;
+                        }
+                    }
+                }
+            }
+            std::printf("%s kgrp64_div R=%lld K=%lld ldx=%lld mismatches=%d\n",
+                        q_bad == 0 ? "ok  " : "FAIL", (long long) Rq, (long long) Kq, (long long) Lq, q_bad);
+            fails += q_bad ? 1 : 0;
+            cudaFree(d_xq);
+        }
     }
 #endif
     // 2. bf16_dot_rows parity vs cuBLAS and FP64

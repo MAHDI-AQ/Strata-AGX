@@ -8741,7 +8741,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (fused_upmix_done) hdown = true;
                 bool xn16_valid = !xn_i8_ready;
                 bool hdown_imma_silu = false;
-                if (!hdown && hc_fp8_on && !xn_fp8_ready && !gr_unfused() && !m.xn16_lo && !m.lo16_lo &&
+                if (!hdown && hc_fp8_on && !xn_fp8_ready && !gr_unfused() && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo &&
                     !xf16 && !m.f16_io && wd_orig->q8_scale == nullptr && wd_orig->ne0 == D && wd_orig->ne1 == LR) {
                     const Gemm::HcI8View wd_v = get_hc_i8_view(wd_orig, LR, D, 64, 0);
                     if (wd_v.valid()) {
@@ -12842,10 +12842,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 pf_fuse_inject_mode() == 1;
 #ifdef STRATA_Q4_OPT
                         const bool want_xni8 = !want_xnfp8 && strata::core::qwen4_pf_hc_fp8_enabled(T) && xn_i8_fits &&
-                                               win != nullptr && !m.xn16_lo && !m.lo16_lo && !xf16 && !m.f16_io &&
-                                               !gr_unfused() && pf_fuse_inject_mode() == 1 && !m.gemm.hc_i8_frozen() &&
+                                               win != nullptr && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !xf16 && !m.f16_io &&
+                                               !gr_unfused() && pf_fuse_inject_mode() == 1 &&
                                                wdn != nullptr && wdn->q8_scale == nullptr && wdn->ne0 == D && wdn->ne1 == LR &&
-                                               (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr));
+                                               (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr)) &&
+                                               (!m.gemm.hc_i8_frozen() || m.gemm.hc_i8_lookup(wdn->hc_q8 ? wdn->hc_q8 : wdn->data, LR, D, 64).valid());
                         if (!wrote && !want_xnfp8 && !want_xni8 && !cv_fused && !steered && !kva_moe_only &&
                             !gr_unfused() && hc_upmix() && T >= std::max<int64_t>(256, std::max(pf_switch_min_t(), hc_upmix_min_t())) &&
                             !pf8_fused_amax() && !pf_hcdown() &&
@@ -13045,10 +13046,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool want_fused_imma = strata::core::qwen4_pf_hc_imma_enabled() && (T >= 256);
                     const bool want_fused_bf16 = strata::core::pf_gr_fused_upmix_enabled();
                     const bool want_xni8_f32 = strata::core::qwen4_pf_hc_fp8_enabled(T) && xn_i8_fits && !use_r16 &&
-                                               win != nullptr && !m.xn16_lo && !m.lo16_lo && !xf16 && !m.f16_io &&
-                                               !gr_unfused() && pf_fuse_inject_mode() == 1 && !m.gemm.hc_i8_frozen() &&
+                                               win != nullptr && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !xf16 && !m.f16_io &&
+                                               !gr_unfused() && pf_fuse_inject_mode() == 1 &&
                                                wdn != nullptr && wdn->q8_scale == nullptr && wdn->ne0 == D && wdn->ne1 == LR &&
-                                               (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr));
+                                               (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr)) &&
+                                               (!m.gemm.hc_i8_frozen() || m.gemm.hc_i8_lookup(wdn->hc_q8 ? wdn->hc_q8 : wdn->data, LR, D, 64).valid());
                     const bool wdn_ok = wdn != nullptr && wdn->q8_scale == nullptr && wdn->ne0 == D && wdn->ne1 == LR &&
                                         (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr));
                     const bool wun_ok = wun != nullptr && wun->q8_scale == nullptr && wun->ne0 == LR && wun->ne1 == D &&
@@ -17982,11 +17984,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         }
                         const bool bd_want_xni8 = bd_hc_fp8_wr && bd_xni8_fits && win != nullptr &&
-                                                  !m.xn16_lo && !m.lo16_lo && !m.f16_io &&
-                                                  pf_fuse_inject_mode() == 1 && !m.gemm.hc_i8_frozen() &&
+                                                  !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !m.f16_io &&
+                                                  pf_fuse_inject_mode() == 1 &&
                                                   wdn != nullptr && wdn->q8_scale == nullptr &&
                                                   wdn->ne0 == D && wdn->ne1 == LR &&
-                                                  (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr));
+                                                  (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr)) &&
+                                                  (!m.gemm.hc_i8_frozen() || m.gemm.hc_i8_lookup(wdn->hc_q8 ? wdn->hc_q8 : wdn->data, LR, D, 64).valid());
                         if (prev_deferred) {
                             bool wrote = false;
                             if (prev_dm16) {
@@ -18411,7 +18414,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     bool bd_hcd = false;
                     bool bd_imma_silu = false;
                     bool bd_xn16_valid = !bd_xni8_ready;
-                    if (bd_hc_fp8_on && !gr_unfused() && !m.xn16_lo && !m.lo16_lo && !m.f16_io &&
+                    if (bd_hc_fp8_on && !gr_unfused() && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !m.f16_io &&
                         wd_orig->q8_scale == nullptr && wd_orig->ne0 == D && wd_orig->ne1 == LR) {
                         const Gemm::HcI8View wd_v = bd_get_hc_i8(wd_orig, LR, D, 64, 0);
                         if (wd_v.valid()) {
@@ -19108,11 +19111,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (win->kind == core::WeightKind::Bf16InF32 && win->data && win->q8_scale == nullptr &&
                                 win->ne0 == D && win->ne1 == HC) {
                                 const core::WeightRef* wdn_f = v.get("hc_ffn_down.weight");
-                                const bool want_xni8_h0 = bd_hc_fp8_on && bd_xni8_fits && !m.lo16_lo && !m.f16_io &&
-                                                          pf_fuse_inject_mode() == 1 && !m.gemm.hc_i8_frozen() &&
+                                const bool want_xni8_h0 = bd_hc_fp8_on && bd_xni8_fits && !m.lo16_lo && !m.mixed_bf_lo && !m.f16_io &&
+                                                          pf_fuse_inject_mode() == 1 &&
                                                           wdn_f != nullptr && wdn_f->q8_scale == nullptr &&
                                                           wdn_f->ne0 == D && wdn_f->ne1 == LR &&
-                                                          (wdn_f->hc_q8 != nullptr || (wdn_f->kind == core::WeightKind::Bf16InF32 && wdn_f->data != nullptr));
+                                                          (wdn_f->hc_q8 != nullptr || (wdn_f->kind == core::WeightKind::Bf16InF32 && wdn_f->data != nullptr)) &&
+                                                          (!m.gemm.hc_i8_frozen() || m.gemm.hc_i8_lookup(wdn_f->hc_q8 ? wdn_f->hc_q8 : wdn_f->data, LR, D, 64).valid());
                                 if (want_xni8_h0) {
                                     wrote = gr_write_norm_rs_vec128_inject_xni8(
                                         lb.R, m.bo, bd_inj_cur, HC, (const float*) wnn->data,
@@ -19368,11 +19372,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         }
                         const bool pb_want_xni8 = pb_hc_fp8_wr && pb_xni8_fits && win != nullptr &&
-                                                  !m.xn16_lo && !m.lo16_lo && !m.f16_io &&
-                                                  pf_fuse_inject_mode() == 1 && !m.gemm.hc_i8_frozen() &&
+                                                  !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !m.f16_io &&
+                                                  pf_fuse_inject_mode() == 1 &&
                                                   wdn != nullptr && wdn->q8_scale == nullptr &&
                                                   wdn->ne0 == D && wdn->ne1 == LR &&
-                                                  (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr));
+                                                  (wdn->hc_q8 != nullptr || (wdn->kind == core::WeightKind::Bf16InF32 && wdn->data != nullptr)) &&
+                                                  (!m.gemm.hc_i8_frozen() || m.gemm.hc_i8_lookup(wdn->hc_q8 ? wdn->hc_q8 : wdn->data, LR, D, 64).valid());
                         if (prev_deferred) {
                             bool wrote = false;
                             if (prev_dm16) {
@@ -19777,7 +19782,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     bool pb_hcd = false;
                     bool pb_imma_silu = false;
                     bool pb_xn16_valid = !pb_xni8_ready;
-                    if (pb_hc_fp8_on && !gr_unfused() && !m.xn16_lo && !m.lo16_lo && !m.f16_io &&
+                    if (pb_hc_fp8_on && !gr_unfused() && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !m.f16_io &&
                         wd_orig->q8_scale == nullptr && wd_orig->ne0 == D && wd_orig->ne1 == LR) {
                         const Gemm::HcI8View wd_v = pb_get_hc_i8(wd_orig, LR, D, 64, 0);
                         if (wd_v.valid()) {
@@ -20378,11 +20383,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (win->kind == core::WeightKind::Bf16InF32 && win->data && win->q8_scale == nullptr &&
                                 win->ne0 == D && win->ne1 == HC) {
                                 const core::WeightRef* wdn_f = v.get("hc_ffn_down.weight");
-                                const bool want_xni8_h0 = pb_hc_fp8_on && pb_xni8_fits && !m.lo16_lo && !m.f16_io &&
-                                                          pf_fuse_inject_mode() == 1 && !m.gemm.hc_i8_frozen() &&
+                                const bool want_xni8_h0 = pb_hc_fp8_on && pb_xni8_fits && !m.lo16_lo && !m.mixed_bf_lo && !m.f16_io &&
+                                                          pf_fuse_inject_mode() == 1 &&
                                                           wdn_f != nullptr && wdn_f->q8_scale == nullptr &&
                                                           wdn_f->ne0 == D && wdn_f->ne1 == LR &&
-                                                          (wdn_f->hc_q8 != nullptr || (wdn_f->kind == core::WeightKind::Bf16InF32 && wdn_f->data != nullptr));
+                                                          (wdn_f->hc_q8 != nullptr || (wdn_f->kind == core::WeightKind::Bf16InF32 && wdn_f->data != nullptr)) &&
+                                                          (!m.gemm.hc_i8_frozen() || m.gemm.hc_i8_lookup(wdn_f->hc_q8 ? wdn_f->hc_q8 : wdn_f->data, LR, D, 64).valid());
                                 if (want_xni8_h0) {
                                     wrote = gr_write_norm_rs_vec128_inject_xni8(
                                         m.R, m.bo, pb_inj_cur, HC, (const float*) wnn->data,

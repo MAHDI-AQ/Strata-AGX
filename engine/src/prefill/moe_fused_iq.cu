@@ -2734,10 +2734,11 @@ __device__ __forceinline__ void down_epilogue_coalesced_rowscale_split64(
                     if (r < nrows) {
                         const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
                         if constexpr (DM16) {
-                            const __half2 lo = __floats2half2_rn(fminf(fmaxf(v4.x, -65504.0f), 65504.0f),
-                                                                 fminf(fmaxf(v4.y, -65504.0f), 65504.0f));
-                            const __half2 hi = __floats2half2_rn(fminf(fmaxf(v4.z, -65504.0f), 65504.0f),
-                                                                 fminf(fmaxf(v4.w, -65504.0f), 65504.0f));
+                            auto clamp_f16 = [](float x) -> float {
+                                return (x > 65504.0f) ? 65504.0f : ((x < -65504.0f) ? -65504.0f : x);
+                            };
+                            const __half2 lo = __floats2half2_rn(clamp_f16(v4.x), clamp_f16(v4.y));
+                            const __half2 hi = __floats2half2_rn(clamp_f16(v4.z), clamp_f16(v4.w));
                             uint2 pk;
                             pk.x = *reinterpret_cast<const uint32_t*>(&lo);
                             pk.y = *reinterpret_cast<const uint32_t*>(&hi);

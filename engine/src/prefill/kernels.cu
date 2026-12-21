@@ -1219,11 +1219,12 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_vec128_xni8_kerne
             const float y6 = xv1.z * rs * wv1.z, y7 = xv1.w * rs * wv1.w;
 
             // 8 lanes x 8 contiguous elements = exact 64-element K_GRP=64 group (3 XOR shuffles, 0 SMEM, 0 extra barriers).
+            const unsigned smask = 0xffu << (tid & 24);
             float amax = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
                                fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(smask, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(smask, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(smask, amax, 1));
             const float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
             const int q0 = max(-127, min(127, __float2int_rn(y0 * inv)));
             const int q1 = max(-127, min(127, __float2int_rn(y1 * inv)));
@@ -1814,11 +1815,12 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_r16_vec128_xni8_kerne
             const float y4 = xv1.x * rs * wv1.x, y5 = xv1.y * rs * wv1.y;
             const float y6 = xv1.z * rs * wv1.z, y7 = xv1.w * rs * wv1.w;
 
+            const unsigned smask = 0xffu << (tid & 24);
             float amax = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
                                fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(smask, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(smask, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(smask, amax, 1));
             const float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
             const int q0 = max(-127, min(127, __float2int_rn(y0 * inv)));
             const int q1 = max(-127, min(127, __float2int_rn(y1 * inv)));
