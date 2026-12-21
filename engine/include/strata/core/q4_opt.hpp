@@ -848,6 +848,19 @@ inline bool qwen4_split_head_dist_topk_enabled() {
 #endif
 }
 
+/// Opt-in (STRATA_SPLIT_HEAD_ZERO_DRAM=1, default 0): fuse per-block Top-64 reduction directly
+/// into the BM=64 Q6_K/Q5_K split LM head epilogue (y = nullptr, zero FP32 logits DRAM R+W,
+/// 0-ULP bit-exact vs BM64 FP32 logits + sample_dist_split_part_slots) on dedicated
+/// penalty-free / bias-free / top_k <= 64 / no-logprobs CUDA graphs.
+inline bool qwen4_split_head_zero_dram_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_SPLIT_HEAD_ZERO_DRAM");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
 /// Opt-in (STRATA_SHARED_KV_PREFIX_EPOCH=1, default 0): split SharedKvBinding::prefix_epoch
 /// (bumped only when shared prefix blocks are created, mutated, CoW-split, cloned, truncated, or
 /// evicted) from tail-only pt_epoch appends so prefix_len_cache stays warm across decode tail

@@ -2,6 +2,7 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/sampler.hpp"
 #include <mutex>
 #include <unordered_map>
@@ -757,13 +758,141 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
 void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                                   void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0
 #ifdef STRATA_Q4_OPT
-                                  , bool skip_argmax
+                                  , bool skip_argmax, bool zero_dram_topk, bool* zero_dram_used
 #endif
                                   ) const {
+#ifdef STRATA_Q4_OPT
+    if (zero_dram_used != nullptr) *zero_dram_used = false;
+#endif
     if (!is_split() || HT <= 0) throw std::runtime_error("run_verify_split: split head not active");
     auto cs0 = static_cast<cudaStream_t>(stream0);
     auto ps = static_cast<cudaStream_t>(peer_stream_);
     const size_t q8_bytes = (size_t) strata::kernels::native_q8_1_bytes(n_in_, HT);
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+    if (zero_dram_topk && qwen4_split_head_zero_dram_enabled() && supports_zero_dram_topk() &&
+        h0 >= 0 && HT >= 1 && HT <= 16 && (h0 + HT) <= max_split_t_) {
+        const int nb0 = (split_rows0_ + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+        const int nb1 = (split_rows1_ + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+        constexpr int kStride = strata::kernels::kDistSplitMaxK;
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(cs0, &cap_st) == cudaSuccess &&
+                                cap_st != cudaStreamCaptureStatusNone);
+        bool bufs_ok = (dist_cand0_ != nullptr && dist_cand1_ != nullptr && dist_peer_cand_ != nullptr &&
+                        (!peer_host_bounce_ || h_dist_peer_cand_ != nullptr) &&
+                        dist_cand_rows_cap_ >= (size_t) (h0 + HT) &&
+                        dist_nb0_cap_ >= nb0 && dist_nb1_cap_ >= nb1);
+        bool kern_ok = false;
+        if (bufs_ok) {
+            ScopedDev on0_chk(device_);
+            const bool r0 = strata::kernels::dense_i8_tc_bm64_topk64_ready(type_, n_in_, split_rows0_, HT);
+            bool r1 = false;
+            if (r0) {
+                ScopedDev on1_chk(peer_device_);
+                r1 = strata::kernels::dense_i8_tc_bm64_topk64_ready(type_, n_in_, split_rows1_, HT);
+            }
+            kern_ok = r0 && r1;
+        }
+        if ((!bufs_ok || !kern_ok) && !capturing) {
+            if (prepare_zero_dram_topk(h0 + HT)) {
+                bufs_ok = true;
+                kern_ok = true;
+            }
+        }
+        if (bufs_ok && kern_ok) {
+            const size_t cand0_off = (size_t) h0 * (size_t) nb0 * (size_t) kStride;
+            const size_t cand1_off = (size_t) h0 * (size_t) nb1 * (size_t) kStride;
+            const size_t peer_cand_bytes = (size_t) HT * (size_t) nb1 * (size_t) kStride * sizeof(int2);
+            auto* const c0 = static_cast<int2*>(dist_cand0_) + cand0_off;
+            auto* const c1 = static_cast<int2*>(dist_cand1_) + cand1_off;
+            auto* const pc = static_cast<int2*>(dist_peer_cand_) + cand1_off;
+            const bool same_dev = (peer_device_ == device_);
+            if (peer_host_bounce_) {
+                const size_t off_idx = ((size_t) max_split_t_ * sizeof(float) + 255u) & ~size_t(255u);
+                const size_t off_nf = off_idx + (((size_t) max_split_t_ * sizeof(int32_t) + 255u) & ~size_t(255u));
+                const size_t nf_copy_bytes = (size_t) HT * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t);
+                auto* const hc1 = static_cast<int2*>(h_dist_peer_cand_) + cand1_off;
+                ck_cuda(cudaMemcpyAsync(h_xq_, xq, q8_bytes, cudaMemcpyDeviceToHost, cs0), "split head zd host d2h xq");
+                ck_cuda(cudaEventRecord((cudaEvent_t) ev_in_, cs0), "split head zd ev_in");
+                {
+                    ScopedDev on1(peer_device_);
+                    ck_cuda(cudaStreamWaitEvent(ps, (cudaEvent_t) ev_in_, 0), "split head zd peer wait");
+                    ck_cuda(cudaMemcpyAsync(peer_xq_, h_xq_, q8_bytes, cudaMemcpyHostToDevice, ps), "split head zd host h2d xq");
+                    if (!strata::kernels::dense_i8_tc_bm64_topk64_mmvq(
+                            type_, peer_weights_, peer_xq_, pc, m_nf_row != nullptr ? peer_nf_ : nullptr,
+                            n_in_, split_rows1_, split_rows0_, HT, kStride, ps, n_out_)) {
+                        throw std::runtime_error("run_verify_split: zero-dram topk64 peer launch failed");
+                    }
+                    ck_cuda(cudaMemcpyAsync(hc1, pc, peer_cand_bytes, cudaMemcpyDeviceToHost, ps),
+                            "split head zd host d2h cand");
+                    if (m_nf_row != nullptr) {
+                        ck_cuda(cudaMemcpyAsync(h_meta_buf_ + off_nf, peer_meta_buf_ + off_nf, nf_copy_bytes,
+                                                cudaMemcpyDeviceToHost, ps),
+                                "split head zd host d2h nf");
+                    }
+                    ck_cuda(cudaEventRecord((cudaEvent_t) ev_done_, ps), "split head zd ev_done");
+                }
+                if (same_dev) {
+                    ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "split head zd same-dev wait");
+                }
+                if (!strata::kernels::dense_i8_tc_bm64_topk64_mmvq(
+                        type_, weights_, xq, c0, m_nf_row,
+                        n_in_, split_rows0_, 0, HT, kStride, cs0, n_out_)) {
+                    throw std::runtime_error("run_verify_split: zero-dram topk64 dev0 launch failed");
+                }
+                if (!same_dev) {
+                    ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "split head zd join ev_done");
+                }
+                ck_cuda(cudaMemcpyAsync(c1, hc1, peer_cand_bytes, cudaMemcpyHostToDevice, cs0),
+                        "split head zd host h2d cand");
+                if (m_nf_row != nullptr) {
+                    ck_cuda(cudaMemcpyAsync(meta_buf0_ + off_nf, h_meta_buf_ + off_nf, nf_copy_bytes,
+                                            cudaMemcpyHostToDevice, cs0),
+                            "split head zd host h2d nf");
+                    strata::kernels::or_u32_rows(m_nf_row, nf1_, HT * strata::kernels::kNonfiniteBlocks, cs0);
+                }
+            } else {
+                ck_cuda(cudaEventRecord((cudaEvent_t) ev_in_, cs0), "split head zd ev_in");
+                {
+                    ScopedDev on1(peer_device_);
+                    ck_cuda(cudaStreamWaitEvent(ps, (cudaEvent_t) ev_in_, 0), "split head zd peer wait");
+                    ck_cuda(cudaMemcpyAsync(peer_xq_, xq, q8_bytes, cudaMemcpyDefault, ps), "split head zd peer xq");
+                    if (!strata::kernels::dense_i8_tc_bm64_topk64_mmvq(
+                            type_, peer_weights_, peer_xq_, pc, m_nf_row != nullptr ? peer_nf_ : nullptr,
+                            n_in_, split_rows1_, split_rows0_, HT, kStride, ps, n_out_)) {
+                        throw std::runtime_error("run_verify_split: zero-dram topk64 peer launch failed");
+                    }
+                    ck_cuda(cudaMemcpyAsync(c1, pc, peer_cand_bytes, cudaMemcpyDefault, ps),
+                            "split head zd p2p cand");
+                    if (m_nf_row != nullptr) {
+                        ck_cuda(cudaMemcpyAsync(nf1_, peer_nf_,
+                                                (size_t) HT * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t),
+                                                cudaMemcpyDefault, ps),
+                                "split head zd nf1");
+                    }
+                    ck_cuda(cudaEventRecord((cudaEvent_t) ev_done_, ps), "split head zd ev_done");
+                }
+                if (same_dev) {
+                    ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "split head zd same-dev wait");
+                }
+                if (!strata::kernels::dense_i8_tc_bm64_topk64_mmvq(
+                        type_, weights_, xq, c0, m_nf_row,
+                        n_in_, split_rows0_, 0, HT, kStride, cs0, n_out_)) {
+                    throw std::runtime_error("run_verify_split: zero-dram topk64 dev0 launch failed");
+                }
+                if (!same_dev) {
+                    ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "split head zd join ev_done");
+                }
+                if (m_nf_row != nullptr) {
+                    strata::kernels::or_u32_rows(m_nf_row, nf1_, HT * strata::kernels::kNonfiniteBlocks, cs0);
+                }
+            }
+            if (zero_dram_used != nullptr) *zero_dram_used = true;
+            return;
+        }
+    }
+#endif
+    if (head_logits_dev0 == nullptr) throw std::runtime_error("run_verify_split: head_logits_dev0 is null");
 
 #ifdef STRATA_Q4_OPT
     if (peer_host_bounce_) {
@@ -936,6 +1065,42 @@ void NativeHead::materialize_logits(float* head_logits_dev0, int T, void* stream
 }
 
 #ifdef STRATA_Q4_OPT
+bool NativeHead::supports_zero_dram_topk() const noexcept {
+#if defined(__HIPCC__) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    if (!is_split() || (type_ != 14 && type_ != 13) || n_in_ <= 0 || (n_in_ % 256) != 0) return false;
+    if (split_rows0_ <= 0 || split_rows1_ <= 0) return false;
+    const int nb0 = (split_rows0_ + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+    const int nb1 = (split_rows1_ + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+    return nb0 >= 1 && nb1 >= 1 && (nb0 + nb1) <= strata::kernels::kDistSplitMaxBlocks;
+#endif
+}
+
+bool NativeHead::prepare_zero_dram_topk(int max_t) const {
+#if defined(__HIPCC__) || defined(STRATA_GPU_METAL)
+    (void) max_t;
+    return false;
+#else
+    if (!qwen4_split_head_zero_dram_enabled() || !supports_zero_dram_topk()) return false;
+    if (max_t <= 0 || max_t > max_split_t_ || max_t > 16) return false;
+    const int nb0 = (split_rows0_ + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+    const int nb1 = (split_rows1_ + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+    const int want_t = std::min(std::max(max_t, max_split_t_), 16);
+    if (!ensure_dist_topk_buffers(want_t, nb0, nb1, 0)) return false;
+    bool ok0 = false, ok1 = false;
+    {
+        ScopedDev on0(device_);
+        ok0 = strata::kernels::dense_i8_tc_bm64_topk64_prepare(type_, n_in_, split_rows0_, want_t);
+    }
+    if (ok0) {
+        ScopedDev on1(peer_device_);
+        ok1 = strata::kernels::dense_i8_tc_bm64_topk64_prepare(type_, n_in_, split_rows1_, want_t);
+    }
+    return ok0 && ok1;
+#endif
+}
+
 void NativeHead::run_split_argmax(const float* head_logits_dev0, int T, void* arg_scratch0, int32_t* out_dev,
                                   void* stream0) const {
     if (!is_split() || head_logits_dev0 == nullptr || out_dev == nullptr || T <= 0 || T > max_split_t_) return;
@@ -1115,7 +1280,55 @@ bool NativeHead::run_dist_split_part_halves(const float* head_logits_dev0, int T
     (void) nb0_out; (void) nb1_out; (void) k_stride_out; (void) stream0;
     return false;
 #else
-    if (!is_split() || head_logits_dev0 == nullptr || rows_host == nullptr || T <= 0 || T > max_split_t_ ||
+    if (head_logits_dev0 == nullptr) {
+        // Precomputed Zero-DRAM Top-64 candidates are already resident in dist_cand0_ and dist_cand1_ on device_.
+        if (!is_split() || rows_host == nullptr || T <= 0 || T > max_split_t_ ||
+            n_rows != T || n_rows < 1 || n_rows > strata::kernels::kDistSplitMaxRows) {
+            return false;
+        }
+        int nb0 = 0, nb1 = 0, k_min = 0;
+        if (!strata::kernels::sample_dist_split_supported(split_rows0_, split_rows1_, rows_host, n_rows, nb0, nb1,
+                                                          k_min, stream0)) {
+            return false;
+        }
+        for (int i = 0; i < n_rows; ++i) {
+            const auto& r = rows_host[i];
+            if (r.logits_row != i || r.params.penalty_last_n > 0 || r.params.logit_bias != nullptr) return false;
+        }
+        if (dist_cand0_ == nullptr || dist_cand1_ == nullptr ||
+            dist_cand_rows_cap_ < (size_t) T || dist_nb0_cap_ < nb0 || dist_nb1_cap_ < nb1 ||
+            dist_rows0_ == nullptr || h_dist_rows0_ == nullptr || dist_rows_cap_ < (size_t) n_rows ||
+            ev_dist_host_done_ == nullptr) {
+            return false;
+        }
+        ScopedDev on0(device_);
+        if (dist_host_busy_) {
+            const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_dist_host_done_);
+            if (q == cudaErrorNotReady) {
+                if (cudaEventSynchronize((cudaEvent_t) ev_dist_host_done_) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+            } else if (q != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            dist_host_busy_ = false;
+        }
+        auto* h_r0 = static_cast<strata::kernels::SamplerSlotRow*>(h_dist_rows0_);
+        for (int i = 0; i < n_rows; ++i) h_r0[i] = rows_host[i];
+        auto cs0 = static_cast<cudaStream_t>(stream0);
+        const size_t rows_bytes = (size_t) n_rows * sizeof(strata::kernels::SamplerSlotRow);
+        if (cudaMemcpyAsync(dist_rows0_, h_dist_rows0_, rows_bytes, cudaMemcpyHostToDevice, cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        nb0_out = nb0;
+        nb1_out = nb1;
+        k_stride_out = strata::kernels::kDistSplitMaxK;
+        return true;
+    }
+    if (!is_split() || rows_host == nullptr || T <= 0 || T > max_split_t_ ||
         n_rows < 1 || n_rows > strata::kernels::kDistSplitMaxRows) {
         return false;
     }

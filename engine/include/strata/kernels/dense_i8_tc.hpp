@@ -36,6 +36,21 @@ bool dense_i8_tc_q8_bm64_dec_enabled();
 bool dense_i8_tc_qwen4_dec_bm64_ext_enabled();
 /// Test/harness override for STRATA_QWEN4_DEC_BM64_EXT (0 = force off, 1 = force on, -1 = restore env var).
 void dense_i8_tc_set_qwen4_dec_bm64_ext(int mode) noexcept;
+/// Pre-allocate scratch and configure SMEM carveout outside CUDA graph capture for
+/// `dense_i8_tc_bm64_topk64_mmvq` on the current CUDA device (Q6_K=14, Q5_K=13; sm_80+).
+bool dense_i8_tc_bm64_topk64_prepare(int ggml_type, int n_in, int half_rows, int max_t);
+/// True when the current CUDA device already has scratch & kernel attributes ready for
+/// capture-safe `dense_i8_tc_bm64_topk64_mmvq` (no cudaMalloc during graph capture).
+bool dense_i8_tc_bm64_topk64_ready(int ggml_type, int n_in, int half_rows, int T);
+/// Zero-DRAM split-head BM=64 cp.async Top-64 epilogue (Q6_K=14 & Q5_K=13, T=1..16, sm_80+):
+/// reduces each kDistSplitBlockSpan=4096 block directly into `cand_half` ([T, nb_half, k_stride] int2 of
+/// (global_vocab_id, float_bits)) with y = nullptr (zero FP32 logits DRAM R+W) and optional `nf_half`
+/// ([T * kNonfiniteBlocks] uint32_t) matching `logits_nonfinite_rows`, 0-ULP bit-exact.
+bool dense_i8_tc_bm64_topk64_mmvq(int ggml_type, const void* w, const void* xq,
+                                  void* cand_half, uint32_t* nf_half,
+                                  int n_in, int half_rows, int vocab_offset,
+                                  int T, int k_stride = 64, void* stream = nullptr,
+                                  int full_n_vocab = 0);
 #endif
 
 /// Decode / verify multi-token INT8 TC GEMM: Y[T, n_out] = X_q8_1[T, n_in/32] * W[n_out, n_in]^T.

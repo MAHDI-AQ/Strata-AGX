@@ -94805,6 +94805,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPLIT_HEAD_ZERO_DRAM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 859,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "Opt-in (Qwen4 CUDA, default 0): fuses per-block Top-64 epilogue directly into the BM=64 cp.async Q6_K/Q5_K split LM head (y=nullptr, zero full-vocab FP32 logits DRAM R+W, 0-ULP bit-exact vs BM64 FP32 logits + sample_dist_split_part_slots) on dedicated penalty-free / bias-free / top_k <= 64 / no-logprobs CUDA graphs.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPLIT_LEND_RESERVE",
    "backends": [
     "cuda-hip"

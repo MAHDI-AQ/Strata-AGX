@@ -54,6 +54,10 @@ public:
 #ifdef STRATA_Q4_OPT
     /// True when the split head uses non-P2P pinned-host bounce (STRATA_QWEN4_SPLIT_HEAD_HOST=1).
     bool is_host_bounce_split() const { return peer_host_bounce_; }
+    /// True when this split head supports the Zero-DRAM BM=64 Top-64 epilogue (Q6_K or Q5_K, nb0+nb1 <= 64).
+    bool supports_zero_dram_topk() const noexcept;
+    /// Pre-allocate dist-topk candidate buffers and kernel scratch outside CUDA graph capture.
+    bool prepare_zero_dram_topk(int max_t) const;
 #endif
     int peer_device() const { return peer_device_; }
     int split_rows0() const { return split_rows0_; }
@@ -64,7 +68,7 @@ public:
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0
 #ifdef STRATA_Q4_OPT
-                          , bool skip_argmax = false
+                          , bool skip_argmax = false, bool zero_dram_topk = false, bool* zero_dram_used = nullptr
 #endif
                           ) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;

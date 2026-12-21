@@ -315,6 +315,10 @@ public:
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
+#ifdef STRATA_Q4_OPT
+    /// True when the caller requires full FP32 logits (e.g. logprobs): keeps Zero-DRAM Top-64 off.
+    void set_need_logits(bool on) { need_logits_ = on; if (next_) next_->set_need_logits(on); }
+#endif
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -756,7 +760,8 @@ private:
         return t <= max_t_ ? t : S;
     }
 #ifdef STRATA_Q4_OPT
-    BatchKey bkey(const int* rows, int S, int hbase, bool deferred_exec = false) const noexcept;
+    BatchKey bkey(const int* rows, int S, int hbase, bool deferred_exec = false,
+                  bool zero_dram_topk = false) const noexcept;
 #else
     BatchKey bkey(const int* rows, int S, int hbase) const noexcept {   // #871: the doorbell variant has its own graphs
         if (use_collapsed_batch_key(rows, S)) {
@@ -844,7 +849,12 @@ private:
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
+#ifdef STRATA_Q4_OPT
+    bool capture_batch(const int* rows, int S, int hbase, bool use_long, std::string& err,
+                       bool zero_dram_topk = false);
+#else
     bool capture_batch(const int* rows, int S, int hbase, bool use_long, std::string& err);
+#endif
     // STRATA_PIPED_MTP (init_deferred_commit): the saved rows, laid out as the window scratch (global layer index) with
     // dc_rows_ rows per layer instead of max_t_; the slots' accepted prefixes (mapped and device, 2 + max_t_ per slot)
     int dc_rows_ = 0;
@@ -928,7 +938,11 @@ private:
     }
     bool resolve_batch_launch_graphs(const int* rows, int S, int base, bool use_long,
                                      cudaGraphExec_t& exec_out, cudaGraphExec_t& commit_out,
-                                     std::string& err) const;
+                                     std::string& err
+#ifdef STRATA_Q4_OPT
+                                     , bool zero_dram_topk = false
+#endif
+                                     ) const;
     bool evict_batch_graph(const BatchKey& keep, bool& evicted, std::string& err);
     bool evict_commit_graph(const BatchKey& keep, bool& evicted, std::string& err);
     friend struct VerifierCollapseTestPeer;
@@ -1129,6 +1143,14 @@ private:
     mutable bool split_logits_materialized_ = false;
 #ifdef STRATA_Q4_OPT
     bool split_head_argmax_skipped_ = false;
+    bool need_logits_ = false;
+    bool zero_dram_topk_rec_ = false;
+    bool last_batch_zero_dram_ = false;
+    bool prelaunched_zero_dram_ = false;
+    mutable bool last_run_zero_dram_topk_ = false;
+    std::map<int, BatchKey> pinned_hbase_bkey_;
+    bool use_solo_zero_dram_graph(int T) const noexcept;
+    bool can_use_batch_zero_dram_topk(const int* rows, int S) const noexcept;
 #endif
     void ensure_full_logits(int T, bool sync) const;
     int max_t_ = 0;
@@ -1170,6 +1192,14 @@ private:
     cudaGraphExec_t exec_no_head_[2][strata::kernels::kVerifyLongT + 1] = {};   // STRATA_READ_WIN_NO_HEAD=1
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     bool launched_no_head_[2][strata::kernels::kVerifyLongT + 1] = {};
+#ifdef STRATA_Q4_OPT
+    // Dedicated penalty-free / bias-free / top_k <= 64 / no-logprobs Zero-DRAM Top-64 solo graph bank
+    // (STRATA_SPLIT_HEAD_ZERO_DRAM=1): never shared with penalized, biased, top_k>64, or logprobs requests.
+    cudaGraphExec_t exec_zd_[2][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_zd_nr_[2][strata::kernels::kVerifyLongT + 1] = {};
+    bool launched_zd_[2][strata::kernels::kVerifyLongT + 1] = {};
+    bool launched_zd_nr_[2][strata::kernels::kVerifyLongT + 1] = {};
+#endif
     static bool read_win_no_head_on() {
         static const bool on = [] {
             const char* v = std::getenv("STRATA_READ_WIN_NO_HEAD");

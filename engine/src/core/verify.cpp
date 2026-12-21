@@ -1067,6 +1067,15 @@ void Verifier::invalidate_graphs() {
     for (auto& row : exec_no_head_)
         for (auto& e : row)
             destroy_graph_exec_tracked(e);
+#ifdef STRATA_Q4_OPT
+    for (auto& row : exec_zd_)
+        for (auto& e : row)
+            destroy_graph_exec_tracked(e);
+    for (auto& row : exec_zd_nr_)
+        for (auto& e : row)
+            destroy_graph_exec_tracked(e);
+    pinned_hbase_bkey_.clear();
+#endif
     destroy_graph_exec_tracked(commit_exec_);
     for (auto& kv : exec_bm_)
         destroy_graph_exec_ptr_tracked(kv.second);
@@ -1101,6 +1110,10 @@ void Verifier::invalidate_graphs() {
     for (auto& row : launched_) for (auto& v : row) v = false;
     for (auto& row : launched_nr_) for (auto& v : row) v = false;
     for (auto& row : launched_no_head_) for (auto& v : row) v = false;
+#ifdef STRATA_Q4_OPT
+    for (auto& row : launched_zd_) for (auto& v : row) v = false;
+    for (auto& row : launched_zd_nr_) for (auto& v : row) v = false;
+#endif
 }
 
 Verifier::~Verifier() {
@@ -1132,6 +1145,14 @@ Verifier::~Verifier() {
     for (auto& row : exec_no_head_)
         for (auto& e : row)
             destroy_graph_exec_tracked(e);
+#ifdef STRATA_Q4_OPT
+    for (auto& row : exec_zd_)
+        for (auto& e : row)
+            destroy_graph_exec_tracked(e);
+    for (auto& row : exec_zd_nr_)
+        for (auto& e : row)
+            destroy_graph_exec_tracked(e);
+#endif
     for (auto& row : exec_tree_)
         for (auto& e : row)
             destroy_graph_exec_tracked(e);
@@ -6144,10 +6165,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                  : nullptr;
                     if (head_->is_split() && T <= head_->max_split_t()) {
 #ifdef STRATA_Q4_OPT
-                        const bool skip_argmax = strata::core::qwen4_split_head_dist_topk_enabled();
-                        if (skip_argmax) split_head_argmax_skipped_ = true;
-                        head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
-                                                nf_dst, cs, skip_argmax);
+                        if (zero_dram_topk_rec_) {
+                            bool zd_used = false;
+                            split_head_argmax_skipped_ = true;
+                            head_->run_verify_split(xq_, xil_, nullptr, h0, HT, g_mmvq_il(), arg_scratch_,
+                                                    m_out_ + h0, nf_dst, cs, /*skip_argmax=*/true,
+                                                    /*zero_dram_topk=*/true, &zd_used);
+                            if (!zd_used) {
+                                err = "verify head: zero-dram split topk64 capture requested but inactive";
+                                return false;
+                            }
+                        } else {
+                            const bool skip_argmax = strata::core::qwen4_split_head_dist_topk_enabled();
+                            if (skip_argmax) split_head_argmax_skipped_ = true;
+                            head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_,
+                                                    m_out_ + h0, nf_dst, cs, skip_argmax);
+                        }
 #else
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
@@ -6175,10 +6208,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
 #ifdef STRATA_Q4_OPT
                 if (split_single) {
-                    const bool skip_argmax = strata::core::qwen4_split_head_dist_topk_enabled();
-                    if (skip_argmax) split_head_argmax_skipped_ = true;
-                    head_->run_verify_split(xq_, xil_, head_logits_, 0, T, g_mmvq_il(), arg_scratch_, m_out_, nf_dst, cs,
-                                            skip_argmax);
+                    if (zero_dram_topk_rec_) {
+                        bool zd_used = false;
+                        split_head_argmax_skipped_ = true;
+                        head_->run_verify_split(xq_, xil_, nullptr, 0, T, g_mmvq_il(), arg_scratch_, m_out_, nf_dst, cs,
+                                                /*skip_argmax=*/true, /*zero_dram_topk=*/true, &zd_used);
+                        if (!zd_used) {
+                            err = "verify head: zero-dram split topk64 capture requested but inactive";
+                            return false;
+                        }
+                    } else {
+                        const bool skip_argmax = strata::core::qwen4_split_head_dist_topk_enabled();
+                        if (skip_argmax) split_head_argmax_skipped_ = true;
+                        head_->run_verify_split(xq_, xil_, head_logits_, 0, T, g_mmvq_il(), arg_scratch_, m_out_, nf_dst, cs,
+                                                skip_argmax);
+                    }
                 } else
 #endif
                 if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
@@ -6326,9 +6370,20 @@ void Verifier::refresh_ar() {
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
     const bool is_tree = has_active_tree();
+#ifdef STRATA_Q4_OPT
+    const bool use_zd = !is_tree && !use_no_head_graph() && use_solo_zero_dram_graph(T) &&
+                        head_->prepare_zero_dram_topk(T);
+    cudaGraphExec_t& exec_t = is_tree
+        ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
+        : (use_no_head_graph()
+               ? exec_no_head_[sel_long_][T]
+               : (use_zd ? (ar_off_ ? exec_zd_nr_[sel_long_][T] : exec_zd_[sel_long_][T])
+                         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T])));
+#else
     cudaGraphExec_t& exec_t = is_tree
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (use_no_head_graph() ? exec_no_head_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]));
+#endif
     if (exec_t != nullptr) return true;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
@@ -6357,6 +6412,9 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     std::string rerr;
     tree_rec_ = is_tree;
+#ifdef STRATA_Q4_OPT
+    zero_dram_topk_rec_ = use_zd;
+#endif
     bool ok = false;
     try {
         ok = record_window(T, cs_, rerr);
@@ -6364,6 +6422,9 @@ bool Verifier::capture(int T, std::string& err) {
         rerr = std::string("verify capture exception: ") + e.what();
         ok = false;
     }
+#ifdef STRATA_Q4_OPT
+    zero_dram_topk_rec_ = false;
+#endif
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
@@ -7171,11 +7232,22 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     const OnDevice on_device(device_);
 #ifdef STRATA_Q4_OPT
     split_logits_materialized_ = false;
+    last_run_zero_dram_topk_ = false;
+    prelaunched_zero_dram_ = false;
 #endif
     prelaunched_ = 0;
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
+#ifdef STRATA_Q4_OPT
+    const bool pre_zd = !use_no_head_graph() && use_solo_zero_dram_graph(T) &&
+                        (ar_off_ ? exec_zd_nr_[sel_long_][T] : exec_zd_[sel_long_][T]) != nullptr;
+    cudaGraphExec_t exec_t = use_no_head_graph()
+        ? exec_no_head_[sel_long_][T]
+        : (pre_zd ? (ar_off_ ? exec_zd_nr_[sel_long_][T] : exec_zd_[sel_long_][T])
+                  : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]));   // #871: the variant the previous stage refreshed
+#else
     cudaGraphExec_t exec_t = use_no_head_graph() ? exec_no_head_[sel_long_][T]
                                                  : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);   // #871: the variant the previous stage refreshed
+#endif
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
@@ -7202,6 +7274,10 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     (void) cudaStreamQuery(cs_);
     #endif
     prelaunched_ = T;
+#ifdef STRATA_Q4_OPT
+    prelaunched_zero_dram_ = pre_zd;
+    last_run_zero_dram_topk_ = pre_zd;
+#endif
     return true;
 }
 
@@ -7292,6 +7368,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_batch_ = false;
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_Q4_OPT
+    last_run_zero_dram_topk_ = false;
+#endif
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -7393,9 +7472,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
+#ifdef STRATA_Q4_OPT
+    const bool run_zd = pre ? prelaunched_zero_dram_
+                            : (!has_active_tree() && !use_no_head_graph() && use_solo_zero_dram_graph(T) &&
+                               (ar_off_ ? exec_zd_nr_[sel_long_][T] : exec_zd_[sel_long_][T]) != nullptr);
+    prelaunched_zero_dram_ = false;
+    last_run_zero_dram_topk_ = run_zd;
+    bool& graph_launched = has_active_tree()
+        ? (ar_off_ ? launched_tree_nr_[sel_long_][T] : launched_tree_[sel_long_][T])
+        : (use_no_head_graph()
+               ? launched_no_head_[sel_long_][T]
+               : (run_zd ? (ar_off_ ? launched_zd_nr_[sel_long_][T] : launched_zd_[sel_long_][T])
+                         : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T])));
+#else
     bool& graph_launched = has_active_tree()
         ? (ar_off_ ? launched_tree_nr_[sel_long_][T] : launched_tree_[sel_long_][T])
         : (use_no_head_graph() ? launched_no_head_[sel_long_][T] : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]));
+#endif
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple_cpu) {
             const Clock::time_point tp = Clock::now();
@@ -7472,7 +7565,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
-            : (use_no_head_graph() ? exec_no_head_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]));
+            : (use_no_head_graph() ? exec_no_head_[sel_long_][T]
+#ifdef STRATA_Q4_OPT
+                                   : (run_zd ? (ar_off_ ? exec_zd_nr_[sel_long_][T] : exec_zd_[sel_long_][T])
+                                             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T])));
+#else
+                                   : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]));
+#endif
         launch_o.emplace(run_exec, cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
@@ -7494,7 +7593,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
-            : (use_no_head_graph() ? exec_no_head_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]));
+            : (use_no_head_graph() ? exec_no_head_[sel_long_][T]
+#ifdef STRATA_Q4_OPT
+                                   : (run_zd ? (ar_off_ ? exec_zd_nr_[sel_long_][T] : exec_zd_[sel_long_][T])
+                                             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T])));
+#else
+                                   : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]));
+#endif
         const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -7818,10 +7923,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             bool judged = false;
             bool dist_done = false;
 #ifdef STRATA_Q4_OPT
-            const bool dist_topk_on = strata::core::qwen4_split_head_dist_topk_enabled() &&
+            const bool dist_topk_on = (strata::core::qwen4_split_head_dist_topk_enabled() || last_run_zero_dram_topk_) &&
                                       !split_logits_materialized_ &&
                                       head_ != nullptr && head_->loaded() && head_->is_split() &&
                                       T > 0 && T <= head_->max_split_t();
+            const float* const dist_logits_ptr = last_run_zero_dram_topk_ ? nullptr : head_logits_;
 #endif
             if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
                 if (d_spec_ == nullptr &&
@@ -7839,7 +7945,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                                                    cudaMemcpyHostToDevice, cs_) == cudaSuccess)) {
 #ifdef STRATA_Q4_OPT
                         if (dist_topk_on) {
-                            judged = head_->sample_split_dist_topk_spec(head_logits_, T, hist_d_, hist_len_, sp,
+                            judged = head_->sample_split_dist_topk_spec(dist_logits_ptr, T, hist_d_, hist_len_, sp,
                                                                         d_spec_, d_q, nq, measure, m_out_, cs_);
                             dist_done = judged;
                         }
@@ -7868,7 +7974,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             } else {
 #ifdef STRATA_Q4_OPT
                 if (dist_topk_on) {
-                    dist_done = head_->sample_split_dist_topk_uniform(head_logits_, T, hist_d_, hist_len_, sp,
+                    dist_done = head_->sample_split_dist_topk_uniform(dist_logits_ptr, T, hist_d_, hist_len_, sp,
                                                                       m_out_, cs_);
                 }
 #endif
@@ -7893,9 +7999,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
 #ifdef STRATA_Q4_OPT
-    if (!sampled_host && split_head_argmax_skipped_ && !use_no_head_graph() && !split_logits_materialized_ &&
-        head_ != nullptr && head_->loaded() && head_->is_split() && T > 0 && T <= head_->max_split_t()) {
-        head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+    if (!sampled_host && (split_head_argmax_skipped_ || last_run_zero_dram_topk_) && !use_no_head_graph() &&
+        !split_logits_materialized_ && head_ != nullptr && head_->loaded() && head_->is_split() &&
+        T > 0 && T <= head_->max_split_t()) {
+        if (last_run_zero_dram_topk_) {
+            SamplerParams gsp{};
+            gsp.greedy = true;
+            gsp.temperature = 0.0f;
+            if (!head_->sample_split_dist_topk_uniform(nullptr, T, nullptr, 0, gsp, m_out_, cs_)) {
+                ensure_full_logits(T, false);
+                ensure_head_logits(T, false);
+                head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+            }
+        } else {
+            head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+        }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = "verify: the split-head argmax failed";
             return false;
@@ -8006,6 +8124,14 @@ void Verifier::megakernel_off() {
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+#ifdef STRATA_Q4_OPT
+    for (auto& row : exec_zd_)
+        for (auto& e : row)
+            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& row : exec_zd_nr_)
+        for (auto& e : row)
+            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+#endif
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) {
         if ((int) v == cyc_loaded_) { cyc_graphs_[v] = CycGraphs{}; continue; }
@@ -9090,14 +9216,76 @@ inline bool q4_graph_coalesce_enabled() {
 inline bool q4_graph_collapse_enabled() {
     return strata::core::qwen4_graph_collapse_enabled();
 }
+inline bool zero_dram_debug_or_sampler_blocked() {
+    auto env_active = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    };
+    if (std::getenv("STRATA_LOGITS_DUMP") != nullptr ||
+        std::getenv("STRATA_DBG_NAN") != nullptr ||
+        std::getenv("STRATA_LOGPOS") != nullptr ||
+        std::getenv("STRATA_FOLLOW_LOGPOS") != nullptr ||
+        std::getenv("STRATA_FORCE_FAULT") != nullptr) {
+        return true;
+    }
+    return env_active("STRATA_OLD_SAMPLER") || env_active("STRATA_SAMPLER_ONE_BLOCK");
+}
 }  // namespace
 
-Verifier::BatchKey Verifier::bkey(const int* rows, int S, int hbase, bool deferred_exec) const noexcept {
+bool Verifier::use_solo_zero_dram_graph(int T) const noexcept {
+    if (!strata::core::qwen4_split_head_zero_dram_enabled()) return false;
+    if (batch_rec_ || has_active_tree() || use_no_head_graph() || no_window_eviction_ ||
+        !head_sampling_ || need_logits_ || g_ == nullptr || le_ < g_->n_layers) {
+        return false;
+    }
+#ifdef STRATA_WITH_LOOP
+    if (cyclic() || bypass_loaded_) return false;
+#endif
+    if (head_ == nullptr || !head_->loaded() || !head_->is_split() || !head_->supports_zero_dram_topk()) return false;
+    if (T <= 0 || T > head_->max_split_t() || T > 16 || fp8_head_wanted(head_)) return false;
+    if (zero_dram_debug_or_sampler_blocked()) return false;
+    if (hist_d_ != nullptr) return false;
+    const bool pen = sampling_.penalty_last_n > 0 &&
+                     (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                      sampling_.penalty_present != 0.0f);
+    if (pen || sampling_.logit_bias != nullptr || !logit_bias_host_.empty()) return false;
+    const bool is_greedy = sampling_.greedy || sampling_.temperature <= 0.0f;
+    if (!is_greedy && sampling_.top_k > strata::kernels::kDistSplitMaxK) return false;
+    return true;
+}
+
+bool Verifier::can_use_batch_zero_dram_topk(const int* rows, int S) const noexcept {
+    if (!strata::core::qwen4_split_head_zero_dram_enabled()) return false;
+    if (rows == nullptr || S <= 0 || g_ == nullptr || le_ < g_->n_layers ||
+        !head_sampling_ || need_logits_) {
+        return false;
+    }
+    if (head_ == nullptr || !head_->loaded() || !head_->is_split() || !head_->supports_zero_dram_topk()) return false;
+    if (S > head_->max_split_t() || S > 16 || fp8_head_wanted(head_)) return false;
+    if (zero_dram_debug_or_sampler_blocked()) return false;
+    const int cap_S = use_collapsed_batch_key(rows, S) ? effective_s_key(S) : S;
+    if (cap_S <= 0 || cap_S > head_->max_split_t() || cap_S > 16) return false;
+    for (int t = 0; t < S; ++t) {
+        const int slot = rows[t];
+        if (slot < 0 || (size_t) slot >= slot_sp_.size()) return false;
+        const auto& sp = slot_sp_[(size_t) slot];
+        const bool pen = sp.penalty_last_n > 0 &&
+                         (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (pen || sp.logit_bias != nullptr) return false;
+        if ((size_t) slot < slot_bias_dev_.size() && slot_bias_dev_[(size_t) slot] != nullptr) return false;
+        const bool is_greedy = sp.greedy || sp.temperature <= 0.0f;
+        if (!is_greedy && sp.top_k > strata::kernels::kDistSplitMaxK) return false;
+    }
+    return true;
+}
+
+Verifier::BatchKey Verifier::bkey(const int* rows, int S, int hbase, bool deferred_exec,
+                                  bool zero_dram_topk) const noexcept {
     if (use_collapsed_batch_key(rows, S)) {
         BatchKey k;
         k.data[0] = -1;
         k.data[1] = effective_s_key(S);
-        k.data[2] = ar_off_ ? 1 : 0;
+        k.data[2] = (ar_off_ ? 1 : 0) | (zero_dram_topk ? 2 : 0);
         if (q4_graph_coalesce_enabled() || q4_graph_collapse_enabled()) {
             k.data[3] = (deferred_exec && dc_rows_ >= 1) ? 1 : 0;
             k.len = 4;
@@ -9106,7 +9294,9 @@ Verifier::BatchKey Verifier::bkey(const int* rows, int S, int hbase, bool deferr
         k.len = 3;
         return k;
     }
-    return legacy_bkey(rows, S, hbase);
+    BatchKey k = legacy_bkey(rows, S, hbase);
+    if (zero_dram_topk && k.len > 0) k.data[(size_t) (k.len - 1)] |= 2;
+    return k;
 }
 
 bool Verifier::flush_pending_commit(std::string& err) {
@@ -9171,10 +9361,12 @@ bool Verifier::flush_pending_commit(std::string& err) {
 }
 #endif
 
-bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, std::string& err) {
 #ifdef STRATA_Q4_OPT
-    const auto key = bkey(rows, S, hbase, staging_deferred_);
+bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, std::string& err,
+                             bool zero_dram_topk) {
+    const auto key = bkey(rows, S, hbase, staging_deferred_, zero_dram_topk);
 #else
+bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, std::string& err) {
     const auto key = bkey(rows, S, hbase);
 #endif
     auto& target = use_long ? exec_bm_long_ : exec_bm_;
@@ -9274,12 +9466,14 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
         strata::kernels::ingraph_zero_ranges(d_zero_desc_, d_zero_epoch_, cs_);
     }
     if (ok) {
+        zero_dram_topk_rec_ = zero_dram_topk;
         try {
             ok = record_window(cap_S, cs_, rerr);
         } catch (const std::exception& e) {
             rerr = std::string("verify batch capture exception: ") + e.what();
             ok = false;
         }
+        zero_dram_topk_rec_ = false;
     }
     if (ok && (q4_graph_coalesce_enabled() || q4_graph_collapse_enabled()) && staging_deferred_ && dc_rows_ >= 1) {
         using namespace strata::kernels;
@@ -9630,7 +9824,11 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    const BatchKey exec_key = bkey(rows, S, hbase, false, last_batch_zero_dram_);
+#else
     const BatchKey exec_key = bkey(rows, S, hbase);
+#endif
     pin_batch_key(exec_key);
     cudaGraphExec_t tmp = nullptr;
     const bool made = instantiate_evicting(tmp, graph, key, "verify: batch commit instantiate: ", err);
@@ -10105,6 +10303,9 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_Q4_OPT
+    last_run_zero_dram_topk_ = false;
+#endif
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
@@ -10156,7 +10357,8 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
 #ifdef STRATA_Q4_OPT
-    const auto key = bkey(rows, S, hbase, true);
+    const auto key = bkey(rows, S, hbase, true, last_batch_zero_dram_);
+    last_run_zero_dram_topk_ = last_batch_zero_dram_;
 #else
     const auto key = bkey(rows, S, hbase);
 #endif
@@ -10246,6 +10448,9 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 #endif
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     pin_batch_key(key);
+#ifdef STRATA_Q4_OPT
+    pinned_hbase_bkey_[hbase] = key;
+#endif
     #ifdef _WIN32
     (void) cudaStreamQuery(cs_);
     #endif
@@ -10262,7 +10467,12 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
                                  const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
 #ifdef STRATA_Q4_OPT
-    const auto key = bkey(rows, S, hbase, true);
+    BatchKey key = bkey(rows, S, hbase, true, false);
+    const auto pk_it = pinned_hbase_bkey_.find(hbase);
+    if (pk_it != pinned_hbase_bkey_.end()) {
+        key = pk_it->second;
+        pinned_hbase_bkey_.erase(pk_it);
+    }
 #else
     const auto key = bkey(rows, S, hbase);
 #endif
@@ -10681,12 +10891,19 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
 #endif
     for (int s = 0; s < 2; ++s)
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
+#ifdef STRATA_Q4_OPT
+            for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t], &exec_zd_[s][t], &exec_zd_nr_[s][t]})
+#else
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
+#endif
                 if (*e != nullptr) {
                     destroy_graph_exec_tracked(*e);
                     ++dropped;
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
+#ifdef STRATA_Q4_OPT
+            launched_zd_[s][t] = launched_zd_nr_[s][t] = false;
+#endif
         }
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) drop_bank(cyc_graphs_[v], (int) v != cyc_loaded_);
@@ -10701,6 +10918,34 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     if (no_window_eviction_ || keep_t < 1) return true;
     bool have[strata::kernels::kWindowMaxT + 1] = {};
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+#ifdef STRATA_Q4_OPT
+    auto pick_from = [&](cudaGraphExec_t (&tab)[2][strata::kernels::kVerifyLongT + 1],
+                         bool (&ltab)[2][strata::kernels::kVerifyLongT + 1]) -> bool {
+        for (int t = 1; t <= top; ++t) have[t] = tab[sel_long_][t] != nullptr;
+        const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
+        if (victim == 0) return false;
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "verify: synchronizing before window graph eviction failed";
+            return true;
+        }
+        destroy_graph_exec_tracked(tab[sel_long_][victim]);
+        ltab[sel_long_][victim] = false;
+        evicted = true;
+        return true;
+    };
+    if (use_no_head_graph()) {
+        if (pick_from(exec_no_head_, launched_no_head_)) return err.empty();
+        return true;
+    }
+    if (use_solo_zero_dram_graph(keep_t)) {
+        if (pick_from(ar_off_ ? exec_zd_nr_ : exec_zd_, ar_off_ ? launched_zd_nr_ : launched_zd_)) return err.empty();
+        if (pick_from(ar_off_ ? exec_nr_ : exec_, ar_off_ ? launched_nr_ : launched_)) return err.empty();
+        return true;
+    }
+    if (pick_from(ar_off_ ? exec_nr_ : exec_, ar_off_ ? launched_nr_ : launched_)) return err.empty();
+    if (pick_from(ar_off_ ? exec_zd_nr_ : exec_zd_, ar_off_ ? launched_zd_nr_ : launched_zd_)) return err.empty();
+    return true;
+#else
     for (int t = 1; t <= top; ++t) have[t] = (use_no_head_graph() ? exec_no_head_[sel_long_][t] : (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t])) != nullptr;
     const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
     if (victim == 0) return true;
@@ -10713,6 +10958,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     (use_no_head_graph() ? launched_no_head_ : (ar_off_ ? launched_nr_ : launched_))[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
     evicted = true;
     return true;
+#endif
 }
 
 // STRATA_GRAPH_PRIO: the capture-time notes.  A fork note keeps cs's current tail (the node the branch's first kernel
@@ -11074,7 +11320,16 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
     if (next_ != nullptr || lb_ > 0) return true;
     const OnDevice on_device(device_);
     refresh_ar();
+#ifdef STRATA_Q4_OPT
+    const bool prep_zd = !use_no_head_graph() && use_solo_zero_dram_graph(T);
+    if ((use_no_head_graph()
+             ? exec_no_head_[sel_long_][T]
+             : (prep_zd ? (ar_off_ ? exec_zd_nr_[sel_long_][T] : exec_zd_[sel_long_][T])
+                        : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]))) != nullptr)
+        return true;
+#else
     if ((use_no_head_graph() ? exec_no_head_[sel_long_][T] : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T])) != nullptr) return true;
+#endif
     capture_oom_ = false;
     if (capture(T, err)) return true;
     no_vram = capture_oom_;
@@ -11144,7 +11399,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             if (pos[t] + 1 >= at) { use_long = true; break; }
     }
 #ifdef STRATA_Q4_OPT
-    const auto key = bkey(rows, S, hbase, staging_deferred_);
+    const int cap_S_pre = use_collapsed_batch_key(rows, S) ? effective_s_key(S) : S;
+    const bool batch_zd = can_use_batch_zero_dram_topk(rows, S) && head_->prepare_zero_dram_topk(cap_S_pre);
+    last_batch_zero_dram_ = batch_zd;
+    const auto key = bkey(rows, S, hbase, staging_deferred_, batch_zd);
 #else
     const auto key = bkey(rows, S, hbase);
 #endif
@@ -11169,8 +11427,14 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     bm_used_[key] = ++bm_tick_;
     // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
+#ifdef STRATA_Q4_OPT
+    if (!capture_batch(rows, S, hbase, use_long, err, batch_zd) ||
+        (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
+        return false;
+#else
     if (!capture_batch(rows, S, hbase, use_long, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
         return false;
+#endif
     last_batch_sel_long_ = use_long;
     const Clock::time_point t0 = Clock::now();
     const bool collapsed = use_collapsed_batch_key(rows, S);
@@ -11412,10 +11676,18 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 #endif
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_Q4_OPT
+    last_run_zero_dram_topk_ = false;
+#endif
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+#ifdef STRATA_Q4_OPT
+    const auto key = bkey(rows, S, 0, false, last_batch_zero_dram_);
+    last_run_zero_dram_topk_ = last_batch_zero_dram_;
+#else
     const auto key = bkey(rows, S, 0);
+#endif
     auto& exec_map = last_batch_sel_long_ ? exec_bm_long_ : exec_bm_;
     const auto exec_it = exec_map.find(key);
     if (exec_it == exec_map.end() || exec_it->second == nullptr) {
@@ -11792,7 +12064,8 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
     draws.reserve(S);
     int max_hlen = 0;
 #ifdef STRATA_Q4_OPT
-    const bool need_plain_greedy = split_head_argmax_skipped_ && !split_logits_materialized_ &&
+    const bool need_plain_greedy = (split_head_argmax_skipped_ || last_run_zero_dram_topk_) &&
+                                   !split_logits_materialized_ &&
                                    head_ != nullptr && head_->loaded() && head_->is_split() &&
                                    S > 0 && S <= head_->max_split_t();
     bool any_non_plain = false;
@@ -11824,7 +12097,16 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
     if (draws.empty()) return true;
 #ifdef STRATA_Q4_OPT
     if (need_plain_greedy && !any_non_plain) {
-        head_->run_split_argmax(head_logits_, S, arg_scratch_, m_out_, cs_);
+        if (last_run_zero_dram_topk_) {
+            if (!head_->sample_split_dist_topk_slots(nullptr, S, draws.data(), (int) draws.size(),
+                                                     nullptr, nullptr, 0, m_out_, cs_)) {
+                ensure_full_logits(S, false);
+                ensure_head_logits(S, false);
+                head_->run_split_argmax(head_logits_, S, arg_scratch_, m_out_, cs_);
+            }
+        } else {
+            head_->run_split_argmax(head_logits_, S, arg_scratch_, m_out_, cs_);
+        }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the split-head argmax failed"; return false; }
         return true;
     }
@@ -11855,9 +12137,11 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
         }
     }
 #ifdef STRATA_Q4_OPT
-    if (strata::core::qwen4_split_head_dist_topk_enabled() && !split_logits_materialized_ &&
+    if ((strata::core::qwen4_split_head_dist_topk_enabled() || last_run_zero_dram_topk_) &&
+        !split_logits_materialized_ &&
         head_ != nullptr && head_->loaded() && head_->is_split() && S > 0 && S <= head_->max_split_t()) {
-        if (head_->sample_split_dist_topk_slots(head_logits_, S, draws.data(), (int) draws.size(),
+        const float* const dist_logits = last_run_zero_dram_topk_ ? nullptr : head_logits_;
+        if (head_->sample_split_dist_topk_slots(dist_logits, S, draws.data(), (int) draws.size(),
                                                 max_hlen > 0 ? hrows.data() : nullptr,
                                                 max_hlen > 0 ? slot_hist_d_ : nullptr,
                                                 max_hlen, m_out_, cs_)) {
@@ -12195,10 +12479,18 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
 
 bool Verifier::resolve_batch_launch_graphs(const int* rows, int S, int base, bool use_long,
                                            cudaGraphExec_t& exec_out, cudaGraphExec_t& commit_out,
-                                           std::string& err) const {
+                                           std::string& err
+#ifdef STRATA_Q4_OPT
+                                           , bool zero_dram_topk
+#endif
+                                           ) const {
     exec_out = nullptr;
     commit_out = nullptr;
+#ifdef STRATA_Q4_OPT
+    const auto key = bkey(rows, S, base, false, zero_dram_topk);
+#else
     const auto key = bkey(rows, S, base);
+#endif
     const auto& exec_map = use_long ? exec_bm_long_ : exec_bm_;
     const auto exec_it = exec_map.find(key);
     if (exec_it == exec_map.end() || exec_it->second == nullptr) {
@@ -12344,14 +12636,25 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
 #endif
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_Q4_OPT
+    last_run_zero_dram_topk_ = false;
+#endif
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     b_sampling_ = false;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, hbase, tokens, pos, err)) return false;
     cudaGraphExec_t exec_graph = nullptr, commit_graph = nullptr;
+#ifdef STRATA_Q4_OPT
+    if (!resolve_batch_launch_graphs(rows, S, hbase, last_batch_sel_long_, exec_graph, commit_graph, err,
+                                     last_batch_zero_dram_)) {
+        return false;
+    }
+    last_run_zero_dram_topk_ = last_batch_zero_dram_;
+#else
     if (!resolve_batch_launch_graphs(rows, S, hbase, last_batch_sel_long_, exec_graph, commit_graph, err)) {
         return false;
     }
+#endif
 #ifdef STRATA_Q4_OPT
     publish_ar_ple_flag_if_ready();
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -12631,6 +12934,21 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
 #else
     if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
     const OnDevice on_device(device_);
+#ifdef STRATA_Q4_OPT
+    if (last_run_zero_dram_topk_ && head_mixed_ != nullptr && head_logits_ != nullptr && g_ != nullptr) {
+        // Defense-in-depth: if copy_logits / window_logprobs / fallback asks for full FP32 logits after
+        // a Zero-DRAM Top-64 graph, materialize both split halves cleanly from head_mixed_ on demand.
+        const int64_t N = g_->n_embd;
+        const int step = std::max(1, std::min(max_t_, strata::kernels::kVerifyMaxT));
+        for (int h0 = 0; h0 < T; h0 += step) {
+            const int HT = std::min(T - h0, step);
+            strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+            head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_,
+                                    m_out_ + h0, nullptr, cs_, /*skip_argmax=*/true, /*zero_dram_topk=*/false);
+        }
+        last_run_zero_dram_topk_ = false;
+    }
+#endif
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
@@ -12771,6 +13089,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     last_batch_ = false;
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_Q4_OPT
+    last_run_zero_dram_topk_ = false;
+#endif
     bool staged = pl_prestaged_ && last_t_ == T && last_pos0_ == pos0;
     for (int t = 0; staged && t < T; ++t) staged = last_tokens_[t] == tokens[t];
     if (staged && ss.ple.ready() && ple_stage())
@@ -12995,9 +13316,21 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         sampled_host = true;
     }
 #ifdef STRATA_Q4_OPT
-    if (!sampled_host && split_head_argmax_skipped_ && !use_no_head_graph() && !split_logits_materialized_ &&
-        head_ != nullptr && head_->loaded() && head_->is_split() && T > 0 && T <= head_->max_split_t()) {
-        head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+    if (!sampled_host && (split_head_argmax_skipped_ || last_run_zero_dram_topk_) && !use_no_head_graph() &&
+        !split_logits_materialized_ && head_ != nullptr && head_->loaded() && head_->is_split() &&
+        T > 0 && T <= head_->max_split_t()) {
+        if (last_run_zero_dram_topk_) {
+            SamplerParams gsp{};
+            gsp.greedy = true;
+            gsp.temperature = 0.0f;
+            if (!head_->sample_split_dist_topk_uniform(nullptr, T, nullptr, 0, gsp, m_out_, cs_)) {
+                ensure_full_logits(T, false);
+                ensure_head_logits(T, false);
+                head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+            }
+        } else {
+            head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+        }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = "verify: the split-head argmax failed";
             return false;
