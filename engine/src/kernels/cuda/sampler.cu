@@ -2793,6 +2793,281 @@ __global__ void mtp_cond_gate_kernel(const float* __restrict__ probs_dev, float*
 }
 #endif
 
+#ifdef STRATA_Q4_OPT
+// ---- Fused multi-slot coupled/spec draft staging & sampling (STRATA_MTP_QUAD_OPT=1, S in 1..8) ----
+// Replaces 4x serial coupled_draft_stage + 4x serial (coupled_penalize + sampler_split_part + spec_draft_merge)
+// = 16 serial launches with 1 stage launch + 2 batched launches (inline penalties + 8-warp split_part + coalesced merge).
+// Device-indirect via `QuadChainCtrl*` (S <= 4) or `CoupledQuadDesc*` (S <= 8) -> 0 stack spills, graph-capture safe.
+
+__global__ void __launch_bounds__(256)
+coupled_stage_quad_kernel(const QuadChainCtrl* __restrict__ ctrl, const CoupledQuadDesc* __restrict__ desc,
+                          int cap, int gumbel) {
+    const int t = (int) blockIdx.x;
+    const SamplerParams* mp = ctrl != nullptr
+        ? static_cast<const SamplerParams*>(ctrl->m_cparams[t])
+        : (desc != nullptr ? desc->m_cparams[t] : nullptr);
+    const int32_t* mh = ctrl != nullptr
+        ? ctrl->m_chist[t]
+        : (desc != nullptr ? desc->m_chist[t] : nullptr);
+    SamplerParams* dp = ctrl != nullptr
+        ? static_cast<SamplerParams*>(ctrl->cparams[t])
+        : (desc != nullptr ? desc->dp[t] : nullptr);
+    int32_t* ring = ctrl != nullptr
+        ? ctrl->cring[t]
+        : (desc != nullptr ? desc->ring[t] : nullptr);
+    if (!mp || !mh || !dp || !ring) return;
+    const volatile int* s = (const volatile int*) mp;
+    int* d = (int*) dp;
+    for (int i = (int) threadIdx.x; i < (int) (sizeof(SamplerParams) / sizeof(int)); i += (int) blockDim.x) d[i] = s[i];
+    __syncthreads();
+    if (threadIdx.x == 0) dp->gumbel = gumbel != 0;
+    const int h = strata::core::coupled_hist_len(((const volatile SamplerParams*) mp)->penalty_last_n, cap);
+    const volatile int* vh = (const volatile int*) mh;
+    for (int i = cap - h + (int) threadIdx.x; i < cap; i += (int) blockDim.x) ring[i] = vh[i];
+}
+
+template <int kPerLane>
+__global__ void __launch_bounds__(kDraftPartWarps * 32)
+spec_draft_split_part_quad_kernel(const float* __restrict__ logits, int n_vocab,
+                                  const int* __restrict__ sub_to_id, const int* __restrict__ id_to_sub, int id_vocab,
+                                  const QuadChainCtrl* __restrict__ ctrl, const CoupledQuadDesc* __restrict__ desc,
+                                  int cap, int j) {
+    constexpr int kWarpSpan = 32 * kPerLane;
+    constexpr int kBlockSpan = kDraftPartWarps * kWarpSpan;
+    const int t = (int) blockIdx.y;
+    const SamplerParams* dp = ctrl != nullptr
+        ? static_cast<const SamplerParams*>(ctrl->cparams[t])
+        : (desc != nullptr ? desc->dp[t] : nullptr);
+    const int* ring = ctrl != nullptr
+        ? ctrl->cring[t]
+        : (desc != nullptr ? desc->ring[t] : nullptr);
+    int2* cand = ctrl != nullptr
+        ? static_cast<int2*>(ctrl->cscratch[t])
+        : (desc != nullptr ? static_cast<int2*>(desc->scratch[t]) : nullptr);
+    if (!dp || !ring || !cand) return;
+
+    const float* row_logits = logits + (size_t) t * (size_t) n_vocab;
+    const float ninf = __int_as_float(0xff800000);
+    const SamplerParams p = *dp;
+    const int k = sampled_k(p.top_k, n_vocab);
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int blo = (int) blockIdx.x * kBlockSpan;
+
+    const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
+    const int* hrow = h > 0 ? ring + strata::core::coupled_hist_start(cap, j, h) : nullptr;
+    __shared__ unsigned int bits[kBlockSpan / 32];
+    const bool use_bits = hrow != nullptr && h > 0;
+    if (use_bits) {
+        for (int w = (int) threadIdx.x; w < kBlockSpan / 32; w += (int) blockDim.x) bits[w] = 0u;
+        __syncthreads();
+        for (int i = (int) threadIdx.x; i < h; i += (int) blockDim.x) {
+            const int v = hrow[i];
+            if (v < 0 || v >= id_vocab) continue;
+            const int s = id_to_sub != nullptr ? id_to_sub[v] : v;
+            if (s >= blo && s < n_vocab && s - blo < kBlockSpan)
+                atomicOr(&bits[(s - blo) >> 5], 1u << ((s - blo) & 31));
+        }
+        __syncthreads();
+    }
+
+    const int lo = blo + warp * kWarpSpan;
+    float s[kPerLane];
+#pragma unroll
+    for (int r = 0; r < kPerLane; ++r) {
+        const int v = lo + 32 * r + lane;
+        s[r] = v < n_vocab ? row_logits[v] : ninf;
+    }
+    if (use_bits) {
+#pragma unroll
+        for (int r = 0; r < kPerLane; ++r) {
+            const int v = lo + 32 * r + lane, b = v - blo;
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31)))) {
+                const int tok = sub_to_id != nullptr ? sub_to_id[v] : v;
+                s[r] = apply_penalties(s[r], history_count(hrow, h, tok), p);
+            }
+        }
+    }
+
+    __shared__ int2 wl[kDraftPartWarps][kSelMax];
+    int i = 0;
+    for (; i < k; ++i) {
+        float b0 = ninf, b1 = ninf;
+        int i0 = n_vocab, i1 = n_vocab;
+#pragma unroll
+        for (int r = 0; r < kPerLane; r += 2) {
+            const int v0 = lo + 32 * r + lane, v1 = v0 + 32;
+            const float x0 = s[r], x1 = s[r + 1];
+            if (x0 > b0) { b0 = x0; i0 = v0; }
+            if (x1 > b1) { b1 = x1; i1 = v1; }
+        }
+        take_first(b0, i0, b1, i1);
+        warp_first(b0, i0);
+        if (i0 >= n_vocab) break;
+        if (lane == 0) wl[warp][i] = make_int2(i0, __float_as_int(b0));
+        const int win_off = i0 - lo;
+        if ((win_off & 31) == lane) {
+            const int win_r = win_off >> 5;
+#pragma unroll
+            for (int r = 0; r < kPerLane; ++r) {
+                if (r == win_r) s[r] = ninf;
+            }
+        }
+    }
+    for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);
+    __syncthreads();
+    if (warp == 0) {
+        int2* dst = cand + (size_t) blockIdx.x * k;
+        int pos = 0;
+        float hv = ninf;
+        int hi = n_vocab;
+        if (lane < kDraftPartWarps) {
+            const int2 c = wl[lane][0];
+            hi = c.x;
+            hv = __int_as_float(c.y);
+        }
+        for (int r = 0; r < k; ++r) {
+            float bv = hv;
+            int bi = hi;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(kFullMask, bv, off);
+                const int oi = __shfl_xor_sync(kFullMask, bi, off);
+                take_first(bv, bi, ov, oi);
+            }
+            if (lane == 0) dst[r] = make_int2(bi, __float_as_int(bv));
+            if (bi < n_vocab && lane < kDraftPartWarps && hi == bi) {
+                if (++pos < k) {
+                    const int2 c = wl[lane][pos];
+                    hi = c.x;
+                    hv = __int_as_float(c.y);
+                } else {
+                    hi = n_vocab;
+                    hv = ninf;
+                }
+            }
+        }
+    }
+}
+
+template <bool IsSpecProb>
+__global__ void __launch_bounds__(256)
+spec_draft_merge_quad_kernel(int n_blocks, int nv,
+                             const QuadChainCtrl* __restrict__ ctrl, const CoupledQuadDesc* __restrict__ desc,
+                             const int32_t* __restrict__ step_recs, const int32_t* __restrict__ sub_to_id,
+                             int cap, int j, int32_t* __restrict__ out_ids, float* __restrict__ out_probs,
+                             int gate_pick, float tscale) {
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const SamplerParams* dp = ctrl != nullptr
+        ? static_cast<const SamplerParams*>(ctrl->cparams[t])
+        : (desc != nullptr ? desc->dp[t] : nullptr);
+    int32_t* ring = ctrl != nullptr
+        ? ctrl->cring[t]
+        : (desc != nullptr ? desc->ring[t] : nullptr);
+    const int2* cand = ctrl != nullptr
+        ? static_cast<const int2*>(ctrl->cscratch[t])
+        : (desc != nullptr ? static_cast<const int2*>(desc->scratch[t]) : nullptr);
+    if (!dp || !ring || !cand) return;
+
+    float* const maxp_base = ctrl != nullptr
+        ? ctrl->m_max_prob[t]
+        : (desc != nullptr ? desc->out_max_prob[t] : nullptr);
+    float* const out_max_prob = maxp_base != nullptr ? (maxp_base + j) : nullptr;
+    int32_t* const q_base = ctrl != nullptr
+        ? ctrl->m_q[t]
+        : (desc != nullptr ? desc->qrows[t] : nullptr);
+    int32_t* const qrow = (IsSpecProb && q_base != nullptr) ? (q_base + (size_t) j * strata::core::kSpecQStride) : nullptr;
+    const int32_t* const step_rec = step_recs + (size_t) t * 4;
+
+    SamplerParams p = *dp;
+    if constexpr (IsSpecProb) {
+        p.temperature *= tscale;
+    } else {
+        p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
+    }
+    const int k = sampled_k(p.top_k, nv);
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    __shared__ int pick[1];
+    __shared__ float prob[1];
+
+    const int n_cand = n_blocks * k;
+    for (int e = tid; e < n_cand; e += 256) lists[e] = cand[e];
+    __syncthreads();
+
+    if (tid < 32) {
+        const int lane = tid;
+        warp_merge_lists(lists, n_blocks, k, k, nv, [&](int i, float v, int id) {
+            if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
+        });
+        __syncwarp();
+        if constexpr (IsSpecProb) {
+            int n_keep = 1;
+            if (p.greedy || p.temperature <= 0.0f) {
+                if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
+                __syncwarp();
+            } else {
+                n_keep = sampled_probs_warp(sel_logit, k, p, ex);
+                if (lane == 0) {
+                    const float u = philox_uniform(p.seed, strata::core::coupled_draft_counter((int64_t) step_rec[0]) |
+                                                               strata::core::kSpecCtrDraft);
+                    double cum = 0.0;
+                    int pi = n_keep > 0 ? n_keep - 1 : 0;
+                    for (int i = 0; i < n_keep; ++i) {
+                        cum += ex[i];
+                        if ((double) u < cum) { pi = i; break; }
+                    }
+                    pick[0] = pi;
+                    prob[0] = n_keep > 0 ? (float) ex[gate_pick ? pi : 0] : 1.0f;
+                }
+                __syncwarp();
+            }
+            if (qrow != nullptr) {
+                for (int i = lane; i < strata::core::kSpecQEntries; i += 32) {
+                    if (i < n_keep) {
+                        const int s = sel_ids[i];
+                        qrow[i] = sub_to_id != nullptr ? sub_to_id[s] : s;
+                        ((float*) qrow)[strata::core::kSpecQEntries + i] = (float) ex[i];
+                    } else {
+                        qrow[i] = -1;
+                        ((float*) qrow)[strata::core::kSpecQEntries + i] = 0.0f;
+                    }
+                }
+                __syncwarp();
+            }
+            if (lane == 0) {
+                const int s = sel_ids[pick[0]];
+                const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
+                out_ids[t] = id;
+                out_probs[t] = prob[0];
+                if (out_max_prob != nullptr) *out_max_prob = n_keep > 0 ? (float) ex[0] : 1.0f;
+                ring[cap + j] = id;
+            }
+        } else {
+            if (p.greedy || p.temperature <= 0.0f) {
+                if (lane == 0) {
+                    pick[0] = sel_ids[0];
+                    prob[0] = 1.0f;
+                    if (out_max_prob != nullptr) *out_max_prob = 1.0f;
+                }
+            } else {
+                sampled_tail_warp<true>(sel_ids, sel_logit, k, p, 0, pick, prob, sub_to_id, nullptr, out_max_prob);
+            }
+            __syncwarp();
+            if (lane == 0) {
+                const int s = pick[0];
+                const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
+                out_ids[t] = id;
+                out_probs[t] = prob[0];
+                ring[cap + j] = id;
+            }
+        }
+    }
+}
+#endif  // STRATA_Q4_OPT
+
 }  // namespace
 #endif  // !__HIPCC__
 
@@ -2929,5 +3204,97 @@ void mtp_cond_launch_gate(const float* probs_dev, float* cum_dev, const float* m
     (void) next_j; (void) is_init; (void) handle_bits; (void) stream;
 #endif
 }
+
+#ifdef STRATA_Q4_OPT
+void coupled_draft_stage_quad(const QuadChainCtrl* ctrl, const CoupledQuadDesc* desc_dev, int n_slots, int cap,
+                              void* stream) {
+#if !defined(__HIPCC__)
+    const int max_s = ctrl != nullptr ? 4 : CoupledQuadDesc::kMaxSlots;
+    if (n_slots < 1 || n_slots > max_s || (ctrl == nullptr && desc_dev == nullptr)) {
+        std::fprintf(stderr, "coupled_draft_stage_quad: invalid args (n_slots=%d)\n", n_slots);
+        std::exit(1);
+    }
+    coupled_stage_quad_kernel<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(
+        ctrl, desc_dev, cap, gumbel_env() ? 1 : 0);
+    coupled_check("coupled_draft_stage_quad");
+#else
+    (void) ctrl; (void) desc_dev; (void) n_slots; (void) cap; (void) stream;
+#endif
+}
+
+void coupled_draft_sample_quad(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                               int id_vocab, const QuadChainCtrl* ctrl, const CoupledQuadDesc* desc_dev, int n_slots,
+                               int cap, int j, const int32_t* step_rec, int32_t* out_ids, float* out_probs,
+                               void* stream) {
+#if !defined(__HIPCC__)
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int max_s = ctrl != nullptr ? 4 : CoupledQuadDesc::kMaxSlots;
+    if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks || n_slots < 1 || n_slots > max_s ||
+        (ctrl == nullptr && desc_dev == nullptr) || !logits || !step_rec || !out_ids || !out_probs) {
+        std::fprintf(stderr, "coupled_draft_sample_quad: invalid args (nv=%d, n_slots=%d)\n", nv, n_slots);
+        std::exit(1);
+    }
+    int n_blocks = 0;
+    if (nv <= 65536) {
+        n_blocks = (nv + 1023) / 1024;
+        spec_draft_split_part_quad_kernel<4><<<dim3((unsigned) n_blocks, (unsigned) n_slots), kDraftPartWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, ctrl, desc_dev, cap, j);
+    } else if (nv <= 131072) {
+        n_blocks = (nv + 2047) / 2048;
+        spec_draft_split_part_quad_kernel<8><<<dim3((unsigned) n_blocks, (unsigned) n_slots), kDraftPartWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, ctrl, desc_dev, cap, j);
+    } else {
+        n_blocks = (nv + 4095) / 4096;
+        spec_draft_split_part_quad_kernel<16><<<dim3((unsigned) n_blocks, (unsigned) n_slots), kDraftPartWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, ctrl, desc_dev, cap, j);
+    }
+    coupled_check("coupled_draft_quad split part");
+    spec_draft_merge_quad_kernel<false><<<(unsigned) n_slots, 256, 0, s>>>(
+        n_blocks, nv, ctrl, desc_dev, step_rec, sub_to_id, cap, j, out_ids, out_probs, 0, 1.0f);
+    coupled_check("coupled_draft_quad merge");
+#else
+    (void) logits; (void) nv; (void) sub_to_id; (void) id_to_sub; (void) id_vocab;
+    (void) ctrl; (void) desc_dev; (void) n_slots; (void) cap; (void) j;
+    (void) step_rec; (void) out_ids; (void) out_probs; (void) stream;
+#endif
+}
+
+void spec_draft_sample_quad(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                            int id_vocab, const QuadChainCtrl* ctrl, const CoupledQuadDesc* desc_dev, int n_slots,
+                            int cap, int j, const int32_t* step_rec, int32_t* out_ids, float* out_probs,
+                            int gate_pick, float tscale, void* stream) {
+#if !defined(__HIPCC__)
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int max_s = ctrl != nullptr ? 4 : CoupledQuadDesc::kMaxSlots;
+    if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks || n_slots < 1 || n_slots > max_s ||
+        (ctrl == nullptr && desc_dev == nullptr) || !logits || !step_rec || !out_ids || !out_probs) {
+        std::fprintf(stderr, "spec_draft_sample_quad: invalid args (nv=%d, n_slots=%d)\n", nv, n_slots);
+        std::exit(1);
+    }
+    int n_blocks = 0;
+    if (nv <= 65536) {
+        n_blocks = (nv + 1023) / 1024;
+        spec_draft_split_part_quad_kernel<4><<<dim3((unsigned) n_blocks, (unsigned) n_slots), kDraftPartWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, ctrl, desc_dev, cap, j);
+    } else if (nv <= 131072) {
+        n_blocks = (nv + 2047) / 2048;
+        spec_draft_split_part_quad_kernel<8><<<dim3((unsigned) n_blocks, (unsigned) n_slots), kDraftPartWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, ctrl, desc_dev, cap, j);
+    } else {
+        n_blocks = (nv + 4095) / 4096;
+        spec_draft_split_part_quad_kernel<16><<<dim3((unsigned) n_blocks, (unsigned) n_slots), kDraftPartWarps * 32, 0, s>>>(
+            logits, nv, sub_to_id, id_to_sub, id_vocab, ctrl, desc_dev, cap, j);
+    }
+    coupled_check("spec_draft_quad split part");
+    spec_draft_merge_quad_kernel<true><<<(unsigned) n_slots, 256, 0, s>>>(
+        n_blocks, nv, ctrl, desc_dev, step_rec, sub_to_id, cap, j, out_ids, out_probs, gate_pick, tscale);
+    coupled_check("spec_draft_quad merge");
+#else
+    (void) logits; (void) nv; (void) sub_to_id; (void) id_to_sub; (void) id_vocab;
+    (void) ctrl; (void) desc_dev; (void) n_slots; (void) cap; (void) j;
+    (void) step_rec; (void) out_ids; (void) out_probs; (void) gate_pick; (void) tscale; (void) stream;
+#endif
+}
+#endif  // STRATA_Q4_OPT
 
 }  // namespace strata::kernels

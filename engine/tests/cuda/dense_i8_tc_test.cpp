@@ -598,6 +598,268 @@ void test_prefill_qwen4_and_edges(bool bench, cudaStream_t s) {
     std::printf("  QWEN4_PF shapes, odd T, canaries, beta, zero/large X, padded X, scratch guard & split Q8_1 OK\n");
 }
 
+// Targeted T=8 (c=16 half-batch) native_mmvq/dense_i8_tc parity AND opt-in STRATA_QWEN4_DEC_BM64_EXT=1
+// (double-buffered BM=64 cp.async.cg Q5_K & IQ4_XS decode kernels, including odd tails, +8B IQ4_XS alignment,
+// canaries, and 5x CUDA Graph determinism).
+void test_t8_and_bm64_ext(bool bench, cudaStream_t s) {
+    using namespace strata::kernels;
+    constexpr float kCanary = -918273.25f;
+
+    auto run_direct_mmvq_oracle = [&](int ty, const void* w, const uint8_t* xq, float* y,
+                                      int n_in, int n_out, int T_cols) {
+        const size_t xq_row = native_q8_1_bytes(n_in, 1);
+        for (int t0 = 0; t0 < T_cols; t0 += 4) {
+            const int nt = std::min(4, T_cols - t0);
+            const void* xq_p = xq + (size_t) t0 * xq_row;
+            float* y_p = y + (size_t) t0 * (size_t) n_out;
+            if (ty == 8)       native_q8_0_mmvq(w, xq_p, y_p, n_in, n_out, nt, s);
+            else if (ty == 13) native_q5_k_mmvq(w, xq_p, y_p, n_in, n_out, nt, s);
+            else if (ty == 23) native_iq4_xs_mmvq(w, xq_p, y_p, n_in, n_out, nt, s);
+            else               run_ref_mmvq(ty, w, xq_p, y_p, n_in, n_out, nt, s);
+        }
+    };
+
+    // 1. Targeted T=8 parity across Qwen4 Q8_0, Q5_K, IQ4_XS decode projections (both dense_i8_tc_mmvq & native_mmvq).
+    {
+        struct T8Case { int ty; const char* nm; int n_in; int n_out; };
+        const T8Case cases[] = {
+            {8,  "Q8_0",   2048, 2048},
+            {8,  "Q8_0",   2048, 8192},
+            {8,  "Q8_0",   4096, 2048},
+            {13, "Q5_K",   2048, 8192},
+            {13, "Q5_K",   4096, 2048},
+            {23, "IQ4_XS", 2048, 8192},
+            {23, "IQ4_XS", 4096, 2048},
+        };
+        for (const auto& cc : cases) {
+            std::mt19937 rng(78000u + (unsigned) cc.ty * 31u + (unsigned) cc.n_out);
+            std::normal_distribution<float> nd(0.0f, 0.5f);
+            std::vector<uint8_t> hw;
+            fill_weights(cc.ty, cc.n_in, cc.n_out, hw, rng);
+            constexpr int T = 8;
+            std::vector<float> hx((size_t) T * (size_t) cc.n_in);
+            for (float& v : hx) v = nd(rng);
+            const size_t xqb = native_q8_1_bytes(cc.n_in, T);
+            const size_t y_elems = (size_t) T * (size_t) cc.n_out;
+            uint8_t *dw = nullptr, *dxq = nullptr;
+            float *dx = nullptr, *dy_ref = nullptr, *dy_tc = nullptr, *dy_mmvq = nullptr;
+            ck(cudaMalloc(&dw, hw.size()), "t8 w");
+            ck(cudaMalloc(&dx, hx.size() * sizeof(float)), "t8 x");
+            ck(cudaMalloc(&dxq, xqb), "t8 xq");
+            ck(cudaMalloc(&dy_ref, y_elems * sizeof(float)), "t8 ref");
+            ck(cudaMalloc(&dy_tc, y_elems * sizeof(float)), "t8 tc");
+            ck(cudaMalloc(&dy_mmvq, y_elems * sizeof(float)), "t8 mmvq");
+            ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "t8 H2D w");
+            ck(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "t8 H2D x");
+            native_quantize_q8_1(dx, dxq, cc.n_in, T, s);
+            run_direct_mmvq_oracle(cc.ty, dw, dxq, dy_ref, cc.n_in, cc.n_out, T);
+            if (!dense_i8_tc_mmvq(cc.ty, dw, dxq, dy_tc, cc.n_in, cc.n_out, T, s)) {
+                std::fprintf(stderr, "FAIL T=8 dense_i8_tc_mmvq %s %dx%d returned false\n", cc.nm, cc.n_out, cc.n_in);
+                std::exit(1);
+            }
+            native_mmvq(cc.ty, dw, dxq, dy_mmvq, cc.n_in, cc.n_out, T, s);
+            ck(cudaStreamSynchronize(s), "t8 sync");
+            std::vector<float> href(y_elems), htc(y_elems), hmmvq(y_elems);
+            ck(cudaMemcpy(href.data(), dy_ref, y_elems * sizeof(float), cudaMemcpyDeviceToHost), "t8 D2H ref");
+            ck(cudaMemcpy(htc.data(), dy_tc, y_elems * sizeof(float), cudaMemcpyDeviceToHost), "t8 D2H tc");
+            ck(cudaMemcpy(hmmvq.data(), dy_mmvq, y_elems * sizeof(float), cudaMemcpyDeviceToHost), "t8 D2H mmvq");
+            auto check_rms = [&](const char* who, const std::vector<float>& got) {
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < y_elems; ++i) {
+                    const double df = (double) got[i] - (double) href[i];
+                    num += df * df;
+                    den += (double) href[i] * (double) href[i];
+                }
+                const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
+                if (!std::isfinite(rel) || rel > 1e-4) {
+                    std::fprintf(stderr, "FAIL T=8 %s %s %dx%d rel_rms=%.6e\n", who, cc.nm, cc.n_out, cc.n_in, rel);
+                    std::exit(1);
+                }
+            };
+            check_rms("dense_i8_tc", htc);
+            check_rms("native_mmvq", hmmvq);
+            cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy_ref); cudaFree(dy_tc); cudaFree(dy_mmvq);
+        }
+        std::printf("  T=8 (c=16 half-batch) Q8_0 / Q5_K / IQ4_XS parity (dense_i8_tc + native_mmvq): OK\n");
+    }
+
+#ifdef STRATA_Q4_OPT
+    // 2. STRATA_QWEN4_DEC_BM64_EXT=1: Q5_K and IQ4_XS BM=64 cp.async.cg decode path (T=1..16, odd tails, +8B IQ4_XS).
+    {
+        struct Bm64Restore {
+            ~Bm64Restore() { dense_i8_tc_set_qwen4_dec_bm64_ext(-1); }
+        } restore_guard;
+
+        dense_i8_tc_set_qwen4_dec_bm64_ext(1);
+        if (!dense_i8_tc_qwen4_dec_bm64_ext_enabled()) {
+            std::printf("  BM64_EXT: sm_80+ cp.async binary unavailable (skipped)\n");
+            return;
+        }
+
+        struct Bm64Case {
+            int ty;
+            const char* nm;
+            int n_in;
+            int n_out;
+            int w_off;
+            const int* ts;
+            int n_ts;
+        };
+        static const int kAllT[] = {1, 3, 4, 7, 8, 9, 12, 16};
+        static const int kEdgeT[] = {1, 8, 16};
+        const Bm64Case cases[] = {
+            {13, "Q5_K",   256,   8192, 0, kEdgeT, 3},   // single-chunk edge (chunks=1)
+            {13, "Q5_K",   2048,  8192, 0, kAllT,  8},   // exact BM=64 multiple (qkv width)
+            {13, "Q5_K",   2048,  8257, 0, kEdgeT, 3},   // odd tail n_out % 64 == 1
+            {13, "Q5_K",   2048, 16401, 0, kEdgeT, 3},   // large odd tail n_out % 64 == 17
+            {23, "IQ4_XS", 256,   8192, 0, kEdgeT, 3},   // single-chunk edge (chunks=1, 16B aligned)
+            {23, "IQ4_XS", 256,   8257, 8, kEdgeT, 3},   // single-chunk + +8B unaligned head AND tail edge!
+            {23, "IQ4_XS", 768,   8257, 8, kEdgeT, 3},   // odd chunks=3 + +8B weight alignment edge
+            {23, "IQ4_XS", 2048,  8192, 0, kAllT,  8},   // exact BM=64 multiple (qkv width)
+            {23, "IQ4_XS", 2048,  8257, 8, kEdgeT, 3},   // odd tail + +8B weight alignment
+            {23, "IQ4_XS", 2048, 16401, 0, kEdgeT, 3},   // large odd tail
+        };
+        constexpr int kGuardElems = 64;
+
+        for (const auto& bc : cases) {
+            std::mt19937 rng(86400u + (unsigned) bc.ty * 97u + (unsigned) bc.n_in * 7u + (unsigned) bc.n_out + (unsigned) bc.w_off);
+            std::normal_distribution<float> nd(0.0f, 0.5f);
+            std::vector<uint8_t> hw;
+            fill_weights(bc.ty, bc.n_in, bc.n_out, hw, rng);
+            std::vector<float> hx((size_t) 16 * (size_t) bc.n_in);
+            for (float& v : hx) v = nd(rng);
+
+            const size_t xq_row_b = native_q8_1_bytes(bc.n_in, 1);
+            const size_t max_y = (size_t) 16 * (size_t) bc.n_out;
+            uint8_t *dw_ref = nullptr, *dw_raw = nullptr, *dxq = nullptr;
+            float *dx = nullptr, *dy_ref = nullptr, *dy_base = nullptr, *dy_ext = nullptr, *dy_gr = nullptr;
+            ck(cudaMalloc(&dw_ref, hw.size()), "bm64 wr");
+            ck(cudaMalloc(&dw_raw, hw.size() + 32u), "bm64 w");
+            ck(cudaMalloc(&dx, hx.size() * sizeof(float)), "bm64 x");
+            ck(cudaMalloc(&dxq, 16u * xq_row_b), "bm64 xq");
+            ck(cudaMalloc(&dy_ref, max_y * sizeof(float)), "bm64 ref");
+            ck(cudaMalloc(&dy_base, max_y * sizeof(float)), "bm64 base");
+            ck(cudaMalloc(&dy_ext, (max_y + kGuardElems) * sizeof(float)), "bm64 ext");
+            ck(cudaMalloc(&dy_gr, (max_y + kGuardElems) * sizeof(float)), "bm64 gr");
+
+            ck(cudaMemcpy(dw_ref, hw.data(), hw.size(), cudaMemcpyHostToDevice), "bm64 cp wr");
+            ck(cudaMemset(dw_raw, 0xA5, hw.size() + 32u), "bm64 poison w");
+            ck(cudaMemcpy(dw_raw + bc.w_off, hw.data(), hw.size(), cudaMemcpyHostToDevice), "bm64 cp w");
+            ck(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "bm64 cp x");
+            for (int t0 = 0; t0 < 16; t0 += 8) {
+                native_quantize_q8_1(dx + (size_t) t0 * (size_t) bc.n_in, dxq + (size_t) t0 * xq_row_b, bc.n_in, 8, s);
+            }
+
+            for (int ti = 0; ti < bc.n_ts; ++ti) {
+                const int T = bc.ts[ti];
+                const size_t n_elems = (size_t) T * (size_t) bc.n_out;
+                std::vector<float> h_guard(n_elems + kGuardElems, kCanary);
+                ck(cudaMemcpy(dy_ext, h_guard.data(), h_guard.size() * sizeof(float), cudaMemcpyHostToDevice), "bm64 init ext");
+                ck(cudaMemcpy(dy_gr, h_guard.data(), h_guard.size() * sizeof(float), cudaMemcpyHostToDevice), "bm64 init gr");
+
+                // Baseline BM=16 dense_i8_tc (ext=0) + direct non-TC MMVQ oracle (zero self-comparison)
+                dense_i8_tc_set_qwen4_dec_bm64_ext(0);
+                run_direct_mmvq_oracle(bc.ty, dw_ref, dxq, dy_ref, bc.n_in, bc.n_out, T);
+                if (!dense_i8_tc_mmvq(bc.ty, dw_ref, dxq, dy_base, bc.n_in, bc.n_out, T, s)) {
+                    std::fprintf(stderr, "FAIL BM64_EXT=0 %s %dx%d T=%d returned false\n", bc.nm, bc.n_out, bc.n_in, T);
+                    std::exit(1);
+                }
+
+                // Opt-in BM=64 cp.async.cg (ext=1) — eager + 5x CUDA Graph replay on T=8,16
+                dense_i8_tc_set_qwen4_dec_bm64_ext(1);
+                if (!dense_i8_tc_mmvq(bc.ty, dw_raw + bc.w_off, dxq, dy_ext, bc.n_in, bc.n_out, T, s)) {
+                    std::fprintf(stderr, "FAIL BM64_EXT=1 %s %dx%d w_off=%d T=%d returned false\n",
+                                 bc.nm, bc.n_out, bc.n_in, bc.w_off, T);
+                    std::exit(1);
+                }
+                ck(cudaStreamSynchronize(s), "bm64 sync");
+
+                const bool do_graph = (T == 8 || T == 16);
+                if (do_graph) {
+                    cudaGraph_t gr = nullptr; cudaGraphExec_t ex = nullptr;
+                    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "bm64 beg");
+                    if (!dense_i8_tc_mmvq(bc.ty, dw_raw + bc.w_off, dxq, dy_gr, bc.n_in, bc.n_out, T, s)) {
+                        std::fprintf(stderr, "FAIL BM64_EXT=1 graph capture returned false\n");
+                        std::exit(1);
+                    }
+                    ck(cudaStreamEndCapture(s, &gr), "bm64 end");
+                    ck(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0), "bm64 inst");
+                    for (int r = 0; r < 5; ++r) ck(cudaGraphLaunch(ex, s), "bm64 launch");
+                    ck(cudaStreamSynchronize(s), "bm64 gr sync");
+                    cudaGraphExecDestroy(ex); cudaGraphDestroy(gr);
+                }
+
+                std::vector<float> href(n_elems), hbase(n_elems), hext(n_elems + kGuardElems);
+                ck(cudaMemcpy(href.data(), dy_ref, n_elems * sizeof(float), cudaMemcpyDeviceToHost), "bm64 d2h r");
+                ck(cudaMemcpy(hbase.data(), dy_base, n_elems * sizeof(float), cudaMemcpyDeviceToHost), "bm64 d2h b");
+                ck(cudaMemcpy(hext.data(), dy_ext, hext.size() * sizeof(float), cudaMemcpyDeviceToHost), "bm64 d2h e");
+                for (int g = 0; g < kGuardElems; ++g) {
+                    if (hext[n_elems + (size_t) g] != kCanary) {
+                        std::fprintf(stderr, "FAIL BM64_EXT %s %dx%d T=%d canary %d corrupted\n",
+                                     bc.nm, bc.n_out, bc.n_in, T, g);
+                        std::exit(1);
+                    }
+                }
+                if (do_graph) {
+                    std::vector<float> hgr(n_elems + kGuardElems);
+                    ck(cudaMemcpy(hgr.data(), dy_gr, hgr.size() * sizeof(float), cudaMemcpyDeviceToHost), "bm64 d2h g");
+                    if (std::memcmp(hext.data(), hgr.data(), hgr.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "FAIL BM64_EXT %s %dx%d w_off=%d T=%d 5x graph determinism mismatch\n",
+                                     bc.nm, bc.n_out, bc.n_in, bc.w_off, T);
+                        std::exit(1);
+                    }
+                }
+
+                auto chk_vs = [&](const char* who, const std::vector<float>& ref) {
+                    double num = 0.0, den = 0.0;
+                    for (size_t i = 0; i < n_elems; ++i) {
+                        const double df = (double) hext[i] - (double) ref[i];
+                        num += df * df;
+                        den += (double) ref[i] * (double) ref[i];
+                    }
+                    const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
+                    if (!std::isfinite(rel) || rel > 1e-4) {
+                        std::fprintf(stderr, "FAIL BM64_EXT %s %dx%d w_off=%d T=%d vs %s rel_rms=%.6e\n",
+                                     bc.nm, bc.n_out, bc.n_in, bc.w_off, T, who, rel);
+                        std::exit(1);
+                    }
+                };
+                chk_vs("native_mmvq", href);
+                chk_vs("bm16_tc", hbase);
+
+                if (bench && bc.n_in == 2048 && bc.n_out == 8192 && (T == 4 || T == 8 || T == 16)) {
+                    cudaEvent_t e0, e1;
+                    ck(cudaEventCreate(&e0), "e0"); ck(cudaEventCreate(&e1), "e1");
+                    constexpr int NITER = 40;
+                    dense_i8_tc_set_qwen4_dec_bm64_ext(0);
+                    for (int i = 0; i < 5; ++i) dense_i8_tc_mmvq(bc.ty, dw_ref, dxq, dy_base, bc.n_in, bc.n_out, T, s);
+                    ck(cudaEventRecord(e0, s), "r0");
+                    for (int i = 0; i < NITER; ++i) dense_i8_tc_mmvq(bc.ty, dw_ref, dxq, dy_base, bc.n_in, bc.n_out, T, s);
+                    ck(cudaEventRecord(e1, s), "r1"); ck(cudaEventSynchronize(e1), "s1");
+                    float ms0 = 0.0f; ck(cudaEventElapsedTime(&ms0, e0, e1), "el0"); ms0 /= NITER;
+
+                    dense_i8_tc_set_qwen4_dec_bm64_ext(1);
+                    for (int i = 0; i < 5; ++i) dense_i8_tc_mmvq(bc.ty, dw_raw + bc.w_off, dxq, dy_ext, bc.n_in, bc.n_out, T, s);
+                    ck(cudaEventRecord(e0, s), "r0");
+                    for (int i = 0; i < NITER; ++i) dense_i8_tc_mmvq(bc.ty, dw_raw + bc.w_off, dxq, dy_ext, bc.n_in, bc.n_out, T, s);
+                    ck(cudaEventRecord(e1, s), "r1"); ck(cudaEventSynchronize(e1), "s1");
+                    float ms1 = 0.0f; ck(cudaEventElapsedTime(&ms1, e0, e1), "el1"); ms1 /= NITER;
+
+                    std::printf("  BM64_EXT %-6s %5dx%-4d T=%2d: bm16=%.3f ms  bm64=%.3f ms  speedup=%.2fx\n",
+                                bc.nm, bc.n_out, bc.n_in, T, ms0, ms1, ms0 / ms1);
+                    cudaEventDestroy(e0); cudaEventDestroy(e1);
+                }
+            }
+            cudaFree(dw_ref); cudaFree(dw_raw); cudaFree(dx); cudaFree(dxq);
+            cudaFree(dy_ref); cudaFree(dy_base); cudaFree(dy_ext); cudaFree(dy_gr);
+        }
+        std::printf("  BM64_EXT (STRATA_QWEN4_DEC_BM64_EXT=1) Q5_K & IQ4_XS T=1..16, odd tails, +8B edge, canaries & 5x graph OK\n");
+    }
+#else
+    (void) bench;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -610,6 +872,13 @@ int main(int argc, char** argv) {
     const bool bench_l2act = argc > 1 && std::strcmp(argv[1], "--bench-l2act") == 0;
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
+
+    if (argc > 1 && std::strcmp(argv[1], "--t8-bm64") == 0) {
+        test_t8_and_bm64_ext(false, s);
+        ck(cudaStreamDestroy(s), "destroy");
+        std::printf("dense_i8_tc_test --t8-bm64: ok\n");
+        return 0;
+    }
 
     if (argc > 1 && std::strcmp(argv[1], "--inplace-q8") == 0) {
         using namespace strata::kernels;
@@ -1487,6 +1756,7 @@ int main(int argc, char** argv) {
     }
 #endif
     if (!bench_l2act) {
+        test_t8_and_bm64_ext(bench, s);
         for (auto [ty, nm] : types) {
             test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
         }

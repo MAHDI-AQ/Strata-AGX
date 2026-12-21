@@ -12,6 +12,9 @@
 
 namespace strata::kernels {
 struct PairChainCtrl;
+#ifdef STRATA_Q4_OPT
+struct QuadChainCtrl;
+#endif
 
 struct SamplerParams {
     int top_k = 20;              // sampled path: 1..64 as given; 0 (off) or more than 64 keep the widest list, 64
@@ -110,6 +113,31 @@ void coupled_draft_sample_pair(float* logits, int nv, const int32_t* sub_to_id, 
 void spec_draft_sample_pair(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                             const CoupledPairDesc& desc, const PairChainCtrl* ctrl1, int cap, int j,
                             void* scratch, int gate_pick, float tscale, void* stream);
+#ifdef STRATA_Q4_OPT
+/// Device-resident descriptor for batched multi-slot coupled/spec draft sampling (S in 1..8, STRATA_MTP_QUAD_OPT=1).
+/// Passed by device pointer (`desc_dev`) or superseded by `ctrl` (`QuadChainCtrl*`, S <= 4) for zero stack spills
+/// and full CUDA graph capture safety across dynamic slot bindings.
+struct alignas(16) CoupledQuadDesc {
+    static constexpr int kMaxSlots = 8;
+    const SamplerParams* m_cparams[kMaxSlots] = {};
+    const int32_t* m_chist[kMaxSlots] = {};
+    SamplerParams* dp[kMaxSlots] = {};
+    int32_t* ring[kMaxSlots] = {};
+    void* scratch[kMaxSlots] = {};
+    float* out_max_prob[kMaxSlots] = {};   // base pointer; step j writes out_max_prob[t] + j
+    int32_t* qrows[kMaxSlots] = {};        // base pointer; step j writes qrows[t] + j * kSpecQStride
+};
+void coupled_draft_stage_quad(const QuadChainCtrl* ctrl, const CoupledQuadDesc* desc_dev, int n_slots, int cap,
+                              void* stream);
+void coupled_draft_sample_quad(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                               int id_vocab, const QuadChainCtrl* ctrl, const CoupledQuadDesc* desc_dev, int n_slots,
+                               int cap, int j, const int32_t* step_rec, int32_t* out_ids, float* out_probs,
+                               void* stream);
+void spec_draft_sample_quad(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                            int id_vocab, const QuadChainCtrl* ctrl, const CoupledQuadDesc* desc_dev, int n_slots,
+                            int cap, int j, const int32_t* step_rec, int32_t* out_ids, float* out_probs,
+                            int gate_pick, float tscale, void* stream);
+#endif
 
 /// Heterogeneous per-row verify sampling descriptor (STRATA_VERIFY_HETERO_BATCH=1).
 struct alignas(16) HeteroSampleRow {

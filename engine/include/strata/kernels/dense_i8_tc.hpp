@@ -32,6 +32,10 @@ bool dense_i8_tc_prefill_enabled();
 bool dense_i8_tc_q6k_bm64_dec_enabled();
 /// True when STRATA_Q8_BM64_DEC is enabled and the Q8_0 BM=64 cp.async decode head is ready (sm_80+, default 0).
 bool dense_i8_tc_q8_bm64_dec_enabled();
+/// True when STRATA_QWEN4_DEC_BM64_EXT is enabled and Q5_K/IQ4_XS BM=64 cp.async decode kernels are ready (sm_80+, default 0).
+bool dense_i8_tc_qwen4_dec_bm64_ext_enabled();
+/// Test/harness override for STRATA_QWEN4_DEC_BM64_EXT (0 = force off, 1 = force on, -1 = restore env var).
+void dense_i8_tc_set_qwen4_dec_bm64_ext(int mode) noexcept;
 #endif
 
 /// Decode / verify multi-token INT8 TC GEMM: Y[T, n_out] = X_q8_1[T, n_in/32] * W[n_out, n_in]^T.

@@ -4917,6 +4917,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_smem_bm32_kernel(
 
 #include "dense_q6k_cpasync.cuh"
 #ifdef STRATA_Q4_OPT
+#include "dense_q5k_iq4xs_bm64.cuh"
 // ---- Double-Buffered BM=64 cp.async.cg Q8_0 Decode Head Kernels (T=1..8 and T=9..16, N >= 16384) ----
 // Qwen4-35B-A3B uses Q8_0 output.weight (248,320 x 2048). Using BM=64 cuts CTAs 4x (15,520 -> 3,880)
 // and cuts L2 Q8_1 activation traffic 4x on Ampere sm_86's 6 MB L2 (and Ada sm_89) with 0 register spills.
@@ -5267,6 +5268,28 @@ bool dense_i8_tc_q8_bm64_dec_enabled() {
     }();
     if (!on) return false;
     return dense_i8_tc_q8_bm64_cpasync_ok();
+}
+
+static std::atomic<int> g_qwen4_dec_bm64_ext_override{-1};
+
+void dense_i8_tc_set_qwen4_dec_bm64_ext(int mode) noexcept {
+    g_qwen4_dec_bm64_ext_override.store(mode, std::memory_order_release);
+}
+
+bool dense_i8_tc_qwen4_dec_bm64_ext_enabled() {
+    const int ov = g_qwen4_dec_bm64_ext_override.load(std::memory_order_acquire);
+    bool on = false;
+    if (ov >= 0) {
+        on = (ov != 0);
+    } else {
+        static const bool env_on = [] {
+            const char* e = std::getenv("STRATA_QWEN4_DEC_BM64_EXT");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        on = env_on;
+    }
+    if (!on) return false;
+    return dense_i8_tc_q5k_iq4xs_bm64_cpasync_ok();
 }
 #endif  // STRATA_Q4_OPT
 
@@ -6097,6 +6120,31 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
             return cudaGetLastError() == cudaSuccess;
         }
     }
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (ggml_type == kTypeQ5_K && T <= 16 && n_out >= 8192 && (n_in % 256) == 0 &&
+        (((uintptr_t) w & 15u) == 0) && (((uintptr_t) xq & 3u) == 0) &&
+        dense_i8_tc_qwen4_dec_bm64_ext_enabled()) {
+        const unsigned g64 = (unsigned) ((n_out + 63) / 64);
+        if (T <= 8) {
+            dense_i8_tc_q5k_bm64_t8_cpasync_kernel<true><<<g64, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        } else {
+            dense_i8_tc_q5k_bm64_t16_cpasync_kernel<true><<<g64, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (ggml_type == kTypeIQ4_XS && T <= 16 && n_out >= 8192 && (n_in % 256) == 0 &&
+        (((uintptr_t) w & 7u) == 0) && (((uintptr_t) xq & 3u) == 0) &&
+        dense_i8_tc_qwen4_dec_bm64_ext_enabled()) {
+        const unsigned g64 = (unsigned) ((n_out + 63) / 64);
+        if (T <= 8) {
+            dense_i8_tc_iq4xs_bm64_t8_cpasync_kernel<true><<<g64, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        } else {
+            dense_i8_tc_iq4xs_bm64_t16_cpasync_kernel<true><<<g64, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
 
     static const int wide_min_t = [] {
         const char* e = std::getenv("STRATA_DENSE_WIDE_MIN_T");

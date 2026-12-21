@@ -387,7 +387,7 @@ private:
     bool ensure_pair_ctrl(std::string& err);
 #ifdef STRATA_Q4_OPT
     int64_t pair_ctrl_active_cap_ = 0;
-    struct QuadChainGraph { int front_tier; int attn_tier; int n_out; bool coupled; cudaGraphExec_t exec; };
+    struct QuadChainGraph { int front_tier; int attn_tier; int n_out; bool coupled; int vocab_tier; cudaGraphExec_t exec; };
     std::vector<QuadChainGraph> quad_chain_exec_;
     strata::kernels::QuadChainCtrl* d_quad_ctrl_ = nullptr;
     strata::kernels::QuadChainCtrl* h_quad_ctrl_ring_ = nullptr;
@@ -404,6 +404,7 @@ private:
     float *q4_sh_gate_ = nullptr, *q4_sh_up_ = nullptr, *q4_sh_g_ = nullptr;
     uint16_t* q4_x_bf16_ = nullptr;
     float* q4_dummy_inj_ = nullptr;
+    uint8_t* q4_fc_xq_ = nullptr;
     unsigned* q8_cnt_ = nullptr;
     struct HcQ8Ptrs {
         const uint8_t* attn_down = nullptr;
@@ -422,7 +423,7 @@ private:
     bool record_front_quad_step(int n_slots, const int32_t* step_d, const int32_t* pos_d, cudaStream_t cs, std::string& err);
     bool record_rest_quad(int n_slots, int32_t* step_d, const int32_t* pos_d, int64_t active_cap, bool coupled, int j,
                           cudaStream_t cs, std::string& err);
-    bool capture_quad_chain(int front_tier, int attn_tier, int64_t active_cap, int n_out, bool coupled,
+    bool capture_quad_chain(int front_tier, int attn_tier, int64_t active_cap, int n_out, bool coupled, int vocab_tier,
                             cudaGraphExec_t& out_exec, std::string& err);
 #endif
     // STRATA_BATCH_MTP_FUSED=1: 8-row front staging for tier-2 pipelined pair chains + multi-slot draft_slots()

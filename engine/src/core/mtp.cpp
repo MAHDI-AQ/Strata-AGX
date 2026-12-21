@@ -4742,7 +4742,11 @@ bool MtpDrafter::ensure_pair8_front_buffers(std::string& err) {
         p8_lo_ = b.take<float>(M8 * (uint64_t) g.hc_lr);
         p8_rs_ = b.take<float>(M8 * HC);
         p8_xn_ = b.take<float>(M8 * HC * N);
+#ifdef STRATA_Q4_OPT
+        p8_xq_ = b.take<uint8_t>((strata::core::qwen4_mtp_quad_opt_enabled() ? (M8 * HC) : M8) * (N / 32) * 36);
+#else
         p8_xq_ = b.take<uint8_t>(M8 * (N / 32) * 36);
+#endif
         p8_kcur_ = b.take<float>(M8 * NKV * HD);
         p8_vcur_ = b.take<float>(M8 * NKV * HD);
     };
@@ -4792,11 +4796,22 @@ bool MtpDrafter::record_front_pair8(int T, int T0_split, const QsaState* st1, cu
             native_qsa_rms_norm_grouped(p8_Rin_, f32("pre_fc_norm_hidden.weight"), p8_hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
             native_qsa_rms_norm_weighted(p8_Rin_, f32("pre_fc_norm_hidden.weight"), p8_hn_, (int) (HC * N), T, EPS, cs);
+#ifdef STRATA_Q4_OPT
+        const bool batch_fc = strata::core::qwen4_mtp_quad_opt_enabled() && (T * HC) > 8 && (T * HC) <= 64;
+        const int fc_step = batch_fc ? (int) (T * HC) : 8;
+        for (int c0 = 0; c0 < T * HC; c0 += fc_step) {
+            const int nc = (int) std::min<int64_t>(fc_step, T * HC - c0);
+            if (batch_fc) native_quantize_q8_1(p8_hn_ + (size_t) c0 * N, p8_xq_, (int) (N * nc), 1, cs);
+            else          native_quantize_q8_1(p8_hn_ + (size_t) c0 * N, p8_xq_, (int) N, nc, cs);
+            native_mmvq(wt_fc_hidden, wp_fc_hidden, p8_xq_, p8_h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        }
+#else
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(p8_hn_ + (size_t) c0 * N, p8_xq_, (int) N, nc, cs);
             native_mmvq(wt_fc_hidden, wp_fc_hidden, p8_xq_, p8_h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
+#endif
         add_streams_broadcast(p8_h2_, p8_e2_, p8_R_, N, (int) HC, T, cs);
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
@@ -5368,6 +5383,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         native_mmvq(wt_o_proj, wp_o_proj, xq, bo_, (int) (NH * HD), (int) N, T, cs);
 
         const bool qfuse_hc = mtp_qfuse_hc_on();
+#ifdef STRATA_Q4_OPT
+        const bool dedup_hit_xq = strata::core::qwen4_mtp_quad_opt_enabled() && native_experts_ &&
+                                  hit_xq_ != nullptr && T <= max_t_;
+#endif
         bool q8_mlp = false;
         {
             FusedGrArgs fa[32];
@@ -5387,11 +5406,19 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     fa[t].q8_inject = hc_q8_.mlp_inject;
                     if (qfuse_hc && q8_cnt_ != nullptr) fa[t].q8_cnt = q8_cnt_;
                 }
-#endif
+                if (qfuse_hc) fa[t].q8_mixed = (dedup_hit_xq ? hit_xq_ : xq) + (size_t) t * (N / 32) * 36;
+#else
                 if (qfuse_hc) fa[t].q8_mixed = xq + (size_t) t * (N / 32) * 36;
+#endif
             }
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
         }
+#ifdef STRATA_Q4_OPT
+        if (dedup_hit_xq && !q8_mlp) {
+            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            q8_mlp = true;
+        }
+#endif
 
         NativeSharedWeights nsw;
         nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
@@ -5420,9 +5447,15 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         }
         auto shared_rows = [&]() {
             if (need_bf16_x) f32_to_bf16_bulk(mixed_, bm_x_bf16_, (int64_t) T * N, sh_cs);
+#ifdef STRATA_Q4_OPT
+            shared_expert_multi(T, mixed_, bm_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"),
+                                bm_sh_gate_, bm_sh_up_, bm_sh_g_, shared_, N, g.n_ff, sh_cs,
+                                q8_mlp ? (const void*) (dedup_hit_xq ? hit_xq_ : xq) : nullptr, 0);
+#else
             shared_expert_multi(T, mixed_, bm_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"),
                                 bm_sh_gate_, bm_sh_up_, bm_sh_g_, shared_, N, g.n_ff, sh_cs,
                                 q8_mlp ? (const void*) xq : nullptr, 0);
+#endif
         };
         if (use_branch) {
             shared_rows();
@@ -5454,11 +5487,12 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
 #ifdef STRATA_Q4_OPT
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs, d_active_S);
+            if (!dedup_hit_xq) native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
 #else
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-#endif
             native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+#endif
             native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
                                   (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
         } else {
@@ -6088,6 +6122,7 @@ bool MtpDrafter::ensure_quad_buffers(std::string& err) {
 
     auto cleanup = [&]() {
         if (q4_quad_arena_) { cudaFree(q4_quad_arena_); q4_quad_arena_ = nullptr; }
+        q4_fc_xq_ = nullptr;
         if (d_quad_ctrl_) { cudaFree(d_quad_ctrl_); d_quad_ctrl_ = nullptr; }
         if (h_quad_ctrl_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_quad_ctrl_ring_); h_quad_ctrl_ring_ = nullptr; }
         if (h_q4_step_) { strata::core::PinnedPool::global().free_or_cuda_free(h_q4_step_); h_q4_step_ = m_q4_step_ = nullptr; }
@@ -6122,6 +6157,9 @@ bool MtpDrafter::ensure_quad_buffers(std::string& err) {
         q4_sh_g_ = b.take<float>(kQuadSlots);
         q4_x_bf16_ = b.take<uint16_t>(kQuadSlots * N);
         q4_dummy_inj_ = b.take<float>(kQuadSlots * HC);
+        q4_fc_xq_ = strata::core::qwen4_mtp_quad_opt_enabled()
+                        ? b.take<uint8_t>(kQuadSlots * HC * (N / 32) * 36)
+                        : nullptr;
     };
     Bump count;
     carve(count);
@@ -6171,10 +6209,15 @@ bool MtpDrafter::record_front_quad_step(int n_slots, const int32_t* step_d, cons
             native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (n_slots * HC), EPS, cs);
         else
             native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), n_slots, EPS, cs);
-        for (int c0 = 0; c0 < n_slots * HC; c0 += 8) {
-            const int nc = (int) std::min<int64_t>(8, n_slots * HC - c0);
-            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
-            native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        const bool batch_fc = strata::core::qwen4_mtp_quad_opt_enabled() && q4_fc_xq_ != nullptr &&
+                              (n_slots * HC) > 8 && (n_slots * HC) <= 64;
+        uint8_t* const fc_xq = batch_fc ? q4_fc_xq_ : xq_;
+        const int fc_step = batch_fc ? (int) (n_slots * HC) : 8;
+        for (int c0 = 0; c0 < n_slots * HC; c0 += fc_step) {
+            const int nc = (int) std::min<int64_t>(fc_step, n_slots * HC - c0);
+            if (batch_fc) native_quantize_q8_1(hn_ + (size_t) c0 * N, fc_xq, (int) (N * nc), 1, cs);
+            else          native_quantize_q8_1(hn_ + (size_t) c0 * N, fc_xq, (int) N, nc, cs);
+            native_mmvq(wt_fc_hidden, wp_fc_hidden, fc_xq, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, n_slots, cs);
         const bool qfuse_hc = mtp_qfuse_hc_on();
@@ -6279,7 +6322,9 @@ bool MtpDrafter::record_rest_quad(int n_slots, int32_t* step_d, const int32_t* p
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), n_slots, cs);
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, n_slots, cs);
 
+        const bool quad_opt = strata::core::qwen4_mtp_quad_opt_enabled();
         const bool qfuse_hc = mtp_qfuse_hc_on();
+        const bool dedup_hit_xq = quad_opt && native_experts_ && hit_xq_ != nullptr && n_slots <= max_t_;
         bool q8_mlp = false;
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -6298,9 +6343,13 @@ bool MtpDrafter::record_rest_quad(int n_slots, int32_t* step_d, const int32_t* p
                     fa[t].q8_inject = hc_q8_.mlp_inject;
                     if (qfuse_hc && q8_cnt_ != nullptr) fa[t].q8_cnt = q8_cnt_;
                 }
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc) fa[t].q8_mixed = (dedup_hit_xq ? hit_xq_ : xq_) + (size_t) t * (N / 32) * 36;
             }
             q8_mlp = fused_gr_read_multi(fa, n_slots, xn_, cs);
+        }
+        if (dedup_hit_xq && !q8_mlp) {
+            native_quantize_q8_1(mixed_, hit_xq_, (int) N, n_slots, cs);
+            q8_mlp = true;
         }
 
         NativeSharedWeights nsw;
@@ -6332,7 +6381,7 @@ bool MtpDrafter::record_rest_quad(int n_slots, int32_t* step_d, const int32_t* p
             if (need_bf16_x) f32_to_bf16_bulk(mixed_, q4_x_bf16_, (int64_t) n_slots * N, sh_cs);
             shared_expert_multi(n_slots, mixed_, q4_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"),
                                 q4_sh_gate_, q4_sh_up_, q4_sh_g_, shared_, N, g.n_ff, sh_cs,
-                                q8_mlp ? (const void*) xq_ : nullptr, 0);
+                                q8_mlp ? (const void*) (dedup_hit_xq ? hit_xq_ : xq_) : nullptr, 0);
         };
         if (use_branch) {
             shared_rows();
@@ -6356,7 +6405,7 @@ bool MtpDrafter::record_rest_quad(int n_slots, int32_t* step_d, const int32_t* p
         if (native_experts_) {
             moe_group_resident(ids_, (int) (n_slots * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            native_quantize_q8_1(mixed_, hit_xq_, (int) N, n_slots, cs);
+            if (!dedup_hit_xq) native_quantize_q8_1(mixed_, hit_xq_, (int) N, n_slots, cs);
             native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
                                   (int64_t) n_slots * K, (int64_t) n_slots * K, hit_xq_, hit_scratch_, parts_, cs);
         } else {
@@ -6428,10 +6477,21 @@ bool MtpDrafter::record_rest_quad(int n_slots, int32_t* step_d, const int32_t* p
         }
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, n_slots, cs);
         const bool sub = dhead_ != nullptr;
-        const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        const int64_t nv = sub ? (quad_opt ? active_dvocab(tier_rec_) : n_dvocab_) : n_vocab_;
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, n_slots, cs);
         if (coupled) {
+            if (quad_opt && quad_ctrl_dev_ != nullptr) {
+                if (m_q_ != nullptr)
+                    spec_draft_sample_quad(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr,
+                                           (int) n_vocab_, quad_ctrl_dev_, nullptr, n_slots, kCoupledHistCap, j,
+                                           step_d, out_ids_, probs_, spec_gate_pick(), spec_draft_temp_scale(), cs);
+                else
+                    coupled_draft_sample_quad(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr,
+                                              (int) n_vocab_, quad_ctrl_dev_, nullptr, n_slots, kCoupledHistCap, j,
+                                              step_d, out_ids_, probs_, cs);
+                return true;
+            }
             for (int t = 0; t < n_slots; ++t) {
                 float* hl = head_logits_ + (size_t) t * (size_t) nv;
                 if (t == 0) {
@@ -6481,7 +6541,7 @@ bool MtpDrafter::record_rest_quad(int n_slots, int32_t* step_d, const int32_t* p
 }
 
 bool MtpDrafter::capture_quad_chain(int front_tier, int attn_tier, int64_t active_cap, int n_out, bool coupled,
-                                    cudaGraphExec_t& out_exec, std::string& err) {
+                                    int vocab_tier, cudaGraphExec_t& out_exec, std::string& err) {
     (void) attn_tier;
     using namespace strata::kernels;
     const int T_front_cap = (front_tier == 0) ? 4 : ((front_tier == 1) ? 6 : 8);
@@ -6494,6 +6554,11 @@ bool MtpDrafter::capture_quad_chain(int front_tier, int attn_tier, int64_t activ
         err = "mtp: begin quad chain capture";
         return false;
     }
+    struct TierGuard {
+        int& ref;
+        ~TierGuard() { ref = 0; }
+    } tier_guard{tier_rec_};
+    tier_rec_ = vocab_tier;
     bool ok = true;
     const MappedCopy in[6] = {
         {p8_tok_, m_p8_tok_, T_front_cap},
@@ -6511,13 +6576,17 @@ bool MtpDrafter::capture_quad_chain(int front_tier, int attn_tier, int64_t activ
         copy_rows_gather_quad(q4_row_, 4, p8_R_, R_, HCN, p8_inj_, inj_, g_->hc, p8_mixed_, mixed_, N, cs_);
     }
     if (ok && coupled) {
-        coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
-        for (int s = 1; s < 4; ++s) {
-            coupled_draft_stage_indirect(
-                reinterpret_cast<const SamplerParams* const*>(&d_quad_ctrl_->m_cparams[s]),
-                &d_quad_ctrl_->m_chist[s],
-                reinterpret_cast<SamplerParams* const*>(&d_quad_ctrl_->cparams[s]),
-                &d_quad_ctrl_->cring[s], kCoupledHistCap, cs_);
+        if (strata::core::qwen4_mtp_quad_opt_enabled()) {
+            coupled_draft_stage_quad(d_quad_ctrl_, nullptr, 4, kCoupledHistCap, cs_);
+        } else {
+            coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+            for (int s = 1; s < 4; ++s) {
+                coupled_draft_stage_indirect(
+                    reinterpret_cast<const SamplerParams* const*>(&d_quad_ctrl_->m_cparams[s]),
+                    &d_quad_ctrl_->m_chist[s],
+                    reinterpret_cast<SamplerParams* const*>(&d_quad_ctrl_->cparams[s]),
+                    &d_quad_ctrl_->cring[s], kCoupledHistCap, cs_);
+            }
         }
     }
     if (ok) {
@@ -6587,17 +6656,25 @@ bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d
     else if (max_w <= 8192 && cap_ > 8192) { attn_tier = 2; active_cap = 8192; }
     else if (max_w <= 16384 && cap_ > 16384) { attn_tier = 3; active_cap = 16384; }
 
+    int vocab_tier = 0;
+    if (strata::core::qwen4_mtp_quad_opt_enabled() && vocab_tier_.enabled()) {
+        for (int s = 0; s < 4; ++s) {
+            if (!ds[s]->vocab_tier_.enabled() || ds[s]->vocab_tier_.step_round(toks[s], T_in[s]) != 0)
+                vocab_tier = 1;
+        }
+    }
+
     cudaGraphExec_t exec = nullptr;
     for (const auto& qg : quad_chain_exec_) {
         if (qg.front_tier == front_tier && qg.attn_tier == attn_tier &&
-            qg.n_out == n_out && qg.coupled == coupled_active_) {
+            qg.n_out == n_out && qg.coupled == coupled_active_ && qg.vocab_tier == vocab_tier) {
             exec = qg.exec;
             break;
         }
     }
     if (!exec) {
-        if (!capture_quad_chain(front_tier, attn_tier, active_cap, n_out, coupled_active_, exec, err)) return false;
-        quad_chain_exec_.push_back({front_tier, attn_tier, n_out, coupled_active_, exec});
+        if (!capture_quad_chain(front_tier, attn_tier, active_cap, n_out, coupled_active_, vocab_tier, exec, err)) return false;
+        quad_chain_exec_.push_back({front_tier, attn_tier, n_out, coupled_active_, vocab_tier, exec});
     }
 
     const Clock::time_point t0 = Clock::now();

@@ -314,6 +314,9 @@ macro(strata_cuda_prompt_tests)
       add_test(NAME dense_i8_tc_inplace_q8 COMMAND dense_i8_tc_test --inplace-q8)
       set_tests_properties(dense_i8_tc_inplace_q8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
         ENVIRONMENT "STRATA_Q8_INPLACE=1;STRATA_Q8_INPLACE_MIN_OUT=640;STRATA_DENSE_I8_TC=1;STRATA_DENSE_I8_TC_MIN_T=1")
+      add_test(NAME dense_i8_tc_t8_bm64_ext COMMAND dense_i8_tc_test --t8-bm64)
+      set_tests_properties(dense_i8_tc_t8_bm64_ext PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
+        ENVIRONMENT "STRATA_DENSE_I8_TC=1;STRATA_DENSE_I8_TC_MIN_T=8;STRATA_Q6K_BM64_DEC=1;STRATA_QWEN4_DEC_BM64_EXT=1")
       add_executable(moe_w64_tc_test tests/cuda/moe_w64_tc_test.cpp)
       target_link_libraries(moe_w64_tc_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
       add_test(NAME moe_w64_tc_test COMMAND moe_w64_tc_test)

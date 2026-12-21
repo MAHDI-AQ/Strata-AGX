@@ -5161,12 +5161,20 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         n_out >= 16384 && ncols >= 3 && ncols <= 16 &&
         ((ggml_type == 14 && dense_i8_tc_q6k_bm64_dec_enabled()) ||
          (ggml_type == 8 && dense_i8_tc_q8_bm64_dec_enabled()));
-    if (n_out >= 256 && (ncols >= dense_i8_tc_min_t() || bm64_head) && ncols <= 64 &&
+    const bool bm64_ext =
+        n_out >= 256 && ncols <= 16 && ncols >= (n_out >= 16384 ? 3 : 4) &&
+        (ggml_type == 13 || ggml_type == 23) &&
+        dense_i8_tc_qwen4_dec_bm64_ext_enabled();
+    if (n_out >= 256 && (ncols >= dense_i8_tc_min_t() || bm64_head || bm64_ext) && ncols <= 64 &&
 #else
     if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
 #endif
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
+#ifdef STRATA_Q4_OPT
+        (bm64_ext || dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols))) {
+#else
         dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
+#endif
         // In-place Q8 replaces the GGUF blocks with separate code and scale planes.
         // Only a separate packed copy leaves the original usable by the TC reader.
         const int8_t* qs = nullptr;
@@ -5787,12 +5795,20 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
         n_out >= 16384 && ncols >= 3 && ncols <= 16 &&
         ((ggml_type == 14 && dense_i8_tc_q6k_bm64_dec_enabled()) ||
          (ggml_type == 8 && dense_i8_tc_q8_bm64_dec_enabled()));
-    if (g_tune_rows == 0 && n_out >= 256 && (ncols >= dense_i8_tc_min_t() || bm64_head) && ncols <= 64 &&
+    const bool bm64_ext =
+        n_out >= 256 && ncols <= 16 && ncols >= (n_out >= 16384 ? 3 : 4) &&
+        (ggml_type == 13 || ggml_type == 23) &&
+        dense_i8_tc_qwen4_dec_bm64_ext_enabled();
+    if (g_tune_rows == 0 && n_out >= 256 && (ncols >= dense_i8_tc_min_t() || bm64_head || bm64_ext) && ncols <= 64 &&
 #else
     if (g_tune_rows == 0 && n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
 #endif
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
+#ifdef STRATA_Q4_OPT
+        (bm64_ext || dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols))) {
+#else
         dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
+#endif
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&

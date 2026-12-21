@@ -52679,6 +52679,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_QUAD_OPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 829,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0, CUDA): honors STRATA_MTP_2TIER_VOCAB=1 inside record_rest_quad (lossless Tier-0 40.5K -> Tier-1 106.3K quad aggregation), fuses 4x serial coupled_draft_stage + spec/coupled_draft_sample into batched quad launches (0 spills, graph-capture safe), deduplicates mixed_->hit_xq_ Q8_1 quantization, and batches fc_hidden projections across all T*HC rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_ROOM_MIN",
    "backends": [
     "cuda-hip"
@@ -77881,6 +77909,34 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable Q2_K/Q3_K/Q2_0/Q4_K/Q5_K 9th-route sh9 dp4a fused decode MoE (M=1..16) with exact 16-element Q2_K min sums.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_DEC_BM64_EXT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 5286,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0, CUDA sm_80+): extends double-buffered BM=64 cp.async.cg INT8 Tensor Core decode kernels (T=1..16, n_out >= 8192) to Q5_K and IQ4_XS and routes Q5_K/IQ4_XS decode projections (T=4..16, or T=3..16 for n_out >= 16384) through dense_i8_tc_mmvq with 0 stack spills on sm_89 and sm_86.",
    "retire_after": "",
    "retired_in": ""
   },

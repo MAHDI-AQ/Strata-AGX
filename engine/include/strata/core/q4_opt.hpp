@@ -815,6 +815,23 @@ inline bool merkle_cursor_enabled() {
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
+
+/// Opt-in (STRATA_MTP_QUAD_OPT=1, default 0): MTP quad-chain & batch optimizations:
+///   (1) honor STRATA_MTP_2TIER_VOCAB (active_dvocab(tier)) inside record_rest_quad with lossless Tier-0 -> Tier-1 fallback;
+///   (2) fused multi-slot coupled_draft_stage_quad + spec_draft_sample_quad / coupled_draft_sample_quad;
+///   (3) deduplicate mixed_->hit_xq_ Q8_1 quantization across shared & routed experts (zero cross-stream race);
+///   (4) batch fc_hidden across all T*HC rows in record_front_pair8 and record_front_quad_step.
+inline bool qwen4_mtp_quad_opt_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_QUAD_OPT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+#endif
+}
 #endif
 
 }  // namespace strata::core
