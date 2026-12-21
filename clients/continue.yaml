@@ -1,0 +1,20 @@
+name: strata-agx-local
+version: 1.0.0
+schema: v1
+models:
+  - name: Qwen4-35B-A3B (Strata-AGX)
+    provider: openai
+    model: Qwen4-35B-A3B-IQ3_XXS
+    apiBase: http://127.0.0.1:8080/v1
+    apiKey: local-strata
+    roles:
+      - chat
+      - edit
+      - apply
+    defaultCompletionOptions:
+      temperature: 0.1
+      maxTokens: 16384
+      contextLength: 262144
+    requestOptions:
+      headers:
+        X-Strata-Session-Id: continue-session-1

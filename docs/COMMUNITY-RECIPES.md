@@ -9,18 +9,27 @@ Every recipe lives under [`recipes/community/`](../recipes/community/) and is va
 ## 1. Quickstart: Auto-Detect Your Rig in 10 Seconds
 
 ```bash
-# Auto-detect GPUs via nvidia-smi + host RAM and print exact build & serve commands
-python3 scripts/recommend_recipe.py --goal balanced
+# Auto-detect GPUs, VRAM, display attachment, RAM, WSL2, CUDA & GCC; emit validated config
+python3 tools/agx_wizard.py --non-interactive --write-config ./strata-local.json --json
 
-# Offline / CI dry-run example
+# Offline / CI dry-run example (or use legacy goal recommender scripts/recommend_recipe.py)
+python3 tools/agx_wizard.py --topology 2x3090 --ram-gb 64 --display --json
 python3 scripts/recommend_recipe.py --gpu-model "RTX 3090" --gpu-count 2 --ram-gb 64 --goal concurrency
 
-# Machine-readable JSON for scripts and coding agents
-python3 scripts/recommend_recipe.py --gpu-model "RTX 4090" --gpu-count 4 --ram-gb 96 --goal quality --json
+# Verify health, model list, tool calling & X-Strata-Cache-Status header
+python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080
 ```
 
 > **Copy-Paste Prompt for Coding Agents:**
-> *"Inspect my GPUs and RAM with `python3 scripts/recommend_recipe.py --goal balanced --json`, run the printed `recommended_build` command (configure + `cmake --build`), start `terminal/serve/server.py` from the repository root (`cwd: "."`) with the recommended `recipes/community/*.json` config (and any emitted `--override-args`) on `127.0.0.1:8080`, and confirm `/health` plus a streaming chat completion."*
+> *"Run `python3 tools/agx_wizard.py --non-interactive --write-config ./strata-local.json --json`, run the printed `cmake_command`, start `terminal/serve/server.py --engine strata --port 8080 --config ./strata-local.json` from the repository root, and confirm `python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080` passes."*
+
+Turnkey per-rig folders (each containing `README.md`, `docker-compose.yml`, `config-32g.json`, `config-64g.json`, and `config-96g.json`) are generated deterministically from [`configs/agx-profiles.json`](../configs/agx-profiles.json) (`$schema: agx-profiles-v2`):
+[`1x3090`](../recipes/community/1x3090/) ·
+[`2x3090`](../recipes/community/2x3090/) ·
+[`1x4090`](../recipes/community/1x4090/) ·
+[`2x4090`](../recipes/community/2x4090/) ·
+[`3x4090`](../recipes/community/3x4090/) ·
+[`4x4090`](../recipes/community/4x4090/).
 
 ---
 
@@ -35,7 +44,7 @@ Only `2× RTX 3090` (`sm_86`, `300 W`/GPU cap) and `4× RTX 4090` (`sm_89`) are 
 | **`1× RTX 4090`** | `sm_89` (`24 GiB`) | [`1x4090-24gb-quality.json`](../recipes/community/1x4090-24gb-quality.json) | [`1x4090-24gb-concurrency.json`](../recipes/community/1x4090-24gb-concurrency.json) | *(single GPU)* | `1 × 256K` / `2 × 128K` | `32.9 GiB` (`Q8_0`; `48 GB` min RAM or `--ple-io direct` on `32 GB`) | **TBD (pending multi-GPU sweep)** |
 | **`2× RTX 4090`** | `sm_89` (`48 GiB`) | [`2x4090-48gb-quality.json`](../recipes/community/2x4090-48gb-quality.json) | [`2x4090-48gb-concurrency.json`](../recipes/community/2x4090-48gb-concurrency.json) | `20` · dev `1` | `2 × 512K` / `6 × 256K` | `38.9 GiB` / `56.8 GiB` | **TBD (pending multi-GPU sweep)** |
 | **`3× RTX 4090`** | `sm_89` (`72 GiB`) | [`3x4090-72gb-quality.json`](../recipes/community/3x4090-72gb-quality.json) | [`3x4090-72gb-concurrency.json`](../recipes/community/3x4090-72gb-concurrency.json) | `14,27` · dev `2,1` | `2–12 × 512K` | `42.9 GiB` / `60.8 GiB` | **TBD (pending multi-GPU sweep)** |
-| **`4× RTX 4090`** | `sm_89` (`96 GiB`) | [`4x4090-96gb-quality.json`](../recipes/community/4x4090-96gb-quality.json) | [`4x4090-96gb-concurrency.json`](../recipes/community/4x4090-96gb-concurrency.json) | `11,22,32` · dev `3,2,1` | `2–16 × 512K` | `52.9 GiB` / `70.8 GiB` | **Verified** (`A-I1` / `A-Q3`) |
+| **`4× RTX 4090`** | `sm_89` (`96 GiB`) | [`4x4090-96gb-quality.json`](../recipes/community/4x4090-96gb-quality.json) | [`4x4090-96gb-concurrency.json`](../recipes/community/4x4090-96gb-concurrency.json) | `11,22,32` (goal JSON) · `9,21,33` (`c=24 × 512K` turnkey) · dev `3,2,1` | `2–24 × 512K` | `52.9 GiB` / `70.8 GiB` | **Verified** (`A-I1` / `A-Q3`) |
 
 > **Power Safety (Dual `RTX 3090`):** Keep both Ampere cards power-capped at **`300 W`/GPU** (`sudo nvidia-smi -pl 300`) on `1000 W` consumer PSUs. See [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) for full details.
 
@@ -117,7 +126,30 @@ Keep these hard safety bans at `0` (verified automatically by `terminal/tests/be
 
 ---
 
-## 6. One-Command Community Verification & Benchmarking
+## 6. Drop-In Coding-Agent Clients & A/B Verifier
+
+Copy-paste client templates live under [`clients/`](../clients/README.md) with `X-Strata-Session-Id` prefix-cache affinity and low tool-calling temperature (`0.0–0.2`):
+[`cline.json`](../clients/cline.json), [`roo-code.json`](../clients/roo-code.json), [`opencode.json`](../clients/opencode.json), [`cursor.json`](../clients/cursor.json), [`continue.yaml`](../clients/continue.yaml), [`hermes.yaml`](../clients/hermes.yaml), and [`anthropic-sdk.py`](../clients/anthropic-sdk.py).
+
+Compare stock Upstream Vanilla (`STRATA_Q4_OPT=0`) vs `Strata-AGX` back-to-back on your own GPU(s):
+
+```bash
+# Preview the A/B plan without launching the server
+python3 tools/agx_ab_verify.py --config recipes/community/2x3090/config-64g.json --dry-run
+
+# Run 4K/16K/64K cold prefill + c=1 decode + greedy parity + tok/J table
+python3 tools/agx_ab_verify.py --config recipes/community/2x3090/config-64g.json
+```
+
+### Architecture-Specific Tunings in `configs/agx-profiles.json` v2
+
+- **Ada (`sm_89`):** Enables `STRATA_SPLIT_HEAD_ZERO_DRAM=1`, `STRATA_HC_SOA128=1`, `STRATA_QWEN4_PLE_BATCH_GATHER=1`, `STRATA_MTP_QUAD_OPT=1`, `STRATA_QWEN4_DEC_HANDOFF_BF16=1`, `STRATA_RESIDENT_PLAN_FAST=1`, `STRATA_SHARED_KV_BATCH_PREP=1`, `STRATA_QWEN4_PLE_POSTOPS_FAST=1`, `STRATA_PF_DM16=1`, `STRATA_QWEN4_PF_HC_VEC128=1`, `STRATA_QWEN4_PF_W8I8_KGRP=2`, `STRATA_QWEN4_PF_SHEXP_IMMA=1`, `STRATA_GDN_TC_NP=2`, and `STRATA_QWEN4_PF_GDN_BF16OUT=1` (`STRATA_QWEN4_PF_HC_FP8=0`, `STRATA_GROUP_DISTRIBUTED_MTP=0`). The turnkey `4x4090` folder uses `--layer-split 9,21,33` for `24 × 512K`.
+- **Ampere (`sm_86`):** Same stack except **`STRATA_QWEN4_PLE_POSTOPS_FAST=0`** and **`STRATA_PF_DM16=0`** (faster on `sm_86`).
+- **Single-GPU (`1x3090`, `1x4090`):** Disables multi-stage pipeline flags (`--prefill-pipe 0`, no `--layer-split`, `STRATA_QWEN4_DEC_HANDOFF_BF16=0`, `STRATA_SPLIT_HEAD_ZERO_DRAM=0`, `STRATA_SHARED_KV_TIER0_MAX_MIB=512`).
+
+---
+
+## 7. One-Command Community Verification & Benchmarking
 
 Run the public-safe smoke and gateway verification runner against your running server:
 
@@ -132,8 +164,8 @@ Run the public-safe smoke and gateway verification runner against your running s
 ./scripts/reproduce_showcase.sh --rig 2x3090 --config recipes/community/2x3090-48gb-concurrency.json --tier perf
 ```
 
-Validate all community recipes and the hardware recommender CLI offline at any time:
+Validate all community recipes, the wizard CLI, and the deterministic folder renderer offline at any time:
 
 ```bash
-pytest terminal/tests/benchmarks/test_community_recipes.py -v
+python3 -m pytest tools/test_agx_wizard.py tests/test_community_recipes.py terminal/tests/benchmarks/test_community_recipes.py -v
 ```

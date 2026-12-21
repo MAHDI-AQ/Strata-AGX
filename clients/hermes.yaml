@@ -1,0 +1,10 @@
+model:
+  provider: openai
+  base_url: http://127.0.0.1:8080/v1
+  api_key: local-strata
+  name: Qwen4-35B-A3B-IQ3_XXS
+  temperature: 0.1
+  max_tokens: 16384
+  context_length: 262144
+  extra_headers:
+    X-Strata-Session-Id: hermes-session-1
