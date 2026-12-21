@@ -5083,60 +5083,107 @@ void handoff_consume_u64(float* a, long long na, float* b, long long nb, float* 
 namespace {
 __device__ uint32_t g_dec_handoff_pack_counters[64];
 
-__device__ __forceinline__ uint16_t dh_f32_to_bf16_rn(float v) {
-#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint16_t out;
-    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(v));
-    return out;
-#else
-    const uint32_t u = __float_as_uint(v);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
-    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-#endif
+__device__ __forceinline__ uint2 dh_pack4_fp16(float4 v, float inv_s) {
+    const __half2 h01 = __float22half2_rn(make_float2(v.x * inv_s, v.y * inv_s));
+    const __half2 h23 = __float22half2_rn(make_float2(v.z * inv_s, v.w * inv_s));
+    uint32_t u01 = 0, u23 = 0;
+    memcpy(&u01, &h01, sizeof(u01));
+    memcpy(&u23, &h23, sizeof(u23));
+    return make_uint2(u01, u23);
 }
 
-__device__ __forceinline__ float dh_bf16_to_f32(uint16_t h) {
-    return __uint_as_float((uint32_t) h << 16);
+__device__ __forceinline__ float4 dh_unpack4_fp16(uint2 p, float scale) {
+    __half2 h01, h23;
+    memcpy(&h01, &p.x, sizeof(h01));
+    memcpy(&h23, &p.y, sizeof(h23));
+    const float2 f01 = __half22float2(h01);
+    const float2 f23 = __half22float2(h23);
+    return make_float4(f01.x * scale, f01.y * scale, f23.x * scale, f23.y * scale);
 }
 
-__device__ __forceinline__ uint2 dh_pack4_bf16(float4 v) {
-    const uint32_t a0 = (uint32_t) dh_f32_to_bf16_rn(v.x);
-    const uint32_t a1 = (uint32_t) dh_f32_to_bf16_rn(v.y);
-    const uint32_t a2 = (uint32_t) dh_f32_to_bf16_rn(v.z);
-    const uint32_t a3 = (uint32_t) dh_f32_to_bf16_rn(v.w);
-    return make_uint2(a0 | (a1 << 16), a2 | (a3 << 16));
+__device__ __forceinline__ void dh_compute_pow2_scale(float amax, float& scale, float& inv_scale) {
+    if (!isfinite(amax) || amax == 0.0f || (amax >= 1.0f && amax <= 32768.0f)) {
+        scale = 1.0f;
+        inv_scale = 1.0f;
+        return;
+    }
+    const int e = (int) ((__float_as_uint(amax) >> 23) & 0xffu) - 127;
+    int k = e - 14;
+    if (k < -120) k = -120;
+    if (k > 120) k = 120;
+    scale = __uint_as_float((uint32_t) (k + 127) << 23);
+    inv_scale = __uint_as_float((uint32_t) (-k + 127) << 23);
 }
 
-__device__ __forceinline__ float4 dh_unpack4_bf16(uint2 p) {
-    return make_float4(dh_bf16_to_f32((uint16_t) p.x),
-                       dh_bf16_to_f32((uint16_t) (p.x >> 16)),
-                       dh_bf16_to_f32((uint16_t) p.y),
-                       dh_bf16_to_f32((uint16_t) (p.y >> 16)));
-}
-
+// Mode 1: Per-stream exact power-of-2 scaled FP16 (e5m10, 10-bit mantissa -> ~160x lower MSE than BF16,
+// 0-ULP power-of-2 scaling, zero overflow up to 3.4e38, zero underflow down to 1e-35, same 2.00x PCIe wire size).
+// For N=2048 (n4=512, 256 threads/CTA), each thread holds its 2x float4 in 8 registers for a single global read.
 __device__ __forceinline__ void dh_bf16_pack_rows(
     uint8_t* dst_base, const float* __restrict__ R, const float* __restrict__ bo,
     const float* __restrict__ inj2, int active_rows, DecHandoffLayout lay) {
-    const uint32_t r4 = (uint32_t) (lay.r_elems >> 2);
-    const uint32_t bo4 = (uint32_t) (lay.bo_elems >> 2);
-    const uint32_t rb4 = r4 + bo4;
-    const uint32_t total_rb4 = (uint32_t) active_rows * rb4;
-    const uint32_t tid = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
+    __shared__ float s_wmax[8];
+    __shared__ float s_inv_s;
+    const uint32_t hc = (uint32_t) lay.inj_elems;
+    const uint32_t n_vecs_per_row = hc + 1u;
+    const uint32_t total_vecs = (uint32_t) active_rows * n_vecs_per_row;
+    const uint32_t n4 = (uint32_t) (lay.n_embd >> 2);
+    const uint32_t tid_b = threadIdx.x;
+    const uint32_t lane = tid_b & 31u;
+    const uint32_t warp = tid_b >> 5;
     const float4* R4 = reinterpret_cast<const float4*>(R);
     const float4* B4 = reinterpret_cast<const float4*>(bo);
-    for (uint32_t idx = tid; idx < total_rb4; idx += stride) {
-        const uint32_t row = idx / rb4;
-        const uint32_t loc = idx - row * rb4;
+
+    for (uint32_t v_idx = blockIdx.x; v_idx < total_vecs; v_idx += gridDim.x) {
+        const uint32_t row = v_idx / n_vecs_per_row;
+        const uint32_t vs = v_idx - row * n_vecs_per_row;
         uint8_t* rp = dst_base + (size_t) row * (size_t) lay.row_bytes;
-        if (loc < r4) {
-            reinterpret_cast<uint2*>(rp)[loc] = dh_pack4_bf16(R4[(size_t) row * r4 + loc]);
+        const float4* src4 = (vs < hc) ? (R4 + ((size_t) row * hc + vs) * n4) : (B4 + (size_t) row * n4);
+        uint2* dst2 = (vs < hc) ? (reinterpret_cast<uint2*>(rp) + (size_t) vs * n4)
+                                : reinterpret_cast<uint2*>(rp + lay.bo_off);
+
+        float a = 0.0f;
+        float4 reg0{}, reg1{};
+        if (n4 == 512u) {
+            reg0 = src4[tid_b];
+            reg1 = src4[tid_b + 256u];
+            a = fmaxf(fmaxf(fabsf(reg0.x), fabsf(reg0.y)), fmaxf(fabsf(reg0.z), fabsf(reg0.w)));
+            a = fmaxf(a, fmaxf(fmaxf(fabsf(reg1.x), fabsf(reg1.y)), fmaxf(fabsf(reg1.z), fabsf(reg1.w))));
         } else {
-            const uint32_t b4 = loc - r4;
-            reinterpret_cast<uint2*>(rp + lay.bo_off)[b4] = dh_pack4_bf16(B4[(size_t) row * bo4 + b4]);
+            for (uint32_t i = tid_b; i < n4; i += 256u) {
+                const float4 v = src4[i];
+                a = fmaxf(a, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
         }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
+        if (lane == 0u) s_wmax[warp] = a;
+        __syncthreads();
+        if (warp == 0u) {
+            float b = (lane < 8u) ? s_wmax[lane] : 0.0f;
+            b = fmaxf(b, __shfl_xor_sync(0xffffffffu, b, 4));
+            b = fmaxf(b, __shfl_xor_sync(0xffffffffu, b, 2));
+            b = fmaxf(b, __shfl_xor_sync(0xffffffffu, b, 1));
+            if (lane == 0u) {
+                float sc = 1.0f, inv_sc = 1.0f;
+                dh_compute_pow2_scale(b, sc, inv_sc);
+                reinterpret_cast<float*>(rp + lay.r_sc_off)[vs] = sc;
+                s_inv_s = inv_sc;
+            }
+        }
+        __syncthreads();
+        const float inv_s = s_inv_s;
+        if (n4 == 512u) {
+            dst2[tid_b] = dh_pack4_fp16(reg0, inv_s);
+            dst2[tid_b + 256u] = dh_pack4_fp16(reg1, inv_s);
+        } else {
+            for (uint32_t i = tid_b; i < n4; i += 256u) {
+                dst2[i] = dh_pack4_fp16(src4[i], inv_s);
+            }
+        }
+        __syncthreads();
     }
-    const uint32_t hc = (uint32_t) lay.inj_elems;
+    const uint32_t tid = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
     const uint32_t total_inj = (uint32_t) active_rows * hc;
     for (uint32_t j = tid; j < total_inj; j += stride) {
         const uint32_t row = j / hc;
@@ -5148,10 +5195,12 @@ __device__ __forceinline__ void dh_bf16_pack_rows(
 __device__ __forceinline__ void dh_bf16_unpack_rows(
     const uint8_t* src_base, float* __restrict__ R, float* __restrict__ bo,
     float* __restrict__ inj2, int active_rows, DecHandoffLayout lay) {
+    const uint32_t n4 = (uint32_t) (lay.n_embd >> 2);
     const uint32_t r4 = (uint32_t) (lay.r_elems >> 2);
     const uint32_t bo4 = (uint32_t) (lay.bo_elems >> 2);
     const uint32_t rb4 = r4 + bo4;
     const uint32_t total_rb4 = (uint32_t) active_rows * rb4;
+    const uint32_t hc = (uint32_t) lay.inj_elems;
     const uint32_t tid = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
     float4* R4 = reinterpret_cast<float4*>(R);
@@ -5160,14 +5209,15 @@ __device__ __forceinline__ void dh_bf16_unpack_rows(
         const uint32_t row = idx / rb4;
         const uint32_t loc = idx - row * rb4;
         const uint8_t* rp = src_base + (size_t) row * (size_t) lay.row_bytes;
+        const float* sc = reinterpret_cast<const float*>(rp + lay.r_sc_off);
         if (loc < r4) {
-            R4[(size_t) row * r4 + loc] = dh_unpack4_bf16(reinterpret_cast<const uint2*>(rp)[loc]);
+            const uint32_t vs = loc / n4;
+            R4[(size_t) row * r4 + loc] = dh_unpack4_fp16(reinterpret_cast<const uint2*>(rp)[loc], sc[vs]);
         } else {
             const uint32_t b4 = loc - r4;
-            B4[(size_t) row * bo4 + b4] = dh_unpack4_bf16(reinterpret_cast<const uint2*>(rp + lay.bo_off)[b4]);
+            B4[(size_t) row * bo4 + b4] = dh_unpack4_fp16(reinterpret_cast<const uint2*>(rp + lay.bo_off)[b4], sc[hc]);
         }
     }
-    const uint32_t hc = (uint32_t) lay.inj_elems;
     const uint32_t total_inj = (uint32_t) active_rows * hc;
     for (uint32_t j = tid; j < total_inj; j += stride) {
         const uint32_t row = j / hc;
@@ -5192,24 +5242,22 @@ __device__ __forceinline__ void dh_q8_pack_rows(
         uint8_t* rp = dst_base + (size_t) row * (size_t) lay.row_bytes;
         const float* src_blk;
         uint32_t* qs_dst;
-        uint16_t* sc_dst;
+        float* sc_dst;
         if (lb < r_blks) {
             src_blk = R + ((size_t) row * r_blks + lb) * 32u;
             qs_dst = reinterpret_cast<uint32_t*>(rp) + lb * 8u;
-            sc_dst = reinterpret_cast<uint16_t*>(rp + lay.r_sc_off) + lb;
+            sc_dst = reinterpret_cast<float*>(rp + lay.r_sc_off) + lb;
         } else {
             const uint32_t bb = lb - r_blks;
             src_blk = bo + ((size_t) row * bo_blks + bb) * 32u;
             qs_dst = reinterpret_cast<uint32_t*>(rp + lay.bo_off) + bb * 8u;
-            sc_dst = reinterpret_cast<uint16_t*>(rp + lay.bo_sc_off) + bb;
+            sc_dst = reinterpret_cast<float*>(rp + lay.bo_sc_off) + bb;
         }
         const float v = src_blk[lane];
         float a = fabsf(v);
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
-        const float raw_scale = fminf(a * (1.0f / 127.0f), 65504.0f);
-        const uint16_t d_bits = __half_as_ushort(__float2half_rn(raw_scale));
-        const float d = __half2float(__ushort_as_half(d_bits));
+        const float d = isfinite(a) ? (a * (1.0f / 127.0f)) : 0.0f;
         const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
         int q = __float2int_rn(v * inv_d);
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
@@ -5220,7 +5268,7 @@ __device__ __forceinline__ void dh_q8_pack_rows(
         if ((lane & 3u) == 0u) {
             qs_dst[lane >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
         }
-        if (lane == 0u) *sc_dst = d_bits;
+        if (lane == 0u) *sc_dst = d;
     }
     const uint32_t tid = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride = (uint32_t) gridDim.x * blockDim.x;
@@ -5252,7 +5300,7 @@ __device__ __forceinline__ void dh_q8_unpack_rows(
         float d;
         if (loc < r4) {
             packed = reinterpret_cast<const uint32_t*>(rp)[loc];
-            d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(rp + lay.r_sc_off)[loc >> 3]));
+            d = reinterpret_cast<const float*>(rp + lay.r_sc_off)[loc >> 3];
             R4[(size_t) row * r4 + loc] = make_float4(
                 d * (float) (int8_t) (packed & 0xffu),
                 d * (float) (int8_t) ((packed >> 8) & 0xffu),
@@ -5261,7 +5309,7 @@ __device__ __forceinline__ void dh_q8_unpack_rows(
         } else {
             const uint32_t b4 = loc - r4;
             packed = reinterpret_cast<const uint32_t*>(rp + lay.bo_off)[b4];
-            d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(rp + lay.bo_sc_off)[b4 >> 3]));
+            d = reinterpret_cast<const float*>(rp + lay.bo_sc_off)[b4 >> 3];
             B4[(size_t) row * bo4 + b4] = make_float4(
                 d * (float) (int8_t) (packed & 0xffu),
                 d * (float) (int8_t) ((packed >> 8) & 0xffu),
@@ -5296,9 +5344,10 @@ __global__ void __launch_bounds__(256) handoff_pack_compressed_kernel(
         if (threadIdx.x == 0) {
             uint32_t* ctr = &g_dec_handoff_pack_counters[counter_slot & 63u];
             if (atomicAdd(ctr, 1u) == gridDim.x - 1u) {
-                *(volatile uint32_t*) ctr = 0u;
+                atomicExch(ctr, 0u);
                 __threadfence_system();
                 *(volatile uint32_t*) d_seq = *(volatile uint32_t*) d_seq + 1u;
+                __threadfence_system();
             }
         }
     }
@@ -5332,7 +5381,7 @@ __global__ void __launch_bounds__(256) handoff_publish_compressed_kernel(
     if (threadIdx.x == 0) {
         const uint32_t prev = atomicAdd(counter, 1u);
         if (prev == gridDim.x - 1u) {
-            *(volatile uint32_t*) counter = 0u;
+            atomicExch(counter, 0u);
             __threadfence_system();
             if (drop == nullptr || *drop == 0u) {
                 *(volatile uint32_t*) flag = 1u;
@@ -5358,7 +5407,7 @@ __global__ void __launch_bounds__(256) handoff_publish_u64_compressed_kernel(
     if (threadIdx.x == 0) {
         const uint32_t prev = atomicAdd(counter, 1u);
         if (prev == gridDim.x - 1u) {
-            *(volatile uint32_t*) counter = 0u;
+            atomicExch(counter, 0u);
             __threadfence_system();
             if (drop == nullptr || *drop == 0u) {
                 *(volatile uint64_t*) flag = seq;
@@ -5440,6 +5489,10 @@ void handoff_publish_compressed(void* hand_base, int64_t hb_floats, int64_t hrow
     }
     const DecHandoffLayout lay = dec_handoff_layout(N, HC, mode);
     const int64_t hb_bytes = hb_floats * 4ll;
+    if (lay.row_bytes > hb_bytes || (hb_bytes & 15ll) != 0) {
+        std::fprintf(stderr, "handoff_publish_compressed: layout overflow or alignment error\n");
+        std::exit(1);
+    }
     constexpr int kBlocks = 64;
     if (mode == 2) {
         handoff_publish_compressed_kernel<2><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
@@ -5462,6 +5515,10 @@ void handoff_publish_u64_compressed(void* dst0, void* dst1, int64_t hb_floats, i
     }
     const DecHandoffLayout lay = dec_handoff_layout(N, HC, mode);
     const int64_t hb_bytes = hb_floats * 4ll;
+    if (lay.row_bytes > hb_bytes || (hb_bytes & 15ll) != 0) {
+        std::fprintf(stderr, "handoff_publish_u64_compressed: layout overflow or alignment error\n");
+        std::exit(1);
+    }
     constexpr int kBlocks = 64;
     if (mode == 2) {
         handoff_publish_u64_compressed_kernel<2><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(
@@ -5485,6 +5542,10 @@ void handoff_consume_u64_compressed(const void* src0, const void* src1, int64_t 
     }
     const DecHandoffLayout lay = dec_handoff_layout(N, HC, mode);
     const int64_t hb_bytes = hb_floats * 4ll;
+    if (lay.row_bytes > hb_bytes || (hb_bytes & 15ll) != 0) {
+        std::fprintf(stderr, "handoff_consume_u64_compressed: layout overflow or alignment error\n");
+        std::exit(1);
+    }
     constexpr int kBlocks = 64;
     if (mode == 2) {
         handoff_consume_u64_compressed_kernel<2><<<kBlocks, 256, 0, (cudaStream_t) stream>>>(

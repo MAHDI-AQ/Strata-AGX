@@ -12280,6 +12280,10 @@ bool Verifier::batch_repack_rows(const int* rows, int S, int hbase, const int* s
         const int comp_hmode = qwen4_dec_handoff_mode(g);
         if (comp_hmode > 0) {
             const auto lay = strata::kernels::dec_handoff_layout(g.n_embd, g.hc, comp_hmode);
+            if (lay.row_bytes > (int64_t) max_t_ * g.hc * g.n_embd * 4ll) {
+                err = "verify: compressed handoff row exceeds residual scratch buffer";
+                return false;
+            }
             auto* hbytes = reinterpret_cast<uint8_t*>(hand);
             for (int i = 0; i < S; ++i) {
                 if (source[i] == i) continue;

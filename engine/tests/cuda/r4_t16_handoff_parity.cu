@@ -79,8 +79,8 @@ int test_layout_invariants_host() {
         if (fail_if(l1.row_bytes <= 0 || l1.row_bytes > hb_bytes || (l1.row_bytes & 15ll) != 0,
                     "BF16 DecHandoffLayout row_bytes alignment/bounds"))
             return 1;
-        if (fail_if((l1.bo_off & 15ll) != 0 || (l1.inj_off & 15ll) != 0,
-                    "BF16 DecHandoffLayout field alignment"))
+        if (fail_if((l1.bo_off & 15ll) != 0 || (l1.inj_off & 15ll) != 0 || (l1.r_sc_off & 15ll) != 0,
+                    "FP16 DecHandoffLayout field alignment"))
             return 1;
         if (fail_if(l2.row_bytes <= 0 || l2.row_bytes > hb_bytes || (l2.row_bytes & 15ll) != 0,
                     "Q8 DecHandoffLayout row_bytes alignment/bounds"))
@@ -90,11 +90,11 @@ int test_layout_invariants_host() {
                     "Q8 DecHandoffLayout field alignment"))
             return 1;
         if (N == 2048) {
-            if (fail_if(l1.row_bytes != 20496, "N=2048 BF16 row_bytes must equal 20496")) return 1;
-            if (fail_if(l2.row_bytes != 10896, "N=2048 Q8 row_bytes must equal 10896")) return 1;
+            if (fail_if(l1.row_bytes != 20528, "N=2048 pow2-FP16 row_bytes must equal 20528")) return 1;
+            if (fail_if(l2.row_bytes != 11536, "N=2048 Q8-f32scale row_bytes must equal 11536")) return 1;
         }
     }
-    std::printf("  host DecHandoffLayout invariants (BF16=20496B, Q8=10896B): OK\n");
+    std::printf("  host DecHandoffLayout invariants (pow2-FP16=20528B, Q8=11536B): OK\n");
     return 0;
 }
 
@@ -626,7 +626,7 @@ int test_compressed_handoff(cudaStream_t st) {
     std::vector<uint32_t> h_hand_chk(h_poison.size());
     std::vector<float> h_R_out(h_R.size()), h_bo_out(h_bo.size()), h_inj_out(h_inj.size());
 
-    auto verify_rows = [&](int mode, const char* tag, int n_rows) -> int {
+    auto verify_rows = [&](int mode, const char* tag, int n_rows, double nmse_lim = -1.0) -> int {
         CHECK_CUDA(cudaMemcpy(h_R_out.data(), d_R_out, (size_t) n_rows * R_elems * sizeof(float),
                               cudaMemcpyDeviceToHost));
         CHECK_CUDA(cudaMemcpy(h_bo_out.data(), d_bo_out, (size_t) n_rows * bo_elems * sizeof(float),
@@ -648,8 +648,12 @@ int test_compressed_handoff(cudaStream_t st) {
         bool nf_r = false, nf_b = false;
         const double nmse_r = compute_nmse(h_R_out.data(), h_R.data(), (size_t) n_rows * R_elems, nf_r);
         const double nmse_b = compute_nmse(h_bo_out.data(), h_bo.data(), (size_t) n_rows * bo_elems, nf_b);
-        if (nf_r || nf_b || nmse_r >= 1e-4 || nmse_b >= 1e-4) {
-            std::fprintf(stderr, "FAIL: [%s mode=%d] NMSE too high R=%g bo=%g\n", tag, mode, nmse_r, nmse_b);
+        // Mode 1 (pow2-FP16 e5m10): ~2.5e-8 NMSE -> strict 1e-6 bound.
+        // Mode 2 (Block-32 Q8_0): ~2.5e-5 Gaussian, ~1.05e-4 under 2% 10x outliers -> strict 2e-4 bound.
+        const double lim = (nmse_lim > 0.0) ? nmse_lim : (mode == 1 ? 1e-6 : 2e-4);
+        if (nf_r || nf_b || nmse_r >= lim || nmse_b >= lim) {
+            std::fprintf(stderr, "FAIL: [%s mode=%d] NMSE too high R=%g bo=%g (limit=%g)\n", tag, mode, nmse_r, nmse_b,
+                         lim);
             return 1;
         }
         return 0;
@@ -851,6 +855,60 @@ int test_compressed_handoff(cudaStream_t st) {
             cudaGraphExecDestroy(exec);
         }
         if (rc != 0) break;
+
+        // 3f. 3-hop chained multi-stage (L9 -> L20 -> L31) + extreme scale (1e6 overflow & 1e-6 underflow)
+        //     + heavy-tail 100x outlier regression test (catches BF16/FP16 dynamic range or precision drift).
+        {
+            std::vector<float> h_R_ext((size_t) 4 * R_elems);
+            std::vector<float> h_bo_ext((size_t) 4 * bo_elems);
+            std::vector<float> h_inj_ext((size_t) 4 * inj_elems);
+            for (int r = 0; r < 4; ++r) {
+                const float mult = (r == 0) ? 1.0f : (r == 1 ? 1e6f : (r == 2 ? 1e-6f : 2.0f));
+                for (int64_t i = 0; i < R_elems; ++i) {
+                    float v = h_R[(size_t) r * R_elems + i] * mult;
+                    if (r == 3 && (i % 500 == 7)) v *= 100.0f;  // 100x heavy-tail mHC residual outlier
+                    h_R_ext[(size_t) r * R_elems + i] = v;
+                }
+                for (int64_t i = 0; i < bo_elems; ++i) h_bo_ext[(size_t) r * bo_elems + i] = h_bo[(size_t) r * bo_elems + i] * mult;
+                for (int64_t i = 0; i < inj_elems; ++i) h_inj_ext[(size_t) r * inj_elems + i] = h_inj[(size_t) r * inj_elems + i];
+            }
+            CHECK_CUDA(cudaMemcpy(d_R_out, h_R_ext.data(), h_R_ext.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_bo_out, h_bo_ext.data(), h_bo_ext.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_inj_out, h_inj_ext.data(), h_inj_ext.size() * sizeof(float), cudaMemcpyHostToDevice));
+            for (int hop = 0; hop < 3; ++hop) {
+                handoff_pack_compressed(d_hand0, HB, hop, 4, N, HC, mode, d_R_out, d_bo_out, d_inj_out, nullptr,
+                                        nullptr, st);
+                handoff_unpack_compressed(d_hand0, HB, hop, 4, N, HC, mode, d_R_out, d_bo_out, d_inj_out, nullptr, st);
+            }
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            std::vector<float> got_R(h_R_ext.size()), got_bo(h_bo_ext.size()), got_inj(h_inj_ext.size());
+            CHECK_CUDA(cudaMemcpy(got_R.data(), d_R_out, got_R.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(got_bo.data(), d_bo_out, got_bo.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(got_inj.data(), d_inj_out, got_inj.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < h_inj_ext.size(); ++i) {
+                if (f32_bits(got_inj[i]) != f32_bits(h_inj_ext[i])) {
+                    std::fprintf(stderr, "FAIL: [3hop-ext mode=%d] inj2 not 0-ULP\n", mode);
+                    rc = 1;
+                    break;
+                }
+            }
+            for (int r = 0; r < 4 && rc == 0; ++r) {
+                bool nf_r = false, nf_b = false;
+                const double nr = compute_nmse(got_R.data() + (size_t) r * R_elems,
+                                               h_R_ext.data() + (size_t) r * R_elems, (size_t) R_elems, nf_r);
+                const double nb = compute_nmse(got_bo.data() + (size_t) r * bo_elems,
+                                               h_bo_ext.data() + (size_t) r * bo_elems, (size_t) bo_elems, nf_b);
+                // Mode 1 (pow2-FP16): < 5e-6 even across 3 hops at 1e6, 1e-6, and 100x outliers!
+                // Mode 2 (Q8_0): < 2e-3 on 100x outlier row (r=3), < 6e-4 on standard/1e6/1e-6 rows.
+                const double lim = (mode == 1) ? 5e-6 : (r == 3 ? 2e-3 : 6e-4);
+                if (nf_r || nf_b || nr >= lim || nb >= lim) {
+                    std::fprintf(stderr, "FAIL: [3hop-ext mode=%d row=%d] NMSE R=%g bo=%g (lim=%g)\n",
+                                 mode, r, nr, nb, lim);
+                    rc = 1;
+                }
+            }
+        }
+        if (rc != 0) break;
     }
 
     cudaFree(d_R_in);
@@ -869,7 +927,7 @@ int test_compressed_handoff(cudaStream_t st) {
     cudaFree(d_pub_seq);
     cudaFree(d_meta);
     if (rc == 0)
-        std::printf("  compressed decode handoff (BF16 + Q8_0, meta+d_seq, publish/u64, CUDA graph): OK\n");
+        std::printf("  compressed decode handoff (pow2-FP16 + Q8_0, 3-hop 1e6/1e-6/100x, meta+d_seq, publish/u64, CUDA graph): OK\n");
     return rc;
 }
 

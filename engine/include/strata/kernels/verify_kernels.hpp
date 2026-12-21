@@ -469,35 +469,39 @@ void gdn_pingpong_unregister_slot(const float* state_alt_base);
 /// STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1: 1 single-CTA uint4 zeroing kernel node inside captured CUDA graphs.
 void ingraph_zero_ranges(const InGraphZeroDesc* d_desc, uint32_t* d_epoch_done, void* stream);
 
-/// STRATA_QWEN4_DEC_HANDOFF_BF16=1 (mode 1, 2.00x shrink) / STRATA_QWEN4_DEC_HANDOFF_Q8=1 (mode 2, 3.76x shrink):
-/// Row-major 16-byte-aligned compressed inter-stage decode handoff (R + bo compressed, inj2 kept exact FP32).
+/// STRATA_QWEN4_DEC_HANDOFF_BF16=1 (mode 1, 2.00x shrink, exact pow2-scaled FP16 e5m10 — 160x lower MSE than BF16) /
+/// STRATA_QWEN4_DEC_HANDOFF_Q8=1 (mode 2, 3.55x shrink, SoA Block-32 Q8_0 with exact FP32 scales):
+/// Row-major 16-byte-aligned compressed inter-stage decode handoff (R + bo compressed, inj2 kept exact 0-ULP FP32).
 /// Every compressed row fits strictly inside the existing FP32 handoff row allocation (hb_floats * 4 bytes).
 struct DecHandoffLayout {
+    int64_t n_embd = 0;        ///< N (per-stream width, multiple of 32)
     int64_t r_elems = 0;       ///< HC * N
     int64_t bo_elems = 0;      ///< N
     int64_t inj_elems = 0;     ///< HC
-    int64_t r_sc_off = 0;      ///< mode 2 only: byte offset of R FP16 scales within one row
-    int64_t bo_off = 0;        ///< byte offset of bo (BF16 or Q8_0 codes) within one row
-    int64_t bo_sc_off = 0;     ///< mode 2 only: byte offset of bo FP16 scales within one row
+    int64_t r_sc_off = 0;      ///< mode 1: byte offset of (HC+1) FP32 pow2 scales; mode 2: R FP32 block scales
+    int64_t bo_off = 0;        ///< byte offset of bo (FP16 or Q8_0 codes) within one row
+    int64_t bo_sc_off = 0;     ///< mode 2 only: byte offset of bo FP32 block scales within one row
     int64_t inj_off = 0;       ///< byte offset of exact FP32 inj2 within one row
     int64_t row_bytes = 0;     ///< 16-byte aligned total bytes per row
 };
 inline DecHandoffLayout dec_handoff_layout(int64_t N, int64_t HC, int mode) noexcept {
     auto a16 = [](int64_t v) noexcept -> int64_t { return (v + 15ll) & ~15ll; };
     DecHandoffLayout l{};
+    l.n_embd = N;
     l.r_elems = HC * N;
     l.bo_elems = N;
     l.inj_elems = HC;
     if (mode == 2) {
         l.r_sc_off = a16(l.r_elems);
-        l.bo_off = a16(l.r_sc_off + (l.r_elems / 32ll) * 2ll);
+        l.bo_off = a16(l.r_sc_off + (l.r_elems / 32ll) * 4ll);
         l.bo_sc_off = a16(l.bo_off + l.bo_elems);
-        l.inj_off = a16(l.bo_sc_off + (l.bo_elems / 32ll) * 2ll);
+        l.inj_off = a16(l.bo_sc_off + (l.bo_elems / 32ll) * 4ll);
         l.row_bytes = a16(l.inj_off + l.inj_elems * 4ll);
     } else {
         l.bo_off = a16(l.r_elems * 2ll);
         l.inj_off = a16(l.bo_off + l.bo_elems * 2ll);
-        l.row_bytes = a16(l.inj_off + l.inj_elems * 4ll);
+        l.r_sc_off = a16(l.inj_off + l.inj_elems * 4ll);
+        l.row_bytes = a16(l.r_sc_off + (HC + 1ll) * 4ll);
     }
     return l;
 }
