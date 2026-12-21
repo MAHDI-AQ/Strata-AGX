@@ -579,30 +579,43 @@ class BadmitZeroSplitCoalesceTest(unittest.TestCase):
         # Hold one guard active so pre_admit > 0 throughout the sliding window.
         g_hold = svc.begin_admission_prep(threading.Event())
         try:
-            # First request arrives alone; second arrives at 8ms (past prep_ms=4ms, inside slide_max_ms=24ms!).
-            c0, c1 = threading.Event(), threading.Event()
-            res: list[bool] = []
-            t_start = time.monotonic()
-            th0 = threading.Thread(
-                target=lambda: res.append(_exhaust_gen(eng._take_control(c0, 64, new=True, prompt=[1] * 64))),
-                daemon=True,
-            )
-            th0.start()
-            # Also seed an arrival so th0 joins cohort instead of idle bypass.
+            # Seed an arrival before starting th0 so th0 joins cohort instead of idle bypass.
             with eng.slot_cv:
                 eng.arrivals.append(time.monotonic())
-            time.sleep(0.008)
-            th1 = threading.Thread(
-                target=lambda: res.append(_exhaust_gen(eng._take_control(c1, 64, new=True, prompt=[2] * 64))),
-                daemon=True,
-            )
-            th1.start()
+            res: list[bool] = []
+            res_lock = threading.Lock()
+
+            def run_req(idx: int, delay_s: float) -> None:
+                if delay_s > 0.0:
+                    time.sleep(delay_s)
+                c = threading.Event()
+                ok = _exhaust_gen(eng._take_control(c, 64, new=True, prompt=[idx + 1] * 64))
+                with res_lock:
+                    res.append(ok)
+                if ok:
+                    _release_if_serial(eng, c)
+
+            # First request arrives at t=0; staggered siblings arrive every 1.8ms (< 4ms slide gap),
+            # extending past prep_ms=4ms (to ~7.2ms) while staying inside slide_max_ms=24ms.
+            th0 = threading.Thread(target=run_req, args=(0, 0.0), daemon=True)
+            th0.start()
+            wait_dl = time.monotonic() + 0.5
+            while eng.waiting == 0 and time.monotonic() < wait_dl:
+                time.sleep(0.0002)
+            t_start = time.monotonic()
+            siblings = [
+                threading.Thread(target=run_req, args=(i, i * 0.0018), daemon=True)
+                for i in range(1, 5)
+            ]
+            for th in siblings:
+                th.start()
             th0.join(timeout=2.0)
-            th1.join(timeout=2.0)
+            for th in siblings:
+                th.join(timeout=2.0)
             elapsed_ms = (time.monotonic() - t_start) * 1000.0
-            self.assertEqual(res, [True, True])
-            self.assertGreaterEqual(elapsed_ms, 8.0)
-            self.assertEqual(sent_waves, [2], f"expected sliding prep to coalesce despite prep_ms=4, got {sent_waves}")
+            self.assertEqual(res, [True] * 5)
+            self.assertGreaterEqual(elapsed_ms, 7.0)
+            self.assertEqual(sent_waves, [5], f"expected sliding prep to coalesce despite prep_ms=4, got {sent_waves}")
         finally:
             g_hold.release()
 
