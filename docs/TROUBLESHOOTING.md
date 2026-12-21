@@ -13,6 +13,19 @@ strata doctor --live
 strata launch --status
 ```
 
+## Top 10 Consumer Linux, WSL2 & Multi-GPU Quick Fixes (`Strata-AGX`)
+
+1. **CUDA 13.x / glibc math clash (`exception specification is incompatible` for `rsqrt`/`cospi`/`sinpi`):** Use CUDA `12.4` or `12.8` with `g++-13` (`-DCMAKE_CXX_COMPILER=g++-13`). Point CMake to the older toolkit via `STRATA_NVCC=/usr/local/cuda-12.4/bin/nvcc`.
+2. **GCC too new (`unsupported GNU version` on Ubuntu 24.04+/26.04):** Install `g++-13` (or `g++-14`) and pass `-DCMAKE_CXX_COMPILER=g++-13` to CMake; CUDA 12.x refuses GCC 15.
+3. **WSL2 slow model loading or OOM:** Keep model files inside the native WSL2 `ext4` filesystem (`~/models/`), **never** on `/mnt/c/`. Cap memory cleanly in `%USERPROFILE%\.wslconfig` (e.g. `memory=28GB`, `swap=0`) and use `config-32g.json` (`--ple-io direct`) on `32 GiB` hosts.
+4. **Display-GPU OOM or desktop freeze on GPU 0:** Pass `--display` to `tools/agx_wizard.py` (or `--vram-reserve-mib 2500 --vram-reserve-later-mib 250` on dual `RTX 3090`, `1200–1500 MiB` on single-GPU display rigs).
+5. **Wrong GPU ordering across multi-GPU rigs:** Always export `CUDA_DEVICE_ORDER=PCI_BUS_ID` before launching or setting `CUDA_VISIBLE_DEVICES`. `nvidia-smi` and CUDA runtime default to different sort orders without it.
+6. **Consumer `1000 W` PSU shutdown under Dual `RTX 3090` spikes:** Cap both Ampere cards at `300 W`/GPU (`sudo nvidia-smi -pl 300`) before benchmarking or serving.
+7. **Slow `BF16` PLE boot or high TLB misses on Linux:** Keep `STRATA_THP_DISABLE=0` and `STRATA_PLE_HUGEPAGE_RAM=1` (with `STRATA_CONV_NOHUGEPAGE=1`), and confirm `echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled`.
+8. **Silent swap thrashing (`VmSwap > 0`):** Check `grep VmSwap /proc/$(pgrep -x strata)/status`. If non-zero, drop down one RAM tier (`config-96g.json` → `config-64g.json` → `config-32g.json` with `--ple-io direct`).
+9. **Slow host-to-device transfers (PCIe MaxReadReq too small):** Inspect `sudo lspci -vv -s <gpu_bus_id> | grep MaxReadReq`. Raising MRRS to `4096` bytes (`setpci`) can improve PCIe Gen4 DMA throughput where BIOS/motherboard firmware caps it at `512`.
+10. **Sudden `SIGKILL` (`exit code -9`) from desktop session:** Check `ulimit -R` for a PipeWire real-time CPU cap. Run outside the cap with `systemd-run --user --collect -p LimitRTTIME=infinity -- python3 terminal/serve/server.py --config ...`.
+
 ## The desktop app and the Terminal
 
 **I cannot find `START-HERE.bat` or `SETUP.bat`.**

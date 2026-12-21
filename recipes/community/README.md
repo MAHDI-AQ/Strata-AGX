@@ -7,10 +7,23 @@ See [`docs/COMMUNITY-RECIPES.md`](../../docs/COMMUNITY-RECIPES.md) for the full 
 ## Auto-Detect Your Rig
 
 ```bash
-python3 scripts/recommend_recipe.py --goal balanced
+python3 tools/agx_wizard.py --non-interactive --write-config ./strata-local.json
 ```
 
-## Recipe Index
+## Turnkey Folders (Generated from `configs/agx-profiles.json` v2)
+
+Each folder contains `README.md`, `docker-compose.yml`, `config-32g.json`, `config-64g.json`, and `config-96g.json`, regenerated with `python3 tools/agx_wizard.py --render-community-recipes`:
+
+| Folder | Topology | Default Split / Slots | Status |
+| :--- | :--- | :--- | :--- |
+| [`1x3090/`](1x3090/README.md) | `1× RTX 3090` (`sm_86`, `24 GiB`, `300 W`) | Single GPU · `2 × 128K` | Pending live multi-GPU sweep |
+| [`2x3090/`](2x3090/README.md) | `2× RTX 3090` (`sm_86`, `48 GiB`, `300 W`/GPU) | `--layer-split 14` (display) · `4 × 512K` | Verified baseline |
+| [`1x4090/`](1x4090/README.md) | `1× RTX 4090` (`sm_89`, `24 GiB`) | Single GPU · `2 × 128K` | Pending live multi-GPU sweep |
+| [`2x4090/`](2x4090/README.md) | `2× RTX 4090` (`sm_89`, `48 GiB`) | `--layer-split 20` · `6 × 256K` | Pending live multi-GPU sweep |
+| [`3x4090/`](3x4090/README.md) | `3× RTX 4090` (`sm_89`, `72 GiB`) | `--layer-split 14,27` · `12 × 512K` | Pending live multi-GPU sweep |
+| [`4x4090/`](4x4090/README.md) | `4× RTX 4090` (`sm_89`, `96 GiB`) | `--layer-split 9,21,33` · `24 × 512K` | Verified baseline |
+
+## Goal-Based Flat Recipe Index
 
 | Tier | Architecture | Single-Agent Max-Quality (`Q3_K_XXS`) | Multi-Agent High-Concurrency (`IQ3_XXS`) | Status |
 | :--- | :--- | :--- | :--- | :--- |

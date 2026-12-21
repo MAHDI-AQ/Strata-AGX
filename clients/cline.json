@@ -1,0 +1,16 @@
+{
+  "apiProvider": "openai",
+  "openAiBaseUrl": "http://127.0.0.1:8080/v1",
+  "openAiApiKey": "local-strata",
+  "openAiModelId": "Qwen4-35B-A3B-IQ3_XXS",
+  "openAiCustomModelInfo": {
+    "maxTokens": 16384,
+    "contextWindow": 262144,
+    "supportsImages": true,
+    "supportsPromptCache": true
+  },
+  "openAiHeaders": {
+    "X-Strata-Session-Id": "cline-session-1"
+  },
+  "temperature": 0.1
+}

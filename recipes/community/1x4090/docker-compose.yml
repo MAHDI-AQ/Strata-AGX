@@ -1,0 +1,41 @@
+# Generated deterministically by tools/agx_wizard.py --render-community-recipes
+# Topology: 1x RTX 4090 (sm_89, 24 GiB VRAM)
+services:
+  strata-agx:
+    image: ghcr.io/mahdi-aq/strata-agx:latest-sm89
+    container_name: strata-agx-1x4090
+    restart: unless-stopped
+    ipc: host
+    shm_size: "2g"
+    stop_grace_period: 120s
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: "0"
+      STRATA_CONFIG: ${STRATA_CONFIG:-config-64g.json}
+      STRATA_PORT: ${STRATA_PORT:-8080}
+    ports:
+      - "127.0.0.1:${STRATA_PORT:-8080}:8080"
+    volumes:
+      - ./:/config:ro
+      - ../../../models:/app/models:ro
+      - ../../../cache:/app/cache
+      - ../../../logs:/app/logs
+    command:
+      - python3
+      - terminal/serve/server.py
+      - --config
+      - /config/${STRATA_CONFIG:-config-64g.json}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ['0']
+              capabilities: [gpu]
