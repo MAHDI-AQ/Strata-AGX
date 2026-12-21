@@ -115,6 +115,17 @@ public:
     bool int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, float* Y,
                       int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f,
                       int64_t ldx = 0, PrefillFp8Activation* act_ticket = nullptr);
+    /// STRATA_QWEN4_PF_GDN_BF16OUT=1: per-row INT8 TC GEMM with fused BF16 output epilogue
+    /// (writes Y_bf16[T, N] directly from INT32 accumulators, halving qkv/z DRAM writes).
+    bool int8_per_row_bf16_out(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, uint16_t* Y_bf16,
+                               int64_t T, int64_t N, int64_t K, int64_t ldy = 0, int64_t ldx = 0,
+                               PrefillFp8Activation* act_ticket = nullptr);
+    /// STRATA_QWEN4_PF_GDN_BF16OUT=1: populate/lookup cached per-row W8I8 dense weight and run
+    /// int8_per_row_bf16_out into Y_bf16 (reuses act_ticket across attn_qkv and attn_gate).
+    /// Returns true iff Y_bf16 was written; false leaves Y_bf16 untouched so caller falls back to FP32.
+    bool native_i8_bf16_out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_bf16,
+                            int64_t T, int64_t N, int64_t K, int64_t ldx = 0,
+                            PrefillFp8Activation* act_ticket = nullptr);
     /// STRATA_QWEN4_PF_W8I8_KGRP=1: Y = X . W^T with per-K_GRP=256 head-grouped INT8 IMMA.16832
     /// and fused FP32 rescale epilogue (W8I[N, K], d_scale_w_grp[K/256, N], X quantized per K_GRP=256).
     bool int8_kgrp256(const uint16_t* X, const int8_t* W8I, const float* d_scale_w_grp, float* Y,
@@ -142,6 +153,20 @@ public:
     static int active_decodes() noexcept;
     size_t i8_tuned_plan_count_for_test() const;
     size_t i8_plan_count_for_test() const { return lt_i8_plans_.size(); }
+    /// STRATA_QWEN4_PF_HC_FP8=1|2: pre-quantized INT8 hyper-connection weight view (hc_down K_GRP=64, hc_up per-row).
+    struct HcI8View {
+        const int8_t* w_i8 = nullptr;
+        const float* scale_w = nullptr;
+        bool valid() const noexcept { return w_i8 != nullptr && scale_w != nullptr; }
+    };
+    HcI8View hc_i8_lookup(const void* key, int64_t N, int64_t K, int k_grp) const noexcept;
+    HcI8View hc_i8_cache_bf16(const void* key, const uint16_t* w_bf16, int64_t N, int64_t K, int k_grp);
+    bool hc_quantize_x_bf16_kgrp64(const uint16_t* X_bf16, int64_t T, int64_t K, int64_t ldx,
+                                   const int8_t*& out_x_i8, const float*& out_sx_grp);
+    bool hc_i8_frozen() const noexcept { return hc_i8_frozen_; }
+    size_t hc_i8_cache_count() const noexcept { return hc_i8_.size(); }
+    int64_t hc_i8_cache_bytes() const noexcept { return hc_i8_used_; }
+    void set_hc_i8_min_free_for_test(int64_t bytes) noexcept { hc_i8_min_free_bytes_ = bytes; }
 #endif
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
@@ -424,6 +449,20 @@ private:
         }
     };
     std::unordered_map<I8AlgoKey, AlgoCacheVal, I8AlgoKeyHash> lt_i8_plans_;
+    // STRATA_QWEN4_PF_HC_FP8=1|2: per-GPU pre-quantized INT8 cache for tiny hc_down/hc_up matrices.
+    struct HcI8Entry {
+        const void* key;
+        int64_t n, k;
+        int k_grp;
+        int8_t* d;
+        float* scale_w;
+        int64_t total_bytes;
+    };
+    std::vector<HcI8Entry> hc_i8_;
+    int64_t hc_i8_used_ = 0;
+    bool hc_i8_frozen_ = false;
+    int64_t hc_i8_min_free_bytes_ = 768ll << 20;
+    static constexpr int64_t kHcI8MaxBudgetBytes = 96ll << 20;
 #endif
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)

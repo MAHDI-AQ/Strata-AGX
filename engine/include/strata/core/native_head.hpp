@@ -54,6 +54,21 @@ public:
 #ifdef STRATA_Q4_OPT
     /// True when the split head uses non-P2P pinned-host bounce (STRATA_QWEN4_SPLIT_HEAD_HOST=1).
     bool is_host_bounce_split() const { return peer_host_bounce_; }
+    /// True when this split head supports the Zero-DRAM BM=64 Top-64 epilogue (Q6_K or Q5_K, nb0+nb1 <= 64).
+    bool supports_zero_dram_topk() const noexcept;
+    /// Pre-allocate dist-topk candidate & penalty-table buffers and kernel scratch outside CUDA graph capture.
+    bool prepare_zero_dram_topk(int max_t) const;
+    /// Stage per-row compact penalty tables (penalty_last_n <= 64) into pre-allocated VRAM on device_ and
+    /// peer_device_ BEFORE launching a captured Zero-DRAM split-head graph (outside capture).
+    /// Pass params_host == nullptr to clear all rows (no penalties active).
+    bool stage_zero_dram_penalties(const strata::kernels::SamplerParams* params_host,
+                                   const int32_t* const* row_hists_host,
+                                   const int* row_hist_lens,
+                                   int T, void* stream0) const;
+    /// Stage uniform solo penalty tables from a device-resident history buffer [T, hist_len] on device_.
+    bool stage_zero_dram_penalties_from_dev_hist(const strata::kernels::SamplerParams& sp,
+                                                 const int32_t* dev0_hist, int hist_len,
+                                                 int T, void* stream0) const;
 #endif
     int peer_device() const { return peer_device_; }
     int split_rows0() const { return split_rows0_; }
@@ -64,7 +79,7 @@ public:
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0
 #ifdef STRATA_Q4_OPT
-                          , bool skip_argmax = false
+                          , bool skip_argmax = false, bool zero_dram_topk = false, bool* zero_dram_used = nullptr
 #endif
                           ) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
@@ -155,6 +170,25 @@ private:
     mutable size_t dist_hist_cap_ = 0;
     mutable void* ev_dist_host_done_ = nullptr;
     mutable bool dist_host_busy_ = false;
+    static constexpr int kZdPenRingSlots = 4;
+    struct ZdPenRowSig {
+        int penalty_last_n = 0;
+        float penalty_repeat = 1.0f;
+        float penalty_freq = 0.0f;
+        float penalty_present = 0.0f;
+    };
+    mutable void* zd_pen0_ = nullptr;
+    mutable void* zd_pen_peer_ = nullptr;
+    mutable void* h_zd_pen_ring_ = nullptr;
+    mutable void* ev_zd_pen_prev_ = nullptr;
+    mutable void* ev_zd_pen_peer_ = nullptr;
+    mutable void* ev_zd_pen_slot_done_[kZdPenRingSlots] = {};
+    mutable bool zd_pen_slot_busy_[kZdPenRingSlots] = {};
+    mutable int zd_pen_ring_idx_ = 0;
+    mutable int zd_pen_staged_t_ = 0;
+    mutable uint32_t zd_pen_staged_params_mask_ = 0u;
+    mutable ZdPenRowSig zd_pen_staged_sig_[16] = {};
+    mutable bool zd_pen_device_zeroed_ = false;
 #endif
 };
 

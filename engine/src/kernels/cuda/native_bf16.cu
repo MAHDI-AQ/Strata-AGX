@@ -2163,8 +2163,17 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         }
     }
 #endif
+#ifdef STRATA_Q4_OPT
+    const bool bf16_tc_fast4 = strata::core::qwen4_ple_postops_fast_enabled();
+    const int bf16_tc_min_tok = bf16_tc_fast4 ? 4 : 9;
+    const bool bf16_tc_x_aligned = (n_tok >= 9) ||
+        (((ldx & 1) == 0) && ((reinterpret_cast<uintptr_t>(x) & 7u) == 0u));
+    if (n_tok >= bf16_tc_min_tok && n_tok <= 64 && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
+        (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && bf16_tc_x_aligned && bf16_tc_enabled()) {
+#else
     if (n_tok >= 9 && n_tok <= 64 && n_in >= 64 && (n_in % 64) == 0 && (n_out % 16) == 0 && n_out >= 64 &&
         (reinterpret_cast<uintptr_t>(w) & 3u) == 0 && bf16_tc_enabled()) {
+#endif
         const cudaStream_t st_tc = (cudaStream_t) stream;
         const unsigned g_tc = (unsigned) ((n_out + 15) / 16);
         bool dsm_ran = false;
@@ -2194,6 +2203,10 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
                 const int nt = (n_tok - t0) < 32 ? (n_tok - t0) : 32;
                 const float* xp = x + (size_t) t0 * (size_t) ldx;
                 float* yp = y + (size_t) t0 * (size_t) ldy;
+#ifdef STRATA_Q4_OPT
+                if (bf16_tc_fast4 && nt <= 8) bf16_gemm_tc_kernel<1><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
+                else
+#endif
                 if (nt <= 16) bf16_gemm_tc_kernel<2><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
                 else if (nt <= 24) bf16_gemm_tc_kernel<3><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);
                 else bf16_gemm_tc_kernel<4><<<g_tc, 128, 0, st_tc>>>(xp, ldx, w, yp, ldy, (int) n_in, (int) n_out, nt);

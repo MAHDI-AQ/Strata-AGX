@@ -482,6 +482,16 @@ int64_t shared_kv_exclusive_pages(const SessionState& s);
 /// Ensure every logical page covering [pos0, pos0 + n_tokens) is mapped with refcount == 1 (alloc + zero-cleanse / CoW).
 bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
 bool shared_kv_prepare_write(SessionState& s, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
+#ifdef STRATA_Q4_OPT
+struct SharedKvBatchWriteItem {
+    SharedKvBinding* binding = nullptr;
+    int64_t pos0 = 0;
+    int64_t n_tokens = 0;
+};
+/// Opt-in (STRATA_SHARED_KV_BATCH_PREP=1): prepare multiple slot runs sharing an arena under a single
+/// mutex lock, zeroing fresh physical pages and scattering small page-table updates via one fused kernel.
+bool shared_kv_prepare_write_batch(const SharedKvBatchWriteItem* items, int n_items, void* stream, std::string& err);
+#endif
 
 /// Zero-copy CoW prefix sharing: `to` shares physical pages [0, ceil(upto_cells / page_size)) of `from` (refcount++).
 bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t upto_cells, void* stream,

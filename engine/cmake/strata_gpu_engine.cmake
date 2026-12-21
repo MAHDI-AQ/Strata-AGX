@@ -1722,6 +1722,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME prefill_fuse_vec128_parity COMMAND prefill_fuse_vec128_parity)
       set_tests_properties(prefill_fuse_vec128_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240 LABELS "cuda;sanitizer")
     endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/gdn_kgrp128_bf16out_parity.cu")
+      add_executable(gdn_kgrp128_bf16out_parity tests/cuda/gdn_kgrp128_bf16out_parity.cu)
+      target_include_directories(gdn_kgrp128_bf16out_parity PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(gdn_kgrp128_bf16out_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+      add_test(NAME gdn_kgrp128_bf16out_parity COMMAND gdn_kgrp128_bf16out_parity)
+      set_tests_properties(gdn_kgrp128_bf16out_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240 LABELS "cuda;sanitizer")
+    endif()
   endif()
 
   # Tells tests/CMakeLists.txt to add the CUDA-dependent Catch2 target.  It cannot be declared there

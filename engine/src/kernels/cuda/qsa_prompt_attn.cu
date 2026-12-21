@@ -4938,9 +4938,9 @@ bool launch_q4_f16tc(const float* q, const QsaAttnPools& pools, const int32_t* i
 //   - Double-buffered cp.async.ca raw[2][32][9] (9,216 B) + single shared unpacked kv[4][32][64] (8,192 B)
 //     for 24,048 B SMEM/CTA (<= 24 KiB -> fits 3-4 CTAs/SM on both sm_86 and sm_89; __launch_bounds__(128, 3))
 //   - 3-instr SWAR direct Q4_0 -> signed int8 ((nibble + 0x78) ^ 0x80) with 0-way swz_p2t layout
-//   - Transposed Q*K^T (K[16x32] x Q[32x8] via ldmatrix.x4 + split2 16-bit Q: 8 IMMA.16832/warp/chunk, 0 padding)
-//   - Free-Half signed s16 P*V (p_hi in rows 0..7, p_lo in rows 8..15, 0-way LDS.32 V + e_flip + tr4x4:
-//     8 IMMA.16832/warp/chunk, 0 extra IMMAs, exact signed Q4_0 dv support, ~4e-5 rel_rms vs FP64)
+//   - Transposed Q*K^T (K[16x32] x Q[32x8] via ldmatrix.x4 + split3 24-bit Q: 12 IMMA.16832/warp/chunk)
+//   - Free-Half 24-bit split3 P*V (p_hi in rows 0..7, p_lo in rows 8..15, p_m in 2nd us IMMA, 0-way LDS.32 V + e_flip + tr4x4:
+//     16 IMMA.16832/warp/chunk, exact signed Q4_0 dv support, ~1.5e-6 rel_rms FP32-exact accuracy)
 //   - Supports ungated FP32, gated FP16, and gated + 4-warp-parallel fwht256 rotated FP16 epilogues.
 constexpr int Q4V4_G = 8;
 struct SmemQ4ImmaV4 {
@@ -4976,13 +4976,15 @@ static_assert(sizeof(SmemQ4ImmaV4) <= 24576, "SmemQ4ImmaV4 must stay <= 24 KiB f
 [[maybe_unused]] __device__ __forceinline__ uint32_t q4_hi_to_s8x4(uint32_t q) {
     return (((q >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;
 }
-// Clamped 16-bit signed split2: X = clamp(rint(x * 256), -32512, 32512) = h*256 + l (h in [-127,127], l in [-128,127]).
-[[maybe_unused]] __device__ __forceinline__ void split2_clamped_v4(float x, int& h, int& l) {
-    int X = __float2int_rn(x * 256.0f);
-    if (X > 32512) X = 32512;
-    else if (X < -32512) X = -32512;
-    h = (X + 128) >> 8;
-    l = X - (h << 8);
+// Clamped 24-bit split3: X = clamp(rint(x * 65536), -8323072, 8323072) = h*65536 + l*256 + m (h,l in s8, m in u8).
+[[maybe_unused]] __device__ __forceinline__ void split3_clamped_v4(float x, int& h, int& l, int& m) {
+    int X = __float2int_rn(x * 65536.0f);
+    if (X > 8323072) X = 8323072;
+    else if (X < -8323072) X = -8323072;
+    h = (X + 32768) >> 16;
+    const int r = X - (h << 16);
+    l = r >> 8;
+    m = r & 255;
 }
 
 template <bool GATE, bool ROT_OUT, bool POW2_PAGE = false>
@@ -5014,8 +5016,8 @@ prompt_attn_q4_imma_v4_kernel(const float* __restrict__ q, QsaAttnPools p, const
             S.main.alpha[t] = 0.0f;
         }
 
-        // Quantize this warp's 64 dims (two 32-dim blocks ks=0..1) of all G=8 query heads into split2 B-fragments.
-        uint32_t qb[2][2][2];
+        // Quantize this warp's 64 dims (two 32-dim blocks ks=0..1) of all G=8 query heads into 24-bit split3 B-fragments.
+        uint32_t qb[3][2][2];
         float qinv0[2], qinv1[2];
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
@@ -5032,11 +5034,12 @@ prompt_attn_q4_imma_v4_kernel(const float* __restrict__ q, QsaAttnPools p, const
             const float xf[2][4] = {{v0.x, v0.y, v0.z, v0.w}, {v1.x, v1.y, v1.z, v1.w}};
 #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
-                int hh[4], ll[4];
+                int hh[4], ll[4], mm[4];
 #pragma unroll
-                for (int e = 0; e < 4; ++e) split2_clamped_v4(xf[kh][e] * up, hh[e], ll[e]);
+                for (int e = 0; e < 4; ++e) split3_clamped_v4(xf[kh][e] * up, hh[e], ll[e], mm[e]);
                 qb[0][ks][kh] = pack4(hh[0], hh[1], hh[2], hh[3]);
                 qb[1][ks][kh] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                qb[2][ks][kh] = pack4(mm[0], mm[1], mm[2], mm[3]);
             }
         }
 
@@ -5173,7 +5176,7 @@ prompt_attn_q4_imma_v4_kernel(const float* __restrict__ q, QsaAttnPools p, const
             const bool more2 = (ci + 2) < n_chunks;
             const uint32_t cur_vm = S.main.valid_mask[ci & 1];
 
-            // 1. Transposed Q*K^T: K [16 cells x 32 dims] (ldmatrix.x4) x Q [32 dims x 8 heads] -> 8 IMMA.16832/warp!
+            // 1. Transposed Q*K^T: K [16 cells x 32 dims] (ldmatrix.x4) x Q [32 dims x 8 heads] -> 12 IMMA.16832/warp (24-bit split3)!
             const int h0 = 2 * tig, h1 = h0 + 1;
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
@@ -5181,21 +5184,22 @@ prompt_attn_q4_imma_v4_kernel(const float* __restrict__ q, QsaAttnPools p, const
                 float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
-                    int sh[4] = {0, 0, 0, 0}, slo[4] = {0, 0, 0, 0};
+                    int sh[4] = {0, 0, 0, 0}, slo[4] = {0, 0, 0, 0}, sm[4] = {0, 0, 0, 0};
                     uint32_t ka[4];
                     const int k_row = nt * 16 + (matrix & 1) * 8 + mrow;
                     const int k_c16 = ks * 2 + (matrix >> 1);
                     ldmatrix_x4_v3(ka, kv_base + swz_p2t(k_row, k_c16));
                     imma16832(sh, ka, qb[0][ks]);
                     imma16832(slo, ka, qb[1][ks]);
+                    imma16832_su(sm, ka, qb[2][ks]);
                     const float s0 = S.main.sc[warp][ks][cell0];
                     const float s1 = S.main.sc[warp][ks][cell1];
                     const float q0s0 = qinv0[ks] * s0, q1s0 = qinv1[ks] * s0;
                     const float q0s1 = qinv0[ks] * s1, q1s1 = qinv1[ks] * s1;
-                    sum0 = fmaf(join2(sh[0], slo[0]), q0s0, sum0);
-                    sum1 = fmaf(join2(sh[1], slo[1]), q1s0, sum1);
-                    sum2 = fmaf(join2(sh[2], slo[2]), q0s1, sum2);
-                    sum3 = fmaf(join2(sh[3], slo[3]), q1s1, sum3);
+                    sum0 = fmaf(join3(sh[0], slo[0], sm[0]), q0s0, sum0);
+                    sum1 = fmaf(join3(sh[1], slo[1], sm[1]), q1s0, sum1);
+                    sum2 = fmaf(join3(sh[2], slo[2], sm[2]), q0s1, sum2);
+                    sum3 = fmaf(join3(sh[3], slo[3], sm[3]), q1s1, sum3);
                 }
                 S.main.part[warp][h0][cell0] = sum0;
                 S.main.part[warp][h1][cell0] = sum1;
@@ -5250,7 +5254,7 @@ prompt_attn_q4_imma_v4_kernel(const float* __restrict__ q, QsaAttnPools p, const
                 cp_async_commit();
             }
 
-            // 3. P*V: Free-Half signed s16 P (hi in rows 0..7, lo in rows 8..15) x 0-way LDS.32 V -> 8 IMMA.16832/warp!
+            // 3. P*V: Free-Half 24-bit split3 P (hi in rows 0..7, lo in rows 8..15, m in 2nd us IMMA) x 0-way LDS.32 V -> 16 IMMA.16832/warp!
             const float a0 = S.main.alpha[gid];
 #pragma unroll
             for (int vb = 0; vb < 2; ++vb) {
@@ -5271,15 +5275,17 @@ prompt_attn_q4_imma_v4_kernel(const float* __restrict__ q, QsaAttnPools p, const
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
                 const float up = mx > 1e-35f ? 127.0f / mx : 0.0f;
-                const float pinv = mx > 1e-35f ? mx * (1.0f / (127.0f * 256.0f)) : 0.0f;
-                uint32_t pa[4];
+                const float pinv = mx > 1e-35f ? mx * (1.0f / 127.0f) : 0.0f;
+                uint32_t pa0[4], pa1[4];
 #pragma unroll
                 for (int kh = 0; kh < 2; ++kh) {
-                    int hh[4], ll[4];
+                    int hh[4], ll[4], mm[4];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) split2_clamped_v4(a[kh][e] * up, hh[e], ll[e]);
-                    pa[kh * 2 + 0] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                    pa[kh * 2 + 1] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    for (int e = 0; e < 4; ++e) split3_clamped_v4(a[kh][e] * up, hh[e], ll[e], mm[e]);
+                    pa0[kh * 2 + 0] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                    pa0[kh * 2 + 1] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    pa1[kh * 2 + 0] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    pa1[kh * 2 + 1] = 0u;
                 }
                 const int c16 = vb * 2 + e_flip;
                 uint32_t bv[2][4];
@@ -5298,11 +5304,12 @@ prompt_attn_q4_imma_v4_kernel(const float* __restrict__ q, QsaAttnPools p, const
                 }
 #pragma unroll
                 for (int jj = 0; jj < 4; ++jj) {
-                    int ch[4] = {0, 0, 0, 0};
+                    int chl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
                     const uint32_t b[2] = {bv[0][jj], bv[1][jj]};
-                    imma16832(ch, pa, b);
-                    acc[vb * 4 + jj][0] = fmaf(acc[vb * 4 + jj][0], a0, (float) (ch[0] * 256 + ch[2]) * pinv);
-                    acc[vb * 4 + jj][1] = fmaf(acc[vb * 4 + jj][1], a0, (float) (ch[1] * 256 + ch[3]) * pinv);
+                    imma16832(chl, pa0, b);
+                    imma16832_us(cm, pa1, b);
+                    acc[vb * 4 + jj][0] = fmaf(acc[vb * 4 + jj][0], a0, join3(chl[0], chl[2], cm[0]) * pinv);
+                    acc[vb * 4 + jj][1] = fmaf(acc[vb * 4 + jj][1], a0, join3(chl[1], chl[3], cm[1]) * pinv);
                 }
             }
 
@@ -8048,10 +8055,22 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
                 return launch_i8_v4<true>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
         }
     }
+#ifdef STRATA_Q4_OPT
+    static const bool pf_fuse_gate_static = [] {
+        const char* v = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    bool pf_fuse_gate = pf_fuse_gate_static;
+    if (!pf_fuse_gate && q4_pa_imma_v4_enabled()) {
+        const char* v = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+        pf_fuse_gate = (v != nullptr && v[0] == '1' && v[1] == '\0');
+    }
+#else
     static const bool pf_fuse_gate = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
+#endif
     if (!pf_fuse_gate || n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;

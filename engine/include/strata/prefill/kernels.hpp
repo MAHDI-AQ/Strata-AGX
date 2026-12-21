@@ -193,6 +193,12 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, bool* out_bf16 = nullptr,
                                int64_t qkv_ld = 0, int64_t z_ld = 0, bool qkv_bf16 = false, bool z_bf16 = false);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// True when CUDA gdn_conv_recurrence_fused is ready to consume BF16 qkv/z on the current device
+/// (STRATA_QWEN4_PF_GDN_FUSE=1, STRATA_GDN_TC=1, sm_80+, T >= kGdnTcMin, aligned buffers, split non-fused-norm path).
+bool gdn_conv_recurrence_fused_bf16_ready(const void* qkv, const void* conv_w, const void* hbuf,
+                                          const void* state, const void* y, int64_t T);
+#endif
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed
@@ -370,6 +376,52 @@ bool gr_write_norm_rs_fused_upmix_imma(
     uint16_t* lo16_scratch, float* inj_next_out,
     float* mixed, uint16_t* mixed16, uint16_t* mixed_h,
     int64_t T, void* stream, bool write_full_xn16);
+
+/// Opt-in (STRATA_QWEN4_PF_HC_FP8=1|2, default 0): fused vec128 HC write + norm + next-half inject + inline
+/// K_GRP=64 symmetric INT8 xn quantization (zero-VRAM aliased onto m.xn16), for both FP32 R and scaled-FP16 R16.
+bool gr_write_norm_rs_vec128_inject_xni8(float* R, const float* bo, const float* inj, int64_t inj_ld,
+                                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                         int8_t* xn_i8, float* xn_sx, float* inj_next_out, int64_t T, void* stream);
+bool gr_combine_f32_write_norm_rs_vec128_inject_xni8(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                                     const float* shared, const float* sg, const float* inj,
+                                                     int64_t inj_ld, const float* w_norm_next,
+                                                     const uint16_t* w_inj_next, float eps, float* rs, int8_t* xn_i8,
+                                                     float* xn_sx, float* inj_next_out, int64_t T, void* stream);
+bool gr_combine_f16_write_norm_rs_vec128_inject_xni8(float* R, const uint16_t* Dm16, const int32_t* slot,
+                                                     const float* w, const float* shared, const float* sg,
+                                                     const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                                     const uint16_t* w_inj_next, float eps, float* rs, int8_t* xn_i8,
+                                                     float* xn_sx, float* inj_next_out, int64_t T, void* stream);
+bool gr_write_norm_rs_r16_vec128_inject_xni8(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld,
+                                             const float* w_norm_next, const uint16_t* w_inj_next, float eps,
+                                             float* rs, int8_t* xn_i8, float* xn_sx, float* inj_next_out, int64_t T,
+                                             void* stream);
+bool gr_combine_f32_write_norm_rs_r16_vec128_inject_xni8(uint16_t* R16, const float* Dm, const int32_t* slot,
+                                                         const float* w, const float* shared, const float* sg,
+                                                         const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                                         const uint16_t* w_inj_next, float eps, float* rs,
+                                                         int8_t* xn_i8, float* xn_sx, float* inj_next_out, int64_t T,
+                                                         void* stream);
+bool gr_combine_f16_write_norm_rs_r16_vec128_inject_xni8(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot,
+                                                         const float* w, const float* shared, const float* sg,
+                                                         const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                                         const uint16_t* w_inj_next, float eps, float* rs,
+                                                         int8_t* xn_i8, float* xn_sx, float* inj_next_out, int64_t T,
+                                                         void* stream);
+
+/// Opt-in (STRATA_QWEN4_PF_HC_FP8=1|2, default 0): full-rate IMMA.16832 K_GRP=64 hyper-connection down + SiLU(x/HC)
+/// consuming pre-quantized INT8 xn_i8 [T, D] + group-major sx_grp [D/64, sx_ld] and wd_i8 [LR, D] + sw_grp [D/64, LR].
+bool gr_down_silu_i8_kgrp64(const int8_t* xn_i8, const float* sx_grp, int64_t sx_ld,
+                            const int8_t* wd_i8, const float* sw_grp,
+                            uint16_t* lo16, int64_t T, void* stream);
+
+/// Opt-in (STRATA_QWEN4_PF_HC_FP8=1|2, default 0): full-rate IMMA.16832 per-row (K=LR=256, zero inner-loop rescales)
+/// hyper-connection up + mix over FP32 R (r16=false) or scaled-FP16 R16 (r16=true), using lo_scratch (>= T*LR*4 B,
+/// e.g. dead m.lo) for transient 1-pass lo_i8 + sx_lo quantization.
+bool gr_upmix_i8_per_row(const uint16_t* lo16, void* lo_scratch, const int8_t* wu_i8, const float* sw_up,
+                         const void* R_or_R16, bool r16, const float* rs, const float* w_norm,
+                         float* mixed, uint16_t* mixed16, uint16_t* mixed_h,
+                         int64_t T, void* stream);
 #endif
 
 }  // namespace strata::prefill

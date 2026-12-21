@@ -848,6 +848,19 @@ inline bool qwen4_split_head_dist_topk_enabled() {
 #endif
 }
 
+/// Opt-in (STRATA_SPLIT_HEAD_ZERO_DRAM=1, default 0): fuse per-block Top-64 reduction directly
+/// into the BM=64 Q6_K/Q5_K split LM head epilogue (y = nullptr, zero FP32 logits DRAM R+W,
+/// 0-ULP bit-exact vs BM64 FP32 logits + sample_dist_split_part_slots) on dedicated
+/// penalty-free / bias-free / top_k <= 64 / no-logprobs CUDA graphs.
+inline bool qwen4_split_head_zero_dram_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_SPLIT_HEAD_ZERO_DRAM");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
 /// Opt-in (STRATA_SHARED_KV_PREFIX_EPOCH=1, default 0): split SharedKvBinding::prefix_epoch
 /// (bumped only when shared prefix blocks are created, mutated, CoW-split, cloned, truncated, or
 /// evicted) from tail-only pt_epoch appends so prefix_len_cache stays warm across decode tail
@@ -916,23 +929,45 @@ inline bool piped_mtp_wide_enabled() {
 #endif
 }
 
-/// Opt-in (STRATA_QWEN4_PF_W8I8_KGRP=1, default 0): enable per-K_GRP=256 head-grouped INT8
+/// Opt-in (STRATA_QWEN4_PF_W8I8_KGRP=1|2, default 0): enable per-K_GRP fine-grained INT8
 /// IMMA.16832 (660.6/284.7 TOPS) for un-normalized K>=N output projections (ssm_out, attn_output),
-/// isolating each QSA head (hd=256) and pair of GDN heads (2*128=256) with independent FP32 scales
-/// while leaving STRATA_QWEN4_W8_SAFE N>K protection intact when off.
+/// while leaving STRATA_QWEN4_W8_SAFE N>K protection intact when off:
+///   =1     -> K_GRP=32 (native Q8_0 32-element granularity)
+///   =2|128 -> K_GRP=128 (exact 1 GDN head S=128 / half QSA head, 4x fewer rescales than K_GRP=32)
+inline int qwen4_pf_w8i8_kgrp_size() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return 0;
+#else
+    if (!q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_PF_W8I8_KGRP");
+    if (v == nullptr || v[0] == '\0') return 0;
+    if (v[0] == '1' && v[1] == '\0') return 32;
+    if ((v[0] == '2' && v[1] == '\0') ||
+        (v[0] == '1' && v[1] == '2' && v[2] == '8' && v[3] == '\0')) return 128;
+    return 0;
+#endif
+}
+
 inline bool qwen4_pf_w8i8_kgrp_enabled() {
+    return qwen4_pf_w8i8_kgrp_size() > 0;
+}
+
+/// Opt-in (STRATA_QWEN4_PF_GDN_BF16OUT=1, default 0): emit BF16 qkv/z from INT8 TC GDN input
+/// projections (and online LoRA B add when active) and FP16 recurrence output y into gdn_out_norm,
+/// halving GDN DRAM traffic while keeping all 3 recurrent state-path products (K.S, T.Y, S+) in FP32.
+inline bool qwen4_pf_gdn_bf16out_enabled() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
     return false;
 #else
-    const char* v = std::getenv("STRATA_QWEN4_PF_W8I8_KGRP");
+    const char* v = std::getenv("STRATA_QWEN4_PF_GDN_BF16OUT");
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
 
 /// Opt-in (STRATA_QWEN4_PF_HC_IMMA=1, default 0): route Qwen4 hyper-connection down+SiLU and
-/// up+mix projections directly through Q8_0 (AoS or SOA128, 0 extra VRAM) / BF16 -> INT8
-/// IMMA.16832, unblock STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1, and extend
-/// L2-strip-mined HC fusion to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.
+/// up+mix projections directly through Q8_0 (AoS or warp-coalesced uint4 SOA128, 0 extra VRAM) /
+/// BF16 -> INT8 IMMA.16832, unblock STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1,
+/// and extend L2-strip-mined HC fusion to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.
 inline bool qwen4_pf_hc_imma_enabled() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
     return false;
@@ -942,15 +977,104 @@ inline bool qwen4_pf_hc_imma_enabled() {
 #endif
 }
 
-/// Opt-in (STRATA_QWEN4_PF_SHEXP_IMMA=1, default 0): allow native Q8_0 shared-expert projections
-/// (MIN_MIB=1 override, RMSNorm'd 512x2048 gate/up and 2048x512 down) onto INT8 IMMA.16832 with
-/// fused gate+up (1024x2048) and fused y_i32_to_f32 scale epilogue (eliminating separate epilogue
-/// DRAM pass).
+/// Opt-in (STRATA_QWEN4_PF_SHEXP_IMMA=1, default 0): unpack native Q8_0 shared-expert projections
+/// directly at native K_GRP=32 granularity (0 weight re-quantization loss, MIN_MIB=1 override for
+/// RMSNorm'd 512x2048 gate/up and W8_SAFE=0 2048x512 down) onto INT8 IMMA.16832 with fused gate+up
+/// (1024x2048) and fused FP32 scale accumulation.
 inline bool qwen4_pf_shexp_imma_enabled() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
     return false;
 #else
     const char* v = std::getenv("STRATA_QWEN4_PF_SHEXP_IMMA");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_PLE_BATCH_GATHER=1, default 0): collapse Stage-0 per-token PLE meta
+/// postops + history advance + snapshot loops (8 nodes/token: 96 nodes at T=12, 128 at T=16)
+/// into a single CUDA-graph-capturable kernel covering all T=1..16 tokens at 0-ULP parity,
+/// compatible with both the 4 GiB hot VRAM BF16/Q8_0 PLE cache and host-UVA/mapped fallback.
+inline bool qwen4_ple_batch_gather_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PLE_BATCH_GATHER");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_GROUP_DISTRIBUTED_MTP=1, default 0): group-coherent 2-pool distributed MTP
+/// across {last_dev (even groups), first_dev (odd groups)} under --batch-mtp-mode shared when
+/// n_devices >= 2 and peer post-load VRAM headroom >= 1,200 MiB (graceful fallback to last_dev-only
+/// otherwise), paired with single-copy per-group group_mtp_R[gi] staging (async X570 pinned
+/// host-bounce for cross-device groups) and packed WideLaunchBundle H2D + single leader event
+/// (0-ULP exact, KL = 0.0).
+inline bool qwen4_group_distributed_mtp_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_GROUP_DISTRIBUTED_MTP");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_SHARED_KV_BATCH_PREP=1, default 0): batch per-window SharedKvPool page-table
+/// prepare_write under one arena lock, zero fresh pages and scatter page-table updates via a single
+/// fused CUDA kernel (`shared_kv_zero_pages_kernel`), skip redundant empty `upload_ingraph_zero_desc`,
+/// and fast-guard `PleVramCache::maybe_install_promoted` before `cudaStreamIsCapturing` (0-ULP exact).
+inline bool shared_kv_batch_prep_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_SHARED_KV_BATCH_PREP");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_PF_HC_VEC128=1, default 0): decouple 128-bit vectorized HC write+norm+inject
+/// (gr_write_norm_rs_tok_vec128_kernel) from STRATA_PF_GR_FUSED_UPMIX=1 so both half==0 and half==1
+/// use uint4 Dm16/xn16/w_inj transfers and L2 next-stream prefetch even under --prefill-slim-workspace.
+inline bool qwen4_pf_hc_vec128_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PF_HC_VEC128");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_PF_HC_FP8=1|2, default 0): pre-quantize Qwen4 hyper-connection down (K_GRP=64 INT8)
+/// and up (per-row K=256 INT8) weights once per GPU (with >= 768 MiB free VRAM headroom guard and <= 96 MiB
+/// cap), fuse inline K_GRP=64 xn quantization into gr_write_norm_rs (zero-VRAM aliased onto m.xn16, both
+/// FP32 R vec128 and R16), and execute full-rate IMMA.16832 (660.6 TOPS sm_89 / 284.7 TOPS sm_86) fused
+/// down+SiLU and up+mix kernels without per-half hc_bf16_view dequantization.
+/// =1 activates for T >= 256; =2 forces all T >= 1 for odd-tail parity.
+inline int qwen4_pf_hc_fp8_mode() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return 0;
+#else
+    if (!q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_PF_HC_FP8");
+    if (v == nullptr || v[0] == '\0' || v[1] != '\0') return 0;
+    if (v[0] == '1') return 1;
+    if (v[0] == '2') return 2;
+    return 0;
+#endif
+}
+
+inline bool qwen4_pf_hc_fp8_enabled(int64_t T = 256) {
+    const int mode = qwen4_pf_hc_fp8_mode();
+    return mode == 2 || (mode == 1 && T >= 256);
+}
+
+/// Opt-in (STRATA_QWEN4_PLE_POSTOPS_FAST=1, default 0): upgrade Stage-0 batched PLE postops to a
+/// parallel H x n_runs (24-CTA at BG=4) coalesced-history register-resident kernel (0-ULP exact)
+/// and enable BF16 Tensor Core `bf16_gemm_tc_kernel<1>` at n_tok >= 4 (unlocks c=16 T=8 TC path).
+inline bool qwen4_ple_postops_fast_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PLE_POSTOPS_FAST");
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }

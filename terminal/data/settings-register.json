@@ -16992,6 +16992,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GROUP_DISTRIBUTED_MTP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 994,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): group-coherent 2-pool distributed MTP across {last_dev (even groups), first_dev (odd groups)} under --batch-mtp-mode shared when n_devices >= 2 and peer post-load VRAM headroom >= 1200 MiB (graceful fallback to last_dev-only otherwise), paired with single-copy per-group group_mtp_R[gi] staging (async pinned host-bounce across non-P2P GPUs) and packed WideLaunchBundle H2D + single leader event (0-ULP exact).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GROUP_SPREAD_MTP",
    "backends": [
     "cuda-hip"
@@ -60362,7 +60390,7 @@
    "last_date": "2026-12-18",
    "status": "opt-in",
    "owner": "core",
-   "note": "Opt-in exact FP32 HC=4 prefill write-norm/down-silu/upmix 128-bit vectorization and L2-resident strip-mined FP32 fusion kernels (default off).",
+   "note": "Opt-in exact FP32 HC=4 prefill write-norm/upmix 128-bit vectorization and L2-resident strip-mined fusion (exact cuBLAS down+SiLU + fused upmix, 0 T<256 BF16 drift, skips redundant hc_bf16_view dequants; default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -79420,6 +79448,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PF_GDN_BF16OUT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 962,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): emits BF16 qkv/z from INT8 TC GDN input projections (and BF16-out online LoRA B add when active) and FP16 recurrence output y into gdn_out_norm, cutting GDN intermediate DRAM traffic while keeping all three recurrent state-path products (K.S, T.Y, S+) in FP32.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PF_GDN_FUSE",
    "backends": [
     "cuda-hip"
@@ -79455,6 +79511,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PF_HC_FP8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 1007,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "number",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): pre-quantizes Qwen4 hyper-connection down (K_GRP=64 INT8) and up (per-row K=256 INT8) weights once per GPU with a 768 MiB free-VRAM floor and 96 MiB cache cap, fuses inline K_GRP=64 xn quantization into vec128 gr_write_norm_rs (zero extra activation VRAM), and executes full-rate IMMA.16832 down+SiLU and up+mix kernels (=1 for T>=256; =2 for all T>=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PF_HC_IMMA",
    "backends": [
     "cuda"
@@ -79478,7 +79562,69 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): routes Qwen4 hyper-connection down+SiLU and up+mix projections directly through Q8_0 (AoS or SOA128, 0 extra VRAM) or BF16 -> INT8 IMMA.16832 (0 spills), unblocks STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1, and extends L2-strip-mined fused HC transitions to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): routes Qwen4 hyper-connection down+SiLU and up+mix projections directly through Q8_0 (AoS or warp-coalesced uint4 SOA128, 0 extra VRAM) or BF16 -> INT8 IMMA.16832 (0 spills), unblocks STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1, and extends L2-strip-mined fused HC transitions to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_PF_HC_VEC128",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 991,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA, default=0): decouples 128-bit vectorized hyper-connection write+norm+inject (gr_write_norm_rs_tok_vec128_kernel) from STRATA_PF_GR_FUSED_UPMIX=1 so both attention and FFN halves run vectorized even under --prefill-slim-workspace.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_PF_IQ_INT8_2CTA",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 7371,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 3427,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): =1 enables unified sm_80+ NT=256 (8 warps, 2 CTAs/SM, 38.9..48.1 KiB SMEM, <=128 regs, STACK=0 LOCAL=0 on sm_86/sm_89) TR=128 WR=128 planar Q8_64 INT8 Tensor Core (IMMA.16832.S8.S8 for IQ3_XXS/IQ3_S/IQ2_XXS; IMMA.16816.S8.S8 for IQ2_XS/IQ2_S/IQ1_M) MoE prefill kernel (native_iq_int8_2cta_kernel) with pre-scaled weight sub-block scales and fused bank-conflict-free ep_h[128][68] SwiGLU->Q8_64 GU epilogue (T >= 64, or T >= 128/161 when STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1|2); =2 forces all T >= 1 for odd-tail parity.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80127,7 +80273,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): admits native Q8_0 shared-expert projections (MIN_MIB=1 override for 512x2048 gate/up and 2048x512 down) onto INT8 IMMA.16832 with fused gate+up (1024x2048 Gemm::native_i8_cat2 + swiglu_pair_interleaved) and fused y_i32_to_f32 scale epilogue.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): unpacks native Q8_0 shared-expert projections directly at native K_GRP=32 granularity (0 weight re-quantization loss, MIN_MIB=1 override for 512x2048 gate/up and W8_SAFE=0 2048x512 down) onto INT8 IMMA.16832 with fused gate+up (1024x2048 Gemm::native_i8_cat2 + swiglu_pair_interleaved) and fused FP32 scale accumulation (0 spills on sm_86 and sm_89).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80322,7 +80468,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/q4_opt.hpp",
-     "line": 927,
+     "line": 942,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -80338,7 +80484,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): enables per-K_GRP=256 head-grouped INT8 IMMA.16832 (f16_per_kgrp256_quantize_i8_kernel + i8_gemm_kgrp256_fused_scale_epilogue_kernel, 0 spills) for un-normalized K>=N dense output projections (ssm_out, attn_output), isolating each QSA head (hd=256) and pair of GDN heads (2*128=256) while keeping STRATA_QWEN4_W8_SAFE N>K protection intact when off.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): enables per-K_GRP fine-grained INT8 IMMA.16832 (0 spills on sm_86 and sm_89) for un-normalized K>=N dense output projections (ssm_out, attn_output) while keeping STRATA_QWEN4_W8_SAFE N>K protection intact when off. =1 uses K_GRP=32 (native Q8_0 32-element granularity); =2 or =128 uses K_GRP=128 (exact 1 GDN head S=128 / half QSA head, 4x fewer rescales than K_GRP=32).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80392,6 +80538,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PLE_BATCH_GATHER",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 966,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): collapse Stage-0 per-token PLE meta postops + history advance + snapshot loops (8 nodes/token: 96 nodes at T=12, 128 at T=16) into a single CUDA-graph-capturable kernel covering T=1..16 at 0-ULP parity, compatible with both the hot VRAM BF16/Q8_0 PLE cache and host-UVA/mapped fallback.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PLE_COMPACT_Q8",
    "backends": [
     "cuda-hip"
@@ -80423,6 +80597,39 @@
    "status": "opt-in",
    "owner": "",
    "note": "Upload raw Q8_0 PLE rows (8.5 MiB/chunk vs 32 MiB/chunk FP32, 3.76x smaller H2D) and dequantize bitwise-identically on device (KL=0.0), unlocking m.ple_copy side-stream overlap behind Layer 0 on Q8_0 PLE tables. Off (0) by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_PLE_POSTOPS_FAST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 1004,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Parallel H x n_runs coalesced-history Stage-0 PLE postops kernel (0-ULP exact) and BF16 Tensor Core bf16_gemm_tc_kernel<1> at n_tok >= 4 (default 0).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80635,7 +80842,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "engine",
-   "note": "Opt-in (STRATA_Q4_OPT, default=0): sm_80+ Q4-IMMA-v4 prompt attention (32-cell chunks, 3-op SWAR Q4_0->INT8 unpack, 0-way LDS.32/ldmatrix.x4, transposed split2 Q*K^T + Free-Half signed s16 P*V via IMMA.16832.S8.S8, ungated/gated/fwht256 epilogues, 24 KiB SMEM, 0 spills on sm_86 and sm_89)."
+   "note": "Opt-in (STRATA_Q4_OPT, default=0): sm_80+ Q4-IMMA-v4 prompt attention (32-cell chunks, 3-op SWAR Q4_0->INT8 unpack, 0-way LDS.32/ldmatrix.x4, transposed 24-bit split3 Q*K^T + Free-Half 24-bit split3 P*V via IMMA.16832, FP32-exact <1e-6 rel_rms, ungated/gated/fwht256 epilogues, 24 KiB SMEM, 0 spills on sm_86 and sm_89)."
   },
   {
    "name": "STRATA_QWEN4_QSA_TPSCORE_FP16_TC",
@@ -91407,6 +91614,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SHARED_KV_BATCH_PREP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 992,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Batch per-window SharedKvPool page-table prepare under one arena lock with fused shared_kv_zero_pages_kernel, skip redundant empty upload_ingraph_zero_desc, and fast-guard PleVramCache::maybe_install_promoted (default 0, 0-ULP exact).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SHARED_KV_CELLS",
    "backends": [
     "cuda-hip"
@@ -94801,6 +95041,34 @@
    "status": "opt-in",
    "owner": "sycl/program",
    "note": "[auto] documented for users (docs/INTEL_ARC.md:137)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPLIT_HEAD_ZERO_DRAM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 859,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "Opt-in (Qwen4 CUDA, default 0): fuses per-block Top-64 epilogue directly into the BM=64 cp.async Q6_K/Q5_K split LM head (y=nullptr, zero full-vocab FP32 logits DRAM R+W, 0-ULP bit-exact vs BM64 FP32 logits + sample_dist_split_part_slots) on dedicated penalty-free / bias-free / top_k <= 64 / no-logprobs CUDA graphs.",
    "retire_after": "",
    "retired_in": ""
   },

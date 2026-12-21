@@ -1889,11 +1889,17 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     int caller_dev = 0;
     const void* validated_anchor = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#ifdef STRATA_Q4_OPT
+    if (cudaGetDevice(&caller_dev) != cudaSuccess) { (void) cudaGetLastError(); caller_dev = 0; }
+    expected_dev = infer_state_device(st, caller_dev, validated_anchor);
+    ScopedCudaDevice stage_dev_guard(expected_dev, stage_or_ring_enabled);
+#else
     if (stage_or_ring_enabled) {
         if (cudaGetDevice(&caller_dev) != cudaSuccess) { (void) cudaGetLastError(); caller_dev = 0; }
         expected_dev = infer_state_device(st, caller_dev, validated_anchor);
     }
     ScopedCudaDevice stage_dev_guard(stage_or_ring_enabled ? expected_dev : -1, true);
+#endif
 #endif
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag.fetch_add(1, std::memory_order_relaxed) : 0;
@@ -2732,9 +2738,20 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         }
         return h2d_batch.finish(error);
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    int restore_caller_dev = 0;
+    if (cudaGetDevice(&restore_caller_dev) != cudaSuccess) { (void) cudaGetLastError(); restore_caller_dev = 0; }
+    const void* restore_anchor = nullptr;
+    const int restore_expected_dev = infer_state_device(st, restore_caller_dev, restore_anchor);
+    ScopedCudaDevice restore_dev_guard(restore_expected_dev, false);
+#endif
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (slot != nullptr && (slot->dev != restore_expected_dev || !vram_kv_locate(*slot, image.dev_tag, sizes, off))) { slot = nullptr; conversation_park_join(); }
+#else
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
+#endif
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
@@ -2893,8 +2910,19 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return h2d_batch.finish(error);
     }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    int prefix_caller_dev = 0;
+    if (cudaGetDevice(&prefix_caller_dev) != cudaSuccess) { (void) cudaGetLastError(); prefix_caller_dev = 0; }
+    const void* prefix_anchor = nullptr;
+    const int prefix_expected_dev = infer_state_device(st, prefix_caller_dev, prefix_anchor);
+    ScopedCudaDevice prefix_dev_guard(prefix_expected_dev, false);
+#endif
     std::array<size_t,5> off{};
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (slot != nullptr && (slot->dev != prefix_expected_dev || !vram_kv_locate(*slot, image.dev_tag, sizes, off))) { slot = nullptr; conversation_park_join(); }
+#else
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
+#endif
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;

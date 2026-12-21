@@ -212,6 +212,8 @@ macro(strata_cuda_prompt_tests)
         set_tests_properties(prefill_fused_iq_down PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
         add_test(NAME prefill_fused_iq_i8tc COMMAND prefill_fused_iq_test --iq3-i8tc --no-timing)
         set_tests_properties(prefill_fused_iq_i8tc PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+        add_test(NAME prefill_fused_iq_int8_2cta COMMAND prefill_fused_iq_test --iq-int8-2cta --no-timing)
+        set_tests_properties(prefill_fused_iq_int8_2cta PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
         add_executable(q4_decode_moe_fused_test tests/cuda/q4_decode_moe_fused_test.cpp)
         target_link_libraries(q4_decode_moe_fused_test PRIVATE strata_prefill ${_strata_pf_tests_lib} $<TARGET_NAME_IF_EXISTS:strata_quant> ggml-base ${_strata_gpu_runtime_target})
         add_test(NAME q4_decode_moe_fused_test COMMAND q4_decode_moe_fused_test)
@@ -362,7 +364,7 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT S
     endforeach()
     add_test(NAME cuda_spill_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cuda_spills.py
              --strict-per-template sm_89 --allow-no-sass --require-all-archives
-             --require-zero-spills-for "native_iq3_i8tc_tr128_kernel|gdn_tc_scan_8c"
+             --require-zero-spills-for "native_iq3_i8tc_tr128_kernel|native_iq_int8_2cta_kernel|gdn_tc_scan_8c"
              --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX} ${_strata_spill_libs})
     set_tests_properties(cuda_spill_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     if(NOT WIN32)   # its stand-in demanglers are sh scripts

@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (997)
+## Switches you can turn on (1002)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -179,6 +179,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GRAPH_S_TIERS` | number | NVIDIA and AMD | - |
 | `STRATA_GREEN_PREFILL_MIN_TOKENS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_GREEN_PREFILL_SMS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
+| `STRATA_GROUP_DISTRIBUTED_MTP` | on / off | NVIDIA | - |
 | `STRATA_GROUP_SPREAD_MTP` | text | NVIDIA and AMD | - |
 | `STRATA_GR_DOWN_LOWREG` | on / off | NVIDIA and AMD | - |
 | `STRATA_GR_DOWN_NOSPILL` | on / off | NVIDIA and AMD | - |
@@ -820,7 +821,11 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_DOUBLE_BUF` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_F16A_FAST` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QWEN4_PF_F16A_OPT` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
+| `STRATA_QWEN4_PF_GDN_BF16OUT` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_GDN_FUSE` | on / off | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
+| `STRATA_QWEN4_PF_HC_FP8` | number | NVIDIA | - |
+| `STRATA_QWEN4_PF_HC_VEC128` | on / off | NVIDIA | - |
+| `STRATA_QWEN4_PF_IQ_INT8_2CTA` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_LM_HC_UPMIX` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QWEN4_PF_MICRO_CHUNK` | number | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE` | number | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
@@ -840,8 +845,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_W8I8` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QWEN4_PF_W8I8_AUTOTUNE` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_QWEN4_PF_W8I8_G3` | on / off | NVIDIA and AMD | - |
+| `STRATA_QWEN4_PF_W8I8_KGRP` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_W8I8_T256` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QWEN4_PLE_COMPACT_Q8` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
+| `STRATA_QWEN4_PLE_POSTOPS_FAST` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PMTP_LAUNCH_FIRST` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PP4_GROUP_BALANCE` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QWEN4_QSA_IDX_I8` | on / off | NVIDIA | - |
@@ -917,6 +924,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SELECT_XMX` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SH9_IQ3S` | text | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_SH9_VEC128` | number | NVIDIA and AMD | - |
+| `STRATA_SHARED_KV_BATCH_PREP` | on / off | NVIDIA | - |
 | `STRATA_SHARED_KV_CELLS` | number | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_SHARED_KV_POOL` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_SHARED_KV_PREFIX_EPOCH` | on / off | NVIDIA | - |

@@ -670,11 +670,21 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
 }
 
 #ifdef STRATA_Q4_OPT
+__device__ __forceinline__ float4 gtc_load_qkv4_bf16(const uint16_t* p) {
+    const uint2 v = *reinterpret_cast<const uint2*>(p);
+    auto u16_to_f32 = [](uint32_t u16) -> float {
+        return __uint_as_float(u16 << 16);
+    };
+    return make_float4(u16_to_f32(v.x & 0xFFFFu), u16_to_f32(v.x >> 16),
+                       u16_to_f32(v.y & 0xFFFFu), u16_to_f32(v.y >> 16));
+}
 // STRATA_QWEN4_PF_GDN_FUSE=1 (opt-in, default 0):
 // Fused conv4 + SiLU + L2 norm for Q and K directly into gdn_tc_prep_kernel's SMEM + kq images:
 // - Eliminates all Q/K writes to hbuf in gdn_conv_w and all Q/K reads from hbuf in gdn_tc_prep (-32 KB/tok DRAM)
 // - Exact same lane layout (4 channels/lane) and warp_sum/fmaf/rsqrtf reduction order as gdn_conv_w_kernel (0-ULP)
 // - Computes FP16 hi/lo split once per float4 and writes both SMEM im and global kq (halves split work)
+// - Templated on <NP_PREP, QKV_BF16>: skips unused ql/pl (NP=2) and kl/tl (NP=1) writes; reads BF16 qkv when QKV_BF16=true.
+template <int NP_PREP = 3, bool QKV_BF16 = false>
 __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __restrict__ hist,
                                                                const float* __restrict__ qkv,
                                                                const float* __restrict__ conv_w,
@@ -693,10 +703,6 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
     const int qh = blockIdx.y, ch = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t tb = t0 + (int64_t) ch * GCH;
     const int n = (int) min((int64_t) GCH, T - tb);
-    const int j = warp % VPK, vh = qh + j * HK, i = lane;
-    const bool pv = warp < 2 * VPK && i < n;
-    const float b = pv ? beta[(tb + i) * HV + vh] : 0.0f;
-    float gam = pv ? gate[(tb + i) * HV + vh] : 0.0f;
     {
         // 8 warps = 2 heads (warps 0..3: q = head qh; warps 4..7: k = head HK + qh) x 4 slices of 8 tokens each = 32 tokens (GCH)
         const int is_k = warp >> 2;
@@ -709,14 +715,15 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
         uint16_t* im_lo_base = im + (im_plane + 1) * GCH * GTC_KP;
         uint16_t* gl_hi_base = img + im_plane * GCH * S;
         uint16_t* gl_lo_base = img + (im_plane + 1) * GCH * S;
+        const bool write_gl_lo = (NP_PREP == 3) || (NP_PREP == 2 && is_k != 0);
         if (lt0 >= n) {
 #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
                 const int lt = lt0 + dt;
                 *reinterpret_cast<uint2*>(im_hi_base + lt * GTC_KP + r) = make_uint2(0u, 0u);
-                *reinterpret_cast<uint2*>(im_lo_base + lt * GTC_KP + r) = make_uint2(0u, 0u);
+                if constexpr (NP_PREP >= 2) *reinterpret_cast<uint2*>(im_lo_base + lt * GTC_KP + r) = make_uint2(0u, 0u);
                 *reinterpret_cast<uint2*>(gl_hi_base + lt * S + r) = make_uint2(0u, 0u);
-                *reinterpret_cast<uint2*>(gl_lo_base + lt * S + r) = make_uint2(0u, 0u);
+                if (write_gl_lo) *reinterpret_cast<uint2*>(gl_lo_base + lt * S + r) = make_uint2(0u, 0u);
             }
         } else {
             float wr[4][4];
@@ -725,8 +732,12 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
                 const float4 w4 = *reinterpret_cast<const float4*>(conv_w + (c0 + ii) * 4);
                 wr[ii][0] = w4.x; wr[ii][1] = w4.y; wr[ii][2] = w4.z; wr[ii][3] = w4.w;
             }
+            const uint16_t* qkv_bf = reinterpret_cast<const uint16_t*>(qkv);
             auto load_in = [&](int64_t gt) -> float4 {
-                if (gt >= 0) return *reinterpret_cast<const float4*>(qkv + gt * C + c0);
+                if (gt >= 0) {
+                    if constexpr (QKV_BF16) return gtc_load_qkv4_bf16(qkv_bf + gt * C + c0);
+                    else return *reinterpret_cast<const float4*>(qkv + gt * C + c0);
+                }
                 return make_float4(hist[(c0 + 0) * 3 + (int) (gt + 3)], hist[(c0 + 1) * 3 + (int) (gt + 3)],
                                    hist[(c0 + 2) * 3 + (int) (gt + 3)], hist[(c0 + 3) * 3 + (int) (gt + 3)]);
             };
@@ -738,7 +749,8 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
                 const int lt = lt0 + dt;
                 uint2 hi2 = make_uint2(0u, 0u), lo2 = make_uint2(0u, 0u);
                 if (lt < n) {
-                    const float4 x = *reinterpret_cast<const float4*>(qkv + (tb + lt) * C + c0);
+                    const float4 x = QKV_BF16 ? gtc_load_qkv4_bf16(qkv_bf + (tb + lt) * C + c0)
+                                              : *reinterpret_cast<const float4*>(qkv + (tb + lt) * C + c0);
                     const float xv[4] = {x.x, x.y, x.z, x.w};
                     const float a0[4] = {p0.x, p0.y, p0.z, p0.w};
                     const float a1[4] = {p1.x, p1.y, p1.z, p1.w};
@@ -755,17 +767,24 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
                     for (int m = 16; m > 0; m >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, m);
                     const float rn = rsqrtf(sq + l2eps);
                     const float s256 = 256.0f;
-                    uint32_t h0, l0, h1, l1;
-                    gtc_split_f16x2((o[0] * rn) * s256, (o[1] * rn) * s256, h0, l0);
-                    gtc_split_f16x2((o[2] * rn) * s256, (o[3] * rn) * s256, h1, l1);
-                    hi2 = make_uint2(h0, h1);
-                    lo2 = make_uint2(l0, l1);
+                    if constexpr (NP_PREP == 1) {
+                        const __half2 h0 = __floats2half2_rn((o[0] * rn) * s256, (o[1] * rn) * s256);
+                        const __half2 h1 = __floats2half2_rn((o[2] * rn) * s256, (o[3] * rn) * s256);
+                        hi2 = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                                         *reinterpret_cast<const uint32_t*>(&h1));
+                    } else {
+                        uint32_t h0, l0, h1, l1;
+                        gtc_split_f16x2((o[0] * rn) * s256, (o[1] * rn) * s256, h0, l0);
+                        gtc_split_f16x2((o[2] * rn) * s256, (o[3] * rn) * s256, h1, l1);
+                        hi2 = make_uint2(h0, h1);
+                        lo2 = make_uint2(l0, l1);
+                    }
                     p0 = p1; p1 = p2; p2 = x;
                 }
                 *reinterpret_cast<uint2*>(im_hi_base + lt * GTC_KP + r) = hi2;
-                *reinterpret_cast<uint2*>(im_lo_base + lt * GTC_KP + r) = lo2;
+                if constexpr (NP_PREP >= 2) *reinterpret_cast<uint2*>(im_lo_base + lt * GTC_KP + r) = lo2;
                 *reinterpret_cast<uint2*>(gl_hi_base + lt * S + r) = hi2;
-                *reinterpret_cast<uint2*>(gl_lo_base + lt * S + r) = lo2;
+                if (write_gl_lo) *reinterpret_cast<uint2*>(gl_lo_base + lt * S + r) = lo2;
             }
         }
     }
@@ -777,13 +796,19 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
         float c[2][4] = {};
 #pragma unroll
         for (int kk = 0; kk < S / 16; ++kk) {
-            uint32_t ah[4], al[4], bh[4], bl[4];
+            uint32_t ah[4], bh[4];
             gtc_ldsm_x4(ah, ah_ + 16 * kk);
-            gtc_ldsm_x4(al, ah_ + GCH * GTC_KP + 16 * kk);
             gtc_ldsm_x4(bh, bh_ + 16 * kk);
-            gtc_ldsm_x4(bl, bh_ + GCH * GTC_KP + 16 * kk);
-            gtc_mma3_f16(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            gtc_mma3_f16(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            if constexpr (NP_PREP == 1) {
+                gtc_mma_f16(c[0], ah, bh[0], bh[1]);
+                gtc_mma_f16(c[1], ah, bh[2], bh[3]);
+            } else {
+                uint32_t al[4], bl[4];
+                gtc_ldsm_x4(al, ah_ + GCH * GTC_KP + 16 * kk);
+                gtc_ldsm_x4(bl, bh_ + GCH * GTC_KP + 16 * kk);
+                gtc_mma3_f16(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+                gtc_mma3_f16(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            }
         }
         float* g = pr ? sqk : skk;
         const int gid = lane >> 2, tig = lane & 3;
@@ -797,6 +822,9 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
     }
     __syncthreads();
     if (warp >= 2 * VPK) return;
+    const int j = warp % VPK, vh = qh + j * HK, i = lane;
+    const float b = i < n ? beta[(tb + i) * HV + vh] : 0.0f;
+    float gam = i < n ? gate[(tb + i) * HV + vh] : 0.0f;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const float u = __shfl_up_sync(0xffffffffu, gam, o);
@@ -811,7 +839,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
             const float p = (i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f) * 256.0f;
             const __half hi = __float2half_rn(p);
             Ph[t * GCH + i] = __half_as_ushort(hi);
-            Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
+            if constexpr (NP_PREP == 3) Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
         }
         const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
         sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
@@ -845,7 +873,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
         const float x = tv[t] * sT;
         const __half hi = __float2half_rn(x);
         Th[t * GCH + i] = __half_as_ushort(hi);
-        Tl[t * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+        if constexpr (NP_PREP >= 2) Tl[t * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
     }
     if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
 }
@@ -854,8 +882,10 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_kernel(const float* __re
 //   - Vectorizes kq global writes (STG.64 -> STG.128 via LDS.128 from SMEM im).
 //   - Stages 8-row hi/lo tiles of P and T in the unused gsm gap (between sa and skk, 0 extra SMEM)
 //     to replace 128 scalar STG.U16 writes with 16 coalesced LDS.128 + STG.128 writes.
-//   - Preserves bit-exact FP32/FP16 arithmetic against gdn_tc_prep_conv_kernel (0-ULP, STK == 0).
-__global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const float* __restrict__ hist,
+//   - Templated on <NP_PREP, QKV_BF16>: NP_PREP=2 skips unused ql/pl global writes; NP_PREP=1 skips all lo writes + 1-pass Gram.
+//   - Preserves bit-exact FP32/FP16 arithmetic against gdn_tc_prep_conv_kernel<NP_PREP, QKV_BF16> (0-ULP, STK == 0).
+template <int NP_PREP = 3, bool QKV_BF16 = false>
+__global__ void __launch_bounds__(256, 2) gdn_tc_prep_conv_vec128_kernel(const float* __restrict__ hist,
                                                                       const float* __restrict__ qkv,
                                                                       const float* __restrict__ conv_w,
                                                                       const float* __restrict__ gate,
@@ -877,13 +907,9 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
                   "gdn_tc_prep_conv_vec128_kernel: staging buffer must fit before skk");
 
     const int qh = blockIdx.y, ch = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int64_t tb = t0 + (int64_t) ch * GCH;
-    const int n = (int) min((int64_t) GCH, T - tb);
-    const int j = warp % VPK, vh = qh + j * HK, i = lane;
-    const bool pv = warp < 2 * VPK && i < n;
-    const float b = pv ? beta[(tb + i) * HV + vh] : 0.0f;
-    float gam = pv ? gate[(tb + i) * HV + vh] : 0.0f;
     {
+        const int64_t tb = t0 + (int64_t) ch * GCH;
+        const int n = (int) min((int64_t) GCH, T - tb);
         const int is_k = warp >> 2;
         const int lt0 = (warp & 3) * 8;
         const int r = lane * 4;
@@ -894,6 +920,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
         uint16_t* im_lo_base = im + (im_plane + 1) * GCH * GTC_KP;
         uint16_t* gl_hi_base = img + im_plane * GCH * S;
         uint16_t* gl_lo_base = img + (im_plane + 1) * GCH * S;
+        const bool write_gl_lo = (NP_PREP == 3) || (NP_PREP == 2 && is_k != 0);
         if (lt0 >= n) {
             const int r_pair = lane >> 4;
             const int q16 = lane & 15;
@@ -902,9 +929,9 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
             for (int dt2 = 0; dt2 < 8; dt2 += 2) {
                 const int lt = lt0 + dt2 + r_pair;
                 reinterpret_cast<uint4*>(im_hi_base + lt * GTC_KP)[q16] = z4;
-                reinterpret_cast<uint4*>(im_lo_base + lt * GTC_KP)[q16] = z4;
+                if constexpr (NP_PREP >= 2) reinterpret_cast<uint4*>(im_lo_base + lt * GTC_KP)[q16] = z4;
                 reinterpret_cast<uint4*>(gl_hi_base + lt * S)[q16] = z4;
-                reinterpret_cast<uint4*>(gl_lo_base + lt * S)[q16] = z4;
+                if (write_gl_lo) reinterpret_cast<uint4*>(gl_lo_base + lt * S)[q16] = z4;
             }
         } else {
             float wr[4][4];
@@ -913,8 +940,12 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
                 const float4 w4 = *reinterpret_cast<const float4*>(conv_w + (c0 + ii) * 4);
                 wr[ii][0] = w4.x; wr[ii][1] = w4.y; wr[ii][2] = w4.z; wr[ii][3] = w4.w;
             }
+            const uint16_t* qkv_bf = reinterpret_cast<const uint16_t*>(qkv);
             auto load_in = [&](int64_t gt) -> float4 {
-                if (gt >= 0) return *reinterpret_cast<const float4*>(qkv + gt * C + c0);
+                if (gt >= 0) {
+                    if constexpr (QKV_BF16) return gtc_load_qkv4_bf16(qkv_bf + gt * C + c0);
+                    else return *reinterpret_cast<const float4*>(qkv + gt * C + c0);
+                }
                 return make_float4(hist[(c0 + 0) * 3 + (int) (gt + 3)], hist[(c0 + 1) * 3 + (int) (gt + 3)],
                                    hist[(c0 + 2) * 3 + (int) (gt + 3)], hist[(c0 + 3) * 3 + (int) (gt + 3)]);
             };
@@ -926,7 +957,8 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
                 const int lt = lt0 + dt;
                 uint2 hi2 = make_uint2(0u, 0u), lo2 = make_uint2(0u, 0u);
                 if (lt < n) {
-                    const float4 x = *reinterpret_cast<const float4*>(qkv + (tb + lt) * C + c0);
+                    const float4 x = QKV_BF16 ? gtc_load_qkv4_bf16(qkv_bf + (tb + lt) * C + c0)
+                                              : *reinterpret_cast<const float4*>(qkv + (tb + lt) * C + c0);
                     const float xv[4] = {x.x, x.y, x.z, x.w};
                     const float a0[4] = {p0.x, p0.y, p0.z, p0.w};
                     const float a1[4] = {p1.x, p1.y, p1.z, p1.w};
@@ -943,15 +975,22 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
                     for (int m = 16; m > 0; m >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, m);
                     const float rn = rsqrtf(sq + l2eps);
                     const float s256 = 256.0f;
-                    uint32_t h0, l0, h1, l1;
-                    gtc_split_f16x2((o[0] * rn) * s256, (o[1] * rn) * s256, h0, l0);
-                    gtc_split_f16x2((o[2] * rn) * s256, (o[3] * rn) * s256, h1, l1);
-                    hi2 = make_uint2(h0, h1);
-                    lo2 = make_uint2(l0, l1);
+                    if constexpr (NP_PREP == 1) {
+                        const __half2 h0 = __floats2half2_rn((o[0] * rn) * s256, (o[1] * rn) * s256);
+                        const __half2 h1 = __floats2half2_rn((o[2] * rn) * s256, (o[3] * rn) * s256);
+                        hi2 = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                                         *reinterpret_cast<const uint32_t*>(&h1));
+                    } else {
+                        uint32_t h0, l0, h1, l1;
+                        gtc_split_f16x2((o[0] * rn) * s256, (o[1] * rn) * s256, h0, l0);
+                        gtc_split_f16x2((o[2] * rn) * s256, (o[3] * rn) * s256, h1, l1);
+                        hi2 = make_uint2(h0, h1);
+                        lo2 = make_uint2(l0, l1);
+                    }
                     p0 = p1; p1 = p2; p2 = x;
                 }
                 *reinterpret_cast<uint2*>(im_hi_base + lt * GTC_KP + r) = hi2;
-                *reinterpret_cast<uint2*>(im_lo_base + lt * GTC_KP + r) = lo2;
+                if constexpr (NP_PREP >= 2) *reinterpret_cast<uint2*>(im_lo_base + lt * GTC_KP + r) = lo2;
             }
             __syncwarp();
             // Flush 8 rows of hi/lo to global kq using 16-byte LDS.128 -> STG.128.
@@ -961,9 +1000,11 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
             for (int dt2 = 0; dt2 < 8; dt2 += 2) {
                 const int lt = lt0 + dt2 + r_pair;
                 const uint4 hv = reinterpret_cast<const uint4*>(im_hi_base + lt * GTC_KP)[q16];
-                const uint4 lv = reinterpret_cast<const uint4*>(im_lo_base + lt * GTC_KP)[q16];
                 reinterpret_cast<uint4*>(gl_hi_base + lt * S)[q16] = hv;
-                reinterpret_cast<uint4*>(gl_lo_base + lt * S)[q16] = lv;
+                if (write_gl_lo) {
+                    const uint4 lv = reinterpret_cast<const uint4*>(im_lo_base + lt * GTC_KP)[q16];
+                    reinterpret_cast<uint4*>(gl_lo_base + lt * S)[q16] = lv;
+                }
             }
         }
     }
@@ -975,13 +1016,19 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
         float c[2][4] = {};
 #pragma unroll
         for (int kk = 0; kk < S / 16; ++kk) {
-            uint32_t ah[4], al[4], bh[4], bl[4];
+            uint32_t ah[4], bh[4];
             gtc_ldsm_x4(ah, ah_ + 16 * kk);
-            gtc_ldsm_x4(al, ah_ + GCH * GTC_KP + 16 * kk);
             gtc_ldsm_x4(bh, bh_ + 16 * kk);
-            gtc_ldsm_x4(bl, bh_ + GCH * GTC_KP + 16 * kk);
-            gtc_mma3_f16(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
-            gtc_mma3_f16(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            if constexpr (NP_PREP == 1) {
+                gtc_mma_f16(c[0], ah, bh[0], bh[1]);
+                gtc_mma_f16(c[1], ah, bh[2], bh[3]);
+            } else {
+                uint32_t al[4], bl[4];
+                gtc_ldsm_x4(al, ah_ + GCH * GTC_KP + 16 * kk);
+                gtc_ldsm_x4(bl, bh_ + GCH * GTC_KP + 16 * kk);
+                gtc_mma3_f16(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+                gtc_mma3_f16(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            }
         }
         float* g = pr ? sqk : skk;
         const int gid = lane >> 2, tig = lane & 3;
@@ -995,6 +1042,11 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
     }
     __syncthreads();
     if (warp >= 2 * VPK) return;
+    const int64_t tb = t0 + (int64_t) ch * GCH;
+    const int n = (int) min((int64_t) GCH, T - tb);
+    const int j = warp % VPK, vh = qh + j * HK, i = lane;
+    const float b = i < n ? beta[(tb + i) * HV + vh] : 0.0f;
+    float gam = i < n ? gate[(tb + i) * HV + vh] : 0.0f;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const float u = __shfl_up_sync(0xffffffffu, gam, o);
@@ -1016,13 +1068,17 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
                 const float p = (i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f) * 256.0f;
                 const __half hi = __float2half_rn(p);
                 w_hi[rr * GCH + i] = __half_as_ushort(hi);
-                w_lo[rr * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
+                if constexpr (NP_PREP == 3) {
+                    w_lo[rr * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
+                }
             }
             __syncwarp();
             const uint4 vh4 = reinterpret_cast<const uint4*>(w_hi + sr * GCH)[sq4];
-            const uint4 vl4 = reinterpret_cast<const uint4*>(w_lo + sr * GCH)[sq4];
             reinterpret_cast<uint4*>(Ph + (tb8 + sr) * GCH)[sq4] = vh4;
-            reinterpret_cast<uint4*>(Pl + (tb8 + sr) * GCH)[sq4] = vl4;
+            if constexpr (NP_PREP == 3) {
+                const uint4 vl4 = reinterpret_cast<const uint4*>(w_lo + sr * GCH)[sq4];
+                reinterpret_cast<uint4*>(Pl + (tb8 + sr) * GCH)[sq4] = vl4;
+            }
             __syncwarp();
         }
         const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
@@ -1060,13 +1116,17 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_conv_vec128_kernel(const floa
             const float x = tv[t] * sT;
             const __half hi = __float2half_rn(x);
             w_hi[rr * GCH + i] = __half_as_ushort(hi);
-            w_lo[rr * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+            if constexpr (NP_PREP >= 2) {
+                w_lo[rr * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+            }
         }
         __syncwarp();
         const uint4 vh4 = reinterpret_cast<const uint4*>(w_hi + sr * GCH)[sq4];
-        const uint4 vl4 = reinterpret_cast<const uint4*>(w_lo + sr * GCH)[sq4];
         reinterpret_cast<uint4*>(Th + (tb8 + sr) * GCH)[sq4] = vh4;
-        reinterpret_cast<uint4*>(Tl + (tb8 + sr) * GCH)[sq4] = vl4;
+        if constexpr (NP_PREP >= 2) {
+            const uint4 vl4 = reinterpret_cast<const uint4*>(w_lo + sr * GCH)[sq4];
+            reinterpret_cast<uint4*>(Tl + (tb8 + sr) * GCH)[sq4] = vl4;
+        }
         __syncwarp();
     }
     if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
@@ -1145,6 +1205,9 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 #endif
             for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
+#ifdef STRATA_Q4_OPT
+                if ((NP == 2 && im == 3) || (NP == 1 && (im == 1 || im == 3))) continue;
+#endif
                 uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
                 gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
             }
@@ -1879,7 +1942,7 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
 //     via 2-lane warp shuffle (zero SMEM, zero barriers, zero extra live registers, STK == 0).
 //   - Vectorizes oc_out chunk stores (STG.64 -> STG.128) via 2-lane warp shuffle (0-ULP bit-exact).
 //   - For NTL == 4, XOR-swizzles sv[GCH][VP] on bit (t >> 3) & 1 so sv reads issue 0-conflict LDS.128.
-template <int NTL = 4, int NP = 3>
+template <int NTL = 4, int NP = 3, bool Y_F16 = false>
 __global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, (NP == 1 && NTL >= 8) ? 2 : 1)
 gdn_tc_scan_8c_vec128_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                              const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
@@ -2105,7 +2168,20 @@ gdn_tc_scan_8c_vec128_kernel(float* __restrict__ state, const float* __restrict_
                                     : make_float4(r0a, r0b, recv_a, recv_b);
             const int tw = 16 * mt + gid + (odd_t ? 8 : 0);
             if (tw < n) {
-                *reinterpret_cast<float4*>(oc_out + (c_t0 + tw) * rs + col_vec_off) = v4;
+                if constexpr (Y_F16) {
+                    const float cx = (v4.x > 65504.0f) ? 65504.0f : ((v4.x < -65504.0f) ? -65504.0f : v4.x);
+                    const float cy = (v4.y > 65504.0f) ? 65504.0f : ((v4.y < -65504.0f) ? -65504.0f : v4.y);
+                    const float cz = (v4.z > 65504.0f) ? 65504.0f : ((v4.z < -65504.0f) ? -65504.0f : v4.z);
+                    const float cw = (v4.w > 65504.0f) ? 65504.0f : ((v4.w < -65504.0f) ? -65504.0f : v4.w);
+                    const __half2 h01 = __floats2half2_rn(cx, cy);
+                    const __half2 h23 = __floats2half2_rn(cz, cw);
+                    uint16_t* const oc16 = reinterpret_cast<uint16_t*>(oc_out);
+                    *reinterpret_cast<uint2*>(oc16 + (c_t0 + tw) * rs + col_vec_off) =
+                        make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                                   *reinterpret_cast<const uint32_t*>(&h23));
+                } else {
+                    *reinterpret_cast<float4*>(oc_out + (c_t0 + tw) * rs + col_vec_off) = v4;
+                }
             }
         }
         __syncthreads();
