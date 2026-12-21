@@ -30440,7 +30440,7 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                     if (strata::core::conversation_snapshot_restore(simg, *bslot_ss[k][(size_t) b], g, dr, nv_errs[k]) ==
                                         strata::core::ConversationRestore::restored && sync_stage_targeted(k, true, nv_errs[k]) &&
-                                        (!mtp_here || slot_mtp[(size_t) b]->idle(nv_errs[k]))) {
+                                        (!mtp_here || sync_mtp_targeted(slot_mtp[(size_t) b].get(), nullptr, nv_errs[k]))) {
 #else
                                     if (strata::core::conversation_snapshot_restore(simg, *bslot_ss[k][(size_t) b], g, dr, nv_errs[k]) ==
                                         strata::core::ConversationRestore::restored && cudaDeviceSynchronize() == cudaSuccess) {
@@ -30458,7 +30458,7 @@ int main(int argc, char** argv) {
                                         checkpoint_restore(*cp_k, *bslot_ss[k][(size_t) b], g, conv_ckpt_pool_env()) &&
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                         sync_stage_targeted(k, true, nv_errs[k]) &&
-                                        (!mtp_here || slot_mtp[(size_t) b]->idle(nv_errs[k]))) {
+                                        (!mtp_here || sync_mtp_targeted(slot_mtp[(size_t) b].get(), nullptr, nv_errs[k]))) {
 #else
                                         cudaDeviceSynchronize() == cudaSuccess) {
 #endif
