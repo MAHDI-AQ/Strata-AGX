@@ -334,6 +334,8 @@ struct SessionV2WriteOptions {
     // Optional per-stage compressed live GDN overrides (stage 0 = root image, stage s = stage_images[s-1]).
     // Non-empty entry replaces stg.live.gdn during serialization with zero KV deep-copy.
     const std::vector<std::vector<uint8_t>>* stage_live_gdn_overrides = nullptr;
+    // Optional steady_clock nanosecond deadline (0 = none); checked inside the 4 MiB write loop.
+    int64_t deadline_steady_ns = 0;
 #endif
 };
 

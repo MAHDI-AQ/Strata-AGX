@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -286,13 +287,19 @@ struct alignas(64) PingPongGdnSlotHeader {
     uint32_t payload_crc32c;      // CRC32C over the contiguous payload [4096 .. 4096 + total_payload_bytes)
     uint32_t header_crc32c;       // CRC32C over header bytes with header_crc32c == 0
     uint32_t reserved;
-    // Delta V3 extended fields (offset 192..207; legacy V2 CRC covers bytes [0..192)):
-    uint64_t prefix64_hash64;     // prefix64 token hash for single-4K-read post-restart recovery
-    uint32_t idx_block;           // QSA indexer block stride
-    uint32_t v3_flags;            // bit 0 = kQsaDeltaFlagIncludesPooled
+    // Delta V3 extended fields (offset 192..255; legacy V2 CRC covers bytes [0..192)):
+    uint64_t prefix64_hash64;           // prefix64 token hash for single-4K-read post-restart recovery
+    uint32_t idx_block;                 // QSA indexer block stride
+    uint32_t v3_flags;                  // bit 0 = kQsaDeltaFlagIncludesPooled
+    uint64_t committed_prefix_hash64;   // hash over ALL committed QSA chunk tokens [0 .. committed_qsa_chunks * 64)
+    uint8_t reserved_v3[40]{};          // explicit zero padding to 256 bytes (deterministic CRC coverage)
 };
 static_assert(offsetof(PingPongGdnSlotHeader, prefix64_hash64) == kPingPongGdnHeaderV2Size,
               "PingPongGdnSlotHeader V2 prefix layout must remain at 192 bytes");
+static_assert(offsetof(PingPongGdnSlotHeader, committed_prefix_hash64) == 208,
+              "PingPongGdnSlotHeader committed_prefix_hash64 offset must remain at 208 bytes");
+static_assert(sizeof(PingPongGdnSlotHeader) == 256,
+              "PingPongGdnSlotHeader must be exactly 256 bytes with no implicit tail padding");
 static_assert(sizeof(PingPongGdnSlotHeader) <= kDeltaV2SlotHeaderBytes,
               "PingPongGdnSlotHeader must fit inside 4 KiB header page");
 
@@ -331,6 +338,7 @@ struct DeltaV2CommitRequest {
     bool use_v3 = false;                 // true -> emit STRQSA03/STRGDN03 with prefix64_hash64 + pooled chunking
     uint32_t qsa_flags = 0;              // kQsaDeltaFlagIncludesPooled when pooled rows are chunked
     uint64_t prefix64_hash64 = 0;
+    uint64_t committed_prefix_hash64 = 0;
     uint32_t idx_block = 0;
     uint32_t v3_flags = 0;
 
@@ -359,6 +367,7 @@ struct DeltaV2CommitRequest {
     // Cancel-on-resume atomics (#9521) checked between every 4 MiB batch & before Ping-Pong commit
     std::atomic<bool>* cancel = nullptr;
     std::atomic<bool>* cancel2 = nullptr;
+    int64_t deadline_steady_ns = 0;  // optional steady_clock nanosecond deadline (0 = none)
     bool durable = true;
 };
 
@@ -389,6 +398,7 @@ struct DeltaV2RestoreResult {
     uint64_t slot_bytes = 0;
     uint64_t bytes_read = 0;
     uint64_t prefix64_hash64 = 0;
+    uint64_t committed_prefix_hash64 = 0;
     uint32_t idx_block = 0;
     uint32_t v3_flags = 0;
     GdnCompressMode gdn_mode = GdnCompressMode::None;
@@ -401,8 +411,40 @@ struct DeltaV2RestoreResult {
     std::string error;
 };
 
-inline bool delta_v2_is_cancelled(const std::atomic<bool>* c1, const std::atomic<bool>* c2) noexcept {
-    return (c1 && c1->load(std::memory_order_acquire)) || (c2 && c2->load(std::memory_order_acquire));
+inline bool delta_v2_is_cancelled(const std::atomic<bool>* c1, const std::atomic<bool>* c2,
+                                  int64_t deadline_steady_ns = 0) noexcept {
+    if ((c1 && c1->load(std::memory_order_acquire)) || (c2 && c2->load(std::memory_order_acquire))) {
+        return true;
+    }
+    if (deadline_steady_ns > 0 &&
+        std::chrono::steady_clock::now().time_since_epoch().count() >= deadline_steady_ns) {
+        return true;
+    }
+    return false;
+}
+
+inline bool delta_v2_validate_slot_geometry(const PingPongGdnSlotHeader& h) noexcept {
+    if (h.slot_bytes < kDeltaV2SlotHeaderBytes * 2 || (h.slot_bytes % kDeltaV2AlignBytes) != 0) return false;
+    if ((h.tokens_bytes % sizeof(int32_t)) != 0) return false;
+    if (h.gdn_payload_bytes > h.total_payload_bytes) return false;
+    uint64_t sum = h.gdn_payload_bytes;
+    if (h.idx_tail_bytes > h.total_payload_bytes - sum) return false;
+    sum += h.idx_tail_bytes;
+    if (h.qsa_tail_bytes > h.total_payload_bytes - sum) return false;
+    sum += h.qsa_tail_bytes;
+    if (h.tokens_bytes != h.total_payload_bytes - sum) return false;
+    if (h.total_payload_bytes > h.slot_bytes - kDeltaV2SlotHeaderBytes) return false;
+    if (h.committed_qsa_chunks > 0) {
+        constexpr uint64_t kMaxQsaChunkBytes = uint64_t(64) << 20;
+        if (h.qsa_chunk_bytes == 0 || (h.qsa_chunk_bytes % kDeltaV2AlignBytes) != 0 ||
+            h.qsa_chunk_bytes > kMaxQsaChunkBytes) {
+            return false;
+        }
+        if (h.committed_qsa_chunks > (UINT64_MAX - kDeltaV2SlotHeaderBytes) / h.qsa_chunk_bytes) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// Append delta 64-tok QSA chunks (O_DIRECT) and commit Ping-Pong GDN+tail Slot (commit_seq & 1).
@@ -515,6 +557,18 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
             }
             res.bytes_written_qsa += kDeltaV2SlotHeaderBytes;
         } else {
+            if (req.already_committed_chunks > (UINT64_MAX - kDeltaV2SlotHeaderBytes) / req.qsa_chunk_bytes) {
+                ::close(qfd);
+                res.error = "nvme_delta_v2_commit: qsa.delta offset overflow";
+                return res;
+            }
+            struct stat qst{};
+            const uint64_t need_qsa_sz = kDeltaV2SlotHeaderBytes + req.already_committed_chunks * req.qsa_chunk_bytes;
+            if (::fstat(qfd, &qst) != 0 || static_cast<uint64_t>(qst.st_size) < need_qsa_sz) {
+                ::close(qfd);
+                res.error = "nvme_delta_v2_commit: existing qsa.delta truncated below committed_chunks";
+                return res;
+            }
             if (!delta_v2_detail::pread_all(qfd, qhdr_buf.ptr, kDeltaV2SlotHeaderBytes, 0, res.error)) {
                 ::close(qfd);
                 return res;
@@ -547,7 +601,7 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
 
         uint64_t written_chunks = 0;
         while (written_chunks < n_new_chunks) {
-            if (delta_v2_is_cancelled(req.cancel, req.cancel2)) {
+            if (delta_v2_is_cancelled(req.cancel, req.cancel2, req.deadline_steady_ns)) {
                 ::close(qfd);
                 res.cancelled = true;
                 res.error = "cancelled";
@@ -604,9 +658,20 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
             return res;
         }
         ::close(qfd);
+    } else if (req.already_committed_chunks > 0) {
+        if (req.already_committed_chunks > (UINT64_MAX - kDeltaV2SlotHeaderBytes) / req.qsa_chunk_bytes) {
+            res.error = "nvme_delta_v2_commit: qsa.delta offset overflow";
+            return res;
+        }
+        struct stat qst{};
+        const uint64_t need_qsa_sz = kDeltaV2SlotHeaderBytes + req.already_committed_chunks * req.qsa_chunk_bytes;
+        if (::stat(qsa_path.c_str(), &qst) != 0 || static_cast<uint64_t>(qst.st_size) < need_qsa_sz) {
+            res.error = "nvme_delta_v2_commit: existing qsa.delta truncated below committed_chunks";
+            return res;
+        }
     }
 
-    if (delta_v2_is_cancelled(req.cancel, req.cancel2)) {
+    if (delta_v2_is_cancelled(req.cancel, req.cancel2, req.deadline_steady_ns)) {
         res.cancelled = true;
         res.error = "cancelled";
         return res;
@@ -657,6 +722,9 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
                     bool got = false;
                     if (half >= kDeltaV2SlotHeaderBytes * 2 && (half % kDeltaV2AlignBytes) == 0) {
                         got = try_read_slot(half);
+                    }
+                    if (!got && kDeltaV3PingPongSlotDef != half) {
+                        got = try_read_slot(kDeltaV3PingPongSlotDef);
                     }
 #ifdef STRATA_Q4_OPT
                     if (!got && kDeltaV2LegacyPingPongSlotDef != half) {
@@ -745,6 +813,7 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
                         if (calc_pcrc == prev_hdr.payload_crc32c) {
                             PingPongGdnSlotHeader updated_prev = prev_hdr;
                             updated_prev.slot_bytes = eff_slot_bytes;
+                            std::memset(updated_prev.reserved_v3, 0, sizeof(updated_prev.reserved_v3));
                             updated_prev.header_crc32c = 0;
                             updated_prev.header_crc32c = delta_v2_detail::crc32c(
                                 &updated_prev, delta_v2_detail::gdn_header_crc_size(updated_prev));
@@ -752,10 +821,20 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
                             const uint64_t prev_dst_off = uint64_t(prev_slot_idx) * eff_slot_bytes;
                             constexpr size_t kCopyStep = size_t(4) << 20;
                             for (size_t coff = 0; coff < prev_total_aligned; coff += kCopyStep) {
+                                if (delta_v2_is_cancelled(req.cancel, req.cancel2, req.deadline_steady_ns)) {
+                                    ::close(old_fd);
+                                    cleanup_tmp_on_fail();
+                                    res.cancelled = true;
+                                    res.error = "cancelled";
+                                    return res;
+                                }
                                 const size_t cchunk = std::min<size_t>(kCopyStep, prev_total_aligned - coff);
                                 if (!delta_v2_detail::pwrite_all(gfd, pcopy.ptr + coff, cchunk,
                                                                  prev_dst_off + coff, perr)) {
-                                    break;
+                                    ::close(old_fd);
+                                    cleanup_tmp_on_fail();
+                                    res.error = "nvme_delta_v2_commit: resize prev-slot preserve failed: " + perr;
+                                    return res;
                                 }
                                 strata::core::progress_beat();
                             }
@@ -817,6 +896,8 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
     hdr.prefix64_hash64 = req.use_v3 ? req.prefix64_hash64 : 0ULL;
     hdr.idx_block = req.use_v3 ? req.idx_block : 0u;
     hdr.v3_flags = req.use_v3 ? req.v3_flags : 0u;
+    hdr.committed_prefix_hash64 = req.use_v3 ? req.committed_prefix_hash64 : 0ULL;
+    std::memset(hdr.reserved_v3, 0, sizeof(hdr.reserved_v3));
     hdr.header_crc32c = 0;
     hdr.header_crc32c = delta_v2_detail::crc32c(&hdr, delta_v2_detail::gdn_header_crc_size(hdr));
     std::memcpy(slot_buf.ptr, &hdr, sizeof(hdr));
@@ -825,7 +906,7 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
     constexpr size_t kWriteStep = size_t(4) << 20;
     size_t woff = 0;
     while (woff < slot_write_bytes) {
-        if (delta_v2_is_cancelled(req.cancel, req.cancel2)) {
+        if (delta_v2_is_cancelled(req.cancel, req.cancel2, req.deadline_steady_ns)) {
             cleanup_tmp_on_fail();
             res.cancelled = true;
             res.error = "cancelled";
@@ -930,8 +1011,7 @@ inline bool nvme_delta_v2_probe(const std::string& base_path_prefix,
             return false;
         }
         if (expected_session_key != nullptr && h.session_key != *expected_session_key) return false;
-        if (h.gdn_payload_bytes + h.idx_tail_bytes + h.qsa_tail_bytes + h.tokens_bytes != h.total_payload_bytes) return false;
-        if (kDeltaV2SlotHeaderBytes + h.total_payload_bytes > h.slot_bytes) return false;
+        if (!delta_v2_validate_slot_geometry(h)) return false;
         if (!found || h.commit_seq > best.commit_seq) { best = h; found = true; }
         return true;
     };
@@ -1044,8 +1124,7 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(
             return;
         }
         if (expected_session_key != nullptr && h.session_key != *expected_session_key) return;
-        if (h.gdn_payload_bytes + h.idx_tail_bytes + h.qsa_tail_bytes + h.tokens_bytes != h.total_payload_bytes) return;
-        if (kDeltaV2SlotHeaderBytes + h.total_payload_bytes > h.slot_bytes) return;
+        if (!delta_v2_validate_slot_geometry(h)) return;
         cands[idx].hdr = h;
         cands[idx].hdr_valid = true;
     };
@@ -1142,6 +1221,7 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(
     res.qsa_chunk_bytes = win.hdr.qsa_chunk_bytes;
     res.slot_bytes = win.hdr.slot_bytes;
     res.prefix64_hash64 = win.hdr.version >= 3u ? win.hdr.prefix64_hash64 : 0ULL;
+    res.committed_prefix_hash64 = win.hdr.version >= 3u ? win.hdr.committed_prefix_hash64 : 0ULL;
     res.idx_block = win.hdr.version >= 3u ? win.hdr.idx_block : 0u;
     res.v3_flags = win.hdr.version >= 3u ? win.hdr.v3_flags : 0u;
     res.gdn_mode = static_cast<GdnCompressMode>(win.hdr.gdn_mode);
@@ -1167,10 +1247,21 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(
     // Step 2: Validate QsaDeltaFileHeader (STRQSA02 or STRQSA03) and stream committed 64-tok QSA chunks
     // [0 .. committed_qsa_chunks) via O_DIRECT in <= 4 MiB batches with full CRC32C verification.
     if (win.hdr.committed_qsa_chunks > 0) {
+        if (!delta_v2_validate_slot_geometry(win.hdr)) {
+            res.error = "nvme_delta_v2_restore: invalid qsa_chunk_bytes or committed_qsa_chunks";
+            return res;
+        }
         bool qsa_direct = false;
         int qfd = delta_v2_detail::open_odirect_ro(qsa_path, qsa_direct);
         if (qfd < 0) {
             res.error = std::string("nvme_delta_v2_restore open qsa.delta failed: ") + std::strerror(errno);
+            return res;
+        }
+        struct stat qst{};
+        const uint64_t need_qsa_file = kDeltaV2SlotHeaderBytes + win.hdr.committed_qsa_chunks * win.hdr.qsa_chunk_bytes;
+        if (::fstat(qfd, &qst) != 0 || static_cast<uint64_t>(qst.st_size) < need_qsa_file) {
+            ::close(qfd);
+            res.error = "nvme_delta_v2_restore: qsa.delta truncated below committed_qsa_chunks";
             return res;
         }
         delta_v2_detail::Aligned4KBuf qhdr_buf(kDeltaV2SlotHeaderBytes);
@@ -1195,8 +1286,18 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(
         res.bytes_read += kDeltaV2SlotHeaderBytes;
 
         const size_t chunk_sz = static_cast<size_t>(win.hdr.qsa_chunk_bytes);
+        if (chunk_sz == 0) {
+            ::close(qfd);
+            res.error = "nvme_delta_v2_restore: zero qsa_chunk_bytes";
+            return res;
+        }
         if (!on_qsa_chunk) {
             const uint64_t need_bytes = win.hdr.committed_qsa_chunks * win.hdr.qsa_chunk_bytes;
+            if (need_bytes > (uint64_t(16) << 30)) {
+                ::close(qfd);
+                res.error = "nvme_delta_v2_restore: flat QSA restore exceeds limit";
+                return res;
+            }
             res.qsa_chunks_flat.resize(static_cast<size_t>(need_bytes));
         }
         const size_t chunks_per_batch = std::max<size_t>(1, (size_t(4) << 20) / chunk_sz);

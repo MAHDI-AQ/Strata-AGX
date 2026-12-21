@@ -2323,8 +2323,17 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
     return false;
 #else
     auto is_cancelled = [&] {
-        return (options.cancel && options.cancel->load(std::memory_order_acquire)) ||
-               (options.cancel2 && options.cancel2->load(std::memory_order_acquire));
+        if ((options.cancel && options.cancel->load(std::memory_order_acquire)) ||
+            (options.cancel2 && options.cancel2->load(std::memory_order_acquire))) {
+            return true;
+        }
+#ifdef STRATA_Q4_OPT
+        if (options.deadline_steady_ns > 0 &&
+            std::chrono::steady_clock::now().time_since_epoch().count() >= options.deadline_steady_ns) {
+            return true;
+        }
+#endif
+        return false;
     };
     if (is_cancelled()) {
         error = "session file v2: cancelled before start";

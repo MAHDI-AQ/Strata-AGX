@@ -757,6 +757,296 @@ void test_delta_v3_append_only_pooled_recovery_and_corruption() {
     set_env_var("STRATA_NVME_DELTA_KEEP_CKPTS", nullptr);
     set_env_var("STRATA_NVME_DELTA_SLOT_MIB", nullptr);
 }
+
+void test_delta_v3_post_token64_edit_corruption_guards_and_shutdown_cancel() {
+    std::printf("[Test 6] Post-token-64 edit full-prefix guard, corrupt header/bounds guards, deadline cancel, quarantine sweep, and reboot-safe TBW...\n");
+    TempDir td("hardening");
+    set_env_var("STRATA_NVME_DELTA_V3", "1");
+    set_env_var("STRATA_NVME_DELTA_KEEP_CKPTS", "1");
+    set_env_var("STRATA_NVME_DELTA_SLOT_MIB", "4");
+
+    const std::string skey = make_hex_key(0x73);
+    const std::string prefix = (td.path / "session_think_strip").string();
+    const std::string lock_p = (td.path / "shard.lock").string();
+    const SessionFileIdentity id{0x1122334455667788ULL, 0x8877665544332211ULL};
+
+    // 1. Multi-turn post-token-64 edit (e.g. stripping reasoning block after system prompt [0..63])
+    //    must invalidate committed_prefix_hash64 and rewrite ALL QSA+pooled chunks (in-process AND post-restart)!
+    auto turn1 = make_synthetic_session(600, 11, 21, skey, 2, 4, false);
+#ifdef STRATA_WITH_LOOP
+    turn1->loop_key = 0xfeedfacecafebeefULL;
+    for (auto& stg : turn1->stage_images) stg.loop_key = 0xfeedfacecafebeefULL;
+#endif
+    spill_v2_detail::DeltaSessionState st{};
+    size_t bw1 = 0;
+    std::string err;
+    check(spill_v2_detail::write_conversation_delta_v2(
+              prefix, lock_p, *turn1, id, skey, "", st, nullptr, nullptr, bw1, err),
+          "Delta V3 Turn 1 (600 tok = 9 chunks) commits cleanly");
+    check(st.committed_chunks == 9 && st.committed_prefix_hash64 != 0,
+          "Delta V3 Turn 1 stamps committed_prefix_hash64 over all 576 committed chunk tokens");
+
+    // Verify loop_key round-trips through Delta V3 idx_tail
+    SessionV2ReadOptions ro;
+    SavedConversation rd1;
+    size_t br1 = 0;
+    check(spill_v2_detail::read_conversation_delta_v2(
+              prefix, lock_p, id, skey, ro, rd1, br1, err),
+          "Delta V3 Turn 1 restores cleanly");
+#ifdef STRATA_WITH_LOOP
+    check(rd1.loop_key == 0xfeedfacecafebeefULL &&
+          rd1.stage_images[0].loop_key == 0xfeedfacecafebeefULL,
+          "Delta V3 preserves per-stage loop_key across NVMe round-trip");
+#endif
+
+    // Turn 2: keep tokens [0..63] IDENTICAL (same prefix64_hash64!), mutate tokens [260..500]
+    //         and grow to 700 tokens (10 chunks >= 9) with distinct KV + pooled values!
+    auto turn2 = make_synthetic_session(700, 77, 88, skey, 2, 4, false);
+    for (size_t i = 0; i < 64; ++i) {
+        turn2->live.ids[i] = turn1->live.ids[i];
+        turn2->stage_images[0].live.ids[i] = turn1->stage_images[0].live.ids[i];
+    }
+    check(spill_v2_detail::tokens_prefix64_hash(turn1->live.ids) ==
+          spill_v2_detail::tokens_prefix64_hash(turn2->live.ids),
+          "Turn 2 shares identical first-64-token prefix64_hash64 with Turn 1");
+    check(spill_v2_detail::tokens_prefix_n_hash(turn1->live.ids, 576) !=
+          spill_v2_detail::tokens_prefix_n_hash(turn2->live.ids, 576),
+          "Turn 2 diverges from Turn 1 after token 64 (simulated stripped reasoning block)");
+
+    size_t bw2 = 0;
+    check(spill_v2_detail::write_conversation_delta_v2(
+              prefix, lock_p, *turn2, id, skey, "", st, nullptr, nullptr, bw2, err),
+          "Delta V3 Turn 2 (in-process) detects post-token-64 edit and rewrites cleanly");
+    check(st.committed_chunks == 10, "Delta V3 Turn 2 commits all 10 chunks");
+
+    SavedConversation rd2;
+    size_t br2 = 0;
+    check(spill_v2_detail::read_conversation_delta_v2(
+              prefix, lock_p, id, skey, ro, rd2, br2, err),
+          "Delta V3 Turn 2 restores cleanly");
+    check(conv_kv_equal(*turn2, rd2),
+          "Delta V3 Turn 2 KV + pooled match Turn 2 bit-exact (zero stale chunks from Turn 1!)");
+
+    // Turn 3 (post-restart cold state): same [0..63], mutated token 300, 768 tokens (12 chunks)
+    auto turn3 = make_synthetic_session(768, 99, 105, skey, 2, 4, false);
+    for (size_t i = 0; i < 64; ++i) {
+        turn3->live.ids[i] = turn2->live.ids[i];
+        turn3->stage_images[0].live.ids[i] = turn2->stage_images[0].live.ids[i];
+    }
+    spill_v2_detail::DeltaSessionState st_cold{};
+    size_t bw3 = 0;
+    check(spill_v2_detail::write_conversation_delta_v2(
+              prefix, lock_p, *turn3, id, skey, "", st_cold, nullptr, nullptr, bw3, err),
+          "Delta V3 Turn 3 (post-restart) detects post-token-64 divergence and forces full rewrite");
+    SavedConversation rd3;
+    size_t br3 = 0;
+    check(spill_v2_detail::read_conversation_delta_v2(
+              prefix, lock_p, id, skey, ro, rd3, br3, err) && conv_kv_equal(*turn3, rd3),
+          "Delta V3 Turn 3 post-restart restore is 100% bit-exact");
+
+    // Truncated .qsa.delta on append: auto-heals via full rewrite fallback!
+    fs::resize_file(prefix + ".qsa.delta", kDeltaV2SlotHeaderBytes + st_cold.qsa_chunk_bytes);
+    auto turn4 = make_synthetic_session(832, 99, 111, skey, 2, 4, false);
+    for (size_t i = 0; i < 768; ++i) {
+        turn4->live.ids[i] = turn3->live.ids[i];
+        turn4->stage_images[0].live.ids[i] = turn3->stage_images[0].live.ids[i];
+    }
+    size_t bw4 = 0;
+    check(spill_v2_detail::write_conversation_delta_v2(
+              prefix, lock_p, *turn4, id, skey, "", st_cold, nullptr, nullptr, bw4, err),
+          "Delta V3 Turn 4 heals truncated .qsa.delta via automatic full-rewrite fallback");
+    SavedConversation rd4;
+    size_t br4 = 0;
+    check(spill_v2_detail::read_conversation_delta_v2(
+              prefix, lock_p, id, skey, ro, rd4, br4, err) && conv_kv_equal(*turn4, rd4),
+          "Delta V3 Turn 4 after truncation recovery restores bit-exact");
+
+    // 2. Corrupt slot headers (qsa_chunk_bytes == 0 -> no SIGFPE; mul overflow -> rejected; write_buf_slice OOB -> false)
+    {
+        const std::string bad_prefix = (td.path / "corrupt_zero_chunk").string();
+        const std::string bad_gdn = bad_prefix + ".gdn.slots";
+        PingPongGdnSlotHeader bh{};
+        std::memcpy(bh.magic, "STRGDN03", 8);
+        bh.version = 3u;
+        bh.commit_seq = 1;
+        bh.t_leaf = 256;
+        bh.committed_qsa_chunks = 4;
+        bh.qsa_chunk_bytes = 0;  // previously caused divide-by-zero SIGFPE
+        bh.model_fp = id.model;
+        bh.config_fp = id.config;
+        bh.slot_bytes = kDeltaV2SlotHeaderBytes * 2;
+        bh.session_key = spill_v2_detail::key_to_bytes32(skey);
+        bh.payload_crc32c = delta_v2_detail::crc32c(nullptr, 0);
+        bh.header_crc32c = 0;
+        bh.header_crc32c = delta_v2_detail::crc32c(&bh, delta_v2_detail::gdn_header_crc_size(bh));
+        std::vector<uint8_t> raw(static_cast<size_t>(bh.slot_bytes * 2), 0);
+        std::memcpy(raw.data(), &bh, sizeof(bh));
+        std::ofstream ofs(bad_gdn, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        ofs.close();
+
+        PingPongGdnSlotHeader probed{};
+        std::string perr;
+        check(!nvme_delta_v2_probe(bad_prefix, id.model, id.config, &bh.session_key, probed, perr),
+              "nvme_delta_v2_probe rejects qsa_chunk_bytes==0 cleanly (no SIGFPE)");
+        const DeltaV2RestoreResult rr = nvme_delta_v2_restore(bad_prefix, id.model, id.config, &bh.session_key);
+        check(!rr.ok, "nvme_delta_v2_restore rejects qsa_chunk_bytes==0 cleanly (no SIGFPE)");
+
+        // Overflowing committed_qsa_chunks * qsa_chunk_bytes
+        bh.qsa_chunk_bytes = 4096;
+        bh.committed_qsa_chunks = (UINT64_MAX / 4096ULL) + 1ULL;
+        bh.header_crc32c = 0;
+        bh.header_crc32c = delta_v2_detail::crc32c(&bh, delta_v2_detail::gdn_header_crc_size(bh));
+        std::memcpy(raw.data(), &bh, sizeof(bh));
+        std::ofstream ofs2(bad_gdn, std::ios::binary | std::ios::trunc);
+        ofs2.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        ofs2.close();
+        check(!nvme_delta_v2_probe(bad_prefix, id.model, id.config, &bh.session_key, probed, perr),
+              "nvme_delta_v2_probe rejects overflowing committed_qsa_chunks * qsa_chunk_bytes");
+
+        // write_buf_slice rejects out-of-bounds cleanly
+        ConversationBuffer small_buf;
+        small_buf.resize_for_overwrite(16);
+        const std::array<uint8_t, 8> src8{};
+        check(!spill_v2_detail::write_buf_slice(small_buf, 12, 8, src8.data()),
+              "write_buf_slice returns false on out-of-bounds slice");
+        check(spill_v2_detail::write_buf_slice(small_buf, 8, 8, src8.data()),
+              "write_buf_slice returns true on in-bounds slice");
+    }
+
+    // 3. In-loop deadline cancellation + cancel_writes_ aborts flush_entry_blocking_shutdown immediately
+    {
+        const std::string dl_prefix = (td.path / "deadline_cancel").string();
+        spill_v2_detail::DeltaSessionState st_dl{};
+        size_t bw_dl = 0;
+        const int64_t past_ns = (std::chrono::steady_clock::now() - std::chrono::seconds(5))
+                                    .time_since_epoch().count();
+        check(!spill_v2_detail::write_conversation_delta_v2(
+                  dl_prefix, lock_p, *turn1, id, skey, "", st_dl, nullptr, nullptr, bw_dl, err, past_ns),
+              "write_conversation_delta_v2 aborts cleanly when deadline_steady_ns already elapsed");
+
+        NvmeIoManager mgr;
+        std::string serr;
+        check(mgr.start(td.path / "mgr_cancel", id, {16, 32, 48, 64}, 0, serr, nullptr, "beef0123456789ab"),
+              "NvmeIoManager starts for shutdown cancel & quarantine test");
+        mgr.set_tbw_force_ram_only_path_for_test((td.path / "no_force_ram").string());
+
+        // Drain/quiesce releases reservations and succeeds immediately when idle
+        check(mgr.drain_and_quiesce_writes_until(std::chrono::steady_clock::now() + std::chrono::seconds(2)),
+              "drain_and_quiesce_writes_until succeeds cleanly when queue is idle");
+        check(mgr.tbw_reserved_bytes() == 0, "TBW reserved_bytes is 0 after drain_and_quiesce");
+
+        // cancel_and_drain_writes aborts flush_entry_blocking_shutdown cleanly
+        mgr.cancel_and_drain_writes();
+        auto fresh_sess = make_synthetic_session(600, 33, 44, make_hex_key(0x91), 1, 4, false);
+        size_t fwb = 0;
+        bool fskip = false;
+        std::string ferr;
+        check(!mgr.flush_entry_blocking_shutdown(
+                  fresh_sess, fresh_sess->nvme_key, "",
+                  std::chrono::steady_clock::now() + std::chrono::seconds(10), &fwb, &fskip, &ferr) &&
+                  ferr.find("cancel") != std::string::npos,
+              "flush_entry_blocking_shutdown honors cancel_writes_ immediately");
+        mgr.shutdown();
+    }
+
+    // 4. Atomic corrupt file quarantine uses .tmp suffix and is swept cleanly on store reopen
+    {
+        NvmeIoManager mgr;
+        std::string serr;
+        const fs::path qroot = td.path / "quarantine_ns";
+        check(mgr.start(qroot, id, {16, 32, 48, 64}, 0, serr, nullptr, "c0ffee1234567890"),
+              "NvmeIoManager starts for corrupt quarantine sweep test");
+        const std::string ckey = make_hex_key(0xa5);
+        check(mgr.store().ensure_session_shard(ckey, serr), "ensure_session_shard succeeds");
+        const fs::path cpath = mgr.store().session_path(ckey);
+        {
+            std::ofstream ofs(cpath, std::ios::binary | std::ios::trunc);
+            const std::vector<uint8_t> junk(8192, 0xCC);
+            ofs.write(reinterpret_cast<const char*>(junk.data()), static_cast<std::streamsize>(junk.size()));
+        }
+        const std::string hr = mgr.start_hydrate("req-corrupt", ckey, "", -1, "", {}, false, 600, 0, 0);
+        check(hr == "MISS", "corrupt .strsess triggers MISS and atomic quarantine");
+        check(!fs::exists(cpath), "corrupt .strsess removed from sessions/");
+        size_t tmp_corrupt_cnt = 0;
+        for (const auto& de : fs::directory_iterator(mgr.store().tmp_dir())) {
+            if (de.path().extension() == ".tmp" && de.path().filename().string().rfind("corrupt_", 0) == 0) {
+                ++tmp_corrupt_cnt;
+            }
+        }
+        check(tmp_corrupt_cnt == 1, "quarantined corrupt file placed in tmp/ with .tmp suffix for startup sweep");
+        mgr.shutdown();
+
+        NvmePersistStore reopen_store;
+        size_t swept = 0;
+        check(reopen_store.open(qroot, serr, &swept, "c0ffee1234567890") && swept >= 1,
+              "NvmePersistStore::open sweeps quarantined corrupt_*.tmp files automatically");
+        reopen_store.close();
+    }
+
+    // 5. Frozen zero-copy checkpoint (ids_view) + idle shadow backoff + reboot-safe TBW load
+    {
+        auto zpayload = std::make_shared<ConvCheckpointPayload>();
+        zpayload->ids = {10, 20, 30, 40};
+        ConversationCheckpoint zc;
+        zc.shared_payload = std::move(zpayload);
+        zc.stage_parts.resize(2);
+        check(zc.ids.empty() && zc.ids_view().size() == 4,
+              "frozen zero-copy checkpoint keeps empty local ids and valid ids_view()");
+        const auto pre = validate_checkpoint_restore_preconditions(&zc, 4, 2, true, true, 1);
+        check(pre.ok, "validate_checkpoint_restore_preconditions passes on frozen zero-copy checkpoint");
+        const std::vector<int64_t> prompt64 = {10, 20, 30, 40, 50};
+        check(badmit_kept_checkpoint_matches_prefix(zc, 4, prompt64),
+              "badmit_kept_checkpoint_matches_prefix matches frozen zero-copy checkpoint via ids_view()");
+
+        // Idle shadow backoff via shadow_retry_after_ms
+        ConversationCache cc(256ULL << 20, 8, 0);
+        auto ep = make_synthetic_session(600, 5, 6, make_hex_key(0xb2), 1, 4, false);
+        check(cc.put_shared(ep, 0), "put_shared ep into cache for backoff test");
+        ep->last_active_ms = 1000;
+        ep->shadow_retry_after_ms = 50000;
+        check(cc.dirty_nvme_entries_for_shadow(512, 1000, 100, 20000).empty(),
+              "dirty_nvme_entries_for_shadow suppresses candidate during shadow_retry_after_ms backoff");
+        check(cc.dirty_nvme_entries_for_shadow(512, 1000, 100, 60000).size() == 1,
+              "dirty_nvme_entries_for_shadow re-enables candidate once shadow_retry_after_ms expires");
+
+        // Reboot-safe TBW load (now_s=10s after boot still loads a bucket from 5 hours earlier!)
+        TbwWriteGovernor::Config cfg{};
+        cfg.daily_budget_bytes = uint64_t(10) << 30;
+        cfg.hard_bytes_per_day = cfg.daily_budget_bytes;
+        cfg.soft_bytes_per_day = (cfg.daily_budget_bytes * 85ULL) / 100ULL;
+        const std::string tbw_path = (td.path / "reboot_tbw.json").string();
+        const uint64_t cur_unix_hr =
+            static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr))) / 3600ULL;
+        const uint64_t old_uh = cur_unix_hr >= 5 ? (cur_unix_hr - 5) : 0;
+        {
+            std::ofstream ofs(tbw_path, std::ios::trunc);
+            ofs << "{\"version\":1,\"buckets\":[{\"unix_hour\":" << old_uh
+                << ",\"bytes\":123456789,\"hard_base_bytes\":0}]}\n";
+        }
+        TbwWriteGovernor gov(cfg);
+        gov.set_force_ram_only_path((td.path / "no_force_ram").string());
+        check(gov.load_state_file(tbw_path, /*now_s=*/10ULL) && gov.rolling_24h_bytes(10ULL) == 123456789ULL,
+              "TbwWriteGovernor::load_state_file retains 5h-old bucket right after host reboot (now_s=10s)");
+        check(gov.allows_idle_shadow(10ULL), "allows_idle_shadow true below soft threshold");
+        gov.record_write(uint64_t(9) << 30, false, 10ULL);
+        check(!gov.allows_idle_shadow(10ULL), "allows_idle_shadow false once >= 85% soft budget");
+
+        // Empty list "buckets":[] followed by unrelated dict must NOT be parsed as buckets
+        const std::string empty_list_path = (td.path / "empty_list_tbw.json").string();
+        {
+            std::ofstream ofs(empty_list_path, std::ios::trunc);
+            ofs << "{\"version\":1,\"buckets\":[],\"meta\":{\"" << cur_unix_hr << "\":999999}}\n";
+        }
+        TbwWriteGovernor gov_empty(cfg);
+        check(!gov_empty.load_state_file(empty_list_path, 10ULL) && gov_empty.rolling_24h_bytes(10ULL) == 0,
+              "TbwWriteGovernor dict fallback ignores non-bucket objects after empty buckets list");
+    }
+
+    set_env_var("STRATA_NVME_DELTA_V3", nullptr);
+    set_env_var("STRATA_NVME_DELTA_KEEP_CKPTS", nullptr);
+    set_env_var("STRATA_NVME_DELTA_SLOT_MIB", nullptr);
+}
 #endif
 
 }  // namespace
@@ -768,6 +1058,7 @@ int main() {
     test_nvme_flush_all_idempotency_and_bypass();
     test_idle_shadow_sync_and_daily_tbw_budget();
     test_delta_v3_append_only_pooled_recovery_and_corruption();
+    test_delta_v3_post_token64_edit_corruption_guards_and_shutdown_cancel();
 #endif
     std::printf("tiered_cache_core_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

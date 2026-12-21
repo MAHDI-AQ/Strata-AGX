@@ -890,6 +890,7 @@ struct SavedConversation {
     mutable uint32_t gdsf_hits = 1;
     mutable uint64_t last_active_ms = 0;
     mutable uint64_t first_dirty_ms = 0;
+    mutable uint64_t shadow_retry_after_ms = 0;
     mutable bool evicted_from_ram = false;
 #endif
 
@@ -1481,6 +1482,7 @@ public:
             if (seq <= clean || (seq - clean) < min_delta) continue;
             if (ep->last_active_ms == 0 || now_ms < ep->last_active_ms) continue;
             if ((now_ms - ep->last_active_ms) < min_idle_ms) continue;
+            if (ep->shadow_retry_after_ms > 0 && now_ms < ep->shadow_retry_after_ms) continue;
             out.push_back(ep);
         }
         std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
