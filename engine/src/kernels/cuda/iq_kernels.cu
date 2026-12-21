@@ -7516,7 +7516,12 @@ bool gu_nt512() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        const bool sm86_ok = strata::core::q4_opt_enabled() && (major == 8 && minor == 6);
+        per_dev[dev] = (major == 12 && minor == 0) || (major == 8 && minor == 9) || sm86_ok ? 2 : 1;
+#else
         per_dev[dev] = (major == 12 && minor == 0) || (major == 8 && minor == 9) ? 2 : 1;
+#endif
     }
     return per_dev[dev] == 2;
 }
@@ -8851,7 +8856,8 @@ bool native_expert_sh9_enabled() {
     if (!sh9_dev_cc_ok()) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
     const int env_tri = native_expert_sh9_env_tri();
     if (env_tri >= 0) return env_tri != 0;
-    return native_expert_sh9_base_enabled(env_tri) || iq3_sh9_env() || moe_sh9_iq3s_enabled() || moe_sh9_kscalar_enabled();
+    return native_expert_sh9_base_enabled(env_tri) || iq3_sh9_env() || moe_sh9_iq3s_enabled() ||
+           moe_sh9_kscalar_enabled() || moe_sh9_vec128_mode() > 0;
 #else
     return false;
 #endif
@@ -8863,20 +8869,26 @@ bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_
     const bool iq_en = iq3_sh9_env();
     const bool iq3s = moe_sh9_iq3s_enabled();
     const bool ksc = moe_sh9_kscalar_enabled();
-    const bool gu_base = moe_sh9_type_ok(gu_type, iq3s) || (ksc && moe_sh9_kscalar_type_ok(gu_type));
-    const bool dn_base = moe_sh9_type_ok(d_type, iq3s) || (ksc && moe_sh9_kscalar_type_ok(d_type));
+    const int vec_mode = moe_sh9_vec128_mode();
+    const bool gu_vec = vec_mode > 0 && moe_sh9_vec128_type_ok(gu_type, vec_mode);
+    const bool dn_vec = vec_mode > 0 && moe_sh9_vec128_type_ok(d_type, vec_mode);
+    const bool gu_base = moe_sh9_type_ok(gu_type, iq3s) || (ksc && moe_sh9_kscalar_type_ok(gu_type)) || gu_vec;
+    const bool dn_base = moe_sh9_type_ok(d_type, iq3s) || (ksc && moe_sh9_kscalar_type_ok(d_type)) || dn_vec;
     const bool gu_iq = iq_en && moe_sh9_iq_type_ok(gu_type);
     const bool dn_iq = iq_en && moe_sh9_iq_type_ok(d_type);
     const bool types_ok = iq_en
-        ? ((gu_base || gu_iq) && (dn_base || dn_iq) && (native_expert_sh9_base_enabled(native_expert_sh9_env_tri()) || iq3s || ksc || gu_iq || dn_iq))
+        ? ((gu_base || gu_iq) && (dn_base || dn_iq) &&
+           (native_expert_sh9_base_enabled(native_expert_sh9_env_tri()) || iq3s || ksc || gu_vec || dn_vec || gu_iq || dn_iq))
         : (gu_base && dn_base);
     const bool em_ok = exp_mode() == 8 ||
                        (!iq_en && iq3s && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
                         (gu_type == 21 || gu_type == 22) && (d_type == 21 || d_type == 22)) ||
                        (ksc && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
-                        moe_sh9_kscalar_type_ok(gu_type) && moe_sh9_kscalar_type_ok(d_type));
+                        moe_sh9_kscalar_type_ok(gu_type) && moe_sh9_kscalar_type_ok(d_type)) ||
+                       (vec_mode > 0 && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
+                        gu_vec && dn_vec);
     return n_embd == 2048 && n_ff == 512 && types_ok &&
-           !g_grouped_v1 && em_ok && iq3_sh9_nt512_ok(iq_en) && g_exp_phase == 0;
+           !g_grouped_v1 && em_ok && iq3_sh9_nt512_ok(iq_en || vec_mode > 0) && g_exp_phase == 0;
 #else
     (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
     return false;
@@ -9435,9 +9447,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-    // Opt-in IQ3_S / IQ3_XXS / IQ2_S / IQ4_XS NT=512 GU + sub8_512 Down for routed-only (non-sh9) layers (STRATA_IQ3_SH9=1).
+    // Opt-in IQ3_S / IQ3_XXS / IQ2_S / IQ4_XS NT=512 GU + sub8_512/VEC128 Down for routed-only (non-sh9) layers
+    // (STRATA_IQ3_SH9=1 or STRATA_SH9_VEC128=1|2).
+    const int sh9_vec_mode = moe_sh9_vec128_mode();
+    const bool iq_vec_gu_ok = sh9_vec_mode > 0 && moe_sh9_iq_type_ok(L.gu_type) && moe_sh9_vec128_type_ok(L.gu_type, sh9_vec_mode);
+    const bool iq_vec_dn_ok = sh9_vec_mode > 0 && moe_sh9_iq_type_ok(L.d_type) && moe_sh9_vec128_type_ok(L.d_type, sh9_vec_mode);
     if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && em0 == 8 && g_exp_phase == 0 &&
-        L.n_embd == 2048 && L.n_ff == 512 && iq3_sh9_env() && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() &&
+        L.n_embd == 2048 && L.n_ff == 512 && (iq3_sh9_env() || iq_vec_gu_ok) && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() &&
         moe_sh9_iq_type_ok(L.gu_type) && (moe_sh9_iq_type_ok(L.d_type) || moe_sh9_type_ok(L.d_type))) {
         const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
@@ -9451,7 +9467,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh_dn = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (moe_sh9_iq_type_ok(L.d_type)) {
-            if (cap_groups > 8) {
+            if (cap_groups > 8 || iq_vec_dn_ok) {
                 switch (L.d_type) {
                     case 18: launch_pdl(native_down_lds_iq_sh9_kernel<18, false>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const uint8_t*) nullptr, (const block_q8_1*) nullptr, (float*) nullptr, 0); break;
                     case 21: launch_pdl(native_down_lds_iq_sh9_kernel<21, false>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const uint8_t*) nullptr, (const block_q8_1*) nullptr, (float*) nullptr, 0); break;
@@ -9536,7 +9552,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             switch (L.gu_type) {
                 case 8:  STRATA_GU_FUSED_PDL_512(8); break;
                 case 10: STRATA_GU_FUSED_PDL_512(10); break;
-                case 11: STRATA_GU_FUSED_PDL_512(11); break;
+                case 11:
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                    if (moe_sh9_vec128_mode() > 0 && L.n_ff == 512 && L.tail_off == 0 && sh9_dev_cc_ok()) {
+                        sh9_dispatch_gu_pdl(native_gu_fused_sh9_vec128_kernel<11, false>, gl, dim3(512), sh, s,
+                                            grp_ptr, grp_start, n_groups, ent_tok, X, L, hq,
+                                            (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0);
+                        break;
+                    }
+#endif
+                    STRATA_GU_FUSED_PDL_512(11); break;
                 case 12: STRATA_GU_FUSED_PDL_512(12); break;
                 case 13: STRATA_GU_FUSED_PDL_512(13); break;
 #ifdef STRATA_Q6K_EXPERTS
@@ -9832,13 +9857,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
                                                || (moe_sh9_kscalar_enabled() && (L.d_type == 10 || L.d_type == 11 || L.d_type == 42))
+                                               || (moe_sh9_vec128_mode() > 0 && L.d_type == 11 && L.n_ff == 512 && L.tail_off == 0 && sh9_dev_cc_ok())
 #endif
                                                )) {   // K-quant / Q8_0 down of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
             switch (L.d_type) {
                 case 8:  STRATA_DOWN_LDS_PDL_512(8); break;
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
                 case 10: STRATA_DOWN_LDS_PDL_512(10); break;
-                case 11: STRATA_DOWN_LDS_PDL_512(11); break;
+                case 11:
+                    if (moe_sh9_vec128_mode() > 0 && L.n_ff == 512 && L.tail_off == 0 && sh9_dev_cc_ok()) {
+                        sh9_dispatch_dn_pdl(native_down_lds_sh9_vec128_kernel<11, false>, gl, dim3(512), sh, s,
+                                            grp_ptr, grp_start, n_groups, ent_dst, hq, L, out,
+                                            (const uint8_t*) nullptr, (const block_q8_1*) nullptr, (float*) nullptr, 0);
+                    } else {
+                        STRATA_DOWN_LDS_PDL_512(11);
+                    }
+                    break;
 #endif
                 case 12: STRATA_DOWN_LDS_PDL_512(12); break;
                 case 13: STRATA_DOWN_LDS_PDL_512(13); break;

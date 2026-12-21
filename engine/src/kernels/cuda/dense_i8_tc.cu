@@ -20,6 +20,9 @@
 #include "strata/core/nv8211.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -5973,6 +5976,27 @@ static bool dense_i8_tc_k512_hw_ok(int& out_dev) {
     static std::atomic<int> ready[64]{};
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        strata::core::ScopedCaptureRelaxed capture_guard;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_q8_k512_kernel) == cudaSuccess &&
+                        fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+        if (ok) {
+            if (strata::core::q4_opt_enabled()) {
+                // 26,624 B SMEM x 3 = 79,872 B <= 100 KiB on sm_86/sm_89 (1 -> 3 CTAs/SM, 0-ULP bit-exact).
+                if (cudaFuncSetAttribute(dense_i8_tc_q8_k512_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                }
+                if (cudaFuncSetAttribute(dense_i8_tc_q8_multi_k512_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+#else
         cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
         const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
         cudaFuncAttributes fa{};
@@ -5980,11 +6004,38 @@ static bool dense_i8_tc_k512_hw_ok(int& out_dev) {
                         fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
         if (!ok) (void) cudaGetLastError();
         if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+#endif
         v = ok ? 1 : -1;
         ready[dev].store(v, std::memory_order_release);
     }
     return v > 0;
 }
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+static bool dense_i8_tc_sm86_sm89_device(int dev) {
+    static strata::core::PerDeviceFlag<> flag;
+    return flag.get(dev, [](int d) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const int cc = strata::cc_of(maj, mnr);
+        return cc == 86 || cc == 89;
+    });
+}
+
+static bool dense_i8_tc_sm86_sm89_current() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return dense_i8_tc_sm86_sm89_device(dev);
+}
+#endif
 
 static int dense_i8_tc_k512_mode() {
     static const int env_mode = [] {
@@ -6006,7 +6057,12 @@ static int dense_i8_tc_fuse_mode() {
 
 bool dense_i8_tc_q8_small_fuse_enabled() {
     const int mode = dense_i8_tc_fuse_mode();
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    const bool q4_card_ok = strata::core::q4_opt_enabled() && dense_i8_tc_sm86_sm89_current();
+    return dense_i8_tc_k512_mode() != 0 && (mode == 1 || (mode < 0 && (strata::nv8211_current() || q4_card_ok)));
+#else
     return dense_i8_tc_k512_mode() != 0 && (mode == 1 || (mode < 0 && strata::nv8211_current()));
+#endif
 }
 
 // A separate packed copy leaves the original GGUF blocks intact. In-place packing
@@ -6022,10 +6078,16 @@ static bool dense_i8_tc_k512_ok() {
     int dev = 0;
     if (!dense_i8_tc_k512_hw_ok(dev)) return false;
     if (env_mode < 0) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        strata::core::ScopedCaptureRelaxed capture_guard;
+        const bool on = strata::nv8211_device(dev) ||
+                        (strata::core::q4_opt_enabled() && dense_i8_tc_sm86_sm89_device(dev));
+#else
         cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
         const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
         const bool on = strata::nv8211_device(dev);
         if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+#endif
         if (!on) return false;
     }
     return true;
@@ -6404,7 +6466,13 @@ bool dense_i8_tc_q8_multi_mmvq(
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
     }();
-    if (T <= 16 || T > 64 || T < min_t || n_in <= 0 || (n_in % 256) != 0 || x_q8_1 == nullptr) return false;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    const bool allow_t9_16 = strata::core::q4_opt_enabled() && (dense_i8_tc_fuse_mode() == 1);
+    const int min_multi_t = allow_t9_16 ? 9 : 17;
+#else
+    const int min_multi_t = 17;
+#endif
+    if (T < min_multi_t || T > 64 || T < min_t || n_in <= 0 || (n_in % 256) != 0 || x_q8_1 == nullptr) return false;
     if (w0 == nullptr || y0 == nullptr || n_out0 <= 0 || w1 == nullptr || y1 == nullptr || n_out1 <= 0) return false;
     const bool has2 = (w2 != nullptr);
     if (has2 && (y2 == nullptr || n_out2 <= 0)) return false;
@@ -6465,6 +6533,18 @@ bool dense_i8_tc_q8_multi_mmvq(
                     p0, y0, n_out0, b0, p1, y1, n_out1, b1, p2, y2, n_out2, xq, n_in, T);
             }
         } else {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            if (T <= 16) {
+                if (cpmode == 2) {
+                    launch_pdl(dense_i8_tc_q8_swiz_cpasync_kernel<1, 8, 1, 2, 2, 4, true, true>,
+                               dim3((unsigned) tot), dim3(256), 0, s,
+                               p0, y0, n_out0, b0, p1, y1, n_out1, b1, p2, y2, n_out2, xq, n_in, T);
+                } else {
+                    dense_i8_tc_q8_swiz_cpasync_kernel<1, 8, 1, 2, 2, 4, false, true><<<(unsigned) tot, 256, 0, s>>>(
+                        p0, y0, n_out0, b0, p1, y1, n_out1, b1, p2, y2, n_out2, xq, n_in, T);
+                }
+            } else
+#endif
             if (T <= 24) {
                 if (cpmode == 2) {
                     launch_pdl(dense_i8_tc_q8_swiz_cpasync_kernel<1, 8, 1, 3, 2, 4, true, true>,

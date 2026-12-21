@@ -98,7 +98,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_SIDE_MIXER", "2"},          // A4000 -1.2, 3060 -2.3
             {"STRATA_ATTN_DAILY", "1"},          // -1.2, -1.3
             {"STRATA_GR_UP75", "1"},             // -0.9, -1.8
+#ifndef STRATA_Q4_OPT
             {"STRATA_GU_SWIGLU", "1"},           // -0.8, -1.4
+#endif
             {"STRATA_QSA_ROWS", "1"},            // -0.5, -1.2
             {"STRATA_B6_MMVQ_ROWS", "1"},        // A4000 0, 3060 -1.7
             // 0.2.19 sm_86 (RTX 3090 24 GB / A4000 16 GB): bit-exact pipeline/PLE fusions + fused K-quant prompt
@@ -124,6 +126,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
+        } else {
+            t.push_back({"STRATA_GU_SWIGLU", "1"});
         }
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});

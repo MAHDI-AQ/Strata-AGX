@@ -7,6 +7,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/cuda_capture_guard.hpp"
 #include "strata/core/q4_opt.hpp"
 #endif
 #include "strata/kernels/dp4a.hpp"
@@ -2671,6 +2672,87 @@ __global__ void __launch_bounds__(THREADS, (CHUNK_SZ > CHUNK ? 2 : 4)) attn_chun
                                                              part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
+inline bool qsa_smem_carveout_enabled() {
+    if (!strata::core::q4_opt_enabled()) return false;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_SMEM_CARVEOUT");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+
+template <typename KernelFn>
+inline void qsa_set_max_shared_carveout(KernelFn fn) {
+    if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+}
+
+inline void qsa_q4_coalesce_carveout_init_locked() {
+    if (!qsa_smem_carveout_enabled()) return;
+    // 100 KiB SMEM carveout on sm_86/sm_89: 19,968 B x 4 = 79,872 B <= 100 KiB (2 -> 4 CTAs/SM),
+    // 14,848 B x 4 = 59,392 B (3 -> 4 CTAs/SM), 27,648 B x 3 = 82,944 B (1 -> 3 CTAs/SM); 0-ULP bit-exact.
+    qsa_set_max_shared_carveout(attn_chunk_q4_coalesce_kernel<false, true, CHUNK_MTP256>);
+    qsa_set_max_shared_carveout(attn_chunk_q4_coalesce_kernel<false, false, CHUNK_MTP256>);
+    qsa_set_max_shared_carveout(attn_chunk_q4_coalesce_kernel<false, false>);
+    qsa_set_max_shared_carveout(attn_chunk_q4_coalesce_kernel<true, true>);
+    qsa_set_max_shared_carveout(attn_chunk_q4_coalesce_kernel<true, false>);
+    qsa_set_max_shared_carveout(attn_chunk_slots_q4_coalesce_kernel<true>);
+    qsa_set_max_shared_carveout(attn_chunk_slots_q4_coalesce_kernel<false>);
+    qsa_set_max_shared_carveout(attn_chunk_rows_q4_coalesce_kernel<false, CHUNK_MTP256>);
+    qsa_set_max_shared_carveout(attn_chunk_rows_q4_coalesce_kernel<true>);
+    qsa_set_max_shared_carveout(attn_chunk_rows_q4_coalesce_kernel<false>);
+}
+
+inline void qsa_q4_fast_carveout_once() {
+    if (!qsa_smem_carveout_enabled()) return;
+    static std::atomic<int> done[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (done[dev].load(std::memory_order_acquire) != 0) return;
+    strata::core::ScopedCaptureRelaxed capture_guard;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8) {
+        qsa_set_max_shared_carveout(attn_chunk_q4_fast_kernel<false, true, false, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_q4_fast_kernel<false, false, false, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_q4_fast_kernel<false, false, true>);
+        qsa_set_max_shared_carveout(attn_chunk_q4_fast_kernel<false, false>);
+        qsa_set_max_shared_carveout(attn_chunk_q4_fast_kernel<true, true, true>);
+        qsa_set_max_shared_carveout(attn_chunk_q4_fast_kernel<true, false, true>);
+        qsa_set_max_shared_carveout(attn_chunk_q4_fast_kernel<true, true>);
+        qsa_set_max_shared_carveout(attn_chunk_q4_fast_kernel<true, false>);
+        qsa_set_max_shared_carveout(attn_chunk_slots_q4_fast_kernel<true, true>);
+        qsa_set_max_shared_carveout(attn_chunk_slots_q4_fast_kernel<true>);
+        qsa_set_max_shared_carveout(attn_chunk_slots_q4_fast_kernel<false, true>);
+        qsa_set_max_shared_carveout(attn_chunk_slots_q4_fast_kernel<false>);
+        qsa_set_max_shared_carveout(attn_chunk_rows_q4_fast_kernel<false, false, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_rows_q4_fast_kernel<true, true>);
+        qsa_set_max_shared_carveout(attn_chunk_rows_q4_fast_kernel<true>);
+        qsa_set_max_shared_carveout(attn_chunk_rows_q4_fast_kernel<false, true>);
+        qsa_set_max_shared_carveout(attn_chunk_rows_q4_fast_kernel<false>);
+        // Also 18,432 B CHUNK_MTP256 chunk kernels (2 -> 5 CTAs/SM on sm_86/sm_89).
+        qsa_set_max_shared_carveout(attn_chunk_rows_kernel<0, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_rows_kernel<1, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_rows_kernel<2, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_rows_kernel<3, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_kernel<0, false, false, false, false, false, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_kernel<1, false, false, false, false, false, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_kernel<2, false, false, false, false, false, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_kernel<3, false, false, false, false, false, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_kernel<0, false, false, false, false, true, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_kernel<1, false, false, false, false, true, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_kernel<2, false, false, false, false, true, CHUNK_MTP256>);
+        qsa_set_max_shared_carveout(attn_chunk_kernel<3, false, false, false, false, true, CHUNK_MTP256>);
+    } else {
+        (void) cudaGetLastError();
+    }
+    done[dev].store(1, std::memory_order_release);
+}
+
 inline bool qsa_q4_coalesce_sm80_ok() {
     static std::atomic<int> bin_ok[64]{};
     int dev = 0;
@@ -2680,13 +2762,15 @@ inline bool qsa_q4_coalesce_sm80_ok() {
     }
     int cur = bin_ok[dev].load(std::memory_order_acquire);
     if (cur == 0) {
-        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+        strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncAttributes fa{};
         const bool ok = cudaFuncGetAttributes(&fa, attn_chunk_rows_q4_coalesce_kernel<false, CHUNK>) == cudaSuccess &&
                         fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
-        if (!ok) (void) cudaGetLastError();
-        if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+        if (ok) {
+            qsa_q4_coalesce_carveout_init_locked();
+        } else {
+            (void) cudaGetLastError();
+        }
         cur = ok ? 1 : -1;
         bin_ok[dev].store(cur, std::memory_order_release);
     }
@@ -3730,6 +3814,9 @@ int qsa_attn_fast_mode() {
         const int m = std::atoi(v);
         return (m == 1 || m == 2) ? m : (m != 0 ? 1 : 0);
     }();
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (mode > 0) qsa_q4_fast_carveout_once();
+#endif
     return mode;
 }
 
@@ -3840,6 +3927,9 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     if (use_c256) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        qsa_q4_fast_carveout_once();
+#endif
         const dim3 grid256((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
@@ -4517,6 +4607,9 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         return;
     }
     if (use_c256) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        qsa_q4_fast_carveout_once();
+#endif
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
             if (qsa_q4_coalesce_enabled())
@@ -4730,6 +4823,9 @@ void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const 
     cudaStream_t st = (cudaStream_t) stream;
     QsaAttnPoolsRows dummy_rows{};
     if (use_c256) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        qsa_q4_fast_carveout_once();
+#endif
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
             if (qsa_q4_coalesce_enabled())
@@ -4843,6 +4939,9 @@ void qsa_decode_attn_pair_ctrl_clamped(const float* q, const PairChainCtrl* ctrl
     cudaStream_t st = (cudaStream_t) stream;
     QsaAttnPoolsRows dummy_rows{};
     if (use_c256) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        qsa_q4_fast_carveout_once();
+#endif
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
 #if !defined(__HIPCC__)
             if (qsa_q4_coalesce_enabled())
@@ -4936,6 +5035,9 @@ void qsa_decode_attn_quad_ctrl(const float* q, const QuadChainCtrl* ctrl, const 
     cudaStream_t st = (cudaStream_t) stream;
     QsaAttnPoolsRows dummy_rows{};
     if (use_c256) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        qsa_q4_fast_carveout_once();
+#endif
         if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
 #if !defined(__HIPCC__)
             if (qsa_q4_coalesce_enabled())
@@ -5964,6 +6066,31 @@ attn_verify_shared_merge_kernel(const float* part_acc_,
     attn[(size_t) head * HD + d] = L > 0.0f ? (out / L) : 0.0f;
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+inline void qsa_verify_shared_carveout_once() {
+    if (!qsa_smem_carveout_enabled()) return;
+    static std::atomic<int> done[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (done[dev].load(std::memory_order_acquire) != 0) return;
+    strata::core::ScopedCaptureRelaxed capture_guard;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8) {
+        // 21,256 B x 3 = 63,768 B <= 100 KiB on sm_86/sm_89 (2 -> 3 CTAs/SM, matching __launch_bounds__(256, 3)).
+        qsa_set_max_shared_carveout(attn_verify_shared_chunk_kernel<0>);
+        qsa_set_max_shared_carveout(attn_verify_shared_chunk_kernel<1>);
+        qsa_set_max_shared_carveout(attn_verify_shared_chunk_kernel<2>);
+        qsa_set_max_shared_carveout(attn_verify_shared_chunk_kernel<3>);
+    } else {
+        (void) cudaGetLastError();
+    }
+    done[dev].store(1, std::memory_order_release);
+}
+#endif
+
 }  // namespace
 
 bool qsa_decode_attn_verify_shared(const float* q, const QsaAttnPools& pools, const int32_t* shared_ids,
@@ -5979,6 +6106,9 @@ bool qsa_decode_attn_verify_shared(const float* q, const QsaAttnPools& pools, co
                                                                      : (!pools.k_pool || !pools.v_pool)))) {
         return false;
     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    qsa_verify_shared_carveout_once();
+#endif
     const int64_t cap_shared = cap + 16;
     const int n_chunks = (int) ((cap_shared + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap_shared, s);
