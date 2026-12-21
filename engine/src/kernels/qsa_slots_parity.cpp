@@ -798,43 +798,60 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                     }
-                    // Independent CPU exact INT8 IMMA + FP16 oracle
-                    std::vector<int8_t> k_q8((size_t) (mb * D), 0);
+                    // Independent CPU exact 3-pass split2 INT8 IMMA (qh*kh + qh*kl + ql*kh) + FP16 oracle
+                    std::vector<int8_t> k_qh((size_t) (mb * D), 0), k_ql((size_t) (mb * D), 0);
                     std::vector<float> k_sc((size_t) mb, 0.0f);
                     for (int64_t b = 0; b < mb; ++b) {
                         float amax = 0.0f;
                         for (int64_t d = 0; d < D; ++d) amax = std::max(amax, std::fabs(h_pooled[(size_t) (b * D + d)]));
-                        const float inv = (amax > 1e-35f) ? (127.0f / amax) : 0.0f;
+                        const float inv256 = (amax > 1e-35f) ? (32512.0f / amax) : 0.0f;
                         k_sc[(size_t) b] = (amax > 1e-35f) ? (amax * (1.0f / 127.0f)) : 0.0f;
-                        for (int64_t d = 0; d < D; ++d)
-                            k_q8[(size_t) (b * D + d)] = (int8_t) std::max(-127L, std::min(127L, std::lrintf(h_pooled[(size_t) (b * D + d)] * inv)));
+                        for (int64_t d = 0; d < D; ++d) {
+                            long X = std::lrintf(h_pooled[(size_t) (b * D + d)] * inv256);
+                            X = std::max(-32512L, std::min(32512L, X));
+                            const long hi = (X + 128L) >> 8;
+                            k_qh[(size_t) (b * D + d)] = (int8_t) hi;
+                            k_ql[(size_t) (b * D + d)] = (int8_t) (X - (hi << 8));
+                        }
                     }
                     double sse = 0.0, ssr = 0.0;
                     for (int64_t qi = 0; qi < nq; ++qi) {
                         const int64_t n_bid = h_steps[(size_t) (qi * k::kStepCount + k::kStepNBid)];
-                        std::vector<int8_t> q_q8((size_t) (H * D), 0);
+                        std::vector<int8_t> q_qh((size_t) (H * D), 0), q_ql((size_t) (H * D), 0);
                         std::vector<float> q_sc((size_t) H, 0.0f);
                         for (int64_t h = 0; h < H; ++h) {
                             float amax = 0.0f;
                             for (int64_t d = 0; d < D; ++d) amax = std::max(amax, std::fabs(h_q[(size_t) ((qi * H + h) * D + d)]));
-                            const float inv = (amax > 1e-35f) ? (127.0f / amax) : 0.0f;
+                            const float inv256 = (amax > 1e-35f) ? (32512.0f / amax) : 0.0f;
                             q_sc[(size_t) h] = (amax > 1e-35f) ? (amax * (1.0f / 127.0f)) : 0.0f;
-                            for (int64_t d = 0; d < D; ++d)
-                                q_q8[(size_t) (h * D + d)] = (int8_t) std::max(-127L, std::min(127L, std::lrintf(h_q[(size_t) ((qi * H + h) * D + d)] * inv)));
+                            for (int64_t d = 0; d < D; ++d) {
+                                long X = std::lrintf(h_q[(size_t) ((qi * H + h) * D + d)] * inv256);
+                                X = std::max(-32512L, std::min(32512L, X));
+                                const long hi = (X + 128L) >> 8;
+                                q_qh[(size_t) (h * D + d)] = (int8_t) hi;
+                                q_ql[(size_t) (h * D + d)] = (int8_t) (X - (hi << 8));
+                            }
                         }
                         const uint16_t* row_h = reinterpret_cast<const uint16_t*>(&got_raw[kCanary + (size_t) (qi * mb)]);
                         for (int64_t b = 0; b < n_bid; ++b) {
                             float o = 0.0f;
                             for (int64_t h = 0; h < H; ++h) {
-                                int32_t acc = 0;
-                                for (int64_t d = 0; d < D; ++d)
-                                    acc += (int32_t) q_q8[(size_t) (h * D + d)] * (int32_t) k_q8[(size_t) (b * D + d)];
-                                o += (float) (acc > 0 ? acc : 0) * (q_sc[(size_t) h] * k_sc[(size_t) b]);
+                                int32_t acc_hi = 0, acc_lo = 0;
+                                for (int64_t d = 0; d < D; ++d) {
+                                    const int32_t qh = (int32_t) q_qh[(size_t) (h * D + d)];
+                                    const int32_t ql = (int32_t) q_ql[(size_t) (h * D + d)];
+                                    const int32_t kh = (int32_t) k_qh[(size_t) (b * D + d)];
+                                    const int32_t kl = (int32_t) k_ql[(size_t) (b * D + d)];
+                                    acc_hi += qh * kh;
+                                    acc_lo += qh * kl + ql * kh;
+                                }
+                                const float dot = (float) acc_hi + (float) acc_lo * (1.0f / 256.0f);
+                                o += (dot > 0.0f ? dot : 0.0f) * (q_sc[(size_t) h] * k_sc[(size_t) b]);
                             }
                             const float o16 = f16_to_f32_host(f32_to_f16_rne_host(o));
                             const float g = f16_to_f32_host(row_h[b]);
                             const float r = ref_f32[(size_t) (qi * mb + b)];
-                            if (!std::isfinite(g) || std::fabs(g - o16) / std::max(1.0f, std::fabs(o16)) > 5e-3f) {
+                            if (!std::isfinite(g) || std::fabs(g - o16) / std::max(1.0f, std::fabs(o16)) > 2e-3f) {
                                 set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
                                 std::fprintf(stderr, "FAIL tp_score1_i8 pass1 oracle drift (fp16=%d qi=%lld b=%lld): got=%.5f o16=%.5f ref=%.5f\n",
                                              (int) fp16, (long long) qi, (long long) b, g, o16, r);
@@ -846,9 +863,9 @@ int main(int argc, char** argv) {
                         }
                     }
                     const double nmse = ssr > 0.0 ? (sse / ssr) : 0.0;
-                    if (!(nmse <= 2e-3)) {
+                    if (!(nmse <= 1e-5)) {
                         set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
-                        std::fprintf(stderr, "FAIL tp_score1_i8 pass1 NMSE=%.6e > 2e-3 (fp16=%d)\n", nmse, (int) fp16);
+                        std::fprintf(stderr, "FAIL tp_score1_i8 pass1 NMSE=%.6e > 1e-5 (fp16=%d)\n", nmse, (int) fp16);
                         return 1;
                     }
                     ck(cudaFree(d_sc_ref)); ck(cudaFree(d_sc_i8_raw)); ck(cudaFree(d_scr));
@@ -856,16 +873,18 @@ int main(int argc, char** argv) {
                 }
 
                 // Part B: Full 2-pass top-k recall parity (100% exact match vs baseline tp_score1_fp16tc_kernel AND 3xTF32).
-                enum TpKind { kTpNormal, kTpIndexer, kTpSmall, kTpNear, kTpDup, kTpWide };
-                struct TpCase { int64_t ctx; int64_t nq; int64_t extra_stride; TpKind kind; bool fp16; bool graph; };
+                enum TpKind { kTpNormal, kTpIndexer, kTpSmall, kTpNear, kTpDup, kTpWide, kTpOutlierSink, kTpAdversarialEq };
+                struct TpCase { int64_t ctx; int64_t nq; int64_t extra_stride; TpKind kind; bool fp16; bool graph; bool require_zero_fb; };
                 const TpCase tp_cases[] = {
-                    {16384, 33, 1, kTpNormal,  false, true},   // odd nq=33, odd max_blocks (4097), + CUDA Graph replay
-                    {16384, 33, 2, kTpIndexer, true,  false},  // pooled FP16, even max_blocks (4098)
-                    {16384, 32, 2, kTpSmall,   false, false},  // small integer exact ties
-                    {16384, 32, 2, kTpNear,    false, false},  // 1e-6 near-duplicates (tests exact FP32 band rescore!)
-                    {16384, 32, 2, kTpDup,     false, false},  // exact duplicate keys
-                    {16384, 32, 2, kTpWide,    false, false},  // wide magnitudes (>65504 FP16 overflow -> full tile fallback!)
-                    {65536, 64, 2, kTpIndexer, true,  false},  // full 64K (nb=16,384) serving regime!
+                    {16384, 33, 1, kTpNormal,        false, true,  true},   // odd nq=33, odd max_blocks (4097), + CUDA Graph replay
+                    {16384, 33, 2, kTpIndexer,       true,  false, true},   // pooled FP16, even max_blocks (4098)
+                    {16384, 32, 2, kTpSmall,         false, false, true},   // small integer exact ties
+                    {16384, 32, 2, kTpNear,          false, false, true},   // 1e-6 near-duplicates (tests exact FP32 band rescore!)
+                    {16384, 32, 2, kTpDup,           false, false, true},   // exact duplicate keys
+                    {16384, 32, 2, kTpWide,          false, false, false},  // wide magnitudes (>65504 FP16 overflow -> full tile fallback!)
+                    {65536, 64, 2, kTpIndexer,       true,  false, true},   // full 64K (nb=16,384) serving regime!
+                    {65536, 32, 2, kTpOutlierSink,   true,  false, true},   // 64K 12x outlier channels + 15x attention sinks (0% fallback!)
+                    {16384, 16, 2, kTpAdversarialEq, false, false, false},  // rank-1 correlated q == k (proves deterministic CS soundness!)
                 };
                 for (size_t ci = 0; ci < sizeof(tp_cases) / sizeof(tp_cases[0]); ++ci) {
                     const TpCase& tc = tp_cases[ci];
@@ -875,6 +894,10 @@ int main(int argc, char** argv) {
                     std::uniform_int_distribution<int> small(-3, 3), expo(-16, 16), coin(0, 9);
                     std::vector<float> h_pooled((size_t) (mb * D), 0.0f), h_dead((size_t) D), h_q((size_t) (nq * H * D));
                     std::vector<uint16_t> h_pooled16((size_t) (mb * D), 0u);
+                    std::vector<float> common_dir((size_t) D, 0.0f);
+                    if (tc.kind == kTpOutlierSink) {
+                        for (int i = 0; i < D; ++i) common_dir[(size_t) i] = nd(trng) * (i < 4 ? 12.0f : 1.0f) * 0.4f;
+                    }
                     auto unit = [&](float* v, int n, float norm) {
                         double ss = 0.0;
                         for (int i = 0; i < n; ++i) ss += (double) v[i] * v[i];
@@ -890,6 +913,14 @@ int main(int argc, char** argv) {
                                 unit(ck_, (int) D, std::sqrt((float) D));
                                 for (int i = 0; i < D; ++i) kb[i] += 0.25f * ck_[i];
                             }
+                        } else if (tc.kind == kTpOutlierSink) {
+                            const float sink = (b < 4) ? 15.0f : 1.0f;
+                            for (int i = 0; i < D; ++i) {
+                                const float ch = (i < 4) ? 12.0f : 1.0f;
+                                kb[i] = (nd(trng) * ch + common_dir[(size_t) i]) * sink;
+                            }
+                        } else if (tc.kind == kTpAdversarialEq) {
+                            for (int i = 0; i < D; ++i) kb[i] = (i == 0) ? 3.0f : 1.000123f;
                         } else if (tc.kind == kTpNear && b > 0 && coin(trng) < 5) {
                             for (int i = 0; i < D; ++i) kb[i] = kb[i - D] * (1.0f + 1e-6f * nd(trng));
                         } else if (tc.kind == kTpDup && b >= 8 && coin(trng) < 5) {
@@ -920,6 +951,13 @@ int main(int argc, char** argv) {
                                     for (int j = 0; j < D; ++j) qh[j] += 0.5f * kb[j];
                                 }
                                 unit(qh, (int) D, std::sqrt((float) D));
+                            } else if (tc.kind == kTpOutlierSink) {
+                                for (int j = 0; j < D; ++j) {
+                                    const float ch = (j < 4) ? 12.0f : 1.0f;
+                                    qh[j] = nd(trng) * ch + common_dir[(size_t) j] * 0.6f;
+                                }
+                            } else if (tc.kind == kTpAdversarialEq) {
+                                for (int j = 0; j < D; ++j) qh[j] = (j == 0) ? 3.0f : 1.000123f;
                             } else {
                                 for (int j = 0; j < D; ++j) {
                                     if (tc.kind == kTpWide) qh[j] = coin(trng) == 0 ? 0.0f : std::ldexp(nd(trng), expo(trng));
@@ -994,16 +1032,20 @@ int main(int argc, char** argv) {
                         if (!std::equal(h_base_ids.begin() + i * cap, h_base_ids.begin() + i * cap + w, h_i8_ids.begin() + i * cap)) ++diff_base;
                         if (!std::equal(h_ref_ids.begin() + i * cap, h_ref_ids.begin() + i * cap + w, h_i8_ids.begin() + i * cap)) ++diff_ref;
                     }
+                    float chk_ratio_max = 0.0f;
+                    const uint32_t ratio_bits = (uint32_t) tp_st[k::two_pass::kChkRatioMax];
+                    std::memcpy(&chk_ratio_max, &ratio_bits, 4);
                     if (diff_base != 0 || diff_ref != 0 || tp_st[k::two_pass::kChkIdQueries] != 0 ||
-                        tp_st[k::two_pass::kChkRescoredDiff] != 0 || tp_st[k::two_pass::kChkKeptOut] != 0) {
+                        tp_st[k::two_pass::kChkRescoredDiff] != 0 || tp_st[k::two_pass::kChkKeptOut] != 0 ||
+                        !(chk_ratio_max < 1.0f) || (tc.require_zero_fb && tp_st[k::two_pass::kStFull] != 0)) {
                         set_env("STRATA_QWEN4_TP_SCORE1_I8", had_prev_tp_i8 ? prev_tp_i8_buf : nullptr);
                         std::fprintf(stderr,
                                      "FAIL tp_score1_i8 case %zu (ctx=%lld nq=%lld mb=%lld fp16=%d): diff_base=%lld diff_ref=%lld "
-                                     "chk_id=%llu chk_resc=%llu chk_out=%llu full=%llu band=%llu\n",
+                                     "chk_id=%llu chk_resc=%llu chk_out=%llu ratio_max=%.4f full=%llu band=%llu\n",
                                      ci, (long long) tc.ctx, (long long) nq, (long long) mb, (int) tc.fp16,
                                      (long long) diff_base, (long long) diff_ref, tp_st[k::two_pass::kChkIdQueries],
                                      tp_st[k::two_pass::kChkRescoredDiff], tp_st[k::two_pass::kChkKeptOut],
-                                     tp_st[k::two_pass::kStFull], tp_st[k::two_pass::kStBand]);
+                                     chk_ratio_max, tp_st[k::two_pass::kStFull], tp_st[k::two_pass::kStBand]);
                         return 1;
                     }
 
