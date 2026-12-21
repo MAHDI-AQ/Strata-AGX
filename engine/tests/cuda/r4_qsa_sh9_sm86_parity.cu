@@ -216,6 +216,7 @@ int test_sh9_vec128_r4(cudaStream_t s) {
         };
         CUDA_CHECK(cudaMemcpy(d_grp_ptr, h_ptrs, 2 * sizeof(unsigned long long), cudaMemcpyHostToDevice));
 
+        native_expert_set_mode(8, 0);
         set_env_val("STRATA_MOE_SH9", "1");
         set_env_val("STRATA_EXP_MODE", "8");
         set_env_val("STRATA_IQ3_SH9", tc.iq ? "1" : "0");
@@ -295,6 +296,7 @@ int test_sh9_vec128_r4(cudaStream_t s) {
         CUDA_CHECK(cudaFree(d_b1));
     }
 
+    native_expert_set_mode(-1, 0);
     set_env_val("STRATA_SH9_VEC128", "0");
     CUDA_CHECK(cudaFree(d_xf)); CUDA_CHECK(cudaFree(d_xq));
     CUDA_CHECK(cudaFree(d_sh_g)); CUDA_CHECK(cudaFree(d_sh_u)); CUDA_CHECK(cudaFree(d_sh_d));
@@ -335,7 +337,7 @@ int test_dense_q8_multi_t8_16(cudaStream_t s) {
         {"GDN_QKVZ", 2048, 1024, 0},
         {"QSA_QKV",  2048, 512,  512},
     };
-    const int ts[] = {8, 9, 12, 16};
+    const int ts[] = {8, 9, 12, 15, 16};
     int failures = 0, checks = 0;
 
     for (const Shape& sh : shapes) {
@@ -365,6 +367,14 @@ int test_dense_q8_multi_t8_16(cudaStream_t s) {
         }
 
         for (int T : ts) {
+            CUDA_CHECK(cudaMemsetAsync(dr0, 0xff, (std::size_t) MAX_T * sh.n0 * 4, s));
+            CUDA_CHECK(cudaMemsetAsync(dr1, 0xff, (std::size_t) MAX_T * sh.n1 * 4, s));
+            CUDA_CHECK(cudaMemsetAsync(dg0, 0xff, (std::size_t) MAX_T * sh.n0 * 4, s));
+            CUDA_CHECK(cudaMemsetAsync(dg1, 0xff, (std::size_t) MAX_T * sh.n1 * 4, s));
+            if (sh.n2) {
+                CUDA_CHECK(cudaMemsetAsync(dr2, 0xff, (std::size_t) MAX_T * sh.n2 * 4, s));
+                CUDA_CHECK(cudaMemsetAsync(dg2, 0xff, (std::size_t) MAX_T * sh.n2 * 4, s));
+            }
             if (!dense_i8_tc_mmvq(8, dw0, dxq, dr0, K, sh.n0, T, s) ||
                 !dense_i8_tc_mmvq(8, dw1, dxq, dr1, K, sh.n1, T, s) ||
                 (sh.n2 && !dense_i8_tc_mmvq(8, dw2, dxq, dr2, K, sh.n2, T, s))) {
@@ -414,7 +424,7 @@ int test_dense_q8_multi_t8_16(cudaStream_t s) {
 
     CUDA_CHECK(cudaFree(dx)); CUDA_CHECK(cudaFree(dxq));
     if (failures == 0) {
-        std::printf("[PASS] dense_i8_tc_q8_multi_mmvq T={8,9,12,16} (%d/%d 0-ULP + CUDA-graph checks)\n", checks, checks);
+        std::printf("[PASS] dense_i8_tc_q8_multi_mmvq T={8,9,12,15,16} (%d/%d 0-ULP + CUDA-graph checks)\n", checks, checks);
     }
     return failures;
 }
@@ -487,6 +497,7 @@ int test_qsa_carveout_capture(cudaStream_t s) {
     pools.v_q4 = dv;
     pools.page_table = dpt;
     QsaAttnPoolsRows rows{};
+    rows.n = NQ;
     for (int r = 0; r < NQ; ++r) rows.p[r] = pools;
 
     set_env_val("STRATA_QSA_ATTN_FAST", "2");
@@ -494,11 +505,15 @@ int test_qsa_carveout_capture(cudaStream_t s) {
 
     // Reference: COALESCE=0 (q4_fast)
     set_env_val("STRATA_QSA_Q4_COALESCE", "0");
+    CUDA_CHECK(cudaMemsetAsync(dscr, 0xff, (std::size_t) NQ * scr_f * 4, s));
+    CUDA_CHECK(cudaMemsetAsync(dref, 0xff, hq.size() * 4, s));
     qsa_decode_attn_batch_rows(dq, rows, dids, dsteps, CAP, sh, dscr, dref, NQ, s, false);
     CUDA_CHECK(cudaStreamSynchronize(s));
 
     // Candidate: COALESCE=1 + verify_shared INSIDE CUDA Graph capture (verifies ScopedCaptureRelaxed carveout init!)
     set_env_val("STRATA_QSA_Q4_COALESCE", "1");
+    CUDA_CHECK(cudaMemsetAsync(dscr, 0xff, (std::size_t) NQ * scr_f * 4, s));
+    CUDA_CHECK(cudaMemsetAsync(dgot, 0xff, hq.size() * 4, s));
     cudaGraph_t gr = nullptr;
     cudaGraphExec_t ex = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
@@ -520,6 +535,8 @@ int test_qsa_carveout_capture(cudaStream_t s) {
     }
 
     // Verify verify_shared inside CUDA Graph capture (triggers qsa_verify_shared_carveout_once under capture!)
+    CUDA_CHECK(cudaMemsetAsync(dscr, 0xff, (std::size_t) NQ * scr_f * 4, s));
+    CUDA_CHECK(cudaMemsetAsync(dgot, 0xff, hq.size() * 4, s));
     CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
     const bool vs_ok = qsa_decode_attn_verify_shared(dq, pools, dids, dsh_n, dsteps, CAP, sh, dscr, dgot, NQ, s);
     CUDA_CHECK(cudaStreamEndCapture(s, &gr));
@@ -531,6 +548,19 @@ int test_qsa_carveout_capture(cudaStream_t s) {
     if (!vs_ok) {
         std::fprintf(stderr, "[FAIL] qsa_decode_attn_verify_shared returned false\n");
         ++failures;
+    } else {
+        CUDA_CHECK(cudaMemcpy(hgot.data(), dgot, hgot.size() * 4, cudaMemcpyDeviceToHost));
+        float max_diff = 0.0f;
+        int nonfinite = 0;
+        for (std::size_t i = 0; i < (std::size_t) (NH * HD); ++i) {
+            if (!std::isfinite(hgot[i])) { ++nonfinite; continue; }
+            max_diff = std::max(max_diff, std::fabs(hgot[i] - href[i]));
+        }
+        if (nonfinite > 0 || max_diff > 1e-3f) {
+            std::fprintf(stderr, "[FAIL] qsa_decode_attn_verify_shared row0 nonfinite=%d max_diff=%.3e\n",
+                         nonfinite, max_diff);
+            ++failures;
+        }
     }
 
     set_env_val("STRATA_QSA_Q4_COALESCE", "0");
