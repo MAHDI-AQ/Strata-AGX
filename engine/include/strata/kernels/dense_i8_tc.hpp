@@ -42,15 +42,76 @@ bool dense_i8_tc_bm64_topk64_prepare(int ggml_type, int n_in, int half_rows, int
 /// True when the current CUDA device already has scratch & kernel attributes ready for
 /// capture-safe `dense_i8_tc_bm64_topk64_mmvq` (no cudaMalloc during graph capture).
 bool dense_i8_tc_bm64_topk64_ready(int ggml_type, int n_in, int half_rows, int T);
+
+constexpr int kTopk64MaxPenRows = 16;
+constexpr int kTopk64MaxPenEntries = 64;
+
+/// Compact per-row deduplicated penalty table for Zero-DRAM BM=64 Top-64 split-head kernels
+/// (penalty_last_n <= 64). Pre-allocated in VRAM outside CUDA graph capture and populated before
+/// graph replay; loaded into a block-local 512-bit/token SMEM bitmap by dense_i8_tc_bm64_topk64_mmvq.
+struct alignas(16) Topk64PenaltyRow {
+    int32_t tok_id[kTopk64MaxPenEntries];
+    uint16_t count[kTopk64MaxPenEntries];
+    float penalty_repeat;
+    float penalty_freq;
+    float penalty_present;
+    int32_t n_entries;
+};
+static_assert(sizeof(Topk64PenaltyRow) == 400, "Topk64PenaltyRow must stay compact and 16B-aligned");
+
+struct alignas(16) Topk64PenaltyTable {
+    uint32_t active_mask;
+    uint32_t _pad[3];
+    Topk64PenaltyRow rows[kTopk64MaxPenRows];
+};
+
+/// Pack one token row's tail history [history + max(0, history_len - take), +take) into a
+/// deduplicated Topk64PenaltyRow (max 64 entries). Returns true iff n_entries > 0 (row active).
+inline bool pack_topk64_penalty_row(const int32_t* history, int history_len,
+                                    int penalty_last_n, float penalty_repeat,
+                                    float penalty_freq, float penalty_present,
+                                    int full_n_vocab, Topk64PenaltyRow& out) noexcept {
+    out.n_entries = 0;
+    out.penalty_repeat = penalty_repeat;
+    out.penalty_freq = penalty_freq;
+    out.penalty_present = penalty_present;
+    const bool pen = penalty_last_n > 0 &&
+                     (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
+    if (!pen || history == nullptr || history_len <= 0 || penalty_last_n > kTopk64MaxPenEntries) return false;
+    const int hlen = penalty_last_n < history_len ? penalty_last_n : history_len;
+    const int32_t* hrow = history + (history_len - hlen);
+    int n = 0;
+    for (int i = 0; i < hlen; ++i) {
+        const int32_t v = hrow[i];
+        if (v < 0 || (full_n_vocab > 0 && v >= full_n_vocab)) continue;
+        int found = -1;
+        for (int e = 0; e < n; ++e) {
+            if (out.tok_id[e] == v) { found = e; break; }
+        }
+        if (found >= 0) {
+            out.count[found] = (uint16_t) (out.count[found] + 1u);
+        } else if (n < kTopk64MaxPenEntries) {
+            out.tok_id[n] = v;
+            out.count[n] = 1u;
+            ++n;
+        }
+    }
+    out.n_entries = n;
+    return n > 0;
+}
+
 /// Zero-DRAM split-head BM=64 cp.async Top-64 epilogue (Q6_K=14 & Q5_K=13, T=1..16, sm_80+):
 /// reduces each kDistSplitBlockSpan=4096 block directly into `cand_half` ([T, nb_half, k_stride] int2 of
-/// (global_vocab_id, float_bits)) with y = nullptr (zero FP32 logits DRAM R+W) and optional `nf_half`
-/// ([T * kNonfiniteBlocks] uint32_t) matching `logits_nonfinite_rows`, 0-ULP bit-exact.
+/// (global_vocab_id, float_bits)) with y = nullptr (zero FP32 logits DRAM R+W), optional `nf_half`
+/// ([T * kNonfiniteBlocks] uint32_t) matching `logits_nonfinite_rows`, and optional device `pen_table`
+/// (penalty_last_n <= 64, indexed at `pen_row_offset + t`), 0-ULP bit-exact vs sampler.cu.
 bool dense_i8_tc_bm64_topk64_mmvq(int ggml_type, const void* w, const void* xq,
                                   void* cand_half, uint32_t* nf_half,
                                   int n_in, int half_rows, int vocab_offset,
                                   int T, int k_stride = 64, void* stream = nullptr,
-                                  int full_n_vocab = 0);
+                                  int full_n_vocab = 0,
+                                  const Topk64PenaltyTable* pen_table = nullptr,
+                                  int pen_row_offset = 0);
 #endif
 
 /// Decode / verify multi-token INT8 TC GEMM: Y[T, n_out] = X_q8_1[T, n_in/32] * W[n_out, n_in]^T.

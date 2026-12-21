@@ -284,8 +284,24 @@ public:
     void set_history(const int32_t* history, int history_len) {
         hist_d_ = history;
         hist_len_ = history_len;
+#ifdef STRATA_Q4_OPT
+        // Clear any cached host mirror so callers updating only device history fall back to D2H safely.
+        hist_host_ = nullptr;
+        hist_host_t_ = 0;
+        hist_host_len_ = 0;
+#endif
         if (next_) next_->set_history(history, history_len);
     }
+#ifdef STRATA_Q4_OPT
+    /// Optional host mirror of the current solo window's penalty history [T, history_len] (same contents as
+    /// set_history) so Zero-DRAM Top-64 penalty staging avoids any D2H copy. Must remain valid during run().
+    void set_history_host(const int32_t* history_host, int T, int history_len) {
+        hist_host_ = history_host;
+        hist_host_t_ = T;
+        hist_host_len_ = history_len;
+        if (next_) next_->set_history_host(history_host, T, history_len);
+    }
+#endif
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): for the NEXT run() only, judge the
     /// window's first `n_q` drafts against the drafter's distributions `q` (host memory, n_q rows of kSpecQStride
     /// int32: ids, -1 terminated, then probabilities as float bits) with rejection sampling instead of exact match; the
@@ -1151,6 +1167,11 @@ private:
     std::map<int, BatchKey> pinned_hbase_bkey_;
     bool use_solo_zero_dram_graph(int T) const noexcept;
     bool can_use_batch_zero_dram_topk(const int* rows, int S) const noexcept;
+    bool stage_solo_zero_dram_penalties(int T, std::string& err) const;
+    bool stage_batch_zero_dram_penalties(const int* rows, int S, const int32_t* tokens, std::string& err) const;
+    const int32_t* hist_host_ = nullptr;
+    int hist_host_t_ = 0;
+    int hist_host_len_ = 0;
 #endif
     void ensure_full_logits(int T, bool sync) const;
     int max_t_ = 0;

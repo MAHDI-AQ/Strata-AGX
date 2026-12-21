@@ -7283,6 +7283,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+#ifdef STRATA_Q4_OPT
+    if (pre_zd && !stage_solo_zero_dram_penalties(T, err)) return false;
+#endif
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -7540,6 +7543,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
         if (ple_vram_hit) ss.ple.vram_cache->maybe_install_promoted(cs_);
+#endif
+#ifdef STRATA_Q4_OPT
+        if (run_zd && !stage_solo_zero_dram_penalties(T, err)) return false;
 #endif
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
@@ -9266,11 +9272,14 @@ bool Verifier::use_solo_zero_dram_graph(int T) const noexcept {
     if (head_ == nullptr || !head_->loaded() || !head_->is_split() || !head_->supports_zero_dram_topk()) return false;
     if (T <= 0 || T > head_->max_split_t() || T > 16 || fp8_head_wanted(head_)) return false;
     if (zero_dram_debug_or_sampler_blocked()) return false;
-    if (hist_d_ != nullptr) return false;
     const bool pen = sampling_.penalty_last_n > 0 &&
                      (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
                       sampling_.penalty_present != 0.0f);
-    if (pen || sampling_.logit_bias != nullptr || !logit_bias_host_.empty()) return false;
+    if (pen && (sampling_.penalty_last_n > strata::kernels::kTopk64MaxPenEntries ||
+                hist_d_ == nullptr || hist_len_ <= 0)) {
+        return false;
+    }
+    if (sampling_.logit_bias != nullptr || !logit_bias_host_.empty()) return false;
     const bool is_greedy = sampling_.greedy || sampling_.temperature <= 0.0f;
     if (!is_greedy && sampling_.top_k > strata::kernels::kDistSplitMaxK) return false;
     return true;
@@ -9293,10 +9302,93 @@ bool Verifier::can_use_batch_zero_dram_topk(const int* rows, int S) const noexce
         const auto& sp = slot_sp_[(size_t) slot];
         const bool pen = sp.penalty_last_n > 0 &&
                          (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-        if (pen || sp.logit_bias != nullptr) return false;
+        if (pen && sp.penalty_last_n > strata::kernels::kTopk64MaxPenEntries) return false;
+        if (sp.logit_bias != nullptr) return false;
         if ((size_t) slot < slot_bias_dev_.size() && slot_bias_dev_[(size_t) slot] != nullptr) return false;
         const bool is_greedy = sp.greedy || sp.temperature <= 0.0f;
         if (!is_greedy && sp.top_k > strata::kernels::kDistSplitMaxK) return false;
+    }
+    return true;
+}
+
+bool Verifier::stage_solo_zero_dram_penalties(int T, std::string& err) const {
+    if (head_ == nullptr) {
+        err = "verify: zero-dram penalty staging without split head";
+        return false;
+    }
+    const bool pen = sampling_.penalty_last_n > 0 &&
+                     (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                      sampling_.penalty_present != 0.0f);
+    bool ok = false;
+    if (!pen) {
+        ok = head_->stage_zero_dram_penalties(nullptr, nullptr, nullptr, T, cs_);
+    } else if (hist_host_ != nullptr && hist_host_t_ >= T && hist_host_len_ == hist_len_ && hist_len_ > 0) {
+        strata::kernels::SamplerParams params[strata::kernels::kTopk64MaxPenRows]{};
+        const int32_t* ptrs[strata::kernels::kTopk64MaxPenRows]{};
+        int lens[strata::kernels::kTopk64MaxPenRows]{};
+        for (int t = 0; t < T; ++t) {
+            params[t] = sampling_;
+            ptrs[t] = hist_host_ + (size_t) t * (size_t) hist_len_;
+            lens[t] = hist_len_;
+        }
+        ok = head_->stage_zero_dram_penalties(params, ptrs, lens, T, cs_);
+    } else {
+        ok = head_->stage_zero_dram_penalties_from_dev_hist(sampling_, hist_d_, hist_len_, T, cs_);
+    }
+    if (!ok) {
+        err = "verify: zero-dram solo penalty staging failed";
+        return false;
+    }
+    return true;
+}
+
+bool Verifier::stage_batch_zero_dram_penalties(const int* rows, int S, const int32_t* tokens, std::string& err) const {
+    if (head_ == nullptr || rows == nullptr || tokens == nullptr || S <= 0 || S > strata::kernels::kTopk64MaxPenRows) {
+        err = "verify batch: invalid zero-dram penalty staging arguments";
+        return false;
+    }
+    int max_hlen = 0;
+    strata::kernels::SamplerParams params[strata::kernels::kTopk64MaxPenRows]{};
+    for (int t = 0; t < S; ++t) {
+        auto sp = slot_sp_[(size_t) rows[t]];
+        const bool pen = sp.penalty_last_n > 0 &&
+                         (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (!pen) {
+            sp.penalty_last_n = 0;
+        } else {
+            if (sp.penalty_last_n > strata::kernels::kTopk64MaxPenEntries) {
+                err = "verify batch: zero-dram penalty_last_n exceeds 64";
+                return false;
+            }
+            if (sp.penalty_last_n > max_hlen) max_hlen = sp.penalty_last_n;
+        }
+        params[t] = sp;
+    }
+    bool ok = false;
+    if (max_hlen == 0) {
+        ok = head_->stage_zero_dram_penalties(nullptr, nullptr, nullptr, S, cs_);
+    } else {
+        std::vector<const int32_t*> tails(slots_.size(), nullptr);
+        std::vector<int64_t> n_tails(slots_.size(), 0);
+        for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
+            tails[b] = slot_tail_[b].data();
+            n_tails[b] = (int64_t) slot_tail_[b].size();
+        }
+        int32_t hbuf[strata::kernels::kTopk64MaxPenRows * strata::kernels::kTopk64MaxPenEntries];
+        strata::kernels::slot_penalty_rows(rows, tokens, S, tails.data(), n_tails.data(), max_hlen, hbuf);
+        const int32_t* ptrs[strata::kernels::kTopk64MaxPenRows]{};
+        int lens[strata::kernels::kTopk64MaxPenRows]{};
+        for (int t = 0; t < S; ++t) {
+            if (params[t].penalty_last_n > 0) {
+                ptrs[t] = hbuf + (size_t) t * (size_t) max_hlen;
+                lens[t] = max_hlen;
+            }
+        }
+        ok = head_->stage_zero_dram_penalties(params, ptrs, lens, S, cs_);
+    }
+    if (!ok) {
+        err = "verify batch: zero-dram penalty staging failed";
+        return false;
     }
     return true;
 }
@@ -11453,6 +11545,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     if (!capture_batch(rows, S, hbase, use_long, err, batch_zd) ||
         (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
         return false;
+    if (batch_zd && !stage_batch_zero_dram_penalties(rows, S, tokens, err)) return false;
 #else
     if (!capture_batch(rows, S, hbase, use_long, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
         return false;
@@ -12140,6 +12233,16 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
         return true;
     }
 #endif
+#ifdef STRATA_Q4_OPT
+    if (last_run_zero_dram_topk_ && !split_logits_materialized_ &&
+        head_ != nullptr && head_->loaded() && head_->is_split() && S > 0 && S <= head_->max_split_t()) {
+        if (head_->sample_split_dist_topk_slots(nullptr, S, draws.data(), (int) draws.size(),
+                                                nullptr, nullptr, 0, m_out_, cs_)) {
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+            return true;
+        }
+    }
+#endif
     std::vector<int32_t> hrows;
     if (max_hlen > 0) {
         std::vector<const int32_t*> tails(slots_.size(), nullptr);
@@ -12166,11 +12269,11 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
         }
     }
 #ifdef STRATA_Q4_OPT
-    if ((strata::core::qwen4_split_head_dist_topk_enabled() || last_run_zero_dram_topk_) &&
+    if (strata::core::qwen4_split_head_dist_topk_enabled() &&
+        !last_run_zero_dram_topk_ &&
         !split_logits_materialized_ &&
         head_ != nullptr && head_->loaded() && head_->is_split() && S > 0 && S <= head_->max_split_t()) {
-        const float* const dist_logits = last_run_zero_dram_topk_ ? nullptr : head_logits_;
-        if (head_->sample_split_dist_topk_slots(dist_logits, S, draws.data(), (int) draws.size(),
+        if (head_->sample_split_dist_topk_slots(head_logits_, S, draws.data(), (int) draws.size(),
                                                 max_hlen > 0 ? hrows.data() : nullptr,
                                                 max_hlen > 0 ? slot_hist_d_ : nullptr,
                                                 max_hlen, m_out_, cs_)) {
@@ -13328,9 +13431,11 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         sp.counter = (uint64_t) last_pos0_;
         bool dist_done = false;
 #ifdef STRATA_Q4_OPT
-        if (strata::core::qwen4_split_head_dist_topk_enabled() && !split_logits_materialized_ &&
+        if ((strata::core::qwen4_split_head_dist_topk_enabled() || last_run_zero_dram_topk_) &&
+            !split_logits_materialized_ &&
             head_ != nullptr && head_->loaded() && head_->is_split() && T > 0 && T <= head_->max_split_t()) {
-            dist_done = head_->sample_split_dist_topk_uniform(head_logits_, T, hist_d_, hist_len_, sp, m_out_, cs_);
+            const float* const dist_logits_ptr = last_run_zero_dram_topk_ ? nullptr : head_logits_;
+            dist_done = head_->sample_split_dist_topk_uniform(dist_logits_ptr, T, hist_d_, hist_len_, sp, m_out_, cs_);
         }
 #endif
         if (!dist_done) {
@@ -13447,7 +13552,16 @@ bool Verifier::prewarm_batch_group_graphs(int b_group, int t_max, bool deferred,
         ~DeferredGuard() { flag = saved; }
     } deferred_guard{staging_deferred_, staging_deferred_};
     staging_deferred_ = use_deferred;
+    const bool prewarm_zd =
+        strata::core::qwen4_split_head_zero_dram_enabled() &&
+        g_ != nullptr && le_ >= g_->n_layers &&
+        head_sampling_ && !need_logits_ &&
+        head_ != nullptr && head_->loaded() && head_->is_split() &&
+        head_->supports_zero_dram_topk() && !fp8_head_wanted(head_) &&
+        !zero_dram_debug_or_sampler_blocked() &&
+        head_->prepare_zero_dram_topk(std::min(s_cap, std::min(head_->max_split_t(), 16)));
     int warmed = 0;
+    int warmed_zd = 0;
     bool commit_warmed = false;
     for (int ti = 0; ti < n_tiers; ++ti) {
         const int S = kTiersAll[ti];
@@ -13460,6 +13574,17 @@ bool Verifier::prewarm_batch_group_graphs(int b_group, int t_max, bool deferred,
             break;
         }
         if (!capture_batch(rows, S, 0, false, err)) return false;
+        if (prewarm_zd && S <= head_->max_split_t() && S <= 16) {
+            const int cap_S_zd = effective_s_key(S);
+            if (cap_S_zd > 0 && cap_S_zd <= head_->max_split_t() && cap_S_zd <= 16 &&
+                head_->prepare_zero_dram_topk(cap_S_zd)) {
+                size_t free_zd = 0, total_zd = 0;
+                if (cudaMemGetInfo(&free_zd, &total_zd) == cudaSuccess && free_zd >= kMinFreeBytes) {
+                    if (!capture_batch(rows, S, 0, false, err, /*zero_dram_topk=*/true)) return false;
+                    ++warmed_zd;
+                }
+            }
+        }
         if (!commit_warmed) {
             if (use_deferred) {
                 if (!capture_deferred(rows, S, 0, err)) return false;
@@ -13473,8 +13598,8 @@ bool Verifier::prewarm_batch_group_graphs(int b_group, int t_max, bool deferred,
     }
     vram_guard.record();
     std::fprintf(stderr,
-                 "strata verify: batch-group prewarmed %d verify tiers + %d masked commit on CUDA%d (b_group=%d, s_cap=%d, deferred=%d, vram_delta=%.1f MiB, cuda_delta=%.1f MiB, nvml_delta=%.1f MiB)\n",
-                 warmed, commit_warmed ? 1 : 0, device_, bg, s_cap, use_deferred ? 1 : 0,
+                 "strata verify: batch-group prewarmed %d verify tiers (+ %d zero-dram) + %d masked commit on CUDA%d (b_group=%d, s_cap=%d, deferred=%d, vram_delta=%.1f MiB, cuda_delta=%.1f MiB, nvml_delta=%.1f MiB)\n",
+                 warmed, warmed_zd, commit_warmed ? 1 : 0, device_, bg, s_cap, use_deferred ? 1 : 0,
                  (double) vram_guard.delta / 1048576.0,
                  (double) vram_guard.cuda_delta / 1048576.0,
                  (double) vram_guard.nvml_delta / 1048576.0);

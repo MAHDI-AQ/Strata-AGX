@@ -89,14 +89,76 @@ __device__ __forceinline__ void warp_bitonic_sort64(float& v0, int& i0, float& v
     warp_bitonic_merge64<Desc>(v0, i0, v1, i1, lane);
 }
 
+// Exact transcription of sampler.cu:apply_penalties (`llama_sampler_penalties_apply`):
+// repeat multiplies non-positive logits and divides positive ones; presence is boolean (count > 0).
+__device__ __forceinline__ float topk64_apply_penalties(
+    float logit, int count, float penalty_repeat, float penalty_freq, float penalty_present) {
+    if (count <= 0) return logit;
+    if (logit <= 0.0f) logit *= penalty_repeat;
+    else               logit /= penalty_repeat;
+    logit -= (float) count * penalty_freq + (count > 0 ? 1.0f : 0.0f) * penalty_present;
+    return logit;
+}
+
+// Build a block-local 512-bit/token membership bitmap in SMEM (`BN * 64` bytes) for this CTA's
+// 512-row vocab span `[sub_start_global, sub_start_global + 512)`. Zero SMEM/global overhead when
+// `pen_table == nullptr || pen_table->active_mask == 0u`.
+template <int BN>
+__device__ __forceinline__ void topk64_load_pen_bitmap(
+    const Topk64PenaltyTable* __restrict__ pen_table,
+    int pen_row_offset, int T, int sub_start_global,
+    int tid, int warp, int lane,
+    uint32_t (&s_pen_bits)[BN][16], uint32_t& s_pen_hit_mask) {
+    if (pen_table == nullptr) return;
+    const uint32_t amask = pen_table->active_mask;
+    if (tid == 0) s_pen_hit_mask = 0u;
+    if (amask != 0u) {
+        for (int i = tid; i < BN * 16; i += 256) {
+            s_pen_bits[i >> 4][i & 15] = 0u;
+        }
+        __syncthreads();
+        for (int t = warp; t < T; t += 8) {
+            const int ridx = pen_row_offset + t;
+            if (ridx < 0 || ridx >= kTopk64MaxPenRows || ((amask & (1u << ridx)) == 0u)) continue;
+            const Topk64PenaltyRow& pr = pen_table->rows[ridx];
+            const int n = min(pr.n_entries, kTopk64MaxPenEntries);
+            uint32_t hit = 0u;
+            if (lane < n) {
+                const int tok = pr.tok_id[lane];
+                if (tok >= sub_start_global && (tok - sub_start_global) < kTopk64SubSpan) {
+                    const int loc = tok - sub_start_global;
+                    atomicOr(&s_pen_bits[t][loc >> 5], 1u << (loc & 31));
+                    hit = 1u;
+                }
+            }
+            if (lane + 32 < n) {
+                const int tok = pr.tok_id[lane + 32];
+                if (tok >= sub_start_global && (tok - sub_start_global) < kTopk64SubSpan) {
+                    const int loc = tok - sub_start_global;
+                    atomicOr(&s_pen_bits[t][loc >> 5], 1u << (loc & 31));
+                    hit = 1u;
+                }
+            }
+            if (__any_sync(0xFFFFFFFFu, hit != 0u) && lane == 0) {
+                atomicOr(&s_pen_hit_mask, 1u << t);
+            }
+        }
+    }
+    __syncthreads();
+}
+
 // Merge 64 newly computed FP32 logits (tile [m0, m0 + 64)) into the warp's running descending Top-64 list
-// in `s_topk_row[64]`, while accumulating exact non-finite detection (NaN, +Inf, -Inf) into `nf_acc`.
+// in `s_topk_row[64]`, while accumulating exact non-finite detection (NaN, +Inf, -Inf) on RAW logits into `nf_acc`
+// and applying exact sampler.cu penalties (when `pen_row != nullptr`) right before the Warp Bitonic Sort.
 __device__ __forceinline__ void warp_update_topk64(
     int2* __restrict__ s_topk_row,
     const float* __restrict__ s_tile_y_row,
     uint32_t& nf_acc,
     int m0, int half_rows, int vocab_offset, int sentinel_id,
-    bool first_tile, int lane) {
+    bool first_tile, int lane,
+    const Topk64PenaltyRow* __restrict__ pen_row,
+    const uint32_t* __restrict__ s_pen_bits_row,
+    int mt) {
     const int r0 = m0 + lane;
     const int r1 = r0 + 32;
     const bool ok0 = r0 < half_rows;
@@ -104,14 +166,43 @@ __device__ __forceinline__ void warp_update_topk64(
     float v0 = ok0 ? s_tile_y_row[lane] : __int_as_float(0xff800000);
     float v1 = ok1 ? s_tile_y_row[lane + 32] : __int_as_float(0xff800000);
 
-    // Exact IEEE-754 exponent-all-ones test matching logits_nonfinite_kernel (NaN, +Inf, -Inf).
-    const uint32_t u0 = __float_as_uint(v0);
-    const uint32_t u1 = __float_as_uint(v1);
-    const int bad = (ok0 && ((u0 & 0x7f800000u) == 0x7f800000u)) ||
-                    (ok1 && ((u1 & 0x7f800000u) == 0x7f800000u));
+    // Exact IEEE-754 exponent-all-ones test on RAW logits matching logits_nonfinite_rows (NaN, +Inf, -Inf).
+    const uint32_t raw_u0 = __float_as_uint(v0);
+    const uint32_t raw_u1 = __float_as_uint(v1);
+    const int bad = (ok0 && ((raw_u0 & 0x7f800000u) == 0x7f800000u)) ||
+                    (ok1 && ((raw_u1 & 0x7f800000u) == 0x7f800000u));
     if (__any_sync(0xFFFFFFFFu, bad)) nf_acc = 1u;
 
-    // Exclude OOB, NaN, and -Inf; preserve +Inf and all finite floats (including -0.0f / +0.0f bit patterns).
+    // Apply repeat/frequency/presence penalties 0-ULP identically to sampler.cu before sorting.
+    if (__builtin_expect(pen_row != nullptr, 0)) {
+        const uint32_t w0 = s_pen_bits_row[mt * 2];
+        const uint32_t w1 = s_pen_bits_row[mt * 2 + 1];
+        if ((w0 | w1) != 0u) {
+            const int n_pen = min(pen_row->n_entries, kTopk64MaxPenEntries);
+            if (ok0 && ((w0 >> lane) & 1u)) {
+                const int gid0 = vocab_offset + r0;
+                int cnt = 0;
+                for (int e = 0; e < n_pen; ++e) {
+                    if (pen_row->tok_id[e] == gid0) { cnt = (int) pen_row->count[e]; break; }
+                }
+                v0 = topk64_apply_penalties(v0, cnt, pen_row->penalty_repeat,
+                                            pen_row->penalty_freq, pen_row->penalty_present);
+            }
+            if (ok1 && ((w1 >> lane) & 1u)) {
+                const int gid1 = vocab_offset + r1;
+                int cnt = 0;
+                for (int e = 0; e < n_pen; ++e) {
+                    if (pen_row->tok_id[e] == gid1) { cnt = (int) pen_row->count[e]; break; }
+                }
+                v1 = topk64_apply_penalties(v1, cnt, pen_row->penalty_repeat,
+                                            pen_row->penalty_freq, pen_row->penalty_present);
+            }
+        }
+    }
+
+    // Exclude OOB, NaN, and -Inf (after penalties); preserve +Inf and all finite floats (incl. -0.0f / +0.0f).
+    const uint32_t u0 = __float_as_uint(v0);
+    const uint32_t u1 = __float_as_uint(v1);
     const bool drop0 = !ok0 || ((u0 & 0x7fffffffu) > 0x7f800000u) || (u0 == 0xff800000u);
     const bool drop1 = !ok1 || ((u1 & 0x7fffffffu) > 0x7f800000u) || (u1 == 0xff800000u);
     int i0 = drop0 ? sentinel_id : (vocab_offset + r0);
@@ -159,11 +250,12 @@ dense_i8_tc_zero_u32_kernel(uint32_t* __restrict__ dst, int n) {
     for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = 0u;
 }
 
-// ---- Q6_K BM=64 BN=8 Zero-DRAM Top-64 Kernel (T=1..8, 256 threads, 34.2 KiB SMEM -> 2 CTAs/SM w/ 100 KiB carveout) ----
+// ---- Q6_K BM=64 BN=8 Zero-DRAM Top-64 Kernel (T=1..8, 256 threads, 34.6 KiB SMEM -> 2 CTAs/SM w/ 100 KiB carveout) ----
 __global__ void __launch_bounds__(256, 2)
 dense_i8_tc_q6k_bm64_topk64_t8_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
     int2* __restrict__ sub_cand, uint32_t* __restrict__ nf_half,
+    const Topk64PenaltyTable* __restrict__ pen_table, int pen_row_offset,
     int n_in, int half_rows, int vocab_offset, int T, int k_stride, int nb_half, int sentinel_id) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 64;
@@ -200,6 +292,10 @@ dense_i8_tc_q6k_bm64_topk64_t8_kernel(
         float red[BN][BM];   // 2048 B: kw=1 writes, kw=0 adds in-place -> row-major [tok][row] for epilogue!
     } u;
     __shared__ int2 s_topk[BN][kTopk64MaxK];
+    __shared__ uint32_t s_pen_bits[BN][16];
+    __shared__ uint32_t s_pen_hit_mask;
+    topk64_load_pen_bitmap<BN>(pen_table, pen_row_offset, T, vocab_offset + sub_start,
+                               tid, warp, lane, s_pen_bits, s_pen_hit_mask);
 
     const int w_row0 = tid >> 4;   // 0..15
     const int w_seg = tid & 15;    // 0..13 active
@@ -305,8 +401,11 @@ dense_i8_tc_q6k_bm64_topk64_t8_kernel(
         __syncthreads();
 
         if (warp < T) {
+            const Topk64PenaltyRow* pen_r = (pen_table != nullptr && ((s_pen_hit_mask >> warp) & 1u))
+                                                ? &pen_table->rows[pen_row_offset + warp]
+                                                : nullptr;
             warp_update_topk64(s_topk[warp], u.red[warp], nf_acc, m0, half_rows,
-                               vocab_offset, sentinel_id, mt == 0, lane);
+                               vocab_offset, sentinel_id, mt == 0, lane, pen_r, s_pen_bits[warp], mt);
         }
         __syncthreads();
     }
@@ -321,16 +420,17 @@ dense_i8_tc_q6k_bm64_topk64_t8_kernel(
         }
     }
 #else
-    (void) weights; (void) xq; (void) sub_cand; (void) nf_half; (void) n_in;
+    (void) weights; (void) xq; (void) sub_cand; (void) nf_half; (void) pen_table; (void) pen_row_offset; (void) n_in;
     (void) half_rows; (void) vocab_offset; (void) T; (void) k_stride; (void) nb_half; (void) sentinel_id;
 #endif
 }
 
-// ---- Q6_K BM=64 BN=16 Zero-DRAM Top-64 Kernel (T=9..16, 256 threads, 40.3 KiB SMEM -> 2 CTAs/SM w/ 100 KiB carveout) ----
+// ---- Q6_K BM=64 BN=16 Zero-DRAM Top-64 Kernel (T=9..16, 256 threads, 41.3 KiB SMEM -> 2 CTAs/SM w/ 100 KiB carveout) ----
 __global__ void __launch_bounds__(256, 2)
 dense_i8_tc_q6k_bm64_topk64_t16_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
     int2* __restrict__ sub_cand, uint32_t* __restrict__ nf_half,
+    const Topk64PenaltyTable* __restrict__ pen_table, int pen_row_offset,
     int n_in, int half_rows, int vocab_offset, int T, int k_stride, int nb_half, int sentinel_id) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 64;
@@ -368,6 +468,10 @@ dense_i8_tc_q6k_bm64_topk64_t16_kernel(
         float tile_y[BN][BM];   // 4096 B <= 4352 B (zero extra SMEM!)
     } u;
     __shared__ int2 s_topk[BN][kTopk64MaxK];
+    __shared__ uint32_t s_pen_bits[BN][16];
+    __shared__ uint32_t s_pen_hit_mask;
+    topk64_load_pen_bitmap<BN>(pen_table, pen_row_offset, T, vocab_offset + sub_start,
+                               tid, warp, lane, s_pen_bits, s_pen_hit_mask);
 
     const int w_row0 = tid >> 4;
     const int w_seg = tid & 15;
@@ -469,12 +573,19 @@ dense_i8_tc_q6k_bm64_topk64_t16_kernel(
         __syncthreads();
 
         if (warp < T) {
+            const Topk64PenaltyRow* pen_r0 = (pen_table != nullptr && ((s_pen_hit_mask >> warp) & 1u))
+                                                 ? &pen_table->rows[pen_row_offset + warp]
+                                                 : nullptr;
             warp_update_topk64(s_topk[warp], u.tile_y[warp], nf_acc0, m0, half_rows,
-                               vocab_offset, sentinel_id, mt == 0, lane);
+                               vocab_offset, sentinel_id, mt == 0, lane, pen_r0, s_pen_bits[warp], mt);
         }
         if (warp + 8 < T) {
-            warp_update_topk64(s_topk[warp + 8], u.tile_y[warp + 8], nf_acc1, m0, half_rows,
-                               vocab_offset, sentinel_id, mt == 0, lane);
+            const int t_hi = warp + 8;
+            const Topk64PenaltyRow* pen_r1 = (pen_table != nullptr && ((s_pen_hit_mask >> t_hi) & 1u))
+                                                 ? &pen_table->rows[pen_row_offset + t_hi]
+                                                 : nullptr;
+            warp_update_topk64(s_topk[t_hi], u.tile_y[t_hi], nf_acc1, m0, half_rows,
+                               vocab_offset, sentinel_id, mt == 0, lane, pen_r1, s_pen_bits[t_hi], mt);
         }
         __syncthreads();
     }
@@ -499,16 +610,17 @@ dense_i8_tc_q6k_bm64_topk64_t16_kernel(
         }
     }
 #else
-    (void) weights; (void) xq; (void) sub_cand; (void) nf_half; (void) n_in;
+    (void) weights; (void) xq; (void) sub_cand; (void) nf_half; (void) pen_table; (void) pen_row_offset; (void) n_in;
     (void) half_rows; (void) vocab_offset; (void) T; (void) k_stride; (void) nb_half; (void) sentinel_id;
 #endif
 }
 
-// ---- Q5_K BM=64 BN=8 Zero-DRAM Top-64 Kernel (T=1..8, 256 threads, 28.5 KiB SMEM -> 3 CTAs/SM w/ 100 KiB carveout) ----
+// ---- Q5_K BM=64 BN=8 Zero-DRAM Top-64 Kernel (T=1..8, 256 threads, 29.0 KiB SMEM -> 3 CTAs/SM w/ 100 KiB carveout) ----
 __global__ void __launch_bounds__(256, 2)
 dense_i8_tc_q5k_bm64_topk64_t8_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
     int2* __restrict__ sub_cand, uint32_t* __restrict__ nf_half,
+    const Topk64PenaltyTable* __restrict__ pen_table, int pen_row_offset,
     int n_in, int half_rows, int vocab_offset, int T, int k_stride, int nb_half, int sentinel_id) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 64;
@@ -543,6 +655,10 @@ dense_i8_tc_q5k_bm64_topk64_t8_kernel(
         float red[BN][BM];
     } u;
     __shared__ int2 s_topk[BN][kTopk64MaxK];
+    __shared__ uint32_t s_pen_bits[BN][16];
+    __shared__ uint32_t s_pen_hit_mask;
+    topk64_load_pen_bitmap<BN>(pen_table, pen_row_offset, T, vocab_offset + sub_start,
+                               tid, warp, lane, s_pen_bits, s_pen_hit_mask);
 
     const int w_row0 = tid >> 4;   // 0..15
     const int w_seg = tid & 15;    // 0..10 active (11 * 16 = 176 B)
@@ -618,8 +734,11 @@ dense_i8_tc_q5k_bm64_topk64_t8_kernel(
         __syncthreads();
 
         if (warp < T) {
+            const Topk64PenaltyRow* pen_r = (pen_table != nullptr && ((s_pen_hit_mask >> warp) & 1u))
+                                                ? &pen_table->rows[pen_row_offset + warp]
+                                                : nullptr;
             warp_update_topk64(s_topk[warp], u.red[warp], nf_acc, m0, half_rows,
-                               vocab_offset, sentinel_id, mt == 0, lane);
+                               vocab_offset, sentinel_id, mt == 0, lane, pen_r, s_pen_bits[warp], mt);
         }
         __syncthreads();
     }
@@ -634,16 +753,17 @@ dense_i8_tc_q5k_bm64_topk64_t8_kernel(
         }
     }
 #else
-    (void) weights; (void) xq; (void) sub_cand; (void) nf_half; (void) n_in;
+    (void) weights; (void) xq; (void) sub_cand; (void) nf_half; (void) pen_table; (void) pen_row_offset; (void) n_in;
     (void) half_rows; (void) vocab_offset; (void) T; (void) k_stride; (void) nb_half; (void) sentinel_id;
 #endif
 }
 
-// ---- Q5_K BM=64 BN=16 Zero-DRAM Top-64 Kernel (T=9..16, 256 threads, 35.1 KiB SMEM -> 2 CTAs/SM w/ 100 KiB carveout) ----
+// ---- Q5_K BM=64 BN=16 Zero-DRAM Top-64 Kernel (T=9..16, 256 threads, 36.0 KiB SMEM -> 2 CTAs/SM w/ 100 KiB carveout) ----
 __global__ void __launch_bounds__(256, 2)
 dense_i8_tc_q5k_bm64_topk64_t16_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
     int2* __restrict__ sub_cand, uint32_t* __restrict__ nf_half,
+    const Topk64PenaltyTable* __restrict__ pen_table, int pen_row_offset,
     int n_in, int half_rows, int vocab_offset, int T, int k_stride, int nb_half, int sentinel_id) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 64;
@@ -679,6 +799,10 @@ dense_i8_tc_q5k_bm64_topk64_t16_kernel(
         float tile_y[BN][BM];   // 4096 B <= 5120 B (zero extra SMEM!)
     } u;
     __shared__ int2 s_topk[BN][kTopk64MaxK];
+    __shared__ uint32_t s_pen_bits[BN][16];
+    __shared__ uint32_t s_pen_hit_mask;
+    topk64_load_pen_bitmap<BN>(pen_table, pen_row_offset, T, vocab_offset + sub_start,
+                               tid, warp, lane, s_pen_bits, s_pen_hit_mask);
 
     const int w_row0 = tid >> 4;
     const int w_seg = tid & 15;
@@ -750,12 +874,19 @@ dense_i8_tc_q5k_bm64_topk64_t16_kernel(
         __syncthreads();
 
         if (warp < T) {
+            const Topk64PenaltyRow* pen_r0 = (pen_table != nullptr && ((s_pen_hit_mask >> warp) & 1u))
+                                                 ? &pen_table->rows[pen_row_offset + warp]
+                                                 : nullptr;
             warp_update_topk64(s_topk[warp], u.tile_y[warp], nf_acc0, m0, half_rows,
-                               vocab_offset, sentinel_id, mt == 0, lane);
+                               vocab_offset, sentinel_id, mt == 0, lane, pen_r0, s_pen_bits[warp], mt);
         }
         if (warp + 8 < T) {
-            warp_update_topk64(s_topk[warp + 8], u.tile_y[warp + 8], nf_acc1, m0, half_rows,
-                               vocab_offset, sentinel_id, mt == 0, lane);
+            const int t_hi = warp + 8;
+            const Topk64PenaltyRow* pen_r1 = (pen_table != nullptr && ((s_pen_hit_mask >> t_hi) & 1u))
+                                                 ? &pen_table->rows[pen_row_offset + t_hi]
+                                                 : nullptr;
+            warp_update_topk64(s_topk[t_hi], u.tile_y[t_hi], nf_acc1, m0, half_rows,
+                               vocab_offset, sentinel_id, mt == 0, lane, pen_r1, s_pen_bits[t_hi], mt);
         }
         __syncthreads();
     }
@@ -780,7 +911,7 @@ dense_i8_tc_q5k_bm64_topk64_t16_kernel(
         }
     }
 #else
-    (void) weights; (void) xq; (void) sub_cand; (void) nf_half; (void) n_in;
+    (void) weights; (void) xq; (void) sub_cand; (void) nf_half; (void) pen_table; (void) pen_row_offset; (void) n_in;
     (void) half_rows; (void) vocab_offset; (void) T; (void) k_stride; (void) nb_half; (void) sentinel_id;
 #endif
 }
@@ -968,12 +1099,16 @@ bool dense_i8_tc_bm64_topk64_ready(int ggml_type, int n_in, int half_rows, int T
 bool dense_i8_tc_bm64_topk64_mmvq(int ggml_type, const void* w, const void* xq,
                                   void* cand_half, uint32_t* nf_half,
                                   int n_in, int half_rows, int vocab_offset,
-                                  int T, int k_stride, void* stream, int full_n_vocab) {
+                                  int T, int k_stride, void* stream, int full_n_vocab,
+                                  const Topk64PenaltyTable* pen_table, int pen_row_offset) {
 #if !defined(__HIPCC__)
     if ((ggml_type != kTypeQ6_K && ggml_type != kTypeQ5_K) ||
         w == nullptr || xq == nullptr || cand_half == nullptr ||
         n_in <= 0 || (n_in % 256) != 0 || half_rows <= 0 || vocab_offset < 0 ||
         T < 1 || T > kTopk64MaxT || k_stride < 1 || k_stride > kTopk64MaxK) {
+        return false;
+    }
+    if (pen_table != nullptr && (pen_row_offset < 0 || pen_row_offset + T > kTopk64MaxPenRows)) {
         return false;
     }
     if (((uintptr_t) xq & 3u) != 0u) return false;
@@ -1010,18 +1145,22 @@ bool dense_i8_tc_bm64_topk64_mmvq(int ggml_type, const void* w, const void* xq,
     if (ggml_type == kTypeQ6_K) {
         if (T <= 8) {
             dense_i8_tc_q6k_bm64_topk64_t8_kernel<<<grid, 256u, 0, s>>>(
-                w_u8, xq_b, sub_cand, nf_half, n_in, half_rows, vocab_offset, T, k_stride, nb_half, sentinel_id);
+                w_u8, xq_b, sub_cand, nf_half, pen_table, pen_row_offset,
+                n_in, half_rows, vocab_offset, T, k_stride, nb_half, sentinel_id);
         } else {
             dense_i8_tc_q6k_bm64_topk64_t16_kernel<<<grid, 256u, 0, s>>>(
-                w_u8, xq_b, sub_cand, nf_half, n_in, half_rows, vocab_offset, T, k_stride, nb_half, sentinel_id);
+                w_u8, xq_b, sub_cand, nf_half, pen_table, pen_row_offset,
+                n_in, half_rows, vocab_offset, T, k_stride, nb_half, sentinel_id);
         }
     } else {
         if (T <= 8) {
             dense_i8_tc_q5k_bm64_topk64_t8_kernel<<<grid, 256u, 0, s>>>(
-                w_u8, xq_b, sub_cand, nf_half, n_in, half_rows, vocab_offset, T, k_stride, nb_half, sentinel_id);
+                w_u8, xq_b, sub_cand, nf_half, pen_table, pen_row_offset,
+                n_in, half_rows, vocab_offset, T, k_stride, nb_half, sentinel_id);
         } else {
             dense_i8_tc_q5k_bm64_topk64_t16_kernel<<<grid, 256u, 0, s>>>(
-                w_u8, xq_b, sub_cand, nf_half, n_in, half_rows, vocab_offset, T, k_stride, nb_half, sentinel_id);
+                w_u8, xq_b, sub_cand, nf_half, pen_table, pen_row_offset,
+                n_in, half_rows, vocab_offset, T, k_stride, nb_half, sentinel_id);
         }
     }
 
@@ -1031,7 +1170,7 @@ bool dense_i8_tc_bm64_topk64_mmvq(int ggml_type, const void* w, const void* xq,
 #else
     (void) ggml_type; (void) w; (void) xq; (void) cand_half; (void) nf_half;
     (void) n_in; (void) half_rows; (void) vocab_offset; (void) T; (void) k_stride;
-    (void) stream; (void) full_n_vocab;
+    (void) stream; (void) full_n_vocab; (void) pen_table; (void) pen_row_offset;
     return false;
 #endif
 }

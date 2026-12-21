@@ -9,11 +9,14 @@
 //        - T = 1, 4, 8, 12, 16
 //        - Odd half_rows: 17, 65, 513, 4097, 16401 (with non-zero vocab_offset)
 //        - k_stride = 64, 20, 1
+//        - Exhaustive penalties: presence=1.5, frequency=0.5, repeat=1.15 (positive & negative logits),
+//          penalty_last_n=64 (incl. history_len > 64 tail slicing & non-zero pen_row_offset)
 //   3. Exact tie-breaking (within-tile, cross-tile, cross-subblock, cross-block, +0.0f/-0.0f),
 //      NaN / +Inf / -Inf handling, and `nf_half` non-finite flag parity (incl. auto-clear on next finite launch).
 //   4. End-to-end `NativeHead::run_verify_split(..., head_logits_dev0=nullptr, skip_argmax=true, zero_dram_topk=true)`
-//      CUDA Graph capture + 5x replay + `sample_split_dist_topk_{slots,uniform,spec}` for BOTH Q6_K and Q5_K
-//      at odd split halves (16385 + 16385 = 32770), plus negative safety gates (penalties/bias/top_k>64 rejected).
+//      CUDA Graph capture + 5x replay with CHANGING penalty histories between replays +
+//      `sample_split_dist_topk_{slots,uniform,spec}` for BOTH Q6_K and Q5_K at odd split halves
+//      (16385 + 16385 = 32770), plus negative safety gates (penalty_last_n>64 / unstaged pen / bias / top_k>64).
 #include "strata/core/native_head.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/spec_prob.hpp"
@@ -29,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #ifdef STRATA_Q4_OPT
@@ -328,6 +332,195 @@ int run_kernel_parity_for_type(int type, cudaStream_t cs) {
         }
     }
 
+    // ---- Exhaustive 0-ULP kernel penalty parity (presence=1.5, frequency=0.5, repeat=1.15, penalty_last_n=64) ----
+    {
+        constexpr int kHistStride = 80;  // > 64 to prove tail-window slicing matches sampler.cu!
+        strata::kernels::Topk64PenaltyTable* d_pen_tbl = nullptr;
+        int32_t* d_pen_hist = nullptr;
+        CK(cudaMalloc((void**) &d_pen_tbl, sizeof(strata::kernels::Topk64PenaltyTable)));
+        CK(cudaMalloc((void**) &d_pen_hist, (size_t) max_t * kHistStride * sizeof(int32_t)));
+
+        const int pen_rows_list[] = {65, 513, 4097, 16401};
+        for (int T : test_ts) {
+            if (T > max_t) continue;
+            strata::kernels::native_quantize_q8_1(d_mixed, d_xq, kNIn, T, cs);
+            if (!strata::kernels::dense_i8_tc_mmvq(type, d_weights, d_xq, d_ref_pad, kNIn, kPadRows, T, cs)) {
+                std::fprintf(stderr, "FAIL %s pen T=%d: ref mmvq failed\n", type_label(type), T);
+                return 1;
+            }
+            CK(cudaStreamSynchronize(cs));
+            std::vector<float> h_pad((size_t) T * kPadRows);
+            CK(cudaMemcpy(h_pad.data(), d_ref_pad, h_pad.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            for (int half_rows : pen_rows_list) {
+                const int vocab_offset = (half_rows == 16401) ? 16401 : (half_rows == 4097 ? 4097 : 0);
+                const int full_vocab = vocab_offset + half_rows;
+                const int nb_half = (half_rows + strata::kernels::kDistSplitBlockSpan - 1) /
+                                    strata::kernels::kDistSplitBlockSpan;
+
+                std::vector<float> h_half((size_t) T * half_rows);
+                for (int t = 0; t < T; ++t) {
+                    std::memcpy(h_half.data() + (size_t) t * half_rows, h_pad.data() + (size_t) t * kPadRows,
+                                (size_t) half_rows * sizeof(float));
+                }
+                CK(cudaMemcpy(d_ref_half, h_half.data(), h_half.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+                std::vector<int32_t> h_hist((size_t) T * kHistStride, -1);
+                std::vector<strata::kernels::SamplerSlotRow> h_rows((size_t) T);
+                strata::kernels::Topk64PenaltyTable h_tbl{};
+                h_tbl.active_mask = 0u;
+                // Test non-zero pen_row_offset when T <= 8 to exercise chunked head slices.
+                const int pen_row_off = (T <= 8 && half_rows == 4097) ? 4 : 0;
+
+                for (int t = 0; t < T; ++t) {
+                    // Find highest positive and negative logits in this half so repeat_penalty hits BOTH signs!
+                    std::vector<std::pair<float, int>> pos_cands, neg_cands;
+                    pos_cands.reserve((size_t) half_rows);
+                    neg_cands.reserve((size_t) half_rows);
+                    const float* rowp = h_half.data() + (size_t) t * half_rows;
+                    for (int r = 0; r < half_rows; ++r) {
+                        if (rowp[r] > 0.0f) pos_cands.push_back({rowp[r], vocab_offset + r});
+                        else neg_cands.push_back({rowp[r], vocab_offset + r});
+                    }
+                    std::sort(pos_cands.begin(), pos_cands.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+                    std::sort(neg_cands.begin(), neg_cands.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+
+                    int32_t* hr = h_hist.data() + (size_t) t * kHistStride;
+                    // Prefix [0..15] outside the tail 64 window: put top-1 token here to prove it is NOT penalized
+                    // unless also present in [16..79].
+                    if (!pos_cands.empty()) {
+                        for (int i = 0; i < 16; ++i) hr[i] = pos_cands[0].second;
+                    }
+                    // Tail [16..79] (64 slots): mix top positive logits (with multiplicity 1..4), top negative logits,
+                    // seam rows, +/-0.0f tie rows (5, 7), out-of-half ids, and -1/OOB sentinels.
+                    int w = 16;
+                    for (size_t i = 1; i < pos_cands.size() && w < 44; ++i) {
+                        const int mult = (i <= 3) ? (int) (4 - i) : 1;
+                        for (int m = 0; m < mult && w < 44; ++m) hr[w++] = pos_cands[i].second;
+                    }
+                    for (size_t i = 0; i < neg_cands.size() && w < 64; ++i) {
+                        const int mult = (i < 2) ? 3 : 1;
+                        for (int m = 0; m < mult && w < 64; ++m) hr[w++] = neg_cands[i].second;
+                    }
+                    if (w < 68 && half_rows > 7) {
+                        hr[w++] = vocab_offset + 5;  // +0.0f row
+                        hr[w++] = vocab_offset + 7;  // -0.0f row
+                        hr[w++] = vocab_offset + 0;  // tie row 0
+                        hr[w++] = vocab_offset + (half_rows - 1);  // odd tail row
+                    }
+                    if (w < 72 && vocab_offset > 10) {
+                        hr[w++] = 3;                 // token in OTHER split half
+                        hr[w++] = vocab_offset - 1;  // right below seam
+                    }
+                    if (w < 76) {
+                        hr[w++] = -1;
+                        hr[w++] = full_vocab + 5;    // OOB token id
+                    }
+                    for (; w < kHistStride; ++w) hr[w] = vocab_offset + ((w * 13 + t) % half_rows);
+
+                    auto& rr = h_rows[(size_t) t];
+                    rr.logits_row = t;
+                    rr.out_idx = t;
+                    rr.params.temperature = (t % 5 == 4) ? 0.0f : 0.7f;
+                    rr.params.greedy = (rr.params.temperature <= 0.0f);
+                    rr.params.top_k = 64;
+                    const int mode = t % 5;
+                    if (mode == 0) {
+                        // Production Qwen4 config: presence_penalty=1.5, penalty_last_n=64
+                        rr.params.penalty_last_n = 64;
+                        rr.params.penalty_repeat = 1.0f;
+                        rr.params.penalty_freq = 0.0f;
+                        rr.params.penalty_present = 1.5f;
+                    } else if (mode == 1) {
+                        // All 3 combined: presence=1.5, frequency=0.5, repeat=1.15, last_n=64
+                        rr.params.penalty_last_n = 64;
+                        rr.params.penalty_repeat = 1.15f;
+                        rr.params.penalty_freq = 0.5f;
+                        rr.params.penalty_present = 1.5f;
+                    } else if (mode == 2) {
+                        // Pure repeat=1.15 (positive & negative logits) + shorter last_n=37
+                        rr.params.penalty_last_n = 37;
+                        rr.params.penalty_repeat = 1.15f;
+                        rr.params.penalty_freq = 0.0f;
+                        rr.params.penalty_present = 0.0f;
+                    } else if (mode == 3) {
+                        // Pure frequency=0.5, last_n=64
+                        rr.params.penalty_last_n = 64;
+                        rr.params.penalty_repeat = 1.0f;
+                        rr.params.penalty_freq = 0.5f;
+                        rr.params.penalty_present = 0.0f;
+                    } else {
+                        // Unpenalized greedy row mixed in the same batch!
+                        rr.params.penalty_last_n = 0;
+                        rr.params.penalty_repeat = 1.0f;
+                        rr.params.penalty_freq = 0.0f;
+                        rr.params.penalty_present = 0.0f;
+                    }
+                    if (rr.params.penalty_last_n > 0) {
+                        rr.history = d_pen_hist + (size_t) t * kHistStride;
+                        rr.history_len = kHistStride;
+                        if (strata::kernels::pack_topk64_penalty_row(
+                                hr, kHistStride, rr.params.penalty_last_n, rr.params.penalty_repeat,
+                                rr.params.penalty_freq, rr.params.penalty_present, full_vocab,
+                                h_tbl.rows[pen_row_off + t])) {
+                            h_tbl.active_mask |= (1u << (pen_row_off + t));
+                        }
+                    }
+                }
+
+                CK(cudaMemcpy(d_pen_hist, h_hist.data(), h_hist.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d_rows, h_rows.data(), h_rows.size() * sizeof(strata::kernels::SamplerSlotRow),
+                              cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d_pen_tbl, &h_tbl, sizeof(h_tbl), cudaMemcpyHostToDevice));
+
+                const size_t cur_elems = (size_t) T * (size_t) nb_half * 64u;
+                CK(cudaMemsetAsync(d_cand_ref, 0x55, cur_elems * sizeof(int2), cs));
+                CK(cudaMemsetAsync(d_cand_zd, 0xaa, cur_elems * sizeof(int2), cs));
+                CK(cudaMemsetAsync(d_nf_zd, 0xff, (size_t) T * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t), cs));
+
+                if (!strata::kernels::sample_dist_split_part_slots(d_ref_half, half_rows, vocab_offset, full_vocab,
+                                                                   d_rows, T, 64, nb_half, d_cand_ref, cs)) {
+                    std::fprintf(stderr, "FAIL %s pen T=%d half=%d: ref part_slots failed\n",
+                                 type_label(type), T, half_rows);
+                    return 1;
+                }
+                if (!strata::kernels::dense_i8_tc_bm64_topk64_mmvq(type, d_weights, d_xq, d_cand_zd, d_nf_zd,
+                                                                   kNIn, half_rows, vocab_offset, T, 64, cs,
+                                                                   full_vocab, d_pen_tbl, pen_row_off)) {
+                    std::fprintf(stderr, "FAIL %s pen T=%d half=%d: dense_i8_tc_bm64_topk64_mmvq failed\n",
+                                 type_label(type), T, half_rows);
+                    return 1;
+                }
+                CK(cudaStreamSynchronize(cs));
+
+                std::vector<int2> h_cref(cur_elems), h_czd(cur_elems);
+                CK(cudaMemcpy(h_cref.data(), d_cand_ref, cur_elems * sizeof(int2), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(h_czd.data(), d_cand_zd, cur_elems * sizeof(int2), cudaMemcpyDeviceToHost));
+                for (int t = 0; t < T; ++t) {
+                    const int check_k = h_rows[(size_t) t].params.greedy ? 1 : 64;
+                    for (int b = 0; b < nb_half; ++b) {
+                        for (int r = 0; r < check_k; ++r) {
+                            const size_t idx = ((size_t) t * (size_t) nb_half + (size_t) b) * 64u + (size_t) r;
+                            if (h_cref[idx].x != h_czd[idx].x || h_cref[idx].y != h_czd[idx].y) {
+                                std::fprintf(stderr,
+                                             "FAIL %s penalty 0-ULP mismatch T=%d half=%d off=%d (t=%d blk=%d rank=%d): "
+                                             "ref=(id=%d bits=0x%08x) zd=(id=%d bits=0x%08x)\n",
+                                             type_label(type), T, half_rows, pen_row_off, t, b, r,
+                                             h_cref[idx].x, (unsigned) h_cref[idx].y,
+                                             h_czd[idx].x, (unsigned) h_czd[idx].y);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cudaFree(d_pen_tbl);
+        cudaFree(d_pen_hist);
+    }
+
     // ---- Edge-case test: NaN, +Inf, -Inf handling + nf_half detection & auto-clear on next finite run ----
     {
         constexpr int kEdgeRows = 4113;  // 2 blocks (4096 + 17)
@@ -447,7 +640,8 @@ int run_kernel_parity_for_type(int type, cudaStream_t cs) {
     cudaFree(d_nf_ref);
     cudaFree(d_nf_zd);
     cudaFree(d_rows);
-    std::printf("PASS kernel 0-ULP + odd-tail + ties + NaN/Inf (%s)\n", type_label(type));
+    std::printf("PASS kernel 0-ULP + odd-tail + ties + NaN/Inf + penalties(pres/freq/rep,last_n<=64) (%s)\n",
+                type_label(type));
     return 0;
 }
 
@@ -503,8 +697,9 @@ int run_native_head_graph_parity_for_type(int type, cudaStream_t cs) {
     CK(cudaMalloc((void**) &d_graph_out, (size_t) max_t * sizeof(int32_t)));
     CK(cudaMalloc((void**) &d_dtok, (size_t) max_t * sizeof(int32_t)));
     CK(cudaMalloc((void**) &d_qbuf, (size_t) max_t * strata::core::kSpecQStride * sizeof(int32_t)));
-    CK(cudaMalloc((void**) &d_hist, (size_t) max_t * 32u * sizeof(int32_t)));
-    CK(cudaMemset(d_hist, 0, (size_t) max_t * 32u * sizeof(int32_t)));
+    constexpr int kGraphHistStride = 80;
+    CK(cudaMalloc((void**) &d_hist, (size_t) max_t * kGraphHistStride * sizeof(int32_t)));
+    CK(cudaMemset(d_hist, 0, (size_t) max_t * kGraphHistStride * sizeof(int32_t)));
     CK(cudaMalloc((void**) &d_split_nf, (size_t) max_t * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t)));
     CK(cudaMalloc((void**) &d_ref_topk, (size_t) max_t * 64u * sizeof(int2)));
     CK(cudaMalloc((void**) &d_zd_topk, (size_t) max_t * 64u * sizeof(int2)));
@@ -546,13 +741,239 @@ int run_native_head_graph_parity_for_type(int type, cudaStream_t cs) {
         CK(cudaGraphInstantiate(&exec, gr, 0));
         CK(cudaGraphDestroy(gr));
         CK(cudaGraphUpload(exec, cs));
-        for (int rep = 0; rep < 5; ++rep) {
-            CK(cudaGraphLaunch(exec, cs));
+
+        std::vector<float> h_ref_logits((size_t) T * kNOut);
+        CK(cudaMemcpy(h_ref_logits.data(), d_ref_logits, h_ref_logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // Build base heterogeneous SamplerSlotRow batch (greedy + sampled, top_k in {0, 1, 20, 40, 64}, gumbel 0/1)
+        std::vector<strata::kernels::SamplerSlotRow> base_rows((size_t) T);
+        const int ks[] = {0, 1, 20, 40, 64};
+        const float temps[] = {0.7f, 0.0f, 0.3f, 1.0f, 1.4f};
+        const float top_ps[] = {0.95f, 1.0f, 0.75f, 0.9f};
+        const float min_ps[] = {0.0f, 0.05f, 0.12f};
+        for (int t = 0; t < T; ++t) {
+            auto& r = base_rows[(size_t) t];
+            r.logits_row = t;
+            r.out_idx = t;
+            r.params.seed = 9001ull + (uint64_t) t * 97ull;
+            r.params.counter = 500ull + (uint64_t) t * 3ull;
+            r.params.temperature = temps[(size_t) t % 5u];
+            r.params.greedy = (r.params.temperature <= 0.0f);
+            r.params.top_k = ks[(size_t) t % 5u];
+            r.params.top_p = top_ps[(size_t) t % 4u];
+            r.params.min_p = min_ps[(size_t) t % 3u];
+            r.params.min_keep = 1 + (t % 3);
+            r.params.gumbel = (t % 2 == 1);
         }
-        CK(cudaStreamSynchronize(cs));
+
+        // Precompute per-row top positive & negative token ids across BOTH halves for penalty stress.
+        std::vector<std::vector<int>> row_top_pos((size_t) T), row_top_neg((size_t) T);
+        for (int t = 0; t < T; ++t) {
+            const float* lp = h_ref_logits.data() + (size_t) t * kNOut;
+            std::vector<std::pair<float, int>> pc, nc;
+            pc.reserve(kNOut);
+            nc.reserve(kNOut);
+            for (int v = 0; v < kNOut; ++v) {
+                if (lp[v] > 0.0f) pc.push_back({lp[v], v});
+                else nc.push_back({lp[v], v});
+            }
+            std::sort(pc.begin(), pc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::sort(nc.begin(), nc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (size_t i = 0; i < std::min<size_t>(pc.size(), 48u); ++i) row_top_pos[(size_t) t].push_back(pc[i].second);
+            for (size_t i = 0; i < std::min<size_t>(nc.size(), 48u); ++i) row_top_neg[(size_t) t].push_back(nc[i].second);
+        }
+
+        // 5x CUDA Graph replays of the SAME captured exec with CHANGING penalty histories between replays!
+        //   rep 0: no penalties
+        //   rep 1: presence_penalty=1.5, penalty_last_n=64 (Qwen4 production config)
+        //   rep 2: presence=1.5, frequency=0.5, repeat=1.15, penalty_last_n=64 (positive + negative logits + greedy)
+        //   rep 3: rotating history + spec verification parity via stage_zero_dram_penalties_from_dev_hist
+        //   rep 4: cleared back to no penalties (verifies active_mask resets cleanly to 0)
+        std::vector<int2> rep0_topk((size_t) T * 64u);
+        for (int rep = 0; rep < 5; ++rep) {
+            auto rows = base_rows;
+            std::vector<int32_t> h_hist((size_t) T * kGraphHistStride, -1);
+            std::vector<strata::kernels::SamplerParams> stage_params((size_t) T);
+            std::vector<const int32_t*> stage_ptrs((size_t) T, nullptr);
+            std::vector<int> stage_lens((size_t) T, 0);
+
+            if (rep == 0 || rep == 4) {
+                if (!split_head.stage_zero_dram_penalties(nullptr, nullptr, nullptr, T, cs)) {
+                    std::fprintf(stderr, "FAIL %s T=%d rep=%d: clear stage_zero_dram_penalties failed\n",
+                                 type_label(type), T, rep);
+                    return 1;
+                }
+            } else if (rep == 1 || rep == 2) {
+                for (int t = 0; t < T; ++t) {
+                    auto& r = rows[(size_t) t];
+                    int32_t* hr = h_hist.data() + (size_t) t * kGraphHistStride;
+                    // Put stale token in prefix [0..15] outside last_n=64 window.
+                    if (!row_top_pos[(size_t) t].empty()) {
+                        for (int i = 0; i < 16; ++i) hr[i] = row_top_pos[(size_t) t][0];
+                    }
+                    int w = 16;
+                    const size_t start_i = (rep == 1) ? 0u : 1u;
+                    for (size_t i = start_i; i < row_top_pos[(size_t) t].size() && w < 52; ++i) {
+                        const int mult = (rep == 2 && i < 5) ? 3 : 1;
+                        for (int m = 0; m < mult && w < 52; ++m) hr[w++] = row_top_pos[(size_t) t][i];
+                    }
+                    for (size_t i = 0; i < row_top_neg[(size_t) t].size() && w < 76; ++i) {
+                        const int mult = (rep == 2 && i < 3) ? 2 : 1;
+                        for (int m = 0; m < mult && w < 76; ++m) hr[w++] = row_top_neg[(size_t) t][i];
+                    }
+                    // Include cross-half seam tokens 16384 and 16385!
+                    if (w < 80) hr[w++] = 16384;
+                    if (w < 80) hr[w++] = 16385;
+                    while (w < kGraphHistStride) hr[w++] = -1;
+
+                    r.params.penalty_last_n = 64;
+                    if (rep == 1) {
+                        r.params.penalty_repeat = 1.0f;
+                        r.params.penalty_freq = 0.0f;
+                        r.params.penalty_present = 1.5f;
+                    } else {
+                        r.params.penalty_repeat = 1.15f;
+                        r.params.penalty_freq = 0.5f;
+                        r.params.penalty_present = 1.5f;
+                    }
+                    r.history = d_hist + (size_t) t * kGraphHistStride;
+                    r.history_len = kGraphHistStride;
+                    stage_params[(size_t) t] = r.params;
+                    stage_ptrs[(size_t) t] = hr;
+                    stage_lens[(size_t) t] = kGraphHistStride;
+                }
+                CK(cudaMemcpyAsync(d_hist, h_hist.data(), h_hist.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
+                if (!split_head.stage_zero_dram_penalties(stage_params.data(), stage_ptrs.data(), stage_lens.data(),
+                                                          T, cs)) {
+                    std::fprintf(stderr, "FAIL %s T=%d rep=%d: stage_zero_dram_penalties failed\n",
+                                 type_label(type), T, rep);
+                    return 1;
+                }
+            } else {
+                // rep == 3: uniform params with all 3 penalties staged via device history fallback!
+                strata::kernels::SamplerParams usp{};
+                usp.greedy = false;
+                usp.temperature = 0.7f;
+                usp.top_k = 40;
+                usp.top_p = 0.95f;
+                usp.min_p = 0.05f;
+                usp.penalty_last_n = 64;
+                usp.penalty_repeat = 1.15f;
+                usp.penalty_freq = 0.5f;
+                usp.penalty_present = 1.5f;
+                usp.seed = 77777ull;
+                usp.counter = 1234ull;
+                for (int t = 0; t < T; ++t) {
+                    int32_t* hr = h_hist.data() + (size_t) t * kGraphHistStride;
+                    int w = 16;
+                    for (size_t i = 0; i < row_top_pos[(size_t) t].size() && w < 56; ++i) {
+                        const int mult = (i < 4) ? 2 : 1;
+                        for (int m = 0; m < mult && w < 56; ++m) hr[w++] = row_top_pos[(size_t) t][i];
+                    }
+                    for (size_t i = 0; i < row_top_neg[(size_t) t].size() && w < 80; ++i) {
+                        hr[w++] = row_top_neg[(size_t) t][i];
+                    }
+                    rows[(size_t) t].params = usp;
+                    rows[(size_t) t].params.counter = usp.counter + (uint64_t) t;
+                    rows[(size_t) t].history = d_hist + (size_t) t * kGraphHistStride;
+                    rows[(size_t) t].history_len = kGraphHistStride;
+                }
+                CK(cudaMemcpyAsync(d_hist, h_hist.data(), h_hist.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
+                if (!split_head.stage_zero_dram_penalties_from_dev_hist(usp, d_hist, kGraphHistStride, T, cs)) {
+                    std::fprintf(stderr, "FAIL %s T=%d rep=3: stage_zero_dram_penalties_from_dev_hist failed\n",
+                                 type_label(type), T);
+                    return 1;
+                }
+            }
+
+            CK(cudaGraphLaunch(exec, cs));
+
+            if (!strata::kernels::sample_full_topk_slots_for_test(d_ref_logits, kNOut, rows.data(), T, 64,
+                                                                  d_ref_out, d_ref_topk, cs)) {
+                std::fprintf(stderr, "FAIL %s T=%d rep=%d: sample_full_topk_slots_for_test failed\n",
+                             type_label(type), T, rep);
+                return 1;
+            }
+            if (!split_head.sample_split_dist_topk_slots(/*head_logits_dev0=*/nullptr, T, rows.data(), T,
+                                                         nullptr, nullptr, 0, d_zd_out, cs, d_zd_topk)) {
+                std::fprintf(stderr, "FAIL %s T=%d rep=%d: sample_split_dist_topk_slots(nullptr) failed\n",
+                             type_label(type), T, rep);
+                return 1;
+            }
+            CK(cudaStreamSynchronize(cs));
+
+            std::vector<int32_t> h_rout(T), h_zout(T);
+            std::vector<int2> h_rtop((size_t) T * 64u), h_ztop((size_t) T * 64u);
+            CK(cudaMemcpy(h_rout.data(), d_ref_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h_zout.data(), d_zd_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h_rtop.data(), d_ref_topk, h_rtop.size() * sizeof(int2), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h_ztop.data(), d_zd_topk, h_ztop.size() * sizeof(int2), cudaMemcpyDeviceToHost));
+            if (h_rout != h_zout) {
+                std::fprintf(stderr, "FAIL %s T=%d rep=%d: sampled token mismatch after graph replay\n",
+                             type_label(type), T, rep);
+                return 1;
+            }
+            for (size_t i = 0; i < h_rtop.size(); ++i) {
+                if (h_rtop[i].x != h_ztop[i].x || h_rtop[i].y != h_ztop[i].y) {
+                    std::fprintf(stderr,
+                                 "FAIL %s T=%d rep=%d: merged topk mismatch idx=%zu ref=(%d,0x%08x) zd=(%d,0x%08x)\n",
+                                 type_label(type), T, rep, i, h_rtop[i].x, (unsigned) h_rtop[i].y,
+                                 h_ztop[i].x, (unsigned) h_ztop[i].y);
+                    return 1;
+                }
+            }
+            if (rep == 0) rep0_topk = h_ztop;
+            if (rep == 1 && std::memcmp(h_ztop.data(), rep0_topk.data(), h_ztop.size() * sizeof(int2)) == 0) {
+                std::fprintf(stderr, "FAIL %s T=%d rep=1: presence_penalty=1.5 did not alter topk logits!\n",
+                             type_label(type), T);
+                return 1;
+            }
+            if (rep == 4 && std::memcmp(h_ztop.data(), rep0_topk.data(), h_ztop.size() * sizeof(int2)) != 0) {
+                std::fprintf(stderr, "FAIL %s T=%d rep=4: clearing penalties did not restore rep=0 topk!\n",
+                             type_label(type), T);
+                return 1;
+            }
+
+            // On rep == 3 (T >= 4), also verify speculative rejection sampling WITH active penalties!
+            if (rep == 3 && T >= 4) {
+                const auto sp = rows[0].params;
+                std::vector<int32_t> h_dtok(T);
+                for (int t = 0; t < T - 1; ++t) h_dtok[t] = h_rtop[(size_t) t * 64u + (size_t) (t % 3)].x;
+                std::vector<int32_t> h_q((size_t) T * strata::core::kSpecQStride, -1);
+                for (int t = 0; t < T - 1; ++t) {
+                    int32_t* qid = h_q.data() + (size_t) t * strata::core::kSpecQStride;
+                    auto* qpr = reinterpret_cast<float*>(qid + strata::core::kSpecQEntries);
+                    qid[0] = h_dtok[t];
+                    qpr[0] = 0.6f;
+                    qid[1] = h_rtop[(size_t) t * 64u + 3u].x;
+                    qpr[1] = 0.4f;
+                }
+                CK(cudaMemcpy(d_dtok, h_dtok.data(), (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d_qbuf, h_q.data(), h_q.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                if (!strata::kernels::sample_tokens_spec(d_ref_logits, T, kNOut, d_hist, kGraphHistStride, sp,
+                                                         d_dtok, d_qbuf, T - 1, d_ref_out, cs)) {
+                    std::fprintf(stderr, "FAIL %s T=%d rep=3: sample_tokens_spec(pen) failed\n", type_label(type), T);
+                    return 1;
+                }
+                if (!split_head.sample_split_dist_topk_spec(/*head_logits_dev0=*/nullptr, T, d_hist, kGraphHistStride, sp,
+                                                            d_dtok, d_qbuf, T - 1, false, d_zd_out, cs)) {
+                    std::fprintf(stderr, "FAIL %s T=%d rep=3: sample_split_dist_topk_spec(nullptr, pen) failed\n",
+                                 type_label(type), T);
+                    return 1;
+                }
+                CK(cudaStreamSynchronize(cs));
+                CK(cudaMemcpy(h_rout.data(), d_ref_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(h_zout.data(), d_zd_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                if (h_rout != h_zout) {
+                    std::fprintf(stderr, "FAIL %s T=%d rep=3: penalized spec verification mismatch\n",
+                                 type_label(type), T);
+                    return 1;
+                }
+            }
+        }
         CK(cudaGraphExecDestroy(exec));
 
-        // Verify skip_argmax left d_graph_out == -1 and nf_half cleared to 0
+        // Verify skip_argmax left d_graph_out == -1 and nf_half cleared to 0 after all 5 replays
         std::vector<int32_t> h_gout(T);
         CK(cudaMemcpy(h_gout.data(), d_graph_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
         for (int t = 0; t < T; ++t) {
@@ -571,116 +992,42 @@ int run_native_head_graph_parity_for_type(int type, cudaStream_t cs) {
             }
         }
 
-        // Heterogeneous SamplerSlotRow batch (greedy + sampled, top_k in {0, 1, 20, 40, 64}, gumbel 0/1)
-        std::vector<strata::kernels::SamplerSlotRow> rows((size_t) T);
-        const int ks[] = {0, 1, 20, 40, 64};
-        const float temps[] = {0.7f, 0.0f, 0.3f, 1.0f, 1.4f};
-        const float top_ps[] = {0.95f, 1.0f, 0.75f, 0.9f};
-        const float min_ps[] = {0.0f, 0.05f, 0.12f};
-        for (int t = 0; t < T; ++t) {
-            auto& r = rows[(size_t) t];
-            r.logits_row = t;
-            r.out_idx = t;
-            r.params.seed = 9001ull + (uint64_t) t * 97ull;
-            r.params.counter = 500ull + (uint64_t) t * 3ull;
-            r.params.temperature = temps[(size_t) t % 5u];
-            r.params.greedy = (r.params.temperature <= 0.0f);
-            r.params.top_k = ks[(size_t) t % 5u];
-            r.params.top_p = top_ps[(size_t) t % 4u];
-            r.params.min_p = min_ps[(size_t) t % 3u];
-            r.params.min_keep = 1 + (t % 3);
-            r.params.gumbel = (t % 2 == 1);
-        }
-
-        if (!strata::kernels::sample_full_topk_slots_for_test(d_ref_logits, kNOut, rows.data(), T, 64,
-                                                              d_ref_out, d_ref_topk, cs)) {
-            std::fprintf(stderr, "FAIL %s T=%d: sample_full_topk_slots_for_test failed\n", type_label(type), T);
-            return 1;
-        }
-        if (!split_head.sample_split_dist_topk_slots(/*head_logits_dev0=*/nullptr, T, rows.data(), T,
-                                                     nullptr, nullptr, 0, d_zd_out, cs, d_zd_topk)) {
-            std::fprintf(stderr, "FAIL %s T=%d: sample_split_dist_topk_slots(nullptr) failed\n", type_label(type), T);
-            return 1;
-        }
-        CK(cudaStreamSynchronize(cs));
-
-        std::vector<int32_t> h_rout(T), h_zout(T);
-        std::vector<int2> h_rtop((size_t) T * 64u), h_ztop((size_t) T * 64u);
-        CK(cudaMemcpy(h_rout.data(), d_ref_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(h_zout.data(), d_zd_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(h_rtop.data(), d_ref_topk, h_rtop.size() * sizeof(int2), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(h_ztop.data(), d_zd_topk, h_ztop.size() * sizeof(int2), cudaMemcpyDeviceToHost));
-        if (h_rout != h_zout) {
-            std::fprintf(stderr, "FAIL %s T=%d: sampled token mismatch after 5x graph replay\n", type_label(type), T);
-            return 1;
-        }
-        for (size_t i = 0; i < h_rtop.size(); ++i) {
-            if (h_rtop[i].x != h_ztop[i].x || h_rtop[i].y != h_ztop[i].y) {
-                std::fprintf(stderr, "FAIL %s T=%d: merged topk mismatch idx=%zu ref=(%d,0x%08x) zd=(%d,0x%08x)\n",
-                             type_label(type), T, i, h_rtop[i].x, (unsigned) h_rtop[i].y,
-                             h_ztop[i].x, (unsigned) h_ztop[i].y);
-                return 1;
-            }
-        }
-
-        // Speculative verification parity (sample_split_dist_topk_spec(nullptr) vs sample_tokens_spec)
-        if (T >= 4) {
-            strata::kernels::SamplerParams sp{};
-            sp.greedy = false;
-            sp.temperature = 0.7f;
-            sp.top_k = 40;
-            sp.top_p = 0.95f;
-            sp.min_p = 0.05f;
-            sp.seed = 77777ull;
-            sp.counter = 1234ull;
-            std::vector<int32_t> h_dtok(T);
-            for (int t = 0; t < T - 1; ++t) h_dtok[t] = h_rtop[(size_t) t * 64u + (size_t) (t % 3)].x;
-            std::vector<int32_t> h_q((size_t) T * strata::core::kSpecQStride, -1);
-            for (int t = 0; t < T - 1; ++t) {
-                int32_t* qid = h_q.data() + (size_t) t * strata::core::kSpecQStride;
-                auto* qpr = reinterpret_cast<float*>(qid + strata::core::kSpecQEntries);
-                qid[0] = h_dtok[t];
-                qpr[0] = 0.6f;
-                qid[1] = h_rtop[(size_t) t * 64u + 3u].x;
-                qpr[1] = 0.4f;
-            }
-            CK(cudaMemcpy(d_dtok, h_dtok.data(), (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(d_qbuf, h_q.data(), h_q.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-
-            if (!strata::kernels::sample_tokens_spec(d_ref_logits, T, kNOut, nullptr, 0, sp,
-                                                     d_dtok, d_qbuf, T - 1, d_ref_out, cs)) {
-                std::fprintf(stderr, "FAIL %s T=%d: sample_tokens_spec failed\n", type_label(type), T);
-                return 1;
-            }
-            if (!split_head.sample_split_dist_topk_spec(/*head_logits_dev0=*/nullptr, T, nullptr, 0, sp,
-                                                        d_dtok, d_qbuf, T - 1, false, d_zd_out, cs)) {
-                std::fprintf(stderr, "FAIL %s T=%d: sample_split_dist_topk_spec(nullptr) failed\n",
-                             type_label(type), T);
-                return 1;
-            }
-            CK(cudaStreamSynchronize(cs));
-            CK(cudaMemcpy(h_rout.data(), d_ref_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(h_zout.data(), d_zd_out, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost));
-            if (h_rout != h_zout) {
-                std::fprintf(stderr, "FAIL %s T=%d: spec verification mismatch\n", type_label(type), T);
-                return 1;
-            }
-        }
-
-        // Negative safety guardrails: zero-DRAM nullptr path MUST refuse penalties, logit_bias, and top_k > 64!
+        // Negative safety guardrails: zero-DRAM nullptr path MUST refuse penalty_last_n > 64, unstaged penalties,
+        // logit_bias != nullptr, and top_k > 64! (Note: rep == 4 cleared staged penalties above.)
         if (T == 4) {
-            auto bad_pen = rows;
-            bad_pen[1].params.penalty_last_n = 16;
-            bad_pen[1].params.penalty_repeat = 1.2f;
-            bad_pen[1].history = d_hist;
-            bad_pen[1].history_len = 32;
-            if (split_head.sample_split_dist_topk_slots(nullptr, T, bad_pen.data(), T, nullptr, d_hist, 32, d_zd_out, cs)) {
-                std::fprintf(stderr, "FAIL %s: zero-DRAM path unexpectedly accepted penalty_last_n > 0\n",
+            auto bad_pen65 = base_rows;
+            bad_pen65[1].params.penalty_last_n = 65;
+            bad_pen65[1].params.penalty_present = 1.5f;
+            bad_pen65[1].history = d_hist;
+            bad_pen65[1].history_len = kGraphHistStride;
+            strata::kernels::SamplerParams bp[4] = {
+                bad_pen65[0].params, bad_pen65[1].params, bad_pen65[2].params, bad_pen65[3].params};
+            if (split_head.stage_zero_dram_penalties(bp, nullptr, nullptr, T, cs)) {
+                std::fprintf(stderr, "FAIL %s: stage_zero_dram_penalties unexpectedly accepted penalty_last_n > 64\n",
+                             type_label(type));
+                return 1;
+            }
+            if (split_head.sample_split_dist_topk_slots(nullptr, T, bad_pen65.data(), T, nullptr, d_hist,
+                                                        kGraphHistStride, d_zd_out, cs)) {
+                std::fprintf(stderr, "FAIL %s: zero-DRAM path unexpectedly accepted penalty_last_n > 64\n",
                              type_label(type));
                 return 1;
             }
 
-            auto bad_bias = rows;
+            // Unstaged penalty (penalty_last_n=16 <= 64, but staged mask is 0 from rep 4!) MUST be rejected!
+            auto unstaged_pen = base_rows;
+            unstaged_pen[1].params.penalty_last_n = 16;
+            unstaged_pen[1].params.penalty_repeat = 1.2f;
+            unstaged_pen[1].history = d_hist;
+            unstaged_pen[1].history_len = kGraphHistStride;
+            if (split_head.sample_split_dist_topk_slots(nullptr, T, unstaged_pen.data(), T, nullptr, d_hist,
+                                                        kGraphHistStride, d_zd_out, cs)) {
+                std::fprintf(stderr, "FAIL %s: zero-DRAM path unexpectedly accepted unstaged penalty\n",
+                             type_label(type));
+                return 1;
+            }
+
+            auto bad_bias = base_rows;
             bad_bias[0].params.logit_bias = d_bias;
             if (split_head.sample_split_dist_topk_slots(nullptr, T, bad_bias.data(), T, nullptr, nullptr, 0, d_zd_out, cs)) {
                 std::fprintf(stderr, "FAIL %s: zero-DRAM path unexpectedly accepted logit_bias != nullptr\n",
@@ -688,7 +1035,7 @@ int run_native_head_graph_parity_for_type(int type, cudaStream_t cs) {
                 return 1;
             }
 
-            auto bad_k = rows;
+            auto bad_k = base_rows;
             bad_k[0].params.greedy = false;
             bad_k[0].params.temperature = 0.7f;
             bad_k[0].params.top_k = 100;
