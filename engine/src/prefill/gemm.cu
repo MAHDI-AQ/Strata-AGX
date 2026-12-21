@@ -4652,7 +4652,11 @@ bool Gemm::native_i8_cat2(const uint16_t* X, int t1, const void* W1, int t2, con
                     (void) cudaGetLastError();
                     if (cw8i) { (void) cudaFree(cw8i); cw8i = nullptr; }
                     if (d_scale_w) { (void) cudaFree(d_scale_w); d_scale_w = nullptr; }
+                    if (w8i_used_ + w16_used_ > 0) w8i_frozen_ = true;
                 }
+            } else if (fb_eff <= (size_t) eff_w8i_reserve + (size_t) (8ll << 20) ||
+                       (!w8i_ignore_zone2_ && fb < (size_t) total_bytes + (800ull << 20))) {
+                w8i_frozen_ = true;
             }
         }
     }
@@ -5493,6 +5497,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (w8_dev_ok && w8_budget_ <= 0 && dev_ >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) {
+            w8_dev_ok = false;
+            std::fprintf(stderr, "strata prefill: w8i cache skipped on device mismatch (owning dev=%d, current dev=%d)\n",
+                         dev_, cur_dev);
+        }
+    }
     if (w8i_g3_mode_ < 0) {
         if (!strata::core::q4_opt_enabled()) {
             w8i_g3_mode_ = 0;
@@ -5518,7 +5530,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         if (ready_fb_eff > 0) {
             fb_boot_eff_ = ready_fb_eff;
             fb_boot_eff_set_ = true;
-        } else if (w8_.empty() && w16_.empty() && w8i_.empty()) {
+        } else if (w8_.empty() && w16_.empty() && w8i_.empty() && wcat_i8_.empty()) {
             size_t fb0 = 0, tb0 = 0;
             if (cudaMemGetInfo(&fb0, &tb0) == cudaSuccess) {
                 fb_boot_eff_ = static_cast<uint64_t>(fb0) + strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
@@ -5579,6 +5591,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         (void) cudaMemsetAsync(cw8i + bytes, 0, (size_t) kW8IDataGuardBytes, (cudaStream_t) stream_);
                         (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_scale_w) + scale_bytes, 0,
                                                (size_t) kW8IScaleGuardBytes, (cudaStream_t) stream_);
+                        if (side_scratch_) {
+                            (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                        }
                         strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
                         if (want_k_grp == 256) {
                             const unsigned q_blocks = static_cast<unsigned>(((N * (K >> 8)) + 7) / 8);
@@ -5587,6 +5602,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         } else {
                             f16_per_row_quantize_i8_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
                                 (const half*) scratch_, cw8i, d_scale_w, N, K, K);
+                        }
+                        if (side_scratch_) {
+                            (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
                         }
                         w8i_.push_back({W_blocks, ggml_type, N, K, cw8i, d_scale_w, total_bytes, want_k_grp});
                         w8i_used_ += total_bytes;
@@ -6010,6 +6028,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                 (void) cudaMemsetAsync(cw8i + bytes, 0, (size_t) kW8IDataGuardBytes, (cudaStream_t) stream_);
                                 (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_scale_w) + scale_bytes, 0,
                                                        (size_t) kW8IScaleGuardBytes, (cudaStream_t) stream_);
+                                if (side_scratch_) {
+                                    (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                                }
                                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
                                 if (want_k_grp == 256) {
                                     const unsigned q_blocks = static_cast<unsigned>(((N * (K >> 8)) + 7) / 8);

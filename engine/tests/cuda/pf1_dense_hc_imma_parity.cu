@@ -658,6 +658,99 @@ int test_hc_q8_imma(cudaStream_t st) {
         set_env_var("STRATA_HC_SOA128", "0");
     }
 
+    // 4. Fused MoE combine + write_norm_rs + IMMA down/upmix (fuse_combine=true) on both FP32 R and R16!
+    {
+        constexpr int64_t KU = strata::core::kCompiledGeometry.n_expert_used;
+        const int64_t T = 257;
+        const int64_t ldx = D + XN_PAD;
+        const int64_t n_slots = 64;
+        std::vector<float> h_Dm(static_cast<size_t>(n_slots * N));
+        std::vector<int32_t> h_slot(static_cast<size_t>(T * KU));
+        std::vector<float> h_mw(static_cast<size_t>(T * KU));
+        std::vector<float> h_shared(static_cast<size_t>(T * N));
+        std::vector<float> h_sg(static_cast<size_t>(T));
+        for (auto& v : h_Dm) v = dist(rng) * 0.4f;
+        for (int64_t t = 0; t < T; ++t) {
+            float wsum = 0.0f;
+            for (int64_t k = 0; k < KU; ++k) {
+                h_slot[static_cast<size_t>(t * KU + k)] = static_cast<int32_t>((t * 7 + k * 5) % n_slots);
+                const float wv = 0.05f + 0.15f * std::fabs(dist(rng));
+                h_mw[static_cast<size_t>(t * KU + k)] = wv;
+                wsum += wv;
+            }
+            for (int64_t k = 0; k < KU; ++k) h_mw[static_cast<size_t>(t * KU + k)] /= wsum;
+            h_sg[static_cast<size_t>(t)] = dist(rng);
+        }
+        for (auto& v : h_shared) v = dist(rng) * 0.3f;
+
+        float *d_Dm = nullptr, *d_mw = nullptr, *d_shared = nullptr, *d_sg = nullptr;
+        int32_t* d_slot = nullptr;
+        auto fc_free = [&]() {
+            cudaFree(d_Dm); cudaFree(d_slot); cudaFree(d_mw); cudaFree(d_shared); cudaFree(d_sg);
+        };
+        if (!ck(cudaMalloc(&d_Dm, h_Dm.size() * 4), "fc Dm") ||
+            !ck(cudaMalloc(&d_slot, h_slot.size() * 4), "fc slot") ||
+            !ck(cudaMalloc(&d_mw, h_mw.size() * 4), "fc mw") ||
+            !ck(cudaMalloc(&d_shared, h_shared.size() * 4), "fc shared") ||
+            !ck(cudaMalloc(&d_sg, h_sg.size() * 4), "fc sg")) {
+            fc_free(); cleanup(); return 1;
+        }
+        cudaMemcpy(d_Dm, h_Dm.data(), h_Dm.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_slot, h_slot.data(), h_slot.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_mw, h_mw.data(), h_mw.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_shared, h_shared.data(), h_shared.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sg, h_sg.data(), h_sg.size() * 4, cudaMemcpyHostToDevice);
+
+        // 4a. FP32 R + fuse_combine=true
+        cudaMemcpyAsync(d_R_ref, h_R.data(), static_cast<size_t>(T * D) * 4, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_R_got, h_R.data(), static_cast<size_t>(T * D) * 4, cudaMemcpyHostToDevice, st);
+        const bool ok_fc_ref = gr_write_norm_rs_fused_upmix(
+            d_R_ref, nullptr, d_Dm, d_slot, d_mw, d_shared, d_sg, true, false,
+            d_inj, HC, d_wn, d_wi, d_wd_bf16, d_wu_bf16, EPS, d_rs_ref, d_xn_ref, ldx,
+            d_lo_ref, d_inj_ref, d_mix_ref, d_mixbf_ref, d_mixh_ref, T, st, false);
+        const bool ok_fc_q8 = gr_write_norm_rs_fused_upmix_imma(
+            d_R_got, /*r16=*/false, nullptr, d_Dm, d_slot, d_mw, d_shared, d_sg, true, false,
+            d_inj, HC, d_wn, d_wi, d_wd_aos, /*wd_is_q8=*/true, d_wu_aos, /*wu_is_q8=*/true,
+            EPS, d_rs_got, d_xn_got, ldx, d_lo_got, d_inj_got, d_mix_got, d_mixbf_got, d_mixh_got,
+            T, st, false);
+        cudaStreamSynchronize(st);
+        std::vector<float> hm_ref(static_cast<size_t>(T * N)), hm_got(static_cast<size_t>(T * N));
+        cudaMemcpy(hm_ref.data(), d_mix_ref, hm_ref.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hm_got.data(), d_mix_got, hm_got.size() * 4, cudaMemcpyDeviceToHost);
+        const ErrStats es_fc = compare_f32(hm_ref, hm_got, T, N, N);
+        const bool pass_fc = ok_fc_ref && ok_fc_q8 && es_fc.nans == 0 && es_fc.rel_rms < 1.5e-2;
+        std::printf("  [%s] HC Q8_0->IMMA fuse_combine FP32-R T=257 ldx=D+64: f32=%.3e nans=%d\n",
+                    pass_fc ? "PASS" : "FAIL", es_fc.rel_rms, es_fc.nans);
+        if (!pass_fc) ++bad;
+
+        // 4b. R16 + fuse_combine=true
+        cudaMemcpyAsync(d_R_ref, h_R.data(), static_cast<size_t>(T * D) * 4, cudaMemcpyHostToDevice, st);
+        gr_f32_to_r16(d_R_ref, d_R16_ref, T * D, st);
+        cudaMemcpyAsync(d_R16_got, d_R16_ref, static_cast<size_t>(T * D) * 2, cudaMemcpyDeviceToDevice, st);
+        const bool r16_fc_w = gr_combine_f32_write_norm_rs_r16_inject(
+            d_R16_ref, d_Dm, d_slot, d_mw, d_shared, d_sg, d_inj, HC, d_wn, d_wi, EPS, d_rs_ref,
+            d_xn_ref, d_inj_ref, T, st, ldx);
+        gm_bf.bf16(d_xn_ref, d_wd_bf16, d_lo_f32, T, LR, D, LR, 0.0f, ldx);
+        gr_silu(d_lo_f32, d_lo_ref, T, st);
+        const bool r16_fc_u = gr_upmix_r16(d_lo_ref, d_wu_bf16, d_R16_ref, d_rs_ref, d_wn,
+                                           d_mix_ref, d_mixbf_ref, d_mixh_ref, T, st);
+        const bool r16_fc_imma = gr_write_norm_rs_fused_upmix_imma(
+            d_R16_got, /*r16=*/true, nullptr, d_Dm, d_slot, d_mw, d_shared, d_sg, true, false,
+            d_inj, HC, d_wn, d_wi, d_wd_aos, /*wd_is_q8=*/true, d_wu_aos, /*wu_is_q8=*/true,
+            EPS, d_rs_got, d_xn_got, ldx, d_lo_got, d_inj_got, d_mix_got, d_mixbf_got, d_mixh_got,
+            T, st, false);
+        cudaStreamSynchronize(st);
+        cudaMemcpy(hm_ref.data(), d_mix_ref, hm_ref.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hm_got.data(), d_mix_got, hm_got.size() * 4, cudaMemcpyDeviceToHost);
+        const ErrStats es_fcr16 = compare_f32(hm_ref, hm_got, T, N, N);
+        const bool pass_fcr16 = r16_fc_w && r16_fc_u && r16_fc_imma && es_fcr16.nans == 0 && es_fcr16.rel_rms < 1.5e-2;
+        std::printf("  [%s] HC Q8_0->IMMA fuse_combine R16    T=257 ldx=D+64: f32=%.3e nans=%d\n",
+                    pass_fcr16 ? "PASS" : "FAIL", es_fcr16.rel_rms, es_fcr16.nans);
+        if (!pass_fcr16) ++bad;
+
+        fc_free();
+    }
+
     cleanup();
     return bad;
 }
