@@ -2378,6 +2378,11 @@ struct Prefill::Impl {
         bool dev_borrowed = false;           // true when `dev` is carved from the lent expert-cache tail (do not cudaFree)
 #endif  // STRATA_RTX30_CUDA
         void* dev = nullptr;                 // the one device allocation the pointers below are carved from
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        uint64_t dev_bytes_alloc = 0;        // capacity of active `dev` allocation (0 when borrowed)
+        void* dev_cache = nullptr;           // opt-in cached small staging slab (STRATA_QWEN4_LM_BATCH_OPT=1)
+        uint64_t dev_cache_bytes = 0;        // capacity of cached `dev_cache` allocation
+#endif
         float *mixed = nullptr, *acc = nullptr, *inj = nullptr, *R = nullptr, *w = nullptr;
         uint16_t* mixed_h = nullptr;         // the FFN half's FP16 rows (the FP16 path's inputs, port 2026-10-24)
         uint8_t* xa = nullptr;               // the FFN half's int8 rows per token (fused::quantize_act_native), when a layer's groups run fused
@@ -2743,6 +2748,15 @@ void Prefill::release() {
 #else  // not STRATA_RTX30_CUDA: the base text
     if (impl_->lm.dev) cudaFree(impl_->lm.dev);
 #endif  // STRATA_RTX30_CUDA
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    impl_->lm.dev_bytes_alloc = 0;
+    if (impl_->lm.dev_cache) {
+        const core::OnDevice on_device(impl_->device);
+        cudaFree(impl_->lm.dev_cache);
+        impl_->lm.dev_cache = nullptr;
+        impl_->lm.dev_cache_bytes = 0;
+    }
+#endif
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
     for (int b = 0; b < 2; ++b)
         if (impl_->lm.bf16_host[b]) cudaFreeHost(impl_->lm.bf16_host[b]);
@@ -14667,6 +14681,17 @@ bool lm_batch_dense_projs_on() {   // opt-in: batch dense projections & HC ops a
     }();
     return v;
 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+// Opt-in (#ifdef STRATA_Q4_OPT, default=0): clamp total<=256 BADMIT max_super (eliminating 4096-tok staging slabs),
+// cache/reuse small lm.dev slabs (<=128 MiB) across run_batch_slots calls, and balance super-chunk caps to prevent
+// sub-256 tail cliffs (e.g. 13x64=832 -> 448+384 instead of 256+256+256+64).
+bool lm_batch_opt_enabled() {
+    if (!strata::core::q4_opt_enabled()) return false;
+    const char* e = std::getenv("STRATA_QWEN4_LM_BATCH_OPT");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+constexpr uint64_t kLmDevCacheMaxBytes = 128ULL << 20;
+#endif
 bool lm_fused_fo_on() {   // opt-in: allow mp.fo[l] layers to use fused int8 kernels in layer-major walk even when mmq::built()
     static const bool v = [] {
         const char* e = std::getenv("STRATA_LM_FUSED_FO");
@@ -14751,12 +14776,35 @@ void Prefill::lm_release() {
 #endif
     if (m.lm.dev) {
         cudaStreamSynchronize(m.cs);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#ifdef STRATA_RTX30_CUDA
+        const bool own_dev = !m.lm.dev_borrowed;
+#else
+        const bool own_dev = true;
+#endif
+        if (own_dev && lm_batch_opt_enabled() && m.lm.dev_bytes_alloc > 0 && m.lm.dev_bytes_alloc <= kLmDevCacheMaxBytes) {
+            if (m.lm.dev_cache) cudaFree(m.lm.dev_cache);
+            m.lm.dev_cache = m.lm.dev;
+            m.lm.dev_cache_bytes = m.lm.dev_bytes_alloc;
+        } else if (own_dev) {
+            cudaFree(m.lm.dev);
+        }
+        m.lm.dev_bytes_alloc = 0;
+#else
 #ifdef STRATA_RTX30_CUDA
         if (!m.lm.dev_borrowed) cudaFree(m.lm.dev);
 #else  // not STRATA_RTX30_CUDA: the base text
         cudaFree(m.lm.dev);
 #endif  // STRATA_RTX30_CUDA
+#endif
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!lm_batch_opt_enabled() && m.lm.dev_cache) {
+        cudaFree(m.lm.dev_cache);
+        m.lm.dev_cache = nullptr;
+        m.lm.dev_cache_bytes = 0;
+    }
+#endif
     m.lm.dev = nullptr;
 #ifdef STRATA_RTX30_CUDA
     m.lm.dev_borrowed = false;
@@ -14961,11 +15009,23 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
 #endif
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const bool batch_opt_cache = lm_batch_opt_enabled();
+    if (!batch_opt_cache && m.lm.dev_cache != nullptr) {
+        cudaFree(m.lm.dev_cache);
+        m.lm.dev_cache = nullptr;
+        m.lm.dev_cache_bytes = 0;
+    }
+    const uint64_t cached_b = batch_opt_cache ? m.lm.dev_cache_bytes : 0;
+    const size_t free_b_eff = free_b + (size_t) cached_b;
+#else
+    const size_t free_b_eff = free_b;
+#endif
 #ifdef STRATA_RTX30_CUDA
     const int64_t margin_use = lm_margin_bytes(lm_by_default_ && !rtx30_lm);
-    const int64_t room = (int64_t) free_b - margin_use;
+    const int64_t room = (int64_t) free_b_eff - margin_use;
 #else  // not STRATA_RTX30_CUDA: the base text
-    const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
+    const int64_t room = (int64_t) free_b_eff - lm_margin_bytes(lm_by_default_);
 #endif  // STRATA_RTX30_CUDA
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
@@ -15105,6 +15165,44 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
 #endif
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = nullptr;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    uint64_t alloc_bytes = bytes;
+    bool reused_cache = false;
+    if (batch_opt_cache && lb.dev_cache != nullptr) {
+#ifdef STRATA_RTX30_CUDA
+        const bool can_reuse = !use_borrow_tail && lb.dev_cache_bytes >= bytes && (int64_t) free_b >= margin_use;
+#else
+        const bool can_reuse = lb.dev_cache_bytes >= bytes && (int64_t) free_b >= lm_margin_bytes(lm_by_default_);
+#endif
+        if (can_reuse) {
+            d = lb.dev_cache;
+            alloc_bytes = lb.dev_cache_bytes;
+            lb.dev_cache = nullptr;
+            lb.dev_cache_bytes = 0;
+            reused_cache = true;
+        } else {
+            cudaFree(lb.dev_cache);
+            lb.dev_cache = nullptr;
+            lb.dev_cache_bytes = 0;
+        }
+    }
+    if (!reused_cache) {
+#ifdef STRATA_RTX30_CUDA
+        if (use_borrow_tail) {
+            d = (void*) (m.borrow_base + borrow_off);
+            alloc_bytes = 0;
+        } else if (cudaMalloc(&d, bytes) != cudaSuccess) {
+#else  // not STRATA_RTX30_CUDA: the base text
+        if (cudaMalloc(&d, bytes) != cudaSuccess) {
+#endif  // STRATA_RTX30_CUDA
+            cudaGetLastError();
+            why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
+            return 0;
+        }
+    }
+    lb.dev = d;
+    lb.dev_bytes_alloc = alloc_bytes;
+#else
 #ifdef STRATA_RTX30_CUDA
     if (use_borrow_tail) {
         d = (void*) (m.borrow_base + borrow_off);
@@ -15117,6 +15215,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         return 0;
     }
     lb.dev = d;
+#endif
 #ifdef STRATA_RTX30_CUDA
     lb.dev_borrowed = use_borrow_tail;
 #endif  // STRATA_RTX30_CUDA
@@ -15539,7 +15638,72 @@ bool Prefill::run_batch_slots(const std::vector<Seg>& segs, std::vector<bool>& o
             max_super = std::clamp<int64_t>(std::max<int64_t>((total + 3) / 4, std::max<int64_t>(256, max_seg)), 256, 512);
             max_super = std::min<int64_t>(max_super, total);
         }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (lm_batch_opt_enabled() && max_super > 0 && max_super < total) {
+            // Segment-aware tail balancer: avoid tiny <256-tok trailing super-chunks (e.g. 13x64=832 -> 256+256+256+64)
+            // that fall off fused MoE paths onto unfused FP16.
+            int64_t min_stage_t = impl_->T;
+            for (const Prefill* q = next_; q != nullptr; q = q->next_)
+                if (q->impl_) min_stage_t = std::min(min_stage_t, q->impl_->T);
+            const int64_t cap_hi = std::min<int64_t>(total, std::min<int64_t>(min_stage_t, (int64_t) (lm_batch_dense_projs_on() ? 1024 : 512)));
+            auto sim_pack = [&](int64_t S_try) -> std::pair<int64_t, int64_t> {
+                int64_t n_sup = 0, min_sup = total, cur_rows = 0;
+                for (const Seg& sg : use) {
+                    for (int64_t p0 = 0; p0 < sg.n; ) {
+                        const int64_t piece = std::min(S_try, sg.n - p0);
+                        if (cur_rows > 0 && cur_rows + piece > S_try) {
+                            ++n_sup;
+                            min_sup = std::min(min_sup, cur_rows);
+                            cur_rows = 0;
+                        }
+                        cur_rows += piece;
+                        p0 += piece;
+                    }
+                }
+                if (cur_rows > 0) {
+                    ++n_sup;
+                    min_sup = std::min(min_sup, cur_rows);
+                }
+                return {n_sup, min_sup};
+            };
+            const auto base_p = sim_pack(max_super);
+            if (base_p.second < 256) {
+                int64_t best_s = max_super;
+                int64_t best_n = base_p.first;
+                int64_t best_min = base_p.second;
+                auto consider = [&](int64_t cand) {
+                    if (cand < 128 || cand > cap_hi) return;
+                    const auto p = sim_pack(cand);
+                    const bool cand_ok = p.second >= 256;
+                    const bool best_ok = best_min >= 256;
+                    if (cand_ok && !best_ok) {
+                        best_s = cand; best_n = p.first; best_min = p.second;
+                    } else if (cand_ok && best_ok) {
+                        if (p.first > best_n || (p.first == best_n && cand < best_s)) {
+                            best_s = cand; best_n = p.first; best_min = p.second;
+                        }
+                    } else if (!best_ok && p.second > best_min) {
+                        best_s = cand; best_n = p.first; best_min = p.second;
+                    }
+                };
+                for (int64_t k = std::min<int64_t>(base_p.first, 8); k >= 1; --k) {
+                    consider((total + k - 1) / k);
+                }
+                for (int64_t cand = ((max_super + 63) / 64) * 64; cand <= cap_hi; cand += 64) {
+                    consider(cand);
+                }
+                consider(cap_hi);
+                max_super = best_s;
+            }
+        }
+#endif
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    else if (lm_batch_opt_enabled() && total > 0 && total <= 256) {
+        // Clamp short cohorts instead of leaving max_super=0 (which otherwise sizes a full m.T=4096 staging slab).
+        max_super = total;
+    }
+#endif
     if (lm_prepare_chain(total, why, max_super) <= 0) { err = "prefill: batch slot read declined: " + why; return false; }
     bool ok = lm_run(use, 0, nullptr, err);
     std::string drain_err;

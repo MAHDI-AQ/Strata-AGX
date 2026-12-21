@@ -284,6 +284,43 @@ class BaselineFile(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("not in sm_89 per-template baseline", out)
 
+    def test_full_archive_discovery_includes_pf_own_and_prefill_as_required(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in CS.REQUIRED_CUDA_ARCHIVES + CS.OPTIONAL_CUDA_ARCHIVES + ("libstrata_mmq.a",):
+                Path(d, name).write_bytes(b"")
+            targets = CS.discover_build_targets(d, include_tests=False)
+            by_name = {os.path.basename(p): opt for p, opt in targets}
+            for req in ("libstrata_kernels.a", "libstrata_pf_own.a", "libstrata_prefill.a",
+                        "libstrata_core.a", "libstrata_engine.a", "libstrata_qwen35.a"):
+                self.assertIn(req, by_name)
+                self.assertFalse(by_name[req], "%s must be required (optional_no_sass=False)" % req)
+            self.assertIn("libstrata_pf_fp4.a", by_name)
+            self.assertTrue(by_name["libstrata_pf_fp4.a"])
+            self.assertNotIn("libstrata_mmq.a", by_name)
+            self.assertEqual(CS.missing_required_archives(targets), [])
+            partial = [t for t in targets if os.path.basename(t[0]) not in ("libstrata_pf_own.a", "libstrata_prefill.a")]
+            self.assertEqual(CS.missing_required_archives(partial), ["libstrata_pf_own.a", "libstrata_prefill.a"])
+
+    def test_zero_spill_rule_blocks_spills_on_both_sm89_and_sm86(self):
+        iq3 = "strata::prefill::fused::{anonymous}::native_iq3_i8tc_tr128_kernel<21, true>"
+        gdn = "strata::prefill::{anonymous}::gdn_tc_scan_8c_kernel<4, 3>"
+        names = {"_Z1": "void %s()" % iq3, "_Z2": "void %s()" % gdn}
+        pat = r"native_iq3_i8tc_tr128_kernel|gdn_tc_scan_8c_kernel"
+        for sm in ("sm_89", "sm_86"):
+            # Clean 0-spill instances pass
+            rc, out = quiet(CS.check, "libstrata_pf_own.a",
+                            [("o.cu.o", sm, "_Z1", {"STACK": 0, "LOCAL": 0}),
+                             ("o.cu.o", sm, "_Z2", {"STACK": 0, "LOCAL": 0})],
+                            names, {sm: {}}, None, False, (), pat)
+            self.assertEqual(rc, 0, out)
+            # Even if listed in baseline, zero_spill_re rejects any STACK/LOCAL > 0
+            base = {sm: {iq3: (16, 0, CS.KNOWN_REASON), gdn: (16, 0, CS.KNOWN_REASON)}}
+            rc, out = quiet(CS.check, "libstrata_pf_own.a",
+                            [("o.cu.o", sm, "_Z1", {"STACK": 8, "LOCAL": 0})],
+                            names, base, None, False, (), pat)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("zero-spill rule violation", out)
+
 
 @unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script; Windows cannot run it as a program (needs a POSIX shell and exec of a shebang file)")
 class BaselineMain(unittest.TestCase):

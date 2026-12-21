@@ -470,6 +470,10 @@ REQUIRED_CUDA_ARCHIVES = (
     "libstrata_qwen35.a",
 )
 
+OPTIONAL_CUDA_ARCHIVES = (
+    "libstrata_pf_fp4.a",
+)
+
 OPTIONAL_HOST_ARCHIVES = (
     "libstrata_kernels_cpu.a",
     "libstrata_quant.a",
@@ -494,7 +498,7 @@ def discover_build_targets(build_dir, include_tests=True):
     targets = [(os.path.join(build_dir, name), False) for name in REQUIRED_CUDA_ARCHIVES]
     seen = {os.path.abspath(p) for p, _ in targets}
     if os.path.isdir(build_dir):
-        for name in OPTIONAL_HOST_ARCHIVES:
+        for name in OPTIONAL_CUDA_ARCHIVES + OPTIONAL_HOST_ARCHIVES:
             cand = os.path.join(build_dir, name)
             ab = os.path.abspath(cand)
             if os.path.isfile(cand) and ab not in seen:
@@ -673,10 +677,18 @@ def _normalize_strict_archs(strict_archs):
     return out
 
 
-def find_violations(rows, names, strict_archs=()):
+def missing_required_archives(targets):
+    """Return missing basenames from REQUIRED_CUDA_ARCHIVES absent from `targets` (paths or (path, opt) pairs)."""
+    present = {os.path.basename(t[0] if isinstance(t, tuple) else t) for t in targets}
+    return [name for name in REQUIRED_CUDA_ARCHIVES if name not in present]
+
+
+def find_violations(rows, names, strict_archs=(), zero_spill_re=None):
     """(gated entries, entries that use stack or local memory, [violation]) for the rows of one library: a violation is an entry over
-    ALLOWED (or not in it), or any stack/local user on `sm in strict_archs` (judged strictly per template instance against baseline)."""
+    ALLOWED (or not in it), any stack/local user on `sm in strict_archs` (judged strictly per template instance against baseline),
+    or any kernel matching `zero_spill_re` (enforced strictly at STACK 0 LOCAL 0 on every sm_)."""
     strict_set = _normalize_strict_archs(strict_archs)
+    zre = re.compile(zero_spill_re) if isinstance(zero_spill_re, str) else zero_spill_re
     gated = [(obj, sm, func, cols) for obj, sm, func, cols in rows if not vendored(kernel_key(names[func]))]
     held, viols = 0, []
     for obj, sm, func, cols in gated:
@@ -684,6 +696,10 @@ def find_violations(rows, names, strict_archs=()):
         if stack == 0 and local == 0:
             continue
         held += 1
+        inst = instance_key(names[func])
+        if zre is not None and zre.search(inst):
+            viols.append((names[func], inst, sm, stack, local, "zero-spill rule violation (must have STACK 0 LOCAL 0)", obj))
+            continue
         if sm in strict_set:
             why = "not in %s per-template baseline (strict cap STACK 0 LOCAL 0)" % sm
         else:
@@ -694,20 +710,24 @@ def find_violations(rows, names, strict_archs=()):
                 why = "over its allowance STACK %d LOCAL %d" % allow
             else:
                 continue
-        viols.append((names[func], instance_key(names[func]), sm, stack, local, why, obj))
+        viols.append((names[func], inst, sm, stack, local, why, obj))
     return gated, held, viols
 
 
-def check(path, rows, names, baseline=None, seen=None, verbose=False, strict_archs=()):
+def check(path, rows, names, baseline=None, seen=None, verbose=False, strict_archs=(), zero_spill_re=None):
     """Judge one library.  `baseline` is load_baseline's result (default: the file beside this script); `seen`, when given, collects
     {sm: {instance names}} of the known instances found, for the caller's count over several libraries."""
     if baseline is None:
         baseline = default_baseline()
     strict_set = _normalize_strict_archs(strict_archs)
+    zre = re.compile(zero_spill_re) if isinstance(zero_spill_re, str) else zero_spill_re
     archs = sorted({sm for _, sm, _, _ in rows})
-    gated, held, viols = find_violations(rows, names, strict_archs=strict_set)
+    gated, held, viols = find_violations(rows, names, strict_archs=strict_set, zero_spill_re=zre)
     known, bad, no_base = [], [], {}
     for name, inst, sm, stack, local, why, obj in viols:
+        if zre is not None and zre.search(inst):
+            bad.append((name, sm, stack, local, why, obj))
+            continue
         base = baseline.get(sm)
         if base is None:
             no_base[sm] = no_base.get(sm, 0) + 1
@@ -751,8 +771,14 @@ def toolkit_line(cuobjdump):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("library", nargs="*",
-                    help="static library, object, shared library or executable with SASS (default: all 8 CUDA archives + test binaries in --build-dir)")
-    ap.add_argument("--build-dir", default="build", help="build directory for default 8-archive + test binary scan")
+                    help="static library, object, shared library or executable with SASS (default: all 6 required CUDA archives + optional libstrata_*.a + test binaries in --build-dir)")
+    ap.add_argument("--build-dir", default="build", help="build directory for default full-archive + test binary scan")
+    ap.add_argument("--no-tests", action="store_true",
+                    help="when discovering targets in --build-dir, scan all CUDA/optional archives only (skip test binaries)")
+    ap.add_argument("--require-all-archives", action="store_true",
+                    help="fail (exit 1) if any archive in REQUIRED_CUDA_ARCHIVES (including libstrata_pf_own.a and libstrata_prefill.a) is omitted")
+    ap.add_argument("--require-zero-spills-for", metavar="REGEX",
+                    help="enforce STACK=0, LOCAL=0 for any kernel whose demangled instance matches REGEX on every sm_ (bypasses ALLOWED and baseline)")
     ap.add_argument("--include-test-binaries", action="store_true",
                     help="also append discovered CUDA test binaries from --build-dir when explicit libraries are given")
     ap.add_argument("--allow-no-sass", action="store_true",
@@ -767,6 +793,14 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true", help="also print every known violation")
     a = ap.parse_args()
 
+    zero_spill_re = None
+    if a.require_zero_spills_for:
+        try:
+            zero_spill_re = re.compile(a.require_zero_spills_for)
+        except re.error as e:
+            print("check_cuda_spills: invalid --require-zero-spills-for regex: %s" % e)
+            return 2
+
     strict_set = _normalize_strict_archs(a.strict_per_template)
     if a.library:
         targets = [(lib, bool(a.allow_no_sass)) for lib in a.library]
@@ -776,9 +810,15 @@ def main():
                 if opt and os.path.abspath(p) not in existing:
                     targets.append((p, True))
     else:
-        targets = discover_build_targets(a.build_dir, include_tests=True)
+        targets = discover_build_targets(a.build_dir, include_tests=not a.no_tests)
         if not strict_set:
             strict_set.add("sm_89")
+
+    if a.require_all_archives:
+        missing = missing_required_archives(targets)
+        if missing:
+            print("check_cuda_spills: missing required CUDA archive(s): %s" % ", ".join(missing))
+            return 1
 
     cuobjdump, demangler = find_tools(a.cuobjdump)
     if cuobjdump is None:
@@ -825,12 +865,12 @@ def main():
                               cols.get("LOCAL", 0), cols.get("SHARED", 0), names[func], func,
                               0 if vendored(kernel_key(names[func])) else 1])
         elif a.print_baseline:
-            for _, inst, sm, stack, local, _, _ in find_violations(rows, names, strict_archs=strict_set)[2]:
+            for _, inst, sm, stack, local, _, _ in find_violations(rows, names, strict_archs=strict_set, zero_spill_re=zero_spill_re)[2]:
                 old = found.setdefault(sm, {}).get(inst, (0, 0))
                 found[sm][inst] = (max(stack, old[0]), max(local, old[1]))
         else:
             archs_seen.update(sm for _, sm, _, _ in rows)
-            rc = max(rc, check(lib, rows, names, baseline, seen, a.verbose, strict_archs=strict_set))
+            rc = max(rc, check(lib, rows, names, baseline, seen, a.verbose, strict_archs=strict_set, zero_spill_re=zero_spill_re))
     if checked_sass_targets == 0:
         print("check_cuda_spills: no SASS entry function found across %d target(s)" % len(targets))
         return 77

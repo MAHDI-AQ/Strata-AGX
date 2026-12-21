@@ -3026,6 +3026,16 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
 // STRATA_GDN_TC=1: gdn_rec_chunked with the scan on the tensor cores (gdn_tc_scan_kernel, gdn_tc.cuh) and the prep
 // that also writes its f16 images (gdn_tc_prep_kernel, scratch gdn_tc_scratch), 48 blocks of 256 threads in one wave.  An error return means nothing was launched: the card is below
 // sm_80, has fewer than 48 SMs, or less than 122 KB of shared memory a block.
+#ifdef STRATA_Q4_OPT
+static int q4_gdn_tc_sm_split_mode() {
+    if (!strata::core::q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_GDN_TC_SM_SPLIT");
+    if (v == nullptr || v[0] == '\0' || v[1] != '\0') return 0;
+    if (v[0] == '1') return 1;  // auto 4-tile 8c split on sm_80+ when sms >= 4*HV (128/128 SMs on 4090)
+    if (v[0] == '2') return 2;  // force 4-tile 8c split on sm_80+ (multi-CTA NP=1 / parity)
+    return 0;
+}
+#endif
 // value tiles a head for the split tensor-core scan: STRATA_GDN_TC_TILES=1|2|4|8 (or the probe's tc_tiles) asks; automatic otherwise
 int gdn_tc_tiles() {
     const GdnProbe* pr = gdn_probe_get();
@@ -3057,6 +3067,11 @@ int gdn_tc_tiles() {
         const char* v = std::getenv("STRATA_GDN_TC_TILES4");
         return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     }();
+#ifdef STRATA_Q4_OPT
+    const int q4_split = q4_gdn_tc_sm_split_mode();
+    const bool q4_tiles4 = (q4_split > 0) && (cc_of_dev[dev] >= 80) && (tiles4_env != 0);
+    if (q4_split == 2 && q4_tiles4) return 4;
+#endif
 #ifdef STRATA_RTX30_CUDA
     const bool tiles4 = tiles4_env >= 0
                             ? (tiles4_env != 0)
@@ -3066,7 +3081,12 @@ int gdn_tc_tiles() {
 #else  // not STRATA_RTX30_CUDA: the base text
     const bool tiles4 = tiles4_env >= 0 ? (tiles4_env != 0) : (cc_of_dev[dev] == 120 && strata::nv8211_device(dev));
 #endif  // STRATA_RTX30_CUDA
-    return tiles4 && sms_of[dev] >= 4 * HV ? 4 : sms_of[dev] >= 2 * HV ? 2 : 1;
+#ifdef STRATA_Q4_OPT
+    const bool use_tiles4 = tiles4 || q4_tiles4;
+#else
+    const bool use_tiles4 = tiles4;
+#endif
+    return use_tiles4 && sms_of[dev] >= 4 * HV ? 4 : sms_of[dev] >= 2 * HV ? 2 : 1;
 }
 // the output norm's operands, when the split scan fuses it (see gdn_tc_scan_kernel NORM)
 struct GdnTcNorm {
