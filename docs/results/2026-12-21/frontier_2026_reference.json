@@ -1,5 +1,5 @@
 {
-  "schema_version": "frontier-2026-reference/1.1",
+  "schema_version": "frontier-2026-reference/1.2",
   "verified_utc": "2026-12-21T03:10:00Z",
   "aa_intelligence_index_version": "v5.1",
   "non_existent_models_verified_404": [
@@ -1955,7 +1955,8 @@
         "automationbench_aa_pct": 49.11,
         "gdpval_aa_elo": null,
         "mrcr_v2_8needle_128k_pct": null,
-        "mrcr_v2_8needle_1m_pct": null
+        "mrcr_v2_8needle_1m_pct": null,
+        "aa_output_tokens_m": 213.03
       },
       "pricing_usd_per_1m": {
         "input": 0.06,
@@ -1974,7 +1975,8 @@
         "architecture": "35B total / 3B active MoE + 20B n-gram embedding (layer 2) + 2B MTP, 1M native context, Apache 2.0.",
         "aa_index": "AA Intelligence Index v5.1 = 23.92 (Xhigh), 14.02 (Non-reasoning); TB 4.1 = 21.2%; FrontierCode 2.0 = 16.1%; AutomationBench-AA = 49.1%.",
         "gpqa_diamond": "Alibaba official HF score.png = 86.9% (BF16 full-precision weights).",
-        "deepswe_v1_1": "Alibaba official HF score.png = 61.8% (beats Claude Sonnet 5 at 53.8%)."
+        "deepswe_v1_1": "Alibaba official HF score.png = 61.8% (beats Claude Sonnet 5 at 53.8%).",
+        "aa_output_tokens_m": "Artificial Analysis Intelligence Index v5.1 total output tokens emitted across the full v5.1 suite (213.03M tokens, live snapshot 2026-12-21 from https://artificialanalysis.ai/models/qwen4-35b-a3b)."
       }
     },
     {
@@ -2288,7 +2290,8 @@
         "automationbench_aa_pct": 54.66,
         "hle_diamond_aa_pct": 24.7,
         "omniscience_score": -5.93,
-        "omniscience_hallucination_pct": 33.92
+        "omniscience_hallucination_pct": 33.92,
+        "aa_output_tokens_m": 84.59
       },
       "pricing_usd_per_1m": {
         "input": null,
@@ -2306,7 +2309,8 @@
       ],
       "harness_notes": {
         "architecture": "Dense Causal Transformer (52 layers, 3:1 local SWA-2048 : global attention, GQA 16:1, gated attn) + 1.8B ViT-G/14 perception encoder; ships with QAD NVFP4 & INT4 + 2.8B DFlash-2 drafter",
-        "head_to_head_vs_qwen4": "Beats Qwen4-35B-A3B decisively on AA v5.1 (+7.04 pts), TB 4.1 (+13.64 pts), FrontierCode 2.0 (+10.16 pts), DeepSWE v1.1 (+11.1 to +12.3 pts), and token conciseness (84.6M vs 213.0M AA output tokens, 2.5x leaner). Loses to Qwen4-35B-A3B on raw MoE decode throughput & high-concurrency scaling (30B dense vs 3B active — 10x compute/token) and on AA-Omniscience hallucination resistance (33.9% hallucination / -5.93 score vs Qwen4's 20.4% / +2.37)."
+        "head_to_head_vs_qwen4": "Beats Qwen4-35B-A3B decisively on AA v5.1 (+7.04 pts), TB 4.1 (+13.64 pts), FrontierCode 2.0 (+10.16 pts), DeepSWE v1.1 (+11.1 to +12.3 pts), and token conciseness (84.6M vs 213.0M AA output tokens, 2.5x leaner). Loses to Qwen4-35B-A3B on raw MoE decode throughput & high-concurrency scaling (30B dense vs 3B active \u2014 10x compute/token) and on AA-Omniscience hallucination resistance (33.9% hallucination / -5.93 score vs Qwen4's 20.4% / +2.37).",
+        "aa_output_tokens_m": "Artificial Analysis Intelligence Index v5.1 total output tokens emitted across the full v5.1 suite (84.59M tokens, live snapshot 2026-12-21 from https://artificialanalysis.ai/models/muse-glimmer-1-5)."
       }
     },
     {
@@ -2334,7 +2338,8 @@
         "automationbench_aa_pct": 75.2,
         "hle_diamond_aa_pct": 24.6,
         "omniscience_score": 5.5,
-        "omniscience_hallucination_pct": 17.63
+        "omniscience_hallucination_pct": 17.63,
+        "aa_output_tokens_m": 142.68
       },
       "pricing_usd_per_1m": {
         "input": 0.105,
@@ -2351,7 +2356,8 @@
       ],
       "harness_notes": {
         "architecture": "Hybrid linear + sparse attention MoE with built-in MTP head; native MXFP4 (~63 GB)",
-        "head_to_head_vs_qwen4": "Highest AA v5.1 (33.28, +9.36 pts over Qwen4) and lowest hallucination (17.6%) of any <=100B open-weight model, AND fits 100% GPU-resident on 4x RTX 4090 (96GB). Tradeoff vs Qwen4-35B-A3B: ~63 GB weight footprint leaves far less KV cache headroom on 96GB for high concurrency (c=16 @ 512K), does not fit GPU-resident on 2x3090 (48GB) or 1x24GB rigs, and has 2.2x more active parameters (6.7B vs 3B)."
+        "head_to_head_vs_qwen4": "Highest AA v5.1 (33.28, +9.36 pts over Qwen4) and lowest hallucination (17.6%) of any <=100B open-weight model, AND fits 100% GPU-resident on 4x RTX 4090 (96GB). Tradeoff vs Qwen4-35B-A3B: ~63 GB weight footprint leaves far less KV cache headroom on 96GB for high concurrency (c=16 @ 512K), does not fit GPU-resident on 2x3090 (48GB) or 1x24GB rigs, and has 2.2x more active parameters (6.7B vs 3B).",
+        "aa_output_tokens_m": "Artificial Analysis Intelligence Index v5.1 total output tokens emitted across the full v5.1 suite (142.68M tokens, live snapshot 2026-12-21 from https://artificialanalysis.ai/models/mistral-5-0-nano)."
       }
     },
     {
@@ -2379,7 +2385,8 @@
         "automationbench_aa_pct": 38.33,
         "hle_diamond_aa_pct": 15.2,
         "omniscience_score": -8.57,
-        "omniscience_hallucination_pct": 36.62
+        "omniscience_hallucination_pct": 36.62,
+        "aa_output_tokens_m": 187.19
       },
       "pricing_usd_per_1m": {
         "input": 0.15,
@@ -2396,7 +2403,8 @@
       ],
       "harness_notes": {
         "architecture": "Looped MoE Transformer (3.4B base active -> 5.4B effective active across 3 passes of middle 12 layers)",
-        "head_to_head_vs_qwen4": "Qwen4-35B-A3B decisively beats Inkling 2 Mini on AA v5.1 (+4.91 pts), TB 4.1 (+15.65 pts: 21.21% vs 5.56%), DeepSWE v1.1 (+13.6 to +14.8 pts), AutomationBench (+10.8 pts), and hallucination rate (20.4% vs 36.6%)."
+        "head_to_head_vs_qwen4": "Qwen4-35B-A3B decisively beats Inkling 2 Mini on AA v5.1 (+4.91 pts), TB 4.1 (+15.65 pts: 21.21% vs 5.56%), DeepSWE v1.1 (+13.6 to +14.8 pts), AutomationBench (+10.8 pts), and hallucination rate (20.4% vs 36.6%).",
+        "aa_output_tokens_m": "Artificial Analysis Intelligence Index v5.1 total output tokens emitted across the full v5.1 suite (187.19M tokens, live snapshot 2026-12-21 from https://artificialanalysis.ai/models/inkling-2-mini)."
       }
     },
     {
@@ -2573,7 +2581,7 @@
       ],
       "harness_notes": {
         "architecture": "30.7B dense multimodal reasoning model",
-        "head_to_head_vs_qwen4": "Gemma 4 31B scores 0.0% on TB 4.1 and FrontierCode 2.0, 8.8% on AutomationBench, and 85.5% hallucination rate on AA-Omniscience — completely outclassed by Qwen4-35B-A3B on agentic workflows and factual reliability."
+        "head_to_head_vs_qwen4": "Gemma 4 31B scores 0.0% on TB 4.1 and FrontierCode 2.0, 8.8% on AutomationBench, and 85.5% hallucination rate on AA-Omniscience \u2014 completely outclassed by Qwen4-35B-A3B on agentic workflows and factual reliability."
       }
     },
     {
@@ -2645,7 +2653,8 @@
         "automationbench_aa_pct": 12.0,
         "hle_diamond_aa_pct": 8.8,
         "omniscience_score": -2.87,
-        "omniscience_hallucination_pct": 30.49
+        "omniscience_hallucination_pct": 30.49,
+        "aa_output_tokens_m": 119.47
       },
       "pricing_usd_per_1m": {
         "input": 0.15,
@@ -2661,7 +2670,8 @@
       ],
       "harness_notes": {
         "architecture": "Hybrid Mamba-2 + Attention MoE VLM (120B total / 12B active)",
-        "head_to_head_vs_qwen4": "Despite 3.4x more total params and 4x more active params, Nemotron 3.5 Super VL scores nearly half of Qwen4-35B-A3B on AA v5.1 (12.51 vs 23.92) and 0.0% on TB 4.1 (vs 21.21%)."
+        "head_to_head_vs_qwen4": "Despite 3.4x more total params and 4x more active params, Nemotron 3.5 Super VL scores nearly half of Qwen4-35B-A3B on AA v5.1 (12.51 vs 23.92) and 0.0% on TB 4.1 (vs 21.21%).",
+        "aa_output_tokens_m": "Artificial Analysis Intelligence Index v5.1 total output tokens emitted across the full v5.1 suite (119.47M tokens, live snapshot 2026-12-21 from https://artificialanalysis.ai/models/nemotron-3-5-super-vl)."
       }
     },
     {
@@ -2861,7 +2871,7 @@
         "https://artificialanalysis.ai/models/muse-ember-1-1"
       ],
       "harness_notes": {
-        "why_community_compares": "The sharpest price-performance cloud disruption in Dec 2026: $0.07/$0.35 ($0.14/1M blended) with 37.09 AA v5.1 and 54.0% TB 4.1. Proves that the local-rig case in late 2026 is about privacy, offline sovereignty, zero rate limits, custom fine-tunes, and sustained high-volume zero-marginal-fee throughput — NOT pretending a 35B-A3B beats $0.14/1M cloud APIs on raw intelligence."
+        "why_community_compares": "The sharpest price-performance cloud disruption in Dec 2026: $0.07/$0.35 ($0.14/1M blended) with 37.09 AA v5.1 and 54.0% TB 4.1. Proves that the local-rig case in late 2026 is about privacy, offline sovereignty, zero rate limits, custom fine-tunes, and sustained high-volume zero-marginal-fee throughput \u2014 NOT pretending a 35B-A3B beats $0.14/1M cloud APIs on raw intelligence."
       }
     }
   ],
@@ -2894,7 +2904,7 @@
         "id": "thinking_verbosity_and_loops",
         "category": "Thinking-Token Bloat & Long-Context Reasoning Loops",
         "severity": "high",
-        "evidence": "On Artificial Analysis v5.1, Qwen4-35B-A3B burns 213.03M output tokens (205.1K/task on Meta's AA table) — 2.5x to 3.1x more tokens than Muse Glimmer 1.5 (84.59M / 66.2K/task). In HF Discussion #179, engineers running Qwen4-35B-A3B under Strata on 112K-165K agentic tool-history replay measured verbatim & paraphrase reasoning loops growing to 25K-51K characters even on unmodified official Q8_0 GGUF shards. Multiple r/LocalLLaMA threads document 'analysis treadmills' and mid-generation repetition loops at >240K context.",
+        "evidence": "On Artificial Analysis v5.1, Qwen4-35B-A3B burns 213.03M output tokens (205.1K/task on Meta's AA table) \u2014 2.5x to 3.1x more tokens than Muse Glimmer 1.5 (84.59M / 66.2K/task). In HF Discussion #179, engineers running Qwen4-35B-A3B under Strata on 112K-165K agentic tool-history replay measured verbatim & paraphrase reasoning loops growing to 25K-51K characters even on unmodified official Q8_0 GGUF shards. Multiple r/LocalLLaMA threads document 'analysis treadmills' and mid-generation repetition loops at >240K context.",
         "sources": [
           "https://huggingface.co/Qwen/Qwen4-35B-A3B/discussions/179",
           "https://www.reddit.com/r/LocalLLaMA/comments/1ydvny3/qwen_4_35ba3b_looping_itself_into_failure/",
@@ -2907,7 +2917,7 @@
         "id": "quant_and_ple_sensitivity",
         "category": "Hybrid Trunk & 20B PLE N-Gram Quantization Sensitivity",
         "severity": "high",
-        "evidence": "Unlike standard dense models, Qwen4-35B-A3B's 56.8B on-disk footprint includes a 20B layer-2 n-gram PLE table plus 30 Gated DeltaNet + 10 QSA trunk layers. Community quant audits report severe quality collapse and infinite thinking-token explosions when the hybrid attention trunk or hyper-connection mixers are quantized below Q4/Q5 or when the PLE table is heavily quantized. Keeping PLE at BF16/Q8_0 (on RAM/SSD) and protecting attention/trunk precision is widely cited as mandatory — directly validating Strata-AGX's BF16 PLE and protected-trunk engineering.",
+        "evidence": "Unlike standard dense models, Qwen4-35B-A3B's 56.8B on-disk footprint includes a 20B layer-2 n-gram PLE table plus 30 Gated DeltaNet + 10 QSA trunk layers. Community quant audits report severe quality collapse and infinite thinking-token explosions when the hybrid attention trunk or hyper-connection mixers are quantized below Q4/Q5 or when the PLE table is heavily quantized. Keeping PLE at BF16/Q8_0 (on RAM/SSD) and protecting attention/trunk precision is widely cited as mandatory \u2014 directly validating Strata-AGX's BF16 PLE and protected-trunk engineering.",
         "sources": [
           "https://www.reddit.com/r/LocalLLM/comments/1yjyil1/qwen435ba3b_quantisation_discovery_the_quants/",
           "https://huggingface.co/Qwen/Qwen4-35B-A3B/discussions/165",
