@@ -2086,6 +2086,473 @@ void iq3_i8tc_part(bool do_timing, const char* only, bool racecheck_smoke, cudaS
         set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
     }
 }
+
+// Comprehensive parity + odd-tail + 60x-crest + small-scale + cache-invalidation + micro-benchmark check for
+// unified sm_80+ NT=256 (2 CTAs/SM) TR=128 WR=64 Q8_256_BFP INT8 TC MoE prefill kernel (STRATA_QWEN4_PF_IQ_INT8_2CTA=1|2).
+void iq_int8_2cta_part(bool do_timing, const char* only, bool racecheck_smoke, cudaStream_t s) {
+    if constexpr ((FF % 256) != 0) {
+        std::printf("  [SKIP] --iq-int8-2cta requires FF %% 256 == 0 (kKqDownGeo)\n");
+        return;
+    } else {
+        auto set_env_s = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v);
+#else
+            setenv(k, v, 1);
+#endif
+        };
+        auto fill_iq_scaled = [](uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng, float lo, float hi) {
+            const size_t bs = type_size(t), nb = (size_t) rows * (size_t) (cols / blck_size(t));
+            std::uniform_int_distribution<int> byte(0, 255);
+            std::uniform_real_distribution<float> sc(lo, hi);
+            for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
+            for (size_t b = 0; b < nb; ++b) {
+                const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
+                if (t == GGML_TYPE_IQ1_M) {
+                    uint8_t* bp = m + b * bs;
+                    for (int k = 0; k < 4; ++k) {
+                        uint16_t sv = 0;
+                        std::memcpy(&sv, bp + 48 + 2 * k, 2);
+                        sv = (uint16_t) ((sv & 0x0FFFu) | ((((uint16_t) h >> (4 * k)) & 0x000Fu) << 12));
+                        std::memcpy(bp + 48 + 2 * k, &sv, 2);
+                    }
+                } else {
+                    std::memcpy(m + b * bs, &h, 2);
+                }
+            }
+        };
+        auto cpu_fp32_ref = [](const Pair& pr, const Geo& geo, const std::vector<std::vector<uint8_t>>& host_blobs,
+                               const std::vector<float>& xf_in, const std::vector<int32_t>& ids,
+                               const std::vector<int32_t>& slot, int E, int64_t rows, int64_t row_step = 1) -> std::vector<float> {
+            std::vector<int> cnt((size_t) E, 0);
+            for (int64_t i = 0; i < rows; i += row_step) ++cnt[(size_t) ids[(size_t) i]];
+            std::vector<float> ref((size_t) rows * (size_t) N, 0.0f);
+            const int nth = std::max(1, std::min(16, (int) std::thread::hardware_concurrency()));
+            std::vector<std::thread> th;
+            for (int w = 0; w < nth; ++w) {
+                th.emplace_back([&, w] {
+                    std::vector<float> gu, dn, h((size_t) FF);
+                    for (int e = w; e < E; e += nth) {
+                        if (cnt[(size_t) e] == 0) continue;
+                        dequant(pr, geo, host_blobs[(size_t) e], gu, dn);
+                        for (int64_t i = 0; i < rows; i += row_step) {
+                            if (ids[(size_t) i] != e) continue;
+                            const float* xr = xf_in.data() + (size_t) (i / K) * (size_t) N;
+                            for (int f = 0; f < FF; ++f) {
+                                double gt = 0.0, up = 0.0;
+                                const float* wg = gu.data() + (size_t) f * (size_t) N;
+                                const float* wu = gu.data() + (size_t) (FF + f) * (size_t) N;
+                                for (int k = 0; k < N; ++k) {
+                                    gt += (double) wg[k] * (double) xr[k];
+                                    up += (double) wu[k] * (double) xr[k];
+                                }
+                                h[(size_t) f] = (float) ((gt / (1.0 + std::exp(-gt))) * up);
+                            }
+                            float* dst = ref.data() + (size_t) slot[(size_t) i] * (size_t) N;
+                            for (int o = 0; o < N; ++o) {
+                                double a = 0.0;
+                                const float* wd = dn.data() + (size_t) o * (size_t) FF;
+                                for (int k = 0; k < FF; ++k) a += (double) wd[k] * (double) h[(size_t) k];
+                                dst[o] = (float) a;
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& t : th) t.join();
+            return ref;
+        };
+
+        const Pair iq2c_pairs[] = {
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS / IQ3_XXS"},
+            {GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S,   "IQ3_S / IQ3_S"},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, "IQ2_XXS / IQ2_XXS"},
+            {GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ2_XS,  "IQ2_XS / IQ2_XS"},
+            {GGML_TYPE_IQ2_S,   GGML_TYPE_IQ2_S,   "IQ2_S / IQ2_S"},
+            {GGML_TYPE_IQ2_S,   GGML_TYPE_IQ3_XXS, "IQ2_S / IQ3_XXS"},
+            {GGML_TYPE_IQ1_M,   GGML_TYPE_IQ3_XXS, "IQ1_M / IQ3_XXS"},
+            {GGML_TYPE_IQ1_M,   GGML_TYPE_IQ2_S,   "IQ1_M / IQ2_S"},
+        };
+        const int E = 64;
+        set_env_s("STRATA_QWEN4_PF_F16A_OPT", "0");
+        set_env_s("STRATA_QWEN4_PF_F16A_FAST", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+        set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "0");
+
+        for (const Pair& pr : iq2c_pairs) {
+            if (only && std::string(pr.name).find(only) == std::string::npos) continue;
+            if (racecheck_smoke && !only &&
+                !(pr.gu == GGML_TYPE_IQ3_XXS || pr.gu == GGML_TYPE_IQ2_S || (pr.gu == GGML_TYPE_IQ1_M && pr.d == GGML_TYPE_IQ3_XXS))) continue;
+            set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "1");
+            if (!fused::native_supported((int) pr.gu, (int) pr.d)) {
+                set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "0");
+                throw std::runtime_error(std::string(pr.name) + ": STRATA_QWEN4_PF_IQ_INT8_2CTA=1 not supported on this device");
+            }
+            const Geo geo(pr);
+            const fused::NativeGeom ng = geo.native(pr);
+            std::mt19937 rng(20261221u ^ ((unsigned) pr.gu << 6) ^ ((unsigned) pr.d << 1));
+
+            // Regime 0: standard scale; Regime 1: 60x-crest realistic MoE activations + realistic small-d (5e-4..2e-3).
+            const int n_regimes = racecheck_smoke ? 1 : 2;
+            for (int regime = 0; regime < n_regimes; ++regime) {
+                const bool crest_small_d = (regime == 1);
+                std::vector<std::vector<uint8_t>> host_blobs((size_t) E);
+                std::vector<std::unique_ptr<Dev>> dev_blobs;
+                std::vector<const uint8_t*> blob_ptrs((size_t) E);
+                for (int e = 0; e < E; ++e) {
+                    host_blobs[(size_t) e].resize(geo.bytes);
+                    const float gu_lo = crest_small_d ? 5e-4f : (pr.gu == GGML_TYPE_IQ3_S ? 4e-4f : 8e-4f);
+                    const float gu_hi = crest_small_d ? 2e-3f : (6.0f * gu_lo);
+                    const float d_lo = crest_small_d ? 5e-4f : (pr.d == GGML_TYPE_IQ3_S ? 4e-4f : 8e-4f);
+                    const float d_hi = crest_small_d ? 2e-3f : (6.0f * d_lo);
+                    fill_iq_scaled(host_blobs[(size_t) e].data(), pr.gu, 2 * FF, N, rng, gu_lo, gu_hi);
+                    fill_iq_scaled(host_blobs[(size_t) e].data() + geo.down_off, pr.d, N, FF, rng, d_lo, d_hi);
+                    dev_blobs.push_back(std::make_unique<Dev>(geo.bytes + 64u));
+                    uint8_t* dst = dev_blobs.back()->as<uint8_t>() + 2u * (size_t) (e & 1);
+                    ck(cudaMemcpy(dst, host_blobs[(size_t) e].data(), geo.bytes, cudaMemcpyHostToDevice), "iq2c blob");
+                    blob_ptrs[(size_t) e] = dst;
+                }
+
+                std::vector<int> case_ts;
+                if (racecheck_smoke) {
+                    case_ts = {97};
+                } else if (crest_small_d) {
+                    case_ts = {257};
+                } else if (pr.gu == GGML_TYPE_IQ3_XXS && pr.d == GGML_TYPE_IQ3_XXS) {
+                    case_ts = {17, 65, 257, 2048};
+                } else {
+                    case_ts = {17, 65, 257};
+                }
+
+                for (int T : case_ts) {
+                    const char* mode_v = (T < 64) ? "2" : "1";
+                    set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", mode_v);
+                    const int zero_tok = (T > 5) ? 5 : 0;
+                    const int64_t rows = (int64_t) T * K;
+                    std::vector<float> xf = make_x(T, rng, zero_tok);
+                    if (crest_small_d) {
+                        // Realistic post-RMSNorm MoE activation with exact 60x outlier crest (max/rms ~ 60x, |H| within FP16).
+                        std::normal_distribution<float> nd_c(0.0f, 0.15f);
+                        for (size_t i = 0; i < xf.size(); ++i) xf[i] = nd_c(rng);
+                        const int outlier_cols[4] = {17, 301, 1023, 1800};
+                        for (int t = 0; t < T; ++t) {
+                            if (t == zero_tok) {
+                                std::fill(xf.begin() + (size_t) t * (size_t) N, xf.begin() + (size_t) (t + 1) * (size_t) N, 0.0f);
+                                continue;
+                            }
+                            for (int c : outlier_cols) {
+                                if (c < N) xf[(size_t) t * (size_t) N + (size_t) c] = ((t + c) & 1 ? 9.0f : -9.0f);
+                            }
+                        }
+                    }
+                    std::vector<uint16_t> xh(xf.size());
+                    std::vector<float> x_fp16_ref(xf.size());
+                    for (size_t i = 0; i < xf.size(); ++i) {
+                        xh[i] = ggml_fp32_to_fp16(xf[i]);
+                        x_fp16_ref[i] = ggml_fp16_to_fp32(xh[i]);
+                    }
+                    const std::vector<int32_t> ids = make_ids(T, E, rng, 2, 4);
+                    FusedBufs fb(T, rows, E);
+                    ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "iq2c ids");
+                    Dev x16_buf(xh.size() * 2u);
+                    ck(cudaMemcpy(x16_buf.p, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice), "iq2c x16");
+                    const size_t h16_bytes = (size_t) rows * (size_t) FF * sizeof(uint16_t);
+                    Dev h16_buf(h16_bytes);
+                    ck(cudaDeviceSynchronize(), "iq2c uploads");
+                    fused::group(fb.ids.as<int32_t>(), rows, K, E, fb.scratch.p, fb.slot.as<int32_t>(), fb.src.as<int32_t>(), s);
+
+                    auto run_iq2c = [&](bool use_batch_api) -> std::vector<float> {
+                        ck(cudaMemsetAsync(fb.dm.p, 0xff, (size_t) rows * (size_t) N * 4, s), "iq2c sentinel dm");
+                        fused::p1a_input(x16_buf.p, h16_bytes);
+                        fused::q4_f16a_set_tokens(T);
+                        if (use_batch_api) {
+                            for (int e0 = 0; e0 < E; e0 += fused::kMaxBatch) {
+                                fused::Batch bt;
+                                bt.e0 = e0;
+                                bt.e1 = std::min(E, e0 + fused::kMaxBatch);
+                                for (int e = bt.e0; e < bt.e1; ++e) bt.blob[e - bt.e0] = blob_ptrs[(size_t) e];
+                                fused::experts_native(bt, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), h16_buf.p, fb.dm.as<float>(), s);
+                            }
+                        } else {
+                            for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
+                                fused::WideBatch wb;
+                                wb.e0 = e0;
+                                wb.e1 = std::min(E, e0 + fused::kBatchRoom);
+                                for (int e = wb.e0; e < wb.e1; ++e) wb.blob[e - wb.e0] = blob_ptrs[(size_t) e];
+                                fused::experts_native(wb, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), h16_buf.p, fb.dm.as<float>(), s);
+                            }
+                        }
+                        fused::p1a_input(nullptr, 0);
+                        ck(cudaStreamSynchronize(s), "iq2c sync");
+                        std::vector<float> out((size_t) rows * (size_t) N);
+                        ck(cudaMemcpy(out.data(), fb.dm.p, out.size() * 4, cudaMemcpyDeviceToHost), "iq2c d2h");
+                        return out;
+                    };
+
+                    if (!fused::q4_f16a_will_use_async(ng.gu_type, ng.d_type, rows, h16_bytes, x16_buf.p, fb.xa.p)) {
+                        throw std::runtime_error(std::string(pr.name) + ": q4_f16a_will_use_async returned false for IQ_INT8_2CTA");
+                    }
+                    const std::vector<float> got_wide = run_iq2c(false);
+                    const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows);
+
+                    // Exact Q8_64 planar activation & fused GU->Q8_64 H check + Down alone parity (< 1e-5 rel_L2).
+                    if (!racecheck_smoke && T <= 257) {
+                        const size_t xq_bytes = (size_t) T * (size_t) N;
+                        const size_t xsc_cnt = (size_t) T * (size_t) (N / 64);
+                        std::vector<uint8_t> xa_buf(xq_bytes + xsc_cnt * sizeof(float));
+                        ck(cudaMemcpy(xa_buf.data(), fb.xa.p, xa_buf.size(), cudaMemcpyDeviceToHost), "iq2c download xa");
+                        const int8_t* xq = reinterpret_cast<const int8_t*>(xa_buf.data());
+                        const float* xsc = reinterpret_cast<const float*>(xa_buf.data() + xq_bytes);
+
+                        for (int k = 0; k < N; ++k) {
+                            if (xq[(size_t) zero_tok * (size_t) N + (size_t) k] != 0) {
+                                throw std::runtime_error(std::string(pr.name) + ": IQ_INT8_2CTA zero_tok nonzero xa q8");
+                            }
+                        }
+                        for (int b64 = 0; b64 < N / 64; ++b64) {
+                            if (xsc[(size_t) zero_tok * (size_t) (N / 64) + (size_t) b64] != 0.0f) {
+                                throw std::runtime_error(std::string(pr.name) + ": IQ_INT8_2CTA zero_tok nonzero xa sc");
+                            }
+                        }
+
+                        const size_t hq_bytes = (size_t) rows * (size_t) FF;
+                        const size_t hsc_cnt = (size_t) rows * (size_t) (FF / 64);
+                        std::vector<uint8_t> h_buf(hq_bytes + hsc_cnt * sizeof(float));
+                        ck(cudaMemcpy(h_buf.data(), h16_buf.p, h_buf.size(), cudaMemcpyDeviceToHost), "iq2c download H");
+                        const int8_t* hq = reinterpret_cast<const int8_t*>(h_buf.data());
+                        const float* hsc = reinterpret_cast<const float*>(h_buf.data() + hq_bytes);
+
+                        std::vector<float> x_dec((size_t) FF), weight((size_t) FF);
+                        double err2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0, max_abs = 0.0;
+                        for (size_t i = 0; i < slot.size(); i += 127) {
+                            const size_t row = (size_t) slot[i];
+                            const int exp_id = ids[i];
+                            const int8_t* hq_r = hq + row * (size_t) FF;
+                            const float* hsc_r = hsc + row * (size_t) (FF / 64);
+                            for (int k = 0; k < FF; ++k) {
+                                x_dec[(size_t) k] = (float) hq_r[k] * hsc_r[k / 64];
+                            }
+                            for (int o = 0; o < N; ++o) {
+                                const uint8_t* wd_raw = host_blobs[(size_t) exp_id].data() + geo.down_off + (size_t) o * geo.d_row;
+                                ggml_get_type_traits(pr.d)->to_float(wd_raw, weight.data(), FF);
+                                double ref_v = 0.0;
+                                for (int k = 0; k < FF; ++k) ref_v += (double) x_dec[(size_t) k] * (double) weight[(size_t) k];
+                                const double got_v = (double) got_wide[row * (size_t) N + (size_t) o];
+                                const double delta = got_v - ref_v;
+                                err2 += delta * delta;
+                                ref2 += ref_v * ref_v;
+                                got2 += got_v * got_v;
+                                dot += ref_v * got_v;
+                                max_abs = std::max(max_abs, std::fabs(delta));
+                            }
+                        }
+                        const double rel = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+                        const double cosine = (ref2 > 0.0 && got2 > 0.0) ? (dot / std::sqrt(ref2 * got2)) : 1.0;
+                        if (T == 257) {
+                            std::printf("  down(Q8_64): max_abs=%.4g rel_L2=%.4g cos=%.10f\n", max_abs, rel, cosine);
+                        }
+                        if (!(rel < 1e-5 && cosine > 0.999999)) {
+                            throw std::runtime_error(std::string(pr.name) + ": IQ_INT8_2CTA Q8_64 down differs from ggml reference (rel=" + std::to_string(rel) + ")");
+                        }
+                    }
+
+                    // Full GU+SwiGLU+Down against independent CPU FP64/FP32 ggml reference (sampled stride=17 at T=2048).
+                    const int64_t ref_step = (T >= 1024) ? 17 : 1;
+                    const std::vector<float> ref = cpu_fp32_ref(pr, geo, host_blobs, x_fp16_ref, ids, slot, E, rows, ref_step);
+                    double num = 0.0, den = 0.0;
+                    int nans = 0, zero_bad = 0;
+                    for (int64_t i = 0; i < rows; i += ref_step) {
+                        const int tok = (int) (i / K);
+                        const size_t r = (size_t) slot[(size_t) i];
+                        for (int o = 0; o < N; ++o) {
+                            const float gv = got_wide[r * (size_t) N + (size_t) o];
+                            const float rv = ref[r * (size_t) N + (size_t) o];
+                            if (!std::isfinite(gv) || !std::isfinite(rv)) { ++nans; continue; }
+                            if (tok == zero_tok && gv != 0.0f) ++zero_bad;
+                            const double diff = (double) gv - (double) rv;
+                            num += diff * diff;
+                            den += (double) rv * (double) rv;
+                        }
+                    }
+                    const double rel_rms = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+                    std::printf("  [PASS] IQ_INT8_2CTA(%s) %-18s %-12s T=%-4d rel_rms=%.4e nans=%d zero_bad=%d\n",
+                                mode_v, pr.name, crest_small_d ? "60x+small-d" : "std-d", T, rel_rms, nans, zero_bad);
+                    const double rel_lim = crest_small_d ? 3.5e-2 : 2.5e-2;
+                    if (nans != 0 || zero_bad != 0 || den == 0.0 || rel_rms > rel_lim) {
+                        throw std::runtime_error(std::string(pr.name) + " T=" + std::to_string(T) +
+                                                 ": IQ_INT8_2CTA parity fail (rel_rms=" + std::to_string(rel_rms) + ")");
+                    }
+
+                    // Batch vs WideBatch 0-ULP bitwise identity + xa cache invalidation at T=257.
+                    if (!crest_small_d && T == 257) {
+                        const std::vector<float> got_batch = run_iq2c(true);
+                        for (size_t i = 0; i < got_wide.size(); ++i) {
+                            uint32_t a, bv;
+                            std::memcpy(&a, &got_wide[i], 4);
+                            std::memcpy(&bv, &got_batch[i], 4);
+                            if (a != bv) {
+                                throw std::runtime_error(std::string(pr.name) + ": IQ_INT8_2CTA Batch != WideBatch");
+                            }
+                        }
+                        for (size_t i = 0; i < xh.size(); ++i) {
+                            const float mv = -xf[i] * 0.625f + 0.25f;
+                            xh[i] = ggml_fp32_to_fp16(mv);
+                            x_fp16_ref[i] = ggml_fp16_to_fp32(xh[i]);
+                        }
+                        ck(cudaMemcpyAsync(x16_buf.p, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice, s), "iq2c x16 mut");
+                        ck(cudaStreamSynchronize(s), "iq2c x16 mut sync");
+                        const std::vector<float> got_mut = run_iq2c(false);
+                        const std::vector<float> ref_mut = cpu_fp32_ref(pr, geo, host_blobs, x_fp16_ref, ids, slot, E, rows);
+                        double mnum = 0.0, mden = 0.0;
+                        bool any_diff = false;
+                        for (size_t i = 0; i < ref_mut.size(); ++i) {
+                            if (!std::isfinite(got_mut[i])) throw std::runtime_error("IQ_INT8_2CTA mutated NaN");
+                            const double d = (double) got_mut[i] - (double) ref_mut[i];
+                            mnum += d * d;
+                            mden += (double) ref_mut[i] * (double) ref_mut[i];
+                            if (got_mut[i] != got_wide[i]) any_diff = true;
+                        }
+                        const double mrel = mden > 0.0 ? std::sqrt(mnum / mden) : std::sqrt(mnum);
+                        if (!any_diff || mrel > 2.5e-2) {
+                            throw std::runtime_error(std::string(pr.name) + ": IQ_INT8_2CTA stale xa cache after x16 update");
+                        }
+                    }
+                }
+            }
+
+            // Built-in micro-benchmark at T=2048x8 comparing IQ_INT8_2CTA directly against E4M3_ASYNC / IQ3_I8TC / HMMA.
+            if (do_timing && !racecheck_smoke &&
+                ((pr.gu == GGML_TYPE_IQ3_XXS && pr.d == GGML_TYPE_IQ3_XXS) ||
+                 (pr.gu == GGML_TYPE_IQ3_S && pr.d == GGML_TYPE_IQ3_S) ||
+                 (pr.gu == GGML_TYPE_IQ2_S && pr.d == GGML_TYPE_IQ3_XXS) ||
+                 (pr.gu == GGML_TYPE_IQ1_M && pr.d == GGML_TYPE_IQ3_XXS))) {
+                const int T = 2048;
+                const int E_bench = (int) strata::core::kCompiledGeometry.n_expert;
+                const int64_t rows = (int64_t) T * K;
+                std::vector<float> xf = make_x(T, rng, -1);
+                std::vector<uint16_t> xh(xf.size());
+                for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+                const std::vector<int32_t> ids = make_ids(T, E_bench, rng, 0, 0);
+                size_t unit = type_size(pr.gu);
+                while (unit % 16 != 0) unit += type_size(pr.gu);
+                const size_t stride = (geo.bytes + unit - 1) / unit * unit;
+                Dev blobs((size_t) E_bench * stride + 4096u);
+                std::vector<uint8_t> b(geo.bytes);
+                fill_iq_scaled(b.data(), pr.gu, 2 * FF, N, rng, 5e-4f, 2e-3f);
+                fill_iq_scaled(b.data() + geo.down_off, pr.d, N, FF, rng, 5e-4f, 2e-3f);
+                for (int e = 0; e < E_bench; ++e) {
+                    b[4 + (size_t) (e % 16)] ^= (uint8_t) e;
+                    ck(cudaMemcpy(blobs.as<uint8_t>() + (size_t) e * stride, b.data(), geo.bytes, cudaMemcpyHostToDevice), "bench blob");
+                }
+                std::vector<const uint8_t*> bptrs((size_t) E_bench);
+                for (int e = 0; e < E_bench; ++e) bptrs[(size_t) e] = blobs.as<uint8_t>() + (size_t) e * stride;
+                FusedBufs fb(T, rows, E_bench);
+                ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "bench ids");
+                Dev x16_buf(xh.size() * 2u);
+                ck(cudaMemcpy(x16_buf.p, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice), "bench x16");
+                ck(cudaDeviceSynchronize(), "bench upload");
+                fused::group(fb.ids.as<int32_t>(), rows, K, E_bench, fb.scratch.p, fb.slot.as<int32_t>(), fb.src.as<int32_t>(), s);
+                const size_t h16_bytes = (size_t) rows * (size_t) FF * 2u;
+                Dev ha_buf(h16_bytes);
+                cudaEvent_t ea, eb;
+                ck(cudaEventCreate(&ea), "ea");
+                ck(cudaEventCreate(&eb), "eb");
+
+                auto time_mode = [&](auto configure, bool set_tok) -> float {
+                    configure();
+                    auto run_once = [&] {
+                        fused::p1a_input(x16_buf.p, h16_bytes);
+                        if (set_tok) fused::q4_f16a_set_tokens(T);
+                        for (int e0 = 0; e0 < E_bench; e0 += fused::kBatchRoom) {
+                            fused::WideBatch wb;
+                            wb.e0 = e0;
+                            wb.e1 = std::min(E_bench, e0 + fused::kBatchRoom);
+                            for (int e = wb.e0; e < wb.e1; ++e) wb.blob[e - wb.e0] = bptrs[(size_t) e];
+                            fused::experts_native(wb, ng, E_bench, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), ha_buf.p, fb.dm.as<float>(), s);
+                        }
+                        fused::p1a_input(nullptr, 0);
+                    };
+                    run_once(); run_once();
+                    ck(cudaStreamSynchronize(s), "bench warm");
+                    std::vector<float> times;
+                    for (int it = 0; it < 7; ++it) {
+                        ck(cudaEventRecord(ea, s), "ea");
+                        run_once();
+                        ck(cudaEventRecord(eb, s), "eb");
+                        ck(cudaEventSynchronize(eb), "eb");
+                        float ms = 0.0f;
+                        ck(cudaEventElapsedTime(&ms, ea, eb), "elapsed");
+                        times.push_back(ms);
+                    }
+                    std::sort(times.begin(), times.end());
+                    return times[times.size() / 2];
+                };
+
+                const float ms_2cta = time_mode([&] {
+                    set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "1");
+                    set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
+                    set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+                    set_env_s("STRATA_QWEN4_PF_F16A_OPT", "0");
+                    set_env_s("STRATA_QWEN4_PF_F16A_FAST", "0");
+                    set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "0");
+                }, true);
+
+                float ms_iq3v4 = 0.0f;
+                if ((pr.gu == GGML_TYPE_IQ3_XXS || pr.gu == GGML_TYPE_IQ3_S) &&
+                    (pr.d == GGML_TYPE_IQ3_XXS || pr.d == GGML_TYPE_IQ3_S)) {
+                    ms_iq3v4 = time_mode([&] {
+                        set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "0");
+                        set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "1");
+                    }, true);
+                }
+
+                int cc_maj = 0, cc_min = 0;
+                (void) cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+                (void) cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, 0);
+                const bool is_sm89 = (cc_maj * 10 + cc_min) >= 89;
+                const char* grp_e = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
+                const bool grp_on = fused::native_wide() && grp_e != nullptr && grp_e[0] == '1';
+                float ms_e4m3 = 0.0f, ms_hmma = 0.0f;
+                if (pr.gu == GGML_TYPE_IQ1_M && is_sm89) {
+                    ms_e4m3 = time_mode([&] {
+                        set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "0");
+                        set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
+                        set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "1");
+                    }, true);
+                } else if (pr.gu != GGML_TYPE_IQ1_M && grp_on) {
+                    ms_hmma = time_mode([&] {
+                        set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "0");
+                        set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
+                        set_env_s("STRATA_QWEN4_PF_F16A_OPT", "1");
+                        set_env_s("STRATA_QWEN4_PF_F16A_FAST", "0");
+                        set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "0");
+                    }, false);
+                    if (is_sm89) {
+                        ms_e4m3 = time_mode([&] {
+                            set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "0");
+                            set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
+                            set_env_s("STRATA_QWEN4_PF_F16A_OPT", "1");
+                            set_env_s("STRATA_QWEN4_PF_F16A_FAST", "2");
+                            set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "1");
+                        }, true);
+                    }
+                }
+                std::printf("  [BENCH] %-18s T=%dx8: IQ_INT8_2CTA=%.3f ms", pr.name, T, ms_2cta);
+                if (ms_e4m3 > 0.0f) std::printf(" | E4M3_ASYNC=%.3f ms (%.2fx)", ms_e4m3, ms_e4m3 / ms_2cta);
+                if (ms_iq3v4 > 0.0f) std::printf(" | IQ3_I8TC-v4=%.3f ms (%.2fx)", ms_iq3v4, ms_iq3v4 / ms_2cta);
+                if (ms_hmma > 0.0f) std::printf(" | HMMA=%.3f ms (%.2fx)", ms_hmma, ms_hmma / ms_2cta);
+                std::printf("\n");
+                ck(cudaEventDestroy(ea), "da");
+                ck(cudaEventDestroy(eb), "db");
+            }
+        }
+        set_env_s("STRATA_QWEN4_PF_IQ_INT8_2CTA", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_IQ3_I8TC", "0");
+        set_env_s("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+    }
+}
 #endif
 #endif
 
@@ -2228,11 +2695,12 @@ int main(int argc, char** argv) {
         int pairs_run = 0;   // (the pairs whose kernels this device has; --turing insists on at least one)
         cudaStream_t s = nullptr;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
-        bool bits = false, f16a_fast = false, iq3_i8tc = false;
+        bool bits = false, f16a_fast = false, iq3_i8tc = false, iq_int8_2cta = false;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--bits-staged") == 0) bits = true;
             if (std::strcmp(argv[i], "--f16a-fast") == 0) f16a_fast = true;
             if (std::strcmp(argv[i], "--iq3-i8tc") == 0) iq3_i8tc = true;
+            if (std::strcmp(argv[i], "--iq-int8-2cta") == 0) iq_int8_2cta = true;
         }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
         if (f16a_fast) {
@@ -2250,6 +2718,16 @@ int main(int argc, char** argv) {
             iq3_i8tc_part(timing, only, racecheck_smoke, s);
             ck(cudaStreamDestroy(s), "destroy");
             std::printf("prefill fused MoE IQ3_I8TC parity passed\n");
+            return 0;
+        }
+        if (iq_int8_2cta) {
+            bool racecheck_smoke = false;
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--racecheck-smoke") == 0) racecheck_smoke = true;
+            }
+            iq_int8_2cta_part(timing, only, racecheck_smoke, s);
+            ck(cudaStreamDestroy(s), "destroy");
+            std::printf("prefill fused MoE IQ_INT8_2CTA parity passed\n");
             return 0;
         }
 #endif
