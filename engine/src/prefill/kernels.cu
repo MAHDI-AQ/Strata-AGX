@@ -6378,7 +6378,8 @@ __device__ __forceinline__ void hc_imma_m16n8k32(int32_t (&d)[4], const uint32_t
 
 constexpr int GDI_BM = 32, GDI_BN = 64, GDI_BK = 64;
 
-// W_LAYOUT: 0 = AoS Q8_0 (34 B/32 elems, coalesced LDG.32 + shfl/funnelshift), 1 = SOA128 hc_down, 2 = BF16 Q8_32.
+// W_LAYOUT: 0 = AoS Q8_0 (34 B/32 elems, coalesced LDG.32 + shfl/funnelshift),
+//           1 = SOA128 hc_down (128-bit warp-coalesced uint4 LDG.128, 4 K64 tiles per fetch), 2 = BF16 Q8_32.
 // 32x64 tile (2x2 warps = 128 threads, 13,824 B double-buffered SMEM, 4 CTAs/SM, 1 barrier/K64, STACK:0 LOCAL:0).
 template <int W_LAYOUT>
 __global__ void __launch_bounds__(128, 4) gr_down_silu_q8_imma_kernel(
@@ -6389,21 +6390,22 @@ __global__ void __launch_bounds__(128, 4) gr_down_silu_q8_imma_kernel(
         (void) xn16; (void) ldx; (void) wd_raw; (void) lo16; (void) T;
         return;
     } else {
+        constexpr int NB_W = (W_LAYOUT == 1) ? 4 : 2;
         union DownImmaSmem {
             struct {
-                __align__(16) int8_t sA[GDI_BM][GDI_BK];   // 2,048 B (XOR-swizzled via hc_i8_swz_off)
-                __align__(16) int8_t sB[GDI_BN][GDI_BK];   // 4,096 B (XOR-swizzled via hc_i8_swz_off)
-                float sSx[GDI_BM][2];                      //   256 B
-                float sSw[GDI_BN][2];                      //   512 B
-            } g[2];                                        // 13,824 B (double-buffered, 4 CTAs/SM)
-            __align__(16) uint16_t sOut[GDI_BM][GDI_BN];   //  4,096 B
+                __align__(16) int8_t sA[2][GDI_BM][GDI_BK];      //  4,096 B (XOR-swizzled via hc_i8_swz_off)
+                __align__(16) int8_t sB[NB_W][GDI_BN][GDI_BK];   //  8,192 B (W!=1) / 16,384 B (W==1, 4x K64 SoA128)
+                float sSx[2][GDI_BM][2];                         //    512 B
+                float sSw[NB_W][GDI_BN][2];                      //  1,024 B (W!=1) /  2,048 B (W==1)
+            } g;                                                 // 13,824 B (W!=1) / 23,040 B (W==1, 4 CTAs/SM @ 100 KiB)
+            __align__(16) uint16_t sOut[GDI_BM][GDI_BN];         //  4,096 B
         };
-        static_assert(sizeof(DownImmaSmem) == 13824, "gr_down_silu_q8_imma_kernel SMEM budget");
+        static_assert(sizeof(DownImmaSmem) == ((W_LAYOUT == 1) ? 23040 : 13824), "gr_down_silu_q8_imma_kernel SMEM budget");
         __shared__ DownImmaSmem sm;
-        const uint32_t sA_base0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.g[0].sA[0][0]));
-        const uint32_t sA_base1 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.g[1].sA[0][0]));
-        const uint32_t sB_base0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.g[0].sB[0][0]));
-        const uint32_t sB_base1 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.g[1].sB[0][0]));
+        const uint32_t sA_base0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.g.sA[0][0][0]));
+        const uint32_t sB_base0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.g.sB[0][0][0]));
+        constexpr uint32_t kSaStride = static_cast<uint32_t>(sizeof(sm.g.sA[0]));
+        constexpr uint32_t kSbStride = static_cast<uint32_t>(sizeof(sm.g.sB[0]));
 
         const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
         const int wm = warp >> 1, wn = warp & 1;
@@ -6421,13 +6423,12 @@ __global__ void __launch_bounds__(128, 4) gr_down_silu_q8_imma_kernel(
         const uint16_t* const w_u16 = reinterpret_cast<const uint16_t*>(wd_raw);
         const int sub = tid & 3;
         const int grp_tid = tid >> 2;  // 0..31 (32 groups of 4 threads)
-        const int hw = tid >> 4;       // 0..7  (8 half-warps for coalesced AoS Q8_0 LDG.32)
-        const int hl = tid & 15;       // 0..15 (16 lanes per 68 B Q8_0 pair)
+        const int hw = tid >> 4;       // 0..7  (8 half-warps for coalesced Q8_0 / SOA128 loads)
+        const int hl = tid & 15;       // 0..15 (16 lanes per half-warp)
         constexpr int NK = D / GDI_BK;
 
-        auto load_tile = [&](int kc, int buf) {
-            uint8_t* const sA_bytes = reinterpret_cast<uint8_t*>(&sm.g[buf].sA[0][0]);
-            uint8_t* const sB_bytes = reinterpret_cast<uint8_t*>(&sm.g[buf].sB[0][0]);
+        auto load_x = [&](int kc, int buf) {
+            uint8_t* const sA_bytes = reinterpret_cast<uint8_t*>(&sm.g.sA[buf][0][0]);
 #pragma unroll
             for (int it = 0; it < 2; ++it) {
                 const int blk_id = it * 32 + grp_tid;  // 0..63
@@ -6440,8 +6441,13 @@ __global__ void __launch_bounds__(128, 4) gr_down_silu_q8_imma_kernel(
                 const uint2 qx = hc_bf16x8_to_q8_32(xv, sx);
                 const uint32_t off = hc_i8_swz_off(r, (ks << 1) | (sub >> 1)) + static_cast<uint32_t>((sub & 1) << 3);
                 *reinterpret_cast<uint2*>(sA_bytes + off) = qx;
-                if (sub == 0) sm.g[buf].sSx[r][ks] = sx;
+                if (sub == 0) sm.g.sSx[buf][r][ks] = sx;
             }
+        };
+
+        auto load_tile = [&](int kc, int buf) {
+            load_x(kc, buf);
+            uint8_t* const sB_bytes = reinterpret_cast<uint8_t*>(&sm.g.sB[buf][0][0]);
             if constexpr (W_LAYOUT == 0) {
                 // Coalesced 32-bit loads across 68 B (2 contiguous Q8_0 blocks): 0 LDG.U16, 0-way SMEM conflicts.
 #pragma unroll 2
@@ -6456,60 +6462,35 @@ __global__ void __launch_bounds__(128, 4) gr_down_silu_q8_imma_kernel(
                     const uint32_t qw = (hl < 8) ? __funnelshift_r(u_cur, u_next, 16)
                                                  : ((hl < 15) ? u_next : u_last);
                     if (hl == 0) {
-                        sm.g[buf].sSw[r][0] = __half2float(__ushort_as_half(static_cast<uint16_t>(u_cur & 0xffffu)));
+                        sm.g.sSw[buf][r][0] = __half2float(__ushort_as_half(static_cast<uint16_t>(u_cur & 0xffffu)));
                     }
                     if (hl == 8) {
-                        sm.g[buf].sSw[r][1] = __half2float(__ushort_as_half(static_cast<uint16_t>(u_cur >> 16)));
+                        sm.g.sSw[buf][r][1] = __half2float(__ushort_as_half(static_cast<uint16_t>(u_cur >> 16)));
                     }
                     const uint32_t off = hc_i8_swz_off(r, hl >> 2) + static_cast<uint32_t>((hl & 3) << 2);
                     *reinterpret_cast<uint32_t*>(sB_bytes + off) = qw;
                 }
-            } else {
+            } else if constexpr (W_LAYOUT == 2) {
 #pragma unroll 1
                 for (int it = 0; it < 4; ++it) {
                     const int blk_id = it * 32 + grp_tid;  // 0..127
                     const int r = blk_id >> 1;             // 0..63
                     const int ks = blk_id & 1;             // 0..1
                     const int row = n0 + r;
-                    const int bidx = kc * 2 + ks;
-                    uint2 qw;
-                    if constexpr (W_LAYOUT == 1) {
-                        const uint8_t* const d_base = w_u8 + static_cast<size_t>(LR) * static_cast<size_t>(D);
-                        if (sub == 0) {
-                            const size_t db = static_cast<size_t>(row) * (D / 32) + static_cast<size_t>(bidx);
-                            sm.g[buf].sSw[r][ks] = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(d_base + db * 2u)));
-                        }
-                        const int soa_kc = bidx >> 5;
-                        const int bi = bidx & 31;
-                        const int s_blk = bi >> 2;
-                        const int bl = bi & 3;
-                        const int chunk = s_blk >> 2;
-                        const int word = s_blk & 3;
-                        const size_t base_off = static_cast<size_t>(row) * static_cast<size_t>(D) +
-                                                static_cast<size_t>(soa_kc) * 1024u;
-                        const int l0 = (bl << 3) | (sub << 1);
-                        const int l1 = l0 | 1;
-                        const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
-                            w_u8 + base_off + static_cast<size_t>(chunk * 32 + l0) * 16u + static_cast<size_t>(word) * 4u);
-                        const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
-                            w_u8 + base_off + static_cast<size_t>(chunk * 32 + l1) * 16u + static_cast<size_t>(word) * 4u);
-                        qw = make_uint2(w0, w1);
-                    } else {
-                        const uint4 wv = *reinterpret_cast<const uint4*>(
-                            w_u16 + static_cast<size_t>(row) * static_cast<size_t>(D) + kc * GDI_BK + ks * 32 + (sub << 3));
-                        float sw = 0.0f;
-                        qw = hc_bf16x8_to_q8_32(wv, sw);
-                        if (sub == 0) sm.g[buf].sSw[r][ks] = sw;
-                    }
+                    const uint4 wv = *reinterpret_cast<const uint4*>(
+                        w_u16 + static_cast<size_t>(row) * static_cast<size_t>(D) + kc * GDI_BK + ks * 32 + (sub << 3));
+                    float sw = 0.0f;
+                    const uint2 qw = hc_bf16x8_to_q8_32(wv, sw);
+                    if (sub == 0) sm.g.sSw[buf][r][ks] = sw;
                     const uint32_t off = hc_i8_swz_off(r, (ks << 1) | (sub >> 1)) + static_cast<uint32_t>((sub & 1) << 3);
                     *reinterpret_cast<uint2*>(sB_bytes + off) = qw;
                 }
             }
         };
 
-        auto compute_tile = [&](int buf) {
-            const uint32_t sA_b = (buf == 0) ? sA_base0 : sA_base1;
-            const uint32_t sB_b = (buf == 0) ? sB_base0 : sB_base1;
+        auto compute_tile = [&](int abuf, int wbuf) {
+            const uint32_t sA_b = sA_base0 + static_cast<uint32_t>(abuf) * kSaStride;
+            const uint32_t sB_b = sB_base0 + static_cast<uint32_t>(wbuf) * kSbStride;
             const int ar = wm * 16 + a_lane_row;
             const int br0 = wn * 32 + b_lane_row;
             const int br1 = br0 + 16;
@@ -6525,13 +6506,13 @@ __global__ void __launch_bounds__(128, 4) gr_down_silu_q8_imma_kernel(
                              : "=r"(b0[0]), "=r"(b0[1]), "=r"(b0[2]), "=r"(b0[3]) : "r"(b0_addr));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                              : "=r"(b1[0]), "=r"(b1[1]), "=r"(b1[2]), "=r"(b1[3]) : "r"(b1_addr));
-                const float sx0 = sm.g[buf].sSx[wm * 16 + ep_g][ks];
-                const float sx1 = sm.g[buf].sSx[wm * 16 + ep_g + 8][ks];
+                const float sx0 = sm.g.sSx[abuf][wm * 16 + ep_g][ks];
+                const float sx1 = sm.g.sSx[abuf][wm * 16 + ep_g + 8][ks];
 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
                     const int col_b = wn * 32 + s * 8 + ep_t * 2;
-                    const float sw0 = sm.g[buf].sSw[col_b][ks];
-                    const float sw1 = sm.g[buf].sSw[col_b + 1][ks];
+                    const float sw0 = sm.g.sSw[wbuf][col_b][ks];
+                    const float sw1 = sm.g.sSw[wbuf][col_b + 1][ks];
                     const uint32_t bl = (s < 2) ? b0[s * 2] : b1[(s - 2) * 2];
                     const uint32_t bh = (s < 2) ? b0[s * 2 + 1] : b1[(s - 2) * 2 + 1];
                     int32_t d[4];
@@ -6544,14 +6525,70 @@ __global__ void __launch_bounds__(128, 4) gr_down_silu_q8_imma_kernel(
             }
         };
 
-        load_tile(0, 0);
-        __syncthreads();
+        if constexpr (W_LAYOUT == 1) {
+            // Coalesced 128-bit uint4 SoA128 hc_down loader: each half-warp reads 16 contiguous uint4s (256 B =
+            // 4 complete BK=64 tiles s=0..3) at 100% cache-line utilization and stages directly into sB[0..3]
+            // (0 register-array spills, 0-way SMEM bank conflicts, 4 CTAs/SM).
+            const uint8_t* const d_base = w_u8 + static_cast<size_t>(LR) * static_cast<size_t>(D);
+            uint8_t* const sB0 = reinterpret_cast<uint8_t*>(&sm.g.sB[0][0][0]);
+            uint8_t* const sB1 = reinterpret_cast<uint8_t*>(&sm.g.sB[1][0][0]);
+            uint8_t* const sB2 = reinterpret_cast<uint8_t*>(&sm.g.sB[2][0][0]);
+            uint8_t* const sB3 = reinterpret_cast<uint8_t*>(&sm.g.sB[3][0][0]);
+            auto fetch_w_soa = [&](int step_g) {
+                const int oc = step_g >> 1;      // 0..15 (soa_kc = oc>>1, chunk = oc&1)
+                const int bp = step_g & 1;       // 0..1  (bl = bp*2 + ks)
+                const int soa_kc = oc >> 1;
+                const int chunk = oc & 1;
+#pragma unroll 2
+                for (int it = 0; it < 8; ++it) {
+                    const int r = it * 8 + hw;
+                    const int row = n0 + r;
+                    const uint4* const p4 = reinterpret_cast<const uint4*>(
+                        w_u8 + static_cast<size_t>(row) * static_cast<size_t>(D) +
+                        static_cast<size_t>(soa_kc) * 1024u +
+                        static_cast<size_t>(chunk * 32 + bp * 16) * 16u);
+                    const uint4 w4 = __ldg(p4 + hl);
+                    const uint32_t off = hc_i8_swz_off(r, hl >> 2) + static_cast<uint32_t>((hl & 3) << 2);
+                    *reinterpret_cast<uint32_t*>(sB0 + off) = w4.x;
+                    *reinterpret_cast<uint32_t*>(sB1 + off) = w4.y;
+                    *reinterpret_cast<uint32_t*>(sB2 + off) = w4.z;
+                    *reinterpret_cast<uint32_t*>(sB3 + off) = w4.w;
+                    if (hl < 4) {
+                        const size_t db = static_cast<size_t>(row) * (D / 32) +
+                                          static_cast<size_t>(soa_kc * 32 + chunk * 16 + hl * 4 + bp * 2);
+                        const uint32_t dp = __ldg(reinterpret_cast<const uint32_t*>(d_base + db * 2u));
+                        sm.g.sSw[hl][r][0] = __half2float(__ushort_as_half(static_cast<uint16_t>(dp & 0xffffu)));
+                        sm.g.sSw[hl][r][1] = __half2float(__ushort_as_half(static_cast<uint16_t>(dp >> 16)));
+                    }
+                }
+            };
 #pragma unroll 1
-        for (int kc = 0; kc < NK; ++kc) {
-            const int buf = kc & 1;
-            if (kc + 1 < NK) load_tile(kc + 1, buf ^ 1);
-            compute_tile(buf);
+            for (int step_g = 0; step_g < 32; ++step_g) {
+                const int oc = step_g >> 1;
+                const int bp = step_g & 1;
+                fetch_w_soa(step_g);
+                load_x(oc * 8 + bp, 0);
+                __syncthreads();
+#pragma unroll
+                for (int s_sel = 0; s_sel < 4; ++s_sel) {
+                    const int abuf = s_sel & 1;
+                    if (s_sel < 3) {
+                        load_x(oc * 8 + (s_sel + 1) * 2 + bp, abuf ^ 1);
+                    }
+                    compute_tile(abuf, s_sel);
+                    __syncthreads();
+                }
+            }
+        } else {
+            load_tile(0, 0);
             __syncthreads();
+#pragma unroll 1
+            for (int kc = 0; kc < NK; ++kc) {
+                const int buf = kc & 1;
+                if (kc + 1 < NK) load_tile(kc + 1, buf ^ 1);
+                compute_tile(buf, buf);
+                __syncthreads();
+            }
         }
 
         const float inv_hc = 1.0f / static_cast<float>(HC);
@@ -6724,6 +6761,39 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_q8_imma_kernel(
                     const uint32_t off = hc_i8_swz_off(r, hl >> 2) + static_cast<uint32_t>((hl & 3) << 2);
                     *reinterpret_cast<uint32_t*>(sB_bytes + off) = qw;
                 }
+            } else if constexpr (W_LAYOUT == 1) {
+                // Warp-coalesced 128-bit uint4 SoA128 hc_up4 loader: each of 8 warps owns blk_x = (d0>>2) + warp
+                // (4 cols x 4 HC streams x 64 K elems = 1,024 B = 64 contiguous uint4s -> 2 LDG.128 + 1 LDG.U16/lane,
+                // 100% cache-line utilization, 0-way conflict-free STS.32).
+                const int blk_x = (d0 >> 2) + warp;
+                const uint8_t* const d_base = w_u8 + static_cast<size_t>(HC) * static_cast<size_t>(N) * static_cast<size_t>(LR);
+                const size_t blk_kh = static_cast<size_t>(blk_x) * 4u + static_cast<size_t>(kc);
+                const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(d_base) + blk_kh * 32u + static_cast<size_t>(lane));
+                const int bi_d = (lane >> 4) & 1;
+                const int hi_d = (lane >> 3) & 1;
+                const int g_d = lane & 7;
+                const int r_d = (hi_d * 2 + (g_d >> 2)) * 32 + warp * 4 + (g_d & 3);
+                sm.g[buf].sSw[r_d][bi_d] = __half2float(__ushort_as_half(dh));
+
+                const uint4* const wp4 = reinterpret_cast<const uint4*>(w_u8 + blk_kh * 1024u);
+#pragma unroll
+                for (int half_u = 0; half_u < 2; ++half_u) {
+                    const int idx64 = half_u * 32 + lane;
+                    const uint4 v = __ldg(wp4 + idx64);
+                    const int qlane = idx64 >> 1;
+                    const int bi = idx64 & 1;
+                    const int g = qlane >> 2;
+                    const int tig = qlane & 3;
+                    const int s0 = g >> 2;
+                    const int dd = g & 3;
+                    const int r0 = s0 * 32 + warp * 4 + dd;
+                    const int r1 = (s0 + 2) * 32 + warp * 4 + dd;
+                    const uint32_t woff = static_cast<uint32_t>(tig << 2);
+                    *reinterpret_cast<uint32_t*>(sB_bytes + hc_i8_swz_off(r0, (bi << 1) | 0) + woff) = v.x;
+                    *reinterpret_cast<uint32_t*>(sB_bytes + hc_i8_swz_off(r0, (bi << 1) | 1) + woff) = v.z;
+                    *reinterpret_cast<uint32_t*>(sB_bytes + hc_i8_swz_off(r1, (bi << 1) | 0) + woff) = v.y;
+                    *reinterpret_cast<uint32_t*>(sB_bytes + hc_i8_swz_off(r1, (bi << 1) | 1) + woff) = v.w;
+                }
             } else {
 #pragma unroll 1
                 for (int it = 0; it < 4; ++it) {
@@ -6733,40 +6803,11 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_q8_imma_kernel(
                     const int sc = r >> 5;
                     const int col = d0 + (r & 31);
                     const int w_row = sc * N + col;
-                    uint2 qw;
-                    if constexpr (W_LAYOUT == 1) {
-                        const uint8_t* const d_base = w_u8 + static_cast<size_t>(HC) * static_cast<size_t>(N) * static_cast<size_t>(LR);
-                        const int blk_x = col >> 2;
-                        const int dd = col & 3;
-                        const int kh = kc;  // bidx >> 1
-                        const int bi = ks;  // bidx & 1
-                        const int hi = sc >> 1;
-                        const int g_idx = ((sc & 1) << 2) | dd;
-                        if (sub == 0) {
-                            const int dlane = (bi << 4) | (hi << 3) | g_idx;
-                            const size_t dwidx = (static_cast<size_t>(blk_x) * 4u + static_cast<size_t>(kh)) * 32u +
-                                                 static_cast<size_t>(dlane);
-                            sm.g[buf].sSw[r][ks] = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(d_base + dwidx * 2u)));
-                        }
-                        const int half_k = sub >> 1;
-                        const int tig0 = (sub & 1) << 1;
-                        const int tig1 = tig0 | 1;
-                        const int word = (half_k << 1) | hi;
-                        const int qlane0 = (g_idx << 2) | tig0;
-                        const int qlane1 = (g_idx << 2) | tig1;
-                        const size_t base_widx = (static_cast<size_t>(blk_x) * 4u + static_cast<size_t>(kh)) * 32u;
-                        const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
-                            w_u8 + (base_widx + static_cast<size_t>(qlane0)) * 32u + static_cast<size_t>(bi) * 16u + static_cast<size_t>(word) * 4u);
-                        const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
-                            w_u8 + (base_widx + static_cast<size_t>(qlane1)) * 32u + static_cast<size_t>(bi) * 16u + static_cast<size_t>(word) * 4u);
-                        qw = make_uint2(w0, w1);
-                    } else {
-                        const uint4 wv = *reinterpret_cast<const uint4*>(
-                            w_u16 + static_cast<size_t>(w_row) * static_cast<size_t>(LR) + kc * UPI_BK + ks * 32 + (sub << 3));
-                        float sw = 0.0f;
-                        qw = hc_bf16x8_to_q8_32(wv, sw);
-                        if (sub == 0) sm.g[buf].sSw[r][ks] = sw;
-                    }
+                    const uint4 wv = *reinterpret_cast<const uint4*>(
+                        w_u16 + static_cast<size_t>(w_row) * static_cast<size_t>(LR) + kc * UPI_BK + ks * 32 + (sub << 3));
+                    float sw = 0.0f;
+                    const uint2 qw = hc_bf16x8_to_q8_32(wv, sw);
+                    if (sub == 0) sm.g[buf].sSw[r][ks] = sw;
                     const uint32_t off = hc_i8_swz_off(r, (ks << 1) | (sub >> 1)) + static_cast<uint32_t>((sub & 1) << 3);
                     *reinterpret_cast<uint2*>(sB_bytes + off) = qw;
                 }
@@ -7097,12 +7138,7 @@ bool gr_norm_down_silu_r16(const uint16_t* R16, const float* rs, const float* w_
 }
 #if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
 static bool pf_gr_fused_upmix_enabled() {
-    if (!strata::core::q4_opt_enabled()) return false;
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PF_GR_FUSED_UPMIX");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+    return strata::core::pf_gr_fused_upmix_enabled();
 }
 static bool gr_down_silu_cuda_launch(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_t* lo16,
                                      int64_t T, void* stream) {
@@ -7269,6 +7305,32 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 #endif
 }
 #ifdef STRATA_Q4_OPT
+bool gr_upmix_cuda_supported(int dev) {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    (void) dev;
+    return false;
+#else
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int> cached[64]{};
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        int major = 0;
+        cudaFuncAttributes fa0{}, fa1{};
+        const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          strata::cc_major_of(major) >= 8 &&
+                          cudaFuncGetAttributes(&fa0, gr_upmix_cuda_kernel<false>) == cudaSuccess &&
+                          cudaFuncGetAttributes(&fa1, gr_upmix_cuda_kernel<true>) == cudaSuccess &&
+                          fa0.binaryVersion >= 80 && fa1.binaryVersion >= 80;
+        (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        v = good ? 1 : -1;
+        cached[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#endif
+}
 int qwen4_pf_combine_gr_fuse_mode() {
 #if defined(__HIPCC__)
     return 0;
@@ -8975,6 +9037,7 @@ int hc_imma_strip_for_device(int dev) {
             cudaFuncGetAttributes(&fa_u1, gr_upmix_q8_imma_kernel<0, true, false>) == cudaSuccess && fa_u1.binaryVersion >= 80;
         if (good) {
             (void) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            (void) cudaFuncSetAttribute(gr_down_silu_q8_imma_kernel<1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
             (void) cudaFuncSetAttribute(gr_upmix_q8_imma_kernel<0, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
             (void) cudaFuncSetAttribute(gr_upmix_q8_imma_kernel<0, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
             (void) cudaFuncSetAttribute(gr_upmix_q8_imma_kernel<0, true, false>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);

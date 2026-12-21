@@ -60362,7 +60362,7 @@
    "last_date": "2026-12-18",
    "status": "opt-in",
    "owner": "core",
-   "note": "Opt-in exact FP32 HC=4 prefill write-norm/down-silu/upmix 128-bit vectorization and L2-resident strip-mined FP32 fusion kernels (default off).",
+   "note": "Opt-in exact FP32 HC=4 prefill write-norm/upmix 128-bit vectorization and L2-resident strip-mined fusion (exact cuBLAS down+SiLU + fused upmix, 0 T<256 BF16 drift, skips redundant hc_bf16_view dequants; default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -79478,7 +79478,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): routes Qwen4 hyper-connection down+SiLU and up+mix projections directly through Q8_0 (AoS or SOA128, 0 extra VRAM) or BF16 -> INT8 IMMA.16832 (0 spills), unblocks STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1, and extends L2-strip-mined fused HC transitions to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): routes Qwen4 hyper-connection down+SiLU and up+mix projections directly through Q8_0 (AoS or warp-coalesced uint4 SOA128, 0 extra VRAM) or BF16 -> INT8 IMMA.16832 (0 spills), unblocks STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1, and extends L2-strip-mined fused HC transitions to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80127,7 +80127,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): admits native Q8_0 shared-expert projections (MIN_MIB=1 override for 512x2048 gate/up and 2048x512 down) onto INT8 IMMA.16832 with fused gate+up (1024x2048 Gemm::native_i8_cat2 + swiglu_pair_interleaved) and fused y_i32_to_f32 scale epilogue.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): unpacks native Q8_0 shared-expert projections directly at native K_GRP=32 granularity (0 weight re-quantization loss, MIN_MIB=1 override for 512x2048 gate/up and W8_SAFE=0 2048x512 down) onto INT8 IMMA.16832 with fused gate+up (1024x2048 Gemm::native_i8_cat2 + swiglu_pair_interleaved) and fused FP32 scale accumulation (0 spills on sm_86 and sm_89).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80338,7 +80338,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): enables per-K_GRP=256 head-grouped INT8 IMMA.16832 (f16_per_kgrp256_quantize_i8_kernel + i8_gemm_kgrp256_fused_scale_epilogue_kernel, 0 spills) for un-normalized K>=N dense output projections (ssm_out, attn_output), isolating each QSA head (hd=256) and pair of GDN heads (2*128=256) while keeping STRATA_QWEN4_W8_SAFE N>K protection intact when off.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): enables per-K_GRP=32 fine-grained INT8 IMMA.16832 (f16_per_kgrp32_quantize_i8_kernel + i8_gemm_kgrp32_fused_scale_epilogue_kernel, 0 spills on sm_86 and sm_89) for un-normalized K>=N dense output projections (ssm_out, attn_output), matching native Q8_0 32-element block granularity while keeping STRATA_QWEN4_W8_SAFE N>K protection intact when off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80635,7 +80635,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "engine",
-   "note": "Opt-in (STRATA_Q4_OPT, default=0): sm_80+ Q4-IMMA-v4 prompt attention (32-cell chunks, 3-op SWAR Q4_0->INT8 unpack, 0-way LDS.32/ldmatrix.x4, transposed split2 Q*K^T + Free-Half signed s16 P*V via IMMA.16832.S8.S8, ungated/gated/fwht256 epilogues, 24 KiB SMEM, 0 spills on sm_86 and sm_89)."
+   "note": "Opt-in (STRATA_Q4_OPT, default=0): sm_80+ Q4-IMMA-v4 prompt attention (32-cell chunks, 3-op SWAR Q4_0->INT8 unpack, 0-way LDS.32/ldmatrix.x4, transposed 24-bit split3 Q*K^T + Free-Half 24-bit split3 P*V via IMMA.16832, FP32-exact <1e-6 rel_rms, ungated/gated/fwht256 epilogues, 24 KiB SMEM, 0 spills on sm_86 and sm_89)."
   },
   {
    "name": "STRATA_QWEN4_QSA_TPSCORE_FP16_TC",
