@@ -498,6 +498,8 @@ HOT_PREFILL_ZERO_SPILL_KERNELS = frozenset({
 RETIRED_MMQ_ARTIFACTS = frozenset({
     "libstrata_mmq.a",
     "libstrata_mmq_w4a4.a",
+    "strata_mmq.lib",
+    "strata_mmq_w4a4.lib",
     "mmq_nvfp4_parity",
     "prefill_iq4_w4a8_test",
     "prefill_mmq_kquant_test",
@@ -506,26 +508,60 @@ RETIRED_MMQ_ARTIFACTS = frozenset({
 })
 
 
+def _archive_stem(path_or_name):
+    """Normalize static archive path/basename across POSIX (`libstrata_*.a`) and Windows MSVC (`strata_*.lib`)."""
+    base = os.path.basename(str(path_or_name)).lower()
+    if base.endswith(".a"):
+        base = base[:-2]
+    elif base.endswith(".lib"):
+        base = base[:-4]
+    if base.startswith("lib"):
+        base = base[3:]
+    return base
+
+
+def _resolve_archive_path(build_dir, posix_name):
+    """Return existing POSIX (`libstrata_*.a`) or Windows MSVC (`strata_*.lib`) path under `build_dir`,
+    defaulting to the POSIX path when neither exists."""
+    posix_path = os.path.join(build_dir, posix_name)
+    if os.path.isfile(posix_path):
+        return posix_path
+    msvc_path = os.path.join(build_dir, _archive_stem(posix_name) + ".lib")
+    if os.path.isfile(msvc_path):
+        return msvc_path
+    return posix_path
+
+
 def discover_build_targets(build_dir, include_tests=True):
     """Return [(path, optional_no_sass)] for all 5 core release CUDA static archives
-    (libstrata_kernels.a, libstrata_core.a, libstrata_engine.a, libstrata_pf_own.a, libstrata_prefill.a),
-    present optional CUDA/host `libstrata_*.a` archives, plus built test binaries under `build_dir`."""
-    targets = [(os.path.join(build_dir, name), False) for name in CORE_CUDA_ARCHIVES]
+    (libstrata_kernels.a / strata_kernels.lib, core, engine, pf_own, prefill),
+    present optional CUDA/host archives, plus built test binaries under `build_dir`."""
+    targets = [(_resolve_archive_path(build_dir, name), False) for name in CORE_CUDA_ARCHIVES]
     seen = {os.path.abspath(p) for p, _ in targets}
+    seen_stems = {_archive_stem(p) for p, _ in targets}
+    retired_stems = {_archive_stem(x) for x in RETIRED_MMQ_ARTIFACTS}
     if os.path.isdir(build_dir):
-        for name in OPTIONAL_CUDA_ARCHIVES + OPTIONAL_HOST_ARCHIVES:
-            cand = os.path.join(build_dir, name)
+        for name in (*OPTIONAL_CUDA_ARCHIVES, *OPTIONAL_HOST_ARCHIVES):
+            cand = _resolve_archive_path(build_dir, name)
             ab = os.path.abspath(cand)
-            if os.path.isfile(cand) and ab not in seen:
+            stem = _archive_stem(cand)
+            if os.path.isfile(cand) and ab not in seen and stem not in seen_stems:
                 seen.add(ab)
+                seen_stems.add(stem)
                 targets.append((cand, True))
         for fn in sorted(os.listdir(build_dir)):
-            if fn.startswith("libstrata_") and fn.endswith(".a") and fn not in RETIRED_MMQ_ARTIFACTS:
-                cand = os.path.join(build_dir, fn)
-                ab = os.path.abspath(cand)
-                if os.path.isfile(cand) and ab not in seen:
-                    seen.add(ab)
-                    targets.append((cand, True))
+            is_strata_arch = (fn.startswith("libstrata_") and fn.endswith(".a")) or (
+                fn.startswith("strata_") and fn.endswith(".lib")
+            )
+            if not is_strata_arch or fn in RETIRED_MMQ_ARTIFACTS or _archive_stem(fn) in retired_stems:
+                continue
+            cand = os.path.join(build_dir, fn)
+            ab = os.path.abspath(cand)
+            stem = _archive_stem(cand)
+            if os.path.isfile(cand) and ab not in seen and stem not in seen_stems:
+                seen.add(ab)
+                seen_stems.add(stem)
+                targets.append((cand, True))
     if include_tests and os.path.isdir(build_dir):
         found_tests = []
         for root, dirs, files in os.walk(build_dir):
@@ -690,18 +726,6 @@ def _normalize_strict_archs(strict_archs):
             if part:
                 out.add(part)
     return out
-
-
-def _archive_stem(path_or_name):
-    """Normalize static archive path/basename across POSIX (`libstrata_*.a`) and Windows MSVC (`strata_*.lib`)."""
-    base = os.path.basename(str(path_or_name)).lower()
-    if base.endswith(".a"):
-        base = base[:-2]
-    elif base.endswith(".lib"):
-        base = base[:-4]
-    if base.startswith("lib"):
-        base = base[3:]
-    return base
 
 
 def missing_required_archives(targets):

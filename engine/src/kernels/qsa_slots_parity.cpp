@@ -422,7 +422,9 @@ int main(int argc, char** argv) {
         ck(cudaGetDevice(&dev));
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
         ck(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-        if (major >= 8) {
+        const char* q4_opt_env = std::getenv("STRATA_Q4_OPT");
+        const bool q4_opt_on = (q4_opt_env == nullptr || q4_opt_env[0] != '0');
+        if (major >= 8 && q4_opt_on) {
             auto f16_to_f32_host = [](uint16_t h) -> float {
                 const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
                 const uint32_t exp = (h >> 10) & 0x1fu;

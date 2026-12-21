@@ -414,6 +414,29 @@ class FiveArchiveDiscoveryAndHotPrefillGate(unittest.TestCase):
             self.assertEqual(rc_strict, 1, (sm, mangled, out_strict))
             self.assertIn("zero-spill hot prefill gate", out_strict)
 
+    def test_archive_stem_and_windows_msvc_lib_discovery(self):
+        self.assertEqual(CS._archive_stem("build/libstrata_prefill.a"), "strata_prefill")
+        self.assertEqual(CS._archive_stem("build/Release/strata_prefill.lib"), "strata_prefill")
+        with tempfile.TemporaryDirectory() as d:
+            msvc_core = (
+                "strata_kernels.lib",
+                "strata_core.lib",
+                "strata_engine.lib",
+                "strata_pf_own.lib",
+                "strata_prefill.lib",
+            )
+            for name in (*msvc_core, "strata_qwen35.lib", "strata_mmq.lib"):
+                Path(d, name).write_bytes(b"")
+            targets = CS.discover_build_targets(d, include_tests=False)
+            names = [os.path.basename(p) for p, _ in targets]
+            opt_flags = {os.path.basename(p): opt for p, opt in targets}
+            self.assertEqual(names[:5], list(msvc_core))
+            for name in msvc_core:
+                self.assertFalse(opt_flags[name], name)
+            self.assertIn("strata_qwen35.lib", opt_flags)
+            self.assertTrue(opt_flags["strata_qwen35.lib"])
+            self.assertNotIn("strata_mmq.lib", names)
+
 
 @unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script; Windows cannot run it as a program (needs a POSIX shell and exec of a shebang file)")
 class BaselineMain(unittest.TestCase):

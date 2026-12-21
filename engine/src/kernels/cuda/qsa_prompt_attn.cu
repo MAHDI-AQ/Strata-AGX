@@ -4107,11 +4107,6 @@ decode_attn_i8_split_ozaki_g8_kernel(const float* __restrict__ q, QsaAttnPools p
 constexpr int Q4TC_ROW_U4 = 9;
 constexpr int Q4TC_ROW_BYTES = Q4TC_ROW_U4 * 16;   // 144 B = 8 * sizeof(block_q4_0)
 
-struct SmemQ4F16Tc {
-    __align__(16) uint4 raw[V3_WARPS][2][V3_BLOCK][Q4TC_ROW_U4];   // 4 * 2 * 16 * 144 = 18,432 B (4,608 B/warp)
-    __align__(16) __half ql[V3_WARPS][8][HD];                      // 4 * 8 * 256 * 2 = 16,384 B (4,096 B/warp)
-};
-
 // Fast single-pass FP16-TC (OZAKI=false) warp-private SMEM: 3-slot K/V cp.async ring (6,912 B/warp) aliased per-warp
 // with the 8-head epilogue buffer (8,192 B/warp) -> 32,768 B/CTA (fits 3 CTAs/SM = 96 KiB <= 100 KiB on sm_89).
 struct SmemQ4F16TcFastWarp {
