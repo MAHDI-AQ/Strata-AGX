@@ -9645,17 +9645,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         moe_sh9_iq_type_ok(L.gu_type) && (moe_sh9_iq_type_ok(L.d_type) || moe_sh9_type_ok(L.d_type))) {
         const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-        switch (L.gu_type) {
-            case 18: launch_pdl(native_gu_fused_iq_sh9_kernel<18, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0); break;
-            case 21: launch_pdl(native_gu_fused_iq_sh9_kernel<21, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0); break;
-            case 22: launch_pdl(native_gu_fused_iq_sh9_kernel<22, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0); break;
-            case 23: launch_pdl(native_gu_fused_iq_sh9_kernel<23, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0); break;
-            default: break;
+        if (!strata::agx::moe_iq::moe_sh9_agx_try_routed_gu(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, X, hq, s)) {  // AGX-HOOK:sh9_vec128_iq_gu
+            switch (L.gu_type) {
+                case 18: launch_pdl(native_gu_fused_iq_sh9_kernel<18, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0); break;
+                case 21: launch_pdl(native_gu_fused_iq_sh9_kernel<21, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0); break;
+                case 22: launch_pdl(native_gu_fused_iq_sh9_kernel<22, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0); break;
+                case 23: launch_pdl(native_gu_fused_iq_sh9_kernel<23, false>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const uint8_t*) nullptr, (const uint8_t*) nullptr, (block_q8_1*) nullptr, 0); break;
+                default: break;
+            }
         }
         const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh_dn = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (moe_sh9_iq_type_ok(L.d_type)) {
-            if (cap_groups > 8) {
+            if (strata::agx::moe_iq::moe_sh9_agx_try_routed_down(L, grp_ptr, grp_start, n_groups, ent_dst, cap_groups, hq, out, s)) {  // AGX-HOOK:sh9_vec128_iq_dn
+                // dispatched via moe_sh9_agx_try_routed_down
+            } else if (cap_groups > 8) {
                 switch (L.d_type) {
                     case 18: launch_pdl(native_down_lds_iq_sh9_kernel<18, false>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const uint8_t*) nullptr, (const block_q8_1*) nullptr, (float*) nullptr, 0); break;
                     case 21: launch_pdl(native_down_lds_iq_sh9_kernel<21, false>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const uint8_t*) nullptr, (const block_q8_1*) nullptr, (float*) nullptr, 0); break;
@@ -9899,6 +9903,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 19: STRATA_GU_FUSED_IQ(19); break;
             case 20: STRATA_GU_FUSED_PDL(20); break;
             case 21: {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && em0 == 8 && g_exp_phase == 0 &&
+                    L.n_embd == 2048 && L.n_ff == 512 && sh9_dev_cc_ok() &&
+                    strata::agx::moe_iq::moe_sh9_agx_try_routed_gu(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, X, hq, s)) break;  // AGX-HOOK:sh9_vec128_gu_21
+#endif
                 static const bool wide = env_on("STRATA_AD102_IQ_GU512");
                 if (wide && L.n_embd == 2048) STRATA_GU_FUSED_PDL_512(21);
                 else STRATA_GU_FUSED_IQ(21);
@@ -10103,7 +10112,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 default: break;
             }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-        } else if (L.d_type == 11 && L.n_embd == 2048 && L.n_ff == 512 && L.tail_off == 0 && gu_nt512() && sh9_dev_cc_ok() &&
+        } else if (!v1 && !nib_layout(L) && L.had_block == 0 && em0 == 8 && g_exp_phase == 0 &&
+                   L.n_embd == 2048 && L.n_ff == 512 && L.tail_off == 0 && sh9_dev_cc_ok() &&
+                   ((L.d_type == 11 && gu_nt512()) || L.d_type == 18 || L.d_type == 21 || L.d_type == 22 || L.d_type == 23) &&
                    strata::agx::moe_iq::moe_sh9_agx_try_routed_down(L, grp_ptr, grp_start, n_groups, ent_dst, cap_groups, hq, out, s)) {  // AGX-HOOK:sh9_vec128_dn
             // dispatched via moe_sh9_agx_try_routed_down
         } else if (iq3_sh9_env() && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() && L.n_embd == 2048 && L.n_ff == 512 &&
