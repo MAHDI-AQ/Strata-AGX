@@ -245,19 +245,197 @@ class BaselineFile(unittest.TestCase):
         base = CS.load_baseline(CS.BASELINE_FILE)
         self.assertIn("sm_120", base)
         self.assertIn("sm_86", base)
+        self.assertIn("sm_89", base)
+        self.assertEqual(len(base["sm_89"]), 554)
+        self.assertTrue(all(loc == 0 for _, loc, _ in base["sm_89"].values()))
         self.assertNotIn("sm_60", base)                       # about 400 violations, nothing measured per instance: no baseline
         for sm, per in base.items():
+            strict = ("sm_89",) if sm == "sm_89" else ()
             for name, (stack, local, reason) in per.items():
                 self.assertTrue(reason.strip(), (sm, name))
                 mangled = "_Z%d" % len(name)                  # one stand-in kernel per entry, at its own bytes
                 names = {mangled: "void %s()" % name}
-                gated, held, viols = CS.find_violations([("o.cu.o", sm, mangled, {"STACK": stack, "LOCAL": local})], names)
+                gated, held, viols = CS.find_violations(
+                    [("o.cu.o", sm, mangled, {"STACK": stack, "LOCAL": local})], names, strict_archs=strict
+                )
                 self.assertEqual(len(viols), 1, "%s %s is not a violation at its own bytes: a dead entry" % (sm, name))
-                rc, out = quiet(CS.check, "x.a", [("o.cu.o", sm, mangled, {"STACK": stack, "LOCAL": local})], names, base)
+                rc, out = quiet(
+                    CS.check, "x.a", [("o.cu.o", sm, mangled, {"STACK": stack, "LOCAL": local})], names, base, None, False, strict
+                )
                 self.assertEqual(rc, 0, out)
                 for grown in ((stack + 8, local), (stack, local + 8)):
-                    rc, out = quiet(CS.check, "x.a", [("o.cu.o", sm, mangled, {"STACK": grown[0], "LOCAL": grown[1]})], names, base)
+                    rc, out = quiet(
+                        CS.check, "x.a", [("o.cu.o", sm, mangled, {"STACK": grown[0], "LOCAL": grown[1]})], names, base, None, False, strict
+                    )
                     self.assertEqual(rc, 1, (sm, name, grown))
+
+    def test_strict_per_template_sm89_catches_intra_allowed_growth_and_unlisted_templates(self):
+        # native_down_multi_kernel has ALLOWED['...']['sm_89'] = (48, 0), so legacy mode would ignore stack=16 -> 24 or a new <T> at stack=8
+        t_listed = "strata::kernels::{anonymous}::native_down_multi_kernel<1>"
+        t_unlisted = "strata::kernels::{anonymous}::native_down_multi_kernel<2>"
+        base = {"sm_89": {t_listed: (16, 0, CS.KNOWN_REASON)}}
+        names = {"_Z1": "void %s()" % t_listed, "_Z2": "void %s()" % t_unlisted}
+        rc, out = quiet(CS.check, "x.a", [("o.cu.o", "sm_89", "_Z1", {"STACK": 16, "LOCAL": 0})], names, base, None, False, ("sm_89",))
+        self.assertEqual(rc, 0, out)
+        rc, out = quiet(CS.check, "x.a", [("o.cu.o", "sm_89", "_Z1", {"STACK": 24, "LOCAL": 0})], names, base, None, False, ("sm_89",))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("over its sm_89 per-template cap STACK 16 LOCAL 0", out)
+        rc, out = quiet(CS.check, "x.a", [("o.cu.o", "sm_89", "_Z2", {"STACK": 8, "LOCAL": 0})], names, base, None, False, ("sm_89",))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not in sm_89 per-template baseline", out)
+
+    def test_full_archive_discovery_includes_pf_own_and_prefill_as_required(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in CS.REQUIRED_CUDA_ARCHIVES + CS.OPTIONAL_CUDA_ARCHIVES + ("libstrata_mmq.a",):
+                Path(d, name).write_bytes(b"")
+            targets = CS.discover_build_targets(d, include_tests=False)
+            by_name = {os.path.basename(p): opt for p, opt in targets}
+            for req in ("libstrata_kernels.a", "libstrata_pf_own.a", "libstrata_prefill.a",
+                        "libstrata_core.a", "libstrata_engine.a"):
+                self.assertIn(req, by_name)
+                self.assertFalse(by_name[req], "%s must be required (optional_no_sass=False)" % req)
+            self.assertIn("libstrata_qwen35.a", by_name)
+            self.assertTrue(by_name["libstrata_qwen35.a"])
+            self.assertIn("libstrata_pf_fp4.a", by_name)
+            self.assertTrue(by_name["libstrata_pf_fp4.a"])
+            self.assertNotIn("libstrata_mmq.a", by_name)
+            self.assertEqual(CS.missing_required_archives(targets), [])
+            partial = [t for t in targets if os.path.basename(t[0]) not in ("libstrata_pf_own.a", "libstrata_prefill.a")]
+            self.assertEqual(CS.missing_required_archives(partial), ["libstrata_pf_own.a", "libstrata_prefill.a"])
+            msvc_libs = [
+                "build/Release/strata_core.lib",
+                "build/Release/strata_engine.lib",
+                "build/Release/strata_kernels.lib",
+                "build/Release/strata_pf_own.lib",
+                "build/Release/strata_prefill.lib",
+            ]
+            self.assertEqual(CS.missing_required_archives(msvc_libs), [])
+            self.assertEqual(CS.missing_required_archives(msvc_libs[:-2]), ["libstrata_pf_own.a", "libstrata_prefill.a"])
+
+    def test_zero_spill_rule_blocks_spills_on_both_sm89_and_sm86(self):
+        iq3 = "strata::prefill::fused::{anonymous}::native_iq3_i8tc_tr128_kernel<21, true>"
+        gdn = "strata::prefill::{anonymous}::gdn_tc_scan_8c_kernel<4, 3>"
+        names = {"_Z1": "void %s()" % iq3, "_Z2": "void %s()" % gdn}
+        pat = r"native_iq3_i8tc_tr128_kernel|gdn_tc_scan_8c_kernel"
+        for sm in ("sm_89", "sm_86"):
+            # Clean 0-spill instances pass
+            rc, out = quiet(CS.check, "libstrata_pf_own.a",
+                            [("o.cu.o", sm, "_Z1", {"STACK": 0, "LOCAL": 0}),
+                             ("o.cu.o", sm, "_Z2", {"STACK": 0, "LOCAL": 0})],
+                            names, {sm: {}}, None, False, (), pat)
+            self.assertEqual(rc, 0, out)
+            # Even if listed in baseline, zero_spill_re rejects any STACK/LOCAL > 0
+            base = {sm: {iq3: (16, 0, CS.KNOWN_REASON), gdn: (16, 0, CS.KNOWN_REASON)}}
+            rc, out = quiet(CS.check, "libstrata_pf_own.a",
+                            [("o.cu.o", sm, "_Z1", {"STACK": 8, "LOCAL": 0})],
+                            names, base, None, False, (), pat)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("zero-spill rule violation", out)
+
+
+class FiveArchiveDiscoveryAndHotPrefillGate(unittest.TestCase):
+    """5-archive CUDA discovery (including libstrata_pf_own.a & libstrata_prefill.a) and zero-spill hot prefill gate."""
+
+    def test_discover_build_targets_includes_all_five_core_archives_without_optional_qwen35(self):
+        with tempfile.TemporaryDirectory() as d:
+            core = (
+                "libstrata_kernels.a",
+                "libstrata_core.a",
+                "libstrata_engine.a",
+                "libstrata_pf_own.a",
+                "libstrata_prefill.a",
+            )
+            for name in core:
+                Path(d, name).write_bytes(b"")
+            # Stale retired MMQ archive must be ignored
+            Path(d, "libstrata_mmq.a").write_bytes(b"")
+            targets = CS.discover_build_targets(d, include_tests=False)
+            names = [os.path.basename(p) for p, _ in targets]
+            opt_flags = {os.path.basename(p): opt for p, opt in targets}
+            self.assertEqual(names, list(core))
+            for name in core:
+                self.assertFalse(opt_flags[name], name)
+            self.assertNotIn("libstrata_mmq.a", names)
+
+    def test_discover_build_targets_appends_optional_cuda_archives_when_present(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in (*CS.CORE_CUDA_ARCHIVES, "libstrata_qwen35.a", "libstrata_pf_fp4.a"):
+                Path(d, name).write_bytes(b"")
+            targets = CS.discover_build_targets(d, include_tests=False)
+            opt_flags = {os.path.basename(p): opt for p, opt in targets}
+            self.assertIn("libstrata_pf_own.a", opt_flags)
+            self.assertIn("libstrata_prefill.a", opt_flags)
+            self.assertIn("libstrata_qwen35.a", opt_flags)
+            self.assertIn("libstrata_pf_fp4.a", opt_flags)
+            self.assertTrue(opt_flags["libstrata_qwen35.a"])
+            self.assertTrue(opt_flags["libstrata_pf_fp4.a"])
+
+    def test_pf_own_and_prefill_spills_audited_on_sm86_and_sm89(self):
+        base = CS.load_baseline(CS.BASELINE_FILE)
+        m_nat = "_ZN6strata7prefill5fused12_GLOBAL__N_113native_kernelILi12ELb0ELi2ELi512ELb0EEEvv"
+        d_nat = "void strata::prefill::fused::(anonymous namespace)::native_kernel<12, false, 2, 512, false>()"
+        m_rms = "_ZN6strata7prefill12_GLOBAL__N_120rms_rope_rows_kernelILb0EEEvv"
+        d_rms = "void strata::prefill::(anonymous namespace)::rms_rope_rows_kernel<false>()"
+        m_gdn = "_ZN6strata7prefill12_GLOBAL__N_118gdn_tc_scan_kernelILb0ELb1ELi3ELi1EEEvv"
+        d_gdn = "void strata::prefill::(anonymous namespace)::gdn_tc_scan_kernel<false, true, 3, 1>()"
+        names = {m_nat: d_nat, m_rms: d_rms, m_gdn: d_gdn}
+        # Clean (0 B) rows pass on both sm_86 and sm_89
+        clean_rows = [
+            ("moe_fused_iq.cu.o", "sm_86", m_nat, {"REG": 128, "STACK": 0, "LOCAL": 0}),
+            ("kernels.cu.o", "sm_86", m_rms, {"REG": 40, "STACK": 0, "LOCAL": 0}),
+            ("kernels.cu.o", "sm_89", m_gdn, {"REG": 200, "STACK": 0, "LOCAL": 0}),
+        ]
+        rc, out = quiet(lambda: CS.check("libstrata_prefill.a", clean_rows, names, base, None, False, ("sm_89",), zero_spill_kernels=CS.HOT_PREFILL_ZERO_SPILL_KERNELS))
+        self.assertEqual(rc, 0, out)
+        # Grown native_kernel in libstrata_pf_own.a fails on both sm_86 and sm_89
+        for sm in ("sm_86", "sm_89"):
+            strict = ("sm_89",) if sm == "sm_89" else ()
+            grown = [("moe_fused_iq.cu.o", sm, m_nat, {"REG": 128, "STACK": 96, "LOCAL": 0})]
+            rc, out = quiet(CS.check, "libstrata_pf_own.a", grown, names, base, None, False, strict)
+            self.assertEqual(rc, 1, (sm, out))
+
+    def test_enforce_zero_spill_prefill_rejects_hot_prefill_spills_even_when_baselined(self):
+        base = CS.load_baseline(CS.BASELINE_FILE)
+        m_rms = "_ZN6strata7prefill12_GLOBAL__N_120rms_rope_rows_kernelILb0EEEvv"
+        d_rms = "void strata::prefill::(anonymous namespace)::rms_rope_rows_kernel<false>()"
+        m_gdn = "_ZN6strata7prefill12_GLOBAL__N_118gdn_tc_scan_kernelILb0ELb1ELi3ELi1EEEvv"
+        d_gdn = "void strata::prefill::(anonymous namespace)::gdn_tc_scan_kernel<false, true, 3, 1>()"
+        names = {m_rms: d_rms, m_gdn: d_gdn}
+        for sm, mangled, stack in (("sm_86", m_rms, 32), ("sm_89", m_rms, 32), ("sm_86", m_gdn, 128), ("sm_89", m_gdn, 128)):
+            strict = ("sm_89",) if sm == "sm_89" else ()
+            rows = [("kernels.cu.o", sm, mangled, {"REG": 128, "STACK": stack, "LOCAL": 0})]
+            # Without zero-spill flag, legacy/baseline allows inherited stack frame (flash_next compat)
+            rc_compat, out_compat = quiet(CS.check, "libstrata_prefill.a", rows, names, base, None, False, strict)
+            self.assertEqual(rc_compat, 0, (sm, mangled, out_compat))
+            # With zero-spill hot prefill gate, any > 0 B spill MUST fail
+            rc_strict, out_strict = quiet(
+                lambda: CS.check("libstrata_prefill.a", rows, names, base, None, False, strict, zero_spill_kernels=CS.HOT_PREFILL_ZERO_SPILL_KERNELS)
+            )
+            self.assertEqual(rc_strict, 1, (sm, mangled, out_strict))
+            self.assertIn("zero-spill hot prefill gate", out_strict)
+
+    def test_archive_stem_and_windows_msvc_lib_discovery(self):
+        self.assertEqual(CS._archive_stem("build/libstrata_prefill.a"), "strata_prefill")
+        self.assertEqual(CS._archive_stem("build/Release/strata_prefill.lib"), "strata_prefill")
+        with tempfile.TemporaryDirectory() as d:
+            msvc_core = (
+                "strata_kernels.lib",
+                "strata_core.lib",
+                "strata_engine.lib",
+                "strata_pf_own.lib",
+                "strata_prefill.lib",
+            )
+            for name in (*msvc_core, "strata_qwen35.lib", "strata_mmq.lib"):
+                Path(d, name).write_bytes(b"")
+            targets = CS.discover_build_targets(d, include_tests=False)
+            names = [os.path.basename(p) for p, _ in targets]
+            opt_flags = {os.path.basename(p): opt for p, opt in targets}
+            self.assertEqual(names[:5], list(msvc_core))
+            for name in msvc_core:
+                self.assertFalse(opt_flags[name], name)
+            self.assertIn("strata_qwen35.lib", opt_flags)
+            self.assertTrue(opt_flags["strata_qwen35.lib"])
+            self.assertNotIn("strata_mmq.lib", names)
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script; Windows cannot run it as a program (needs a POSIX shell and exec of a shebang file)")

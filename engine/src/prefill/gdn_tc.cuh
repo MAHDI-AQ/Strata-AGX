@@ -356,6 +356,146 @@ __device__ __forceinline__ void gtc_update_state(float (&s)[16][4], const float 
     }
 }
 
+#ifdef STRATA_Q4_OPT
+// 32-bit shared-address helpers and register-lean NTL == 1 product helpers: eliminate 20 persistent 64-bit
+// generic SMEM pointer regs and bound live ah/al/bh/bl temporaries via zero-instruction scheduling fences
+// (0-ULP bit-exact f16x3 MMA order, 0 stack/local spills across all NTL == 1 instantiations on sm_86/sm_89).
+__device__ __forceinline__ uint32_t gtc_smem_u32(const void* p) {
+#if STRATA_GDN_TC_SM80
+    return (uint32_t) __cvta_generic_to_shared(p);
+#else
+    (void) p;
+    return 0u;
+#endif
+}
+__device__ __forceinline__ void gtc_ldsm_x4_u32(uint32_t (&r)[4], uint32_t addr) {
+#if STRATA_GDN_TC_SM80
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+#else
+    r[0] = r[1] = r[2] = r[3] = 0u; (void) addr; __trap();
+#endif
+}
+__device__ __forceinline__ void gtc_ldsm_x4_trans_u32(uint32_t (&r)[4], uint32_t addr) {
+#if STRATA_GDN_TC_SM80
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+#else
+    r[0] = r[1] = r[2] = r[3] = 0u; (void) addr; __trap();
+#endif
+}
+__device__ __forceinline__ float4 gtc_lds128_u32(uint32_t addr) {
+    float4 v;
+#if STRATA_GDN_TC_SM80
+    asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "r"(addr));
+#else
+    v = make_float4(0.0f, 0.0f, 0.0f, 0.0f); (void) addr; __trap();
+#endif
+    return v;
+}
+__device__ __forceinline__ float gtc_lds32_u32(uint32_t addr) {
+    float v = 0.0f;
+#if STRATA_GDN_TC_SM80
+    asm volatile("ld.shared.f32 %0, [%1];" : "=f"(v) : "r"(addr));
+#else
+    (void) addr; __trap();
+#endif
+    return v;
+}
+__device__ __forceinline__ void gtc_fence_4x4(float (&m)[4][4]) {
+    asm volatile(""
+                 : "+f"(m[0][0]), "+f"(m[0][1]), "+f"(m[0][2]), "+f"(m[0][3]),
+                   "+f"(m[1][0]), "+f"(m[1][1]), "+f"(m[1][2]), "+f"(m[1][3]),
+                   "+f"(m[2][0]), "+f"(m[2][1]), "+f"(m[2][2]), "+f"(m[2][3]),
+                   "+f"(m[3][0]), "+f"(m[3][1]), "+f"(m[3][2]), "+f"(m[3][3]));
+}
+template <int NPB = 3>
+__device__ __forceinline__ void gtc_prod_state_one(const float (&s)[16][4], float sA, uint32_t bh_base,
+                                                   uint32_t bl_base, float (&out)[4][4]) {
+    const int lane = threadIdx.x & 31;
+    const uint32_t off_b = (uint32_t) ((8 * (lane >> 4) + (lane & 7)) * GTC_KP + 8 * ((lane >> 3) & 1)) * 2u;
+#pragma unroll
+    for (int kk = 0; kk < S / 16; ++kk) {
+        uint32_t ah[4], al[4];
+        gtc_split_f16x2(s[2 * kk][0] * sA, s[2 * kk][1] * sA, ah[0], al[0]);
+        gtc_split_f16x2(s[2 * kk][2] * sA, s[2 * kk][3] * sA, ah[1], al[1]);
+        gtc_split_f16x2(s[2 * kk + 1][0] * sA, s[2 * kk + 1][1] * sA, ah[2], al[2]);
+        gtc_split_f16x2(s[2 * kk + 1][2] * sA, s[2 * kk + 1][3] * sA, ah[3], al[3]);
+        asm volatile("" : "+r"(ah[0]), "+r"(ah[1]), "+r"(ah[2]), "+r"(ah[3]),
+                          "+r"(al[0]), "+r"(al[1]), "+r"(al[2]), "+r"(al[3]));
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const uint32_t o_b = off_b + (uint32_t) (16 * hf * GTC_KP + 16 * kk) * 2u;
+            uint32_t bh[4], bl[4] = {0u, 0u, 0u, 0u};
+            gtc_ldsm_x4_u32(bh, bh_base + o_b);
+            if constexpr (NPB == 3) gtc_ldsm_x4_u32(bl, bl_base + o_b);
+            gtc_mmaN<NPB>(out[2 * hf], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            gtc_mmaN<NPB>(out[2 * hf + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+        gtc_fence_4x4(out);
+    }
+}
+template <bool SKIP, int NP = 3>
+__device__ __forceinline__ void gtc_prod_dt_lean(const float (&dt)[4][4], float sD, uint32_t ph_base,
+                                                 uint32_t pl_base, float (&ot)[4][4]) {
+    const int lane = threadIdx.x & 31;
+    const uint32_t off_b = (uint32_t) ((8 * (lane >> 4) + (lane & 7)) * GTC_PP + 8 * ((lane >> 3) & 1)) * 2u;
+#pragma unroll
+    for (int ks = 0; ks < GCH / 16; ++ks) {
+        uint32_t ah[4], al[4];
+        gtc_split_f16x2(dt[2 * ks][0] * sD, dt[2 * ks][1] * sD, ah[0], al[0]);
+        gtc_split_f16x2(dt[2 * ks][2] * sD, dt[2 * ks][3] * sD, ah[1], al[1]);
+        gtc_split_f16x2(dt[2 * ks + 1][0] * sD, dt[2 * ks + 1][1] * sD, ah[2], al[2]);
+        gtc_split_f16x2(dt[2 * ks + 1][2] * sD, dt[2 * ks + 1][3] * sD, ah[3], al[3]);
+        asm volatile("" : "+r"(ah[0]), "+r"(ah[1]), "+r"(ah[2]), "+r"(ah[3]),
+                          "+r"(al[0]), "+r"(al[1]), "+r"(al[2]), "+r"(al[3]));
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            if (SKIP && ks == 1 && hf == 0) continue;
+            const uint32_t o_b = off_b + (uint32_t) (16 * hf * GTC_PP + 16 * ks) * 2u;
+            uint32_t bh[4], bl[4] = {0u, 0u, 0u, 0u};
+            gtc_ldsm_x4_u32(bh, ph_base + o_b);
+            if constexpr (NP == 3) gtc_ldsm_x4_u32(bl, pl_base + o_b);
+            gtc_mmaN<NP>(ot[2 * hf], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            gtc_mmaN<NP>(ot[2 * hf + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+        gtc_fence_4x4(ot);
+    }
+}
+template <int NP = 3>
+__device__ __forceinline__ void gtc_update_state_lean(float (&s)[16][4], const float (&dd)[4][4], uint32_t kh_base,
+                                                      uint32_t kl_base) {
+    const int lane = threadIdx.x & 31;
+    const uint32_t off_b = (uint32_t) ((8 * ((lane >> 3) & 1) + (lane & 7)) * GTC_KP + 8 * (lane >> 4)) * 2u;
+#pragma unroll
+    for (int ks = 0; ks < GCH / 16; ++ks) {
+        uint32_t ah[4], al[4];
+        gtc_split_f16x2(dd[2 * ks][0], dd[2 * ks][1], ah[0], al[0]);
+        gtc_split_f16x2(dd[2 * ks][2], dd[2 * ks][3], ah[1], al[1]);
+        gtc_split_f16x2(dd[2 * ks + 1][0], dd[2 * ks + 1][1], ah[2], al[2]);
+        gtc_split_f16x2(dd[2 * ks + 1][2], dd[2 * ks + 1][3], ah[3], al[3]);
+        asm volatile("" : "+r"(ah[0]), "+r"(ah[1]), "+r"(ah[2]), "+r"(ah[3]),
+                          "+r"(al[0]), "+r"(al[1]), "+r"(al[2]), "+r"(al[3]));
+#pragma unroll
+        for (int hf = 0; hf < S / 16; ++hf) {
+            const uint32_t o_b = off_b + (uint32_t) (16 * ks * GTC_KP + 16 * hf) * 2u;
+            uint32_t bh[4], bl[4] = {0u, 0u, 0u, 0u};
+            gtc_ldsm_x4_trans_u32(bh, kh_base + o_b);
+            if constexpr (NP == 3) gtc_ldsm_x4_trans_u32(bl, kl_base + o_b);
+            gtc_mmaN<NP>(s[2 * hf], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            gtc_mmaN<NP>(s[2 * hf + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            asm volatile(""
+                         : "+f"(s[2 * hf][0]), "+f"(s[2 * hf][1]), "+f"(s[2 * hf][2]), "+f"(s[2 * hf][3]),
+                           "+f"(s[2 * hf + 1][0]), "+f"(s[2 * hf + 1][1]), "+f"(s[2 * hf + 1][2]), "+f"(s[2 * hf + 1][3]));
+        }
+    }
+}
+#endif
+
 // ---- the prep: gdn_chunk_prep_kernel (kernels.cu) for the tensor-core scan, a block per (chunk, key head): the same
 // A, solve, T and P, but the Gram products k_t.k_i and q_t.k_i on the tensor cores (f16x3 from the k and q hi / lo
 // images x 2^8, which the block builds first in shared memory straight from the float4 registers the rows arrive in,
@@ -652,9 +792,16 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         const int bv = SPLIT ? 0 : b;
         if (parts & 1) {
             const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
+#ifdef STRATA_Q4_OPT
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
+#ifdef STRATA_Q4_OPT
+                if ((NP == 2 && im == 3) || (NP == 1 && (im == 1 || im == 3))) continue;
+#endif
                 uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
                 gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
             }
@@ -662,14 +809,22 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             if (tid == 0) gdn_cp4(ste + b, teg + (int64_t) ch * HV + vh);
         }
         if (parts & 2) {
+#ifdef STRATA_Q4_OPT
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int m = 0; m < GCH * (S / NTL) / 4 / NT; ++m) {
                 const int p = tid + NT * m, t = p / (S / NTL / 4), r = (p % (S / NTL / 4)) * 4;
                 float* dst = sv + (bv * GCH + t) * GTC_VP + r;
                 if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + cb + r);
                 else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
+#ifdef STRATA_Q4_OPT
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
                 const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
@@ -699,6 +854,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         gdn_cp_wait_all();   // this thread's pieces of chunk ch
         __syncthreads();     // every thread's: chunk ch's buffer complete; every read of the other one done
         if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? 1 : 3);
+#ifndef STRATA_Q4_OPT
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
         const uint16_t* bkl = (NP == 1) ? nullptr : (kl + b * GCH * GTC_KP);
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
@@ -710,6 +866,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         const uint16_t* bpl = pl + bv * GCH * GTC_PP;
         const float* bsv = sv + bv * GCH * GTC_VP;
         const float4* bsc = sc + b * GCH;
+#endif
         // (a) X^T = S0^T K^T and QS^T = S0^T Q^T, the state x 2^es (its largest entry in [2^14, 2^15)).  The lane's
         // maximum over eight chains (nvcc keeps the order written: one chain was 64 dependent FMNMX before the first mma)
         float m8[8] = {};
@@ -719,6 +876,180 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             for (int q = 0; q < 4; ++q) m8[(2 * j + (q >> 1)) & 7] = fmaxf(m8[(2 * j + (q >> 1)) & 7], fabsf(s[j][q]));
         const float m = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         const int es = gtc_scale_exp(gtc_warp_max(m));
+#ifdef STRATA_Q4_OPT
+        if constexpr (NTL == 1) {
+            // Register-lean NTL == 1 schedule (0-ULP bit-exact): 32-bit shared offsets (zero persistent 64-bit SMEM
+            // pointers), serialized per-kk/per-hf MMA fences, in-place X^T -> Y^T & dt -> dd, deferred QS^T into ot,
+            // and single stepped oc_p pointer -> eliminates all local/stack spills on sm_86 and sm_89.
+            constexpr uint32_t kStrideKQ = (uint32_t) (GCH * GTC_KP * 2);
+            constexpr uint32_t kStrideSv = (uint32_t) (GCH * GTC_VP * 4);
+            constexpr uint32_t kStrideTP = (uint32_t) (GCH * GTC_PP * 2);
+            constexpr uint32_t kOffKh  = 0u;
+            constexpr uint32_t kOffKl  = kOffKh + 2u * kStrideKQ;
+            constexpr uint32_t kOffQh  = kOffKl + 2u * kStrideKQ;
+            constexpr uint32_t kOffQl  = kOffQh + 2u * kStrideKQ;
+            constexpr uint32_t kOffSv  = kOffQl + 2u * kStrideKQ;
+            constexpr uint32_t kOffTh  = kOffSv + (uint32_t) NV * kStrideSv;
+            constexpr uint32_t kOffTl  = kOffTh + (uint32_t) NV * kStrideTP;
+            constexpr uint32_t kOffPh  = kOffTl + (uint32_t) NV * kStrideTP;
+            constexpr uint32_t kOffPl  = kOffPh + (uint32_t) NV * kStrideTP;
+            constexpr uint32_t kOffSc  = kOffPl + (uint32_t) NV * kStrideTP;
+            constexpr uint32_t kOffSte = kOffSc + (uint32_t) (2 * GCH * 16);
+            const uint32_t sm0 = gtc_smem_u32(gtc_sm);
+            const uint32_t ub = (uint32_t) b;
+            const uint32_t ubv = SPLIT ? 0u : ub;
+            const float sA = gtc_pow2(es);
+            float yt[4][4] = {};
+            gtc_prod_state_one<(NP == 1 ? 1 : 3)>(s, sA, sm0 + kOffKh + ub * kStrideKQ,
+                                                  sm0 + kOffKl + ub * kStrideKQ, yt);
+            __syncwarp();
+            // (b) Y^T = beta_i (V^T - e'_i X^T), in-place over yt
+            const float eS = gtc_pow2(-(8 + es));
+            const uint32_t sc_u = sm0 + kOffSc + ub * (uint32_t) (GCH * 16);
+            const uint32_t sv_u = sm0 + kOffSv + ubv * kStrideSv + (uint32_t) (c0 + gid) * 4u;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const uint32_t tok0 = (uint32_t) (8 * nt + 2 * tig);
+                const float4 s0 = gtc_lds128_u32(sc_u + tok0 * 16u);
+                const float4 s1 = gtc_lds128_u32(sc_u + (tok0 + 1u) * 16u);
+                const uint32_t v0_u = sv_u + tok0 * (uint32_t) (GTC_VP * 4);
+                const float e0 = s0.y * eS, e1 = s1.y * eS;
+                yt[nt][0] = s0.x * fmaf(-e0, yt[nt][0], gtc_lds32_u32(v0_u));
+                yt[nt][1] = s1.x * fmaf(-e1, yt[nt][1], gtc_lds32_u32(v0_u + (uint32_t) (GTC_VP * 4)));
+                yt[nt][2] = s0.x * fmaf(-e0, yt[nt][2], gtc_lds32_u32(v0_u + 32u));
+                yt[nt][3] = s1.x * fmaf(-e1, yt[nt][3], gtc_lds32_u32(v0_u + (uint32_t) ((GTC_VP + 8) * 4)));
+            }
+            gtc_fence_4x4(yt);
+            // (c) D^T = Y^T T^T on f16x3
+            float my4[4] = {};
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(yt[nt][q]));
+            const int ey = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3]))));
+            float dt[4][4] = {};
+            gtc_prod_dt_lean<true, (NP == 1 ? 1 : 3)>(yt, gtc_pow2(ey), sm0 + kOffTh + ubv * kStrideTP,
+                                                      sm0 + kOffTl + ubv * kStrideTP, dt);
+            const float sYT = gtc_pow2(-ey) * gtc_lds32_u32(sm0 + kOffSte + ub * 4u);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) dt[nt][q] *= sYT;
+            gtc_fence_4x4(dt);
+            __syncwarp();
+            // (d) o^T = e_t QS^T + D^T P^T: compute QS^T directly into ot while yt is dead, scale in-place, then add D^T P^T
+            float md4[4] = {};
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) md4[q] = fmaxf(md4[q], fabsf(dt[nt][q]));
+            const int ed = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(md4[0], md4[1]), fmaxf(md4[2], md4[3]))));
+            const float sD = gtc_pow2(ed), sO = gtc_pow2(ed + 8), sOi = gtc_pow2(-(ed + 8)), eO = gtc_pow2(ed - es);
+            float ot[4][4] = {};
+            gtc_prod_state_one<(NP == 3 ? 3 : 1)>(s, sA, sm0 + kOffQh + ub * kStrideKQ,
+                                                  sm0 + kOffQl + ub * kStrideKQ, ot);
+            __syncwarp();
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const uint32_t tok0 = (uint32_t) (8 * nt + 2 * tig);
+                const float e0 = gtc_lds128_u32(sc_u + tok0 * 16u).y * eO;
+                const float e1 = gtc_lds128_u32(sc_u + (tok0 + 1u) * 16u).y * eO;
+                ot[nt][0] *= e0; ot[nt][1] *= e1;
+                ot[nt][2] *= e0; ot[nt][3] *= e1;
+            }
+            gtc_prod_dt_lean<true, (NP == 3 ? 3 : 1)>(dt, sD, sm0 + kOffPh + ubv * kStrideTP,
+                                                      sm0 + kOffPl + ubv * kStrideTP, ot);
+            if constexpr (NORM) {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) ot[nt][q] = (ot[nt][q] * sOi) * out_scale;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        float ps = ot[nt][e] * ot[nt][e] + ot[nt][e + 2] * ot[nt][e + 2];
+                        ps += __shfl_xor_sync(0xffffffffu, ps, 4);
+                        ps += __shfl_xor_sync(0xffffffffu, ps, 8);
+                        ps += __shfl_xor_sync(0xffffffffu, ps, 16);
+                        if (gid == 0) rss[warp * GCH + 8 * nt + 2 * tig + e] = ps;
+                    }
+            } else {
+                float* oc_p = oc_out + (c_t0 + 2 * tig) * rs + (size_t) vh * S + ca + gid;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int t0_ = 8 * nt + 2 * tig;
+                    if (t0_ < n) {
+                        oc_p[0] = (ot[nt][0] * sOi) * out_scale;
+                        oc_p[8] = (ot[nt][2] * sOi) * out_scale;
+                    }
+                    if (t0_ + 1 < n) {
+                        oc_p[rs] = (ot[nt][1] * sOi) * out_scale;
+                        oc_p[rs + 8] = (ot[nt][3] * sOi) * out_scale;
+                    }
+                    oc_p += 8 * rs;
+                    asm volatile("" ::: "memory");
+                }
+            }
+            if (SPLIT) {
+                __syncthreads();
+                if (ch + 1 < nch) stage(ch + 1, 0, 2);
+            }
+            if constexpr (NORM) {
+                const float gm0 = gamma[c0 + gid], gm1 = gamma[c0 + gid + 8];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int t = 8 * nt + 2 * tig + e;
+                        if (t >= n) continue;
+                        float ss = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < GTC_CW; ++w) ss += rss[w * GCH + t];
+                        const float rn = rsqrtf(ss / (float) S + eps);
+#pragma unroll
+                        for (int hc = 0; hc < 2; ++hc) {
+                            const int col = c0 + gid + 8 * hc;
+                            const float zz = zg[(c_t0 + t) * rs + (size_t) vh * S + col];
+                            const float v = ot[nt][e + 2 * hc] * rn * (hc ? gm1 : gm0) * (1.0f / (1.0f + __expf(-zz)));
+                            y16[(c_t0 + t) * ld16 + (size_t) vh * S + col] = __half_as_ushort(__float2half_rn(v));
+                        }
+                    }
+            }
+            __syncwarp();
+            // (e) S^T = eL S0^T + Dd^T K, in-place scaling dt -> dd
+            const float sPre = gtc_lds128_u32(sc_u + (uint32_t) ((GCH - 1) * 16)).y * sO;
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) s[j][q] *= sPre;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const uint32_t tok0 = (uint32_t) (8 * nt + 2 * tig);
+                const float f0 = gtc_lds128_u32(sc_u + tok0 * 16u).z * sD;
+                const float f1 = gtc_lds128_u32(sc_u + (tok0 + 1u) * 16u).z * sD;
+                dt[nt][0] *= f0; dt[nt][1] *= f1; dt[nt][2] *= f0; dt[nt][3] *= f1;
+            }
+            gtc_fence_4x4(dt);
+            gtc_update_state_lean<(NP == 1 ? 1 : 3)>(s, dt, sm0 + kOffKh + ub * kStrideKQ,
+                                                     sm0 + kOffKl + ub * kStrideKQ);
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) s[j][q] *= sOi;
+        } else {
+        const uint16_t* bkh = kh + b * GCH * GTC_KP;
+        const uint16_t* bkl = (NP == 1) ? nullptr : (kl + b * GCH * GTC_KP);
+        const uint16_t* bqh = qh + b * GCH * GTC_KP;
+        const uint16_t* bql = (NP == 1) ? nullptr : (ql + b * GCH * GTC_KP);
+        const int bv = SPLIT ? 0 : b;
+        const uint16_t* bth = th + bv * GCH * GTC_PP;
+        const uint16_t* btl = tl + bv * GCH * GTC_PP;
+        const uint16_t* bph = ph + bv * GCH * GTC_PP;
+        const uint16_t* bpl = pl + bv * GCH * GTC_PP;
+        const float* bsv = sv + bv * GCH * GTC_VP;
+        const float4* bsc = sc + b * GCH;
+#endif
         float xt[4][4] = {}, qs[4][4] = {};
         gtc_prod_state<(NP == 1 ? 1 : 3), (NP == 3 ? 3 : 1)>(s, gtc_pow2(es), bkh, bkl, bqh, bql, xt, qs);
         // (b) Y^T = beta_i (V^T - e'_i X^T), e'_i = exp(gamma_i) 2^-(8 + es): lane (gid, tig) holds tokens
@@ -843,6 +1174,9 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         for (int j = 0; j < 16; ++j)
 #pragma unroll
             for (int q = 0; q < 4; ++q) s[j][q] *= sOi;
+#ifdef STRATA_Q4_OPT
+        }
+#endif
     }
 #pragma unroll
     for (int j = 0; j < 16; ++j) {

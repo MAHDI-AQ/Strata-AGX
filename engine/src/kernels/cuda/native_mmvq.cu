@@ -1764,7 +1764,7 @@ bool ad102_b6_on() {
     if (supported[dev] == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
-        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount == 114 &&
+        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount >= 114 &&
                          p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
     }
     return supported[dev] == 1;

@@ -13640,7 +13640,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // Wave 3C: auto-enable layer-major double-buffered pp-pool on single-GPU multi-chunk prompts
     // whenever >= 15% of experts spill to RAM/SSD (so each spilled expert streams once per super-chunk
     // instead of once per chunk, across CUDA and HIP, Q4S and GGUF, with zero env vars).
-    auto spill_lm_auto = [&]() -> bool {
+    [[maybe_unused]] auto spill_lm_auto = [&]() -> bool {
         if (lm_env_explicit() || stage_count() != 1 || !impl_ || !impl_->g || !impl_->src || !impl_->cache || !impl_->host_res)
             return false;
         if (n < 2 * impl_->T) return false;
@@ -13665,19 +13665,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         }
         return non_res * 100 >= total * 55 && spilled_bytes >= (4000ULL << 20);
     };
+    // Day-0 #10724 safety guard: pp.layer_major must never auto-enable without explicit STRATA_PREFILL_LAYER_MAJOR=1.
 #ifdef STRATA_WITH_LOOP
     if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
 #else
     if (hand_in_ == nullptr && impl_ &&
 #endif
-#ifdef STRATA_RTX30_CUDA
-        (strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026()) ||
-         (!lm_hip && !lm_env_explicit() && rtx30_lm_auto()) ||
-         spill_lm_auto())) {
-#else  // not STRATA_RTX30_CUDA: the base text
-        (strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026()) ||
-         spill_lm_auto())) {
-#endif  // STRATA_RTX30_CUDA
+        lm_env_explicit() &&
+        strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
         const bool by_default = !lm_env_explicit();
         for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_by_default_ = by_default;
         std::string why;
