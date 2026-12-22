@@ -121,6 +121,28 @@ inline bool piped_read_lead_in(bool enabled, bool beside_slots, double ms_since_
 }
 
 #ifdef STRATA_AGX_EXT
+/// Exact persistent last-stage disjoint draft_kv scratch slab size (>= 24 MiB) guaranteed to hold `min_rows` (64)
+/// blk.40 batch activations + dedicated Q8_0 dequant scratch + dedicated cuBLAS workspace
+/// so Prefill::draft_kv never declines under --prefill-slim-workspace.
+inline uint64_t disjoint_draft_scratch_bytes(int64_t n_embd, int64_t hc, int64_t hc_lr, int64_t kv_dim,
+                                             int64_t min_rows = 64) {
+    auto up256 = [](uint64_t v) -> uint64_t { return (v + 255ull) & ~255ull; };
+    const uint64_t Nn = static_cast<uint64_t>(std::max<int64_t>(1, n_embd));
+    const uint64_t HC = static_cast<uint64_t>(std::max<int64_t>(1, hc));
+    const uint64_t HCN = Nn * HC;
+    const uint64_t LR = static_cast<uint64_t>(std::max<int64_t>(1, hc_lr));
+    const uint64_t KV = static_cast<uint64_t>(std::max<int64_t>(1, kv_dim));
+    const uint64_t rows = static_cast<uint64_t>(std::max<int64_t>(64, min_rows));
+    const uint64_t per_row = 4ull * (2ull * Nn + 4ull * HCN + LR + HC + Nn + 2ull * KV + 1ull) +
+                             2ull * (Nn + 2ull * HCN + LR + Nn) + 64ull;
+    const uint64_t region_min = up256(rows * per_row + 32ull * 256ull);
+    const uint64_t gs_elems = std::max<uint64_t>(Nn * Nn, Nn * KV);
+    const uint64_t gs_bytes = up256(gs_elems * sizeof(uint16_t));
+    const uint64_t ws_bytes = uint64_t(2) << 20;
+    const uint64_t need = up256(region_min + gs_bytes + ws_bytes);
+    return std::max<uint64_t>(uint64_t(24) << 20, need);
+}
+
 /// Thread-safe registry tracking which Prefill instances successfully initialized their disjoint
 /// last-stage draft_kv scratch slab (STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1).
 /// Remains false unless the prefill layer explicitly registers readiness for that instance.

@@ -18841,6 +18841,15 @@ int main(int argc, char** argv) {
                              src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
                 return true;
             }
+#ifdef STRATA_AGX_EXT
+            // STRATA_SKIP_SHORT_PARK_MAX (opt-in, unset or <= 0: upstream default): skip parking short
+            // conversations/slots (<= N tokens) so short-prompt batch admissions avoid park/evict stalls.
+            static const int64_t skip_short_park_max = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SKIP_SHORT_PARK_MAX");
+                return v != nullptr && v[0] != '\0' ? std::atoll(v) : 0LL;
+            }();
+            if (skip_short_park_max > 0 && (int64_t) src.ids.size() <= skip_short_park_max) return true;
+#endif
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
             // idle at a park, so this costs nothing
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
@@ -19110,6 +19119,49 @@ int main(int argc, char** argv) {
                     checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
                 }
                 STRATA_AGX_HOOK({ const int keep_ck = strata::agx::lane_c::agx_gen_opts().park_keep_checkpoints; if (n_st == 0 && src.with_reuse && keep_ck >= 0 && (int) checks.size() > keep_ck) { size_t rm = checks.size() - (size_t) keep_ck; size_t w = 0; for (size_t i = 0; i < checks.size(); ++i) { if (rm > 0 && !checks[i].pinned && i + 1 < checks.size()) { --rm; continue; } if (w != i) checks[w] = std::move(checks[i]); ++w; } checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end()); } }); // AGX-HOOK:gen-park-keep-ckpts
+#ifdef STRATA_AGX_EXT
+                // STRATA_PARALLEL_STAGE_PARK=1: save all GPU stages in parallel instead of serial stage-by-stage sync + D2H.
+                static const bool par_stage_park = [] {
+                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_PARALLEL_STAGE_PARK");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                if (par_stage_park && n_st > 0) {
+                    static StageThreads park_threads;
+                    std::vector<strata::core::SavedConversation> parts(n_st);
+                    std::vector<std::string> st_errs(n_st + 1);
+                    std::vector<size_t> st_reused(n_st + 1, 0);
+                    std::vector<uint8_t> st_ok(n_st + 1, 0);
+                    park_threads.run(n_st + 1, [&](size_t idx) {
+                        const int dev_k = (idx == 0) ? primary_device : stages[idx - 1]->dev;
+                        const strata::core::OnDevice on_k(dev_k);
+                        if (idx > 0 && cudaDeviceSynchronize() != cudaSuccess) {
+                            st_errs[idx] = "stage sync failed";
+                            return;
+                        }
+                        if (idx == 0) {
+                            st_ok[0] = strata::core::conversation_snapshot_save(
+                                image, view, src.session, g, draft0, st_errs[0],
+                                std::move(reuse), &st_reused[0], nullptr, nullptr) ? 1 : 0;
+                        } else {
+                            const size_t k = idx - 1;
+#ifdef STRATA_WITH_LOOP
+                            const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
+#else
+                            const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
+#endif
+                            st_ok[idx] = strata::core::conversation_snapshot_save(
+                                parts[k], view_k, *src.stage_sessions[k], g, draft_of(k), st_errs[idx],
+                                std::move(stage_reuse[k]), &st_reused[idx], nullptr, nullptr) ? 1 : 0;
+                        }
+                    });
+                    for (size_t idx = 0; idx <= n_st; ++idx) {
+                        reused_bytes += st_reused[idx];
+                        if (!st_ok[idx]) { err = std::move(st_errs[idx]); return false; }
+                    }
+                    image.stage_images = std::move(parts);
+                } else
+#endif
+                {
                 const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
                         std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
                         moved.empty() ? nullptr : &moved);
@@ -19131,6 +19183,9 @@ int main(int argc, char** argv) {
                         return false;
                     image.stage_images.push_back(std::move(part));
                 }
+#ifdef STRATA_AGX_EXT
+                }
+#endif
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
                 if (!disk_only && !strata::core::conversation_memory_admit(
@@ -23243,6 +23298,13 @@ int main(int argc, char** argv) {
         auto park_slot = [&](int b) {
             BSlot& sl = bs[(size_t) b];
             if (!conversations.enabled() || sl.active || !sl.cached || sl.tainted || sl.img || sl.ids.empty()) return;
+#ifdef STRATA_AGX_EXT
+            static const int64_t slot_skip_short_park_max = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SKIP_SHORT_PARK_MAX");
+                return v != nullptr && v[0] != '\0' ? std::atoll(v) : 0LL;
+            }();
+            if (slot_skip_short_park_max > 0 && (int64_t) sl.ids.size() <= slot_skip_short_park_max) return;
+#endif
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
@@ -29343,7 +29405,14 @@ int main(int argc, char** argv) {
             // read batched and its header still goes through the windows.  Picture rows need the batched path.
             // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
             static const bool no_short = ::strata::program::RuntimeConfig::value("STRATA_CKPT_REREAD") != nullptr;
-            int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
+            int64_t req_short_read = [] {
+#ifdef STRATA_AGX_EXT
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SHORT_READ_MAX");
+                return v != nullptr && v[0] != '\0' ? std::atoll(v) : 0LL;
+#else
+                return 0LL;
+#endif
+            }(); req_short_read = (req_short_read > 0) ? std::min(o.short_read, req_short_read) : o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
             if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
                 short_read_off_once = false;
                 req_short_read = 0;
