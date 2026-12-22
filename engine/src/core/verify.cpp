@@ -8434,7 +8434,7 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
     graph = nullptr;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     cuda_provider::WindowPlan moe_plan;
-    if (!prepare_window(S, true, false, moe_plan, err)) return false;
+    if (!prepare_window(cap_S, true, false, moe_plan, err)) return false;
 #endif
 #ifdef STRATA_AGX_EXT
     if (ple_stage() && ss_ != nullptr && ss_->ple.ready()) strata::agx::decode::verifier_ple_vram_ensure_init_agx(this, ss_->ple.table, &ss_->ple.consts, device_, max_t_); // AGX-HOOK:ple-vram-init-batch
