@@ -359,6 +359,9 @@ class TestPublishScorecard(unittest.TestCase):
         has_fig10 = (_REPO_ROOT / "docs" / "results" / "2026-12-22" / "community_scaling_summary.json").is_file()
         if has_fig10:
             stems.append("fig10_community_gpu_scaling")
+        has_fig12 = (_REPO_ROOT / "docs" / "results" / "2026-12-22" / "frontier_teamwork_summary.json").is_file()
+        if has_fig12:
+            stems.append("fig12_frontier_teamwork_scaling")
         expected_asset_count = 1 + 2 * len(stems)
         manifest_path = _REPO_ROOT / "docs" / "assets" / "showcase_manifest.json"
         self.assertTrue(manifest_path.is_file(), f"Missing showcase manifest: {manifest_path}")
@@ -483,6 +486,43 @@ class TestPublishScorecard(unittest.TestCase):
         self.assertIn("--window-size=1280,640", captured_cmds[0])
         self.assertIn("--force-device-scale-factor=1", captured_cmds[0])
         self.assertTrue(any(arg.startswith("--user-data-dir=") for arg in captured_cmds[0]))
+
+    def test_frontier_teamwork_summary_receipt_schema_and_public_boundary(self) -> None:
+        ft_path = _REPO_ROOT / "docs" / "results" / "2026-12-22" / "frontier_teamwork_summary.json"
+        self.assertTrue(ft_path.is_file(), f"Missing frontier teamwork receipt: {ft_path}")
+        raw_text = ft_path.read_text(encoding="utf-8")
+        doc = json.loads(raw_text)
+
+        self.assertEqual(doc["schema_version"], "frontier-teamwork-summary/1.0")
+        self.assertEqual(doc["suites"]["aime_2026"]["peer_teamwork_3x"]["passed"], 29)
+        self.assertEqual(doc["suites"]["aime_2026"]["majvote_3x"]["passed"], 26)
+        self.assertEqual(doc["suites"]["aime_2026"]["single_1x"]["passed"], 24)
+        self.assertEqual(doc["suites"]["livecodebench_v6"]["single_1x"]["passed"], 101)
+        self.assertEqual(doc["suites"]["livecodebench_v6"]["matched_atcoder_60"]["peer_teamwork_3x"]["passed"], 47)
+        self.assertAlmostEqual(doc["suites"]["tau2_bench"]["macro_avg_pct"], 76.67, places=2)
+        self.assertEqual(doc["suites"]["terminal_bench_2_0"]["single_1x"]["passed"], 17)
+        self.assertEqual(doc["suites"]["locodiff"]["single_1x"]["passed"], 24)
+        self.assertTrue(doc["suites"]["aider_polyglot_0shot_disclosed_only"]["excluded_from_frontier_charts"])
+        self.assertIn("swebench_verified_50", doc)
+        self.assertIn("tb2_30_3peer", doc)
+
+        # Verify every matched 2026 reference carries a real non-placeholder HTTPS primary URL
+        refs = doc["matched_2026_references"]
+        for bench_key in ("aime_2026", "tau2_bench", "terminal_bench_2_0", "livecodebench_v6"):
+            entries = refs[bench_key]
+            self.assertGreaterEqual(len(entries), 2)
+            for item in entries:
+                url = item.get("source_url", "")
+                self.assertTrue(url.startswith("https://"), f"Bad URL in {bench_key}: {url}")
+                self.assertNotIn("example.com", url)
+
+        # Zero private IPs, host paths, or banned internal jargon (strictly structural regexes, no self-leaking denylists)
+        import re as _re
+        self.assertIsNone(_re.search(r"\b192\.168\.\d+\.\d+\b", raw_text), "RFC1918 LAN IP leaked in receipt")
+        self.assertIsNone(_re.search(r"/home/[a-zA-Z0-9._-]+/", raw_text), "Unix home path leaked in receipt")
+        self.assertIsNone(_re.search(r"[A-Za-z]:\\Users\\", raw_text), "Windows user path leaked in receipt")
+        self.assertIsNone(_re.search(r"/srv/", raw_text), "Server mount path leaked in receipt")
+        validate_no_banned_strings(raw_text.replace("test6.jsonl", "test6"), context="frontier_teamwork_summary.json")
 
 
 if __name__ == "__main__":

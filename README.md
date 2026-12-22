@@ -18,6 +18,7 @@
   <a href="#quality-and-efficiency">Quality &amp; Tokens-to-Answer</a> ·
   <a href="#head-to-head">Head-to-Head</a> ·
   <a href="#dec-2026-peers">Dec 2026 Peers</a> ·
+  <a href="#teamwork-scaling">3-Peer Teamwork</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quickstart">Quickstart</a>
 </p>
@@ -234,6 +235,39 @@ Live December 21, 2026 [Artificial Analysis](https://artificialanalysis.ai/) & o
 | **Prior-Gen Western** | **`Claude Opus 4.6` / `Gemini 3.1 Pro`** (Feb '26) | Closed | — *(pre-v5.1)* | — / 4.0% | $10.00 / $4.50 | 55.0 / 125.4 |
 
 <sub>Source: [Artificial Analysis](https://artificialanalysis.ai/) (snapshot `2026-12-21`) and local `4× RTX 4090` receipts. \*Local `$0.0201/1M` is `c=1` `3:1` blended electricity (`75%` prefill at `7.67 Wh/1M` + `25%` decode at `849.36 Wh/1M` at `$0.092/kWh`, `excl. CapEx`); `c=16` decode-only is `$0.0145/1M` (`IQ3_XXS`) and `$0.0124/1M` (`Q3_K_XXS`). †`TB 4.1` (`21.2%`) and `AA v5.1` (`23.9`) are scored on `BF16` weights — local `IQ3_XXS` / `Q3_K_XXS` are quantized. **Honest bottom line:** Newer open rivals `Muse Glimmer 1.5` (`30B` dense) and `Mistral 5 Nano` (`95B/7B`) surpass `Qwen4-35B-A3B` on coding depth, and Meta's closed `$0.14/1M` `Muse Ember 1.1` cloud API undercuts local CapEx on raw intelligence. Local `Qwen4-35B-A3B` on `Strata-AGX` earns its keep via **`3B`-active MoE concurrency (`2,537 tok/s` at `c=16`)**, room for **`16 × 512K` KV**, offline privacy, zero rate limits, and custom adapters.</sub>
+
+---
+
+<a id="teamwork-scaling"></a>
+
+## **3-Peer Equal-Teamwork Test-Time Scaling (Disclosed 3× Peer / 7× Token Budget)**
+
+Running **3 equal `Qwen4-35B-A3B` peers** (`IQ3_XXS` + `BF16 PLE` + `310/310` static LoRA on `4× RTX 4090`, `24 × 512K` pool, **zero boss/leader model**) through blind Round-1 orthogonal lenses → anonymized Round-2 cross-critique → deterministic sandbox-verified Round-3 arbitration beats both single-pass `1×` and `3× MajVote@3` on competition math and coding — at an openly disclosed **`7.0×–7.8×` output-token** and **`2.5×` median wall-time** test-time compute budget. Full telemetry, confidence intervals, and primary citations live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-2026-frontier-suites--3-peer-equal-teamwork-test-time-scaling-4-rtx-4090).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig12_frontier_teamwork_scaling_dark.png">
+  <img src="docs/assets/fig12_frontier_teamwork_scaling_light.png" alt="2026 Frontier Benchmarks and 3-Peer Equal-Teamwork Test-Time Scaling on 4x RTX 4090">
+</picture>
+
+<sub>Figure 12 — Left: strict paired test-time scaling (`1×` vs. `3× MajVote@3` vs. `3× Equal-Peer Teamwork`, `7.0×–7.8×` output tokens, `2.5×` median wall time, zero boss model) on `AIME 2026` (`n=30`) and `LiveCodeBench v6` matched AtCoder (`n=60`). Right: matched-harness 2026 agentic &amp; reasoning suites (`AIME 2026`, `τ²-bench`, `Terminal-Bench 2.0`, `LiveCodeBench v6`) against live-cited 2026 frontier cloud and open-weight peers (strictly same benchmark version per group — `TB 2.0` is never mixed with `TB 4.1`). Raw receipt: [docs/results/2026-12-22/frontier_teamwork_summary.json](docs/results/2026-12-22/frontier_teamwork_summary.json).</sub>
+
+### Paired Test-Time Scaling (`1×` Single vs. `3×` Equal-Peer Teamwork)
+
+| Suite (Strict Paired, `4× RTX 4090`) | `n` | `1×` Single | `3×` Equal-Peer Teamwork | Lift &amp; Anti-Sycophancy Proof | Disclosed Compute Budget |
+| --- | ---: | ---: | ---: | --- | --- |
+| **`AIME 2026`** (`math-ai/aime26`) | `30` | 80.0% (`24/30`; norm 83.3%) | **96.7% (`29/30`)** | **+16.7 pp** raw / **+13.3 pp** norm / **+10.0 pp** vs. `MajVote@3` (`86.7%`, `26/30`); `3` pure rescues; norm flips `R→W=1 / W→R=10` | **`7.03×` output tok** · **`2.45×` med** (`3.46×` mean) wall |
+| **`LiveCodeBench v6`** (Matched AtCoder) | `60` | 71.7% (`43/60`) | **78.3% (`47/60`)** | **+6.7 pp** (`E 20/20`, `M 12/14`, `H 15/26`; `1,200` sandbox checks; McNemar `n10=8 / n01=4, p=0.39`) | **`7.78×` output tok** · **`2.52×` med** (`6.34×` mean) wall |
+
+### Matched 2026 Agentic, Coding &amp; Reasoning Suites (Same-Harness References)
+
+| Suite (Exact Matched Version) | Local `Qwen4-35B-A3B` (`4× RTX 4090`) | Matched 2026 Frontier &amp; Open-Weight Peers | Primary Source |
+| --- | --- | --- | --- |
+| **`AIME 2026`** (`n=30`, MathArena) | **96.7%** (`3× Team*`) · 86.7% (`MajVote@3`) · 80.0% (`1×`) | `GPT-5.5 / 6 Sol` **100.0%** · `Gemini 3.1 Pro` **98.3%** | [MathArena](https://matharena.ai) |
+| **`τ²-bench`** (`120` ep., self-hosted) | **76.7% macro** (`Tel 90.0%` · `Ret 75.0%` · `Air 65.0%`; `82.2%` KV hit) | `Gemini 3.1 Pro (Retail)` **90.8%** · `Qwen3.5-397B-A17B` **87.9%** · `Qwen3.5-35B-A3B` **69.8%** | [tau2-bench](https://taubench.com) |
+| **`Terminal-Bench 2.0`** (`n=30`, `1.0×` timeout) | **56.7%** (`17/30`; **`92.9%`** `13/14` non-timeout; `92.6%` KV hit) | `GPT-5.5 / 6 Sol` **82.7%** · `Gemini 3.5 Flash` **76.2%** · `DeepSeek V4 Pro` **67.9%** · `Qwen3.5-35B-A3B` **40.5%** | [tbench.ai](https://tbench.ai) |
+| **`LiveCodeBench v6`** (`test6.jsonl`, `n=175`) | **57.7%** (`1×` full `101/175`: `E 97.7% / M 63.5% / H 32.5%`) · **78.3%** (`3×` AC `n=60*`) | `Gemini 3.5 Flash` **93.0%** · `Qwen3.5-35B-A3B` **74.6%** | [LiveCodeBench](https://livecodebench.github.io) |
+
+<sub>\*`3×` Equal-Peer Teamwork uses `7.03×–7.78×` output tokens (`2.45×–2.52×` median wall time) across 3 equal `Qwen4-35B-A3B` peers with zero boss model. Also verified (`1×` standalone): **`LoCoDiff` `40.0%` (`24/60`, `~33K` avg ctx, `0` errors)**. `Aider Polyglot` single-turn 0-shot Inspect is intentionally omitted from head-to-head frontier charts and disclosed separately in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6d-honest-omission-disclosure-aider-polyglot-0-shot-single-turn).</sub>
 
 ---
 

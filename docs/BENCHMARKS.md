@@ -275,12 +275,67 @@ All wall-power measurements apply **`(GPU_W + CPU_Package_W) × 1.10`** (`+10%` 
 
 ---
 
-## 6. Provenance & Reproducibility
+## 6. 2026 Frontier Suites & 3-Peer Equal-Teamwork Test-Time Scaling (`4× RTX 4090`)
+
+Evaluated on `4× RTX 4090` (`96 GiB`, `Qwen4-35B-A3B IQ3_XXS` + `BF16 PLE` with `100%` `2 MiB` THP + `4 GiB` Hot VRAM PLE + `310/310` static load-time merged LoRA + `24 × 512K` context pool + Vision, `VmSwap = 0 kB`, `0` Xid errors, `0` HTTP/TLS errors) via the OpenAI-compatible HTTPS gateway. Full machine-readable receipt: [docs/results/2026-12-22/frontier_teamwork_summary.json](results/2026-12-22/frontier_teamwork_summary.json).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig12_frontier_teamwork_scaling_dark.png">
+  <img src="assets/fig12_frontier_teamwork_scaling_light.png" alt="2026 Frontier Benchmarks and 3-Peer Equal-Teamwork Test-Time Scaling on 4x RTX 4090">
+</picture>
+
+### 6A. Paired 3-Peer Equal-Teamwork Ablation (Zero Boss Model · Disclosed `7×` Token Budget)
+
+Three identical `Qwen4-35B-A3B` peers run blind Round-1 generation across orthogonal cognitive lenses (byte-identical root KV prefix), anonymized permuted Round-2 cross-critique with anti-sycophancy flip constraints, and deterministic Round-3 sandbox-verified arbitration (zero boss/leader LLM judge):
+
+| Suite (Strict Paired) | `n` | `1×` Single | `3× MajVote@3` | `3×` Equal-Peer Teamwork | Lift &amp; Flip Telemetry | Output Token Mult. | Wall Mult. (Med / Mean) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| **`AIME 2026`** (`math-ai/aime26`) | `30` | 80.0% (`24/30`; norm 83.3% `25/30`) | 86.7% (`26/30`) | **96.7% (`29/30`)** | **+16.7 pp** raw / **+13.3 pp** norm / **+10.0 pp** vs. MajVote; `3` pure rescues (`#28,#29,#30`); norm flips `R→W=1 / W→R=10` (raw `6 / 13`) | **`7.03×`** (`9.39×` total; `1.43M` comp) | **`2.45×`** / `3.46×` (`109 s → 11m29s`) |
+| **`LiveCodeBench v6`** (Matched AtCoder) | `60` | 71.7% (`43/60`; `E 20/20, M 10/14, H 13/26`) | Public-oracle only (`32/60`) | **78.3% (`47/60`)** (`E 20/20, M 12/14, H 15/26`) | **+6.7 pp**; McNemar `n11=39, n10=8, n01=4, n00=9` (`p=0.3877`); `1,200` sandbox checks | **`7.78×`** (`3.22M` comp) | **`2.52×`** / `6.34×` |
+
+### 6B. Completed `1×` Single-Agent 2026 Frontier &amp; Agentic Suites (`4× RTX 4090`)
+
+| Suite | `n` / Episodes | `1×` Score | Breakdown &amp; Telemetry | Wall Time |
+| --- | ---: | ---: | --- | ---: |
+| **`AIME 2026`** (`math-ai/aime26`) | `30` | **80.0% (`24/30`)** | Norm `25/30 (83.3%)`; `196,777` comp tok (`167,300` reasoning) | `1m49s` |
+| **`LiveCodeBench v6`** (`test6.jsonl`, `2025-01-04..2025-04-06`) | `175` | **57.7% (`101/175`)** | Easy `42/43 (97.7%)`, Med `33/52 (63.5%)`, Hard `26/80 (32.5%)`; LC `66.7%`, AC `52.7%`; `9,848`-tok reasoning cap hit on `99/175` (`31/99 = 31.3%` capped vs. `70/76 = 92.1%` uncapped) | `11m06s` |
+| **`τ²-bench` Telecom** (`20×2`, self-hosted) | `40` | **90.0% ± 5.8%** | `10.62M` tok, **`78.7%` KV prefix cache hit** | `4m13s` |
+| **`τ²-bench` Retail** (`20×2`, self-hosted) | `40` | **75.0% ± 8.5%** | `4.02M` tok, **`86.8%` KV prefix cache hit** | `3m21s` |
+| **`τ²-bench` Airline** (`20×2`, self-hosted) | `40` | **65.0% ± 10.3%** | `3.60M` tok, **`87.3%` KV prefix cache hit** (**macro-avg `76.7%`, `82.2%` KV hit**) | `5m28s` |
+| **`Terminal-Bench 2.0`** (Harbor `terminus-2`, `1.0×` timeout) | `30` | **56.7% (`17/30`)** | **`13/14 (92.9%)` non-timeout** (`16` `AgentTimeoutError`, of which `4` passed); **`92.6%` KV cache hit** (`11.15M / 12.04M` tok); `2.21M` comp (`92.0%` reasoning) | `1h22m59s` |
+| **`LoCoDiff`** (`~33K` avg ctx) | `60` | **40.0% (`24/60`)** | `2.39M` tok (`1.98M` prompt + `410K` out), `0` errors | `5m28s` |
+
+### 6C. Strictly Matched 2026 Frontier &amp; Open-Weight Peer References
+
+Every external reference below matches the exact benchmark revision (`Terminal-Bench 2.0` is never compared against `Terminal-Bench 4.1`):
+
+| Benchmark | Model | Tier | Matched Score | Regime / Notes | Primary Source |
+| --- | --- | --- | ---: | --- | --- |
+| **`AIME 2026`** | **`GPT-5.5 / 6 Sol`** | Frontier Cloud | **100.0%** | Max reasoning effort (MathArena AIME 2026) | [matharena.ai](https://matharena.ai) |
+| **`AIME 2026`** | **`Gemini 3.1 Pro`** | Frontier Cloud | **98.33%** | MathArena AIME 2026 | [matharena.ai](https://matharena.ai) |
+| **`τ²-bench`** | **`Gemini 3.1 Pro`** | Frontier Cloud | **90.8%** | Retail split | [taubench.com](https://taubench.com) |
+| **`τ²-bench`** | **`Qwen3.5-397B-A17B`** | Open-Weight | **87.9%** | Macro (`Ret 84.4 / Air 81.5 / Tel 97.8`) | [taubench.com](https://taubench.com) |
+| **`τ²-bench`** | **`Qwen3.5-35B-A3B`** | Open-Weight | **69.8%** | Macro | [taubench.com](https://taubench.com) |
+| **`Terminal-Bench 2.0`** | **`GPT-5.5 / 6 Sol`** | Frontier Cloud | **82.7%** | NexAU / Codex (TB 2.0) | [tbench.ai](https://tbench.ai) |
+| **`Terminal-Bench 2.0`** | **`Gemini 3.5 Flash`** | Frontier Cloud | **76.2%** | TB 2.0 | [tbench.ai](https://tbench.ai) |
+| **`Terminal-Bench 2.0`** | **`DeepSeek V4 Pro`** | Open-Weight | **67.9%** | TB 2.0 | [tbench.ai](https://tbench.ai) |
+| **`Terminal-Bench 2.0`** | **`Qwen3.5-35B-A3B`** | Open-Weight | **40.5%** | TB 2.0 | [tbench.ai](https://tbench.ai) |
+| **`LiveCodeBench v6`** | **`Gemini 3.5 Flash`** | Frontier Cloud | **93.0%** | LiveCodeBench v6 | [livecodebench.github.io](https://livecodebench.github.io) |
+| **`LiveCodeBench v6`** | **`Qwen3.5-35B-A3B`** | Open-Weight | **74.6%** | LiveCodeBench v6 | [livecodebench.github.io](https://livecodebench.github.io) |
+
+### 6D. Honest Omission Disclosure (`Aider Polyglot` 0-Shot Single-Turn)
+
+We also ran `Aider Polyglot` (`n=60`, `3m51s`) in **single-turn 0-shot Inspect mode** (without Aider's 2-turn compiler/test-failure retry loop): `C++ 20/26 (76.9%)`, `Python 2/34 (5.9%)`. Because single-turn 0-shot execution without test feedback is **not comparable** to the official Aider 2-turn leaderboard, this suite is intentionally **omitted from all head-to-head frontier charts** and recorded here solely for transparency.
+
+---
+
+## 7. Provenance & Reproducibility
 
 Reproduce smoke and benchmark checks locally with [`scripts/reproduce_showcase.sh`](../scripts/reproduce_showcase.sh). Commit hashes are recorded strictly in this provenance table:
 
 | Campaign Date | Scope | Commit Reference | Primary Receipts |
 | --- | --- | --- | --- |
+| **2026-12-22** | `1×–4×` consumer GPU scaling, `4× 4090` `24×512K` BF16 PLE + static LoRA prod serving, 2026 frontier suites (`AIME 2026`, `LCB v6`, `τ²-bench`, `TB 2.0`, `LoCoDiff`) & 3-Peer Equal-Teamwork scaling | `Strata-AGX` `4be7c9604` (engine) · `c33e838f0` (harness fixes) | [frontier_teamwork_summary.json](results/2026-12-22/frontier_teamwork_summary.json), [community_scaling_summary.json](results/2026-12-22/community_scaling_summary.json), [prod_verified_summary.json](results/2026-12-22/prod_verified_summary.json) |
 | **2026-12-21** | Dual-rig (`4× RTX 4090` + `2× RTX 3090`) serving, energy, chaos, `2×4` quality-lift, `EVAL-1`/`EVAL-2` rescored full certification, token efficiency, Terminal-Bench 2.0 trajectories & Dec 2026 peer reference | `Strata-AGX` `61cb995f5` | [dual_rig_showcase_summary.json](results/2026-12-21/dual_rig_showcase_summary.json), [token_efficiency_summary.json](results/2026-12-21/token_efficiency_summary.json), [frontier_2026_reference.json](results/2026-12-21/frontier_2026_reference.json) |
 | **2026-12-17** | Matched-gateway `Qwen4` vs. `Qwen3.8` serving & parity baseline (Section 4B reference rows) | `Strata-AGX` `494641132` | [wave3_summary.json](results/2026-12-17/wave3_summary.json) |
 | **2026-12-14** | Matched `Qwen4` vs. `Qwen3.8` cross-model gateway run | `Strata-AGX` `a754e3e24` vs. Vanilla `c6957016d` | [fair_bench_summary.json](results/2026-12-14/fair_bench_summary.json) |
