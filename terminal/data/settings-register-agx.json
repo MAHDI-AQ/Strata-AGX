@@ -103565,6 +103565,12 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_ADMIT_INTERLEAVE_AGED": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:129."
+    },
     "STRATA_ALLOW_UPSTREAM_NV_DEFAULTS": {
       "default": "0",
       "scope": "sm_86/sm_89",
@@ -103583,6 +103589,24 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_ATTN_SPLIT_HEAD": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:2081."
+    },
+    "STRATA_BADMIT_HEAVY_MAX_DELTA": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:132."
+    },
+    "STRATA_BADMIT_MAX_DELTA": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:131."
+    },
     "STRATA_BADMIT_SINGLE_GPU_GUARD": {
       "default": "0",
       "scope": "single-gpu",
@@ -103600,6 +103624,12 @@
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_BASE_CLONE_SINGLEFLIGHT": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:112."
     },
     "STRATA_BASE_PREFIX_CLONE": {
       "default": "0",
@@ -103625,6 +103655,12 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_BATCH_HANDOFF": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/core/verify.cpp:9913."
+    },
     "STRATA_BATCH_MTP_MODE": {
       "default": "0",
       "scope": "agx-recipe",
@@ -103648,6 +103684,18 @@
       "scope": "all",
       "status": "planned-lane-b",
       "note": "Boot weight integrity CRC check."
+    },
+    "STRATA_BOUNCE_RING_SLABS": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/pinned_bounce_ring.hpp:54."
+    },
+    "STRATA_BOUNCE_RING_SLAB_MIB": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/pinned_bounce_ring.hpp:50."
     },
     "STRATA_CACHE_COMPAT_NS": {
       "default": "0",
@@ -103679,6 +103727,18 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_CONV_BASE_DEDUP": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:110."
+    },
+    "STRATA_CONV_FLOOR_EVICT": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:92."
+    },
     "STRATA_CONV_MADV_DONTNEED": {
       "default": "0",
       "scope": "agx-recipe",
@@ -103709,6 +103769,12 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_DISTRIBUTED_MTP": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/program/generate_cli_agx.cpp:338."
+    },
     "STRATA_DIST_TOPK": {
       "default": "0",
       "scope": "sm_80+",
@@ -103721,11 +103787,23 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_DYNAMIC_PREFILL": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/program/generate.cpp:31821."
+    },
     "STRATA_E4M3_ASYNC_DM16": {
       "default": "0",
       "scope": "sm_89+",
       "status": "planned-lane-a",
       "note": "FP8 E4M3 async DM16 MoE prefill sidecar."
+    },
+    "STRATA_EMBED_IN_VRAM": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/core/native_head.cpp:594."
     },
     "STRATA_FAST_PROMPT_PREP": {
       "default": "0",
@@ -103757,11 +103835,47 @@
       "status": "planned-lane-a",
       "note": "Single-head INT8 TC GDN scan (K_GRP=128)."
     },
+    "STRATA_GDN_PARK_BF16_LZ4": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/gdn_compress.hpp:49."
+    },
+    "STRATA_GDN_PARK_FP8": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/gdn_compress.hpp:39."
+    },
+    "STRATA_GDN_TC_VEC128": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:135."
+    },
     "STRATA_GROUP_DISTRIBUTED_MTP": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_GROUP_SPREAD_MTP": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/program/generate_cli_agx.cpp:337."
+    },
+    "STRATA_GR_DOWN_LOWREG": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/iq_dense_agx.cu:1746."
+    },
+    "STRATA_HANDOFF_BF16": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:189."
     },
     "STRATA_HANDOFF_FP8": {
       "default": "0",
@@ -103793,11 +103907,35 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_INTERLEAVE_AGED": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:129."
+    },
     "STRATA_IPC_DELTA": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_KV_HOST_FAST_INIT": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:91."
+    },
+    "STRATA_KV_STREAM_WIDE": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/batch_meta_kernels_agx.cu:649."
+    },
+    "STRATA_LM_BATCH_DENSE_PROJS": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:191."
     },
     "STRATA_LM_HEAD_FP8": {
       "default": "0",
@@ -103810,6 +103948,12 @@
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_LM_STAGE_R_VRAM": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:192."
     },
     "STRATA_LOGPROBS_OPENAI_COMPAT": {
       "default": "0",
@@ -103871,11 +104015,29 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_MTP_ATTN_CHUNK256": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:119."
+    },
+    "STRATA_MTP_CHAIN_WIDE": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:120."
+    },
     "STRATA_MTP_GROUP_DIST": {
       "default": "0",
       "scope": "multi-gpu",
       "status": "planned-lane-c",
       "note": "Group-distributed 2-pool MTP drafter."
+    },
+    "STRATA_MTP_Q4_SHARED": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:118."
     },
     "STRATA_MTP_QUAD_OPT": {
       "default": "0",
@@ -103883,11 +104045,53 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_NO_HOT_DEV_SYNC": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:89."
+    },
+    "STRATA_NVME_DAILY_BUDGET_GIB": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/conversation_spill_nvme.hpp:281."
+    },
+    "STRATA_NVME_DELTA_KEEP_CKPTS": {
+      "default": "1",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/nvme_delta_v2.hpp:93."
+    },
+    "STRATA_NVME_DELTA_SLOT_MIB": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/nvme_delta_v2.hpp:77."
+    },
     "STRATA_NVME_DELTA_V2": {
       "default": "0",
       "scope": "all",
       "status": "planned-lane-c",
       "note": "NVMe v2 O_DIRECT streaming session cache with TbwWriteGovernor."
+    },
+    "STRATA_NVME_DELTA_V3": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:95."
+    },
+    "STRATA_NVME_FLUSH_ALL": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:98."
+    },
+    "STRATA_NVME_FORCE_RAM_ONLY": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/conversation_spill_nvme.hpp:298."
     },
     "STRATA_NVME_HIGH_GIB": {
       "default": "0",
@@ -103925,6 +104129,12 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_NVME_SHUTDOWN_RESPECT_FORCE_RAM_ONLY": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/conversation_spill_nvme.hpp:349."
+    },
     "STRATA_NVME_STREAM_HYDRATE": {
       "default": "0",
       "scope": "agx-recipe",
@@ -103937,11 +104147,77 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_PARALLEL_STAGE_PARK": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/program/generate.cpp:19170."
+    },
+    "STRATA_PARTIAL_P2P": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:139."
+    },
+    "STRATA_PF_FP8_FUSED_AMAX": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:166."
+    },
+    "STRATA_PF_FP8_MIN_T": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/gemm_fp8_e4m3_agx.cu:808."
+    },
+    "STRATA_PF_FP8_PAD_ALIGN16": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:168."
+    },
+    "STRATA_PF_FP8_PAD_SMALL_T": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:167."
+    },
+    "STRATA_PF_FP8_PER_TOKEN": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:165."
+    },
+    "STRATA_PF_FP8_SMALL_T_REUSE": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:169."
+    },
+    "STRATA_PF_FUSE_GATE_ATTN": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/prefill/prefill.cpp:7592."
+    },
     "STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_PF_MOE_PREEMPT_NONPERSISTENT": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:124."
+    },
+    "STRATA_PF_ROUTER_FP64": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:175."
     },
     "STRATA_PF_W8_CACHE": {
       "default": "0",
@@ -103961,17 +104237,47 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_PF_W8_MIN_WEIGHT_MIB": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:156."
+    },
     "STRATA_PF_W8_PER_ROW": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_PF_W8_SIZE_PRIORITY": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:158."
+    },
+    "STRATA_PICK_SLOT_GROUP_SPREAD": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:127."
+    },
+    "STRATA_PIPED_GRACE_FIX": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:134."
+    },
     "STRATA_PIPED_MTP_ADAPTIVE_DEPTH": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_PIPED_MTP_WIDE": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/program/generate_cli_agx.cpp:280."
     },
     "STRATA_PIPED_SUFFIX": {
       "default": "0",
@@ -103997,17 +104303,47 @@
       "status": "planned-lane-b",
       "note": "4 GiB hot VRAM PLE cache."
     },
+    "STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/prefill/prefill.cpp:2100."
+    },
+    "STRATA_PREWARM_VRAM_GUARD": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:140."
+    },
+    "STRATA_PROMPT_ATTN_SPLIT_KV": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:75."
+    },
     "STRATA_Q4_IMMA_V4": {
       "default": "0",
       "scope": "sm_80+",
       "status": "planned-lane-b",
       "note": "Q4 IMMA v4 decode path."
     },
+    "STRATA_Q6K_BM64_DEC": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/iq_dense_agx.cu:3009."
+    },
     "STRATA_Q8_BM64_DEC": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QSA_ATTN_FAST": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:2047."
     },
     "STRATA_QSA_HALVE_SM89": {
       "default": "0",
@@ -104027,11 +104363,41 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QSA_MERGE_SPLIT_MIN": {
+      "default": "64",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:2058."
+    },
+    "STRATA_QSA_PROMPT_ATTN_POW2": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:1267."
+    },
+    "STRATA_QSA_Q4_COALESCE": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:1748."
+    },
+    "STRATA_QSA_SCORES_META_RUN_SHARE": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:5678."
+    },
     "STRATA_QSA_SHARED_PREFIX_DEDUP": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QSA_SMEM_CARVEOUT": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:1644."
     },
     "STRATA_QSA_TAU_PRUNE": {
       "default": "0",
@@ -104051,11 +104417,29 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QSA_TP_SCORE1_4CTA": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:5518."
+    },
+    "STRATA_QWEN4_ADAPTIVE_BYIELD": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:186."
+    },
     "STRATA_QWEN4_BADMIT_COLD_CAP": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:133."
     },
     "STRATA_QWEN4_DECODE_MOE_FUSED_IQ": {
       "default": "0",
@@ -104075,6 +104459,12 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QWEN4_FP8_FAST_ACCUM": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:170."
+    },
     "STRATA_QWEN4_GDN_PINGPONG": {
       "default": "0",
       "scope": "agx-recipe",
@@ -104087,11 +104477,23 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QWEN4_GDN_TC_SM_SPLIT": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:140."
+    },
     "STRATA_QWEN4_GR_UP_ZERO_ULP": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QWEN4_HANDOFF_Q8": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:188."
     },
     "STRATA_QWEN4_INGRAPH_ZERO_EPOCH": {
       "default": "0",
@@ -104117,17 +104519,41 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QWEN4_MTP_QUAD_FAST": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:121."
+    },
     "STRATA_QWEN4_PA_F16TC_FAST": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QWEN4_PA_FP16_TC": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:1275."
+    },
+    "STRATA_QWEN4_PA_FP16_TC_MIN_NQ": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:1297."
+    },
     "STRATA_QWEN4_PF_ASYNC_PP4": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QWEN4_PF_ASYNC_RING_WINS": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:180."
     },
     "STRATA_QWEN4_PF_COMBINE_GR_FUSE": {
       "default": "0",
@@ -104177,6 +104603,18 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QWEN4_PF_MICRO_CHUNK": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:182."
+    },
+    "STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:184."
+    },
     "STRATA_QWEN4_PF_MOE_ASYNC_PIPE": {
       "default": "0",
       "scope": "agx-recipe",
@@ -104188,6 +104626,24 @@
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QWEN4_PF_MOE_IQ1M_FUSED": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:123."
+    },
+    "STRATA_QWEN4_PF_MOE_IQ3_I8TC": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:127."
+    },
+    "STRATA_QWEN4_PF_MOE_KSCALAR_FP8": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:122."
     },
     "STRATA_QWEN4_PF_MOE_KSCALAR_I8TC": {
       "default": "0",
@@ -104201,6 +104657,24 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QWEN4_PF_MOE_KSCALAR_TR128": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:129."
+    },
+    "STRATA_QWEN4_PF_PIPELINE_OVERLAP": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:179."
+    },
+    "STRATA_QWEN4_PF_POOL_BARRIERS": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:171."
+    },
     "STRATA_QWEN4_PF_SHEXP_IMMA": {
       "default": "0",
       "scope": "agx-recipe",
@@ -104212,6 +104686,12 @@
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QWEN4_PF_W8I8_G3": {
+      "default": "unset is off",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:148."
     },
     "STRATA_QWEN4_PF_W8I8_KGRP": {
       "default": "0",
@@ -104249,11 +104729,41 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_QWEN4_QSA_IDX_I8": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:7790."
+    },
     "STRATA_QWEN4_QSA_IDX_Q32": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QWEN4_QSA_PAGED_TC": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:5233."
+    },
+    "STRATA_QWEN4_QSA_PA_IMMA": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:2097."
+    },
+    "STRATA_QWEN4_QSA_TPSCORE_FP16_TC": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:5443."
+    },
+    "STRATA_QWEN4_SCHED_HRRN_LREM": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:128."
     },
     "STRATA_QWEN4_SPLIT_HEAD_GPU0": {
       "default": "0",
@@ -104266,6 +104776,18 @@
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_QWEN4_TP_SCORE1_I8": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:153."
+    },
+    "STRATA_QWEN4_W8_RESERVE_MIB": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:162."
     },
     "STRATA_QWEN4_W8_SAFE": {
       "default": "0",
@@ -104284,6 +104806,30 @@
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_SCHED_HRRN": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:128."
+    },
+    "STRATA_SEGPOOL_V2": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:107."
+    },
+    "STRATA_SEGPOOL_V2_MIB": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/conversation_segment_pool.hpp:54."
+    },
+    "STRATA_SELECT_LONG_META": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:6206."
     },
     "STRATA_SESSION_HASH": {
       "default": "0",
@@ -104309,6 +104855,18 @@
       "status": "planned-lane-c",
       "note": "Batched per-window SharedKvPool prep."
     },
+    "STRATA_SHARED_KV_PREFIX_EPOCH": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:87."
+    },
+    "STRATA_SHARED_KV_TIER0_MAX_ENTRIES": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:90."
+    },
     "STRATA_SHARED_KV_TIER0_MAX_MIB": {
       "default": "0",
       "scope": "agx-recipe",
@@ -104320,6 +104878,18 @@
       "scope": "sm_80+",
       "status": "planned-lane-a",
       "note": "INT8 tensor-core shared expert projection."
+    },
+    "STRATA_SHORT_READ_MAX": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/program/generate.cpp:29886."
+    },
+    "STRATA_SKIP_SHORT_PARK_MAX": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/src/program/generate.cpp:18893."
     },
     "STRATA_SOA128_HC": {
       "default": "0",
@@ -104351,11 +104921,23 @@
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
     },
+    "STRATA_TBW_HARD_GB": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:101."
+    },
     "STRATA_TBW_HARD_GB_DAY": {
       "default": "0",
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_TBW_SOFT_GB": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:99."
     },
     "STRATA_TBW_SOFT_GB_DAY": {
       "default": "0",
@@ -104374,6 +104956,12 @@
       "scope": "agx-recipe",
       "status": "agx-overlay",
       "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    },
+    "STRATA_TIER0_PINNED_ASYNC": {
+      "default": "0",
+      "scope": "agx-sidecar",
+      "status": "agx-overlay",
+      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:88."
     },
     "STRATA_TOPK64_ZERO_DRAM": {
       "default": "0",

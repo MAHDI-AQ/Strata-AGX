@@ -774,8 +774,12 @@ def main(argv=None):
         have = engine_names()
         entries = json.loads(REGISTER.read_text(encoding="utf-8"))["settings"]
         reg = {e["name"] for e in entries}
+        agx_flags: set[str] = set()
+        agx_overlay = ROOT / "tools" / "agx" / "settings_agx_metadata.json"
+        if agx_overlay.is_file():
+            agx_flags = set(json.loads(agx_overlay.read_text(encoding="utf-8")).get("flags", {}).keys())
         retired = {e["name"] for e in entries if e.get("status") == "retired" and e.get("retired_in")}   # kept on purpose: not read any more
-        missing, extra = sorted(have - reg), sorted(reg - have - retired)
+        missing, extra = sorted(have - reg - agx_flags), sorted(reg - have - retired)
         for n in missing:
             print("not in the register:", n)
         for n in extra:
