@@ -212,3 +212,25 @@ inline void slot_penalty_rows(const int* rows, const int32_t* tokens, int S, con
 }
 
 }  // namespace strata::kernels
+
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/cuda/topk64_types.hpp" // AGX-HOOK:zero-dram-top64
+#include "strata/agx/dispatch_decode.hpp"
+namespace strata::kernels {
+inline bool sample_dist_split_supported(int r0, int r1, const SamplerSlotRow* rows, int n, int& nb0, int& nb1, int& ks, void* s) {
+    return strata::agx::decode::sampler_dist_split_supported_agx(r0, r1, rows, n, nb0, nb1, ks, s);
+}
+inline bool sample_dist_split_part_slots(const float* lh, int hr, int voff, int fnv, const SamplerSlotRow* rd, int n, int ks, int nb, void* ch, void* s) {
+    return strata::agx::decode::sampler_dist_split_part_slots_agx(lh, hr, voff, fnv, rd, n, ks, nb, ch, s);
+}
+inline bool sample_dist_split_merge_slots(const void* c0, int nb0, const void* c1, int nb1, int ks, int fnv, const SamplerSlotRow* rd, int n, int* o, void* s, void* m = nullptr) {
+    return strata::agx::decode::sampler_dist_split_merge_slots_agx(c0, nb0, c1, nb1, ks, fnv, rd, n, o, s, m);
+}
+inline bool sample_dist_split_merge_spec(const void* c0, int nb0, const void* c1, int nb1, int ks, int fnv, const SamplerParams& p, int nt, const int32_t* dt, const int32_t* q, int nq, bool aug, int* o, void* s) {
+    return strata::agx::decode::sampler_dist_split_merge_spec_agx(c0, nb0, c1, nb1, ks, fnv, p, nt, dt, q, nq, aug, o, s);
+}
+inline bool sample_full_topk_slots_for_test(const float* lf, int fnv, const SamplerSlotRow* rh, int n, int ks, int* o, void* m, void* s) {
+    return strata::agx::decode::sampler_full_topk_slots_for_test_agx(lf, fnv, rh, n, ks, o, m, s);
+}
+}  // namespace strata::kernels
+#endif

@@ -41,6 +41,10 @@
 #define STRATA_RTX30_Q4_CUDA_RUNTIME 0
 #endif
 
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/core/cuda_capture_guard.hpp" // AGX-HOOK:capture-guard
+#endif
+
 namespace strata::core {
 
 inline constexpr uint64_t kRtx30MiB = 1024ULL * 1024ULL;
@@ -135,6 +139,9 @@ inline Rtx30CardInfo probe_device(int dev) {
     if (st == 2) return cached[dev];
 
 #if STRATA_RTX30_Q4_CUDA_RUNTIME
+#ifdef STRATA_AGX_EXT
+    ScopedCaptureRelaxed capture_guard; // AGX-HOOK:capture-guard
+#endif
     cudaDeviceProp p{};
     const bool got = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
     if (!got) (void) cudaGetLastError();

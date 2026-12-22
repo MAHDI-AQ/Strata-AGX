@@ -64,3 +64,7 @@ bool qsa_prompt_attn_matrix_cores_requested();
 bool qsa_prompt_attn_matrix_cores_gfx12();
 
 }  // namespace strata::kernels
+
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_qsa_agx.hpp"  // AGX-HOOK:qsa-prompt-attn-hpp
+#endif

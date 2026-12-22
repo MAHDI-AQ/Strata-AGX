@@ -20,6 +20,9 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
+#ifdef STRATA_AGX_EXT  // AGX-HOOK:dispatch_moe_iq
+#include "strata/agx/dispatch_moe_iq_agx.hpp"
+#endif
 
 namespace strata::kernels {
 
@@ -34,6 +37,9 @@ struct FusedGrArgs {
     const uint16_t* w_up = nullptr;    ///< bf16 [hc*n_embd][hc_lr]
     const uint16_t* w_inject = nullptr;///< bf16 [hc][hc*n_embd], or null (the final mixer)
     float eps = 1e-6f;
+#ifdef STRATA_AGX_EXT  // AGX-HOOK:q8_ieee
+    bool q8_ieee = false;              ///< match quantize_q8_1_rows (IEEE a/b) instead of native_quantize_q8_1
+#endif
     float* lo = nullptr;               ///< workspace, hc_lr floats
     float* rs = nullptr;               ///< workspace, hc floats
     float* inject_out = nullptr;       ///< hc floats (when w_inject or q8_inject)

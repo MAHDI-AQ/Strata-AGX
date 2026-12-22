@@ -1,4 +1,7 @@
 #include "strata/core/native_head.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:zero-dram-head
+#endif
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/core/spill_gate.hpp"
@@ -72,6 +75,9 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
 
 #endif  // STRATA_RTX30_CUDA
 void NativeHead::unload() {
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::on_native_head_destroy(this); // AGX-HOOK:zero-dram-dtor
+#endif
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; ++bitplane_gen_; }
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
@@ -471,6 +477,10 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
 void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                                   void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const {
     if (!is_split() || HT <= 0) throw std::runtime_error("run_verify_split: split head not active");
+#ifdef STRATA_AGX_EXT
+    bool zd_used = false;
+    if (strata::agx::decode::native_head_try_verify_split_zero_dram(*this, xq, xil, head_logits_dev0, h0, HT, use_il, arg_scratch0, m_out_row, m_nf_row, stream0, false, false, &zd_used) && zd_used) return; // AGX-HOOK:zero-dram-split
+#endif
     auto cs0 = static_cast<cudaStream_t>(stream0);
     auto ps = static_cast<cudaStream_t>(peer_stream_);
     const size_t q8_bytes = (size_t) strata::kernels::native_q8_1_bytes(n_in_, HT);

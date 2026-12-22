@@ -2,6 +2,8 @@
 #include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/agx/hooks.hpp"  // AGX-HOOK:qsa-dec-inc
+#include "strata/agx/dispatch_qsa_agx.hpp"  // AGX-HOOK:qsa-dec-inc
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
@@ -3454,6 +3456,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_decode_attn_try_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream), );  // AGX-HOOK:qsa-dec-batch
     cudaStream_t st = (cudaStream_t) stream;
     strata::dispatch::Stats::get().note(pools.k_q?"kv_decode_int8":
         pools.storage==memory::KvFormat::Bf16?"kv_decode_bf16":"kv_decode_fp16");
@@ -3610,6 +3613,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_decode_attn_try_slots(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream), true);  // AGX-HOOK:qsa-dec-slots
     static const bool batch64 = [] {
         const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
         if (!v || !*v) {
@@ -3866,6 +3870,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
         std::fprintf(stderr, "qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_decode_attn_try_batch_rows(q, rows, ids, steps, cap, s, scratch, attn, n_q, stream), );  // AGX-HOOK:qsa-dec-rows
     const int kv_mode = attn_kernel_mode(pools);
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -3977,6 +3982,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_decode_attn_try_step(q, pools, ids, step, cap, s, scratch, attn, stream), );  // AGX-HOOK:qsa-dec-step
     const int kv_mode = attn_kv_mode(pools);
     if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
                      : (kv_mode == 2 ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)

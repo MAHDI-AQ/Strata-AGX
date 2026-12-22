@@ -157,6 +157,10 @@ public:
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
+#ifdef STRATA_AGX_EXT
+    ~WeightTable(); // AGX-HOOK:l2-persist
+    bool pack_l2_persist(int dev, std::string& err); // AGX-HOOK:l2-persist
+#endif
 
 private:
     friend class NativeDense;

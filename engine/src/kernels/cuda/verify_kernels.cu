@@ -8,6 +8,9 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/ar_router_exact.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:fp64-router
+#endif
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
@@ -5155,6 +5158,11 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
     cudaStream_t st = (cudaStream_t) stream;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::try_route_and_plan_256x8_fp64(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, stream, plan_err, nullptr, 0)) { // AGX-HOOK:fp64-router
+        resident_plan(ids, n_tok, 8, res_layer, 256, cache_base, slot_off, blob, plan, capx, stream, nullptr, 0, plan_err); return;
+    }
+#endif
     const bool fast_math = strata::core::ar_router_exact_fused();
     auto dispatch_n = [&](auto fm_tag) {
         (void) fm_tag;

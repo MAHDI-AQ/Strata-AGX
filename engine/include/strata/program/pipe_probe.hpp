@@ -90,7 +90,11 @@ public:
     void launched(int k, int group, Time before) {
         if (!on() || k < 0 || k >= n_) return;
         const Time t = Clock::now();
+#ifdef STRATA_AGX_EXT
+        launch_ms_[k] += ms(t - before); // AGX-HOOK:pipe-probe-per-stage
+#else
         launch_ms_ += ms(t - before);
+#endif
         at_[k] = t;
         launched_[k] = true;
         if (group >= 0 && group < kMaxGroups) left_[group] = t;
@@ -111,17 +115,29 @@ public:
             const double n = win_n_[k] ? (double) win_n_[k] : 1.0;
             std::fprintf(stderr, "strata p4:   s%d windows %lld  win %.2f ms  cycle %.2f ms  gap %.2f ms  busy %.0f%%  launch %.2f ms\n",
                          k, win_n_[k], win_ms_[k] / n, cycle_ms_[k] / n, gap_ms_[k] / n,
+#ifdef STRATA_AGX_EXT
+                         100.0 * win_ms_[k] / std::max(1e-9, span_ms_), launch_ms_[k] / n); // AGX-HOOK:pipe-probe-per-stage
+#else
                          100.0 * win_ms_[k] / std::max(1e-9, span_ms_), launch_ms_ / n);
+#endif
         }
         std::fprintf(stderr, "strata p4:   verdict work %.2f ms/window; inflight groups avg %.2f of %zu\n",
                      verdict_ms_ / std::max(1.0, (double) verdict_n_), inflight_ / ticks, n_groups_);
         for (int k = 1; k < n_; ++k)
             std::fprintf(stderr, "strata p4:   s%d free ticks: with a group waiting %lld, starved %lld\n", k, starve_idle_[k],
                          starve_none_[k]);
+#ifdef STRATA_AGX_EXT
+        pump_ms_ = poll_ms_ = verdict_ms_ = busy_ = inflight_ = q_wait_ = 0; // AGX-HOOK:pipe-probe-per-stage
+#else
         pump_ms_ = poll_ms_ = launch_ms_ = verdict_ms_ = busy_ = inflight_ = q_wait_ = 0;
+#endif
         ticks_ = verdict_n_ = q_n_ = 0;
         for (int k = 0; k < kMaxStages; ++k) {
+#ifdef STRATA_AGX_EXT
+            win_ms_[k] = cycle_ms_[k] = gap_ms_[k] = launch_ms_[k] = 0; // AGX-HOOK:pipe-probe-per-stage
+#else
             win_ms_[k] = cycle_ms_[k] = gap_ms_[k] = 0;
+#endif
             win_n_[k] = starve_idle_[k] = starve_none_[k] = 0;
         }
         span_ms_ = 0;
@@ -135,9 +151,15 @@ private:
     size_t n_groups_ = 0;
     bool timing_ = false;
     std::FILE* trace_ = nullptr;
+#ifdef STRATA_AGX_EXT
+    double pump_ms_ = 0, poll_ms_ = 0, verdict_ms_ = 0, busy_ = 0, inflight_ = 0, q_wait_ = 0, span_ms_ = 0; // AGX-HOOK:pipe-probe-per-stage
+    long long ticks_ = 0, verdict_n_ = 0, q_n_ = 0;
+    double win_ms_[kMaxStages] = {}, cycle_ms_[kMaxStages] = {}, gap_ms_[kMaxStages] = {}, launch_ms_[kMaxStages] = {};
+#else
     double pump_ms_ = 0, poll_ms_ = 0, launch_ms_ = 0, verdict_ms_ = 0, busy_ = 0, inflight_ = 0, q_wait_ = 0, span_ms_ = 0;
     long long ticks_ = 0, verdict_n_ = 0, q_n_ = 0;
     double win_ms_[kMaxStages] = {}, cycle_ms_[kMaxStages] = {}, gap_ms_[kMaxStages] = {};
+#endif
     long long win_n_[kMaxStages] = {}, starve_idle_[kMaxStages] = {}, starve_none_[kMaxStages] = {};
     Time at_[kMaxStages] = {}, last_launch_[kMaxStages] = {}, done_at_[kMaxStages] = {};
     bool launched_[kMaxStages] = {};
