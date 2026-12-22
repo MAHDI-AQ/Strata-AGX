@@ -78,6 +78,8 @@ bool is_ruling4_rejected(const std::pair<std::string, std::string>& kv, int cc) 
             if (kv.first == "STRATA_VHEAD_BITPLANE" && kv.second == "1") return true;
             if (kv.first == "STRATA_B6_MMVQ_ROWS" && kv.second == "1") return true;
             if (kv.first == "STRATA_Q80_ROWS1" && kv.second == "1") return true;
+            if (kv.first == "STRATA_KQP_CUDA" && kv.second == "1") return true;
+            if (kv.first == "STRATA_KQP_CUDA_FAST" && kv.second == "1") return true;
         }
 #endif
     }
