@@ -43,12 +43,6 @@ PrefillLaneAState* get_or_create_state(const void* key, int device) {
     return slot.get();
 }
 
-PrefillLaneAState* find_state(const void* key) {
-    std::lock_guard<std::mutex> lk(g_pf_mu);
-    auto it = g_pf_states.find(key);
-    return it == g_pf_states.end() ? nullptr : it->second.get();
-}
-
 #ifdef STRATA_AGX_PREFILL_CUDA
 
 bool ensure_stream(void*& st, int device, std::string& err, const char* label) {
@@ -116,7 +110,8 @@ bool probe_partial_p2p(PrefillLaneAState& st, int src_dev, int dst_dev) {
     return st.peer_ok;
 }
 
-bool ensure_scratch(void*& ptr, size_t& cap, size_t need, int device, std::string& err, const char* label) {
+bool ensure_scratch(void*& ptr, size_t& cap, size_t need, int device, void* sync_stream,
+                    std::string& err, const char* label) {
     if (ptr != nullptr && cap >= need) return true;
     int prev = 0;
     (void) cudaGetDevice(&prev);
@@ -130,7 +125,12 @@ bool ensure_scratch(void*& ptr, size_t& cap, size_t need, int device, std::strin
     void* next_ptr = nullptr;
     if (ok) {
         if (cudaMalloc(&next_ptr, need) == cudaSuccess) {
-            if (ptr != nullptr) (void) cudaFree(ptr);
+            if (ptr != nullptr) {
+                if (sync_stream != nullptr) {
+                    (void) cudaStreamSynchronize(static_cast<cudaStream_t>(sync_stream));
+                }
+                (void) cudaFree(ptr);
+            }
             ptr = next_ptr;
             cap = need;
         } else {
@@ -251,25 +251,41 @@ bool try_async_pp4_recv(const void* prefill_key, int device, void* compute_strea
 #ifdef STRATA_AGX_PREFILL_CUDA
     (void) hand_ev;
     (void) hand_pieces;
-    if (hand_in == nullptr || T < 512 || c0 != 0 || T != n) return false;
-    PrefillLaneAState* st = find_state(prefill_key);
-    if (st == nullptr || st->pending_rx_ev == nullptr ||
-        st->pending_rx_host != hand_in || st->pending_rx_rows != T) {
+    if (hand_in == nullptr) return false;
+    PrefillLaneAState::PendingRxEntry rx{};
+    PrefillLaneAState* st = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_pf_mu);
+        auto it = g_pf_states.find(prefill_key);
+        if (it == g_pf_states.end() || !it->second) return false;
+        st = it->second.get();
+        int match = -1;
+        for (int i = 0; i < kMaxAsyncRingWins; ++i) {
+            if (st->pending_rx[i].valid && st->pending_rx[i].ev != nullptr &&
+                st->pending_rx[i].host == hand_in) {
+                match = i;
+                break;
+            }
+        }
+        if (match < 0) return false;
+        rx = st->pending_rx[match];
+        // Consume immediately so stale entries never replay.
+        st->pending_rx[match] = {};
+    }
+
+    if (c0 != 0 || T != n || T != rx.rows) {
+        if (rx.fmt == 1 || rx.fmt == 2 || rx.p2p || rx.fmt == 3) {
+            err = "prefill: async PP4 hand-off shape mismatch (refusing raw FP32 fallback)";
+            ok_out = false;
+            return true;
+        }
         return false;
     }
 
-    const int rx_slot = (st->pending_rx_slot >= 0 && st->pending_rx_slot < kMaxAsyncRingWins)
-                            ? st->pending_rx_slot
-                            : 0;
-    const int fmt = st->pending_rx_fmt;
-    const bool was_p2p = st->pending_rx_p2p;
-    auto d2h_ev = static_cast<cudaEvent_t>(st->pending_rx_ev);
-    // Consume the pending handoff token immediately so stale entries never replay.
-    st->pending_rx_ev = nullptr;
-    st->pending_rx_host = nullptr;
-    st->pending_rx_rows = 0;
-    st->pending_rx_fmt = 0;
-    st->pending_rx_p2p = false;
+    const int rx_slot = (rx.slot >= 0 && rx.slot < kMaxAsyncRingWins) ? rx.slot : 0;
+    const int fmt = rx.fmt;
+    const bool was_p2p = rx.p2p;
+    auto d2h_ev = static_cast<cudaEvent_t>(rx.ev);
 
     auto cs = static_cast<cudaStream_t>(compute_stream);
     if (was_p2p || fmt == 3 || hand_in == dst_R) {
@@ -295,9 +311,14 @@ bool try_async_pp4_recv(const void* prefill_key, int device, void* compute_strea
     if (e == cudaSuccess) {
         const int64_t count = T * D;
         if (fmt == 2) {
+            if ((D % strata::kernels::cuda::kHandoffQ8BlockElems) != 0) {
+                err = "prefill: async PP4 Q8_0 hand-off requires D divisible by 32";
+                ok_out = false;
+                return true;
+            }
             const size_t q8_bytes = static_cast<size_t>(T) * strata::kernels::cuda::handoff_q8_row_bytes(D);
             if (!ensure_scratch(st->unpack_dev[rx_slot], st->unpack_dev_bytes[rx_slot], q8_bytes,
-                                device, err, "handoff_q8_unpack")) {
+                                device, st->h2d_stream, err, "handoff_q8_unpack")) {
                 ok_out = false;
                 return true;
             }
@@ -310,7 +331,7 @@ bool try_async_pp4_recv(const void* prefill_key, int device, void* compute_strea
         } else if (fmt == 1) {
             const size_t bf16_bytes = static_cast<size_t>(count) * sizeof(uint16_t);
             if (!ensure_scratch(st->unpack_dev[rx_slot], st->unpack_dev_bytes[rx_slot], bf16_bytes,
-                                device, err, "handoff_bf16_unpack")) {
+                                device, st->h2d_stream, err, "handoff_bf16_unpack")) {
                 ok_out = false;
                 return true;
             }
@@ -387,7 +408,7 @@ bool try_async_pp4_send(const void* prefill_key, const void* next_key,
         const size_t q8_bytes = static_cast<size_t>(T) * strata::kernels::cuda::handoff_q8_row_bytes(D);
         std::string sc_err;
         if (ensure_scratch(st->pack_dev[slot], st->pack_dev_bytes[slot], q8_bytes,
-                           src_device, sc_err, "handoff_q8_pack")) {
+                           src_device, st->d2h_stream, sc_err, "handoff_q8_pack")) {
             fmt = 2;
             xfer_bytes = q8_bytes;
         }
@@ -395,7 +416,7 @@ bool try_async_pp4_send(const void* prefill_key, const void* next_key,
         const size_t bf16_bytes = static_cast<size_t>(count) * sizeof(uint16_t);
         std::string sc_err;
         if (ensure_scratch(st->pack_dev[slot], st->pack_dev_bytes[slot], bf16_bytes,
-                           src_device, sc_err, "handoff_bf16_pack")) {
+                           src_device, st->d2h_stream, sc_err, "handoff_bf16_pack")) {
             fmt = 1;
             xfer_bytes = bf16_bytes;
         }
@@ -460,15 +481,34 @@ bool try_async_pp4_send(const void* prefill_key, const void* next_key,
     }
 
     // Leave out_ev null so caller does NOT alias our owned event into m.p2p_ev (avoids double-destroy).
+    // Publish keyed by host_slot under g_pf_mu so sending chunk k+1 never clobbers chunk k's pending token.
     out_ev = nullptr;
-    PrefillLaneAState* nst = get_or_create_state(next_key, dst_device);
-    nst->pending_rx_slot = slot;
-    nst->pending_rx_ev = st->d2h_done_ev[slot];
-    nst->pending_rx_host = host_slot;
-    nst->pending_rx_rows = T;
-    nst->pending_rx_fmt = fmt;
-    nst->pending_rx_p2p = (fmt == 3);
-    used_p2p = false;  // Keep upstream P2P branch skipped; recv consumes pending_rx_p2p via GPU event wait.
+    {
+        std::lock_guard<std::mutex> lk(g_pf_mu);
+        auto& nslot = g_pf_states[next_key];
+        if (!nslot) {
+            nslot = std::make_unique<PrefillLaneAState>();
+            nslot->device = dst_device;
+        }
+        PrefillLaneAState* nst = nslot.get();
+        int dst_idx = -1;
+        for (int i = 0; i < kMaxAsyncRingWins; ++i) {
+            if (nst->pending_rx[i].valid && nst->pending_rx[i].host == host_slot) {
+                dst_idx = i;
+                break;
+            }
+            if (!nst->pending_rx[i].valid && dst_idx < 0) {
+                dst_idx = i;
+            }
+        }
+        if (dst_idx < 0) {
+            err = "prefill: async PP4 pending hand-off queue full";
+            ok_out = false;
+            return true;
+        }
+        nst->pending_rx[dst_idx] = {true, slot, st->d2h_done_ev[slot], host_slot, T, fmt, (fmt == 3)};
+    }
+    used_p2p = false;  // Keep upstream P2P branch skipped; recv consumes pending_rx via GPU event wait.
     ok_out = true;
     return true;
 #else

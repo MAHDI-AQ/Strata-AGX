@@ -37,14 +37,18 @@ struct PrefillLaneAState {
     bool pack_in_flight[kMaxAsyncRingWins] = {};
 
     // Ring cursor & effective window count.
+    struct PendingRxEntry {
+        bool valid = false;
+        int slot = -1;
+        void* ev = nullptr;             // Producer's d2h_done_ev handed to consumer
+        const float* host = nullptr;
+        int64_t rows = 0;
+        int fmt = 0;                    // 0=FP32, 1=BF16, 2=Q8_0, 3=P2P-direct
+        bool p2p = false;
+    };
     int ring_wins = 2;
     int tx_slot = 0;
-    int pending_rx_slot = -1;
-    void* pending_rx_ev = nullptr;      // Producer's d2h_done_ev handed to consumer
-    const float* pending_rx_host = nullptr;
-    int64_t pending_rx_rows = 0;
-    int pending_rx_fmt = 0;             // 0=FP32, 1=BF16, 2=Q8_0, 3=P2P-direct
-    bool pending_rx_p2p = false;
+    PendingRxEntry pending_rx[kMaxAsyncRingWins] = {};
 
     // Cached partial-P2P capability probe to direct successor stage.
     int peer_dev = -1;
