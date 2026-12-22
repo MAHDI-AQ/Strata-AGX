@@ -35,8 +35,11 @@ from benchmarks.eval_harness.dataset_loader import (
     resolve_pinned_dataset_dir,
 )
 from benchmarks.eval_harness.harbor_runner import (
+    STATIC_TMUX_ENV_VAR,
+    audit_trajectories_for_wan_cheating,
     build_harbor_docker_command,
     build_harbor_host_command,
+    default_airgap_for_dataset,
     parse_harbor_job_results_with_telemetry,
 )
 from benchmarks.eval_harness.inspect_tasks import (
@@ -68,6 +71,8 @@ def build_frontier_2026_plan(
     skip_gated: bool = True,
     min_lcb_date: str = "2025-05-01",
     limit: int | None = None,
+    airgap_agent_container: bool | None = None,
+    static_tmux_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build hardened official Inspect AI & Harbor commands for the 2026 frontier suite."""
     clean_url = validate_gateway_base_url(base_url)
@@ -93,6 +98,11 @@ def build_frontier_2026_plan(
         if runner == "harbor":
             n_tasks = int(limit) if limit is not None else int(spec["n_tasks"])
             jobs_dir = work_dir / f"harbor_{name}"
+            eff_airgap = (
+                bool(spec.get("airgap_agent_container", default_airgap_for_dataset(ds_key, suite_name=name)))
+                if airgap_agent_container is None
+                else bool(airgap_agent_container)
+            )
             if harbor_execution_mode == "host":
                 cmd = build_harbor_host_command(
                     dataset_or_path=ds_key,
@@ -104,6 +114,8 @@ def build_frontier_2026_plan(
                     attempt_timeout_s=int(spec["attempt_timeout_s"]),
                     max_tokens=int(spec["max_tokens"]),
                     n_tasks=n_tasks,
+                    airgap_agent_container=eff_airgap,
+                    static_tmux_path=static_tmux_path,
                 )
             else:
                 cmd = build_harbor_docker_command(
@@ -117,6 +129,8 @@ def build_frontier_2026_plan(
                     max_tokens=int(spec["max_tokens"]),
                     n_tasks=n_tasks,
                     ca_cert_path=ca_cert_path,
+                    airgap_agent_container=eff_airgap,
+                    static_tmux_path=static_tmux_path,
                 )
             commands.append(
                 {
@@ -125,6 +139,7 @@ def build_frontier_2026_plan(
                     "dataset": ds_key,
                     "max_tokens": int(spec["max_tokens"]),
                     "n_tasks": n_tasks,
+                    "airgap_agent_container": eff_airgap,
                     "log_dir": str(jobs_dir),
                     "cmd": cmd,
                 }
@@ -277,10 +292,14 @@ def collect_and_report(
     trackio_run_name: str | None = None,
     trackio_dir: Path | str | None = None,
     model: str = "default",
+    audit_wan: bool = False,
 ) -> dict[str, Any]:
-    """Collect telemetry and optionally run `inspect-scout` audit + `trackio` SQLite logging."""
+    """Collect telemetry and optionally run `inspect-scout` audit, WAN anti-cheat audit, + `trackio` SQLite logging."""
     telemetry = collect_frontier_telemetry(work_dir)
     out: dict[str, Any] = {"telemetry": telemetry}
+
+    if audit_wan:
+        out["wan_audit"] = audit_trajectories_for_wan_cheating(work_dir)
 
     if run_scout:
         out["scout_audit"] = audit_log_dir(work_dir, model=model if model != "default" else None)
@@ -319,12 +338,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_plan.add_argument("--ca-cert", type=Path, default=None)
     p_plan.add_argument("--verify-cache", action="store_true")
     p_plan.add_argument("--limit", type=int, default=None)
+    p_plan.add_argument(
+        "--airgap-agent-container",
+        dest="airgap_agent_container",
+        action="store_true",
+        default=None,
+        help="Force `services.main.network_mode: none` air-gap on Harbor task containers.",
+    )
+    p_plan.add_argument(
+        "--no-airgap-agent-container",
+        dest="airgap_agent_container",
+        action="store_false",
+        help="Disable Harbor task container air-gap (default: enabled for SWE-bench, disabled for TB2).",
+    )
+    p_plan.add_argument(
+        "--static-tmux-path",
+        default=None,
+        help=f"Optional host static tmux binary path bind-mounted read-only to /usr/local/bin/tmux (env: {STATIC_TMUX_ENV_VAR}).",
+    )
     p_plan.add_argument("--output", type=Path, default=None)
 
     p_col = sub.add_parser("collect", help="Aggregate per-case token telemetry (+ optional scout/trackio)")
     p_col.add_argument("--work-dir", type=Path, required=True)
     p_col.add_argument("--model", default="default")
     p_col.add_argument("--scout", action="store_true")
+    p_col.add_argument("--audit-wan", action="store_true")
     p_col.add_argument("--trackio", action="store_true")
     p_col.add_argument("--trackio-project", default="strata-frontier-eval")
     p_col.add_argument("--trackio-name", default=None)
@@ -344,6 +382,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ca_cert_path=args.ca_cert,
             verify_cache=args.verify_cache,
             limit=args.limit,
+            airgap_agent_container=args.airgap_agent_container,
+            static_tmux_path=args.static_tmux_path,
         )
     else:
         payload = collect_and_report(
@@ -354,6 +394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             trackio_run_name=args.trackio_name,
             trackio_dir=args.trackio_dir,
             model=args.model,
+            audit_wan=args.audit_wan,
         )
 
     text = json.dumps(payload, indent=2) + "\n"

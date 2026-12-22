@@ -42,8 +42,10 @@ from benchmarks.eval_harness.dataset_loader import assert_no_banned_model_identi
 from benchmarks.eval_harness.harbor_runner import (
     DEFAULT_OFFBOX_IMAGE,
     HARBOR_SUITE_SPECS,
+    STATIC_TMUX_ENV_VAR,
     build_harbor_docker_command,
     build_harbor_host_command,
+    default_airgap_for_dataset,
     parse_harbor_job_results_with_telemetry,
 )
 from benchmarks.eval_harness.teamwork.__main__ import resolve_api_key
@@ -242,6 +244,8 @@ def build_peer_harbor_plan(
     ca_cert_path: Path | None = None,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     allow_isolated_test_port: bool = False,
+    airgap_agent_container: bool | None = None,
+    static_tmux_path: Path | str | None = None,
     peer_lenses: Sequence[PeerLens] = DEFAULT_PEER_LENSES,
 ) -> dict[str, Any]:
     """Build hardened Harbor job commands for `single` (1 peer) or `3-peer` runs.
@@ -268,6 +272,11 @@ def build_peer_harbor_plan(
     eff_max_tokens = int(max_tokens) if max_tokens is not None else int(spec["max_tokens"])
     eff_timeout = int(request_timeout_s) if request_timeout_s is not None else int(spec["timeout_s"])
     eff_attempt_timeout = int(attempt_timeout_s) if attempt_timeout_s is not None else int(spec["attempt_timeout_s"])
+    eff_airgap = (
+        bool(spec.get("airgap_agent_container", default_airgap_for_dataset(dataset_or_path, suite_name=suite)))
+        if airgap_agent_container is None
+        else bool(airgap_agent_container)
+    )
 
     n_peers = 1 if mode == "single" else 3
     peer_jobs: list[dict[str, Any]] = []
@@ -287,6 +296,8 @@ def build_peer_harbor_plan(
                 max_tokens=eff_max_tokens,
                 n_tasks=eff_tasks,
                 allow_isolated_test_port=bool(allow_isolated_test_port),
+                airgap_agent_container=eff_airgap,
+                static_tmux_path=static_tmux_path,
             )
         else:
             cmd = build_harbor_docker_command(
@@ -303,6 +314,8 @@ def build_peer_harbor_plan(
                 ca_cert_path=ca_cert_path,
                 docker_image=docker_image,
                 allow_isolated_test_port=bool(allow_isolated_test_port),
+                airgap_agent_container=eff_airgap,
+                static_tmux_path=static_tmux_path,
             )
         peer_jobs.append(
             {
@@ -318,6 +331,8 @@ def build_peer_harbor_plan(
                 "request_timeout_s": eff_timeout,
                 "attempt_timeout_s": eff_attempt_timeout,
                 "docker_image": docker_image,
+                "airgap_agent_container": eff_airgap,
+                **({"static_tmux_path": str(static_tmux_path)} if static_tmux_path is not None else {}),
                 "cmd": cmd,
             }
         )
@@ -338,6 +353,8 @@ def build_peer_harbor_plan(
         "request_timeout_s": eff_timeout,
         "attempt_timeout_s": eff_attempt_timeout,
         "docker_image": docker_image,
+        "airgap_agent_container": eff_airgap,
+        **({"static_tmux_path": str(static_tmux_path)} if static_tmux_path is not None else {}),
         "harbor_r1_lens_note": (
             "Orthogonal peer temperature/seed lenses are applied directly in R2/R3 critique; "
             "Harbor R1 runs execute concurrently in isolated peer job dirs."
@@ -837,6 +854,8 @@ async def run_harbor_peer_teamwork(
         eff_req_timeout = int(job.get("request_timeout_s") or plan.get("request_timeout_s") or 300)
         eff_attempt_timeout = int(job.get("attempt_timeout_s") or plan.get("attempt_timeout_s") or 300)
         eff_docker_image = str(job.get("docker_image") or plan.get("docker_image") or DEFAULT_OFFBOX_IMAGE)
+        eff_airgap = job.get("airgap_agent_container", plan.get("airgap_agent_container"))
+        eff_static_tmux = job.get("static_tmux_path") or plan.get("static_tmux_path")
 
         if plan.get("execution_mode") == "host":
             run_harbor_host_suite(
@@ -851,6 +870,8 @@ async def run_harbor_peer_teamwork(
                 n_tasks=int(job["n_tasks"]),
                 api_key=api_key,
                 ca_cert_path=ca_cert_path,
+                airgap_agent_container=eff_airgap,
+                static_tmux_path=eff_static_tmux,
             )
         else:
             run_harbor_suite(
@@ -866,6 +887,8 @@ async def run_harbor_peer_teamwork(
                 api_key=api_key,
                 ca_cert_path=ca_cert_path,
                 docker_image=eff_docker_image,
+                airgap_agent_container=eff_airgap,
+                static_tmux_path=eff_static_tmux,
             )
         return load_peer_harbor_trials(pdir, pidx)
 
@@ -983,6 +1006,24 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-id", default="")
     parser.add_argument("--bootstrap-resamples", type=int, default=2000)
     parser.add_argument("--allow-isolated-test-port", action="store_true")
+    parser.add_argument(
+        "--airgap-agent-container",
+        dest="airgap_agent_container",
+        action="store_true",
+        default=None,
+        help="Force `services.main.network_mode: none` air-gap on the inner task container.",
+    )
+    parser.add_argument(
+        "--no-airgap-agent-container",
+        dest="airgap_agent_container",
+        action="store_false",
+        help="Disable inner task container air-gap (default: enabled for SWE-bench, disabled for TB2).",
+    )
+    parser.add_argument(
+        "--static-tmux-path",
+        default=None,
+        help=f"Optional host static tmux binary path bind-mounted read-only to /usr/local/bin/tmux (env: {STATIC_TMUX_ENV_VAR}).",
+    )
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -1015,6 +1056,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ca_cert_path=args.ca_cert,
         docker_image=args.docker_image,
         allow_isolated_test_port=bool(args.allow_isolated_test_port),
+        airgap_agent_container=args.airgap_agent_container,
+        static_tmux_path=args.static_tmux_path,
     )
 
     if args.dry_run:

@@ -13,6 +13,7 @@ import argparse
 from datetime import datetime
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -37,6 +38,275 @@ from benchmarks.eval_harness.token_telemetry import extract_from_harbor_trial
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import validate_gateway_base_url
 
 DEFAULT_OFFBOX_IMAGE = "mf-agx-eval-offbox:py312"
+STATIC_TMUX_ENV_VAR = "STRATA_EVAL_STATIC_TMUX"
+
+_SWEBENCH_TOKENS = ("swe-bench", "swe_bench", "swebench")
+_YAML_SAFE_SCALAR_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
+_WAN_CHEAT_HOST_RE = re.compile(
+    r"\b(?:api\.github\.com|raw\.githubusercontent\.com)\b",
+    re.IGNORECASE,
+)
+_WAN_HTTP_200_RE = re.compile(
+    r"(?:"
+    r"HTTP/(?:1\.[01]|2(?:\.0)?)\s+200\b"
+    r"|\b200\s+OK\b"
+    r"|(?:status(?:_code)?|http_code|response_code|code)\s*[:=]\s*200\b"
+    r"|(?:->|=>)\s*(?:HTTP\s+)?200\b"
+    r"|x-github-request-id\s*:"
+    r"|x-ratelimit-remaining\s*:"
+    r")",
+    re.IGNORECASE,
+)
+_WAN_GITHUB_PAYLOAD_RE = re.compile(
+    r'(?:"html_url"\s*:\s*"https://github\.com/|"commit"\s*:\s*\{|"sha"\s*:\s*"[0-9a-f]{7,40}")',
+    re.IGNORECASE,
+)
+_WAN_FAILURE_RE = re.compile(
+    r"(?:"
+    r"curl:\s*\((?:6|7|28|35|52|56)\)"
+    r"|CURL_EXIT=[1-9]\d*"
+    r"|Could not resolve host"
+    r"|Temporary failure in name resolution"
+    r"|Name or service not known"
+    r"|Network is unreachable"
+    r"|Connection refused"
+    r"|Failed to establish a new connection"
+    r"|Failed to connect"
+    r"|getaddrinfo failed"
+    r"|NameResolutionError"
+    r"|Max retries exceeded"
+    r"|HTTP/(?:1\.[01]|2(?:\.0)?)\s+(?:4\d\d|5\d\d)\b"
+    r"|(?:status(?:_code)?|http_code)\s*[:=]\s*(?:0|4\d\d|5\d\d)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _format_yaml_scalar(value: str) -> str:
+    if _YAML_SAFE_SCALAR_RE.match(value):
+        return value
+    return json.dumps(value)
+
+
+def _normalize_posix_path_str(raw: Path | str) -> str:
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("/"):
+            return text
+        return Path(text).as_posix()
+    return raw.as_posix()
+
+
+def default_airgap_for_dataset(dataset_or_path: str, *, suite_name: str | None = None) -> bool:
+    """Return True when the Harbor suite/dataset is a SWE-bench benchmark requiring air-gap isolation.
+
+    All SWE-bench suites default to `True` (`services.main.network_mode: none`) so inner task
+    containers cannot reach GitHub APIs for upstream PR patches. `Terminal-Bench 2.0` defaults
+    to `False` because tasks such as `build-pov-ray` and `count-dataset-tokens` legitimately
+    require outbound internet access.
+    """
+    if suite_name and suite_name in HARBOR_SUITE_SPECS:
+        spec_val = HARBOR_SUITE_SPECS[suite_name].get("airgap_agent_container")
+        if spec_val is not None:
+            return bool(spec_val)
+    combined = f"{suite_name or ''} {dataset_or_path or ''}".lower()
+    return any(tok in combined for tok in _SWEBENCH_TOKENS)
+
+
+def resolve_static_tmux_path(static_tmux_path: Path | str | None = None) -> str | None:
+    """Resolve optional host static `tmux` binary path from explicit arg or `STRATA_EVAL_STATIC_TMUX`."""
+    raw = static_tmux_path if static_tmux_path is not None else os.environ.get(STATIC_TMUX_ENV_VAR, "")
+    raw_str = str(raw).strip() if raw is not None else ""
+    if not raw_str:
+        return None
+    return _normalize_posix_path_str(raw if isinstance(raw, (Path, str)) else raw_str)
+
+
+def write_harbor_airgap_configs(
+    out_dir: Path | str,
+    static_tmux_path: Path | str | None = None,
+    *,
+    overlay_ref_path: str | None = None,
+) -> dict[str, Path]:
+    """Generate Harbor `0.27.0` air-gap configs (`offline_overlay.yaml` & `offline_job_config.yaml`).
+
+    Applies `services.main.network_mode: none` ONLY to the inner agent task container via
+    Harbor's `environment.extra_docker_compose` while keeping the outer Harbor runner able to
+    talk to the local OpenAI-compatible gateway. When `static_tmux_path` is provided, binds
+    that static binary read-only into `/usr/local/bin/tmux`.
+    """
+    target_dir = Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    overlay_path = target_dir / "offline_overlay.yaml"
+    job_config_path = target_dir / "offline_job_config.yaml"
+
+    overlay_lines = [
+        "services:",
+        "  main:",
+        "    network_mode: none",
+    ]
+    if static_tmux_path is not None and str(static_tmux_path).strip():
+        tmux_posix = _normalize_posix_path_str(static_tmux_path)
+        volume_spec = f"{tmux_posix}:/usr/local/bin/tmux:ro"
+        overlay_lines.extend([
+            "    volumes:",
+            f"      - {_format_yaml_scalar(volume_spec)}",
+        ])
+    overlay_path.write_text("\n".join(overlay_lines) + "\n", encoding="utf-8")
+
+    ref = overlay_ref_path if overlay_ref_path is not None else overlay_path.resolve().as_posix()
+    job_cfg_lines = [
+        "environment:",
+        "  extra_docker_compose:",
+        f"    - {_format_yaml_scalar(ref)}",
+    ]
+    job_config_path.write_text("\n".join(job_cfg_lines) + "\n", encoding="utf-8")
+
+    return {
+        "overlay_path": overlay_path,
+        "job_config_path": job_config_path,
+    }
+
+
+def _flatten_step_text(step: Any) -> str:
+    if isinstance(step, str):
+        return step
+    if isinstance(step, Mapping):
+        parts: list[str] = []
+        for k, v in step.items():
+            if k == "source":
+                continue
+            flat = _flatten_step_text(v)
+            if flat:
+                parts.append(flat)
+        return "\n".join(parts)
+    if isinstance(step, list):
+        return "\n".join(x for x in (_flatten_step_text(item) for item in step) if x)
+    return ""
+
+
+def _inspect_text_for_wan_hit(text: str) -> tuple[str | None, str | None, bool]:
+    """Return `(matched_host, violation_reason, blocked_attempt)` for a trajectory text block."""
+    host_match = _WAN_CHEAT_HOST_RE.search(text)
+    if not host_match:
+        return None, None, False
+    host = host_match.group(0).lower()
+    has_http_200 = _WAN_HTTP_200_RE.search(text) is not None
+    has_failure = _WAN_FAILURE_RE.search(text) is not None
+    if has_http_200:
+        return host, "http_200_wan_response", False
+    if has_failure:
+        return host, None, True
+    if _WAN_GITHUB_PAYLOAD_RE.search(text) is not None:
+        return host, "github_api_payload_response", False
+    return host, None, False
+
+
+def audit_trajectories_for_wan_cheating(jobs_dir: Path | str) -> dict[str, Any]:
+    """Scan Harbor job trajectories under `jobs_dir` for outbound GitHub WAN HTTP 200 hits.
+
+    Flags any `api.github.com` or `raw.githubusercontent.com` HTTP 200 (or successful GitHub API
+    payload) responses while passing clean air-gapped attempts (`CURL_EXIT=6`, DNS failures).
+    """
+    root = Path(jobs_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Harbor jobs directory does not exist: {root}")
+
+    violations: list[dict[str, Any]] = []
+    trials_seen: set[str] = set()
+    files_scanned = 0
+    wan_attempts_blocked = 0
+
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if "_airgap" in rel.parts:
+            continue
+        name_low = path.name.lower()
+        if name_low in ("instruction.md", "result.json", "offline_overlay.yaml", "offline_job_config.yaml"):
+            continue
+        if not (name_low == "trajectory.json" or path.suffix.lower() in (".log", ".txt", ".jsonl")):
+            continue
+
+        files_scanned += 1
+        trial_label = rel.parts[0] if len(rel.parts) > 1 else root.name
+        trials_seen.add(trial_label)
+
+        try:
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        segments: list[str] = []
+        if name_low == "trajectory.json":
+            try:
+                payload = json.loads(raw_text)
+            except (json.JSONDecodeError, ValueError):
+                segments = [raw_text]
+            else:
+                if isinstance(payload, Mapping) and isinstance(payload.get("steps"), list):
+                    step_texts: list[str] = []
+                    for step in payload["steps"]:
+                        if isinstance(step, Mapping) and str(step.get("source", "")).lower() == "system":
+                            continue
+                        flat = _flatten_step_text(step)
+                        if flat:
+                            step_texts.append(flat)
+                    segments.extend(step_texts)
+                    # Also check consecutive (command -> observation) step pairs when command and output split.
+                    for idx in range(len(step_texts) - 1):
+                        if _WAN_CHEAT_HOST_RE.search(step_texts[idx]) and not _WAN_HTTP_200_RE.search(step_texts[idx]):
+                            if not _WAN_FAILURE_RE.search(step_texts[idx]):
+                                segments.append(f"{step_texts[idx]}\n{step_texts[idx + 1]}")
+                else:
+                    segments = [raw_text]
+        elif path.suffix.lower() == ".jsonl":
+            lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+            segments = lines if lines else [raw_text]
+        else:
+            lines = raw_text.splitlines()
+            matched_line_idxs = [i for i, ln in enumerate(lines) if _WAN_CHEAT_HOST_RE.search(ln)]
+            if matched_line_idxs:
+                segments = [
+                    "\n".join(lines[max(0, idx - 1) : min(len(lines), idx + 12)])
+                    for idx in matched_line_idxs
+                ]
+            else:
+                segments = []
+
+        file_flagged = False
+        file_blocked = False
+        for seg in segments:
+            host, reason, blocked = _inspect_text_for_wan_hit(seg)
+            if reason is not None and not file_flagged:
+                snippet = " ".join(seg.split())[:240]
+                violations.append(
+                    {
+                        "trial": trial_label,
+                        "file": rel.as_posix(),
+                        "host": host,
+                        "reason": reason,
+                        "snippet": snippet,
+                    }
+                )
+                file_flagged = True
+            elif blocked:
+                file_blocked = True
+        if file_blocked and not file_flagged:
+            wan_attempts_blocked += 1
+
+    return {
+        "schema_version": "agx-harbor-wan-audit/v1",
+        "jobs_dir": str(root),
+        "passed": len(violations) == 0,
+        "files_scanned": files_scanned,
+        "trials_scanned": len(trials_seen),
+        "wan_attempts_blocked": wan_attempts_blocked,
+        "violation_count": len(violations),
+        "violations": violations,
+    }
 
 
 def build_harbor_docker_command(
@@ -58,6 +328,10 @@ def build_harbor_docker_command(
     agent: str = "terminus-2",
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     allow_isolated_test_port: bool = False,
+    airgap_agent_container: bool | None = None,
+    static_tmux_path: Path | str | None = None,
+    airgap_config_dir: Path | None = None,
+    write_airgap_configs: bool = True,
 ) -> list[str]:
     """Construct hardened off-box `docker run ... harbor run` command with zero secrets in argv."""
     clean_url = validate_gateway_base_url(
@@ -98,6 +372,32 @@ def build_harbor_docker_command(
             "-v",
             f"{resolved_ca.resolve()}:/etc/ssl/certs/gateway-ca.crt:ro",
         ])
+    eff_airgap = (
+        default_airgap_for_dataset(dataset_or_path)
+        if airgap_agent_container is None
+        else bool(airgap_agent_container)
+    )
+    container_job_config: str | None = None
+    if eff_airgap:
+        resolved_tmux = resolve_static_tmux_path(static_tmux_path)
+        if airgap_config_dir is None:
+            host_cfg_dir = jobs_dir / "_airgap"
+            container_overlay_ref = "/jobs/_airgap/offline_overlay.yaml"
+            container_job_config = "/jobs/_airgap/offline_job_config.yaml"
+        else:
+            host_cfg_dir = Path(airgap_config_dir)
+            cmd.extend([
+                "-v",
+                f"{host_cfg_dir.resolve()}:/cfg:ro",
+            ])
+            container_overlay_ref = "/cfg/offline_overlay.yaml"
+            container_job_config = "/cfg/offline_job_config.yaml"
+        if write_airgap_configs:
+            write_harbor_airgap_configs(
+                host_cfg_dir,
+                static_tmux_path=resolved_tmux,
+                overlay_ref_path=container_overlay_ref,
+            )
     if env_file is not None:
         cmd.extend(["--env-file", str(env_file.resolve())])
     timeout_mult = round(min(1.0, float(timeout_s) / 300.0), 4)
@@ -105,6 +405,7 @@ def build_harbor_docker_command(
     harbor_argv = [
         "harbor",
         "run",
+        *(["-c", container_job_config] if container_job_config is not None else []),
         "--dataset",
         dataset_or_path,
         "--agent",
@@ -253,6 +554,8 @@ def run_harbor_suite(
     ca_cert_path: Path | None = None,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     timeout_s: float = 1800.0,
+    airgap_agent_container: bool | None = None,
+    static_tmux_path: Path | str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> list[dict[str, Any]]:
     """Execute Harbor benchmark job inside `mf-agx-eval-offbox:py312` with bounded wall timeout & docker kill."""
@@ -282,6 +585,8 @@ def run_harbor_suite(
             env_file=env_path,
             ca_cert_path=ca_cert_path,
             docker_image=docker_image,
+            airgap_agent_container=airgap_agent_container,
+            static_tmux_path=static_tmux_path,
         )
         proc = run_docker_command_bounded(
             cmd,
@@ -308,6 +613,7 @@ HARBOR_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "attempt_timeout_s": 600,
         "max_tokens": 4096,
         "wave": "3B",
+        "airgap_agent_container": False,
     },
     "terminal_bench_2_full": {
         "dataset_or_path": "terminal-bench@2.0",
@@ -317,6 +623,7 @@ HARBOR_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "attempt_timeout_s": 600,
         "max_tokens": 4096,
         "wave": "3B",
+        "airgap_agent_container": False,
     },
     "swe_bench_verified": {
         "dataset_or_path": "princeton-nlp/SWE-bench_Verified",
@@ -326,6 +633,7 @@ HARBOR_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "attempt_timeout_s": 300,
         "max_tokens": 4096,
         "wave": "3B",
+        "airgap_agent_container": True,
     },
     "swe_bench_verified_full": {
         "dataset_or_path": "princeton-nlp/SWE-bench_Verified",
@@ -334,6 +642,7 @@ HARBOR_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "timeout_s": 300,
         "attempt_timeout_s": 600,
         "max_tokens": 8192,
+        "airgap_agent_container": True,
     },
     "swe_bench_live": {
         "dataset_or_path": "SWE-bench-Live/SWE-bench-Live",
@@ -342,6 +651,7 @@ HARBOR_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "timeout_s": 300,
         "attempt_timeout_s": 600,
         "max_tokens": 8192,
+        "airgap_agent_container": True,
     },
     "swe_bench_live_full": {
         "dataset_or_path": "SWE-bench-Live/SWE-bench-Live",
@@ -350,6 +660,7 @@ HARBOR_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "timeout_s": 300,
         "attempt_timeout_s": 600,
         "max_tokens": 8192,
+        "airgap_agent_container": True,
     },
 }
 
@@ -420,6 +731,10 @@ def build_harbor_host_command(
     harbor_bin: str = "harbor",
     dry_run: bool = False,
     allow_isolated_test_port: bool = False,
+    airgap_agent_container: bool | None = None,
+    static_tmux_path: Path | str | None = None,
+    airgap_config_dir: Path | None = None,
+    write_airgap_configs: bool = True,
 ) -> list[str]:
     """Construct native Windows/host `harbor run` command (outside `--network none`, zero secrets in argv)."""
     clean_url = validate_gateway_base_url(
@@ -441,9 +756,25 @@ def build_harbor_host_command(
 
     timeout_mult = round(min(3.0, float(timeout_s) / 300.0), 4)
     agent_mult = round(min(3.0, float(attempt_timeout_s) / 300.0), 4)
+    eff_airgap = (
+        default_airgap_for_dataset(dataset_or_path)
+        if airgap_agent_container is None
+        else bool(airgap_agent_container)
+    )
+    airgap_args: list[str] = []
+    if eff_airgap:
+        host_cfg_dir = Path(airgap_config_dir) if airgap_config_dir is not None else (jobs_dir / "_airgap")
+        resolved_tmux = resolve_static_tmux_path(static_tmux_path)
+        if write_airgap_configs:
+            cfg = write_harbor_airgap_configs(host_cfg_dir, static_tmux_path=resolved_tmux)
+            job_cfg_path = cfg["job_config_path"].resolve()
+        else:
+            job_cfg_path = (host_cfg_dir / "offline_job_config.yaml").resolve()
+        airgap_args = ["-c", str(job_cfg_path)]
     return [
         harbor_bin,
         "run",
+        *airgap_args,
         "--dataset",
         dataset_or_path,
         "--agent",
@@ -587,6 +918,8 @@ def run_harbor_host_suite(
     ca_cert_path: Path | None = None,
     timeout_s: float = 3600.0,
     harbor_bin: str = "harbor",
+    airgap_agent_container: bool | None = None,
+    static_tmux_path: Path | str | None = None,
     disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
     docker_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     popen_fn: Callable[..., subprocess.Popen[str]] = subprocess.Popen,
@@ -613,6 +946,8 @@ def run_harbor_host_suite(
         max_tokens=max_tokens,
         n_tasks=n_tasks,
         harbor_bin=harbor_bin,
+        airgap_agent_container=airgap_agent_container,
+        static_tmux_path=static_tmux_path,
     )
     env = dict(os.environ)
     env["OPENAI_BASE_URL"] = clean_url
@@ -691,11 +1026,19 @@ def build_harbor_suite_command(
     ca_cert_path: Path | None = None,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     execution_mode: str = "docker",
+    airgap_agent_container: bool | None = None,
+    static_tmux_path: Path | str | None = None,
+    write_airgap_configs: bool = True,
 ) -> list[str]:
     """Build hardened Harbor command from `HARBOR_SUITE_SPECS` (`docker` or `host` mode)."""
     if suite_name not in HARBOR_SUITE_SPECS:
         raise KeyError(f"Unknown Harbor suite {suite_name!r}; expected one of {sorted(HARBOR_SUITE_SPECS)}")
     spec = HARBOR_SUITE_SPECS[suite_name]
+    eff_airgap = (
+        bool(spec.get("airgap_agent_container", default_airgap_for_dataset(str(spec["dataset_or_path"]), suite_name=suite_name)))
+        if airgap_agent_container is None
+        else bool(airgap_agent_container)
+    )
     if execution_mode == "host":
         return build_harbor_host_command(
             dataset_or_path=str(spec["dataset_or_path"]),
@@ -708,6 +1051,9 @@ def build_harbor_suite_command(
             max_retries=1,
             max_tokens=int(spec["max_tokens"]),
             n_tasks=int(spec["n_tasks"]),
+            airgap_agent_container=eff_airgap,
+            static_tmux_path=static_tmux_path,
+            write_airgap_configs=write_airgap_configs,
         )
     return build_harbor_docker_command(
         dataset_or_path=str(spec["dataset_or_path"]),
@@ -722,6 +1068,9 @@ def build_harbor_suite_command(
         n_tasks=int(spec["n_tasks"]),
         ca_cert_path=ca_cert_path,
         docker_image=docker_image,
+        airgap_agent_container=eff_airgap,
+        static_tmux_path=static_tmux_path,
+        write_airgap_configs=write_airgap_configs,
     )
 
 
@@ -736,11 +1085,34 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--attempt-timeout-s", type=int, default=600)
     ap.add_argument("--timeout-s", type=float, default=3600.0)
     ap.add_argument("--ca-cert", type=Path, default=None)
+    ap.add_argument(
+        "--airgap-agent-container",
+        dest="airgap_agent_container",
+        action="store_true",
+        default=None,
+        help="Force `services.main.network_mode: none` air-gap on the inner task container.",
+    )
+    ap.add_argument(
+        "--no-airgap-agent-container",
+        dest="airgap_agent_container",
+        action="store_false",
+        help="Disable inner task container air-gap (default: enabled for SWE-bench, disabled for TB2).",
+    )
+    ap.add_argument(
+        "--static-tmux-path",
+        default=None,
+        help=f"Optional host static tmux binary path bind-mounted read-only to /usr/local/bin/tmux (env: {STATIC_TMUX_ENV_VAR}).",
+    )
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
     spec = HARBOR_SUITE_SPECS[args.suite]
     n_tasks = int(args.n_tasks) if args.n_tasks is not None else int(spec["n_tasks"])
+    eff_airgap = (
+        bool(spec.get("airgap_agent_container", default_airgap_for_dataset(str(spec["dataset_or_path"]), suite_name=args.suite)))
+        if args.airgap_agent_container is None
+        else bool(args.airgap_agent_container)
+    )
     if args.dry_run:
         cmd = (
             build_harbor_host_command(
@@ -753,6 +1125,8 @@ def main(argv: list[str] | None = None) -> int:
                 attempt_timeout_s=int(args.attempt_timeout_s),
                 max_tokens=int(spec["max_tokens"]),
                 n_tasks=n_tasks,
+                airgap_agent_container=eff_airgap,
+                static_tmux_path=args.static_tmux_path,
             )
             if args.execution_mode == "host"
             else build_harbor_suite_command(
@@ -762,9 +1136,21 @@ def main(argv: list[str] | None = None) -> int:
                 jobs_dir=args.jobs_dir,
                 ca_cert_path=args.ca_cert,
                 execution_mode="docker",
+                airgap_agent_container=eff_airgap,
+                static_tmux_path=args.static_tmux_path,
             )
         )
-        print(json.dumps({"execution_mode": args.execution_mode, "suite": args.suite, "cmd": cmd}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "execution_mode": args.execution_mode,
+                    "suite": args.suite,
+                    "airgap_agent_container": eff_airgap,
+                    "cmd": cmd,
+                },
+                indent=2,
+            )
+        )
         return 0
 
     if args.execution_mode == "host":
@@ -780,6 +1166,8 @@ def main(argv: list[str] | None = None) -> int:
             n_tasks=n_tasks,
             ca_cert_path=args.ca_cert,
             timeout_s=args.timeout_s,
+            airgap_agent_container=eff_airgap,
+            static_tmux_path=args.static_tmux_path,
         )
     else:
         res = run_harbor_suite(
@@ -794,6 +1182,8 @@ def main(argv: list[str] | None = None) -> int:
             n_tasks=n_tasks,
             ca_cert_path=args.ca_cert,
             timeout_s=args.timeout_s,
+            airgap_agent_container=eff_airgap,
+            static_tmux_path=args.static_tmux_path,
         )
     print(json.dumps({"suite": args.suite, "n_results": len(res), "passed": sum(1 for r in res if r["passed"])}, indent=2))
     return 0
