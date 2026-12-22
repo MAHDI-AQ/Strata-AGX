@@ -188,7 +188,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_vec128_agx_kernel
 #pragma unroll 1
         for (int c = 0; c < HC; ++c) {
             const int64_t row = t * HC + c;
-            const int64_t xo = (t * HC + c) * ldx;
+            const int64_t xo = t * ldx + static_cast<int64_t>(c) * N;
             const float sc = s_sc[c];
             float4* r4 = reinterpret_cast<float4*>(R + row * N);
             const float4* w4 = reinterpret_cast<const float4*>(w_norm + static_cast<int64_t>(c) * N);

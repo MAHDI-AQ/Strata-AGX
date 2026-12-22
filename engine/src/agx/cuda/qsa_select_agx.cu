@@ -7548,7 +7548,7 @@ bool qsa_select_try_block_scores(const float* pooled, const float* dead, const f
                                  int64_t nq, int64_t max_blocks, const kernels::QsaShapes& s, float* scores,
                                  void* stream, int64_t active_blocks) {
     if (!kernels::agx_any_select_score_flag_on()) return false;
-    const bool fp8 = decode_env::qsa_idx_fp8();
+    const bool fp8 = decode_env::qsa_idx_fp8() && qsa_idx_fp8_is_pooled(pooled);
     const bool fp16 = !fp8 && decode_env::qsa_idx_fp16();
     if (!fp8 && !fp16) return false;
     kernels::qsa_block_scores_agx(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream,
@@ -7573,7 +7573,7 @@ bool qsa_select_try_block_topk(const float* scores, const int32_t* steps, int64_
 bool qsa_select_try_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks,
                                   void* scratch, uint64_t scratch_bytes, void* stream) {
     if (!decode_env::qsa_tp_score1_i8()) return false;
-    const bool fp8 = decode_env::qsa_idx_fp8();
+    const bool fp8 = decode_env::qsa_idx_fp8() && qsa_idx_fp8_is_pooled(pooled);
     const bool fp16 = !fp8 && decode_env::qsa_idx_fp16();
     return kernels::qsa_two_pass_keys_agx(pooled, n_blocks, nq_cap, max_blocks, scratch, scratch_bytes, stream, fp16, fp8);
 }
@@ -7583,7 +7583,7 @@ bool qsa_select_try_block_scores_two_pass(const float* pooled, const float* dead
                                           const kernels::QsaShapes& s, float* scores, void* scratch,
                                           uint64_t scratch_bytes, void* stream, int64_t active_blocks) {
     if (!decode_env::qsa_tp_score1_i8()) return false;
-    const bool fp8 = decode_env::qsa_idx_fp8();
+    const bool fp8 = decode_env::qsa_idx_fp8() && qsa_idx_fp8_is_pooled(pooled);
     const bool fp16 = !fp8 && decode_env::qsa_idx_fp16();
     return kernels::qsa_block_scores_two_pass_agx(pooled, dead, q_idx, steps, nq, nq_cap, max_blocks, s, scores,
                                                   scratch, scratch_bytes, stream, active_blocks, fp16, fp8);
