@@ -23,7 +23,7 @@ HUNK_BUDGETS: dict[str, int] = {
     "engine/src/program/generate.cpp": 32,  # +5: Phase 6G boot_weight_crc include/clear/2x verify + 8M SKV pool auto-size cap
     "engine/src/core/verify.cpp": 22,
     "engine/src/kernels/cuda/qsa_select.cu": 10,  # +5: 1-line STRATA_AGX_TRY_RETURN hooks for B2 co-paged idx_pooled_fp8 readers
-    "engine/src/prefill/prefill.cpp": 11,  # +1: lane-a-moe-hbytes sizing for E4M3_ASYNC/IQ1_M FP16-H scratch in moe_bufs()
+    "engine/src/prefill/prefill.cpp": 13,  # +1: lane-a-moe-hbytes; +2: lane-a-moe-ctx-fz / lane-a-moe-ctx-sb guards
     "terminal/serve/server.py": 8,
 }
 

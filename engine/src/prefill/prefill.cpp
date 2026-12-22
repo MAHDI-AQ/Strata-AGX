@@ -9511,6 +9511,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fp8_mxf_tc::want_dm_f16(false);
                                 // Expose FP16 layer inputs (m.mixed_h) to native_h11p_kernel (STRATA_PF_F16=2) on staged partial-cache discrete gfx11
                                 fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+#ifdef STRATA_AGX_EXT
+                                strata::agx::prefill::MoeF16aContextGuard agx_moe_f16a_guard(had_gu ? nullptr : m.mixed_h, m.H_bytes, T, m.cs);  // AGX-HOOK:lane-a-moe-ctx-fz
+#endif
                                 // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
                                 if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 else if (fz_fp8) fp8_mxf_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
@@ -12028,6 +12031,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 } else {
                     fused::want_dm_f16(false);
                     fused::p1a_input(nullptr, 0);
+#ifdef STRATA_AGX_EXT
+                    strata::agx::prefill::MoeF16aContextGuard agx_moe_f16a_guard(m.mixed_h, m.H_bytes, T_tot, cs);  // AGX-HOOK:lane-a-moe-ctx-sb
+#endif
                     if (wb) {
                         wb->e0 = b.e0; wb->e1 = b.e1;
                         fused::experts_native(*wb, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
