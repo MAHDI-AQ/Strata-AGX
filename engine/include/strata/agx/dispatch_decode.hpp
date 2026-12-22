@@ -15,6 +15,7 @@ class WeightTable;
 class NativeHead;
 class Verifier;
 struct QsaState;
+struct SessionState;
 }  // namespace strata::core
 
 namespace strata::kernels {
@@ -26,6 +27,8 @@ struct BatchStepMeta;
 struct BatchCommitMeta;
 struct SlotGdnPtrs;
 struct SlotQsaPtrs;
+struct QsaShapes;
+struct RopeScaling;
 struct InGraphZeroDesc;
 struct SamplerParams;
 struct SamplerSlotRow;
@@ -168,6 +171,80 @@ void mtp_select_wide_ctrl_agx(const float* R_src, int64_t R_stride, const int32_
 void mtp_gather_R_meta_agx(float* dst_cu, float* dst_acc,
                            const strata::kernels::MtpBatchMeta* meta, int n_cu_tier,
                            int n_acc_tier, int64_t row_elems, void* stream);
+
+// ---- 4b. Graph Key Collapse Meta Kernels & Sidecar Lifecycle (STRATA_GRAPH_KEY_COLLAPSE=1) ----
+void kv_append_q4_meta(const strata::kernels::BatchStepMeta* meta,
+                       const strata::kernels::SlotQsaPtrs* slot_qsa,
+                       const int32_t* step, int step_stride, int cap_S, bool v_only,
+                       const float* kcur, const float* vcur,
+                       const strata::kernels::QsaShapes& s, void* stream);
+void kv_append_q8_meta(const strata::kernels::BatchStepMeta* meta,
+                       const strata::kernels::SlotQsaPtrs* slot_qsa,
+                       const int32_t* step, int step_stride,
+                       const float* kcur, const float* vcur, int cur_stride, int cap_S,
+                       bool k_only, const strata::kernels::QsaShapes& s, void* stream);
+void kv_stream_resolve_meta(const strata::kernels::BatchStepMeta* meta,
+                            const strata::kernels::SlotQsaPtrs* slot_qsa,
+                            const int32_t* ids, const int32_t* steps, int cap_runs,
+                            int fmt, int64_t cap, const strata::kernels::QsaShapes& s,
+                            void* stream);
+void native_qsa_indexer_append_meta(const strata::kernels::BatchStepMeta* meta,
+                                    const strata::kernels::SlotQsaPtrs* slot_qsa,
+                                    const float* raw, const int32_t* step_base, int step_stride,
+                                    const float* gamma, float epsilon,
+                                    const strata::kernels::QsaShapes& s,
+                                    bool pooled_fp16, int64_t max_cells_ref,
+                                    const strata::kernels::RopeScaling& scaling,
+                                    int cap_runs, void* stream,
+                                    bool pooled_fp8 = false, bool defer_pooled = false);
+void native_qsa_indexer_append_steps_layers_meta(
+    const strata::kernels::BatchCommitMeta* cmeta,
+    const strata::kernels::SlotQsaPtrs* slot_qsa_table, int n_slots,
+    const float* dc_idx, int64_t qsa0, int64_t dc_rows,
+    const int32_t* commitd_base, int64_t CB,
+    const float* const* gammas_dev, int n_layers, float epsilon,
+    const strata::kernels::QsaShapes& s, bool pooled_fp16, int64_t max_cells_ref,
+    const strata::kernels::RopeScaling& scaling, int cap_runs, void* stream,
+    bool pooled_fp8 = false);
+
+bool verifier_init_collapse_agx(strata::core::Verifier* self,
+                                const std::vector<strata::core::SessionState*>& slots,
+                                int64_t gdn0, int64_t n_gdn_stage,
+                                int64_t qsa0, int64_t n_qsa_stage,
+                                int64_t gdn_floats, int64_t gdn_conv_off,
+                                float* tail_snap_b, int64_t n_qsa_all, int64_t ts_floats,
+                                const std::vector<const float*>& qsa_gammas,
+                                void* stream, int device, std::string& err);
+bool verifier_collapse_ready_agx(const strata::core::Verifier* self) noexcept;
+bool verifier_batch_meta_collapsed_agx(const strata::core::Verifier* self) noexcept;
+void verifier_set_batch_meta_collapsed_agx(strata::core::Verifier* self, bool on) noexcept;
+bool verifier_use_collapsed_batch_key_agx(const strata::core::Verifier* self,
+                                          const std::vector<strata::core::SessionState*>& slots,
+                                          const int* rows, int S,
+                                          bool g_batch_self_commit, bool batch_handoff_on,
+                                          bool ple_ready, bool ple_batch_kv) noexcept;
+bool verifier_stage_collapse_meta_agx(strata::core::Verifier* self,
+                                      const std::vector<strata::core::SessionState*>& slots,
+                                      const int* rows, int S, int cap_S, int hbase,
+                                      void* stream, std::string& err);
+bool verifier_upload_commit_meta_agx(strata::core::Verifier* self,
+                                     const int* rows, int S, int hbase,
+                                     void* stream, std::string& err);
+const strata::kernels::BatchStepMeta* verifier_collapse_step_meta_ptr_agx(const strata::core::Verifier* self) noexcept;
+const strata::kernels::BatchCommitMeta* verifier_collapse_commit_meta_ptr_agx(const strata::core::Verifier* self) noexcept;
+const strata::kernels::SlotGdnPtrs* verifier_collapse_gdn_table_agx(const strata::core::Verifier* self) noexcept;
+const strata::kernels::SlotQsaPtrs* verifier_collapse_qsa_table_agx(const strata::core::Verifier* self) noexcept;
+float* const* verifier_collapse_ple_hist_agx(const strata::core::Verifier* self) noexcept;
+const float* const* verifier_collapse_qsa_gammas_agx(const strata::core::Verifier* self) noexcept;
+int verifier_collapse_n_slots_agx(const strata::core::Verifier* self) noexcept;
+int64_t verifier_collapse_gdn0_agx(const strata::core::Verifier* self) noexcept;
+int64_t verifier_collapse_n_gdn_stage_agx(const strata::core::Verifier* self) noexcept;
+int64_t verifier_collapse_qsa0_agx(const strata::core::Verifier* self) noexcept;
+int64_t verifier_collapse_n_qsa_stage_agx(const strata::core::Verifier* self) noexcept;
+bool verifier_retire_graph_agx(strata::core::Verifier* self, void* exec0, void* exec1, void* exec2,
+                               void* stream, std::string& err);
+bool verifier_drain_retired_graphs_agx(strata::core::Verifier* self, bool wait_one, std::string& err);
+bool verifier_collapse_has_retired_agx(const strata::core::Verifier* self) noexcept;
 
 // ---- 5. Zero-DRAM Split-Head BM=64 Top-64 & DIST_TOPK Sampler (B-08) ----
 bool sampler_dist_split_supported_agx(int split_rows0, int split_rows1,

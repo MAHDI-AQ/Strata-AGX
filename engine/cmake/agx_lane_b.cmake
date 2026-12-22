@@ -19,6 +19,7 @@ set(STRATA_AGX_LANE_B_CUDA_SOURCES
   src/agx/cuda/qsa_prompt_attn_agx.cu
   src/agx/cuda/qsa_decode_attn_agx.cu
   src/agx/cuda/verify_kernels_agx.cu
+  src/agx/cuda/batch_meta_kernels_agx.cu
   src/agx/cuda/moe_w64_tc_agx.cu
   src/agx/cuda/lora_static_agx.cu
   src/agx/cuda/sampler_zero_dram_agx.cu
