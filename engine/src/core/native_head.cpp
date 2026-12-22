@@ -590,7 +590,9 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         // prompt's scattered row reads go: over a PCIe Gen2 x4 link they cost more than the table's size in VRAM
         // is worth. Taken only with the table plus 512 MiB free; otherwise, or when the upload fails, the mapped
         // placement below is used as before (and the fallback is said).
-        if (const char* ev = std::getenv("STRATA_EMBED_VRAM"); ev != nullptr && ev[0] == '1') {
+        const char* ev = std::getenv("STRATA_EMBED_VRAM");
+        if (ev == nullptr || ev[0] == '\0') ev = std::getenv("STRATA_EMBED_IN_VRAM"); // AGX-HOOK:embed-in-vram
+        if (ev != nullptr && ev[0] == '1') {
             size_t free_b = 0, total_b = 0;
             const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
             void* d = nullptr;

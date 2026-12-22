@@ -180,6 +180,10 @@ void verifier_on_init_agx(strata::core::Verifier* self, int64_t lb, int64_t le,
         }
         ext.lora_stage_prepared = true;
     }
+    if (wt != nullptr) {
+        std::string l2e;
+        (void) weight_table_pack_l2_persist(*const_cast<strata::core::WeightTable*>(wt), device, l2e);
+    }
 }
 
 void verifier_ple_vram_ensure_init_agx(strata::core::Verifier* self,
