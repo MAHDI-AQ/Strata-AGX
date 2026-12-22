@@ -78,5 +78,6 @@ private:
     size_t tensor_count_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer
+    int dev_ = -1;
 };
 } // namespace strata::core

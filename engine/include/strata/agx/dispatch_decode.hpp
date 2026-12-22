@@ -38,6 +38,7 @@ struct MtpBatchMeta;
 struct MtpWideSelectCtrl;
 struct Topk64PenaltyTable;
 struct LoopAdapter;
+struct LoraGeometrySpec;
 struct LoraWeightTargetDesc;
 enum class LoopTarget : int;
 }  // namespace strata::kernels
@@ -318,6 +319,10 @@ bool native_head_sample_split_dist_topk_spec(
     bool augmented, int32_t* out_dev, void* stream0);
 
 // ---- 7. 310/310 Zero-Tax Static LoRA (A-16, GDN V-head perm fix t = (v%R)*HK + v/R) ----
+bool lora_load_agx(const std::string& spec, const strata::kernels::LoraGeometrySpec& geo,
+                   std::string& summary, std::string& err);
+bool lora_has_single_pass_agx() noexcept;
+int64_t lora_n_layers_agx() noexcept;
 bool lora_static_merge_q8_on();
 bool lora_static_merge_promote_q8_on();
 bool lora_fast_bf16_on();

@@ -8,6 +8,7 @@
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/core/boot_weight_crc.hpp"
 #include "strata/agx/dispatch_conv_mtp.hpp"
+#include "strata/agx/dispatch_decode.hpp"
 #include "strata/agx/ext_state.hpp"
 #endif
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -7051,6 +7052,45 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
                      o.loop_adapter.c_str());
     }
+#ifdef STRATA_AGX_EXT
+    else if (const auto& ao = strata::agx::lane_c::agx_gen_opts(); !ao.lora_spec.empty()) { // AGX-HOOK:lora-load
+        strata::kernels::LoraGeometrySpec lgeo;
+        lgeo.n_layers = g.n_layers;
+        lgeo.n_embd = g.n_embd;
+        lgeo.hc = g.hc;
+        lgeo.qsa_interval = g.qsa_interval;
+        lgeo.validate_geometry = true;
+        lgeo.is_qsa.resize((size_t) g.n_layers, 0);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            lgeo.is_qsa[(size_t) l] = strata::core::is_qsa_layer(g, l) ? 1 : 0;
+        }
+        const int64_t sh_ff = g.n_ff_shexp > 0 ? g.n_ff_shexp : g.n_ff;
+        auto set_dim = [&](strata::kernels::LoopTarget t, int64_t in_d, int64_t out_d) {
+            lgeo.expected_in[(int) t] = in_d;
+            lgeo.expected_out[(int) t] = out_d;
+        };
+        set_dim(strata::kernels::LoopTarget::kGdnQkv, g.n_embd, g.ssm_conv_channels);
+        set_dim(strata::kernels::LoopTarget::kGdnZ,   g.n_embd, g.ssm_value_dim);
+        set_dim(strata::kernels::LoopTarget::kGdnA,   g.n_embd, g.ssm_v_heads);
+        set_dim(strata::kernels::LoopTarget::kGdnB,   g.n_embd, g.ssm_v_heads);
+        set_dim(strata::kernels::LoopTarget::kGdnOut, g.ssm_value_dim, g.n_embd);
+        set_dim(strata::kernels::LoopTarget::kQsaQ,   g.n_embd, 2 * g.n_head * g.head_dim);
+        set_dim(strata::kernels::LoopTarget::kQsaK,   g.n_embd, g.n_head_kv * g.head_dim);
+        set_dim(strata::kernels::LoopTarget::kQsaV,   g.n_embd, g.n_head_kv * g.head_dim);
+        set_dim(strata::kernels::LoopTarget::kQsaO,   g.n_head * g.head_dim, g.n_embd);
+        set_dim(strata::kernels::LoopTarget::kMoeGate, g.n_embd, g.n_expert);
+        set_dim(strata::kernels::LoopTarget::kShGate, g.n_embd, sh_ff);
+        set_dim(strata::kernels::LoopTarget::kShUp,   g.n_embd, sh_ff);
+        set_dim(strata::kernels::LoopTarget::kShDown, sh_ff, g.n_embd);
+        std::string lora_sum, lora_err;
+        if (!strata::agx::decode::lora_load_agx(ao.lora_spec, lgeo, lora_sum, lora_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", lora_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: LoRA adapter loaded (%s) from %s\n", lora_sum.c_str(),
+                     ao.lora_spec.c_str());
+    }
+#endif
 #endif
     const int64_t mtp_drafter_mib =
         !o.mtp.empty() ? strata::core::MtpDrafter::reserve_mib(o.mtp, strata::program::stage_reserve::kDrafterMib)

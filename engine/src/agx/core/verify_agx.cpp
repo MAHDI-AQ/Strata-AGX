@@ -169,11 +169,12 @@ void verifier_on_init_agx(strata::core::Verifier* self, int64_t lb, int64_t le,
     ext.dec_handoff_mode = strata::agx::decode_env::dec_handoff_mode();
     if (wt != nullptr && !ext.lora_stage_prepared &&
         (strata::agx::decode_env::lora_static_merge_q8() || strata::agx::decode_env::lora_fast_bf16())) {
+        const int64_t eff_le = (le < 0) ? lora_n_layers_agx() : le;
         std::vector<strata::kernels::LoraWeightTargetDesc> descs;
         strata::core::collect_stage_lora_targets(
-            [wt](const std::string& name) { return wt->find(name); }, lb, le, descs);
+            [wt](const std::string& name) { return wt->find(name); }, lb, eff_le, descs);
         std::string lerr;
-        if (!descs.empty() && !lora_prepare_stage_agx(lb, le, descs.data(), descs.size(), lerr)) {
+        if (!descs.empty() && !lora_prepare_stage_agx(lb, eff_le, descs.data(), descs.size(), lerr)) {
             err = lerr;
             return;
         }
