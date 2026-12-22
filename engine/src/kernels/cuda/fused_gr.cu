@@ -11359,7 +11359,7 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
     // loading q8_up once for all T=9..128 tokens) and fall back to exact 8-token slices if unsupported.
     const bool cuda_kqp_exact = strata::core::kqp_parallel_exact()
 #if STRATA_FUSED_GR_HAS_KQP_CUDA
-                                || strata::core::kqp_cuda_active()
+                                || strata::core::kqp_cuda_exact()
 #endif
         ;
     if (cuda_kqp_exact) {

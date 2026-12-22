@@ -7536,8 +7536,8 @@ bool dense_i8_tc_q8_multi_mmvq(
     void* stream) {
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     if (!dense_i8_tc_supported() || !dense_i8_tc_decode_enabled() || ggml_type != kTypeQ8_0) return false;
-    // In 0-ULP exact mode (including STRATA_KQP_CUDA_FAST=1), route Q8_0 through dense_i8_tc_mmvq_exact_cuda for bit-exact T=1..17 parity.
-    if (strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact()) return false;
+    // In 0-ULP exact mode (STRATA_KQP_CUDA=1 exact / STRATA_KQP_PARALLEL=1 exact), route Q8_0 through dense_i8_tc_mmvq_exact_cuda.
+    if (strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact()) return false;
     static const int min_t = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
