@@ -4528,7 +4528,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
 #if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-    if (strata::agx::prefill::try_experts_native_batch(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-batch
+    if (!g_agx_in_wide_fallback && strata::agx::prefill::try_experts_native_batch(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-batch
 #endif
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)

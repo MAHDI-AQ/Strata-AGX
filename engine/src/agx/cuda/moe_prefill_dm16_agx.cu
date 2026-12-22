@@ -1523,7 +1523,14 @@ static bool setup_async_e4m3_kernel(int dev, int& out_occ) noexcept {
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
         e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_f16a_i8tc_async_kernel<WT, GU>, 256, sm);
     }
-    if (e != cudaSuccess || o < 1) { (void) cudaGetLastError(); s_occ[dev].store(-1); return false; }
+    if (e != cudaSuccess || o < 1) {
+        std::fprintf(stderr, "strata-agx: setup_async_e4m3 fail WT=%d GU=%d DM16=%d dev=%d sm=%zu o=%d bv=%d err=%s\n",
+                     WT, (int) GU, (int) DM16, dev, sm, o, fa.binaryVersion, cudaGetErrorString(e));
+        std::fflush(stderr);
+        (void) cudaGetLastError();
+        s_occ[dev].store(-1);
+        return false;
+    }
     s_occ[dev].store(o, std::memory_order_release);
     out_occ = o;
     return true;
@@ -1598,6 +1605,7 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
                          "strata-agx: dm16 decline (%s) gu=%d d=%d n=%lld n_tok=%lld tl_x16=%p xa=%p ha=%p dm=%p h_bytes=%zu need_h=%zu\n",
                          why, g.gu_type, g.d_type, (long long) n, (long long) n_tok,
                          tl_x16, xa, ha, (const void*) dm, tl_h_bytes, need_h);
+            std::fflush(stderr);
         }
         return false;
     };
@@ -1649,7 +1657,7 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
 
 #define AGX_LAUNCH_E4M3_GU(T) do { \
     int occ = 1; \
-    if (!setup_async_e4m3_kernel<T, true, false>(dev, occ)) return false; \
+    if (!setup_async_e4m3_kernel<T, true, false>(dev, occ)) return decline("setup_gu_launch"); \
     const int64_t work = tiles * (GU_ROWS_N / 128); \
     const unsigned grid = preempt ? (unsigned) work : (unsigned) std::min<int64_t>(work, (int64_t) sms * occ); \
     native_f16a_i8tc_async_kernel<T, true><<<grid, 256, q4_f16a_i8tc_async_smem_bytes(T), sf>>>( \
@@ -1667,7 +1675,7 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
         const unsigned grid = preempt ? (unsigned) work : (unsigned) std::min<int64_t>(work, (int64_t) sms * occ); \
         native_f16a_i8tc_async_kernel<T, false><<<grid, 256, q4_f16a_i8tc_async_smem_bytes(T), sf>>>( \
             b, g, tb, reinterpret_cast<const uint8_t*>(h_e8), src, nullptr, dm); \
-    } else { return false; } \
+    } else { return decline("setup_d"); } \
 } while (0)
 
     switch (g.gu_type) {
@@ -1682,7 +1690,7 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
         case T_IQ3_XXS: AGX_LAUNCH_E4M3_GU(T_IQ3_XXS); break;
         case T_IQ3_S:   AGX_LAUNCH_E4M3_GU(T_IQ3_S);   break;
         case T_IQ1_M:   AGX_LAUNCH_E4M3_GU(T_IQ1_M);   break;
-        default: return false;
+        default: return decline("gu_default");
     }
     if (n > 0) {
         const unsigned qgrid = (unsigned) std::min<int64_t>(n, (int64_t) sms * 16);
@@ -1701,12 +1709,17 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
         case T_IQ3_XXS: AGX_LAUNCH_E4M3_D(T_IQ3_XXS); break;
         case T_IQ3_S:   AGX_LAUNCH_E4M3_D(T_IQ3_S);   break;
         case T_IQ1_M:   AGX_LAUNCH_E4M3_D(T_IQ1_M);   break;
-        default: return false;
+        default: return decline("d_default");
     }
 #undef AGX_LAUNCH_E4M3_GU
 #undef AGX_LAUNCH_E4M3_D
 
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+        std::fprintf(stderr, "strata-agx: dm16 cuda_err=%s gu=%d d=%d\n",
+                     cudaGetErrorString(err), g.gu_type, g.d_type);
+        std::fflush(stderr);
+        return decline("cuda_err");
+    }
     if (dm16_used_out) *dm16_used_out = use_dm16;
     return true;
 }
@@ -1745,12 +1758,21 @@ size_t moe_extra_h_f16_floats(size_t T, int64_t K, int64_t kFF) noexcept {
     return (T * (size_t) K * (size_t) kFF * sizeof(uint16_t) + 3u) / 4u;
 }
 
-bool try_experts_native_batch(const strata::prefill::fused::Batch&,
-                              const NativeGeom&, int, int64_t, const void*, const void*,
-                              const int32_t*, void*, float*, void*, bool, bool* dm16_used_out) {
+bool try_experts_native_batch(const strata::prefill::fused::Batch& b,
+                              const NativeGeom& g, int n_expert, int64_t n,
+                              const void* scratch, const void* xa,
+                              const int32_t* src, void* ha, float* dm, void* stream,
+                              bool want_dm16, bool* dm16_used_out) {
     if (dm16_used_out) *dm16_used_out = false;
-    // All Lane A MoE sidecars run on WideBatch (native_wide()).
-    return false;
+    if constexpr (!kKqDownGeo) return false;
+    const int32_t cnt = b.e1 - b.e0;
+    if (cnt <= 0 || cnt > strata::prefill::fused::kMaxBatch) return false;
+    WideBatch w{};
+    w.e0 = b.e0;
+    w.e1 = b.e1;
+    for (int32_t j = 0; j < cnt; ++j) w.blob[j] = b.blob[j];
+    return try_experts_native_wide(w, g, n_expert, n, scratch, xa, src, ha, dm, stream,
+                                   want_dm16, dm16_used_out);
 }
 
 bool try_experts_native_wide(const WideBatch& b, const NativeGeom& g,
