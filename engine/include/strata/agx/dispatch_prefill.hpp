@@ -59,6 +59,9 @@ bool moe_kscalar_prefill_t_ok(int gu_type, int d_type, int64_t n_tok) noexcept;
 bool moe_f16a_will_use_async(int gu_type, int d_type, int64_t n_rows, size_t h_bytes,
                              const void* x16, const void* xa) noexcept;
 
+/// Returns minimum H scratch size (in 32-bit floats) needed by active E4M3_ASYNC / IQ1_M FP16-H paths.
+size_t moe_extra_h_f16_floats(size_t T, int64_t K, int64_t kFF) noexcept;
+
 /// Dispatches `experts_native(Batch, ...)` to E4M3_ASYNC DM16 (`sm_89+`) or unified `sm_80+` I8TC.
 /// Writes `*dm16_used_out = true` when FP16 down output was emitted. Returns true if handled.
 bool try_experts_native_batch(const strata::prefill::fused::Batch& b,
@@ -236,6 +239,7 @@ inline bool moe_native_supported(int, int) noexcept { return false; }
 inline bool moe_native_wide() noexcept { return false; }
 inline bool moe_kscalar_prefill_t_ok(int, int, int64_t) noexcept { return true; }
 inline bool moe_f16a_will_use_async(int, int, int64_t, size_t, const void*, const void*) noexcept { return false; }
+inline size_t moe_extra_h_f16_floats(size_t, int64_t, int64_t) noexcept { return 0; }
 inline void gemm_destroy(const void*) noexcept {}
 inline void gemm_invalidate_x(const void*) noexcept {}
 inline void gemm_rebind(const void*, uint16_t*, int64_t, void*, size_t) noexcept {}

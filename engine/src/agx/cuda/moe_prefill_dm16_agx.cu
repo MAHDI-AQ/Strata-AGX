@@ -945,6 +945,75 @@ q4_x16_to_e4m3_kernel(const uint16_t* __restrict__ x16, uint8_t* __restrict__ x_
 #endif
 }
 
+// In-place FP16 -> per-row-scaled E4M3 quantization of H ([rows][D_ROWS_K] at 2*D_ROWS_K-byte row stride).
+// Each CTA (128 threads) owns one row exclusively: loads all D_ROWS_K FP16s into registers, computes exact row amax,
+// writes D_ROWS_K E4M3 bytes at offset 0 and float row_scale = amax/448 at offset D_ROWS_K. Zero extra VRAM!
+__global__ void __launch_bounds__(128, 4)
+q4_h16_inplace_e4m3_kernel(uint8_t* __restrict__ h_buf, const int32_t* __restrict__ off, int e0, int e1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const int64_t r_start = (int64_t) off[e0];
+    const int64_t r_end = (int64_t) off[e1];
+    constexpr int ELEMS = D_ROWS_K;
+    constexpr int PER_T = ELEMS / 128; // 4 for D_ROWS_K=512
+    static_assert(ELEMS % 128 == 0 && (PER_T == 4 || PER_T == 8), "q4_h16_inplace_e4m3_kernel expects D_ROWS_K=512 or 1024");
+    const int tid = threadIdx.x;
+    __shared__ float smax[4];
+    for (int64_t row = r_start + (int64_t) blockIdx.x; row < r_end; row += (int64_t) gridDim.x) {
+        uint8_t* row_p = h_buf + row * (size_t) (ELEMS * 2);
+        float vals[PER_T];
+        float am = 0.0f;
+        if constexpr (PER_T == 4) {
+            const uint2 v = *reinterpret_cast<const uint2*>(row_p + tid * 8);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+            vals[0] = f0.x; vals[1] = f0.y; vals[2] = f1.x; vals[3] = f1.y;
+            am = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+        } else {
+            const uint4 v = *reinterpret_cast<const uint4*>(row_p + tid * 16);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+            vals[0] = f0.x; vals[1] = f0.y; vals[2] = f1.x; vals[3] = f1.y;
+            vals[4] = f2.x; vals[5] = f2.y; vals[6] = f3.x; vals[7] = f3.y;
+            am = fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))),
+                       fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+        }
+        for (int off_s = 16; off_s > 0; off_s >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off_s));
+        if ((tid & 31) == 0) smax[tid >> 5] = am;
+        __syncthreads();
+        if (tid < 4) {
+            float bm = smax[tid];
+            bm = fmaxf(bm, __shfl_xor_sync(0x0fu, bm, 1));
+            bm = fmaxf(bm, __shfl_xor_sync(0x0fu, bm, 2));
+            if (tid == 0) smax[0] = bm;
+        }
+        __syncthreads();
+        const float row_am = smax[0];
+        const float scale = row_am * (1.0f / 448.0f);
+        const float inv = (row_am > 0.0f) ? (448.0f / row_am) : 0.0f;
+        if constexpr (PER_T == 4) {
+            uint16_t c0, c1;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(c0) : "f"(vals[1] * inv), "f"(vals[0] * inv));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(c1) : "f"(vals[3] * inv), "f"(vals[2] * inv));
+            *reinterpret_cast<uint32_t*>(row_p + tid * 4) = (uint32_t) c0 | ((uint32_t) c1 << 16);
+        } else {
+            uint16_t c0, c1, c2, c3;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(c0) : "f"(vals[1] * inv), "f"(vals[0] * inv));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(c1) : "f"(vals[3] * inv), "f"(vals[2] * inv));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(c2) : "f"(vals[5] * inv), "f"(vals[4] * inv));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(c3) : "f"(vals[7] * inv), "f"(vals[6] * inv));
+            *reinterpret_cast<uint2*>(row_p + tid * 8) = make_uint2((uint32_t) c0 | ((uint32_t) c1 << 16),
+                                                                    (uint32_t) c2 | ((uint32_t) c3 << 16));
+        }
+        if (tid == 0) *reinterpret_cast<float*>(row_p + ELEMS) = scale;
+        __syncthreads();
+    }
+#else
+    (void) h_buf; (void) off; (void) e0; (void) e1;
+#endif
+}
+
 template <int WT, bool GU, bool DM16 = false>
 __device__ __forceinline__ void
 native_f16a_i8tc_async_body(const WideBatch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act_u8,
@@ -1521,23 +1590,50 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
     if (!e4m3_type_supported(g.gu_type) || !e4m3_type_supported(g.d_type)) return false;
     const int64_t k_used = strata::core::kCompiledGeometry.n_expert_used;
     const int64_t n_tok = (tl_n_tok > 0) ? tl_n_tok : (n / std::max<int64_t>(1, k_used));
-    if (n_tok < std::max<int64_t>(256, fl.moe_kscalar_min_t)) return false;
-    if (!tl_x16 || !xa || xa == tl_x16 || !ha || !dm) return false;
-    if (((reinterpret_cast<uintptr_t>(tl_x16) | reinterpret_cast<uintptr_t>(xa) |
-          reinterpret_cast<uintptr_t>(ha)) & 15u) != 0u) return false;
     const size_t need_h = (size_t) n * (size_t) D_ROWS_K * 2u;
-    if (tl_h_bytes < need_h) return false;
+    const auto decline = [&](const char* why) -> bool {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::fprintf(stderr,
+                         "strata-agx: dm16 decline (%s) gu=%d d=%d n=%lld n_tok=%lld tl_x16=%p xa=%p ha=%p dm=%p h_bytes=%zu need_h=%zu\n",
+                         why, g.gu_type, g.d_type, (long long) n, (long long) n_tok,
+                         tl_x16, xa, ha, (const void*) dm, tl_h_bytes, need_h);
+        }
+        return false;
+    };
+    if (n_tok < std::max<int64_t>(256, fl.moe_kscalar_min_t)) return decline("n_tok");
+    if (!tl_x16 || !xa || xa == tl_x16 || !ha || !dm) return decline("null_or_alias");
+    if (((reinterpret_cast<uintptr_t>(tl_x16) | reinterpret_cast<uintptr_t>(xa) |
+          reinterpret_cast<uintptr_t>(ha)) & 15u) != 0u) return decline("align16");
+    if (tl_h_bytes < need_h) return decline("h_bytes");
 
     int dev = -1, sms = 0;
-    if (!e4m3_moe_allowed_on_cc(agx_query_cc(dev))) return false;
+    if (!e4m3_moe_allowed_on_cc(agx_query_cc(dev))) return decline("cc");
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
         (void) cudaGetLastError();
-        return false;
+        return decline("sms");
     }
 
     auto sf = static_cast<cudaStream_t>(stream);
     const Tables tb = make_tables_agx(scratch, n_expert);
     const bool use_dm16 = want_dm16 && fl.pf_dm16 && ((reinterpret_cast<uintptr_t>(dm) & 15u) == 0u);
+    int occ_gu_chk = 1;
+    bool gu_setup_ok = false;
+    switch (g.gu_type) {
+        case T_Q2_K:    gu_setup_ok = setup_async_e4m3_kernel<T_Q2_K, true, false>(dev, occ_gu_chk); break;
+        case T_Q3_K:    gu_setup_ok = setup_async_e4m3_kernel<T_Q3_K, true, false>(dev, occ_gu_chk); break;
+        case T_Q2_0:    gu_setup_ok = setup_async_e4m3_kernel<T_Q2_0, true, false>(dev, occ_gu_chk); break;
+        case T_Q4_K:    gu_setup_ok = setup_async_e4m3_kernel<T_Q4_K, true, false>(dev, occ_gu_chk); break;
+        case T_Q5_K:    gu_setup_ok = setup_async_e4m3_kernel<T_Q5_K, true, false>(dev, occ_gu_chk); break;
+        case T_IQ2_XXS: gu_setup_ok = setup_async_e4m3_kernel<T_IQ2_XXS, true, false>(dev, occ_gu_chk); break;
+        case T_IQ2_XS:  gu_setup_ok = setup_async_e4m3_kernel<T_IQ2_XS, true, false>(dev, occ_gu_chk); break;
+        case T_IQ2_S:   gu_setup_ok = setup_async_e4m3_kernel<T_IQ2_S, true, false>(dev, occ_gu_chk); break;
+        case T_IQ3_XXS: gu_setup_ok = setup_async_e4m3_kernel<T_IQ3_XXS, true, false>(dev, occ_gu_chk); break;
+        case T_IQ3_S:   gu_setup_ok = setup_async_e4m3_kernel<T_IQ3_S, true, false>(dev, occ_gu_chk); break;
+        case T_IQ1_M:   gu_setup_ok = setup_async_e4m3_kernel<T_IQ1_M, true, false>(dev, occ_gu_chk); break;
+        default: break;
+    }
+    if (!gu_setup_ok) return decline("setup_gu");
     const int64_t n_vec16 = (n_tok * (int64_t) GU_ROWS_K) / 16;
     if (n_vec16 > 0) {
         const unsigned qg = (unsigned) std::min<int64_t>((n_vec16 + 255) / 256, (int64_t) sms * 16);
@@ -1588,6 +1684,11 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
         case T_IQ1_M:   AGX_LAUNCH_E4M3_GU(T_IQ1_M);   break;
         default: return false;
     }
+    if (n > 0) {
+        const unsigned qgrid = (unsigned) std::min<int64_t>(n, (int64_t) sms * 16);
+        q4_h16_inplace_e4m3_kernel<<<qgrid, 128, 0, sf>>>(
+            reinterpret_cast<uint8_t*>(h_e8), tb.off, b.e0, b.e1);
+    }
     switch (g.d_type) {
         case T_Q2_K:    AGX_LAUNCH_E4M3_D(T_Q2_K);    break;
         case T_Q3_K:    AGX_LAUNCH_E4M3_D(T_Q3_K);    break;
@@ -1631,7 +1732,17 @@ bool moe_f16a_will_use_async(int gu_type, int d_type, int64_t n_rows, size_t h_b
     if (((reinterpret_cast<uintptr_t>(x16) | reinterpret_cast<uintptr_t>(xa)) & 15u) != 0u) return false;
     const int64_t k_used = strata::core::kCompiledGeometry.n_expert_used;
     if (n_rows < std::max<int64_t>(256, flags().moe_kscalar_min_t) * k_used) return false;
-    return h_bytes >= act_bytes(n_rows, D_ROWS_K);
+    return h_bytes >= (size_t) n_rows * (size_t) D_ROWS_K * 2u;
+}
+
+size_t moe_extra_h_f16_floats(size_t T, int64_t K, int64_t kFF) noexcept {
+    if constexpr (!kKqDownGeo) return 0;
+    const auto& fl = flags();
+    if (!fl.moe_async_pipe && !fl.moe_kscalar_fp8 && !fl.moe_iq1m_fused) return 0;
+    int dev = -1;
+    const int cc = agx_query_cc(dev);
+    if (cc > 0 && !e4m3_moe_allowed_on_cc(cc)) return 0;
+    return (T * (size_t) K * (size_t) kFF * sizeof(uint16_t) + 3u) / 4u;
 }
 
 bool try_experts_native_batch(const strata::prefill::fused::Batch&,
