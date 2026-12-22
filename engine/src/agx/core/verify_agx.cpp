@@ -8,7 +8,9 @@
 #include "strata/agx/core/batch_meta.hpp"
 #include "strata/agx/core/graph_collapse.hpp"
 #include "strata/agx/core/lora_stage_prepare.hpp"
+#include "strata/agx/cuda/topk64_types.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/verify.hpp"
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::agx::decode {
@@ -1056,6 +1059,144 @@ bool verifier_batch_doorbell_active_agx(const strata::core::Verifier* self) noex
 uint32_t verifier_batch_seq_want_agx(const strata::core::Verifier* self) noexcept {
     VerifierDecodeExt* ext = verifier_ext_if_present(self);
     return ext != nullptr ? ext->b_seq_want : 1u;
+}
+
+namespace {
+
+bool zd_debug_or_sampler_blocked() noexcept {
+    auto env_active = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    };
+    if (std::getenv("STRATA_LOGITS_DUMP") != nullptr ||
+        std::getenv("STRATA_DUMP_FIRST_LOGITS") != nullptr ||
+        std::getenv("STRATA_R9700_TEACHER_DUMP") != nullptr ||
+        std::getenv("STRATA_DBG_NAN") != nullptr ||
+        std::getenv("STRATA_LOGPOS") != nullptr ||
+        std::getenv("STRATA_FOLLOW_LOGPOS") != nullptr ||
+        std::getenv("STRATA_FORCE_FAULT") != nullptr) {
+        return true;
+    }
+    return env_active("STRATA_OLD_SAMPLER") || env_active("STRATA_SAMPLER_ONE_BLOCK");
+}
+
+}  // namespace
+
+bool verifier_zero_dram_topk_rec_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->zero_dram_topk_rec;
+}
+
+void verifier_set_zero_dram_topk_rec_agx(strata::core::Verifier* self, bool on) noexcept {
+    if (self == nullptr) return;
+    verifier_ext(self).zero_dram_topk_rec = on;
+}
+
+bool verifier_last_batch_zero_dram_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->last_batch_zero_dram;
+}
+
+void verifier_set_last_batch_zero_dram_agx(strata::core::Verifier* self, bool on) noexcept {
+    if (self == nullptr) return;
+    verifier_ext(self).last_batch_zero_dram = on;
+}
+
+bool verifier_last_run_zero_dram_topk_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->last_run_zero_dram_topk;
+}
+
+void verifier_set_last_run_zero_dram_topk_agx(strata::core::Verifier* self, bool on) noexcept {
+    if (self == nullptr) return;
+    verifier_ext(self).last_run_zero_dram_topk = on;
+}
+
+bool verifier_can_use_batch_zero_dram_topk_agx(
+    const strata::core::Verifier*, const strata::core::NativeHead* head,
+    const int* rows, int S, int cap_S,
+    const std::vector<strata::kernels::SamplerParams>& slot_sp,
+    const std::vector<float*>& slot_bias_dev,
+    bool head_sampling, bool need_logits) noexcept {
+    if (!strata::agx::decode_env::split_head_zero_dram()) return false;
+    if (rows == nullptr || S <= 0 || !head_sampling || need_logits) return false;
+    if (head == nullptr || !head->loaded() || !head->is_split() || !native_head_supports_zero_dram_topk(*head)) {
+        return false;
+    }
+    if (S > head->max_split_t() || S > strata::kernels::kTopk64MaxPenRows) return false;
+    if (cap_S <= 0 || cap_S > head->max_split_t() || cap_S > strata::kernels::kTopk64MaxPenRows) return false;
+    if (zd_debug_or_sampler_blocked()) return false;
+    for (int t = 0; t < S; ++t) {
+        const int slot = rows[t];
+        if (slot < 0 || static_cast<size_t>(slot) >= slot_sp.size()) return false;
+        const auto& sp = slot_sp[static_cast<size_t>(slot)];
+        const bool pen = sp.penalty_last_n > 0 &&
+                         (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (pen && sp.penalty_last_n > strata::kernels::kTopk64MaxPenEntries) return false;
+        if (sp.logit_bias != nullptr) return false;
+        if (static_cast<size_t>(slot) < slot_bias_dev.size() && slot_bias_dev[static_cast<size_t>(slot)] != nullptr) {
+            return false;
+        }
+        const bool is_greedy = sp.greedy || sp.temperature <= 0.0f;
+        if (!is_greedy && sp.top_k > strata::kernels::kDistSplitMaxK) return false;
+    }
+    return true;
+}
+
+bool verifier_stage_batch_zero_dram_penalties_agx(
+    const strata::core::NativeHead* head, const int* rows, int S, const int32_t* tokens,
+    size_t n_slots,
+    const std::vector<strata::kernels::SamplerParams>& slot_sp,
+    const std::vector<std::vector<int32_t>>& slot_tail,
+    void* stream0, std::string& err) {
+    if (head == nullptr || rows == nullptr || tokens == nullptr || S <= 0 || S > strata::kernels::kTopk64MaxPenRows) {
+        err = "verify batch: invalid zero-dram penalty staging arguments";
+        return false;
+    }
+    int max_hlen = 0;
+    strata::kernels::SamplerParams params[strata::kernels::kTopk64MaxPenRows]{};
+    for (int t = 0; t < S; ++t) {
+        auto sp = slot_sp[static_cast<size_t>(rows[t])];
+        const bool pen = sp.penalty_last_n > 0 &&
+                         (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (!pen) {
+            sp.penalty_last_n = 0;
+        } else {
+            if (sp.penalty_last_n > strata::kernels::kTopk64MaxPenEntries) {
+                err = "verify batch: zero-dram penalty_last_n exceeds 64";
+                return false;
+            }
+            if (sp.penalty_last_n > max_hlen) max_hlen = sp.penalty_last_n;
+        }
+        params[t] = sp;
+    }
+    bool ok = false;
+    if (max_hlen == 0) {
+        ok = native_head_stage_zero_dram_penalties(*head, nullptr, nullptr, nullptr, S, stream0);
+    } else {
+        std::vector<const int32_t*> tails(n_slots, nullptr);
+        std::vector<int64_t> n_tails(n_slots, 0);
+        for (size_t b = 0; b < n_slots && b < slot_tail.size(); ++b) {
+            tails[b] = slot_tail[b].data();
+            n_tails[b] = static_cast<int64_t>(slot_tail[b].size());
+        }
+        int32_t hbuf[strata::kernels::kTopk64MaxPenRows * strata::kernels::kTopk64MaxPenEntries];
+        strata::kernels::slot_penalty_rows(rows, tokens, S, tails.data(), n_tails.data(), max_hlen, hbuf);
+        const int32_t* ptrs[strata::kernels::kTopk64MaxPenRows]{};
+        int lens[strata::kernels::kTopk64MaxPenRows]{};
+        for (int t = 0; t < S; ++t) {
+            if (params[t].penalty_last_n > 0) {
+                ptrs[t] = hbuf + static_cast<size_t>(t) * static_cast<size_t>(max_hlen);
+                lens[t] = max_hlen;
+            }
+        }
+        ok = native_head_stage_zero_dram_penalties(*head, params, ptrs, lens, S, stream0);
+    }
+    if (!ok) {
+        err = "verify batch: zero-dram penalty staging failed";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace strata::agx::decode
