@@ -4357,6 +4357,9 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 // Per host thread, like g_rot_* below: on a layer split each stage reads its chunks on a thread of its own, at the same time as the
 // others (prefill.cpp run_impl hands the next stage its chunk and goes on), and asks, launches and reads back on that thread.
 static thread_local bool g_dm16_want = false, g_dm16_used = false;
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
+static thread_local bool g_agx_in_wide_fallback = false;
+#endif
 void want_dm_f16(bool on) { g_dm16_want = on; }
 bool dm_f16_used() { return g_dm16_used; }
 
@@ -4938,7 +4941,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         return;
     }
 #endif
-    if (d.occ_nt > 0 || d.ws) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
+    if ((d.occ_nt > 0 || d.ws)
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
+        && !g_agx_in_wide_fallback
+#endif
+    ) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
         WideBatch w;
         w.e0 = b.e0;
         w.e1 = b.e1;
@@ -5117,6 +5124,8 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     if (iq_down_format(g.d_type) || g.d_type == T_IQ4_XS || g.d_type == T_Q4_K || g.d_type == T_Q5_K || g.d_type == T_Q6_K || g.d_type == T_Q8_0 || g.d_type == T_Q5_1 || g.d_type == T_Q5_0) {
         // Non-I8TC / non-E4M3 layer routed into WideBatch because moe_native_wide() is true:
         // slice cleanly into Batch chunks (<= kMaxBatch) so it executes the exact native_kernel for its format.
+        const bool prev_fb = g_agx_in_wide_fallback;
+        g_agx_in_wide_fallback = true;
         for (int32_t e = b.e0; e < b.e1; e += kMaxBatch) {
             Batch sub;
             sub.e0 = e;
@@ -5124,6 +5133,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             for (int32_t j = 0; j < sub.e1 - sub.e0; ++j) sub.blob[j] = b.blob[e - b.e0 + j];
             experts_native(sub, g, n_expert, n, scratch, xa, src, ha, dm, stream);
         }
+        g_agx_in_wide_fallback = prev_fb;
         return;
     }
 #endif
