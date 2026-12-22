@@ -2,6 +2,7 @@
 #include "strata/agx/env.hpp"
 
 #include "strata/core/emulate.hpp"
+#include "strata/core/q4_opt.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -72,6 +73,13 @@ bool is_ruling4_rejected(const std::pair<std::string, std::string>& kv, int cc) 
     if (cc == 89) {
         if (kv.first == "STRATA_AD102_QSA" && kv.second == "1") return true;
         if (kv.first == "STRATA_AD102_OPT" && kv.second == "1") return true;
+#ifdef STRATA_Q4_OPT
+        if (strata::core::q4_opt_enabled()) {
+            if (kv.first == "STRATA_VHEAD_BITPLANE" && kv.second == "1") return true;
+            if (kv.first == "STRATA_B6_MMVQ_ROWS" && kv.second == "1") return true;
+            if (kv.first == "STRATA_Q80_ROWS1" && kv.second == "1") return true;
+        }
+#endif
     }
     return false;
 }

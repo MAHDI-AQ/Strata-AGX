@@ -11451,9 +11451,13 @@ bool fused_gr_hc_soa128_enabled() {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     const char* v = std::getenv("STRATA_HC_SOA128");
     if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
-    // Wide down quantizes normalized activations to Q8_1; SoA slices use FP32.
-    // Keep AoS at load time whenever a later window can take the wide path.
+    // Wide AoS path quantizes normalized activations to Q8_1 (non-fused); keep AoS at load time
+    // unless STRATA_HC_WIDE=0 or STRATA_HC_WIDE_FUSED=1|2 (which natively runs single-pass SoA128 wide).
+#if STRATA_VERIFY_MAX_T >= 16
+    if (kFusedGrWideT > kFusedGrMaxT && hc_wide_enabled() && hc_wide_fused_mode() == 0) return false;
+#else
     if (kFusedGrWideT > kFusedGrMaxT && hc_wide_enabled()) return false;
+#endif
     // Require tc_mode == 1 so STRATA_HC_Q8_TC=0|2 never repacks in-place and then falls through to AoS kernels.
     return hc_q8_tc_mode() == 1 && hc_soa128_device_ok();
 #else
