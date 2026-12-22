@@ -705,33 +705,4 @@ void native_qsa_indexer_append_steps_layers_meta(
 
 }  // namespace strata::agx::decode
 
-// ============================================================================
-// 6. ple_block_projected_meta (thin wrapper over strata::agx::decode::ple_postops_meta)
-// Declared in include/strata/agx/core/ple_vram_cache.hpp under strata::kernels.
-// ============================================================================
-namespace strata::kernels {
-
-void ple_block_projected_meta(const float* projected_key, const float* projected_value,
-                              const float* hidden, int row_t, const BatchStepMeta* meta,
-                              float* const* slot_hists, const PleWeights& w, PleOut& out,
-                              void* scratch, void* stream) {
-    if (!projected_key || !projected_value || !hidden || !meta || !slot_hists || !out.result || !scratch)
-        return;
-    const int n_embd = NG_N_EMBD, hc_dim = NG_HC_DIM;
-    float* d_scratch = static_cast<float*>(scratch);
-    float* d_key = d_scratch;
-    float* d_query = d_key + hc_dim;
-    float* d_norm = d_query + hc_dim;
-    float* d_gated = d_norm + hc_dim;
-    float* d_conv = d_gated + hc_dim;
-    float* d_value = d_conv + hc_dim;
-    float* d_gate = d_value + n_embd;
-    float* norm_dst = out.normalized ? out.normalized : d_norm;
-    NativePlePostopsBuffers buffers{d_key, d_query, d_gate, d_gated, norm_dst, d_conv, out.result};
-    strata::agx::decode::ple_postops_meta(projected_key, hidden, projected_value, row_t, meta,
-                                          slot_hists, w, buffers, stream);
-}
-
-}  // namespace strata::kernels
-
 #endif  // STRATA_AGX_EXT
