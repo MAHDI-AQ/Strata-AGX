@@ -1541,6 +1541,13 @@ static inline bool e4m3_type_supported(int t) noexcept {
            t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ1_M;
 }
 
+static inline bool is_agx_only_pair(int gu_type, int d_type) noexcept {
+    return gu_type == T_IQ1_M || gu_type == T_Q2_K || gu_type == T_Q3_K || gu_type == T_Q2_0 ||
+           gu_type == T_Q4_K || gu_type == T_Q5_K ||
+           d_type == T_IQ1_M || d_type == T_Q2_K || d_type == T_Q3_K || d_type == T_Q2_0 ||
+           d_type == T_Q4_K || d_type == T_Q5_K;
+}
+
 #ifdef _STRATA_AGX_UNDEF_Q4_OPT
 #undef STRATA_Q4_OPT
 #undef _STRATA_AGX_UNDEF_Q4_OPT
@@ -1598,18 +1605,20 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
     const int64_t k_used = strata::core::kCompiledGeometry.n_expert_used;
     const int64_t n_tok = (tl_n_tok > 0) ? tl_n_tok : (n / std::max<int64_t>(1, k_used));
     const size_t need_h = (size_t) n * (size_t) D_ROWS_K * 2u;
+    const bool agx_only = is_agx_only_pair(g.gu_type, g.d_type);
     const auto decline = [&](const char* why) -> bool {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             std::fprintf(stderr,
-                         "strata-agx: dm16 decline (%s) gu=%d d=%d n=%lld n_tok=%lld tl_x16=%p xa=%p ha=%p dm=%p h_bytes=%zu need_h=%zu\n",
-                         why, g.gu_type, g.d_type, (long long) n, (long long) n_tok,
+                         "strata-agx: dm16 decline (%s) agx_only=%d gu=%d d=%d n=%lld n_tok=%lld tl_x16=%p xa=%p ha=%p dm=%p h_bytes=%zu need_h=%zu\n",
+                         why, (int) agx_only, g.gu_type, g.d_type, (long long) n, (long long) n_tok,
                          tl_x16, xa, ha, (const void*) dm, tl_h_bytes, need_h);
             std::fflush(stderr);
         }
         return false;
     };
-    if (n_tok < std::max<int64_t>(256, fl.moe_kscalar_min_t)) return decline("n_tok");
+    const int64_t min_tok = (agx_only && tl_x16 != nullptr) ? 1 : std::max<int64_t>(256, fl.moe_kscalar_min_t);
+    if (n_tok < min_tok) return decline("n_tok");
     if (!tl_x16 || !xa || xa == tl_x16 || !ha || !dm) return decline("null_or_alias");
     if (((reinterpret_cast<uintptr_t>(tl_x16) | reinterpret_cast<uintptr_t>(xa) |
           reinterpret_cast<uintptr_t>(ha)) & 15u) != 0u) return decline("align16");
@@ -1642,6 +1651,23 @@ bool try_moe_e4m3_async_dm16_wide(const WideBatch& b, const NativeGeom& g,
         default: break;
     }
     if (!gu_setup_ok) return decline("setup_gu");
+    int occ_d_chk = 1;
+    bool d_setup_ok = false;
+    switch (g.d_type) {
+        case T_Q2_K:    d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_Q2_K, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_Q2_K, false, false>(dev, occ_d_chk); break;
+        case T_Q3_K:    d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_Q3_K, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_Q3_K, false, false>(dev, occ_d_chk); break;
+        case T_Q2_0:    d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_Q2_0, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_Q2_0, false, false>(dev, occ_d_chk); break;
+        case T_Q4_K:    d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_Q4_K, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_Q4_K, false, false>(dev, occ_d_chk); break;
+        case T_Q5_K:    d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_Q5_K, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_Q5_K, false, false>(dev, occ_d_chk); break;
+        case T_IQ2_XXS: d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_IQ2_XXS, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_IQ2_XXS, false, false>(dev, occ_d_chk); break;
+        case T_IQ2_XS:  d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_IQ2_XS, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_IQ2_XS, false, false>(dev, occ_d_chk); break;
+        case T_IQ2_S:   d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_IQ2_S, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_IQ2_S, false, false>(dev, occ_d_chk); break;
+        case T_IQ3_XXS: d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_IQ3_XXS, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_IQ3_XXS, false, false>(dev, occ_d_chk); break;
+        case T_IQ3_S:   d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_IQ3_S, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_IQ3_S, false, false>(dev, occ_d_chk); break;
+        case T_IQ1_M:   d_setup_ok = (use_dm16 && setup_async_e4m3_kernel<T_IQ1_M, false, true>(dev, occ_d_chk)) || setup_async_e4m3_kernel<T_IQ1_M, false, false>(dev, occ_d_chk); break;
+        default: break;
+    }
+    if (!d_setup_ok) return decline("setup_d");
     const int64_t n_vec16 = (n_tok * (int64_t) GU_ROWS_K) / 16;
     if (n_vec16 > 0) {
         const unsigned qg = (unsigned) std::min<int64_t>((n_vec16 + 255) / 256, (int64_t) sms * 16);
@@ -1735,12 +1761,7 @@ bool moe_native_wide() noexcept {
 
 bool moe_kscalar_prefill_t_ok(int gu_type, int d_type, int64_t n_tok) noexcept {
     if (!moe_native_supported(gu_type, d_type)) return true;
-    const bool needs_agx_only =
-        gu_type == T_IQ1_M || gu_type == T_Q2_K || gu_type == T_Q3_K || gu_type == T_Q2_0 ||
-        gu_type == T_Q4_K || gu_type == T_Q5_K ||
-        d_type == T_IQ1_M || d_type == T_Q2_K || d_type == T_Q3_K || d_type == T_Q2_0 ||
-        d_type == T_Q4_K || d_type == T_Q5_K;
-    if (!needs_agx_only) return true;
+    if (!is_agx_only_pair(gu_type, d_type)) return true;
     return n_tok >= std::max<int64_t>(256, flags().moe_kscalar_min_t);
 }
 
