@@ -232,6 +232,10 @@ void generate_shutdown_cleanup() noexcept;
 
 /// Binary Delta IPC framing predicate & CRC32 prefix check (generate_cli_agx.cpp — A-08).
 bool generate_is_binary_ipc_line(const std::string& line) noexcept;
+bool generate_rewrite_binary_ipc_line(std::string& line, std::string& buf, size_t& scanned, int fd);
+bool generate_handle_nvme_ipc_line(const std::string& line);
+bool generate_parse_agx_flag(const std::string& arg, int argc, char** argv, int& i, int& rc_out);
+bool generate_piped_mtp_wide_enabled() noexcept;
 uint32_t generate_ipc_crc32_prefix(const int32_t* ids, size_t n) noexcept;
 bool generate_decode_binary_delta_tokens(const int32_t* base_ids,
                                          size_t base_len,

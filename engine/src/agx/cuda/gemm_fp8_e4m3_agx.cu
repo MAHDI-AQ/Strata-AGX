@@ -3894,7 +3894,7 @@ bool try_gemm_native_i8_bf16_out(const void* gemm_key, void* stream,
     return launch_i8_gemm_fused_scale_epilogue_bf16(
         static_cast<int8_t*>(st->x_buf), ent->w8i,
         static_cast<float*>(st->x_scale_buf), ent->d_scale_w,
-        Y_bf16, T, N, K, N, 0.0f, static_cast<cudaStream_t>(stream));
+        Y_bf16, T, N, K, N, dev, static_cast<cudaStream_t>(stream));
 }
 
 bool launch_i8_gemm_fused_scale_epilogue_agx(const int8_t* X_i8, const float* scale_x,

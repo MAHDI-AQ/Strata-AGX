@@ -53,6 +53,16 @@ bool is_ruling4_rejected(const std::pair<std::string, std::string>& kv, int cc) 
     if (kv.first == "STRATA_GU_SWIGLU" && kv.second == "1") return true;
     if (kv.first == "STRATA_EXP_MODE" && kv.second == "8") return true;
     if (kv.first == "STRATA_SIDE_MIXER" && kv.second == "2") return true;
+    // BUG-6 (Ruling 4 exactness): block non-exact upstream sm_86/sm_89 defaults unless user opts in.
+    // (User-set env vars bypass nv_defaults completely; this only strips auto-injected defaults.)
+    if (kv.first == "STRATA_PF_GEMM_W8A8" && kv.second == "1") return true;
+    if (kv.first == "STRATA_DQ_FAST" && kv.second == "1") return true;
+    if (cc == 86) {
+        if (kv.first == "STRATA_PA_I8_TR" && kv.second == "1") return true;
+        if (kv.first == "STRATA_Q8_V70" && kv.second == "1") return true;
+        if (kv.first == "STRATA_MMVQ_IL_86Q" && kv.second == "1") return true;
+        if (kv.first == "STRATA_UC_SWZ" && kv.second == "1") return true;
+    }
     return false;
 }
 

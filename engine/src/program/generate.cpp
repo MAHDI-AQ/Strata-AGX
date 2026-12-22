@@ -4932,6 +4932,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
         else if (a == "--no-fast-select") o.no_fast_select = true;
+#ifdef STRATA_AGX_EXT
+        else if (int agx_rc = 0; strata::agx::lane_c::generate_parse_agx_flag(a, argc, argv, i, agx_rc)) { if (agx_rc != 0) return agx_rc; } // AGX-HOOK:gen-cli-flags
+#endif
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
@@ -9710,8 +9713,9 @@ int main(int argc, char** argv) {
             // On 96 GiB Strix Halo (STRATA_KQP_STRIX), keep per-slot KV so auto-coalesced BGEN admission stays active.
             const bool kqp_cuda_24gb_skv = kqp_cuda_24gb_skv_on();
             const bool kqp_skv_default = kqp_skv_default_on();
+            bool agx_skv_res_ok = o.kv_resident <= 0; STRATA_AGX_HOOK(if (strata::core::shared_kv_pool_enabled() && !o.kv_grow) agx_skv_res_ok = true);
             const bool shared_kv_want = (strata::core::shared_kv_pool_enabled() || kqp_skv_default) && o.serve && o.batch >= 2 &&
-                                        o.kv_resident <= 0 && !strata::core::qsa_kv_elastic() && !split_same &&
+                                        agx_skv_res_ok && !strata::core::qsa_kv_elastic() && !split_same &&
                                         g.n_qsa_layers() > 0;
             int64_t shared_kv_cells = 0;
             if (shared_kv_want) {
@@ -10061,7 +10065,11 @@ int main(int argc, char** argv) {
                                  : (int) strata::kernels::kVerifyNarrowT;   // 0.1.75.1
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
-            ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
+            ? std::min<int>(
+#ifdef STRATA_AGX_EXT
+                (strata::agx::lane_c::generate_piped_mtp_wide_enabled() && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT) ? (int) strata::kernels::kVerifyMaxT :
+#endif
+                (int) strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
         return std::max(plain, group_rows);
     };
     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
@@ -10660,10 +10668,14 @@ int main(int argc, char** argv) {
             why = "it does not combine with STRATA_BATCH_SELF_COMMIT (the window would keep its rows itself)";
         } else if (batch_df2_wanted) {   // the slots draft with DFlash2 and get no MTP slot drafters (#6160: SELF_COMMIT hid this)
             why = "the slots draft with DFlash2 (STRATA_BATCH_DF2), which the pipelined groups do not run";
-        } else if ((o.batch / o.batch_groups) * (1 + pm_drafts) > (int) strata::kernels::kVerifyNarrowT) {
+        } else if ((o.batch / o.batch_groups) * (1 + pm_drafts) > (int) strata::kernels::kVerifyNarrowT
+#ifdef STRATA_AGX_EXT
+                   && !(strata::agx::lane_c::generate_piped_mtp_wide_enabled() && (o.batch / o.batch_groups) * (1 + pm_drafts) <= (int) strata::kernels::kVerifyMaxT)
+#endif
+        ) {
             std::snprintf(buf, sizeof buf, "a group's window would hold %d rows (%d slots x %d), more than %d",
                           (o.batch / o.batch_groups) * (1 + pm_drafts), o.batch / o.batch_groups, 1 + pm_drafts,
-                          (int) strata::kernels::kVerifyNarrowT);
+                          (int) strata::kernels::kVerifyMaxT);
             why = buf;
         }
         if (why != nullptr) {
@@ -21186,6 +21198,9 @@ int main(int argc, char** argv) {
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
+#ifdef STRATA_AGX_EXT
+                if (strata::agx::lane_c::generate_rewrite_binary_ipc_line(l, buf, scanned, 0)) { if (l.empty()) continue; } // AGX-HOOK:bin-ipc-rx
+#endif
                 std::lock_guard<std::mutex> lk(st->mu);
                 // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
                 // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
@@ -26538,6 +26553,9 @@ int main(int argc, char** argv) {
             admit_slot = -1;
             bool bgen_rewritten = false, bgen_img = false;
             char* bgen_tail = nullptr;
+#ifdef STRATA_AGX_EXT
+            if (strata::agx::lane_c::generate_handle_nvme_ipc_line(line)) continue; // AGX-HOOK:nvme-ipc
+#endif
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
                 char* e1 = nullptr;

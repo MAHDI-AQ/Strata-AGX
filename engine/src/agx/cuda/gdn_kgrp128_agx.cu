@@ -1255,6 +1255,9 @@ bool gdn_conv_recurrence_fused_bf16_ready(const void* qkv, const void* conv_w, c
     int dev = -1, sms = 0;
     if (!gdn_device_ok_agx(dev, sms)) return false;
     (void) sms;
+    const int n_batch = (int) ((T + GCH - 1) / GCH);
+    const int cap_ch = std::min(std::max(n_batch, 1), 64);
+    if (gdn_tc_scratch_agx(dev, cap_ch).ti == nullptr) return false;
     return ensure_prep_attr<3, true>(dev) && ensure_scan_attr<4, 3, true>(dev);
 }
 

@@ -3718,7 +3718,11 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (d.w12 && r9700_fused_moe_on() && r9700_d_ok(t)) return true;
     if (((d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())) && kqp_d_ok(t)) return true;
 #else
+#ifdef STRATA_AGX_EXT
+    if (iq_down_format(t)) return d.occ_iq_down > 0 && !d.ws;
+#else
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
+#endif
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_IQ4_XS) return d.iq4xs_d;
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
@@ -5110,6 +5114,18 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     if (b.e1 <= b.e0 || n <= 0) return;
 #if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if (strata::agx::prefill::try_experts_native_wide(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-wb
+    if (iq_down_format(g.d_type) || g.d_type == T_IQ4_XS || g.d_type == T_Q4_K || g.d_type == T_Q5_K || g.d_type == T_Q6_K || g.d_type == T_Q8_0 || g.d_type == T_Q5_1 || g.d_type == T_Q5_0) {
+        // Non-I8TC / non-E4M3 layer routed into WideBatch because moe_native_wide() is true:
+        // slice cleanly into Batch chunks (<= kMaxBatch) so it executes the exact native_kernel for its format.
+        for (int32_t e = b.e0; e < b.e1; e += kMaxBatch) {
+            Batch sub;
+            sub.e0 = e;
+            sub.e1 = std::min<int32_t>(b.e1, e + kMaxBatch);
+            for (int32_t j = 0; j < sub.e1 - sub.e0; ++j) sub.blob[j] = b.blob[e - b.e0 + j];
+            experts_native(sub, g, n_expert, n, scratch, xa, src, ha, dm, stream);
+        }
+        return;
+    }
 #endif
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
