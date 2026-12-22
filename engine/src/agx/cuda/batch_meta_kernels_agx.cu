@@ -356,6 +356,10 @@ __device__ __forceinline__ void resolve_body_meta(KvStreamMap m, const int32_t* 
     }
 }
 
+__device__ __forceinline__ bool host_present_meta(const KvHostPools& h) {
+    return h.k_pool != nullptr || h.k_q != nullptr || h.k_q4 != nullptr;
+}
+
 __global__ void __launch_bounds__(RT_META) resolve_meta_kernel(
     const BatchStepMeta* __restrict__ meta, const SlotQsaPtrs* __restrict__ slot_qsa,
     const int32_t* __restrict__ ids, const int32_t* __restrict__ steps, int cap, int page_size) {
@@ -364,7 +368,7 @@ __global__ void __launch_bounds__(RT_META) resolve_meta_kernel(
     const int slot = meta->run_slot[r];
     if (slot < 0) return;
     const SlotQsaPtrs& sq = slot_qsa[slot];
-    if (sq.kv_mode != 1 || !sq.host.present() || sq.map.n_slots < RT_META) return;
+    if (sq.kv_mode != 1 || !host_present_meta(sq.host) || sq.map.n_slots < RT_META) return;
     const int first = meta->run_first[r];
     resolve_body_meta(sq.map, ids + (long long) first * cap,
                       steps + (long long) first * kStepCount,
@@ -379,7 +383,7 @@ __global__ void copy_meta_kernel(
     const int slot = meta->run_slot[r];
     if (slot < 0) return;
     const SlotQsaPtrs& sq = slot_qsa[slot];
-    if (sq.kv_mode != 1 || !sq.host.present()) return;
+    if (sq.kv_mode != 1 || !host_present_meta(sq.host)) return;
     const int need = sq.map.ctl[2];
     if (need <= 0) return;
     const MetaRuns runs = runs_of_meta(sq.attn_pools, sq.host, fmt, s);
