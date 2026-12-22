@@ -10053,6 +10053,11 @@ int main(int argc, char** argv) {
     auto pm_group_rows = [&]() -> int {
         const int gs = o.batch_groups > 1 && o.batch > 0 ? std::max(1, o.batch / o.batch_groups) : std::max(1, o.batch);
         const int rows = gs * pm_slot_rows();
+#ifdef STRATA_AGX_EXT
+        if (piped_mtp && o.batch_groups > 1 && o.batch > 0 &&
+            (strata::agx::lane_c::flags().piped_suffix || strata::agx::lane_c::flags().piped_mtp_adaptive_depth))
+            return std::max(rows, std::min<int>(16, (int) strata::kernels::kVerifyMaxT));
+#endif
         return pm_read_wide && o.batch_groups > 1 && rows < (int) strata::kernels::kVerifyNarrowT
                    ? (int) strata::kernels::kVerifyNarrowT : rows;
     };
@@ -25433,39 +25438,23 @@ int main(int argc, char** argv) {
             if (dr < 0) return -1;
             int eff_pm_d = pm_drafts;
             int eff_rows_cap = pmtp_rows_per_slot;
-            int eff_sam_cap = pmtp_rows_per_slot;
 #ifdef STRATA_AGX_EXT
-            if (agx_pmtp_adaptive || agx_piped_suffix) {
+            if (agx_pmtp_adaptive) {
                 const auto agx_sched = agx_group_spec_sched(b);
-                if (agx_pmtp_adaptive) {
-                    eff_pm_d = std::max(1, agx_sched.pm_drafts);
-                    eff_rows_cap = std::min(pmtp_group_cap, std::max(pmtp_rows_per_slot, 1 + eff_pm_d));
-                }
-                if (agx_piped_suffix) {
-                    eff_sam_cap = std::min(pmtp_group_cap,
-                        std::min((int) sl.lk_tok.size(), std::max(pmtp_rows_per_slot, 1 + agx_sched.sam_k_suf)));
-                }
+                eff_pm_d = std::max(1, agx_sched.pm_drafts);
+                eff_rows_cap = std::min(pmtp_group_cap, std::max(pmtp_rows_per_slot, 1 + eff_pm_d));
             }
 #endif
             const int64_t slot_rem = std::min<int64_t>(
                 strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1, o.max_context - sl.p - 2);
             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(eff_rows_cap - 1, slot_rem));
-            const int room_sam = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(eff_sam_cap - 1, slot_rem));
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
                 sl.lk_at = sl.p;
-                sl.lk_n = room_sam > 0 ? slot_sfx[(size_t) b].propose(room_sam, sl.lk_tok.data()) : 0;
+                sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(eff_rows_cap - 1, sl.lk_tok.data()) : 0;
                 sl.lk_m = slot_sfx[(size_t) b].last_match();
             }
-            const int k = plk ? std::min(sl.lk_n, room_sam) : 0;
-#ifdef STRATA_AGX_EXT
-            if (agx_piped_suffix &&
-                strata::agx::lane_c::generate_is_confident_piped_sam_hit(k, sl.lk_m, room_sam, 3, 6)) {
-                sl.w_lk = true;
-                sl.w_n = k;
-                return 1;
-            }
-#endif
+            const int k = plk ? std::min(sl.lk_n, room) : 0;
             if (k > 0) {
                 // against the draft layer's window: the one in hand, or - its chain still running - the one it usually has
                 const strata::spec::DraftPolicy::Pick pk =

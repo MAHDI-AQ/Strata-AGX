@@ -3400,12 +3400,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int64_t lgi = gi - strata::agx::decode::verifier_collapse_gdn0_agx(this);
                     const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
                     const int cap_runs = std::min<int>(n, strata::kernels::kBatchMaxRuns);
+                    const bool agx_gdn_qfuse = g_qfuse();
                     strata::agx::decode::gdn_step_norm_meta_agx(
                         strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
                         strata::agx::decode::verifier_collapse_gdn_table_agx(this) + (size_t) lgi * ns_t,
                         hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                         (int) HK, (int) HV, keep_rows ? one_ : nullptr, cap_runs, cs,
-                        nullptr, tb, 0);
+                        agx_gdn_qfuse ? (void*) xq_ : nullptr, tb, 0);
+                    if (agx_gdn_qfuse) gdn_q_done = true;
                 } else
 #endif
                 if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
