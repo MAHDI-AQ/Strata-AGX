@@ -1027,8 +1027,8 @@ def run_suite_a_plusplus_live(
 
 def _synthesize_base_root(nonce: str, target_tokens: int) -> str:
     vocab = (
-        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
-        "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+        "cat", "dog", "sun", "map", "red", "blue", "tree", "book",
+        "code", "data", "node", "line", "port", "time", "word", "plan",
     )
     chunk = " ".join(vocab) + " "
     header = f"BaseCloneRoot [{nonce}]: "
