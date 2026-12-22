@@ -11,6 +11,7 @@
 #include "strata/prefill/prefill.hpp"
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#include "strata/agx/dispatch_prefill.hpp" // AGX-HOOK:lane-a-pf-inc
 #endif
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
@@ -2124,6 +2125,7 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 
 Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() {
+    STRATA_AGX_HOOK(strata::agx::prefill::prefill_destroy(this)); // AGX-HOOK:lane-a-pf-dtor
     clear_taps();
     release();
 }
@@ -5499,6 +5501,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
         } else if (hand_in_ != nullptr && hand_in_ != m.R) {
+#ifdef STRATA_AGX_EXT
+            bool pp4_rx_ok = true;
+            if (strata::agx::prefill::try_async_pp4_recv(this, m.device, m.cs, m.R, hand_in_, hand_ev_, hand_pieces_, c0, T, n, D, pp4_rx_ok, err)) { if (!pp4_rx_ok) return false; } else // AGX-HOOK:lane-a-pp4-rx
+#endif
             if (cudaMemcpyAsync(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, cudaMemcpyHostToDevice, m.cs) !=
                 cudaSuccess) {
                 err = "prefill: the layer split's hand-off upload failed";
@@ -6727,6 +6733,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                     if (!qkvz_cat_done) {
+                        STRATA_AGX_HOOK(strata::agx::prefill::try_gdn_bf16out_qkvz(&m.gemm, m.cs, nullptr, 0, m.f16_io, kva_state_only, kva_gdn_norm, false, T, C, ZV, N, m.mixed_h, wqkv->native_type, wqkv->native_data, wg->native_type, wg->native_data, m.qkv, m.z, wc->data, m.hbuf, state, m.y, qkv_is_bf16, z_is_bf16)); // AGX-HOOK:lane-a-gdn-bf16qkvz
                         if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) g.ssm_conv_channels, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
@@ -7714,6 +7721,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 dm16_used = fp8_mxf_tc::dm_f16_used();
                             } else if (fused_nat) {
                                 fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                STRATA_AGX_HOOK(strata::agx::prefill::set_moe_f16a_context(m.mixed_h, m.H_bytes, T, m.cs)); // AGX-HOOK:lane-a-moe-ctx
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 if (wb) {
@@ -10497,6 +10505,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the layer split's P2P hand-off sync: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
+#ifdef STRATA_AGX_EXT
+            } else if ([&]{ const void* ev = nullptr; bool p2p = false, ok = true; if (!strata::agx::prefill::try_async_pp4_send(this, next_, m.device, next_->impl_->device, m.cs, m.R, next_->impl_->R, h, T, D, (bool) on_stage_chunk, ev, p2p, ok, err)) return false; if (!ok) return true; p2p_stage = p2p; if (ev) m.p2p_ev = *(const cudaEvent_t*) ev; return true; }()) { if (!err.empty()) return false; // AGX-HOOK:lane-a-pp4-tx
+#endif
             } else if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
                        cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
