@@ -2,6 +2,9 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:layer-qsa-ext
+#endif
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/kv_lazy.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
@@ -942,6 +945,9 @@ int64_t qsa_state_elastic_shrink(QsaState& st, const ModelGeometry&, int64_t cel
     return n;
 }
 void qsa_state_elastic_release(QsaState& st) {
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::layer_qsa_release_agx(&st); // AGX-HOOK:layer-qsa-release
+#endif
     if (st.kv_elastic >= 0 && (size_t) st.kv_elastic < g_pools.size()) {
         g_pools[(size_t) st.kv_elastic].reset();
     }

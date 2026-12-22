@@ -28,6 +28,10 @@
 
 #include <cstdint>
 
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/core/ple_vram_cache.hpp" // AGX-HOOK:ple-vram-cache
+#endif
+
 namespace strata::kernels {
 
 /// Opt in to pinned CUDA BF16/F32 MMVF for the PLE value projection only (default false).

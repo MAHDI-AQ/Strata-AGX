@@ -311,3 +311,7 @@ void qsa_block_scores_paged(const operations::SelectorOp&,const float*,const flo
 bool qsa_block_scores_slot_groups_paged(const operations::SelectorOp&,const QsaScoreGroups&,
     const QsaScorePageTables&,const float*,const int32_t*,int64_t,const QsaShapes&,float*,void*);
 }
+
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_qsa_agx.hpp"  // AGX-HOOK:qsa-select-hpp
+#endif

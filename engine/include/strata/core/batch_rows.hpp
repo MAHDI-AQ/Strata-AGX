@@ -15,7 +15,7 @@ namespace strata::core {
 /// another stage (a layer split), so [hbase, hbase + S) must fit the `handoff_rows` rows of the hand-off buffers.
 inline const char* batch_rows_error(const int* rows, int S, const int64_t* pos, int n_slots, int max_t, int hbase,
                                     bool via_handoff, int handoff_rows) {
-    if (S < 1 || S > max_t || hbase < 0 || (via_handoff && hbase + S > handoff_rows))
+    if (S < 1 || S > max_t || hbase < 0 || (via_handoff && (int64_t) hbase + (int64_t) S > (int64_t) handoff_rows)) // AGX-HOOK:batch-rows-overflow
         return "verify: batch rows out of range (init_slots)";
     for (int t = 0; t < S; ++t) {
         if (rows[t] < 0 || rows[t] >= n_slots) return "verify: a batch row's slot is out of range";
@@ -59,5 +59,64 @@ inline void batch_repack_handoff(int old_count, int count, const int* source, in
         offset += width;
     }
 }
+
+#ifdef STRATA_AGX_EXT
+/// Planned row inputs for one slot in a non-ragged piped-MTP group (AGX-HOOK:batch-rows-piped).
+struct PipedSlotPlan {
+    bool active = false;
+    bool rd_on = false;
+    bool stop = false;
+    bool w_lk = false;
+    int w_rd = 0;
+    int w_n = 0;
+    int64_t slot_limit = 0;
+    int64_t produced = 0;
+    int64_t pos = 0;
+};
+
+inline int piped_slot_planned_drafts(bool stop, int w_n, int64_t slot_limit, int64_t produced,
+                                     int64_t max_context, int64_t pos) {
+    if (stop || w_n <= 0) return 0;
+    const int64_t cap_new = slot_limit - produced - 1;
+    const int64_t cap_ctx = max_context - pos - 2;
+    int64_t nd = (int64_t) w_n;
+    if (cap_new < nd) nd = cap_new;
+    if (cap_ctx < nd) nd = cap_ctx;
+    return nd > 0 ? (int) nd : 0;
+}
+
+inline int piped_slot_planned_rows(const PipedSlotPlan& s, int64_t max_context) {
+    if (!s.active) return 0;
+    if (s.rd_on) return 1 + (s.w_rd > 0 ? s.w_rd : 0);
+    return 1 + piped_slot_planned_drafts(s.stop, s.w_n, s.slot_limit, s.produced, max_context, s.pos);
+}
+
+inline int piped_later_planned_rows(const PipedSlotPlan* slots, int gs, int t, int64_t max_context,
+                                    int* later_active_out = nullptr) {
+    int later_rows = 0;
+    int later_active = 0;
+    for (int u = t + 1; u < gs; ++u) {
+        if (!slots[u].active) continue;
+        ++later_active;
+        later_rows += piped_slot_planned_rows(slots[u], max_context);
+    }
+    if (later_active_out != nullptr) *later_active_out = later_active;
+    return later_rows;
+}
+
+inline int piped_clamp_slot_drafts(int planned_nd, int cur_rows_after_target, int row_budget,
+                                   int later_active) {
+    const int reserve = later_active > 0 ? later_active : 0;
+    const int avail = row_budget - cur_rows_after_target - reserve;
+    if (avail <= 0 || planned_nd <= 0) return 0;
+    return planned_nd < avail ? planned_nd : avail;
+}
+
+inline int piped_suffix_room(bool w_lk, int cur_rows, int cap, int later_rows) {
+    if (w_lk) return 0;
+    const int room = cap - cur_rows - (later_rows > 0 ? later_rows : 0);
+    return room > 0 ? room : 0;
+}
+#endif
 
 }  // namespace strata::core

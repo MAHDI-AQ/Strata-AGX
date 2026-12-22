@@ -2,6 +2,9 @@
 #include "strata/kernels/ple.hpp"
 
 namespace strata::kernels {
+#ifdef STRATA_AGX_EXT
+struct BatchStepMeta; // AGX-HOOK:ple-postops-meta
+#endif
 
 // Fixed qwen4exp single-token geometry: embd=2560, streams=4, history=9,
 // convolution kernel=4/dilation=3. All buffers are caller-owned and capture-safe.
@@ -48,5 +51,14 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
 void native_ple_postops_slot_batch(float* key, float* hidden, const float* value, float* const* histories,
                                    const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
                                    float* snap, void* stream);
+#ifdef STRATA_AGX_EXT
+void native_ple_postops_meta(const float* projected_key, const float* hidden, const float* value,
+                             int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                             const PleWeights& weights, const NativePlePostopsBuffers& buffers, void* stream); // AGX-HOOK:ple-postops-meta
+void native_ple_postops_meta_batch(const float* projected_key, float* hidden, const float* value,
+                                   int row_t0, int n_rows, const BatchStepMeta* meta,
+                                   float* const* slot_hists, const PleWeights& weights,
+                                   float* hist_snap, int64_t hs, void* stream); // AGX-HOOK:ple-postops-fast
+#endif
 
 } // namespace strata::kernels

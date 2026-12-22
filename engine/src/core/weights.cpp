@@ -1,5 +1,8 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:l2-persist-crc
+#endif
 #include "strata/artifact/pack_file.hpp"
 #include <vector>
 #include <cmath>
@@ -549,6 +552,9 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                     return false;
                 }
+#ifdef STRATA_AGX_EXT
+                strata::agx::decode::weight_table_crc_record(-1, "wt", r.name.c_str(), dst_base + r.dst_off + out_at, out_bytes, host_src); // AGX-HOOK:boot-crc
+#endif
                 upload_ms += now_ms() - u0;
                 done += n;
             }
@@ -672,9 +678,18 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         w->q8_scale = scales;
         w->resident = true;
         w->bytes = q.size() + sc.size() * 4;
+#ifdef STRATA_AGX_EXT
+        strata::agx::decode::weight_table_crc_record(-1, "wt", "hc_q8", codes, q.size(), q.data()); // AGX-HOOK:boot-crc
+        strata::agx::decode::weight_table_crc_record(-1, "wt", "hc_q8.s", scales, sc.size() * 4, sc.data()); // AGX-HOOK:boot-crc
+#endif
     }
     bytes = total;
     return true;
 }
+
+#ifdef STRATA_AGX_EXT
+WeightTable::~WeightTable() { strata::agx::decode::weight_table_release_l2_persist(*this); } // AGX-HOOK:l2-persist
+bool WeightTable::pack_l2_persist(int dev, std::string& err) { return strata::agx::decode::weight_table_pack_l2_persist(*this, dev, err); } // AGX-HOOK:l2-persist
+#endif
 
 }  // namespace strata::core

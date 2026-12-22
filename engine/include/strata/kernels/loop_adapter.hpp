@@ -93,6 +93,13 @@ struct LoopAdapter {
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
+#ifdef STRATA_AGX_EXT
+    bool single_pass_lora = false; // AGX-HOOK:lora-zero-tax
+    float lora_scale = 1.0f;
+    uint64_t lora_content_hash = 0;
+    bool has_single_pass_lora() const { return is_loaded && single_pass_lora && total_lora_hooks > 0; }
+    bool has_any_adapter() const { return loaded() || has_single_pass_lora(); }
+#endif
     /// True when pass-0 output must be kept separately from R_mprev for final-pass LoopCD
     /// (num_passes > 2 on non-dual-coda adapters; at num_passes == 2, R_mprev already holds pass-0 output).
     bool needs_separate_m0() const { return loaded() && !dual_coda && num_passes > 2; }
@@ -297,5 +304,9 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 /// Reads `omega_per_tok[t]` from device memory; tokens with `omega == 0.0f` leave `R_out` bit-identical to `m_cur`.
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
                             int n_tok, void* stream);
+
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/core/loop_adapter_lora_ext.hpp" // AGX-HOOK:lora-zero-tax
+#endif
 
 }  // namespace strata::kernels

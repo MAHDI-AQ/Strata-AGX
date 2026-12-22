@@ -12,6 +12,8 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/agx/hooks.hpp"  // AGX-HOOK:dispatch_moe_iq
+#include "strata/agx/dispatch_moe_iq_agx.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -7177,6 +7179,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     const unsigned grid = (unsigned) ((n_out + 15) / 16);
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    STRATA_AGX_TRY_RETURN(strata::agx::moe_iq::dense_i8_tc_agx_try_bm64_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, T, stream), true);  // AGX-HOOK:bm64_dec_mmvq
 
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 32)
     if (T > 32 && dense_i8_tc_l2act_ok(ggml_type, w, xq, n_in, T)) {

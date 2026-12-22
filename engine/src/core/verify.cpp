@@ -12,6 +12,7 @@
 #include "strata/core/per_device_flag.hpp"
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:lane-b-decode
 #endif
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -981,6 +982,9 @@ void Verifier::diag(std::FILE* f) const {
 
 
 Verifier::~Verifier() {
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::on_verifier_destroy(this); // AGX-HOOK:lane-b-dtor
+#endif
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -1357,6 +1361,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_fn().store(&release_live_verifiers);
     release_gpu_within_fn().store(&release_live_verifiers_within);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_on_init_agx(this, lb_, le_, &wt, device_, err); // AGX-HOOK:lane-b-init
+    if (!err.empty()) return false;
+#endif
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     provider_ = providers_ ? providers_->at(device_) : nullptr;
     if (!provider_) { err = "verify: missing CUDA provider for stage"; return false; }

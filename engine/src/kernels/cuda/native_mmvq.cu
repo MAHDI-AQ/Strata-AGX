@@ -27,6 +27,8 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/agx/hooks.hpp"  // AGX-HOOK:dispatch_moe_iq
+#include "strata/agx/dispatch_moe_iq_agx.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -1349,7 +1351,7 @@ bool g_multi_exact = true;   // until the upstream layout is timed on an idle GP
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
 // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
 int g_b6_rows = -1;
-int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
+int b6_rows_mode() { if (const int sr = strata::agx::moe_iq::native_mmvq_agx_small_rows_mode(); sr > 0) return sr; if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }  // AGX-HOOK:mmvq_small_rows
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
@@ -1980,6 +1982,7 @@ template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    STRATA_AGX_TRY_RETURN((std::is_same_v<F, SmallTraits<Q80Block, 8>> && g_multi_exact && strata::agx::moe_iq::native_mmvq_agx_try_ampere_q80_2048(w, x, y, n_in, n_out, NCOLS, s)), );  // AGX-HOOK:ampere_q80_2048
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70
@@ -3567,6 +3570,8 @@ int il_pad() {
 template <typename I, int R>
 void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s, int pf) {
     const auto* w = static_cast<const typename I::F::Block*>(weights);
+    STRATA_AGX_TRY_RETURN((strata::agx::moe_iq::native_mmvq_agx_try_ampere_il_2048(I::F::TYPE, w, x_il, y, n_in, n_out, ncols, s)), );  // AGX-HOOK:ampere_il_2048
+    STRATA_AGX_TRY_RETURN((strata::agx::moe_iq::native_mmvq_agx_try_ilq5k_nospill(I::F::TYPE, w, x_il, y, n_in, n_out, ncols, R, s)), );  // AGX-HOOK:ilq5k_nospill
     const unsigned blocks = unsigned(((n_out + R - 1) / R + 3) / 4);
     if (ncols == 1) {   // 143-dense: one column reads the plain q8_1 blocks (x_il is then the caller's x_q8_1)
         launch_il_one<I, 1, R>(blocks, w, static_cast<const int*>(x_il), nullptr, y, n_in, n_out, s, pf);
@@ -6722,6 +6727,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
         if (!wide) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
+        STRATA_AGX_TRY_RETURN((cc == 89 && strata::agx::moe_iq::native_mmvq_agx_il_89_rows(type, ncols, n_out) != 0), strata::agx::moe_iq::native_mmvq_agx_il_89_rows(type, ncols, n_out));  // AGX-HOOK:il_89_rows
         for (const Il58Arch& a : kIl58Arch)
             if (a.cc == cc && (cc != 89 || il_89_opt_in()))
                 for (size_t i = 0; i < a.n; ++i)
@@ -6793,6 +6799,7 @@ int il_rows(int type, int ncols, int n_out) {
 }
 int il_pf_table(int type, int ncols, int n_out) {
     const int cc = il_cc();
+    STRATA_AGX_TRY_RETURN((cc == 89 && strata::agx::moe_iq::native_mmvq_agx_il_89_pf(type, ncols, n_out) != 0), strata::agx::moe_iq::native_mmvq_agx_il_89_pf(type, ncols, n_out));  // AGX-HOOK:il_89_pf
 #ifdef STRATA_RTX30_CUDA
     if ((cc != 80 && cc != 70 && cc != 861 && cc != 1201 && cc != 121) || ncols < 2 || ncols > 8) return 0;
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -6954,9 +6961,9 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
-    if (g_tune_rows == 0 && n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+    if (g_tune_rows == 0 && n_out >= 256 && (ncols >= dense_i8_tc_min_t() || strata::agx::moe_iq::dense_i8_tc_agx_bm64_allow(ggml_type, n_out, ncols)) && ncols <= 64 &&  // AGX-HOOK:bm64_dec_allow
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
-        dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
+        (strata::agx::moe_iq::dense_i8_tc_agx_bm64_allow(ggml_type, n_out, ncols) || dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols))) {
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
@@ -6965,6 +6972,7 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
+    STRATA_AGX_TRY_RETURN(strata::agx::moe_iq::native_mmvq_il_v2_agx_launch(ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream), );  // AGX-HOOK:mmvq_il_v2
 #if !defined(__HIPCC__)
     if (ggml_type == 14 && q6_packed_mmvq_il(weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream)) {
         strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);

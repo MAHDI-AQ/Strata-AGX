@@ -11,6 +11,8 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/agx/hooks.hpp"  // AGX-HOOK:dispatch_moe_iq
+#include "strata/agx/dispatch_moe_iq_agx.hpp"
 #include "../../backends/cuda/dense.hpp"
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -5826,6 +5828,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #endif
         }();
 #if !defined(__HIPCC__)
+        STRATA_AGX_TRY_RETURN((tc_mode == 1 && strata::agx::moe_iq::fused_gr_agx_try_q8_t(m.a, T, part, ssg, st, hc_soa128_lookup(m.a[0].q8_down), hc_soa128_lookup(m.a[0].q8_up))), );  // AGX-HOOK:gr_agx_q8_t
         if (tc_mode == 1 && fused_gr_hc_soa128_enabled() &&
             (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 &&
             hc_soa128_lookup(m.a[0].q8_down) == 1 &&
@@ -11345,6 +11348,7 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
     }
 #endif
     if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    { bool q8_agx = false; STRATA_AGX_TRY_RETURN(strata::agx::moe_iq::fused_gr_agx_try_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8_agx), q8_agx); }  // AGX-HOOK:gr_soa128_wide
     if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);
@@ -11481,6 +11485,7 @@ bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1
     {
         std::lock_guard<std::mutex> lk(hc_soa128_mu());
         hc_soa128_map()[q8_dev] = is_up ? 2 : 1;
+        STRATA_AGX_HOOK(strata::agx::moe_iq::fused_gr_agx_hc_soa128_register(q8_dev, is_up ? 2 : 1));  // AGX-HOOK:soa128_reg
     }
     return true;
 #else
@@ -11494,6 +11499,7 @@ void fused_gr_hc_soa128_unregister(const void* q8_dev) {
     if (!q8_dev) return;
     std::lock_guard<std::mutex> lk(hc_soa128_mu());
     hc_soa128_map().erase(q8_dev);
+    STRATA_AGX_HOOK(strata::agx::moe_iq::fused_gr_agx_hc_soa128_unregister(q8_dev));  // AGX-HOOK:soa128_unreg
 #else
     (void) q8_dev;
 #endif

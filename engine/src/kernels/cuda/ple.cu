@@ -445,5 +445,22 @@ void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream
     if (n <= 0) return;
     ple_bf16_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
 }
+#ifdef STRATA_AGX_EXT
+void ple_block_projected_meta(const float* projected_key, const float* projected_value, const float* hidden,
+                              int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                              const PleWeights& w, PleOut& out, void* scratch, void* stream) { // AGX-HOOK:ple-meta
+    if (!projected_key || !projected_value || !hidden || !meta || !slot_hists || !out.result || !scratch) return;
+    float* d_scratch = (float*) scratch;
+    float* norm_dst = out.normalized ? out.normalized : (d_scratch + 2 * NG_HC_DIM);
+    NativePlePostopsBuffers b{d_scratch + NG_HC_DIM, norm_dst, d_scratch + 6 * NG_HC_DIM, d_scratch + 3 * NG_HC_DIM, norm_dst, d_scratch + 4 * NG_HC_DIM, out.result};
+    strata::agx::decode::ple_postops_meta(projected_key, hidden, projected_value, row_t, meta, slot_hists, w, b, stream);
+}
+void ple_history_advance_meta(int row_t, const BatchStepMeta* meta, float* const* slot_hists, const float* normalized, void* stream) {
+    strata::agx::decode::ple_history_advance_meta(row_t, meta, slot_hists, normalized, stream); // AGX-HOOK:ple-meta
+}
+void ple_hist_snap_meta(int row_t, const BatchStepMeta* meta, float* const* slot_hists, float* hist_snap, int64_t hs, void* stream) {
+    strata::agx::decode::ple_hist_snap_meta(row_t, meta, slot_hists, hist_snap, hs, stream); // AGX-HOOK:ple-meta
+}
+#endif
 
 }  // namespace strata::kernels

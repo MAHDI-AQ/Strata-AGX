@@ -19,6 +19,9 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_ple_postops.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:ple-postops-fast
+#endif
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
@@ -454,4 +457,18 @@ void native_ple_postops_slot_batch(float* key, float* hidden, const float* value
     postops_slots_kernel<<<slot_blocks, 256, 0, st>>>(hs, query_norm, w.conv1d_f16, hidden, gated, T, groups, snap);
     launch_check();
 }
+#ifdef STRATA_AGX_EXT
+void native_ple_postops_meta(const float* projected_key, const float* hidden, const float* value,
+                             int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                             const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
+    strata::agx::decode::ple_postops_meta(projected_key, hidden, value, row_t, meta, slot_hists, w, b, stream); // AGX-HOOK:ple-postops-meta
+}
+void native_ple_postops_meta_batch(const float* projected_key, float* hidden, const float* value,
+                                   int row_t0, int n_rows, const BatchStepMeta* meta,
+                                   float* const* slot_hists, const PleWeights& w,
+                                   float* hist_snap, int64_t hs, void* stream) {
+    (void) strata::agx::decode::try_ple_postops_meta_batch(
+        projected_key, hidden, value, row_t0, n_rows, meta, slot_hists, w, hist_snap, hs, stream); // AGX-HOOK:ple-postops-fast
+}
+#endif
 } // namespace strata::kernels

@@ -1,4 +1,8 @@
 #include "strata/core/native_dense.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/core/lora_promote_q8.hpp" // AGX-HOOK:lora-promote-q8
+#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:boot-crc
+#endif
 #include "strata/core/dense_arena.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -827,6 +831,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;
             item.ref->native_q8_1 = scratch.get();
+#ifdef STRATA_AGX_EXT
+            if (strata::agx::decode::weight_table_crc_enabled()) { // AGX-HOOK:boot-crc
+                (void) item.data_ptr;  // Host snapshot verified at load_hc_q8 / WeightTable::load.
+            }
+#endif
             if (item.inplace_packed) {
                 strata::kernels::native_q8_0_packed_register(item.data_ptr, item.data_ptr, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);

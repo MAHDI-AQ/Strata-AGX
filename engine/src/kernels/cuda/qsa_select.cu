@@ -39,6 +39,8 @@
 
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
+#include "strata/agx/hooks.hpp"  // AGX-HOOK:qsa-select-inc
+#include "strata/agx/dispatch_qsa_agx.hpp"  // AGX-HOOK:qsa-select-inc
 #include "strata/kernels/native_qsa_indexer.hpp"
 
 #include "strata/core/dispatch_stats.hpp"
@@ -4200,6 +4202,7 @@ void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, c
         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
         std::exit(1);
     }
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks), );  // AGX-HOOK:qsa-scores
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if ((strata::core::r9700_q4_qsa_scores_thread() || strata::core::kqp_amd_dec()) && dispatch_policy.multi && active_blocks <= 0 && nq >= 4 && nq <= 32) {
         cudaStream_t st = (cudaStream_t) stream;
@@ -5245,6 +5248,7 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     const bool old=dispatch_policy.old;
     if (nq <= 0) return;
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks), );  // AGX-HOOK:qsa-topk
 #if !defined(__HIPCC__)
     // sm_90+: a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids.
     // STRATA_QSA_CLUSTER=0: the one-CTA kernels below
@@ -8135,6 +8139,7 @@ uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) {
 
 bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
                        uint64_t scratch_bytes, void* stream) {
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_two_pass_keys(pooled, n_blocks, nq_cap, max_blocks, scratch, scratch_bytes, stream), true);  // AGX-HOOK:qsa-tp-keys
     if (!qsa_two_pass_on() || n_blocks > max_blocks || nq_cap <= 0 || nq_cap > 4096) return false;
     const int f16_m = tp_f16_status().mode();
     if (f16_m >= 2) {
@@ -8173,6 +8178,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks, const operations::SelectorOp& op) {
     if (nq <= 0) return true;
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_two_pass(pooled, dead, q_idx, steps, nq, nq_cap, max_blocks, s, scores, scratch, scratch_bytes, stream, active_blocks), true);  // AGX-HOOK:qsa-tp-scores
     if (!qsa_two_pass_on() || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
         nq > nq_cap || nq_cap > 4096)
         return false;

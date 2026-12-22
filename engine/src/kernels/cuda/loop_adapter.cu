@@ -1,5 +1,8 @@
 // src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4_exp) safetensors loader & CUDA kernels.
 #include "strata/kernels/loop_adapter.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:lora-zero-tax
+#endif
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -1828,5 +1831,44 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
                                     static_cast<cudaStream_t>(stream)>>>(m_cur, m_ref, R_out, omega_per_tok,
                                                                          (int) la.n_embd, (int) la.hc);
 }
+
+#ifdef STRATA_AGX_EXT
+bool loop_lora_static_merge_q8_enabled() { return strata::agx::decode::lora_static_merge_q8_on(); } // AGX-HOOK:lora-zero-tax
+bool loop_lora_static_merge_promote_q8_enabled() { return strata::agx::decode::lora_static_merge_promote_q8_on(); }
+bool loop_lora_fast_bf16_enabled() { return strata::agx::decode::lora_fast_bf16_on(); }
+bool loop_lora_host_matrix_view(int64_t l, LoopTarget t, int in_d, int out_d, const float** a, const float** b, int* r) {
+    return strata::agx::decode::lora_host_matrix_view(l, t, in_d, out_d, a, b, r);
+}
+void loop_lora_mark_premerged(int dev, int64_t l, LoopTarget t, const void* p) {
+    strata::agx::decode::lora_mark_premerged(dev, l, t, p);
+}
+void loop_lora_clear_premerged_device(int dev) { strata::agx::decode::lora_clear_premerged_device(dev); }
+bool loop_lora_prepare_stage(int64_t lo, int64_t hi, const LoraWeightTargetDesc* t, size_t n, std::string& err) {
+    return strata::agx::decode::lora_prepare_stage_agx(lo, hi, t, n, err);
+}
+bool loop_lora_stage_has_online_hooks(int64_t lo, int64_t hi) { return strata::agx::decode::lora_stage_has_online_hooks(lo, hi); }
+bool loop_lora_any_online_hooks() { return strata::agx::decode::lora_any_online_hooks(); }
+void loop_lora_add_bf16(const uint16_t* x, int xld, float* y, int yld, int p, int64_t l, LoopTarget t, int nt, void* s) {
+    strata::agx::decode::lora_add_bf16_agx(x, xld, y, yld, p, l, t, nt, s);
+}
+void loop_lora_add_pair(const float* x, int xld, float* y0, int y0ld, float* y1, int y1ld, int p, int64_t l, LoopTarget t0, LoopTarget t1, int nt, void* s) {
+    strata::agx::decode::lora_add_pair_agx(x, xld, y0, y0ld, y1, y1ld, p, l, t0, t1, nt, s);
+}
+void loop_lora_add_pair_f16(const uint16_t* x, int xld, float* y0, int y0ld, float* y1, int y1ld, int p, int64_t l, LoopTarget t0, LoopTarget t1, int nt, void* s) {
+    strata::agx::decode::lora_add_pair_f16_agx(x, xld, y0, y0ld, y1, y1ld, p, l, t0, t1, nt, s);
+}
+bool loop_lora_a_pair_precompute(const float* x, int xld, int p, int64_t l, LoopTarget t0, LoopTarget t1, int nt, void* s) {
+    return strata::agx::decode::lora_a_pair_precompute_agx(x, xld, p, l, t0, t1, nt, s);
+}
+void loop_lora_b_from_tmp(float* y, int yld, int p, int64_t l, LoopTarget t, int slot, int nt, void* s) {
+    strata::agx::decode::lora_b_from_tmp_agx(y, yld, p, l, t, slot, nt, s);
+}
+void loop_lora_add_bf16_out(const float* x, int xld, uint16_t* y, int yld, int p, int64_t l, LoopTarget t, int nt, void* s) {
+    strata::agx::decode::lora_add_bf16_out_agx(x, xld, y, yld, p, l, t, nt, s);
+}
+void loop_lora_add_pair_bf16_out(const float* x, int xld, uint16_t* y0, int y0ld, uint16_t* y1, int y1ld, int p, int64_t l, LoopTarget t0, LoopTarget t1, int nt, void* s) {
+    strata::agx::decode::lora_add_pair_bf16_out_agx(x, xld, y0, y0ld, y1, y1ld, p, l, t0, t1, nt, s);
+}
+#endif
 
 }  // namespace strata::kernels
