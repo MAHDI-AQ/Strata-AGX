@@ -2,6 +2,10 @@
 
 #include "strata/core/conversation_segment_pool.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/agx/hooks.hpp" // AGX-HOOK:conv-buf-inc
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_conv_mtp.hpp"
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -161,8 +165,15 @@ private:
         template<class U> struct rebind { using other = DefaultInit<U>; };
         DefaultInit() = default;
         template<class U> DefaultInit(const DefaultInit<U>&) noexcept {}
-        T* allocate(size_t n) { return static_cast<T*>(conversation_buffer_detail::segment_alloc(n * sizeof(T))); }
-        void deallocate(T* p, size_t n) noexcept { conversation_buffer_detail::segment_free(p, n * sizeof(T)); }
+        T* allocate(size_t n) {
+            T* p = static_cast<T*>(conversation_buffer_detail::segment_alloc(n * sizeof(T)));
+            STRATA_AGX_HOOK(strata::agx::lane_c::conv_buffer_on_alloc(p, n * sizeof(T))); // AGX-HOOK:conv-buf-alloc
+            return p;
+        }
+        void deallocate(T* p, size_t n) noexcept {
+            STRATA_AGX_HOOK(strata::agx::lane_c::conv_buffer_on_dealloc(p, n * sizeof(T))); // AGX-HOOK:conv-buf-dealloc
+            conversation_buffer_detail::segment_free(p, n * sizeof(T));
+        }
         template<class U> void construct(U* p) { ::new ((void*) p) U; }
         template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
     };

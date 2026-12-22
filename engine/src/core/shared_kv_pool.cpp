@@ -1,7 +1,9 @@
 // src/core/shared_kv_pool.cpp - S10 Shared Paged KV Pool & Cross-Slot Prefix CoW (#9057).
 #include "strata/core/shared_kv_pool.hpp"
+#include "strata/agx/hooks.hpp" // AGX-HOOK:skv-inc
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#include "strata/agx/dispatch_conv_mtp.hpp"
 #endif
 
 #include "strata/core/device.hpp"
@@ -80,6 +82,7 @@ int64_t shared_kv_pool_cells_env() {
 }
 
 SharedKvArena::~SharedKvArena() {
+    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_arena_destroy(*this)); // AGX-HOOK:skv-arena-dtor
     if (device_buf != nullptr) {
         const ScopedDevice on(device);
         (void) cudaFree(device_buf);
@@ -114,6 +117,7 @@ void SharedKvArena::note_eviction(int64_t pages_freed) {
     std::lock_guard<std::mutex> lk(mu);
     ++core.evict_ops;
     if (pages_freed > 0) core.evicted_pages += (uint64_t) pages_freed;
+    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_note_eviction(*this, pages_freed)); // AGX-HOOK:skv-evict
 }
 
 void* SharedKvArena::layer_array_ptr(int64_t local_layer, int array_idx) const {
@@ -151,6 +155,7 @@ SharedKvBinding::~SharedKvBinding() {
     if (arena && host_page_table != nullptr) {
         shared_kv_release_from(*this, 0, nullptr);
     }
+    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_binding_destroy(*this)); // AGX-HOOK:skv-bind-dtor
     if (host_page_table != nullptr) {
         if (host_pinned) {
             (void) cudaFreeHost(host_page_table);
@@ -320,7 +325,11 @@ void shared_kv_release_from(SharedKvBinding& b, int64_t first_logical_page, void
     if (!b.arena || b.host_page_table == nullptr) return;
     SharedKvArena& a = *b.arena;
     std::lock_guard<std::mutex> lk(a.mu);
+    const int64_t old_active = b.active_pages;
+    bool any_shared = false;
+    STRATA_AGX_HOOK(for (int64_t p = std::max<int64_t>(0, first_logical_page); p < std::min<int64_t>(old_active, b.max_pages); ++p) { const int32_t phys = b.host_page_table[p]; if (phys >= 0 && (size_t) phys < a.core.refcount.size() && a.core.refcount[(size_t) phys] > 1u) { any_shared = true; break; } }); // AGX-HOOK:skv-release
     a.core.release_from(b.host_page_table, b.active_pages, first_logical_page);
+    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_release_from(b, first_logical_page, old_active, any_shared));
 }
 
 void shared_kv_truncate(SharedKvBinding& b, int64_t upto_cells, void* stream) {
@@ -403,6 +412,7 @@ bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens,
         res = a.core.prepare_write(b.host_page_table, b.max_pages, b.active_pages, pos0, n_tokens, err);
     }
     if (!res.ok) return false;
+    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_prepare_write(b, pos0, !res.cow_copies.empty(), res.dirty_hi >= res.dirty_lo)); // AGX-HOOK:skv-prepare
     if (res.dirty_hi < res.dirty_lo && res.cow_copies.empty()) return true;
 
     const ScopedDevice on(a.device);
@@ -443,6 +453,7 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
             return false;
     }
     if (n_pages > 0) {
+        STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_share_prefix(from, to, upto_cells)); // AGX-HOOK:skv-share
         const ScopedDevice on(a.device);
         const cudaError_t ce = cudaMemcpyAsync(to.dev_page_table, to.host_page_table,
                                                (size_t) n_pages * sizeof(int32_t), cudaMemcpyHostToDevice,
@@ -471,6 +482,7 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
             return false;
     }
     const int64_t n_pages = (int64_t) src_pages.size();
+    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_clone_prefix(to)); // AGX-HOOK:skv-clone
     std::vector<SharedKvCopyRun> runs;
     shared_kv_coalesce_copy_runs(src_pages, dst_pages, runs);
 

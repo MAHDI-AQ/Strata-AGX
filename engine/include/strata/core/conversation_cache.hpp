@@ -27,7 +27,9 @@
 #include <malloc.h>
 #endif
 
+#include "strata/agx/hooks.hpp" // AGX-HOOK:conv-cache-inc
 #ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_conv_mtp.hpp"
 namespace strata::agx { struct ConvCacheExt; }
 #endif
 namespace strata::core {
@@ -534,6 +536,11 @@ public:
         if (gdsf_) record_taken(out);
         return out;
     }
+#ifdef STRATA_AGX_EXT
+    ~ConversationCache() {
+        STRATA_AGX_HOOK(strata::agx::lane_c::conv_cache_on_destroy(*this)); // AGX-HOOK:conv-cache-dtor
+    }
+#endif
 
     // A checkpoint inside a parked conversation that a NEW conversation starts with - a sibling subagent sharing the
     // system prompt and tool list, a compacted history - is borrowed: restored from the entry, which stays parked.

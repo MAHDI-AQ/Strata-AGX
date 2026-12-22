@@ -1,8 +1,10 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/agx/hooks.hpp" // AGX-HOOK:mtp-inc
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#include "strata/agx/dispatch_conv_mtp.hpp"
 #endif
 #include "strata/core/batch_wide_groups.hpp"
 #include "strata/core/mtp_geometry_error.hpp"
@@ -290,6 +292,7 @@ namespace { void flush_mtp_profile_and_timing(); }  // defined below with g_mp /
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     cs_busy_ = false;
+    STRATA_AGX_HOOK(strata::agx::lane_c::mtp_on_destroy(*this)); // AGX-HOOK:mtp-dtor
     flush_mtp_profile_and_timing();
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
@@ -1039,7 +1042,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         carve(real, (uint64_t) shared->max_t_, shared_W);
     } else {
         if (cudaMalloc(&arena_, count.used) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }
+        STRATA_AGX_HOOK(if (!strata::agx::lane_c::mtp_memset_arena_async(*this, arena_, 0, count.used, cs_, true)) cudaMemset(arena_, 0, count.used)); // AGX-HOOK:mtp-memset-arena
+#ifndef STRATA_AGX_EXT
         cudaMemset(arena_, 0, count.used);
+#endif
         arena_bytes_ = count.used;
         owns_arena_ = true;
         Bump real;
@@ -1136,7 +1142,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             h_qsa_floor_ = (int32_t*) hqf;
             m_qsa_floor_ = (int32_t*) mqf;
             *h_qsa_floor_ = 0;
+            STRATA_AGX_HOOK(if (!strata::agx::lane_c::mtp_memset_arena_async(*this, d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_, true)) cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t))); // AGX-HOOK:mtp-memset-qsasel
+#ifndef STRATA_AGX_EXT
             cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
+#endif
             mtp_sparse_kv_on_ = true;
             if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_SPARSE_K"); e && e[0]) mtp_sparse_k_ = std::clamp(std::atoi(e), 32, 1024);
             if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_LOCAL_WIN"); e && e[0]) mtp_local_win_ = std::clamp(std::atoi(e), 64, 2048);
@@ -2762,6 +2771,7 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
         return false;
     }
     pf_cap_ = n * per_row;
+    STRATA_AGX_HOOK((void) strata::agx::lane_c::mtp_reserve_persistent_bounce(*this, g_ ? (g_->hc * g_->n_embd) : 0, 256, err)); // AGX-HOOK:mtp-bounce-reserve
     return true;
 }
 
@@ -3638,7 +3648,10 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
         err = "mtp batch: staging buffers do not fit";
         return false;
     }
+    STRATA_AGX_HOOK(if (!strata::agx::lane_c::mtp_memset_arena_async(*this, bm_arena_, 0, count.used, cs_, true)) cudaMemset(bm_arena_, 0, count.used)); // AGX-HOOK:mtp-memset-bm
+#ifndef STRATA_AGX_EXT
     cudaMemset(bm_arena_, 0, count.used);
+#endif
     Bump real;
     real.base = (uint8_t*) bm_arena_;
     carve(real);
