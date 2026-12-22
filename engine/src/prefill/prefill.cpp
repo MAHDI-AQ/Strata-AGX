@@ -7571,7 +7571,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          (!had_gu || m.Xr != nullptr);
                     const bool fp8_supported = lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native &&
-                                           ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
+                                           ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)
+#ifdef STRATA_AGX_EXT
+                                             && strata::agx::prefill::moe_kscalar_prefill_t_ok(mmq_gt, mmq_dt, T)  // AGX-HOOK:lane-a-moe-tok
+#endif
+                                            ) || fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
                     const bool fused_l = ((use_mmq || fused_only) && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
 #else
@@ -8446,7 +8450,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if STRATA_EXPERT_NIBBLE_BUILT
                                                !nib_l.on &&
 #endif
-                                               (fused::native_supported(mmq_gt, mmq_dt) || fp8_supported);
+                                               (fused::native_supported(mmq_gt, mmq_dt)
+#ifdef STRATA_AGX_EXT
+                                                && strata::agx::prefill::moe_kscalar_prefill_t_ok(mmq_gt, mmq_dt, T)  // AGX-HOOK:lane-a-moe-tok-fz
+#endif
+                                               || fp8_supported);
                         // OWN-I8 (STRATA_EXPERT_I8=1 on any card; unset: the default of the HIP cards gfx1030 / 1031 / 1032, i8_expert_rule.hpp; =0 off): the MMQ groups of a native layer on our own
                         // int8 dot-product kernels (native_expert_i8, src/kernels/cuda/i8_expert.cuh), where MMQ's gather, per-row quantize,
                         // gate/up, SwiGLU, quantize and down run.  The group's experts are read where they are (the cache slot or the ring slot:

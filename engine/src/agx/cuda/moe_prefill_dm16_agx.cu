@@ -1735,6 +1735,12 @@ bool moe_native_wide() noexcept {
 
 bool moe_kscalar_prefill_t_ok(int gu_type, int d_type, int64_t n_tok) noexcept {
     if (!moe_native_supported(gu_type, d_type)) return true;
+    const bool needs_agx_only =
+        gu_type == T_IQ1_M || gu_type == T_Q2_K || gu_type == T_Q3_K || gu_type == T_Q2_0 ||
+        gu_type == T_Q4_K || gu_type == T_Q5_K ||
+        d_type == T_IQ1_M || d_type == T_Q2_K || d_type == T_Q3_K || d_type == T_Q2_0 ||
+        d_type == T_Q4_K || d_type == T_Q5_K;
+    if (!needs_agx_only) return true;
     return n_tok >= std::max<int64_t>(256, flags().moe_kscalar_min_t);
 }
 
