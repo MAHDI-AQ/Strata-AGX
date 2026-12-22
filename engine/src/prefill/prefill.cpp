@@ -7324,6 +7324,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                 strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                              m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs, qsa_o_bf16_ptr);
+#ifdef STRATA_AGX_EXT
+                        if (!gated && !old_attn && st.kv_rot && st.kv_q4 && !st.kv_hybrid && qsa_fuse_gate()) {
+                            static const bool agx_pf_fuse_gate = [] {
+                                const char* e = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+                                return e != nullptr && e[0] == '1' && e[1] == '\0';
+                            }();
+                            if (agx_pf_fuse_gate) {
+                                gated = strata::agx::qsa_prompt_attn_try_batch_gated(
+                                    m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                                    m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs, qsa_o_bf16_ptr, /*rot_out=*/true);
+                            }
+                        }
+#endif
                     }
                     {
                         static bool told = false;   // once: which of the two fusions this run took
@@ -7351,7 +7364,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                    s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
                         }
-                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+                    if (!gated && (st.kv_rot || st.kv_hybrid)) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr)) return false;

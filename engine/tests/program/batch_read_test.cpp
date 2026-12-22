@@ -58,6 +58,19 @@ int main() {
         for (size_t j = i; j < std::size(each); ++j) s.*each[j] = true;
         CHECK(same(concurrent_read_off(s), named[i]));
     }
+#ifdef STRATA_AGX_EXT
+    // resident_experts_only bypasses staged_source / other_source (100% VRAM resident)
+    {
+        ConcurrentReadSetup s;
+        s.staged_source = true;
+        s.other_source = true;
+        CHECK(concurrent_read_off(s) != nullptr);
+        s.resident_experts_only = true;
+        CHECK(concurrent_read_off(s) == nullptr);
+        s.prefill_help = true;
+        CHECK(same(concurrent_read_off(s), "STRATA_PREFILL_HELP"));
+    }
+#endif
     // piped_read_piece (#1906): off -> one run; whole chunks, at least one, at most 32
     CHECK(piped_read_piece(0, 8192) == 0);
     CHECK(piped_read_piece(-5, 8192) == 0);

@@ -2733,10 +2733,11 @@ bool qsa_prompt_attn_try_batch(const float* q, const kernels::QsaAttnPools& pool
 
 bool qsa_prompt_attn_try_batch_gated(const float* q, const kernels::QsaAttnPools& pools, const int32_t* ids,
                                      const int32_t* steps, int64_t cap, const kernels::QsaShapes& s, const float* qf,
-                                     uint16_t* o16, int64_t ld16, int64_t n_q, void* stream, bool* out_bf16) {
+                                     uint16_t* o16, int64_t ld16, int64_t n_q, void* stream, bool* out_bf16,
+                                     bool rot_out) {
     if (!kernels::agx_pa_any_flag_on()) return false;
     if (pools.k_q4 == nullptr || pools.v_q4 == nullptr) return false;
-    return kernels::qsa_prompt_attn_batch_gated_agx(q, pools, ids, steps, cap, s, qf, o16, ld16, n_q, stream, out_bf16, false);
+    return kernels::qsa_prompt_attn_batch_gated_agx(q, pools, ids, steps, cap, s, qf, o16, ld16, n_q, stream, out_bf16, rot_out);
 }
 
 }  // namespace strata::agx

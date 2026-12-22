@@ -289,6 +289,54 @@ void test_binary_ipc_and_badmit_and_sam() {
     check(strata::agx::lane_c::generate_badmit_admit_check(4, 4096, 131072, bgt, err), "valid BADMIT cohort");
     check(!strata::agx::lane_c::generate_badmit_admit_check(4, 9000, 131072, bgt, err), "BADMIT rejects >8704 delta");
 
+    // BADMIT cohort cap matches engine --batch (e.g. 12) and drains orphan BGBD frames cleanly.
+    {
+        strata::agx::lane_c::BadmitCohortBudget b12{};
+        b12.max_slots = 12;
+        check(strata::agx::lane_c::generate_badmit_admit_check(12, 4096, 131072, b12, err), "BADMIT cohort == max_slots (12) passes");
+        check(!strata::agx::lane_c::generate_badmit_admit_check(13, 4096, 131072, b12, err), "BADMIT cohort > max_slots (13) rejected");
+
+        set_env_var("STRATA_BATCH_ADMIT", "1");
+        strata::agx::lane_c::reload_flags_for_test();
+        check(strata::agx::lane_c::generate_handle_nvme_ipc_line("BADMIT 12 0 1 2 3 4 5 6 7 8 9 10 11", 0, 0, 0, 0, "none", 12),
+              "BADMIT 12 accepted with max_batch_slots=12");
+
+        // Reject two back-to-back cohorts (2 + 13 = 15) and verify all 15 trailing BGBD frames drain cleanly.
+        check(strata::agx::lane_c::generate_handle_nvme_ipc_line("BADMIT 13 0 1 2 3 4 5 6 7 8 9 10 11 12", 0, 0, 0, 0, "none", 12),
+              "BADMIT 13 rejected cleanly with max_batch_slots=12");
+        check(strata::agx::lane_c::generate_handle_nvme_ipc_line("BADMIT 2 0 1", 0, 0, 0, 0, "none", 1),
+              "second rejected BADMIT accumulates orphan drain count");
+        const std::vector<int32_t> orphan_ids = {10, 20, 30, 40};
+        for (int k = 0; k < 15; ++k) {
+            std::string obuf(reinterpret_cast<const char*>(orphan_ids.data()), orphan_ids.size() * sizeof(int32_t));
+            size_t oscan = 0;
+            std::string oline = "BGBD " + std::to_string(k % 12) + " 16 pfx=0 pfx_hash=00000000 bin=4";
+            check(strata::agx::lane_c::generate_rewrite_binary_ipc_line(oline, obuf, oscan, -1),
+                  "orphan BGBD frame handled");
+            check(oline.empty(), "orphan BGBD frame drained silently without leaking into BGEN");
+            check(obuf.empty() && oscan == 0, "orphan BGBD binary payload bytes fully consumed");
+        }
+        // 16th BGBD must NOT be swallowed.
+        std::string nbuf(reinterpret_cast<const char*>(orphan_ids.data()), orphan_ids.size() * sizeof(int32_t));
+        size_t nscan = 0;
+        std::string nline = "BGBD 0 16 pfx=0 pfx_hash=00000000 bin=4";
+        check(strata::agx::lane_c::generate_rewrite_binary_ipc_line(nline, nbuf, nscan, -1), "next valid BGBD handled");
+        check(nline.rfind("BGEN 0 16 ", 0) == 0, "next valid BGBD rewritten to BGEN after exact orphan drain");
+        const size_t nat = nline.find('@');
+        check(nat != std::string::npos, "valid BGBD handle present");
+        std::vector<int64_t> npop;
+        std::string nperr;
+        check(strata::agx::lane_c::generate_take_binary_ipc_tokens(nline.c_str() + nat, npop, nperr) == 1 && npop.size() == 4,
+              "valid BGBD payload intact after orphan drain");
+
+        // Concurrency-adaptive piped MTP draft scaling.
+        check(strata::agx::lane_c::generate_piped_mtp_adaptive_drafts(1, 1, 1, 3, 16) == 3, "c=1 -> 3 drafts");
+        check(strata::agx::lane_c::generate_piped_mtp_adaptive_drafts(4, 2, 1, 3, 16) == 3, "c=4 -> 3 drafts");
+        check(strata::agx::lane_c::generate_piped_mtp_adaptive_drafts(6, 3, 1, 3, 16) == 2, "c=6 -> 2 drafts");
+        check(strata::agx::lane_c::generate_piped_mtp_adaptive_drafts(12, 6, 1, 3, 16) == 1, "c=12 -> 1 draft (cap 16)");
+        check(strata::agx::lane_c::generate_piped_mtp_adaptive_drafts(1, 1, 1, 3, 12) == 3, "c=1 cap 12 -> 3 drafts");
+    }
+
     // Group-distributed 2-pool MTP placement.
     strata::agx::lane_c::MtpDistGroupConfig mcfg{};
     mcfg.num_stages = 4;

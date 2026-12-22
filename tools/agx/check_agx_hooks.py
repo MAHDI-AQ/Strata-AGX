@@ -20,10 +20,10 @@ from pathlib import Path
 DEFAULT_BASE = "7c98495a3"
 
 HUNK_BUDGETS: dict[str, int] = {
-    "engine/src/program/generate.cpp": 32,  # +5: Phase 6G boot_weight_crc include/clear/2x verify + 8M SKV pool auto-size cap
+    "engine/src/program/generate.cpp": 46,  # +14: u37 B0 fixes (resident_experts_only concurrent read + adaptive piped MTP + grace_fix)
     "engine/src/core/verify.cpp": 22,
     "engine/src/kernels/cuda/qsa_select.cu": 10,  # +5: 1-line STRATA_AGX_TRY_RETURN hooks for B2 co-paged idx_pooled_fp8 readers
-    "engine/src/prefill/prefill.cpp": 10,
+    "engine/src/prefill/prefill.cpp": 11,  # +1: u37 B0 fix (STRATA_PF_FUSE_GATE_ATTN rot_out=true + skip double-FWHT)
     "terminal/serve/server.py": 8,
 }
 

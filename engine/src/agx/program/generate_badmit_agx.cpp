@@ -38,6 +38,26 @@ double generate_piped_grace_stall_threshold_ms(int n_act, int pm_drafts, bool ad
     return 0.5;
 }
 
+int generate_piped_mtp_adaptive_drafts(int c_active,
+                                       int g_active,
+                                       int base_pm_drafts,
+                                       int max_mtp_drafts,
+                                       int group_cap) noexcept {
+    const int g_act = std::max(1, g_active);
+    const int cap = std::max(1, group_cap);
+    const int mtp_lim = std::max(0, std::min(max_mtp_drafts, cap - 1));
+    int target_pm = std::max(1, base_pm_drafts);
+    if (c_active <= 4) {
+        target_pm = 3;
+    } else if (c_active <= 8) {
+        target_pm = 2;
+    } else {
+        target_pm = 1;
+    }
+    const int fair_slot_drafts = std::max(0, (cap / g_act) - 1);
+    return std::max(0, std::min({target_pm, mtp_lim, fair_slot_drafts}));
+}
+
 // ============================================================================
 // A-09: Interactive Scheduler (PICK_SLOT_GROUP_SPREAD, HRRN, INTERLEAVE_AGED, BADMIT)
 // ============================================================================
