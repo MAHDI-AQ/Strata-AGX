@@ -3,7 +3,9 @@
 // Every flag is strictly opt-in (default = 0 / false) and compiles to constant false/0 when
 // STRATA_AGX_EXT is undefined (guaranteeing 0-byte / 0-symbol diff on flash_next builds).
 // Upstream-merged duplicates & lossy paths (HC_BF16TC v3, dense_q6k_cpasync, HANDOFF_FP8,
-// LM_HEAD_FP8, QSA_TAU_PRUNE, GRAPH_COLLAPSE, GDN_STATE_BF16) are intentionally excluded.
+// LM_HEAD_FP8, QSA_TAU_PRUNE, GDN_STATE_BF16) are intentionally excluded.
+// Note: STRATA_GRAPH_KEY_COLLAPSE / STRATA_GRAPH_S_TIERS are NOT upstream-merged in v0.2.37;
+// kept here for the batch_meta_collapsed_ sidecar restoration.
 #pragma once
 
 #include <atomic>
@@ -140,6 +142,11 @@ inline bool dec_t8_batch_fuse() noexcept { return parse_flag_01("STRATA_QWEN4_DE
 inline bool dec_t16_fuse() noexcept { return parse_flag_01("STRATA_QWEN4_DEC_T16_FUSE"); }
 inline bool verify_hetero_batch() noexcept { return parse_flag_01("STRATA_VERIFY_HETERO_BATCH"); }
 inline bool batch_group_graphs() noexcept { return parse_flag_01("STRATA_QWEN4_BATCH_GROUP_GRAPHS"); }
+inline bool graph_key_collapse_env() noexcept { return parse_flag_01("STRATA_GRAPH_KEY_COLLAPSE"); }
+inline bool graph_key_collapse() noexcept { return graph_key_collapse_env() || batch_group_graphs(); }
+inline bool graph_s_tiers() noexcept {
+    return batch_group_graphs() || (graph_key_collapse() && parse_flag_01("STRATA_GRAPH_S_TIERS"));
+}
 
 // ---- 6. SH9_VEC128, Q5K/IQ4XS_BM64_DEC, SoA128 HC mid T<=8 (B-14), W64 TC, IlQ5K (B-04) ----
 inline int sh9_vec128() noexcept { return parse_flag_int("STRATA_SH9_VEC128", 0); }
@@ -237,6 +244,9 @@ inline constexpr bool dec_t8_batch_fuse() noexcept { return false; }
 inline constexpr bool dec_t16_fuse() noexcept { return false; }
 inline constexpr bool verify_hetero_batch() noexcept { return false; }
 inline constexpr bool batch_group_graphs() noexcept { return false; }
+inline constexpr bool graph_key_collapse_env() noexcept { return false; }
+inline constexpr bool graph_key_collapse() noexcept { return false; }
+inline constexpr bool graph_s_tiers() noexcept { return false; }
 inline constexpr int sh9_vec128() noexcept { return 0; }
 inline constexpr bool sh9_iq3s() noexcept { return false; }
 inline constexpr bool iq3_sh9() noexcept { return false; }
