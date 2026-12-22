@@ -168,6 +168,19 @@ struct VerifierDecodeExt {
     int32_t* d_gvr_prev_blocks = nullptr;
     size_t d_gvr_prev_slots = 0;
 
+    // Graph coalesce, pending deferred commit piggyback, async sampler, batch doorbell
+    bool capture_deferred_exec = false;
+    bool capture_collapse_head_commit = false;
+    bool pending_dcommit = false;
+    std::vector<int> pending_dcommit_dkey;
+    strata::kernels::BatchCommitMeta* pending_dcommit_meta = nullptr;
+    void* ev_sample = nullptr;
+    bool sample_want_async = false;
+    bool sample_pending = false;
+    bool b_sampling = false;
+    bool b_doorbell_active = false;
+    uint32_t b_seq_want = 1;
+
     int device = -1;
     ~VerifierDecodeExt();
 };

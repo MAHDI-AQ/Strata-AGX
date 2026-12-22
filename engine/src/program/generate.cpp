@@ -25749,6 +25749,15 @@ int main(int argc, char** argv) {
             for (int k = 0; k < n_pipe; ++k) {
                 strata::core::Verifier& vk = stage_verifier(k);
                 const strata::core::OnDevice on_k(vk.device());
+#ifdef STRATA_AGX_EXT
+                {
+                    std::string ferr;
+                    if (!vk.wait_commit(ferr)) { // AGX-HOOK:flush-pending-dcommit-pmtp-settle
+                        std::printf("ERR %s\n", ferr.c_str());
+                        return false;
+                    }
+                }
+#endif
                 if (cudaStreamSynchronize(vk.stream()) != cudaSuccess) {
                     std::printf("ERR a pipelined commit failed on stage %d\n", k + 1);
                     return false;

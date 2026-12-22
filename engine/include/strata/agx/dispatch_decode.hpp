@@ -375,4 +375,37 @@ bool verifier_try_ple_vram_gather_agx(strata::core::Verifier* self, const uint32
 void verifier_ple_vram_maybe_promote_agx(strata::core::Verifier* self, void* stream);
 void verifier_on_capture_boundary_agx(strata::core::Verifier* self);
 
+// ---- 9. Graph Coalesce / Pending Deferred Commit / Async Sampler / Batch Doorbell ----
+bool verifier_coalesce_save_enabled_agx() noexcept;
+bool verifier_can_collapse_piggyback_agx(const strata::core::Verifier* self, bool collapsed) noexcept;
+void verifier_set_deferred_exec_scope_agx(strata::core::Verifier* self, bool active,
+                                          bool collapse_head_commit) noexcept;
+bool verifier_in_deferred_exec_scope_agx(const strata::core::Verifier* self) noexcept;
+bool verifier_in_collapse_head_commit_agx(const strata::core::Verifier* self) noexcept;
+bool verifier_has_pending_dcommit_agx(const strata::core::Verifier* self) noexcept;
+bool verifier_pending_dcommit_overlaps_agx(const strata::core::Verifier* self,
+                                           const int* rows, int S) noexcept;
+bool verifier_queue_pending_dcommit_agx(strata::core::Verifier* self, const int* rows, int S,
+                                        int hbase, const int* keep, const std::vector<int>& dkey,
+                                        std::string& err);
+bool verifier_take_pending_dcommit_agx(strata::core::Verifier* self, std::vector<int>& dkey_out,
+                                       void* stream, std::string& err);
+bool verifier_stage_piggyback_commit_meta_agx(strata::core::Verifier* self, void* stream,
+                                              std::string& err);
+
+void verifier_set_sample_want_async_agx(strata::core::Verifier* self, bool want) noexcept;
+bool verifier_sample_want_async_agx(const strata::core::Verifier* self) noexcept;
+void verifier_set_sample_pending_agx(strata::core::Verifier* self, bool pending) noexcept;
+bool verifier_sample_pending_agx(const strata::core::Verifier* self) noexcept;
+bool verifier_record_sample_event_agx(strata::core::Verifier* self, void* stream,
+                                      std::string& err) noexcept;
+void verifier_set_sampling_agx(strata::core::Verifier* self, bool active) noexcept;
+bool verifier_is_sampling_agx(const strata::core::Verifier* self) noexcept;
+int verifier_poll_sample_event_agx(strata::core::Verifier* self, std::string& err) noexcept;
+
+void verifier_set_batch_doorbell_agx(strata::core::Verifier* self, bool active,
+                                     uint32_t seq_want) noexcept;
+bool verifier_batch_doorbell_active_agx(const strata::core::Verifier* self) noexcept;
+uint32_t verifier_batch_seq_want_agx(const strata::core::Verifier* self) noexcept;
+
 }  // namespace strata::agx::decode

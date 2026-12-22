@@ -15,6 +15,7 @@
 #include "strata/agx/ext_decode.hpp"
 #include "strata/agx/env_decode.hpp"
 #include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:lane-b-decode
+#include "strata/agx/dispatch_moe_iq_agx.hpp"
 #include "strata/agx/dispatch_qsa_agx.hpp"
 #include "strata/agx/core/batch_meta.hpp"
 #include "strata/agx/core/ple_vram_cache.hpp"
@@ -988,6 +989,15 @@ void Verifier::diag(std::FILE* f) const {
 
 Verifier::~Verifier() {
 #ifdef STRATA_AGX_EXT
+    if (cs_ && strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-dtor
+        const OnDevice on_dev(device_);
+        std::vector<int> dkey;
+        std::string ferr;
+        if (strata::agx::decode::verifier_take_pending_dcommit_agx(this, dkey, cs_, ferr)) {
+            const auto it = dcommit_bm_.find(dkey);
+            if (it != dcommit_bm_.end() && it->second != nullptr) (void) cudaGraphLaunch(it->second, cs_);
+        }
+    }
     strata::agx::decode::on_verifier_destroy(this); // AGX-HOOK:lane-b-dtor
 #endif
 #if defined(STRATA_GPU_METAL)
@@ -4786,6 +4796,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::kernels::native_expert_sh9_enabled() &&
                 strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff) &&
                 (n == 1 ||
+#ifdef STRATA_AGX_EXT
+                 strata::agx::moe_iq::moe_sh9_agx_any_enabled() || // AGX-HOOK:sh9-q3k-t2-16
+#endif
                  ((lay_sh9.fmt[(size_t) l].gu_type != 10 && lay_sh9.fmt[(size_t) l].gu_type != 11 && lay_sh9.fmt[(size_t) l].gu_type != 42) &&
                   (lay_sh9.fmt[(size_t) l].d_type != 10 && lay_sh9.fmt[(size_t) l].d_type != 11 && lay_sh9.fmt[(size_t) l].d_type != 42)))) {
                 const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
@@ -8279,6 +8292,27 @@ bool Verifier::wait_commit(std::string& err) {
     (void) err;
     return true;
 #endif
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-wait
+        const OnDevice on_device(device_);
+        std::vector<int> dkey;
+        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, dkey, cs_, err)) return false;
+        const auto it = dcommit_bm_.find(dkey);
+        if (it == dcommit_bm_.end() || it->second == nullptr) {
+            err = "verify: flush pending deferred commit without captured commit graph";
+            return false;
+        }
+        const cudaError_t le = cudaGraphLaunch(it->second, cs_);
+        if (le != cudaSuccess) {
+            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(le);
+            return false;
+        }
+        if (!commit_pending_) {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        }
+    }
+#endif
     if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
@@ -8454,6 +8488,12 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
     graph = nullptr;
 #ifdef STRATA_AGX_EXT
     const bool agx_collapsed = use_collapsed_batch_key(rows, S); // AGX-HOOK:collapse-record
+    const bool agx_defer_exec = strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) &&
+                                staging_deferred_ && dc_rows_ >= 1;
+    const bool agx_head_commit = agx_defer_exec &&
+                                 strata::agx::decode::verifier_in_collapse_head_commit_agx(this);
+    const bool agx_coalesce_save = agx_defer_exec &&
+                                   strata::agx::decode::verifier_coalesce_save_enabled_agx();
     const int cap_S = agx_collapsed ? effective_s_key(S) : S;
 #else
     const int cap_S = S;
@@ -8481,10 +8521,104 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
 #endif
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
+    bool ok = true;
+#ifdef STRATA_AGX_EXT
+    if (agx_head_commit) { // AGX-HOOK:collapse-head-commit
+        try {
+            using namespace strata::kernels;
+            const ModelGeometry& g = *g_;
+            const QsaShapes s = shapes_of(g);
+            const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, CB = 2 + max_t_;
+            const int64_t R = dc_rows_;
+            const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+            const bool ple = ss_->ple.ready() && ple_stage();
+            const int64_t gdn0 = strata::agx::decode::verifier_collapse_gdn0_agx(this);
+            const int64_t n_gdn_s = strata::agx::decode::verifier_collapse_n_gdn_stage_agx(this);
+            const int64_t qsa0 = strata::agx::decode::verifier_collapse_qsa0_agx(this);
+            const int64_t n_qsa_s = strata::agx::decode::verifier_collapse_n_qsa_stage_agx(this);
+            const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
+            const auto* cmeta = strata::agx::decode::verifier_collapse_commit_meta_ptr_agx(this);
+            const int cap_runs = std::max(1, std::min<int>((int) slots_.size(), strata::kernels::kBatchMaxRuns));
+            const int n_max_commit = std::min<int>((int) max_t_, strata::kernels::kVerifyLongT);
+            copy_i32_from_mapped(commitd_, m_commitd_, (int64_t) slots_.size() * CB, cs_);
+            if (n_gdn_s > 0 && !strata::agx::decode::gdn_commit_layers_meta_agx(
+                    cmeta, strata::agx::decode::verifier_collapse_gdn_table_agx(this), ns_t, n_gdn_s, gdn0,
+                    R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
+                    (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
+                    strata::agx::decode::verifier_gdn_inline_commit_agx(this))) {
+                rerr = "verify: graph collapse head commit requires gdn_commit_layers_meta_agx";
+                ok = false;
+            }
+            if (ok && n_qsa_s > 0) {
+                const QsaState& qr0 = slots_[0]->qsa_states[(size_t) qsa0];
+                strata::agx::decode::native_qsa_indexer_append_steps_layers_meta(
+                    cmeta, strata::agx::decode::verifier_collapse_qsa_table_agx(this), ns_t,
+                    dc_idx_, qsa0, R, commitd_, CB,
+                    strata::agx::decode::verifier_collapse_qsa_gammas_agx(this), (int) n_qsa_s,
+                    EPS, s, qr0.idx_pooled_f16, qr0.max_cells, rope_scaling(), cap_runs, cs_, qr0.idx_pooled_fp8);
+            }
+            if (ok && ple) {
+                strata::agx::decode::copy_indexed_ple_meta_agx(
+                    strata::agx::decode::verifier_collapse_ple_hist_agx(this), dc_hist_, HS,
+                    commitd_, CB, cmeta, cap_runs, cs_);
+            }
+        } catch (const std::exception& e) {
+            rerr = std::string("verify graph collapse head commit: ") + e.what();
+            ok = false;
+        }
+    }
+#endif
+    if (ok) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-    const bool ok = record_window(cap_S, cs_, rerr, moe_plan);
+        ok = record_window(cap_S, cs_, rerr, moe_plan);
 #else
-    const bool ok = record_window(cap_S, cs_, rerr);
+        ok = record_window(cap_S, cs_, rerr);
+#endif
+    }
+#ifdef STRATA_AGX_EXT
+    if (ok && agx_coalesce_save) { // AGX-HOOK:coalesce-dc-save
+        using namespace strata::kernels;
+        const ModelGeometry& g = *g_;
+        const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
+        const int64_t R = dc_rows_;
+        const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+        const bool ple = ss_->ple.ready() && ple_stage();
+        int64_t qsa_index = 0, gdn_index = 0;
+        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        if (agx_collapsed) {
+            try {
+                strata::agx::decode::dc_save_rows_meta_agx(
+                    strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
+                    dc_qkv_, dc_h_, dc_gate_, dc_beta_, dc_idx_, dc_hist_,
+                    qkv_L_, h_L_, gate_L_, beta_L_, idx_raw_L_, hist_snap_, R,
+                    gdn_index, strata::agx::decode::verifier_collapse_n_gdn_stage_agx(this),
+                    qsa_index, strata::agx::decode::verifier_collapse_n_qsa_stage_agx(this),
+                    C, HV, ID, HS, MT, ple, cs_);
+            } catch (const std::exception& e) {
+                rerr = std::string("verify save meta: ") + e.what();
+                ok = false;
+            }
+        } else {
+            auto copy = [&](float* dst, const float* src, int64_t n) {
+                ok = ok && cudaMemcpyAsync(dst, src, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
+            };
+            for (int64_t l = lb_; l < le_; ++l) {
+                if (!is_qsa_layer(g, l)) {
+                    copy(dc_qkv_ + (size_t) (gdn_index * R + hbase) * C, qkv_L_ + (size_t) gdn_index * MT * C, S * C);
+                    copy(dc_h_ + (size_t) (gdn_index * R + hbase) * C, h_L_ + (size_t) gdn_index * MT * C, S * C);
+                    copy(dc_gate_ + (size_t) (gdn_index * R + hbase) * HV, gate_L_ + (size_t) gdn_index * MT * HV, S * HV);
+                    copy(dc_beta_ + (size_t) (gdn_index * R + hbase) * HV, beta_L_ + (size_t) gdn_index * MT * HV, S * HV);
+                    ++gdn_index;
+                } else {
+                    copy(dc_idx_ + (size_t) (qsa_index * R + hbase) * ID, idx_raw_L_ + (size_t) qsa_index * MT * ID, S * ID);
+                    ++qsa_index;
+                }
+            }
+            if (ple) copy(dc_hist_ + (size_t) hbase * HS, hist_snap_, S * HS);
+        }
+    }
+    if (ok && ar_on() && strata::agx::decode_env::batch_doorbell() && m_seq_ != nullptr) // AGX-HOOK:batch-doorbell-exec
+        strata::kernels::doorbell_ring(m_seq_, cs_);
 #endif
 #ifdef STRATA_AGX_EXT
     strata::agx::decode::verifier_set_batch_meta_collapsed_agx(this, false);
@@ -8508,11 +8642,18 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
-    cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
+    auto key = bkey(rows, S, hbase);
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) && dc_rows_ >= 1) { // AGX-HOOK:coalesce-bkey
+        if (strata::agx::decode::verifier_in_collapse_head_commit_agx(this)) key.push_back(-4);
+        else if (strata::agx::decode::verifier_coalesce_save_enabled_agx()) key.push_back(-3);
+    }
+#endif
+    cudaGraphExec_t& ex = exec_bm_[key];
     if (ex != nullptr) return true;
     cudaGraph_t graph = nullptr;
     if (!record_batch_window_graph(rows, S, hbase, graph, err)) return false;
-    const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
+    const bool made = instantiate_evicting(ex, graph, key, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
     if (last_rec_bitplane_ >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT)
@@ -8864,6 +9005,10 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
         err = std::string("verify batch commit: ") + e.what();
         ok = false;
     }
+#ifdef STRATA_AGX_EXT
+    if (ok && ar_on() && strata::agx::decode_env::batch_doorbell() && m_seq_ != nullptr) // AGX-HOOK:batch-doorbell-commit
+        strata::kernels::doorbell_ring(m_seq_, cs_);
+#endif
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
         if (graph) {
@@ -8961,11 +9106,20 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
 
 bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& err) {
     using namespace strata::kernels;
-    const auto key = bkey(rows, S, hbase);
+    auto key = bkey(rows, S, hbase);
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) && dc_rows_ >= 1) { // AGX-HOOK:coalesce-capdef-bkey
+        if (strata::agx::decode::verifier_in_collapse_head_commit_agx(this)) key.push_back(-4);
+        else if (strata::agx::decode::verifier_coalesce_save_enabled_agx()) key.push_back(-3);
+    }
+    const bool skip_save = strata::agx::decode::verifier_coalesce_save_enabled_agx();
+#else
+    const bool skip_save = false;
+#endif
     const auto dkey = bkey_deferred(rows, S, hbase);
     cudaGraphExec_t& sex = save_bm_[dkey];
     cudaGraphExec_t& cex = dcommit_bm_[dkey];
-    if (sex != nullptr && cex != nullptr) return true;
+    if ((skip_save || sex != nullptr) && cex != nullptr) return true;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
@@ -8992,7 +9146,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         return made;
     };
     // the save: the window's rows [0, S) of the scratch the commit replays -> the group's saved rows [hbase, +S)
-    if (sex == nullptr) {
+    if (!skip_save && sex == nullptr) {
         if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "verify: begin save capture failed";
             return false;
@@ -9034,6 +9188,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         if (ple) copy(dc_hist_ + (size_t) hbase * HS, hist_snap_, S * HS);
 #ifdef STRATA_AGX_EXT
         }
+        if (ok && ar_on() && strata::agx::decode_env::batch_doorbell() && m_seq_ != nullptr) // AGX-HOOK:batch-doorbell-save
+            strata::kernels::doorbell_ring(m_seq_, cs_);
 #endif
         if (!finish(sex, ok, "verify: save capture: ")) {
             if (ok && err.empty()) err = "verify: save capture failed";
@@ -9162,16 +9318,68 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+#ifdef STRATA_AGX_EXT
+    const bool coalesce_save = strata::agx::decode::verifier_coalesce_save_enabled_agx(); // AGX-HOOK:coalesce-launch-rows
+    const bool will_collapse_piggyback =
+        strata::agx::decode::verifier_can_collapse_piggyback_agx(this, use_collapsed_batch_key(rows, S));
+    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this) && !will_collapse_piggyback) {
+        std::vector<int> pdkey;
+        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
+        const auto pit = dcommit_bm_.find(pdkey);
+        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
+            err = "verify: flush pending deferred commit without captured commit graph";
+            return false;
+        }
+        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
+        if (ple != cudaSuccess) {
+            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
+            return false;
+        }
+    }
+    struct DeferredExecScope {
+        Verifier* v;
+        DeferredExecScope(Verifier* self, bool head) : v(self) {
+            strata::agx::decode::verifier_set_deferred_exec_scope_agx(v, true, head);
+        }
+        ~DeferredExecScope() {
+            strata::agx::decode::verifier_set_deferred_exec_scope_agx(v, false, false);
+        }
+    } defer_scope(this, will_collapse_piggyback);
+#else
+    const bool coalesce_save = false;
+    const bool will_collapse_piggyback = false;
+#endif
     staging_deferred_ = true;
     const bool staged = stage_batch(rows, S, hbase, tokens, pos, err);
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
-    const auto key = bkey(rows, S, hbase);
-    const auto dkey = bkey_deferred(rows, S, hbase);
-    cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
-    if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[dkey], cs_);   // the rows the commit replays, kept for it
+    auto key = bkey(rows, S, hbase);
+#ifdef STRATA_AGX_EXT
+    if (will_collapse_piggyback) key.push_back(-4);
+    else if (coalesce_save) key.push_back(-3);
+#endif
+    const auto exec_it = exec_bm_.find(key);
+    if (exec_it == exec_bm_.end() || exec_it->second == nullptr) {
+        err = "verify: batch_launch_rows without captured window graph";
+        return false;
+    }
+#ifdef STRATA_AGX_EXT
+    if (will_collapse_piggyback && !strata::agx::decode::verifier_stage_piggyback_commit_meta_agx(this, cs_, err))
+        return false;
+#endif
+    cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
+    if (le == cudaSuccess && !coalesce_save) {
+        const auto dkey = bkey_deferred(rows, S, hbase);
+        le = cudaGraphLaunch(save_bm_[dkey], cs_);   // the rows the commit replays, kept for it
+    }
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_set_batch_doorbell_agx(
+        this,
+        ar_on() && strata::agx::decode_env::batch_doorbell() && m_seq_ != nullptr && h_seq_ != nullptr,
+        coalesce_save ? 1u : 2u);
+#endif
     const int64_t steps = ar_on() ? 0 : (layer_ar_.active ? layer_ar_.step_count(1) : (le_ - lb_));
     ring_now();
     b_state_.store(strata::core::batch_state_pack(steps, 0), std::memory_order_release);
@@ -9182,9 +9390,73 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
-    const auto it = dcommit_bm_.find(bkey_deferred(rows, S, hbase));
+    const auto dkey = bkey_deferred(rows, S, hbase);
+    const auto it = dcommit_bm_.find(dkey);
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
     const int64_t CB = 2 + max_t_;
+#ifdef STRATA_AGX_EXT
+    const bool will_collapse_piggyback =
+        strata::agx::decode::verifier_can_collapse_piggyback_agx(this, use_collapsed_batch_key(rows, S));
+    if (will_collapse_piggyback) { // AGX-HOOK:collapse-queue-dcommit
+        if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) {
+            const bool overlap = strata::agx::decode::verifier_pending_dcommit_overlaps_agx(this, rows, S);
+            std::vector<int> pdkey;
+            if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
+            const auto pit = dcommit_bm_.find(pdkey);
+            if (pit == dcommit_bm_.end() || pit->second == nullptr) {
+                err = "verify: flush pending deferred commit without captured commit graph";
+                return false;
+            }
+            const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
+            if (ple != cudaSuccess) {
+                err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
+                return false;
+            }
+            if (overlap && cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: pending commit overlap sync failed";
+                return false;
+            }
+        }
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            const int n = keep[rows[first]];
+            if (n < 1 || n > t - first) { err = "verify: accepted prefix is outside its slot group"; return false; }
+            int32_t* c = h_commitd_ + (size_t) rows[first] * CB;
+            c[0] = n;
+            c[1] = n - 1;
+            for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) pos[first + j] : -1;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!strata::agx::decode::verifier_queue_pending_dcommit_agx(this, rows, S, hbase, keep, dkey, err))
+            return false;
+        if (ple_stage())
+            for (int t = 0; t < S;) {
+                const int first = t;
+                while (t < S && rows[t] == rows[first]) ++t;
+                SessionState& sx = *slots_[(size_t) rows[first]];
+                for (int u = first; u < first + keep[rows[first]]; ++u) {
+                    sx.ple_prev[0] = sx.ple_prev[1];
+                    sx.ple_prev[1] = tokens[u];
+                }
+            }
+        return true;
+    }
+    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) {
+        std::vector<int> pdkey;
+        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
+        const auto pit = dcommit_bm_.find(pdkey);
+        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
+            err = "verify: flush pending deferred commit without captured commit graph";
+            return false;
+        }
+        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
+        if (ple != cudaSuccess) {
+            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
+            return false;
+        }
+    }
+#endif
     // Each slot's accepted prefix.  The graph reads it from mapped memory when it runs; this slot's entry is written
     // again only at its next verdict, which comes after its next window has passed this stage - behind this commit.
     for (int t = 0; t < S;) {
@@ -9223,6 +9495,21 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
                                  const strata::program::batch_direct_slot::SingleSlotGraphKey* keep_single) {
     evicted = false;
 #ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-evict
+        const OnDevice on_device(device_);
+        std::vector<int> pdkey;
+        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
+        const auto pit = dcommit_bm_.find(pdkey);
+        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
+            err = "verify: flush pending deferred commit without captured commit graph";
+            return false;
+        }
+        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
+        if (ple != cudaSuccess) {
+            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
+            return false;
+        }
+    }
     const bool async_retire = graph_key_collapse_on(); // AGX-HOOK:collapse-evict
     if (async_retire && !strata::agx::decode::verifier_drain_retired_graphs_agx(this, false, err)) return false;
 #endif
@@ -9303,6 +9590,23 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: a prelaunched window is pending; its graph cannot be dropped";
         return false;
     }
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-drop
+        const OnDevice on_device(device_);
+        std::vector<int> pdkey;
+        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
+        const auto pit = dcommit_bm_.find(pdkey);
+        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
+            err = "verify: flush pending deferred commit without captured commit graph";
+            return false;
+        }
+        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
+        if (ple != cudaSuccess) {
+            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
+            return false;
+        }
+    }
+#endif
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
@@ -9624,7 +9928,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             (!staging_deferred_ && !capture_commit_batch_single_slot(rows, S, hbase, err)))
             return false;
     } else {
-        const auto key = bkey(rows, S, hbase);
+        auto key = bkey(rows, S, hbase);
+#ifdef STRATA_AGX_EXT
+        if (strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) && dc_rows_ >= 1) { // AGX-HOOK:coalesce-stage-bkey
+            if (strata::agx::decode::verifier_in_collapse_head_commit_agx(this)) key.push_back(-4);
+            else if (strata::agx::decode::verifier_coalesce_save_enabled_agx()) key.push_back(-3);
+        }
+#endif
         bool evicted = false;
         if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
             !evict_batch_graph(key, evicted, err))
@@ -10040,17 +10350,47 @@ bool Verifier::commit_slot_prefixes_wait(std::string& err) {
     (void) err;
     return true;
 #endif
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-cpw
+        const OnDevice on_device(device_);
+        std::vector<int> pdkey;
+        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
+        const auto pit = dcommit_bm_.find(pdkey);
+        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
+            err = "verify: flush pending deferred commit without captured commit graph";
+            return false;
+        }
+        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
+        if (ple != cudaSuccess) {
+            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
+            return false;
+        }
+    }
+#endif
     if (batch_commit_pending_) {
         const OnDevice on_device(device_);
         const bool need_sync = batch_commit_need_sync_;
         batch_commit_pending_ = false;
         batch_commit_need_sync_ = false;
         if (need_sync) {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
-            if (se != cudaSuccess) {
-                err = std::string("verify: batch commit: ") + cudaGetErrorString(se);
-                if (next_ != nullptr) { std::string ign; (void) next_->commit_slot_prefixes_wait(ign); }
-                return false;
+#ifdef STRATA_AGX_EXT
+            if (g_commit_async && strata::agx::decode_env::async_stage_wait() && commit_done_ != nullptr) { // AGX-HOOK:async-stage-wait
+                const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+                if (re != cudaSuccess) {
+                    err = std::string("verify: batch commit event: ") + cudaGetErrorString(re);
+                    if (next_ != nullptr) { std::string ign; (void) next_->commit_slot_prefixes_wait(ign); }
+                    return false;
+                }
+                commit_pending_ = true;
+            } else
+#endif
+            {
+                const cudaError_t se = cudaStreamSynchronize(cs_);
+                if (se != cudaSuccess) {
+                    err = std::string("verify: batch commit: ") + cudaGetErrorString(se);
+                    if (next_ != nullptr) { std::string ign; (void) next_->commit_slot_prefixes_wait(ign); }
+                    return false;
+                }
             }
         }
         ms_commit += ms_since(batch_commit_t0_);
@@ -10227,6 +10567,12 @@ bool Verifier::sample_rows(int S, std::string& err) {
             strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
                                           row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
     }
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_sample_want_async_agx(this)) { // AGX-HOOK:sampler-async
+        if (strata::agx::decode::verifier_record_sample_event_agx(this, cs_, err)) return true;
+        if (!err.empty()) return false;
+    }
+#endif
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 #endif
@@ -10311,6 +10657,22 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
     bitplane_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-bls
+        std::vector<int> pdkey;
+        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
+        const auto pit = dcommit_bm_.find(pdkey);
+        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
+            err = "verify: flush pending deferred commit without captured commit graph";
+            return false;
+        }
+        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
+        if (ple != cudaSuccess) {
+            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
+            return false;
+        }
+    }
+#endif
     if (!stage_batch(rows, S, hbase, tokens, pos, err)) return false;
     cudaGraphExec_t run_exec = nullptr;
     cudaGraphExec_t commit_exec = nullptr;
@@ -10344,6 +10706,13 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
         le = cudaGraphLaunch(commit_exec, cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_set_batch_doorbell_agx(
+        this,
+        ar_on() && strata::agx::decode_env::batch_doorbell() && !last_batch_single_slot_ &&
+            m_seq_ != nullptr && h_seq_ != nullptr,
+        commit_exec != nullptr ? 2u : 1u); // AGX-HOOK:batch-doorbell-bls
+#endif
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {
             SessionState& sx = *slots_[(size_t) rows[t]];
@@ -10419,6 +10788,21 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
 
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (!b_running_) return 1;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_is_sampling_agx(this)) { // AGX-HOOK:sampler-async-poll
+        const OnDevice on_device(device_);
+        const int sr = strata::agx::decode::verifier_poll_sample_event_agx(this, err);
+        if (sr == 0) return 0;
+        if (sr < 0) { b_running_ = false; return -1; }
+        const int S = last_t_;
+        for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
+        note_nonfinite(S, last_pos_b_);
+        ++windows;
+        b_running_ = false;
+        progress_beat();
+        return 1;
+    }
+#endif
     auto step_layer = [&](int64_t k) -> int64_t {
         return layer_ar_.active ? layer_ar_.layer_for_step(k, 1) : (lb_ + k);
     };
@@ -10476,9 +10860,38 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         }
         return 0;
     }
-    const cudaError_t q = cudaStreamQuery(cs_);
-    if (q == cudaErrorNotReady) return 0;
-    if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode_env::batch_doorbell() && ar_on() &&
+        strata::agx::decode::verifier_batch_doorbell_active_agx(this)) { // AGX-HOOK:batch-doorbell-poll
+        volatile uint32_t* const seq = h_seq_;
+        const uint32_t want = strata::agx::decode::verifier_batch_seq_want_agx(this);
+        if (*seq < want) {
+            const auto now = Clock::now();
+            if (now - last_ring() > std::chrono::milliseconds(2)) {
+                const cudaError_t q = cudaStreamQuery(cs_);
+                if (q != cudaErrorNotReady && *seq < want) {
+                    err = "verify batch: the window never rang (" +
+                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                    b_running_ = false;
+                    return -1;
+                }
+                if (now - last_ring() > std::chrono::seconds(20)) {
+                    err = "verify batch: timed out waiting for the window ring" +
+                          released_note(release_gpu_waits(5000));
+                    b_running_ = false;
+                    return -1;
+                }
+            }
+            return 0;
+        }
+        strata_load_fence();
+    } else
+#endif
+    {
+        const cudaError_t q = cudaStreamQuery(cs_);
+        if (q == cudaErrorNotReady) return 0;
+        if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
+    }
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
@@ -10489,7 +10902,26 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     }
     if (prof_on_) collect_profile();
     if (last_stage()) {
-        if (!sample_rows(S, err)) { b_running_ = false; return -1; }
+#ifdef STRATA_AGX_EXT
+        if (strata::agx::decode_env::sampler_async()) { // AGX-HOOK:sampler-async-launch
+            strata::agx::decode::verifier_set_sample_pending_agx(this, false);
+            strata::agx::decode::verifier_set_sample_want_async_agx(this, true);
+            const bool ok_s = sample_rows(S, err);
+            strata::agx::decode::verifier_set_sample_want_async_agx(this, false);
+            if (!ok_s) { b_running_ = false; return -1; }
+            if (strata::agx::decode::verifier_sample_pending_agx(this)) {
+                const int sr = strata::agx::decode::verifier_poll_sample_event_agx(this, err);
+                if (sr == 0) {
+                    strata::agx::decode::verifier_set_sampling_agx(this, true);
+                    return 0;
+                }
+                if (sr < 0) { b_running_ = false; return -1; }
+            }
+        } else
+#endif
+        {
+            if (!sample_rows(S, err)) { b_running_ = false; return -1; }
+        }
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
     }
