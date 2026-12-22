@@ -1400,6 +1400,33 @@ __global__ void __launch_bounds__(256) k_gdn_t2_copy_if_odd_layers(
     }
 }
 
+__global__ void __launch_bounds__(256) k_gdn_pingpong_copy_if_odd_layers(
+    float* __restrict__ state, size_t state_stride, const float* __restrict__ state_alt,
+    size_t ssm_elems, const float* __restrict__ conv_alt, size_t conv_elems,
+    const int32_t* __restrict__ parity) {
+    const size_t layer = blockIdx.y;
+    if (!parity || (parity[layer] & 1) == 0) return;
+    float* dst = state + layer * state_stride;
+    const size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (state_alt != nullptr && i < ssm_elems) {
+        const float* src = state_alt + layer * ssm_elems;
+        if (i + 3 < ssm_elems) {
+            *reinterpret_cast<float4*>(dst + i) = *reinterpret_cast<const float4*>(src + i);
+        } else {
+            for (size_t k = i; k < ssm_elems && k < i + 4; ++k) dst[k] = src[k];
+        }
+    }
+    if (conv_alt != nullptr && i < conv_elems) {
+        float* dst_c = dst + ssm_elems;
+        const float* src_c = conv_alt + layer * conv_elems;
+        if (i + 3 < conv_elems) {
+            *reinterpret_cast<float4*>(dst_c + i) = *reinterpret_cast<const float4*>(src_c + i);
+        } else {
+            for (size_t k = i; k < conv_elems && k < i + 4; ++k) dst_c[k] = src_c[k];
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) k_gdn_t2_active_copy_layers(
     const float* __restrict__ src_gdn_state, const float* __restrict__ src_gdn_state_alt,
     const float* __restrict__ src_gdn_conv_alt, const int32_t* __restrict__ parity,
@@ -2683,6 +2710,23 @@ void gdn_state_t2_sync_to_primary_layers_agx(float* state, int64_t state_stride,
     k_gdn_t2_copy_if_odd_layers<<<dim3(bx, static_cast<unsigned>(n_layers)), 256, 0,
                                   static_cast<cudaStream_t>(stream)>>>(
         state, state_stride, state_alt, ssm_elems, parity);
+}
+
+void gdn_pingpong_sync_to_primary_layers_agx(float* state, int64_t state_stride,
+                                             const float* state_alt, int64_t ssm_elems,
+                                             const float* conv_alt, int64_t conv_elems,
+                                             int32_t* parity, int64_t n_layers, void* stream) {
+    if (!state || !parity || n_layers <= 0) return;
+    auto st = static_cast<cudaStream_t>(stream);
+    const int64_t max_elems = std::max(state_alt ? ssm_elems : int64_t(0),
+                                       conv_alt ? conv_elems : int64_t(0));
+    if (max_elems > 0) {
+        const unsigned bx = static_cast<unsigned>((max_elems + 1023) / 1024);
+        k_gdn_pingpong_copy_if_odd_layers<<<dim3(bx, static_cast<unsigned>(n_layers)), 256, 0, st>>>(
+            state, static_cast<size_t>(state_stride), state_alt, static_cast<size_t>(ssm_elems),
+            conv_alt, static_cast<size_t>(conv_elems), parity);
+    }
+    (void) cudaMemsetAsync(parity, 0, static_cast<size_t>(n_layers) * sizeof(int32_t), st);
 }
 
 void gdn_state_t2_active_copy_agx(const float* src_gdn_state, const float* src_gdn_state_alt,

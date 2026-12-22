@@ -3,6 +3,7 @@
 #include "strata/agx/hooks.hpp" // AGX-HOOK:session-inc
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/dispatch_conv_mtp.hpp"
+#include "strata/agx/dispatch_decode.hpp"
 #endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/vmm.hpp"
@@ -636,6 +637,9 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // every owned GDN layer's recurrence and conv history (skip unmapped elastic VMM GDN; zeroed on map)
     if (s.gdn_state != nullptr && session_gdn_elastic_is_mapped(s))
         cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::gdn_pingpong_reset_slot_agx(s.gdn_state, stream);
+#endif
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
