@@ -469,7 +469,7 @@ class SplitEngine:
                 yield t
             ok = True
         finally:
-            self.__dict__["held"] = (ids + produced) if ok else []
+            self.__dict__["held"] = (list(ids) + produced) if ok else []
             if rec.get("ok") and ok:
                 self._account(ids, rec)
 
