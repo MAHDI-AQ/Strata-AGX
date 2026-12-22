@@ -20,7 +20,7 @@ from pathlib import Path
 DEFAULT_BASE = "7c98495a3"
 
 HUNK_BUDGETS: dict[str, int] = {
-    "engine/src/program/generate.cpp": 46,  # +14: u37 B0 fixes (resident_experts_only concurrent read + adaptive piped MTP + grace_fix)
+    "engine/src/program/generate.cpp": 48,  # +14: u37 B0 fixes; +2: piped spec cascade + disjoint_draft_scratch
     "engine/src/core/verify.cpp": 22,
     "engine/src/kernels/cuda/qsa_select.cu": 10,  # +5: 1-line STRATA_AGX_TRY_RETURN hooks for B2 co-paged idx_pooled_fp8 readers
     "engine/src/prefill/prefill.cpp": 17,  # +1: moe-hbytes; +2: moe-ctx-fz/sb; +2: moe-tok/tok-fz; +2: PF_FUSE_GATE_ATTN rot_out

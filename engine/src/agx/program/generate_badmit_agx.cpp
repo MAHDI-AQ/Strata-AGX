@@ -58,6 +58,53 @@ int generate_piped_mtp_adaptive_drafts(int c_active,
     return std::max(0, std::min({target_pm, mtp_lim, fair_slot_drafts}));
 }
 
+PipedSpecSchedule generate_compute_piped_spec_schedule(int c_active,
+                                                       int g_active,
+                                                       int base_pm_drafts,
+                                                       int max_mtp_drafts,
+                                                       int max_suf_drafts,
+                                                       int group_cap,
+                                                       bool adaptive_depth_on,
+                                                       bool ragged_suffix_on) noexcept {
+    PipedSpecSchedule out{};
+    const int g_act = std::max(1, g_active);
+    const int cap = std::max(1, group_cap);
+    const int mtp_lim = std::max(0, std::min(max_mtp_drafts, cap - 1));
+    const int suf_lim = ragged_suffix_on ? std::max(0, std::min(max_suf_drafts, cap - 1)) : 0;
+
+    int target_pm = std::max(1, base_pm_drafts);
+    int target_suf = 3;
+    if (adaptive_depth_on) {
+        if (c_active <= 4) {
+            target_pm = 3;
+            target_suf = 5;
+        } else if (c_active <= 8) {
+            target_pm = 2;
+            target_suf = 4;
+        } else {
+            target_pm = 1;
+            target_suf = 3;
+        }
+    }
+
+    const int fair_slot_drafts = std::max(0, (cap / g_act) - 1);
+    out.pm_drafts = std::min({target_pm, mtp_lim, fair_slot_drafts});
+    out.sam_k_suf = ragged_suffix_on ? std::min(target_suf, suf_lim) : 0;
+    out.max_slot_rows = std::min(cap, std::max(1 + out.pm_drafts, 1 + out.sam_k_suf));
+    return out;
+}
+
+bool generate_is_confident_piped_sam_hit(int lk_n,
+                                         int lk_m,
+                                         int room,
+                                         int min_chain_drafts,
+                                         int min_lcs) noexcept {
+    if (room <= 0 || lk_n <= 0) return false;
+    const int req_lcs = std::max(6, min_lcs);
+    const int req_k = std::min(std::max(1, min_chain_drafts), room);
+    return lk_m >= req_lcs && lk_n >= req_k;
+}
+
 // ============================================================================
 // A-09: Interactive Scheduler (PICK_SLOT_GROUP_SPREAD, HRRN, INTERLEAVE_AGED, BADMIT)
 // ============================================================================
