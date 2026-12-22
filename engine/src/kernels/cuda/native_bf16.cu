@@ -2153,7 +2153,7 @@ static bool bf16_kqp_exact() {
 #else
     return strata::core::kqp_parallel_exact()
 #if STRATA_NATIVE_BF16_HAS_KQP_CUDA
-           || strata::core::kqp_cuda_active()
+           || strata::core::kqp_cuda_exact()
 #endif
         ;
 #endif

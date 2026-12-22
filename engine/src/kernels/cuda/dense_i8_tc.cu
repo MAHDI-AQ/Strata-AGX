@@ -7164,7 +7164,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
          (((uintptr_t) weights & 1u) == 0) && (((uintptr_t) x_q8_1 & 3u) == 0) &&
          strata::agx::moe_iq::dense_i8_tc_agx_q6k_bm64_dec_enabled());  // AGX-HOOK:q6k_bm64_bypass_kqp
     if (!q6k_lm_head_bm64 &&
-        (strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact()) &&
+        (strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact()) &&
         (ggml_type == kTypeQ8_0 || ggml_type == kTypeQ6_K)) {
         if (dense_i8_tc_mmvq_exact_cuda(ggml_type, weights, x_q8_1, y, n_in, n_out, T, stream)) {
             return true;

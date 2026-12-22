@@ -6235,12 +6235,17 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         return;
     }
 #if !defined(__HIPCC__)
-    // 0.000000-ULP exact CUDA path under STRATA_KQP_CUDA=1 / STRATA_KQP_PARALLEL=1:
-    // handles Q8_0 (dense/trunk/HC) and Q6_K (LM head) across T=8..128 bit-identically to T=1 DP4A,
-    // preserving 100% lossless bit-exact speculative parity across T=1..17 even when STRATA_KQP_CUDA_FAST=1 is active.
-    const bool kqp_exact = strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact();
+    // 0.000000-ULP exact CUDA path under STRATA_KQP_CUDA=1 (EXACT) / STRATA_KQP_PARALLEL=1 (EXACT):
+    // handles Q8_0 (dense/trunk/HC) and Q6_K (LM head) across T=8..128 bit-identically to T=1 DP4A.
+    // Non-{Q8_0, Q6_K} types, ncols < 8, inplace Q8_0, Q6_K LM head bm64, and STRATA_KQP_CUDA_FAST=1
+    // fall through cleanly to dense_i8_tc_mmvq below.
+    const bool kqp_exact = strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact();
     if (kqp_exact) {
-        if (n_out >= 256 && ncols >= 8 && ncols <= 128 &&
+        const bool q6k_lm_head_bm64 =
+            (ggml_type == 14 && n_out >= 16384 && ncols >= 1 && ncols <= 16 &&
+             (((uintptr_t) weights & 1u) == 0) && (((uintptr_t) x_q8_1 & 3u) == 0) &&
+             strata::agx::moe_iq::dense_i8_tc_agx_q6k_bm64_dec_enabled());  // AGX-HOOK:q6k_bm64_bypass_kqp
+        if (!q6k_lm_head_bm64 && n_out >= 256 && ncols >= 8 && ncols <= 128 &&
             (ggml_type == 8 || ggml_type == 14) && dense_i8_tc_decode_enabled()) {
             const int8_t* qs = nullptr;
             const bool inplace = ggml_type == 8 && native_q8_0_packed_lookup(weights, &qs, nullptr, nullptr, nullptr) &&
@@ -6250,14 +6255,14 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                 return;
             }
         }
-    } else
+    }
 #endif
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+    if (n_out >= 256 && (ncols >= dense_i8_tc_min_t() || strata::agx::moe_iq::dense_i8_tc_agx_bm64_allow(ggml_type, n_out, ncols)) && ncols <= 64 &&  // AGX-HOOK:bm64_dec_allow
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
-        dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols) &&
+        (strata::agx::moe_iq::dense_i8_tc_agx_bm64_allow(ggml_type, n_out, ncols) || dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) &&
         !q8_tc_exact::blocks_dense_tc(q8_tc_exact_mode(), ggml_type, ncols, MAX_NCOLS) &&
         !(ggml_type == 8 && native_q8_0_is_inplace(weights))) {   // an in-place Q8_0 matrix has no GGUF blocks for the TC reader
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
