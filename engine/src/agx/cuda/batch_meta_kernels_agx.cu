@@ -68,7 +68,6 @@ using strata::kernels::kStepCount;
 using strata::kernels::kv_q4_bytes_per_head;
 using strata::kernels::mrope_pos;
 using strata::kernels::mrope_table;
-using strata::kernels::rope_scaled_angle;
 using strata::kernels::rope_scaling_invalid;
 using strata::kernels::rope_tab_cs;
 using strata::kernels::rope_table_for;
@@ -216,45 +215,12 @@ __global__ void kv_append_q8_meta_kernel(const BatchStepMeta* __restrict__ meta,
 // ============================================================================
 constexpr int RT_META = 1024;
 
-struct MetaRuns {
-    const uint8_t* src[4];
-    uint8_t* dst[4];
-    int len[4];
-    int n;
-};
-
-__device__ __forceinline__ MetaRuns runs_of_meta(const QsaAttnPools& slots, const KvHostPools& host,
-                                                 int fmt, const QsaShapes& s) {
-    const int rows = (int) (s.n_head_kv * s.page_size);
-    MetaRuns r{};
-    if (fmt == kKvHybrid) {
-        const int codes = rows * (int) s.head_dim;
-        const int scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
-        const int v = rows * (int) ((s.head_dim / QK4_0) * sizeof(block_q4_0));
-        r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
-        r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = scales;
-        r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = v;
-        r.n = 3;
-    } else if (fmt == kKvQ4) {
-        const int bytes = rows * (int) ((s.head_dim / QK4_0) * sizeof(block_q4_0));
-        r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
-        r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
-        r.n = 2;
-    } else if (fmt == kKvInt8) {
-        const int codes = rows * (int) s.head_dim;
-        const int scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
-        r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
-        r.src[1] = (const uint8_t*) host.v_q;     r.dst[1] = (uint8_t*) slots.v_q;     r.len[1] = codes;
-        r.src[2] = (const uint8_t*) host.k_scale; r.dst[2] = (uint8_t*) slots.k_scale; r.len[2] = scales;
-        r.src[3] = (const uint8_t*) host.v_scale; r.dst[3] = (uint8_t*) slots.v_scale; r.len[3] = scales;
-        r.n = 4;
-    } else {
-        const int bytes = rows * (int) s.head_dim * 2;
-        r.src[0] = (const uint8_t*) host.k_pool; r.dst[0] = (uint8_t*) slots.k_pool; r.len[0] = bytes;
-        r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
-        r.n = 2;
-    }
-    return r;
+__device__ __forceinline__ void copy_run_meta(
+    const uint8_t* src_base, uint8_t* dst_base, int len, long long b, long long sl) {
+    const uint4* src = reinterpret_cast<const uint4*>(src_base + b * len);
+    uint4* dst = reinterpret_cast<uint4*>(dst_base + sl * len);
+    const int n16 = len / 16;
+    for (int i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = src[i];
 }
 
 __device__ __forceinline__ int block_scan_meta(int v, int* warp_sums, int& total) {
@@ -386,13 +352,31 @@ __global__ void copy_meta_kernel(
     if (sq.kv_mode != 1 || !host_present_meta(sq.host)) return;
     const int need = sq.map.ctl[2];
     if (need <= 0) return;
-    const MetaRuns runs = runs_of_meta(sq.attn_pools, sq.host, fmt, s);
+    const int rows = (int) (s.n_head_kv * s.page_size);
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = sq.map.miss_block[k], sl = sq.map.miss_slot[k];
-        for (int a = 0; a < runs.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(runs.src[a] + b * runs.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(runs.dst[a] + sl * runs.len[a]);
-            for (int i = threadIdx.x; i < runs.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        if (fmt == kKvHybrid) {
+            const int codes = rows * (int) s.head_dim;
+            const int scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
+            const int v = rows * (int) ((s.head_dim / QK4_0) * sizeof(block_q4_0));
+            copy_run_meta((const uint8_t*) sq.host.k_q, (uint8_t*) sq.attn_pools.k_q, codes, b, sl);
+            copy_run_meta((const uint8_t*) sq.host.k_scale, (uint8_t*) sq.attn_pools.k_scale, scales, b, sl);
+            copy_run_meta((const uint8_t*) sq.host.v_q4, (uint8_t*) sq.attn_pools.v_q4, v, b, sl);
+        } else if (fmt == kKvQ4) {
+            const int bytes = rows * (int) ((s.head_dim / QK4_0) * sizeof(block_q4_0));
+            copy_run_meta((const uint8_t*) sq.host.k_q4, (uint8_t*) sq.attn_pools.k_q4, bytes, b, sl);
+            copy_run_meta((const uint8_t*) sq.host.v_q4, (uint8_t*) sq.attn_pools.v_q4, bytes, b, sl);
+        } else if (fmt == kKvInt8) {
+            const int codes = rows * (int) s.head_dim;
+            const int scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
+            copy_run_meta((const uint8_t*) sq.host.k_q, (uint8_t*) sq.attn_pools.k_q, codes, b, sl);
+            copy_run_meta((const uint8_t*) sq.host.v_q, (uint8_t*) sq.attn_pools.v_q, codes, b, sl);
+            copy_run_meta((const uint8_t*) sq.host.k_scale, (uint8_t*) sq.attn_pools.k_scale, scales, b, sl);
+            copy_run_meta((const uint8_t*) sq.host.v_scale, (uint8_t*) sq.attn_pools.v_scale, scales, b, sl);
+        } else {
+            const int bytes = rows * (int) s.head_dim * 2;
+            copy_run_meta((const uint8_t*) sq.host.k_pool, (uint8_t*) sq.attn_pools.k_pool, bytes, b, sl);
+            copy_run_meta((const uint8_t*) sq.host.v_pool, (uint8_t*) sq.attn_pools.v_pool, bytes, b, sl);
         }
     }
 }
@@ -431,6 +415,47 @@ __device__ __forceinline__ uint8_t idx_f32_to_e4m3_satfinite(float v) {
     if (code > 0x7eu) code = 0x7eu;
     return static_cast<uint8_t>(sign | code);
 #endif
+}
+
+// Register-only Cody-Waite sincosf avoiding libdevice Payne-Hanek __local_depot[28] stack frame.
+__device__ __forceinline__ void idx_sincosf_nostack(float x, float& s_out, float& c_out) {
+    if (!isfinite(x)) {
+        const float qnan = __int_as_float(0x7fc00000);
+        s_out = qnan;
+        c_out = qnan;
+        return;
+    }
+    constexpr double kInvPio2 = 0.63661977236758134308;
+    constexpr double kPio2Hi  = 1.57079632679489655800;
+    constexpr double kPio2Lo  = 6.12323399573676603587e-17;
+    const double xd = static_cast<double>(x);
+    const double qd = rint(xd * kInvPio2);
+    const float r = static_cast<float>(fma(-qd, kPio2Lo, fma(-qd, kPio2Hi, xd)));
+    const int q = static_cast<int>(static_cast<long long>(qd) & 3LL);
+    const float r2 = r * r;
+    const float sr = fmaf(r * r2, fmaf(r2, fmaf(r2, -1.9515295891e-4f, 8.3321608736e-3f), -1.6666654611e-1f), r);
+    const float cr = fmaf(r2, fmaf(r2, fmaf(r2, fmaf(r2, 2.443315711809948e-5f, -1.388731625493765e-3f), 4.166664568298827e-2f), -0.5f), 1.0f);
+    const float sb = (q & 1) ? cr : sr;
+    const float cb = (q & 1) ? sr : cr;
+    s_out = (q & 2) ? -sb : sb;
+    c_out = ((q + 1) & 2) ? -cb : cb;
+}
+
+__device__ __forceinline__ void idx_rope_scaled_angle_meta(
+    float theta_extrap, float freq_scale, float corr_low, float corr_high,
+    float ext_factor, float mscale_in, int pair, float& cos_out, float& sin_out) {
+    const float theta_interp = freq_scale * theta_extrap;
+    float theta = theta_interp;
+    float mag = mscale_in;
+    if (ext_factor != 0.0f) {
+        const float mix = strata::kernels::yarn::ramp(corr_low, corr_high, pair) * ext_factor;
+        theta = theta_interp * (1.0f - mix) + theta_extrap * mix;
+        mag = mag * (1.0f + 0.1f * logf(1.0f / freq_scale));
+    }
+    float sv, cv;
+    idx_sincosf_nostack(theta, sv, cv);
+    cos_out = cv * mag;
+    sin_out = sv * mag;
 }
 
 template <bool FP16, bool FP8>
@@ -493,7 +518,7 @@ __device__ __forceinline__ void idx_append_body_meta(
                         float c, s;
                         if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
                             const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair)) * powf(theta_scale, float(pair));
-                            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+                            idx_rope_scaled_angle_meta(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
                         }
                         const float a = values[pair], z = values[pair + IDX_ROT / 2];
                         y = d < IDX_ROT / 2 ? a * c - z * s : a * s + z * c;
@@ -521,7 +546,7 @@ __device__ __forceinline__ void idx_append_body_meta(
 }
 
 template <bool TAB, bool FP16, bool FP8, bool DEFER_POOLED>
-__global__ void append_meta_kernel(
+__global__ void __launch_bounds__(IDX_THREADS, 6) append_meta_kernel(
     const BatchStepMeta* __restrict__ meta, const SlotQsaPtrs* __restrict__ slot_qsa,
     const float* __restrict__ raw, const int32_t* __restrict__ step_base, int step_stride,
     const float* __restrict__ gamma, float epsilon, float theta_scale, float freq_scale,
@@ -545,7 +570,7 @@ __global__ void append_meta_kernel(
 }
 
 template <bool TAB, bool FP16, bool FP8>
-__global__ void append_layers_meta_kernel(
+__global__ void __launch_bounds__(IDX_THREADS, 6) append_layers_meta_kernel(
     const BatchCommitMeta* __restrict__ cmeta, const SlotQsaPtrs* __restrict__ slot_qsa_table,
     int n_slots, const float* __restrict__ dc_idx, long long qsa0, long long dc_rows,
     const int32_t* __restrict__ commitd_base, long long CB,
