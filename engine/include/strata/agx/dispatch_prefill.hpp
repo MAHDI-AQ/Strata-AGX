@@ -8,9 +8,11 @@
 #include "strata/agx/hooks.hpp"
 #include "strata/agx/env_prefill.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace strata::prefill {
 class Gemm;
@@ -233,6 +235,102 @@ bool try_async_pp4_send(const void* prefill_key, const void* next_key,
                         int64_t T, int64_t D, bool sync_needed,
                         const void*& out_ev, bool& used_p2p, bool& ok_out, std::string& err);
 
+// ============================================================================
+// 6. Layer-Major BADMIT Batched Dense Projections & Super-Chunk Tail Balancer
+// ============================================================================
+
+inline bool lm_batch_dense_projs_on() noexcept {
+    return flags().lm_batch_dense_projs;
+}
+
+inline bool lm_stage_r_vram_on() noexcept {
+    return flags().lm_stage_r_vram;
+}
+
+/// Computes a balanced super-chunk cap for multi-stage `run_multi` cohorts (`BADMIT`) so
+/// pipeline stages overlap instead of serializing 1 super-chunk across all stages, while
+/// avoiding `<256`-token trailing super-chunks that drop off fused MoE paths.
+/// Returns `0` when single-stage, short (`<= 256`), or `STRATA_LM_BATCH_DENSE_PROJS` is off.
+inline int64_t lm_batch_max_super(const int64_t* seg_lens, size_t n_segs, int64_t total,
+                                  int64_t n_stages, int64_t min_stage_t) noexcept {
+    if (!lm_batch_dense_projs_on() || n_stages <= 1 || total <= 256 || min_stage_t <= 0 || n_segs == 0 || !seg_lens)
+        return 0;
+    int64_t max_super = 0;
+    if (n_segs >= 4) {
+        const int64_t cap_hi = std::min<int64_t>(min_stage_t, 1024);
+        const int64_t cap_lo = std::min<int64_t>(256, cap_hi);
+        const int64_t pair_cap = std::min<int64_t>(cap_hi, total / 2);
+        int64_t max_seg = 0, max_pair = 0;
+        for (size_t i = 0; i < n_segs; ++i) {
+            if (seg_lens[i] <= cap_hi / 2) max_seg = std::max(max_seg, seg_lens[i]);
+            if (i + 1 < n_segs) {
+                const int64_t pr = seg_lens[i] + seg_lens[i + 1];
+                if (pr <= pair_cap) max_pair = std::max(max_pair, pr);
+            }
+        }
+        const int64_t target = std::max<int64_t>((total + n_stages - 1) / n_stages,
+                                                 std::max<int64_t>(max_pair, std::max<int64_t>(cap_lo, max_seg)));
+        max_super = std::min<int64_t>(std::clamp<int64_t>(target, cap_lo, cap_hi), total);
+    } else {
+        int64_t max_seg = 0;
+        for (size_t i = 0; i < n_segs; ++i)
+            if (seg_lens[i] <= 512) max_seg = std::max(max_seg, seg_lens[i]);
+        max_super = std::clamp<int64_t>(std::max<int64_t>((total + 3) / 4, std::max<int64_t>(256, max_seg)), 256, 512);
+        max_super = std::min<int64_t>(max_super, total);
+    }
+    if (max_super > 0 && max_super < total) {
+        const int64_t cap_hi = std::min<int64_t>(total, std::min<int64_t>(min_stage_t, 1024));
+        auto sim_pack = [&](int64_t S_try) -> std::pair<int64_t, int64_t> {
+            int64_t n_sup = 0, min_sup = total, cur_rows = 0;
+            for (size_t i = 0; i < n_segs; ++i) {
+                for (int64_t p0 = 0; p0 < seg_lens[i]; ) {
+                    const int64_t piece = std::min(S_try, seg_lens[i] - p0);
+                    if (cur_rows > 0 && cur_rows + piece > S_try) {
+                        ++n_sup;
+                        min_sup = std::min(min_sup, cur_rows);
+                        cur_rows = 0;
+                    }
+                    cur_rows += piece;
+                    p0 += piece;
+                }
+            }
+            if (cur_rows > 0) {
+                ++n_sup;
+                min_sup = std::min(min_sup, cur_rows);
+            }
+            return {n_sup, min_sup};
+        };
+        const auto base_p = sim_pack(max_super);
+        if (base_p.second < 256) {
+            int64_t best_s = max_super;
+            int64_t best_n = base_p.first;
+            int64_t best_min = base_p.second;
+            auto consider = [&](int64_t cand) {
+                if (cand < 128 || cand > cap_hi) return;
+                const auto p = sim_pack(cand);
+                const bool cand_ok = p.second >= 256;
+                const bool best_ok = best_min >= 256;
+                if (cand_ok && !best_ok) {
+                    best_s = cand; best_n = p.first; best_min = p.second;
+                } else if (cand_ok && best_ok) {
+                    if (p.first > best_n || (p.first == best_n && cand < best_s)) {
+                        best_s = cand; best_n = p.first; best_min = p.second;
+                    }
+                } else if (!best_ok && p.second > best_min) {
+                    best_s = cand; best_n = p.first; best_min = p.second;
+                }
+            };
+            for (int64_t k = std::min<int64_t>(base_p.first, 8); k >= 1; --k)
+                consider((total + k - 1) / k);
+            for (int64_t cand = ((max_super + 63) / 64) * 64; cand <= cap_hi; cand += 64)
+                consider(cand);
+            consider(cap_hi);
+            max_super = best_s;
+        }
+    }
+    return max_super;
+}
+
 #else
 
 inline void set_moe_f16a_context(const void*, size_t, int64_t, void*) noexcept {}
@@ -254,6 +352,9 @@ inline void prefill_destroy(const void*) noexcept {}
 inline int64_t resolve_pp4_micro_chunk(int64_t, int64_t chunk_size, bool, bool, bool, int64_t, int64_t) noexcept {
     return chunk_size;
 }
+inline bool lm_batch_dense_projs_on() noexcept { return false; }
+inline bool lm_stage_r_vram_on() noexcept { return false; }
+inline int64_t lm_batch_max_super(const int64_t*, size_t, int64_t, int64_t, int64_t) noexcept { return 0; }
 
 #endif  // STRATA_AGX_EXT
 
