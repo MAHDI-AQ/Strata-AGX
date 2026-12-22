@@ -32178,6 +32178,19 @@ int main(int argc, char** argv) {
                                 segs[(size_t) i].pos0 = 0;
                                 segs[(size_t) i].stage_ss.push_back(bslot_ss[0][(size_t) cohort[(size_t) i].slot].get());
                             }
+                            struct NonLeadCbGuard {
+                                std::vector<strata::prefill::Prefill*> ps;
+                                std::vector<decltype(sp.on_chunk)> oc;
+                                std::vector<decltype(sp.on_stage_chunk)> osc;
+                                NonLeadCbGuard(strata::prefill::Prefill& root, const decltype(stages)& st) {
+                                    ps.push_back(&root);
+                                    for (const auto& s : st) if (s) ps.push_back(&s->sp);
+                                    for (auto* p : ps) { oc.push_back(std::move(p->on_chunk)); osc.push_back(std::move(p->on_stage_chunk)); p->on_chunk = nullptr; p->on_stage_chunk = nullptr; }
+                                }
+                                ~NonLeadCbGuard() {
+                                    for (size_t i = 0; i < ps.size(); ++i) { ps[i]->on_chunk = std::move(oc[i]); ps[i]->on_stage_chunk = std::move(osc[i]); }
+                                }
+                            } nl_cb_guard(sp, stages);
                             if (!sp.run_multi(segs, err)) {
                                 std::string rf_err;
                                 (void) refill(rf_err);
@@ -32651,6 +32664,19 @@ int main(int argc, char** argv) {
                     if (prep_ok) {
                         const auto tco = Clock::now();
                         std::fprintf(stderr, "strata batch: co-read (followers): %zu waiting prompt(s)\n", used.size());
+                        struct CoCbGuard {
+                            std::vector<strata::prefill::Prefill*> ps;
+                            std::vector<decltype(sp.on_chunk)> oc;
+                            std::vector<decltype(sp.on_stage_chunk)> osc;
+                            CoCbGuard(strata::prefill::Prefill& root, const decltype(stages)& st) {
+                                ps.push_back(&root);
+                                for (const auto& s : st) if (s) ps.push_back(&s->sp);
+                                for (auto* p : ps) { oc.push_back(std::move(p->on_chunk)); osc.push_back(std::move(p->on_stage_chunk)); p->on_chunk = nullptr; p->on_stage_chunk = nullptr; }
+                            }
+                            ~CoCbGuard() {
+                                for (size_t i = 0; i < ps.size(); ++i) { ps[i]->on_chunk = std::move(oc[i]); ps[i]->on_stage_chunk = std::move(osc[i]); }
+                            }
+                        } co_cb_guard(sp, stages);
                         bool co_ok = segs.empty() ? true : sp.run_multi(segs, ce);
 #if defined(STRATA_GPU_METAL)
                         if (co_ok) {
