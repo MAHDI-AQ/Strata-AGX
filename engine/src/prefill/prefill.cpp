@@ -5474,7 +5474,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
-        if (hand_in_ != nullptr && hand_ev_ != nullptr && hand_pieces_ > 0) {
+        bool pp4_rx_done = false; // AGX-HOOK:lane-a-pp4-rx
+#ifdef STRATA_AGX_EXT
+        { bool pp4_rx_ok = true; pp4_rx_done = strata::agx::prefill::try_async_pp4_recv(this, m.device, m.cs, m.R, hand_in_, hand_ev_, hand_pieces_, c0, T, n, D, pp4_rx_ok, err); if (pp4_rx_done && !pp4_rx_ok) return false; }
+#endif
+        if (pp4_rx_done) {
+        } else if (hand_in_ != nullptr && hand_ev_ != nullptr && hand_pieces_ > 0) {
             // STRATA_HANDOFF_PIPE: each piece's upload waits on the GPU for its download on the stage before.  The
             // stage before split the chunk it handed on (n rows); one chunk here is all of it, otherwise (a smaller
             // chunk here) every piece is waited for before the one copy.
@@ -5506,10 +5511,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
         } else if (hand_in_ != nullptr && hand_in_ != m.R) {
-#ifdef STRATA_AGX_EXT
-            bool pp4_rx_ok = true;
-            if (strata::agx::prefill::try_async_pp4_recv(this, m.device, m.cs, m.R, hand_in_, hand_ev_, hand_pieces_, c0, T, n, D, pp4_rx_ok, err)) { if (!pp4_rx_ok) return false; } else // AGX-HOOK:lane-a-pp4-rx
-#endif
             if (cudaMemcpyAsync(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, cudaMemcpyHostToDevice, m.cs) !=
                 cudaSuccess) {
                 err = "prefill: the layer split's hand-off upload failed";
@@ -10515,7 +10516,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
                 }
             }
-            if (hp > 0) {
+            bool pp4_tx_done = false; // AGX-HOOK:lane-a-pp4-tx
+#ifdef STRATA_AGX_EXT
+            { const void* ev = nullptr; bool p2p = false, ok = true; pp4_tx_done = strata::agx::prefill::try_async_pp4_send(this, next_, m.device, next_->impl_->device, m.cs, m.R, next_->impl_->R, h, T, D, (bool) on_stage_chunk, ev, p2p, ok, err); if (pp4_tx_done && !ok) return false; }
+#endif
+            if (pp4_tx_done) {
+            } else if (hp > 0) {
                 // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
                 // state on_stage_chunk saves, the error check), the next stage's uploads wait on the pieces' events
                 bool ok = cudaEventRecord(m.hand_done[hand_buf_], m.cs) == cudaSuccess;
@@ -10536,9 +10542,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the layer split's P2P hand-off sync: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-#ifdef STRATA_AGX_EXT
-            } else if ([&]{ const void* ev = nullptr; bool p2p = false, ok = true; if (!strata::agx::prefill::try_async_pp4_send(this, next_, m.device, next_->impl_->device, m.cs, m.R, next_->impl_->R, h, T, D, (bool) on_stage_chunk, ev, p2p, ok, err)) return false; if (!ok) return true; p2p_stage = p2p; if (ev) m.p2p_ev = *(const cudaEvent_t*) ev; return true; }()) { if (!err.empty()) return false; // AGX-HOOK:lane-a-pp4-tx
-#endif
             } else if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
                        cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());

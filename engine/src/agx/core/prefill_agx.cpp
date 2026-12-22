@@ -10,6 +10,7 @@
 
 #ifdef STRATA_AGX_EXT
 
+#include "strata/agx/cuda/handoff_bf16.cuh"
 #include "strata/agx/dispatch_prefill.hpp"
 #include "strata/agx/env_prefill.hpp"
 #include "strata/agx/ext_prefill.hpp"
@@ -115,11 +116,47 @@ bool probe_partial_p2p(PrefillLaneAState& st, int src_dev, int dst_dev) {
     return st.peer_ok;
 }
 
+bool ensure_scratch(void*& ptr, size_t& cap, size_t need, int device, std::string& err, const char* label) {
+    if (ptr != nullptr && cap >= need) return true;
+    int prev = 0;
+    (void) cudaGetDevice(&prev);
+    if (device >= 0 && cudaSetDevice(device) != cudaSuccess) {
+        err = std::string("agx prefill: cudaSetDevice failed for ") + label;
+        return false;
+    }
+    constexpr size_t kGuardBytes = size_t(128) << 20;
+    size_t free_b = 0, total_b = 0;
+    bool ok = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) && (free_b >= need + kGuardBytes);
+    void* next_ptr = nullptr;
+    if (ok) {
+        if (cudaMalloc(&next_ptr, need) == cudaSuccess) {
+            if (ptr != nullptr) (void) cudaFree(ptr);
+            ptr = next_ptr;
+            cap = need;
+        } else {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (device >= 0 && prev != device) (void) cudaSetDevice(prev);
+    if (!ok) {
+        err = std::string("agx prefill: insufficient VRAM for ") + label;
+        return false;
+    }
+    return true;
+}
+
 void destroy_state(PrefillLaneAState& st) noexcept {
     int prev = 0;
     (void) cudaGetDevice(&prev);
     if (st.device >= 0) (void) cudaSetDevice(st.device);
+    if (st.d2h_stream) (void) cudaStreamSynchronize(static_cast<cudaStream_t>(st.d2h_stream));
+    if (st.h2d_stream) (void) cudaStreamSynchronize(static_cast<cudaStream_t>(st.h2d_stream));
     for (int i = 0; i < kMaxAsyncRingWins; ++i) {
+        if (st.pack_dev[i]) (void) cudaFree(st.pack_dev[i]);
+        if (st.unpack_dev[i]) (void) cudaFree(st.unpack_dev[i]);
         if (st.comp_done_ev[i]) (void) cudaEventDestroy(static_cast<cudaEvent_t>(st.comp_done_ev[i]));
         if (st.d2h_done_ev[i]) (void) cudaEventDestroy(static_cast<cudaEvent_t>(st.d2h_done_ev[i]));
         if (st.h2d_done_ev[i]) (void) cudaEventDestroy(static_cast<cudaEvent_t>(st.h2d_done_ev[i]));
@@ -212,35 +249,81 @@ bool try_async_pp4_recv(const void* prefill_key, int device, void* compute_strea
                         int hand_pieces, int64_t c0, int64_t T, int64_t n, int64_t D,
                         bool& ok_out, std::string& err) {
 #ifdef STRATA_AGX_PREFILL_CUDA
-    const auto& fl = flags();
-    const bool active = fl.pf_async_pp4 || fl.pf_pipeline_overlap || (fl.pf_async_ring_wins >= 2);
-    if (!active || hand_in == nullptr || hand_ev == nullptr || hand_pieces != 0) return false;
-    if (hand_in == dst_R || T < 512) return false;
-    (void) n;
-
-    PrefillLaneAState* st = get_or_create_state(prefill_key, device);
-    if (!ensure_stream(st->h2d_stream, device, err, "h2d_side")) {
-        ok_out = false;
-        return true;
+    (void) hand_ev;
+    (void) hand_pieces;
+    if (hand_in == nullptr || T < 512 || c0 != 0 || T != n) return false;
+    PrefillLaneAState* st = find_state(prefill_key);
+    if (st == nullptr || st->pending_rx_ev == nullptr ||
+        st->pending_rx_host != hand_in || st->pending_rx_rows != T) {
+        return false;
     }
+
     const int rx_slot = (st->pending_rx_slot >= 0 && st->pending_rx_slot < kMaxAsyncRingWins)
                             ? st->pending_rx_slot
                             : 0;
-    if (!ensure_event(st->h2d_done_ev[rx_slot], device, err, "h2d_done")) {
-        ok_out = false;
+    const int fmt = st->pending_rx_fmt;
+    const bool was_p2p = st->pending_rx_p2p;
+    auto d2h_ev = static_cast<cudaEvent_t>(st->pending_rx_ev);
+    // Consume the pending handoff token immediately so stale entries never replay.
+    st->pending_rx_ev = nullptr;
+    st->pending_rx_host = nullptr;
+    st->pending_rx_rows = 0;
+    st->pending_rx_fmt = 0;
+    st->pending_rx_p2p = false;
+
+    auto cs = static_cast<cudaStream_t>(compute_stream);
+    if (was_p2p || fmt == 3 || hand_in == dst_R) {
+        const cudaError_t e = cudaStreamWaitEvent(cs, d2h_ev, 0);
+        if (e != cudaSuccess) {
+            err = std::string("prefill: async PP4 P2P wait failed: ") + cudaGetErrorString(e);
+            ok_out = false;
+            return true;
+        }
+        ok_out = true;
         return true;
     }
 
+    if (!ensure_stream(st->h2d_stream, device, err, "h2d_side") ||
+        !ensure_event(st->h2d_done_ev[rx_slot], device, err, "h2d_done")) {
+        ok_out = false;
+        return true;
+    }
     auto h2d = static_cast<cudaStream_t>(st->h2d_stream);
-    auto cs = static_cast<cudaStream_t>(compute_stream);
-    auto d2h_ev = static_cast<cudaEvent_t>(const_cast<void*>(hand_ev));
     auto h2d_ev = static_cast<cudaEvent_t>(st->h2d_done_ev[rx_slot]);
 
     cudaError_t e = cudaStreamWaitEvent(h2d, d2h_ev, 0);
     if (e == cudaSuccess) {
-        e = cudaMemcpyAsync(dst_R, hand_in + static_cast<size_t>(c0) * static_cast<size_t>(D),
-                            static_cast<size_t>(T) * static_cast<size_t>(D) * sizeof(float),
-                            cudaMemcpyHostToDevice, h2d);
+        const int64_t count = T * D;
+        if (fmt == 2) {
+            const size_t q8_bytes = static_cast<size_t>(T) * strata::kernels::cuda::handoff_q8_row_bytes(D);
+            if (!ensure_scratch(st->unpack_dev[rx_slot], st->unpack_dev_bytes[rx_slot], q8_bytes,
+                                device, err, "handoff_q8_unpack")) {
+                ok_out = false;
+                return true;
+            }
+            e = cudaMemcpyAsync(st->unpack_dev[rx_slot], hand_in, q8_bytes, cudaMemcpyHostToDevice, h2d);
+            if (e == cudaSuccess) {
+                strata::kernels::cuda::unpack_activations_q8_0(
+                    static_cast<const uint8_t*>(st->unpack_dev[rx_slot]), dst_R, count, h2d);
+                e = cudaGetLastError();
+            }
+        } else if (fmt == 1) {
+            const size_t bf16_bytes = static_cast<size_t>(count) * sizeof(uint16_t);
+            if (!ensure_scratch(st->unpack_dev[rx_slot], st->unpack_dev_bytes[rx_slot], bf16_bytes,
+                                device, err, "handoff_bf16_unpack")) {
+                ok_out = false;
+                return true;
+            }
+            e = cudaMemcpyAsync(st->unpack_dev[rx_slot], hand_in, bf16_bytes, cudaMemcpyHostToDevice, h2d);
+            if (e == cudaSuccess) {
+                strata::kernels::cuda::unpack_activations_bf16(
+                    static_cast<const uint16_t*>(st->unpack_dev[rx_slot]), dst_R, count, h2d);
+                e = cudaGetLastError();
+            }
+        } else {
+            e = cudaMemcpyAsync(dst_R, hand_in, static_cast<size_t>(count) * sizeof(float),
+                                cudaMemcpyHostToDevice, h2d);
+        }
     }
     if (e == cudaSuccess) e = cudaEventRecord(h2d_ev, h2d);
     if (e == cudaSuccess) e = cudaStreamWaitEvent(cs, h2d_ev, 0);
@@ -251,7 +334,8 @@ bool try_async_pp4_recv(const void* prefill_key, int device, void* compute_strea
     }
     if (!st->logged_banner) {
         st->logged_banner = true;
-        std::fprintf(stderr, "strata prefill: async PP4 chunk hand-off enabled (STRATA_QWEN4_PF_ASYNC_PP4=1)\n");
+        const char* fmt_name = (fmt == 2) ? "q8_0" : ((fmt == 1) ? "bf16" : "fp32");
+        std::fprintf(stderr, "strata prefill: async PP4 chunk hand-off enabled (fmt=%s)\n", fmt_name);
     }
     ok_out = true;
     return true;
@@ -270,8 +354,9 @@ bool try_async_pp4_send(const void* prefill_key, const void* next_key,
                         const void*& out_ev, bool& used_p2p, bool& ok_out, std::string& err) {
 #ifdef STRATA_AGX_PREFILL_CUDA
     const auto& fl = flags();
-    const bool active = fl.pf_async_pp4 || fl.pf_pipeline_overlap || (fl.pf_async_ring_wins >= 2);
-    if (!active || T < 512 || host_slot == nullptr) return false;
+    const bool active = fl.pf_async_pp4 || fl.pf_pipeline_overlap ||
+                        (fl.pf_async_ring_wins >= 2) || fl.handoff_q8 || fl.handoff_bf16;
+    if (!active || T < 512 || host_slot == nullptr || next_key == nullptr) return false;
 
     PrefillLaneAState* st = get_or_create_state(prefill_key, src_device);
     const int wins = (fl.pf_async_ring_wins >= 2) ? fl.pf_async_ring_wins : 2;
@@ -290,35 +375,100 @@ bool try_async_pp4_send(const void* prefill_key, const void* next_key,
     auto comp_ev = static_cast<cudaEvent_t>(st->comp_done_ev[slot]);
     auto d2h_ev = static_cast<cudaEvent_t>(st->d2h_done_ev[slot]);
 
-    const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(D) * sizeof(float);
+    const int64_t count = T * D;
+    const size_t fp32_bytes = static_cast<size_t>(count) * sizeof(float);
     used_p2p = (dst_R_peer != nullptr) && probe_partial_p2p(*st, src_device, dst_device);
 
-    cudaError_t e = cudaEventRecord(comp_ev, cs);
+    int fmt = 0;  // 0=FP32, 1=BF16, 2=Q8_0, 3=P2P-direct
+    size_t xfer_bytes = fp32_bytes;
+    if (used_p2p) {
+        fmt = 3;
+    } else if (fl.handoff_q8 && (D % strata::kernels::cuda::kHandoffQ8BlockElems == 0)) {
+        const size_t q8_bytes = static_cast<size_t>(T) * strata::kernels::cuda::handoff_q8_row_bytes(D);
+        std::string sc_err;
+        if (ensure_scratch(st->pack_dev[slot], st->pack_dev_bytes[slot], q8_bytes,
+                           src_device, sc_err, "handoff_q8_pack")) {
+            fmt = 2;
+            xfer_bytes = q8_bytes;
+        }
+    } else if (fl.handoff_bf16) {
+        const size_t bf16_bytes = static_cast<size_t>(count) * sizeof(uint16_t);
+        std::string sc_err;
+        if (ensure_scratch(st->pack_dev[slot], st->pack_dev_bytes[slot], bf16_bytes,
+                           src_device, sc_err, "handoff_bf16_pack")) {
+            fmt = 1;
+            xfer_bytes = bf16_bytes;
+        }
+    }
+
+    cudaError_t e = cudaSuccess;
+    if (fmt == 1 || fmt == 2) {
+        // Ensure prior D2H reading pack_dev[slot] finished before packing the new chunk on cs.
+        if (st->pack_in_flight[slot]) {
+            e = cudaStreamWaitEvent(cs, d2h_ev, 0);
+        }
+        if (e == cudaSuccess) {
+            if (fmt == 2) {
+                strata::kernels::cuda::pack_activations_q8_0(
+                    src_R, static_cast<uint8_t*>(st->pack_dev[slot]), count, cs);
+            } else {
+                strata::kernels::cuda::pack_activations_bf16(
+                    src_R, static_cast<uint16_t*>(st->pack_dev[slot]), count, cs);
+            }
+            e = cudaGetLastError();
+        }
+    }
+    if (e == cudaSuccess) e = cudaEventRecord(comp_ev, cs);
     if (e == cudaSuccess) e = cudaStreamWaitEvent(d2h, comp_ev, 0);
     if (e == cudaSuccess) {
-        if (used_p2p) {
-            e = cudaMemcpyPeerAsync(dst_R_peer, dst_device, src_R, src_device, bytes, d2h);
+        if (fmt == 3) {
+            e = cudaMemcpyPeerAsync(dst_R_peer, dst_device, src_R, src_device, fp32_bytes, d2h);
+        } else if (fmt == 1 || fmt == 2) {
+            e = cudaMemcpyAsync(host_slot, st->pack_dev[slot], xfer_bytes, cudaMemcpyDeviceToHost, d2h);
         } else {
-            e = cudaMemcpyAsync(host_slot, src_R, bytes, cudaMemcpyDeviceToHost, d2h);
+            e = cudaMemcpyAsync(host_slot, src_R, fp32_bytes, cudaMemcpyDeviceToHost, d2h);
         }
     }
     if (e == cudaSuccess) e = cudaEventRecord(d2h_ev, d2h);
-    if (e == cudaSuccess && sync_needed) e = cudaEventSynchronize(comp_ev);
+    if (e == cudaSuccess) {
+        st->pack_in_flight[slot] = true;
+        // For compressed paths (fmt 1/2), src_R is already consumed on cs before comp_ev, so
+        // on_stage_chunk only needs comp_ev (D2H overlaps with next chunk!).
+        // For raw FP32/P2P paths reading src_R directly on d2h, wait for d2h_ev so next chunk
+        // cannot overwrite src_R mid-copy.
+        if (fmt == 0 || fmt == 3) {
+            e = cudaEventSynchronize(d2h_ev);
+        } else if (sync_needed) {
+            e = cudaEventSynchronize(comp_ev);
+        }
+    }
     if (e != cudaSuccess) {
         err = std::string("prefill: async PP4 send failed: ") + cudaGetErrorString(e);
         ok_out = false;
         return true;
     }
-    out_ev = st->d2h_done_ev[slot];
-    if (next_key != nullptr) {
-        PrefillLaneAState* nst = get_or_create_state(next_key, dst_device);
-        nst->pending_rx_slot = slot;
-        nst->pending_rx_ev = st->d2h_done_ev[slot];
-        nst->pending_rx_host = host_slot;
-        nst->pending_rx_rows = T;
-    } else {
-        (void) find_state(prefill_key);
+
+    if (!st->logged_tx_banner) {
+        st->logged_tx_banner = true;
+        const char* fmt_name = (fmt == 3) ? "p2p" : ((fmt == 2) ? "q8_0" : ((fmt == 1) ? "bf16" : "fp32"));
+        std::fprintf(stderr,
+                     "strata prefill: async PP4 ring enabled (STRATA_QWEN4_PF_ASYNC_RING_WINS=%d, handoff=%s)\n",
+                     wins, fmt_name);
+        if (fl.pf_pipeline_overlap) {
+            std::fprintf(stderr, "strata prefill: PP4 pipeline overlap enabled (STRATA_QWEN4_PF_PIPELINE_OVERLAP=1)\n");
+        }
     }
+
+    // Leave out_ev null so caller does NOT alias our owned event into m.p2p_ev (avoids double-destroy).
+    out_ev = nullptr;
+    PrefillLaneAState* nst = get_or_create_state(next_key, dst_device);
+    nst->pending_rx_slot = slot;
+    nst->pending_rx_ev = st->d2h_done_ev[slot];
+    nst->pending_rx_host = host_slot;
+    nst->pending_rx_rows = T;
+    nst->pending_rx_fmt = fmt;
+    nst->pending_rx_p2p = (fmt == 3);
+    used_p2p = false;  // Keep upstream P2P branch skipped; recv consumes pending_rx_p2p via GPU event wait.
     ok_out = true;
     return true;
 #else
