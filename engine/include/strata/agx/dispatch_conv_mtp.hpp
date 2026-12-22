@@ -230,12 +230,60 @@ void generate_post_load_init(const std::vector<int>& active_devices, const std::
 /// Restores CCD0 affinity, drains NVMe v2 reaper, resets PartialP2pMatrix.
 void generate_shutdown_cleanup() noexcept;
 
+/// Typed CLI option store backing all 15 AGX flags without dead setenv() shims.
+struct AgxGenOpts {
+    bool resident_experts_only = false;
+    bool prefill_slim_workspace = false;
+    bool skip_redundant_park = false;
+    bool share_batch_rope = false;
+    bool no_solo_buffers = false;
+    std::string batch_mtp_mode;
+    bool parallel_stage_checkpoints = false;
+    bool concurrent_prefill = false;
+    bool group_spread_mtp = false;
+    bool distributed_mtp = false;
+    bool handoff_fp8 = false;
+    bool lm_head_fp8 = false;
+    bool zero_dram_sampler = false;
+    int park_keep_checkpoints = -1;
+    std::string lora_spec;
+};
+
+const AgxGenOpts& agx_gen_opts() noexcept;
+AgxGenOpts& agx_gen_opts_mut() noexcept;
+
+/// Per-request NVMe/delta IPC metadata parsed from GEN/BGEN key=val headers.
+struct AgxReqMeta {
+    std::string nvme_key;
+    int allow_nvme = 0;
+    std::string base_key;
+    std::string base_save_key;
+    int64_t base_save_len = 0;
+    int64_t tail_anchor = -1;
+    int64_t pfx = 0;
+    uint64_t pfx_hash = 0;
+    bool has_pfx_hash = false;
+};
+
+void generate_reset_req_meta() noexcept;
+AgxReqMeta& generate_cur_req_meta_mut() noexcept;
+const AgxReqMeta& generate_cur_req_meta() noexcept;
+bool generate_parse_agx_req_kv(const std::string& key, const std::string& val, AgxReqMeta& out) noexcept;
+void generate_note_prompt_tokens_for_delta(int slot, const std::vector<int32_t>& ids, const AgxReqMeta& meta);
+void generate_note_prompt_tokens_for_delta(int slot, const int32_t* ids, size_t n_ids, const AgxReqMeta& meta);
+
 /// Binary Delta IPC framing predicate & CRC32 prefix check (generate_cli_agx.cpp — A-08).
 bool generate_is_binary_ipc_line(const std::string& line) noexcept;
 bool generate_rewrite_binary_ipc_line(std::string& line, std::string& buf, size_t& scanned, int fd);
-bool generate_handle_nvme_ipc_line(const std::string& line);
+bool generate_handle_nvme_ipc_line(const std::string& line,
+                                   size_t ram_slots = 0,
+                                   size_t ram_bytes = 0,
+                                   size_t ram_cap = 0,
+                                   size_t evictions = 0,
+                                   const char* evicted_keys = "none");
 bool generate_parse_agx_flag(const std::string& arg, int argc, char** argv, int& i, int& rc_out);
 bool generate_piped_mtp_wide_enabled() noexcept;
+bool generate_batch_mtp_distributed_requested(bool base_dist_mtp) noexcept;
 uint32_t generate_ipc_crc32_prefix(const int32_t* ids, size_t n) noexcept;
 bool generate_decode_binary_delta_tokens(const int32_t* base_ids,
                                          size_t base_len,

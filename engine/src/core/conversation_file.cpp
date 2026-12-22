@@ -1131,6 +1131,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
             return false;
         }
     }
+    STRATA_AGX_HOOK({ std::string agx_tbw_why; if (!strata::agx::lane_c::conv_file_v2_write_allowed((size_t) total, agx_tbw_why)) { st.error = SessionError::storage; error = agx_tbw_why; return false; } }); // AGX-HOOK:conv-file-tbw-gate
     Publisher pub;
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
@@ -1172,6 +1173,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         if (pub.publish(why, opt.durable, st, fault)) {
             st.error = SessionError::none;
             bytes = (size_t) total;
+            STRATA_AGX_HOOK(strata::agx::lane_c::conv_file_v2_note_write((size_t) total)); // AGX-HOOK:conv-file-tbw-note
             return true;
         }
     }

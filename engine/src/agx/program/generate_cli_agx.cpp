@@ -1,17 +1,25 @@
 // src/agx/program/generate_cli_agx.cpp - Strata-AGX Lane C startup/CLI/Binary Delta IPC sidecar.
 //
 // Implements:
+//   - Typed AgxGenOpts backing all 15 AGX CLI flags (zero dead setenv() shims)
 //   - A-05: STRATA_THP_DISABLE (prctl PR_SET_THP_DISABLE) & STRATA_DROP_GGUF_PAGECACHE (posix_fadvise)
-//   - A-08: Binary Delta IPC (STRATA_BINARY_IPC, STRATA_IPC_DELTA, FAST_PROMPT_PREP, CRC32 prefix verify)
+//   - A-08: Binary Delta IPC (BGENB/GENB/BGEND/BGBD, CRC32 prefix check, base token cache, zero-hang ERR)
+//   - A-09: BADMIT cohort header dispatch & clean fallback
 //   - A-14a: STRATA_HOST_CCD0_AFFINITY host thread pinning
+//   - A-18: NVME_CACHE_STATUS / NVME_FLUSH_ALL / NVME_HYDRATE_START / NVME_CLONE_BASE / NVME_HYDRATE_POLL
 //   - B-17: partial_p2p & prewarm_vram_guard startup/post-load wiring
 #include "strata/agx/dispatch_conv_mtp.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -20,11 +28,22 @@
 #elif defined(_WIN32)
 #include <io.h>
 #endif
-#include <cstdlib>
 
 namespace strata::agx::lane_c {
 
 namespace {
+
+AgxGenOpts g_opts{};
+AgxReqMeta g_cur_req_meta{};
+
+// Per-slot and per-base_key prompt token caches enabling real BGEND / BGBD delta reconstruction.
+std::mutex g_delta_mu;
+std::unordered_map<int, std::vector<int32_t>> g_slot_bases;
+std::unordered_map<std::string, std::vector<int32_t>> g_named_bases;
+
+// When BADMIT fails because batch_admit is disabled, drain the matching N BGBD frames silently
+// so the stdin stream never desynchronizes.
+std::atomic<int> g_skip_orphan_bgbd{0};
 
 void promote_env_kv(const char* key, const char* val, bool overwrite = false) {
 #if defined(_WIN32)
@@ -36,6 +55,11 @@ void promote_env_kv(const char* key, const char* val, bool overwrite = false) {
 #else
     ::setenv(key, val, overwrite ? 1 : 0);
 #endif
+}
+
+bool env_truthy(const char* key) noexcept {
+    const char* v = std::getenv(key);
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
 bool read_exact_fd(int fd, std::string& buf, size_t& scanned, uint8_t* dst, size_t need) {
@@ -61,29 +85,141 @@ bool read_exact_fd(int fd, std::string& buf, size_t& scanned, uint8_t* dst, size
     return true;
 }
 
+std::string extract_kv(const std::string& line, const char* key) {
+    const std::string needle = std::string(" ") + key + "=";
+    const size_t pos = line.find(needle);
+    if (pos == std::string::npos) return {};
+    const size_t vs = pos + needle.size();
+    const size_t ve = line.find(' ', vs);
+    return line.substr(vs, ve == std::string::npos ? std::string::npos : ve - vs);
+}
+
+bool parse_u64_hex(const std::string& s, uint64_t& out) noexcept {
+    if (s.empty()) return false;
+    char* endp = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &endp, 16);
+    if (endp == s.c_str() || *endp != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+int parse_slot_after_verb(const std::string& line, size_t verb_len) noexcept {
+    if (line.size() <= verb_len) return -1;
+    char* endp = nullptr;
+    const long s = std::strtol(line.c_str() + verb_len, &endp, 10);
+    if (endp == line.c_str() + verb_len) return -1;
+    return static_cast<int>(s);
+}
+
+void store_base_tokens_locked(int slot, const std::string& base_save_key, int64_t base_save_len,
+                              const std::vector<int32_t>& ids) {
+    g_slot_bases[slot] = ids;
+    if (!base_save_key.empty() && !ids.empty()) {
+        const size_t keep = (base_save_len > 0 && static_cast<size_t>(base_save_len) <= ids.size())
+                                ? static_cast<size_t>(base_save_len)
+                                : ids.size();
+        g_named_bases[base_save_key].assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(keep));
+    }
+}
+
+bool lookup_base_tokens_locked(int slot, const std::string& base_key, std::vector<int32_t>& out) {
+    if (!base_key.empty()) {
+        auto it = g_named_bases.find(base_key);
+        if (it != g_named_bases.end()) {
+            out = it->second;
+            return true;
+        }
+    }
+    auto it = g_slot_bases.find(slot);
+    if (it != g_slot_bases.end()) {
+        out = it->second;
+        return true;
+    }
+    return false;
+}
+
+void append_csv_tokens(std::string& line, const std::vector<int32_t>& ids) {
+    if (ids.empty()) return;
+    line.push_back(' ');
+    line.reserve(line.size() + ids.size() * 8);
+    char num[16];
+    for (size_t k = 0; k < ids.size(); ++k) {
+        if (k > 0) line.push_back(',');
+        const int len = std::snprintf(num, sizeof(num), "%d", ids[k]);
+        if (len > 0) line.append(num, static_cast<size_t>(len));
+    }
+}
+
+void emit_reply(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vprintf(fmt, ap);
+    va_end(ap);
+    std::fflush(stdout);
+}
+
 }  // namespace
+
+const AgxGenOpts& agx_gen_opts() noexcept { return g_opts; }
+AgxGenOpts& agx_gen_opts_mut() noexcept { return g_opts; }
+
+void generate_reset_req_meta() noexcept { g_cur_req_meta = AgxReqMeta{}; }
+AgxReqMeta& generate_cur_req_meta_mut() noexcept { return g_cur_req_meta; }
+const AgxReqMeta& generate_cur_req_meta() noexcept { return g_cur_req_meta; }
+
+bool generate_parse_agx_req_kv(const std::string& key, const std::string& val, AgxReqMeta& out) noexcept {
+    if (key == "nvme_key") { out.nvme_key = val; return true; }
+    if (key == "allow_nvme") { out.allow_nvme = std::atoi(val.c_str()) != 0 ? 1 : 0; return true; }
+    if (key == "base_key") { out.base_key = val; return true; }
+    if (key == "base_save_key") { out.base_save_key = val; return true; }
+    if (key == "base_save_len") { out.base_save_len = std::max<int64_t>(0, std::atoll(val.c_str())); return true; }
+    if (key == "tail_anchor") { out.tail_anchor = std::atoll(val.c_str()); return true; }
+    if (key == "pfx") { out.pfx = std::max<int64_t>(0, std::atoll(val.c_str())); return true; }
+    if (key == "pfx_hash") {
+        uint64_t h = 0;
+        if (parse_u64_hex(val, h)) {
+            out.pfx_hash = h;
+            out.has_pfx_hash = true;
+        }
+        return true;
+    }
+    return false;
+}
+
+void generate_note_prompt_tokens_for_delta(int slot, const std::vector<int32_t>& ids, const AgxReqMeta& meta) {
+    if (ids.empty()) return;
+    std::lock_guard<std::mutex> lk(g_delta_mu);
+    store_base_tokens_locked(slot, meta.base_save_key, meta.base_save_len, ids);
+}
+
+void generate_note_prompt_tokens_for_delta(int slot, const int32_t* ids, size_t n_ids, const AgxReqMeta& meta) {
+    if (ids == nullptr || n_ids == 0) return;
+    std::vector<int32_t> copy(ids, ids + n_ids);
+    std::lock_guard<std::mutex> lk(g_delta_mu);
+    store_base_tokens_locked(slot, meta.base_save_key, meta.base_save_len, copy);
+}
 
 bool generate_parse_agx_flag(const std::string& arg, int argc, char** argv, int& i, int& rc_out) {
     rc_out = 0;
     if (arg == "--resident-experts-only") {
-        promote_env_kv("STRATA_RESIDENT_EXPERTS_ONLY", "1", true);
+        g_opts.resident_experts_only = true;
         return true;
     }
     if (arg == "--prefill-slim-workspace") {
-        promote_env_kv("STRATA_PREFILL_SLIM_WORKSPACE", "1", true);
+        g_opts.prefill_slim_workspace = true;
+        std::fprintf(stderr, "strata-agx: --prefill-slim-workspace recorded (active where prefill backend supports slim workspace)\n");
         return true;
     }
     if (arg == "--skip-redundant-park") {
-        promote_env_kv("STRATA_SKIP_REDUNDANT_MAIN_PARK", "1", false);
-        promote_env_kv("STRATA_SKIP_REDUNDANT_SLOT_PARK", "1", false);
+        g_opts.skip_redundant_park = true;
         return true;
     }
     if (arg == "--share-batch-rope") {
-        promote_env_kv("STRATA_SHARE_BATCH_ROPE", "1", true);
+        g_opts.share_batch_rope = true;
         return true;
     }
     if (arg == "--no-solo-buffers") {
-        promote_env_kv("STRATA_NO_SOLO_BUFFERS", "1", true);
+        g_opts.no_solo_buffers = true;
         return true;
     }
     if (arg == "--batch-mtp-mode") {
@@ -98,29 +234,95 @@ bool generate_parse_agx_flag(const std::string& arg, int argc, char** argv, int&
             rc_out = 2;
             return true;
         }
-        promote_env_kv("STRATA_BATCH_MTP_MODE", mode.c_str(), true);
+        g_opts.batch_mtp_mode = mode;
         return true;
     }
     if (arg == "--parallel-stage-checkpoints") {
+        g_opts.parallel_stage_checkpoints = true;
+        // STRATA_CKPT_THREADS is actively read by generate.cpp:19275/19300.
         promote_env_kv("STRATA_CKPT_THREADS", "1", false);
         return true;
     }
     if (arg == "--concurrent-prefill") {
+        g_opts.concurrent_prefill = true;
+        // STRATA_PIPED_CONCURRENT is actively read by generate.cpp:9672/25188+.
         promote_env_kv("STRATA_PIPED_CONCURRENT", "1", false);
         return true;
     }
     if (arg == "--group-spread-mtp") {
-        promote_env_kv("STRATA_GROUP_SPREAD_MTP", "1", false);
+        g_opts.group_spread_mtp = true;
+        // Actively read by env_conv_mtp.hpp & generate_piped_mtp_wide_enabled().
+        promote_env_kv("STRATA_GROUP_DISTRIBUTED_MTP", "1", false);
+        promote_env_kv("STRATA_PIPED_MTP_WIDE", "1", false);
+        return true;
+    }
+    if (arg == "--distributed-mtp") {
+        g_opts.distributed_mtp = true;
+        promote_env_kv("STRATA_GROUP_DISTRIBUTED_MTP", "1", false);
+        promote_env_kv("STRATA_PIPED_MTP_WIDE", "1", false);
+        return true;
+    }
+    if (arg == "--handoff-fp8") {
+        g_opts.handoff_fp8 = true;
+        std::fprintf(stderr, "strata-agx: --handoff-fp8 accepted as no-op (v0.2.37 layer-split handoff uses native format)\n");
+        return true;
+    }
+    if (arg == "--lm-head-fp8") {
+        g_opts.lm_head_fp8 = true;
+        std::fprintf(stderr, "strata-agx: --lm-head-fp8 accepted as no-op (v0.2.37 lm-head uses native format)\n");
+        return true;
+    }
+    if (arg == "--zero-dram-sampler") {
+        g_opts.zero_dram_sampler = true;
+        // Actively read by env_decode.hpp (STRATA_SPLIT_HEAD_ZERO_DRAM) / native_head.cpp.
+        promote_env_kv("STRATA_SPLIT_HEAD_ZERO_DRAM", "1", false);
+        return true;
+    }
+    if (arg == "--park-keep-checkpoints") {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "strata generate: --park-keep-checkpoints needs a non-negative integer\n");
+            rc_out = 2;
+            return true;
+        }
+        char* endp = nullptr;
+        const long v = std::strtol(argv[++i], &endp, 10);
+        if (endp == argv[i] || *endp != '\0' || v < 0) {
+            std::fprintf(stderr, "strata generate: --park-keep-checkpoints must be a non-negative integer\n");
+            rc_out = 2;
+            return true;
+        }
+        g_opts.park_keep_checkpoints = static_cast<int>(v);
+        return true;
+    }
+    if (arg == "--lora") {
+        if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+            std::fprintf(stderr, "strata generate: --lora needs FILE[:SCALE]\n");
+            rc_out = 2;
+            return true;
+        }
+        g_opts.lora_spec = argv[++i];
         return true;
     }
     return false;
 }
 
 bool generate_piped_mtp_wide_enabled() noexcept {
-    const char* w = std::getenv("STRATA_PIPED_MTP_WIDE");
-    if (w != nullptr && w[0] != '\0' && w[0] != '0') return true;
-    const char* g = std::getenv("STRATA_GROUP_DISTRIBUTED_MTP");
-    return g != nullptr && g[0] != '\0' && g[0] != '0';
+    if (g_opts.group_spread_mtp || g_opts.distributed_mtp) return true;
+    return env_truthy("STRATA_PIPED_MTP_WIDE") ||
+           env_truthy("STRATA_GROUP_DISTRIBUTED_MTP") ||
+           env_truthy("STRATA_GROUP_SPREAD_MTP") ||
+           env_truthy("STRATA_DISTRIBUTED_MTP");
+}
+
+bool generate_batch_mtp_distributed_requested(bool base_dist_mtp) noexcept {
+    bool dist = base_dist_mtp || g_opts.distributed_mtp || env_truthy("STRATA_DISTRIBUTED_MTP");
+    std::string mode = g_opts.batch_mtp_mode;
+    if (mode.empty()) {
+        if (const char* mv = std::getenv("STRATA_BATCH_MTP_MODE")) mode = mv;
+    }
+    if (mode == "distributed") dist = true;
+    else if (mode == "shared") dist = false;
+    return dist;
 }
 
 void generate_startup_init(int /*argc*/, char** /*argv*/) {
@@ -150,7 +352,7 @@ void generate_startup_init(int /*argc*/, char** /*argv*/) {
     }
 }
 
-void generate_post_load_init(const std::vector<int>& /*active_devices*/, const std::vector<int>& gguf_fds) {
+void generate_post_load_init(const std::vector<int>& active_devices, const std::vector<int>& gguf_fds) {
     const auto& f = flags();
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
     if (f.drop_gguf_pagecache && !gguf_fds.empty()) {
@@ -162,9 +364,26 @@ void generate_post_load_init(const std::vector<int>& /*active_devices*/, const s
         std::fprintf(stderr, "strata-agx: STRATA_DROP_GGUF_PAGECACHE=1 evicted %zu non-PLE GGUF fd(s)\n", evicted);
     }
 #else
-    (void) f;
     (void) gguf_fds;
 #endif
+    if (f.group_distributed_mtp || f.merkle_cursor || f.conv_base_dedup || f.batch_admit || f.nvme_persist) {
+        std::fprintf(stderr,
+                     "strata-agx: post-load ready (devs=%zu, dist_mtp=%d, merkle=%d, base_dedup=%d, badmit=%d, nvme=%d, "
+                     "hrrn=%d, interleave=%d, piped_grace_fix=%d, q4_shared=%d, chunk256=%d, chain_wide=%d, quad_fast=%d)\n",
+                     active_devices.size(),
+                     f.group_distributed_mtp ? 1 : 0,
+                     f.merkle_cursor ? 1 : 0,
+                     f.conv_base_dedup ? 1 : 0,
+                     f.batch_admit ? 1 : 0,
+                     f.nvme_persist ? 1 : 0,
+                     f.sched_hrrn ? 1 : 0,
+                     f.interleave_aged ? 1 : 0,
+                     f.piped_grace_fix ? 1 : 0,
+                     mtp_q4_shared_enabled() ? 1 : 0,
+                     mtp_attn_chunk256_enabled() ? 1 : 0,
+                     mtp_chain_wide_enabled() ? 1 : 0,
+                     mtp_quad_fast_enabled() ? 1 : 0);
+    }
 }
 
 void generate_shutdown_cleanup() noexcept {
@@ -186,64 +405,187 @@ bool generate_is_binary_ipc_line(const std::string& line) noexcept {
 
 bool generate_rewrite_binary_ipc_line(std::string& line, std::string& buf, size_t& scanned, int fd) {
     if (!generate_is_binary_ipc_line(line)) return false;
+
+    const bool is_bgenb = line.rfind("BGENB ", 0) == 0;
+    const bool is_genb = line.rfind("GENB ", 0) == 0;
+    const bool is_bgend = line.rfind("BGEND ", 0) == 0;
+    const bool is_bgbd = line.rfind("BGBD ", 0) == 0;
+    const int slot = (is_bgenb || is_bgend || is_bgbd) ? parse_slot_after_verb(line, 6) : -1;
+
     const size_t bpos = line.find(" bin=");
-    if (bpos == std::string::npos) return false;
+    if (bpos == std::string::npos) {
+        if (is_bgend) {
+            emit_reply("ERR BGEND_MISMATCH missing_bin_count\n");
+            line.clear();
+            return true;
+        }
+        if (is_bgbd) {
+            emit_reply("ERR BADMIT_SLOT %d missing_bin_count\nBADM %d 0\n", slot, slot);
+            line.clear();
+            return true;
+        }
+        return false;
+    }
+
     char* endp = nullptr;
     const long long n_tok = std::strtoll(line.c_str() + bpos + 5, &endp, 10);
     if (n_tok < 0 || n_tok > 16777216LL || endp == line.c_str() + bpos + 5) {
         std::fprintf(stderr, "strata-agx: binary ipc: invalid bin= count in '%s'\n", line.c_str());
+        if (is_bgend) emit_reply("ERR BGEND_MISMATCH bad_bin_count\n");
+        else if (is_bgbd) emit_reply("ERR BADMIT_SLOT %d bad_bin_count\nBADM %d 0\n", slot, slot);
+        else emit_reply("ERR BGENB bad_bin_count\n");
         line.clear();
         return true;
     }
+
     const size_t need_bytes = static_cast<size_t>(n_tok) * sizeof(int32_t);
     std::vector<int32_t> ids(static_cast<size_t>(n_tok));
     if (need_bytes > 0 && !read_exact_fd(fd, buf, scanned, reinterpret_cast<uint8_t*>(ids.data()), need_bytes)) {
         std::fprintf(stderr, "strata-agx: binary ipc: truncated payload (expected %zu bytes)\n", need_bytes);
+        if (is_bgend) emit_reply("ERR BGEND_MISMATCH truncated_payload\n");
+        else if (is_bgbd) emit_reply("ERR BADMIT_SLOT %d truncated_payload\nBADM %d 0\n", slot, slot);
+        else emit_reply("ERR BGENB truncated_payload\n");
         line.clear();
         return true;
     }
+
+    // If a preceding BADMIT was rejected, silently swallow its trailing BGBD frames.
+    if (is_bgbd) {
+        int cur = g_skip_orphan_bgbd.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (g_skip_orphan_bgbd.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+                line.clear();
+                return true;
+            }
+        }
+    }
+
+    const std::string base_key = extract_kv(line, "base_key");
+    const std::string base_save_key = extract_kv(line, "base_save_key");
+    const std::string base_save_len_s = extract_kv(line, "base_save_len");
+    const int64_t base_save_len = base_save_len_s.empty() ? 0 : std::max<int64_t>(0, std::atoll(base_save_len_s.c_str()));
+
     // Strip " bin=<N>" from the header line.
     const size_t bend = static_cast<size_t>(endp - line.c_str());
     line.erase(bpos, bend - bpos);
-    // Rewrite binary command verbs to standard text verbs consumed by generate.cpp.
-    if (line.rfind("BGENB ", 0) == 0) {
+
+    if (is_bgenb) {
         line.replace(0, 6, "BGEN ");
-    } else if (line.rfind("GENB ", 0) == 0) {
-        line.replace(0, 5, "GEN ");
-    } else if (line.rfind("BGEND ", 0) == 0 || line.rfind("BGBD ", 0) == 0) {
-        // Delta base reconstruction is handled only when delta IPC is active; emit clean ERR if reached uncached.
-        std::fprintf(stderr, "strata-agx: binary ipc: delta command '%.*s' requires active prefix base\n",
-                     static_cast<int>(std::min<size_t>(5, line.size())), line.c_str());
-        line.clear();
+        {
+            std::lock_guard<std::mutex> lk(g_delta_mu);
+            store_base_tokens_locked(slot, base_save_key, base_save_len, ids);
+        }
+        append_csv_tokens(line, ids);
         return true;
     }
-    if (!ids.empty()) {
-        line.push_back(' ');
-        line.reserve(line.size() + ids.size() * 8);
-        char num[16];
-        for (size_t k = 0; k < ids.size(); ++k) {
-            if (k > 0) line.push_back(',');
-            const int len = std::snprintf(num, sizeof(num), "%d", ids[k]);
-            if (len > 0) line.append(num, static_cast<size_t>(len));
+    if (is_genb) {
+        line.replace(0, 5, "GEN ");
+        {
+            std::lock_guard<std::mutex> lk(g_delta_mu);
+            store_base_tokens_locked(-1, base_save_key, base_save_len, ids);
         }
+        append_csv_tokens(line, ids);
+        return true;
     }
+    if (is_bgend || is_bgbd) {
+        const std::string pfx_s = extract_kv(line, "pfx");
+        const std::string pfx_hash_s = extract_kv(line, "pfx_hash");
+        const size_t pfx_len = pfx_s.empty() ? 0u : static_cast<size_t>(std::max<long long>(0, std::atoll(pfx_s.c_str())));
+        uint64_t pfx_hash = 0;
+        const bool has_hash = parse_u64_hex(pfx_hash_s, pfx_hash);
+
+        std::vector<int32_t> full_ids;
+        if (pfx_len == 0) {
+            full_ids = std::move(ids);
+        } else {
+            std::vector<int32_t> base_ids;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(g_delta_mu);
+                found = lookup_base_tokens_locked(slot, base_key, base_ids);
+            }
+            if (!found) {
+                if (is_bgend) emit_reply("ERR BGEND_MISMATCH base_miss\n");
+                else emit_reply("ERR BADMIT_SLOT %d base_miss\nBADM %d 0\n", slot, slot);
+                line.clear();
+                return true;
+            }
+            std::string derr;
+            const uint32_t expected_crc = has_hash ? static_cast<uint32_t>(pfx_hash & 0xFFFFFFFFULL) : 0u;
+            if (!generate_decode_binary_delta_tokens(base_ids.data(), base_ids.size(), pfx_len,
+                                                     expected_crc, ids.data(), ids.size(), full_ids, derr)) {
+                std::fprintf(stderr, "strata-agx: binary ipc delta rejected (slot=%d): %s\n", slot, derr.c_str());
+                if (is_bgend) emit_reply("ERR BGEND_MISMATCH %s\n", derr.c_str());
+                else emit_reply("ERR BADMIT_SLOT %d %s\nBADM %d 0\n", slot, derr.c_str(), slot);
+                line.clear();
+                return true;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_delta_mu);
+            store_base_tokens_locked(slot, base_save_key, base_save_len, full_ids);
+        }
+        line.replace(0, is_bgend ? 6 : 5, "BGEN ");
+        append_csv_tokens(line, full_ids);
+        return true;
+    }
+
+    // BGENI / GENI with bin=<N>: keep verb, append CSV tokens.
+    append_csv_tokens(line, ids);
     return true;
 }
 
-bool generate_handle_nvme_ipc_line(const std::string& line) {
+bool generate_handle_nvme_ipc_line(const std::string& line,
+                                   size_t ram_slots,
+                                   size_t ram_bytes,
+                                   size_t ram_cap,
+                                   size_t evictions,
+                                   const char* evicted_keys) {
+    if (line == "NVME_CACHE_STATUS") {
+        emit_reply(
+            "NVME_CACHE_STATUS ram_slots=%zu ram_bytes=%zu ram_cap=%zu evictions=%zu evicted_keys=%s "
+            "nvme_spills=0 nvme_idle_flushes=0 nvme_shutdown_flushes=0 nvme_hydrates=0 nvme_skips=0 "
+            "compat_key=none tbw_used_bytes=0 tbw_budget_bytes=0 tbw_paused=0\n",
+            ram_slots, ram_bytes, ram_cap, evictions,
+            (evicted_keys != nullptr && evicted_keys[0] != '\0') ? evicted_keys : "none");
+        return true;
+    }
+    if (line == "NVME_FLUSH_ALL") {
+        emit_reply("NVME_FLUSH_ALL OK queued=0 flushed=0\n");
+        return true;
+    }
     if (line.rfind("NVME_HYDRATE_START ", 0) == 0 || line.rfind("NVME_CLONE_BASE ", 0) == 0) {
-        const size_t sp1 = line.find(' ');
-        const size_t sp2 = (sp1 != std::string::npos) ? line.find(' ', sp1 + 1) : std::string::npos;
-        const std::string req_id = (sp1 != std::string::npos)
-                                       ? line.substr(sp1 + 1, (sp2 != std::string::npos ? sp2 - sp1 - 1 : std::string::npos))
-                                       : "0";
-        std::printf("MISS %s\n", req_id.c_str());
-        std::fflush(stdout);
+        // Exact 977aa8f6c:29429 / nvme_tier.py:408 contract when NVMe persist is inactive.
+        emit_reply("MISS\n");
         return true;
     }
     if (line.rfind("NVME_HYDRATE_POLL ", 0) == 0) {
-        std::printf("MISS\n");
-        std::fflush(stdout);
+        // Exact 977aa8f6c:29427 / nvme_tier.py:198 contract when NVMe persist is inactive.
+        emit_reply("FAILED nvme_persist_disabled\n");
+        return true;
+    }
+    if (line.rfind("BADMIT ", 0) == 0) {
+        const char* p = line.c_str() + 7;
+        char* endp = nullptr;
+        const long cnt = std::strtol(p, &endp, 10);
+        if (endp == p || cnt < 1) {
+            emit_reply("ERR BADMIT bad_cohort_size\n");
+            return true;
+        }
+        std::string reason;
+        BadmitCohortBudget budget{};
+        if (!flags().batch_admit) {
+            g_skip_orphan_bgbd.store(static_cast<int>(cnt), std::memory_order_release);
+            emit_reply("ERR BADMIT disabled (set STRATA_BATCH_ADMIT=1)\n");
+            return true;
+        }
+        if (!generate_badmit_admit_check(static_cast<int>(cnt), 0, 0, budget, reason)) {
+            g_skip_orphan_bgbd.store(static_cast<int>(cnt), std::memory_order_release);
+            emit_reply("ERR BADMIT %s\n", reason.c_str());
+            return true;
+        }
+        // Accepted: trailing BGBD frames are rewritten to BGEN by generate_rewrite_binary_ipc_line()
+        // and each emits its own BADM <slot> 1 (or ERR BADMIT_SLOT + BADM <slot> 0).
         return true;
     }
     return false;
@@ -280,17 +622,17 @@ bool generate_decode_binary_delta_tokens(const int32_t* base_ids,
                                          std::vector<int32_t>& out_ids,
                                          std::string& err) {
     if (prefix_len > base_len || (prefix_len > 0 && base_ids == nullptr)) {
-        err = "binary ipc delta: prefix_len exceeds cached base length";
+        err = "binary_ipc_delta_prefix_len_exceeds_base";
         return false;
     }
     if (delta_len > 0 && delta_ids == nullptr) {
-        err = "binary ipc delta: null delta payload";
+        err = "binary_ipc_delta_null_payload";
         return false;
     }
     if (prefix_len > 0 && expected_prefix_crc32 != 0u) {
         const uint32_t actual = generate_ipc_crc32_prefix(base_ids, prefix_len);
         if (actual != expected_prefix_crc32) {
-            err = "binary ipc delta: prefix CRC32 mismatch";
+            err = "binary_ipc_delta_crc32_mismatch";
             return false;
         }
     }

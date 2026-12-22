@@ -377,6 +377,7 @@ int64_t shared_kv_mapped_prefix_cells(const SharedKvBinding& b, int64_t upto_cel
 
 static bool copy_physical_page_d2d(SharedKvArena& a, int32_t src_phys, int32_t dst_phys, cudaStream_t cs,
                                    std::string& err) {
+    STRATA_AGX_TRY_RETURN(strata::agx::lane_c::flags().no_hot_dev_sync && strata::agx::lane_c::shared_kv_copy_page_d2d_ptx(a, src_phys, dst_phys, cs, err), err.empty()); // AGX-HOOK:skv-ptx-d2d
     for (int64_t l = 0; l < a.n_qsa_layers; ++l) {
         for (int arr = 0; arr < a.n_arrays; ++arr) {
             const size_t pb = a.array_page_bytes[arr];
