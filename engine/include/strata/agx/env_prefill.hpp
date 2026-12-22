@@ -73,6 +73,9 @@ struct PrefillFlags {
     bool pf_async_pp4 = false;              // STRATA_QWEN4_PF_ASYNC_PP4
     bool pf_pipeline_overlap = false;       // STRATA_QWEN4_PF_PIPELINE_OVERLAP
     int pf_async_ring_wins = 0;             // STRATA_QWEN4_PF_ASYNC_RING_WINS (0=off, 2..4=ring)
+    int64_t pf_micro_chunk = 0;             // STRATA_QWEN4_PF_MICRO_CHUNK (0=off)
+    int64_t pf_micro_chunk_active = 0;      // STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE (0=off)
+    bool adaptive_byield = false;           // STRATA_QWEN4_ADAPTIVE_BYIELD
     bool partial_p2p = false;               // STRATA_PARTIAL_P2P
 };
 
@@ -169,6 +172,11 @@ inline PrefillFlags read_prefill_flags() noexcept {
     f.pf_pipeline_overlap = env_on("STRATA_QWEN4_PF_PIPELINE_OVERLAP");
     const int rw = env_int("STRATA_QWEN4_PF_ASYNC_RING_WINS", 0);
     f.pf_async_ring_wins = (rw >= 2 && rw <= 4) ? rw : 0;
+    const int64_t mc = env_i64("STRATA_QWEN4_PF_MICRO_CHUNK", 0);
+    f.pf_micro_chunk = mc > 0 ? mc : 0;
+    const int64_t mca = env_i64("STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE", 0);
+    f.pf_micro_chunk_active = mca > 0 ? mca : 0;
+    f.adaptive_byield = env_on("STRATA_QWEN4_ADAPTIVE_BYIELD");
     f.partial_p2p = env_on("STRATA_PARTIAL_P2P");
     return f;
 }

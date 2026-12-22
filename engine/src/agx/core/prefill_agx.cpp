@@ -19,6 +19,7 @@
 #define STRATA_AGX_PREFILL_CUDA 1
 #endif
 
+#include <atomic>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -179,6 +180,31 @@ void try_gdn_bf16out_qkvz(const void* gemm_key, void* stream, uint16_t* scratch,
     (void) qkv_buf; (void) z_buf; (void) conv_w; (void) hbuf; (void) state; (void) y_buf;
     (void) qkv_is_bf16; (void) z_is_bf16;
 #endif
+}
+
+int64_t resolve_pp4_micro_chunk(int64_t n, int64_t chunk_size, bool is_first, bool has_next,
+                                bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok) noexcept {
+    const auto& fl = flags();
+    const int64_t micro_cfg = fl.pf_micro_chunk;
+    if (!is_first || !has_next || micro_cfg <= 0 || chunk_size <= 0) return chunk_size;
+    if (n < 4096 || micro_cfg >= chunk_size) return chunk_size;
+    const int64_t eff = micro_cfg;
+    if (fused_bufs) {
+        const int64_t rem = n % eff;
+        if ((eff < stream_all_min_tok && eff > tail_room_tok) ||
+            (rem > 0 && rem < stream_all_min_tok && rem > tail_room_tok)) {
+            return chunk_size;
+        }
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "strata prefill: PP4 micro-chunking enabled (STRATA_QWEN4_PF_MICRO_CHUNK=%lld, "
+                     "ACTIVE=%lld, adaptive=%d, chunk %lld -> %lld)\n",
+                     (long long) micro_cfg, (long long) fl.pf_micro_chunk_active,
+                     fl.adaptive_byield ? 1 : 0, (long long) chunk_size, (long long) eff);
+    }
+    return eff;
 }
 
 bool try_async_pp4_recv(const void* prefill_key, int device, void* compute_stream,
