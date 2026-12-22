@@ -3282,7 +3282,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
                         strata::agx::decode::verifier_collapse_gdn_table_agx(this) + (size_t) lgi * ns_t,
                         qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows,
-                        n, cap_runs, cs, 0);
+                        n, cap_runs, cs, strata::agx::decode::verifier_gdn_pingpong_mode_agx(this));
                 } else
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -3406,7 +3406,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::agx::decode::verifier_collapse_gdn_table_agx(this) + (size_t) lgi * ns_t,
                         hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                         (int) HK, (int) HV, keep_rows ? one_ : nullptr, cap_runs, cs,
-                        agx_gdn_qfuse ? (void*) xq_ : nullptr, tb, 0);
+                        agx_gdn_qfuse ? (void*) xq_ : nullptr, tb,
+                        strata::agx::decode::verifier_gdn_inline_commit_agx(this));
                     if (agx_gdn_qfuse) gdn_q_done = true;
                 } else
 #endif
@@ -8593,7 +8594,8 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
             if (n_gdn_s > 0 && !strata::agx::decode::gdn_commit_layers_meta_agx(
                     cmeta, strata::agx::decode::verifier_collapse_gdn_table_agx(this), ns_t, n_gdn_s, gdn0,
                     MT, qkv_L_, h_L_, gate_L_, beta_L_, commitb_, CB, (int) C,
-                    (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_, 0)) {
+                    (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
+                    strata::agx::decode::verifier_gdn_inline_commit_agx(this))) {
                 err = "verify: graph collapse commit requires gdn_commit_layers_meta_agx";
                 ok = false;
             }
@@ -9043,7 +9045,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                 if (n_gdn_s > 0 && !strata::agx::decode::gdn_commit_layers_meta_agx(
                         cmeta, strata::agx::decode::verifier_collapse_gdn_table_agx(this), ns_t, n_gdn_s, gdn0,
                         R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
-                        (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_, 0)) {
+                        (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
+                        strata::agx::decode::verifier_gdn_inline_commit_agx(this))) {
                     err = "verify: graph collapse deferred commit requires gdn_commit_layers_meta_agx";
                     ok = false;
                 }
@@ -9180,7 +9183,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #ifdef STRATA_AGX_EXT
     if (use_collapsed_batch_key(rows, S) &&
-        !strata::agx::decode::verifier_upload_commit_meta_agx(this, rows, S, hbase, cs_, err))
+        !strata::agx::decode::verifier_upload_commit_meta_agx(this, rows, S, hbase, cs_, err, keep))
         return false;
 #endif
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
@@ -9683,6 +9686,8 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         if (!strata::agx::decode::verifier_stage_collapse_meta_agx(
                 this, slots_, rows, S, effective_s_key(S), hbase, cs_, err))
             return false;
+    } else {
+        strata::agx::decode::verifier_sync_gdn_pingpong_slots_agx(this, rows, S, cs_);
     }
 #endif
     return true;
@@ -9991,7 +9996,7 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
         }
 #ifdef STRATA_AGX_EXT
         if (use_collapsed_batch_key(last_rows_, S) &&
-            !strata::agx::decode::verifier_upload_commit_meta_agx(this, last_rows_, S, row_base_, cs_, err))
+            !strata::agx::decode::verifier_upload_commit_meta_agx(this, last_rows_, S, row_base_, cs_, err, keep))
             return false;
 #endif
         const cudaError_t le = cudaGraphLaunch(commit_exec, cs_);

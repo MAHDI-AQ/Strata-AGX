@@ -123,6 +123,17 @@ void gdn_pingpong_register_slot_agx(const float* state_alt_base, float* conv_alt
                                     int64_t n_layers, int64_t ssm_elems, int64_t conv_elems,
                                     uint8_t* host_cur_buf);
 void gdn_pingpong_unregister_slot_agx(const float* state_alt_base);
+void gdn_pingpong_sync_to_primary_layers_agx(float* state, int64_t state_stride,
+                                             const float* state_alt, int64_t ssm_elems,
+                                             const float* conv_alt, int64_t conv_elems,
+                                             int32_t* parity, int64_t n_layers, void* stream);
+bool gdn_pingpong_any_active_agx() noexcept;
+void gdn_pingpong_sync_slot_agx(const float* gdn_state_base, void* stream);
+void gdn_pingpong_reset_slot_agx(const float* gdn_state_base, void* stream);
+int verifier_gdn_pingpong_mode_agx(const strata::core::Verifier* self) noexcept;
+int verifier_gdn_inline_commit_agx(const strata::core::Verifier* self) noexcept;
+void verifier_sync_gdn_pingpong_slots_agx(const strata::core::Verifier* self,
+                                          const int* rows, int S, void* stream);
 void handoff_pack_compressed_agx(void* hand_base, int64_t hb_floats, int64_t hrow0, int n_rows,
                                  int64_t N, int64_t HC, int mode, const float* R, const float* bo,
                                  const float* inj2, const strata::kernels::BatchStepMeta* meta,
@@ -229,7 +240,8 @@ bool verifier_stage_collapse_meta_agx(strata::core::Verifier* self,
                                       void* stream, std::string& err);
 bool verifier_upload_commit_meta_agx(strata::core::Verifier* self,
                                      const int* rows, int S, int hbase,
-                                     void* stream, std::string& err);
+                                     void* stream, std::string& err,
+                                     const int* keep = nullptr);
 const strata::kernels::BatchStepMeta* verifier_collapse_step_meta_ptr_agx(const strata::core::Verifier* self) noexcept;
 const strata::kernels::BatchCommitMeta* verifier_collapse_commit_meta_ptr_agx(const strata::core::Verifier* self) noexcept;
 const strata::kernels::SlotGdnPtrs* verifier_collapse_gdn_table_agx(const strata::core::Verifier* self) noexcept;

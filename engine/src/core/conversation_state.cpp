@@ -7,6 +7,9 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_decode.hpp"
+#endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -47,10 +50,21 @@ bool sync(std::string& error) {
 // Running-state copies use a private nonblocking stream. Drain the producing streams, materialize/reset on the
 // current device, and complete those operations before that stream can read or overwrite the state.
 bool prepare_deferred(const SessionState* from, const SessionState* to, std::string& error) {
-    if ((!from || !from->gdn_defer) && (!to || !to->gdn_defer)) return true;
+#ifdef STRATA_AGX_EXT
+    const bool pp_any = strata::agx::decode::gdn_pingpong_any_active_agx();
+#else
+    constexpr bool pp_any = false;
+#endif
+    if (!pp_any && (!from || !from->gdn_defer) && (!to || !to->gdn_defer)) return true;
     if (!sync(error)) return false;
-    if (from) from->flush_gdn_deferred(nullptr);
-    if (to && !to->reset_gdn_deferred(nullptr)) return fail(error, "deferred GDN reset failed");
+#ifdef STRATA_AGX_EXT
+    if (pp_any) {
+        if (from && from->gdn_state) strata::agx::decode::gdn_pingpong_sync_slot_agx(from->gdn_state, nullptr);
+        if (to && to->gdn_state) strata::agx::decode::gdn_pingpong_reset_slot_agx(to->gdn_state, nullptr);
+    }
+#endif
+    if (from && from->gdn_defer) from->flush_gdn_deferred(nullptr);
+    if (to && to->gdn_defer && !to->reset_gdn_deferred(nullptr)) return fail(error, "deferred GDN reset failed");
     return sync(error);
 }
 

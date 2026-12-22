@@ -27,6 +27,72 @@
 namespace strata::agx::decode {
 namespace {
 
+struct GdnPpSlotEntry {
+    float* state = nullptr;
+    float* state_alt = nullptr;
+    float* conv_alt = nullptr;
+    int32_t* parity = nullptr;
+    int64_t n_layers = 0;
+    int64_t ssm_elems = 0;
+    int64_t conv_elems = 0;
+    int64_t layer_stride = 0;
+    uint8_t* host_cur_buf = nullptr;
+    int device = -1;
+};
+
+std::mutex& gdn_pp_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const float*, GdnPpSlotEntry>& gdn_pp_slot_map() {
+    static std::unordered_map<const float*, GdnPpSlotEntry> map;
+    return map;
+}
+
+std::atomic<int> g_pp_active_slots{0};
+
+void gdn_pingpong_free_and_unregister(VerifierDecodeExt& ext) {
+    if (!ext.slot_gdn_state_base.empty()) {
+        std::lock_guard<std::mutex> lk(gdn_pp_mu());
+        auto& mp = gdn_pp_slot_map();
+        for (const float* base : ext.slot_gdn_state_base) {
+            if (base != nullptr && mp.erase(base) > 0) {
+                g_pp_active_slots.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+    }
+    for (float* alt : ext.slot_gdn_state_alt) {
+        if (alt != nullptr) gdn_pingpong_unregister_slot_agx(alt);
+    }
+    ext.slot_gdn_state_base.clear();
+    ext.slot_gdn_state_alt.clear();
+    ext.slot_gdn_conv_alt.clear();
+    ext.slot_gdn_parity.clear();
+    ext.slot_gdn_cur_buf.clear();
+    if (ext.d_gdn_pp_state_pool != nullptr || ext.d_gdn_pp_conv_pool != nullptr ||
+        ext.d_gdn_pp_parity_pool != nullptr) {
+        if (ext.device >= 0) {
+            strata::core::OnDevice on_dev(ext.device);
+            if (ext.d_gdn_pp_state_pool != nullptr) (void) cudaFree(ext.d_gdn_pp_state_pool);
+            if (ext.d_gdn_pp_conv_pool != nullptr) (void) cudaFree(ext.d_gdn_pp_conv_pool);
+            if (ext.d_gdn_pp_parity_pool != nullptr) (void) cudaFree(ext.d_gdn_pp_parity_pool);
+        } else {
+            if (ext.d_gdn_pp_state_pool != nullptr) (void) cudaFree(ext.d_gdn_pp_state_pool);
+            if (ext.d_gdn_pp_conv_pool != nullptr) (void) cudaFree(ext.d_gdn_pp_conv_pool);
+            if (ext.d_gdn_pp_parity_pool != nullptr) (void) cudaFree(ext.d_gdn_pp_parity_pool);
+        }
+        ext.d_gdn_pp_state_pool = nullptr;
+        ext.d_gdn_pp_conv_pool = nullptr;
+        ext.d_gdn_pp_parity_pool = nullptr;
+    }
+    ext.gdn_pingpong_active = false;
+    ext.gdn_pingpong_layers = 0;
+    ext.gdn_pp_ssm_elems = 0;
+    ext.gdn_pp_conv_elems = 0;
+    ext.gdn_pp_layer_stride = 0;
+}
+
 SidecarRegistry<strata::core::Verifier, VerifierDecodeExt>& verifier_registry() {
     static SidecarRegistry<strata::core::Verifier, VerifierDecodeExt> reg;
     return reg;
@@ -66,9 +132,7 @@ VerifierDecodeExt::~VerifierDecodeExt() {
     if (d_gvr_hdr != nullptr) { (void) cudaFree(d_gvr_hdr); d_gvr_hdr = nullptr; }
     if (d_gvr_cand_k64 != nullptr) { (void) cudaFree(d_gvr_cand_k64); d_gvr_cand_k64 = nullptr; }
     if (d_gvr_prev_blocks != nullptr) { (void) cudaFree(d_gvr_prev_blocks); d_gvr_prev_blocks = nullptr; }
-    for (float* alt : slot_gdn_state_alt) {
-        if (alt != nullptr) gdn_pingpong_unregister_slot_agx(alt);
-    }
+    gdn_pingpong_free_and_unregister(*this);
 }
 
 VerifierDecodeExt& verifier_ext(const strata::core::Verifier* self) {
@@ -219,6 +283,7 @@ inline strata::kernels::SlotQsaPtrs make_slot_qsa_ptrs_agx(const strata::core::Q
 }
 
 inline void free_collapse_tables(VerifierDecodeExt& ext) {
+    gdn_pingpong_free_and_unregister(ext);
     if (ext.d_batch_step_meta != nullptr) { (void) cudaFree(ext.d_batch_step_meta); ext.d_batch_step_meta = nullptr; }
     if (ext.h_step_meta_ring != nullptr) { (void) cudaFreeHost(ext.h_step_meta_ring); ext.h_step_meta_ring = nullptr; }
     if (ext.d_commit_meta != nullptr) { (void) cudaFree(ext.d_commit_meta); ext.d_commit_meta = nullptr; }
@@ -263,6 +328,99 @@ bool verifier_init_collapse_agx(strata::core::Verifier* self,
     std::vector<strata::kernels::SlotGdnPtrs> h_gdn(gdn_count);
     std::vector<strata::kernels::SlotQsaPtrs> h_qsa(qsa_count);
     std::vector<float*> h_ple(static_cast<size_t>(S), nullptr);
+    const int64_t ssm_elems = gdn_conv_off;
+    const int64_t conv_elems = gdn_floats - gdn_conv_off;
+    if (strata::agx::decode_env::gdn_pingpong() && n_gdn_stage > 0 && S > 0 &&
+        ssm_elems > 0 && conv_elems > 0) {
+        bool slots_ok = true;
+        for (int si = 0; si < S; ++si) {
+            const strata::core::SessionState& sx = *slots[static_cast<size_t>(si)];
+            if (sx.gdn_alloc != n_gdn_stage || sx.gdn_ord0 != gdn0 || sx.gdn_state == nullptr) {
+                slots_ok = false;
+                break;
+            }
+        }
+        if (slots_ok) {
+            const size_t alt_s_bytes = static_cast<size_t>(S) * static_cast<size_t>(n_gdn_stage) *
+                                       static_cast<size_t>(ssm_elems) * sizeof(float);
+            const size_t alt_c_bytes = static_cast<size_t>(S) * static_cast<size_t>(n_gdn_stage) *
+                                       static_cast<size_t>(conv_elems) * sizeof(float);
+            const size_t par_bytes = static_cast<size_t>(S) * static_cast<size_t>(n_gdn_stage) * sizeof(int32_t);
+            const size_t total_pp_bytes = alt_s_bytes + alt_c_bytes + par_bytes;
+            static constexpr size_t kPingPongVramReserve = 1024ULL << 20;
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > total_pp_bytes + kPingPongVramReserve) {
+                if (cudaMalloc(&ext.d_gdn_pp_state_pool, alt_s_bytes) == cudaSuccess &&
+                    cudaMalloc(&ext.d_gdn_pp_conv_pool, alt_c_bytes) == cudaSuccess &&
+                    cudaMalloc(&ext.d_gdn_pp_parity_pool, par_bytes) == cudaSuccess) {
+                    (void) cudaMemset(ext.d_gdn_pp_state_pool, 0, alt_s_bytes);
+                    (void) cudaMemset(ext.d_gdn_pp_conv_pool, 0, alt_c_bytes);
+                    (void) cudaMemset(ext.d_gdn_pp_parity_pool, 0, par_bytes);
+                    ext.slot_gdn_cur_buf.assign(static_cast<size_t>(S), 0u);
+                    ext.slot_gdn_state_alt.assign(static_cast<size_t>(S), nullptr);
+                    ext.slot_gdn_conv_alt.assign(static_cast<size_t>(S), nullptr);
+                    ext.slot_gdn_parity.assign(static_cast<size_t>(S), nullptr);
+                    ext.slot_gdn_state_base.assign(static_cast<size_t>(S), nullptr);
+                    {
+                        std::lock_guard<std::mutex> lk(gdn_pp_mu());
+                        auto& mp = gdn_pp_slot_map();
+                        for (int si = 0; si < S; ++si) {
+                            strata::core::SessionState& sx = *slots[static_cast<size_t>(si)];
+                            float* s_alt = ext.d_gdn_pp_state_pool +
+                                           static_cast<size_t>(si) * static_cast<size_t>(n_gdn_stage) *
+                                           static_cast<size_t>(ssm_elems);
+                            float* c_alt = ext.d_gdn_pp_conv_pool +
+                                           static_cast<size_t>(si) * static_cast<size_t>(n_gdn_stage) *
+                                           static_cast<size_t>(conv_elems);
+                            int32_t* par = ext.d_gdn_pp_parity_pool +
+                                           static_cast<size_t>(si) * static_cast<size_t>(n_gdn_stage);
+                            ext.slot_gdn_state_alt[static_cast<size_t>(si)] = s_alt;
+                            ext.slot_gdn_conv_alt[static_cast<size_t>(si)] = c_alt;
+                            ext.slot_gdn_parity[static_cast<size_t>(si)] = par;
+                            ext.slot_gdn_state_base[static_cast<size_t>(si)] = sx.gdn_state;
+                            gdn_pingpong_register_slot_agx(
+                                s_alt, c_alt, n_gdn_stage, ssm_elems, conv_elems,
+                                &ext.slot_gdn_cur_buf[static_cast<size_t>(si)]);
+                            GdnPpSlotEntry e{};
+                            e.state = sx.gdn_state;
+                            e.state_alt = s_alt;
+                            e.conv_alt = c_alt;
+                            e.parity = par;
+                            e.n_layers = n_gdn_stage;
+                            e.ssm_elems = ssm_elems;
+                            e.conv_elems = conv_elems;
+                            e.layer_stride = gdn_floats;
+                            e.host_cur_buf = &ext.slot_gdn_cur_buf[static_cast<size_t>(si)];
+                            e.device = device;
+                            if (mp.insert_or_assign(sx.gdn_state, e).second) {
+                                g_pp_active_slots.fetch_add(1, std::memory_order_acq_rel);
+                            }
+                        }
+                    }
+                    ext.gdn_pingpong_active = true;
+                    ext.gdn_pingpong_layers = static_cast<int>(n_gdn_stage);
+                    ext.gdn_pp_ssm_elems = ssm_elems;
+                    ext.gdn_pp_conv_elems = conv_elems;
+                    ext.gdn_pp_layer_stride = gdn_floats;
+                    std::fprintf(stderr,
+                                 "strata verify: STRATA_QWEN4_GDN_PINGPONG=1 active on CUDA%d "
+                                 "(%.1f MiB S+conv4 alt pool, %.0f MiB free)\n",
+                                 device, static_cast<double>(total_pp_bytes) / 1048576.0,
+                                 static_cast<double>(fb - total_pp_bytes) / 1048576.0);
+                } else {
+                    (void) cudaGetLastError();
+                    gdn_pingpong_free_and_unregister(ext);
+                    std::fprintf(stderr,
+                                 "strata verify: STRATA_QWEN4_GDN_PINGPONG=1 skipped on CUDA%d (alloc failed)\n",
+                                 device);
+                }
+            } else {
+                std::fprintf(stderr,
+                             "strata verify: STRATA_QWEN4_GDN_PINGPONG=1 skipped on CUDA%d (%.0f MiB free <= reserve)\n",
+                             device, static_cast<double>(fb) / 1048576.0);
+            }
+        }
+    }
     for (int si = 0; si < S; ++si) {
         const strata::core::SessionState& sx = *slots[static_cast<size_t>(si)];
         h_ple[static_cast<size_t>(si)] = sx.ple_hist;
@@ -271,6 +429,13 @@ bool verifier_init_collapse_agx(strata::core::Verifier* self,
             auto& gp = h_gdn[static_cast<size_t>(lgi) * static_cast<size_t>(S) + static_cast<size_t>(si)];
             gp.state = st;
             gp.conv = st + gdn_conv_off;
+            if (ext.gdn_pingpong_active) {
+                gp.state_alt = ext.slot_gdn_state_alt[static_cast<size_t>(si)] +
+                               static_cast<size_t>(lgi) * static_cast<size_t>(ssm_elems);
+                gp.conv_alt = ext.slot_gdn_conv_alt[static_cast<size_t>(si)] +
+                              static_cast<size_t>(lgi) * static_cast<size_t>(conv_elems);
+                gp.parity = ext.slot_gdn_parity[static_cast<size_t>(si)] + static_cast<size_t>(lgi);
+            }
         }
         for (int64_t lqi = 0; lqi < n_qsa_stage; ++lqi) {
             const strata::core::QsaState& qst = sx.qsa_states[static_cast<size_t>(qsa0 + lqi)];
@@ -410,6 +575,19 @@ bool verifier_stage_collapse_meta_agx(strata::core::Verifier* self,
         return false;
     }
     for (int t = S; t < cap_S; ++t) m.row_slot[t] = -1;
+    if (ext->gdn_pingpong_active) {
+        bool all_le2 = true;
+        for (int r = 0; r < m.n_runs; ++r) {
+            if (m.run_ntok[r] > 2) all_le2 = false;
+        }
+        for (int si = 0; si < static_cast<int>(slots.size()) && si < strata::kernels::kBatchGdnMaxSlots; ++si) {
+            m.gdn_cur_buf[si] = (static_cast<size_t>(si) < ext->slot_gdn_cur_buf.size())
+                                    ? (ext->slot_gdn_cur_buf[static_cast<size_t>(si)] & 1u)
+                                    : 0u;
+        }
+        m.gdn_pingpong_mode = 1u;
+        m.gdn_all_pingpong = all_le2 ? 1u : 0u;
+    }
     if (cudaMemcpyAsync(ext->d_batch_step_meta, &m, sizeof(m), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
         err = "verify: batch step metadata copy failed";
         return false;
@@ -419,7 +597,8 @@ bool verifier_stage_collapse_meta_agx(strata::core::Verifier* self,
 
 bool verifier_upload_commit_meta_agx(strata::core::Verifier* self,
                                      const int* rows, int S, int hbase,
-                                     void* stream, std::string& err) {
+                                     void* stream, std::string& err,
+                                     const int* keep) {
     VerifierDecodeExt* ext = verifier_ext_if_present(self);
     if (ext == nullptr || ext->d_commit_meta == nullptr || ext->h_commit_meta_ring == nullptr) {
         err = "verify: collapse commit metadata ring not initialized";
@@ -432,12 +611,102 @@ bool verifier_upload_commit_meta_agx(strata::core::Verifier* self,
         err = "verify: fill_batch_commit_meta bounds exceeded";
         return false;
     }
+    if (ext->gdn_pingpong_active) {
+        bool all_le2 = true;
+        for (int r = 0; r < cm.n_runs; ++r) {
+            const int rslot = cm.run_slot[r];
+            const int rntok = cm.run_ntok[r];
+            if (rntok > 2) all_le2 = false;
+            if (keep != nullptr && rslot >= 0 && static_cast<size_t>(rslot) < ext->slot_gdn_cur_buf.size()) {
+                if (rntok == 2 && keep[rslot] == 1) {
+                    ext->slot_gdn_cur_buf[static_cast<size_t>(rslot)] ^= 1u;
+                }
+            }
+            if (rslot >= 0 && rslot < strata::kernels::kBatchGdnMaxSlots &&
+                static_cast<size_t>(rslot) < ext->slot_gdn_cur_buf.size()) {
+                cm.gdn_cur_buf[rslot] = ext->slot_gdn_cur_buf[static_cast<size_t>(rslot)] & 1u;
+            }
+        }
+        cm.gdn_skip_commit = all_le2 ? 1u : 0u;
+    }
     if (cudaMemcpyAsync(ext->d_commit_meta, &cm, sizeof(cm), cudaMemcpyHostToDevice,
                         static_cast<cudaStream_t>(stream)) != cudaSuccess) {
         err = "verify: batch commit metadata copy failed";
         return false;
     }
     return true;
+}
+
+bool gdn_pingpong_any_active_agx() noexcept {
+    return g_pp_active_slots.load(std::memory_order_acquire) > 0;
+}
+
+void gdn_pingpong_sync_slot_agx(const float* gdn_state_base, void* stream) {
+    if (gdn_state_base == nullptr || !gdn_pingpong_any_active_agx()) return;
+    GdnPpSlotEntry e{};
+    {
+        std::lock_guard<std::mutex> lk(gdn_pp_mu());
+        auto it = gdn_pp_slot_map().find(gdn_state_base);
+        if (it == gdn_pp_slot_map().end()) return;
+        e = it->second;
+        if (e.host_cur_buf != nullptr) *e.host_cur_buf = 0u;
+    }
+    if (e.state == nullptr || e.parity == nullptr || e.n_layers <= 0) return;
+    if (e.device >= 0) {
+        strata::core::OnDevice on_dev(e.device);
+        gdn_pingpong_sync_to_primary_layers_agx(
+            e.state, e.layer_stride, e.state_alt, e.ssm_elems,
+            e.conv_alt, e.conv_elems, e.parity, e.n_layers, stream);
+    } else {
+        gdn_pingpong_sync_to_primary_layers_agx(
+            e.state, e.layer_stride, e.state_alt, e.ssm_elems,
+            e.conv_alt, e.conv_elems, e.parity, e.n_layers, stream);
+    }
+}
+
+void gdn_pingpong_reset_slot_agx(const float* gdn_state_base, void* stream) {
+    if (gdn_state_base == nullptr || !gdn_pingpong_any_active_agx()) return;
+    GdnPpSlotEntry e{};
+    {
+        std::lock_guard<std::mutex> lk(gdn_pp_mu());
+        auto it = gdn_pp_slot_map().find(gdn_state_base);
+        if (it == gdn_pp_slot_map().end()) return;
+        e = it->second;
+        if (e.host_cur_buf != nullptr) *e.host_cur_buf = 0u;
+    }
+    if (e.parity == nullptr || e.n_layers <= 0) return;
+    if (e.device >= 0) {
+        strata::core::OnDevice on_dev(e.device);
+        (void) cudaMemsetAsync(e.parity, 0, static_cast<size_t>(e.n_layers) * sizeof(int32_t),
+                               static_cast<cudaStream_t>(stream));
+    } else {
+        (void) cudaMemsetAsync(e.parity, 0, static_cast<size_t>(e.n_layers) * sizeof(int32_t),
+                               static_cast<cudaStream_t>(stream));
+    }
+}
+
+int verifier_gdn_pingpong_mode_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return (ext != nullptr && ext->gdn_pingpong_active) ? 1 : 0;
+}
+
+int verifier_gdn_inline_commit_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return (ext != nullptr && ext->gdn_pingpong_active) ? 3 : 0;
+}
+
+void verifier_sync_gdn_pingpong_slots_agx(const strata::core::Verifier* self,
+                                          const int* rows, int S, void* stream) {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    if (ext == nullptr || !ext->gdn_pingpong_active || rows == nullptr || S <= 0) return;
+    for (int t = 0; t < S;) {
+        const int r = rows[t];
+        while (t < S && rows[t] == r) ++t;
+        if (r >= 0 && static_cast<size_t>(r) < ext->slot_gdn_state_base.size()) {
+            const float* base = ext->slot_gdn_state_base[static_cast<size_t>(r)];
+            if (base != nullptr) gdn_pingpong_sync_slot_agx(base, stream);
+        }
+    }
 }
 
 const strata::kernels::BatchStepMeta* verifier_collapse_step_meta_ptr_agx(const strata::core::Verifier* self) noexcept {

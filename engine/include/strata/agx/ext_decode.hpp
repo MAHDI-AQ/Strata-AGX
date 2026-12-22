@@ -115,10 +115,17 @@ struct VerifierDecodeExt {
     bool lora_stage_prepared = false;
     bool gdn_pingpong_active = false;
     int gdn_pingpong_layers = 0;
+    float* d_gdn_pp_state_pool = nullptr;
+    float* d_gdn_pp_conv_pool = nullptr;
+    int32_t* d_gdn_pp_parity_pool = nullptr;
+    int64_t gdn_pp_ssm_elems = 0;
+    int64_t gdn_pp_conv_elems = 0;
+    int64_t gdn_pp_layer_stride = 0;
     std::vector<uint8_t> slot_gdn_cur_buf;
     std::vector<float*> slot_gdn_state_alt;
     std::vector<float*> slot_gdn_conv_alt;
     std::vector<int32_t*> slot_gdn_parity;
+    std::vector<const float*> slot_gdn_state_base;
 
     strata::kernels::BatchStepMeta* h_step_meta_ring = nullptr;
     strata::kernels::BatchStepMeta* d_step_meta_ring = nullptr;
