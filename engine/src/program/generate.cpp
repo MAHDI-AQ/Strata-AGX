@@ -30848,7 +30848,7 @@ int main(int argc, char** argv) {
                     s.staged_source = srcp == &src && src.stages_blobs();
                     s.other_source = srcp != &src && srcp != &arena_src;
 #ifdef STRATA_AGX_EXT
-                    s.resident_experts_only = o.resident_experts_only || strata::prefill::Prefill::resident_experts_only();
+                    s.resident_experts_only = strata::agx::lane_c::agx_gen_opts().resident_experts_only;
 #endif
                     if (const char* why = strata::program::concurrent_read_off(s)) {
                         std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
