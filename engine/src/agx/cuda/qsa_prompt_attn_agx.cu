@@ -2070,9 +2070,30 @@ struct SmemQ4ImmaV4 {
 };
 static_assert(sizeof(SmemQ4ImmaV4) <= 24576, "SmemQ4ImmaV4 must stay <= 24 KiB for 3-4 CTAs/SM on sm_86 and sm_89");
 
+[[maybe_unused]] inline bool q4_pa_is_sm86_dev() {
+    static std::atomic<int> cached[64]{};   // 0 unknown, 1 sm_86, -1 other
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    int st = cached[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        int major = 0, minor = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        cudaGetLastError();
+        st = (ok && major == 8 && minor == 6) ? 1 : -1;
+        cached[dev].store(st, std::memory_order_release);
+    }
+    return st > 0;
+}
+
 [[maybe_unused]] inline bool q4_pa_imma_v4_enabled() {
     const char* q4 = std::getenv("STRATA_Q4_OPT");
     if (q4 != nullptr && q4[0] == '0') return false;
+    // Disabled on sm_86 (Ampere RTX 3090): triggers #879 non-finite logits; sm_89+ unaffected.
+    if (q4_pa_is_sm86_dev()) return false;
     const char* v = std::getenv("STRATA_QWEN4_QSA_PA_IMMA");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
@@ -2737,6 +2758,10 @@ bool qsa_prompt_attn_try_batch_gated(const float* q, const kernels::QsaAttnPools
                                      bool rot_out) {
     if (!kernels::agx_pa_any_flag_on()) return false;
     if (pools.k_q4 == nullptr || pools.v_q4 == nullptr) return false;
+    // Refuse fused rot_out gate epilogue on sm_86 (#879 non-finite logits repro); sm_89+ unaffected.
+    if (rot_out && kernels::q4_pa_is_sm86_dev()) return false;
+    const int split_min = kernels::agx_pa_split_kv_min_blocks();
+    if (split_min > 0 && n_q > 0 && n_q < split_min) return false;
     return kernels::qsa_prompt_attn_batch_gated_agx(q, pools, ids, steps, cap, s, qf, o16, ld16, n_q, stream, out_bf16, rot_out);
 }
 

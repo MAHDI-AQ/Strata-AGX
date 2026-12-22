@@ -69,6 +69,8 @@ bool is_ruling4_rejected(const std::pair<std::string, std::string>& kv, int cc) 
         if (kv.first == "STRATA_MMVQ_IL_86Q" && kv.second == "1") return true;
         if (kv.first == "STRATA_UC_SWZ" && kv.second == "1") return true;
         if (kv.first == "STRATA_ATTN_PF" && kv.second == "1") return true;
+        if (kv.first == "STRATA_PF_FUSE_GATE_ATTN" && kv.second == "1") return true;
+        if (kv.first == "STRATA_QWEN4_QSA_PA_IMMA" && kv.second == "1") return true;
     }
     if (cc == 89) {
         if (kv.first == "STRATA_AD102_QSA" && kv.second == "1") return true;
