@@ -3738,7 +3738,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
                             strata::agx::decode::verifier_collapse_qsa_table_agx(this) + (size_t) lqi * ns_t,
                             idx_raw + tb * ID, step_ + tb * kStepCount, kStepCount,
-                            (const float*) wikn->data, EPS, s, st.idx_pooled_fp16, st.max_cells,
+                            (const float*) wikn->data, EPS, s, st.idx_pooled_f16, st.max_cells,
                             rope_scaling(), cap_runs, ns, st.idx_pooled_fp8, st.idx_pooled_fp8 && !keep_rows);
                         return;
                     }
@@ -3932,7 +3932,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const bool defer_uncomm = st.idx_pooled_fp8 && !keep_rows;
                         qsa_block_scores_meta(agx_m, agx_qsa, qidx_ + tb * IQ * ID,
                                               step_ + tb * kStepCount, n_rows, cap_runs, max_blocks_, s,
-                                              scores_ + (size_t) tb * max_blocks_, ns, st.idx_pooled_fp16,
+                                              scores_ + (size_t) tb * max_blocks_, ns, st.idx_pooled_f16,
                                               st.idx_pooled_shared, st.idx_pooled_fp8, defer_uncomm, false);
                         if (sel_long_ && qsa_select_long_meta_on())
                             qsa_block_topk_long_meta(agx_m, scores_ + (size_t) tb * max_blocks_,
@@ -8599,7 +8599,7 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                     cmeta, strata::agx::decode::verifier_collapse_qsa_table_agx(this), ns_t,
                     idx_raw_L_, qsa0, MT, commitb_, CB,
                     strata::agx::decode::verifier_collapse_qsa_gammas_agx(this), (int) n_qsa_s,
-                    EPS, s, qr0.idx_pooled_fp16, qr0.max_cells, rope_scaling(), cap_runs, cs_, qr0.idx_pooled_fp8);
+                    EPS, s, qr0.idx_pooled_f16, qr0.max_cells, rope_scaling(), cap_runs, cs_, qr0.idx_pooled_fp8);
             }
             if (ok && ss_->ple.ready() && ple_stage()) {
                 strata::agx::decode::copy_indexed_ple_meta_agx(
@@ -9049,7 +9049,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         cmeta, strata::agx::decode::verifier_collapse_qsa_table_agx(this), ns_t,
                         dc_idx_, qsa0, R, commitd_, CB,
                         strata::agx::decode::verifier_collapse_qsa_gammas_agx(this), (int) n_qsa_s,
-                        EPS, s, qr0.idx_pooled_fp16, qr0.max_cells, rope_scaling(), cap_runs, cs_, qr0.idx_pooled_fp8);
+                        EPS, s, qr0.idx_pooled_f16, qr0.max_cells, rope_scaling(), cap_runs, cs_, qr0.idx_pooled_fp8);
                 }
                 if (ok && ple) {
                     strata::agx::decode::copy_indexed_ple_meta_agx(

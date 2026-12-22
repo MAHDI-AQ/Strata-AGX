@@ -210,7 +210,7 @@ inline strata::kernels::SlotQsaPtrs make_slot_qsa_ptrs_agx(const strata::core::Q
     qp.idx_block_pos = qst.idx_block_pos;
     qp.tail_snap = tail_snap;
     qp.max_cells = qst.max_cells;
-    qp.idx_pooled_fp16 = qst.idx_pooled_fp16 ? 1 : 0;
+    qp.idx_pooled_fp16 = qst.idx_pooled_f16 ? 1 : 0;
     qp.kv_hybrid = qst.kv_hybrid ? 1 : 0;
     qp.kv_mode = qst.kv_mode;
     qp.idx_pooled_paged = qst.idx_pooled_shared ? 1 : 0;
@@ -362,7 +362,7 @@ bool verifier_use_collapsed_batch_key_agx(const strata::core::Verifier* self,
             const strata::core::QsaState& r0 = slots[0]->qsa_states[static_cast<size_t>(ext->qsa0_stage)];
             if (q0.kv_mode != r0.kv_mode || q0.kv_q4 != r0.kv_q4 || q0.kv_int8 != r0.kv_int8 ||
                 q0.kv_hybrid != r0.kv_hybrid || q0.kv_rot != r0.kv_rot ||
-                q0.idx_pooled_fp8 != r0.idx_pooled_fp8 || q0.idx_pooled_fp16 != r0.idx_pooled_fp16)
+                q0.idx_pooled_fp8 != r0.idx_pooled_fp8 || q0.idx_pooled_f16 != r0.idx_pooled_f16)
                 return false;
         }
         ++n_runs;
