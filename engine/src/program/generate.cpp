@@ -27115,7 +27115,38 @@ int main(int argc, char** argv) {
                             ba_run_ok = false;
                         }
                     }
-                    if (ba_run_ok) ba_run_ok = sp.run_multi(ba_segs, ba_pe);
+                    if (ba_run_ok) {
+                        // BADMIT reads batch slots into bslot_ss (not `cur`): clear single-request
+                        // GEN callbacks (`on_chunk` / `on_stage_chunk`) on every stage so layer LE
+                        // never dereferences `cur[p0 + t + 1]` (SIGSEGV at 0x8 when `cur` is empty,
+                        // or stale `cur` tokens fed into active_mtp / PP stdout / checkpoints).
+                        struct BadmitCallbackGuard {
+                            std::vector<strata::prefill::Prefill*> ps;
+                            std::vector<decltype(sp.on_chunk)> oc;
+                            std::vector<decltype(sp.on_stage_chunk)> osc;
+                            BadmitCallbackGuard(strata::prefill::Prefill& root, const decltype(stages)& st) {
+                                ps.reserve(1 + st.size());
+                                ps.push_back(&root);
+                                for (const auto& s : st)
+                                    if (s) ps.push_back(&s->sp);
+                                oc.reserve(ps.size());
+                                osc.reserve(ps.size());
+                                for (auto* p : ps) {
+                                    oc.push_back(std::move(p->on_chunk));
+                                    osc.push_back(std::move(p->on_stage_chunk));
+                                    p->on_chunk = nullptr;
+                                    p->on_stage_chunk = nullptr;
+                                }
+                            }
+                            ~BadmitCallbackGuard() {
+                                for (size_t i = 0; i < ps.size(); ++i) {
+                                    ps[i]->on_chunk = std::move(oc[i]);
+                                    ps[i]->on_stage_chunk = std::move(osc[i]);
+                                }
+                            }
+                        } ba_cb_guard(sp, stages);
+                        ba_run_ok = sp.run_multi(ba_segs, ba_pe);
+                    }
                     if (ba_lent) {
                         std::string ba_rf_err;
                         if (!ba_refill(ba_rf_err)) {
