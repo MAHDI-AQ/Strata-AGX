@@ -95,7 +95,9 @@ inline bool ple_postops_fast(int dev = -1) noexcept {
 }
 
 // ---- 3. Zero-DRAM Split-Head BM=64 Top-64 & DIST_TOPK (B-08) ----
-inline bool split_head_zero_dram() noexcept { return parse_flag_01("STRATA_SPLIT_HEAD_ZERO_DRAM"); }
+inline bool split_head_zero_dram() noexcept {
+    return parse_flag_01("STRATA_SPLIT_HEAD_ZERO_DRAM") || parse_flag_01("STRATA_ZERO_DRAM_SAMPLER");
+}
 inline bool split_head_dist_topk() noexcept { return parse_flag_01("STRATA_QWEN4_SPLIT_HEAD_DIST_TOPK"); }
 inline bool split_head_host() noexcept { return parse_flag_01("STRATA_QWEN4_SPLIT_HEAD_HOST"); }
 inline int split_head_gpu0() noexcept { return parse_flag_int("STRATA_QWEN4_SPLIT_HEAD_GPU0", -1); }

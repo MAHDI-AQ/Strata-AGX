@@ -12,8 +12,10 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,6 +28,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,6 +43,181 @@ SidecarRegistry<strata::core::WeightTable, WeightTableDecodeExt>& wt_registry() 
 SidecarRegistry<strata::core::NativeHead, NativeHeadDecodeExt>& head_registry() {
     static SidecarRegistry<strata::core::NativeHead, NativeHeadDecodeExt> reg;
     return reg;
+}
+
+struct ZdPeerSync {
+    int device = -1;
+    int peer_device = -1;
+    cudaStream_t peer_stream = nullptr;
+    cudaEvent_t ev_in = nullptr;
+    cudaEvent_t ev_done = nullptr;
+    uint8_t* peer_xq = nullptr;
+    size_t peer_xq_bytes = 0;
+    uint32_t* nf1_dev0 = nullptr;
+    size_t nf1_elems = 0;
+
+    ~ZdPeerSync() {
+        if (peer_xq != nullptr) {
+            strata::core::OnDevice on(peer_device >= 0 ? peer_device : 0);
+            (void) cudaFree(peer_xq);
+            peer_xq = nullptr;
+        }
+        if (nf1_dev0 != nullptr) {
+            strata::core::OnDevice on(device >= 0 ? device : 0);
+            (void) cudaFree(nf1_dev0);
+            nf1_dev0 = nullptr;
+        }
+        if (ev_done != nullptr) {
+            strata::core::OnDevice on(peer_device >= 0 ? peer_device : 0);
+            (void) cudaEventDestroy(ev_done);
+            ev_done = nullptr;
+        }
+        if (peer_stream != nullptr) {
+            strata::core::OnDevice on(peer_device >= 0 ? peer_device : 0);
+            (void) cudaStreamDestroy(peer_stream);
+            peer_stream = nullptr;
+        }
+        if (ev_in != nullptr) {
+            strata::core::OnDevice on(device >= 0 ? device : 0);
+            (void) cudaEventDestroy(ev_in);
+            ev_in = nullptr;
+        }
+    }
+};
+
+std::mutex& zd_sync_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const strata::core::NativeHead*, std::unique_ptr<ZdPeerSync>>& zd_sync_map() {
+    static std::unordered_map<const strata::core::NativeHead*, std::unique_ptr<ZdPeerSync>> m;
+    return m;
+}
+
+ZdPeerSync* zd_sync_get_or_create(const strata::core::NativeHead& head) {
+    std::lock_guard<std::mutex> lk(zd_sync_mu());
+    auto& slot = zd_sync_map()[&head];
+    if (!slot) {
+        slot = std::make_unique<ZdPeerSync>();
+        slot->device = head.device();
+        slot->peer_device = head.peer_device();
+    }
+    return slot.get();
+}
+
+void zd_sync_erase(const strata::core::NativeHead* head) {
+    std::unique_ptr<ZdPeerSync> dead;
+    {
+        std::lock_guard<std::mutex> lk(zd_sync_mu());
+        auto it = zd_sync_map().find(head);
+        if (it != zd_sync_map().end()) {
+            dead = std::move(it->second);
+            zd_sync_map().erase(it);
+        }
+    }
+}
+
+size_t zd_head_n_in(const strata::core::NativeHead& head) noexcept {
+    const size_t rb = head.row_bytes();
+    if (rb == 0) return 0;
+    if (head.type() == 14) return (rb / 210u) * 256u;
+    if (head.type() == 13) return (rb / 176u) * 256u;
+    return 0;
+}
+
+bool zd_ensure_cand_buffers(NativeHeadDecodeExt& ext, const strata::core::NativeHead& head,
+                            int n_rows, int nb0, int nb1) {
+    if (n_rows <= 0 || nb0 <= 0 || nb1 <= 0) return false;
+    if (ext.cand0_dev != nullptr && ext.cand1_peer != nullptr && ext.cand1_dev0 != nullptr &&
+        ext.rows_dev0 != nullptr && ext.rows_peer != nullptr &&
+        ext.dist_cap_rows >= n_rows && ext.dist_cap_nb0 >= nb0 && ext.dist_cap_nb1 >= nb1) {
+        return true;
+    }
+    const int cap_r = std::max(n_rows, ext.dist_cap_rows);
+    const int cap_nb0 = std::max(nb0, ext.dist_cap_nb0);
+    const int cap_nb1 = std::max(nb1, ext.dist_cap_nb1);
+    const size_t b0 = static_cast<size_t>(cap_r) * static_cast<size_t>(cap_nb0) * strata::kernels::kDistSplitMaxK * sizeof(int2);
+    const size_t b1 = static_cast<size_t>(cap_r) * static_cast<size_t>(cap_nb1) * strata::kernels::kDistSplitMaxK * sizeof(int2);
+    const size_t br = static_cast<size_t>(cap_r) * sizeof(strata::kernels::SamplerSlotRow);
+    const size_t bnf = static_cast<size_t>(cap_r) * static_cast<size_t>(strata::kernels::kNonfiniteBlocks) * sizeof(uint32_t);
+    auto realloc_dev = [](int dev, void*& ptr, size_t bytes) -> bool {
+        strata::core::OnDevice on(dev >= 0 ? dev : 0);
+        if (ptr != nullptr) { (void) cudaFree(ptr); ptr = nullptr; }
+        if (cudaMalloc(&ptr, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        return true;
+    };
+    if (!realloc_dev(head.device(), ext.cand0_dev, b0) ||
+        !realloc_dev(head.device(), ext.cand1_dev0, b1) ||
+        !realloc_dev(head.device(), ext.rows_dev0, br) ||
+        !realloc_dev(head.peer_device(), ext.cand1_peer, b1) ||
+        !realloc_dev(head.peer_device(), ext.rows_peer, br)) {
+        return false;
+    }
+    {
+        strata::core::OnDevice on0(head.device());
+        if (ext.zd_nf0 != nullptr) { (void) cudaFree(ext.zd_nf0); ext.zd_nf0 = nullptr; }
+        if (cudaMalloc(&ext.zd_nf0, bnf) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    }
+    {
+        strata::core::OnDevice on1(head.peer_device());
+        if (ext.zd_nf1_peer != nullptr) { (void) cudaFree(ext.zd_nf1_peer); ext.zd_nf1_peer = nullptr; }
+        if (cudaMalloc(&ext.zd_nf1_peer, bnf) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    }
+    ext.dist_cap_rows = cap_r;
+    ext.dist_cap_nb0 = cap_nb0;
+    ext.dist_cap_nb1 = cap_nb1;
+    return true;
+}
+
+bool zd_ensure_sync(ZdPeerSync* sy, size_t q8_bytes, size_t nf_elems) {
+    if (sy == nullptr) return false;
+    if (sy->ev_in == nullptr) {
+        strata::core::OnDevice on0(sy->device);
+        if (cudaEventCreateWithFlags(&sy->ev_in, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (sy->peer_stream == nullptr) {
+        strata::core::OnDevice on1(sy->peer_device);
+        if (cudaStreamCreateWithFlags(&sy->peer_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (sy->ev_done == nullptr) {
+        strata::core::OnDevice on1(sy->peer_device);
+        if (cudaEventCreateWithFlags(&sy->ev_done, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (q8_bytes > sy->peer_xq_bytes) {
+        strata::core::OnDevice on1(sy->peer_device);
+        if (sy->peer_xq != nullptr) { (void) cudaFree(sy->peer_xq); sy->peer_xq = nullptr; sy->peer_xq_bytes = 0; }
+        if (cudaMalloc(&sy->peer_xq, q8_bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        sy->peer_xq_bytes = q8_bytes;
+    }
+    if (nf_elems > sy->nf1_elems) {
+        strata::core::OnDevice on0(sy->device);
+        if (sy->nf1_dev0 != nullptr) { (void) cudaFree(sy->nf1_dev0); sy->nf1_dev0 = nullptr; sy->nf1_elems = 0; }
+        if (cudaMalloc(&sy->nf1_dev0, nf_elems * sizeof(uint32_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        sy->nf1_elems = nf_elems;
+    }
+    return true;
+}
+
+bool zd_stream_capturing(void* stream) noexcept {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return st != cudaStreamCaptureStatusNone;
 }
 
 }  // namespace
@@ -210,6 +388,7 @@ NativeHeadDecodeExt* native_head_ext_if_present(const strata::core::NativeHead* 
 }
 
 void on_native_head_destroy(const strata::core::NativeHead* self) {
+    zd_sync_erase(self);
     head_registry().erase(self);
 }
 
@@ -289,6 +468,12 @@ bool native_head_stage_zero_dram_penalties(const strata::core::NativeHead& head,
                                sizeof(strata::kernels::Topk64PenaltyTable),
                                cudaMemcpyHostToDevice, cs);
     }
+    if (ext->d_pen_table1 != nullptr) {
+        strata::core::OnDevice on1(head.peer_device());
+        (void) cudaMemcpyAsync(ext->d_pen_table1, ext->h_pen_table,
+                               sizeof(strata::kernels::Topk64PenaltyTable),
+                               cudaMemcpyHostToDevice, nullptr);
+    }
     return true;
 }
 
@@ -304,29 +489,173 @@ bool native_head_stage_zero_dram_penalties_from_dev_hist(
     return false;
 }
 
-bool native_head_try_verify_split_zero_dram(const strata::core::NativeHead&, const void*, void*, float*,
-                                            int, int, bool, void*, int32_t*, uint32_t*, void*,
-                                            bool, bool, bool* zero_dram_used) {
+bool native_head_try_verify_split_zero_dram(const strata::core::NativeHead& head, const void* xq, void*,
+                                            float*, int h0, int HT, bool, void*, int32_t*, uint32_t* m_nf_row,
+                                            void* stream0, bool skip_argmax, bool zero_dram_topk,
+                                            bool* zero_dram_used) {
     if (zero_dram_used != nullptr) *zero_dram_used = false;
-    return false;
+    if (!zero_dram_topk || !skip_argmax) return false;
+    if (!strata::agx::decode_env::split_head_zero_dram() || !native_head_supports_zero_dram_topk(head)) return false;
+    if (xq == nullptr || h0 < 0 || HT < 1 || HT > strata::kernels::kTopk64MaxPenRows ||
+        (h0 + HT) > head.max_split_t()) {
+        return false;
+    }
+    const int nb0 = (head.split_rows0() + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+    const int nb1 = (head.split_rows1() + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+    if (nb0 <= 0 || nb1 <= 0 || nb0 + nb1 > strata::kernels::kDistSplitMaxBlocks) return false;
+    const size_t n_in = zd_head_n_in(head);
+    if (n_in == 0) return false;
+    const bool capturing = zd_stream_capturing(stream0);
+    NativeHeadDecodeExt& ext = native_head_ext(&head);
+    ext.device = head.device();
+    ext.peer_device = head.peer_device();
+    bool kern_ok = false;
+    {
+        strata::core::OnDevice on0(head.device());
+        kern_ok = dense_bm64_topk64_ready_agx(head.type(), static_cast<int>(n_in), head.split_rows0(), HT);
+    }
+    if (kern_ok) {
+        strata::core::OnDevice on1(head.peer_device());
+        kern_ok = dense_bm64_topk64_ready_agx(head.type(), static_cast<int>(n_in), head.split_rows1(), HT);
+    }
+    if ((!ext.zero_dram_prepared || !kern_ok) && !capturing) {
+        if (!native_head_prepare_zero_dram_topk(head, h0 + HT)) return false;
+        kern_ok = true;
+    }
+    if (!ext.zero_dram_prepared || !kern_ok) return false;
+    if (!capturing && !zd_ensure_cand_buffers(ext, head, h0 + HT, nb0, nb1)) return false;
+    if (ext.cand0_dev == nullptr || ext.cand1_peer == nullptr || ext.cand1_dev0 == nullptr ||
+        ext.dist_cap_rows < h0 + HT || ext.dist_cap_nb0 < nb0 || ext.dist_cap_nb1 < nb1) {
+        return false;
+    }
+    const size_t q8_bytes = strata::kernels::native_q8_1_bytes(static_cast<int>(n_in), HT);
+    const size_t nf_elems = static_cast<size_t>(HT) * static_cast<size_t>(strata::kernels::kNonfiniteBlocks);
+    ZdPeerSync* sy = zd_sync_get_or_create(head);
+    if (!capturing && !zd_ensure_sync(sy, q8_bytes, nf_elems)) return false;
+    if (sy == nullptr || sy->peer_stream == nullptr || sy->ev_in == nullptr || sy->ev_done == nullptr ||
+        sy->peer_xq == nullptr || sy->peer_xq_bytes < q8_bytes ||
+        (m_nf_row != nullptr && (sy->nf1_dev0 == nullptr || sy->nf1_elems < nf_elems))) {
+        return false;
+    }
+
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    auto ps = sy->peer_stream;
+    const int k_stride = strata::kernels::kDistSplitMaxK;
+    const int full_vocab = head.split_rows0() + head.split_rows1();
+    auto* c0 = static_cast<int2*>(ext.cand0_dev) + static_cast<size_t>(h0) * static_cast<size_t>(nb0) * k_stride;
+    auto* pc = static_cast<int2*>(ext.cand1_peer) + static_cast<size_t>(h0) * static_cast<size_t>(nb1) * k_stride;
+    auto* c1 = static_cast<int2*>(ext.cand1_dev0) + static_cast<size_t>(h0) * static_cast<size_t>(nb1) * k_stride;
+    const size_t peer_cand_bytes = static_cast<size_t>(HT) * static_cast<size_t>(nb1) * k_stride * sizeof(int2);
+    const bool same_dev = (head.device() == head.peer_device());
+
+    if (cudaEventRecord(sy->ev_in, cs0) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    {
+        strata::core::OnDevice on1(head.peer_device());
+        if (cudaStreamWaitEvent(ps, sy->ev_in, 0) != cudaSuccess ||
+            cudaMemcpyAsync(sy->peer_xq, xq, q8_bytes, cudaMemcpyDefault, ps) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (!dense_bm64_topk64_mmvq_agx(
+                head.type(), head.peer_weights(), sy->peer_xq, pc,
+                m_nf_row != nullptr ? ext.zd_nf1_peer : nullptr,
+                static_cast<int>(n_in), head.split_rows1(), head.split_rows0(),
+                HT, k_stride, ps, full_vocab, ext.d_pen_table1, h0)) {
+            return false;
+        }
+        if (cudaMemcpyAsync(c1, pc, peer_cand_bytes, cudaMemcpyDefault, ps) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (m_nf_row != nullptr &&
+            cudaMemcpyAsync(sy->nf1_dev0, ext.zd_nf1_peer, nf_elems * sizeof(uint32_t), cudaMemcpyDefault, ps) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (cudaEventRecord(sy->ev_done, ps) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    }
+    if (same_dev) {
+        if (cudaStreamWaitEvent(cs0, sy->ev_done, 0) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    }
+    if (!dense_bm64_topk64_mmvq_agx(
+            head.type(), head.weights(), xq, c0, m_nf_row,
+            static_cast<int>(n_in), head.split_rows0(), 0,
+            HT, k_stride, cs0, full_vocab, ext.d_pen_table0, h0)) {
+        return false;
+    }
+    if (!same_dev) {
+        if (cudaStreamWaitEvent(cs0, sy->ev_done, 0) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    }
+    if (m_nf_row != nullptr) {
+        strata::kernels::or_u32_rows(m_nf_row, sy->nf1_dev0, static_cast<int>(nf_elems), cs0);
+    }
+    if (zero_dram_used != nullptr) *zero_dram_used = true;
+    return true;
 }
 
 bool native_head_sample_split_dist_topk_slots(
-    const strata::core::NativeHead&, const float*, int, const strata::kernels::SamplerSlotRow*, int,
-    const int32_t*, const int32_t*, int, int32_t*, void*, void*) {
-    return false;
+    const strata::core::NativeHead& head, const float*, int T,
+    const strata::kernels::SamplerSlotRow* rows_host, int n_rows, const int32_t*,
+    const int32_t*, int, int32_t* out_dev, void* stream0, void* merged_topk_out) {
+    if (!head.is_split() || rows_host == nullptr || out_dev == nullptr || n_rows <= 0 || T <= 0) return false;
+    NativeHeadDecodeExt* ext = native_head_ext_if_present(&head);
+    if (ext == nullptr || ext->cand0_dev == nullptr || ext->cand1_dev0 == nullptr || ext->rows_dev0 == nullptr) {
+        return false;
+    }
+    int nb0 = 0, nb1 = 0, k_stride = 0;
+    if (!sampler_dist_split_supported_agx(head.split_rows0(), head.split_rows1(), rows_host, n_rows,
+                                          nb0, nb1, k_stride, stream0)) {
+        return false;
+    }
+    if (ext->dist_cap_rows < n_rows || ext->dist_cap_nb0 < nb0 || ext->dist_cap_nb1 < nb1) return false;
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    if (cudaMemcpyAsync(ext->rows_dev0, rows_host,
+                        static_cast<size_t>(n_rows) * sizeof(strata::kernels::SamplerSlotRow),
+                        cudaMemcpyHostToDevice, cs0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int full_vocab = head.split_rows0() + head.split_rows1();
+    return sampler_dist_split_merge_slots_agx(
+        ext->cand0_dev, nb0, ext->cand1_dev0, nb1, strata::kernels::kDistSplitMaxK, full_vocab,
+        static_cast<const strata::kernels::SamplerSlotRow*>(ext->rows_dev0), n_rows,
+        out_dev, stream0, merged_topk_out);
 }
 
 bool native_head_sample_split_dist_topk_uniform(
-    const strata::core::NativeHead&, const float*, int, const int32_t*, int,
-    const strata::kernels::SamplerParams&, int32_t*, void*, void*) {
-    return false;
+    const strata::core::NativeHead& head, const float* head_logits_dev0, int T,
+    const int32_t* dev0_hist, int hist_len, const strata::kernels::SamplerParams& p,
+    int32_t* out_dev, void* stream0, void* merged_topk_out) {
+    if (T <= 0 || T > strata::kernels::kDistSplitMaxRows) return false;
+    std::vector<strata::kernels::SamplerSlotRow> rows(static_cast<size_t>(T));
+    for (int t = 0; t < T; ++t) {
+        rows[static_cast<size_t>(t)].params = p;
+        rows[static_cast<size_t>(t)].params.counter = p.counter + static_cast<uint64_t>(t);
+        rows[static_cast<size_t>(t)].history = (dev0_hist != nullptr && hist_len > 0)
+            ? (dev0_hist + static_cast<size_t>(t) * static_cast<size_t>(hist_len)) : nullptr;
+        rows[static_cast<size_t>(t)].history_len = (dev0_hist != nullptr && hist_len > 0) ? hist_len : 0;
+        rows[static_cast<size_t>(t)].logits_row = t;
+        rows[static_cast<size_t>(t)].out_idx = t;
+    }
+    return native_head_sample_split_dist_topk_slots(
+        head, head_logits_dev0, T, rows.data(), T, nullptr, dev0_hist, hist_len,
+        out_dev, stream0, merged_topk_out);
 }
 
 bool native_head_sample_split_dist_topk_spec(
-    const strata::core::NativeHead&, const float*, int, const strata::kernels::SamplerParams&,
-    const int32_t*, const int32_t*, int, bool, int32_t*, void*) {
-    return false;
+    const strata::core::NativeHead& head, const float*, int T,
+    const strata::kernels::SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q,
+    bool augmented, int32_t* out_dev, void* stream0) {
+    if (!head.is_split() || out_dev == nullptr || T <= 0 || T > strata::kernels::kDistSplitMaxRows) return false;
+    NativeHeadDecodeExt* ext = native_head_ext_if_present(&head);
+    if (ext == nullptr || ext->cand0_dev == nullptr || ext->cand1_dev0 == nullptr) return false;
+    const int nb0 = (head.split_rows0() + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+    const int nb1 = (head.split_rows1() + strata::kernels::kDistSplitBlockSpan - 1) / strata::kernels::kDistSplitBlockSpan;
+    if (ext->dist_cap_rows < T || ext->dist_cap_nb0 < nb0 || ext->dist_cap_nb1 < nb1) return false;
+    const int full_vocab = head.split_rows0() + head.split_rows1();
+    return sampler_dist_split_merge_spec_agx(
+        ext->cand0_dev, nb0, ext->cand1_dev0, nb1, strata::kernels::kDistSplitMaxK, full_vocab,
+        p, T, dtok, qbuf, n_q, augmented, out_dev, stream0);
 }
 
 }  // namespace strata::agx::decode
