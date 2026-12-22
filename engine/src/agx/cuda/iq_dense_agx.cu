@@ -3044,7 +3044,7 @@ bool dense_i8_tc_agx_bm64_allow(int ggml_type, int n_out, int ncols) {
 
 bool dense_i8_tc_agx_try_bm64_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                                    int n_in, int n_out, int T, void* stream) {
-    if (!weights || !x_q8_1 || !y || T < (n_out >= 16384 ? 3 : 4) || T > 16 || (n_in % 256) != 0) return false;
+    if (!weights || !x_q8_1 || !y || T < ((ggml_type == 13 && n_out >= 8192) ? 1 : (n_out >= 16384 ? 3 : 4)) || T > 16 || (n_in % 256) != 0) return false;
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const strata::agx::dense_bm64::Q81Block*>(x_q8_1);
     const cudaStream_t s = static_cast<cudaStream_t>(stream);

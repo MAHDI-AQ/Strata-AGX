@@ -1504,6 +1504,8 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     const int aux_max_t =
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         strata::core::r9700_q4_active() ? 16 : 8;
+#elif !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16)
+        strata::core::q4_opt_enabled() ? 16 : 8;
 #else
         8;
 #endif
@@ -1581,6 +1583,16 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                 case 6: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 6>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 7: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 7>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 8: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 8>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16)
+                case 9:  launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 9>,  dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 10: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 10>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 11: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 11>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 12: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 12>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 13: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 13>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 14: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 14>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 15: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 15>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 16: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 16>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+#endif
             }
         } else {
             switch (n_tok) {
@@ -1591,7 +1603,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                 case 6: bf16_f32_mmvf_multi_aux_cta_kernel<256, 6><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 7: bf16_f32_mmvf_multi_aux_cta_kernel<256, 7><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 8: bf16_f32_mmvf_multi_aux_cta_kernel<256, 8><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)) || (!defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16))
                 case 9: bf16_f32_mmvf_multi_aux_cta_kernel<256, 9> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 10: bf16_f32_mmvf_multi_aux_cta_kernel<256, 10><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 11: bf16_f32_mmvf_multi_aux_cta_kernel<256, 11><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
