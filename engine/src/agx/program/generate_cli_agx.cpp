@@ -621,7 +621,8 @@ bool generate_handle_nvme_ipc_line(const std::string& line,
                                    size_t ram_bytes,
                                    size_t ram_cap,
                                    size_t evictions,
-                                   const char* evicted_keys) {
+                                   const char* evicted_keys,
+                                   int max_batch_slots) {
     if (line == "NVME_CACHE_STATUS") {
         emit_reply(
             "NVME_CACHE_STATUS ram_slots=%zu ram_bytes=%zu ram_cap=%zu evictions=%zu evicted_keys=%s "
@@ -655,13 +656,14 @@ bool generate_handle_nvme_ipc_line(const std::string& line,
         }
         std::string reason;
         BadmitCohortBudget budget{};
+        budget.max_slots = (max_batch_slots > 0) ? max_batch_slots : 8;
         if (!flags().batch_admit) {
-            g_skip_orphan_bgbd.store(static_cast<int>(cnt), std::memory_order_release);
+            g_skip_orphan_bgbd.fetch_add(static_cast<int>(cnt), std::memory_order_acq_rel);
             emit_reply("ERR BADMIT disabled (set STRATA_BATCH_ADMIT=1)\n");
             return true;
         }
         if (!generate_badmit_admit_check(static_cast<int>(cnt), 0, 0, budget, reason)) {
-            g_skip_orphan_bgbd.store(static_cast<int>(cnt), std::memory_order_release);
+            g_skip_orphan_bgbd.fetch_add(static_cast<int>(cnt), std::memory_order_acq_rel);
             emit_reply("ERR BADMIT %s\n", reason.c_str());
             return true;
         }

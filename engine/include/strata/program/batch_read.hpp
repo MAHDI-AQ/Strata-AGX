@@ -56,6 +56,9 @@ struct ConcurrentReadSetup {
     bool staged_source = false;     ///< the GGUF source stages its blobs (in place, unbuffered, STRATA_IO_PREFETCH):
                                     ///< it recycles the buffers it hands out, one thread at a time
     bool other_source = false;      ///< an expert source that is neither the GGUF source nor the arena
+#ifdef STRATA_AGX_EXT
+    bool resident_experts_only = false; ///< --resident-experts-only: 100% VRAM resident, zero host blob staging
+#endif
 };
 
 /// Why the concurrent read stays off with `s` (the first reason, for the log line), or nullptr when it can run.
@@ -65,9 +68,15 @@ inline const char* concurrent_read_off(const ConcurrentReadSetup& s) {
     if (s.fs_slots) return "STRATA_FS_SLOTS";
     if (s.pcie_dma) return "--pcie-mode dma";
     if (s.helper_caches) return "the helper caches (--expert-cache-device1..3)";
+#ifdef STRATA_AGX_EXT
+    if (!s.resident_experts_only && s.staged_source)
+        return "an expert source that stages its blobs (the GGUF in place, unbuffered, STRATA_IO_PREFETCH)";
+    if (!s.resident_experts_only && s.other_source) return "this expert source";
+#else
     if (s.staged_source)
         return "an expert source that stages its blobs (the GGUF in place, unbuffered, STRATA_IO_PREFETCH)";
     if (s.other_source) return "this expert source";
+#endif
     return nullptr;
 }
 

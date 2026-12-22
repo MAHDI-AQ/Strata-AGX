@@ -11141,7 +11141,13 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
-                d->set_max_drafts(piped_mtp ? pm_drafts : (kqp_slim_mtp ? 3 : 1));
+                int agx_slot_max_d = piped_mtp ? pm_drafts : (kqp_slim_mtp ? 3 : 1);
+#ifdef STRATA_AGX_EXT
+                if (piped_mtp && strata::agx::lane_c::flags().piped_mtp_adaptive_depth) {
+                    agx_slot_max_d = std::max(agx_slot_max_d, std::min(3, std::max(1, o.spec - 1)));
+                }
+#endif
+                d->set_max_drafts(agx_slot_max_d);
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 slot_mtp.push_back(std::move(d));
             }
@@ -25230,6 +25236,27 @@ int main(int argc, char** argv) {
         // STRATA_PIPED_MTP: a slot whose next proposals are drafting (its chain in flight on the drafter's stream), and
         // per slot the event after the copy of its rows on the last stage's stream, which the chain waits for
         std::vector<char> pm_drafting(bs.size(), 0);
+#ifdef STRATA_AGX_EXT
+        const bool agx_pmtp_adaptive = pmtp && strata::agx::lane_c::flags().piped_mtp_adaptive_depth;
+        const bool agx_pmtp_grace_fix = pmtp && (strata::agx::lane_c::flags().piped_grace_fix || agx_pmtp_adaptive);
+        std::vector<int> agx_pm_launched(bs.size(), std::max(1, pm_drafts));
+        std::vector<char> agx_stall_armed(pg.size(), 0);
+        std::vector<Clock::time_point> agx_stall_since(pg.size());
+        auto agx_group_pm_drafts = [&](int b_slot) -> int {
+            if (!agx_pmtp_adaptive) return pm_drafts;
+            int c_act = 0, g_act = 0;
+            const int gi_b = (GS > 0) ? (b_slot / GS) : 0;
+            for (int s_i = 0; s_i < (int) bs.size(); ++s_i) {
+                if (bs[(size_t) s_i].active && !bs[(size_t) s_i].rd_on) {
+                    ++c_act;
+                    if (GS > 0 && (s_i / GS) == gi_b) ++g_act;
+                }
+            }
+            return std::max(1, strata::agx::lane_c::generate_piped_mtp_adaptive_drafts(
+                std::max(1, c_act), std::max(1, g_act), pm_drafts,
+                std::min(3, std::max(1, o.spec - 1)), pmtp_group_cap));
+        };
+#endif
         std::vector<int> pm_all_kept(bs.size(), 0);   // (STRATA_SLOT_READ_AHEAD: a forced window's rows per slot, for its commits)
         std::vector<cudaEvent_t> pm_copied(pmtp ? bs.size() : 0, nullptr);
         if (pmtp) {
@@ -25257,7 +25284,11 @@ int main(int argc, char** argv) {
             const float* prob = slot_mtp[(size_t) b]->chain_prob();
             sl.n_drafts = 1;
             sl.draft[0] = tok[0];
-            while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
+            int pm_dlim = pm_drafts;
+#ifdef STRATA_AGX_EXT
+            if (agx_pmtp_adaptive) pm_dlim = std::max(1, std::min(agx_group_pm_drafts(b), agx_pm_launched[(size_t) b]));
+#endif
+            while (sl.n_drafts < pm_dlim && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
                 sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
                 ++sl.n_drafts;
             }
@@ -25318,20 +25349,28 @@ int main(int argc, char** argv) {
             }
             const int dr = pmtp_poll_draft(b, false);
             if (dr < 0) return -1;
+            int eff_pm_d = pm_drafts;
+            int eff_rows_cap = pmtp_rows_per_slot;
+#ifdef STRATA_AGX_EXT
+            if (agx_pmtp_adaptive) {
+                eff_pm_d = agx_group_pm_drafts(b);
+                eff_rows_cap = std::min(pmtp_group_cap, std::max(pmtp_rows_per_slot, 1 + eff_pm_d));
+            }
+#endif
             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                eff_rows_cap - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
                                                           o.max_context - sl.p - 2)));
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
                 sl.lk_at = sl.p;
-                sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(pmtp_rows_per_slot - 1, sl.lk_tok.data()) : 0;
+                sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(eff_rows_cap - 1, sl.lk_tok.data()) : 0;
                 sl.lk_m = slot_sfx[(size_t) b].last_match();
             }
             const int k = plk ? std::min(sl.lk_n, room) : 0;
             if (k > 0) {
                 // against the draft layer's window: the one in hand, or - its chain still running - the one it usually has
                 const strata::spec::DraftPolicy::Pick pk =
-                    bpolicy.choose(dr == 1 ? 1 + nd : std::min(1 + pm_drafts, 1 + room), k, sl.lk_m);
+                    bpolicy.choose(dr == 1 ? 1 + nd : std::min(1 + eff_pm_d, 1 + room), k, sl.lk_m);
                 if (pk.lookup && pk.t >= 2) {
                     sl.w_lk = true;
                     sl.w_n = std::min(k, pk.t - 1);
@@ -25589,7 +25628,11 @@ int main(int argc, char** argv) {
                     nxt[blk.n - 1] = blk.nx;
                     toks = nxt;
                 }
-                const int n_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
+                int n_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
+#ifdef STRATA_AGX_EXT
+                if (sl.active && !sl.rd_on && agx_pmtp_adaptive) n_out = agx_group_pm_drafts(blk.b);
+                agx_pm_launched[(size_t) blk.b] = n_out;
+#endif
                 if (cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
                     !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
                                                             n_out, 0, err)) {
@@ -26050,6 +26093,9 @@ int main(int argc, char** argv) {
                     int skv_pipe_retries = 0;
                 retry_pipe_stage0:
                     pick = -1;
+#ifdef STRATA_AGX_EXT
+                    int agx_grace_pick = -1, agx_grace_slot = -1;
+#endif
                     for (int j = 0; j < (int) pg.size() && pick < 0; ++j) {
                         const int gi = (int) ((rr + j) % (int64_t) pg.size());
                         if (pg[(size_t) gi].inflight || !group_active(gi)) continue;
@@ -26068,6 +26114,48 @@ int main(int argc, char** argv) {
                             if (held) continue;
                         }
                         if (pmtp) {   // a slot's proposal chain still running and no lookup for it: another group goes first
+#ifdef STRATA_AGX_EXT
+                            int n_act = 0, n_lag = 0, lag_b = -1;
+                            bool lag_rd = false;
+                            for (int t = 0; t < GS; ++t) {
+                                const int b_g = gi * GS + t;
+                                if (!bs[(size_t) b_g].active) continue;
+                                ++n_act;
+                                const int dr = pmtp_plan(b_g);
+                                if (dr < 0) return false;
+                                if (dr == 0) {
+                                    ++n_lag;
+                                    lag_b = b_g;
+                                    lag_rd = bs[(size_t) b_g].rd_on;
+                                }
+                            }
+                            if (n_lag == 0) {
+                                agx_stall_armed[(size_t) gi] = 0;
+                            } else if (agx_pmtp_grace_fix && n_lag == 1 && !lag_rd && lag_b >= 0) {
+                                const double grace_ms = strata::agx::lane_c::generate_piped_grace_stall_threshold_ms(
+                                    n_act, agx_group_pm_drafts(lag_b), agx_pmtp_adaptive);
+                                if (grace_ms > 0.0) {
+                                    const Clock::time_point now_g = Clock::now();
+                                    if (!agx_stall_armed[(size_t) gi]) {
+                                        agx_stall_armed[(size_t) gi] = 1;
+                                        agx_stall_since[(size_t) gi] = now_g;
+                                    }
+                                    int n_inf = 0;
+                                    for (const PGroup& x : pg) if (x.inflight) ++n_inf;
+                                    const double stall_ms = std::chrono::duration<double, std::milli>(now_g - agx_stall_since[(size_t) gi]).count();
+                                    if (n_inf < 2 && stall_ms > grace_ms && agx_grace_pick < 0) {
+                                        agx_grace_pick = gi;
+                                        agx_grace_slot = lag_b;
+                                    }
+                                } else {
+                                    agx_stall_armed[(size_t) gi] = 0;
+                                }
+                                continue;
+                            } else {
+                                agx_stall_armed[(size_t) gi] = 0;
+                                continue;
+                            }
+#else
                             bool ready = true;
                             for (int t = 0; t < GS; ++t) {
                                 const int dr = pmtp_plan(gi * GS + t);
@@ -26075,9 +26163,18 @@ int main(int argc, char** argv) {
                                 if (dr == 0) { ready = false; break; }
                             }
                             if (!ready) continue;
+#endif
                         }
                         pick = gi;
                     }
+#ifdef STRATA_AGX_EXT
+                    if (pick < 0 && agx_grace_pick >= 0 && agx_grace_slot >= 0) {
+                        pick = agx_grace_pick;
+                        bs[(size_t) agx_grace_slot].w_n = 0;
+                        bs[(size_t) agx_grace_slot].w_lk = false;
+                        agx_stall_armed[(size_t) pick] = 0;
+                    }
+#endif
                     // STRATA_SLOT_READ_AHEAD: nothing to start and a group stands idle - a slot that reads its turn
                     // alone in its group, its last window still on its way through the stages, sends its next whole
                     // window through the idle group's rows (only a whole one: one more layout of rows a slot)
@@ -26589,7 +26686,7 @@ int main(int argc, char** argv) {
             bool bgen_rewritten = false, bgen_img = false;
             char* bgen_tail = nullptr;
 #ifdef STRATA_AGX_EXT
-            if (strata::agx::lane_c::generate_handle_nvme_ipc_line(line, conversations.size(), conversations.bytes(), (size_t) o.conversation_cache_mib * 1024 * 1024, conversations.evictions(), "none")) continue; // AGX-HOOK:nvme-ipc
+            if (strata::agx::lane_c::generate_handle_nvme_ipc_line(line, conversations.size(), conversations.bytes(), (size_t) o.conversation_cache_mib * 1024 * 1024, conversations.evictions(), "none", o.batch)) continue; // AGX-HOOK:nvme-ipc
 #endif
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
@@ -30750,10 +30847,16 @@ int main(int argc, char** argv) {
                     for (int r = 0; r < 3; ++r) s.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
                     s.staged_source = srcp == &src && src.stages_blobs();
                     s.other_source = srcp != &src && srcp != &arena_src;
+#ifdef STRATA_AGX_EXT
+                    s.resident_experts_only = o.resident_experts_only || strata::prefill::Prefill::resident_experts_only();
+#endif
                     if (const char* why = strata::program::concurrent_read_off(s)) {
                         std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
                         return false;
                     }
+#ifdef STRATA_AGX_EXT
+                    std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT=1 active (resident_experts_only=%d, high-priority decode streams)\n", s.resident_experts_only ? 1 : 0);
+#endif
                     return true;
                 }();
                 // STRATA_PIPED_CONCURRENT_MIN=N (opt-in, with STRATA_PIPED_CONCURRENT=1): only a read of at least N tokens

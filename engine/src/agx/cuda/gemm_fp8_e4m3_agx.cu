@@ -3468,13 +3468,27 @@ bool dequant_and_cache_w8i(GemmLaneAState& st, int ggml_type, const void* W_bloc
             return true;
         }
     }
-    if (stream_capturing(stream) || scratch == nullptr || N * K > scratch_elems) return false;
+    if (stream_capturing(stream) || scratch == nullptr || N * K > scratch_elems) {
+        static std::atomic<bool> logged_scr{false};
+        if (!stream_capturing(stream) && !logged_scr.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "strata-agx prefill w8i: skip cache (scratch=%p, need=%lld, cap=%lld)\n",
+                         (const void*) scratch, (long long) (N * K), (long long) scratch_elems);
+        }
+        return false;
+    }
     const int64_t n_sc = (k_grp > 0) ? (N * (K / k_grp)) : N;
     const int64_t w_bytes = N * K;
     const int64_t sc_bytes = n_sc * (int64_t) sizeof(float);
     size_t fb = 0, tot = 0;
     if (cudaMemGetInfo(&fb, &tot) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    if (!strata::prefill::live_physical_floor_ok(fb, w_bytes + sc_bytes, w_bytes + sc_bytes)) return false;
+    if (!strata::prefill::live_physical_floor_ok(fb, w_bytes + sc_bytes, w_bytes + sc_bytes)) {
+        static std::atomic<bool> logged_flr{false};
+        if (!logged_flr.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "strata-agx prefill w8i: skip cache (fb=%zu MiB, need=%lld MiB, floor=800 MiB)\n",
+                         fb >> 20, (long long) ((w_bytes + sc_bytes) >> 20));
+        }
+        return false;
+    }
 
     int8_t* w8i = nullptr;
     float* d_sw = nullptr;
@@ -3511,6 +3525,11 @@ bool dequant_and_cache_w8i(GemmLaneAState& st, int ggml_type, const void* W_bloc
     }
     st.w8i_entries.push_back({W_blocks, ggml_type, N, K, k_grp, w8i, d_sw, w_bytes + sc_bytes});
     st.w8i_used += w_bytes + sc_bytes;
+    static std::atomic<bool> logged_ok{false};
+    if (!logged_ok.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "strata-agx prefill w8i: active (first cached N=%lld K=%lld k_grp=%d type=%d fb_before=%zu MiB)\n",
+                     (long long) N, (long long) K, k_grp, ggml_type, fb >> 20);
+    }
     out_entry = &st.w8i_entries.back();
     return true;
 }

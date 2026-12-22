@@ -283,7 +283,8 @@ bool generate_handle_nvme_ipc_line(const std::string& line,
                                    size_t ram_bytes = 0,
                                    size_t ram_cap = 0,
                                    size_t evictions = 0,
-                                   const char* evicted_keys = "none");
+                                   const char* evicted_keys = "none",
+                                   int max_batch_slots = 8);
 bool generate_parse_agx_flag(const std::string& arg, int argc, char** argv, int& i, int& rc_out);
 bool generate_piped_mtp_wide_enabled() noexcept;
 bool generate_batch_mtp_distributed_requested(bool base_dist_mtp) noexcept;
@@ -302,6 +303,15 @@ int generate_batch_mtp_extra_rows(bool batch_mtp, bool draft_ready) noexcept;
 
 /// Piped grace stall threshold (ms) fixing c=1..4 adaptive depth=3 starvation (generate_badmit_agx.cpp — A-13a).
 double generate_piped_grace_stall_threshold_ms(int n_act, int pm_drafts, bool adaptive_active) noexcept;
+
+/// Concurrency-adaptive piped MTP draft count (977aa8f6c:piped_spec_cascade.hpp):
+///   c_active <= 4 -> 3, c_active 5..8 -> 2, c_active >= 9 -> 1,
+/// bounded by max_mtp_drafts and (group_cap / max(1, g_active)) - 1.
+int generate_piped_mtp_adaptive_drafts(int c_active,
+                                       int g_active,
+                                       int base_pm_drafts,
+                                       int max_mtp_drafts,
+                                       int group_cap) noexcept;
 
 /// Interactive scheduler slot selection: PICK_SLOT_GROUP_SPREAD + HRRN + INTERLEAVE_AGED (generate_badmit_agx.cpp — A-09).
 struct InteractiveSlotCandidate {

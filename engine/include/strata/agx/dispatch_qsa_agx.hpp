@@ -187,7 +187,8 @@ bool qsa_prompt_attn_try_batch(const float* q, const kernels::QsaAttnPools& pool
                                int64_t n_q, void* stream);
 bool qsa_prompt_attn_try_batch_gated(const float* q, const kernels::QsaAttnPools& pools, const int32_t* ids,
                                      const int32_t* steps, int64_t cap, const kernels::QsaShapes& s, const float* qf,
-                                     uint16_t* o16, int64_t ld16, int64_t n_q, void* stream, bool* out_bf16);
+                                     uint16_t* o16, int64_t ld16, int64_t n_q, void* stream, bool* out_bf16,
+                                     bool rot_out = false);
 
 bool qsa_decode_attn_try_step(const float* q, const kernels::QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* step, int64_t cap, const kernels::QsaShapes& s, float* scratch,
@@ -254,7 +255,7 @@ inline constexpr bool qsa_prompt_attn_try_batch(const float*, const kernels::Qsa
 }
 inline constexpr bool qsa_prompt_attn_try_batch_gated(const float*, const kernels::QsaAttnPools&, const int32_t*,
                                                       const int32_t*, int64_t, const kernels::QsaShapes&, const float*,
-                                                      uint16_t*, int64_t, int64_t, void*, bool*) {
+                                                      uint16_t*, int64_t, int64_t, void*, bool*, bool = false) {
     return false;
 }
 inline constexpr bool qsa_decode_attn_try_step(const float*, const kernels::QsaAttnPools&, const int32_t*,
