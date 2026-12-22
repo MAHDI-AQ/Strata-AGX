@@ -57,11 +57,21 @@ bool is_ruling4_rejected(const std::pair<std::string, std::string>& kv, int cc) 
     // (User-set env vars bypass nv_defaults completely; this only strips auto-injected defaults.)
     if (kv.first == "STRATA_PF_GEMM_W8A8" && kv.second == "1") return true;
     if (kv.first == "STRATA_DQ_FAST" && kv.second == "1") return true;
+    if (kv.first == "STRATA_PA_I8_TR" && kv.second == "1") return true;
+    if (kv.first == "STRATA_DEQUANT_SIDE" && kv.second == "1") return true;
+    if (kv.first == "STRATA_ATTN_DAILY" && kv.second == "1") return true;
+    if (kv.first == "STRATA_GR_UP75" && kv.second == "1") return true;
+    if (kv.first == "STRATA_HC_BF16TC" && kv.second == "1") return true;
+    if (kv.first == "STRATA_K256_CPASYNC" && kv.second == "1") return true;
     if (cc == 86) {
-        if (kv.first == "STRATA_PA_I8_TR" && kv.second == "1") return true;
         if (kv.first == "STRATA_Q8_V70" && kv.second == "1") return true;
         if (kv.first == "STRATA_MMVQ_IL_86Q" && kv.second == "1") return true;
         if (kv.first == "STRATA_UC_SWZ" && kv.second == "1") return true;
+        if (kv.first == "STRATA_ATTN_PF" && kv.second == "1") return true;
+    }
+    if (cc == 89) {
+        if (kv.first == "STRATA_AD102_QSA" && kv.second == "1") return true;
+        if (kv.first == "STRATA_AD102_OPT" && kv.second == "1") return true;
     }
     return false;
 }
