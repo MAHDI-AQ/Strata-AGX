@@ -32,7 +32,13 @@ const uint8_t* host_pool_origin(const strata::core::QsaState& st) noexcept {
 
 struct TbwGovernorHolder {
     std::mutex mu;
-    strata::agx::nvme::TbwWriteGovernor gov{strata::agx::nvme::TbwWriteGovernor::Config::from_env()};
+    strata::agx::nvme::TbwWriteGovernor gov{[] {
+        auto cfg = strata::agx::nvme::TbwWriteGovernor::Config::from_env();
+        const auto& f = flags();
+        if (f.tbw_soft_gb > 0) cfg.soft_bytes_per_day = static_cast<uint64_t>(f.tbw_soft_gb) * 1000ULL * 1000ULL * 1000ULL;
+        if (f.tbw_hard_gb > 0) cfg.hard_bytes_per_day = static_cast<uint64_t>(f.tbw_hard_gb) * 1000ULL * 1000ULL * 1000ULL;
+        return cfg;
+    }()};
 };
 
 TbwGovernorHolder& global_tbw_governor() {

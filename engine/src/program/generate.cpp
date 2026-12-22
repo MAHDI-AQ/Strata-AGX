@@ -4944,6 +4944,7 @@ int main(int argc, char** argv) {
         }
         }
     }
+    STRATA_AGX_HOOK({ const auto& ao = strata::agx::lane_c::agx_gen_opts(); if (!ao.lora_spec.empty() && !o.loop_adapter.empty()) { std::fprintf(stderr, "strata generate: --lora and --loop-adapter cannot be combined\n"); return 2; } if (ao.resident_experts_only) { o.resident_soft = false; o.resident_budget = 0; std::fprintf(stderr, "strata-agx: --resident-experts-only active (fail-closed resident mode)\n"); } }); // AGX-HOOK:gen-opts-post-parse
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
         // STRATA_RESIDENT_HEADROOM_GIB is set (that value wins).
@@ -7497,7 +7498,8 @@ int main(int argc, char** argv) {
             set_rtx30_dflt("STRATA_SLOT_COPY_BATCHSYNC", "1");
             set_rtx30_dflt("STRATA_SLOT_SLIM", "1");
         }
-        if (o.kv_resident <= 0 && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SHARED_KV", true)) {
+        bool agx_rtx30_skv_ok = o.kv_resident <= 0; STRATA_AGX_HOOK(if (strata::core::shared_kv_pool_enabled() && !o.kv_grow) agx_rtx30_skv_ok = true); // AGX-HOOK:rtx30-skv-gate
+        if (agx_rtx30_skv_ok && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SHARED_KV", true)) {
             set_rtx30_dflt("STRATA_SHARED_KV_POOL", "1");
             set_rtx30_dflt("STRATA_PREFIX_COW", "1");
         }
@@ -10299,7 +10301,8 @@ int main(int argc, char** argv) {
             }
         }
         const char* slim_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_SLIM");
-        const bool slot_slim = strata::program::slot_slim_enabled(slim_env) ||
+        bool agx_force_slim = false; STRATA_AGX_HOOK(agx_force_slim = strata::agx::lane_c::agx_gen_opts().share_batch_rope || strata::agx::lane_c::agx_gen_opts().no_solo_buffers); // AGX-HOOK:gen-slim-opts
+        const bool slot_slim = agx_force_slim || strata::program::slot_slim_enabled(slim_env) ||
                                ((slim_env == nullptr || slim_env[0] == '\0') && !batch_direct_slot && o.batch >= 2);
         // STRATA_KQP_PARALLEL=1 (CUDA single-GPU): enable zero-copy D2D slot transfers + checkpoint pooling by default
         // (respecting explicit user overrides) so C8..C64 slot admissions never round-trip through host RAM.
@@ -10383,6 +10386,7 @@ int main(int argc, char** argv) {
                 slot_cfg.scratch_owner = nullptr;
                 slot_cfg_ptr = &slot_cfg;
             }
+            STRATA_AGX_HOOK(if (slot_cfg_ptr == &slot_cfg && strata::agx::lane_c::agx_gen_opts().share_batch_rope && main_k.qsa_states) slot_cfg.share_rope_from = &main_k.qsa_states[main_k.qsa_primary()]); // AGX-HOOK:gen-share-rope
             const uint64_t full_bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, nullptr);
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_cfg_ptr);
             if (k == 0) bytes0 = bytes;
@@ -10673,9 +10677,13 @@ int main(int argc, char** argv) {
                    && !(strata::agx::lane_c::generate_piped_mtp_wide_enabled() && (o.batch / o.batch_groups) * (1 + pm_drafts) <= (int) strata::kernels::kVerifyMaxT)
 #endif
         ) {
+            int agx_pm_lim = (int) strata::kernels::kVerifyNarrowT;
+#ifdef STRATA_AGX_EXT
+            if (strata::agx::lane_c::generate_piped_mtp_wide_enabled() && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT) agx_pm_lim = (int) strata::kernels::kVerifyMaxT;
+#endif
             std::snprintf(buf, sizeof buf, "a group's window would hold %d rows (%d slots x %d), more than %d",
                           (o.batch / o.batch_groups) * (1 + pm_drafts), o.batch / o.batch_groups, 1 + pm_drafts,
-                          (int) strata::kernels::kVerifyMaxT);
+                          agx_pm_lim);
             why = buf;
         }
         if (why != nullptr) {
@@ -11121,6 +11129,7 @@ int main(int argc, char** argv) {
             if (!slot_mtp.empty()) {
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
+                STRATA_AGX_HOOK({ const int nst = 1 + (int) stages.size(); const bool dm = strata::agx::lane_c::generate_batch_mtp_distributed_requested(false); strata::agx::lane_c::MtpDistGroupConfig mc{}; mc.num_stages = nst; mc.batch_size = o.batch; mc.batch_groups = o.batch_groups; mc.home_stage = mtp_first ? 0 : (nst - 1); mc.peer_stage = mtp_first ? (nst - 1) : 0; mc.home_dev = (mc.home_stage == 0) ? 0 : stages[(size_t) mc.home_stage - 1]->dev; mc.peer_dev = (mc.peer_stage == 0) ? 0 : stages[(size_t) mc.peer_stage - 1]->dev; mc.draft_vocab_ok = true; mc.peer_has_qsa = (g.n_qsa_layers() > 0); mc.peer_free_est_bytes = (uint64_t) fb; const auto mp = strata::agx::lane_c::generate_plan_group_distributed_mtp(mc); if (dm || mp.active) std::fprintf(stderr, "strata-agx: batch MTP dist_req=%d group_dist_active=%d home=CUDA%d peer=CUDA%d%s%s\n", dm ? 1 : 0, mp.active ? 1 : 0, mp.home_dev, mp.peer_dev, mp.fallback_reason ? " fallback=" : "", mp.fallback_reason ? mp.fallback_reason : ""); }); // AGX-HOOK:gen-mtp-dist-plan
                 std::fprintf(stderr, "strata generate: --batch-mtp%s: %d slot drafters on CUDA%d (%.1f MiB of private %s each, sharing solo weights; %.1f MiB total); %.2f GiB free there\n",
                              kqp_slim_mtp ? " (STRATA_KQP_SPEC_BATCH sliding-ring)" : "",
                              (int) slot_mtp.size(), mtp.device(), (double) slot_mtp.front()->vram_bytes() / 1048576.0,
@@ -18976,6 +18985,7 @@ int main(int argc, char** argv) {
                 bool fits = admit();
                 if (!fits && pools_budget.idle_bytes() > 0) { pools_budget.shrink((size_t) -1); fits = admit(); }
                 fits = fits || (strata::core::release_free_heap() && admit());
+                STRATA_AGX_HOOK(if (!fits && !disk_only && strata::agx::lane_c::flags().conv_floor_evict) { (void) strata::agx::lane_c::generate_conv_floor_evict(conversations, additional, floor); fits = admit(); }); // AGX-HOOK:gen-conv-floor-evict
                 // #5697: oldest first until it fits, and no further than the memory that comes back: an eviction whose
                 // bytes the reading does not show (the C library kept them) stops the loop, and the rest stay parked.
                 // An evicted image's segments go back to the segment pool as idle (resident) memory: given back to the
@@ -19071,6 +19081,7 @@ int main(int argc, char** argv) {
                     }
                     checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
                 }
+                STRATA_AGX_HOOK({ const int keep_ck = strata::agx::lane_c::agx_gen_opts().park_keep_checkpoints; if (n_st == 0 && src.with_reuse && keep_ck >= 0 && (int) checks.size() > keep_ck) { size_t rm = checks.size() - (size_t) keep_ck; size_t w = 0; for (size_t i = 0; i < checks.size(); ++i) { if (rm > 0 && !checks[i].pinned && i + 1 < checks.size()) { --rm; continue; } if (w != i) checks[w] = std::move(checks[i]); ++w; } checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end()); } }); // AGX-HOOK:gen-park-keep-ckpts
                 const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
                         std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
                         moved.empty() ? nullptr : &moved);
@@ -19162,6 +19173,7 @@ int main(int argc, char** argv) {
         auto park_current_body = [&](size_t held) -> bool {
             if (batch_direct_slot) return true;   // slot sessions are parked via park_slot(direct_slot) before overwrite
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
+            STRATA_AGX_HOOK({ static std::vector<int32_t> s_agx_last_parked; static size_t s_agx_last_ck = 0; if (strata::agx::lane_c::agx_gen_opts().skip_redundant_park && s_agx_last_ck == checks.size() && s_agx_last_parked == live && live_imgs.empty()) return true; s_agx_last_parked = live; s_agx_last_ck = checks.size(); }); // AGX-HOOK:gen-skip-redundant-park
             const size_t n_st = stages.size();
 #ifdef STRATA_WITH_LOOP
             ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
@@ -21755,6 +21767,7 @@ int main(int argc, char** argv) {
             if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
                 std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
         }
+        STRATA_AGX_HOOK({ std::vector<int> agx_devs = {0}; for (const auto& st : stages) agx_devs.push_back(st->dev); strata::agx::lane_c::generate_post_load_init(agx_devs, {}); }); // AGX-HOOK:gen-post-load
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -26554,7 +26567,7 @@ int main(int argc, char** argv) {
             bool bgen_rewritten = false, bgen_img = false;
             char* bgen_tail = nullptr;
 #ifdef STRATA_AGX_EXT
-            if (strata::agx::lane_c::generate_handle_nvme_ipc_line(line)) continue; // AGX-HOOK:nvme-ipc
+            if (strata::agx::lane_c::generate_handle_nvme_ipc_line(line, conversations.size(), conversations.bytes(), (size_t) o.conversation_cache_mib * 1024 * 1024, conversations.evictions(), "none")) continue; // AGX-HOOK:nvme-ipc
 #endif
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
@@ -26963,6 +26976,8 @@ int main(int argc, char** argv) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
+            STRATA_AGX_HOOK(if (strata::agx::lane_c::agx_gen_opts().no_solo_buffers && o.batch > 0 && admit_slot < 0) { std::printf("ERR --no-solo-buffers is active: solo GEN is disabled (use BGEN)\n"); std::fflush(stdout); continue; }); // AGX-HOOK:gen-no-solo-guard
+            STRATA_AGX_HOOK(strata::agx::lane_c::generate_reset_req_meta()); // AGX-HOOK:gen-req-meta-reset
             strata::core::SharedKvMainUse request_main(main_ss_in_use);
             char* endp = bgen_rewritten ? bgen_tail : nullptr;
             const long long max_new = bgen_rewritten ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
@@ -27100,6 +27115,9 @@ int main(int argc, char** argv) {
                             if (*qe != ',' && *qe != '\0') { req_img_keys.clear(); break; }
                         }
                     }
+#ifdef STRATA_AGX_EXT
+                    else (void) strata::agx::lane_c::generate_parse_agx_req_kv(key, tok.substr(eq + 1), strata::agx::lane_c::generate_cur_req_meta_mut()); // AGX-HOOK:gen-req-meta-kv
+#endif
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
@@ -27172,6 +27190,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            STRATA_AGX_HOOK({ std::vector<int32_t> agx_i32(ids.begin(), ids.end()); strata::agx::lane_c::generate_note_prompt_tokens_for_delta(admit_slot, agx_i32, strata::agx::lane_c::generate_cur_req_meta()); }); // AGX-HOOK:gen-note-delta-ids
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {

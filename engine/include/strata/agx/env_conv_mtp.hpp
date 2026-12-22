@@ -97,19 +97,24 @@ inline ConvMtpFlags load_conv_mtp_flags() noexcept {
     f.nvme_stream_hydrate = parse_env_bool("STRATA_NVME_STREAM_HYDRATE");
     f.nvme_flush_all = parse_env_bool("STRATA_NVME_FLUSH_ALL");
     f.tbw_soft_gb = parse_env_i64("STRATA_TBW_SOFT_GB", 0);
+    if (f.tbw_soft_gb <= 0) f.tbw_soft_gb = parse_env_i64("STRATA_TBW_SOFT_GB_DAY", 0);
     f.tbw_hard_gb = parse_env_i64("STRATA_TBW_HARD_GB", 0);
+    if (f.tbw_hard_gb <= 0) f.tbw_hard_gb = parse_env_i64("STRATA_TBW_HARD_GB_DAY", 0);
     f.conv_no_mlock = parse_env_bool("STRATA_CONV_NO_MLOCK");
     f.conv_nohugepage = parse_env_bool("STRATA_CONV_NOHUGEPAGE");
     f.thp_disable = parse_env_bool("STRATA_THP_DISABLE");
     f.drop_gguf_pagecache = parse_env_bool("STRATA_DROP_GGUF_PAGECACHE");
     f.segpool_v2 = parse_env_bool("STRATA_SEGPOOL_V2");
 
-    f.merkle_cursor = parse_env_bool("STRATA_MERKLE_CURSOR");
-    f.conv_base_dedup = parse_env_bool("STRATA_CONV_BASE_DEDUP");
+    f.merkle_cursor = parse_env_bool("STRATA_MERKLE_CURSOR") || parse_env_bool("STRATA_MERKLE_CACHE");
+    f.conv_base_dedup = parse_env_bool("STRATA_CONV_BASE_DEDUP") || parse_env_bool("STRATA_CONV_RAM_BASE_DEDUP");
     f.base_clone_direct = parse_env_bool("STRATA_BASE_CLONE_DIRECT");
     f.base_clone_singleflight = parse_env_bool("STRATA_BASE_CLONE_SINGLEFLIGHT");
 
-    f.group_distributed_mtp = parse_env_bool("STRATA_GROUP_DISTRIBUTED_MTP");
+    f.group_distributed_mtp = parse_env_bool("STRATA_GROUP_DISTRIBUTED_MTP") ||
+                              parse_env_bool("STRATA_GROUP_SPREAD_MTP") ||
+                              parse_env_bool("STRATA_DISTRIBUTED_MTP") ||
+                              parse_env_bool("STRATA_PIPED_MTP_WIDE");
     f.mtp_q4_shared = parse_env_bool("STRATA_MTP_Q4_SHARED");
     f.mtp_attn_chunk256 = parse_env_bool("STRATA_MTP_ATTN_CHUNK256");
     f.mtp_chain_wide = parse_env_bool("STRATA_MTP_CHAIN_WIDE");
@@ -120,10 +125,12 @@ inline ConvMtpFlags load_conv_mtp_flags() noexcept {
     f.ipc_delta = parse_env_bool("STRATA_IPC_DELTA");
     f.fast_prompt_prep = parse_env_bool("STRATA_FAST_PROMPT_PREP");
     f.pick_slot_group_spread = parse_env_bool("STRATA_PICK_SLOT_GROUP_SPREAD");
-    f.sched_hrrn = parse_env_bool("STRATA_SCHED_HRRN");
-    f.interleave_aged = parse_env_bool("STRATA_INTERLEAVE_AGED");
+    f.sched_hrrn = parse_env_bool("STRATA_SCHED_HRRN") || parse_env_bool("STRATA_QWEN4_SCHED_HRRN_LREM");
+    f.interleave_aged = parse_env_bool("STRATA_INTERLEAVE_AGED") || parse_env_bool("STRATA_ADMIT_INTERLEAVE_AGED");
     f.batch_admit = parse_env_bool("STRATA_BATCH_ADMIT");
     f.badmit_max_delta = parse_env_i64("STRATA_BADMIT_MAX_DELTA", 0);
+    if (f.badmit_max_delta <= 0) f.badmit_max_delta = parse_env_i64("STRATA_BADMIT_HEAVY_MAX_DELTA", 0);
+    if (f.badmit_max_delta <= 0) f.badmit_max_delta = parse_env_i64("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", 0);
     f.piped_grace_fix = parse_env_bool("STRATA_PIPED_GRACE_FIX");
     f.piped_mtp_adaptive_depth = parse_env_bool("STRATA_PIPED_MTP_ADAPTIVE_DEPTH");
     f.piped_suffix = parse_env_bool("STRATA_PIPED_SUFFIX");
