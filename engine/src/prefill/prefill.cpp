@@ -7722,7 +7722,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 dm16_used = fp8_mxf_tc::dm_f16_used();
                             } else if (fused_nat) {
                                 fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
-                                STRATA_AGX_HOOK(strata::agx::prefill::set_moe_f16a_context(m.mixed_h, m.H_bytes, T, m.cs)); // AGX-HOOK:lane-a-moe-ctx
+#ifdef STRATA_AGX_EXT
+                                strata::agx::prefill::MoeF16aContextGuard agx_moe_f16a_guard(m.mixed_h, m.H_bytes, T, m.cs); // AGX-HOOK:lane-a-moe-ctx
+#endif
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 if (wb) {

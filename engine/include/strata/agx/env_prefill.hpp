@@ -18,7 +18,7 @@ namespace strata::agx::prefill {
 struct PrefillFlags {
     // ---- MoE Prefill FP8 E4M3_ASYNC + DM16 (sm_89+ strictly gated, C-02) ----
     bool e4m3_async_dm16 = false;          // STRATA_E4M3_ASYNC_DM16 (umbrella)
-    bool moe_async_pipe = false;           // STRATA_QWEN4_PF_MOE_ASYNC_PIPE
+    bool moe_async_pipe = false;           // STRATA_QWEN4_PF_MOE_ASYNC_PIPE | STRATA_QWEN4_PF_F16A_FAST=2 (sm_89+ T>=256)
     bool pf_dm16 = false;                  // STRATA_PF_DM16
     bool moe_kscalar_fp8 = false;          // STRATA_QWEN4_PF_MOE_KSCALAR_FP8
     bool moe_iq1m_fused = false;           // STRATA_QWEN4_PF_MOE_IQ1M_FUSED
@@ -106,7 +106,8 @@ inline PrefillFlags read_prefill_flags() noexcept {
     PrefillFlags f;
     // MoE FP8 / DM16
     f.e4m3_async_dm16 = env_on("STRATA_E4M3_ASYNC_DM16");
-    f.moe_async_pipe = f.e4m3_async_dm16 || env_on("STRATA_QWEN4_PF_MOE_ASYNC_PIPE");
+    f.moe_async_pipe = f.e4m3_async_dm16 || env_on("STRATA_QWEN4_PF_MOE_ASYNC_PIPE") ||
+                       (env_int("STRATA_QWEN4_PF_F16A_FAST", 0) == 2);
     f.pf_dm16 = f.e4m3_async_dm16 || env_on("STRATA_PF_DM16");
     f.moe_kscalar_fp8 = env_on("STRATA_QWEN4_PF_MOE_KSCALAR_FP8");
     f.moe_iq1m_fused = env_on("STRATA_QWEN4_PF_MOE_IQ1M_FUSED");

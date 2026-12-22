@@ -36,6 +36,16 @@ void set_moe_f16a_context(const void* x16, size_t h_bytes, int64_t n_tok, void* 
 /// Clears per-thread FP16 activation context after a layer's MoE launches finish.
 void clear_moe_f16a_context() noexcept;
 
+/// RAII scope guard pairing `set_moe_f16a_context` and `clear_moe_f16a_context`.
+struct MoeF16aContextGuard {
+    MoeF16aContextGuard(const void* x16, size_t h_bytes, int64_t n_tok, void* stream) noexcept {
+        set_moe_f16a_context(x16, h_bytes, n_tok, stream);
+    }
+    ~MoeF16aContextGuard() noexcept { clear_moe_f16a_context(); }
+    MoeF16aContextGuard(const MoeF16aContextGuard&) = delete;
+    MoeF16aContextGuard& operator=(const MoeF16aContextGuard&) = delete;
+};
+
 /// Returns true if an active Lane A MoE sidecar covers `(gu_type, d_type)` on the current device.
 bool moe_native_supported(int gu_type, int d_type) noexcept;
 
@@ -219,6 +229,9 @@ bool try_async_pp4_send(const void* prefill_key, const void* next_key,
 
 inline void set_moe_f16a_context(const void*, size_t, int64_t, void*) noexcept {}
 inline void clear_moe_f16a_context() noexcept {}
+struct MoeF16aContextGuard {
+    MoeF16aContextGuard(const void*, size_t, int64_t, void*) noexcept {}
+};
 inline bool moe_native_supported(int, int) noexcept { return false; }
 inline bool moe_native_wide() noexcept { return false; }
 inline bool moe_kscalar_prefill_t_ok(int, int, int64_t) noexcept { return true; }
