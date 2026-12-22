@@ -445,7 +445,7 @@ private:
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.
     int64_t lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap = 0);
-    int64_t lm_prepare_chain(int64_t n, std::string& why, bool has_img);
+    int64_t lm_prepare_chain(int64_t n, std::string& why, bool has_img, int64_t max_super = 0);
     void lm_release_chain();
     bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     struct LmSub { int seg = 0; int64_t c0 = 0, T = 0, t0 = 0; };   ///< a sub-chunk: prompt, first token, tokens, row in the super-chunk

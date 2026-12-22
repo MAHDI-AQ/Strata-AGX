@@ -23,7 +23,7 @@ HUNK_BUDGETS: dict[str, int] = {
     "engine/src/program/generate.cpp": 55,  # +14: u37 B0; +2: piped spec + disjoint_draft_scratch; +1: DYNAMIC_PREFILL; +4: SHORT_READ_MAX + SKIP_SHORT_PARK_MAX + PARALLEL_STAGE_PARK; +1: u37-wire-graph-coalesce pmtp_settle wait_commit; +1: u37-r28 guarded lookup recovery
     "engine/src/core/verify.cpp": 112,  # +34: graph-key collapse; +13: u37-wire-dec-fuses; +23: u37-wire-graph-coalesce; +19: u37-port-topk64-lmhead (zero_dram_topk_rec_ batch split-head capture/key/stage/sample/materialize)
     "engine/src/kernels/cuda/qsa_select.cu": 10,  # +5: 1-line STRATA_AGX_TRY_RETURN hooks for B2 co-paged idx_pooled_fp8 readers
-    "engine/src/prefill/prefill.cpp": 24,  # +1: moe-hbytes; +2: moe-ctx-fz/sb; +2: moe-tok/tok-fz; +2: PF_FUSE_GATE_ATTN rot_out; +1: lane-a-pp4-mc; +5: STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH; +1: lane-a-moe-ctx-lm
+    "engine/src/prefill/prefill.cpp": 33,  # +1: moe-hbytes; +2: moe-ctx-fz/sb; +2: moe-tok/tok-fz; +2: PF_FUSE_GATE_ATTN rot_out; +1: lane-a-pp4-mc; +5: STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH; +1: lane-a-moe-ctx-lm; +9: u37-r29-batch-dense (stage-r-vram, max_super tail balancer, lm_run batch_dense)
     "terminal/serve/server.py": 8,
 }
 

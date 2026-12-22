@@ -80,6 +80,10 @@ struct PrefillFlags {
     bool handoff_q8 = false;                // STRATA_QWEN4_HANDOFF_Q8
     bool handoff_bf16 = false;              // STRATA_HANDOFF_BF16
     bool dynamic_prefill = false;           // STRATA_DYNAMIC_PREFILL
+
+    // ---- Layer-major batched dense projections & stage-R VRAM (BADMIT R29) ----
+    bool lm_batch_dense_projs = false;      // STRATA_LM_BATCH_DENSE_PROJS
+    bool lm_stage_r_vram = false;           // STRATA_LM_STAGE_R_VRAM
 };
 
 namespace detail {
@@ -184,6 +188,8 @@ inline PrefillFlags read_prefill_flags() noexcept {
     f.handoff_q8 = env_on("STRATA_QWEN4_HANDOFF_Q8");
     f.handoff_bf16 = env_on("STRATA_HANDOFF_BF16");
     f.dynamic_prefill = env_on("STRATA_DYNAMIC_PREFILL");
+    f.lm_batch_dense_projs = env_on("STRATA_LM_BATCH_DENSE_PROJS");
+    f.lm_stage_r_vram = env_on("STRATA_LM_STAGE_R_VRAM");
     return f;
 }
 
