@@ -11192,11 +11192,6 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
     if (f.had_gu || f.had_d || f.tail_off) return false;
     const bool fp8_ok = fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
     if (!mp.layer[(size_t) l] && !((!mmq::built() || fp8_ok) && mp.any && mp.fo[(size_t) l])) return false;
-#if defined(STRATA_AGX_EXT)
-    // lm_run does not bind the FP16 activation context for AGX-only E4M3 MoE pairs (e.g. IQ1_M/IQ2_XXS),
-    // so decline them here (routing cleanly to MMQ) instead of aborting in experts_native on std::exit(1).
-    if (!strata::agx::prefill::moe_kscalar_prefill_t_ok(f.gu_type, f.d_type, 0)) return false;  // AGX-HOOK:lane-a-lm-agx-only
-#endif
     return fused::native_supported(f.gu_type, f.d_type) || fp8_ok;
 #endif
 }
@@ -12995,6 +12990,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fused::want_dm_f16(false);
                 fp8_mxf_tc::want_dm_f16(false);
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
+#ifdef STRATA_AGX_EXT
+                int32_t agx_max_gp_nr = 0;
+                if (!lm_fp4 && !lm_fp8) {
+                    for (const Grp& g_i : grps)
+                        if (g_i.nr > agx_max_gp_nr) agx_max_gp_nr = g_i.nr;
+                }
+                const bool agx_lm_f16a_ok = !lm_fp4 && !lm_fp8 && lb.mixed_h != nullptr && lb.xa != nullptr &&
+                                            lb.xa != (const void*) lb.mixed_h && m.H != nullptr &&
+                                            fused::act_bytes(Sn, N) >= (size_t) Sn * (size_t) N &&
+                                            m.H_bytes >= (size_t) agx_max_gp_nr * (size_t) kFF * 2u &&
+                                            (((reinterpret_cast<uintptr_t>(lb.mixed_h) | reinterpret_cast<uintptr_t>(lb.xa) |
+                                               reinterpret_cast<uintptr_t>(m.H)) & 15u) == 0u);
+                strata::agx::prefill::MoeF16aContextGuard agx_moe_f16a_guard(
+                    agx_lm_f16a_ok ? lb.mixed_h : nullptr, agx_lm_f16a_ok ? m.H_bytes : 0,
+                    agx_lm_f16a_ok ? Sn : 0, cs);  // AGX-HOOK:lane-a-moe-ctx-lm
+#endif
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else if (lm_fp8) fp8_mxf_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
