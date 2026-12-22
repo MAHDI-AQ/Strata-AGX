@@ -19,6 +19,9 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_qsa_indexer.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/qsa_idx_fp8_reg.hpp"
+#endif
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -267,7 +270,44 @@ __device__ __forceinline__ void e12_apply_group_overrides(const GroupT& g, const
 // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
-template <bool TAB, int E12_MODE = 0, bool PAGED = false>
+#ifdef STRATA_AGX_EXT
+__device__ __forceinline__ uint8_t f32_to_e4m3_satfinite(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t h;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h) : "f"(v), "f"(0.0f));
+    return static_cast<uint8_t>(h & 0xffu);
+#else
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t sign = (bits >> 24) & 0x80u;
+    const uint32_t abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) return static_cast<uint8_t>(sign | 0x7fu);
+    if (abs_bits >= 0x43e00000u) return static_cast<uint8_t>(sign | 0x7eu);
+    if (abs_bits < 0x3c800000u) {
+        const uint32_t q = static_cast<uint32_t>(rintf(fabsf(v) * 512.0f));
+        return static_cast<uint8_t>(sign | (q > 8u ? 8u : q));
+    }
+    const uint32_t rounded = abs_bits + 0x7ffffu + ((abs_bits >> 20) & 1u);
+    const uint32_t e4 = (rounded >> 23) - 120u;
+    const uint32_t m3 = (rounded >> 20) & 0x7u;
+    uint32_t code = (e4 << 3) | m3;
+    if (code > 0x7eu) code = 0x7eu;
+    return static_cast<uint8_t>(sign | code);
+#endif
+}
+
+template <bool FP8>
+__device__ __forceinline__ void store_pooled_idx(float* p, std::size_t idx, float v) {
+    if constexpr (FP8) reinterpret_cast<uint8_t*>(p)[idx] = f32_to_e4m3_satfinite(v);
+    else p[idx] = v;
+}
+#else
+template <bool FP8>
+__device__ __forceinline__ void store_pooled_idx(float* p, std::size_t idx, float v) {
+    p[idx] = v;
+}
+#endif
+
+template <bool TAB, int E12_MODE = 0, bool PAGED = false, bool FP8 = false>
 __device__ __forceinline__ void append_body(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                         int pos_stride, int n_steps,
                         int pos_base, const float* __restrict__ gamma, float epsilon,
@@ -339,7 +379,7 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                     y_out = y;
                     if constexpr (PAGED) {
                         const int phys_b = page_table != nullptr ? page_table[b] : b;
-                        if (phys_b >= 0) pooled[std::size_t(phys_b) * D + d] = y;
+                        if (phys_b >= 0) store_pooled_idx<FP8>(pooled, std::size_t(phys_b) * D + d, y);
                         if (pos == 0) dead[d] = y;
                     } else {
                         pooled[std::size_t(b) * D + d] = y;
@@ -518,18 +558,18 @@ __global__ void e12_zero_pooled_kernel(float* __restrict__ pooled, int8_t* __res
     }
 }
 
-template <bool TAB>
+template <bool TAB, bool FP8 = false>
 __global__ void append_paged(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                              int pos_stride, int n_steps, int pos_base, const float* __restrict__ gamma, float epsilon,
                              float* __restrict__ tail, float* __restrict__ dead, float* __restrict__ pooled,
                              int32_t* __restrict__ block_pos, const int32_t* __restrict__ page_table, int max_cells,
                              float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
                              float mscale, const int32_t* __restrict__ mtab, RopeTab rt) {
-    append_body<TAB, 0, true>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled,
-                              block_pos, max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
-                              mtab, rt, nullptr, nullptr, page_table);
+    append_body<TAB, 0, true, FP8>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled,
+                                   block_pos, max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                   mtab, rt, nullptr, nullptr, page_table);
 }
-template <bool TAB>
+template <bool TAB, bool FP8 = false>
 __global__ void append_groups_paged(const float* raw, const int32_t* pos, int pos_stride, const float* gamma,
                                     float epsilon, QsaIndexerAppendGroups groups, float theta_scale, float freq_scale,
                                     float corr_low, float corr_high, float ext_factor, float mscale,
@@ -539,18 +579,18 @@ __global__ void append_groups_paged(const float* raw, const int32_t* pos, int po
     int gstride = pos_stride;
     e12_apply_group_overrides(g, gpos, gstride);
     if (g.buffers.page_table != nullptr) {
-        append_body<TAB, 0, true>(raw + (size_t) g.first * D, gpos, gstride, g.ntok,
-                                  0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled,
-                                  g.buffers.block_pos, (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high,
-                                  ext_factor, mscale, mtab, rt, nullptr, nullptr, g.buffers.page_table);
+        append_body<TAB, 0, true, FP8>(raw + (size_t) g.first * D, gpos, gstride, g.ntok,
+                                       0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled,
+                                       g.buffers.block_pos, (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high,
+                                       ext_factor, mscale, mtab, rt, nullptr, nullptr, g.buffers.page_table);
     } else {
-        append_body<TAB, 0, false>(raw + (size_t) g.first * D, gpos, gstride, g.ntok,
-                                   0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled,
-                                   g.buffers.block_pos, (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high,
-                                   ext_factor, mscale, mtab, rt, nullptr, nullptr, nullptr);
+        append_body<TAB, 0, false, false>(raw + (size_t) g.first * D, gpos, gstride, g.ntok,
+                                          0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled,
+                                          g.buffers.block_pos, (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high,
+                                          ext_factor, mscale, mtab, rt, nullptr, nullptr, nullptr);
     }
 }
-template <bool TAB>
+template <bool TAB, bool FP8 = false>
 __global__ void append_layers_paged(const float* __restrict__ raw0, long long raw_stride,
                                     const int32_t* __restrict__ pos_dev, int pos_stride, int n_steps, int pos_base,
                                     float epsilon, QsaIndexerLayers L, int max_cells, float theta_scale,
@@ -563,15 +603,15 @@ __global__ void append_layers_paged(const float* __restrict__ raw0, long long ra
         __syncthreads();
     }
     if (L.page_table[i] != nullptr) {
-        append_body<TAB, 0, true>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i],
-                                  epsilon, tail, L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale,
-                                  freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt,
-                                  nullptr, nullptr, L.page_table[i]);
+        append_body<TAB, 0, true, FP8>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i],
+                                       epsilon, tail, L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale,
+                                       freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt,
+                                       nullptr, nullptr, L.page_table[i]);
     } else {
-        append_body<TAB, 0, false>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i],
-                                   epsilon, tail, L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale,
-                                   freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt,
-                                   nullptr, nullptr, nullptr);
+        append_body<TAB, 0, false, false>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i],
+                                          epsilon, tail, L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale,
+                                          freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt,
+                                          nullptr, nullptr, nullptr);
     }
 }
 #endif  // !__HIPCC__
@@ -612,7 +652,7 @@ __device__ __forceinline__ float norm_scale(float mean, float* partials, int d) 
     return square_sum;
 }
 // cell 0 of a sequence: the spare (every gather index names cell 0), written to pooled[0] and dead
-template <bool TAB, int E12_MODE = 0, bool PAGED = false>
+template <bool TAB, int E12_MODE = 0, bool PAGED = false, bool FP8 = false>
 __global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
                              float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
@@ -644,7 +684,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
                                   mtab, true, rt);
         if constexpr (PAGED) {
             const int phys0 = page_table != nullptr ? page_table[0] : 0;
-            if (phys0 >= 0) pooled[std::size_t(phys0) * D + d] = y_out;
+            if (phys0 >= 0) store_pooled_idx<FP8>(pooled, std::size_t(phys0) * D + d, y_out);
         } else {
             pooled[d] = y_out;
         }
@@ -659,7 +699,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
     (void) y_out; (void) pooled_q8; (void) pooled_q8_meta;
 #endif
 }
-template <bool TAB, int E12_MODE = 0, bool PAGED = false>
+template <bool TAB, int E12_MODE = 0, bool PAGED = false, bool FP8 = false>
 __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
@@ -699,7 +739,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
                                   ext_factor, mscale, mtab, false, rt);
         if constexpr (PAGED) {
             const int phys_b = page_table != nullptr ? page_table[b] : (int) b;
-            if (phys_b >= 0) pooled[std::size_t(phys_b) * D + d] = y_out;
+            if (phys_b >= 0) store_pooled_idx<FP8>(pooled, std::size_t(phys_b) * D + d, y_out);
             if (b == last_block && d == 0) *block_pos = rope_pos;
         } else {
             pooled[std::size_t(b) * D + d] = y_out;
@@ -844,8 +884,14 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
         throw std::invalid_argument("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
     const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
     const std::size_t pooled_rows = (b.page_table != nullptr && b.pooled_pages > 0) ? (std::size_t) b.pooled_pages : std::size_t(max_cells / R + 1);
+#ifdef STRATA_AGX_EXT
+    const bool pooled_fp8 = b.page_table != nullptr && strata::agx::qsa_idx_fp8_is_pooled(b.pooled);
+#else
+    const bool pooled_fp8 = false;
+#endif
+    const std::size_t pooled_eb = pooled_fp8 ? 1u : 4u;
     const Span spans[] = {{raw,std::size_t(n_steps)*D*4},{relative_pos_device,pos_span},{gamma,D*4},{b.tail,(R-1)*D*4},
-        {b.dead,D*4},{b.pooled,pooled_rows*D*4},{b.block_pos,4}};
+        {b.dead,D*4},{b.pooled,pooled_rows*D*pooled_eb},{b.block_pos,4}};
     for (const auto& span : spans) validate(span);
     if (b.page_table != nullptr) validate({b.page_table, std::size_t((max_cells + R - 1) / R) * 4});
     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
@@ -857,7 +903,16 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     E12PooledShadow sh{};
     const int e12_mode = e12_decode::e12_decode_mode();
     if (b.page_table != nullptr) {
-        if (rt.cos != nullptr)
+        if (pooled_fp8) {
+            if (rt.cos != nullptr)
+                append_paged<true, true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
+                    b.tail,b.dead,b.pooled,b.block_pos,b.page_table,int(max_cells),theta_scale,k.freq_scale,
+                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            else
+                append_paged<false, true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
+                    b.tail,b.dead,b.pooled,b.block_pos,b.page_table,int(max_cells),theta_scale,k.freq_scale,
+                    k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+        } else if (rt.cos != nullptr)
             append_paged<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,b.pooled,b.block_pos,b.page_table,int(max_cells),theta_scale,k.freq_scale,
                 k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
@@ -908,6 +963,8 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
         !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer (groups): bad geometry, group count or parameters");
     bool any_paged = false;
+    bool any_fp8 = false;
+    bool any_fp32_paged = false;
     for (int i = 0; i < groups.ng; ++i) {
         const auto& g = groups.group[i];
         if (g.first < 0 || g.ntok < 1 || g.max_cells < 1 || g.max_cells > INT32_MAX)
@@ -918,14 +975,21 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
             throw std::invalid_argument("native QSA indexer (groups): missing positions");
         const std::size_t prows = (g.buffers.page_table != nullptr && g.buffers.pooled_pages > 0)
             ? (std::size_t) g.buffers.pooled_pages : size_t(g.max_cells / R + 1);
+#ifdef STRATA_AGX_EXT
+        const bool g_fp8 = g.buffers.page_table != nullptr && strata::agx::qsa_idx_fp8_is_pooled(g.buffers.pooled);
+#else
+        const bool g_fp8 = false;
+#endif
         const Span spans[] = {{raw + (size_t) g.first * D, (size_t) g.ntok * D * 4},
             {gpos, (size_t(g.ntok - 1) * gstride + 1) * 4},
             {gamma, D * 4}, {g.buffers.tail, (R - 1) * D * 4}, {g.buffers.dead, D * 4},
-            {g.buffers.pooled, prows * D * 4}, {g.buffers.block_pos, 4}};
+            {g.buffers.pooled, prows * D * (g_fp8 ? 1u : 4u)}, {g.buffers.block_pos, 4}};
         for (const auto& span : spans) validate(span);
         if (g.buffers.page_table != nullptr) {
             validate({g.buffers.page_table, size_t((g.max_cells + R - 1) / R) * 4});
             any_paged = true;
+            if (g_fp8) any_fp8 = true;
+            else any_fp32_paged = true;
         }
         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
@@ -936,6 +1000,8 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
                 if (overlaps(ts, spans[a])) throw std::invalid_argument("native QSA indexer tail_src overlaps buffers");
         }
     }
+    if (any_fp8 && any_fp32_paged)
+        throw std::invalid_argument("native QSA indexer (groups): mixed FP8 and FP32 paged idx_pooled in one launch");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
@@ -955,7 +1021,14 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
     }
     const int e12_mode = e12_decode::e12_decode_mode();
     if (any_paged) {
-        if (rt.cos != nullptr)
+        if (any_fp8) {
+            if (rt.cos != nullptr)
+                append_groups_paged<true, true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
+                    k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+            else
+                append_groups_paged<false, true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
+                    k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+        } else if (rt.cos != nullptr)
             append_groups_paged<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
                 k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
         else
@@ -1023,21 +1096,32 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
         rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer (layers): bad geometry, layer count or parameters");
     bool any_paged = false;
+    bool any_fp8 = false;
+    bool any_fp32_paged = false;
     for (int i = 0; i < n_layers; ++i) {   // the per-layer append's span checks, layer by layer
         const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
         const std::size_t prows = (layers.page_table[i] != nullptr && layers.pooled_pages[i] > 0)
             ? (std::size_t) layers.pooled_pages[i] : std::size_t(max_cells / R + 1);
+#ifdef STRATA_AGX_EXT
+        const bool l_fp8 = layers.page_table[i] != nullptr && strata::agx::qsa_idx_fp8_is_pooled(layers.pooled[i]);
+#else
+        const bool l_fp8 = false;
+#endif
         const Span spans[] = {{raw0 + (std::size_t) i * (std::size_t) raw_stride, std::size_t(n_steps)*D*4},
             {relative_pos_device,pos_span},{layers.gamma[i],D*4},{layers.tail[i],(R-1)*D*4},{layers.dead[i],D*4},
-            {layers.pooled[i],prows*D*4},{layers.block_pos[i],4}};
+            {layers.pooled[i],prows*D*(l_fp8 ? 1u : 4u)},{layers.block_pos[i],4}};
         for (const auto& span : spans) validate(span);
         if (layers.page_table[i] != nullptr) {
             validate({layers.page_table[i], std::size_t((max_cells + R - 1) / R) * 4});
             any_paged = true;
+            if (l_fp8) any_fp8 = true;
+            else any_fp32_paged = true;
         }
         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
     }
+    if (any_fp8 && any_fp32_paged)
+        throw std::invalid_argument("native QSA indexer (layers): mixed FP8 and FP32 paged idx_pooled in one launch");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
@@ -1057,7 +1141,16 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
     }
     const int e12_mode = e12_decode::e12_decode_mode();
     if (any_paged) {
-        if (rt.cos != nullptr)
+        if (any_fp8) {
+            if (rt.cos != nullptr)
+                append_layers_paged<true, true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
+                    pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+                    k.attn_factor, mrope_table(), rt);
+            else
+                append_layers_paged<false, true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
+                    pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+                    k.attn_factor, mrope_table(), rt);
+        } else if (rt.cos != nullptr)
             append_layers_paged<true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
                 pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
                 k.attn_factor, mrope_table(), rt);
@@ -1130,11 +1223,23 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     E12PooledShadow sh{};
     const int e12_mode = e12_decode::e12_decode_mode();
     const bool use_e12 = e12_mode != e12_decode::kE12ModeOff && e12_decode_lookup_pooled(b.pooled, sh);
+#ifdef STRATA_AGX_EXT
+    const bool pooled_fp8 = b.page_table != nullptr && strata::agx::qsa_idx_fp8_is_pooled(b.pooled);
+#else
+    const bool pooled_fp8 = false;
+#endif
 #endif
     if (p0 == 0) {
 #if !defined(__HIPCC__)
         if (b.page_table != nullptr) {
-            if (rt.cos != nullptr)
+            if (pooled_fp8) {
+                if (rt.cos != nullptr)
+                    append_first<true, 0, true, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+                                                                             fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
+                else
+                    append_first<false, 0, true, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+                                                                              fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
+            } else if (rt.cos != nullptr)
                 append_first<true, 0, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                    fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
             else
@@ -1170,7 +1275,14 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
 #if !defined(__HIPCC__)
     if (hi >= first && b.page_table != nullptr) {
-        if (rt.cos != nullptr)
+        if (pooled_fp8) {
+            if (rt.cos != nullptr)
+                append_blocks<true, 0, true, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+                    b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
+            else
+                append_blocks<false, 0, true, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+                    b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
+        } else if (rt.cos != nullptr)
             append_blocks<true, 0, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                 b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
         else
@@ -1327,3 +1439,54 @@ void e12_decode_zero_pooled(float* pooled, int8_t* q8, uint32_t* meta, int64_t r
 #endif
 }
 } // namespace strata::kernels
+
+#ifdef STRATA_AGX_EXT
+namespace strata::agx {
+namespace {
+struct QsaIdxFp8Registry {
+    std::mutex mu;
+    std::vector<const float*> ptrs;
+};
+std::atomic<int> g_qsa_idx_fp8_count{0};
+QsaIdxFp8Registry& qsa_idx_fp8_registry() {
+    static QsaIdxFp8Registry* reg = new QsaIdxFp8Registry;
+    return *reg;
+}
+}  // namespace
+
+void qsa_idx_fp8_register_pooled(const float* pooled) {
+    if (pooled == nullptr) return;
+    QsaIdxFp8Registry& reg = qsa_idx_fp8_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    for (const float* p : reg.ptrs) {
+        if (p == pooled) return;
+    }
+    reg.ptrs.push_back(pooled);
+    g_qsa_idx_fp8_count.fetch_add(1, std::memory_order_release);
+}
+
+void qsa_idx_fp8_unregister_pooled(const float* pooled) {
+    if (pooled == nullptr || g_qsa_idx_fp8_count.load(std::memory_order_acquire) == 0) return;
+    QsaIdxFp8Registry& reg = qsa_idx_fp8_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    for (std::size_t i = 0; i < reg.ptrs.size(); ++i) {
+        if (reg.ptrs[i] == pooled) {
+            reg.ptrs[i] = reg.ptrs.back();
+            reg.ptrs.pop_back();
+            g_qsa_idx_fp8_count.fetch_sub(1, std::memory_order_release);
+            return;
+        }
+    }
+}
+
+bool qsa_idx_fp8_is_pooled(const float* pooled) {
+    if (pooled == nullptr || g_qsa_idx_fp8_count.load(std::memory_order_acquire) == 0) return false;
+    QsaIdxFp8Registry& reg = qsa_idx_fp8_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    for (const float* p : reg.ptrs) {
+        if (p == pooled) return true;
+    }
+    return false;
+}
+}  // namespace strata::agx
+#endif

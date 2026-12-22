@@ -4,6 +4,8 @@
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
 #include "strata/agx/dispatch_conv_mtp.hpp"
+#include "strata/agx/env_decode.hpp"
+#include "strata/agx/qsa_idx_fp8_reg.hpp"
 #endif
 
 #include "strata/core/device.hpp"
@@ -83,6 +85,11 @@ int64_t shared_kv_pool_cells_env() {
 
 SharedKvArena::~SharedKvArena() {
     STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_arena_destroy(*this)); // AGX-HOOK:skv-arena-dtor
+#ifdef STRATA_AGX_EXT
+    if (idx_pooled_fp8) {
+        for (float* p : idx_pooled) strata::agx::qsa_idx_fp8_unregister_pooled(p);
+    }
+#endif
     if (device_buf != nullptr) {
         const ScopedDevice on(device);
         (void) cudaFree(device_buf);
@@ -218,17 +225,26 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->array_page_bytes[a]);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+#ifdef STRATA_AGX_EXT
+    const bool want_fp8 = enable_idx_pool && strata::agx::decode_env::qsa_idx_fp8();
+#else
+    const bool want_fp8 = false;
+#endif
     const bool want_idx = enable_idx_pool &&
-                          shared_idx_pool::shared_idx_pool_enabled() &&
+                          (shared_idx_pool::shared_idx_pool_enabled() || want_fp8) &&
                           strata::kernels::native_qsa_indexer_enabled() &&
                           shared_idx_pool::shared_idx_pool_eligible(s.idx_block, s.page_size, s.idx_dim, total_pages);
 #else
     (void) enable_idx_pool;
+    const bool want_fp8 = false;
     const bool want_idx = false;
 #endif
     if (want_idx) {
         arena->idx_pooled_enabled = true;
-        arena->idx_page_bytes = (size_t) s.idx_dim * sizeof(float);
+#ifdef STRATA_AGX_EXT
+        arena->idx_pooled_fp8 = want_fp8;
+#endif
+        arena->idx_page_bytes = (size_t) s.idx_dim * (want_fp8 ? sizeof(uint8_t) : sizeof(float));
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->idx_page_bytes);
     }
     const uint64_t total_bytes = per_layer_bytes * (uint64_t) n_qsa_layers;
@@ -276,15 +292,26 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
         if (arena->idx_pooled_enabled) {
             arena->idx_pooled[(size_t) l] =
                 reinterpret_cast<float*>(take((uint64_t) total_pages * (uint64_t) arena->idx_page_bytes));
+#ifdef STRATA_AGX_EXT
+            if (arena->idx_pooled_fp8) strata::agx::qsa_idx_fp8_register_pooled(arena->idx_pooled[(size_t) l]);
+#endif
         }
     }
 
     if (arena->idx_pooled_enabled) {
         const double idx_mib = (double) ((uint64_t) n_qsa_layers * (uint64_t) total_pages *
                                          (uint64_t) arena->idx_page_bytes) / 1048576.0;
+#ifdef STRATA_AGX_EXT
+        std::fprintf(stderr, "strata: %s: pooled CoW %s idx_pooled active on CUDA%d "
+                             "(%lld pages x %lld layers = %.1f MiB, %zu B/page/layer, 1:1 with KV pages)\n",
+                     arena->idx_pooled_fp8 ? "STRATA_QSA_IDX_FP8=1" : "STRATA_SHARED_IDX_POOL=1",
+                     arena->idx_pooled_fp8 ? "FP8 E4M3" : "FP32",
+                     device, (long long) total_pages, (long long) n_qsa_layers, idx_mib, arena->idx_page_bytes);
+#else
         std::fprintf(stderr, "strata: STRATA_SHARED_IDX_POOL=1: pooled CoW idx_pooled active on CUDA%d "
                              "(%lld pages x %lld layers = %.1f MiB, 1:1 with KV pages)\n",
                      device, (long long) total_pages, (long long) n_qsa_layers, idx_mib);
+#endif
     }
 
     arena->core.init(total_pages, s.page_size);

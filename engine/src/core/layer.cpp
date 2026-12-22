@@ -1474,6 +1474,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_pooled_q8_meta = nullptr;
     st.idx_pooled_host_cpu = nullptr;
     st.idx_pooled_shared = false;
+#ifdef STRATA_AGX_EXT
+    st.idx_pooled_fp8 = false;
+#endif
     const bool shared_idx = use_shared && shared_arena->idx_pooled_enabled && ring_cells <= 0 &&
                             p.pooled_rows > 2 && !idx_vmm;
     const bool e12_want = e12_decode_state_enabled(p.pooled_rows, s.idx_dim, idx_vmm, ring_cells);
@@ -1492,6 +1495,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.idx_pooled = shared_arena->layer_idx_pooled_ptr(shared_layer_idx);
         if (st.idx_pooled == nullptr) return 0;
         st.idx_pooled_shared = true;
+#ifdef STRATA_AGX_EXT
+        st.idx_pooled_fp8 = shared_arena->idx_pooled_fp8;
+#endif
         st.idx_pooled_allocation = nullptr;
         st.idx_pooled_allocation_bytes = 0;
     } else if (idx_vmm) {

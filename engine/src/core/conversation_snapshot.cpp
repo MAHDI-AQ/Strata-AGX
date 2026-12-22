@@ -123,14 +123,22 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
+#ifdef STRATA_AGX_EXT
+    const int fp16_pool = st.idx_pooled_fp8 ? 256 : (st.idx_pooled_f16 ? 64 : 0);
+#else
     const int fp16_pool = st.idx_pooled_f16 ? 64 : 0;
+#endif
     const int ring_kv = st.kv_ring_cells > 0 ? 128 : 0;
     l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + fp16_pool + ring_kv + memory::snapshot_tag(st.storage), cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
+#ifdef STRATA_AGX_EXT
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, (uint64_t) (st.idx_pooled_fp8 ? 1 : (st.idx_pooled_f16 ? 2 : sizeof(float)))})) {
+#else
         !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, (uint64_t) (st.idx_pooled_f16 ? 2 : sizeof(float))})) {
+#endif
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -544,7 +552,12 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         dst[4]->resize(sizes[4]);
         if (sizes[4] > 0) {
             if (st.idx_pooled_shared) {
+#ifdef STRATA_AGX_EXT
+                const bool is_fp8 = st.idx_pooled_fp8;
+                const size_t row_b = (size_t) g.idx_key_dim * (is_fp8 ? 1u : sizeof(float));
+#else
                 const size_t row_b = (size_t) g.idx_key_dim * sizeof(float);
+#endif
                 const int64_t n_completed = l.pooled_rows > 0 ? (l.pooled_rows - 1) : 0;
                 if (n_completed > 0 && !shared_kv_save_idx_pooled(*st.shared_kv, st.shared_kv_layer_idx, n_completed,
                         [&](size_t logical_off, const void* dev_src, size_t bytes) {
@@ -552,6 +565,35 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                                 return transfer(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
                             });
                         }, error)) return false;
+#ifdef STRATA_AGX_EXT
+                if (l.pooled_rows > 0 && is_fp8) {
+                    std::vector<float> dead_f32((size_t) g.idx_key_dim, 0.0f);
+                    if (!transfer(dead_f32.data(), st.idx_dead, dead_f32.size() * sizeof(float), error)) return false;
+                    std::vector<uint8_t> dead_f8((size_t) g.idx_key_dim, 0u);
+                    for (size_t di = 0; di < dead_f32.size(); ++di) {
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &dead_f32[di], sizeof(bits));
+                        const uint32_t sign = (bits >> 24) & 0x80u;
+                        const uint32_t abs_bits = bits & 0x7fffffffu;
+                        if (abs_bits > 0x7f800000u) dead_f8[di] = static_cast<uint8_t>(sign | 0x7fu);
+                        else if (abs_bits >= 0x43e00000u) dead_f8[di] = static_cast<uint8_t>(sign | 0x7eu);
+                        else if (abs_bits < 0x3c800000u) {
+                            const uint32_t q = static_cast<uint32_t>(std::rint(std::fabs(dead_f32[di]) * 512.0f));
+                            dead_f8[di] = static_cast<uint8_t>(sign | (q > 8u ? 8u : q));
+                        } else {
+                            const uint32_t rounded = abs_bits + 0x7ffffu + ((abs_bits >> 20) & 1u);
+                            uint32_t code = (((rounded >> 23) - 120u) << 3) | ((rounded >> 20) & 0x7u);
+                            if (code > 0x7eu) code = 0x7eu;
+                            dead_f8[di] = static_cast<uint8_t>(sign | code);
+                        }
+                    }
+                    if (!dst[4]->visit((size_t) n_completed * row_b, row_b,
+                            [&](uint8_t* p, size_t n, size_t at) {
+                                std::memcpy(p, dead_f8.data() + (at - (size_t) n_completed * row_b), n);
+                                return true;
+                            })) return false;
+                } else
+#endif
                 if (l.pooled_rows > 0 && !dst[4]->visit((size_t) n_completed * row_b, row_b,
                         [&](uint8_t* p, size_t n, size_t at) {
                             const size_t off = at - (size_t) n_completed * row_b;

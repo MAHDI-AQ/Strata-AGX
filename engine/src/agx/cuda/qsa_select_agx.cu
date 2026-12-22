@@ -16,6 +16,7 @@
 #ifdef STRATA_AGX_EXT
 
 #include "strata/agx/dispatch_qsa_agx.hpp"
+#include "strata/agx/qsa_idx_fp8_reg.hpp"
 #include "strata/agx/env_decode.hpp"
 #include "strata/agx/core/batch_meta.hpp"
 #include "strata/agx/core/cuda_capture_guard.hpp"
@@ -7189,6 +7190,359 @@ void qsa_block_topk_agx(const float* scores, const int32_t* steps, int64_t nq, i
 }  // namespace strata::kernels
 
 namespace strata::agx {
+
+namespace {
+
+using strata::kernels::IDX_DIM;
+using strata::kernels::IDX_HEADS;
+using strata::kernels::MQ;
+using strata::kernels::R;
+using strata::kernels::SCORE_WARPS;
+using strata::kernels::kStepCount;
+using strata::kernels::kStepNBid;
+using strata::kernels::kStepNKv;
+
+struct B2Fp8RowPts {
+    const int32_t* pt[MQ] = {};
+};
+
+struct B2Fp8SlotKeys {
+    const float* pooled[MQ] = {};
+    const float* dead[MQ] = {};
+    const int32_t* pt[MQ] = {};
+};
+
+__device__ __forceinline__ float4 b2_load_fp8_f4(const float* __restrict__ pooled, int32_t pb, int lane) {
+    const uint32_t u = *reinterpret_cast<const uint32_t*>(
+        reinterpret_cast<const uint8_t*>(pooled) + (size_t) pb * IDX_DIM + lane * 4);
+    return strata::kernels::e4m3x4_to_f4_dev(u);
+}
+
+__global__ void __launch_bounds__(256) b2_idx_gather_paged_fp8_kernel(
+    float* __restrict__ dst_linear, const float* __restrict__ pooled_arena,
+    const int32_t* __restrict__ page_table, int64_t n_completed, const float* __restrict__ dead) {
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t wstride = (int64_t) gridDim.x * 8;
+    const int64_t total_rows = dead != nullptr ? (n_completed + 1) : n_completed;
+    for (int64_t b = (int64_t) blockIdx.x * 8 + warp; b < total_rows; b += wstride) {
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (b == n_completed) {
+            v = *reinterpret_cast<const float4*>(dead + lane * 4);
+        } else {
+            const int32_t pb = page_table[b];
+            if (pb >= 0) v = b2_load_fp8_f4(pooled_arena, pb, lane);
+        }
+        *reinterpret_cast<float4*>(dst_linear + (size_t) b * IDX_DIM + lane * 4) = v;
+    }
+}
+
+__device__ __forceinline__ void b2_block_scores_multi_paged_fp8_body(
+    const float* __restrict__ pooled, const float* __restrict__ dead, const int32_t* __restrict__ page_table,
+    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+    float* __restrict__ out, bool early_exit, const kernels::QsaScoreRows& srow, const B2Fp8RowPts& row_pts) {
+    __shared__ __align__(16) float qs[MQ * IDX_HEADS * IDX_DIM];
+    __shared__ int64_t s_nkv[MQ], s_nbid[MQ];
+    if (!early_exit)
+        for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
+    if ((int) threadIdx.x < nq) {
+        s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
+        s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
+    }
+    __syncthreads();
+    int64_t top = 0;
+    for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
+    if (early_exit) {
+        if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;
+        for (int i = (int) threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += (int) blockDim.x) qs[i] = q_idx[i];
+        __syncthreads();
+    }
+    const int lane = threadIdx.x & 31;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+        const bool own = srow.n > 0;
+        float4 kp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (!own && b < top) {
+            const int32_t pb = page_table != nullptr ? page_table[b] : (int32_t) b;
+            if (pb >= 0) kp = b2_load_fp8_f4(pooled, pb, lane);
+        }
+        const float4 kd = own ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                              : *reinterpret_cast<const float4*>(dead + lane * 4);
+        for (int qi = 0; qi < nq; ++qi) {
+            const int64_t n_bid = s_nbid[qi];
+            if (b > n_bid) continue;
+            float4 k4;
+            if (!own) {
+                k4 = (b == n_bid) ? kd : kp;
+            } else if (b == n_bid) {
+                k4 = *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4);
+            } else {
+                const int32_t pb = row_pts.pt[qi] != nullptr ? row_pts.pt[qi][b] : (int32_t) b;
+                k4 = pb >= 0 ? b2_load_fp8_f4(srow.pooled[qi], pb, lane) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+                float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                score += d > 0.0f ? d : 0.0f;
+            }
+            if (lane == 0) {
+                if (b == n_bid && s_nkv[qi] % R != 0) score += 1e9f;
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+}
+
+template <int NQ>
+__device__ __forceinline__ void b2_block_scores_rows_paged_fp8_body(
+    const float* __restrict__ pooled, const float* __restrict__ dead, const int32_t* __restrict__ page_table,
+    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+    float* __restrict__ out) {
+    __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
+    if ((int) threadIdx.x < nq) {
+        s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
+        s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
+    }
+    __syncthreads();
+    int64_t top = 0;
+    for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
+    if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;
+    const int lane = threadIdx.x & 31;
+    float4 qr[NQ][IDX_HEADS];
+#pragma unroll
+    for (int qi = 0; qi < NQ; ++qi)
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h)
+            qr[qi][h] = qi < nq ? *reinterpret_cast<const float4*>(q_idx + qi * IDX_HEADS * IDX_DIM + h * IDX_DIM + lane * 4)
+                                : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+    const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+        float4 kp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (b < top) {
+            const int32_t pb = page_table != nullptr ? page_table[b] : (int32_t) b;
+            if (pb >= 0) kp = b2_load_fp8_f4(pooled, pb, lane);
+        }
+#pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) {
+            if (qi >= nq) break;
+            const int64_t n_bid = s_nbid[qi];
+            if (b > n_bid) continue;
+            const float4 k4 = (b == n_bid) ? kd : kp;
+            float d[IDX_HEADS];
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = qr[qi][h];
+                d[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+            }
+            float r2[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+                r2[i] = (hi16 ? d[i + 2] : d[i]) + __shfl_xor_sync(0xffffffffu, hi16 ? d[i] : d[i + 2], 16);
+            float r = (hi8 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi8 ? r2[0] : r2[1], 8);
+            r += __shfl_xor_sync(0xffffffffu, r, 4);
+            r += __shfl_xor_sync(0xffffffffu, r, 2);
+            r += __shfl_xor_sync(0xffffffffu, r, 1);
+            const float s1 = __shfl_sync(0xffffffffu, r, 8);
+            const float s2 = __shfl_sync(0xffffffffu, r, 16);
+            const float s3 = __shfl_sync(0xffffffffu, r, 24);
+            if (lane == 0) {
+                float score = 0.0f;
+                score += r > 0.0f ? r : 0.0f;
+                score += s1 > 0.0f ? s1 : 0.0f;
+                score += s2 > 0.0f ? s2 : 0.0f;
+                score += s3 > 0.0f ? s3 : 0.0f;
+                if (b == n_bid && s_nkv[qi] % R != 0) score += 1e9f;
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(SCORE_WARPS * 32) b2_block_scores_multi_paged_fp8_kernel(
+    const float* __restrict__ pooled, const float* __restrict__ dead, const int32_t* __restrict__ page_table,
+    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+    float* __restrict__ out, bool early_exit, kernels::QsaScoreRows srow = {}, B2Fp8RowPts row_pts = {}) {
+    b2_block_scores_multi_paged_fp8_body(pooled, dead, page_table, q_idx, steps, nq, max_blocks, out, early_exit, srow, row_pts);
+}
+
+template <int NQ>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) b2_block_scores_rows_paged_fp8_kernel(
+    const float* __restrict__ pooled, const float* __restrict__ dead, const int32_t* __restrict__ page_table,
+    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+    float* __restrict__ out) {
+    b2_block_scores_rows_paged_fp8_body<NQ>(pooled, dead, page_table, q_idx, steps, nq, max_blocks, out);
+}
+
+template <int MAX_NQ>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) b2_block_scores_slot_groups_rows_paged_fp8_kernel(
+    kernels::QsaScoreGroups groups, kernels::QsaScorePageTables pts, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int64_t max_blocks, float* __restrict__ out) {
+    const unsigned g = blockIdx.y;
+    const int first = groups.first[g];
+    b2_block_scores_rows_paged_fp8_body<MAX_NQ>(groups.pooled[g], groups.dead[g], pts.pt[g],
+                                                q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
+                                                steps + (size_t) first * kStepCount, groups.ntok[g], max_blocks,
+                                                out + (size_t) first * max_blocks);
+}
+
+__global__ void __launch_bounds__(SCORE_WARPS * 32) b2_block_scores_slot_groups_multi_paged_fp8_kernel(
+    kernels::QsaScoreGroups groups, kernels::QsaScorePageTables pts, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int64_t max_blocks, float* __restrict__ out, bool early_exit) {
+    const unsigned g = blockIdx.y;
+    const int first = groups.first[g];
+    b2_block_scores_multi_paged_fp8_body(groups.pooled[g], groups.dead[g], pts.pt[g],
+                                         q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
+                                         steps + (size_t) first * kStepCount, groups.ntok[g], max_blocks,
+                                         out + (size_t) first * max_blocks, early_exit, kernels::QsaScoreRows{}, B2Fp8RowPts{});
+}
+
+__global__ void __launch_bounds__(SCORE_WARPS * 32) b2_block_scores_slots_paged_fp8_kernel(
+    B2Fp8SlotKeys keys, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+    int64_t max_blocks, float* __restrict__ out, bool early_exit) {
+    const unsigned z = blockIdx.y;
+    const float* pooled = keys.pooled[0];
+    const float* dead = keys.dead[0];
+    const int32_t* pt = keys.pt[0];
+#pragma unroll
+    for (unsigned i = 1; i < MQ; ++i)
+        if (z == i) { pooled = keys.pooled[i]; dead = keys.dead[i]; pt = keys.pt[i]; }
+    b2_block_scores_multi_paged_fp8_body(pooled, dead, pt,
+                                         q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
+                                         steps + (size_t) z * kStepCount, 1, max_blocks,
+                                         out + (size_t) z * max_blocks, early_exit, kernels::QsaScoreRows{}, B2Fp8RowPts{});
+}
+
+}  // namespace
+
+bool qsa_select_try_idx_gather_paged_fp8(float* dst_linear, const float* pooled_arena, const int32_t* page_table,
+                                         int64_t n_completed, const float* dead, void* stream) {
+    if (!qsa_idx_fp8_is_pooled(pooled_arena)) return false;
+    const int64_t total_rows = dead != nullptr ? (n_completed + 1) : n_completed;
+    const unsigned gx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (total_rows + 7) / 8));
+    b2_idx_gather_paged_fp8_kernel<<<gx, 256, 0, (cudaStream_t) stream>>>(dst_linear, pooled_arena, page_table,
+                                                                          n_completed, dead);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_idx_gather_paged_fp8: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+
+bool qsa_select_try_block_scores_paged_fp8(const float* pooled, const float* dead, const int32_t* page_table,
+                                           const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                           const kernels::QsaShapes&, float* scores, void* stream,
+                                           int64_t active_blocks, bool rows_env, bool early_exit) {
+    if (!qsa_idx_fp8_is_pooled(pooled)) return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (reach + SCORE_WARPS - 1) / SCORE_WARPS));
+    if (rows_env && nq <= 4 && active_blocks <= 0) {
+        const int n = (int) nq;
+        if (n == 1) b2_block_scores_rows_paged_fp8_kernel<1><<<bx, SCORE_WARPS * 32, 0, st>>>(pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
+        else if (n == 2) b2_block_scores_rows_paged_fp8_kernel<2><<<bx, SCORE_WARPS * 32, 0, st>>>(pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
+        else if (n == 3) b2_block_scores_rows_paged_fp8_kernel<3><<<bx, SCORE_WARPS * 32, 0, st>>>(pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
+        else b2_block_scores_rows_paged_fp8_kernel<4><<<bx, SCORE_WARPS * 32, 0, st>>>(pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
+    } else {
+        for (int64_t q0 = 0; q0 < nq; q0 += MQ) {
+            const int chunk = (int) std::min<int64_t>(MQ, nq - q0);
+            b2_block_scores_multi_paged_fp8_kernel<<<bx, SCORE_WARPS * 32, 0, st>>>(
+                pooled, dead, page_table, q_idx + (size_t) q0 * IDX_HEADS * IDX_DIM,
+                steps + (size_t) q0 * kStepCount, chunk, max_blocks, scores + (size_t) q0 * max_blocks, early_exit);
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_paged_fp8: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+
+bool qsa_select_try_block_scores_slot_groups_paged_fp8(const kernels::QsaScoreGroups& groups,
+                                                       const kernels::QsaScorePageTables& pts,
+                                                       const float* q_idx, const int32_t* steps, int64_t max_blocks,
+                                                       const kernels::QsaShapes&, float* scores, void* stream,
+                                                       bool rows_env, bool early_exit) {
+    bool any_fp8 = false, any_fp32 = false;
+    int max_ntok = 0;
+    for (int g = 0; g < groups.ng; ++g) {
+        if (groups.ntok[g] < 1 || groups.ntok[g] > MQ || !groups.pooled[g] || !groups.dead[g]) return false;
+        if (groups.ntok[g] > max_ntok) max_ntok = groups.ntok[g];
+        if (qsa_idx_fp8_is_pooled(groups.pooled[g])) any_fp8 = true;
+        else any_fp32 = true;
+    }
+    if (!any_fp8) return false;
+    if (any_fp32) {
+        std::fprintf(stderr, "qsa_block_scores_slot_groups_paged: mixed FP8/FP32 idx_pooled in one launch\n");
+        std::exit(1);
+    }
+    const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
+    const dim3 grid(bx, (unsigned) groups.ng);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (rows_env && max_ntok <= 4) {
+        if (max_ntok == 1) b2_block_scores_slot_groups_rows_paged_fp8_kernel<1><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, pts, q_idx, steps, max_blocks, scores);
+        else if (max_ntok == 2) b2_block_scores_slot_groups_rows_paged_fp8_kernel<2><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, pts, q_idx, steps, max_blocks, scores);
+        else if (max_ntok == 3) b2_block_scores_slot_groups_rows_paged_fp8_kernel<3><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, pts, q_idx, steps, max_blocks, scores);
+        else b2_block_scores_slot_groups_rows_paged_fp8_kernel<4><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, pts, q_idx, steps, max_blocks, scores);
+    } else {
+        b2_block_scores_slot_groups_multi_paged_fp8_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(
+            groups, pts, q_idx, steps, max_blocks, scores, early_exit);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slot_groups_paged_fp8: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+
+bool qsa_select_try_block_scores_slots_paged_fp8(const float* const* pooled, const float* const* dead,
+                                                 const int32_t* const* page_tables, const float* q_idx,
+                                                 const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                                 const kernels::QsaShapes&, float* scores, void* stream,
+                                                 bool early_exit) {
+    bool any_fp8 = false, any_fp32 = false;
+    B2Fp8SlotKeys keys{};
+    for (int64_t z = 0; z < nq; ++z) {
+        keys.pooled[z] = pooled[z];
+        keys.dead[z] = dead[z];
+        keys.pt[z] = page_tables != nullptr ? page_tables[z] : nullptr;
+        if (qsa_idx_fp8_is_pooled(pooled[z])) any_fp8 = true;
+        else any_fp32 = true;
+    }
+    if (!any_fp8) return false;
+    if (any_fp32) {
+        std::fprintf(stderr, "qsa_block_scores_slots_paged: mixed FP8/FP32 idx_pooled in one launch\n");
+        std::exit(1);
+    }
+    b2_block_scores_slots_paged_fp8_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+        keys, q_idx, steps, max_blocks, scores, early_exit);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slots_paged_fp8: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+
+bool qsa_select_try_block_scores_rows_paged_fp8(const kernels::QsaScoreRows& rows, const int32_t* const* page_tables,
+                                                const float* q_idx, const int32_t* steps, int64_t nq,
+                                                int64_t max_blocks, const kernels::QsaShapes&, float* scores,
+                                                void* stream, bool early_exit) {
+    bool any_fp8 = false, any_fp32 = false;
+    B2Fp8RowPts rpts{};
+    for (int i = 0; i < (int) nq; ++i) {
+        rpts.pt[i] = page_tables != nullptr ? page_tables[i] : nullptr;
+        if (qsa_idx_fp8_is_pooled(rows.pooled[i])) any_fp8 = true;
+        else any_fp32 = true;
+    }
+    if (!any_fp8) return false;
+    if (any_fp32) {
+        std::fprintf(stderr, "qsa_block_scores_rows_paged: mixed FP8/FP32 idx_pooled in one launch\n");
+        std::exit(1);
+    }
+    b2_block_scores_multi_paged_fp8_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+        nullptr, nullptr, nullptr, q_idx, steps, (int) nq, max_blocks, scores, early_exit, rows, rpts);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows_paged_fp8: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
 
 bool qsa_select_try_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                  int64_t nq, int64_t max_blocks, const kernels::QsaShapes& s, float* scores,

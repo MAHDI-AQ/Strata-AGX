@@ -273,6 +273,9 @@ struct QsaState {
     uint32_t* idx_pooled_q8_meta = nullptr;  ///< STRATA_E12_DECODE=1: packed {f16 scale, bf16_ru r_eff} [idx_pooled_rows]
     float* idx_pooled_host_cpu = nullptr;    ///< STRATA_E12_DECODE_HOST_FP32=1: pinned UVA host backing for idx_pooled
     bool idx_pooled_shared = false;  ///< STRATA_SHARED_IDX_POOL=1: idx_pooled lives in SharedKvArena (paged via page_table)
+#ifdef STRATA_AGX_EXT
+    bool idx_pooled_fp8 = false;     ///< STRATA_QSA_IDX_FP8=1: co-paged idx_pooled holds FP8 E4M3 (1 B/elem)
+#endif
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64

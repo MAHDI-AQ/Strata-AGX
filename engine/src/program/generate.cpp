@@ -9762,6 +9762,17 @@ int main(int argc, char** argv) {
                         }
                         shared_kv_arenas.push_back(std::move(as));
                     }
+#ifdef STRATA_AGX_EXT
+                    if (!shared_kv_arenas.empty()) { // AGX-HOOK:skv-fp8-log
+                        const auto& a0_ref = *shared_kv_arenas[0];
+                        size_t bpp = 0;
+                        for (int ai = 0; ai < a0_ref.n_arrays; ++ai) bpp += a0_ref.array_page_bytes[ai];
+                        if (a0_ref.idx_pooled_enabled) bpp += a0_ref.idx_page_bytes;
+                        std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1: %zu stage arena(s), %lld cells (%lld pages, %zu B/page/layer, idx_fp16=%d, idx_fp8=%d, cow=%d)\n",
+                                     shared_kv_arenas.size(), (long long) shared_kv_cells, (long long) a0_ref.total_pages,
+                                     bpp, 0, a0_ref.idx_pooled_fp8 ? 1 : 0, strata::core::prefix_cow_enabled() ? 1 : 0);
+                    }
+#endif
                 }
             }
             strata::core::SharedKvSessionConfig main_skv_cfg{};
@@ -12189,7 +12200,7 @@ int main(int argc, char** argv) {
         if (uma_clamped) late_mib = std::max<int64_t>(late_mib, strata::core::uma_late_alloc_mib());
         // Streamed KV in --batch mode creates per-slot QSA stream_opt graph nodes; reserve modest
         // extra graph-instantiate headroom so tight cards never OOM on verify batch graph capture.
-        if (o.kv_resident > 0 && o.batch >= 2)
+        if (o.kv_resident > 0 && o.batch >= 2 && shared_kv_arenas.empty())
             late_mib += std::min<int64_t>((int64_t) o.batch * 16, 256);
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);

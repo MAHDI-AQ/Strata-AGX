@@ -139,6 +139,12 @@ uint64_t qsa_decode_attn_quad_scratch_floats(int64_t cap, const QsaShapes& s);
 
 }  // namespace strata::kernels
 
+namespace strata::kernels {
+struct QsaScoreGroups;
+struct QsaScorePageTables;
+struct QsaScoreRows;
+}  // namespace strata::kernels
+
 namespace strata::agx {
 
 #ifdef STRATA_AGX_EXT
@@ -155,6 +161,26 @@ bool qsa_select_try_block_scores_two_pass(const float* pooled, const float* dead
                                           const int32_t* steps, int64_t nq, int64_t nq_cap, int64_t max_blocks,
                                           const kernels::QsaShapes& s, float* scores, void* scratch,
                                           uint64_t scratch_bytes, void* stream, int64_t active_blocks);
+bool qsa_select_try_idx_gather_paged_fp8(float* dst_linear, const float* pooled_arena, const int32_t* page_table,
+                                         int64_t n_completed, const float* dead, void* stream);
+bool qsa_select_try_block_scores_paged_fp8(const float* pooled, const float* dead, const int32_t* page_table,
+                                           const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                           const kernels::QsaShapes& s, float* scores, void* stream,
+                                           int64_t active_blocks, bool rows_env, bool early_exit);
+bool qsa_select_try_block_scores_slot_groups_paged_fp8(const kernels::QsaScoreGroups& groups,
+                                                       const kernels::QsaScorePageTables& pts,
+                                                       const float* q_idx, const int32_t* steps, int64_t max_blocks,
+                                                       const kernels::QsaShapes& s, float* scores, void* stream,
+                                                       bool rows_env, bool early_exit);
+bool qsa_select_try_block_scores_slots_paged_fp8(const float* const* pooled, const float* const* dead,
+                                                 const int32_t* const* page_tables, const float* q_idx,
+                                                 const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                                 const kernels::QsaShapes& s, float* scores, void* stream,
+                                                 bool early_exit);
+bool qsa_select_try_block_scores_rows_paged_fp8(const kernels::QsaScoreRows& rows, const int32_t* const* page_tables,
+                                                const float* q_idx, const int32_t* steps, int64_t nq,
+                                                int64_t max_blocks, const kernels::QsaShapes& s, float* scores,
+                                                void* stream, bool early_exit);
 
 bool qsa_prompt_attn_try_batch(const float* q, const kernels::QsaAttnPools& pools, const int32_t* ids,
                                const int32_t* steps, int64_t cap, const kernels::QsaShapes& s, float* attn,
@@ -192,6 +218,33 @@ inline constexpr bool qsa_select_try_two_pass_keys(const float*, int64_t, int64_
 inline constexpr bool qsa_select_try_block_scores_two_pass(const float*, const float*, const float*, const int32_t*,
                                                            int64_t, int64_t, int64_t, const kernels::QsaShapes&, float*,
                                                            void*, uint64_t, void*, int64_t) {
+    return false;
+}
+inline constexpr bool qsa_select_try_idx_gather_paged_fp8(float*, const float*, const int32_t*, int64_t,
+                                                          const float*, void*) {
+    return false;
+}
+inline constexpr bool qsa_select_try_block_scores_paged_fp8(const float*, const float*, const int32_t*, const float*,
+                                                            const int32_t*, int64_t, int64_t, const kernels::QsaShapes&,
+                                                            float*, void*, int64_t, bool, bool) {
+    return false;
+}
+inline constexpr bool qsa_select_try_block_scores_slot_groups_paged_fp8(const kernels::QsaScoreGroups&,
+                                                                        const kernels::QsaScorePageTables&,
+                                                                        const float*, const int32_t*, int64_t,
+                                                                        const kernels::QsaShapes&, float*, void*,
+                                                                        bool, bool) {
+    return false;
+}
+inline constexpr bool qsa_select_try_block_scores_slots_paged_fp8(const float* const*, const float* const*,
+                                                                  const int32_t* const*, const float*, const int32_t*,
+                                                                  int64_t, int64_t, const kernels::QsaShapes&, float*,
+                                                                  void*, bool) {
+    return false;
+}
+inline constexpr bool qsa_select_try_block_scores_rows_paged_fp8(const kernels::QsaScoreRows&, const int32_t* const*,
+                                                                 const float*, const int32_t*, int64_t, int64_t,
+                                                                 const kernels::QsaShapes&, float*, void*, bool) {
     return false;
 }
 inline constexpr bool qsa_prompt_attn_try_batch(const float*, const kernels::QsaAttnPools&, const int32_t*,

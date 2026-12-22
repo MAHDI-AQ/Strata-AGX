@@ -20,9 +20,9 @@ from pathlib import Path
 DEFAULT_BASE = "7c98495a3"
 
 HUNK_BUDGETS: dict[str, int] = {
-    "engine/src/program/generate.cpp": 25,
+    "engine/src/program/generate.cpp": 27,  # +2: co-paged idx_pooled_fp8 boot log + :12192 shared_kv_arenas.empty() guard
     "engine/src/core/verify.cpp": 22,
-    "engine/src/kernels/cuda/qsa_select.cu": 5,
+    "engine/src/kernels/cuda/qsa_select.cu": 10,  # +5: 1-line STRATA_AGX_TRY_RETURN hooks for B2 co-paged idx_pooled_fp8 readers
     "engine/src/prefill/prefill.cpp": 10,
     "terminal/serve/server.py": 8,
 }

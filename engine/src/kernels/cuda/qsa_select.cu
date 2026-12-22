@@ -11911,6 +11911,7 @@ void qsa_idx_gather_paged(float* dst_linear, const float* pooled_arena, const in
     const int64_t total_rows = dead != nullptr ? (n_completed + 1) : n_completed;
     if (total_rows <= 0) return;
     strata::dispatch::note("qsa_idx_gather_paged");
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_idx_gather_paged_fp8(dst_linear, pooled_arena, page_table, n_completed, dead, stream), );  // AGX-HOOK:b2-gather-fp8
     const unsigned gx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (total_rows + 7) / 8));
     idx_gather_paged_kernel<<<gx, 256, 0, (cudaStream_t) stream>>>(dst_linear, pooled_arena, page_table,
                                                                    n_completed, dead);
@@ -11932,6 +11933,7 @@ void qsa_block_scores_paged(const ::strata::operations::SelectorOp& dispatch_pol
     }
     strata::dispatch::note("qsa_select_shared_idx_pool");
     const bool rows_env=dispatch_policy.rows;
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_paged_fp8(pooled, dead, page_table, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, rows_env, dispatch_policy.early_exit), );  // AGX-HOOK:b2-scores-fp8
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (reach + SCORE_WARPS - 1) / SCORE_WARPS));
@@ -11970,6 +11972,7 @@ bool qsa_block_scores_slot_groups_paged(const ::strata::operations::SelectorOp& 
     }
     strata::dispatch::note("qsa_select_shared_idx_pool");
     const bool rows_env=dispatch_policy.rows;
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_slot_groups_paged_fp8(groups, pts, q_idx, steps, max_blocks, s, scores, stream, rows_env, dispatch_policy.early_exit), true);  // AGX-HOOK:b2-sg-fp8
     const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
     const dim3 grid(bx, (unsigned) groups.ng);
     const cudaStream_t st = (cudaStream_t) stream;
@@ -12001,6 +12004,7 @@ bool qsa_block_scores_slots_paged(const float* const* pooled, const float* const
     }
     if (nq > MQ || !scores_multi_on()) return false;
     strata::dispatch::note("qsa_select_shared_idx_pool");
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_slots_paged_fp8(pooled, dead, page_tables, q_idx, steps, nq, max_blocks, s, scores, stream, scores_early_exit()), true);  // AGX-HOOK:b2-slots-fp8
     ScoreSlotKeysPaged keys{};
     for (int64_t z = 0; z < nq; ++z) {
         keys.pooled[z] = pooled[z];
@@ -12026,6 +12030,7 @@ void qsa_block_scores_rows_paged(const QsaScoreRows& rows, const int32_t* const*
     ScoreRowPts rpts{};
     for (int i = 0; i < (int) nq; ++i) rpts.pt[i] = page_tables != nullptr ? page_tables[i] : nullptr;
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
+    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_rows_paged_fp8(rows, page_tables, q_idx, steps, nq, max_blocks, s, scores, stream, early), );  // AGX-HOOK:b2-rows-fp8
     block_scores_multi_paged_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
         nullptr, nullptr, nullptr, q_idx, steps, (int) nq, max_blocks, scores, early, rows, rpts);
     const cudaError_t e = cudaGetLastError();
