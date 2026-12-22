@@ -13,6 +13,7 @@
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
 #include "strata/agx/ext_decode.hpp"
+#include "strata/agx/env_decode.hpp"
 #include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:lane-b-decode
 #endif
 #include "strata/core/sm75_series.hpp"
@@ -2655,9 +2656,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
         if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
 #endif
+#ifdef STRATA_AGX_EXT
+        const int agx_dh_rx = (hflag_in_d_ != nullptr && !batch_rec_ && (N & 31) == 0 && ((HB * 4ll) & 15ll) == 0) ? strata::agx::decode_env::dec_handoff_mode() : 0; // AGX-HOOK:handoff-unpack
+#ifdef STRATA_WITH_LOOP
+        if (agx_dh_rx != 0 && !cyc) {
+#else
+        if (agx_dh_rx != 0) {
+#endif
+            strata::agx::decode::handoff_unpack_compressed_agx(hin, HB, 0, T, N, HC, agx_dh_rx, R_, bo_, inj2_, nullptr, cs);
+        } else {
+#endif
         copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
         copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
         copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+#ifdef STRATA_AGX_EXT
+        }
+#endif
 #ifdef STRATA_WITH_LOOP
         // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
         // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
@@ -5580,6 +5594,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
+#ifdef STRATA_AGX_EXT
+            if (const int agx_dh = ((N & 31) == 0 && ((HB * 4ll) & 15ll) == 0) ? strata::agx::decode_env::dec_handoff_mode() : 0) { // AGX-HOOK:handoff-publish
+                strata::agx::decode::handoff_publish_compressed_agx(hout, HB, 0, T, N, HC, agx_dh, R_, bo_, inj2_, hcount_d_, hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);
+                return true;
+            }
+#endif
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
                             hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
             return true;
@@ -6011,6 +6031,9 @@ bool Verifier::capture(int T, std::string& err) {
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_on_capture_boundary_agx(this); // AGX-HOOK:capture-boundary
+#endif
     if (!ok) {
         if (graph) cudaGraphDestroy(graph);
         err = rerr;
