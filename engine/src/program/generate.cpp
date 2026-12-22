@@ -19141,7 +19141,9 @@ int main(int argc, char** argv) {
                         if (idx == 0) {
                             st_ok[0] = strata::core::conversation_snapshot_save(
                                 image, view, src.session, g, draft0, st_errs[0],
-                                std::move(reuse), &st_reused[0], nullptr, nullptr) ? 1 : 0;
+                                std::move(reuse), &st_reused[0],
+                                storage.empty() ? nullptr : &storage,
+                                moved.empty() ? nullptr : &moved) ? 1 : 0;
                         } else {
                             const size_t k = idx - 1;
 #ifdef STRATA_WITH_LOOP
@@ -19154,10 +19156,12 @@ int main(int argc, char** argv) {
                                 std::move(stage_reuse[k]), &st_reused[idx], nullptr, nullptr) ? 1 : 0;
                         }
                     });
+                    for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                     for (size_t idx = 0; idx <= n_st; ++idx) {
                         reused_bytes += st_reused[idx];
                         if (!st_ok[idx]) { err = std::move(st_errs[idx]); return false; }
                     }
+                    pool_topup();
                     image.stage_images = std::move(parts);
                 } else
 #endif
