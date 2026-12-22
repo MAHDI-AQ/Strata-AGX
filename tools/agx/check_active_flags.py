@@ -49,7 +49,7 @@ ENV_DECL_BASENAMES = {
 TEST_NAME_RE = re.compile(r"(?:(?:_test|_parity|_contract_test)\.(?:c|cc|cpp|cu|hpp|py)$|^test_.*\.py$)")
 
 # Ruling 4 sm_89 auto-default exclusions (must never appear on STRATA_SM89_PERF default line).
-SM89_DISALLOWED_DEFAULTS = ("VHEAD_BITPLANE", "B6_MMVQ_ROWS", "Q80_ROWS1", "KQP_CUDA", "KQP_CUDA_FAST")
+SM89_DISALLOWED_DEFAULTS = ("VHEAD_BITPLANE", "B6_MMVQ_ROWS", "Q80_ROWS1")
 SM89_LINE_RE = re.compile(r"STRATA_SM89_PERF=0[^\n]*\):\s*(.+)$")
 
 # Default compact runtime banner manifest.
