@@ -9,6 +9,7 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/agx/hooks.hpp" // AGX-HOOK:lane-a-pf-hooks
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
 #include "strata/agx/dispatch_prefill.hpp" // AGX-HOOK:lane-a-pf-inc
