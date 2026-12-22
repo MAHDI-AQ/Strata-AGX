@@ -608,7 +608,7 @@ static int mode() {
     if (e != nullptr && e[0] != '\0') {
         want = std::atoi(e);
         if (want <= 0) return 0;
-    } else if (strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact()) {
+    } else if (strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact()) {
         // In 0-ULP exact / KQP_CUDA mode, skip non-0-ULP sh_w64_tc so wide windows stay bit-exact with T<=8.
         return 0;
     }

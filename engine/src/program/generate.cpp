@@ -25323,6 +25323,8 @@ int main(int argc, char** argv) {
                          agx_pm_drafts_ceil, agx_sam_k_max);
         }
         std::vector<int> agx_pm_launched(bs.size(), std::max(1, pm_drafts));
+        std::vector<uint64_t> agx_lk_gen(bs.size(), 0);
+        std::vector<int64_t> agx_lk_cool_until(bs.size(), -1);
         std::vector<char> agx_stall_armed(pg.size(), 0);
         std::vector<Clock::time_point> agx_stall_since(pg.size());
         auto agx_group_spec_sched = [&](int b_slot) -> strata::agx::lane_c::PipedSpecSchedule {
@@ -25450,7 +25452,19 @@ int main(int argc, char** argv) {
             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(eff_rows_cap - 1, slot_rem));
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
-                sl.lk_at = sl.p;
+                const int64_t lk_prev = sl.lk_at; sl.lk_at = sl.p;
+#ifdef STRATA_AGX_EXT
+                if (agx_piped_suffix) {
+                    if (agx_lk_gen[(size_t) b] != sl.req_gen) {
+                        agx_lk_gen[(size_t) b] = sl.req_gen;
+                        agx_lk_cool_until[(size_t) b] = -1;
+                    } else if (lk_prev >= 0 && sl.w_lk && sl.p == lk_prev + 1) {
+                        agx_lk_cool_until[(size_t) b] = sl.rounds + 4;
+                    }
+                }
+#else
+                (void) lk_prev;
+#endif
                 sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(eff_rows_cap - 1, sl.lk_tok.data()) : 0;
                 sl.lk_m = slot_sfx[(size_t) b].last_match();
             }
@@ -25464,6 +25478,14 @@ int main(int argc, char** argv) {
                     sl.w_n = std::min(k, pk.t - 1);
                     return 1;
                 }
+#ifdef STRATA_AGX_EXT
+                if (agx_piped_suffix && !sl.stop && k >= 3 && sl.lk_m >= std::max(8, o.suffix_draft) &&
+                    (dr != 1 || k > nd) && sl.rounds >= agx_lk_cool_until[(size_t) b]) {
+                    sl.w_lk = true;
+                    sl.w_n = std::min(k, room);
+                    return 1;
+                }
+#endif
             }
             if (dr == 0) return 0;
             sl.w_lk = false;
