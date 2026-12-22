@@ -13,6 +13,7 @@
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
 #include "strata/agx/dispatch_prefill.hpp" // AGX-HOOK:lane-a-pf-inc
+#include "strata/program/batch_read.hpp" // AGX-HOOK:disjoint-draft-scratch
 #endif
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
@@ -2080,6 +2081,85 @@ struct Prefill::Impl {
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
     } lm;
+#ifdef STRATA_AGX_EXT
+    // STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1: persistent last-stage draft_kv slab + dedicated stream/cuBLAS handle
+    cudaStream_t draft_stream = nullptr;
+    cudaEvent_t draft_in_ev = nullptr;
+    uint8_t* draft_slab = nullptr;
+    size_t draft_slab_bytes = 0;
+    uint16_t* draft_gs = nullptr;
+    int64_t draft_gs_elems = 0;
+    uint8_t* draft_region = nullptr;
+    uint64_t draft_region_bytes = 0;
+    core::PinnedRing draft_up_ring;
+    Gemm draft_gemm;
+    bool draft_disjoint_ready = false;
+    bool draft_disjoint_tried = false;
+
+    static bool disjoint_draft_scratch_enabled() {
+        const char* v = std::getenv("STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }
+
+    bool ensure_disjoint_draft_scratch(std::string& err) {
+        if (draft_disjoint_ready) return true;
+        if (draft_disjoint_tried || g == nullptr) return false;
+        draft_disjoint_tried = true;
+        const core::OnDevice on_d(device);
+        const core::ModelGeometry& geom = *g;
+        const int64_t Nn = geom.n_embd, KV = geom.n_head_kv * geom.head_dim;
+        auto up256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+        const int64_t gs_elems = std::max<int64_t>(Nn * Nn, Nn * KV);
+        const size_t gs_bytes = up256((size_t) gs_elems * sizeof(uint16_t));
+        const size_t ws_bytes = size_t(2) << 20;
+        const size_t slab_bytes = (size_t) strata::program::disjoint_draft_scratch_bytes(Nn, geom.hc, geom.hc_lr, KV, 64);
+
+        auto cleanup = [&] {
+            draft_up_ring.release();
+            if (draft_in_ev) { (void) cudaEventDestroy(draft_in_ev); draft_in_ev = nullptr; }
+            if (draft_stream) { (void) cudaStreamDestroy(draft_stream); draft_stream = nullptr; }
+            if (draft_slab) { (void) cudaFree(draft_slab); draft_slab = nullptr; }
+            draft_gs = nullptr;
+            draft_gs_elems = 0;
+            draft_region = nullptr;
+            draft_region_bytes = 0;
+            draft_slab_bytes = 0;
+        };
+
+        if (cudaStreamCreateWithFlags(&draft_stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&draft_in_ev, cudaEventDisableTiming) != cudaSuccess ||
+            cudaMalloc((void**) &draft_slab, slab_bytes) != cudaSuccess) {
+            err = std::string("prefill: disjoint draft scratch alloc failed: ") + cudaGetErrorString(cudaGetLastError());
+            cleanup();
+            return false;
+        }
+        uint8_t* p = draft_slab;
+        uint16_t* gs = reinterpret_cast<uint16_t*>(p); p += gs_bytes;
+        draft_gs = gs;
+        draft_gs_elems = gs_elems;
+        void* ws = static_cast<void*>(p); p += ws_bytes;
+        draft_region = p;
+        draft_region_bytes = (uint64_t) (slab_bytes - (size_t) (p - draft_slab));
+        draft_slab_bytes = slab_bytes;
+
+        if (!draft_gemm.init_external(draft_stream, gs, gs_elems, ws, ws_bytes, err)) {
+            cleanup();
+            return false;
+        }
+        draft_gemm.set_f16_io(f16_io);
+        draft_gemm.set_bf16_nocache(true);
+        (void) cudaStreamSynchronize(draft_stream);
+        draft_disjoint_ready = true;
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "strata prefill: STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1 active on CUDA%d "
+                                 "(slab=%.1f MiB, draft_region=%.1f MiB, dedicated stream + cublasHandle_t)\n",
+                         device, (double) slab_bytes / (1024.0 * 1024.0),
+                         (double) draft_region_bytes / (1024.0 * 1024.0));
+        }
+        return true;
+    }
+#endif
 };
 
 namespace {
@@ -2199,6 +2279,24 @@ void Prefill::reset() {
 
 void Prefill::release() {
     if (!impl_) return;
+#ifdef STRATA_AGX_EXT
+    strata::program::set_prefill_disjoint_draft_scratch_ready(this, false);
+    if (impl_->draft_stream || impl_->draft_in_ev || impl_->draft_slab) {
+        const core::OnDevice on_d(impl_->device);
+        if (impl_->draft_stream) (void) cudaStreamSynchronize(impl_->draft_stream);
+        impl_->draft_up_ring.release();
+        if (impl_->draft_in_ev) { (void) cudaEventDestroy(impl_->draft_in_ev); impl_->draft_in_ev = nullptr; }
+        if (impl_->draft_stream) { (void) cudaStreamDestroy(impl_->draft_stream); impl_->draft_stream = nullptr; }
+        if (impl_->draft_slab) { (void) cudaFree(impl_->draft_slab); impl_->draft_slab = nullptr; }
+        impl_->draft_gs = nullptr;
+        impl_->draft_gs_elems = 0;
+        impl_->draft_region = nullptr;
+        impl_->draft_region_bytes = 0;
+        impl_->draft_slab_bytes = 0;
+        impl_->draft_disjoint_ready = false;
+        impl_->draft_disjoint_tried = false;
+    }
+#endif
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
@@ -3372,6 +3470,20 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                      (long long) (Prefill::bytes_needed(g, ss, chunk, src != nullptr) >> 20), (long long) (o.used >> 20));
     { int wd = 0; if (cudaGetDevice(&wd) == cudaSuccess) warm_gemm_libraries(wd); else (void) cudaGetLastError(); }
     pf_mark("init: warm_gemm_libraries (BLAS handles, workspaces)", tr_last);
+#if defined(STRATA_AGX_EXT) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (Impl::disjoint_draft_scratch_enabled() && ss.layer_hi == g.n_layers) {
+        std::string derr;
+        const bool ok_disjoint = m.ensure_disjoint_draft_scratch(derr);
+        strata::program::set_prefill_disjoint_draft_scratch_ready(this, ok_disjoint);
+        if (!ok_disjoint) {
+            std::fprintf(stderr, "strata prefill: STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1 init warning on CUDA%d: %s\n",
+                         m.device, derr.c_str());
+        }
+        pf_mark("init: STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH (24 MiB slab + dedicated cuBLAS)", tr_last);
+    } else {
+        strata::program::set_prefill_disjoint_draft_scratch_ready(this, false);
+    }
+#endif
     return true;
 }
 
@@ -3730,7 +3842,11 @@ bool Prefill::idle(std::string& err) {
     Impl& m = *impl_;
     if ((m.cs && cudaStreamSynchronize(m.cs) != cudaSuccess) ||
         (m.copy && cudaStreamSynchronize(m.copy) != cudaSuccess) ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)
+#ifdef STRATA_AGX_EXT
+        || (m.draft_stream && cudaStreamSynchronize(m.draft_stream) != cudaSuccess)
+#endif
+        ) {
         (void) cudaGetLastError();
         err = "prefill: the prompt path's streams failed";
         return false;
@@ -3787,6 +3903,147 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     core::QsaState& st = mtp.kv_state_rw();
     if (!mtp.has_kv()) return decline("the drafter owns shared weights only (no private K/V)");
     if (off) return decline("STRATA_MTP_BATCH=0");
+#if defined(STRATA_AGX_EXT) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    // Disjoint last-stage draft_kv path (STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1): uses dedicated
+    // slab, stream, cuBLAS handle, and pinned upload ring so STRATA_PIPED_CONCURRENT=1 never races
+    // with the concurrent prefill reader thread on m.region/m.cs/m.gemm/m.up_ring.
+    if (Impl::disjoint_draft_scratch_enabled()) {
+        std::string derr;
+        if (!m.ensure_disjoint_draft_scratch(derr)) {
+            strata::program::set_prefill_disjoint_draft_scratch_ready(this, false);
+            return decline("disjoint draft scratch unavailable (fail-closed to prevent stage race)");
+        }
+        strata::program::set_prefill_disjoint_draft_scratch_ready(this, true);
+        if (n <= 0 || m.g == nullptr) return decline("no prompt scratch region on this path");
+        if (st.kv_mode != 0 && !(st.kv_mode == 2 && ring_ok))
+            return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and STRATA_MTP_BATCH_RING=0" : "the drafter's K/V mode is not paged/ring");
+        if (st.kv_hybrid) return decline("the drafter's K/V is hybrid (kv_hybrid)");
+        if (mtp.device() != m.device) return decline("the drafter is on another device than this prefill path");
+        const auto t0 = Clock::now();
+        const core::ModelGeometry& g = *m.g;
+        const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
+        constexpr int kQ8_0 = 8;
+        const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
+        const void* w_fe = mtp.tensor_q8("fc_embedding.weight");
+        const float* w_nh = mtp.tensor_f32("pre_fc_norm_hidden.weight");
+        const void* w_fh = mtp.tensor_q8("fc_hidden.weight");
+        const float* w_hn = mtp.tensor_f32("attn_hyper_connection.hc_norm.weight");
+        const uint16_t* w_dn = mtp.tensor_bf16("attn_hyper_connection.input_mix_weight_down.weight");
+        const uint16_t* w_up = mtp.tensor_bf16("attn_hyper_connection.input_mix_weight_up.weight");
+        const void* w_k = mtp.tensor_q8("self_attn.k_proj.weight");
+        const void* w_v = mtp.tensor_q8("self_attn.v_proj.weight");
+        const float* w_kn = mtp.tensor_f32("self_attn.k_norm.weight");
+        if (!w_ne || !w_fe || !w_nh || !w_fh || !w_hn || !w_dn || !w_up || !w_k || !w_v || !w_kn)
+            return decline("a drafter tensor is missing (Q8_0 projections / norms)");
+        const core::NativeEmbed* nemb = core::native_embed();
+        const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
+        if (!nemb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
+                      (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
+            return decline("the token embedding is not gatherable on this path");
+        mtp.note_prefill_tokens(next_tokens, n, cell0);
+        const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
+        if (r0 >= n) {
+            if (st.shared_kv && n > 0) return core::shared_kv_prepare_write(*st.shared_kv, cell0, n, m.draft_stream, err);
+            return true;
+        }
+        const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64;
+        int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.draft_region_bytes / per_row) & ~(int64_t) 63);
+        if (st.kv_mode == 2)
+            B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+        if (const int64_t cap = ple_batch_cap(); cap > 0) {
+            ple_batch_cap_log_once(cap);
+            B = draft_kv_batch_size(B, cap);
+        }
+        if (B < 64) return decline("too little scratch for a 64-row batch");
+        uint8_t* q = m.draft_region;
+        auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
+        float* emb = (float*) carve((size_t) B * Nn * 4);
+        uint16_t* en16 = (uint16_t*) carve((size_t) B * Nn * 2);
+        float* e2 = (float*) carve((size_t) B * Nn * 4);
+        float* hn = (float*) carve((size_t) B * HCN * 4);
+        uint16_t* hn16 = (uint16_t*) carve((size_t) B * HCN * 2);
+        float* h2 = (float*) carve((size_t) B * Nn * 4);
+        float* Rm = (float*) carve((size_t) B * HCN * 4);
+        float* grs = (float*) carve((size_t) B * HC * 4);
+        uint16_t* xn16 = (uint16_t*) carve((size_t) B * HCN * 2);
+        float* lo = (float*) carve((size_t) B * LR * 4);
+        uint16_t* lo16 = (uint16_t*) carve((size_t) B * LR * 2);
+        float* gated = (float*) carve((size_t) B * HCN * 4);
+        float* mixed = (float*) carve((size_t) B * Nn * 4);
+        uint16_t* mixed_h = (uint16_t*) carve((size_t) B * Nn * 2);
+        float* Kc = (float*) carve((size_t) B * KV * 4);
+        float* Vc = (float*) carve((size_t) B * KV * 4);
+        int32_t* tok = (int32_t*) carve((size_t) B * 4);
+        if ((uint64_t) (q - m.draft_region) > m.draft_region_bytes) return decline("the batch buffers do not fit the scratch region");
+        if (!mtp.idle(err)) return false;
+        const cudaStream_t dcs = m.draft_stream;
+        if (st.shared_kv && n > 0 && !core::shared_kv_prepare_write(*st.shared_kv, cell0, n, dcs, err)) return false;
+        if (m.cs != nullptr && m.cs != dcs && m.draft_in_ev != nullptr && R_rows == m.R) {
+            if (cudaEventRecord(m.draft_in_ev, m.cs) != cudaSuccess ||
+                cudaStreamWaitEvent(dcs, m.draft_in_ev, 0) != cudaSuccess) {
+                err = std::string("prefill: draft_stream input order failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        strata::kernels::QsaShapes s = core::qsa_shapes(g);
+        std::vector<int32_t> tk((size_t) B);
+        for (int64_t b0 = r0; b0 < n; b0 += B) {
+            const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
+            for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
+            if (m.draft_up_ring.h2d(tok, tk.data(), (size_t) nb * 4, dcs) != cudaSuccess) {
+                err = "prefill: the draft tokens' upload failed";
+                return false;
+            }
+            if (nemb) {
+                nemb->gather_dev(tok, nb, emb, dcs);
+            } else {
+                const auto* codes = (const uint8_t*) wemb->data;
+                const auto* scales = (const float*) (codes + wemb->codes_bytes);
+                const auto* offsets = wemb->has_offset ? (const float*) (codes + wemb->codes_bytes + wemb->scales_bytes) : nullptr;
+                strata::kernels::embedding_gather_dev(codes, scales, offsets, tok, (int) nb, wemb->ne0, wemb->code_bits,
+                                                      wemb->code_bias, wemb->group_elems,
+                                                      (uint64_t) (wemb->ne0 / (8 / wemb->code_bits)),
+                                                      (uint64_t) (wemb->ne0 / wemb->group_elems), emb, dcs);
+            }
+            rms_rows(emb, w_ne, nb, Nn, Nn, EPS, dcs);
+            to_f16(emb, en16, nb * Nn, dcs);
+            m.draft_gemm.native(en16, kQ8_0, w_fe, e2, nb, Nn, Nn);
+            cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, dcs);
+            if (mtp.hnorm_per_stream())
+                strata::kernels::native_qsa_rms_norm_grouped(hn, w_nh, hn, (int) Nn, (int) g.hc, (int) (nb * g.hc), EPS, dcs);
+            else
+                rms_rows(hn, w_nh, nb, HCN, HCN, EPS, dcs);
+            to_f16(hn, hn16, nb * HCN, dcs);
+            m.draft_gemm.native(hn16, kQ8_0, w_fh, h2, nb * g.hc, Nn, Nn);
+            strata::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, dcs);
+            gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, dcs);
+            m.draft_gemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
+            gr_silu(lo, lo16, nb, dcs);
+            m.draft_gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
+            gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, dcs, mixed_h);
+            m.draft_gemm.native(mixed_h, kQ8_0, w_k, Kc, nb, KV, Nn);
+            m.draft_gemm.native(mixed_h, kQ8_0, w_v, Vc, nb, KV, Nn);
+            rms_rows(Kc, w_kn, nb * g.n_head_kv, g.head_dim, g.head_dim, EPS, dcs);
+            rope(Kc, nb, g.n_head_kv, g.head_dim, KV, c0, strata::kernels::rope_scaling(), dcs);
+            if (st.kv_rot) {
+                strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, dcs);
+                strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, dcs);
+            }
+            if (st.kv_q4) {
+                strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, dcs, &st.host);
+            } else {
+                kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                          st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, dcs, &st.host, nullptr, 0, st.storage);
+            }
+        }
+        if (cudaStreamSynchronize(dcs) != cudaSuccess) {
+            err = std::string("prefill: the draft layer's K/V (disjoint): ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        mtp.ms_prefill += ms_since(t0);
+        return true;
+    }
+#endif
     if (n <= 0 || m.g == nullptr || m.region == nullptr) return decline("no prompt scratch region on this path");
     if (st.kv_mode != 0 && !(st.kv_mode == 2 && ring_ok))
         return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and STRATA_MTP_BATCH_RING=0" : "the drafter's K/V mode is not paged/ring");
