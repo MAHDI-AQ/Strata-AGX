@@ -407,5 +407,23 @@ void verifier_set_batch_doorbell_agx(strata::core::Verifier* self, bool active,
                                      uint32_t seq_want) noexcept;
 bool verifier_batch_doorbell_active_agx(const strata::core::Verifier* self) noexcept;
 uint32_t verifier_batch_seq_want_agx(const strata::core::Verifier* self) noexcept;
+bool verifier_zero_dram_topk_rec_agx(const strata::core::Verifier* self) noexcept;
+void verifier_set_zero_dram_topk_rec_agx(strata::core::Verifier* self, bool on) noexcept;
+bool verifier_last_batch_zero_dram_agx(const strata::core::Verifier* self) noexcept;
+void verifier_set_last_batch_zero_dram_agx(strata::core::Verifier* self, bool on) noexcept;
+bool verifier_last_run_zero_dram_topk_agx(const strata::core::Verifier* self) noexcept;
+void verifier_set_last_run_zero_dram_topk_agx(strata::core::Verifier* self, bool on) noexcept;
+bool verifier_can_use_batch_zero_dram_topk_agx(
+    const strata::core::Verifier* self, const strata::core::NativeHead* head,
+    const int* rows, int S, int cap_S,
+    const std::vector<strata::kernels::SamplerParams>& slot_sp,
+    const std::vector<float*>& slot_bias_dev,
+    bool head_sampling, bool need_logits) noexcept;
+bool verifier_stage_batch_zero_dram_penalties_agx(
+    const strata::core::NativeHead* head, const int* rows, int S, const int32_t* tokens,
+    size_t n_slots,
+    const std::vector<strata::kernels::SamplerParams>& slot_sp,
+    const std::vector<std::vector<int32_t>>& slot_tail,
+    void* stream0, std::string& err);
 
 }  // namespace strata::agx::decode

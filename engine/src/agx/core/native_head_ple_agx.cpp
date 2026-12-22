@@ -429,8 +429,8 @@ bool native_head_prepare_zero_dram_topk(const strata::core::NativeHead& head, in
             return false;
         }
     }
-    const size_t n_in = (head.row_bytes() > 0 && head.type() == 14) ? ((head.row_bytes() / 210u) * 256u)
-                                                                      : ((head.row_bytes() / 176u) * 256u);
+    const size_t n_in = zd_head_n_in(head);
+    if (n_in == 0) return false;
     {
         strata::core::OnDevice on(head.device());
         if (!dense_bm64_topk64_prepare_agx(head.type(), static_cast<int>(n_in), head.split_rows0(), want_t)) return false;
@@ -439,6 +439,10 @@ bool native_head_prepare_zero_dram_topk(const strata::core::NativeHead& head, in
         strata::core::OnDevice on(head.peer_device());
         if (!dense_bm64_topk64_prepare_agx(head.type(), static_cast<int>(n_in), head.split_rows1(), want_t)) return false;
     }
+    if (!zd_ensure_cand_buffers(ext, head, want_t, nb0, nb1)) return false;
+    const size_t q8_bytes = strata::kernels::native_q8_1_bytes(static_cast<int>(n_in), want_t);
+    const size_t nf_elems = static_cast<size_t>(want_t) * static_cast<size_t>(strata::kernels::kNonfiniteBlocks);
+    if (!zd_ensure_sync(zd_sync_get_or_create(head), q8_bytes, nf_elems)) return false;
     ext.zero_dram_prepared = true;
     return true;
 }
@@ -469,10 +473,12 @@ bool native_head_stage_zero_dram_penalties(const strata::core::NativeHead& head,
                                cudaMemcpyHostToDevice, cs);
     }
     if (ext->d_pen_table1 != nullptr) {
+        ZdPeerSync* sy = zd_sync_get_or_create(head);
+        cudaStream_t ps = (sy != nullptr) ? sy->peer_stream : nullptr;
         strata::core::OnDevice on1(head.peer_device());
         (void) cudaMemcpyAsync(ext->d_pen_table1, ext->h_pen_table,
                                sizeof(strata::kernels::Topk64PenaltyTable),
-                               cudaMemcpyHostToDevice, nullptr);
+                               cudaMemcpyHostToDevice, ps);
     }
     return true;
 }

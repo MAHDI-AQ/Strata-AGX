@@ -5963,6 +5963,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                  ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                                  : nullptr;
                     if (head_->is_split() && T <= head_->max_split_t()) {
+#ifdef STRATA_AGX_EXT
+                        if (strata::agx::decode::verifier_zero_dram_topk_rec_agx(this)) { // AGX-HOOK:zero-dram-topk-rec
+                            bool zd_used = false;
+                            if (!strata::agx::decode::native_head_try_verify_split_zero_dram(
+                                    *head_, xq_, xil_, nullptr, h0, HT, g_mmvq_il(), arg_scratch_,
+                                    m_out_ + h0, nf_dst, cs, /*skip_argmax=*/true, /*zero_dram_topk=*/true,
+                                    &zd_used) || !zd_used) {
+                                err = "verify head: zero-dram split topk64 capture requested but inactive";
+                                return false;
+                            }
+                        } else
+#endif
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
@@ -6940,6 +6952,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_batch_ = false;
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-run
+#endif
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -8644,14 +8659,23 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     auto key = bkey(rows, S, hbase);
 #ifdef STRATA_AGX_EXT
+    const bool use_zd = strata::agx::decode::verifier_last_batch_zero_dram_agx(this); // AGX-HOOK:zero-dram-cap-batch
     if (strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) && dc_rows_ >= 1) { // AGX-HOOK:coalesce-bkey
         if (strata::agx::decode::verifier_in_collapse_head_commit_agx(this)) key.push_back(-4);
         else if (strata::agx::decode::verifier_coalesce_save_enabled_agx()) key.push_back(-3);
     }
+    if (use_zd) key.push_back(-5);
 #endif
     cudaGraphExec_t& ex = exec_bm_[key];
     if (ex != nullptr) return true;
     cudaGraph_t graph = nullptr;
+#ifdef STRATA_AGX_EXT
+    struct ZdRecScope {
+        Verifier* v;
+        ZdRecScope(Verifier* self, bool on) : v(self) { strata::agx::decode::verifier_set_zero_dram_topk_rec_agx(v, on); }
+        ~ZdRecScope() { strata::agx::decode::verifier_set_zero_dram_topk_rec_agx(v, false); }
+    } zd_scope(this, use_zd);
+#endif
     if (!record_batch_window_graph(rows, S, hbase, graph, err)) return false;
     const bool made = instantiate_evicting(ex, graph, key, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
@@ -9314,6 +9338,9 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-blr
+#endif
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
@@ -9357,6 +9384,9 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 #ifdef STRATA_AGX_EXT
     if (will_collapse_piggyback) key.push_back(-4);
     else if (coalesce_save) key.push_back(-3);
+    const bool run_zd = strata::agx::decode::verifier_last_batch_zero_dram_agx(this); // AGX-HOOK:zero-dram-key-blr
+    if (run_zd) key.push_back(-5);
+    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, run_zd);
 #endif
     const auto exec_it = exec_bm_.find(key);
     if (exec_it == exec_bm_.end() || exec_it->second == nullptr) {
@@ -9922,6 +9952,23 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
     const bool single_slot_cache = use_single_slot_cache(rows, S);
     const auto single_slot_key = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_set_last_batch_zero_dram_agx(this, false); // AGX-HOOK:zero-dram-stage
+    bool want_zd = !single_slot_cache && g_ != nullptr && le_ >= g_->n_layers &&
+        strata::agx::decode::verifier_can_use_batch_zero_dram_topk_agx(
+            this, head_, rows, S, use_collapsed_batch_key(rows, S) ? effective_s_key(S) : S,
+            slot_sp_, slot_bias_dev_, head_sampling_, need_logits_) &&
+        strata::agx::decode::native_head_prepare_zero_dram_topk(
+            *head_, use_collapsed_batch_key(rows, S) ? effective_s_key(S) : S);
+    if (want_zd) {
+        std::string zd_err;
+        if (!strata::agx::decode::verifier_stage_batch_zero_dram_penalties_agx(
+                head_, rows, S, tokens, slots_.size(), slot_sp_, slot_tail_, cs_, zd_err)) {
+            want_zd = false;
+        }
+    }
+    strata::agx::decode::verifier_set_last_batch_zero_dram_agx(this, want_zd);
+#endif
     if (single_slot_cache) {
         single_slot_used_[single_slot_key] = ++bm_tick_;
         if (!capture_batch_single_slot(rows, S, hbase, err) ||
@@ -9934,6 +9981,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             if (strata::agx::decode::verifier_in_collapse_head_commit_agx(this)) key.push_back(-4);
             else if (strata::agx::decode::verifier_coalesce_save_enabled_agx()) key.push_back(-3);
         }
+        if (want_zd) key.push_back(-5);
 #endif
         bool evicted = false;
         if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
@@ -10067,6 +10115,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-rsr
+#endif
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
@@ -10079,7 +10130,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         }
         run_exec = it->second.exec;
     } else {
-        run_exec = exec_bm_[bkey(rows, S, 0)];
+        auto bk = bkey(rows, S, 0);
+#ifdef STRATA_AGX_EXT
+        const bool run_zd = strata::agx::decode::verifier_last_batch_zero_dram_agx(this); // AGX-HOOK:zero-dram-key-rsr
+        if (run_zd) bk.push_back(-5);
+        strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, run_zd);
+#endif
+        run_exec = exec_bm_[bk];
     }
 #ifdef STRATA_AGX_EXT
     if (ple_stage() && ss_->ple.ready()) strata::agx::decode::verifier_ple_vram_maybe_promote_agx(this, cs_); // AGX-HOOK:ple-vram-promote-batch
@@ -10497,10 +10554,26 @@ bool Verifier::sample_rows(int S, std::string& err) {
     std::vector<SamplerSlotRow> draws;
     draws.reserve(S);
     int max_hlen = 0;
+#ifdef STRATA_AGX_EXT
+    const bool zd_active = last_batch_ && strata::agx::decode::verifier_last_run_zero_dram_topk_agx(this) &&
+                           !split_logits_materialized_ && head_ != nullptr && head_->loaded() &&
+                           head_->is_split() && S > 0 && S <= head_->max_split_t(); // AGX-HOOK:zero-dram-sample
+#else
+    const bool zd_active = false;
+#endif
     for (int t = 0; t < S; ++t) {
         auto sp = slot_sp_[(size_t) last_rows_[t]];
         const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) {
+            if (zd_active) {
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                sp.penalty_last_n = 0;
+                SamplerSlotRow row{}; row.params = sp; row.logits_row = t; row.out_idx = t;
+                draws.push_back(row);
+            }
+            continue;
+        }
         sp.counter = (uint64_t) last_pos_b_[t];
         if (!pen) sp.penalty_last_n = 0;
         else max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
@@ -10508,8 +10581,15 @@ bool Verifier::sample_rows(int S, std::string& err) {
         draws.push_back(row);
     }
     if (draws.empty()) return true;
+    bool zd_sampled = false;
+#ifdef STRATA_AGX_EXT
+    if (zd_active) {
+        zd_sampled = strata::agx::decode::native_head_sample_split_dist_topk_slots(
+            *head_, nullptr, S, draws.data(), (int) draws.size(), nullptr, nullptr, 0, m_out_, cs_, nullptr);
+    }
+#endif
     std::vector<int32_t> hrows_fallback;
-    if (max_hlen > 0) {
+    if (!zd_sampled && max_hlen > 0) {
         std::vector<const int32_t*> tails(slots_.size(), nullptr);
         std::vector<int64_t> n_tails(slots_.size(), 0);
         for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
@@ -10551,21 +10631,23 @@ bool Verifier::sample_rows(int S, std::string& err) {
             row.history = slot_hist_d_ + (size_t) row.logits_row * max_hlen; row.history_len = max_hlen;
         }
     }
-    ensure_full_logits(S, false);
-    ensure_head_logits(S, false);
-    std::vector<SamplerSlotRow> sampled;
-    sampled.reserve(draws.size());
-    for (const auto& row : draws) {
-        if (row.params.greedy || strata::kernels::sampler_temperature_greedy(row.params.temperature))
-            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
-                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
-        else sampled.push_back(row);
-    }
-    if (!sampled.empty() && !strata::kernels::sample_tokens_slots(head_logits_, (int) n_vocab_, sampled.data(),
-                                                                  (int) sampled.size(), m_out_, cs_)) {
-        for (const auto& row : sampled)
-            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
-                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+    if (!zd_sampled) {
+        ensure_full_logits(S, false);
+        ensure_head_logits(S, false);
+        std::vector<SamplerSlotRow> sampled;
+        sampled.reserve(draws.size());
+        for (const auto& row : draws) {
+            if (row.params.greedy || strata::kernels::sampler_temperature_greedy(row.params.temperature))
+                strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                              row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+            else sampled.push_back(row);
+        }
+        if (!sampled.empty() && !strata::kernels::sample_tokens_slots(head_logits_, (int) n_vocab_, sampled.data(),
+                                                                      (int) sampled.size(), m_out_, cs_)) {
+            for (const auto& row : sampled)
+                strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                              row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+        }
     }
 #ifdef STRATA_AGX_EXT
     if (strata::agx::decode::verifier_sample_want_async_agx(this)) { // AGX-HOOK:sampler-async
@@ -10655,6 +10737,9 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-bls
+#endif
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
 #ifdef STRATA_AGX_EXT
@@ -10692,9 +10777,14 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
             commit_exec = cit->second.exec;
         }
     } else {
-        const auto bk = bkey(rows, S, hbase);
-        run_exec = exec_bm_[bk];
+        auto bk = bkey(rows, S, hbase);
         if (!batch_self_commits(rows, S)) commit_exec = commit_bm_[bk];
+#ifdef STRATA_AGX_EXT
+        const bool run_zd = strata::agx::decode::verifier_last_batch_zero_dram_agx(this); // AGX-HOOK:zero-dram-key-bls
+        if (run_zd) bk.push_back(-5);
+        strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, run_zd);
+#endif
+        run_exec = exec_bm_[bk];
     }
 #ifdef STRATA_AGX_EXT
     if (commit_exec != nullptr && use_collapsed_batch_key(rows, S) &&
@@ -10997,6 +11087,20 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
 #else
     if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
     const OnDevice on_device(device_);
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::decode::verifier_last_run_zero_dram_topk_agx(this) && head_mixed_ != nullptr &&
+        head_logits_ != nullptr && g_ != nullptr) { // AGX-HOOK:zero-dram-materialize
+        const int64_t N = g_->n_embd;
+        const int step = std::max(1, std::min(max_t_, strata::kernels::kVerifyMaxT));
+        for (int h0 = 0; h0 < T; h0 += step) {
+            const int HT = std::min(T - h0, step);
+            strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+            head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_,
+                                    m_out_ + h0, nullptr, cs_);
+        }
+        strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(const_cast<Verifier*>(this), false);
+    }
+#endif
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
@@ -11150,6 +11254,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     last_batch_ = false;
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
+#ifdef STRATA_AGX_EXT
+    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-run
+#endif
     bool staged = pl_prestaged_ && last_t_ == T && last_pos0_ == pos0;
     for (int t = 0; staged && t < T; ++t) staged = last_tokens_[t] == tokens[t];
     if (staged && ss.ple.ready() && ple_stage())
