@@ -29,6 +29,13 @@ struct PrefillLaneAState {
     void* recv_consumed_ev[kMaxAsyncRingWins] = {};
     bool slot_in_flight[kMaxAsyncRingWins] = {};
 
+    // Per-slot compressed handoff staging (lazy-allocated; 0=FP32, 1=BF16, 2=Q8_0).
+    void* pack_dev[kMaxAsyncRingWins] = {};
+    size_t pack_dev_bytes[kMaxAsyncRingWins] = {};
+    void* unpack_dev[kMaxAsyncRingWins] = {};
+    size_t unpack_dev_bytes[kMaxAsyncRingWins] = {};
+    bool pack_in_flight[kMaxAsyncRingWins] = {};
+
     // Ring cursor & effective window count.
     int ring_wins = 2;
     int tx_slot = 0;
@@ -36,6 +43,8 @@ struct PrefillLaneAState {
     void* pending_rx_ev = nullptr;      // Producer's d2h_done_ev handed to consumer
     const float* pending_rx_host = nullptr;
     int64_t pending_rx_rows = 0;
+    int pending_rx_fmt = 0;             // 0=FP32, 1=BF16, 2=Q8_0, 3=P2P-direct
+    bool pending_rx_p2p = false;
 
     // Cached partial-P2P capability probe to direct successor stage.
     int peer_dev = -1;
@@ -43,7 +52,23 @@ struct PrefillLaneAState {
     bool peer_ok = false;
 
     bool logged_banner = false;
+    bool logged_tx_banner = false;
 };
+
+/// Dynamic piped read piece (ported from 4be7c9604:batch_read.hpp):
+/// When active_decodes == 0 or prompt_tokens <= 2048, returns 0 so Prefill::run()
+/// processes the full prompt in one pipelined call without per-4096t drain bubbles.
+inline int64_t dynamic_piped_read_piece(int64_t piece_tokens, int64_t chunk,
+                                        int active_decodes, int64_t prompt_tokens) noexcept {
+    if (prompt_tokens <= 2048 || active_decodes <= 0) return 0;
+    const int64_t c = chunk > 0 ? chunk : 1;
+    int64_t target = (active_decodes == 1) ? 2048 : 1024;
+    if (piece_tokens > 0 && piece_tokens < target) target = piece_tokens;
+    int64_t n_chunks = target / c;
+    if (n_chunks < 1) n_chunks = 1;
+    if (n_chunks > 64) n_chunks = 64;
+    return n_chunks * c;
+}
 
 /// Resolves effective async PP4 ring window count given requested wins, per-slot bytes, and budget.
 /// Pure host helper (unit-tested without a GPU).

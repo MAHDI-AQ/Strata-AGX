@@ -77,6 +77,9 @@ struct PrefillFlags {
     int64_t pf_micro_chunk_active = 0;      // STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE (0=off)
     bool adaptive_byield = false;           // STRATA_QWEN4_ADAPTIVE_BYIELD
     bool partial_p2p = false;               // STRATA_PARTIAL_P2P
+    bool handoff_q8 = false;                // STRATA_QWEN4_HANDOFF_Q8
+    bool handoff_bf16 = false;              // STRATA_HANDOFF_BF16
+    bool dynamic_prefill = false;           // STRATA_DYNAMIC_PREFILL
 };
 
 namespace detail {
@@ -178,6 +181,9 @@ inline PrefillFlags read_prefill_flags() noexcept {
     f.pf_micro_chunk_active = mca > 0 ? mca : 0;
     f.adaptive_byield = env_on("STRATA_QWEN4_ADAPTIVE_BYIELD");
     f.partial_p2p = env_on("STRATA_PARTIAL_P2P");
+    f.handoff_q8 = env_on("STRATA_QWEN4_HANDOFF_Q8");
+    f.handoff_bf16 = env_on("STRATA_HANDOFF_BF16");
+    f.dynamic_prefill = env_on("STRATA_DYNAMIC_PREFILL");
     return f;
 }
 

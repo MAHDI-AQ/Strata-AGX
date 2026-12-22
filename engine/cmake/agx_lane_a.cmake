@@ -29,6 +29,7 @@ if(STRATA_AGX_EXT_ENABLED)
         src/agx/cuda/gemm_fp8_e4m3_agx.cu
         src/agx/cuda/gdn_kgrp128_agx.cu
         src/agx/cuda/hc_wide_fused_agx.cu
+        src/agx/cuda/handoff_bf16_agx.cu
       )
       if(TARGET CUDA::cublasLt)
         target_link_libraries(strata_prefill PUBLIC CUDA::cublasLt)

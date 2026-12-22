@@ -62,6 +62,7 @@ if(STRATA_AGX_EXT_ENABLED AND NOT DEFINED _STRATA_AGX_TARGETS_WIRED AND TARGET s
       "src/agx/cuda/gemm_fp8_e4m3_agx.cu"
       "src/agx/cuda/gdn_kgrp128_agx.cu"
       "src/agx/cuda/hc_wide_fused_agx.cu"
+      "src/agx/cuda/handoff_bf16_agx.cu"
     )
     file(GLOB _agx_cuda_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/cuda/*.cu")
     list(REMOVE_ITEM _agx_cuda_sources ${_agx_lane_a_cuda_exclude})

@@ -31272,8 +31272,21 @@ int main(int argc, char** argv) {
                     const char* v = ::strata::program::RuntimeConfig::value("STRATA_PIPED_DECODE_MIN_MS");
                     return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
                 }();
-                const bool pr_on = piped && pr_piece > 0;
-                auto piece_now = [&]() -> int64_t {
+                static const bool dynamic_prefill = [] {
+                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_DYNAMIC_PREFILL");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                const bool pr_on = piped && (pr_piece > 0 || dynamic_prefill);
+                auto piece_now = [&]() -> int64_t {  // STRATA_DYNAMIC_PREFILL
+                    if (dynamic_prefill && piped) {
+                        int active_dec = 0;
+                        for (const BSlot& b : bs) if (b.active) ++active_dec;
+                        if ((b0 - a0) <= 2048 || active_dec <= 0) return 0;
+                        const int64_t c = std::max<int64_t>(C, 1);
+                        int64_t target = (active_dec == 1) ? 2048 : 1024;
+                        if (pr_piece > 0 && pr_piece < target) target = pr_piece;
+                        return std::clamp<int64_t>(target / c, 1, 64) * c;
+                    }
                     return pr_on ? strata::program::piped_read_piece(pr_piece, C)
                                  : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
                                                                      yield_chunks);
