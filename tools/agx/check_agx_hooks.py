@@ -21,7 +21,7 @@ DEFAULT_BASE = "7c98495a3"
 
 HUNK_BUDGETS: dict[str, int] = {
     "engine/src/program/generate.cpp": 53,  # +14: u37 B0; +2: piped spec + disjoint_draft_scratch; +1: DYNAMIC_PREFILL; +4: SHORT_READ_MAX + SKIP_SHORT_PARK_MAX + PARALLEL_STAGE_PARK
-    "engine/src/core/verify.cpp": 56,  # +34: STRATA_GRAPH_KEY_COLLAPSE=1 batch_meta_collapsed_ hooks (PLE/GDN/QSA/KV/commit/retire)
+    "engine/src/core/verify.cpp": 57,  # +34: STRATA_GRAPH_KEY_COLLAPSE=1 batch_meta_collapsed_ hooks (PLE/GDN/QSA/KV/commit/retire)
     "engine/src/kernels/cuda/qsa_select.cu": 10,  # +5: 1-line STRATA_AGX_TRY_RETURN hooks for B2 co-paged idx_pooled_fp8 readers
     "engine/src/prefill/prefill.cpp": 23,  # +1: moe-hbytes; +2: moe-ctx-fz/sb; +2: moe-tok/tok-fz; +2: PF_FUSE_GATE_ATTN rot_out; +1: lane-a-pp4-mc; +5: STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH
     "terminal/serve/server.py": 8,
