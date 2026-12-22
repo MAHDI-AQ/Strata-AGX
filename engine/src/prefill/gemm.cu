@@ -1,5 +1,6 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#include "strata/agx/dispatch_prefill.hpp"  // AGX-HOOK:lane-a-gemm-inc
 #if !defined(__HIPCC__)
 #include "dense_dp4a.cuh"
 #endif
@@ -1087,6 +1088,7 @@ bool gemm_dequant_side() {
 }
 
 Gemm::~Gemm() {
+    STRATA_AGX_HOOK(strata::agx::prefill::gemm_destroy(this));  // AGX-HOOK:lane-a-gemm-dtor
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
     for (WCatEntry& e : wcat_) if (e.d) (void) cudaFree(e.d);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
@@ -1156,6 +1158,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
 
 #ifdef STRATA_RTX30_CUDA
 void Gemm::invalidate_x_cache() {
+    STRATA_AGX_HOOK(strata::agx::prefill::gemm_invalidate_x(this));  // AGX-HOOK:lane-a-gemm-invx
     ++x_epoch_;
     q81_x_ = nullptr;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
@@ -1190,6 +1193,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
+    STRATA_AGX_HOOK(strata::agx::prefill::gemm_rebind(this, scratch_, scratch_elems_, workspace_, ws_bytes_));  // AGX-HOOK:lane-a-gemm-rebind
 #ifdef STRATA_RTX30_CUDA
     invalidate_x_cache();
 #endif  // STRATA_RTX30_CUDA
@@ -2203,6 +2207,10 @@ __global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::prefill::gemm_check_and_sync_act_epoch(this, stream_)) invalidate_x_cache();  // AGX-HOOK:lane-a-b05a-epoch
+    if (strata::agx::prefill::try_gemm_native(this, handle_, stream_, scratch_, scratch_elems_, workspace_, ws_bytes_, X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx)) return;  // AGX-HOOK:lane-a-gemm-native
+#endif
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory

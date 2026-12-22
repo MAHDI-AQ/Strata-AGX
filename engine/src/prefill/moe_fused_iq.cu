@@ -20,6 +20,7 @@
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 #include "strata/prefill/moe_fused_iq.hpp"
+#include "strata/agx/dispatch_prefill.hpp"  // AGX-HOOK:lane-a-moe-inc
 #include "../backends/cuda/schedule_scope.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -4103,6 +4104,7 @@ static void pp890_note(int gu_type, int d_type, bool own) {
 #endif
 
 bool native_supported(int gu_type, int d_type) {
+    STRATA_AGX_TRY_RETURN(strata::agx::prefill::moe_native_supported(gu_type, d_type), true);  // AGX-HOOK:lane-a-moe-sup
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if (pp890_takes_pair(gu_type, d_type)) return true;   // the PP890 pairs; every other pair goes on to the rules below (the Control's STRATA_PF_FUSED=1: the int8 kernels)
 #endif
@@ -4516,6 +4518,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     g_dm16_used = false;
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::prefill::try_experts_native_batch(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-batch
+#endif
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
@@ -5090,12 +5095,18 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     ck(cudaGetLastError(), "experts_native");
 }
 
-bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws; }
+bool native_wide() {
+    STRATA_AGX_TRY_RETURN(strata::agx::prefill::moe_native_wide(), true);  // AGX-HOOK:lane-a-moe-wide
+    const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws;
+}
 
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::prefill::try_experts_native_wide(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-wb
+#endif
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)

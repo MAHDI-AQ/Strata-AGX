@@ -1,0 +1,235 @@
+// include/strata/agx/dispatch_prefill.hpp - Razor-thin C++ dispatch declarations for Lane A sidecars.
+//
+// Upstream prefill files (`moe_fused_iq.cu`, `gemm.cu`, `kernels.cu`, `prefill.cpp`) call ONLY
+// these functions via 1-to-3-line `// AGX-HOOK:<id>` macros. When `STRATA_AGX_EXT` is undefined
+// (e.g., default `flash_next` builds), every hook compiles out to 0 bytes / 0 symbols.
+#pragma once
+
+#include "strata/agx/hooks.hpp"
+#include "strata/agx/env_prefill.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace strata::prefill {
+class Gemm;
+class Prefill;
+namespace fused {
+struct Batch;
+struct WideBatch;
+struct NativeGeom;
+}  // namespace fused
+}  // namespace strata::prefill
+
+namespace strata::agx::prefill {
+
+#ifdef STRATA_AGX_EXT
+
+// ============================================================================
+// 1. MoE Prefill Sidecars (`moe_prefill_dm16_agx.cu`, `moe_prefill_i8_2cta_agx.cu`)
+// ============================================================================
+
+/// Sets per-thread FP16 activation / H-buffer context before `fused::experts_native`.
+void set_moe_f16a_context(const void* x16, size_t h_bytes, int64_t n_tok, void* stream) noexcept;
+
+/// Clears per-thread FP16 activation context after a layer's MoE launches finish.
+void clear_moe_f16a_context() noexcept;
+
+/// Returns true if an active Lane A MoE sidecar covers `(gu_type, d_type)` on the current device.
+bool moe_native_supported(int gu_type, int d_type) noexcept;
+
+/// Returns true if an active Lane A MoE sidecar requires the WideBatch path (`native_wide()`).
+bool moe_native_wide() noexcept;
+
+/// Returns true if the active Lane A MoE sidecar can accept `(gu_type, d_type)` for `n_tok` tokens.
+bool moe_kscalar_prefill_t_ok(int gu_type, int d_type, int64_t n_tok) noexcept;
+
+/// Returns true when the next `experts_native` call will consume FP16 `x16` directly via E4M3_ASYNC / I8TC.
+bool moe_f16a_will_use_async(int gu_type, int d_type, int64_t n_rows, size_t h_bytes,
+                             const void* x16, const void* xa) noexcept;
+
+/// Dispatches `experts_native(Batch, ...)` to E4M3_ASYNC DM16 (`sm_89+`) or unified `sm_80+` I8TC.
+/// Writes `*dm16_used_out = true` when FP16 down output was emitted. Returns true if handled.
+bool try_experts_native_batch(const strata::prefill::fused::Batch& b,
+                              const strata::prefill::fused::NativeGeom& g,
+                              int n_expert, int64_t n, const void* scratch, const void* xa,
+                              const int32_t* src, void* ha, float* dm, void* stream,
+                              bool want_dm16, bool* dm16_used_out);
+
+/// Dispatches `experts_native(WideBatch, ...)` to E4M3_ASYNC DM16 (`sm_89+`) or unified `sm_80+` I8TC.
+/// Writes `*dm16_used_out = true` when FP16 down output was emitted. Returns true if handled.
+bool try_experts_native_wide(const strata::prefill::fused::WideBatch& b,
+                             const strata::prefill::fused::NativeGeom& g,
+                             int n_expert, int64_t n, const void* scratch, const void* xa,
+                             const int32_t* src, void* ha, float* dm, void* stream,
+                             bool want_dm16, bool* dm16_used_out);
+
+// Sub-dispatchers implemented in their dedicated -rdc=false TUs:
+bool try_moe_e4m3_async_dm16_wide(const strata::prefill::fused::WideBatch& b,
+                                  const strata::prefill::fused::NativeGeom& g,
+                                  int n_expert, int64_t n, const void* scratch, const void* xa,
+                                  const int32_t* src, void* ha, float* dm, void* stream,
+                                  bool want_dm16, bool* dm16_used_out);
+bool moe_e4m3_async_supported(int gu_type, int d_type) noexcept;
+bool moe_e4m3_async_wide_ready() noexcept;
+
+bool try_moe_i8tc_wide(const strata::prefill::fused::WideBatch& b,
+                       const strata::prefill::fused::NativeGeom& g,
+                       int n_expert, int64_t n, const void* scratch, const void* xa,
+                       const int32_t* src, void* ha, float* dm, void* stream);
+bool moe_i8tc_supported(int gu_type, int d_type) noexcept;
+bool moe_i8tc_wide_ready() noexcept;
+
+// ============================================================================
+// 2. Dense GEMM Sidecar (`gemm_fp8_e4m3_agx.cu`)
+//    FUSED_SCALE_EPILOGUE + SHEXP_IMMA + W8I8_KGRP=1/2 (K_GRP=128) + Ada FP8 Cache (W8_SAFE=3) + sm_86 guard
+// ============================================================================
+
+/// Releases all per-`Gemm*` AGX device buffers and cuBLASLt handles on `Gemm::~Gemm()`.
+void gemm_destroy(const void* gemm_key) noexcept;
+
+/// Invalidates AGX quantized X-activation cache for `gemm_key` (called from `Gemm::invalidate_x_cache()`).
+void gemm_invalidate_x(const void* gemm_key) noexcept;
+
+/// Updates workspace binding for `gemm_key` (called from `Gemm::rebind()`).
+void gemm_rebind(const void* gemm_key, uint16_t* scratch, int64_t scratch_elems,
+                 void* workspace, size_t ws_bytes) noexcept;
+
+/// Checks whether `act_write_epoch(stream)` advanced since the last `Gemm::native()` call on `gemm_key`.
+/// Returns true if upstream `Gemm::invalidate_x_cache()` should also be invoked (B-05a 11-site fix).
+bool gemm_check_and_sync_act_epoch(const void* gemm_key, const void* stream) noexcept;
+
+/// Dispatches `Gemm::native(...)` to W8I8_KGRP (128/32/256), SHEXP_IMMA, FUSED_SCALE_EPILOGUE,
+/// or Ada sm_89 FP8 E4M3 dense cache (strictly refused on sm_86). Returns true if handled.
+bool try_gemm_native(const void* gemm_key, void* cublas_handle, void* stream,
+                     uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
+                     const uint16_t* X, int ggml_type, const void* W_blocks, float* Y,
+                     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx);
+
+/// Emits BF16 output (`Y_bf16`) from `FUSED_SCALE_EPILOGUE` INT8 TC dense GEMM for `GDN_BF16OUT` (T >= 256).
+bool try_gemm_native_i8_bf16_out(const void* gemm_key, void* stream,
+                                 uint16_t* scratch, int64_t scratch_elems,
+                                 const uint16_t* X, int ggml_type, const void* W_blocks,
+                                 uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K);
+
+/// Direct single-call entrypoints for unit / parity tests.
+bool launch_i8_gemm_fused_scale_epilogue_agx(const int8_t* X_i8, const float* scale_x,
+                                             const int8_t* W_i8, const float* scale_w,
+                                             float* Y, int64_t T, int64_t N, int64_t K,
+                                             int64_t ldy, float beta, void* stream);
+bool launch_i8_gemm_kgrp128_agx(const uint16_t* X_f16, const int8_t* W_i8, const float* scale_w_grp,
+                                float* Y, int64_t T, int64_t N, int64_t K,
+                                int64_t ldy, float beta, void* stream);
+bool launch_i8_gemm_kgrp256_agx(const uint16_t* X_f16, const int8_t* W_i8, const float* scale_w_grp,
+                                float* Y, int64_t T, int64_t N, int64_t K,
+                                int64_t ldy, float beta, void* stream);
+bool launch_i8_gemm_kgrp32_q8_agx(const uint16_t* X_f16, const void* W_q8_0,
+                                  float* Y, int64_t T, int64_t N, int64_t K,
+                                  int64_t ldy, float beta, void* stream);
+
+// ============================================================================
+// 3. GDN Sidecar (`gdn_kgrp128_agx.cu`)
+//    NP<3 skip + GDN_TC_NP=2 + vec128 prep_conv + GDN_BF16OUT (T>=256 clamped)
+// ============================================================================
+
+/// Returns true if the AGX fused GDN TC vec128 + BF16OUT path is ready on the current device for `T`.
+bool gdn_conv_recurrence_fused_bf16_ready(const void* qkv, const void* conv_w, const void* hbuf,
+                                          const void* state, const void* y, int64_t T) noexcept;
+
+/// Dispatches `gdn_conv_recurrence_fused(...)` to AGX vec128 `NP<3` skip / `GDN_TC_NP=2` / `GDN_BF16OUT`.
+/// Enforces `T >= 256` clamp on `want_y_f16` and `eff_np` so `T < 256` remains 0-ULP FP32 NP=3.
+bool try_gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w,
+                                   float* hbuf, float* state, const float* gate, const float* beta,
+                                   const float* z, const float* gamma, float eps, float l2eps,
+                                   float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16,
+                                   bool* out_bf16, int64_t qkv_ld, int64_t z_ld,
+                                   bool qkv_bf16, bool z_bf16);
+
+// ============================================================================
+// 4. Hyper-Connection vec128 Write & Exact FP64 Prefill Router (`hc_wide_fused_agx.cu`)
+// ============================================================================
+
+/// Decoupled `vec128` HC write + norm (`STRATA_HC_VEC128_WRITE=1`, `0` spills). Returns true if handled.
+bool try_gr_write_norm_rs_vec128(float* R, const float* bo, const float* inj, int64_t inj_ld,
+                                 const float* w_norm_next, float eps, float* rs, uint16_t* xn16,
+                                 int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
+                                 bool f16img, bool r16);
+
+/// Decoupled `vec128` HC write + norm + next-half inject. Returns true if handled.
+bool try_gr_write_norm_rs_inject_vec128(float* R, const float* bo, const float* inj, int64_t inj_ld,
+                                        const float* w_norm_next, const uint16_t* w_inj_next,
+                                        float eps, float* rs, uint16_t* xn16, float* inj_next_out,
+                                        int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
+                                        bool f16img, bool r16);
+
+/// Decoupled `vec128` fused MoE combine (FP32 or DM16) + HC write + norm [+ optional inject].
+bool try_gr_combine_write_norm_rs_vec128(float* R, const float* Dm, const int32_t* slot,
+                                         const float* w, const float* shared, const float* sg,
+                                         const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                         const uint16_t* w_inj_next, float eps, float* rs,
+                                         uint16_t* xn16, float* inj_next_out, int64_t T,
+                                         void* stream, uint16_t* xn16_lo, int64_t ldx,
+                                         bool f16img, bool dm16, bool r16);
+
+/// Exact FP64 warp softmax + monotone-bracket reduction + FP64 renorm for prefill `route()` (B-05b, KL=0.0).
+bool try_route_exact_fp64(const float* logits, int32_t* ids, float* weights,
+                          int64_t T, int64_t n_expert, void* stream, int64_t ld);
+
+/// Additive MoE combine helper (`acc += sum_k w * Dm[slot]`, `COMBINE_GR_FUSE` / parity tests).
+void moe_combine_add_agx(const float* Dm, const int32_t* slot, const float* w,
+                         float* acc, int64_t T, void* stream);
+
+// ============================================================================
+// 5. Prefill Host Orchestration Sidecar (`engine/src/agx/core/prefill_agx.cpp`)
+//    `PF_ASYNC_PP4` staged prefill + GDN BF16OUT QKV/Z helper + lifecycle cleanup
+// ============================================================================
+
+/// Destroys per-`Prefill*` AGX streams/events on `Prefill::~Prefill()`.
+void prefill_destroy(const void* prefill_key) noexcept;
+
+/// Attempts BF16-output QKV and Z projections for `GDN_BF16OUT` (strictly clamped to `T >= 256`).
+void try_gdn_bf16out_qkvz(const void* gemm_key, void* stream, uint16_t* scratch, int64_t scratch_elems,
+                          bool f16_io, bool kva_state_only, bool kva_gdn_norm, bool loop_on,
+                          int64_t T, int64_t C, int64_t ZV, int64_t N,
+                          const uint16_t* mixed_h, int wqkv_type, const void* wqkv_data,
+                          int wg_type, const void* wg_data,
+                          float* qkv_buf, float* z_buf, const void* conv_w,
+                          const void* hbuf, const void* state, const void* y_buf,
+                          bool& qkv_is_bf16, bool& z_is_bf16);
+
+/// Async PP4 stage receive (`STRATA_QWEN4_PF_ASYNC_PP4=1`): uploads handed-in residual rows
+/// on a dedicated non-blocking H2D side stream and joins via event wait on `compute_stream`.
+/// Returns true if handled (sets `err` and returns true with `ok_out=false` on CUDA error).
+bool try_async_pp4_recv(const void* prefill_key, int device, void* compute_stream,
+                        float* dst_R, const float* hand_in, const void* hand_ev,
+                        int hand_pieces, int64_t c0, int64_t T, int64_t n, int64_t D,
+                        bool& ok_out, std::string& err);
+
+/// Async PP4 stage send (`STRATA_QWEN4_PF_ASYNC_PP4=1`): launches non-blocking D2H (or partial-P2P)
+/// handoff into pinned host slot `h` without host-blocking `cudaStreamSynchronize(compute_stream)`
+/// when `!sync_needed`. Sets `out_ev` to the D2H completion event handed to `next_key`.
+bool try_async_pp4_send(const void* prefill_key, const void* next_key,
+                        int src_device, int dst_device, void* compute_stream,
+                        const float* src_R, float* dst_R_peer, float* host_slot,
+                        int64_t T, int64_t D, bool sync_needed,
+                        const void*& out_ev, bool& used_p2p, bool& ok_out, std::string& err);
+
+#else
+
+inline void set_moe_f16a_context(const void*, size_t, int64_t, void*) noexcept {}
+inline void clear_moe_f16a_context() noexcept {}
+inline bool moe_native_supported(int, int) noexcept { return false; }
+inline bool moe_native_wide() noexcept { return false; }
+inline bool moe_kscalar_prefill_t_ok(int, int, int64_t) noexcept { return true; }
+inline bool moe_f16a_will_use_async(int, int, int64_t, size_t, const void*, const void*) noexcept { return false; }
+inline void gemm_destroy(const void*) noexcept {}
+inline void gemm_invalidate_x(const void*) noexcept {}
+inline void gemm_rebind(const void*, uint16_t*, int64_t, void*, size_t) noexcept {}
+inline bool gemm_check_and_sync_act_epoch(const void*, const void*) noexcept { return false; }
+inline bool gdn_conv_recurrence_fused_bf16_ready(const void*, const void*, const void*, const void*, const void*, int64_t) noexcept { return false; }
+inline void prefill_destroy(const void*) noexcept {}
+
+#endif  // STRATA_AGX_EXT
+
+}  // namespace strata::agx::prefill
