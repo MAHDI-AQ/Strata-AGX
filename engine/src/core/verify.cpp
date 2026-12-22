@@ -2422,7 +2422,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     const bool wide_lfuse = strata::core::wide_lfuse_16_enabled();
 #endif
-    const int lfuse_max_n = strata::core::wide_lfuse_16_max_n(strata::kernels::kVerifyMaxT, wide_lfuse);
+    const int lfuse_max_n =
+        (strata::agx::decode_env::dec_t16_fuse() && strata::kernels::kVerifyMaxT >= 16)
+            ? 16
+            : strata::core::wide_lfuse_16_max_n(strata::kernels::kVerifyMaxT, wide_lfuse);
     const int sh_w64_min_t =
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
         wide_lfuse ? strata::kernels::shared_expert_w64_tc_min_tok() : 0;
@@ -3129,17 +3132,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
 #endif
                 const bool dense_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
-                static const int dense_fuse_min_t = [] {
+                const bool t8_batch_fuse = strata::agx::decode_env::dec_t8_batch_fuse();
+                static const int dense_fuse_min_t = [t8_batch_fuse] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-                    return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+                    if (e != nullptr && e[0] != '\0') return std::max(1, std::atoi(e));
+                    return t8_batch_fuse ? 4 : 9;
                 }();
+                const bool gdn_batch_fuse_ok = !batch_rec_ || t8_batch_fuse;
 #ifdef STRATA_WITH_LOOP
-                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !has_gdn_l && !batch_rec_ && !tree_rec_ &&
+                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !has_gdn_l && gdn_batch_fuse_ok && !tree_rec_ &&
                                                n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                wqkv->native_type == 8 && wg->native_type == 8 &&
                                                dense_i8_tc_decode_enabled();
 #else
-                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !batch_rec_ && !tree_rec_ &&
+                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && gdn_batch_fuse_ok && !tree_rec_ &&
                                                n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                wqkv->native_type == 8 && wg->native_type == 8 &&
                                                dense_i8_tc_decode_enabled();
@@ -3456,9 +3462,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             while (t < te && brow_[t] == brow_[first]) ++t;
                             slot_ss(first).flush_gdn_deferred_layer(gi, cs);
                         }
-                        if (g_qfuse() && !keep_rows && tb == 0) {
+                        if (g_qfuse() && (!keep_rows || strata::agx::decode_env::gdn_groups_qfuse_commit()) && tb == 0) {
                             strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                                     y_, (int) HK, (int) HV, false, cs, false, (void*) xq_);
+                                                                     y_, (int) HK, (int) HV, keep_rows, cs, false, (void*) xq_);
                             gdn_q_done = true;
                         } else
                             strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
@@ -3628,11 +3634,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     try_fuse_qsa_qkv();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                     const bool qsa_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
-                    static const int qsa_fuse_min_t = [] {
+                    const bool qsa_t8_batch_fuse = strata::agx::decode_env::dec_t8_batch_fuse();
+                    static const int qsa_fuse_min_t = [qsa_t8_batch_fuse] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-                        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+                        if (e != nullptr && e[0] != '\0') return std::max(1, std::atoi(e));
+                        return qsa_t8_batch_fuse ? 4 : 9;
                     }();
-                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && !batch_rec_ && !tree_rec_ && !side_proj &&
+                    const bool qsa_batch_fuse_ok = !batch_rec_ || qsa_t8_batch_fuse;
+                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && qsa_batch_fuse_ok && !tree_rec_ && !side_proj &&
                                                   n >= qsa_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                   wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
                                                   dense_i8_tc_decode_enabled();
@@ -4756,7 +4765,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sh9_want = false;
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
-            const int sh9_max_n = (strata::core::kqp_cuda_active() && !strata::core::kqp_parallel_active()) ? 16 : 8;
+            static const bool t16_sh9_ok = [] {
+                if (!strata::agx::decode_env::dec_t16_fuse() || strata::kernels::kVerifyMaxT < 16) return false;
+                const char* ks = std::getenv("STRATA_QWEN4_DECODE_MOE_KSCALAR");
+                if ((ks != nullptr && ks[0] != '\0' && std::atoi(ks) != 0) || strata::agx::decode_env::sh9_iq3s()) return true;
+                const int vm = strata::agx::decode_env::sh9_vec128();
+                return vm == 1 || vm == 2;
+            }();
+            const int sh9_max_n = ((strata::core::kqp_cuda_active() && !strata::core::kqp_parallel_active()) || t16_sh9_ok) ? 16 : 8;
             if (ar_on() && n >= 1 && n <= sh9_max_n && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
 #if defined(STRATA_HAVE_Q4S)
@@ -4939,7 +4955,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     (void) ar_router_logged;
                 }
                 bool router_fused_done = false;
-                if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
+                const int rf_max_n = (strata::agx::decode_env::dec_t16_fuse() && strata::kernels::kVerifyMaxT >= 16) ? 16 : 8;
+                if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= rf_max_n)) &&
                     router_gemv_and_plan_256x8_enabled()) {
                     const bool want_plan = ar_want_fused_plan;
                     const uint16_t* w_aux_ptr = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
