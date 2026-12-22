@@ -4,6 +4,10 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "../comm/split_dflash2.hpp"
+#include "strata/agx/hooks.hpp" // AGX-HOOK:gen-inc
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_conv_mtp.hpp"
+#endif
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -4184,6 +4188,10 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef STRATA_AGX_EXT
+    strata::agx::lane_c::generate_startup_init(argc, argv); // AGX-HOOK:gen-startup
+    struct AgxShutdownGuard { ~AgxShutdownGuard() { strata::agx::lane_c::generate_shutdown_cleanup(); } } agx_shutdown_guard;
+#endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
@@ -23829,6 +23837,7 @@ int main(int argc, char** argv) {
                     }
                 } else if (batch_mtp) {
                     extra = (q.draft_ready || (!q.tainted && slot_mtp_shared_binding(b) == nullptr)) ? 1 : 0;
+                    STRATA_AGX_HOOK(if (strata::agx::lane_c::flags().batch_admit) extra = strata::agx::lane_c::generate_batch_mtp_extra_rows(batch_mtp, q.draft_ready)); // AGX-HOOK:badmit-draft-guard
                 } else if (kqp_batch_sfx_on && kqp_spec_budget > 0) {
                     const int64_t rem_tok = std::min<int64_t>(
                         std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),

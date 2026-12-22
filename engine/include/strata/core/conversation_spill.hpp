@@ -989,3 +989,6 @@ private:
 };
 
 }  // namespace strata::core
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/core/conversation_spill_nvme.hpp" // AGX-HOOK:nvme-v2-sidecar
+#endif

@@ -1,5 +1,9 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include "strata/agx/hooks.hpp" // AGX-HOOK:session-inc
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_conv_mtp.hpp"
+#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -1046,7 +1050,10 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
     // The host's core is the pool's reserved one: the first physical core, or the last with --host-core last (F12),
     // or the first core's SMT sibling with --host-core sibling.
     const int host_core = strata::kernels::cpu::planned_host_core();
-    if (host_core >= 0) {
+    bool agx_ccd0_pinned = false;
+    STRATA_AGX_HOOK(agx_ccd0_pinned = strata::agx::lane_c::session_apply_host_ccd0_affinity()); // AGX-HOOK:session-ccd0-pin
+    if (agx_ccd0_pinned) {
+    } else if (host_core >= 0) {
         pinned_core = strata::kernels::cpu::pin_current_thread(host_core);
         pinned = pinned_core.valid;
     } else {
@@ -1062,6 +1069,7 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
 }
 
 void SessionLoopScratch::free() {
+    STRATA_AGX_HOOK(strata::agx::lane_c::session_restore_host_ccd0_affinity()); // AGX-HOOK:session-ccd0-restore
     // Restores the caller's affinity on every path, including teardown: a library that silently leaves its
     // caller's thread nailed to one core is worse than one that never pinned at all.
     if (pinned) {
