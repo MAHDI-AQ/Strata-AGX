@@ -9957,7 +9957,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     bool want_zd = !single_slot_cache && g_ != nullptr && le_ >= g_->n_layers &&
         strata::agx::decode::verifier_can_use_batch_zero_dram_topk_agx(
             this, head_, rows, S, use_collapsed_batch_key(rows, S) ? effective_s_key(S) : S,
-            slot_sp_, slot_bias_dev_, head_sampling_, need_logits_) &&
+            slot_sp_, slot_bias_dev_, head_sampling_, /*need_logits=*/false) &&
         strata::agx::decode::native_head_prepare_zero_dram_topk(
             *head_, use_collapsed_batch_key(rows, S) ? effective_s_key(S) : S);
     if (want_zd) {
