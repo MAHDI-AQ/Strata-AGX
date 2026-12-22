@@ -9103,7 +9103,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
                                const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
                                int sh_ntok, void* stream) {
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
-    const int max_sh_ntok = kqp_sh9_active() ? 16 : 8;
+    const int max_sh_ntok = (kqp_sh9_active() || iq3_sh9_env() || strata::agx::moe_iq::moe_sh9_agx_any_enabled()) ? 16 : 8;  // AGX-HOOK:sh9_max_ntok
     if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 ||
         nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 || sh_ntok < 1 || sh_ntok > max_sh_ntok ||
         !sh_gate || !sh_up || !sh_down || !sh_hq || !sh_out)
@@ -9737,7 +9737,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             switch (L.gu_type) {
                 case 8:  STRATA_GU_FUSED_PDL_512(8); break;
                 case 10: STRATA_GU_FUSED_PDL_512(10); break;
-                case 11: STRATA_GU_FUSED_PDL_512(11); break;
+                case 11:
+                    if (L.n_ff == 512 && L.tail_off == 0 && sh9_dev_cc_ok() &&
+                        strata::agx::moe_iq::moe_sh9_agx_try_routed_gu(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, X, hq, s)) break;  // AGX-HOOK:sh9_vec128_gu
+                    STRATA_GU_FUSED_PDL_512(11); break;
                 case 12: STRATA_GU_FUSED_PDL_512(12); break;
                 case 13: STRATA_GU_FUSED_PDL_512(13); break;
 #ifdef STRATA_Q6K_EXPERTS
@@ -10100,6 +10103,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 default: break;
             }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        } else if (L.d_type == 11 && L.n_embd == 2048 && L.n_ff == 512 && L.tail_off == 0 && gu_nt512() && sh9_dev_cc_ok() &&
+                   strata::agx::moe_iq::moe_sh9_agx_try_routed_down(L, grp_ptr, grp_start, n_groups, ent_dst, cap_groups, hq, out, s)) {  // AGX-HOOK:sh9_vec128_dn
+            // dispatched via moe_sh9_agx_try_routed_down
         } else if (iq3_sh9_env() && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() && L.n_embd == 2048 && L.n_ff == 512 &&
                    cap_groups > 8 && moe_sh9_iq_type_ok(L.d_type)) {
             switch (L.d_type) {
