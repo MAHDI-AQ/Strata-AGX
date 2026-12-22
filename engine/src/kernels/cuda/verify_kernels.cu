@@ -2398,6 +2398,12 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         return;
     }
 #endif
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
+    if (strata::agx::decode::try_gdn_ab_occ16_agx(x, w_alpha, w_beta, dt, ssm_a, gate, beta,
+                                                  n_embd, h_v, n_tok, gdn_ab_fast(), stream)) { // AGX-HOOK:gdn-ab-occ16
+        return;
+    }
+#endif
     if (n_tok > 8) {
         if ((n_embd & 255) == 0) {
             const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
@@ -2938,6 +2944,9 @@ __global__ void __launch_bounds__(256) resident_plan_indexed_kernel(
     __syncthreads();
     for (int i = tid; i < n; i += 256) {
         const int e = ids[i];
+#ifdef STRATA_AGX_EXT
+        if (e < 0) continue; // AGX-HOOK:resident-plan-dummy-mask
+#endif
         const int slot = e >= 0 && e < n_expert ? res[e] : -1;
         if (slot >= 0) {
             atomicMin(&first[e], i);

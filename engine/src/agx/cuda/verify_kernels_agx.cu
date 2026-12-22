@@ -15,10 +15,14 @@
 #include "strata/agx/core/boot_weight_crc.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#define STRATA_Q81_FASTMATH_DIV 1
+#include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1749,24 +1753,912 @@ bool try_route_and_plan_256x8_fp64(const float* logits, int32_t* ids, float* wei
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool try_resident_plan_fast_agx(const int32_t*, int, int, const int32_t*, int, const uint8_t*,
-                                const unsigned long long*, long long, int32_t*, long long,
-                                uint32_t*, uint32_t, uint32_t*, int, void*) {
-    return false;  // Delegates cleanly to upstream v0.2.37 resident_plan when STRATA_RESIDENT_PLAN_FAST=0
+inline void check_meta_agx(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "strata-agx: %s failed: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
-void gdn_conv_l2_meta_agx(const strata::kernels::BatchStepMeta*, const strata::kernels::SlotGdnPtrs*,
-                          const float*, const float*, float*, int, int, float, bool, int, int, void*, int) {}
-void gdn_step_norm_meta_agx(const strata::kernels::BatchStepMeta*, const strata::kernels::SlotGdnPtrs*,
-                            const float*, int, const float*, const float*, const float*, const float*,
-                            float, float*, int, int, const int32_t*, int, void*, void*, int, int) {}
-bool gdn_commit_layers_meta_agx(const strata::kernels::BatchCommitMeta*, const strata::kernels::SlotGdnPtrs*,
-                                int, int64_t, int64_t, int64_t, const float*, const float*, const float*,
-                                const float*, const int32_t*, int64_t, int, int, int, int, int, void*, int) {
-    return false;
+namespace agx_meta_kernels {
+
+constexpr int kGdnS = 128;
+constexpr int kGdnRG = 4;
+constexpr int kGdnRPG = kGdnS / kGdnRG;
+
+struct GdnQ81 { half2 ds; int8_t qs[32]; };
+
+__device__ __forceinline__ void gdn_q8_1_store_agx(GdnQ81* __restrict__ xq, size_t idx, float xi) {
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, o));
+    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    const int8_t q = strata::kernels::q8_1_quant(xi, d, amax);
+    xq[idx / 32].qs[idx % 32] = q;
+    if (idx % 32 == 0) xq[idx / 32].ds = strata::kernels::q8_1_ds(d, sum);
 }
-bool try_gdn_ab_occ16_agx(const float*, int, const float*, const float*, int, int, float*, float*, void*) {
-    return false;
+
+template <bool Partial>
+__global__ void __launch_bounds__(256) resident_plan_indexed_kernel_agx(
+        const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+        int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+        long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+        uint32_t ring, volatile uint32_t* plan_err, int mode) {
+    __shared__ uint32_t mask[256][40];
+    __shared__ int first[256], count[256], offset[256], bad;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 256 * 40; i += 256) mask[i / 40][i % 40] = 0;
+    first[tid] = 0x7fffffff;
+    if (tid == 0) bad = 0;
+    __syncthreads();
+    for (int i = tid; i < n; i += 256) {
+        const int e = ids[i];
+        if (e < 0) continue;  // Dummy-row masking for padded batch rows
+        const int slot = (e < n_expert) ? res[e] : -1;
+        if (slot >= 0) {
+            atomicMin(&first[e], i);
+            atomicOr(&mask[e][i >> 5], 1u << (i & 31));
+        } else if constexpr (!Partial) {
+            atomicOr(&bad, 1);
+        }
+    }
+    __syncthreads();
+    if constexpr (!Partial) {
+        if (bad) {
+            if (tid == 0 && skip) *skip = 0;
+            if (tid == 0 && !skip) {
+                pl[0] = pl[1] = pl[2] = 0;
+                if (plan_err) { *plan_err = 1; __threadfence_system(); }
+            }
+            return;
+        }
+    }
+    int c = 0;
+    const int nw = (n + 31) >> 5;
+    for (int w = 0; w < nw; ++w) c += __popc(mask[tid][w]);
+    count[tid] = c;
+    __syncthreads();
+    int g = 0, off = 0;
+    if (c) {
+        for (int e = 0; e < n_expert; ++e) {
+            const int other = count[e];
+            const bool before = other && (mode == 2
+                ? (other > c || (other == c && first[e] < first[tid]))
+                : (first[e] < first[tid]));
+            if (before) { ++g; off += other; }
+        }
+    }
+    offset[tid] = off;
+    __syncthreads();
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    auto* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (c) {
+        const int slot = res[tid];
+        ptr[g] = static_cast<unsigned long long>(
+            reinterpret_cast<uintptr_t>(cache_base + (slot_off ? static_cast<size_t>(slot_off[slot])
+                                                               : static_cast<size_t>(slot) * static_cast<size_t>(blob))));
+        start[g] = off;
+    }
+    if (tid == 0) {
+        int groups = 0, entries = 0;
+        for (int e = 0; e < n_expert; ++e) { groups += count[e] != 0; entries += count[e]; }
+        start[groups] = entries; start2[0] = entries;
+        pl[0] = groups; pl[1] = entries; pl[2] = 0;
+    }
+    for (int i = tid; i < n; i += 256) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert || res[e] < 0) continue;
+        const int word = i >> 5, bit = i & 31;
+        int rank = __popc(mask[e][word] & ((1u << bit) - 1u));
+        for (int w = 0; w < word; ++w) rank += __popc(mask[e][w]);
+        const int pos = offset[e] + rank;
+        dst[pos] = i; tok[pos] = i / k;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0 && skip) *skip = ring;
+}
+
+__device__ __forceinline__ void gdn_conv_l2_body_agx(const int bx, const int by, float* hist,
+                                                     const float* __restrict__ qkv,
+                                                     const float* __restrict__ w, float* __restrict__ h,
+                                                     int C, int qk_heads, float eps, int t_begin, bool commit) {
+    __shared__ float part[kGdnS / 32];
+    const int t = t_begin + by;
+    const int c = bx * kGdnS + threadIdx.x;
+    float win[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = t + j;
+        win[j] = src < 3 ? hist[c * 3 + src] : qkv[static_cast<size_t>(src - 3) * C + c];
+    }
+    const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[static_cast<size_t>(t) * C + c];
+    if (commit) {
+        hist[c * 3] = v1;
+        hist[c * 3 + 1] = v2;
+        hist[c * 3 + 2] = x;
+    }
+    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    float y = sum / (1.0f + __expf(-sum));
+    if (bx < qk_heads) {
+        float sq = y * y;
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+        __syncthreads();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        y *= rsqrtf(ss + eps);
+    }
+    h[static_cast<size_t>(t) * C + c] = y;
+}
+
+__global__ void __launch_bounds__(kGdnS) gdn_conv_l2_meta_kernel(
+        const strata::kernels::BatchStepMeta* __restrict__ meta,
+        const strata::kernels::SlotGdnPtrs* __restrict__ slot_gdn,
+        const float* __restrict__ qkv, const float* __restrict__ w,
+        float* __restrict__ h, int C, int qk_heads, float eps, bool commit) {
+    const int gi = blockIdx.z;
+    if (gi >= meta->n_runs) return;
+    const int t = blockIdx.y;
+    if (t >= meta->run_ntok[gi]) return;
+    const int f = meta->run_first[gi];
+    float* hist = slot_gdn[meta->run_slot[gi]].conv;
+    gdn_conv_l2_body_agx(blockIdx.x, t, hist, qkv + static_cast<size_t>(f) * C, w,
+                         h + static_cast<size_t>(f) * C, C, qk_heads, eps, 0, commit);
+}
+
+__global__ void __launch_bounds__(kGdnS) gdn_conv_l2_meta_pingpong_kernel(
+        const strata::kernels::BatchStepMeta* __restrict__ meta,
+        const strata::kernels::SlotGdnPtrs* __restrict__ slot_gdn,
+        const float* __restrict__ qkv, const float* __restrict__ w,
+        float* __restrict__ h, int C, int qk_heads, float eps) {
+    const int gi = static_cast<int>(blockIdx.z);
+    if (gi >= meta->n_runs) return;
+    const int slot = meta->run_slot[gi];
+    if (slot < 0) return;
+    if (slot < strata::kernels::kBatchGdnMaxSlots && meta->slot_n_tok[slot] == 0) return;
+    const int ntok = meta->run_ntok[gi];
+    if (ntok <= 0) return;
+    const int f = meta->run_first[gi];
+    const strata::kernels::SlotGdnPtrs& sg = slot_gdn[slot];
+    const int cur = (sg.parity != nullptr)
+                        ? (*sg.parity & 1)
+                        : ((slot < strata::kernels::kBatchGdnMaxSlots) ? static_cast<int>(meta->gdn_cur_buf[slot] & 1u) : 0);
+    float* hist_cur = (cur && sg.conv_alt != nullptr) ? sg.conv_alt : sg.conv;
+    float* hist_alt = (cur && sg.conv_alt != nullptr) ? sg.conv : sg.conv_alt;
+    const float* qkv_run = qkv + static_cast<size_t>(f) * C;
+    float* h_run = h + static_cast<size_t>(f) * C;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int c = bx * kGdnS + static_cast<int>(threadIdx.x);
+
+    __shared__ float part[kGdnS / 32];
+    const float h0 = hist_cur[c * 3];
+    const float h1 = hist_cur[c * 3 + 1];
+    const float h2 = hist_cur[c * 3 + 2];
+    const float w0 = w[c * 4];
+    const float w1 = w[c * 4 + 1];
+    const float w2 = w[c * 4 + 2];
+    const float w3 = w[c * 4 + 3];
+
+    auto emit_tok = [&](int t, float v0, float v1, float v2, float x) {
+        const float sum = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+        float y = sum / (1.0f + __expf(-sum));
+        if (bx < qk_heads) {
+            float sq = y * y;
+            for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+            __syncthreads();
+            const float ss = part[0] + part[1] + part[2] + part[3];
+            y *= rsqrtf(ss + eps);
+            __syncthreads();
+        }
+        h_run[static_cast<size_t>(t) * C + c] = y;
+    };
+
+    if (ntok == 1) {
+        const float x0 = qkv_run[c];
+        emit_tok(0, h0, h1, h2, x0);
+        hist_cur[c * 3] = h1;
+        hist_cur[c * 3 + 1] = h2;
+        hist_cur[c * 3 + 2] = x0;
+        return;
+    }
+    if (ntok == 2 && hist_alt != nullptr) {
+        const float x0 = qkv_run[c];
+        const float x1 = qkv_run[static_cast<size_t>(C) + c];
+        emit_tok(0, h0, h1, h2, x0);
+        emit_tok(1, h1, h2, x0, x1);
+        hist_alt[c * 3] = h1;
+        hist_alt[c * 3 + 1] = h2;
+        hist_alt[c * 3 + 2] = x0;
+        hist_cur[c * 3] = h2;
+        hist_cur[c * 3 + 1] = x0;
+        hist_cur[c * 3 + 2] = x1;
+        return;
+    }
+    float v0 = h0, v1 = h1, v2 = h2;
+    for (int t = 0; t < ntok; ++t) {
+        const float xt = qkv_run[static_cast<size_t>(t) * C + c];
+        emit_tok(t, v0, v1, v2, xt);
+        v0 = v1;
+        v1 = v2;
+        v2 = xt;
+    }
+}
+
+__device__ __forceinline__ void gdn_step_commit_body_agx(float* __restrict__ state,
+                                                         const float* __restrict__ hbuf, int C,
+                                                         const float* __restrict__ gate,
+                                                         const float* __restrict__ beta,
+                                                         int h_k, int h_v, int n) {
+    __shared__ float sk[kGdnS];
+    __shared__ float red[kGdnRG][32];
+    const int head = blockIdx.x;
+    const int col_local = threadIdx.x;
+    const int col = blockIdx.y * 32 + col_local;
+    const int rg = threadIdx.y;
+    const int tid = rg * 32 + col_local;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = kGdnS * h_k;
+    float s[kGdnRPG];
+    float* base = state + (static_cast<size_t>(rg * kGdnRPG) * h_v + head) * kGdnS + col;
+    const size_t row_stride = static_cast<size_t>(h_v) * kGdnS;
+#pragma unroll
+    for (int r = 0; r < kGdnRPG; ++r) s[r] = base[r * row_stride];
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + static_cast<size_t>(t) * C;
+        __syncthreads();
+        sk[tid] = ht[qk + qh * kGdnS + tid];
+        __syncthreads();
+        const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kGdnRPG; ++r) kv = fmaf(s[r], sk[rg * kGdnRPG + r], kv);
+        red[rg][col_local] = kv;
+        __syncthreads();
+        const float kv_col = red[0][col_local] + red[1][col_local] + red[2][col_local] + red[3][col_local];
+        const float delta = (ht[2 * qk + head * kGdnS + col] - g * kv_col) * beta[static_cast<size_t>(t) * h_v + head];
+#pragma unroll
+        for (int r = 0; r < kGdnRPG; ++r) s[r] = fmaf(g, s[r], sk[rg * kGdnRPG + r] * delta);
+    }
+#if defined(__CUDA_ARCH__)
+    asm volatile("" : "+l"(base));
+#endif
+#pragma unroll
+    for (int r = 0; r < kGdnRPG; ++r) base[r * row_stride] = s[r];
+}
+
+__global__ void __launch_bounds__(256) gdn_pingpong_commit_parity_kernel(
+        const strata::kernels::BatchCommitMeta* __restrict__ cmeta,
+        const strata::kernels::SlotGdnPtrs* __restrict__ slot_gdn_table,
+        int n_slots, int n_gdn_stage, const int32_t* __restrict__ commitd_base, long long CB) {
+    const int n_runs = cmeta->n_runs;
+    const int total = n_runs * n_gdn_stage;
+    for (int idx = static_cast<int>(threadIdx.x); idx < total; idx += static_cast<int>(blockDim.x)) {
+        const int r = idx / n_gdn_stage;
+        const int local_gi = idx % n_gdn_stage;
+        const int slot = cmeta->run_slot[r];
+        if (slot < 0 || slot >= n_slots) continue;
+        if (cmeta->run_ntok[r] == 2) {
+            const int n = commitd_base[static_cast<size_t>(slot) * CB];
+            if (n == 1) {
+                int32_t* par = slot_gdn_table[static_cast<size_t>(local_gi) * n_slots + slot].parity;
+                if (par != nullptr) *par = (*par ^ 1) & 1;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32 * kGdnRG) gdn_step_commit_layers_meta_kernel(
+        const strata::kernels::BatchCommitMeta* __restrict__ cmeta,
+        const strata::kernels::SlotGdnPtrs* __restrict__ slot_gdn_table, int n_slots,
+        int n_gdn_stage, long long gdn0, long long R, const float* __restrict__ dc_h,
+        const float* __restrict__ dc_gate, const float* __restrict__ dc_beta, int C, int h_k, int h_v,
+        const int32_t* __restrict__ commitd_base, long long CB, int inline_commit) {
+    if (inline_commit == 3 && cmeta->gdn_skip_commit) return;
+    const int z = static_cast<int>(blockIdx.z);
+    const int r = z / n_gdn_stage;
+    const int local_gi = z % n_gdn_stage;
+    if (r >= cmeta->n_runs) return;
+    if (inline_commit == 3 && cmeta->run_ntok[r] <= 2) return;
+    const int slot = cmeta->run_slot[r];
+    const int n = commitd_base[static_cast<size_t>(slot) * CB];
+    if (n <= 0) return;
+    if (inline_commit == 1 && n == 1 && cmeta->run_ntok[r] == 1) return;
+    const int first = cmeta->run_first[r];
+    const long long row = (gdn0 + local_gi) * R + cmeta->hbase + first;
+    const strata::kernels::SlotGdnPtrs& sg = slot_gdn_table[static_cast<size_t>(local_gi) * n_slots + slot];
+    if (inline_commit == 3) {
+        const int cur = (sg.parity != nullptr)
+                            ? (*sg.parity & 1)
+                            : ((slot >= 0 && slot < strata::kernels::kBatchGdnMaxSlots) ? static_cast<int>(cmeta->gdn_cur_buf[slot] & 1u) : 0);
+        float* st = (cur && sg.state_alt != nullptr) ? sg.state_alt : sg.state;
+        gdn_step_commit_body_agx(st, dc_h + static_cast<size_t>(row) * C, C,
+                                 dc_gate + static_cast<size_t>(row) * h_v,
+                                 dc_beta + static_cast<size_t>(row) * h_v, h_k, h_v, n);
+        return;
+    }
+    if (inline_commit == 2 && sg.parity != nullptr && sg.state_alt != nullptr) {
+        if (n == cmeta->run_ntok[r]) {
+            if (cmeta->run_ntok[r] > 1 &&
+                blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
+                *sg.parity = (*sg.parity ^ 1) & 1;
+            }
+            return;
+        }
+        const int par = *sg.parity & 1;
+        float* st = par ? sg.state_alt : sg.state;
+        gdn_step_commit_body_agx(st, dc_h + static_cast<size_t>(row) * C, C,
+                                 dc_gate + static_cast<size_t>(row) * h_v,
+                                 dc_beta + static_cast<size_t>(row) * h_v, h_k, h_v, n);
+        return;
+    }
+    gdn_step_commit_body_agx(sg.state, dc_h + static_cast<size_t>(row) * C, C,
+                             dc_gate + static_cast<size_t>(row) * h_v,
+                             dc_beta + static_cast<size_t>(row) * h_v, h_k, h_v, n);
+}
+
+__global__ void gdn_conv_commit_layers_meta_kernel(
+        const strata::kernels::BatchCommitMeta* __restrict__ cmeta,
+        const strata::kernels::SlotGdnPtrs* __restrict__ slot_gdn_table, int n_slots,
+        long long gdn0, long long R, const float* __restrict__ dc_qkv, int C,
+        const int32_t* __restrict__ commitd_base, long long CB, int inline_commit) {
+    if (inline_commit == 3 && cmeta->gdn_skip_commit) return;
+    const int r = static_cast<int>(blockIdx.z);
+    if (r >= cmeta->n_runs) return;
+    if (inline_commit == 3 && cmeta->run_ntok[r] <= 2) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int local_gi = static_cast<int>(blockIdx.y);
+    const int slot = cmeta->run_slot[r];
+    const int n = commitd_base[static_cast<size_t>(slot) * CB];
+    if (n <= 0) return;
+    const int first = cmeta->run_first[r];
+    const long long row = (gdn0 + local_gi) * R + cmeta->hbase + first;
+    const strata::kernels::SlotGdnPtrs& sg = slot_gdn_table[static_cast<size_t>(local_gi) * n_slots + slot];
+    float* hist = sg.conv;
+    if (inline_commit == 3 && sg.conv_alt != nullptr) {
+        const int cur = (sg.parity != nullptr)
+                            ? (*sg.parity & 1)
+                            : ((slot >= 0 && slot < strata::kernels::kBatchGdnMaxSlots) ? static_cast<int>(cmeta->gdn_cur_buf[slot] & 1u) : 0);
+        if (cur) hist = sg.conv_alt;
+    }
+    const float* qkv = dc_qkv + static_cast<size_t>(row) * C;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[static_cast<size_t>(src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
+template <bool Q, bool PingPong>
+__global__ void __launch_bounds__(kGdnS * kGdnRG) gdn_step_norm_meta_kernel_agx(
+        const strata::kernels::BatchStepMeta* __restrict__ meta,
+        const strata::kernels::SlotGdnPtrs* __restrict__ slot_gdn,
+        const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
+        const float* __restrict__ beta, const float* __restrict__ z,
+        const float* __restrict__ gamma, float eps, float* __restrict__ y,
+        int h_k, int h_v, const int32_t* __restrict__ n_keep_one,
+        int t_out_begin, GdnQ81* __restrict__ xq, int inline_commit) {
+    const int gi = static_cast<int>(blockIdx.y);
+    if (gi >= meta->n_runs) return;
+    const int slot = meta->run_slot[gi];
+    if (slot < 0) return;
+    if constexpr (PingPong) {
+        if (slot < strata::kernels::kBatchGdnMaxSlots && meta->slot_n_tok[slot] == 0) return;
+    }
+    const int n = meta->run_ntok[gi];
+    if (n <= 0) return;
+    const int f = meta->run_first[gi];
+    const strata::kernels::SlotGdnPtrs& sg = slot_gdn[slot];
+    const int cur = PingPong
+                        ? ((sg.parity != nullptr)
+                               ? (*sg.parity & 1)
+                               : ((slot < strata::kernels::kBatchGdnMaxSlots) ? static_cast<int>(meta->gdn_cur_buf[slot] & 1u) : 0))
+                        : 0;
+    float* const state_cur = (PingPong && cur && sg.state_alt != nullptr) ? sg.state_alt : sg.state;
+    const bool has_alt = (sg.state_alt != nullptr);
+
+    hbuf += static_cast<size_t>(f) * C;
+    gate += static_cast<size_t>(f) * h_v;
+    beta += static_cast<size_t>(f) * h_v;
+    z += static_cast<size_t>(f) * kGdnS * h_v;
+    y += static_cast<size_t>(f) * kGdnS * h_v;
+    if constexpr (Q) xq += static_cast<size_t>(f) * static_cast<size_t>(kGdnS * h_v / 32);
+
+    __shared__ float sk[2][kGdnS], sq[2][kGdnS];
+    __shared__ float red_kv[kGdnRG][kGdnS];
+    __shared__ float red_o[kGdnRG][kGdnS];
+    __shared__ float wsum[kGdnS / 32];
+    const int head = static_cast<int>(blockIdx.x);
+    const int col = static_cast<int>(threadIdx.x);
+    const int rg = static_cast<int>(threadIdx.y);
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = kGdnS * h_k;
+    const int value_dim = kGdnS * h_v;
+
+    if (rg == 0) sk[0][col] = hbuf[qk + qh * kGdnS + col];
+    else if (rg == 1) sq[0][col] = hbuf[qh * kGdnS + col];
+
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    const size_t elem_off = (static_cast<size_t>(rg * kGdnRPG) * h_v + head) * kGdnS + col;
+    const size_t row_stride = static_cast<size_t>(h_v) * kGdnS;
+    float* const base = state_cur + elem_off;
+    float s[kGdnRPG];
+#pragma unroll
+    for (int r = 0; r < kGdnRPG; ++r) s[r] = base[r * row_stride];
+
+    const int keep = (n_keep_one != nullptr) ? *n_keep_one : -1;
+    for (int t = 0; t < n; ++t) {
+        const int cur_b = t & 1, nxt_b = (t + 1) & 1;
+        const float* ht = hbuf + static_cast<size_t>(t) * C;
+        __syncthreads();
+        if (t + 1 < n) {
+            const float* ht_next = ht + C;
+            if (rg == 0) sk[nxt_b][col] = ht_next[qk + qh * kGdnS + col];
+            else if (rg == 1) sq[nxt_b][col] = ht_next[qh * kGdnS + col];
+        }
+        const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kGdnRPG; ++r) kv = fmaf(s[r], sk[cur_b][rg * kGdnRPG + r], kv);
+        red_kv[rg][col] = kv;
+        __syncthreads();
+        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+        const float delta = (ht[2 * qk + head * kGdnS + col] - g * kv_col) * beta[static_cast<size_t>(t) * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kGdnRPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur_b][rg * kGdnRPG + r] * delta);
+            o = fmaf(s[r], sq[cur_b][rg * kGdnRPG + r], o);
+        }
+        red_o[rg][col] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf(static_cast<float>(kGdnS));
+            sq_part = oc * oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / static_cast<float>(kGdnS) + eps);
+            const float zz = z[static_cast<size_t>(t) * value_dim + head * kGdnS + col];
+            const float yv = __fmul_rn(oc * scale * gam, 1.0f / (1.0f + __expf(-zz)));
+            y[static_cast<size_t>(t) * value_dim + head * kGdnS + col] = yv;
+            if constexpr (Q) gdn_q8_1_store_agx(xq, static_cast<size_t>(t - t_out_begin) * value_dim + head * kGdnS + col, yv);
+        }
+        if constexpr (PingPong) {
+            if (t == 0 && n == 2 && has_alt) {
+                float* const alt_base = (cur ? sg.state : sg.state_alt) + elem_off;
+#pragma unroll
+                for (int r = 0; r < kGdnRPG; ++r) alt_base[r * row_stride] = s[r];
+            }
+        } else if (keep >= 0 && t + 1 == keep) {
+#pragma unroll
+            for (int r = 0; r < kGdnRPG; ++r) base[r * row_stride] = s[r];
+        }
+    }
+    if constexpr (PingPong) {
+        if (n == 1 || (n == 2 && has_alt)) {
+#pragma unroll
+            for (int r = 0; r < kGdnRPG; ++r) base[r * row_stride] = s[r];
+        }
+    } else if (keep < 0 && inline_commit != 0 && (n == 1 || (inline_commit == 2 && has_alt))) {
+        float* dst_base = (inline_commit == 2 && has_alt && n > 1 && sg.parity != nullptr)
+                              ? (((*sg.parity & 1) ? sg.state : sg.state_alt) + elem_off)
+                              : base;
+#pragma unroll
+        for (int r = 0; r < kGdnRPG; ++r) dst_base[r * row_stride] = s[r];
+    }
+}
+
+template <int MAX_T, bool EXACT_T>
+__device__ __forceinline__ void gdn_ab_body_occ16_agx(
+        const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+        const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+        const float* __restrict__ ssm_a, float* __restrict__ gate,
+        float* __restrict__ beta, int n, int h_v, int T, int fast) {
+    const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= 2 * h_v) return;
+    const bool is_beta = row >= h_v;
+    const int r = is_beta ? row - h_v : row;
+    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + static_cast<size_t>(r) * n);
+    float acc[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+    const bool full_2048 = ((fast & 2) != 0) && n == 2048;
+    const bool full_2560 = (fast != 0) && n == 2560;
+    const int n_passes = full_2048 ? 8 : (full_2560 ? 10 : ((n / 8 + 31) / 32));
+    if (full_2048 || full_2560) {
+        if constexpr (MAX_T == 1) {
+            if (full_2048) {
+#pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    const int j = lane + 32 * jj;
+                    const uint4 wv = __ldg(w4 + j);
+                    const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                    const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                    const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                    const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                    const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+                    const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+                    float a = acc[0];
+                    a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                    a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                    a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                    a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                    acc[0] = a;
+                }
+            } else {
+#pragma unroll
+                for (int jj = 0; jj < 10; ++jj) {
+                    const int j = lane + 32 * jj;
+                    const uint4 wv = __ldg(w4 + j);
+                    const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                    const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                    const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                    const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                    const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+                    const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+                    float a = acc[0];
+                    a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                    a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                    a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                    a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                    acc[0] = a;
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (int jj = 0; jj < n_passes; ++jj) {
+                const int j = lane + 32 * jj;
+                const uint4 wv = __ldg(w4 + j);
+                const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (!EXACT_T && t >= T) break;
+                    const float* xt = x + static_cast<size_t>(t) * n;
+                    const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+                    const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+                    float a = acc[t];
+                    a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                    a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                    a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                    a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                    acc[t] = a;
+                }
+            }
+        }
+    } else if constexpr (MAX_T == 1) {
+        if (n == 2048) {
+#pragma unroll
+            for (int jj = 0; jj < 8; ++jj) {
+                const int j = lane + 32 * jj;
+                const uint4 wv = __ldg(w4 + j);
+                const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+                float a = acc[0];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[0] = a;
+            }
+        } else {
+            for (int j = lane; j < n / 8; j += 32) {
+                const uint4 wv = __ldg(w4 + j);
+                const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+                float a = acc[0];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[0] = a;
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int j = lane; j < n / 8; j += 32) {
+            const uint4 wv = __ldg(w4 + j);
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (!EXACT_T && t >= T) break;
+                const float* xt = x + static_cast<size_t>(t) * n;
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+                float a = acc[t];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[t] = a;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (!EXACT_T && t >= T) break;
+        float a = acc[t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane != 0) continue;
+        if (is_beta) {
+            beta[static_cast<size_t>(t) * h_v + r] = 1.0f / (1.0f + __expf(-a));
+        } else {
+            const float v = a + dt[r];
+            const float sp = v > 20.0f ? v : log1pf(__expf(v));
+            gate[static_cast<size_t>(t) * h_v + r] = sp * ssm_a[r];
+        }
+    }
+}
+
+template <int MAX_T, bool EXACT_T>
+__global__ void __launch_bounds__(64, 16) gdn_ab_multi_occ16_kernel(
+        const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+        const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
+        float* __restrict__ beta, int n, int h_v, int T, int fast) {
+    gdn_ab_body_occ16_agx<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+}
+
+template <int TILE_MAX_T, bool EXACT_T>
+__global__ void __launch_bounds__(64, 16) gdn_ab_split_t_occ16_kernel(
+        const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+        const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
+        float* __restrict__ beta, int n, int h_v, int T, int fast) {
+    const int by = static_cast<int>(blockIdx.y);
+    const int tiles = static_cast<int>(gridDim.y);
+    const int q = T / tiles;
+    const int rem = T % tiles;
+    const int t0 = by * q + (by < rem ? by : rem);
+    const int nt = q + (by < rem ? 1 : 0);
+    if (nt <= 0) return;
+    gdn_ab_body_occ16_agx<TILE_MAX_T, EXACT_T>(
+        static_cast<int>(blockIdx.x), x + static_cast<size_t>(t0) * static_cast<size_t>(n),
+        wa, wb, dt, ssm_a, gate + static_cast<size_t>(t0) * static_cast<size_t>(h_v),
+        beta + static_cast<size_t>(t0) * static_cast<size_t>(h_v), n, h_v, nt, fast);
+}
+
+__global__ void __launch_bounds__(256) mtp_select_wide_ctrl_kernel(
+        const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
+        float* __restrict__ R_dst, int32_t* __restrict__ tok_dst,
+        const strata::kernels::MtpWideSelectCtrl* __restrict__ ctrl, int j,
+        const float* __restrict__ probs) {
+    const int s = static_cast<int>(blockIdx.x);
+    const float* rs = R_src + static_cast<size_t>(s) * static_cast<size_t>(stride);
+    float* rd = R_dst + static_cast<size_t>(s) * static_cast<size_t>(stride);
+    for (int64_t i = threadIdx.x; i < stride; i += blockDim.x) rd[i] = rs[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int32_t tok = ids[s];
+        tok_dst[s] = tok;
+        float* op = ctrl->m_prob[s];
+        int32_t* oo = ctrl->m_out[s];
+        if (probs != nullptr && op != nullptr) reinterpret_cast<volatile float*>(op)[j] = probs[s];
+        __threadfence_system();
+        if (oo != nullptr) reinterpret_cast<volatile int32_t*>(oo)[j] = tok;
+    }
+}
+
+__global__ void __launch_bounds__(256) mtp_gather_R_meta_kernel(
+        float* __restrict__ dst_cu, float* __restrict__ dst_acc,
+        const strata::kernels::MtpBatchMeta* __restrict__ meta,
+        int n_cu_tier, int n_acc_tier, long long row_elems) {
+    const int row_idx = static_cast<int>(blockIdx.y);
+    const bool is_acc = (row_idx >= n_cu_tier);
+    const int local_row = is_acc ? (row_idx - n_cu_tier) : row_idx;
+    if (is_acc && local_row >= n_acc_tier) return;
+    const int valid_cnt = is_acc ? meta->n_acc : meta->n_cu;
+    const float* src = (local_row < valid_cnt)
+                           ? (is_acc ? meta->src_R_acc[local_row] : meta->src_R_cu[local_row])
+                           : nullptr;
+    float* dst = (is_acc ? dst_acc : dst_cu) + static_cast<size_t>(local_row) * static_cast<size_t>(row_elems);
+    const long long n4 = row_elems >> 2;
+    const long long i0 = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    float4* dst4 = reinterpret_cast<float4*>(dst);
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (long long i = i0; i < n4; i += stride) {
+        dst4[i] = (src4 != nullptr) ? src4[i] : zero4;
+    }
+}
+
+}  // namespace agx_meta_kernels
+
+bool try_resident_plan_fast_agx(const int32_t* ids, int n_entries, int k, const int32_t* res_layer,
+                                int n_expert, const uint8_t* cache_base,
+                                const unsigned long long* slot_off, long long blob, int32_t* plan,
+                                long long capx, uint32_t* skip, uint32_t ring, uint32_t* plan_err,
+                                int fast_mode, void* stream) {
+    if (fast_mode == 0) fast_mode = strata::agx::decode_env::resident_plan_fast();
+    if (!fast_mode || !ids || !res_layer || !plan || n_expert <= 0 || n_expert > 256 ||
+        n_entries < 0 || n_entries > 1280 || k <= 0) {
+        return false;
+    }
+    const bool allow_partial = (skip != nullptr);
+    auto st = static_cast<cudaStream_t>(stream);
+    if (allow_partial) {
+        agx_meta_kernels::resident_plan_indexed_kernel_agx<true><<<1, 256, 0, st>>>(
+            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob,
+            plan, capx, skip, ring, plan_err, fast_mode);
+    } else {
+        agx_meta_kernels::resident_plan_indexed_kernel_agx<false><<<1, 256, 0, st>>>(
+            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob,
+            plan, capx, skip, ring, plan_err, fast_mode);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void gdn_conv_l2_meta_agx(const strata::kernels::BatchStepMeta* meta,
+                          const strata::kernels::SlotGdnPtrs* slot_gdn, const float* qkv,
+                          const float* conv_w, float* h, int channels, int qk_heads, float eps,
+                          bool commit, int cap_S, int cap_runs, void* stream, int pingpong_mode) {
+    if (cap_S < 1 || cap_runs < 1 || !meta || !slot_gdn || channels <= 0) return;
+    auto st = static_cast<cudaStream_t>(stream);
+    if (pingpong_mode == 1) {
+        agx_meta_kernels::gdn_conv_l2_meta_pingpong_kernel<<<
+            dim3(static_cast<unsigned>(channels / agx_meta_kernels::kGdnS), 1u, static_cast<unsigned>(cap_runs)),
+            agx_meta_kernels::kGdnS, 0, st>>>(meta, slot_gdn, qkv, conv_w, h, channels, qk_heads, eps);
+        check_meta_agx("gdn_conv_l2_meta_agx (pingpong)");
+        return;
+    }
+    agx_meta_kernels::gdn_conv_l2_meta_kernel<<<
+        dim3(static_cast<unsigned>(channels / agx_meta_kernels::kGdnS), static_cast<unsigned>(cap_S),
+             static_cast<unsigned>(cap_runs)),
+        agx_meta_kernels::kGdnS, 0, st>>>(meta, slot_gdn, qkv, conv_w, h, channels, qk_heads, eps, commit);
+    check_meta_agx("gdn_conv_l2_meta_agx");
+}
+
+void gdn_step_norm_meta_agx(const strata::kernels::BatchStepMeta* meta,
+                            const strata::kernels::SlotGdnPtrs* slot_gdn, const float* h,
+                            int conv_channels, const float* gate, const float* beta,
+                            const float* z, const float* gamma, float eps, float* y,
+                            int h_k, int h_v, const int32_t* n_keep_one, int cap_runs,
+                            void* stream, void* xq_out, int t_out_begin, int inline_commit) {
+    if (cap_runs < 1 || !meta || !slot_gdn || h_v <= 0 || h_k <= 0) return;
+    const dim3 g1(static_cast<unsigned>(h_v), static_cast<unsigned>(cap_runs));
+    const dim3 b1(agx_meta_kernels::kGdnS, agx_meta_kernels::kGdnRG);
+    auto* xq = static_cast<agx_meta_kernels::GdnQ81*>(xq_out);
+    auto st = static_cast<cudaStream_t>(stream);
+    if (inline_commit == 3) {
+        if (xq) {
+            agx_meta_kernels::gdn_step_norm_meta_kernel_agx<true, true><<<g1, b1, 0, st>>>(
+                meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v,
+                nullptr, t_out_begin, xq, inline_commit);
+        } else {
+            agx_meta_kernels::gdn_step_norm_meta_kernel_agx<false, true><<<g1, b1, 0, st>>>(
+                meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v,
+                nullptr, 0, nullptr, inline_commit);
+        }
+        check_meta_agx("gdn_step_norm_meta_agx (pingpong)");
+        return;
+    }
+    if (xq) {
+        agx_meta_kernels::gdn_step_norm_meta_kernel_agx<true, false><<<g1, b1, 0, st>>>(
+            meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v,
+            n_keep_one, t_out_begin, xq, inline_commit);
+    } else {
+        agx_meta_kernels::gdn_step_norm_meta_kernel_agx<false, false><<<g1, b1, 0, st>>>(
+            meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v,
+            n_keep_one, 0, nullptr, inline_commit);
+    }
+    check_meta_agx("gdn_step_norm_meta_agx");
+}
+
+bool gdn_commit_layers_meta_agx(const strata::kernels::BatchCommitMeta* cmeta,
+                                const strata::kernels::SlotGdnPtrs* slot_gdn_table, int n_slots,
+                                int64_t n_gdn_stage, int64_t gdn0, int64_t R, const float* dc_qkv,
+                                const float* dc_h, const float* dc_gate, const float* dc_beta,
+                                const int32_t* commitd_base, int64_t CB, int conv_channels,
+                                int h_k, int h_v, int n_max, int cap_runs, void* stream,
+                                int inline_commit) {
+    static const bool per_layer = [] {
+        const char* sp = std::getenv("STRATA_GDN_SPLIT");
+        const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        const char* dbg = std::getenv("STRATA_DBG_GDN");
+        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+    }();
+    if (per_layer || !cmeta || !slot_gdn_table || n_gdn_stage <= 0 || cap_runs <= 0 || n_max < 1 ||
+        n_max > strata::kernels::kVerifyLongT || h_v <= 0 || h_k <= 0 || h_v % h_k != 0) {
+        return false;
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    if (inline_commit == 3) {
+        agx_meta_kernels::gdn_pingpong_commit_parity_kernel<<<1, 256, 0, st>>>(
+            cmeta, slot_gdn_table, n_slots, static_cast<int>(n_gdn_stage), commitd_base, static_cast<long long>(CB));
+        if (n_max <= 2) {
+            check_meta_agx("gdn_commit_layers_meta_agx (pingpong_skip)");
+            return true;
+        }
+    }
+    agx_meta_kernels::gdn_conv_commit_layers_meta_kernel<<<
+        dim3(static_cast<unsigned>((conv_channels + 255) / 256), static_cast<unsigned>(n_gdn_stage),
+             static_cast<unsigned>(cap_runs)),
+        256, 0, st>>>(cmeta, slot_gdn_table, n_slots, static_cast<long long>(gdn0), static_cast<long long>(R),
+                      dc_qkv, conv_channels, commitd_base, static_cast<long long>(CB), inline_commit);
+    agx_meta_kernels::gdn_step_commit_layers_meta_kernel<<<
+        dim3(static_cast<unsigned>(h_v), 4u, static_cast<unsigned>(n_gdn_stage * cap_runs)),
+        dim3(32, agx_meta_kernels::kGdnRG), 0, st>>>(
+        cmeta, slot_gdn_table, n_slots, static_cast<int>(n_gdn_stage), static_cast<long long>(gdn0),
+        static_cast<long long>(R), dc_h, dc_gate, dc_beta, conv_channels, h_k, h_v,
+        commitd_base, static_cast<long long>(CB), inline_commit);
+    check_meta_agx("gdn_commit_layers_meta_agx");
+    return true;
+}
+
+bool try_gdn_ab_occ16_agx(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
+                          const float* dt, const float* ssm_a, float* gate, float* beta,
+                          int n_embd, int h_v, int n_tok, int fast, void* stream) {
+    if (!strata::agx::decode_env::gdn_ab_occ16()) return false;
+    if (!x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta ||
+        n_embd <= 0 || (n_embd % 8) != 0 || h_v <= 0 || n_tok < 1) {
+        return false;
+    }
+    const unsigned blocks = static_cast<unsigned>((2 * h_v + 1) / 2);
+    auto st = static_cast<cudaStream_t>(stream);
+    if (n_tok >= 2 && strata::agx::decode_env::gdn_ab_split_t()) {
+        const int t_tiles = (n_tok <= 16) ? (n_tok < 4 ? n_tok : 4) : ((n_tok + 3) / 4);
+        const dim3 grid(blocks, static_cast<unsigned>(t_tiles));
+        if (n_tok <= 4) {
+            agx_meta_kernels::gdn_ab_split_t_occ16_kernel<1, true><<<grid, 64, 0, st>>>(
+                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        } else if (n_tok == 8) {
+            agx_meta_kernels::gdn_ab_split_t_occ16_kernel<2, true><<<grid, 64, 0, st>>>(
+                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        } else if (n_tok < 8) {
+            agx_meta_kernels::gdn_ab_split_t_occ16_kernel<2, false><<<grid, 64, 0, st>>>(
+                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        } else if ((n_tok % t_tiles) == 0 && (n_tok / t_tiles) == 4) {
+            agx_meta_kernels::gdn_ab_split_t_occ16_kernel<4, true><<<grid, 64, 0, st>>>(
+                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        } else {
+            agx_meta_kernels::gdn_ab_split_t_occ16_kernel<4, false><<<grid, 64, 0, st>>>(
+                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        }
+        check_meta_agx("gdn_ab_split_t_occ16_agx");
+        return true;
+    }
+    if (n_tok > 8) return false;
+    switch (n_tok) {
+        case 1: agx_meta_kernels::gdn_ab_multi_occ16_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 2: agx_meta_kernels::gdn_ab_multi_occ16_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 3: agx_meta_kernels::gdn_ab_multi_occ16_kernel<3, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 4: agx_meta_kernels::gdn_ab_multi_occ16_kernel<4, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 5: agx_meta_kernels::gdn_ab_multi_occ16_kernel<5, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        case 6: agx_meta_kernels::gdn_ab_multi_occ16_kernel<6, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        default: agx_meta_kernels::gdn_ab_multi_occ16_kernel<strata::kernels::kVerifyNarrowT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+    }
+    check_meta_agx("gdn_ab_multi_occ16_agx");
+    return true;
 }
 
 void ingraph_zero_ranges_agx(const strata::kernels::InGraphZeroDesc* d_desc,
@@ -1909,9 +2801,32 @@ void copy_indexed_ple_meta_agx(float* const* slot_ple_hist, const float* dc_hist
         slot_ple_hist, dc_hist, hs, commitd_base, CB, cmeta);
 }
 
-void mtp_select_wide_ctrl_agx(const float*, int64_t, const int32_t*, float*, int32_t*,
-                              const strata::kernels::MtpWideSelectCtrl*, int, int, void*, const float*) {}
-void mtp_gather_R_meta_agx(float*, float*, const strata::kernels::MtpBatchMeta*, int, int, int64_t, void*) {}
+void mtp_select_wide_ctrl_agx(const float* R_src, int64_t R_stride, const int32_t* ids,
+                              float* R_dst, int32_t* tok_dst,
+                              const strata::kernels::MtpWideSelectCtrl* ctrl, int n_slots, int j,
+                              void* stream, const float* probs) {
+    if (n_slots < 1 || n_slots > strata::kernels::MtpWideSelectCtrl::kMaxSlots || !ctrl ||
+        !R_src || !ids || !R_dst || !tok_dst) {
+        return;
+    }
+    agx_meta_kernels::mtp_select_wide_ctrl_kernel<<<
+        static_cast<unsigned>(n_slots), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        R_src, R_stride, ids, R_dst, tok_dst, ctrl, j, probs);
+    check_meta_agx("mtp_select_wide_ctrl_agx");
+}
+
+void mtp_gather_R_meta_agx(float* dst_cu, float* dst_acc,
+                           const strata::kernels::MtpBatchMeta* meta, int n_cu_tier,
+                           int n_acc_tier, int64_t row_elems, void* stream) {
+    const int total_rows = n_cu_tier + n_acc_tier;
+    if (!meta || total_rows <= 0 || row_elems <= 0 || (row_elems & 3) != 0) return;
+    const long long n4 = static_cast<long long>(row_elems) >> 2;
+    const unsigned bx = static_cast<unsigned>(std::min<long long>(32, std::max<long long>(1, (n4 + 255) / 256)));
+    agx_meta_kernels::mtp_gather_R_meta_kernel<<<
+        dim3(bx, static_cast<unsigned>(total_rows)), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        dst_cu, dst_acc, meta, n_cu_tier, n_acc_tier, static_cast<long long>(row_elems));
+    check_meta_agx("mtp_gather_R_meta_agx");
+}
 
 // Pow2-scaled FP16/BF16/Q8_0 decode handoff kernels & launchers (B-09)
 namespace {

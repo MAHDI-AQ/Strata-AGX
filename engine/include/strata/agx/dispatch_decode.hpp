@@ -18,6 +18,8 @@ struct QsaState;
 }  // namespace strata::core
 
 namespace strata::kernels {
+class PleTable;
+struct PleConsts;
 struct PleWeights;
 struct NativePlePostopsBuffers;
 struct BatchStepMeta;
@@ -100,8 +102,9 @@ bool gdn_commit_layers_meta_agx(const strata::kernels::BatchCommitMeta* cmeta,
                                 const int32_t* commitd_base, int64_t CB, int conv_channels,
                                 int h_k, int h_v, int n_max, int cap_runs, void* stream,
                                 int inline_commit);
-bool try_gdn_ab_occ16_agx(const float* x, int n_tok, const float* w_a, const float* w_b,
-                          int n_in, int h_v, float* out_a, float* out_b, void* stream);
+bool try_gdn_ab_occ16_agx(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
+                          const float* dt, const float* ssm_a, float* gate, float* beta,
+                          int n_embd, int h_v, int n_tok, int fast, void* stream);
 void ingraph_zero_ranges_agx(const strata::kernels::InGraphZeroDesc* d_desc,
                              uint32_t* d_epoch_done, void* stream);
 void gdn_state_t2_sync_to_primary_agx(float* state, const float* state_alt, int32_t* parity,
@@ -272,6 +275,12 @@ void lora_static_merge_bf16_launch(uint16_t* bf16_data, const float* a, const fl
 void layer_qsa_release_agx(strata::core::QsaState* s);
 void verifier_on_init_agx(strata::core::Verifier* self, int64_t lb, int64_t le,
                           const strata::core::WeightTable* wt, int device, std::string& err);
+void verifier_ple_vram_ensure_init_agx(strata::core::Verifier* self,
+                                       strata::kernels::PleTable* table,
+                                       const strata::kernels::PleConsts* consts,
+                                       int device, int max_t);
+bool verifier_ple_vram_active_agx(strata::core::Verifier* self);
+bool verifier_ple_vram_stage_rows_agx(strata::core::Verifier* self, const uint32_t* ple_rows, int n_tok);
 bool verifier_try_ple_vram_gather_agx(strata::core::Verifier* self, const uint32_t* row_ids,
                                       int64_t n_total_rows, float* out_fp32, void* stream);
 void verifier_ple_vram_maybe_promote_agx(strata::core::Verifier* self, void* stream);

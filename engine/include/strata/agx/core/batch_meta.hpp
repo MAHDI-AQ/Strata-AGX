@@ -240,6 +240,13 @@ struct alignas(16) MtpBatchMeta {
     const float* src_R_cu[kMtpBatchMaxM] = {};
     const float* src_R_acc[kMtpBatchMaxM] = {};
 };
+
+/// STRATA_MTP_CHAIN_WIDE=1: device-resident output pointers for 5..8-slot single-pass MTP chains.
+struct alignas(16) MtpWideSelectCtrl {
+    static constexpr int kMaxSlots = 8;
+    int32_t* m_out[kMaxSlots] = {};
+    float* m_prob[kMaxSlots] = {};
+};
 #endif
 
 }  // namespace strata::kernels

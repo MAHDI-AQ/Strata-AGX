@@ -2765,8 +2765,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (l == 1 && ple_on) {
 #endif
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
-                copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+#ifdef STRATA_AGX_EXT
+                if (!strata::agx::decode::verifier_try_ple_vram_gather_agx(this, nullptr, (int64_t) T * PLE_N_HEADS, ple_, cs)) // AGX-HOOK:ple-vram-gather
+#endif
+                {
+                    if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                    copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+                }
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             static const bool ple_batch_env = [] {
@@ -6013,6 +6018,9 @@ bool Verifier::capture(int T, std::string& err) {
     cuda_provider::WindowPlan moe_plan;
     if (!prepare_window(T, false, is_tree, moe_plan, err)) return false;
 #endif
+#ifdef STRATA_AGX_EXT
+    if (ple_stage() && ss_->ple.ready()) strata::agx::decode::verifier_ple_vram_ensure_init_agx(this, ss_->ple.table, &ss_->ple.consts, device_, max_t_); // AGX-HOOK:ple-vram-init-solo
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -6776,6 +6784,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool do_ple = ss.ple.ready() && ple_stage();
 #endif
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
+#ifdef STRATA_AGX_EXT
+    const bool ple_vram_hit = do_ple && strata::agx::decode::verifier_ple_vram_active_agx(this); // AGX-HOOK:ple-vram-solo
+#else
+    const bool ple_vram_hit = false;
+#endif
+    const bool do_ple_cpu = do_ple && !ple_vram_hit;
     if (do_ple) {
         if (has_active_tree()) {
             const int32_t* tpar = active_tree16_ ? active_tree16_->parent : active_tree_->parent;
@@ -6791,7 +6805,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     prev[1] = tokens[p1];
                 }
                 ngram_rows(&tokens[u], prev, 1, ss.ple.consts, ple_rows + u * PLE_N_HEADS);
-                ss.ple.table->prefetch_rows(ple_rows + u * PLE_N_HEADS);
+                if (!ple_vram_hit) ss.ple.table->prefetch_rows(ple_rows + u * PLE_N_HEADS);
             }
         } else {
             int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -6799,9 +6813,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
-                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+                if (!ple_vram_hit) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
         }
+#ifdef STRATA_AGX_EXT
+        if (ple_vram_hit) (void) strata::agx::decode::verifier_ple_vram_stage_rows_agx(this, ple_rows, T);
+#endif
     }
 #if defined(STRATA_VERIFY_HGL)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
@@ -6819,7 +6836,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool layer_ar_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar_on(), do_ple);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
-        if (do_ple) {
+        if (do_ple_cpu) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -6828,7 +6845,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         *(volatile uint32_t*) h_flag_ = 1;
         flag_raised = true;
-    } else if (!pre && (peer_autonomous_ || dev_pcie_run || layer_ar_ple) && do_ple) {
+    } else if (!pre && (peer_autonomous_ || dev_pcie_run || layer_ar_ple) && do_ple_cpu) {
         const Clock::time_point tp = Clock::now();
         if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -6851,6 +6868,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+#ifdef STRATA_AGX_EXT
+        if (ple_vram_hit) strata::agx::decode::verifier_ple_vram_maybe_promote_agx(this, cs_); // AGX-HOOK:ple-vram-promote-solo
+#endif
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
@@ -6974,7 +6994,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (ar_on() && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
-        } else if (do_ple) {
+        } else if (do_ple_cpu) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
                 (void) release_gpu_waits(5000);
@@ -7127,7 +7147,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run
         // Layer 0's VRAM experts, and before raising *flag = 1), the NVMe PLE reads overlap with both
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
-        if (k == 0 && do_ple && !dev_pcie_run && !layer_ar_ple) {
+        if (k == 0 && do_ple_cpu && !dev_pcie_run && !layer_ar_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -8217,6 +8237,9 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
     cuda_provider::WindowPlan moe_plan;
     if (!prepare_window(S, true, false, moe_plan, err)) return false;
 #endif
+#ifdef STRATA_AGX_EXT
+    if (ple_stage() && ss_ != nullptr && ss_->ple.ready()) strata::agx::decode::verifier_ple_vram_ensure_init_agx(this, ss_->ple.table, &ss_->ple.consts, device_, max_t_); // AGX-HOOK:ple-vram-init-batch
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -9265,6 +9288,11 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
         }
         static const bool overlap = env_on("STRATA_BATCH_PLE_OVERLAP");
+#ifdef STRATA_AGX_EXT
+        if (strata::agx::decode::verifier_ple_vram_stage_rows_agx(this, ple_rows, S)) { // AGX-HOOK:ple-vram-batch
+            batch_ple_pending_ = false;
+        } else
+#endif
         if (overlap && allow_ple_overlap && ar_on() && lb_ == 0 && le_ >= g.n_layers && next_ == nullptr &&
             (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
@@ -9365,6 +9393,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     } else {
         run_exec = exec_bm_[bkey(rows, S, 0)];
     }
+#ifdef STRATA_AGX_EXT
+    if (ple_stage() && ss_->ple.ready()) strata::agx::decode::verifier_ple_vram_maybe_promote_agx(this, cs_); // AGX-HOOK:ple-vram-promote-batch
+#endif
     const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -10317,6 +10348,12 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_host += ms_since(t0);
     strata::dispatch::Stats::get().graph_launch(T, ar ? 0 : 1);
     const bool pl_pre_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar, fl_ple_);
+#ifdef STRATA_AGX_EXT
+    if (fl_ple_ && strata::agx::decode::verifier_ple_vram_stage_rows_agx(this, pl_ple_rows_.data(), T)) { // AGX-HOOK:ple-vram-pipe
+        strata::agx::decode::verifier_ple_vram_maybe_promote_agx(this, cs_);
+        fl_ple_ = false;
+    }
+#endif
     if ((peer_autonomous_ || pl_pre_ple) && fl_ple_) {
         if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);

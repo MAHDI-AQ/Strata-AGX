@@ -100,7 +100,10 @@ struct VerifierDecodeExt {
     // 4 GiB Hot VRAM PLE Cache handle (A-15)
     std::unique_ptr<strata::kernels::PleVramCache> ple_vram_cache;
     uint32_t* d_ple_row_ids = nullptr;
+    uint32_t* h_ple_row_ids = nullptr;
+    uint32_t* m_ple_row_ids = nullptr;
     size_t d_ple_row_ids_cap = 0;
+    bool ple_vram_init_tried = false;
 
     // Decode handoff pow2-scaled BF16 / Q8_0 (B-09)
     int dec_handoff_mode = 0;
