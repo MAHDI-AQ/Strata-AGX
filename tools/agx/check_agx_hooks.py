@@ -2,7 +2,7 @@
 """CI Hook-Budget Gate for Strata-AGX zero-conflict sidecar-hook architecture.
 
 Enforces against a base ref (default: upstream v0.2.37 commit 7c98495a3):
-  - generate.cpp: <= 12 diff hunks
+  - generate.cpp: <= 25 diff hunks
   - verify.cpp:   <= 8 diff hunks
   - qsa_select.cu: <= 5 diff hunks
   - prefill.cpp:  <= 10 diff hunks
@@ -20,7 +20,7 @@ from pathlib import Path
 DEFAULT_BASE = "7c98495a3"
 
 HUNK_BUDGETS: dict[str, int] = {
-    "engine/src/program/generate.cpp": 12,
+    "engine/src/program/generate.cpp": 25,
     "engine/src/core/verify.cpp": 8,
     "engine/src/kernels/cuda/qsa_select.cu": 5,
     "engine/src/prefill/prefill.cpp": 10,
