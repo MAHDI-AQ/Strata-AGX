@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -121,9 +122,33 @@ struct VerifierDecodeExt {
 
     strata::kernels::BatchStepMeta* h_step_meta_ring = nullptr;
     strata::kernels::BatchStepMeta* d_step_meta_ring = nullptr;
+    strata::kernels::BatchStepMeta* d_batch_step_meta = nullptr;
     strata::kernels::BatchCommitMeta* h_commit_meta_ring = nullptr;
     strata::kernels::BatchCommitMeta* d_commit_meta_ring = nullptr;
+    strata::kernels::BatchCommitMeta* d_commit_meta = nullptr;
+    strata::kernels::SlotGdnPtrs* d_slot_gdn_table = nullptr;
+    strata::kernels::SlotQsaPtrs* d_slot_qsa_table = nullptr;
+    float** d_slot_ple_hist = nullptr;
+    const float** d_qsa_gammas = nullptr;
+    std::vector<strata::kernels::SlotQsaPtrs> h_slot_qsa_table;
+    int n_slots_table = 0;
+    int64_t gdn0_stage = 0;
+    int64_t n_gdn_stage = 0;
+    int64_t qsa0_stage = 0;
+    int64_t n_qsa_stage = 0;
+    bool batch_meta_collapsed = false;
     uint32_t meta_ring_cursor = 0;
+    uint32_t cmeta_ring_cursor = 0;
+
+    // Async graph retirement ring (prevents stream-sync stalls during eviction under collapse).
+    // Opaque handles avoid pulling <cuda_runtime.h> into ext_decode.hpp.
+    struct RetiredGraphEntry {
+        void* ev = nullptr;
+        void* exec[3] = {nullptr, nullptr, nullptr};
+        int n_exec = 0;
+    };
+    std::deque<RetiredGraphEntry> retired_graphs;
+    void* retire_stream = nullptr;
 
     strata::kernels::InGraphZeroDesc* h_zero_desc = nullptr;
     strata::kernels::InGraphZeroDesc* d_zero_desc = nullptr;

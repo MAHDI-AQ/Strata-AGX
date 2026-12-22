@@ -25,6 +25,10 @@
 #include "strata/core/green_ctx.hpp"
 #include <array>
 #include <cstdio>
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/core/graph_collapse.hpp"
+#include "strata/agx/env_decode.hpp"
+#endif
 
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/expert_source.hpp"
@@ -678,7 +682,43 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
+    static bool graph_key_collapse_on() noexcept {
+#ifdef STRATA_AGX_EXT
+        return strata::agx::decode_env::graph_key_collapse();
+#else
+        return false;
+#endif
+    }
+    static bool graph_s_tiers_on() noexcept {
+#ifdef STRATA_AGX_EXT
+        return strata::agx::decode_env::graph_s_tiers();
+#else
+        return false;
+#endif
+    }
+    static int batch_s_tier(int S, int b_group_max = 4) noexcept {
+#ifdef STRATA_AGX_EXT
+        return strata::agx::decode::batch_s_tier(S, b_group_max, strata::agx::decode_env::batch_group_graphs());
+#else
+        return S;
+#endif
+    }
+    int effective_s_key(int S) const noexcept {
+#ifdef STRATA_AGX_EXT
+        const int t = strata::agx::decode::effective_s_key(
+            S, max_t_, graph_s_tiers_on(), 4, strata::agx::decode_env::batch_group_graphs());
+        return t;
+#else
+        return S;
+#endif
+    }
+    bool use_collapsed_batch_key(const int* rows, int S) const noexcept;
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
+        if (use_collapsed_batch_key(rows, S)) {
+            std::vector<int> k = {-1, effective_s_key(S), ar_off_ ? 1 : 0};
+            strata::core::append_layer_ar_bkey(k, layer_ar_);
+            return k;
+        }
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
         strata::core::append_layer_ar_bkey(k, layer_ar_);
@@ -686,6 +726,9 @@ private:
     }
     /// Key for deferred save/commit graphs (independent of per-layer MoE residency bitmask).
     std::vector<int> bkey_deferred(const int* rows, int S, int hbase) const {
+        if (use_collapsed_batch_key(rows, S)) {
+            return {-2, effective_s_key(S), ar_off_ ? 1 : 0};
+        }
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
         return k;
