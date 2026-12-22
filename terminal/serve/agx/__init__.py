@@ -201,6 +201,8 @@ def _wrap_engine_init(orig_cls: type, ns: dict[str, Any]) -> None:
         self._ctl_seq = getattr(self, "_ctl_seq", 0)
         self._pre_admit = getattr(self, "_pre_admit", 0)
         self._idle_coalesce_waiters = getattr(self, "_idle_coalesce_waiters", 0)
+        if "_slot_waiters" not in self.__dict__:
+            self._slot_waiters = {}
         self._agx_ext = agx_ext
 
     orig_cls.__init__ = __init__

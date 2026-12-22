@@ -342,11 +342,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0},
                              "service_tier": SERVICE_TIER_REPORTED}
             timings = x.get("timings") or {}
-            if "draft_n_accepted" in timings:
-                last["usage"]["completion_tokens_details"]["accepted_prediction_tokens"] = timings["draft_n_accepted"]
-            if "draft_n" in timings and "draft_n_accepted" in timings:
-                last["usage"]["completion_tokens_details"]["rejected_prediction_tokens"] = max(0, timings["draft_n"] - timings["draft_n_accepted"])
             if _cache_telemetry_on():
+                if "draft_n_accepted" in timings:
+                    last["usage"]["completion_tokens_details"]["accepted_prediction_tokens"] = timings["draft_n_accepted"]
+                if "draft_n" in timings and "draft_n_accepted" in timings:
+                    last["usage"]["completion_tokens_details"]["rejected_prediction_tokens"] = max(0, timings["draft_n"] - timings["draft_n_accepted"])
                 cinfo = x.get("cache_info")
                 if not isinstance(cinfo, dict):
                     cinfo = _build_cache_telemetry(svc, req, cancel, pt, x.get("reused") or 0, timings=timings, api="openai")
@@ -724,7 +724,7 @@ def make_handler(svc: Service):
                         return
                     if gone and not done.is_set():
                         self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel)
+                        svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
                         return
 
             threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
@@ -2116,7 +2116,13 @@ def make_handler(svc: Service):
                         eng_rel = getattr(svc, "engine", None)
                         if eng_rel is not None and hasattr(eng_rel, "_bump_sched_cache_epoch"):
                             eng_rel._bump_sched_cache_epoch(wake=True)
-            messages, validator = prepare_format(rf, messages, with_tools=bool(tools))
+            ck = req.get("prompt_cache_key")
+            if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
+                raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
+            native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))
+            messages, validator = prepare_format(rf, messages, with_tools=bool(tools), inject_prompt=not native_format)
+            if validator is not None and native_format:
+                kw = {**kw, "json_schema": format_schema(rf)}
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
@@ -2155,7 +2161,11 @@ def make_handler(svc: Service):
                 tools = (tools or []) + extra or None
             if force and use_mcp:
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
-            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+            svc.reasoning_budget(req)
+            if getattr(svc, "nemochonk", False):
+                predict = nemochonk_kind.predict_ids(svc.tok, req)
+                if predict:
+                    req = {**req, "strata_predict": predict}                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
@@ -2441,9 +2451,9 @@ def make_handler(svc: Service):
                         else:
                             self._note(outcome="disconnected")
                             svc.note_client_disconnect(cancel)
-                except OSError:
+                except OSError as _we:
                     self._note(outcome="disconnected")
-                    svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                    svc.note_client_disconnect(cancel, f"writing to the client failed ({type(_we).__name__})")           # client went away: stop the engine
                     chunks.close()
                 except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                     with _sse_post_loop_guard(ka_pump) as can_write:
@@ -3053,9 +3063,9 @@ def make_handler(svc: Service):
                         else:
                             self._note(outcome="disconnected")
                             svc.note_client_disconnect(cancel)
-                except OSError:
+                except OSError as _we:
                     self._note(outcome="disconnected")
-                    svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                    svc.note_client_disconnect(cancel, f"writing to the client failed ({type(_we).__name__})")           # client went away: stop the engine
                     items.close()
                 except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
                     with _sse_post_loop_guard(ka_pump) as can_write:
@@ -3204,7 +3214,11 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))
+                tf = responses_api.text_format(req)
+                messages, validator = prepare_format(tf, messages, with_tools=bool(tools), inject_prompt=not native_format)
+                if validator is not None and native_format:
+                    kw = {**kw, "json_schema": format_schema(tf)}
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
@@ -3466,7 +3480,11 @@ def make_handler(svc: Service):
                 tools = callable_tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
-            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+            svc.reasoning_budget(req)
+            if getattr(svc, "nemochonk", False):
+                predict = nemochonk_kind.predict_ids(svc.tok, req)
+                if predict:
+                    req = {**req, "strata_predict": predict}                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")

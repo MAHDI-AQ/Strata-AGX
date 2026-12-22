@@ -2143,7 +2143,7 @@ def _admit_cohort(self, lead, born, lines_q, ownership=None):
     return lead.outcome == "cohort"
 
 def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
-                  max_new: int = 1, admit_opts: str = ""):
+                  max_new: int = 1, admit_opts: str = "", arrival=None):
     """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
     `after_epoch`: a request whose read gave way lets the requests waiting then go first.
     `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
@@ -2169,10 +2169,13 @@ def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: 
 
     def _enqueue_entry_locked(now_enq: float) -> None:
         nonlocal entry, ticket, my_ev, enqueued_early
-        entry = [plen, now_enq, new, prompt, cancel, after_epoch]  # (length, arrival, ordered, prompt, cancel, after_epoch)
+        entry_arrival = now_enq if arrival is None else arrival
+        entry = [plen, entry_arrival, new, prompt, cancel, after_epoch]  # (length, arrival, ordered, prompt, cancel, after_epoch)
         self.waiting += 1
         self.wait_lens.append(entry)
-        self.arrivals.append(entry[1])
+        sw = self.__dict__.get("_slot_waiters")
+        if arrival is None or (sw is not None and sw.pop(cancel, None) is None):
+            self.arrivals.append(entry[1])
         if use_fifo:
             fifo_q = self.__dict__.setdefault("_ctl_fifo_q", collections.deque())
             fifo_q.append(entry)
@@ -2742,6 +2745,12 @@ def _admit_next(self):
     Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
     now = time.monotonic()
     ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
+    sleeping = self.__dict__.get("_slot_waiters")
+    if sleeping:
+        assigned = [e for e in ordered if len(e) > 4 and getattr(e[4], "_strata_preslot", None) is not None]
+        if assigned:
+            return min(assigned, key=lambda e: e[1])
+        ordered.extend(sleeping.values())
     if _sched_fair_max_cold_on():
         ordered = [e for e in ordered if self._entry_after_ok_locked(e)]
     if not ordered:
@@ -2853,7 +2862,6 @@ def _admit_next(self):
         ordered,
         key=lambda e: (
             0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
-            e[0] if (e[0] <= ADMIT_SHORT_FIRST and now - e[1] < ADMIT_MAX_WAIT_S) else 0,
             e[1],
         ),
     )

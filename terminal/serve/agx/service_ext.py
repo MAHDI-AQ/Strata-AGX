@@ -20,12 +20,14 @@ def release_inference(self) -> None:
         self.admission_changed.notify_all()
 
 
-def note_client_disconnect(self, cancel: threading.Event) -> None:
+def note_client_disconnect(self, cancel: threading.Event, why: str = "the client closed its connection") -> None:
     """Cancel once; count only work that was still queued or active when the client left."""
     with self.status_lock:
         if not cancel.is_set():
             request_id = getattr(cancel, "_strata_request_id", None)
             active = request_id in self.terminal_requests
+            if getattr(cancel, "_strata_cancel_why", None) is None:
+                cancel._strata_cancel_why = why
             cancel.set()
             if active:
                 self.client_disconnect_cancels += 1
@@ -296,6 +298,8 @@ def metrics(self, all_requests=False) -> dict:
               **dict(getattr(self.engine, "info", {}) or {})}
     if getattr(self.engine, "ling32_engine", False) is True:     # Ling-3.2-Air: the memory tier, experts per tier, the lookahead hit rate, tok/s (serve/ling32_kind.py)
         engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
+    if getattr(self.engine, "nemochonk_engine", False) is True:
+        engine["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)
     if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
         engine["vision_note"] = self.vision.cpu_note
     tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
@@ -440,6 +444,8 @@ def v1_status(self) -> dict:
         "last_timings": last_t,
         **({"ling32": ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
            if getattr(self.engine, "ling32_engine", False) is True else {}),
+        **({"nemochonk": nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)}
+           if getattr(self.engine, "nemochonk_engine", False) is True else {}),
         "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                      elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
         "machine": {
@@ -460,6 +466,8 @@ def render_prompt(self, messages, tools, kwargs) -> str:
         return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
     if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
         return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
+    if getattr(self, "nemochonk", False):
+        return self.template.render(messages, tools=tools, **kwargs)
     if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
         return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
     if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
@@ -1070,10 +1078,15 @@ def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
                 for ev in opening:
                     yield "event", ev
                 pass_n = 0      # (the passes of this request sent so far)
+                ban_ids = self._think_ban_ids() if hasattr(self, "_think_ban_ids") else ()
+                think_eos_retries = 0
+                ban_next_one = False
                 while True:
                     segment_before = getattr(self.engine, "last", None)
                     segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                    held = hold_end is not None and budget is not None
+                    was_banned_step = ban_next_one
+                    ban_next_one = False
+                    held = hold_end is not None and budget is not None and not was_banned_step
                     if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                         pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
                         pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
@@ -1081,16 +1094,19 @@ def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
                         pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                     else:
                         pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                    if was_banned_step:
+                        merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
+                        for tid in ban_ids:
+                            merged_bias[tid] = -100.0
+                        pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                     if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
-                        # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
-                        # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
-                        # (STRATA_INKLING_PROMPT_CKPT=0: no pass saves one: for an exactness A/B against an engine that has none)
                         pass_sampling = {**(pass_sampling or {}), KEEP_CKPT_KEY: True}
                     pass_n += 1
                     if emb and self.inkling:
                         self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
-                    gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                        else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                    pass_max = 1 if was_banned_step else (max_new - n)
+                    gen = self.engine.generate(prompt, pass_max, pass_sampling, cancel, embeddings=emb) if emb \
+                        else self.engine.generate(prompt, pass_max, pass_sampling, cancel)
                     recover_prompt = None
                     seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                     nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -1308,6 +1324,28 @@ def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
                             prompt = _append_tokens(prompt, seg, extra)
                             finish = "length"
                             continue
+                    if (was_banned_step and seg and finish != "stop" and not (wrap or opens) and not cancel.is_set()
+                            and not repeated and not looped and (stops is None or stops.hit is None) and n < max_new):
+                        if parser.state not in ("reasoning", "rcall"):
+                            budget = st["thinking_budget"] = None
+                        prompt = _append_tokens(prompt, seg)
+                        finish = "length"
+                        continue
+                    if (ban_ids and thinking and finish == "stop" and not was_banned_step
+                            and think_eos_retries < 16 and not answered and not wrap and not opens
+                            and not repeated and not looped and parser.state == "reasoning"
+                            and not getattr(parser, "pending", None)
+                            and parser.buf != THINK_END
+                            and (stops is None or stops.hit is None) and not cancel.is_set() and n < max_new):
+                        think_eos_retries += 1
+                        if raw_ids and raw_ids[-1] in self.stop_ids:
+                            raw_ids.pop()
+                        print(f"[strata] end token inside thinking ({think_eos_retries}/16): stepping one token "
+                              "with stop tokens banned (think_eos_ban)", flush=True)
+                        ban_next_one = True
+                        prompt = _append_tokens(prompt, seg)
+                        finish = "length"
+                        continue
                     if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                             and not answered and not wrap and not opens and parser.state == "reasoning"
                             and parser.buf != THINK_END         # #537: not after a held </think>, the end
@@ -1504,6 +1542,8 @@ def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
                             "drafts_accepted": last.get("drafts_accepted")})
                         if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                             record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
+                        if getattr(self.engine, "nemochonk_engine", False) is True:
+                            record["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                         self.history.append(record)
                         if not admission_rejected:                  # #3040: a refused admission did no work
                             t = self.totals
@@ -1531,8 +1571,11 @@ def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
                         if hit_msg and pcie_share:
                             hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                         rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
+                        why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
+                        why_msg = f": {why}" if why else ""
                         print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
-                              f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                              f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
+                              f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                         if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                             print("[strata] the reply reached max tokens while still thinking, so it has no "
                                   "answer: a thinking budget (reasoning_budget_tokens, in the request or in "

@@ -301,10 +301,11 @@ def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         admit_opts = (f"{leg_keys()}{self.pen_from_key(orig_len, len(prompt))}"
                       f"{' slot_read=1' if self.slot_read else ''}")
     try:
+        arrival = time.monotonic()
         ok = yield from self._take_control(
             cancel, eff_plen, new=True,
             prompt=prompt if ((COALESCE_PREFILL > 1 or BATCH_ADMIT) and not embeddings and not want_lp and not pictures) else None,
-            max_new=left, admit_opts=admit_opts)
+            max_new=left, admit_opts=admit_opts, arrival=arrival)
     finally:
         _release_prep_guard(cancel)
     if not ok:
@@ -484,6 +485,10 @@ def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
                     while True:
                         deadline = getattr(cancel, "_strata_queue_deadline", None)
                         if deadline is not None and time.monotonic() >= deadline:
+                            with self.slot_cv:
+                                sw = self.__dict__.get("_slot_waiters")
+                                if sw is not None and sw.pop(cancel, None) is not None:
+                                    self.slot_cv.notify_all()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                         strict_lease = os.environ.get("STRATA_STRICT_SESSION_LEASE") == "1"
                         is_ephem_slot = bool(getattr(cancel, "_strata_ephemeral", False))
@@ -492,6 +497,10 @@ def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
                         with self.slot_cv:
                             slot = self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, **({'patience_until': patience} if (patience is not None and getattr(self.pick_slot, '__func__', None) is StrataEngine.pick_slot) else {}))
                             if slot is not None:
+                                sw = self.__dict__.get("_slot_waiters")
+                                if sw is not None and sw.pop(cancel, None) is not None:
+                                    self.slot_cv.notify_all()
+                                arrival = None
                                 self.slot_busy[slot] = True
                                 self.slot_claims.add(slot)
                                 setattr(cancel, "_strata_slot", slot)
@@ -508,6 +517,9 @@ def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
                                 admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                 self.admitting += 1
                         if holding:
+                            if arrival is not None:
+                                with self.slot_cv:
+                                    self.__dict__.setdefault("_slot_waiters", {})[cancel] = [len(prompt), arrival, True, None, cancel, False]
                             self._release_control()
                             holding = False
                         with self.slot_cv:
@@ -527,11 +539,19 @@ def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
                                 wait_cap = 0.02 if (strict_lease and not allow_steal) else 1.0
                                 self.slot_cv.wait(timeout=min(wait_cap, max(0, wait_remaining)))
                         if cancel.is_set():
+                            with self.slot_cv:
+                                sw = self.__dict__.get("_slot_waiters")
+                                if sw is not None and sw.pop(cancel, None) is not None:
+                                    self.slot_cv.notify_all()
                             return
                         if not holding:
                             eff_plen = self._estimate_uncached_len(prompt, session_id=session_id)
-                            ok = yield from self._take_control(cancel, eff_plen)
+                            ok = yield from self._take_control(cancel, eff_plen, new=(arrival is not None), arrival=arrival)
                             if not ok:
+                                with self.slot_cv:
+                                    sw = self.__dict__.get("_slot_waiters")
+                                    if sw is not None and sw.pop(cancel, None) is not None:
+                                        self.slot_cv.notify_all()
                                 return
                             holding, born = True, self.gen
                             lines_q, sq = getattr(self, "lines", None), getattr(self, "slot_q", None)   # (a slot is claimed below, on this engine)
