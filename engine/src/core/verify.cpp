@@ -8432,6 +8432,12 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
     PairedScope paired(allow);
 #endif
     graph = nullptr;
+#ifdef STRATA_AGX_EXT
+    const bool agx_collapsed = use_collapsed_batch_key(rows, S); // AGX-HOOK:collapse-record
+    const int cap_S = agx_collapsed ? effective_s_key(S) : S;
+#else
+    const int cap_S = S;
+#endif
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     cuda_provider::WindowPlan moe_plan;
     if (!prepare_window(cap_S, true, false, moe_plan, err)) return false;
@@ -8447,11 +8453,7 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
 #ifdef STRATA_AGX_EXT
-    const bool agx_collapsed = use_collapsed_batch_key(rows, S); // AGX-HOOK:collapse-record
-    const int cap_S = agx_collapsed ? effective_s_key(S) : S;
     strata::agx::decode::verifier_set_batch_meta_collapsed_agx(this, agx_collapsed);
-#else
-    const int cap_S = S;
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     prio_forks_.clear();
