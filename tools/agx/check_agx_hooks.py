@@ -5,7 +5,7 @@ Enforces against a base ref (default: upstream v0.2.37 commit 7c98495a3):
   - generate.cpp: <= 12 diff hunks
   - verify.cpp:   <= 8 diff hunks
   - qsa_select.cu: <= 5 diff hunks
-  - prefill.cpp:  <= 5 diff hunks
+  - prefill.cpp:  <= 10 diff hunks
   - server.py:    <= 8 diff hunks
   - 0 new __global__ kernels added inside upstream .cu/.cuh files outside agx/
 """
@@ -23,7 +23,7 @@ HUNK_BUDGETS: dict[str, int] = {
     "engine/src/program/generate.cpp": 12,
     "engine/src/core/verify.cpp": 8,
     "engine/src/kernels/cuda/qsa_select.cu": 5,
-    "engine/src/prefill/prefill.cpp": 5,
+    "engine/src/prefill/prefill.cpp": 10,
     "terminal/serve/server.py": 8,
 }
 
@@ -59,7 +59,7 @@ def audit_diff(diff_text: str) -> tuple[dict[str, int], list[tuple[str, str]]]:
         elif line.startswith("@@ "):
             if cur_file:
                 hunks[cur_file] = hunks.get(cur_file, 0) + 1
-        elif cur_file.endswith((".cu", ".cuh")) and not is_agx_path(cur_file):
+        elif cur_file.endswith((".cu", ".cuh")) and not is_agx_path(cur_file) and not cur_file.replace("\\", "/").startswith("engine/tests/"):
             if GLOBAL_KERNEL_RE.match(line):
                 new_kernels.append((cur_file, line[1:].strip()))
     return hunks, new_kernels

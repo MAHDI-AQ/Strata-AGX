@@ -51,7 +51,7 @@ if(TARGET strata)
 endif()
 
 # Pure-C++ Lane C sidecar regression test (compiles standalone without CUDA hardware).
-if(STRATA_ENABLE_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/agx_lane_c_sidecar_test.cpp")
+if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/agx_lane_c_sidecar_test.cpp")
   add_executable(agx_lane_c_sidecar_test
     tests/core/agx_lane_c_sidecar_test.cpp
     src/agx/core/shared_kv_agx.cpp

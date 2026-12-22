@@ -1,0 +1,38 @@
+name: AGX Sidecar Gates
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agx-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agx-gates:
+    name: AGX static and Python gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python test dependencies
+        run: python -m pip install pytest
+      - name: Cleanroom check_no_ggml
+        run: python tools/check_no_ggml.py --sources
+      - name: AGX hook-budget gate
+        run: python tools/agx/check_agx_hooks.py --base 7c98495a3
+      - name: AGX settings register check
+        run: python tools/agx/sync_settings_register.py --check
+      - name: AGX wizard and community recipe tests
+        run: pytest tools/test_agx_wizard.py tests/test_community_recipes.py -q

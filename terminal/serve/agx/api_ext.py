@@ -2409,7 +2409,7 @@ def make_handler(svc: Service):
                 if ka_s > 0.0:
                     def _openai_ka_disc():
                         self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel)
+                        svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
                     ka_pump = _SseKeepalivePump(
                         ka_s, _ensure_openai_sse, self.wfile, cancel, _openai_ka_disc, connection=self.connection
                     ).start()
@@ -2450,7 +2450,7 @@ def make_handler(svc: Service):
                             self.wfile.flush()
                         else:
                             self._note(outcome="disconnected")
-                            svc.note_client_disconnect(cancel)
+                            svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
                 except OSError as _we:
                     self._note(outcome="disconnected")
                     svc.note_client_disconnect(cancel, f"writing to the client failed ({type(_we).__name__})")           # client went away: stop the engine
@@ -3013,7 +3013,7 @@ def make_handler(svc: Service):
                 if ka_s > 0.0:
                     def _resp_ka_disc():
                         self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel)
+                        svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
                     ka_pump = _SseKeepalivePump(
                         ka_s, _ensure_resp_sse, self.wfile, cancel, _resp_ka_disc, connection=self.connection
                     ).start()
@@ -3062,7 +3062,7 @@ def make_handler(svc: Service):
                             self.wfile.flush()
                         else:
                             self._note(outcome="disconnected")
-                            svc.note_client_disconnect(cancel)
+                            svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
                 except OSError as _we:
                     self._note(outcome="disconnected")
                     svc.note_client_disconnect(cancel, f"writing to the client failed ({type(_we).__name__})")           # client went away: stop the engine
@@ -3703,7 +3703,7 @@ def make_handler(svc: Service):
                 if ka_s > 0.0:
                     def _anth_ka_disc():
                         self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel)
+                        svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
                     ka_pump = _SseKeepalivePump(
                         ka_s, _ensure_anth_sse, self.wfile, cancel, _anth_ka_disc, connection=self.connection
                     ).start()
@@ -3744,10 +3744,10 @@ def make_handler(svc: Service):
                             self.wfile.flush()
                         else:
                             self._note(outcome="disconnected")
-                            svc.note_client_disconnect(cancel)
-                except OSError:
+                            svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
+                except OSError as _we:
                     self._note(outcome="disconnected")
-                    svc.note_client_disconnect(cancel)
+                    svc.note_client_disconnect(cancel, f"writing to the client failed ({type(_we).__name__})")
                     events.close()
                 except EngineDied as e:                          # mid-stream: Anthropic's error event
                     err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}

@@ -22,8 +22,12 @@ if(STRATA_AGX_EXT_ENABLED AND NOT DEFINED _STRATA_AGX_TARGETS_WIRED AND TARGET s
   # Core host-side AGX environment / Ruling 4 defaults filter.
   target_sources(strata_engine PRIVATE src/agx/env.cpp)
 
-  # Future Lanes A/B/C append standalone -rdc=false sidecar TUs below (guarded by EXISTS so partial
-  # branches stay green during parallel upgrades).
+  # Per-lane sidecar registrations (each deduplicates safely and guards on STRATA_AGX_EXT_ENABLED).
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_a.cmake OPTIONAL)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_b.cmake OPTIONAL)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_c.cmake OPTIONAL)
+
+  # Fallback registration for any extra sidecars not explicitly claimed by a lane cmake file.
   set(_agx_core_sources
     src/agx/core/verify_agx.cpp
     src/agx/core/mtp_agx.cpp
@@ -32,29 +36,48 @@ if(STRATA_AGX_EXT_ENABLED AND NOT DEFINED _STRATA_AGX_TARGETS_WIRED AND TARGET s
     src/agx/core/shared_kv_agx.cpp
     src/agx/core/native_head_ple_agx.cpp
   )
+  get_target_property(_agx_eng_existing strata_engine SOURCES)
   foreach(_src ${_agx_core_sources})
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
-      target_sources(strata_engine PRIVATE "${_src}")
+      if(NOT _agx_eng_existing OR NOT "${_src}" IN_LIST _agx_eng_existing)
+        target_sources(strata_engine PRIVATE "${_src}")
+      endif()
     endif()
   endforeach()
 
-  if(TARGET strata_prefill AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/prefill_agx.cpp")
+  # Lane A owns src/agx/core/prefill_agx.cpp and its 5 CUDA sidecar TUs
+  # (linked strictly into strata_pf_own / strata_prefill, NEVER strata_kernels).
+  if(TARGET strata_prefill AND NOT DEFINED _STRATA_AGX_LANE_A_WIRED AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/prefill_agx.cpp")
     target_sources(strata_prefill PRIVATE src/agx/core/prefill_agx.cpp)
   endif()
 
   if(TARGET strata_kernels AND STRATA_ENABLE_CUDA)
+    set(_agx_lane_a_cuda_exclude
+      "src/agx/cuda/moe_prefill_dm16_agx.cu"
+      "src/agx/cuda/moe_prefill_i8_2cta_agx.cu"
+      "src/agx/cuda/gemm_fp8_e4m3_agx.cu"
+      "src/agx/cuda/gdn_kgrp128_agx.cu"
+      "src/agx/cuda/hc_wide_fused_agx.cu"
+    )
     file(GLOB _agx_cuda_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/cuda/*.cu")
+    list(REMOVE_ITEM _agx_cuda_sources ${_agx_lane_a_cuda_exclude})
     list(SORT _agx_cuda_sources)
-    if(_agx_cuda_sources)
-      target_sources(strata_kernels PRIVATE ${_agx_cuda_sources})
-    endif()
+    get_target_property(_agx_kern_existing strata_kernels SOURCES)
+    foreach(_src ${_agx_cuda_sources})
+      if(NOT _agx_kern_existing OR NOT "${_src}" IN_LIST _agx_kern_existing)
+        target_sources(strata_kernels PRIVATE "${_src}")
+      endif()
+    endforeach()
   endif()
 
   if(TARGET strata)
     file(GLOB _agx_prog_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/program/*.cpp")
     list(SORT _agx_prog_sources)
-    if(_agx_prog_sources)
-      target_sources(strata PRIVATE ${_agx_prog_sources})
-    endif()
+    get_target_property(_agx_prog_existing strata SOURCES)
+    foreach(_src ${_agx_prog_sources})
+      if(NOT _agx_prog_existing OR NOT "${_src}" IN_LIST _agx_prog_existing)
+        target_sources(strata PRIVATE "${_src}")
+      endif()
+    endforeach()
   endif()
 endif()
