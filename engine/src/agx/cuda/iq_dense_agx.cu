@@ -3006,7 +3006,11 @@ namespace strata::agx::moe_iq {
 static std::atomic<int> g_qwen4_dec_bm64_ext_override{-1};
 
 bool dense_i8_tc_agx_q6k_bm64_dec_enabled() {
-    if (!strata::agx::decode_env::q6k_bm64_dec()) return false;
+    const char* v = std::getenv("STRATA_Q6K_BM64_DEC");
+    const bool enabled = (v != nullptr && v[0] != '\0')
+        ? strata::agx::decode_env::q6k_bm64_dec()
+        : strata::agx::decode_env::split_head_zero_dram();
+    if (!enabled) return false;
     return strata::agx::dense_bm64::q6k_bm64_cpasync_ok();
 }
 
