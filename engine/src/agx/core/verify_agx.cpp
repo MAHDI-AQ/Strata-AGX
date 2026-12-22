@@ -124,8 +124,10 @@ void verifier_ple_vram_ensure_init_agx(strata::core::Verifier* self,
     ext.d_ple_row_ids_cap = cap_rows;
     ext.ple_vram_cache = std::move(cache);
     std::fprintf(stderr,
-                 "strata-agx: PleVramCache active (%s, log2_sets=%u, cap_rows=%llu, pool=%.1f MiB, tags=%.2f MiB)\n",
+                 "strata-agx: PleVramCache active on CUDA%d (%s, STRATA_PLE_VRAM_CACHE_MIB=%llu, log2_sets=%u, cap_rows=%llu, pool=%.1f MiB, tags=%.2f MiB)\n",
+                 device,
                  ext.ple_vram_cache->format() == strata::kernels::PleVramFormat::BF16 ? "BF16" : "Q8_0",
+                 static_cast<unsigned long long>(budget_mib),
                  ext.ple_vram_cache->log2_sets(),
                  static_cast<unsigned long long>(ext.ple_vram_cache->cached_capacity_rows()),
                  static_cast<double>(ext.ple_vram_cache->pool_bytes()) / 1048576.0,

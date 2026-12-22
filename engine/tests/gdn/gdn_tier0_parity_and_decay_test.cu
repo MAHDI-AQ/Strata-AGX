@@ -5,6 +5,7 @@
 //   2. <think>...</think> state snapshot & rewind determinism (bit-exact forward trajectory after rollback).
 //   3. 100K-480K long-horizon decay stability (bounded Frobenius norm ||S_t||_F, zero NaN/Inf/denormal blowup).
 
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
@@ -45,12 +46,12 @@ namespace {
 
 int g_assertions = 0;
 
-constexpr int64_t kS = 128;
-constexpr int64_t kHK = 16;
-constexpr int64_t kHV = 48;
-constexpr int64_t kQkvCols = 2 * kHK * kS + kHV * kS; // 10240
-constexpr int64_t kOutCols = kHV * kS;                // 6144
-constexpr int64_t kStateElems = kS * kHV * kS;        // 786432
+constexpr int64_t kS = strata::core::kCompiledGeometry.ssm_state_size;
+constexpr int64_t kHK = strata::core::kCompiledGeometry.ssm_k_heads;
+constexpr int64_t kHV = strata::core::kCompiledGeometry.ssm_v_heads;
+constexpr int64_t kQkvCols = 2 * kHK * kS + kHV * kS;
+constexpr int64_t kOutCols = kHV * kS;
+constexpr int64_t kStateElems = kS * kHV * kS;
 
 bool env_on(const char* name) {
     const char* v = std::getenv(name);

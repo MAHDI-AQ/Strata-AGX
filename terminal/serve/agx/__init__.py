@@ -287,10 +287,16 @@ def _wrap_vision_init(orig_cls: type) -> None:
             return
         if callable(orig_cleanup):
             return orig_cleanup(self)
+        import shutil as _shutil
+        d = getattr(self, "dir", None)
+        if d is not None:
+            try:
+                _shutil.rmtree(d, ignore_errors=True)
+            except OSError:
+                pass
 
     orig_cls.__init__ = __init__
-    if callable(orig_cleanup):
-        orig_cls.cleanup_dir = cleanup_dir
+    orig_cls.cleanup_dir = cleanup_dir
     orig_cls._agx_ext = agx_ext
 
 

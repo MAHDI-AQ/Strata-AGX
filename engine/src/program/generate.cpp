@@ -6,6 +6,7 @@
 #include "../comm/split_dflash2.hpp"
 #include "strata/agx/hooks.hpp" // AGX-HOOK:gen-inc
 #ifdef STRATA_AGX_EXT
+#include "strata/agx/core/boot_weight_crc.hpp"
 #include "strata/agx/dispatch_conv_mtp.hpp"
 #include "strata/agx/ext_state.hpp"
 #endif
@@ -9279,6 +9280,9 @@ int main(int argc, char** argv) {
             // the process-wide range that `load` also reads may be stale from an earlier stage's
             // set_layer_range (an explicit split loads its later stages eagerly): reset it to ours
             strata::core::NativeDense::set_layer_range((int) lo, (int) hi);
+#ifdef STRATA_AGX_EXT
+            if (strata::core::boot_weight_crc_enabled()) strata::core::boot_crc_clear_holder(dev, "wt"); // AGX-HOOK:boot-crc
+#endif
             table = strata::core::WeightTable{};
             cudaFree(base);
             base = nullptr;
@@ -9730,6 +9734,9 @@ int main(int argc, char** argv) {
                     const int64_t kqp_skv_floor = (o.batch >= 32) ? 20480 : ((int64_t) o.batch * 512);
                     shared_kv_cells = std::max<int64_t>(o.max_context, kqp_skv_floor);
                 } else {
+#ifdef STRATA_AGX_EXT
+                    shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, 8388608LL); // AGX-HOOK:skv-pool-cap
+#else
                     const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
                     shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
                     if (strata::core::kqp_amd_batch() && o.batch >= 16) {
@@ -9737,6 +9744,7 @@ int main(int argc, char** argv) {
                         shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context,
                                                             std::max<int64_t>(shared_kv_cells, kqp_min_cells));
                     }
+#endif
                 }
                 const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
                 const int64_t hi0_eff = hi0 < 0 ? g.n_layers : hi0;
@@ -18024,6 +18032,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::vector<linear::Request> linear_slots(linear_on ? (size_t) std::max(1, o.batch) : 0);
+#ifdef STRATA_AGX_EXT
+        if (strata::core::boot_weight_crc_enabled()) { std::string crc_err; if (!strata::core::boot_weight_crc_verify_all(crc_err)) { std::fprintf(stderr, "strata generate: %s\n", crc_err.c_str()); return 1; } } // AGX-HOOK:boot-crc
+#endif
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
         namespace exec = strata::execution;
@@ -36928,6 +36939,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --draft-fallback none: DFlash2 did not start and no MTP is loaded, so the run ends here\n");
             return 1;
         }
+#ifdef STRATA_AGX_EXT
+        if (strata::core::boot_weight_crc_enabled()) { std::string crc_err; if (!strata::core::boot_weight_crc_verify_all(crc_err)) { std::fprintf(stderr, "strata generate: %s\n", crc_err.c_str()); return 1; } } // AGX-HOOK:boot-crc
+#endif
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
