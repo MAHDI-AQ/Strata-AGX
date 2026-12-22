@@ -12,6 +12,7 @@
 #include "strata/core/per_device_flag.hpp"
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#include "strata/agx/ext_decode.hpp"
 #include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:lane-b-decode
 #endif
 #include "strata/core/sm75_series.hpp"

@@ -26,6 +26,10 @@ if(STRATA_AGX_EXT_ENABLED AND NOT DEFINED _STRATA_AGX_TARGETS_WIRED AND TARGET s
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_a.cmake OPTIONAL)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_b.cmake OPTIONAL)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_c.cmake OPTIONAL)
+  # Ensure strata_pf_own receives Lane A MoE sidecars even when declared after strata_gpu_engine.cmake.
+  if(NOT DEFINED _STRATA_AGX_LANE_A_PF_OWN_WIRED)
+    cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL include "${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_a.cmake" OPTIONAL)
+  endif()
 
   # Fallback registration for any extra sidecars not explicitly claimed by a lane cmake file.
   set(_agx_core_sources
@@ -47,7 +51,7 @@ if(STRATA_AGX_EXT_ENABLED AND NOT DEFINED _STRATA_AGX_TARGETS_WIRED AND TARGET s
 
   # Lane A owns src/agx/core/prefill_agx.cpp and its 5 CUDA sidecar TUs
   # (linked strictly into strata_pf_own / strata_prefill, NEVER strata_kernels).
-  if(TARGET strata_prefill AND NOT DEFINED _STRATA_AGX_LANE_A_WIRED AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/prefill_agx.cpp")
+  if(TARGET strata_prefill AND NOT DEFINED _STRATA_AGX_LANE_A_PREFILL_WIRED AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/prefill_agx.cpp")
     target_sources(strata_prefill PRIVATE src/agx/core/prefill_agx.cpp)
   endif()
 

@@ -33,6 +33,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+
+static inline void tls_cuda_dev_invalidate() noexcept {}
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -1427,7 +1429,7 @@ __global__ void __launch_bounds__(256) k_ingraph_zero_ranges_u4(
     if (epoch_done != nullptr && ep != 0u && *epoch_done == ep) return;
     const uint32_t tid = (uint32_t) threadIdx.x;
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-    const uint32_t lim = n <= (uint32_t) kInGraphZeroMaxRanges ? n : (uint32_t) kInGraphZeroMaxRanges;
+    const uint32_t lim = n <= (uint32_t) strata::kernels::kInGraphZeroMaxRanges ? n : (uint32_t) strata::kernels::kInGraphZeroMaxRanges;
     for (uint32_t r = 0u; r < lim; ++r) {
         const uint64_t addr = desc->ranges[r].ptr;
         const uint32_t len = desc->ranges[r].bytes;
@@ -1642,6 +1644,10 @@ void ple_postops_meta(const float* projected_key, const float* hidden, const flo
                       const strata::kernels::PleWeights& w,
                       const strata::kernels::NativePlePostopsBuffers& b, void* stream) {
     if (!stream || !meta || !slot_hists) return;
+    constexpr int N = strata::kernels::NG_N_EMBD;
+    constexpr int H = strata::kernels::NG_HC;
+    constexpr int D = strata::kernels::NG_HC_DIM;
+    constexpr float NG_RMS_EPS = strata::kernels::NG_RMS_EPS;
     strata::kernels::native_gr_rms_norm_weighted(projected_key, w.norm_key, b.key, N, H, NG_RMS_EPS, stream);
     strata::kernels::native_gr_rms_norm_weighted(hidden, w.norm_query, b.query, N, H, NG_RMS_EPS, stream);
     auto st = static_cast<cudaStream_t>(stream);
@@ -1658,6 +1664,11 @@ bool try_ple_postops_meta_batch(const float* projected_key, float* hidden, const
                                 float* hist_snap, int64_t hs, void* stream) {
     if (!stream || n_rows <= 0 || row_t0 < 0 || !projected_key || !hidden || !value || !meta || !slot_hists ||
         !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16) return false;
+    constexpr int N = strata::kernels::NG_N_EMBD;
+    constexpr int H = strata::kernels::NG_HC;
+    constexpr int D = strata::kernels::NG_HC_DIM;
+    constexpr int HISTORY = strata::kernels::PLE_CONV_KERNEL - 1;
+    constexpr float NG_RMS_EPS = strata::kernels::NG_RMS_EPS;
     if (hist_snap != nullptr && hs != static_cast<int64_t>(HISTORY) * D) return false;
     auto st = static_cast<cudaStream_t>(stream);
     // C-03: 24-CTA coalesced PLE postops strictly sm_89+ gated (regresses sm_86!)
@@ -1681,6 +1692,8 @@ bool try_ple_postops_meta_batch(const float* projected_key, float* hidden, const
 void ple_history_advance_meta(int row_t, const strata::kernels::BatchStepMeta* meta,
                               float* const* slot_hists, const float* normalized, void* stream) {
     if (!meta || !slot_hists || !normalized) return;
+    constexpr int NG_HC_DIM = strata::kernels::NG_HC_DIM;
+    constexpr int THREADS = 256;
     strata::kernels::history_advance_meta_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0,
                                                    static_cast<cudaStream_t>(stream)>>>(
         row_t, meta, slot_hists, normalized);
@@ -1788,7 +1801,42 @@ void gdn_state_t2_active_copy_agx(const float* src_gdn_state, const float* src_g
     const unsigned bx = static_cast<unsigned>(std::min<int64_t>(128, (layer_stride_floats + 255) / 256));
     k_gdn_t2_active_copy_layers<<<dim3(bx, static_cast<unsigned>(n_layers)), 256, 0,
                                   static_cast<cudaStream_t>(stream)>>>(
-        src_gdn_state, src_gdn_state_alt, parity, dst_f32_gdn_state, ssm_elems, layer_stride_floats);
+        src_gdn_state, src_gdn_state_alt, nullptr, parity, dst_f32_gdn_state,
+        static_cast<size_t>(ssm_elems), 0u, static_cast<size_t>(layer_stride_floats));
+}
+
+static __device__ uint32_t g_dec_handoff_pack_counters[64];
+
+static __device__ __forceinline__ float4 dh_unpack4_fp16(uint2 p, float scale) {
+    __half2 h01, h23;
+    memcpy(&h01, &p.x, sizeof(h01));
+    memcpy(&h23, &p.y, sizeof(h23));
+    const float2 f01 = __half22float2(h01);
+    const float2 f23 = __half22float2(h23);
+    return make_float4(f01.x * scale, f01.y * scale, f23.x * scale, f23.y * scale);
+}
+
+static __device__ __forceinline__ uint2 dh_pack4_fp16(float4 v, float inv_s) {
+    const __half2 h01 = __float22half2_rn(make_float2(v.x * inv_s, v.y * inv_s));
+    const __half2 h23 = __float22half2_rn(make_float2(v.z * inv_s, v.w * inv_s));
+    uint32_t u01 = 0, u23 = 0;
+    memcpy(&u01, &h01, sizeof(u01));
+    memcpy(&u23, &h23, sizeof(u23));
+    return make_uint2(u01, u23);
+}
+
+static __device__ __forceinline__ void dh_compute_pow2_scale(float amax, float& scale, float& inv_scale) {
+    if (!isfinite(amax) || amax == 0.0f || (amax >= 1.0f && amax <= 32768.0f)) {
+        scale = 1.0f;
+        inv_scale = 1.0f;
+        return;
+    }
+    const int e = (int) ((__float_as_uint(amax) >> 23) & 0xffu) - 127;
+    int k = e - 14;
+    if (k < -120) k = -120;
+    if (k > 120) k = 120;
+    scale = __uint_as_float((uint32_t) (k + 127) << 23);
+    inv_scale = __uint_as_float((uint32_t) (-k + 127) << 23);
 }
 
 void gdn_pingpong_register_slot_agx(const float* state_alt_base, float* conv_alt_base,

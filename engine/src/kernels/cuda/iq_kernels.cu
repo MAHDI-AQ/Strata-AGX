@@ -10249,7 +10249,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #undef STRATA_D_AMD
 #endif
     if (!expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
-    if (!v1 && !g_old_kernels && strata::agx::moe_iq::moe_nc8_agx_try_down(L, gd, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, out, s)) {} else  // AGX-HOOK:moe_nc8_down
+    if (!v1 && !g_old_kernels && strata::agx::moe_iq::moe_nc8_agx_try_down(L, gd.x, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, out, s)) {} else  // AGX-HOOK:moe_nc8_down
     switch (L.d_type) {
 #define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         STRATA_D_FMTS(STRATA_DOWN)

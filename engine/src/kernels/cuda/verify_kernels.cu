@@ -5160,7 +5160,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     cudaStream_t st = (cudaStream_t) stream;
 #ifdef STRATA_AGX_EXT
     if (strata::agx::decode::try_route_and_plan_256x8_fp64(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, stream, plan_err, nullptr, 0)) { // AGX-HOOK:fp64-router
-        resident_plan(ids, n_tok, 8, res_layer, 256, cache_base, slot_off, blob, plan, capx, stream, nullptr, 0, plan_err); return;
+        resident_plan(ids, n_tok, 8, res_layer, 256, cache_base, slot_off, blob, plan, capx, nullptr, 0, stream, plan_err); return;
     }
 #endif
     const bool fast_math = strata::core::ar_router_exact_fused();

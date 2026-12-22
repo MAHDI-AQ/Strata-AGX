@@ -8,11 +8,10 @@
 #     - strata_prefill: gemm_fp8_e4m3_agx.cu, gdn_kgrp128_agx.cu, hc_wide_fused_agx.cu,
 #                       src/agx/core/prefill_agx.cpp
 
-if(STRATA_AGX_EXT_ENABLED AND NOT DEFINED _STRATA_AGX_LANE_A_WIRED)
-  set(_STRATA_AGX_LANE_A_WIRED ON)
-
+if(STRATA_AGX_EXT_ENABLED)
   # ---- 1. MoE Prefill Sidecars -> strata_pf_own (sm_89+ E4M3_ASYNC DM16 + sm_80+ IQ3/KSCALAR I8TC) ----
-  if(TARGET strata_pf_own AND STRATA_ENABLE_CUDA)
+  if(TARGET strata_pf_own AND STRATA_ENABLE_CUDA AND NOT DEFINED _STRATA_AGX_LANE_A_PF_OWN_WIRED)
+    set(_STRATA_AGX_LANE_A_PF_OWN_WIRED ON)
     target_sources(strata_pf_own PRIVATE
       src/agx/cuda/moe_prefill_dm16_agx.cu
       src/agx/cuda/moe_prefill_i8_2cta_agx.cu
@@ -20,7 +19,8 @@ if(STRATA_AGX_EXT_ENABLED AND NOT DEFINED _STRATA_AGX_LANE_A_WIRED)
   endif()
 
   # ---- 2. Dense GEMM / GDN / HC / Staged Prefill Sidecars -> strata_prefill ----
-  if(TARGET strata_prefill)
+  if(TARGET strata_prefill AND NOT DEFINED _STRATA_AGX_LANE_A_PREFILL_WIRED)
+    set(_STRATA_AGX_LANE_A_PREFILL_WIRED ON)
     target_sources(strata_prefill PRIVATE
       src/agx/core/prefill_agx.cpp
     )

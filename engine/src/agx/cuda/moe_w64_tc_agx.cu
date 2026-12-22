@@ -18,8 +18,9 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/q3_k_scale.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
-#include "s26_tsum.cuh"
+#include "../../kernels/cuda/s26_tsum.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -28,7 +29,7 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
 #include "ggml-common-tq.h"
-#include "tq_lut_i8.cuh"
+#include "../../kernels/cuda/tq_lut_i8.cuh"
 
 #include <atomic>
 #include <cmath>
@@ -55,6 +56,7 @@ using strata::kernels::launch_pdl;
 using strata::kernels::pdl_trigger;
 using strata::kernels::pdl_wait;
 using strata::kernels::pdl_launch_ok;
+using strata::kernels::q3_k_scale_at;
 
 namespace {
 
@@ -62,17 +64,10 @@ constexpr int GU_ROWS = 8;
 constexpr int LDS_RB = 64;
 constexpr int LDS_NT = 4;
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-
 static bool g_stage_grid = true;
 static bool stage_tables_on() { return true; }
 static bool tq_stage_on() { return false; }
 static bool tq_sub8_on() { return false; }
-template<int TY> static inline bool split_off() { return false; }
 
 static bool sh9_dev_cc_ok() {
     int dev = 0;
@@ -95,155 +90,14 @@ static bool sh9_dev_cc_ok() {
 static bool iq3_sh9_nt512_ok(bool) { return sh9_dev_cc_ok(); }
 
 // ---- Minimal extracted device helpers from 977aa8f6c:iq_kernels.cu ----
-// ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
-__device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
-    const uint16_t* x16 = (const uint16_t*) x;
-    int x32 = x16[2 * i32 + 0] << 0;
-    x32 |= x16[2 * i32 + 1] << 16;
-    return x32;
-}
-__device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
-// STRATA_HIP_WAVE32_KERNELS (CMake option, OFF by default): the wave32 HIP rewrites of the IQ2/IQ3 decode (sign
-// negation, 24-bit scale multiplies, no staged sign-mask tables), the DPP reductions and the LDS-only barriers.
-// OFF (the default, and every CUDA / gfx906 build) compiles upstream's code everywhere STRATA_IQ_W32 is tested.
-// RDNA2 (gfx1030 / gfx1031 / gfx1032, the rx6000 package) takes the variants by default in its DEVICE code: on an RX 6700 XT (gfx1031,
-// Qwen4-35B-A3B GSQ-RCO-IQ2_S) the greedy tokens are identical and decode is 1.0-1.4 % faster (6 interleaved pairs, MTP and plain; the
-// same on top of the gfx103x STRATA_RDNA2_PERF default: MTP +1.4 %, plain +0.7-0.9 %).  Only the
-// device pass sees these macros; every use of STRATA_IQ_W32 is inside device code (codebook staging, sign math, scale multiplies; the DPP and
-// LDS-barrier parts are gfx11/gfx12 only and stay behind the CMake option).  -DSTRATA_HIP_WAVE32_GFX103=OFF keeps upstream's code there.
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
-    ((defined(STRATA_HIP_WAVE32_KERNELS) && STRATA_HIP_WAVE32_KERNELS) || \
-     (!(defined(STRATA_HIP_WAVE32_GFX103_OFF) && STRATA_HIP_WAVE32_GFX103_OFF) && \
-      (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))))
-#define STRATA_IQ_W32 1
-#else
-#define STRATA_IQ_W32 0
-#endif
-#if STRATA_IQ_W32
-// Carry-free branchless sign negation for the IQ2/IQ3 codebooks on wave32 HIP (where __vcmpne4/__vsub4
-// expand to ~15 SWAR VALU ops each). Every byte in iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, and
-// iq3s_grid is strictly in [0x01..0x3e] (never 0x00), so two's-complement negation (b ^ 0xff) + 1 = 256 - b
-// never carries into the next byte. Using v_perm_b32 avoids LLVM folding (t << 8) - t into quarter-rate v_mul_lo_u32.
-__device__ __forceinline__ int iq_sign_negate4(uint32_t g, uint32_t s4) {
-    const uint32_t t = __umul24(s4 & 0xFu, 0x00204081u) & 0x01010101u;
-    const uint32_t m = __builtin_amdgcn_perm(0u, 0x0000FF00u, t);
-    return (int) ((g ^ m) + t);
-}
-__device__ __forceinline__ uint32_t iq_ksigns8(uint32_t v) {
-    const uint32_t sv = v & 0x7Fu;
-    return sv | ((__popc(sv) & 1u) << 7);
-}
-// Exact signed 24-bit multiply (1-cycle v_mul_i32_i24 on RDNA vs 4-cycle v_mul_lo_u32) for IQ2/IQ3
-// sub-block scale multiplies where |sumi| <= 32 * 62 * 127 = 251,968 < 2^23 and 0 <= ls <= 31.
-__device__ __forceinline__ int iq_mul24(int a, int b) { return __mul24(a, b); }
-#else
-__device__ __forceinline__ int iq_mul24(int a, int b) { return a * b; }
-#endif
-__device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
-    const uint32_t p = __popc(v) & 1;
-    const uint32_t s = v ^ p << 7;
-    return s * 0x01010101;
-}
-__device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
-#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
-    // AMD: llama.cpp's HIP lookup (vecdotq.cuh) - v_perm_b32 takes 3-bit byte indices, so the low and high halves
-    // of the table are looked up and the index MSB picks between them: 4 perms per 8 values.
-    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
-    const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
-    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
-    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
-    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
-    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
-    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
-                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
-#else
-    const uint32_t* table32 = (const uint32_t*) table;
-    uint32_t tmp[2];
-    const uint32_t low_high_selection_indices = (0x32103210 | ((q4 & 0x88888888) >> 1));
-#pragma unroll
-    for (uint32_t i = 0; i < 2; ++i) {
-        const uint32_t shift = 16 * i;
-        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
-        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
-        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
-    }
-    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
-#endif
-}
-// Warp-uniform fast 32-bit load when 4B-aligned, 2B-safe fallback on 2-byte-shifted mixed blobs.
-__device__ __forceinline__ int ld_i32_b2_or_b4(const void* p, int i) {
-    return (((uintptr_t) p & 3u) == 0u) ? get_int_b4(p, i) : get_int_b2(p, i);
-}
-// Q2_K (ggml type 10, 84 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 4-bit scale & min).
-__device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-                                                   const int& kbx, const int& iqs) {
-    const block_q2_K* b = (const block_q2_K*) vbq + kbx;
-    const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
-    const uint8_t* q = b->qs + 32 * n;
-    const int* u = (const int*) bq8_1[iqs].qs;
-    int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int q0 = (ld_i32_b2_or_b4(q, k) >> shift) & 0x03030303;
-        const int q1 = (ld_i32_b2_or_b4(q, k + 4) >> shift) & 0x03030303;
-        sumi0 = STRATA_DP4A(q0, u[k], sumi0);
-        sumu0 = STRATA_DP4A(0x01010101, u[k], sumu0);
-        sumi1 = STRATA_DP4A(q1, u[k + 4], sumi1);
-        sumu1 = STRATA_DP4A(0x01010101, u[k + 4], sumu1);
-    }
-    const uint8_t sc0 = b->scales[2 * iqs + 0], sc1 = b->scales[2 * iqs + 1];
-    const int sumi = sumi0 * (int) (sc0 & 0x0F) + sumi1 * (int) (sc1 & 0x0F);
-    const int sumu = sumu0 * (int) (sc0 >> 4) + sumu1 * (int) (sc1 >> 4);
-    const float2 dm = __half22float2(b->dm);
-    const float d8 = __low2float(bq8_1[iqs].ds);
-    return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
-}
-// Q3_K (ggml type 11, 110 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 6-bit signed scales).
-__device__ __forceinline__ int iq_agx_iq_agx_q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
+#include "strata/agx/cuda/iq_vec_dot_agx.cuh"
+
+__device__ __forceinline__ int iq_agx_q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
     const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
                    is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
                    is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4)) :
                              ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
     return us - 32;
-}
-__device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-                                                   const int& kbx, const int& iqs) {
-    const block_q3_K* b = (const block_q3_K*) vbq + kbx;
-    const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
-    const uint8_t* q = b->qs + 32 * n;
-    const int* u = (const int*) bq8_1[iqs].qs;
-    int sumi0 = 0, sumi1 = 0;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const uint32_t ql0 = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
-        const uint32_t hm0 = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
-        const int w0 = __vsub4((int) (ql0 | (hm0 << 2)), 0x04040404);
-        sumi0 = STRATA_DP4A(w0, u[k], sumi0);
-        const uint32_t ql1 = ((uint32_t) get_int_b2(q, k + 4) >> shift) & 0x03030303u;
-        const uint32_t hm1 = ((uint32_t) get_int_b2(b->hmask, k + 4) >> iqs) & 0x01010101u;
-        const int w1 = __vsub4((int) (ql1 | (hm1 << 2)), 0x04040404);
-        sumi1 = STRATA_DP4A(w1, u[k + 4], sumi1);
-    }
-    const int s0 = iq_agx_q3_k_scale_at(b->scales, 2 * iqs + 0);
-    const int s1 = iq_agx_q3_k_scale_at(b->scales, 2 * iqs + 1);
-    return __half2float(b->d) * __low2float(bq8_1[iqs].ds) * (float) (sumi0 * s0 + sumi1 * s1);
-}
-// Unaligned-safe FP32 load for NVFP4 expert tail scales {s_gate, s_up, s_down, 0} on mixed (gu_type, d_type) blobs.
-__device__ __forceinline__ float ld_f32_u(const uint8_t* p) {
-    if (((uintptr_t) p & 3u) == 0u) return *(const float*) p;
-    const uint32_t v = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
-    return __uint_as_float(v);
-}
-__device__ __forceinline__ float ld_tail_f32(const uint8_t* blob, size_t tail_off, int idx) {
-    return ld_f32_u(blob + tail_off + (size_t) idx * 4u);
-}
-// NVFP4 (ModelOpt): 64 values = 4 sub-blocks of 16, one UE4M3 scale each, E2M1 codes split-half like Q4_0.
-// kvalues_fp4 holds the E2M1 values doubled (0, 1, 2, 3, 4, 6, 8, 12), so the scale is halved here - exactly
-// ggml's ggml_cuda_ue4m3_to_fp32, decoded in software so the GPU and ggml-cpu agree bit for bit (NaN -> 0).
-__device__ __forceinline__ float ue4m3_to_f32_half(uint8_t x) {
-    // The same value as ldexpf(1 + man/8, exp - 7) * 0.5 (ldexpf(man, -9) * 0.5 for exp 0), built from its bits: every
-    // such value is exact in FP32, so this is equal for all 256 inputs - without the ldexpf and the branches it cost
-    // in the decode experts' inner loop.  Normal: 2^(exp-8) * (1 + man/8) = exponent field exp + 119, mantissa man<<20.
 }
 
 // ---------------------------------------------------------------- the formats
@@ -431,7 +285,7 @@ template<int TY> inline bool split_off() {
     } else {
         const int env = kq_split_env();
         if (env >= 0) return env == 0;
-        return !strata::core::rdna23_active();
+        return true;
     }
 }
 template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
@@ -1378,7 +1232,6 @@ struct IqGridWords {
 #define STRATA_SHARED_ALIGN16(T, name, ...) __shared__ alignas(16) T name[__VA_ARGS__]
 #endif
 #define STRATA_SHARED_ALIGN16_U32(name, ...) STRATA_SHARED_ALIGN16(uint32_t, name, __VA_ARGS__)
-template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>, bool EXACT_N = false>
 
 // ---- NC=8 grouped MoE kernels (977aa8f6c:iq_kernels.cu) ----
 template<int TG, bool STAGE_GRID = kStageIqGrid<TG>>
@@ -1531,6 +1384,25 @@ void launch_down_nc8(dim3 grid, cudaStream_t s, const unsigned long long* grp_pt
 }
 
 }  // namespace
+
+__device__ __forceinline__ int nib_mask(uint32_t n) {
+    const uint32_t b = __umul24(n & 0xFu, 0x204081u) & 0x01010101u;
+    return (int) ((b << 8) - b);
+}
+
+__device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* STRATA_PDL_RESTRICT y, const long long i) {
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    float sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    const long long ib = i / 32, iqs = i % 32;
+    y[ib].qs[iqs] = q;
+    if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
+}
 
 // ---- SH9 VEC128 / IQ3S / KSCALAR kernels (977aa8f6c:moe_sh9_q4.cuh) ----
 #include "strata/agx/cuda/moe_sh9_q4_agx.cuh"

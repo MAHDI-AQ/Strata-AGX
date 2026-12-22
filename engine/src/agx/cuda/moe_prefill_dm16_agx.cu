@@ -15,6 +15,8 @@
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/quant/types.hpp"
 
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
 
 #include <cuda_fp16.h>
@@ -201,6 +203,12 @@ Tables tables(void* scratch, int n_expert) {
 }
 
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 // d = MAGIC + A (16 x 32 s8, row) * B (32 x 8 s8, col): the int32 dot with the magic bias already added (the C
 // operand), so as_float(d) - 1.5 * 2^23 is the dot as a float
@@ -284,6 +292,72 @@ __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF
 #endif
 
 constexpr int kDownEpBytes = 1152;
+__device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *(const uint16_t*) p; }
+__device__ __forceinline__ float half_at(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) w)); }
+template <int T> __device__ __forceinline__ const void* grid_src() {
+    if constexpr (T == T_IQ2_XXS) return iq2xxs_grid;
+    else if constexpr (T == T_IQ2_XS) return iq2xs_grid;
+    else if constexpr (T == T_IQ2_S) return iq2s_grid;
+    else if constexpr (T == T_IQ3_XXS) return iq3xxs_grid;
+    else if constexpr (T == T_IQ3_S) return iq3s_grid;
+    else return nullptr;
+}
+template <int WW, int NB, bool HAS_SCALE, bool DM16 = false>
+__device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ smem_base, float* __restrict__ dm,
+                                                        const float (&acc)[4][NB][4], int row0, int nrows, int rbase,
+                                                        float scale) {
+    const int ep_tid = threadIdx.x;
+    const int ep_lane = ep_tid & 31;
+    const int ep_warp = ep_tid >> 5;
+    const int ep_g = ep_lane >> 2;
+    const int ep_tig = ep_lane & 3;
+    const int ep_wf = ep_warp % WW;
+    const int ep_nb0 = 16 * (ep_warp / WW);
+    const bool ep_on1 = ep_nb0 + 8 < nrows;
+    float* ep32 = reinterpret_cast<float*>(smem_base + ep_warp * kDownEpBytes);
+    const int col_base = rbase + 64 * ep_wf;
+    const int c_lane = ep_lane & 7;
+    const int r_off = ep_lane >> 3;
+#pragma unroll
+    for (int n = 0; n < NB; ++n) {
+        if (n == 0 || (n == 1 ? ep_on1 : (ep_nb0 + 8 * n < nrows))) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+#pragma unroll
+                for (int ii = 0; ii < 2; ++ii) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float v = acc[2 * p + ii][n][q];
+                        if constexpr (HAS_SCALE) v *= scale;
+                        ep32[(2 * ep_tig + (q & 1)) * 36 + 16 * ii + 8 * (q >> 1) + ep_g] = v;
+                    }
+                }
+                __syncwarp();
+                const int col = col_base + 32 * p + 4 * c_lane;
+#pragma unroll
+                for (int rh = 0; rh < 2; ++rh) {
+                    const int lr = r_off + 4 * rh;
+                    const int r = ep_nb0 + 8 * n + lr;
+                    if (r < nrows) {
+                        const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
+                        if constexpr (DM16) {
+                            const __half2 lo = __floats2half2_rn(v4.x, v4.y);
+                            const __half2 hi = __floats2half2_rn(v4.z, v4.w);
+                            uint2 pk;
+                            pk.x = *reinterpret_cast<const uint32_t*>(&lo);
+                            pk.y = *reinterpret_cast<const uint32_t*>(&hi);
+                            *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(dm) + (size_t) (row0 + r) * kMoeEmbd + col) = pk;
+                        } else {
+                            *reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * kMoeEmbd + col) = v4;
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+        }
+    }
+}
+#include "strata/agx/cuda/moe_prefill_load_unit_agx.cuh"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 constexpr int T_Q2_K = (int) strata::quant::Type::Q2_K;
 constexpr int T_Q3_K = (int) strata::quant::Type::Q3_K;
@@ -501,12 +575,7 @@ __host__ inline int agx_query_cc(int& out_dev) noexcept {
     return strata::cc_of(maj, mn);
 }
 __host__ inline Tables make_tables_agx(const void* scratch, int n_expert) noexcept {
-    Tables tb{};
-    const uint8_t* base = static_cast<const uint8_t*>(scratch);
-    tb.off = reinterpret_cast<const int32_t*>(base);
-    tb.row_tile = nullptr;
-    (void) n_expert;
-    return tb;
+    return tables(const_cast<void*>(scratch), n_expert);
 }
 
 static thread_local const void* tl_x16 = nullptr;
@@ -543,7 +612,8 @@ __device__ __forceinline__ uint2 q4_f16x8_e4m3x8(uint4 v) {
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(c3) : "f"(f3.y * 0.5f), "f"(f3.x * 0.5f));
     return make_uint2((uint32_t) c0 | ((uint32_t) c1 << 16), (uint32_t) c2 | ((uint32_t) c3 << 16));
 }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 __device__ __forceinline__ uint32_t q4_u8x4_affine_e4m3x4(uint32_t u4, float sc, float neg_m) {
     // u4 holds 4 unsigned codes in [0..31]; converts exact (float)u via 2^23 trick without folding -m into -2^23*sc.
     constexpr float kBias = 8388608.0f;
@@ -661,10 +731,6 @@ __device__ __forceinline__ uint4 q4_kscalar_e4m3_half(const uint8_t* __restrict_
 }
 #endif
 
-// Coalesced down epilogue with per-row FP32 scale (for in-place per-row scaled E4M3 H activations).
-template <int WW, int NB, bool K_W_INV = false>
-
-//   dequanted weight tile and ldmatrix W fragment across up to 128 token rows while skipping high-half work when nrows<=64.
 __host__ __device__ constexpr size_t q4_f16a_i8tc_async_smem_bytes(int t) {
     constexpr size_t pair_ps_bytes = (((size_t) (kBatchRoom + 1) * sizeof(int32_t)) + 15u) & ~(size_t) 15u;
     const size_t iq1m_d_bytes = (t == T_IQ1_M) ? ((size_t) 2 * 128 * sizeof(float)) : 0u;
@@ -858,6 +924,7 @@ __device__ __forceinline__ void down_epilogue_coalesced_rowscale_split64(
         }
     }
 }
+#include "strata/agx/cuda/moe_prefill_load_unit_agx.cuh"
 #endif
 
 __global__ void __launch_bounds__(256, 4)
@@ -1074,10 +1141,11 @@ native_f16a_i8tc_async_body(const WideBatch b, const NativeGeom geo, const Table
         uint32_t raw[RAW] = {};
         uint32_t pc[NP_K];
         auto issue = [&](int s) {
-            if constexpr (!IS_KSCALAR) { LdIssue l{pc, 0}; uint32_t tmp[5]; load_unit_l<WT>(l, unit(s), sub(s), tmp); }
+            if constexpr (!IS_KSCALAR && WT != T_IQ1_M) { LdIssue l{pc, 0}; uint32_t tmp[5]; load_unit_l<WT>(l, unit(s), sub(s), tmp); }
         };
         auto take = [&](int s) {
-            if constexpr (!IS_KSCALAR) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); }
+            if constexpr (!IS_KSCALAR && WT != T_IQ1_M) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); }
+            else if constexpr (WT == T_IQ1_M) { load_unit<WT>(unit(s), sub(s), raw); }
         };
         if constexpr (IS_KSCALAR) {
             put_ks_h0(0, 0);

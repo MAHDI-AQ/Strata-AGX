@@ -46,6 +46,40 @@ constexpr int kMergeU = 16;
 constexpr int kMergeFastSplits = 16;
 constexpr int kMergeFastU1 = 8;
 
+template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {
+    (void) DPP;
+    return __shfl_xor_sync(0xffffffffu, v, M);
+}
+
+template <bool DPP, int P_SZ> __device__ __forceinline__ float reduce12(const float (&part)[P_SZ], int lane) {
+    float r8[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const bool hi = (lane & 16) != 0;
+        const float p_lo = part[i];
+        const float p_hi = (i + 8 < P_SZ) ? part[i + 8] : 0.0f;
+        r8[i] = (hi ? p_hi : p_lo) + shfl_x<DPP, 16>(hi ? p_lo : p_hi);
+    }
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r4[i] = (hi ? r8[i + 4] : r8[i]) + shfl_x<DPP, 8>(hi ? r8[i] : r8[i + 4]);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 4) != 0;
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + shfl_x<DPP, 4>(hi ? r4[i] : r4[i + 2]);
+    }
+    const bool hi2 = (lane & 2) != 0;
+    const float r1 = (hi2 ? r2[1] : r2[0]) + shfl_x<DPP, 2>(hi2 ? r2[0] : r2[1]);
+    return r1 + shfl_x<DPP, 1>(r1);
+}
+__device__ __forceinline__ int head_of_lane(int lane) {
+    return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
+}
+
 #if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700)
 #define STRATA_ATTN_GRID_CONSTANT const
 #else
@@ -58,7 +92,11 @@ static_assert(sizeof(QsaAttnSlotPtrs64) + 256 <= 3840, "kernel parameter budget"
 
 template <int MODE>
 __device__ __forceinline__ QsaAttnPools unpack_attn_slot(const QsaAttnSlotPtrs& x) {
+#if defined(STRATA_KV_FP8)
+    QsaAttnPools p{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, memory::KvFormat::Fp16};
+#else
     QsaAttnPools p{};
+#endif
     p.page_table = x.pages;
     if constexpr (MODE == 0) { p.k_pool = (const uint16_t*) x.k; p.v_pool = (const uint16_t*) x.v; }
     else if constexpr (MODE == 1) { p.k_q = (const int8_t*) x.k; p.v_q = (const int8_t*) x.v; p.k_scale = x.ks; p.v_scale = x.vs; }
@@ -1828,8 +1866,6 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
 //     The skip is a select on the loaded m instead of a branch, so the loads cannot move back behind it.  The values
 //     selected are the very fmaf's attn_merge_kernel computes (same operands, same order), and a skipped chunk leaves
 //     L and acc as they were, as its `continue` does.
-constexpr int kMergeU = 16;
-
 template <int U, bool TAIL>
 __device__ __forceinline__ void merge_max_block(const float* __restrict__ pm, int c0, int n_act, float& M) {
     float mm[U];
@@ -1896,9 +1932,6 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
     if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
     merge_epilogue_fwht_gate(acc, L, h, gridDim.x, blockIdx.y, d, attn, q_full, attn_gated, rot);
 }
-
-constexpr int kMergeFastSplits = 16;
-constexpr int kMergeFastU1 = 8;
 
 template <int S_MAX, int U, int CHUNK_SZ = CHUNK>
 __global__ void __launch_bounds__(HD) attn_merge_v2_split1_kernel(

@@ -21,6 +21,10 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/dispatch_decode.hpp"
+#include "strata/agx/ext_decode.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>

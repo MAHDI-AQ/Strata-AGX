@@ -4,6 +4,7 @@
 #include "strata/agx/dispatch_decode.hpp"
 #include "strata/agx/env_decode.hpp"
 #include "strata/agx/ext_decode.hpp"
+#include "strata/agx/ext_state.hpp"
 #include "strata/agx/core/batch_meta.hpp"
 #include "strata/agx/core/lora_stage_prepare.hpp"
 #include "strata/core/verify.hpp"

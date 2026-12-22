@@ -1,6 +1,7 @@
 #include "strata/core/native_head.hpp"
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:zero-dram-head
+#include "strata/agx/ext_decode.hpp"
 #endif
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/env_flag.hpp"

@@ -305,8 +305,8 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
                             int n_tok, void* stream);
 
+}  // namespace strata::kernels
+
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/core/loop_adapter_lora_ext.hpp" // AGX-HOOK:lora-zero-tax
 #endif
-
-}  // namespace strata::kernels

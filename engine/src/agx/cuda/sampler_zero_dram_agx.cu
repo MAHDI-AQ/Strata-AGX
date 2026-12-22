@@ -5,12 +5,15 @@
 #include "strata/agx/dispatch_decode.hpp"
 #include "strata/agx/cuda/topk64_types.hpp"
 #include "strata/agx/core/cuda_capture_guard.hpp"
+#include "strata/core/spec_prob.hpp"
+#include "strata/core/spec_proposal.hpp"
 #include "strata/kernels/sampler.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +23,56 @@
 
 namespace strata::kernels {
 namespace {
+
+__device__ __forceinline__ void decode_k4_scale_min(const uint8_t* scales, int sb, float& sc, float& mn) {
+    uint8_t s, m;
+    if (sb < 4) {
+        s = scales[sb] & 63u;
+        m = scales[sb + 4] & 63u;
+    } else {
+        s = (scales[sb + 4] & 0x0Fu) | ((scales[sb - 4] >> 6) << 4);
+        m = (scales[sb + 4] >> 4) | ((scales[sb] >> 6) << 4);
+    }
+    sc = (float) s;
+    mn = (float) m;
+}
+__device__ __forceinline__ uint32_t smem_ld32_b2(const uint8_t* p) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    return (uint32_t) p16[0] | ((uint32_t) p16[1] << 16);
+}
+__device__ __forceinline__ float smem_ld_fp16_b2(const uint8_t* p) {
+    return __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(p)));
+}
+
+constexpr int kTypeQ5_K = 13;
+constexpr int kTypeQ6_K = 14;
+constexpr int kSplitPerLane = 32;
+
+__device__ __forceinline__ double gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    const double u = ((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return -log(u);
+}
+
+enum class SampledPath { Split, OneBlock, Old };
+inline bool s_env_flag(const char* name) {
+    const char* e = std::getenv(name);
+    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+}
+inline bool gumbel_env() {
+    static const bool on = s_env_flag("STRATA_SPEC_GUMBEL");
+    return on;
+}
+inline SampledPath sampled_path() {
+    static const SampledPath path = s_env_flag("STRATA_OLD_SAMPLER")         ? SampledPath::Old
+                                    : s_env_flag("STRATA_SAMPLER_ONE_BLOCK") ? SampledPath::OneBlock
+                                                                             : SampledPath::Split;
+    return path;
+}
 
 struct Q81Block {
     half2 ds;
@@ -384,6 +437,54 @@ __device__ __forceinline__ void eval_iq4xs_smem_brange(
 
 static constexpr uint32_t kFullMask = 0xFFFFFFFFu;
 static constexpr uint64_t kSpecCtrAccept = 0ull;
+
+__device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerParams& p, double* ex) {
+    const int lane = (int) (threadIdx.x & 31);
+    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    if (p.top_p < 1.0f) {
+        for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        __syncwarp();
+        double sum = 0.0;
+        if (lane == 0)
+            for (int i = 0; i < k; ++i) sum += ex[i];
+        sum = __shfl_sync(kFullMask, sum, 0);
+        __syncwarp();
+        for (int i = lane; i < k; i += 32) ex[i] = ex[i] / sum;
+        __syncwarp();
+        int cut = k;
+        if (lane == 0) {
+            double cum = 0.0;
+            for (int i = 0; i < k; ++i) {
+                cum += ex[i];
+                if (cum >= (double) p.top_p) { cut = i + 1; break; }
+            }
+        }
+        cut = __shfl_sync(kFullMask, cut, 0);
+        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
+        n_keep = cut;
+        __syncwarp();
+    }
+    if (p.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + logf(p.min_p);
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) { n_keep = i; break; }
+    }
+    float smx = sel_logit[0] * inv_t;
+    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+    for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
+    __syncwarp();
+    double sum = 0.0;
+    if (lane == 0)
+        for (int i = 0; i < n_keep; ++i) sum += ex[i];
+    sum = __shfl_sync(kFullMask, sum, 0);
+    __syncwarp();
+    for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
+    __syncwarp();
+    return n_keep;
+}
 static constexpr uint64_t kSpecCtrResid = 1ull;
 static constexpr int kSpecQEntries = 1024;
 static constexpr int kSpecQStride = 2 + 2 * kSpecQEntries;

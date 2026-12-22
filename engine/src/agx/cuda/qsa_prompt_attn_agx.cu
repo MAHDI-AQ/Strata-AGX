@@ -35,6 +35,39 @@
 namespace strata::kernels {
 namespace {
 
+constexpr int CH2 = 32;
+
+__device__ __forceinline__ int swz(int cell, int byte) {
+    return cell * 64 + ((((byte >> 4) ^ (cell >> 1)) & 3) << 4) + (byte & 15);
+}
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool valid) {
+#if !STRATA_PA_SM80
+    (void) smem; (void) gmem; (void) valid;
+    __trap();
+#else
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#endif
+}
+__device__ __forceinline__ void cp_async_commit() {
+#if STRATA_PA_SM80
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cp_async_wait0() {
+#if STRATA_PA_SM80
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cp_async_wait1() {
+#if STRATA_PA_SM80
+    asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
+[[maybe_unused]] __device__ __forceinline__ uint32_t swz_p2t(int row, int c16) {
+    return (uint32_t) ((row << 6) | (((c16 ^ ((row >> 1) & 3) ^ ((row >> 3) & 1)) & 3) << 4));
+}
+
 int g_pa_q4_imma = -1;
 
 inline int agx_pa_split_kv_min_blocks() {
@@ -1180,14 +1213,6 @@ struct SmemFp16V3<false> {
     __align__(16) __half kv[V3_WARPS][V3_RING][V3_BLOCK][V3_SLICE];
 };
 
-template <bool GATE, bool OZAKI>
-
-// ---- q4_f16tc (Q4_0 KV, G == 8, HD == 256, sm_80+): 1-warp-per-query FP16 m16n8k16 with cp.async.ca 4.6 KiB/warp ring ----
-// Stages full 144 B (9 x 16 B, 8 block_q4_0) K/V rows per 16-cell block via cp.async.ca into a 2-slot warp ring,
-// unpacks 4-bit codes to exact FP16 integers (q - 8) in registers right before mma.sync.aligned.m16n8k16, and applies
-// block scales + Ozaki hi/lo FP16 split in FP32 for both S = Q*K^T and O = P*V (no P int8 quantization).
-// Supports ungated FP32 output (GATE=false), gated FP16 output (GATE=true, ROT_OUT=false), and gated + fwht256
-// rotated FP16 output (GATE=true, ROT_OUT=true) reusing dead warp-private SMEM (S.raw[warp] + S.ql[warp]).
 constexpr int Q4TC_ROW_U4 = 9;
 constexpr int Q4TC_ROW_BYTES = Q4TC_ROW_U4 * 16;   // 144 B = 8 * sizeof(block_q4_0)
 

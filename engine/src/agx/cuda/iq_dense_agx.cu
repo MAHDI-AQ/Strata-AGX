@@ -22,8 +22,8 @@
 #include "strata/kernels/pdl.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/kernels/q8_1_finite.hpp"
-#include "q8_1_il.cuh"
-#include "s26_tsum.cuh"
+#include "../../kernels/cuda/q8_1_il.cuh"
+#include "../../kernels/cuda/s26_tsum.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -621,7 +621,7 @@ template <int NC, int R>
 __global__ void __launch_bounds__(128) agx_ilq5k_nospill_kernel(
     const IlQ5KAgxBlock* __restrict__ w, const int* __restrict__ xq, const float* __restrict__ xd,
     float* __restrict__ y, int n_in, int n_out) {
-    constexpr int CP = strata::kernels::native_q8_1_il_cp(NC);
+    constexpr int CP = (NC <= 2 ? 2 : NC <= 4 ? 4 : 8);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 4 + warp) * R;
@@ -1294,7 +1294,7 @@ __global__ void native_mmvq_il_pf_v2_kernel(const typename I::F::Block* __restri
     using WR = typename I::WR;
     constexpr int SUB = WARP / F::T;
     const int lane = int(threadIdx.x) & (WARP - 1);
-    const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
+    const auto x = strata::kernels::q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
     using X = std::remove_const_t<decltype(x)>;
     const int bpr = n_in / F::DIV;
     const int kqs = F::kqs(lane);
@@ -1383,7 +1383,7 @@ __global__ void native_mmvq_il_v2_kernel(const typename I::F::Block* __restrict_
     using F = typename I::F;
     constexpr int SUB = WARP / F::T;
     const int lane = int(threadIdx.x) & (WARP - 1);
-    const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
+    const auto x = strata::kernels::q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
     const int bpr = n_in / F::DIV;
     const int kqs = F::kqs(lane);
     const int nm = (bpr + SUB - 1) / SUB;
@@ -1481,7 +1481,7 @@ void launch_il_v2(const void* weights, const void* x_il, float* y, int n_in, int
         launch_il_v2_one<I, 1, R>(blocks, w, static_cast<const int*>(x_il), nullptr, y, n_in, n_out, s, pf);
         return;
     }
-    const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
+    const strata::kernels::Q81IlParts parts = strata::kernels::q8_1_il_parts(x_il, n_in, ncols);
     const int* xq = I::PM ? parts.pm : parts.bm;
     const float* xd = parts.d;
     switch (ncols) {
@@ -2075,6 +2075,7 @@ struct GrSoaWideContig {
     uint8_t q8_ieee;
 };
 
+template <int BLOCKS_PER_Q8 = 2>
 __device__ __forceinline__ void gr_q8_tail_n_4w_contig(const GrSoaWideContig& g, int d0) {
     __shared__ int last;
     __threadfence();
@@ -3095,6 +3096,51 @@ bool native_mmvq_agx_try_ampere_q80_2048(const void* weights, const void* x_q8_1
         default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+template <class I, int NC>
+__global__ void __launch_bounds__(I::F::T == 32 ? 256 : 128) ampere_il_2048_kernel(
+        const typename I::F::Block* __restrict__ w, const int* xq,
+        const float* xd, float* __restrict__ y, int nout) {
+    using F = typename I::F;
+    using B = typename F::Block;
+    constexpr int NB = 2048 / F::DIV, SUB = 32 / F::T;
+    constexpr int P = strata::kernels::s26ts::pow2_ceil(NC), NW = F::T == 32 ? 8 : 4;
+    static_assert(NB % (4 * SUB) == 0 && NB * sizeof(B) % 16 == 0);
+    constexpr int V = NB * sizeof(B) / 16;
+    __shared__ uint4 buf[NW][V];
+
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    const int row = NW * int(blockIdx.x) + warp;
+    if (row >= nout) return;
+    strata::agx::mmvq_agx::ampere_sm86_stage_row_agx(buf[warp], reinterpret_cast<const uint4*>(w + size_t(row) * NB), lane);
+
+    const B* wr = reinterpret_cast<const B*>(buf[warp]);
+    const auto x = strata::kernels::q8_1_cols<NC, I::PM>(xq, xd, 64);
+    const int iq = F::kqs(lane);
+    float sum[P] = {};
+
+#pragma unroll 1
+    for (int v = 0; v < 4; ++v) {
+        float part[NC] = {};
+#pragma unroll
+        for (int j = 0; j < NB / (4 * SUB); ++j) {
+            int b = (4 * j + v) * SUB + lane / F::T;
+            auto weight = F::load(wr + b, iq);
+            float out[NC];
+            I::template apply<NC>(weight, x, b * F::KBY, iq, out);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) part[c] += out[c];
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            sum[c] = v == 0 ? part[c] : __fadd_rn(sum[c], part[c]);
+    }
+
+    float value = strata::kernels::s26ts::tsum<P>(sum, lane);
+    int c = strata::kernels::s26ts::tsum_token<P>(lane);
+    if (c < NC && lane == strata::kernels::s26ts::tsum_lane<P>(c))
+        y[size_t(c) * nout + row] = value;
 }
 
 bool native_mmvq_agx_try_ampere_il_2048(int ggml_type, const void* weights, const void* x_il, float* y,

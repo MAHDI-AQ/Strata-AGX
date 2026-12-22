@@ -4104,7 +4104,9 @@ static void pp890_note(int gu_type, int d_type, bool own) {
 #endif
 
 bool native_supported(int gu_type, int d_type) {
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
     STRATA_AGX_TRY_RETURN(strata::agx::prefill::moe_native_supported(gu_type, d_type), true);  // AGX-HOOK:lane-a-moe-sup
+#endif
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if (pp890_takes_pair(gu_type, d_type)) return true;   // the PP890 pairs; every other pair goes on to the rules below (the Control's STRATA_PF_FUSED=1: the int8 kernels)
 #endif
@@ -4518,7 +4520,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     g_dm16_used = false;
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
-#ifdef STRATA_AGX_EXT
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if (strata::agx::prefill::try_experts_native_batch(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-batch
 #endif
     const DevInfo& d = dev_info();
@@ -5096,7 +5098,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 }
 
 bool native_wide() {
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
     STRATA_AGX_TRY_RETURN(strata::agx::prefill::moe_native_wide(), true);  // AGX-HOOK:lane-a-moe-wide
+#endif
     const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws;
 }
 
@@ -5104,7 +5108,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                     const int32_t* src, void* ha, float* dm, void* stream) {
     g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
-#ifdef STRATA_AGX_EXT
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if (strata::agx::prefill::try_experts_native_wide(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-wb
 #endif
     const DevInfo& d = dev_info();

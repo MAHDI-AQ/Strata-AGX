@@ -22,6 +22,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #ifdef STRATA_AGX_HAVE_CUBLASLT
 #include <cublasLt.h>
@@ -3591,7 +3592,7 @@ bool try_ada_fp8_dense_cache(GemmLaneAState& st, int dev, int cc, void* stream,
             (void) cudaMemsetAsync(d_amax, 0, sizeof(float), cs);
             w16_amax_kernel<<<256, 256, 0, cs>>>(reinterpret_cast<const half*>(scratch), N * K, d_amax);
             w16_scale_and_quantize_vectorized_kernel<<<256, 256, 0, cs>>>(
-                reinterpret_cast<const half*>(scratch), w8, N * K, d_amax);
+                reinterpret_cast<const half*>(scratch), w8, N * K, d_amax, d_inv);
         }
         if (cudaGetLastError() != cudaSuccess) {
             (void) cudaFree(w8);
@@ -3625,7 +3626,7 @@ bool try_ada_fp8_dense_cache(GemmLaneAState& st, int dev, int cc, void* stream,
         (void) cudaMemsetAsync(d_sx, 0, sizeof(float), cs);
         x16_amax_kernel<<<256, 256, 0, cs>>>(reinterpret_cast<const half*>(X), T, K, eff_ldx, d_sx);
         x16_scale_and_quantize_vectorized_kernel<<<256, 256, 0, cs>>>(
-            reinterpret_cast<const half*>(X), x8, T, K, eff_ldx, d_sx);
+            reinterpret_cast<const half*>(X), x8, T, K, eff_ldx, d_sx, d_sx, d_sx);
     }
 
     cublasLtMatmulDescOpaque_t opDesc{};
@@ -3670,10 +3671,10 @@ bool try_ada_fp8_dense_cache(GemmLaneAState& st, int dev, int cc, void* stream,
     if (per_row) {
         if (beta == 0.0f) {
             y32_per_token_scale_copy_epilogue_kernel<<<(unsigned) T, 256, 0, cs>>>(
-                static_cast<const float*>(st.y_i32_buf), Y, d_sx, found->d_inv_scale_w, T, N, eff_ldy);
+                Y, static_cast<const float*>(st.y_i32_buf), d_sx, found->d_inv_scale_w, T, N, eff_ldy);
         } else {
             y32_per_token_accum_epilogue_kernel<<<(unsigned) T, 256, 0, cs>>>(
-                static_cast<const float*>(st.y_i32_buf), Y, d_sx, found->d_inv_scale_w, T, N, eff_ldy, beta);
+                Y, static_cast<const float*>(st.y_i32_buf), d_sx, found->d_inv_scale_w, T, N, eff_ldy, beta);
         }
     }
     return cudaGetLastError() == cudaSuccess;
@@ -3889,11 +3890,11 @@ bool try_gemm_native_i8_bf16_out(const void* gemm_key, void* stream,
     }
     f16_per_row_quantize_i8_kernel<<<(unsigned) T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const half*>(X), static_cast<int8_t*>(st->x_buf),
-        static_cast<float*>(st.x_scale_buf), T, K, K);
+        static_cast<float*>(st->x_scale_buf), T, K, K);
     return launch_i8_gemm_fused_scale_epilogue_bf16(
         static_cast<int8_t*>(st->x_buf), ent->w8i,
         static_cast<float*>(st->x_scale_buf), ent->d_scale_w,
-        Y_bf16, T, N, K, N, 0.0f, dev, static_cast<cudaStream_t>(stream));
+        Y_bf16, T, N, K, N, 0.0f, static_cast<cudaStream_t>(stream));
 }
 
 bool launch_i8_gemm_fused_scale_epilogue_agx(const int8_t* X_i8, const float* scale_x,

@@ -34,6 +34,23 @@
 namespace strata::kernels {
 namespace {
 
+constexpr int kMaxRank = 128;
+
+__device__ __forceinline__ float warp_sum_f(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
+}
+
+__device__ __forceinline__ float2 bf16x2_u32_to_f32x2(uint32_t u) {
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u);
+    return __bfloat1622float2(b);
+}
+
+__device__ __forceinline__ uint32_t f32x2_to_bf16x2_u32(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
 static peft_lora::PeftLoraBundle g_host_lora_bundle;
 static std::mutex g_premerged_mu;
 static std::set<std::tuple<int, int64_t, int>> g_premerged_keys;

@@ -7,6 +7,7 @@
 #include "strata/agx/hooks.hpp" // AGX-HOOK:gen-inc
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/dispatch_conv_mtp.hpp"
+#include "strata/agx/ext_state.hpp"
 #endif
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //

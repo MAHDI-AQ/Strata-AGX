@@ -75,6 +75,19 @@ __device__ __forceinline__ void gdn_cp_wait_all() {
 #endif
 
 constexpr int GTC_KP = S + 8;     // f16 k / q rows: a 272-B stride puts the 8 rows of a ldmatrix 8x8 on 8 distinct 16-B lanes
+constexpr size_t kTcPrepSmem = (size_t) 4 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define STRATA_AGX_GDN_CP_ASYNC 0
+#else
+#define STRATA_AGX_GDN_CP_ASYNC 1
+#endif
+__device__ __forceinline__ void gdn_cp4(float* smem, const float* gmem) {
+#if STRATA_AGX_GDN_CP_ASYNC
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+    *smem = *gmem;
+#endif
+}
 constexpr int GTC_VP = S + 4;     // f32 v rows: lane (gid, tig) reads word 264 tig + gid, 32 distinct banks
 constexpr int GTC_PP = GCH + 8;   // f16 T / P rows: an 80-B stride, 8 rows on distinct 16-B lanes
 constexpr int GTC_CW = S / 16;    // consumer warps a block: 16 value columns each
@@ -584,6 +597,96 @@ __global__ void __launch_bounds__(256, 2) gdn_tc_prep_conv_vec128_kernel(const f
     if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
 }
 
+template <int NP_X = 3, int NP_Q = 3>
+__device__ __forceinline__ void gtc_prod_state_8c(const float (&s)[8][4], float sA, const uint16_t* kh, const uint16_t* kl,
+                                                  const uint16_t* qh, const uint16_t* ql, float (&x)[2][4], float (&qs)[2][4]) {
+    const int lane = threadIdx.x & 31;
+    const int a_off = (8 * ((lane >> 3) & 1) + (lane & 7)) * GTC_KP + 8 * (lane >> 4);
+#pragma unroll
+    for (int kk = 0; kk < S / 16; ++kk) {
+        uint32_t h0, l0, h1, l1;
+        gtc_split_f16x2(s[kk][0] * sA, s[kk][1] * sA, h0, l0);
+        gtc_split_f16x2(s[kk][2] * sA, s[kk][3] * sA, h1, l1);
+        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
+        const uint32_t bl0 = (NP_X == 3 || NP_Q == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_X == 3 || NP_Q == 3) ? gtc_movm_trans(l1) : 0u;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int o = a_off + 16 * mt * GTC_KP + 16 * kk;
+            uint32_t ah[4], al[4];
+            gtc_ldsm_x4(ah, kh + o);
+            if constexpr (NP_X == 3) {
+                gtc_ldsm_x4(al, kl + o);
+                gtc_mma3_f16_t(x[mt], ah, al, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(x[mt], ah, bh0, bh1);
+            }
+            gtc_ldsm_x4(ah, qh + o);
+            if constexpr (NP_Q == 3) {
+                gtc_ldsm_x4(al, ql + o);
+                gtc_mma3_f16_t(qs[mt], ah, al, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(qs[mt], ah, bh0, bh1);
+            }
+        }
+    }
+}
+template <bool SKIP, int NP_P = 3>
+__device__ __forceinline__ void gtc_prod_dt_8c(const float (&dt)[2][4], float sD, const uint16_t* ph, const uint16_t* pl,
+                                               float (&ot)[2][4]) {
+    const int lane = threadIdx.x & 31;
+    const int a_off = (8 * ((lane >> 3) & 1) + (lane & 7)) * GTC_PP + 8 * (lane >> 4);
+#pragma unroll
+    for (int ks = 0; ks < GCH / 16; ++ks) {
+        uint32_t h0, l0, h1, l1;
+        gtc_split_f16x2(dt[ks][0] * sD, dt[ks][1] * sD, h0, l0);
+        gtc_split_f16x2(dt[ks][2] * sD, dt[ks][3] * sD, h1, l1);
+        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
+        const uint32_t bl0 = (NP_P == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_P == 3) ? gtc_movm_trans(l1) : 0u;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            if (SKIP && ks == 1 && mt == 0) continue;
+            const int o = a_off + 16 * mt * GTC_PP + 16 * ks;
+            uint32_t ah[4], al[4];
+            gtc_ldsm_x4(ah, ph + o);
+            if constexpr (NP_P == 3) {
+                gtc_ldsm_x4(al, pl + o);
+                gtc_mma3_f16_t(ot[mt], ah, al, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(ot[mt], ah, bh0, bh1);
+            }
+        }
+    }
+}
+template <int NP_S = 3>
+__device__ __forceinline__ void gtc_update_state_8c(float (&s)[8][4], const float (&dd)[2][4], const uint16_t* kh,
+                                                    const uint16_t* kl) {
+    const int lane = threadIdx.x & 31;
+    const int at_off = (8 * (lane >> 4) + (lane & 7)) * GTC_KP + 8 * ((lane >> 3) & 1);
+#pragma unroll
+    for (int ks = 0; ks < GCH / 16; ++ks) {
+        uint32_t h0, l0, h1, l1;
+        gtc_split_f16x2(dd[ks][0], dd[ks][1], h0, l0);
+        gtc_split_f16x2(dd[ks][2], dd[ks][3], h1, l1);
+        const uint32_t bh0 = gtc_movm_trans(h0), bh1 = gtc_movm_trans(h1);
+        const uint32_t bl0 = (NP_S == 3) ? gtc_movm_trans(l0) : 0u;
+        const uint32_t bl1 = (NP_S == 3) ? gtc_movm_trans(l1) : 0u;
+#pragma unroll
+        for (int mt = 0; mt < S / 16; ++mt) {
+            const int o = at_off + 16 * ks * GTC_KP + 16 * mt;
+            uint32_t ah[4], al[4];
+            gtc_ldsm_x4_trans(ah, kh + o);
+            if constexpr (NP_S == 3) {
+                gtc_ldsm_x4_trans(al, kl + o);
+                gtc_mma3_f16_t(s[mt], ah, al, bh0, bh1, bl0, bl1);
+            } else {
+                gtc_mma_f16(s[mt], ah, bh0, bh1);
+            }
+        }
+    }
+}
+
 template <int NTL = 4, int NP = 3, bool Y_F16 = false>
 __global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, (NP == 1 && NTL >= 8) ? 2 : 1)
 gdn_tc_scan_8c_vec128_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
@@ -928,7 +1031,6 @@ __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __re
     hist[c * 3] = v[0]; hist[c * 3 + 1] = v[1]; hist[c * 3 + 2] = v[2];
 }
 
-constexpr int GDN_NORM_MT = 4;
 template <bool Y_F16 = false, bool Z_BF16 = false>
 __global__ void __launch_bounds__(S) gdn_out_norm_vec4_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                               float eps, const float* __restrict__ y,

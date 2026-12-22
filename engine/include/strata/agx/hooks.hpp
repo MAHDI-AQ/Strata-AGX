@@ -12,14 +12,14 @@
         stmt;                 \
     } while (0)
 
-#define STRATA_AGX_TRY_RETURN(call, ret) \
+#define STRATA_AGX_TRY_RETURN(call, ...) \
     do {                                 \
-        if (call) return (ret);          \
+        if (call) return __VA_ARGS__;    \
     } while (0)
 
 #else
 
 #define STRATA_AGX_HOOK(stmt) ((void) 0)
-#define STRATA_AGX_TRY_RETURN(call, ret) ((void) 0)
+#define STRATA_AGX_TRY_RETURN(call, ...) ((void) 0)
 
 #endif
