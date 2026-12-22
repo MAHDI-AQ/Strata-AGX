@@ -7313,6 +7313,12 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
             return cudaGetLastError() == cudaSuccess;
         }
     }
+    // Match 4be7c9604: avoid slow dense_i8_tc_decode_ksplit_kernel<Q4_K/Q5_K> when k256_cpasync is not taken.
+    // Q5_K n_out>=8192 T<=16 already hit bm64 above; k256_cpasync already ran above when enabled and ready.
+    // Returning false lets native_mmvq use its faster native Q4_K/Q5_K kernel.
+    if ((ggml_type == kTypeQ4_K || ggml_type == kTypeQ5_K) && T <= 32) {
+        return false;
+    }
 #endif
 
     static const int wide_min_t = [] {
