@@ -278,6 +278,37 @@ bool generate_rewrite_binary_ipc_line(std::string& line, std::string& buf, size_
 /// Zero-CSV handoff: pops an `@<id>` binary token payload queued by generate_rewrite_binary_ipc_line().
 /// Returns 1 on hit (`out` populated), 0 if `s` is not an `@<id>` handle (caller parses ASCII), -1 on error.
 int generate_take_binary_ipc_tokens(const char* s, std::vector<int64_t>& out, std::string& err);
+/// Re-stores binary tokens back into the zero-CSV side-table on safe BADMIT->BGEN fallback.
+std::string generate_put_binary_ipc_tokens(const std::vector<int64_t>& ids);
+/// Parsed metadata for a rewritten BADMIT BGBD->BGEN ticket line.
+struct BadmitTicketMeta {
+    int slot = -1;
+    int64_t max_new = 0;
+    int64_t pfx = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    int top_k = 0;
+    float min_p = 0.0f;
+    int penalty_last_n = 0;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
+    uint64_t seed = 0;
+    bool ckpt = true;
+    bool cvec = true;
+    bool batch_eligible = true;
+    std::string handle;
+};
+void generate_skip_orphan_bgbd(int count) noexcept;
+bool generate_parse_badmit_header(const std::string& line,
+                                  int max_batch_slots,
+                                  std::vector<int>& slots_out,
+                                  int& raw_cnt_out,
+                                  std::string& err_out);
+bool generate_parse_badmit_ticket_line(const std::string& line,
+                                       int expected_slot,
+                                       BadmitTicketMeta& out,
+                                       std::string& err_out);
 bool generate_handle_nvme_ipc_line(const std::string& line,
                                    size_t ram_slots = 0,
                                    size_t ram_bytes = 0,

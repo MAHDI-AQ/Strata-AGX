@@ -616,6 +616,158 @@ int generate_take_binary_ipc_tokens(const char* s, std::vector<int64_t>& out, st
     return 1;
 }
 
+std::string generate_put_binary_ipc_tokens(const std::vector<int64_t>& ids) {
+    std::vector<int32_t> raw;
+    raw.reserve(ids.size());
+    for (int64_t v : ids) raw.push_back(static_cast<int32_t>(v));
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_bin_payload_mu);
+        id = g_next_bin_id++;
+        if (id == 0) id = g_next_bin_id++;
+        g_bin_payloads.emplace(id, std::move(raw));
+        g_bin_payload_order.push_back(id);
+        while (g_bin_payload_order.size() > kMaxPendingBinPayloads) {
+            g_bin_payloads.erase(g_bin_payload_order.front());
+            g_bin_payload_order.pop_front();
+        }
+    }
+    return "@" + std::to_string(id);
+}
+
+void generate_skip_orphan_bgbd(int count) noexcept {
+    if (count > 0) g_skip_orphan_bgbd.fetch_add(count, std::memory_order_acq_rel);
+}
+
+bool generate_parse_badmit_header(const std::string& line,
+                                  int max_batch_slots,
+                                  std::vector<int>& slots_out,
+                                  int& raw_cnt_out,
+                                  std::string& err_out) {
+    slots_out.clear();
+    raw_cnt_out = 0;
+    err_out.clear();
+    if (line.rfind("BADMIT ", 0) != 0) {
+        err_out = "not_badmit";
+        return false;
+    }
+    const char* p = line.c_str() + 7;
+    char* endp = nullptr;
+    const long cnt = std::strtol(p, &endp, 10);
+    if (endp == p || cnt < 1 || cnt > 1024) {
+        err_out = "bad_cohort_size";
+        return false;
+    }
+    raw_cnt_out = static_cast<int>(cnt);
+    if (!flags().batch_admit) {
+        err_out = "disabled (set STRATA_BATCH_ADMIT=1)";
+        return false;
+    }
+    BadmitCohortBudget budget{};
+    budget.max_slots = (max_batch_slots > 0) ? max_batch_slots : 8;
+    if (!generate_badmit_admit_check(static_cast<int>(cnt), 0, 0, budget, err_out)) {
+        return false;
+    }
+    slots_out.reserve(static_cast<size_t>(cnt));
+    for (long i = 0; i < cnt; ++i) {
+        while (*endp == ' ' || *endp == '\t') ++endp;
+        char* se = nullptr;
+        const long s = std::strtol(endp, &se, 10);
+        if (se == endp || s < 0 || s >= budget.max_slots) {
+            slots_out.clear();
+            err_out = "a slot is missing or out of range";
+            return false;
+        }
+        for (int prev : slots_out) {
+            if (prev == static_cast<int>(s)) {
+                slots_out.clear();
+                err_out = "duplicate slot";
+                return false;
+            }
+        }
+        slots_out.push_back(static_cast<int>(s));
+        endp = se;
+    }
+    return true;
+}
+
+bool generate_parse_badmit_ticket_line(const std::string& line,
+                                       int expected_slot,
+                                       BadmitTicketMeta& out,
+                                       std::string& err_out) {
+    out = BadmitTicketMeta{};
+    err_out.clear();
+    if (line.rfind("BGEN ", 0) != 0) {
+        out.batch_eligible = false;
+        err_out = "expected BGEN ticket";
+        return false;
+    }
+    const char* p = line.c_str() + 5;
+    char* e1 = nullptr;
+    const long slot = std::strtol(p, &e1, 10);
+    char* e2 = nullptr;
+    const long long mn = std::strtoll(e1, &e2, 10);
+    if (e1 == p || e2 == e1 || mn < 1 || static_cast<int>(slot) != expected_slot) {
+        out.batch_eligible = false;
+        err_out = "slot or max_new mismatch";
+        return false;
+    }
+    out.slot = static_cast<int>(slot);
+    out.max_new = static_cast<int64_t>(mn);
+    const char* cur = e2;
+    for (;;) {
+        while (*cur == ' ' || *cur == '\t') ++cur;
+        if (*cur == '\0') break;
+        if (*cur == '@') {
+            const char* hs = cur;
+            while (*cur != '\0' && *cur != ' ' && *cur != '\t') ++cur;
+            out.handle.assign(hs, static_cast<size_t>(cur - hs));
+            while (*cur == ' ' || *cur == '\t') ++cur;
+            if (*cur != '\0') out.batch_eligible = false;
+            break;
+        }
+        const char* ts = cur;
+        while (*cur != '\0' && *cur != ' ' && *cur != '\t') ++cur;
+        const std::string tok(ts, static_cast<size_t>(cur - ts));
+        const size_t eq = tok.find('=');
+        if (eq == std::string::npos) {
+            out.batch_eligible = false;
+            break;
+        }
+        const std::string key = tok.substr(0, eq);
+        const std::string val = tok.substr(eq + 1);
+        const float fv = std::strtof(val.c_str(), nullptr);
+        if (key == "temperature") out.temperature = fv;
+        else if (key == "top_p") out.top_p = fv;
+        else if (key == "top_k") out.top_k = std::atoi(val.c_str());
+        else if (key == "min_p") out.min_p = fv;
+        else if (key == "seed") out.seed = std::strtoull(val.c_str(), nullptr, 10);
+        else if (key == "penalty_last_n") out.penalty_last_n = std::atoi(val.c_str());
+        else if (key == "penalty_repeat") out.penalty_repeat = fv;
+        else if (key == "penalty_freq") out.penalty_freq = fv;
+        else if (key == "penalty_present") out.penalty_present = fv;
+        else if (key == "ckpt") out.ckpt = (std::atoi(val.c_str()) != 0);
+        else if (key == "cvec") {
+            out.cvec = (std::atoi(val.c_str()) != 0);
+            if (!out.cvec) out.batch_eligible = false;
+        } else if (key == "pfx") {
+            out.pfx = std::max<int64_t>(0, std::atoll(val.c_str()));
+        } else if (key == "mask") {
+            if (std::atoi(val.c_str()) != 0) out.batch_eligible = false;
+        } else if (key == "pfx_hash" || key == "allow_nvme" || key == "base_key" ||
+                   key == "base_save_key" || key == "base_save_len" || key == "nvme_key" ||
+                   key == "nvme_rev" || key == "turn_k" || key == "tail_anchor" ||
+                   key == "slot_read" || key == "aux_cpus") {
+            // Safe metadata ignored on cold/exact-prefix batched run_multi path.
+        } else {
+            // Unsupported per-request option (logit_bias, allowed, hold, logprobs, draft, img_keys, loop_*, etc.).
+            out.batch_eligible = false;
+        }
+    }
+    if (out.handle.empty()) out.batch_eligible = false;
+    return true;
+}
+
 bool generate_handle_nvme_ipc_line(const std::string& line,
                                    size_t ram_slots,
                                    size_t ram_bytes,

@@ -26791,6 +26791,250 @@ int main(int argc, char** argv) {
             bool bgen_rewritten = false, bgen_img = false;
             char* bgen_tail = nullptr;
 #ifdef STRATA_AGX_EXT
+            if (line.rfind("BADMIT ", 0) == 0 && !bs.empty()) {
+                const auto ba_t0 = Clock::now();
+                double ba_settle_ms = 0.0, ba_setup_ms = 0.0, ba_batch_ms = 0.0;
+                std::vector<int> ba_slots;
+                int ba_raw_cnt = 0;
+                std::string ba_err;
+                if (!strata::agx::lane_c::generate_parse_badmit_header(line, (int) bs.size(), ba_slots, ba_raw_cnt, ba_err)) {
+                    strata::agx::lane_c::generate_skip_orphan_bgbd(ba_raw_cnt);
+                    std::printf("ERR BADMIT %s\n", ba_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                bool ba_busy = false;
+                for (int s : ba_slots) if (bs[(size_t) s].active) { ba_busy = true; break; }
+                if (ba_busy) {
+                    strata::agx::lane_c::generate_skip_orphan_bgbd((int) ba_slots.size());
+                    std::printf("ERR BADMIT a slot is missing or busy\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                const size_t bn = ba_slots.size();
+                std::vector<std::string> ba_lines(bn);
+                bool ba_have_all = false;
+                {
+                    std::unique_lock<std::mutex> lk(in_mu);
+                    auto ba_ready = [&]() -> bool {
+                        if (in_lines.size() < bn) return false;
+                        for (size_t i = 0; i < bn; ++i)
+                            if (in_lines[i].rfind("BGEN ", 0) != 0) return false;
+                        return true;
+                    };
+                    in_cv.wait_for(lk, std::chrono::seconds(5), [&] { return ba_ready() || in_eof; });
+                    if (ba_ready()) {
+                        for (size_t i = 0; i < bn; ++i) {
+                            ba_lines[i] = std::move(in_lines.front());
+                            in_lines.pop_front();
+                        }
+                        ba_have_all = true;
+                    }
+                }
+                if (!ba_have_all) {
+                    std::printf("ERR BADMIT missing BGBD lines\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                struct BaFastTk {
+                    strata::agx::lane_c::BadmitTicketMeta m;
+                    std::vector<int64_t> all;
+                    bool took = false;
+                    strata::kernels::SamplerParams sp{};
+                };
+                std::vector<BaFastTk> ba_tk(bn);
+                bool ba_can_batch = !linear_on && !batch_df2 && !bslot_ss.empty() && bslot_ss[0].size() == bs.size();
+                auto ba_fallback_to_bgen = [&]() {
+                    std::lock_guard<std::mutex> lk(in_mu);
+                    for (size_t i = bn; i-- > 0;) {
+                        if (ba_tk[i].took) {
+                            const std::string nh = strata::agx::lane_c::generate_put_binary_ipc_tokens(ba_tk[i].all);
+                            const size_t hp = ba_lines[i].rfind(ba_tk[i].m.handle);
+                            if (hp != std::string::npos) ba_lines[i].replace(hp, ba_tk[i].m.handle.size(), nh);
+                        }
+                        in_lines.push_front(std::move(ba_lines[i]));
+                    }
+                    in_cv.notify_all();
+                };
+                for (size_t i = 0; i < bn && ba_can_batch; ++i) {
+                    std::string te;
+                    if (!strata::agx::lane_c::generate_parse_badmit_ticket_line(ba_lines[i], ba_slots[i], ba_tk[i].m, te) ||
+                        !ba_tk[i].m.batch_eligible) {
+                        ba_can_batch = false;
+                        break;
+                    }
+                    const int rc = strata::agx::lane_c::generate_take_binary_ipc_tokens(ba_tk[i].m.handle.c_str(), ba_tk[i].all, te);
+                    if (rc != 1 || ba_tk[i].all.empty()) {
+                        ba_can_batch = false;
+                        break;
+                    }
+                    ba_tk[i].took = true;
+                    const int64_t n_i = (int64_t) ba_tk[i].all.size();
+                    if (n_i >= o.max_context || ba_tk[i].m.pfx < 0 || ba_tk[i].m.pfx >= n_i) {
+                        ba_can_batch = false;
+                        break;
+                    }
+                    if (ba_tk[i].m.pfx > 0) {
+                        const BSlot& prev = bs[(size_t) ba_slots[i]];
+                        if (!prev.cached || prev.img || prev.ids.size() != (size_t) ba_tk[i].m.pfx) {
+                            ba_can_batch = false;
+                            break;
+                        }
+                        for (int64_t p = 0; p < ba_tk[i].m.pfx; ++p)
+                            if (prev.ids[(size_t) p] != (int32_t) ba_tk[i].all[(size_t) p]) { ba_can_batch = false; break; }
+                        if (!ba_can_batch) break;
+                    }
+                    auto& s = ba_tk[i].sp;
+                    s.greedy = ba_tk[i].m.temperature <= 0.0f;
+                    s.temperature = ba_tk[i].m.temperature;
+                    s.top_p = ba_tk[i].m.top_p;
+                    s.top_k = ba_tk[i].m.top_k;
+                    s.min_p = std::clamp(ba_tk[i].m.min_p, 0.0f, 1.0f);
+                    s.seed = ba_tk[i].m.seed ? ba_tk[i].m.seed
+                                             : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+                    s.penalty_last_n = std::max(ba_tk[i].m.penalty_last_n, 0);
+                    s.penalty_repeat = ba_tk[i].m.penalty_repeat;
+                    s.penalty_freq = ba_tk[i].m.penalty_freq;
+                    s.penalty_present = ba_tk[i].m.penalty_present;
+                }
+                if (!ba_can_batch) {
+                    ba_fallback_to_bgen();
+                    continue;
+                }
+                const auto ba_st0 = Clock::now();
+                if (pmtp && !pmtp_settle()) {
+                    std::printf("ERR BADMIT draft settlement failed\n");
+                    return 1;
+                }
+                ba_settle_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_st0).count();
+                const auto ba_su0 = Clock::now();
+                bool ba_setup_ok = true;
+                std::string ba_setup_err;
+                std::vector<strata::prefill::Prefill::Seg> ba_segs;
+                ba_segs.reserve(bn);
+                int64_t ba_tok = 0;
+                for (size_t i = 0; i < bn; ++i) {
+                    const int sb = ba_slots[i];
+                    const int64_t n_i = (int64_t) ba_tk[i].all.size();
+                    const int64_t pfx = ba_tk[i].m.pfx;
+                    BSlot& sl = bs[(size_t) sb];
+                    if (pfx == 0 && sl.cached) {
+                        park_slot(sb);
+                        sl.cached = false;
+                        release_slot_shared_kv(sb);
+                    }
+                    if (!ensure_slot_gdn(sb, ba_setup_err) || !ensure_slot_kv(sb, n_i + 64, ba_setup_err)) {
+                        ba_setup_ok = false;
+                        break;
+                    }
+                    if (pfx == 0) {
+                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            strata::core::session_zero(*bslot_ss[k][(size_t) sb], g, nullptr, nullptr);
+                        }
+                    }
+                }
+                for (size_t k = 0; ba_setup_ok && k < bslot_ss.size(); ++k) {
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    if (cudaDeviceSynchronize() != cudaSuccess) { ba_setup_ok = false; ba_setup_err = "stage sync failed"; }
+                }
+                for (size_t i = 0; ba_setup_ok && i < bn; ++i) {
+                    const int sb = ba_slots[i];
+                    const int64_t n_i = (int64_t) ba_tk[i].all.size();
+                    const int64_t pfx = ba_tk[i].m.pfx;
+                    if (batch_mtp && (size_t) sb < slot_mtp.size() && slot_mtp[(size_t) sb]) {
+                        const strata::core::OnDevice on_mtp(slot_mtp[(size_t) sb]->device());
+                        if (!slot_mtp[(size_t) sb]->idle(ba_setup_err)) { ba_setup_ok = false; break; }
+                        slot_mtp[(size_t) sb]->kv_restore(pfx);
+                        if (auto* mb = slot_mtp_shared_binding(sb))
+                            strata::core::shared_kv_truncate(*mb, pfx, nullptr);
+                        slot_mtp[(size_t) sb]->set_prompt_len(n_i - 1);
+                    }
+                    if (n_i - 1 > pfx) {
+                        strata::prefill::Prefill::Seg sg;
+                        sg.tokens = ba_tk[i].all.data() + pfx;
+                        sg.n = (n_i - 1) - pfx;
+                        sg.pos0 = pfx;
+                        for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) sb].get());
+                        ba_tok += sg.n;
+                        ba_segs.push_back(std::move(sg));
+                    }
+                }
+                ba_setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_su0).count();
+                if (!ba_setup_ok) {
+                    for (size_t i = 0; i < bn; ++i) {
+                        std::printf("ERR BADMIT_SLOT %d %s\nBADM %d 0\n", ba_slots[i], ba_setup_err.c_str(), ba_slots[i]);
+                    }
+                    std::fflush(stdout);
+                    continue;
+                }
+                const auto ba_b0 = Clock::now();
+                std::string ba_pe;
+                const bool ba_run_ok = ba_segs.empty() ? true : sp.run_multi(ba_segs, ba_pe);
+                ba_batch_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_b0).count();
+                if (!ba_run_ok) {
+                    if (ba_pe.rfind("prefill: multi-prompt read declined", 0) == 0) {
+                        std::fprintf(stderr, "strata batch: BADMIT run_multi declined (%s); falling back to BGEN\n", ba_pe.c_str());
+                        ba_fallback_to_bgen();
+                        continue;
+                    }
+                    for (size_t i = 0; i < bn; ++i) {
+                        release_slot_shared_kv(ba_slots[i]);
+                        bs[(size_t) ba_slots[i]] = BSlot{};
+                        std::printf("ERR BADMIT_SLOT %d %s\nBADM %d 0\n", ba_slots[i], ba_pe.c_str(), ba_slots[i]);
+                    }
+                    std::fflush(stdout);
+                    continue;
+                }
+                const double ba_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_t0).count();
+                const bool ba_pen_prompt = std::getenv("STRATA_PENALTY_PROMPT") && std::getenv("STRATA_PENALTY_PROMPT")[0] == '1';
+                for (size_t i = 0; i < bn; ++i) {
+                    const int sb = ba_slots[i];
+                    const int64_t n_i = (int64_t) ba_tk[i].all.size();
+                    const int64_t pfx = ba_tk[i].m.pfx;
+                    const auto& rsp = ba_tk[i].sp;
+                    BSlot& sl = bs[(size_t) sb];
+                    if (ckpt_pool.on()) for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                    sl = BSlot{};
+                    sl.ids.resize((size_t) (n_i - 1));
+                    for (int64_t t = 0; t < n_i - 1; ++t) sl.ids[(size_t) t] = (int32_t) ba_tk[i].all[(size_t) t];
+                    sl.prompt_len = (size_t) n_i;
+                    sl.x = (int32_t) ba_tk[i].all[(size_t) (n_i - 1)];
+                    sl.p = n_i - 1;
+                    sl.max_new = ba_tk[i].m.max_new;
+                    sl.active = true;
+                    sl.cached = true;
+                    sl.cached_tick = ++slot_cache_clock;
+                    sl.req_gen = next_batch_gen++;
+                    sl.draft_ready = false;
+                    sl.n_drafts = 1;
+                    sl.cvec = true;
+                    sl.pad_ready = false;
+                    sl.pad_bias_free = true;
+                    sl.t0 = Clock::now();
+                    const bool slot_pen = rsp.penalty_last_n > 0 &&
+                                          (rsp.penalty_repeat != 1.0f || rsp.penalty_freq != 0.0f || rsp.penalty_present != 0.0f);
+                    sl.pen_n = slot_pen ? std::min(rsp.penalty_last_n, kPenaltyWindowCap) : 0;
+                    sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n_i - 1), ba_pen_prompt);
+                    ver.set_slot_sampling(sb, rsp);
+                    std::string berr;
+                    (void) ver.set_slot_logit_bias(sb, {}, berr);
+                    std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %lld 0 chunk=0 experts_streamed=0\n",
+                                (long long) n_i, ba_ms, (long long) pfx, (long long) (n_i - pfx));
+                    std::printf("BADM %d 1\n", sb);
+                }
+                std::fflush(stdout);
+                const auto ba_p0 = Clock::now();
+                if (!(piped ? pump(true) : batch_step())) return 1;
+                const double ba_pump_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_p0).count();
+                const double ba_total_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_t0).count();
+                std::fprintf(stderr,
+                             "strata batch: BADMIT n=%zu segs=%zu tok=%lld drain=%.1f settle=%.1f setup=%.1f batch=%.1f pump=%.1f total=%.1f\n",
+                             bn, ba_segs.size(), (long long) ba_tok, line_drain_ms, ba_settle_ms, ba_setup_ms,
+                             ba_batch_ms, ba_pump_ms, ba_total_ms);
+                admit_slot = -1;
+                continue;
+            }
             if (strata::agx::lane_c::generate_handle_nvme_ipc_line(line, conversations.size(), conversations.bytes(), (size_t) o.conversation_cache_mib * 1024 * 1024, conversations.evictions(), "none", o.batch)) continue; // AGX-HOOK:nvme-ipc
 #endif
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
