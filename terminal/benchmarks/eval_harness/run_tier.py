@@ -338,6 +338,7 @@ def _append_track4_wave_commands(
                     model=clean_model,
                     jobs_dir=work_dir / f"harbor_{h_suite}",
                     ca_cert_path=ca_cert_path,
+                    write_airgap_configs=(mode == "run"),
                 )
             )
         if local_lab_root is not None:

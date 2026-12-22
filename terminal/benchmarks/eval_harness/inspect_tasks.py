@@ -3299,6 +3299,7 @@ FRONTIER_2026_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "concurrency": 4,
         "timeout_s": 300,
         "attempt_timeout_s": 600,
+        "airgap_agent_container": False,
     },
     "swe_bench_verified": {
         "runner": "harbor",
@@ -3309,6 +3310,7 @@ FRONTIER_2026_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "concurrency": 4,
         "timeout_s": 300,
         "attempt_timeout_s": 600,
+        "airgap_agent_container": True,
     },
     "swe_bench_live": {
         "runner": "harbor",
@@ -3319,6 +3321,7 @@ FRONTIER_2026_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "concurrency": 4,
         "timeout_s": 300,
         "attempt_timeout_s": 600,
+        "airgap_agent_container": True,
     },
     "hle": {
         "runner": "inspect",

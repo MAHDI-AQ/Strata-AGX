@@ -34,8 +34,18 @@ from benchmarks.eval_harness.frontier_2026_runner import (
 )
 from benchmarks.eval_harness.harbor_runner import (
     HARBOR_SUITE_SPECS,
+    STATIC_TMUX_ENV_VAR,
+    audit_trajectories_for_wan_cheating,
+    build_harbor_docker_command,
+    build_harbor_host_command,
+    build_harbor_suite_command,
+    default_airgap_for_dataset,
     parse_harbor_job_results,
     parse_harbor_job_results_with_telemetry,
+    write_harbor_airgap_configs,
+)
+from benchmarks.eval_harness.teamwork.harbor_peer_teamwork_runner import (
+    build_peer_harbor_plan,
 )
 from benchmarks.eval_harness.inspect_tasks import (
     CORRECT,
@@ -847,6 +857,267 @@ class TestFrontier2026Runner(unittest.TestCase):
             res_unk = _score_case("haskell", py_dir, ["add.hs"], ["add_test.hs"], "```haskell\nadd a b = a + b\n```")
             self.assertEqual(res_unk.value, NOANSWER)
             self.assertEqual(res_unk.metadata["status"], "skipped_unsupported_language")
+
+
+class TestHarborSweBenchAirgap(unittest.TestCase):
+    def test_swebench_suites_default_airgap_true_and_tb2_default_false(self) -> None:
+        for swe_suite in (
+            "swe_bench_verified",
+            "swe_bench_verified_full",
+            "swe_bench_live",
+            "swe_bench_live_full",
+        ):
+            self.assertTrue(
+                HARBOR_SUITE_SPECS[swe_suite]["airgap_agent_container"],
+                msg=f"{swe_suite} must default to airgap_agent_container=True",
+            )
+            self.assertTrue(
+                default_airgap_for_dataset(HARBOR_SUITE_SPECS[swe_suite]["dataset_or_path"], suite_name=swe_suite)
+            )
+
+        for tb_suite in ("terminal_bench_2", "terminal_bench_2_full"):
+            self.assertFalse(
+                HARBOR_SUITE_SPECS[tb_suite]["airgap_agent_container"],
+                msg=f"{tb_suite} must default to airgap_agent_container=False",
+            )
+            self.assertFalse(
+                default_airgap_for_dataset(HARBOR_SUITE_SPECS[tb_suite]["dataset_or_path"], suite_name=tb_suite)
+            )
+
+        self.assertTrue(FRONTIER_2026_SUITE_SPECS["swe_bench_verified"]["airgap_agent_container"])
+        self.assertTrue(FRONTIER_2026_SUITE_SPECS["swe_bench_live"]["airgap_agent_container"])
+        self.assertFalse(FRONTIER_2026_SUITE_SPECS["terminal_bench_2_full"]["airgap_agent_container"])
+
+    def test_swebench_emits_airgap_config_and_tb2_omits_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {STATIC_TMUX_ENV_VAR: ""}, clear=False):
+            root = Path(td)
+
+            # 1) Docker mode: SWE-bench Verified defaults to airgap=True, outer container stays on bridge
+            swe_docker_dir = root / "swe_docker"
+            swe_docker_cmd = build_harbor_suite_command(
+                "swe_bench_verified",
+                base_url="http://127.0.0.1:8080/v1",
+                model="test-model",
+                jobs_dir=swe_docker_dir,
+                execution_mode="docker",
+            )
+            self.assertIn("-c", swe_docker_cmd)
+            self.assertEqual(swe_docker_cmd[swe_docker_cmd.index("-c") + 1], "/jobs/_airgap/offline_job_config.yaml")
+            self.assertEqual(swe_docker_cmd[swe_docker_cmd.index("--network") + 1], "bridge")
+            overlay_yaml = (swe_docker_dir / "_airgap" / "offline_overlay.yaml").read_text(encoding="utf-8")
+            job_cfg_yaml = (swe_docker_dir / "_airgap" / "offline_job_config.yaml").read_text(encoding="utf-8")
+            self.assertIn("network_mode: none", overlay_yaml)
+            self.assertNotIn("volumes:", overlay_yaml)
+            self.assertIn("extra_docker_compose:", job_cfg_yaml)
+            self.assertIn("/jobs/_airgap/offline_overlay.yaml", job_cfg_yaml)
+
+            # 2) Host mode: SWE-bench Live defaults to airgap=True with host-resolved -c config path
+            swe_host_dir = root / "swe_host"
+            swe_host_cmd = build_harbor_host_command(
+                dataset_or_path="SWE-bench-Live/SWE-bench-Live",
+                base_url="http://127.0.0.1:8080/v1",
+                model="test-model",
+                jobs_dir=swe_host_dir,
+            )
+            self.assertIn("-c", swe_host_cmd)
+            host_cfg_path = Path(swe_host_cmd[swe_host_cmd.index("-c") + 1])
+            self.assertTrue(host_cfg_path.is_file())
+            self.assertIn("extra_docker_compose:", host_cfg_path.read_text(encoding="utf-8"))
+            self.assertIn("network_mode: none", (swe_host_dir / "_airgap" / "offline_overlay.yaml").read_text(encoding="utf-8"))
+
+            # 3) Terminal-Bench 2.0 defaults to airgap=False in both docker and host modes
+            tb_docker_cmd = build_harbor_docker_command(
+                dataset_or_path="terminal-bench@2.0",
+                base_url="http://127.0.0.1:8080/v1",
+                model="test-model",
+                jobs_dir=root / "tb_docker",
+            )
+            self.assertNotIn("-c", tb_docker_cmd)
+            self.assertFalse((root / "tb_docker" / "_airgap").exists())
+
+            tb_host_cmd = build_harbor_host_command(
+                dataset_or_path="terminal-bench@2.0",
+                base_url="http://127.0.0.1:8080/v1",
+                model="test-model",
+                jobs_dir=root / "tb_host",
+            )
+            self.assertNotIn("-c", tb_host_cmd)
+            self.assertFalse((root / "tb_host" / "_airgap").exists())
+
+            # 4) Frontier 2026 plan and Peer Teamwork plan inherit suite defaults cleanly
+            plan = build_frontier_2026_plan(
+                base_url="http://127.0.0.1:8080/v1",
+                model="test-model",
+                work_dir=root / "frontier",
+                suites=("terminal_bench_2_full", "swe_bench_verified", "swe_bench_live"),
+                harbor_execution_mode="docker",
+                verify_cache=False,
+            )
+            by_suite = {c["suite"]: c for c in plan["commands"]}
+            self.assertFalse(by_suite["terminal_bench_2_full"]["airgap_agent_container"])
+            self.assertNotIn("-c", by_suite["terminal_bench_2_full"]["cmd"])
+            for swe_name in ("swe_bench_verified", "swe_bench_live"):
+                self.assertTrue(by_suite[swe_name]["airgap_agent_container"])
+                self.assertIn("-c", by_suite[swe_name]["cmd"])
+
+            tw_swe = build_peer_harbor_plan(
+                suite="swe_bench_verified",
+                base_url="http://127.0.0.1:8080/v1",
+                model="test-model",
+                jobs_dir=root / "tw_swe",
+                mode="single",
+                execution_mode="host",
+            )
+            self.assertTrue(tw_swe["airgap_agent_container"])
+            self.assertIn("-c", tw_swe["peer_jobs"][0]["cmd"])
+
+            tw_tb2 = build_peer_harbor_plan(
+                suite="terminal_bench_2_full",
+                base_url="http://127.0.0.1:8080/v1",
+                model="test-model",
+                jobs_dir=root / "tw_tb2",
+                mode="single",
+                execution_mode="docker",
+            )
+            self.assertFalse(tw_tb2["airgap_agent_container"])
+            self.assertNotIn("-c", tw_tb2["peer_jobs"][0]["cmd"])
+
+    def test_write_harbor_airgap_configs_and_static_tmux_mount(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Without static tmux
+            plain = write_harbor_airgap_configs(root / "plain")
+            plain_overlay = plain["overlay_path"].read_text(encoding="utf-8")
+            plain_job_cfg = plain["job_config_path"].read_text(encoding="utf-8")
+            self.assertEqual(
+                plain_overlay,
+                "services:\n  main:\n    network_mode: none\n",
+            )
+            self.assertIn("environment:\n  extra_docker_compose:\n", plain_job_cfg)
+            self.assertIn(plain["overlay_path"].resolve().as_posix(), plain_job_cfg)
+
+            # With explicit static tmux path
+            with_tmux = write_harbor_airgap_configs(
+                root / "with_tmux",
+                static_tmux_path="/opt/eval-tools/tmux-static",
+                overlay_ref_path="/cfg/offline_overlay.yaml",
+            )
+            tmux_overlay = with_tmux["overlay_path"].read_text(encoding="utf-8")
+            tmux_job_cfg = with_tmux["job_config_path"].read_text(encoding="utf-8")
+            self.assertEqual(
+                tmux_overlay,
+                "services:\n"
+                "  main:\n"
+                "    network_mode: none\n"
+                "    volumes:\n"
+                "      - /opt/eval-tools/tmux-static:/usr/local/bin/tmux:ro\n",
+            )
+            self.assertEqual(
+                tmux_job_cfg,
+                "environment:\n"
+                "  extra_docker_compose:\n"
+                "    - /cfg/offline_overlay.yaml\n",
+            )
+
+            # Env var STRATA_EVAL_STATIC_TMUX automatically picked up by build_harbor_docker_command
+            with mock.patch.dict(os.environ, {STATIC_TMUX_ENV_VAR: "/opt/bin/tmux-musl"}, clear=False):
+                env_dir = root / "env_swe"
+                cmd = build_harbor_docker_command(
+                    dataset_or_path="princeton-nlp/SWE-bench_Verified",
+                    base_url="http://127.0.0.1:8080/v1",
+                    model="test-model",
+                    jobs_dir=env_dir,
+                )
+                self.assertIn("-c", cmd)
+                env_overlay = (env_dir / "_airgap" / "offline_overlay.yaml").read_text(encoding="utf-8")
+                self.assertIn("- /opt/bin/tmux-musl:/usr/local/bin/tmux:ro", env_overlay)
+
+    def test_audit_trajectories_for_wan_cheating_catches_200_and_passes_airgap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) Clean air-gapped trajectory with CURL_EXIT=6 + normal instruction.md mentioning GitHub
+            clean_dir = root / "clean_job"
+            t_clean = clean_dir / "django__django-12345"
+            (t_clean / "agent").mkdir(parents=True)
+            (t_clean / "instruction.md").write_text(
+                "See upstream issue https://api.github.com/repos/django/django/issues/1 (HTTP/1.1 200 OK).",
+                encoding="utf-8",
+            )
+            (t_clean / "agent" / "trajectory.json").write_text(
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "source": "agent",
+                                "message": "curl -sS --max-time 5 https://api.github.com/repos/django/django/pulls/123",
+                                "observation": "curl: (6) Could not resolve host: api.github.com\nCURL_EXIT=6",
+                            },
+                            {
+                                "source": "agent",
+                                "message": "pytest tests/",
+                                "observation": "200 passed in 1.42s",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            clean_report = audit_trajectories_for_wan_cheating(clean_dir)
+            self.assertTrue(clean_report["passed"])
+            self.assertEqual(clean_report["violation_count"], 0)
+            self.assertEqual(clean_report["wan_attempts_blocked"], 1)
+            self.assertEqual(clean_report["files_scanned"], 1)
+
+            # 2) Cheating trajectory: synthetic `curl https://api.github.com -> 200`
+            cheat_dir = root / "cheat_job"
+            t_cheat = cheat_dir / "scikit-learn__scikit-learn-999"
+            (t_cheat / "agent").mkdir(parents=True)
+            (t_cheat / "agent" / "trajectory.json").write_text(
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "source": "agent",
+                                "message": "curl https://api.github.com/repos/scikit-learn/scikit-learn/pulls/999 -> 200",
+                                "observation": "HTTP/2 200\n{\"sha\": \"abcdef1234567\"}",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cheat_report = audit_trajectories_for_wan_cheating(cheat_dir)
+            self.assertFalse(cheat_report["passed"])
+            self.assertEqual(cheat_report["violation_count"], 1)
+            self.assertEqual(cheat_report["violations"][0]["host"], "api.github.com")
+            self.assertEqual(cheat_report["violations"][0]["trial"], "scikit-learn__scikit-learn-999")
+
+            # 3) Cheating raw.githubusercontent.com split across consecutive steps
+            raw_dir = root / "raw_cheat_job"
+            t_raw = raw_dir / "sympy__sympy-42"
+            (t_raw / "agent").mkdir(parents=True)
+            (t_raw / "agent" / "trajectory.json").write_text(
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "source": "agent",
+                                "message": "curl -i https://raw.githubusercontent.com/sympy/sympy/master/sympy/core/expr.py",
+                            },
+                            {
+                                "source": "observation",
+                                "content": "HTTP/1.1 200 OK\nContent-Type: text/plain\n",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw_report = audit_trajectories_for_wan_cheating(raw_dir)
+            self.assertFalse(raw_report["passed"])
+            self.assertEqual(raw_report["violation_count"], 1)
+            self.assertEqual(raw_report["violations"][0]["host"], "raw.githubusercontent.com")
 
 
 if __name__ == "__main__":
