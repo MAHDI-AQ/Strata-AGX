@@ -495,8 +495,10 @@ class TestPublishScorecard(unittest.TestCase):
 
         self.assertEqual(doc["schema_version"], "frontier-teamwork-summary/1.0")
         self.assertEqual(doc["suites"]["aime_2026"]["peer_teamwork_3x"]["passed"], 29)
+        self.assertEqual(doc["suites"]["aime_2026"]["peer_teamwork_3x"]["peer0_norm"], 25)
         self.assertEqual(doc["suites"]["aime_2026"]["majvote_3x"]["passed"], 26)
         self.assertEqual(doc["suites"]["aime_2026"]["single_1x"]["passed"], 24)
+        self.assertEqual(doc["suites"]["aime_2026"]["single_1x"]["norm_passed"], 24)
         self.assertEqual(doc["suites"]["livecodebench_v6"]["single_1x"]["passed"], 101)
         self.assertEqual(doc["suites"]["livecodebench_v6"]["matched_atcoder_60"]["peer_teamwork_3x"]["passed"], 47)
         self.assertAlmostEqual(doc["suites"]["tau2_bench"]["macro_avg_pct"], 76.67, places=2)
@@ -506,8 +508,18 @@ class TestPublishScorecard(unittest.TestCase):
         self.assertIn("swebench_verified_50", doc)
         self.assertIn("tb2_30_3peer", doc)
 
-        # Verify every matched 2026 reference carries a real non-placeholder HTTPS primary URL
+        # Strict version-isolation & verified-peer assertions (no TB 2.1 contamination, no composite model slashes)
         refs = doc["matched_2026_references"]
+        tb2_models = {e["model"] for e in refs["terminal_bench_2_0"]}
+        self.assertNotIn("Gemini 3.5 Flash", tb2_models)
+        self.assertIn("Gemini 3.1 Pro", tb2_models)
+        self.assertIn("Claude Opus 4.6", tb2_models)
+        self.assertIn("Claude Sonnet 4.6", tb2_models)
+        tau2_by_model = {e["model"]: e["score_pct"] for e in refs["tau2_bench"]}
+        self.assertAlmostEqual(tau2_by_model["Qwen3.5-35B-A3B"], 81.2, places=1)
+        self.assertNotIn("GPT-5.5 / 6 Sol", raw_text)
+
+        # Verify every matched 2026 reference carries a real non-placeholder specific HTTPS primary URL
         for bench_key in ("aime_2026", "tau2_bench", "terminal_bench_2_0", "livecodebench_v6"):
             entries = refs[bench_key]
             self.assertGreaterEqual(len(entries), 2)
@@ -515,6 +527,7 @@ class TestPublishScorecard(unittest.TestCase):
                 url = item.get("source_url", "")
                 self.assertTrue(url.startswith("https://"), f"Bad URL in {bench_key}: {url}")
                 self.assertNotIn("example.com", url)
+                self.assertGreater(len(url.split("/", 3)[-1]), 0, f"Bare domain root URL in {bench_key}: {url}")
 
         # Zero private IPs, host paths, or banned internal jargon (strictly structural regexes, no self-leaking denylists)
         import re as _re

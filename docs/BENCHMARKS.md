@@ -284,44 +284,47 @@ Evaluated on `4× RTX 4090` (`96 GiB`, `Qwen4-35B-A3B IQ3_XXS` + `BF16 PLE` with
   <img src="assets/fig12_frontier_teamwork_scaling_light.png" alt="2026 Frontier Benchmarks and 3-Peer Equal-Teamwork Test-Time Scaling on 4x RTX 4090">
 </picture>
 
-### 6A. Paired 3-Peer Equal-Teamwork Ablation (Zero Boss Model · Disclosed `7×` Token Budget)
+### 6A. Paired 3-Peer Equal-Teamwork Ablation (Zero Boss Model · Disclosed `~7–8×` Token Budget)
 
 Three identical `Qwen4-35B-A3B` peers run blind Round-1 generation across orthogonal cognitive lenses (byte-identical root KV prefix), anonymized permuted Round-2 cross-critique with anti-sycophancy flip constraints, and deterministic Round-3 sandbox-verified arbitration (zero boss/leader LLM judge):
 
-| Suite (Strict Paired) | `n` | `1×` Single | `3× MajVote@3` | `3×` Equal-Peer Teamwork | Lift &amp; Flip Telemetry | Output Token Mult. | Wall Mult. (Med / Mean) |
+| Suite (Strict Paired) | `n` | `1×` Single | `3× MajVote@3` | `3×` Equal-Peer Teamwork | Lift &amp; Flip Telemetry | Output / Total Token Mult. | Wall Mult. (Med / Mean / Suite) |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
-| **`AIME 2026`** (`math-ai/aime26`) | `30` | 80.0% (`24/30`; norm 83.3% `25/30`) | 86.7% (`26/30`) | **96.7% (`29/30`)** | **+16.7 pp** raw / **+13.3 pp** norm / **+10.0 pp** vs. MajVote; `3` pure rescues (`#28,#29,#30`); norm flips `R→W=1 / W→R=10` (raw `6 / 13`) | **`7.03×`** (`9.39×` total; `1.43M` comp) | **`2.45×`** / `3.46×` (`109 s → 11m29s`) |
-| **`LiveCodeBench v6`** (Matched AtCoder) | `60` | 71.7% (`43/60`; `E 20/20, M 10/14, H 13/26`) | Public-oracle only (`32/60`) | **78.3% (`47/60`)** (`E 20/20, M 12/14, H 15/26`) | **+6.7 pp**; McNemar `n11=39, n10=8, n01=4, n00=9` (`p=0.3877`); `1,200` sandbox checks | **`7.78×`** (`3.22M` comp) | **`2.52×`** / `6.34×` |
+| **`AIME 2026`** (`math-ai/aime26`) | `30` | 80.0% (`24/30` standalone raw &amp; norm; Round-1 Peer-0 norm 83.3% `25/30`) | 86.7% (`26/30`) | **96.7% (`29/30`)** | **+16.7 pp** vs. `1×` / **+13.3 pp** vs. Peer-0 norm / **+10.0 pp** vs. `MajVote@3`; `3` pure rescues (`#28,#29,#30`); per-peer R1→R2 (`/90` peer slots) norm flips `R→W=1 / W→R=10` (raw `6 / 13` before markdown `**` strip) | **`7.03×` out / `9.39×` total** per-case (`7.27×` agg `1.43M / 197K`) | **`2.45×`** / `3.46×` / `6.32×` (`109 s → 11m29s`) |
+| **`LiveCodeBench v6`** (Matched AtCoder) | `60` | 71.7% (`43/60`; `E 20/20, M 10/14, H 13/26`, identical entry-fallback grader) | Not scored (same grader†) | **78.3% (`47/60`)** (`E 20/20, M 12/14, H 15/26`) | **+6.7 pp**; McNemar `n11=39, n10=8, n01=4, n00=9` (`p=0.3877`, not sig. at `α=0.05`); `1,200` sandbox checks; subset is `+14.0 pp` easier than full `test6` (`57.7%`) | **`7.78×` out** (`3.22M` comp) | **`2.52×`** / `6.34×` / — |
+
+<sub>†A preliminary public-oracle-only `MajVote@3` pass (`32/60 = 53.3%`) ran prior to the `main()/solve()` entry-point fallback fix (`18` solutions rescued on hidden tests) and is excluded as an invalid baseline; both `1× Single (43/60)` and `3× Teamwork (47/60)` above were scored with the identical entry-fallback hidden-test grader.</sub>
 
 ### 6B. Completed `1×` Single-Agent 2026 Frontier &amp; Agentic Suites (`4× RTX 4090`)
 
-| Suite | `n` / Episodes | `1×` Score | Breakdown &amp; Telemetry | Wall Time |
+| Suite | `n` / Episodes | `1×` Score | Breakdown, Regime &amp; Telemetry | Wall Time |
 | --- | ---: | ---: | --- | ---: |
-| **`AIME 2026`** (`math-ai/aime26`) | `30` | **80.0% (`24/30`)** | Norm `25/30 (83.3%)`; `196,777` comp tok (`167,300` reasoning) | `1m49s` |
-| **`LiveCodeBench v6`** (`test6.jsonl`, `2025-01-04..2025-04-06`) | `175` | **57.7% (`101/175`)** | Easy `42/43 (97.7%)`, Med `33/52 (63.5%)`, Hard `26/80 (32.5%)`; LC `66.7%`, AC `52.7%`; `9,848`-tok reasoning cap hit on `99/175` (`31/99 = 31.3%` capped vs. `70/76 = 92.1%` uncapped) | `11m06s` |
-| **`τ²-bench` Telecom** (`20×2`, self-hosted) | `40` | **90.0% ± 5.8%** | `10.62M` tok, **`78.7%` KV prefix cache hit** | `4m13s` |
-| **`τ²-bench` Retail** (`20×2`, self-hosted) | `40` | **75.0% ± 8.5%** | `4.02M` tok, **`86.8%` KV prefix cache hit** | `3m21s` |
-| **`τ²-bench` Airline** (`20×2`, self-hosted) | `40` | **65.0% ± 10.3%** | `3.60M` tok, **`87.3%` KV prefix cache hit** (**macro-avg `76.7%`, `82.2%` KV hit**) | `5m28s` |
-| **`Terminal-Bench 2.0`** (Harbor `terminus-2`, `1.0×` timeout) | `30` | **56.7% (`17/30`)** | **`13/14 (92.9%)` non-timeout** (`16` `AgentTimeoutError`, of which `4` passed); **`92.6%` KV cache hit** (`11.15M / 12.04M` tok); `2.21M` comp (`92.0%` reasoning) | `1h22m59s` |
-| **`LoCoDiff`** (`~33K` avg ctx) | `60` | **40.0% (`24/60`)** | `2.39M` tok (`1.98M` prompt + `410K` out), `0` errors | `5m28s` |
+| **`AIME 2026`** (`math-ai/aime26`) | `30` | **80.0% (`24/30`)** | Standalone raw &amp; norm `24/30` (Teamwork Round-1 Peer-0 norm `25/30 = 83.3%`); `196,777` comp tok (`167,300` reasoning) | `1m49s` |
+| **`LiveCodeBench v6`** (`test6.jsonl`, `2025-01-04..2025-04-06`) | `175` | **57.7% (`101/175`)** | Easy `42/43 (97.7%)`, Med `33/52 (63.5%)`, Hard `26/80 (32.5%)`; LC `66.7%`, AC `52.7%`; `9,848`-tok server reasoning cap hit on `99/175 (56.6%)` (`31/99 = 31.3%` capped vs. `70/76 = 92.1%` uncapped); narrower window than full LCB v6 (`2024-08..2025-05`) | `11m06s` |
+| **`τ²-bench` Telecom** (`20×2`, self-hosted user sim) | `40` | **90.0% ± 5.8%** | `10.62M` tok, **`78.7%` KV prefix cache hit** (self-hosted `Qwen4-35B` user sim, distinct from official `GPT-4.1` user sim) | `4m13s` |
+| **`τ²-bench` Retail** (`20×2`, self-hosted user sim) | `40` | **75.0% ± 8.5%** | `4.02M` tok, **`86.8%` KV prefix cache hit** | `3m21s` |
+| **`τ²-bench` Airline** (`20×2`, self-hosted user sim) | `40` | **65.0% ± 10.3%** | `3.60M` tok, **`87.3%` KV prefix cache hit** (**macro-avg `76.7%`, `82.2%` KV hit**) | `5m28s` |
+| **`Terminal-Bench 2.0`** (Harbor `terminus-2`, `1.0×` default limit) | `30` | **56.7% (`17/30`)** | 95% Wilson CI `39.2%–72.6%` (`n=30` subset vs. `n=89` full); `13/14` non-timeout passed, `4/16` timed-out passed (`16` `AgentTimeoutError`); **`92.6%` KV hit** (`11.15M / 12.04M` tok); `2.21M` comp (`92.0%` reasoning). *Reconciliation vs. Section 3:* Dec 21 runs used an extended `2,400 s` cap (`73.3%` base `IQ3_XXS`, `63.3%` `+BF16+LoRA`) vs. Harbor's strict `1.0×` default limit here. | `1h22m59s` |
+| **`LoCoDiff`** (`~33K` avg ctx, `8K` cap) | `60` | **40.0% (`24/60`)** | `2.39M` tok (`1.98M` prompt + `410K` out), `0` errors. *Reconciliation vs. Section 3:* raised `max_tokens` from `4,096` (Dec 21 `26.7%`, `41/60` capped) to `8,192`. | `5m28s` |
 
 ### 6C. Strictly Matched 2026 Frontier &amp; Open-Weight Peer References
 
-Every external reference below matches the exact benchmark revision (`Terminal-Bench 2.0` is never compared against `Terminal-Bench 4.1`):
+Every external reference below matches the exact benchmark revision (`Terminal-Bench 2.0` excludes `Terminal-Bench 2.1` — e.g. `Gemini 3.5 Flash 76.2%` — and `Terminal-Bench 4.1`; `τ²-bench` excludes single-domain Retail-only scores from macro comparisons):
 
 | Benchmark | Model | Tier | Matched Score | Regime / Notes | Primary Source |
 | --- | --- | --- | ---: | --- | --- |
-| **`AIME 2026`** | **`GPT-5.5 / 6 Sol`** | Frontier Cloud | **100.0%** | Max reasoning effort (MathArena AIME 2026) | [matharena.ai](https://matharena.ai) |
-| **`AIME 2026`** | **`Gemini 3.1 Pro`** | Frontier Cloud | **98.33%** | MathArena AIME 2026 | [matharena.ai](https://matharena.ai) |
-| **`τ²-bench`** | **`Gemini 3.1 Pro`** | Frontier Cloud | **90.8%** | Retail split | [taubench.com](https://taubench.com) |
-| **`τ²-bench`** | **`Qwen3.5-397B-A17B`** | Open-Weight | **87.9%** | Macro (`Ret 84.4 / Air 81.5 / Tel 97.8`) | [taubench.com](https://taubench.com) |
-| **`τ²-bench`** | **`Qwen3.5-35B-A3B`** | Open-Weight | **69.8%** | Macro | [taubench.com](https://taubench.com) |
-| **`Terminal-Bench 2.0`** | **`GPT-5.5 / 6 Sol`** | Frontier Cloud | **82.7%** | NexAU / Codex (TB 2.0) | [tbench.ai](https://tbench.ai) |
-| **`Terminal-Bench 2.0`** | **`Gemini 3.5 Flash`** | Frontier Cloud | **76.2%** | TB 2.0 | [tbench.ai](https://tbench.ai) |
-| **`Terminal-Bench 2.0`** | **`DeepSeek V4 Pro`** | Open-Weight | **67.9%** | TB 2.0 | [tbench.ai](https://tbench.ai) |
-| **`Terminal-Bench 2.0`** | **`Qwen3.5-35B-A3B`** | Open-Weight | **40.5%** | TB 2.0 | [tbench.ai](https://tbench.ai) |
-| **`LiveCodeBench v6`** | **`Gemini 3.5 Flash`** | Frontier Cloud | **93.0%** | LiveCodeBench v6 | [livecodebench.github.io](https://livecodebench.github.io) |
-| **`LiveCodeBench v6`** | **`Qwen3.5-35B-A3B`** | Open-Weight | **74.6%** | LiveCodeBench v6 | [livecodebench.github.io](https://livecodebench.github.io) |
+| **`AIME 2026`** | **`GPT-5.5`** | Frontier Cloud | **100.0%** | Max reasoning effort (MathArena AIME 2026) | [matharena.ai/aime2026](https://matharena.ai/aime2026/) |
+| **`AIME 2026`** | **`Gemini 3.1 Pro`** | Frontier Cloud | **98.33%** | MathArena AIME 2026 | [matharena.ai/aime2026](https://matharena.ai/aime2026/) |
+| **`τ²-bench` Macro** | **`Qwen3.5-397B-A17B`** | Open-Weight | **87.9%** | Official macro (`GPT-4.1` user sim; `Ret 84.4 / Air 81.5 / Tel 97.8`) | [HF Qwen3.5-397B](https://huggingface.co/Qwen/Qwen3.5-397B-A17B) |
+| **`τ²-bench` Macro** | **`Qwen3.5-35B-A3B`** | Open-Weight | **81.2%** | Official macro (`GPT-4.1` user sim) | [HF Qwen3.5-35B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) |
+| **`Terminal-Bench 2.0`** | **`GPT-5.5 (Codex)`** | Frontier Cloud | **82.7%** | `n=89`, Codex / NexAU harness (TB 2.0) | [tbench.ai TB 2.0](https://tbench.ai/leaderboard/terminal-bench/2.0) |
+| **`Terminal-Bench 2.0`** | **`Gemini 3.1 Pro`** | Frontier Cloud | **68.5%** | `n=89`, Terminus-2 (TB 2.0) | [DeepMind PDF](https://storage.googleapis.com/deepmind-media/gemini/gemini_3-1_pro_model_evaluation.pdf) |
+| **`Terminal-Bench 2.0`** | **`DeepSeek V4 Pro`** | Open-Weight | **67.9%** | `n=89`, TB 2.0 | [tbench.ai TB 2.0](https://tbench.ai/leaderboard/terminal-bench/2.0) |
+| **`Terminal-Bench 2.0`** | **`Claude Opus 4.6`** | Frontier Cloud | **65.4%** | `n=89`, Terminus-2 (TB 2.0) | [DeepMind PDF](https://storage.googleapis.com/deepmind-media/gemini/gemini_3-1_pro_model_evaluation.pdf) |
+| **`Terminal-Bench 2.0`** | **`Claude Sonnet 4.6`** | Frontier Cloud | **59.1%** | `n=89`, Terminus-2 (TB 2.0) | [DeepMind PDF](https://storage.googleapis.com/deepmind-media/gemini/gemini_3-1_pro_model_evaluation.pdf) |
+| **`Terminal-Bench 2.0`** | **`Qwen3.5-35B-A3B`** | Open-Weight | **40.5%** | `n=89`, TB 2.0 | [HF Qwen3.5-35B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) |
+| **`LiveCodeBench v6`** | **`Gemini 3.5 Flash`** | Frontier Cloud | **93.0%** | LiveCodeBench v6 full (`2024-08..2025-05`) | [AA Gemini 3.5 Flash](https://artificialanalysis.ai/models/gemini-3-5-flash) |
+| **`LiveCodeBench v6`** | **`Qwen3.5-35B-A3B`** | Open-Weight | **74.6%** | LiveCodeBench v6 full (`2024-08..2025-05`) | [HF Qwen3.5-35B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) |
 
 ### 6D. Honest Omission Disclosure (`Aider Polyglot` 0-Shot Single-Turn)
 

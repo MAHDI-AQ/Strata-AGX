@@ -4436,7 +4436,7 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
 
 
 # ---------------------------------------------------------------------------
-# FIGURE 12: 2026 Frontier Benchmarks & 3-Peer Equal-Teamwork Scaling (1200 x 776)
+# FIGURE 12: 2026 Frontier Benchmarks & 3-Peer Equal-Teamwork Scaling (1200 x 804)
 # ---------------------------------------------------------------------------
 def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, int, int, int]:
     p = PALETTES[theme]
@@ -4447,6 +4447,7 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     aime = suites["aime_2026"]
     lcb = suites["livecodebench_v6"]
     lcb_ac = lcb["matched_atcoder_60"]
+    lcb_cap = lcb["single_1x"]["reasoning_cap_9848_audit"]
     tau2 = suites["tau2_bench"]
     tb2 = suites["terminal_bench_2_0"]["single_1x"]
     loco = suites["locodiff"]["single_1x"]
@@ -4454,23 +4455,26 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     has_tb2_3p = isinstance(ft.get("tb2_30_3peer"), dict)
 
     W = 1200
-    svg_h = 548 if not has_swe else 624
-    H = 776 if not has_swe else 852
+    svg_h = 568 if not has_swe else 644
+    H = 812 if not has_swe else 888
 
     aime_1x = aime["single_1x"]["pct"]
     aime_1x_n = aime["single_1x"]["passed"]
-    aime_1x_norm_pct = aime["single_1x"]["norm_pct"]
-    aime_1x_norm_n = aime["single_1x"]["norm_passed"]
+    aime_p0_norm_pct = aime["peer_teamwork_3x"]["peer0_norm_pct"]
+    aime_p0_norm_n = aime["peer_teamwork_3x"]["peer0_norm"]
     aime_mv = aime["majvote_3x"]["pct"]
     aime_mv_n = aime["majvote_3x"]["passed"]
     aime_3p = aime["peer_teamwork_3x"]["pct"]
     aime_3p_n = aime["peer_teamwork_3x"]["passed"]
     aime_d_raw = aime["peer_teamwork_3x"]["delta_vs_1x_raw_pp"]
-    aime_d_norm = aime["peer_teamwork_3x"]["delta_vs_1x_norm_pp"]
+    aime_d_norm = aime["peer_teamwork_3x"]["delta_vs_peer0_norm_pp"]
     aime_d_mv = aime["peer_teamwork_3x"]["delta_vs_majvote_pp"]
     aime_rescues = aime["peer_teamwork_3x"]["pure_teamwork_rescues"]
     aime_rw, aime_wr = aime["peer_teamwork_3x"]["flips_norm_rw_wr"]
     aime_tok_m = aime["peer_teamwork_3x"]["output_tok_mult"]
+    aime_tot_m = aime["peer_teamwork_3x"]["total_tok_mult"]
+    aime_agg_tok_m = aime["peer_teamwork_3x"]["aggregate_comp_tok_mult"]
+    aime_agg_wall_m = aime["peer_teamwork_3x"]["aggregate_wall_mult"]
     aime_wall_med = aime["peer_teamwork_3x"]["wall_mult_median"]
     aime_wall_mean = aime["peer_teamwork_3x"]["wall_mult_mean"]
 
@@ -4493,30 +4497,40 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     tau_ret = tau2["domains"]["retail"]["pct"]
     tau_air = tau2["domains"]["airline"]["pct"]
     tau_cache = tau2["kv_cache_hit_pct"]
+    tb2_ci_lo, tb2_ci_hi = tb2["wilson_95_ci_pct"]
 
     headline = (
-        f"3-Peer Equal-Teamwork lifts Qwen4-35B to {aime_3p:.1f}% on AIME 2026 "
-        f"and {lcb_ac_3p:.1f}% on LiveCodeBench"
+        f"3-Peer Teamwork lifts Qwen4-35B to {aime_3p:.1f}% on AIME 2026 "
+        f"& {lcb_ac_3p:.1f}% on LCB v6 AtCoder (n=60)"
     )
     subtitle = (
-        "Strict paired 1× vs. 3× MajVote@3 vs. 3× Equal-Peer Teamwork (disclosed 7× token budget) "
-        "and matched 2026 suites on 4× RTX 4090."
+        f"Strict paired 1× vs. 3× MajVote@3 vs. 3× Equal-Peer Teamwork (disclosed ~7–8× output-token budget) "
+        f"and matched 2026 suites on 4× RTX 4090."
     )
     footer = (
-        f"Sources: Strata-AGX 4× RTX 4090 receipts (2026-12-22; Qwen4-35B-A3B IQ3_XXS + BF16 PLE + static LoRA); "
-        f"primary 2026 leaderboards: matharena.ai (AIME 2026), taubench.com (τ²-bench), "
-        f"tbench.ai (Terminal-Bench 2.0 only — never mixed with TB 4.1), livecodebench.github.io (LCB v6), "
-        f"openai.com, ai.google.dev, api-docs.deepseek.com. "
-        f"*3× Teamwork uses {aime_tok_m:.2f}×–{lcb_tok_m:.2f}× output tokens ({aime_wall_med:.2f}×–{lcb_wall_med:.2f}× median wall time); "
-        f"LCB v6 3× Teamwork is on matched AtCoder n=60 (1×={lcb_ac_1x:.1f}%, full test6 n={lcb_full_n} 1×={lcb_full_pct:.1f}%); "
-        f"LoCoDiff n={loco['n']} (~33K avg ctx): {loco['pct']:.1f}% ({loco['passed']}/{loco['n']})."
+        f"Sources: Strata-AGX 4× RTX 4090 (2026-12-22; Qwen4-35B-A3B IQ3_XXS + BF16 PLE + static LoRA); "
+        f"primary 2026 cards & leaderboards: matharena.ai/aime2026, tbench.ai (TB 2.0 only — excludes TB 2.1 & TB 4.1), "
+        f"DeepMind Gemini 3.1 Pro PDF, HuggingFace Qwen3.5-35B/397B cards, artificialanalysis.ai. "
+        f"*3× Team uses {aime_tok_m:.2f}×–{lcb_tok_m:.2f}× output tok ({aime_tot_m:.1f}× total AIME; {aime_wall_med:.2f}×–{lcb_wall_med:.2f}× med wall). "
+        f"†Local τ²-bench uses self-hosted Qwen4 user sim (20 tasks/dom × 2 ep; distinct from official GPT-4.1 sim). "
+        f"‡TB 2.0 local n=30 (1.0× default limit; Dec 21 2400s cap scored 63.3–73.3%) vs. n=89 full. "
+        f"§LCB test6 (2025-01..04) vs. full v6 (2024-08..2025-05); {lcb_cap['capped'][1]}/{lcb_full_n} hit 9,848-tok cap ({lcb_cap['capped_pct']:.1f}% vs. {lcb_cap['uncapped_pct']:.1f}% uncapped). "
+        f"LoCoDiff (8K cap): {loco['pct']:.1f}% ({loco['passed']}/{loco['n']}, vs. Dec 21 4K cap 26.7%)."
     )
 
     svg: list[str] = []
-    open_col = "#A2B0C0" if theme == "dark" else p["vanilla_neutral"]
-    banner_bg = "#1E1713" if theme == "dark" else "#FFF5EE"
-    hero_band_3p = "#112827" if theme == "dark" else "#EBF7F2"
-    hero_band_1x = "#241E12" if theme == "dark" else "#FDF6EB"
+
+    # Unified 1-to-1 Figure-Wide Color Map (WCAG AA >= 5.59:1 across BOTH themes!)
+    col_3p = "#34D399" if theme == "dark" else "#046C4E"        # Emerald: 3x Equal-Peer Teamwork (A + B)
+    col_1x = "#FBBF24" if theme == "dark" else "#854D0E"        # Amber/Gold: 1x Qwen4-35B (A + B)
+    col_mv = "#A78BFA" if theme == "dark" else "#6D28D9"        # Violet: 3x MajVote@3 (A only)
+    col_cloud = p["strata_cobalt"]                               # Cobalt Blue: 2026 Cloud (B only)
+    col_open = "#A2B0C0" if theme == "dark" else p["vanilla_neutral"]  # Slate Grey: 2026 Open (B only)
+    col_warn = "#FB923C" if theme == "dark" else "#B43B0B"      # Vermilion: Disclosure banner accent
+
+    banner_bg = "#1E1713" if theme == "dark" else "#FFF8F3"
+    hero_band_3p = "#112827" if theme == "dark" else "#EEF9F4"
+    hero_band_1x = "#241E12" if theme == "dark" else "#FEF9EE"
 
     # =======================================================================
     # PANEL A (Left, x = 0 .. 522): Paired Test-Time Scaling Lift
@@ -4534,19 +4548,19 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         )
     )
 
-    # Prominent Compute-Budget Disclosure Banner (WCAG AA verified >= 4.82:1)
+    # Prominent Compute-Budget Disclosure Banner (dominant 12.2px metric line, WCAG >= 5.59:1)
     svg.append(
-        f'<rect x="0" y="25" width="520" height="56" rx="3" fill="{banner_bg}" '
-        f'stroke="{p["signal_vermilion"]}" stroke-opacity="0.50" stroke-width="1.2" data-box-id="compute-banner" />'
+        f'<rect x="0" y="24" width="520" height="72" rx="3" fill="{banner_bg}" '
+        f'stroke="{col_warn}" stroke-opacity="0.55" stroke-width="1.2" data-box-id="compute-banner" />'
     )
-    svg.append(f'<rect x="0" y="25" width="4.5" height="56" rx="1.5" fill="{p["signal_vermilion"]}" />')
+    svg.append(f'<rect x="0" y="24" width="4.5" height="72" rx="1.5" fill="{col_warn}" />')
     svg.append(
         svg_text(
             14,
-            43,
+            40,
             "TEST-TIME COMPUTE DISCLOSURE · 3 EQUAL PEERS · ZERO BOSS MODEL",
-            fill=p["signal_vermilion"],
-            size=10.6,
+            fill=col_warn,
+            size=10.4,
             weight=700,
             tracking="0.03em",
             inside="compute-banner",
@@ -4555,35 +4569,45 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     svg.append(
         svg_text(
             14,
-            66,
-            f"{aime_tok_m:.1f}×–{lcb_tok_m:.1f}× output tokens · 2.5× median wall time ({aime_wall_mean:.1f}×–{lcb_wall_mean:.1f}× mean)",
+            63,
+            f"{aime_tok_m:.1f}×–{lcb_tok_m:.1f}× out tok · {aime_tot_m:.1f}× total (AIME) · 2.5× med wall",
             fill=p["ink_primary"],
-            size=10.5,
+            size=12.1,
             weight=700,
             family="IBM Plex Mono",
             inside="compute-banner",
         )
     )
+    svg.append(
+        svg_text(
+            14,
+            84,
+            f"Mean per-case wall: {aime_wall_mean:.1f}× (AIME) / {lcb_wall_mean:.1f}× (LCB) · Suite totals: {aime_agg_tok_m:.1f}× tok / {aime_agg_wall_m:.1f}× wall (AIME)",
+            fill=p["ink_secondary"],
+            size=9.7,
+            inside="compute-banner",
+        )
+    )
 
-    # Legend for Panel A
+    # Legend for Panel A (strict 1-to-1 figure-wide colors!)
     svg.append(
         svg_mixed_text(
             0,
-            100,
+            114,
             [
-                ("■ ", {"size": 11.2, "fill": p["vanilla_neutral"]}),
-                ("1× Single", {"size": 11.2, "fill": p["ink_secondary"]}),
-                ("■ ", {"size": 11.2, "fill": p["strata_cobalt"], "dx": "16"}),
-                ("3× MajVote@3", {"size": 11.2, "fill": p["ink_secondary"]}),
-                ("■ ", {"size": 11.2, "fill": p["strata_primary"], "dx": "16"}),
-                ("3× Equal-Peer Teamwork", {"size": 11.2, "weight": 700, "fill": p["strata_primary"]}),
+                ("◆ ", {"size": 11.4, "fill": col_1x}),
+                ("1× Qwen4-35B", {"size": 11.2, "weight": 700, "fill": col_1x}),
+                ("■ ", {"size": 11.2, "fill": col_mv, "dx": "16"}),
+                ("3× MajVote@3", {"size": 11.2, "weight": 700, "fill": col_mv}),
+                ("● ", {"size": 11.4, "fill": col_3p, "dx": "16"}),
+                ("3× Equal-Peer Teamwork", {"size": 11.2, "weight": 700, "fill": col_3p}),
             ],
         )
     )
 
     # Zero-origin vertical grouped bar chart (0% .. 100%)
     ax0, ax1 = 44.0, 514.0
-    ay0, ay1 = 152.0, 344.0
+    ay0, ay1 = 166.0, 356.0
 
     def asy(pct: float) -> float:
         return ay1 - (pct / 100.0) * (ay1 - ay0)
@@ -4600,7 +4624,7 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                 yy,
                 f"{yv}%",
                 fill=p["ink_muted"],
-                size=10.4,
+                size=10.6,
                 family="IBM Plex Mono",
                 anchor="end",
                 baseline="central",
@@ -4611,19 +4635,19 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     a_groups: list[dict[str, Any]] = [
         {
             "title": f"AIME 2026 (n={aime['n']})",
-            "lift_tag": f"+{aime_d_raw:.1f} pp (+{aime_d_mv:.1f} vs MajVote)",
+            "lift_tag": f"+{aime_d_raw:.1f} pp (+{aime_d_mv:.1f} pp vs MajVote)",
             "bars": [
-                ("1× Single", aime_1x, f"{aime_1x_n}/{aime['n']}", p["vanilla_neutral"], False),
-                ("MajVote@3", aime_mv, f"{aime_mv_n}/{aime['n']}", p["strata_cobalt"], False),
-                ("3× Team", aime_3p, f"{aime_3p_n}/{aime['n']}", p["strata_primary"], True),
+                ("1× Single", aime_1x, f"{aime_1x_n}/{aime['n']}", col_1x, False),
+                ("MajVote@3", aime_mv, f"{aime_mv_n}/{aime['n']}", col_mv, False),
+                ("3× Team", aime_3p, f"{aime_3p_n}/{aime['n']}", col_3p, True),
             ],
         },
         {
             "title": f"LCB v6 AtCoder (n={lcb_ac['n']})",
-            "lift_tag": f"+{lcb_ac_d:.1f} pp (paired n={lcb_ac['n']})",
+            "lift_tag": f"+{lcb_ac_d:.1f} pp (paired, p={lcb_p:.2f})",
             "bars": [
-                ("1× Single", lcb_ac_1x, f"{lcb_ac_1x_n}/{lcb_ac['n']}", p["vanilla_neutral"], False),
-                ("3× Team", lcb_ac_3p, f"{lcb_ac_3p_n}/{lcb_ac['n']}", p["strata_primary"], True),
+                ("1× Single", lcb_ac_1x, f"{lcb_ac_1x_n}/{lcb_ac['n']}", col_1x, False),
+                ("3× Team", lcb_ac_3p, f"{lcb_ac_3p_n}/{lcb_ac['n']}", col_3p, True),
             ],
         },
     ]
@@ -4637,8 +4661,8 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                 "title": f"TB 2.0 (n={tb2['n']})",
                 "lift_tag": f"{tb2_d:+.1f} pp",
                 "bars": [
-                    ("1× Single", tb2["pct"], f"{tb2['passed']}/{tb2['n']}", p["vanilla_neutral"], False),
-                    ("3× Team", tb2_3p_pct, f"{tb2_3p_n}/{tb2['n']}", p["strata_primary"], True),
+                    ("1× Single", tb2["pct"], f"{tb2['passed']}/{tb2['n']}", col_1x, False),
+                    ("3× Team", tb2_3p_pct, f"{tb2_3p_n}/{tb2['n']}", col_3p, True),
                 ],
             }
         )
@@ -4662,14 +4686,14 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         xs = grp_centers[g_idx]
         bw = bar_ws[g_idx]
         g_mid = (xs[0] + xs[-1]) / 2.0
-        # Lift summary cleanly positioned above the 100% line
+        # Lift summary cleanly positioned well above the 100% line and bar labels
         svg.append(
             svg_text(
                 g_mid,
-                124,
+                138,
                 grp["lift_tag"],
-                fill=p["strata_primary"],
-                size=10.6,
+                fill=col_3p,
+                size=10.5,
                 weight=700,
                 family="IBM Plex Mono",
                 anchor="middle",
@@ -4679,7 +4703,7 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             cx = xs[b_idx]
             y_top = asy(val)
             bh = max(2.0, ay1 - y_top)
-            op = "0.94" if is_hero else ("0.84" if col == p["strata_cobalt"] else "0.68")
+            op = "0.94" if is_hero else "0.86"
             svg.append(
                 f'<rect x="{cx - bw / 2.0:.2f}" y="{y_top:.2f}" width="{bw:.2f}" height="{bh:.2f}" '
                 f'rx="2.0" fill="{col}" fill-opacity="{op}" />'
@@ -4689,13 +4713,15 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                     f'<rect x="{cx - bw / 2.0:.2f}" y="{y_top:.2f}" width="{bw:.2f}" height="3.0" '
                     f'rx="1.0" fill="{col}" />'
                 )
+            # Keep 96.7% cleanly ABOVE the 100% gridline (zero gridline break/strike!)
+            val_y = (ay0 - 8.0) if (y_top - ay0) < 14.0 else (y_top - 8.0)
             svg.append(
                 svg_text(
                     cx,
-                    y_top - 8.0,
+                    val_y,
                     f"{val:.1f}%",
                     fill=col if is_hero else p["ink_primary"],
-                    size=11.4 if is_hero else 10.6,
+                    size=11.4 if is_hero else 10.8,
                     weight=700 if is_hero else 400,
                     family="IBM Plex Mono",
                     anchor="middle",
@@ -4705,10 +4731,10 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             svg.append(
                 svg_text(
                     cx,
-                    ay1 + 15.0,
+                    ay1 + 16.0,
                     frac,
                     fill=col if is_hero else p["ink_muted"],
-                    size=10.0,
+                    size=10.2,
                     weight=700 if is_hero else 400,
                     family="IBM Plex Mono",
                     anchor="middle",
@@ -4717,10 +4743,10 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             svg.append(
                 svg_text(
                     cx,
-                    ay1 + 31.0,
+                    ay1 + 32.0,
                     blbl,
-                    fill=p["strata_primary"] if is_hero else p["ink_secondary"],
-                    size=10.2,
+                    fill=col if is_hero else p["ink_secondary"],
+                    size=10.4,
                     weight=700 if is_hero else 400,
                     anchor="middle",
                 )
@@ -4728,18 +4754,18 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         svg.append(
             svg_text(
                 g_mid,
-                ay1 + 50.0,
+                ay1 + 51.0,
                 grp["title"],
                 fill=p["ink_primary"],
-                size=11.4,
+                size=11.5,
                 weight=700,
                 anchor="middle",
             )
         )
 
-    # Anti-sycophancy & Compute Accounting Card (flat hairline surface, zero gradient cliché)
-    ledger_y = 414.0
-    ledger_h = 124.0
+    # Anti-sycophancy & Compute Accounting Card (flat hairline surface, aligned to y=558)
+    ledger_y = 426.0
+    ledger_h = 132.0
     svg.append(
         f'<rect x="0" y="{ledger_y:.2f}" width="520" height="{ledger_h:.2f}" rx="3" '
         f'fill="{p["surface"]}" stroke="{p["grid"]}" stroke-width="1.1" data-box-id="teamwork-ledger" />'
@@ -4750,7 +4776,7 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             ledger_y + 19,
             "PAIRED FLIP, RESCUE & COMPUTE ACCOUNTING (ZERO SYCOPHANCY COLLAPSE)",
             fill=p["ink_muted"],
-            size=9.8,
+            size=9.9,
             weight=700,
             tracking="0.03em",
             inside="teamwork-ledger",
@@ -4762,11 +4788,11 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     svg.append(
         svg_mixed_text(
             14,
-            ledger_y + 48,
+            ledger_y + 49,
             [
-                ("AIME 2026: ", {"size": 10.0, "weight": 700, "family": "IBM Plex Mono", "fill": p["strata_primary"]}),
+                ("AIME 2026: ", {"size": 10.0, "weight": 700, "family": "IBM Plex Mono", "fill": col_3p}),
                 (
-                    f"{aime_rescues} pure rescues · Norm R→W={aime_rw} / W→R={aime_wr} · {aime_tok_m:.2f}× tok · {aime_wall_med:.2f}× wall",
+                    f"{aime_rescues} rescues · Per-peer (/90 slots) R→W={aime_rw} / W→R={aime_wr}",
                     {"size": 10.0, "family": "IBM Plex Mono", "fill": p["ink_primary"]},
                 ),
             ],
@@ -4779,9 +4805,9 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     svg.append(
         svg_mixed_text(
             14,
-            ledger_y + 70,
+            ledger_y + 72,
             [
-                ("LCB AC60:  ", {"size": 10.0, "weight": 700, "family": "IBM Plex Mono", "fill": p["strata_primary"]}),
+                ("LCB AC60:  ", {"size": 10.0, "weight": 700, "family": "IBM Plex Mono", "fill": col_3p}),
                 (
                     f"E {ac_e[0]}/{ac_e[1]} · M {ac_m[0]}/{ac_m[1]} · H {ac_h[0]}/{ac_h[1]} · {fmt_int(lcb_checks)} checks · {lcb_tok_m:.2f}× tok",
                     {"size": 10.0, "family": "IBM Plex Mono", "fill": p["ink_primary"]},
@@ -4793,26 +4819,26 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     svg.append(
         svg_text(
             14,
-            ledger_y + 93,
-            f"AIME norm 1× = {aime_1x_norm_pct:.1f}% ({aime_1x_norm_n}/30, +{aime_d_norm:.1f} pp); LCB flips n10={lcb_mcn[1]} / n01={lcb_mcn[2]} (p={lcb_p:.2f}).",
+            ledger_y + 96,
+            f"AIME Peer-0 norm = {aime_p0_norm_pct:.1f}% ({aime_p0_norm_n}/30, +{aime_d_norm:.1f} pp); LCB paired flips n10={lcb_mcn[1]} / n01={lcb_mcn[2]} (n.s.).",
             fill=p["ink_secondary"],
-            size=10.4,
+            size=10.3,
             inside="teamwork-ledger",
         )
     )
     svg.append(
         svg_text(
             14,
-            ledger_y + 112,
-            "Protocol: Blind R1 (3 orthogonal lenses) → Anonymized R2 critique → Sandbox R3 arbiter.",
+            ledger_y + 117,
+            "Protocol: Blind Round 1 (3 lenses) → Anonymized Round 2 → Sandbox Round 3 arbiter.",
             fill=p["ink_secondary"],
-            size=10.4,
+            size=10.3,
             inside="teamwork-ledger",
         )
     )
 
     # Vertical panel separator
-    svg.append(f'<line x1="536" y1="6" x2="536" y2="538" stroke="{p["grid"]}" stroke-width="1.2" />')
+    svg.append(f'<line x1="536" y1="6" x2="536" y2="558" stroke="{p["grid"]}" stroke-width="1.2" />')
 
     # =======================================================================
     # PANEL B (Right, x = 552 .. 1112): Matched 2026 Suites vs. Grounded Peers
@@ -4832,16 +4858,16 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     svg.append(
         svg_mixed_text(
             552,
-            33,
+            34,
             [
-                ("● ", {"size": 11.0, "fill": p["strata_primary"]}),
-                ("3× Team*", {"size": 10.8, "weight": 700, "fill": p["strata_primary"]}),
-                ("◆ ", {"size": 10.8, "fill": p["ampere_ochre"], "dx": "14"}),
-                ("1× Qwen4-35B", {"size": 10.8, "weight": 700, "fill": p["ampere_ochre"]}),
-                ("■ ", {"size": 10.6, "fill": p["strata_cobalt"], "dx": "14"}),
-                ("2026 Cloud", {"size": 10.8, "fill": p["ink_secondary"]}),
-                ("▲ ", {"size": 10.6, "fill": open_col, "dx": "14"}),
-                ("2026 Open", {"size": 10.8, "fill": p["ink_secondary"]}),
+                ("● ", {"size": 11.2, "fill": col_3p}),
+                ("3× Team*", {"size": 11.0, "weight": 700, "fill": col_3p}),
+                ("◆ ", {"size": 11.0, "fill": col_1x, "dx": "14"}),
+                ("1× Qwen4-35B", {"size": 11.0, "weight": 700, "fill": col_1x}),
+                ("■ ", {"size": 10.8, "fill": col_cloud, "dx": "14"}),
+                ("2026 Cloud", {"size": 11.0, "fill": p["ink_secondary"]}),
+                ("▲ ", {"size": 10.8, "fill": col_open, "dx": "14"}),
+                ("2026 Open", {"size": 11.0, "fill": p["ink_secondary"]}),
             ],
         )
     )
@@ -4867,25 +4893,22 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             ),
         },
         {
-            "header": f"τ²-BENCH (120 EP. · TEL {tau_tel:.0f}% / RET {tau_ret:.0f}% / AIR {tau_air:.0f}% · {tau_cache:.1f}% KV HIT)",
+            "header": f"TAU2-BENCH MACRO (LOCAL† = SELF-HOSTED SIM · 20×2/DOM · {tau_cache:.1f}% KV)",
             "rows": sorted(
                 _ref_rows("tau2_bench")
                 + [
-                    ("Qwen4-35B (1× macro)", tau_macro, "local_1x"),
+                    ("Qwen4-35B (1× macro†)", tau_macro, "local_1x"),
                 ],
                 key=lambda r: r[1],
                 reverse=True,
             ),
         },
         {
-            "header": (
-                f"TERMINAL-BENCH 2.0 (n={tb2['n']} · 1.0× TIMEOUT · "
-                f"{tb2['non_timeout_pct']:.1f}% NON-TIMEOUT · {tb2['cache_hit_pct']:.1f}% KV HIT)"
-            ),
+            "header": f"TERMINAL-BENCH 2.0 (LOCAL n={tb2['n']} [CI {tb2_ci_lo:.0f}–{tb2_ci_hi:.0f}%] VS. n=89 · 1.0× LIMIT)",
             "rows": sorted(
                 _ref_rows("terminal_bench_2_0")
                 + [
-                    ("Qwen4-35B (1× Single)", tb2["pct"], "local_1x"),
+                    ("Qwen4-35B (1× n=30‡)", tb2["pct"], "local_1x"),
                 ]
                 + (
                     [("Qwen4-35B (3× Team*)", float(ft["tb2_30_3peer"]["pct"]), "local_3p")]
@@ -4897,12 +4920,11 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
             ),
         },
         {
-            "header": f"LIVECODEBENCH v6 (CODE GEN · FULL n={lcb_full_n} & ATCODER n={lcb_ac['n']})",
+            "header": f"LIVECODEBENCH v6 FULL (LOCAL = test6 n={lcb_full_n}§ · 9,848-TOK CAP)",
             "rows": sorted(
                 _ref_rows("livecodebench_v6")
                 + [
-                    ("Qwen4-35B (3× AtCoder*)", lcb_ac_3p, "local_3p"),
-                    ("Qwen4-35B (1× Full v6)", lcb_full_pct, "local_1x"),
+                    ("Qwen4-35B (1× test6§)", lcb_full_pct, "local_1x"),
                 ],
                 key=lambda r: r[1],
                 reverse=True,
@@ -4929,12 +4951,12 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         return rx0 + (pct / 100.0) * (rx1 - rx0)
 
     row_step = 18.2
-    cur_y = 53.0
+    cur_y = 54.0
     group_layouts: list[dict[str, Any]] = []
     for gi, grp in enumerate(b_groups):
         if gi > 0:
-            div_y = cur_y + 1.0
-            cur_y += 14.5
+            div_y = cur_y + 1.5
+            cur_y += 15.0
         else:
             div_y = None
         hdr_y = cur_y
@@ -4951,7 +4973,7 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                 "group": grp,
             }
         )
-        cur_y = last_row_y + 11.5
+        cur_y = last_row_y + 12.0
 
     y_axis_r = group_layouts[-1]["band_bot"] + 3.0
 
@@ -4969,7 +4991,7 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                 y_axis_r + 15.0,
                 f"{tv}%",
                 fill=p["ink_muted"],
-                size=10.4,
+                size=10.6,
                 family="IBM Plex Mono",
                 anchor="middle",
             )
@@ -4979,18 +5001,18 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         svg_text(
             (rx0 + rx1) / 2.0,
             y_axis_r + 31.0,
-            "Matched-harness pass rate (% solved, zero-origin; strictly same version per group)",
+            "Matched-version pass rate (% solved, zero-origin; TB 2.0 excludes TB 2.1 & 4.1)",
             fill=p["ink_secondary"],
-            size=10.6,
+            size=10.5,
             anchor="middle",
         )
     )
 
     kind_style = {
-        "local_3p": (p["strata_primary"], "circle", True),
-        "local_1x": (p["ampere_ochre"], "diamond", True),
-        "cloud": (p["strata_cobalt"], "square", False),
-        "open": (open_col, "triangle", False),
+        "local_3p": (col_3p, "circle", True),
+        "local_1x": (col_1x, "diamond", True),
+        "cloud": (col_cloud, "square", False),
+        "open": (col_open, "triangle", False),
     }
 
     for gl in group_layouts:
@@ -5005,9 +5027,9 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                 gl["hdr_y"],
                 gl["group"]["header"],
                 fill=p["ink_muted"],
-                size=9.8,
+                size=9.9,
                 weight=700,
-                tracking="0.03em",
+                tracking="0.025em",
             )
         )
         for (lbl, pct, kind), cy in zip(gl["group"]["rows"], gl["row_ys"]):
@@ -5023,14 +5045,14 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                     cy,
                     lbl,
                     fill=col if is_local else p["ink_primary"],
-                    size=10.8 if is_local else 10.5,
+                    size=10.9 if is_local else 10.6,
                     weight=700 if is_local else 400,
                     baseline="central",
                 )
             )
             x_tip = rsx(pct)
             bar_h = 7.4 if is_local else 5.2
-            bar_op = 0.92 if is_local else (0.76 if kind == "cloud" else 0.80)
+            bar_op = 0.92 if is_local else (0.78 if kind == "cloud" else 0.82)
             svg.append(
                 f'<rect x="{rx0:.2f}" y="{cy - bar_h / 2.0:.2f}" width="{max(2.0, x_tip - rx0):.2f}" '
                 f'height="{bar_h:.2f}" rx="1.4" fill="{col}" fill-opacity="{bar_op:.2f}" />'
@@ -5049,16 +5071,16 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
                     cy,
                     f"{pct:.1f}%",
                     fill=col if is_local else p["ink_secondary"],
-                    size=10.6 if is_local else 10.2,
+                    size=10.7 if is_local else 10.3,
                     weight=700 if is_local else 400,
                     family="IBM Plex Mono",
                     baseline="central",
                 )
             )
 
-    # Bottom Right Honesty Strip aligned with Left Panel bottom (y = 538.0)
-    note_y = y_axis_r + 42.0
-    note_h = max(44.0, 538.0 - note_y) if not has_swe else 48.0
+    # Bottom Right Honesty Strip aligned flush with Left Panel bottom (y = 558.0)
+    note_y = y_axis_r + 41.0
+    note_h = max(62.0, 558.0 - note_y) if not has_swe else 64.0
     svg.append(
         f'<rect x="552" y="{note_y:.2f}" width="560" height="{note_h:.2f}" rx="3" '
         f'fill="{p["surface"]}" stroke="{p["grid"]}" stroke-width="1.1" data-box-id="right-honesty" />'
@@ -5067,9 +5089,9 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
         svg_text(
             564,
             note_y + 18,
-            f"TB 2.0 honesty: {tb2['timeout_errors']}/{tb2['n']} hit 1.0× timeout ({tb2['timeout_passed']} passed); non-timeout = {tb2['non_timeout_passed']}/{tb2['non_timeout_total']} ({tb2['non_timeout_pct']:.1f}%).",
+            f"TB 2.0 (1.0× limit): {tb2['non_timeout_passed']}/{tb2['non_timeout_total']} non-timeout; {tb2['timeout_passed']}/{tb2['timeout_errors']} timed-out ({tb2['cache_hit_pct']:.1f}% KV hit; Dec 21 2400s cap = 63.3–73.3%).",
             fill=p["ink_primary"],
-            size=10.2,
+            size=10.1,
             weight=700,
             inside="right-honesty",
         )
@@ -5077,10 +5099,20 @@ def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
     svg.append(
         svg_text(
             564,
-            note_y + 36,
-            f"Also verified (1× local): LoCoDiff {loco['pct']:.1f}% ({loco['passed']}/{loco['n']}, ~33K avg ctx, 0 errors); Aider 0-shot omitted.",
+            note_y + 37,
+            f"LCB v6 test6: {lcb_cap['capped'][1]}/{lcb_full_n} hit 9,848-tok cap ({lcb_cap['capped_pct']:.1f}% capped vs. {lcb_cap['uncapped_pct']:.1f}% uncapped); τ² Tel {tau_tel:.0f}/Ret {tau_ret:.0f}/Air {tau_air:.0f}%.",
             fill=p["ink_secondary"],
-            size=10.2,
+            size=10.1,
+            inside="right-honesty",
+        )
+    )
+    svg.append(
+        svg_text(
+            564,
+            note_y + 55,
+            f"Also verified (1×): LoCoDiff 8K cap {loco['pct']:.1f}% ({loco['passed']}/{loco['n']}, ~33K ctx, 0 err); Aider 0-shot omitted.",
+            fill=p["ink_secondary"],
+            size=10.1,
             inside="right-honesty",
         )
     )
