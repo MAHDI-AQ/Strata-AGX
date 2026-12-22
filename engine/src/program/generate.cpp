@@ -25444,7 +25444,8 @@ int main(int argc, char** argv) {
             if (agx_pmtp_adaptive) {
                 const auto agx_sched = agx_group_spec_sched(b);
                 eff_pm_d = std::max(1, agx_sched.pm_drafts);
-                eff_rows_cap = std::min(pmtp_group_cap, std::max(pmtp_rows_per_slot, 1 + eff_pm_d));
+                const int want_d = agx_piped_suffix ? std::max(eff_pm_d, std::min(3, agx_sched.sam_k_suf)) : eff_pm_d;
+                eff_rows_cap = std::min(pmtp_group_cap, std::max(pmtp_rows_per_slot, std::min(pm_drafter_rows(), 1 + want_d)));
             }
 #endif
             const int64_t slot_rem = std::min<int64_t>(
