@@ -132,6 +132,17 @@ VerifierDecodeExt::~VerifierDecodeExt() {
     if (d_gvr_hdr != nullptr) { (void) cudaFree(d_gvr_hdr); d_gvr_hdr = nullptr; }
     if (d_gvr_cand_k64 != nullptr) { (void) cudaFree(d_gvr_cand_k64); d_gvr_cand_k64 = nullptr; }
     if (d_gvr_prev_blocks != nullptr) { (void) cudaFree(d_gvr_prev_blocks); d_gvr_prev_blocks = nullptr; }
+    if (pending_dcommit_meta != nullptr) { delete pending_dcommit_meta; pending_dcommit_meta = nullptr; }
+    if (ev_sample != nullptr) {
+        if (device >= 0) {
+            strata::core::OnDevice on_dev(device);
+            (void) cudaEventSynchronize(static_cast<cudaEvent_t>(ev_sample));
+            (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_sample));
+        } else {
+            (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_sample));
+        }
+        ev_sample = nullptr;
+    }
     gdn_pingpong_free_and_unregister(*this);
 }
 
@@ -814,6 +825,237 @@ bool verifier_drain_retired_graphs_agx(strata::core::Verifier* self, bool wait_o
 bool verifier_collapse_has_retired_agx(const strata::core::Verifier* self) noexcept {
     VerifierDecodeExt* ext = verifier_ext_if_present(self);
     return ext != nullptr && !ext->retired_graphs.empty();
+}
+
+// ---- 9. Graph Coalesce / Pending Deferred Commit / Async Sampler / Batch Doorbell ----
+
+bool verifier_coalesce_save_enabled_agx() noexcept {
+    return strata::agx::decode_env::graph_coalesce() || strata::agx::decode_env::graph_key_collapse();
+}
+
+bool verifier_can_collapse_piggyback_agx(const strata::core::Verifier* self, bool collapsed) noexcept {
+    if (!strata::agx::decode_env::graph_key_collapse() || !collapsed) return false;
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->d_commit_meta != nullptr && ext->h_commit_meta_ring != nullptr;
+}
+
+void verifier_set_deferred_exec_scope_agx(strata::core::Verifier* self, bool active,
+                                          bool collapse_head_commit) noexcept {
+    if (self == nullptr) return;
+    VerifierDecodeExt& ext = verifier_ext(self);
+    ext.capture_deferred_exec = active;
+    ext.capture_collapse_head_commit = active && collapse_head_commit;
+}
+
+bool verifier_in_deferred_exec_scope_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->capture_deferred_exec;
+}
+
+bool verifier_in_collapse_head_commit_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->capture_collapse_head_commit;
+}
+
+bool verifier_has_pending_dcommit_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->pending_dcommit;
+}
+
+bool verifier_pending_dcommit_overlaps_agx(const strata::core::Verifier* self,
+                                           const int* rows, int S) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    if (ext == nullptr || !ext->pending_dcommit || ext->pending_dcommit_meta == nullptr || rows == nullptr) {
+        return false;
+    }
+    const auto& cm = *ext->pending_dcommit_meta;
+    for (int t = 0; t < S; ++t) {
+        for (int r = 0; r < cm.n_runs; ++r) {
+            if (cm.run_slot[r] == rows[t]) return true;
+        }
+    }
+    return false;
+}
+
+bool verifier_queue_pending_dcommit_agx(strata::core::Verifier* self, const int* rows, int S,
+                                        int hbase, const int* keep, const std::vector<int>& dkey,
+                                        std::string& err) {
+    if (self == nullptr) { err = "verify: null verifier in queue_pending_dcommit"; return false; }
+    VerifierDecodeExt& ext = verifier_ext(self);
+    if (ext.d_commit_meta == nullptr || ext.h_commit_meta_ring == nullptr) {
+        err = "verify: collapse commit metadata ring not initialized";
+        return false;
+    }
+    if (ext.pending_dcommit_meta == nullptr) {
+        ext.pending_dcommit_meta = new strata::kernels::BatchCommitMeta{};
+    }
+    strata::kernels::BatchCommitMeta& cm = *ext.pending_dcommit_meta;
+    cm = {};
+    if (!fill_batch_commit_meta(cm, rows, S, hbase, ext.n_slots_table)) {
+        err = "verify: fill_batch_commit_meta bounds exceeded";
+        return false;
+    }
+    if (ext.gdn_pingpong_active) {
+        bool all_le2 = true;
+        for (int r = 0; r < cm.n_runs; ++r) {
+            const int rslot = cm.run_slot[r];
+            const int rntok = cm.run_ntok[r];
+            if (rntok > 2) all_le2 = false;
+            if (keep != nullptr && rslot >= 0 && static_cast<size_t>(rslot) < ext.slot_gdn_cur_buf.size()) {
+                if (rntok == 2 && keep[rslot] == 1) {
+                    ext.slot_gdn_cur_buf[static_cast<size_t>(rslot)] ^= 1u;
+                }
+            }
+            if (rslot >= 0 && rslot < strata::kernels::kBatchGdnMaxSlots &&
+                static_cast<size_t>(rslot) < ext.slot_gdn_cur_buf.size()) {
+                cm.gdn_cur_buf[rslot] = ext.slot_gdn_cur_buf[static_cast<size_t>(rslot)] & 1u;
+            }
+        }
+        cm.gdn_skip_commit = all_le2 ? 1u : 0u;
+    }
+    ext.pending_dcommit_dkey = dkey;
+    ext.pending_dcommit = true;
+    return true;
+}
+
+bool verifier_take_pending_dcommit_agx(strata::core::Verifier* self, std::vector<int>& dkey_out,
+                                       void* stream, std::string& err) {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    if (ext == nullptr || !ext->pending_dcommit) return false;
+    ext->pending_dcommit = false;
+    dkey_out = ext->pending_dcommit_dkey;
+    if (ext->d_commit_meta == nullptr || ext->h_commit_meta_ring == nullptr ||
+        ext->pending_dcommit_meta == nullptr) {
+        err = "verify: flush pending deferred commit missing metadata buffer";
+        return false;
+    }
+    const uint32_t cslot = ext->cmeta_ring_cursor;
+    ext->cmeta_ring_cursor = (cslot + 1u) % static_cast<uint32_t>(strata::kernels::kMetaRingSlots);
+    strata::kernels::BatchCommitMeta& cm = ext->h_commit_meta_ring[cslot];
+    cm = *ext->pending_dcommit_meta;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (cudaMemcpyAsync(ext->d_commit_meta, &cm, sizeof(cm), cudaMemcpyHostToDevice,
+                        static_cast<cudaStream_t>(stream)) != cudaSuccess) {
+        err = "verify: flush pending commit metadata copy failed";
+        return false;
+    }
+    return true;
+}
+
+bool verifier_stage_piggyback_commit_meta_agx(strata::core::Verifier* self, void* stream,
+                                              std::string& err) {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    if (ext == nullptr || ext->d_commit_meta == nullptr || ext->h_commit_meta_ring == nullptr) {
+        err = "verify: piggyback commit metadata ring not initialized";
+        return false;
+    }
+    const uint32_t cslot = ext->cmeta_ring_cursor;
+    ext->cmeta_ring_cursor = (cslot + 1u) % static_cast<uint32_t>(strata::kernels::kMetaRingSlots);
+    strata::kernels::BatchCommitMeta& cm = ext->h_commit_meta_ring[cslot];
+    if (ext->pending_dcommit && ext->pending_dcommit_meta != nullptr) {
+        cm = *ext->pending_dcommit_meta;
+        ext->pending_dcommit = false;
+    } else {
+        cm = {};
+        cm.n_runs = 0;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (cudaMemcpyAsync(ext->d_commit_meta, &cm, sizeof(cm), cudaMemcpyHostToDevice,
+                        static_cast<cudaStream_t>(stream)) != cudaSuccess) {
+        err = "verify: collapsed commit metadata copy failed";
+        return false;
+    }
+    return true;
+}
+
+void verifier_set_sample_want_async_agx(strata::core::Verifier* self, bool want) noexcept {
+    if (self == nullptr) return;
+    verifier_ext(self).sample_want_async = want;
+}
+
+bool verifier_sample_want_async_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->sample_want_async;
+}
+
+void verifier_set_sample_pending_agx(strata::core::Verifier* self, bool pending) noexcept {
+    if (self == nullptr) return;
+    verifier_ext(self).sample_pending = pending;
+}
+
+bool verifier_sample_pending_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->sample_pending;
+}
+
+bool verifier_record_sample_event_agx(strata::core::Verifier* self, void* stream,
+                                      std::string& err) noexcept {
+    if (self == nullptr) return false;
+    VerifierDecodeExt& ext = verifier_ext(self);
+    if (ext.ev_sample == nullptr) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        ext.ev_sample = ev;
+    }
+    const cudaError_t re = cudaEventRecord(static_cast<cudaEvent_t>(ext.ev_sample),
+                                           static_cast<cudaStream_t>(stream));
+    if (re != cudaSuccess) {
+        err = std::string("verify batch: sample event record failed: ") + cudaGetErrorString(re);
+        return false;
+    }
+    ext.sample_pending = true;
+    return true;
+}
+
+void verifier_set_sampling_agx(strata::core::Verifier* self, bool active) noexcept {
+    if (self == nullptr) return;
+    verifier_ext(self).b_sampling = active;
+}
+
+bool verifier_is_sampling_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->b_sampling;
+}
+
+int verifier_poll_sample_event_agx(strata::core::Verifier* self, std::string& err) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    if (ext == nullptr || ext->ev_sample == nullptr) {
+        if (ext != nullptr) { ext->b_sampling = false; ext->sample_pending = false; }
+        return 1;
+    }
+    const cudaError_t qe = cudaEventQuery(static_cast<cudaEvent_t>(ext->ev_sample));
+    if (qe == cudaErrorNotReady) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    ext->b_sampling = false;
+    ext->sample_pending = false;
+    if (qe != cudaSuccess) {
+        err = std::string("verify batch: async sampling failed: ") + cudaGetErrorString(qe);
+        return -1;
+    }
+    return 1;
+}
+
+void verifier_set_batch_doorbell_agx(strata::core::Verifier* self, bool active,
+                                     uint32_t seq_want) noexcept {
+    if (self == nullptr) return;
+    VerifierDecodeExt& ext = verifier_ext(self);
+    ext.b_doorbell_active = active;
+    ext.b_seq_want = seq_want == 0u ? 1u : seq_want;
+}
+
+bool verifier_batch_doorbell_active_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr && ext->b_doorbell_active;
+}
+
+uint32_t verifier_batch_seq_want_agx(const strata::core::Verifier* self) noexcept {
+    VerifierDecodeExt* ext = verifier_ext_if_present(self);
+    return ext != nullptr ? ext->b_seq_want : 1u;
 }
 
 }  // namespace strata::agx::decode

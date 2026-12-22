@@ -104,6 +104,8 @@ inline bool split_head_dist_topk() noexcept { return parse_flag_01("STRATA_QWEN4
 inline bool split_head_host() noexcept { return parse_flag_01("STRATA_QWEN4_SPLIT_HEAD_HOST"); }
 inline int split_head_gpu0() noexcept { return parse_flag_int("STRATA_QWEN4_SPLIT_HEAD_GPU0", -1); }
 inline bool sampler_async() noexcept { return parse_flag_01("STRATA_SAMPLER_ASYNC"); }
+inline bool async_stage_wait() noexcept { return parse_flag_01("STRATA_ASYNC_STAGE_WAIT"); }
+inline bool batch_doorbell() noexcept { return parse_flag_01("STRATA_BATCH_DOORBELL"); }
 inline bool sampler_batch_rows() noexcept { return parse_flag_01("STRATA_SAMPLER_BATCH_ROWS"); }
 
 // ---- 4. Exact FP64 Warp Router (B-05b) & Resident Plan Fast (B-13) ----
@@ -218,6 +220,8 @@ inline constexpr bool split_head_dist_topk() noexcept { return false; }
 inline constexpr bool split_head_host() noexcept { return false; }
 inline constexpr int split_head_gpu0() noexcept { return -1; }
 inline constexpr bool sampler_async() noexcept { return false; }
+inline constexpr bool async_stage_wait() noexcept { return false; }
+inline constexpr bool batch_doorbell() noexcept { return false; }
 inline constexpr bool sampler_batch_rows() noexcept { return false; }
 inline constexpr bool exact_fp64_warp_router() noexcept { return false; }
 inline constexpr bool c1_route_plan() noexcept { return false; }
