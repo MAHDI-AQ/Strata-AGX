@@ -216,6 +216,17 @@ def _wrap_engine_init(orig_cls: type, ns: dict[str, Any]) -> None:
         self._idle_coalesce_waiters = getattr(self, "_idle_coalesce_waiters", 0)
         if "_slot_waiters" not in self.__dict__:
             self._slot_waiters = {}
+        if "_admit_tickets" not in self.__dict__:
+            self._admit_tickets = []
+        if "_ctl_fifo_q" not in self.__dict__:
+            import collections as _col
+            self._ctl_fifo_q = _col.deque()
+        if "_ctl_owner" not in self.__dict__:
+            self._ctl_owner = None
+        if "_idle_coalesce_gen" not in self.__dict__:
+            self._idle_coalesce_gen = 0
+        if "slot_live" not in self.__dict__:
+            self.slot_live = [None] * batch_n
         self._agx_ext = agx_ext
 
     orig_cls.__init__ = __init__
