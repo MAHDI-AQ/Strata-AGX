@@ -4087,7 +4087,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     int32_t* pl_, long long capx, volatile uint32_t* plan_err,
     uint32_t* ctr_) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
-    static_assert(NT == 1 || (NT >= 5 && NT <= 8), "router_gemv_and_plan_256x8_kernel: NT in {1, 5..8}");
+    static_assert(NT == 1 || (NT >= 5 && NT <= 16), "router_gemv_and_plan_256x8_kernel: NT in {1, 5..16}");
     static_assert(R == 4, "router_gemv_and_plan_256x8_kernel: R=4 (65 CTAs)");
 
     const float* STRATA_PDL_RESTRICT x = x_;
@@ -4096,16 +4096,21 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     const uint16_t* __restrict__ w_aux = w_aux_;
     float* STRATA_PDL_RESTRICT y_aux = y_aux_;
 
+    constexpr int kTile0 = (NT <= 8) ? NT : 8;
+    constexpr int kMaxEnt = (NT <= 8) ? 64 : 128;
+    constexpr int kMaskWords = (NT <= 8) ? 2 : 4;
+    constexpr int kPlanWarps = kMaxEnt / 32;
+
     struct PlanSmem {
-        int32_t s_ids[64];
+        int32_t s_ids[kMaxEnt];
         int32_t s_first[256];
-        uint32_t s_mask[64][2];
-        int32_t s_grp_start[64];
-        int32_t s_w0_tot;
+        uint32_t s_mask[kMaxEnt][kMaskWords];
+        int32_t s_grp_start[kMaxEnt];
+        int32_t s_wsum[kPlanWarps];
         int32_t s_err;
     };
     union SharedBuf {
-        float partials[R][NT][8];
+        float partials[R][kTile0][8];
         PlanSmem plan;
     };
     __shared__ SharedBuf smem;
@@ -4125,32 +4130,44 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 #pragma unroll
             for (int qq = 0; qq < 4; ++qq) wv[qq] = __ldg(w2 + t + qq * 256);
             pdl_wait();
-            float acc[NT];
 #pragma unroll
-            for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+            for (int t0 = 0; t0 < NT; t0 += 8) {
+                constexpr int kRem = (NT <= 8) ? NT : 8;
+                const int n_tile = (NT - t0 < kRem) ? (NT - t0) : kRem;
+                float acc[kRem];
 #pragma unroll
-            for (int qq = 0; qq < 4; ++qq) {
-                const float w0 = rf_f32_from_bf16((uint16_t) wv[qq]);
-                const float w1 = rf_f32_from_bf16((uint16_t) (wv[qq] >> 16));
+                for (int k = 0; k < kRem; ++k) acc[k] = 0.0f;
 #pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float2 in = *(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * 256));
-                    acc[k] = __fmaf_rn(w0, in.x, acc[k]);
-                    acc[k] = __fmaf_rn(w1, in.y, acc[k]);
+                for (int qq = 0; qq < 4; ++qq) {
+                    const float w0 = rf_f32_from_bf16((uint16_t) wv[qq]);
+                    const float w1 = rf_f32_from_bf16((uint16_t) (wv[qq] >> 16));
+#pragma unroll
+                    for (int k = 0; k < kRem; ++k) {
+                        if (k < n_tile) {
+                            const float2 in = *(reinterpret_cast<const float2*>(x + (size_t) (t0 + k) * ldx) + (t + qq * 256));
+                            acc[k] = __fmaf_rn(w0, in.x, acc[k]);
+                            acc[k] = __fmaf_rn(w1, in.y, acc[k]);
+                        }
+                    }
                 }
-            }
 #pragma unroll
-            for (int k = 0; k < NT; ++k) {
-                const float s = rf_warp_sum(acc[k]);
-                if (lane == 0) smem.partials[0][k][warp] = s;
-            }
-            __syncthreads();
-            if (warp == 0) {
-#pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float s = rf_warp_sum(lane < 8 ? smem.partials[0][k][lane] : 0.0f);
-                    if (lane == 0) y_aux[(size_t) k * ldy_aux] = s;
+                for (int k = 0; k < kRem; ++k) {
+                    if (k < n_tile) {
+                        const float s = rf_warp_sum(acc[k]);
+                        if (lane == 0) smem.partials[0][k][warp] = s;
+                    }
                 }
+                __syncthreads();
+                if (warp == 0) {
+#pragma unroll
+                    for (int k = 0; k < kRem; ++k) {
+                        if (k < n_tile) {
+                            const float s = rf_warp_sum(lane < 8 ? smem.partials[0][k][lane] : 0.0f);
+                            if (lane == 0) y_aux[(size_t) (t0 + k) * ldy_aux] = s;
+                        }
+                    }
+                }
+                if constexpr (NT > 8) __syncthreads();
             }
         } else {
             const int row0 = (int) blockIdx.x * R;
@@ -4162,40 +4179,52 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
                 for (int qq = 0; qq < 4; ++qq) wv[r][qq] = __ldg(w2 + t + qq * 256);
             }
             pdl_wait();
-            float acc[R][NT];
 #pragma unroll
-            for (int r = 0; r < R; ++r)
+            for (int t0 = 0; t0 < NT; t0 += 8) {
+                constexpr int kRem = (NT <= 8) ? NT : 8;
+                const int n_tile = (NT - t0 < kRem) ? (NT - t0) : kRem;
+                float acc[R][kRem];
 #pragma unroll
-                for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+                for (int r = 0; r < R; ++r)
 #pragma unroll
-            for (int qq = 0; qq < 4; ++qq) {
+                    for (int k = 0; k < kRem; ++k) acc[r][k] = 0.0f;
 #pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float2 in = *(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * 256));
+                for (int qq = 0; qq < 4; ++qq) {
 #pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const float w0 = rf_f32_from_bf16((uint16_t) wv[r][qq]);
-                        const float w1 = rf_f32_from_bf16((uint16_t) (wv[r][qq] >> 16));
-                        acc[r][k] = __fmaf_rn(w0, in.x, acc[r][k]);
-                        acc[r][k] = __fmaf_rn(w1, in.y, acc[r][k]);
+                    for (int k = 0; k < kRem; ++k) {
+                        if (k < n_tile) {
+                            const float2 in = *(reinterpret_cast<const float2*>(x + (size_t) (t0 + k) * ldx) + (t + qq * 256));
+#pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                const float w0 = rf_f32_from_bf16((uint16_t) wv[r][qq]);
+                                const float w1 = rf_f32_from_bf16((uint16_t) (wv[r][qq] >> 16));
+                                acc[r][k] = __fmaf_rn(w0, in.x, acc[r][k]);
+                                acc[r][k] = __fmaf_rn(w1, in.y, acc[r][k]);
+                            }
+                        }
                     }
                 }
-            }
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
+                for (int r = 0; r < R; ++r) {
 #pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float s = rf_warp_sum(acc[r][k]);
-                    if (lane == 0) smem.partials[r][k][warp] = s;
+                    for (int k = 0; k < kRem; ++k) {
+                        if (k < n_tile) {
+                            const float s = rf_warp_sum(acc[r][k]);
+                            if (lane == 0) smem.partials[r][k][warp] = s;
+                        }
+                    }
                 }
-            }
-            __syncthreads();
-            if (warp < R) {
+                __syncthreads();
+                if (warp < R) {
 #pragma unroll
-                for (int k = 0; k < NT; ++k) {
-                    const float s = rf_warp_sum(lane < 8 ? smem.partials[warp][k][lane] : 0.0f);
-                    if (lane == 0) y[(size_t) k * ldy + row0 + warp] = s;
+                    for (int k = 0; k < kRem; ++k) {
+                        if (k < n_tile) {
+                            const float s = rf_warp_sum(lane < 8 ? smem.partials[warp][k][lane] : 0.0f);
+                            if (lane == 0) y[(size_t) (t0 + k) * ldy + row0 + warp] = s;
+                        }
+                    }
                 }
+                if constexpr (NT > 8) __syncthreads();
             }
         }
     }
@@ -4222,9 +4251,9 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     if constexpr (!PLAN) {
         (void) res_; (void) cache_base; (void) slot_off; (void) blob;
         (void) pl_; (void) capx; (void) plan_err;
-        if (warp < NT) {
-            topk_256x8_warp_cg<FAST_MATH>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
-                                          weights + (size_t) warp * 8, lane);
+        for (int tk = warp; tk < NT; tk += 8) {
+            topk_256x8_warp_cg<FAST_MATH>(y + (size_t) tk * ldy, ids + (size_t) tk * 8,
+                                          weights + (size_t) tk * 8, lane);
         }
         return;
     } else {
@@ -4264,18 +4293,18 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
             }
             return;
         } else {
-            // NT in 5..8: 100% deterministic O(1)-rank SMEM bucket plan using atomicOr 64-bit bitmask
-            smem.plan.s_first[t] = 64;
-            if (t < 64) {
-                smem.plan.s_mask[t][0] = 0u;
-                smem.plan.s_mask[t][1] = 0u;
+            // NT in 5..16: 100% deterministic O(1)-rank SMEM bucket plan using atomicOr 64/128-bit bitmask
+            smem.plan.s_first[t] = kMaxEnt;
+            if (t < kMaxEnt) {
+#pragma unroll
+                for (int mw = 0; mw < kMaskWords; ++mw) smem.plan.s_mask[t][mw] = 0u;
             }
             if (t == 0) smem.plan.s_err = 0;
 
-            if (warp < NT) {
-                const int32_t sel_eid = topk_256x8_warp_cg<FAST_MATH>(y + (size_t) warp * ldy, ids + (size_t) warp * 8,
-                                                                       weights + (size_t) warp * 8, lane);
-                if (lane < 8) smem.plan.s_ids[warp * 8 + lane] = sel_eid;
+            for (int tk = warp; tk < NT; tk += 8) {
+                const int32_t sel_eid = topk_256x8_warp_cg<FAST_MATH>(y + (size_t) tk * ldy, ids + (size_t) tk * 8,
+                                                                       weights + (size_t) tk * 8, lane);
+                if (lane < 8) smem.plan.s_ids[tk * 8 + lane] = sel_eid;
             }
             __syncthreads();
 
@@ -4306,9 +4335,13 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
 
             int my_pack = 0;
             int pref = 0;
-            if (t < 64) {
+            if (t < kMaxEnt) {
                 const bool is_first = (t < n) && (f == t);
-                const int cnt = is_first ? (__popc(smem.plan.s_mask[t][0]) + __popc(smem.plan.s_mask[t][1])) : 0;
+                int cnt = 0;
+                if (is_first) {
+#pragma unroll
+                    for (int mw = 0; mw < kMaskWords; ++mw) cnt += __popc(smem.plan.s_mask[t][mw]);
+                }
                 my_pack = is_first ? ((cnt << 16) | 1) : 0;
                 pref = my_pack;
 #pragma unroll
@@ -4316,12 +4349,16 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
                     const int up = __shfl_up_sync(0xffffffffu, pref, d);
                     if (lane >= d) pref += up;
                 }
-                if (t == 31) smem.plan.s_w0_tot = pref;
+                if (lane == 31) smem.plan.s_wsum[warp] = pref;
             }
             __syncthreads();
 
-            if (t < 64) {
-                if (warp == 1) pref += smem.plan.s_w0_tot;
+            if (t < kMaxEnt) {
+                int w_off = 0;
+#pragma unroll
+                for (int w = 0; w < kPlanWarps; ++w)
+                    if (w < warp) w_off += smem.plan.s_wsum[w];
+                pref += w_off;
                 const int excl = pref - my_pack;
                 if (t < n && f == t) {
                     const int grp_idx = excl & 0xffff;
@@ -4330,7 +4367,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
                     ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
                     start[grp_idx] = ent_start;
                 }
-                if (t == 63) {
+                if (t == kMaxEnt - 1) {
                     const int n_grp = pref & 0xffff;
                     start[n_grp] = n;
                     start2[0] = n;
@@ -4342,10 +4379,14 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
             __syncthreads();
 
             if (t < n) {
-                const uint32_t m0 = smem.plan.s_mask[f][0];
-                const uint32_t m1 = smem.plan.s_mask[f][1];
-                const int rank_in_grp = (t < 32) ? __popc(m0 & ((1u << lane) - 1u))
-                                                 : (__popc(m0) + __popc(m1 & ((1u << lane) - 1u)));
+                const int my_w = t >> 5;
+                int rank_in_grp = 0;
+#pragma unroll
+                for (int mw = 0; mw < kMaskWords; ++mw) {
+                    const uint32_t word = smem.plan.s_mask[f][mw];
+                    if (mw < my_w) rank_in_grp += __popc(word);
+                    else if (mw == my_w) rank_in_grp += __popc(word & ((1u << lane) - 1u));
+                }
                 const int out_idx = smem.plan.s_grp_start[f] + rank_in_grp;
                 dst[out_idx] = t;
                 tok[out_idx] = t >> 3;
@@ -5242,7 +5283,12 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
                                 const unsigned long long* slot_off, long long blob, int32_t* plan,
                                 long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream) {
     if (!router_gemv_and_plan_256x8_enabled()) return false;
-    if (!(n_tok == 1 || (n_tok >= 5 && n_tok <= 8))) return false;
+#if STRATA_VERIFY_MAX_T >= 16
+    constexpr int kRfMaxT = 16;
+#else
+    constexpr int kRfMaxT = 8;
+#endif
+    if (!(n_tok == 1 || (n_tok >= 5 && n_tok <= kRfMaxT))) return false;
     if (!x || !w || !logits || !ids || !weights || !ctr || !stream) return false;
     if (n_tok > 1 && ldy < 256) return false;
     if ((ldx & 1) != 0 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0) return false;
@@ -5270,9 +5316,39 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
             case 7: launch_pdl(router_gemv_and_plan_256x8_kernel<7, 4, P, FM>, grid, block, 0, st,
                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 8: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+#if STRATA_VERIFY_MAX_T >= 16
+            case 9: launch_pdl(router_gemv_and_plan_256x8_kernel<9, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 10: launch_pdl(router_gemv_and_plan_256x8_kernel<10, 4, P, FM>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 11: launch_pdl(router_gemv_and_plan_256x8_kernel<11, 4, P, FM>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 12: launch_pdl(router_gemv_and_plan_256x8_kernel<12, 4, P, FM>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 13: launch_pdl(router_gemv_and_plan_256x8_kernel<13, 4, P, FM>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 14: launch_pdl(router_gemv_and_plan_256x8_kernel<14, 4, P, FM>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 15: launch_pdl(router_gemv_and_plan_256x8_kernel<15, 4, P, FM>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            default: launch_pdl(router_gemv_and_plan_256x8_kernel<16, 4, P, FM>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+#else
             default: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P, FM>, grid, block, 0, st,
                                 x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
                                 res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+#endif
         }
     };
     if (do_plan) {
