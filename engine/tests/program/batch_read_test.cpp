@@ -70,6 +70,20 @@ int main() {
         s.prefill_help = true;
         CHECK(same(concurrent_read_off(s), "STRATA_PREFILL_HELP"));
     }
+    // split_mtp_batch requires disjoint_draft_scratch readiness to allow concurrent read
+    {
+        ConcurrentReadSetup s;
+        s.split_mtp_batch = true;
+        CHECK(same(concurrent_read_off(s), "STRATA_SPLIT_MTP_BATCH"));
+        int dummy_sp = 0;
+        CHECK(!strata::program::prefill_disjoint_draft_scratch_ready(&dummy_sp));
+        strata::program::set_prefill_disjoint_draft_scratch_ready(&dummy_sp, true);
+        CHECK(strata::program::prefill_disjoint_draft_scratch_ready(&dummy_sp));
+        s.disjoint_draft_scratch = strata::program::prefill_disjoint_draft_scratch_ready(&dummy_sp);
+        CHECK(concurrent_read_off(s) == nullptr);
+        strata::program::set_prefill_disjoint_draft_scratch_ready(&dummy_sp, false);
+        CHECK(!strata::program::prefill_disjoint_draft_scratch_ready(&dummy_sp));
+    }
 #endif
     // piped_read_piece (#1906): off -> one run; whole chunks, at least one, at most 32
     CHECK(piped_read_piece(0, 8192) == 0);

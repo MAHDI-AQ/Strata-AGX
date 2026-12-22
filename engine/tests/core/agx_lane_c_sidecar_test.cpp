@@ -408,6 +408,28 @@ void test_binary_ipc_and_badmit_and_sam() {
     strata::agx::lane_c::reload_flags_for_test();
 }
 
+void test_piped_spec_schedule_and_sam_gate() {
+    using strata::agx::lane_c::generate_compute_piped_spec_schedule;
+    using strata::agx::lane_c::generate_is_confident_piped_sam_hit;
+
+    const auto s_lo = generate_compute_piped_spec_schedule(2, 2, 1, 3, 5, 16, true, true);
+    check(s_lo.pm_drafts == 3 && s_lo.sam_k_suf == 5 && s_lo.max_slot_rows == 6,
+          "c<=4 adaptive+ragged -> pm=3, sam=5, max_slot_rows=6");
+    const auto s_mid = generate_compute_piped_spec_schedule(6, 3, 1, 3, 5, 16, true, true);
+    check(s_mid.pm_drafts == 2 && s_mid.sam_k_suf == 4 && s_mid.max_slot_rows == 5,
+          "c=5..8 adaptive+ragged -> pm=2, sam=4, max_slot_rows=5");
+    const auto s_hi = generate_compute_piped_spec_schedule(12, 6, 1, 3, 5, 16, true, true);
+    check(s_hi.pm_drafts == 1 && s_hi.sam_k_suf == 3 && s_hi.max_slot_rows == 4,
+          "c>=9 adaptive+ragged -> pm=1, sam=3, max_slot_rows=4 (not capped at 1)");
+    const auto s_nosuf = generate_compute_piped_spec_schedule(12, 6, 1, 3, 5, 16, true, false);
+    check(s_nosuf.sam_k_suf == 0 && s_nosuf.max_slot_rows == 2,
+          "ragged_suffix=false keeps sam_k_suf=0");
+
+    check(!generate_is_confident_piped_sam_hit(3, 5, 3, 3, 6), "LCS=5 rejected (< 6)");
+    check(!generate_is_confident_piped_sam_hit(2, 8, 3, 3, 6), "k=2 rejected (< min(3, room=3))");
+    check(generate_is_confident_piped_sam_hit(3, 6, 3, 3, 6), "LCS=6 k=3 accepted");
+}
+
 }  // namespace
 
 int main() {
@@ -415,6 +437,7 @@ int main() {
     test_nvme_v2_and_tbw();
     test_wsl2_host_alias_resolver();
     test_binary_ipc_and_badmit_and_sam();
+    test_piped_spec_schedule_and_sam_gate();
     std::printf("PASS: agx_lane_c_sidecar_test (all Lane C checks passed)\n");
     return 0;
 }

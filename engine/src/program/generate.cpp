@@ -25238,12 +25238,23 @@ int main(int argc, char** argv) {
         std::vector<char> pm_drafting(bs.size(), 0);
 #ifdef STRATA_AGX_EXT
         const bool agx_pmtp_adaptive = pmtp && strata::agx::lane_c::flags().piped_mtp_adaptive_depth;
+        const bool agx_piped_suffix = pmtp && pm_lookup && strata::agx::lane_c::flags().piped_suffix;
         const bool agx_pmtp_grace_fix = pmtp && (strata::agx::lane_c::flags().piped_grace_fix || agx_pmtp_adaptive);
+        const int agx_pm_drafts_ceil = std::min(3, std::max(1, o.spec - 1));
+        const int agx_sam_k_max = 5;
+        if (agx_piped_suffix || agx_pmtp_adaptive) {
+            std::fprintf(stderr,
+                         "strata generate: piped speculation cascade active (ragged_suffix=%d, sam_528k=%d, "
+                         "adaptive_depth=%d, group_cap=%d, drafter_rows=%d, pm_drafts_ceil=%d, sam_k_max=%d)\n",
+                         agx_piped_suffix ? 1 : 0,
+                         strata::agx::lane_c::flags().suffix_sam_528k ? 1 : 0,
+                         agx_pmtp_adaptive ? 1 : 0, pmtp_group_cap, pm_drafter_rows(),
+                         agx_pm_drafts_ceil, agx_sam_k_max);
+        }
         std::vector<int> agx_pm_launched(bs.size(), std::max(1, pm_drafts));
         std::vector<char> agx_stall_armed(pg.size(), 0);
         std::vector<Clock::time_point> agx_stall_since(pg.size());
-        auto agx_group_pm_drafts = [&](int b_slot) -> int {
-            if (!agx_pmtp_adaptive) return pm_drafts;
+        auto agx_group_spec_sched = [&](int b_slot) -> strata::agx::lane_c::PipedSpecSchedule {
             int c_act = 0, g_act = 0;
             const int gi_b = (GS > 0) ? (b_slot / GS) : 0;
             for (int s_i = 0; s_i < (int) bs.size(); ++s_i) {
@@ -25252,9 +25263,14 @@ int main(int argc, char** argv) {
                     if (GS > 0 && (s_i / GS) == gi_b) ++g_act;
                 }
             }
-            return std::max(1, strata::agx::lane_c::generate_piped_mtp_adaptive_drafts(
+            return strata::agx::lane_c::generate_compute_piped_spec_schedule(
                 std::max(1, c_act), std::max(1, g_act), pm_drafts,
-                std::min(3, std::max(1, o.spec - 1)), pmtp_group_cap));
+                agx_pm_drafts_ceil, agx_sam_k_max, pmtp_group_cap,
+                agx_pmtp_adaptive, agx_piped_suffix);
+        };
+        auto agx_group_pm_drafts = [&](int b_slot) -> int {
+            if (!agx_pmtp_adaptive) return pm_drafts;
+            return std::max(1, agx_group_spec_sched(b_slot).pm_drafts);
         };
 #endif
         std::vector<int> pm_all_kept(bs.size(), 0);   // (STRATA_SLOT_READ_AHEAD: a forced window's rows per slot, for its commits)
@@ -25351,22 +25367,39 @@ int main(int argc, char** argv) {
             if (dr < 0) return -1;
             int eff_pm_d = pm_drafts;
             int eff_rows_cap = pmtp_rows_per_slot;
+            int eff_sam_cap = pmtp_rows_per_slot;
 #ifdef STRATA_AGX_EXT
-            if (agx_pmtp_adaptive) {
-                eff_pm_d = agx_group_pm_drafts(b);
-                eff_rows_cap = std::min(pmtp_group_cap, std::max(pmtp_rows_per_slot, 1 + eff_pm_d));
+            if (agx_pmtp_adaptive || agx_piped_suffix) {
+                const auto agx_sched = agx_group_spec_sched(b);
+                if (agx_pmtp_adaptive) {
+                    eff_pm_d = std::max(1, agx_sched.pm_drafts);
+                    eff_rows_cap = std::min(pmtp_group_cap, std::max(pmtp_rows_per_slot, 1 + eff_pm_d));
+                }
+                if (agx_piped_suffix) {
+                    eff_sam_cap = std::min(pmtp_group_cap,
+                        std::min((int) sl.lk_tok.size(), std::max(pmtp_rows_per_slot, 1 + agx_sched.sam_k_suf)));
+                }
             }
 #endif
-            const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                eff_rows_cap - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
+            const int64_t slot_rem = std::min<int64_t>(
+                strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1, o.max_context - sl.p - 2);
+            const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(eff_rows_cap - 1, slot_rem));
+            const int room_sam = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(eff_sam_cap - 1, slot_rem));
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
                 sl.lk_at = sl.p;
-                sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(eff_rows_cap - 1, sl.lk_tok.data()) : 0;
+                sl.lk_n = room_sam > 0 ? slot_sfx[(size_t) b].propose(room_sam, sl.lk_tok.data()) : 0;
                 sl.lk_m = slot_sfx[(size_t) b].last_match();
             }
-            const int k = plk ? std::min(sl.lk_n, room) : 0;
+            const int k = plk ? std::min(sl.lk_n, room_sam) : 0;
+#ifdef STRATA_AGX_EXT
+            if (agx_piped_suffix &&
+                strata::agx::lane_c::generate_is_confident_piped_sam_hit(k, sl.lk_m, room_sam, 3, 6)) {
+                sl.w_lk = true;
+                sl.w_n = k;
+                return 1;
+            }
+#endif
             if (k > 0) {
                 // against the draft layer's window: the one in hand, or - its chain still running - the one it usually has
                 const strata::spec::DraftPolicy::Pick pk =
@@ -26257,9 +26290,17 @@ int main(int argc, char** argv) {
                             G.pos[G.S] = sl.p;
                             ++G.S;
                             // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
-                            const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
+                            int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                                 sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
                                                           o.max_context - sl.p - 2)));
+#ifdef STRATA_AGX_EXT
+                            if (agx_piped_suffix && nd > 0) {
+                                int rem_act = 0;
+                                for (int u = t + 1; u < GS; ++u)
+                                    if (bs[(size_t) (pick * GS + u)].active) ++rem_act;
+                                nd = std::min(nd, std::max(0, pmtp_group_cap - G.S - rem_act));
+                            }
+#endif
                             for (int j = 0; j < nd; ++j) {
                                 G.rows[G.S] = b;
                                 G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
@@ -30849,13 +30890,20 @@ int main(int argc, char** argv) {
                     s.other_source = srcp != &src && srcp != &arena_src;
 #ifdef STRATA_AGX_EXT
                     s.resident_experts_only = strata::agx::lane_c::agx_gen_opts().resident_experts_only;
+                    {
+                        const void* draft_sp_ptr = stages.empty() ? static_cast<const void*>(&sp)
+                                                                  : static_cast<const void*>(&stages.back()->sp);
+                        s.disjoint_draft_scratch = env_on("STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH") &&
+                                                   strata::program::prefill_disjoint_draft_scratch_ready(draft_sp_ptr);
+                    }
 #endif
                     if (const char* why = strata::program::concurrent_read_off(s)) {
                         std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
                         return false;
                     }
 #ifdef STRATA_AGX_EXT
-                    std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT=1 active (resident_experts_only=%d, high-priority decode streams)\n", s.resident_experts_only ? 1 : 0);
+                    std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT=1 active (resident_experts_only=%d, disjoint_draft_scratch=%d, high-priority decode streams)\n",
+                                 s.resident_experts_only ? 1 : 0, s.disjoint_draft_scratch ? 1 : 0);
 #endif
                     return true;
                 }();

@@ -313,6 +313,33 @@ int generate_piped_mtp_adaptive_drafts(int c_active,
                                        int max_mtp_drafts,
                                        int group_cap) noexcept;
 
+/// Full piped speculation cascade schedule (4be7c9604:piped_spec_cascade.hpp):
+///   c_active <= 4   -> pm_drafts = 3 (T=4), sam_k_suf = 5 (T=6)
+///   c_active = 5..8 -> pm_drafts = 2 (T=3), sam_k_suf = 4 (T=5)
+///   c_active >= 9   -> pm_drafts = 1 (T=2), sam_k_suf = 3 (T=4)
+struct PipedSpecSchedule {
+    int pm_drafts = 1;
+    int sam_k_suf = 0;
+    int max_slot_rows = 2;
+};
+
+PipedSpecSchedule generate_compute_piped_spec_schedule(int c_active,
+                                                       int g_active,
+                                                       int base_pm_drafts,
+                                                       int max_mtp_drafts,
+                                                       int max_suf_drafts,
+                                                       int group_cap,
+                                                       bool adaptive_depth_on,
+                                                       bool ragged_suffix_on) noexcept;
+
+/// Confidence gate for ragged Piped-Suffix: requires LCS >= max(6, min_lcs) and at least
+/// min(min_chain_drafts, room) continuation tokens.
+bool generate_is_confident_piped_sam_hit(int lk_n,
+                                         int lk_m,
+                                         int room,
+                                         int min_chain_drafts,
+                                         int min_lcs) noexcept;
+
 /// Interactive scheduler slot selection: PICK_SLOT_GROUP_SPREAD + HRRN + INTERLEAVE_AGED (generate_badmit_agx.cpp — A-09).
 struct InteractiveSlotCandidate {
     int slot = -1;

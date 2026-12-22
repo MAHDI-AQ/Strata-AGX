@@ -7,6 +7,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#ifdef STRATA_AGX_EXT
+#include <mutex>
+#include <unordered_set>
+#endif
 
 namespace strata::program {
 
@@ -57,14 +61,19 @@ struct ConcurrentReadSetup {
                                     ///< it recycles the buffers it hands out, one thread at a time
     bool other_source = false;      ///< an expert source that is neither the GGUF source nor the arena
 #ifdef STRATA_AGX_EXT
-    bool resident_experts_only = false; ///< --resident-experts-only: 100% VRAM resident, zero host blob staging
+    bool resident_experts_only = false;  ///< --resident-experts-only: 100% VRAM resident, zero host blob staging
+    bool disjoint_draft_scratch = false; ///< STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1: boot-preallocated draft scratch
 #endif
 };
 
 /// Why the concurrent read stays off with `s` (the first reason, for the log line), or nullptr when it can run.
 inline const char* concurrent_read_off(const ConcurrentReadSetup& s) {
     if (s.prefill_help) return "STRATA_PREFILL_HELP";
+#ifdef STRATA_AGX_EXT
+    if (s.split_mtp_batch && !s.disjoint_draft_scratch) return "STRATA_SPLIT_MTP_BATCH";
+#else
     if (s.split_mtp_batch) return "STRATA_SPLIT_MTP_BATCH";
+#endif
     if (s.fs_slots) return "STRATA_FS_SLOTS";
     if (s.pcie_dma) return "--pcie-mode dma";
     if (s.helper_caches) return "the helper caches (--expert-cache-device1..3)";
@@ -110,5 +119,37 @@ inline bool piped_read_lead_in(bool enabled, bool beside_slots, double ms_since_
     return enabled && beside_slots && ms_since_prev_end >= 0.0 &&
            ms_since_prev_end <= kPipedLeadInWindowMs + std::max(0.0, budget_ms);
 }
+
+#ifdef STRATA_AGX_EXT
+/// Thread-safe registry tracking which Prefill instances successfully initialized their disjoint
+/// last-stage draft_kv scratch slab (STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1).
+/// Remains false unless the prefill layer explicitly registers readiness for that instance.
+inline std::mutex& disjoint_draft_scratch_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+inline std::unordered_set<const void*>& disjoint_draft_scratch_ready_set() {
+    static std::unordered_set<const void*> s;
+    return s;
+}
+
+inline void set_prefill_disjoint_draft_scratch_ready(const void* prefill_inst, bool ready) {
+    if (prefill_inst == nullptr) return;
+    std::lock_guard<std::mutex> lk(disjoint_draft_scratch_mu());
+    auto& s = disjoint_draft_scratch_ready_set();
+    if (ready) {
+        s.insert(prefill_inst);
+    } else {
+        s.erase(prefill_inst);
+    }
+}
+
+inline bool prefill_disjoint_draft_scratch_ready(const void* prefill_inst) {
+    if (prefill_inst == nullptr) return false;
+    std::lock_guard<std::mutex> lk(disjoint_draft_scratch_mu());
+    return disjoint_draft_scratch_ready_set().count(prefill_inst) != 0;
+}
+#endif
 
 }  // namespace strata::program
