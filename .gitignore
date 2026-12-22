@@ -123,6 +123,7 @@ node_modules/
 /terminal/build-vision-spark/
 /build-vision-spark/
 /terminal/.venv-build/
+*.so
 /.venv-build/
 
 # scratch folder of local audit scripts (never committed)

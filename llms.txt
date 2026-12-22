@@ -1,0 +1,27 @@
+# Strata-AGX
+
+> Opt-in multi-GPU CUDA LLM inference engine forked from Niko1221/Strata for consumer 1x to 4x NVIDIA RTX 3090 (sm_86) and RTX 4090 (sm_89) Linux and WSL2 hosts. Default-OFF flags keep upstream parity byte-identical.
+
+## Start Here
+
+- [README.md](README.md): Dual-rig benchmark highlights, architecture overview, and quickstart.
+- [AGENTS.md](AGENTS.md): Machine-readable onboarding, build/verify commands, and hard safety boundaries for coding agents.
+- [docs/COMMUNITY-RECIPES.md](docs/COMMUNITY-RECIPES.md): Sizing matrix across 1x-4x 24 GiB rigs and 32/64/96 GiB+ host RAM tiers.
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): Top Linux, WSL2, CUDA, display-GPU, 300 W PSU, and THP fixes.
+
+## Configuration & Turnkey Recipes
+
+- [configs/agx-profiles.json](configs/agx-profiles.json): Single-source-of-truth v2 preset catalog (6 topologies, 3 RAM tiers, 2 quants, `unsafe_guards`).
+- [recipes/community/README.md](recipes/community/README.md): Index of turnkey folders (`1x3090`, `2x3090`, `1x4090`, `2x4090`, `3x4090`, `4x4090`) and goal-based JSON presets.
+- [tools/agx_wizard.py](tools/agx_wizard.py): Zero-dependency hardware auto-detector, config generator, recipe renderer, and `--verify-server` checker.
+- [tools/agx_ab_verify.py](tools/agx_ab_verify.py): 1-command Vanilla (`STRATA_Q4_OPT=0`) vs Strata-AGX A/B verifier.
+- [clients/README.md](clients/README.md): Drop-in Cline, Roo Code, OpenCode, Cursor, Continue, Hermes, and Anthropic SDK configs.
+
+## Deep Technical References
+
+- [docs/STRATA-AGX-GUIDE.md](docs/STRATA-AGX-GUIDE.md): Flag classification, architecture rules, safety bans, and prompt-cache header contract.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Full benchmark methodology, disclosures, confidence intervals, and provenance.
+- [docs/AMPERE-DUAL-3090.md](docs/AMPERE-DUAL-3090.md): Standalone Dual RTX 3090 (sm_86, 300 W/GPU cap) guide and measurements.
+- [docs/QUALITY-LIFT.md](docs/QUALITY-LIFT.md): Quantization, PLE, and LoRA Pareto matrix.
+- [docs/SETTINGS.md](docs/SETTINGS.md): Auto-generated exhaustive engine flag register.
+- [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md): Upstream attribution, MIT licensing, and third-party notices.
