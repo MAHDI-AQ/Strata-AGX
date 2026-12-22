@@ -38,6 +38,9 @@
 #include <string>
 #include <vector>
 
+#ifdef STRATA_AGX_EXT
+namespace strata::agx { struct MtpExt; }
+#endif
 namespace strata::core {
 
 // The drafter keeps one captured graph per window width T (1..max_t_), per draft step j and per tier.  max_t_ is at most
@@ -559,6 +562,9 @@ private:
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
+#ifdef STRATA_AGX_EXT
+    std::unique_ptr<strata::agx::MtpExt> agx_; // AGX-HOOK:ext-ptr
+#endif
 };
 
 }  // namespace strata::core

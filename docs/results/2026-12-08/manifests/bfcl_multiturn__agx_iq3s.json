@@ -1,0 +1,21 @@
+{
+  "schema_version": "agx-provenance-manifest/v2",
+  "benchmark": "bfcl_multiturn",
+  "arm_key": "agx_iq3s",
+  "engine_git_sha": "b97299e73dc46d0020150391d9821e8e001d3b1c",
+  "recipe_sha256": "ef5b39651862846bd463becd70eab69b690bca55fda385bb3eea0b9e240a8250",
+  "gateway_url": "https://gateway.local/v1",
+  "n": 150,
+  "epochs": 1,
+  "temperature": 0.0,
+  "score": 97.33,
+  "wilson_95_ci": [
+    93.34,
+    98.96
+  ],
+  "mcnemar_exact_p": 0.5,
+  "bh_fdr_q": 1.0,
+  "raw_output_sha256": "b6ebfe262a7d6f45e03e445ffb3a1621a05e7718bcaaab74523c381d92cc1fb2",
+  "domain": "Paired-Deterministic",
+  "notes": "Rule A PASS (non-binding: agx_trunc=0/150 [0.00%], van_trunc=0/150 [0.00%]); cohort=2026-12-08_addendum"
+}

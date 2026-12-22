@@ -25,6 +25,9 @@
 #include <string>
 #include <vector>
 
+#ifdef STRATA_AGX_EXT
+namespace strata::agx { struct SessionExt; }
+#endif
 namespace strata::core {
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
@@ -106,6 +109,9 @@ struct SessionState {
     /// S10 Shared Paged KV Pool (#9057): binding shared across all QSA layers of this session.
     std::shared_ptr<SharedKvBinding> shared_kv;
     bool borrowed_scratch = false;
+#ifdef STRATA_AGX_EXT
+    std::shared_ptr<strata::agx::SessionExt> agx_; // AGX-HOOK:ext-ptr
+#endif
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10

@@ -1,0 +1,10 @@
+{
+  "openAIBaseURL": "http://127.0.0.1:8080/v1",
+  "apiKey": "local-strata",
+  "model": "Qwen4-35B-A3B-IQ3_XXS",
+  "temperature": 0.1,
+  "maxTokens": 16384,
+  "headers": {
+    "X-Strata-Session-Id": "cursor-session-1"
+  }
+}

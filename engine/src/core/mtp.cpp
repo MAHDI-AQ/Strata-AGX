@@ -1,6 +1,9 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/mtp.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#endif
 #include "strata/core/batch_wide_groups.hpp"
 #include "strata/core/mtp_geometry_error.hpp"
 #include "strata/core/mtp_head_rule.hpp"

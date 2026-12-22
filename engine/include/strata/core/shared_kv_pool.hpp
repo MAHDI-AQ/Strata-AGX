@@ -32,6 +32,9 @@
 #include <string>
 #include <vector>
 
+#ifdef STRATA_AGX_EXT
+namespace strata::agx { struct SharedKvExt; }
+#endif
 namespace strata::core {
 
 struct QsaState;
@@ -97,6 +100,9 @@ struct SharedKvArena {
 
     std::mutex mu;
     SharedKvPageCore core;
+#ifdef STRATA_AGX_EXT
+    std::unique_ptr<strata::agx::SharedKvExt> agx_; // AGX-HOOK:ext-ptr
+#endif
 
     SharedKvArena() = default;
     SharedKvArena(const SharedKvArena&) = delete;

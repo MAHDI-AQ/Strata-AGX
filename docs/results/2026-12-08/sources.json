@@ -1,0 +1,778 @@
+{
+  "schema_version": "agx-cited-sources/v2",
+  "generated_at": "2026-12-08",
+  "provenance_notes": "Primary cited baselines for Qwen/Qwen3.8-Flash-Next (Native BF16) and ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF (IQ3_S). Unpublished scores are explicitly null; zero interpolated or secondary values.",
+  "arms": {
+    "native_bf16": {
+      "label": "Native BF16",
+      "repo": "Qwen/Qwen3.8-Flash-Next",
+      "url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+      "raw_readme_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/raw/main/README.md",
+      "tech_report_url": "https://raw.githubusercontent.com/QwenLM/Qwen4/main/tech_report.pdf",
+      "repo_sha": "812d96e10a0dd82b69d749e68693698cf6c36daa",
+      "snapshot_created_at": "2026-08-24T08:24:59.000Z",
+      "snapshot_last_modified": "2026-11-07T04:42:40.000Z",
+      "recommended_sampling": {
+        "thinking": {
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "max_reasoning_tokens": 262144,
+          "max_final_tokens": 131072
+        },
+        "nothink": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0.0,
+          "presence_penalty": 1.5,
+          "repetition_penalty": 1.0
+        }
+      }
+    },
+    "ista_iq3s": {
+      "label": "ISTA-DASLab IQ3_S",
+      "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+      "url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+      "raw_readme_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/raw/main/README.md",
+      "repo_sha": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+      "snapshot_created_at": "2026-09-07T09:41:37.000Z",
+      "snapshot_last_modified": "2026-09-29T10:28:23.000Z",
+      "papers": [
+        "https://arxiv.org/abs/2604.18556",
+        "https://arxiv.org/abs/2605.00649"
+      ],
+      "code": [
+        "https://github.com/IST-DASLab/GSQ",
+        "https://github.com/IST-DASLab/RCO"
+      ],
+      "iq3_s_shards": {
+        "shard_1_bytes": 54817524224,
+        "shard_2_ngram_bytes": 28800138432,
+        "total_bytes": 83617662656,
+        "mmproj_bf16_bytes": 907543008,
+        "bpw_transformer": 3.5,
+        "tensor_count": 1223
+      },
+      "variants": {
+        "BF16": {
+          "bpw": 16.0,
+          "size_gb": 354.0,
+          "zs_avg": 76.94,
+          "zs_recovery_pct": 100.0,
+          "AIME25": 100.0,
+          "GPQA-Diamond": 91.92,
+          "LiveCodeBench_v6": 87.43,
+          "task_avg": 93.12
+        },
+        "GSQ-RCO_Q2_0": {
+          "bpw": 2.4,
+          "size_gb": 66.4,
+          "zs_avg": 78.0,
+          "zs_recovery_pct": 101.4,
+          "AIME25": 96.67,
+          "GPQA-Diamond": 89.39,
+          "LiveCodeBench_v6": 81.14,
+          "task_avg": 89.07
+        },
+        "GSQ-RCO_IQ2_XS": {
+          "bpw": 2.5,
+          "size_gb": 68.0,
+          "zs_avg": 77.16,
+          "zs_recovery_pct": 100.3,
+          "AIME25": 96.67,
+          "GPQA-Diamond": 87.37,
+          "LiveCodeBench_v6": 83.43,
+          "task_avg": 89.16
+        },
+        "GSQ-RCO_IQ3_XXS": {
+          "bpw": 3.0,
+          "size_gb": 75.8,
+          "zs_avg": 77.23,
+          "zs_recovery_pct": 100.4,
+          "AIME25": 100.0,
+          "GPQA-Diamond": 91.41,
+          "LiveCodeBench_v6": 86.29,
+          "task_avg": 92.57
+        },
+        "GSQ-RCO_IQ3_S": {
+          "bpw": 3.5,
+          "size_gb": 83.6,
+          "zs_avg": null,
+          "zs_recovery_pct": null,
+          "AIME25": 100.0,
+          "GPQA-Diamond": 92.93,
+          "LiveCodeBench_v6": 86.86,
+          "task_avg": 93.26,
+          "retention_vs_bf16_pct": {
+            "AIME25": 100.0,
+            "GPQA-Diamond": 101.1,
+            "LiveCodeBench_v6": 99.35,
+            "task_avg": 100.15
+          },
+          "throughput": null
+        }
+      }
+    }
+  },
+  "benchmarks": {
+    "gpqa_diamond": {
+      "display_name": "GPQA-Diamond",
+      "native_bf16": {
+        "score": 91.7,
+        "metric": "accuracy",
+        "protocol": {
+          "thinking": true,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": 1,
+          "notes": "HF model card Language table"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (Language table)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": 92.93,
+        "metric": "accuracy",
+        "protocol": {
+          "thinking": true,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": 1,
+          "notes": "ISTA-DASLab GSQ-RCO_IQ3_S table (101.1% vs their BF16 91.92%)"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (GSQ-RCO_IQ3_S table)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "aime2025": {
+      "display_name": "AIME 2025",
+      "native_bf16": {
+        "score": null,
+        "metric": "accuracy",
+        "protocol": {
+          "thinking": true,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": 1,
+          "notes": "Not published on Qwen3.8-Flash-Next HF model card"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": 100.0,
+        "metric": "accuracy",
+        "protocol": {
+          "thinking": true,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": 1,
+          "notes": "ISTA-DASLab GSQ-RCO_IQ3_S table (100.0% vs their BF16 100.0%)"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (GSQ-RCO_IQ3_S table)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "livecodebench_v6": {
+      "display_name": "LiveCodeBench v6",
+      "native_bf16": {
+        "score": 91.9,
+        "metric": "accuracy",
+        "protocol": {
+          "thinking": true,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": 1,
+          "notes": "HF model card Language table"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (Language table)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": 86.86,
+        "metric": "accuracy",
+        "protocol": {
+          "thinking": true,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": 1,
+          "notes": "ISTA-DASLab GSQ-RCO_IQ3_S table (99.35% vs their BF16 87.43%)"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (GSQ-RCO_IQ3_S table)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "humaneval": {
+      "display_name": "HumanEval",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on HF model card"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "mbpp": {
+      "display_name": "MBPP",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on HF model card"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "math_500": {
+      "display_name": "MATH-500",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on HF model card (CPT Table 2 MATH=71.6 is base/CPT only)"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "ifbench": {
+      "display_name": "IFBench",
+      "native_bf16": {
+        "score": 81.3,
+        "metric": "accuracy",
+        "protocol": {
+          "thinking": true,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": 1,
+          "notes": "HF model card Language table"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (Language table)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "hle": {
+      "display_name": "HLE",
+      "native_bf16": {
+        "score": 35.9,
+        "metric": "accuracy",
+        "protocol": {
+          "thinking": true,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": 1,
+          "notes": "Judged by GPT-4o (HF model card)"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (Language table)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "mmlu_pro": {
+      "display_name": "MMLU-Pro",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Post-trained score not published on HF model card (CPT Table 2=73.7)"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "ifeval": {
+      "display_name": "IFEval",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on HF model card"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "bfcl": {
+      "display_name": "BFCL",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on HF model card"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "tau2_bench": {
+      "display_name": "tau2-bench",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on HF model card"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "longbench_v2": {
+      "display_name": "LongBench v2",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on HF model card"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "ruler": {
+      "display_name": "RULER",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Post-trained score not published (CPT Table 3: <=128K=99.89, 128-256K=99.62, 256-512K=98.95)"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "multipl_e": {
+      "display_name": "MultiPL-E",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Post-trained score not published (CPT Table 2=79.8)"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    },
+    "aider": {
+      "display_name": "Aider",
+      "native_bf16": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on HF model card"
+        },
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      },
+      "ista_iq3s": {
+        "score": null,
+        "metric": null,
+        "protocol": {
+          "thinking": null,
+          "temperature": null,
+          "max_tokens": null,
+          "pass_k": null,
+          "notes": "Not published on ISTA-DASLab model card"
+        },
+        "source_url": "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "source_artifact": "README.md (unpublished)",
+        "retrieved_at": "2026-12-08"
+      }
+    }
+  },
+  "tech_report_cpt_and_base_reference": {
+    "source_url": "https://raw.githubusercontent.com/QwenLM/Qwen4/main/tech_report.pdf",
+    "note": "Reference-only CPT and base-model tables from Qwen4 tech report; never mixed into post-trained benchmark columns.",
+    "cpt_qsa_table2": {
+      "MMLU-Pro": 73.7,
+      "SuperGPQA": 52.1,
+      "MATH": 71.6,
+      "GSM8K": 92.2,
+      "BBH": 91.6,
+      "MMMLU": 81.1,
+      "EvalPlus": 72.3,
+      "MultiPL-E": 79.8,
+      "avg": 76.8
+    },
+    "cpt_qsa_long_context_table3": {
+      "RULER_le_128K": 99.89,
+      "RULER_128_256K": 99.62,
+      "RULER_256_512K": 98.95,
+      "RULER_512K_1M": 93.0,
+      "MRCR_128K": 95.98,
+      "MRCR_256K": 93.0,
+      "MRCR_512K": 40.53,
+      "MRCR_1M": 26.44,
+      "macro_avg": 80.93
+    }
+  },
+  "reference_anchor": [
+    {
+      "benchmark": "gpqa_diamond",
+      "label": "GPQA-Diamond",
+      "native_bf16": 91.7,
+      "ista_bf16": 91.92,
+      "ista_iq3s": 92.93,
+      "vanilla_iq3s": 87.88,
+      "vanilla_ci_95": [
+        82.6,
+        91.72
+      ],
+      "vanilla_n": 198,
+      "vanilla_correct": 174,
+      "agx_iq3s": 88.38,
+      "agx_ci_95": [
+        83.17,
+        92.13
+      ],
+      "agx_n": 198,
+      "agx_correct": 175,
+      "agx_iq3s_3ep": 91.08,
+      "agx_iq3s_3ep_stderr": 1.84,
+      "agx_iq3s_3ep_runs": 594,
+      "mcnemar_exact_p": 1.0,
+      "discordant_pairs": {
+        "n10": 5,
+        "n01": 4
+      },
+      "protocol_label": "Aligned det T=0.0 (reserve=0.25, n=198) + 3-ep T=0.7 (594 runs)",
+      "bf16_source": "Qwen/Qwen3.8-Flash-Next HF card (91.7%) & ISTA-DASLab BF16 (91.92%)",
+      "disclosure": "Aligned deterministic T=0.0 (reserve=0.25) McNemar p=1.0000 (n10=5, n01=4); prod 0.40 reserve AGX=86.87%; 3-epoch T=0.7 AGX=91.08% (+/-1.84%)."
+    },
+    {
+      "benchmark": "aime2025",
+      "label": "AIME 2025",
+      "native_bf16": null,
+      "bf16_reference": 100.0,
+      "bf16_reference_source": "ISTA-DASLab BF16 (Qwen HF card omits AIME 2025)",
+      "ista_bf16": 100.0,
+      "ista_iq3s": 100.0,
+      "vanilla_iq3s": 86.67,
+      "vanilla_ci_95": [
+        70.32,
+        94.69
+      ],
+      "vanilla_n": 30,
+      "vanilla_correct": 26,
+      "agx_iq3s": 90.0,
+      "agx_ci_95": [
+        74.38,
+        96.54
+      ],
+      "agx_n": 30,
+      "agx_correct": 27,
+      "agx_iq3s_3ep": 98.89,
+      "agx_iq3s_3ep_stderr": 1.11,
+      "agx_iq3s_3ep_runs": 90,
+      "mcnemar_exact_p": 1.0,
+      "discordant_pairs": {
+        "n10": 2,
+        "n01": 1
+      },
+      "protocol_label": "Aligned det T=0.0 (n=30) + 3-ep T=0.7 (90 runs)",
+      "bf16_source": "ISTA-DASLab BF16 (100.0%); Qwen HF card does not publish AIME 2025",
+      "disclosure": "Qwen HF card omits AIME 2025; ISTA-DASLab BF16 and IQ3_S both report 100.0%. Paired T=0.0 McNemar p=1.0000 (n10=2, n01=1); 3-epoch T=0.7 AGX=98.89% (+/-1.11%)."
+    },
+    {
+      "benchmark": "livecodebench",
+      "label": "LiveCodeBench",
+      "native_bf16": 91.9,
+      "native_bf16_protocol": "LiveCodeBench v6 (thinking)",
+      "ista_bf16": 87.43,
+      "ista_iq3s": 86.86,
+      "ista_protocol": "LiveCodeBench v6 (thinking)",
+      "vanilla_iq3s": 70.0,
+      "vanilla_ci_95": [
+        56.25,
+        80.9
+      ],
+      "vanilla_n": 50,
+      "vanilla_correct": 35,
+      "vanilla_protocol": "Paired bounded n=50 (2026-12-05)",
+      "agx_iq3s": 80.0,
+      "agx_ci_95": [
+        66.96,
+        88.76
+      ],
+      "agx_n": 50,
+      "agx_correct": 40,
+      "agx_protocol": "Paired bounded n=50 (2026-12-05)",
+      "agx_iq3s_lite_400": 71.5,
+      "agx_iq3s_lite_400_ci_95": [
+        66.89,
+        75.7
+      ],
+      "agx_iq3s_lite_400_n": 400,
+      "agx_iq3s_lite_400_correct": 286,
+      "agx_iq3s_lite_400_protocol": "LiveCodeBench Lite n=400 (2026-12-07, T=0.0, 6144 max_tokens)",
+      "protocol_label": "Cited: v6 | Paired 2026-12-05: n=50 (80% vs 70%) | Full 2026-12-07: Lite n=400 (71.5%)",
+      "bf16_source": "Qwen/Qwen3.8-Flash-Next HF card (91.9%, v6) & ISTA-DASLab BF16 (87.43%, v6)",
+      "disclosure": "Explicit split/protocol difference: Qwen (91.9%) and ISTA-DASLab (BF16 87.43% / IQ3_S 86.86%) report LiveCodeBench v6; our 2026-12-05 paired n=50 run measured Vanilla 70.0% (35/50) vs Strata-AGX 80.0% (40/50), and our 2026-12-07 full LiveCodeBench Lite n=400 run scored 71.50% (286/400) at T=0.0, 6144 max_tokens."
+    }
+  ],
+  "paired_equivalence_summary": {
+    "n_suites": 9,
+    "n_common_pairs": 1160,
+    "agx_correct": 1058,
+    "agx_pct": 91.21,
+    "agx_wilson_95_ci": [
+      89.44,
+      92.7
+    ],
+    "vanilla_correct": 1046,
+    "vanilla_pct": 90.17,
+    "vanilla_wilson_95_ci": [
+      88.32,
+      91.76
+    ],
+    "delta_pct": 1.03,
+    "bootstrap_95_ci": [
+      0.09,
+      2.16
+    ],
+    "discordant_pairs": {
+      "n10": 25,
+      "n01": 13
+    },
+    "mcnemar_two_sided_p": 0.073,
+    "bh_fdr_regressions": 0,
+    "vanilla_pass_suites": 8,
+    "vanilla_timeout_suites": 1
+  }
+}

@@ -10,6 +10,9 @@
 #endif
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#endif
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"

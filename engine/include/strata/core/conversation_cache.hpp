@@ -27,6 +27,9 @@
 #include <malloc.h>
 #endif
 
+#ifdef STRATA_AGX_EXT
+namespace strata::agx { struct ConvCacheExt; }
+#endif
 namespace strata::core {
 
 /// #5697: hands the memory this process freed back to the system where the C library keeps it in its heap (glibc:
@@ -1124,6 +1127,9 @@ private:
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
+#ifdef STRATA_AGX_EXT
+    std::unique_ptr<strata::agx::ConvCacheExt, void (*)(strata::agx::ConvCacheExt*)> agx_{nullptr, nullptr}; // AGX-HOOK:ext-ptr
+#endif
 };
 
 } // namespace strata::core

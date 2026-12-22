@@ -1,0 +1,36 @@
+{
+  "schema_version": "agx-provenance-manifest/v1",
+  "eval_filename": "2026-12-07T00-12-55-00-00_gpqa-diamond_d7uenpLKRAB27XgHzAXzz8.eval",
+  "eval_sha256": "439f8877fb5a4daca7ef34a69ad970d376031ad82d9cedbe1f3afbb0c00d41e5",
+  "task": "inspect_evals/gpqa_diamond",
+  "model": "openai/qwen3.8-flash-next-iq3_s",
+  "config": {
+    "temperature": null,
+    "epochs": 1,
+    "max_connections": null,
+    "limit": null
+  },
+  "status": "success",
+  "total_samples": 198,
+  "scores": [
+    {
+      "name": "choice",
+      "accuracy": 0.8838383838383839,
+      "stderr": 0.02282888177524936,
+      "scored_samples": 198,
+      "unscored_samples": 0
+    }
+  ],
+  "model_usage": {
+    "openai/local-lab/qwen": {
+      "input_tokens": 25820,
+      "output_tokens": 1187705,
+      "total_tokens": 1250275,
+      "input_tokens_cache_read": 36750,
+      "reasoning_tokens": 1139262
+    }
+  },
+  "started_at": "2026-12-07T00:12:55+00:00",
+  "completed_at": "2026-12-07T00:45:40+00:00",
+  "command": ""
+}

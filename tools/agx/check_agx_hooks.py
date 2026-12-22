@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""CI Hook-Budget Gate for Strata-AGX zero-conflict sidecar-hook architecture.
+
+Enforces against a base ref (default: upstream v0.2.37 commit 7c98495a3):
+  - generate.cpp: <= 12 diff hunks
+  - verify.cpp:   <= 8 diff hunks
+  - qsa_select.cu: <= 5 diff hunks
+  - prefill.cpp:  <= 5 diff hunks
+  - server.py:    <= 8 diff hunks
+  - 0 new __global__ kernels added inside upstream .cu/.cuh files outside agx/
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_BASE = "7c98495a3"
+
+HUNK_BUDGETS: dict[str, int] = {
+    "engine/src/program/generate.cpp": 12,
+    "engine/src/core/verify.cpp": 8,
+    "engine/src/kernels/cuda/qsa_select.cu": 5,
+    "engine/src/prefill/prefill.cpp": 5,
+    "terminal/serve/server.py": 8,
+}
+
+GLOBAL_KERNEL_RE = re.compile(r"^\+(?!\+\+).*\b__global__\b")
+
+
+def is_agx_path(path: str) -> bool:
+    norm = path.replace("\\", "/")
+    return (
+        norm.startswith("engine/src/agx/")
+        or norm.startswith("engine/include/strata/agx/")
+        or norm.startswith("terminal/serve/agx/")
+        or norm.startswith("tools/agx/")
+    )
+
+
+def git_diff(base: str, cwd: Path) -> str:
+    cmd = ["git", "diff", "-U0", base, "--"]
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def audit_diff(diff_text: str) -> tuple[dict[str, int], list[tuple[str, str]]]:
+    hunks: dict[str, int] = {}
+    new_kernels: list[tuple[str, str]] = []
+    cur_file = ""
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            cur_file = parts[3][2:] if len(parts) >= 4 and parts[3].startswith("b/") else ""
+        elif line.startswith("@@ "):
+            if cur_file:
+                hunks[cur_file] = hunks.get(cur_file, 0) + 1
+        elif cur_file.endswith((".cu", ".cuh")) and not is_agx_path(cur_file):
+            if GLOBAL_KERNEL_RE.match(line):
+                new_kernels.append((cur_file, line[1:].strip()))
+    return hunks, new_kernels
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--base", default=DEFAULT_BASE, help=f"Git base ref (default: {DEFAULT_BASE})")
+    ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
+    args = ap.parse_args()
+
+    try:
+        diff_text = git_diff(args.base, args.repo)
+    except RuntimeError as exc:
+        print(f"check_agx_hooks: ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    hunks, new_kernels = audit_diff(diff_text)
+    failed = False
+    print(f"check_agx_hooks: auditing against base {args.base}")
+    for path, limit in HUNK_BUDGETS.items():
+        count = hunks.get(path, 0)
+        status = "PASS" if count <= limit else "FAIL"
+        if count > limit:
+            failed = True
+        print(f"  [{status}] {path}: {count}/{limit} hunks")
+
+    if new_kernels:
+        failed = True
+        print(f"  [FAIL] {len(new_kernels)} new __global__ kernel(s) added in upstream .cu/.cuh:")
+        for path, snippet in new_kernels[:20]:
+            print(f"         - {path}: {snippet[:120]}")
+    else:
+        print("  [PASS] upstream .cu/.cuh new __global__ kernels: 0/0")
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

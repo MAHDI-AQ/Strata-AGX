@@ -1,0 +1,377 @@
+{
+  "schema_version": "frontier-teamwork-summary/1.0",
+  "date_utc": "2026-12-22",
+  "engine_git_sha": "4be7c9604",
+  "harness_git_sha": "f662b634b",
+  "harness_promoted_git_sha": "c33e838f0",
+  "system": {
+    "hardware": "4x NVIDIA RTX 4090 (96 GiB VRAM, Ada sm_89)",
+    "model": "Qwen4-35B-A3B",
+    "quant": "IQ3_XXS",
+    "ple": "BF16 (100% 2 MiB THP) + 4 GiB Hot VRAM PLE",
+    "lora": "310/310 static load-time merged LoRA (0 online hooks)",
+    "context_pool": "24 x 512K (12.6M tokens)",
+    "serving_mode": "OpenAI-compatible HTTPS gateway, vision enabled",
+    "safety": {
+      "vm_swap_kb": 0,
+      "xid_errors": 0,
+      "http_errors": 0
+    }
+  },
+  "teamwork_protocol": {
+    "name": "3-Peer Equal-Teamwork (Zero Boss Model)",
+    "peers": 3,
+    "boss_model": false,
+    "rounds": [
+      "Round 1: Blind independent generation across 3 orthogonal cognitive lenses (shared KV root prefix)",
+      "Round 2: Anonymized permuted peer cross-critique with anti-sycophancy flip constraints",
+      "Round 3: Deterministic sandbox-verified synthesis / zero-LLM-judge arbitration"
+    ],
+    "compute_disclosure": {
+      "per_case_output_token_multiplier_range": [7.025, 7.78],
+      "aime_per_case_total_token_multiplier": 9.388,
+      "aime_aggregate_completion_token_multiplier": 7.265,
+      "aime_aggregate_suite_wall_multiplier": 6.321,
+      "per_case_median_wall_multiplier_range": [2.45, 2.515],
+      "per_case_mean_wall_multiplier_range": [3.463, 6.336],
+      "accounting_note": "Per-case ratios are averaged across paired items; aggregate suite ratios divide total completion tokens (1,429,627 / 196,777 = 7.27x) and total wall time (689 s / 109 s = 6.32x) on AIME 2026."
+    }
+  },
+  "suites": {
+    "aime_2026": {
+      "dataset": "math-ai/aime26",
+      "n": 30,
+      "single_1x": {
+        "passed": 24,
+        "pct": 80.0,
+        "norm_passed": 24,
+        "norm_pct": 80.0,
+        "completion_tokens": 196777,
+        "reasoning_tokens": 167300,
+        "wall_s": 109,
+        "note": "Standalone 1x single-pass baseline scored 24/30 (80.0%) raw and normalized; paired Round-1 Peer-0 inside the 3-peer run scored 24/30 raw and 25/30 (83.3%) after markdown bold-asterisk normalization."
+      },
+      "majvote_3x": {
+        "passed": 26,
+        "pct": 86.67
+      },
+      "peer_teamwork_3x": {
+        "passed": 29,
+        "pct": 96.67,
+        "peer0_raw": 24,
+        "peer0_norm": 25,
+        "peer0_norm_pct": 83.33,
+        "delta_vs_1x_raw_pp": 16.67,
+        "delta_vs_peer0_norm_pp": 13.33,
+        "delta_vs_majvote_pp": 10.0,
+        "pure_teamwork_rescues": 3,
+        "pure_teamwork_rescue_ids": [28, 29, 30],
+        "flip_denominator": "per-peer Round-1 to Round-2 transitions across 90 peer slots (30 problems x 3 peers)",
+        "flips_raw_rw_wr": [6, 13],
+        "flips_norm_rw_wr": [1, 10],
+        "flip_normalization_note": "Markdown bold-asterisk stripping (FINAL_ANSWER: 669**) removes 5 false raw R->W and 3 false raw W->R extraction mismatches, yielding normalized per-peer flips R->W=1 / W->R=10 out of 90 peer slots.",
+        "output_tok_mult": 7.025,
+        "total_tok_mult": 9.388,
+        "aggregate_comp_tok_mult": 7.265,
+        "aggregate_wall_mult": 6.321,
+        "wall_mult_mean": 3.463,
+        "wall_mult_median": 2.45,
+        "completion_tokens": 1429627,
+        "reasoning_tokens": 1142536,
+        "wall_s": 689
+      }
+    },
+    "livecodebench_v6": {
+      "dataset": "livecodebench/code_generation_lite/test6.jsonl",
+      "date_range": "2025-01-04..2025-04-06",
+      "window_note": "test6.jsonl covers 2025-01-04..2025-04-06 (n=175), a narrower window than full LiveCodeBench v6 (2024-08..2025-05).",
+      "single_1x": {
+        "n": 175,
+        "passed": 101,
+        "pct": 57.71,
+        "by_difficulty": {
+          "easy": [42, 43],
+          "medium": [33, 52],
+          "hard": [26, 80]
+        },
+        "by_platform": {
+          "leetcode": [42, 63],
+          "atcoder": [59, 112]
+        },
+        "reasoning_cap_9848_audit": {
+          "cap_tokens": 9848,
+          "capped": [31, 99],
+          "capped_pct": 31.31,
+          "uncapped": [70, 76],
+          "uncapped_pct": 92.11,
+          "note": "99/175 (56.6%) items hit the server's 9,848-token reasoning cap (31.3% pass capped vs. 92.1% uncapped)."
+        },
+        "completion_tokens": 1329272,
+        "reasoning_tokens": 1111696,
+        "wall_s": 666
+      },
+      "matched_atcoder_60": {
+        "n": 60,
+        "subset_note": "Paired 60-problem AtCoder subset (1x baseline 71.7% is +14.0 pp easier than full test6 57.7%); excluded from Full-v6 peer rankings.",
+        "grader_note": "Both 1x Single (43/60) and 3x Teamwork (47/60) were evaluated with the identical hidden-test grader including main()/solve() entry-point fallback.",
+        "single_1x": {
+          "passed": 43,
+          "pct": 71.67,
+          "by_difficulty": {
+            "easy": [20, 20],
+            "medium": [10, 14],
+            "hard": [13, 26]
+          }
+        },
+        "peer_teamwork_3x": {
+          "passed": 47,
+          "pct": 78.33,
+          "delta_vs_1x_pp": 6.67,
+          "by_difficulty": {
+            "easy": [20, 20],
+            "medium": [12, 14],
+            "hard": [15, 26]
+          },
+          "mcnemar_n11_n10_n01_n00": [39, 8, 4, 9],
+          "mcnemar_p_two_sided": 0.3877,
+          "statistically_significant_at_0_05": false,
+          "rescued_by_entry_fallback": 18,
+          "majvote3_valid_same_grader": null,
+          "output_tok_mult": 7.78,
+          "wall_mult_mean": 6.336,
+          "wall_mult_median": 2.515,
+          "completion_tokens": 3221654,
+          "reasoning_tokens": 2616022,
+          "sandbox_verifications_run": 1200
+        }
+      }
+    },
+    "tau2_bench": {
+      "dataset": "sierra-research/tau2-bench",
+      "user_simulator": "self-hosted Qwen4-35B-A3B (distinct from official GPT-4.1 user simulator on taubench.com)",
+      "tasks_per_domain": 20,
+      "epochs_per_task": 2,
+      "episodes_total": 120,
+      "macro_avg_pct": 76.67,
+      "kv_cache_hit_pct": 82.2,
+      "domains": {
+        "telecom": {
+          "tasks": 20,
+          "epochs": 2,
+          "episodes": 40,
+          "pct": 90.0,
+          "stderr_pct": 5.8,
+          "cache_hit_pct": 78.7,
+          "cache_write_tokens": 2224784,
+          "cache_read_tokens": 8220817,
+          "output_tokens": 169611,
+          "reasoning_tokens": 80899,
+          "wall_s": 253
+        },
+        "retail": {
+          "tasks": 20,
+          "epochs": 2,
+          "episodes": 40,
+          "pct": 75.0,
+          "stderr_pct": 8.5,
+          "cache_hit_pct": 86.8,
+          "cache_write_tokens": 514524,
+          "cache_read_tokens": 3373131,
+          "output_tokens": 130973,
+          "reasoning_tokens": 61807,
+          "wall_s": 201
+        },
+        "airline": {
+          "tasks": 20,
+          "epochs": 2,
+          "episodes": 40,
+          "pct": 65.0,
+          "stderr_pct": 10.3,
+          "cache_hit_pct": 87.3,
+          "cache_write_tokens": 437372,
+          "cache_read_tokens": 3018379,
+          "output_tokens": 139277,
+          "reasoning_tokens": 78753,
+          "wall_s": 328
+        }
+      }
+    },
+    "terminal_bench_2_0": {
+      "dataset": "terminal-bench@2.0",
+      "harness": "Harbor terminus-2",
+      "timeout_multiplier": 1.0,
+      "single_1x": {
+        "n": 30,
+        "full_suite_n": 89,
+        "passed": 17,
+        "pct": 56.67,
+        "wilson_95_ci_pct": [39.2, 72.6],
+        "non_timeout_passed": 13,
+        "non_timeout_total": 14,
+        "non_timeout_pct": 92.86,
+        "timeout_errors": 16,
+        "timeout_passed": 4,
+        "prompt_tokens": 12043655,
+        "cached_tokens": 11152364,
+        "cache_hit_pct": 92.6,
+        "completion_tokens": 2211143,
+        "reasoning_tokens": 2035091,
+        "reasoning_share_pct": 92.04,
+        "wall_s": 4979
+      },
+      "reconciliation_note": "Dec 21 TB 2.0 (n=30) ran with an extended 2,400 s per-task cap (73.33% base IQ3_XXS, 63.33% IQ3_XXS + BF16 PLE + LoRA). Dec 22 TB 2.0 (n=30) ran under Harbor's strict 1.0x default per-task timeout (16/30 timed out, 4/16 passed; 13/14 non-timeout passed; 56.67% overall). Local n=30 subset (95% CI 39.2-72.6%) is distinct from full n=89 leaderboard runs. Never compared against Terminal-Bench 2.1 or 4.1."
+    },
+    "locodiff": {
+      "dataset": "abanteai/locodiff-bench",
+      "avg_context_tokens": 33000,
+      "max_tokens_cap": 8192,
+      "single_1x": {
+        "n": 60,
+        "passed": 24,
+        "pct": 40.0,
+        "prompt_tokens": 1979095,
+        "output_tokens": 409784,
+        "reasoning_tokens": 270274,
+        "errors": 0,
+        "wall_s": 328
+      },
+      "reconciliation_note": "Dec 22 LoCoDiff raised max_tokens to 8,192 (40.0%, 24/60) compared to the Dec 21 4,096-token capped run (26.7%, 16/60, where 41/60 hit the 4K cap)."
+    },
+    "aider_polyglot_0shot_disclosed_only": {
+      "dataset": "aider-ai/polyglot-benchmark",
+      "harness": "Inspect 0-shot single-turn (no test-execution feedback loop)",
+      "excluded_from_frontier_charts": true,
+      "n": 60,
+      "cpp": [20, 26],
+      "cpp_pct": 76.92,
+      "python": [2, 34],
+      "python_pct": 5.88,
+      "wall_s": 231,
+      "disclosure": "Single-turn 0-shot Inspect without test feedback is NOT comparable to the Aider 2-turn leaderboard; omitted from head-to-head frontier charts and disclosed in docs/BENCHMARKS.md."
+    }
+  },
+  "matched_2026_references": {
+    "verified_utc": "2026-12-22T01:24:00Z",
+    "harness_isolation_policy": "Strictly same-benchmark, same-version references only. Terminal-Bench 2.0 excludes Terminal-Bench 2.1 (e.g. Gemini 3.5 Flash 76.2%) and Terminal-Bench 4.1; tau2-bench excludes single-domain Retail-only scores from macro comparisons; LiveCodeBench v6 excludes AtCoder n=60 subsets from Full-v6 peer rankings.",
+    "aime_2026": [
+      {
+        "model": "GPT-5.5",
+        "provider": "OpenAI",
+        "tier": "frontier_cloud",
+        "score_pct": 100.0,
+        "regime": "MathArena AIME 2026 (max reasoning effort)",
+        "source_url": "https://matharena.ai/aime2026/"
+      },
+      {
+        "model": "Gemini 3.1 Pro",
+        "provider": "Google DeepMind",
+        "tier": "frontier_cloud",
+        "score_pct": 98.33,
+        "regime": "MathArena AIME 2026",
+        "source_url": "https://matharena.ai/aime2026/"
+      }
+    ],
+    "tau2_bench": [
+      {
+        "model": "Qwen3.5-397B-A17B",
+        "provider": "Alibaba Qwen",
+        "tier": "open_weight",
+        "score_pct": 87.9,
+        "regime": "Official tau2-bench macro (GPT-4.1 user sim; Ret 84.4 / Air 81.5 / Tel 97.8)",
+        "source_url": "https://huggingface.co/Qwen/Qwen3.5-397B-A17B"
+      },
+      {
+        "model": "Qwen3.5-35B-A3B",
+        "provider": "Alibaba Qwen",
+        "tier": "open_weight",
+        "score_pct": 81.2,
+        "regime": "Official tau2-bench macro (GPT-4.1 user sim)",
+        "source_url": "https://huggingface.co/Qwen/Qwen3.5-35B-A3B"
+      }
+    ],
+    "terminal_bench_2_0": [
+      {
+        "model": "GPT-5.5 (Codex)",
+        "provider": "OpenAI",
+        "tier": "frontier_cloud",
+        "score_pct": 82.7,
+        "regime": "Terminal-Bench 2.0 (n=89, Codex/NexAU harness)",
+        "source_url": "https://tbench.ai/leaderboard/terminal-bench/2.0"
+      },
+      {
+        "model": "Gemini 3.1 Pro",
+        "provider": "Google DeepMind",
+        "tier": "frontier_cloud",
+        "score_pct": 68.5,
+        "regime": "Terminal-Bench 2.0 (n=89, Terminus-2)",
+        "source_url": "https://storage.googleapis.com/deepmind-media/gemini/gemini_3-1_pro_model_evaluation.pdf"
+      },
+      {
+        "model": "DeepSeek V4 Pro",
+        "provider": "DeepSeek",
+        "tier": "open_weight",
+        "score_pct": 67.9,
+        "regime": "Terminal-Bench 2.0 (n=89)",
+        "source_url": "https://tbench.ai/leaderboard/terminal-bench/2.0"
+      },
+      {
+        "model": "Claude Opus 4.6",
+        "provider": "Anthropic",
+        "tier": "frontier_cloud",
+        "score_pct": 65.4,
+        "regime": "Terminal-Bench 2.0 (n=89, Terminus-2)",
+        "source_url": "https://storage.googleapis.com/deepmind-media/gemini/gemini_3-1_pro_model_evaluation.pdf"
+      },
+      {
+        "model": "Claude Sonnet 4.6",
+        "provider": "Anthropic",
+        "tier": "frontier_cloud",
+        "score_pct": 59.1,
+        "regime": "Terminal-Bench 2.0 (n=89, Terminus-2)",
+        "source_url": "https://storage.googleapis.com/deepmind-media/gemini/gemini_3-1_pro_model_evaluation.pdf"
+      },
+      {
+        "model": "Qwen3.5-35B-A3B",
+        "provider": "Alibaba Qwen",
+        "tier": "open_weight",
+        "score_pct": 40.5,
+        "regime": "Terminal-Bench 2.0 (n=89)",
+        "source_url": "https://huggingface.co/Qwen/Qwen3.5-35B-A3B"
+      }
+    ],
+    "livecodebench_v6": [
+      {
+        "model": "Gemini 3.5 Flash",
+        "provider": "Google DeepMind",
+        "tier": "frontier_cloud",
+        "score_pct": 93.0,
+        "regime": "LiveCodeBench v6 full (2024-08..2025-05)",
+        "source_url": "https://artificialanalysis.ai/models/gemini-3-5-flash"
+      },
+      {
+        "model": "Qwen3.5-35B-A3B",
+        "provider": "Alibaba Qwen",
+        "tier": "open_weight",
+        "score_pct": 74.6,
+        "regime": "LiveCodeBench v6 full (2024-08..2025-05)",
+        "source_url": "https://huggingface.co/Qwen/Qwen3.5-35B-A3B"
+      }
+    ],
+    "primary_source_urls": [
+      "https://matharena.ai/aime2026/",
+      "https://tbench.ai/leaderboard/terminal-bench/2.0",
+      "https://livecodebench.github.io/leaderboard.html",
+      "https://storage.googleapis.com/deepmind-media/gemini/gemini_3-1_pro_model_evaluation.pdf",
+      "https://artificialanalysis.ai/models/gemini-3-1-pro-preview",
+      "https://artificialanalysis.ai/models/gemini-3-5-flash",
+      "https://artificialanalysis.ai/models/claude-opus-4-6",
+      "https://artificialanalysis.ai/models/claude-sonnet-4-6",
+      "https://huggingface.co/Qwen/Qwen3.5-35B-A3B",
+      "https://huggingface.co/Qwen/Qwen3.5-397B-A17B",
+      "https://huggingface.co/datasets/math-ai/aime26",
+      "https://github.com/sierra-research/tau2-bench"
+    ]
+  },
+  "swebench_verified_50": null,
+  "tb2_30_3peer": null
+}

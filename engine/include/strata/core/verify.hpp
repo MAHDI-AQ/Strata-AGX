@@ -48,11 +48,17 @@
 #include <functional>
 #include <map>
 #include <cstdint>
+#ifdef STRATA_AGX_EXT
+#include <memory>
+#endif
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
+#ifdef STRATA_AGX_EXT
+namespace strata::agx { struct VerifierExt; }
+#endif
 
 namespace strata::core {
 
@@ -1124,6 +1130,9 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+#ifdef STRATA_AGX_EXT
+    std::unique_ptr<strata::agx::VerifierExt> agx_; // AGX-HOOK:ext-ptr
+#endif
 };
 
 }  // namespace strata::core

@@ -51,6 +51,9 @@ struct PrefillStats {
 
 }  // namespace strata::prefill
 namespace strata::core { class MtpDrafter; }
+#ifdef STRATA_AGX_EXT
+namespace strata::agx { struct PrefillExt; }
+#endif
 namespace strata::prefill {
 
 /// HIP: one tiny BF16 and one tiny FP16 product on a private handle, so the first prompt does not pay hipBLAS's one-time
@@ -511,6 +514,9 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
+#ifdef STRATA_AGX_EXT
+    std::unique_ptr<strata::agx::PrefillExt> agx_; // AGX-HOOK:ext-ptr
+#endif
 };
 
 }  // namespace strata::prefill

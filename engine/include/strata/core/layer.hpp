@@ -49,8 +49,14 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#ifdef STRATA_AGX_EXT
+#include <memory>
+#endif
 #include <string>
 
+#ifdef STRATA_AGX_EXT
+namespace strata::agx { struct LayerQsaExt; }
+#endif
 namespace strata::core {
 
 /// Select pinned CUDA BF16/F32 projections for SSM gates, routing and the sparse indexer.
@@ -292,6 +298,9 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+#ifdef STRATA_AGX_EXT
+    std::shared_ptr<strata::agx::LayerQsaExt> agx_; // AGX-HOOK:ext-ptr
+#endif
 };
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every

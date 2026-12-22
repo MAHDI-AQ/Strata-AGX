@@ -1,0 +1,155 @@
+{
+  "schema_version": "prod-verified-summary/1.0",
+  "generated_utc": "2026-12-22T00:00:00Z",
+  "engine_git_sha": "4be7c9604",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "quant": "IQ3_XXS",
+    "ple": "BF16",
+    "kv_cache_type": "q4_0"
+  },
+  "topologies": {
+    "4x4090": {
+      "label": "4x RTX 4090",
+      "family": "ada",
+      "arch": "sm_89",
+      "gpu_count": 4,
+      "vram_total_gib": 96,
+      "power_cap_w_per_gpu": null,
+      "host_ram_tier": "full-ram-96g",
+      "ple_mode": "ram_bf16_plus_4g_vram_hot_ple",
+      "hot_vram_ple_mib": 4096,
+      "lora_fused_static": true,
+      "lora_static_merged_count": 310,
+      "lora_online_hooks": 0,
+      "vision_enabled": true,
+      "layer_split": "9,21,33",
+      "context_capacity": {
+        "agx_slots": 24,
+        "agx_max_ctx_per_slot": 524288,
+        "agx_total_pool_tokens": 12582912,
+        "agx_solo_max_ctx_tokens": 524288
+      },
+      "agx": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "64K": 51777.81
+        },
+        "prefill_serve_tok_s": {
+          "64K": 59014.2
+        },
+        "prefill_engine_tok_s": {
+          "64K": 60814.1
+        },
+        "decode_c1": {
+          "agg_tok_s": 285.18,
+          "peak_tok_s": 287.06,
+          "per_user_tok_s": 285.18,
+          "ttft_p50_ms": 76.51,
+          "ttft_p95_ms": 76.51,
+          "itl_p50_ms": 0.087,
+          "itl_p95_ms": 8.286,
+          "mtp_kept_pct": 51.89
+        },
+        "decode_c16": {
+          "concurrency": 16,
+          "agg_tok_s": 1868.05,
+          "peak_tok_s": 1964.67,
+          "per_user_tok_s": 116.75,
+          "ttft_p50_ms": 436.41,
+          "ttft_p95_ms": 440.70,
+          "itl_p50_ms": 11.857,
+          "itl_p95_ms": 12.898,
+          "mtp_kept_pct": 68.60
+        },
+        "decode_cmax": {
+          "concurrency": 24,
+          "agg_tok_s": 2645.52,
+          "peak_tok_s": 2652.89,
+          "per_user_tok_s": 110.23,
+          "ttft_p50_ms": 445.75,
+          "ttft_p95_ms": 487.90,
+          "itl_p50_ms": 13.025,
+          "itl_p95_ms": 14.635,
+          "mtp_kept_pct": 69.47,
+          "tok_s_per_gpu": 661.38
+        },
+        "safety": {
+          "min_free_vram_boot_mib": 1822,
+          "min_free_vram_post_mib": 1152,
+          "vm_swap_mib": 0.0,
+          "max_temp_c": 40,
+          "xid_count": 0,
+          "needles_passed": "9/9",
+          "think_closed": "5/5",
+          "vision_ok": true,
+          "boot_weight_crc_ok": true
+        }
+      }
+    },
+    "2x3090": {
+      "label": "2x RTX 3090",
+      "family": "ampere",
+      "arch": "sm_86",
+      "gpu_count": 2,
+      "vram_total_gib": 48,
+      "power_cap_w_per_gpu": 300,
+      "host_ram_tier": "full-ram-96g",
+      "ple_mode": "ram_bf16",
+      "hot_vram_ple_mib": 0,
+      "lora_fused_static": false,
+      "vision_enabled": true,
+      "layer_split": "20",
+      "context_capacity": {
+        "agx_slots": 12,
+        "agx_max_ctx_per_slot": 262144,
+        "agx_total_pool_tokens": 3145728,
+        "agx_solo_max_ctx_tokens": 524288
+      },
+      "agx": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "32K": 11464.3,
+          "64K": 12389.2
+        },
+        "prefill_engine_tok_s": {
+          "32K": 11838.9,
+          "64K": 12696.8
+        },
+        "decode_c1": {
+          "agg_tok_s": 205.67,
+          "per_user_tok_s": 205.67,
+          "dec_win_tok_s": 226.8,
+          "step_ms": 9.367
+        },
+        "decode_c4": {
+          "concurrency": 4,
+          "agg_tok_s": 444.89,
+          "per_user_tok_s": 111.22,
+          "dec_win_tok_s": 463.8,
+          "step_ms": 8.651
+        },
+        "decode_cmax": {
+          "concurrency": 12,
+          "agg_tok_s": 769.85,
+          "per_user_tok_s": 64.15,
+          "dec_win_tok_s": 899.5,
+          "http_dec_tok_s": 902.32,
+          "step_ms": 10.672,
+          "mtp_kept_pct": 65.1,
+          "tok_s_per_gpu": 384.93
+        },
+        "safety": {
+          "min_free_vram_post_mib": 898,
+          "vm_swap_mib": 0.0,
+          "max_temp_c": 61,
+          "xid_count": 0,
+          "needles_passed": "5/5",
+          "think_closed": "5/5",
+          "vision_ok": true,
+          "captured_graph_kernels": 974
+        }
+      }
+    }
+  }
+}

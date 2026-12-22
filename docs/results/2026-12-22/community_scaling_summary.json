@@ -1,0 +1,797 @@
+{
+  "schema_version": "community-scaling-summary/1.0",
+  "generated_utc": "2026-12-21T22:25:07Z",
+  "engine_git_sha": "4be7c9604",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "quant": "IQ3_XXS",
+    "ple": "BF16",
+    "kv_cache_type": "q4_0"
+  },
+  "methodology": {
+    "decode_output_tokens": 512,
+    "prefill_cache_state": "cold_0pct",
+    "gpu_energy_metric": "tok_per_j_gpu = agg_tok_s / active_nvml_gpu_w",
+    "sys_energy_metric": "tok_per_j_sys = agg_tok_s / ((nvml_gpu_w + rapl_cpu_w) * 1.10)",
+    "notes": [
+      "1x RTX 4090 cold prefill top rung is 90K* (90,000 target -> 118,192 BPE tokens inside 131K ctx); 64K rung is matched across all 6 topologies.",
+      "2x RTX 4090 verified capacity is 4x512K (batch=4, bg=2); 3x RTX 4090 verified capacity is 8x512K (batch=8, bg=4).",
+      "1x RTX 3090 and 1x RTX 4090 benchmarked at 2x128K (256K pool); both also verified solo 1x256K (and 2x256K probe on 1x3090)."
+    ],
+    "complete_matrix": true,
+    "missing_topologies": []
+  },
+  "topology_order": [
+    "1x3090",
+    "2x3090",
+    "1x4090",
+    "2x4090",
+    "3x4090",
+    "4x4090"
+  ],
+  "topologies": {
+    "1x3090": {
+      "label": "1\u00d7 RTX 3090",
+      "family": "ampere",
+      "arch": "sm_86",
+      "gpu_count": 1,
+      "vram_total_gib": 24,
+      "power_cap_w_per_gpu": 300,
+      "low_ram_32g_direct": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "32K": 6857.61
+        },
+        "prefill_engine_tok_s": {
+          "32K": 6951.3
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 176.16,
+          "tok_s_per_gpu": 176.16,
+          "per_user_tok_s": 176.16,
+          "ttft_p50_ms": 170.11,
+          "ttft_p95_ms": 172.78,
+          "itl_p50_ms": 7.87,
+          "itl_p95_ms": 8.48,
+          "mtp_kept_pct": 50.3,
+          "avg_gpu_w": 283.25,
+          "tok_per_j_gpu": 0.622
+        },
+        "decode_cmax": {
+          "concurrency": 2,
+          "agg_tok_s": 246.24,
+          "tok_s_per_gpu": 246.24,
+          "per_user_tok_s": 123.12,
+          "ttft_p50_ms": 208.19,
+          "ttft_p95_ms": 257.26,
+          "itl_p50_ms": 10.67,
+          "itl_p95_ms": 11.91,
+          "mtp_kept_pct": 56.31,
+          "avg_gpu_w": 290.99,
+          "tok_per_j_gpu": 0.846
+        },
+        "safety": {
+          "min_free_vram_post_mib": 3933,
+          "max_temp_c": 62,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 8.91
+        }
+      },
+      "context_capacity": {
+        "agx_slots": 2,
+        "agx_max_ctx_per_slot": 131072,
+        "agx_total_pool_tokens": 262144,
+        "vanilla_slots": 2,
+        "vanilla_max_ctx_per_slot": 131072,
+        "vanilla_total_pool_tokens": 262144,
+        "agx_solo_max_ctx_tokens": 262144,
+        "agx_verified_probe_pool_tokens": 524288
+      },
+      "agx": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "4K": 5715.14,
+          "16K": 6824.5,
+          "32K": 6918.28,
+          "64K": 6914.0,
+          "128K": 6649.71
+        },
+        "prefill_engine_tok_s": {
+          "4K": 6463.3,
+          "16K": 7171.6,
+          "32K": 7085.4,
+          "64K": 7010.1,
+          "128K": 6703.95
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 155.0,
+          "tok_s_per_gpu": 155.0,
+          "per_user_tok_s": 155.0,
+          "ttft_p50_ms": 170.27,
+          "ttft_p95_ms": 174.78,
+          "itl_p50_ms": 7.16,
+          "itl_p95_ms": 7.54,
+          "mtp_kept_pct": 54.45,
+          "avg_gpu_w": 263.45,
+          "tok_per_j_gpu": 0.588
+        },
+        "decode_cmax": {
+          "concurrency": 2,
+          "agg_tok_s": 263.39,
+          "tok_s_per_gpu": 263.39,
+          "per_user_tok_s": 131.69,
+          "ttft_p50_ms": 207.22,
+          "ttft_p95_ms": 252.5,
+          "itl_p50_ms": 9.77,
+          "itl_p95_ms": 10.23,
+          "mtp_kept_pct": 52.4,
+          "avg_gpu_w": 294.67,
+          "tok_per_j_gpu": 0.894
+        },
+        "safety": {
+          "min_free_vram_post_mib": 3313,
+          "max_temp_c": 68,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 49.64,
+          "needles_passed": "5/5",
+          "think_closed": "3/3"
+        }
+      },
+      "vanilla": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "4K": 3030.57,
+          "16K": 3932.09,
+          "32K": 4052.13,
+          "64K": 4072.19,
+          "128K": 3870.07
+        },
+        "prefill_engine_tok_s": {
+          "4K": 3059.1,
+          "16K": 3971.6,
+          "32K": 4062.8,
+          "64K": 4080.9,
+          "128K": 3877.45
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 149.67,
+          "tok_s_per_gpu": 149.67,
+          "per_user_tok_s": 149.67,
+          "ttft_p50_ms": 164.27,
+          "ttft_p95_ms": 492.69,
+          "itl_p50_ms": 9.91,
+          "itl_p95_ms": 10.37,
+          "mtp_kept_pct": 60.38,
+          "avg_gpu_w": 265.97,
+          "tok_per_j_gpu": 0.563
+        },
+        "decode_cmax": {
+          "concurrency": 2,
+          "agg_tok_s": 172.09,
+          "tok_s_per_gpu": 172.09,
+          "per_user_tok_s": 86.05,
+          "ttft_p50_ms": 253.99,
+          "ttft_p95_ms": 366.6,
+          "itl_p50_ms": 14.79,
+          "itl_p95_ms": 15.38,
+          "mtp_kept_pct": 55.33,
+          "avg_gpu_w": 291.07,
+          "tok_per_j_gpu": 0.591
+        },
+        "safety": {
+          "min_free_vram_post_mib": 3781,
+          "max_temp_c": 69,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 45.89,
+          "needles_passed": "5/5",
+          "think_closed": "3/3"
+        }
+      }
+    },
+    "2x3090": {
+      "label": "2\u00d7 RTX 3090",
+      "family": "ampere",
+      "arch": "sm_86",
+      "gpu_count": 2,
+      "vram_total_gib": 48,
+      "power_cap_w_per_gpu": 300,
+      "host_ram_tier": "full-ram-96g",
+      "ple_mode": "ram_bf16",
+      "hot_vram_ple_mib": 0,
+      "lora_fused_static": false,
+      "vision_enabled": true,
+      "layer_split": "20",
+      "context_capacity": {
+        "agx_slots": 12,
+        "agx_max_ctx_per_slot": 262144,
+        "agx_total_pool_tokens": 3145728,
+        "agx_solo_max_ctx_tokens": 524288,
+        "vanilla_slots": 4,
+        "vanilla_max_ctx_per_slot": 327680,
+        "vanilla_total_pool_tokens": 1310720
+      },
+      "agx": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "32K": 11464.3,
+          "64K": 12389.2
+        },
+        "prefill_engine_tok_s": {
+          "32K": 11838.9,
+          "64K": 12696.8
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 205.67,
+          "tok_s_per_gpu": 102.83,
+          "per_user_tok_s": 205.67,
+          "dec_win_tok_s": 226.8,
+          "step_ms": 9.367
+        },
+        "decode_cmax": {
+          "concurrency": 12,
+          "agg_tok_s": 769.85,
+          "tok_s_per_gpu": 384.93,
+          "per_user_tok_s": 64.15,
+          "dec_win_tok_s": 899.5,
+          "step_ms": 10.672,
+          "mtp_kept_pct": 65.1
+        },
+        "safety": {
+          "min_free_vram_post_mib": 898,
+          "vm_swap_mib": 0.0,
+          "max_temp_c": 61,
+          "xid_count": 0,
+          "needles_passed": "5/5",
+          "think_closed": "5/5",
+          "vision_ok": true,
+          "captured_graph_kernels": 974
+        }
+      },
+      "vanilla": {
+        "engine_git_sha": "2026-12-21-sealed",
+        "prefill_http_tok_s": {
+          "4K": 3092.9,
+          "8K": 4185.09,
+          "16K": 4822.32,
+          "32K": 5138.78,
+          "64K": 5667.55,
+          "256K": 5546.79
+        },
+        "prefill_engine_tok_s": {},
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 132.53,
+          "tok_s_per_gpu": 66.27,
+          "per_user_tok_s": 132.53,
+          "ttft_p50_ms": 444.41,
+          "ttft_p95_ms": 457.67,
+          "itl_p50_ms": 9.68,
+          "itl_p95_ms": 11.77,
+          "avg_gpu_w": 398.83,
+          "avg_total_w": 521.15,
+          "tok_per_j_gpu": 0.3323,
+          "tok_per_j_sys": 0.254
+        },
+        "decode_cmax": {
+          "concurrency": 4,
+          "agg_tok_s": 305.96,
+          "tok_s_per_gpu": 152.98,
+          "per_user_tok_s": 76.49,
+          "ttft_p50_ms": 640.77,
+          "ttft_p95_ms": 1337.03,
+          "itl_p50_ms": 17.74,
+          "itl_p95_ms": 20.93,
+          "avg_gpu_w": 524.58,
+          "avg_total_w": 664.64,
+          "tok_per_j_gpu": 0.5832,
+          "tok_per_j_sys": 0.46
+        },
+        "reference_source": "docs/results/2026-12-21/dual_rig_showcase_summary.json (M-V2)"
+      }
+    },
+    "1x4090": {
+      "label": "1\u00d7 RTX 4090",
+      "family": "ada",
+      "arch": "sm_89",
+      "gpu_count": 1,
+      "vram_total_gib": 24,
+      "power_cap_w_per_gpu": null,
+      "batch_groups": 1,
+      "context_capacity": {
+        "agx_slots": 2,
+        "agx_max_ctx_per_slot": 131072,
+        "agx_total_pool_tokens": 262144,
+        "vanilla_slots": 2,
+        "vanilla_max_ctx_per_slot": 131072,
+        "vanilla_total_pool_tokens": 262144,
+        "agx_solo_max_ctx_tokens": 262144
+      },
+      "agx": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "4K": 7207.7,
+          "16K": 10664.65,
+          "32K": 11379.27,
+          "64K": 11871.7,
+          "90K*": 12110.08
+        },
+        "prefill_engine_tok_s": {
+          "4K": 7521.8,
+          "16K": 10935.0,
+          "32K": 11615.0,
+          "64K": 12097.9,
+          "90K*": 12335.3
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 304.36,
+          "tok_s_per_gpu": 304.36,
+          "peak_tok_s": 312.25,
+          "per_user_tok_s": 304.36,
+          "ttft_p50_ms": 41.91,
+          "ttft_p95_ms": 41.91,
+          "itl_p50_ms": 5.244,
+          "itl_p95_ms": 5.422,
+          "mtp_kept_pct": 73.47,
+          "avg_gpu_w": 267.57,
+          "avg_total_w": 371.33,
+          "tok_per_j_gpu": 1.1375,
+          "tok_per_j_sys": 0.8196
+        },
+        "decode_cmax": {
+          "concurrency": 2,
+          "agg_tok_s": 377.39,
+          "tok_s_per_gpu": 377.39,
+          "peak_tok_s": 383.01,
+          "per_user_tok_s": 188.69,
+          "ttft_p50_ms": 67.71,
+          "ttft_p95_ms": 51.24,
+          "itl_p50_ms": 8.09,
+          "itl_p95_ms": 8.448,
+          "mtp_kept_pct": 69.44,
+          "avg_gpu_w": 271.27,
+          "avg_total_w": 376.32,
+          "tok_per_j_gpu": 1.3912,
+          "tok_per_j_sys": 1.0028
+        },
+        "safety": {
+          "min_free_vram_boot_mib": 5018,
+          "min_free_vram_post_mib": 3080,
+          "max_temp_c": 57,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 55.47,
+          "needles_passed": "9/9",
+          "think_closed": "5/5"
+        }
+      },
+      "vanilla": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "4K": 4571.11,
+          "16K": 7892.37,
+          "32K": 8870.89,
+          "64K": 9026.49,
+          "90K*": 9047.59
+        },
+        "prefill_engine_tok_s": {
+          "4K": 5548.6,
+          "16K": 8024.9,
+          "32K": 8992.0,
+          "64K": 9134.2,
+          "90K*": 9150.0
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 247.47,
+          "tok_s_per_gpu": 247.47,
+          "peak_tok_s": 256.75,
+          "per_user_tok_s": 247.47,
+          "ttft_p50_ms": 43.36,
+          "ttft_p95_ms": 43.36,
+          "itl_p50_ms": 6.527,
+          "itl_p95_ms": 6.695,
+          "mtp_kept_pct": 70.72,
+          "avg_gpu_w": 244.55,
+          "avg_total_w": 345.98,
+          "tok_per_j_gpu": 1.0119,
+          "tok_per_j_sys": 0.7153
+        },
+        "decode_cmax": {
+          "concurrency": 2,
+          "agg_tok_s": 325.79,
+          "tok_s_per_gpu": 325.79,
+          "peak_tok_s": 345.92,
+          "per_user_tok_s": 162.9,
+          "ttft_p50_ms": 70.26,
+          "ttft_p95_ms": 53.62,
+          "itl_p50_ms": 9.424,
+          "itl_p95_ms": 9.712,
+          "mtp_kept_pct": 70.57,
+          "avg_gpu_w": 269.0,
+          "avg_total_w": 376.28,
+          "tok_per_j_gpu": 1.2111,
+          "tok_per_j_sys": 0.8658
+        },
+        "safety": {
+          "min_free_vram_boot_mib": 5590,
+          "min_free_vram_post_mib": 2978,
+          "max_temp_c": 57,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 55.67
+        }
+      }
+    },
+    "2x4090": {
+      "label": "2\u00d7 RTX 4090",
+      "family": "ada",
+      "arch": "sm_89",
+      "gpu_count": 2,
+      "vram_total_gib": 48,
+      "power_cap_w_per_gpu": null,
+      "layer_split": "20",
+      "batch_groups": 2,
+      "context_capacity": {
+        "agx_slots": 4,
+        "agx_max_ctx_per_slot": 524288,
+        "agx_total_pool_tokens": 2097152,
+        "vanilla_slots": 4,
+        "vanilla_max_ctx_per_slot": 524288,
+        "vanilla_total_pool_tokens": 2097152
+      },
+      "agx": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "4K": 14505.78,
+          "16K": 24123.32,
+          "32K": 27045.79,
+          "64K": 31504.83,
+          "128K": 32927.7
+        },
+        "prefill_engine_tok_s": {
+          "4K": 21364.6,
+          "16K": 27140.5,
+          "32K": 29438.0,
+          "64K": 33902.3,
+          "128K": 35089.3
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 267.49,
+          "tok_s_per_gpu": 133.75,
+          "peak_tok_s": 293.98,
+          "per_user_tok_s": 267.49,
+          "ttft_p50_ms": 89.09,
+          "ttft_p95_ms": 89.09,
+          "itl_p50_ms": 0.104,
+          "itl_p95_ms": 8.172,
+          "mtp_kept_pct": 51.33,
+          "avg_gpu_w": 342.22,
+          "avg_total_w": 453.63,
+          "tok_per_j_gpu": 0.7816,
+          "tok_per_j_sys": 0.5897
+        },
+        "decode_cmax": {
+          "concurrency": 4,
+          "agg_tok_s": 641.68,
+          "tok_s_per_gpu": 320.84,
+          "peak_tok_s": 643.36,
+          "per_user_tok_s": 160.42,
+          "ttft_p50_ms": 288.58,
+          "ttft_p95_ms": 289.89,
+          "itl_p50_ms": 0.286,
+          "itl_p95_ms": 11.777,
+          "mtp_kept_pct": 49.26,
+          "avg_gpu_w": 453.69,
+          "avg_total_w": 581.52,
+          "tok_per_j_gpu": 1.4144,
+          "tok_per_j_sys": 1.1035
+        },
+        "safety": {
+          "min_free_vram_boot_mib": 4872,
+          "min_free_vram_post_mib": 3384,
+          "max_temp_c": 50,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 46.49,
+          "needles_passed": "9/9",
+          "think_closed": "5/5"
+        }
+      },
+      "vanilla": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "4K": 6509.49,
+          "16K": 11508.98,
+          "32K": 12803.26,
+          "64K": 15295.79,
+          "128K": 15739.82
+        },
+        "prefill_engine_tok_s": {
+          "4K": 8673.6,
+          "16K": 11816.6,
+          "32K": 13079.8,
+          "64K": 15619.5,
+          "128K": 16042.8
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 175.09,
+          "tok_s_per_gpu": 87.55,
+          "peak_tok_s": 199.77,
+          "per_user_tok_s": 175.09,
+          "ttft_p50_ms": 48.25,
+          "ttft_p95_ms": 48.25,
+          "itl_p50_ms": 5.565,
+          "itl_p95_ms": 5.989,
+          "avg_gpu_w": 343.6,
+          "avg_total_w": 458.01,
+          "tok_per_j_gpu": 0.5096,
+          "tok_per_j_sys": 0.3823
+        },
+        "decode_cmax": {
+          "concurrency": 4,
+          "agg_tok_s": 545.28,
+          "tok_s_per_gpu": 272.64,
+          "peak_tok_s": 545.8,
+          "per_user_tok_s": 136.32,
+          "ttft_p50_ms": 130.49,
+          "ttft_p95_ms": 150.13,
+          "itl_p50_ms": 6.628,
+          "itl_p95_ms": 6.981,
+          "avg_gpu_w": 472.2,
+          "avg_total_w": 605.28,
+          "tok_per_j_gpu": 1.1548,
+          "tok_per_j_sys": 0.9009
+        },
+        "safety": {
+          "min_free_vram_boot_mib": 3800,
+          "min_free_vram_post_mib": 3030,
+          "max_temp_c": 57,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 53.18
+        }
+      }
+    },
+    "3x4090": {
+      "label": "3\u00d7 RTX 4090",
+      "family": "ada",
+      "arch": "sm_89",
+      "gpu_count": 3,
+      "vram_total_gib": 72,
+      "power_cap_w_per_gpu": null,
+      "layer_split": "14,27",
+      "batch_groups": 4,
+      "context_capacity": {
+        "agx_slots": 8,
+        "agx_max_ctx_per_slot": 524288,
+        "agx_total_pool_tokens": 4194304,
+        "vanilla_slots": 8,
+        "vanilla_max_ctx_per_slot": 524288,
+        "vanilla_total_pool_tokens": 4194304
+      },
+      "agx": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "4K": 14702.6,
+          "16K": 28571.76,
+          "32K": 33786.05,
+          "64K": 41391.0,
+          "128K": 44180.3
+        },
+        "prefill_engine_tok_s": {
+          "4K": 21769.3,
+          "16K": 32874.1,
+          "32K": 37518.9,
+          "64K": 45571.1,
+          "128K": 48196.6
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 243.79,
+          "tok_s_per_gpu": 81.26,
+          "peak_tok_s": 260.75,
+          "per_user_tok_s": 243.79,
+          "ttft_p50_ms": 89.33,
+          "ttft_p95_ms": 89.33,
+          "itl_p50_ms": 0.118,
+          "itl_p95_ms": 8.488,
+          "mtp_kept_pct": 46.97,
+          "avg_gpu_w": 398.88,
+          "avg_total_w": 521.41,
+          "tok_per_j_gpu": 0.6112,
+          "tok_per_j_sys": 0.4676
+        },
+        "decode_cmax": {
+          "concurrency": 8,
+          "agg_tok_s": 945.67,
+          "tok_s_per_gpu": 315.22,
+          "peak_tok_s": 947.3,
+          "per_user_tok_s": 118.21,
+          "ttft_p50_ms": 425.07,
+          "ttft_p95_ms": 428.16,
+          "itl_p50_ms": 0.454,
+          "itl_p95_ms": 14.26,
+          "mtp_kept_pct": 58.77,
+          "avg_gpu_w": 628.25,
+          "avg_total_w": 786.71,
+          "tok_per_j_gpu": 1.5052,
+          "tok_per_j_sys": 1.2021
+        },
+        "safety": {
+          "min_free_vram_boot_mib": 3648,
+          "min_free_vram_post_mib": 2516,
+          "max_temp_c": 47,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 50.88,
+          "needles_passed": "9/9",
+          "think_closed": "5/5"
+        }
+      },
+      "vanilla": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "4K": 6769.26,
+          "16K": 13216.32,
+          "32K": 15364.07,
+          "64K": 19466.96,
+          "128K": 20619.63
+        },
+        "prefill_engine_tok_s": {
+          "4K": 9069.5,
+          "16K": 13655.1,
+          "32K": 15764.4,
+          "64K": 19986.4,
+          "128K": 21147.9
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 147.03,
+          "tok_s_per_gpu": 49.01,
+          "peak_tok_s": 178.15,
+          "per_user_tok_s": 147.03,
+          "ttft_p50_ms": 47.88,
+          "ttft_p95_ms": 47.88,
+          "itl_p50_ms": 6.619,
+          "itl_p95_ms": 7.09,
+          "avg_gpu_w": 370.58,
+          "avg_total_w": 491.74,
+          "tok_per_j_gpu": 0.3968,
+          "tok_per_j_sys": 0.299
+        },
+        "decode_cmax": {
+          "concurrency": 8,
+          "agg_tok_s": 743.92,
+          "tok_s_per_gpu": 247.97,
+          "peak_tok_s": 744.04,
+          "per_user_tok_s": 92.99,
+          "ttft_p50_ms": 236.3,
+          "ttft_p95_ms": 330.62,
+          "itl_p50_ms": 9.384,
+          "itl_p95_ms": 10.344,
+          "avg_gpu_w": 648.67,
+          "avg_total_w": 800.51,
+          "tok_per_j_gpu": 1.1468,
+          "tok_per_j_sys": 0.9293
+        },
+        "safety": {
+          "min_free_vram_boot_mib": 1840,
+          "min_free_vram_post_mib": 1744,
+          "max_temp_c": 56,
+          "vm_swap_mib": 0.0,
+          "vm_rss_gib": 54.06
+        }
+      }
+    },
+    "4x4090": {
+      "label": "4\u00d7 RTX 4090",
+      "family": "ada",
+      "arch": "sm_89",
+      "gpu_count": 4,
+      "vram_total_gib": 96,
+      "power_cap_w_per_gpu": null,
+      "host_ram_tier": "full-ram-96g",
+      "ple_mode": "ram_bf16_plus_4g_vram_hot_ple",
+      "hot_vram_ple_mib": 4096,
+      "lora_fused_static": true,
+      "vision_enabled": true,
+      "layer_split": "9,21,33",
+      "context_capacity": {
+        "agx_slots": 24,
+        "agx_max_ctx_per_slot": 524288,
+        "agx_total_pool_tokens": 12582912,
+        "agx_solo_max_ctx_tokens": 524288,
+        "vanilla_slots": 16,
+        "vanilla_max_ctx_per_slot": 327680,
+        "vanilla_total_pool_tokens": 5242880
+      },
+      "agx": {
+        "engine_git_sha": "4be7c9604",
+        "prefill_http_tok_s": {
+          "64K": 51777.81
+        },
+        "prefill_engine_tok_s": {
+          "64K": 60814.1
+        },
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 285.18,
+          "tok_s_per_gpu": 71.3,
+          "peak_tok_s": 287.06,
+          "per_user_tok_s": 285.18,
+          "ttft_p50_ms": 76.51,
+          "ttft_p95_ms": 76.51,
+          "itl_p50_ms": 0.087,
+          "itl_p95_ms": 8.286,
+          "mtp_kept_pct": 51.89
+        },
+        "decode_cmax": {
+          "concurrency": 24,
+          "agg_tok_s": 2645.52,
+          "tok_s_per_gpu": 661.38,
+          "peak_tok_s": 2652.89,
+          "per_user_tok_s": 110.23,
+          "ttft_p50_ms": 445.75,
+          "ttft_p95_ms": 487.9,
+          "itl_p50_ms": 13.025,
+          "itl_p95_ms": 14.635,
+          "mtp_kept_pct": 69.47
+        },
+        "safety": {
+          "min_free_vram_boot_mib": 1822,
+          "min_free_vram_post_mib": 1152,
+          "vm_swap_mib": 0.0,
+          "max_temp_c": 40,
+          "xid_count": 0,
+          "needles_passed": "9/9",
+          "think_closed": "5/5",
+          "vision_ok": true,
+          "boot_weight_crc_ok": true
+        }
+      },
+      "vanilla": {
+        "engine_git_sha": "2026-12-21-sealed",
+        "prefill_http_tok_s": {
+          "4K": 8831.73,
+          "8K": 11954.18,
+          "16K": 15428.28,
+          "32K": 18422.83,
+          "64K": 20343.93,
+          "128K": 21039.58
+        },
+        "prefill_engine_tok_s": {},
+        "decode_c1": {
+          "concurrency": 1,
+          "agg_tok_s": 126.9,
+          "tok_s_per_gpu": 31.73,
+          "per_user_tok_s": 126.9,
+          "ttft_p50_ms": 47.91,
+          "ttft_p95_ms": 47.91,
+          "itl_p50_ms": 7.79,
+          "itl_p95_ms": 15.13,
+          "avg_gpu_w": 498.21,
+          "avg_total_w": 631.63,
+          "tok_per_j_gpu": 0.2547,
+          "tok_per_j_sys": 0.2009
+        },
+        "decode_cmax": {
+          "concurrency": 16,
+          "agg_tok_s": 1548.58,
+          "tok_s_per_gpu": 387.14,
+          "per_user_tok_s": 96.79,
+          "ttft_p50_ms": 459.35,
+          "ttft_p95_ms": 695.94,
+          "itl_p50_ms": 8.9,
+          "itl_p95_ms": 17.66,
+          "avg_gpu_w": 933.22,
+          "avg_total_w": 1119.24,
+          "tok_per_j_gpu": 1.6594,
+          "tok_per_j_sys": 1.3836
+        },
+        "reference_source": "docs/results/2026-12-21/dual_rig_showcase_summary.json (A-V1)"
+      }
+    }
+  }
+}

@@ -1,5 +1,8 @@
 // src/core/shared_kv_pool.cpp - S10 Shared Paged KV Pool & Cross-Slot Prefix CoW (#9057).
 #include "strata/core/shared_kv_pool.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#endif
 
 #include "strata/core/device.hpp"
 #include "strata/core/layer.hpp"

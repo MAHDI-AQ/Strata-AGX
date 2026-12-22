@@ -9,6 +9,9 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
+#endif
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
 #include "strata/execution/runtime_policy.hpp"
