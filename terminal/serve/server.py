@@ -11699,8 +11699,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
+        closers = agx_ext.build_closers(httpd, svc, engine, vision, hub)  # AGX-HOOK:closers
         try:
             for close in filter(None, closers):
                 try:
@@ -11726,6 +11725,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                  "exit_code": exit_code})
     return exit_code
 
+
+from serve.agx import install_agx  # AGX-HOOK:install
+install_agx(globals())
 
 if __name__ == "__main__":
     sys.exit(main())

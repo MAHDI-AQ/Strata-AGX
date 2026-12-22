@@ -697,22 +697,41 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
 # Moved to the front of the first user message, the system turn (and the tools the template writes into it) is the same
 # for every session and the disk prefix cache restores it.  The model still sees the same lines, one turn later.
 ENV_TO_USER = False
-_ENV_BLOCK = re.compile(r"(?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?", re.S)
+_ENV_HEADER_SUFFIX = "environment you are running in:\n"
+
+
+def _find_env_block(sys_text: str) -> tuple[int, int] | None:
+    """Linear-time O(N) equivalent of (?:[^\\n]*environment you are running in:\\n)?<env>\\n.*?\\n</env>\\n?."""
+    env_idx = sys_text.find("<env>\n")
+    if env_idx < 0:
+        return None
+    end_tag_idx = sys_text.find("\n</env>", env_idx + 6)
+    if end_tag_idx < 0:
+        return None
+    start = env_idx
+    if sys_text.endswith(_ENV_HEADER_SUFFIX, 0, env_idx):
+        prev_nl = sys_text.rfind("\n", 0, env_idx - len(_ENV_HEADER_SUFFIX))
+        start = 0 if prev_nl < 0 else prev_nl + 1
+    end = end_tag_idx + len("\n</env>")
+    if end < len(sys_text) and sys_text[end] == "\n":
+        end += 1
+    return start, end
 
 
 def _env_to_user(messages: list[dict]) -> list[dict]:
     if not ENV_TO_USER or not messages or messages[0].get("role") != "system":
         return messages
     sys_text = messages[0].get("content")
-    if not isinstance(sys_text, str):
+    if not isinstance(sys_text, str) or "<env>\n" not in sys_text:
         return messages
-    m = _ENV_BLOCK.search(sys_text)
-    if m is None:
+    span = _find_env_block(sys_text)
+    if span is None:
         return messages
+    start, end = span
     for i in range(1, len(messages)):
         if messages[i].get("role") != "user":
             continue
-        block = m.group(0).rstrip("\n")
+        block = sys_text[start:end].rstrip("\n")
         c = messages[i].get("content")
         if isinstance(c, str):
             nc = block + "\n\n" + c
@@ -721,7 +740,7 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
         else:
             return messages
         out = list(messages)
-        out[0] = dict(messages[0], content=sys_text[:m.start()] + sys_text[m.end():])
+        out[0] = dict(messages[0], content=sys_text[:start] + sys_text[end:])
         out[i] = dict(messages[i], content=nc)
         return out
     return messages
@@ -841,8 +860,19 @@ def tool_arguments(raw, declared=None) -> dict:
     conversation (#510)."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}
+    def _maybe_sort_args(d: dict) -> dict:
+        if os.environ.get("STRATA_CANONICAL_TOOLS", "0").strip() != "1":
+            return d
+        def _rec(v):
+            if isinstance(v, dict):
+                return {k: _rec(v[k]) for k in sorted(v.keys(), key=str)}
+            if isinstance(v, list):
+                return [_rec(x) for x in v]
+            return v
+        return _rec(d)
+
     if isinstance(raw, dict):
-        return raw
+        return _maybe_sort_args(raw)
     if isinstance(raw, str):
         try:
             value = json.loads(raw)
@@ -850,9 +880,9 @@ def tool_arguments(raw, declared=None) -> dict:
             if declared is None or "arguments" not in declared:
                 cut = cut_arguments(raw)
                 if cut is not None:
-                    return cut
+                    return _maybe_sort_args(cut)
             return {"arguments": raw}
-        return value if isinstance(value, dict) else {"arguments": raw}
+        return _maybe_sort_args(value) if isinstance(value, dict) else {"arguments": raw}
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
@@ -950,6 +980,20 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        elif (
+            role == "assistant"
+            and os.environ.get("STRATA_CANONICAL_TOOLS", "0").strip() == "1"
+            and isinstance(out.get("content"), str)
+        ):
+            _sc = out["content"].lstrip()
+            if _sc.startswith("<think>") and "</think>" in _sc:
+                _ti = _sc.index("<think>") + len("<think>")
+                _tj = _sc.index("</think>")
+                _rest = _sc[_tj + len("</think>"):]
+                if _rest.startswith("\n") and not _rest.startswith("\n\n"):
+                    _rest = _rest[1:]
+                out["reasoning_content"] = _sc[_ti:_tj]
+                out["content"] = _rest
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):
@@ -1230,6 +1274,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         kwargs.update(effort_kwargs(effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
+    elif isinstance(thinking, dict) and thinking.get("type") == "adaptive":
+        pass
     elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:
         # Opt-in (the config's "anthropic_thinking": "on_request"; the default thinks as 0.1.31 did, since a
         # client that never asks would otherwise lose the thinking on every turn).  Anthropic's thinking is

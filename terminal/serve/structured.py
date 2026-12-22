@@ -14,7 +14,9 @@ from urllib.parse import unquote
 
 
 class StructuredOutputError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, finish_reason: str | None = None):
+        super().__init__(message)
+        self.finish_reason = finish_reason
 
 
 class _ObjectOnly:
@@ -51,17 +53,37 @@ def repair_latex_escapes(text: str) -> str:
     from LaTeX there, so a \beta next to a \alpha comes back with a backspace. Pairs of backslashes are skipped."""
     out = []
     i, n = 0, len(text)
+    in_str = False
     while i < n:
         ch = text[i]
+        if not in_str:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+            i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_str = False
+            i += 1
+            continue
         if ch != "\\":
             out.append(ch)
             i += 1
             continue
         nxt = text[i + 1] if i + 1 < n else ""
-        if nxt in ("\\", '"', "/", "b", "f", "n", "r", "t"):
+        after = text[i + 2] if i + 2 < n else ""
+        if nxt in ("\\", '"', "/", "n", "r", "t"):
             out.append(ch + nxt)
             i += 2
-        elif nxt == "u" and len(text) >= i + 6 and all(c in _HEX for c in text[i + 2:i + 6]):
+        elif nxt in ("b", "f"):
+            if after.isascii() and after.isalpha():
+                out.append("\\\\")
+                i += 1
+            else:
+                out.append(ch + nxt)
+                i += 2
+        elif nxt == "u" and n >= i + 6 and all(c in _HEX for c in text[i + 2:i + 6]):
             out.append(text[i:i + 6])
             i += 6
         else:
@@ -187,8 +209,10 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
             for value in node:
                 check_refs(value)
     check_refs(schema)
-    if modules is None:
+    if kind == "json_object":
         validator = _ObjectOnly()
+    elif modules is None:
+        raise StructuredOutputError("response_format json_schema requires the 'jsonschema' package")
     else:
         validators, SchemaError, Registry, NoSuchResource = modules
 
@@ -228,11 +252,89 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
     return messages, validator
 
 
+def _strip_thinking(text: str) -> str:
+    """Strip `<think>...</think>` blocks and prompt-opened `...</think>` prefixes without touching
+    `<think>` or `</think>` literals inside JSON string values. Returns `""` on an unclosed `<think>`."""
+    s = text or ""
+    if "<think>" not in s and "</think>" not in s:
+        return s
+
+    buf = []
+    i, n = 0, len(s)
+    depth = 0
+    in_str = False
+    esc = False
+    while i < n:
+        if not in_str and s.startswith("<think>", i):
+            close = s.find("</think>", i + 7)
+            if close == -1:
+                return ""
+            i = close + 8
+            continue
+        ch = s[i]
+        if depth > 0:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"' or ch == "\n":
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth = max(0, depth - 1)
+        elif ch == "{":
+            depth = 1
+        buf.append(ch)
+        i += 1
+    s = "".join(buf)
+
+    if "</think>" not in s:
+        return s
+
+    depth = 0
+    in_str = False
+    esc = False
+    last_close_end = -1
+    i, n = 0, len(s)
+    while i < n:
+        if not in_str and s.startswith("</think>", i):
+            last_close_end = i + 8
+            depth = 0
+            i += 8
+            continue
+        ch = s[i]
+        if depth > 0:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"' or ch == "\n":
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth = max(0, depth - 1)
+        elif ch == "{":
+            depth = 1
+        i += 1
+    return s[last_close_end:] if last_close_end != -1 else s
+
+
 def extract_json(text: str) -> str:
-    """The first JSON object in `text`: a ```-fenced block's inside when there is one, else the text
-    from its first `{`.  Empty when there is nothing to take.  The server's json_schema logprobs
-    alignment reads the model's own JSON form with it."""
-    s = (text or "").strip()
+    """The first JSON object in `text` (after stripping `<think>` reasoning): a ```-fenced block's inside
+    when there is one, else the text from its first `{`.  Empty when there is nothing to take or when an
+    unclosed `<think>` never completed.  The server's json_schema logprobs alignment reads the model's
+    own JSON form with it."""
+    s = _strip_thinking(text or "").strip()
     if not s:
         return ""
     if s.startswith("```"):
@@ -294,27 +396,31 @@ def validated_json(text, validator, finish):
         raise ValueError(f"invalid JSON constant: {value}")
 
     if finish != "stop":
-        raise StructuredOutputError(f"structured output was incomplete (finish_reason={finish}); increase the output budget")
+        raise StructuredOutputError(
+            f"structured output was incomplete (finish_reason={finish}); increase the output budget",
+            finish_reason=finish,
+        )
+    extracted = extract_json(text)
+    repair_on = bool(getattr(validator, "repair_escapes", False))
+    repaired_candidate = repair_latex_escapes(extracted) if repair_on else extracted
     try:
-        value = json.loads(extract_json(text), object_pairs_hook=pairs, parse_constant=constant)
-        canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        if repair_on and repaired_candidate != extracted:
+            value = json.loads(repaired_candidate, object_pairs_hook=pairs, parse_constant=constant)
+            canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            print("[strata] structured output: repaired backslashes that were not valid JSON escapes", flush=True)
+        else:
+            value = json.loads(extracted, object_pairs_hook=pairs, parse_constant=constant)
+            canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     except (ValueError, TypeError) as exc:
-        value = None
-        if getattr(validator, "repair_escapes", False):      # opt-in (#2893); only after the strict parse failed
-            try:
-                value = json.loads(repair_latex_escapes(extract_json(text)), object_pairs_hook=pairs,
-                                   parse_constant=constant)
-                canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-                print("[strata] structured output: repaired backslashes that were not valid JSON escapes", flush=True)
-            except (ValueError, TypeError):
-                value = None
-        if value is None:
-            raise StructuredOutputError(f"model did not return valid JSON: {exc}") from exc
+        raise StructuredOutputError(f"model did not return valid JSON: {exc}", finish_reason=finish) from exc
     try:
         error = next(validator.iter_errors(value), None)
     except Exception as exc:
-        raise StructuredOutputError(f"could not validate structured output: {exc}") from exc
+        raise StructuredOutputError(f"could not validate structured output: {exc}", finish_reason=finish) from exc
     if error is not None:
         path = "/" + "/".join(str(part) for part in error.absolute_path)
-        raise StructuredOutputError(f"model output failed the JSON Schema at {path}: {error.message}")
+        raise StructuredOutputError(
+            f"model output failed the JSON Schema at {path}: {error.message}",
+            finish_reason=finish,
+        )
     return canonical

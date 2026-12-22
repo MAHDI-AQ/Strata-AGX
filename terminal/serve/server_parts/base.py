@@ -218,6 +218,8 @@ def focused_recovery_prompt(tok, ids, generated):
     tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted.
     For Qwen4 prompts, only the Turn-0 header immediately after `<|im_start|>system\\n` (ending Turn-0 with `.` or
     followed by `.\\n\\n# Tools\\n\\n`) is lowered so quoted text in user or client system instructions never matches."""
+    if not isinstance(ids, list):
+        ids = list(ids)
     end = tok.encode(IM_END, parse_special=True)
     if len(end) != 1 or end[0] not in ids:
         return None
