@@ -10,7 +10,10 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from hypothesis import given, settings, strategies as st
+try:
+    from hypothesis import given, settings, strategies as st
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest("hypothesis is not installed") from exc
 
 TERMINAL_DIR = Path(__file__).resolve().parents[2]
 if str(TERMINAL_DIR) not in sys.path:

@@ -29,8 +29,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from hypothesis import HealthCheck, settings, strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
+try:
+    from hypothesis import HealthCheck, settings, strategies as st
+    from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest("hypothesis is not installed") from exc
 
 TERMINAL_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = TERMINAL_DIR.parent

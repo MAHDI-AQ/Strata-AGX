@@ -82,7 +82,7 @@ float model_cuda_fast_expf(float x) noexcept {
     constexpr float kLog2E = 1.4426950408889634f;
     const float t = model_cuda_ftz(x) * kLog2E;
     if (t < -126.0f) return 0.0f;  // .ftz flush to zero
-    const float y = std::exp2f(t);
+    const float y = std::exp2(t);
     if (y == 0.0f || !std::isfinite(y)) return y;
     // Preserve exact 1.0f at x == 0.0f (exp2f(0.0f) == 1.0f on NVIDIA SFU).
     if (x == 0.0f) return 1.0f;
