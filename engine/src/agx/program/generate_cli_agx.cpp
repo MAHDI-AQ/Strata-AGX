@@ -14,10 +14,12 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 
@@ -40,6 +42,14 @@ AgxReqMeta g_cur_req_meta{};
 std::mutex g_delta_mu;
 std::unordered_map<int, std::vector<int32_t>> g_slot_bases;
 std::unordered_map<std::string, std::vector<int32_t>> g_named_bases;
+
+// Zero-CSV handoff side-table: reader thread moves decoded int32_t token vectors here and appends
+// only a tiny `@<id>` handle to the IPC line; main loop pops the vector in O(1) without snprintf/from_chars.
+std::mutex g_bin_payload_mu;
+uint64_t g_next_bin_id = 1;
+std::deque<uint64_t> g_bin_payload_order;
+std::unordered_map<uint64_t, std::vector<int32_t>> g_bin_payloads;
+constexpr size_t kMaxPendingBinPayloads = 4096;
 
 // When BADMIT fails because batch_admit is disabled, drain the matching N BGBD frames silently
 // so the stdin stream never desynchronizes.
@@ -138,16 +148,30 @@ bool lookup_base_tokens_locked(int slot, const std::string& base_key, std::vecto
     return false;
 }
 
-void append_csv_tokens(std::string& line, const std::vector<int32_t>& ids) {
+void append_bin_handle(std::string& line, std::vector<int32_t>&& ids) {
     if (ids.empty()) return;
-    line.push_back(' ');
-    line.reserve(line.size() + ids.size() * 8);
-    char num[16];
-    for (size_t k = 0; k < ids.size(); ++k) {
-        if (k > 0) line.push_back(',');
-        const int len = std::snprintf(num, sizeof(num), "%d", ids[k]);
-        if (len > 0) line.append(num, static_cast<size_t>(len));
+    uint64_t handle = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_bin_payload_mu);
+        handle = g_next_bin_id++;
+        if (g_next_bin_id == 0) g_next_bin_id = 1;
+        while (g_bin_payloads.size() >= kMaxPendingBinPayloads && !g_bin_payload_order.empty()) {
+            g_bin_payloads.erase(g_bin_payload_order.front());
+            g_bin_payload_order.pop_front();
+        }
+        if (g_bin_payload_order.size() > 2 * g_bin_payloads.size() + 64) {
+            while (!g_bin_payload_order.empty() && g_bin_payloads.find(g_bin_payload_order.front()) == g_bin_payloads.end()) {
+                g_bin_payload_order.pop_front();
+            }
+        }
+        g_bin_payload_order.push_back(handle);
+        g_bin_payloads.emplace(handle, std::move(ids));
     }
+    line.push_back(' ');
+    line.push_back('@');
+    char num[32];
+    const int len = std::snprintf(num, sizeof(num), "%llu", static_cast<unsigned long long>(handle));
+    if (len > 0) line.append(num, static_cast<size_t>(len));
 }
 
 void emit_reply(const char* fmt, ...) {
@@ -475,7 +499,7 @@ bool generate_rewrite_binary_ipc_line(std::string& line, std::string& buf, size_
             std::lock_guard<std::mutex> lk(g_delta_mu);
             store_base_tokens_locked(slot, base_save_key, base_save_len, ids);
         }
-        append_csv_tokens(line, ids);
+        append_bin_handle(line, std::move(ids));
         return true;
     }
     if (is_genb) {
@@ -484,7 +508,7 @@ bool generate_rewrite_binary_ipc_line(std::string& line, std::string& buf, size_
             std::lock_guard<std::mutex> lk(g_delta_mu);
             store_base_tokens_locked(-1, base_save_key, base_save_len, ids);
         }
-        append_csv_tokens(line, ids);
+        append_bin_handle(line, std::move(ids));
         return true;
     }
     if (is_bgend || is_bgbd) {
@@ -526,13 +550,70 @@ bool generate_rewrite_binary_ipc_line(std::string& line, std::string& buf, size_
             store_base_tokens_locked(slot, base_save_key, base_save_len, full_ids);
         }
         line.replace(0, is_bgend ? 6 : 5, "BGEN ");
-        append_csv_tokens(line, full_ids);
+        append_bin_handle(line, std::move(full_ids));
         return true;
     }
 
-    // BGENI / GENI with bin=<N>: keep verb, append CSV tokens.
-    append_csv_tokens(line, ids);
+    // BGENI / GENI with bin=<N>: keep verb, cache delta base, attach zero-CSV handle.
+    {
+        const int img_slot = (line.rfind("BGENI ", 0) == 0) ? parse_slot_after_verb(line, 6) : -1;
+        std::lock_guard<std::mutex> lk(g_delta_mu);
+        store_base_tokens_locked(img_slot, base_save_key, base_save_len, ids);
+    }
+    append_bin_handle(line, std::move(ids));
     return true;
+}
+
+int generate_take_binary_ipc_tokens(const char* s, std::vector<int64_t>& out, std::string& err) {
+    if (s == nullptr) return 0;
+    const char* p = s;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '@') return 0;
+    ++p;
+    const char* num_start = p;
+    while (*p >= '0' && *p <= '9') ++p;
+    if (p == num_start) {
+        err = "invalid binary token handle";
+        return -1;
+    }
+    uint64_t handle = 0;
+    const auto parsed = std::from_chars(num_start, p, handle);
+    if (parsed.ec != std::errc{} || parsed.ptr != p || handle == 0) {
+        err = "invalid binary token handle";
+        return -1;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p != '\0') {
+        err = "unexpected trailing data after binary token handle";
+        return -1;
+    }
+    std::vector<int32_t> raw;
+    {
+        std::lock_guard<std::mutex> lk(g_bin_payload_mu);
+        auto it = g_bin_payloads.find(handle);
+        if (it == g_bin_payloads.end()) {
+            err = "missing binary token payload";
+            return -1;
+        }
+        raw = std::move(it->second);
+        g_bin_payloads.erase(it);
+        if (g_bin_payloads.empty()) g_bin_payload_order.clear();
+    }
+    if (raw.empty()) {
+        err = "token list was empty";
+        out.clear();
+        return -1;
+    }
+    out.resize(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] < 0) {
+            err = "invalid token id: expected an integer in [0, 2147483647]";
+            out.clear();
+            return -1;
+        }
+        out[i] = static_cast<int64_t>(raw[i]);
+    }
+    return 1;
 }
 
 bool generate_handle_nvme_ipc_line(const std::string& line,

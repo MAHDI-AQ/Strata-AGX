@@ -27184,13 +27184,19 @@ int main(int argc, char** argv) {
             }
             std::vector<int64_t> ids;
             std::string pe;
+#ifdef STRATA_AGX_EXT
+            const int agx_bin_rc = (endp != nullptr) ? strata::agx::lane_c::generate_take_binary_ipc_tokens(endp, ids, pe) : 0; // AGX-HOOK:gen-note-delta-ids
+            if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
+                (geni && emb_path.empty()) || agx_bin_rc < 0 || (agx_bin_rc == 0 && !parse_i64_list(endp, ids, pe))) {
+#else
             if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
                 (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
+#endif
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
-            STRATA_AGX_HOOK({ std::vector<int32_t> agx_i32(ids.begin(), ids.end()); strata::agx::lane_c::generate_note_prompt_tokens_for_delta(admit_slot, agx_i32, strata::agx::lane_c::generate_cur_req_meta()); }); // AGX-HOOK:gen-note-delta-ids
+            STRATA_AGX_HOOK(if (agx_bin_rc == 0) { std::vector<int32_t> agx_i32(ids.begin(), ids.end()); strata::agx::lane_c::generate_note_prompt_tokens_for_delta(admit_slot, agx_i32, strata::agx::lane_c::generate_cur_req_meta()); }); // AGX-HOOK:gen-note-delta-ids
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {

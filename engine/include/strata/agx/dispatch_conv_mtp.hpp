@@ -275,6 +275,9 @@ void generate_note_prompt_tokens_for_delta(int slot, const int32_t* ids, size_t 
 /// Binary Delta IPC framing predicate & CRC32 prefix check (generate_cli_agx.cpp — A-08).
 bool generate_is_binary_ipc_line(const std::string& line) noexcept;
 bool generate_rewrite_binary_ipc_line(std::string& line, std::string& buf, size_t& scanned, int fd);
+/// Zero-CSV handoff: pops an `@<id>` binary token payload queued by generate_rewrite_binary_ipc_line().
+/// Returns 1 on hit (`out` populated), 0 if `s` is not an `@<id>` handle (caller parses ASCII), -1 on error.
+int generate_take_binary_ipc_tokens(const char* s, std::vector<int64_t>& out, std::string& err);
 bool generate_handle_nvme_ipc_line(const std::string& line,
                                    size_t ram_slots = 0,
                                    size_t ram_bytes = 0,

@@ -18,7 +18,7 @@
     "top_p": 0.8,
     "min_p": 0.05
   },
-  "fit_max_tokens": false,
+  "fit_max_tokens": true,
   "reasoning_close_retry": true,
   "env_to_user": true,
   "arch": "qwen4exp",

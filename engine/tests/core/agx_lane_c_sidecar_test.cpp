@@ -27,6 +27,7 @@ bool shared_kv_prepare_write(SharedKvBinding&, int64_t, int64_t, void*, std::str
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -197,6 +198,64 @@ void test_binary_ipc_and_badmit_and_sam() {
               base.data(), base.size(), 4, crc ^ 1u, delta.data(), delta.size(), out, err),
           "binary delta IPC rejects CRC mismatch");
     check(strata::agx::lane_c::generate_is_binary_ipc_line("BGENB 0 128"), "BGENB framing");
+
+    // Zero-CSV 131K BGENB -> @<id> -> take round-trip (proves exact tokens & zero CSV expansion).
+    {
+        constexpr size_t kN = 131072;
+        std::vector<int32_t> src(kN);
+        for (size_t i = 0; i < kN; ++i) src[i] = static_cast<int32_t>((i * 2654435761u) & 0x3FFFFu);
+        std::string buf(reinterpret_cast<const char*>(src.data()), src.size() * sizeof(int32_t));
+        size_t scanned = 0;
+        std::string line = "BGENB 3 16 bin=131072";
+        check(strata::agx::lane_c::generate_rewrite_binary_ipc_line(line, buf, scanned, -1),
+              "131K BGENB rewrite handled");
+        check(line.rfind("BGEN 3 16 @", 0) == 0 && line.size() < 64,
+              "131K BGENB emits compact @<id> handle (zero CSV expansion)");
+        const size_t at = line.find('@');
+        check(at != std::string::npos, "131K BGENB handle marker present");
+        std::vector<int64_t> popped;
+        std::string perr;
+        check(strata::agx::lane_c::generate_take_binary_ipc_tokens(line.c_str() + at, popped, perr) == 1,
+              "131K BGENB handle pops cleanly");
+        check(popped.size() == kN, "131K BGENB popped count exact");
+        bool exact = true;
+        for (size_t i = 0; i < kN; ++i) {
+            if (popped[i] != static_cast<int64_t>(src[i])) { exact = false; break; }
+        }
+        check(exact, "131K BGENB popped token IDs bit-exact");
+        check(strata::agx::lane_c::generate_take_binary_ipc_tokens(line.c_str() + at, popped, perr) == -1,
+              "131K BGENB double-pop rejected");
+        check(strata::agx::lane_c::generate_take_binary_ipc_tokens("10,20,30", popped, perr) == 0,
+              "ASCII token list falls back to parse_i64_list");
+
+        // BGEND delta reconstruction also uses zero-CSV @<id> handle.
+        const size_t pfx_len = 131000;
+        const uint32_t pfx_crc = strata::agx::lane_c::generate_ipc_crc32_prefix(src.data(), pfx_len);
+        const std::vector<int32_t> tail = {42, 43, 44, 45};
+        std::string dbuf(reinterpret_cast<const char*>(tail.data()), tail.size() * sizeof(int32_t));
+        size_t dscan = 0;
+        char dhdr[128];
+        std::snprintf(dhdr, sizeof(dhdr), "BGEND 3 8 pfx=%zu pfx_hash=%08x bin=4", pfx_len, pfx_crc);
+        std::string dline = dhdr;
+        check(strata::agx::lane_c::generate_rewrite_binary_ipc_line(dline, dbuf, dscan, -1),
+              "131K BGEND rewrite handled");
+        check(dline.rfind("BGEN 3 8 ", 0) == 0 && dline.size() < 96,
+              "131K BGEND emits compact @<id> handle (zero CSV expansion)");
+        const size_t dat = dline.find('@');
+        check(dat != std::string::npos, "131K BGEND handle marker present");
+        std::vector<int64_t> dpop;
+        check(strata::agx::lane_c::generate_take_binary_ipc_tokens(dline.c_str() + dat, dpop, perr) == 1,
+              "131K BGEND handle pops cleanly");
+        check(dpop.size() == pfx_len + tail.size(), "131K BGEND reconstructed length exact");
+        bool dexact = true;
+        for (size_t i = 0; i < pfx_len; ++i) {
+            if (dpop[i] != static_cast<int64_t>(src[i])) { dexact = false; break; }
+        }
+        for (size_t i = 0; i < tail.size(); ++i) {
+            if (dpop[pfx_len + i] != static_cast<int64_t>(tail[i])) { dexact = false; break; }
+        }
+        check(dexact, "131K BGEND reconstructed token IDs bit-exact");
+    }
 
     // Critical single-GPU BADMIT draft_ready guard (c33e838f0).
     check(strata::agx::lane_c::generate_batch_mtp_extra_rows(false, false) == 0, "mtp off -> 0");

@@ -105,16 +105,16 @@ def _send_bin(self, head: str, ids):
             n_ids = len(arr)
         hdr = f"{head} bin={n_ids}\n".encode("utf-8")
         with self.wlock:
+            self.proc.stdin.flush()
+            self.proc.stdin.buffer.write(hdr)
+            self.proc.stdin.buffer.write(mv)
+            self.proc.stdin.buffer.flush()
             if self.log:
                 try:
                     self.log.write(f"[strata engine cmd] {head} bin={n_ids}\n")
                     self.log.flush()
                 except Exception:
                     pass
-            self.proc.stdin.flush()
-            self.proc.stdin.buffer.write(hdr)
-            self.proc.stdin.buffer.write(mv)
-            self.proc.stdin.buffer.flush()
     except (OSError, AttributeError):
         raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
@@ -638,9 +638,10 @@ def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
                             getattr(cancel, "_strata_nvme_key", None) or session_id,
                         )
                     self._set_slot_held(slot, [])           # the admission overwrites what the slot held
-                    sp_s = self._ensure_slot_prompt(slot)
-                    if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and _prefix_eq_zero_copy(prompt, sp_s[slot], len(sp_s[slot]))):
-                        sp_s[slot] = list(prompt)
+                    if getattr(self, "inkling_engine", False):
+                        sp_s = self._ensure_slot_prompt(slot)
+                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and _prefix_eq_zero_copy(prompt, sp_s[slot], len(sp_s[slot]))):
+                            sp_s[slot] = list(prompt)
                     adm_from = len(out)                     # (the admission's own token comes after these)
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
