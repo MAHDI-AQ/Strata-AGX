@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(256) pack_activations_q8_0_kernel(
         const bool d_ok = ((d_bits & 0x7fffu) != 0u) && ((d_bits & 0x7c00u) != 0x7c00u);
         const float d_q = __half2float(d_h);
         const float inv_d = d_ok ? (1.0f / d_q) : 0.0f;
-        int q = __float2int_rn(x * inv_d);
+        int q = isfinite(x) ? __float2int_rn(x * inv_d) : 0;
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
 
         uint8_t* __restrict__ blk_dst = dst + blk * kHandoffQ8BlockBytes;

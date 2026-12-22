@@ -7452,9 +7452,13 @@ __device__ __forceinline__ void q32_mma_e4m3_k32(float* c, uint32_t a0, uint32_t
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t q32_pack_s8x4(float f0, float f1, float f2, float f3) {
-    auto c8 = [](int v) -> uint32_t { return static_cast<uint32_t>(v < -127 ? -127 : (v > 127 ? 127 : v)) & 0xffu; };
-    const uint32_t b0 = c8(__float2int_rn(f0)), b1 = c8(__float2int_rn(f1));
-    const uint32_t b2 = c8(__float2int_rn(f2)), b3 = c8(__float2int_rn(f3));
+    auto c8 = [](float f) -> uint32_t {
+        if (!isfinite(f)) return 0u;
+        const int v = __float2int_rn(f);
+        return static_cast<uint32_t>(v < -127 ? -127 : (v > 127 ? 127 : v)) & 0xffu;
+    };
+    const uint32_t b0 = c8(f0), b1 = c8(f1);
+    const uint32_t b2 = c8(f2), b3 = c8(f3);
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
@@ -7523,10 +7527,12 @@ block_scores_tc_q32_fp8_paged_kernel(const float* __restrict__ pooled, const int
         amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, 2));
         amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, 1));
         amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, 2));
-        const float inv_a = (amax_a > 1e-35f) ? (448.0f / amax_a) : 0.0f;
-        const float inv_b = (amax_b > 1e-35f) ? (448.0f / amax_b) : 0.0f;
-        q_scale[m][0] = (amax_a > 1e-35f) ? (amax_a * (1.0f / 448.0f)) : 0.0f;
-        q_scale[m][1] = (amax_b > 1e-35f) ? (amax_b * (1.0f / 448.0f)) : 0.0f;
+        const bool ok_a = (amax_a > 1e-35f) && isfinite(amax_a);
+        const bool ok_b = (amax_b > 1e-35f) && isfinite(amax_b);
+        const float inv_a = ok_a ? (448.0f / amax_a) : 0.0f;
+        const float inv_b = ok_b ? (448.0f / amax_b) : 0.0f;
+        q_scale[m][0] = ok_a ? (amax_a * (1.0f / 448.0f)) : 0.0f;
+        q_scale[m][1] = ok_b ? (amax_b * (1.0f / 448.0f)) : 0.0f;
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const float4 va0 = ra ? qa4[8 * s + tig]     : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -7658,10 +7664,12 @@ block_scores_tc_q32_i8_paged_kernel(const float* __restrict__ pooled, const int3
         amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, 2));
         amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, 1));
         amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, 2));
-        const float inv_a = (amax_a > 1e-35f) ? (127.0f / amax_a) : 0.0f;
-        const float inv_b = (amax_b > 1e-35f) ? (127.0f / amax_b) : 0.0f;
-        q_scale[m][0] = (amax_a > 1e-35f) ? (amax_a * (1.0f / 127.0f)) : 0.0f;
-        q_scale[m][1] = (amax_b > 1e-35f) ? (amax_b * (1.0f / 127.0f)) : 0.0f;
+        const bool ok_a = (amax_a > 1e-35f) && isfinite(amax_a);
+        const bool ok_b = (amax_b > 1e-35f) && isfinite(amax_b);
+        const float inv_a = ok_a ? (127.0f / amax_a) : 0.0f;
+        const float inv_b = ok_b ? (127.0f / amax_b) : 0.0f;
+        q_scale[m][0] = ok_a ? (amax_a * (1.0f / 127.0f)) : 0.0f;
+        q_scale[m][1] = ok_b ? (amax_b * (1.0f / 127.0f)) : 0.0f;
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const float4 va0 = ra ? qa4[8 * s + tig]     : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -7702,8 +7710,9 @@ block_scores_tc_q32_i8_paged_kernel(const float* __restrict__ pooled, const int3
             }
             amax_k = fmaxf(amax_k, __shfl_xor_sync(0xffffffffu, amax_k, 1));
             amax_k = fmaxf(amax_k, __shfl_xor_sync(0xffffffffu, amax_k, 2));
-            const float inv_k = (amax_k > 1e-35f) ? (127.0f / amax_k) : 0.0f;
-            if (kq == 0) S.sKScale[kr] = (amax_k > 1e-35f) ? (amax_k * (1.0f / 127.0f)) : 0.0f;
+            const bool ok_k = (amax_k > 1e-35f) && isfinite(amax_k);
+            const float inv_k = ok_k ? (127.0f / amax_k) : 0.0f;
+            if (kq == 0) S.sKScale[kr] = ok_k ? (amax_k * (1.0f / 127.0f)) : 0.0f;
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
                 S.u.sK[kr][(8 * s + kq) ^ kswz]     = q32_pack_s8x4(kv0[s].x * inv_k, kv0[s].y * inv_k, kv0[s].z * inv_k, kv0[s].w * inv_k);
