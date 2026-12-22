@@ -60,6 +60,19 @@ class AgxServerExt:
     vision_lazy: Any = vision_lazy
     nvme_tier: Any = nvme_tier
     env_config: Any = env_config
+    def apply_config_env(self, cfg: dict | None) -> None:
+        """Inject cfg['env'] into os.environ (process env wins) and refresh AGX/server env globals."""
+        env_map = (cfg or {}).get("env") if isinstance(cfg, dict) else None
+        if isinstance(env_map, dict):
+            for k, v in env_map.items():
+                sk = str(k)
+                if sk not in os.environ:
+                    os.environ[sk] = str(v)
+        ns = self._server_ns or {}
+        refresh = ns.get("_refresh_env_settings")
+        if callable(refresh):
+            refresh()
+
     def build_closers(self, httpd, svc, engine, vision, hub, shutdown_deadline: float | None = None) -> list:
         """Anti-Xid shutdown order: stop reaper/lineage and GPU vision BEFORE engine.close(), clean dir AFTER."""
         deadline = (time.monotonic() + 105.0) if shutdown_deadline is None else shutdown_deadline
@@ -460,6 +473,24 @@ def install_agx(ns: dict[str, Any]) -> AgxServerExt:
             env_config.configure_agx_child_env(env, cfg)
             return env
         ns["child_env"] = _agx_child_env
+
+    # Keep server._refresh_env_settings() syncing both `ns` (rebound callables) and `badmit` module globals.
+    _base_refresh_env = ns.get("_refresh_env_settings")
+    if callable(_base_refresh_env):
+        _badmit_scalar_keys = tuple(
+            k for k, v in badmit.GLOBALS_EXPORT.items()
+            if not callable(v) and not isinstance(v, (type, types.ModuleType))
+        )
+
+        @functools.wraps(_base_refresh_env)
+        def _refresh_env_synced():
+            res = _base_refresh_env()
+            for _k in _badmit_scalar_keys:
+                if _k in ns:
+                    setattr(badmit, _k, ns[_k])
+            return res
+
+        ns["_refresh_env_settings"] = _refresh_env_synced
 
     agx_ext._server_ns = ns
     ns["_AGX_INSTALLED"] = True
