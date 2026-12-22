@@ -26843,7 +26843,24 @@ int main(int argc, char** argv) {
                     strata::kernels::SamplerParams sp{};
                 };
                 std::vector<BaFastTk> ba_tk(bn);
-                bool ba_can_batch = !linear_on && !batch_df2 && !bslot_ss.empty() && bslot_ss[0].size() == bs.size();
+                bool ba_can_batch = !linear_on && !batch_df2 && !batch_direct_slot &&
+                                    !bslot_ss.empty() && bslot_ss.size() == 1 + stages.size();
+                if (ba_can_batch) {
+                    for (const auto& sv : bslot_ss) {
+                        if (sv.size() != bs.size()) { ba_can_batch = false; break; }
+                    }
+                }
+                if (ba_can_batch && !pf_parts.empty()) {
+                    for (const PfPart& p : pf_parts) {
+                        if (p.first < 0) continue;
+                        if (p.sp == nullptr || p.cache == nullptr || srcp == nullptr ||
+                            p.first_now < 0 || !p.lent.empty() ||
+                            (kvg.slot_borrow && p.cache == &xcache && p.first_now < kvg.top)) {
+                            ba_can_batch = false;
+                            break;
+                        }
+                    }
+                }
                 auto ba_fallback_to_bgen = [&]() {
                     std::lock_guard<std::mutex> lk(in_mu);
                     for (size_t i = bn; i-- > 0;) {
@@ -26929,13 +26946,13 @@ int main(int argc, char** argv) {
                     }
                     if (pfx == 0) {
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                             strata::core::session_zero(*bslot_ss[k][(size_t) sb], g, nullptr, nullptr);
                         }
                     }
                 }
                 for (size_t k = 0; ba_setup_ok && k < bslot_ss.size(); ++k) {
-                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                     if (cudaDeviceSynchronize() != cudaSuccess) { ba_setup_ok = false; ba_setup_err = "stage sync failed"; }
                 }
                 for (size_t i = 0; ba_setup_ok && i < bn; ++i) {
@@ -26968,9 +26985,123 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
+                // Borrow each stage's prefill workspace slots from its expert cache so Prefill::run_multi
+                // never overwrites live resident expert weights, then refill immediately after run_multi.
+                static const bool ba_refill_parts = [] {
+                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_REFILL_PARTS");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                auto ba_refill = [&](std::string& re) -> bool {
+                    bool any_rf = false;
+                    for (PfPart& p : pf_parts) {
+                        if (p.lent.empty()) {
+                            if (p.lent_chunk > 0 && p.cache != nullptr && p.first_now >= 0) {
+                                const strata::core::OnDevice on(p.dev);
+                                if (!p.cache->scrub_loan_boundary(p.first_now, re) || !p.cache->sync_queued(re)) return false;
+                                p.lent_chunk = 0;
+                            }
+                            continue;
+                        }
+                        any_rf = true;
+                        const strata::core::OnDevice on(p.dev);
+                        if (p.sp != nullptr && !p.sp->idle(re)) return false;
+                        if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, re)) return false;
+                        const uint8_t* const base_ptr = (p.cache != nullptr && p.first_now >= 0) ? p.cache->device_slot(p.first_now) : nullptr;
+#if defined(STRATA_HAVE_Q4S)
+                        const auto& rlay = strata::kernels::cpu::expert_layout();
+#endif
+                        for (const auto& [i, slot] : p.lent) {
+                            if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot >= p.first_now) {
+                                const uint8_t* sp_ptr = p.cache->device_slot(slot);
+                                const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
+                                const uint64_t rel_hi = rel_lo + (uint64_t) p.cache->slot_capacity(slot);
+                                if (!p.sp->borrow_slot_touched(rel_lo, rel_hi)) {
+                                    host_res[(size_t) i] = slot;
+                                    continue;
+                                }
+                            }
+                            strata::core::BlobPart parts[3];
+#if defined(STRATA_HAVE_Q4S)
+                            const bool want_parts = rlay.sk || (ba_refill_parts && !refill_blocking());
+#else
+                            const bool want_parts = ba_refill_parts && !refill_blocking();
+#endif
+                            const int np = want_parts ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
+                            if (np > 0) {
+                                if (!p.cache->fill_slot_queued_parts(slot, parts, np, re)) return false;
+                                host_res[(size_t) i] = slot;
+                                continue;
+                            }
+                            const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+#if defined(STRATA_HAVE_Q4S)
+                            const int64_t nb = (int64_t) rlay.blob_bytes(i / g.n_expert, i % g.n_expert);
+#else
+                            const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+#endif
+                            if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, re, nb)
+                                                                    : p.cache->fill_slot_queued(slot, b, re, nb)))
+                                return false;
+                            if (!refill_blocking()) srcp->note_async_read(b, nullptr);
+                            host_res[(size_t) i] = slot;
+                        }
+                    }
+                    for (PfPart& p : pf_parts) {
+                        if (p.lent.empty()) continue;
+                        const strata::core::OnDevice on(p.dev);
+                        if (!p.cache->sync_queued(re)) return false;
+#if defined(_WIN32)
+                        for (const auto& [i, slot] : p.lent)
+                            srcp->release(i / g.n_expert, i % g.n_expert);
+#endif
+                        if (p.sp != nullptr) p.sp->reset_borrow_tracking();
+                        p.lent.clear();
+                        p.lent_chunk = 0;
+                    }
+                    if (any_rf && res_upload() != cudaSuccess) {
+                        re = "BADMIT: failed to upload restored expert residency table";
+                        return false;
+                    }
+                    return true;
+                };
                 const auto ba_b0 = Clock::now();
                 std::string ba_pe;
-                const bool ba_run_ok = ba_segs.empty() ? true : sp.run_multi(ba_segs, ba_pe);
+                bool ba_run_ok = true;
+                bool ba_lent = false;
+                if (!ba_segs.empty()) {
+                    if (!pf_parts.empty()) {
+                        if (!pending.empty()) adapt_quiesce();
+                        bool any_lent = false;
+                        for (PfPart& p : pf_parts) {
+                            if (p.first < 0) continue;
+                            if (p.sp != nullptr) p.sp->reset_borrow_tracking();
+                            for (int64_t l = p.lb; l < p.le; ++l) {
+                                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                                    const size_t idx = (size_t) (l * g.n_expert + ex);
+                                    if (host_res[idx] >= p.first_now) {
+                                        p.lent.emplace_back((int32_t) idx, host_res[idx]);
+                                        host_res[idx] = strata::core::kNotResident;
+                                        any_lent = true;
+                                    }
+                                }
+                            }
+                            p.lent_chunk = p.sp->chunk();
+                            ba_lent = true;
+                        }
+                        if (any_lent && res_upload() != cudaSuccess) {
+                            ba_pe = "BADMIT: failed to upload lent expert residency table";
+                            ba_run_ok = false;
+                        }
+                    }
+                    if (ba_run_ok) ba_run_ok = sp.run_multi(ba_segs, ba_pe);
+                    if (ba_lent) {
+                        std::string ba_rf_err;
+                        if (!ba_refill(ba_rf_err)) {
+                            std::printf("ERR BADMIT %s\n", ba_rf_err.c_str());
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                    }
+                }
                 ba_batch_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_b0).count();
                 if (!ba_run_ok) {
                     if (ba_pe.rfind("prefill: multi-prompt read declined", 0) == 0) {
@@ -26993,6 +27124,14 @@ int main(int argc, char** argv) {
                     const int64_t n_i = (int64_t) ba_tk[i].all.size();
                     const int64_t pfx = ba_tk[i].m.pfx;
                     const auto& rsp = ba_tk[i].sp;
+                    ver.set_slot_sampling(sb, rsp);
+                    std::string berr;
+                    const bool bias_ok = ver.set_slot_logit_bias(sb, {}, berr);
+                    if (!bias_ok) {
+                        std::printf("ERR BADMIT_SLOT %d %s\nBADM %d 0\n", sb, berr.c_str(), sb);
+                        std::fflush(stdout);
+                        return 1;
+                    }
                     BSlot& sl = bs[(size_t) sb];
                     if (ckpt_pool.on()) for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                     sl = BSlot{};
@@ -27003,11 +27142,11 @@ int main(int argc, char** argv) {
                     sl.p = n_i - 1;
                     sl.max_new = ba_tk[i].m.max_new;
                     sl.active = true;
-                    sl.cached = true;
+                    sl.cached = false;
                     sl.cached_tick = ++slot_cache_clock;
                     sl.req_gen = next_batch_gen++;
                     sl.draft_ready = false;
-                    sl.n_drafts = 1;
+                    sl.n_drafts = 0;
                     sl.cvec = true;
                     sl.pad_ready = false;
                     sl.pad_bias_free = true;
@@ -27016,9 +27155,6 @@ int main(int argc, char** argv) {
                                           (rsp.penalty_repeat != 1.0f || rsp.penalty_freq != 0.0f || rsp.penalty_present != 0.0f);
                     sl.pen_n = slot_pen ? std::min(rsp.penalty_last_n, kPenaltyWindowCap) : 0;
                     sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n_i - 1), ba_pen_prompt);
-                    ver.set_slot_sampling(sb, rsp);
-                    std::string berr;
-                    (void) ver.set_slot_logit_bias(sb, {}, berr);
                     std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %lld 0 chunk=0 experts_streamed=0\n",
                                 (long long) n_i, ba_ms, (long long) pfx, (long long) (n_i - pfx));
                     std::printf("BADM %d 1\n", sb);
