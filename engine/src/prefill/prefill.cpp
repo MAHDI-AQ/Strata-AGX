@@ -5244,13 +5244,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return false;
     }
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
-    const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
-    if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
-    const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
-    // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
-    // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
-    const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
-                                                  : pipe_chunked_;
+    const int64_t base_C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
+    const int64_t C = strata::agx::prefill::resolve_pp4_micro_chunk(n, base_C, hand_in_ == nullptr, next_ != nullptr, m.fused_bufs, stream_all_min(), tail_room()); // AGX-HOOK:lane-a-pp4-mc
+    if (planned_C > 0 && C < std::min(n, m.T)) { log_plan(n, C, stage_count()); }
+    const bool micro_chunked = (C < base_C);
+    const bool single_chunk = hand_in_ == nullptr ? ((forced > 0 && !micro_chunked) ? forced_single : n <= C) : single_chunk_;
+    // Pipe-chunked reads take no CPU share (overlapping stages would race pool ownership / bits).
+    const bool pipe_chunked = hand_in_ == nullptr ? (micro_chunked || (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))) : pipe_chunked_;
 #ifdef STRATA_WITH_LOOP
     const bool helped = single_chunk && cyc_vis_ == nullptr && bind_stage_helper(n);
 #else

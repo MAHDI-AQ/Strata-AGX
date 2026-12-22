@@ -211,6 +211,11 @@ void try_gdn_bf16out_qkvz(const void* gemm_key, void* stream, uint16_t* scratch,
                           const void* hbuf, const void* state, const void* y_buf,
                           bool& qkv_is_bf16, bool& z_is_bf16);
 
+/// Resolves effective PP4 micro-chunk size (`STRATA_QWEN4_PF_MICRO_CHUNK`) for a stage-0 run.
+/// Returns `chunk_size` unchanged when disabled or incompatible with `fused_bufs`.
+int64_t resolve_pp4_micro_chunk(int64_t n, int64_t chunk_size, bool is_first, bool has_next,
+                                bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok) noexcept;
+
 /// Async PP4 stage receive (`STRATA_QWEN4_PF_ASYNC_PP4=1`): uploads handed-in residual rows
 /// on a dedicated non-blocking H2D side stream and joins via event wait on `compute_stream`.
 /// Returns true if handled (sets `err` and returns true with `ok_out=false` on CUDA error).
@@ -246,6 +251,9 @@ inline void gemm_rebind(const void*, uint16_t*, int64_t, void*, size_t) noexcept
 inline bool gemm_check_and_sync_act_epoch(const void*, const void*) noexcept { return false; }
 inline bool gdn_conv_recurrence_fused_bf16_ready(const void*, const void*, const void*, const void*, const void*, int64_t) noexcept { return false; }
 inline void prefill_destroy(const void*) noexcept {}
+inline int64_t resolve_pp4_micro_chunk(int64_t, int64_t chunk_size, bool, bool, bool, int64_t, int64_t) noexcept {
+    return chunk_size;
+}
 
 #endif  // STRATA_AGX_EXT
 
