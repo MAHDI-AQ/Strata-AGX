@@ -185,15 +185,16 @@ def _wrap_engine_init(orig_cls: type, ns: dict[str, Any]) -> None:
     orig_init = orig_cls.__init__
 
     def __init__(self, *args, **kwargs):
-        orig_init(self, *args, **kwargs)
-        # Initialize AGX engine fields cleanly while preserving all v0.2.37 attributes.
-        self.merkle_h0_hex = getattr(self, "merkle_h0_hex", "")
-        self.merkle_h0_bytes = getattr(self, "merkle_h0_bytes", None)
+        # Create NVMe IPC queue/lock BEFORE orig_init starts self._pump so _pump never caches nvme_lines=None.
         if not hasattr(self, "nvme_lines"):
             import queue as _q
             self.nvme_lines = _q.Queue()
         if not hasattr(self, "_nvme_cmd_lock"):
             self._nvme_cmd_lock = threading.Lock()
+        orig_init(self, *args, **kwargs)
+        # Initialize AGX engine fields cleanly while preserving all v0.2.37 attributes.
+        self.merkle_h0_hex = getattr(self, "merkle_h0_hex", "")
+        self.merkle_h0_bytes = getattr(self, "merkle_h0_bytes", None)
         self._nvme_status_last = getattr(self, "_nvme_status_last", 0.0)
         batch_n = int(getattr(self, "batch", 0) or 0)
         if not hasattr(self, "slot_held_crc"):
