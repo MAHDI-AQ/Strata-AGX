@@ -781,22 +781,24 @@ __device__ __forceinline__ uint4 q4_iq_e4m3_half(const uint32_t (&w)[NW], const 
     if constexpr (WT == T_IQ1_M) {
         // IQ1_M: shifted ternary grid * (2*sc+1) * 0.125 in +/-[0.125..16.875] (e4m3 normal range).
         // Super-scale d (~1e-4) is multiplied on the FP32 MMA accumulator per stage (never folded into e4m3!).
-        const uint32_t qs_a = (w[0] >> (8 * L0)) & 0xFFu;
-        const uint32_t qh_a = (w[1] >> (4 * L0)) & 0x0Fu;
-        const uint32_t ga = iq1s_grid_gpu[qs_a | ((qh_a & 7u) << 8)];
-        const uint32_t off_a = (qh_a & 8u) ? 0x09090909u : 0x07070707u;
-        const uint32_t q0 = ((((ga & 0x0F0F0F0Fu) << 3) | 0x80808080u) - off_a) ^ 0x80808080u;
-        const uint32_t q1 = (((((ga >> 4) & 0x0F0F0F0Fu) << 3) | 0x80808080u) - off_a) ^ 0x80808080u;
-        const uint32_t qs_b = (w[0] >> (8 * L1)) & 0xFFu;
-        const uint32_t qh_b = (w[1] >> (4 * L1)) & 0x0Fu;
-        const uint32_t gb = iq1s_grid_gpu[qs_b | ((qh_b & 7u) << 8)];
-        const uint32_t off_b = (qh_b & 8u) ? 0x09090909u : 0x07070707u;
-        const uint32_t q2 = ((((gb & 0x0F0F0F0Fu) << 3) | 0x80808080u) - off_b) ^ 0x80808080u;
-        const uint32_t q3 = (((((gb >> 4) & 0x0F0F0F0Fu) << 3) | 0x80808080u) - off_b) ^ 0x80808080u;
-        const uint32_t sc3 = (w[2] >> (16 + 3 * HALF)) & 7u;
-        const float sc_u = (float) (2u * sc3 + 1u) * 0.125f;
-        return make_uint4(q4_s8x4_scale_e4m3x4(q0, sc_u), q4_s8x4_scale_e4m3x4(q1, sc_u),
-                          q4_s8x4_scale_e4m3x4(q2, sc_u), q4_s8x4_scale_e4m3x4(q3, sc_u));
+        // Convert each 8-weight sub-group immediately so q0..q3 never overlap in registers (keeps sm_89 STACK:0).
+        const float sc_u = (float) (2u * ((w[2] >> (16 + 3 * HALF)) & 7u) + 1u) * 0.125f;
+        uint32_t r0, r1, r2, r3;
+        {
+            const uint32_t qh_a = (w[1] >> (4 * L0)) & 0x0Fu;
+            const uint32_t ga = iq1s_grid_gpu[((w[0] >> (8 * L0)) & 0xFFu) | ((qh_a & 7u) << 8)];
+            const uint32_t off_a = (qh_a & 8u) ? 0x09090909u : 0x07070707u;
+            r0 = q4_s8x4_scale_e4m3x4(((((ga & 0x0F0F0F0Fu) << 3) | 0x80808080u) - off_a) ^ 0x80808080u, sc_u);
+            r1 = q4_s8x4_scale_e4m3x4((((((ga >> 4) & 0x0F0F0F0Fu) << 3) | 0x80808080u) - off_a) ^ 0x80808080u, sc_u);
+        }
+        {
+            const uint32_t qh_b = (w[1] >> (4 * L1)) & 0x0Fu;
+            const uint32_t gb = iq1s_grid_gpu[((w[0] >> (8 * L1)) & 0xFFu) | ((qh_b & 7u) << 8)];
+            const uint32_t off_b = (qh_b & 8u) ? 0x09090909u : 0x07070707u;
+            r2 = q4_s8x4_scale_e4m3x4(((((gb & 0x0F0F0F0Fu) << 3) | 0x80808080u) - off_b) ^ 0x80808080u, sc_u);
+            r3 = q4_s8x4_scale_e4m3x4((((((gb >> 4) & 0x0F0F0F0Fu) << 3) | 0x80808080u) - off_b) ^ 0x80808080u, sc_u);
+        }
+        return make_uint4(r0, r1, r2, r3);
     }
     uint32_t u0, u1, u2, u3;
     uint32_t s_a, s_b;
@@ -959,7 +961,7 @@ native_f16a_i8tc_async_body(const WideBatch b, const NativeGeom geo, const Table
     constexpr bool IS_BLK64 = (WT == T_Q2_0);
     constexpr int BS = q4_f16a_block_bytes(WT);
     constexpr int RAW = IS_KSCALAR ? 1 : (WT == T_IQ1_M ? raw_words(WT) : (raw_words(WT) > 5 ? raw_words(WT) : 5));
-    constexpr int NP_K = IS_KSCALAR ? 1 : (WT == T_IQ1_M ? 7 : NP);
+    constexpr int NP_K = (IS_KSCALAR || WT == T_IQ1_M) ? 1 : NP;
     static_assert(kBatchRoom <= 512, "pair_ps scan assumes kBatchRoom <= 512");
     static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES + (size_t) 2 * ACT_STAGE,
                   "down epilogue scratch exceeds wt+stages SMEM");
@@ -1187,55 +1189,118 @@ native_f16a_i8tc_async_body(const WideBatch b, const NativeGeom geo, const Table
                 if (!on0) return;
                 const uint8_t* W = Wbuf + (h == 0 ? a_off0 : (a_off0 ^ 32));
                 if constexpr (WT == T_IQ1_M) {
-                    const float* Wd = iq1m_d + (s & 1) * WR;
-                    const int row_base = 64 * (warp % WW) + (lane >> 2);
+                    const float* Wd = iq1m_d + (s & 1) * WR + (64 * (warp % WW) + (lane >> 2));
                     uint32_t bq[4];
                     ldsm4(bq, Abuf0 + (h == 0 ? b_off0 : (b_off0 ^ 32)));
                     uint32_t a[4];
-#pragma unroll
+#pragma unroll 1
                     for (int i = 0; i < 4; ++i) {
                         ldsm4(a, W + 16 * i * WLD_E8);
-                        const float da = Wd[row_base + 16 * i];
-                        const float db = Wd[row_base + 16 * i + 8];
-                        {
-                            float tacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                            mma32_e4m3(tacc, a, bq[0], bq[1]);
-                            acc[i][0][0] = fmaf(da, tacc[0], acc[i][0][0]);
-                            acc[i][0][1] = fmaf(da, tacc[1], acc[i][0][1]);
-                            acc[i][0][2] = fmaf(db, tacc[2], acc[i][0][2]);
-                            acc[i][0][3] = fmaf(db, tacc[3], acc[i][0][3]);
+                        float tacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        mma32_e4m3(tacc, a, bq[0], bq[1]);
+                        const float da = Wd[16 * i];
+                        const float db = Wd[16 * i + 8];
+                        if (i == 0) {
+                            acc[0][0][0] = fmaf(da, tacc[0], acc[0][0][0]);
+                            acc[0][0][1] = fmaf(da, tacc[1], acc[0][0][1]);
+                            acc[0][0][2] = fmaf(db, tacc[2], acc[0][0][2]);
+                            acc[0][0][3] = fmaf(db, tacc[3], acc[0][0][3]);
+                        } else if (i == 1) {
+                            acc[1][0][0] = fmaf(da, tacc[0], acc[1][0][0]);
+                            acc[1][0][1] = fmaf(da, tacc[1], acc[1][0][1]);
+                            acc[1][0][2] = fmaf(db, tacc[2], acc[1][0][2]);
+                            acc[1][0][3] = fmaf(db, tacc[3], acc[1][0][3]);
+                        } else if (i == 2) {
+                            acc[2][0][0] = fmaf(da, tacc[0], acc[2][0][0]);
+                            acc[2][0][1] = fmaf(da, tacc[1], acc[2][0][1]);
+                            acc[2][0][2] = fmaf(db, tacc[2], acc[2][0][2]);
+                            acc[2][0][3] = fmaf(db, tacc[3], acc[2][0][3]);
+                        } else {
+                            acc[3][0][0] = fmaf(da, tacc[0], acc[3][0][0]);
+                            acc[3][0][1] = fmaf(da, tacc[1], acc[3][0][1]);
+                            acc[3][0][2] = fmaf(db, tacc[2], acc[3][0][2]);
+                            acc[3][0][3] = fmaf(db, tacc[3], acc[3][0][3]);
                         }
                         if (on1) {
-                            float tacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            tacc[0] = tacc[1] = tacc[2] = tacc[3] = 0.0f;
                             mma32_e4m3(tacc, a, bq[2], bq[3]);
-                            acc[i][1][0] = fmaf(da, tacc[0], acc[i][1][0]);
-                            acc[i][1][1] = fmaf(da, tacc[1], acc[i][1][1]);
-                            acc[i][1][2] = fmaf(db, tacc[2], acc[i][1][2]);
-                            acc[i][1][3] = fmaf(db, tacc[3], acc[i][1][3]);
+                            if (i == 0) {
+                                acc[0][1][0] = fmaf(da, tacc[0], acc[0][1][0]);
+                                acc[0][1][1] = fmaf(da, tacc[1], acc[0][1][1]);
+                                acc[0][1][2] = fmaf(db, tacc[2], acc[0][1][2]);
+                                acc[0][1][3] = fmaf(db, tacc[3], acc[0][1][3]);
+                            } else if (i == 1) {
+                                acc[1][1][0] = fmaf(da, tacc[0], acc[1][1][0]);
+                                acc[1][1][1] = fmaf(da, tacc[1], acc[1][1][1]);
+                                acc[1][1][2] = fmaf(db, tacc[2], acc[1][1][2]);
+                                acc[1][1][3] = fmaf(db, tacc[3], acc[1][1][3]);
+                            } else if (i == 2) {
+                                acc[2][1][0] = fmaf(da, tacc[0], acc[2][1][0]);
+                                acc[2][1][1] = fmaf(da, tacc[1], acc[2][1][1]);
+                                acc[2][1][2] = fmaf(db, tacc[2], acc[2][1][2]);
+                                acc[2][1][3] = fmaf(db, tacc[3], acc[2][1][3]);
+                            } else {
+                                acc[3][1][0] = fmaf(da, tacc[0], acc[3][1][0]);
+                                acc[3][1][1] = fmaf(da, tacc[1], acc[3][1][1]);
+                                acc[3][1][2] = fmaf(db, tacc[2], acc[3][1][2]);
+                                acc[3][1][3] = fmaf(db, tacc[3], acc[3][1][3]);
+                            }
                         }
                     }
                     if (on2) {
                         ldsm4(bq, Abuf1 + (h == 0 ? b_off0 : (b_off0 ^ 32)));
-#pragma unroll
+#pragma unroll 1
                         for (int i = 0; i < 4; ++i) {
                             ldsm4(a, W + 16 * i * WLD_E8);
-                            const float da = Wd[row_base + 16 * i];
-                            const float db = Wd[row_base + 16 * i + 8];
-                            {
-                                float tacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                                mma32_e4m3(tacc, a, bq[0], bq[1]);
-                                acc[i][2][0] = fmaf(da, tacc[0], acc[i][2][0]);
-                                acc[i][2][1] = fmaf(da, tacc[1], acc[i][2][1]);
-                                acc[i][2][2] = fmaf(db, tacc[2], acc[i][2][2]);
-                                acc[i][2][3] = fmaf(db, tacc[3], acc[i][2][3]);
+                            float tacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            mma32_e4m3(tacc, a, bq[0], bq[1]);
+                            const float da = Wd[16 * i];
+                            const float db = Wd[16 * i + 8];
+                            if (i == 0) {
+                                acc[0][2][0] = fmaf(da, tacc[0], acc[0][2][0]);
+                                acc[0][2][1] = fmaf(da, tacc[1], acc[0][2][1]);
+                                acc[0][2][2] = fmaf(db, tacc[2], acc[0][2][2]);
+                                acc[0][2][3] = fmaf(db, tacc[3], acc[0][2][3]);
+                            } else if (i == 1) {
+                                acc[1][2][0] = fmaf(da, tacc[0], acc[1][2][0]);
+                                acc[1][2][1] = fmaf(da, tacc[1], acc[1][2][1]);
+                                acc[1][2][2] = fmaf(db, tacc[2], acc[1][2][2]);
+                                acc[1][2][3] = fmaf(db, tacc[3], acc[1][2][3]);
+                            } else if (i == 2) {
+                                acc[2][2][0] = fmaf(da, tacc[0], acc[2][2][0]);
+                                acc[2][2][1] = fmaf(da, tacc[1], acc[2][2][1]);
+                                acc[2][2][2] = fmaf(db, tacc[2], acc[2][2][2]);
+                                acc[2][2][3] = fmaf(db, tacc[3], acc[2][2][3]);
+                            } else {
+                                acc[3][2][0] = fmaf(da, tacc[0], acc[3][2][0]);
+                                acc[3][2][1] = fmaf(da, tacc[1], acc[3][2][1]);
+                                acc[3][2][2] = fmaf(db, tacc[2], acc[3][2][2]);
+                                acc[3][2][3] = fmaf(db, tacc[3], acc[3][2][3]);
                             }
                             if (on3) {
-                                float tacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                tacc[0] = tacc[1] = tacc[2] = tacc[3] = 0.0f;
                                 mma32_e4m3(tacc, a, bq[2], bq[3]);
-                                acc[i][3][0] = fmaf(da, tacc[0], acc[i][3][0]);
-                                acc[i][3][1] = fmaf(da, tacc[1], acc[i][3][1]);
-                                acc[i][3][2] = fmaf(db, tacc[2], acc[i][3][2]);
-                                acc[i][3][3] = fmaf(db, tacc[3], acc[i][3][3]);
+                                if (i == 0) {
+                                    acc[0][3][0] = fmaf(da, tacc[0], acc[0][3][0]);
+                                    acc[0][3][1] = fmaf(da, tacc[1], acc[0][3][1]);
+                                    acc[0][3][2] = fmaf(db, tacc[2], acc[0][3][2]);
+                                    acc[0][3][3] = fmaf(db, tacc[3], acc[0][3][3]);
+                                } else if (i == 1) {
+                                    acc[1][3][0] = fmaf(da, tacc[0], acc[1][3][0]);
+                                    acc[1][3][1] = fmaf(da, tacc[1], acc[1][3][1]);
+                                    acc[1][3][2] = fmaf(db, tacc[2], acc[1][3][2]);
+                                    acc[1][3][3] = fmaf(db, tacc[3], acc[1][3][3]);
+                                } else if (i == 2) {
+                                    acc[2][3][0] = fmaf(da, tacc[0], acc[2][3][0]);
+                                    acc[2][3][1] = fmaf(da, tacc[1], acc[2][3][1]);
+                                    acc[2][3][2] = fmaf(db, tacc[2], acc[2][3][2]);
+                                    acc[2][3][3] = fmaf(db, tacc[3], acc[2][3][3]);
+                                } else {
+                                    acc[3][3][0] = fmaf(da, tacc[0], acc[3][3][0]);
+                                    acc[3][3][1] = fmaf(da, tacc[1], acc[3][3][1]);
+                                    acc[3][3][2] = fmaf(db, tacc[2], acc[3][3][2]);
+                                    acc[3][3][3] = fmaf(db, tacc[3], acc[3][3][3]);
+                                }
                             }
                         }
                     }

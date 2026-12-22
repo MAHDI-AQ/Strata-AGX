@@ -4,6 +4,7 @@
 
 # files whose own text says where the code came from (adapted / transcribed / ported ... from llama.cpp or ggml, the ggml authors' licence)
 engine/cmake/backends/quant.cmake
+engine/include/strata/agx/cuda/iq_vec_dot_agx.cuh
 engine/include/strata/kernels/cpu/expert.hpp
 engine/include/strata/prefill/gdn_chunk.hpp
 engine/include/strata/quant/strata-quant-common.h

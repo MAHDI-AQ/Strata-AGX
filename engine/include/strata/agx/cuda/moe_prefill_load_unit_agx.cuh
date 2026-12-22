@@ -116,7 +116,7 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         w[1] = ld16(bp + 32 + 2 * ib);
         const uint32_t sc0 = ld16(bp + 48), sc1 = ld16(bp + 50), sc2 = ld16(bp + 52), sc3 = ld16(bp + 54);
         const uint32_t d16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
-        const uint32_t sc_ib = ld16(bp + 48 + 2 * (ib >> 1));
+        const uint32_t sc_ib = (ib < 2) ? (ib == 0 ? sc0 : sc1) : (ib == 2 ? sc2 : sc3);
         const uint32_t tmp6 = (sc_ib >> (6 * (ib & 1))) & 0x3Fu;
         w[2] = d16 | (tmp6 << 16);
     } else if constexpr (T == T_IQ2_XXS) {
