@@ -18,6 +18,7 @@
   <a href="#quality-and-efficiency">Quality &amp; Tokens-to-Answer</a> ·
   <a href="#head-to-head">Head-to-Head</a> ·
   <a href="#dec-2026-peers">Dec 2026 Peers</a> ·
+  <a href="#teamwork-scaling">3-Peer Teamwork</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quickstart">Quickstart</a>
 </p>
@@ -237,6 +238,39 @@ Live December 21, 2026 [Artificial Analysis](https://artificialanalysis.ai/) & o
 
 ---
 
+<a id="teamwork-scaling"></a>
+
+## **3-Peer Equal-Teamwork Test-Time Scaling (Disclosed 3× Peer / ~7–8× Token Budget)**
+
+Running **3 equal `Qwen4-35B-A3B` peers** (`IQ3_XXS` + `BF16 PLE` + `310/310` static LoRA on `4× RTX 4090`, `24 × 512K` pool, **zero boss/leader model**) through blind Round-1 orthogonal lenses → anonymized Round-2 cross-critique → deterministic sandbox-verified Round-3 arbitration beats both single-pass `1×` and `3× MajVote@3` on **`AIME 2026` (`+10.0 pp` over `MajVote@3`)** and lifts matched **`LiveCodeBench v6` AtCoder (`n=60`)** by **`+6.7 pp`** (`43/60 → 47/60`, McNemar `p=0.39`, both scored with the identical `main()/solve()` entry-fallback hidden-test grader) — at an openly disclosed **`7.0×–7.8×` output-token** (`9.4×` total tokens on AIME) and **`2.5×` median wall-time** (`3.5×–6.3×` mean per-case; `6.3×` aggregate suite wall on AIME) compute budget. Full telemetry, confidence intervals, and primary citations live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-2026-frontier-suites--3-peer-equal-teamwork-test-time-scaling-4-rtx-4090).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig12_frontier_teamwork_scaling_dark.png">
+  <img src="docs/assets/fig12_frontier_teamwork_scaling_light.png" alt="2026 Frontier Benchmarks and 3-Peer Equal-Teamwork Test-Time Scaling on 4x RTX 4090">
+</picture>
+
+<sub>Figure 12 — Left: strict paired test-time scaling (`1×` vs. `3× MajVote@3` vs. `3× Equal-Peer Teamwork`, `7.0×–7.8×` output tokens, `9.4×` total tokens on AIME, `2.5×` median wall time, zero boss model) on `AIME 2026` (`n=30`) and `LiveCodeBench v6` matched AtCoder (`n=60`). Right: strictly same-version 2026 suites (`AIME 2026`, `τ²-bench` macro, `Terminal-Bench 2.0` excluding `TB 2.1`/`4.1`, and `LiveCodeBench v6` full) against live-cited 2026 peers. Raw receipt: [docs/results/2026-12-22/frontier_teamwork_summary.json](docs/results/2026-12-22/frontier_teamwork_summary.json).</sub>
+
+### Paired Test-Time Scaling (`1×` Single vs. `3×` Equal-Peer Teamwork)
+
+| Suite (Strict Paired, `4× RTX 4090`) | `n` | `1×` Single | `3×` Equal-Peer Teamwork | Lift &amp; Anti-Sycophancy Proof | Disclosed Compute Budget |
+| --- | ---: | ---: | ---: | --- | --- |
+| **`AIME 2026`** (`math-ai/aime26`) | `30` | 80.0% (`24/30`; Peer-0 norm 83.3%) | **96.7% (`29/30`)** | **+16.7 pp** vs. `1×` / **+13.3 pp** vs. Peer-0 norm / **+10.0 pp** vs. `MajVote@3` (`86.7%`, `26/30`); `3` pure rescues; per-peer R1→R2 (`/90` slots) norm flips `R→W=1 / W→R=10` | **`7.03×` out / `9.39×` total tok** (`7.27×` agg) · **`2.45×` med** (`3.46×` mean / `6.32×` suite) wall |
+| **`LiveCodeBench v6`** (Matched AtCoder) | `60` | 71.7% (`43/60`, identical grader) | **78.3% (`47/60`)** | **+6.7 pp** (`E 20/20`, `M 12/14`, `H 15/26`; `1,200` sandbox checks; McNemar `n10=8 / n01=4, p=0.39` n.s.; AtCoder `n=60` is `+14.0 pp` easier than full `test6`) | **`7.78×` out tok** · **`2.52×` med** (`6.34×` mean) wall |
+
+### Matched 2026 Agentic, Coding &amp; Reasoning Suites (Same-Version References)
+
+| Suite (Exact Matched Version) | Local `Qwen4-35B-A3B` (`4× RTX 4090`) | Matched 2026 Frontier &amp; Open-Weight Peers | Primary Source |
+| --- | --- | --- | --- |
+| **`AIME 2026`** (`n=30`, MathArena) | **96.7%** (`3× Team*`) · 86.7% (`MajVote@3`) · 80.0% (`1×`) | `GPT-5.5` **100.0%** · `Gemini 3.1 Pro` **98.3%** | [MathArena](https://matharena.ai/aime2026/) |
+| **`τ²-bench` Macro** (self-hosted sim†) | **76.7% macro** (`Tel 90.0%` · `Ret 75.0%` · `Air 65.0%`; `20×2/dom`, `82.2%` KV hit) | `Qwen3.5-397B-A17B` **87.9%** · `Qwen3.5-35B-A3B` **81.2%** *(official `GPT-4.1` user sim)* | [HF Qwen3.5](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) |
+| **`Terminal-Bench 2.0`** (`n=30`, `1.0×` limit‡) | **56.7%** (`17/30`, 95% CI `39–73%`; `13/14` non-timeout, `4/16` timed-out; `92.6%` KV hit) | `GPT-5.5 (Codex)` **82.7%** · `Gemini 3.1 Pro` **68.5%** · `DeepSeek V4 Pro` **67.9%** · `Claude Opus 4.6` **65.4%** · `Claude Sonnet 4.6` **59.1%** · `Qwen3.5-35B-A3B` **40.5%** *(all `n=89` full)* | [tbench.ai](https://tbench.ai/leaderboard/terminal-bench/2.0) |
+| **`LiveCodeBench v6`** (`test6.jsonl`, `n=175`§) | **57.7%** (`1×` full `101/175`: `E 97.7% / M 63.5% / H 32.5%`; `99/175` hit `9,848`-tok cap: `31.3%` capped vs. `92.1%` uncapped) | `Gemini 3.5 Flash` **93.0%** · `Qwen3.5-35B-A3B` **74.6%** *(Full v6 `2024-08..2025-05`)* | [LiveCodeBench](https://livecodebench.github.io/leaderboard.html) |
+
+<sub>\*`3×` Equal-Peer Teamwork uses `7.03×–7.78×` output tokens (`9.39×` total on AIME; `2.45×–2.52×` median wall time) across 3 equal `Qwen4-35B-A3B` peers with zero boss model. †Local `τ²-bench` runs `20` tasks × `2` epochs/domain using a self-hosted `Qwen4-35B` user simulator (distinct from official `GPT-4.1`-sim leaderboard). ‡Reconciling `TB 2.0 (n=30)`: Dec 21 runs above used an extended `2,400 s` per-task cap (`73.3%` base `IQ3_XXS`, `63.3%` `+BF16+LoRA`), whereas Dec 22 ran Harbor's strict `1.0×` default per-task timeout (`56.7%`, `16/30` timed out). §`test6.jsonl` (`2025-01-04..2025-04-06`) is narrower than full LCB v6 (`2024-08..2025-05`); `AtCoder n=60` (`1× 71.7% → 3× 78.3%`) is isolated in the paired table above and never ranked against Full-v6 peers. Also verified (`1×` standalone, `8K` cap): **`LoCoDiff` `40.0%` (`24/60`, `~33K` avg ctx, `0` errors)** vs. Dec 21 `4K`-capped `26.7%`. `Aider Polyglot` single-turn 0-shot Inspect is omitted from frontier charts and disclosed in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6d-honest-omission-disclosure-aider-polyglot-0-shot-single-turn).</sub>
+
+---
+
 <a id="architecture"></a>
 
 ## Architecture & Honest Tradeoffs
@@ -262,7 +296,7 @@ Strata-AGX builds `build-q4lite/strata` (`Qwen4-35B-A3B`) and `build/strata` (`Q
 1. **Known `Q3_K_XXS` `HumanEval+` Regression:** On `4× RTX 4090`, `Strata-AGX (Q3_K_XXS)` scored `75.20%` vs. `80.89%` on Vanilla `Q3_K_XXS` (`-5.69 pp`, `q = 0.0126`). `IQ3_XXS` showed `+4.47 pp` (`82.52%` vs. `78.05%`).
 2. **LoRA Decode Tax:** Unfused single-pass LoRA lowers `16`-user decode by `~28%–38%` on Ada (`2,537 → 1,824 tok/s` on `IQ3_XXS`; `2,262 → 1,388 tok/s` on `Q3_K_XXS`) and `~8%` on Ampere (`392 → 360 tok/s`).
 3. **Ada Precision-Gate Bypass Found in Audit:** In this snapshot, `STRATA_QWEN4_W8_SAFE=3` was bypassed under `STRATA_SHARED_KV_POOL=1` on Ada (`mean KL = 1.725`, `max KL = 4.411` at `T = 80..545`). Ampere INT8 TC remained clean (`mean KL = 0.011–0.079`, `30/30` top-1). Surgical fixes are queued for the next precision release.
-4. **`LoCoDiff` Completion Cap:** `68.3%` (`41/60`) of `LoCoDiff` prompts hit the `4,096`-token completion cap across all arms.
+4. **`LoCoDiff` Completion Cap:** In the Dec 21 baseline sweep (`max_tokens=4096`), `68.3%` (`41/60`) of `LoCoDiff` prompts hit the `4,096`-token completion cap across all arms (`26.7%` on `IQ3_XXS`). Raising the cap to `8,192` tokens in the Dec 22 frontier sweep lifted `LoCoDiff` to **`40.0%` (`24/60`)** (`~33K` avg ctx, `0` errors).
 5. **Ampere `BF16 PLE` & Host RAM:** `BF16 PLE` adds `+17.9 GiB` locked PLE RAM over `Q8_0 PLE` (`38.8 GiB` vs. `20.9 GiB` locked `VmLck`; `47.4 GiB` vs. `26.9–27.0 GiB` boot RSS). On the `64 GiB` dual-3090 host, post-stress swap rose (`1.6–10.9 GiB`, `1,631–11,180 MiB`); all 13 Ampere quality suites completed `100%` cleanly (including full `288/288` `MRCR` at `84.38%`).
 6. **Non-P2P PCIe & Model Scale:** Consumer `4× RTX 4090` (`0` P2P) uses pipeline parallelism (`PP4`), and `Qwen3.8-Flash-Next (125B)` retains the edge on PhD science and olympiad math while `Qwen4-35B-A3B` leads throughput and long-context multi-agent density.
 

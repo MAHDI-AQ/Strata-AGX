@@ -83,6 +83,7 @@ SOURCE_FILES = {
     "frontier": "docs/results/2026-12-08/frontier_summary.json",
 }
 OPTIONAL_COMMUNITY_SCALING_REL = "docs/results/2026-12-22/community_scaling_summary.json"
+OPTIONAL_FRONTIER_TEAMWORK_REL = "docs/results/2026-12-22/frontier_teamwork_summary.json"
 
 # Banned hygiene / internal jargon strings in headlines, subtitles & panel titles
 BANNED_HEADLINE_PATTERNS = [
@@ -494,7 +495,10 @@ html, body {{
 # ---------------------------------------------------------------------------
 # Load All Sealed Data Sources
 # ---------------------------------------------------------------------------
-def load_all_data(community_scaling_path: Path | None = None) -> dict[str, Any]:
+def load_all_data(
+    community_scaling_path: Path | None = None,
+    frontier_teamwork_path: Path | None = None,
+) -> dict[str, Any]:
     data: dict[str, Any] = {}
     for key, rel in SOURCE_FILES.items():
         fp = REPO_ROOT / rel
@@ -506,6 +510,11 @@ def load_all_data(community_scaling_path: Path | None = None) -> dict[str, Any]:
         data["community_scaling"] = json.loads(cs_path.read_text(encoding="utf-8"))
     elif community_scaling_path is not None:
         raise FileNotFoundError(f"Missing community scaling JSON: {community_scaling_path}")
+    ft_path = frontier_teamwork_path if frontier_teamwork_path is not None else (REPO_ROOT / OPTIONAL_FRONTIER_TEAMWORK_REL)
+    if ft_path.exists():
+        data["frontier_teamwork"] = json.loads(ft_path.read_text(encoding="utf-8"))
+    elif frontier_teamwork_path is not None:
+        raise FileNotFoundError(f"Missing frontier teamwork JSON: {frontier_teamwork_path}")
     return data
 
 
@@ -4427,6 +4436,702 @@ def render_fig11(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, 
 
 
 # ---------------------------------------------------------------------------
+# FIGURE 12: 2026 Frontier Benchmarks & 3-Peer Equal-Teamwork Scaling (1200 x 804)
+# ---------------------------------------------------------------------------
+def render_fig12(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, int, int, int]:
+    p = PALETTES[theme]
+    ft = data["frontier_teamwork"]
+    suites = ft["suites"]
+    refs = ft["matched_2026_references"]
+
+    aime = suites["aime_2026"]
+    lcb = suites["livecodebench_v6"]
+    lcb_ac = lcb["matched_atcoder_60"]
+    lcb_cap = lcb["single_1x"]["reasoning_cap_9848_audit"]
+    tau2 = suites["tau2_bench"]
+    tb2 = suites["terminal_bench_2_0"]["single_1x"]
+    loco = suites["locodiff"]["single_1x"]
+    has_swe = isinstance(ft.get("swebench_verified_50"), dict)
+    has_tb2_3p = isinstance(ft.get("tb2_30_3peer"), dict)
+
+    W = 1200
+    svg_h = 568 if not has_swe else 644
+    H = 812 if not has_swe else 888
+
+    aime_1x = aime["single_1x"]["pct"]
+    aime_1x_n = aime["single_1x"]["passed"]
+    aime_p0_norm_pct = aime["peer_teamwork_3x"]["peer0_norm_pct"]
+    aime_p0_norm_n = aime["peer_teamwork_3x"]["peer0_norm"]
+    aime_mv = aime["majvote_3x"]["pct"]
+    aime_mv_n = aime["majvote_3x"]["passed"]
+    aime_3p = aime["peer_teamwork_3x"]["pct"]
+    aime_3p_n = aime["peer_teamwork_3x"]["passed"]
+    aime_d_raw = aime["peer_teamwork_3x"]["delta_vs_1x_raw_pp"]
+    aime_d_norm = aime["peer_teamwork_3x"]["delta_vs_peer0_norm_pp"]
+    aime_d_mv = aime["peer_teamwork_3x"]["delta_vs_majvote_pp"]
+    aime_rescues = aime["peer_teamwork_3x"]["pure_teamwork_rescues"]
+    aime_rw, aime_wr = aime["peer_teamwork_3x"]["flips_norm_rw_wr"]
+    aime_tok_m = aime["peer_teamwork_3x"]["output_tok_mult"]
+    aime_tot_m = aime["peer_teamwork_3x"]["total_tok_mult"]
+    aime_agg_tok_m = aime["peer_teamwork_3x"]["aggregate_comp_tok_mult"]
+    aime_agg_wall_m = aime["peer_teamwork_3x"]["aggregate_wall_mult"]
+    aime_wall_med = aime["peer_teamwork_3x"]["wall_mult_median"]
+    aime_wall_mean = aime["peer_teamwork_3x"]["wall_mult_mean"]
+
+    lcb_full_pct = lcb["single_1x"]["pct"]
+    lcb_full_n = lcb["single_1x"]["n"]
+    lcb_ac_1x = lcb_ac["single_1x"]["pct"]
+    lcb_ac_1x_n = lcb_ac["single_1x"]["passed"]
+    lcb_ac_3p = lcb_ac["peer_teamwork_3x"]["pct"]
+    lcb_ac_3p_n = lcb_ac["peer_teamwork_3x"]["passed"]
+    lcb_ac_d = lcb_ac["peer_teamwork_3x"]["delta_vs_1x_pp"]
+    lcb_tok_m = lcb_ac["peer_teamwork_3x"]["output_tok_mult"]
+    lcb_wall_med = lcb_ac["peer_teamwork_3x"]["wall_mult_median"]
+    lcb_wall_mean = lcb_ac["peer_teamwork_3x"]["wall_mult_mean"]
+    lcb_checks = lcb_ac["peer_teamwork_3x"]["sandbox_verifications_run"]
+    lcb_mcn = lcb_ac["peer_teamwork_3x"]["mcnemar_n11_n10_n01_n00"]
+    lcb_p = lcb_ac["peer_teamwork_3x"]["mcnemar_p_two_sided"]
+
+    tau_macro = tau2["macro_avg_pct"]
+    tau_tel = tau2["domains"]["telecom"]["pct"]
+    tau_ret = tau2["domains"]["retail"]["pct"]
+    tau_air = tau2["domains"]["airline"]["pct"]
+    tau_cache = tau2["kv_cache_hit_pct"]
+    tb2_ci_lo, tb2_ci_hi = tb2["wilson_95_ci_pct"]
+
+    headline = (
+        f"3-Peer Teamwork lifts Qwen4-35B to {aime_3p:.1f}% on AIME 2026 "
+        f"& {lcb_ac_3p:.1f}% on LCB v6 AtCoder (n=60)"
+    )
+    subtitle = (
+        f"Strict paired 1× vs. 3× MajVote@3 vs. 3× Equal-Peer Teamwork (disclosed ~7–8× output-token budget) "
+        f"and matched 2026 suites on 4× RTX 4090."
+    )
+    footer = (
+        f"Sources: Strata-AGX 4× RTX 4090 (2026-12-22; Qwen4-35B-A3B IQ3_XXS + BF16 PLE + static LoRA); "
+        f"primary 2026 cards & leaderboards: matharena.ai/aime2026, tbench.ai (TB 2.0 only — excludes TB 2.1 & TB 4.1), "
+        f"DeepMind Gemini 3.1 Pro PDF, HuggingFace Qwen3.5-35B/397B cards, artificialanalysis.ai. "
+        f"*3× Team uses {aime_tok_m:.2f}×–{lcb_tok_m:.2f}× output tok ({aime_tot_m:.1f}× total AIME; {aime_wall_med:.2f}×–{lcb_wall_med:.2f}× med wall). "
+        f"†Local τ²-bench uses self-hosted Qwen4 user sim (20 tasks/dom × 2 ep; distinct from official GPT-4.1 sim). "
+        f"‡TB 2.0 local n=30 (1.0× default limit; Dec 21 2400s cap scored 63.3–73.3%) vs. n=89 full. "
+        f"§LCB test6 (2025-01..04) vs. full v6 (2024-08..2025-05); {lcb_cap['capped'][1]}/{lcb_full_n} hit 9,848-tok cap ({lcb_cap['capped_pct']:.1f}% vs. {lcb_cap['uncapped_pct']:.1f}% uncapped). "
+        f"LoCoDiff (8K cap): {loco['pct']:.1f}% ({loco['passed']}/{loco['n']}, vs. Dec 21 4K cap 26.7%)."
+    )
+
+    svg: list[str] = []
+
+    # Unified 1-to-1 Figure-Wide Color Map (WCAG AA >= 5.59:1 across BOTH themes!)
+    col_3p = "#34D399" if theme == "dark" else "#046C4E"        # Emerald: 3x Equal-Peer Teamwork (A + B)
+    col_1x = "#FBBF24" if theme == "dark" else "#854D0E"        # Amber/Gold: 1x Qwen4-35B (A + B)
+    col_mv = "#A78BFA" if theme == "dark" else "#6D28D9"        # Violet: 3x MajVote@3 (A only)
+    col_cloud = p["strata_cobalt"]                               # Cobalt Blue: 2026 Cloud (B only)
+    col_open = "#A2B0C0" if theme == "dark" else p["vanilla_neutral"]  # Slate Grey: 2026 Open (B only)
+    col_warn = "#FB923C" if theme == "dark" else "#B43B0B"      # Vermilion: Disclosure banner accent
+
+    banner_bg = "#1E1713" if theme == "dark" else "#FFF8F3"
+    hero_band_3p = "#112827" if theme == "dark" else "#EEF9F4"
+    hero_band_1x = "#241E12" if theme == "dark" else "#FEF9EE"
+
+    # =======================================================================
+    # PANEL A (Left, x = 0 .. 522): Paired Test-Time Scaling Lift
+    # =======================================================================
+    svg.append(
+        svg_text(
+            0,
+            14,
+            "Paired test-time scaling: 1× vs. 3× Equal-Peer Teamwork",
+            fill=p["ink_primary"],
+            size=14.6,
+            weight=700,
+            tracking="-0.01em",
+            role="panel-title",
+        )
+    )
+
+    # Prominent Compute-Budget Disclosure Banner (dominant 12.2px metric line, WCAG >= 5.59:1)
+    svg.append(
+        f'<rect x="0" y="24" width="520" height="72" rx="3" fill="{banner_bg}" '
+        f'stroke="{col_warn}" stroke-opacity="0.55" stroke-width="1.2" data-box-id="compute-banner" />'
+    )
+    svg.append(f'<rect x="0" y="24" width="4.5" height="72" rx="1.5" fill="{col_warn}" />')
+    svg.append(
+        svg_text(
+            14,
+            40,
+            "TEST-TIME COMPUTE DISCLOSURE · 3 EQUAL PEERS · ZERO BOSS MODEL",
+            fill=col_warn,
+            size=10.4,
+            weight=700,
+            tracking="0.03em",
+            inside="compute-banner",
+        )
+    )
+    svg.append(
+        svg_text(
+            14,
+            63,
+            f"{aime_tok_m:.1f}×–{lcb_tok_m:.1f}× out tok · {aime_tot_m:.1f}× total (AIME) · 2.5× med wall",
+            fill=p["ink_primary"],
+            size=12.1,
+            weight=700,
+            family="IBM Plex Mono",
+            inside="compute-banner",
+        )
+    )
+    svg.append(
+        svg_text(
+            14,
+            84,
+            f"Mean per-case wall: {aime_wall_mean:.1f}× (AIME) / {lcb_wall_mean:.1f}× (LCB) · Suite totals: {aime_agg_tok_m:.1f}× tok / {aime_agg_wall_m:.1f}× wall (AIME)",
+            fill=p["ink_secondary"],
+            size=9.7,
+            inside="compute-banner",
+        )
+    )
+
+    # Legend for Panel A (strict 1-to-1 figure-wide colors!)
+    svg.append(
+        svg_mixed_text(
+            0,
+            114,
+            [
+                ("◆ ", {"size": 11.4, "fill": col_1x}),
+                ("1× Qwen4-35B", {"size": 11.2, "weight": 700, "fill": col_1x}),
+                ("■ ", {"size": 11.2, "fill": col_mv, "dx": "16"}),
+                ("3× MajVote@3", {"size": 11.2, "weight": 700, "fill": col_mv}),
+                ("● ", {"size": 11.4, "fill": col_3p, "dx": "16"}),
+                ("3× Equal-Peer Teamwork", {"size": 11.2, "weight": 700, "fill": col_3p}),
+            ],
+        )
+    )
+
+    # Zero-origin vertical grouped bar chart (0% .. 100%)
+    ax0, ax1 = 44.0, 514.0
+    ay0, ay1 = 166.0, 356.0
+
+    def asy(pct: float) -> float:
+        return ay1 - (pct / 100.0) * (ay1 - ay0)
+
+    for yv in (0, 20, 40, 60, 80, 100):
+        yy = asy(yv)
+        svg.append(
+            f'<line x1="{ax0:.2f}" y1="{yy:.2f}" x2="{ax1:.2f}" y2="{yy:.2f}" '
+            f'stroke="{p["rule_strong"] if yv == 0 else p["grid"]}" stroke-width="{1.3 if yv == 0 else 1.0}" />'
+        )
+        svg.append(
+            svg_text(
+                ax0 - 8,
+                yy,
+                f"{yv}%",
+                fill=p["ink_muted"],
+                size=10.6,
+                family="IBM Plex Mono",
+                anchor="end",
+                baseline="central",
+            )
+        )
+
+    # Assemble Panel A bar groups (auto-expands if tb2_30_3peer is populated)
+    a_groups: list[dict[str, Any]] = [
+        {
+            "title": f"AIME 2026 (n={aime['n']})",
+            "lift_tag": f"+{aime_d_raw:.1f} pp (+{aime_d_mv:.1f} pp vs MajVote)",
+            "bars": [
+                ("1× Single", aime_1x, f"{aime_1x_n}/{aime['n']}", col_1x, False),
+                ("MajVote@3", aime_mv, f"{aime_mv_n}/{aime['n']}", col_mv, False),
+                ("3× Team", aime_3p, f"{aime_3p_n}/{aime['n']}", col_3p, True),
+            ],
+        },
+        {
+            "title": f"LCB v6 AtCoder (n={lcb_ac['n']})",
+            "lift_tag": f"+{lcb_ac_d:.1f} pp (paired, p={lcb_p:.2f})",
+            "bars": [
+                ("1× Single", lcb_ac_1x, f"{lcb_ac_1x_n}/{lcb_ac['n']}", col_1x, False),
+                ("3× Team", lcb_ac_3p, f"{lcb_ac_3p_n}/{lcb_ac['n']}", col_3p, True),
+            ],
+        },
+    ]
+    if has_tb2_3p:
+        tb2_3p = ft["tb2_30_3peer"]
+        tb2_3p_pct = tb2_3p["pct"]
+        tb2_3p_n = tb2_3p["passed"]
+        tb2_d = tb2_3p_pct - tb2["pct"]
+        a_groups.append(
+            {
+                "title": f"TB 2.0 (n={tb2['n']})",
+                "lift_tag": f"{tb2_d:+.1f} pp",
+                "bars": [
+                    ("1× Single", tb2["pct"], f"{tb2['passed']}/{tb2['n']}", col_1x, False),
+                    ("3× Team", tb2_3p_pct, f"{tb2_3p_n}/{tb2['n']}", col_3p, True),
+                ],
+            }
+        )
+
+    if len(a_groups) == 2:
+        grp_centers = [[98.0, 168.0, 238.0], [362.0, 444.0]]
+        bar_ws = [46.0, 50.0]
+        div_xs = [298.0]
+    else:
+        grp_centers = [[76.0, 124.0, 172.0], [250.0, 306.0], [388.0, 444.0]]
+        bar_ws = [34.0, 38.0, 38.0]
+        div_xs = [208.0, 348.0]
+
+    for dx in div_xs:
+        svg.append(
+            f'<line x1="{dx:.2f}" y1="{ay0 - 8:.2f}" x2="{dx:.2f}" y2="{ay1:.2f}" '
+            f'stroke="{p["rule_strong"]}" stroke-width="1.0" stroke-dasharray="4 3" data-role="ref-line" />'
+        )
+
+    for g_idx, grp in enumerate(a_groups):
+        xs = grp_centers[g_idx]
+        bw = bar_ws[g_idx]
+        g_mid = (xs[0] + xs[-1]) / 2.0
+        # Lift summary cleanly positioned well above the 100% line and bar labels
+        svg.append(
+            svg_text(
+                g_mid,
+                138,
+                grp["lift_tag"],
+                fill=col_3p,
+                size=10.5,
+                weight=700,
+                family="IBM Plex Mono",
+                anchor="middle",
+            )
+        )
+        for b_idx, (blbl, val, frac, col, is_hero) in enumerate(grp["bars"]):
+            cx = xs[b_idx]
+            y_top = asy(val)
+            bh = max(2.0, ay1 - y_top)
+            op = "0.94" if is_hero else "0.86"
+            svg.append(
+                f'<rect x="{cx - bw / 2.0:.2f}" y="{y_top:.2f}" width="{bw:.2f}" height="{bh:.2f}" '
+                f'rx="2.0" fill="{col}" fill-opacity="{op}" />'
+            )
+            if is_hero:
+                svg.append(
+                    f'<rect x="{cx - bw / 2.0:.2f}" y="{y_top:.2f}" width="{bw:.2f}" height="3.0" '
+                    f'rx="1.0" fill="{col}" />'
+                )
+            # Keep 96.7% cleanly ABOVE the 100% gridline (zero gridline break/strike!)
+            val_y = (ay0 - 8.0) if (y_top - ay0) < 14.0 else (y_top - 8.0)
+            svg.append(
+                svg_text(
+                    cx,
+                    val_y,
+                    f"{val:.1f}%",
+                    fill=col if is_hero else p["ink_primary"],
+                    size=11.4 if is_hero else 10.8,
+                    weight=700 if is_hero else 400,
+                    family="IBM Plex Mono",
+                    anchor="middle",
+                    halo_bg=p["ground"],
+                )
+            )
+            svg.append(
+                svg_text(
+                    cx,
+                    ay1 + 16.0,
+                    frac,
+                    fill=col if is_hero else p["ink_muted"],
+                    size=10.2,
+                    weight=700 if is_hero else 400,
+                    family="IBM Plex Mono",
+                    anchor="middle",
+                )
+            )
+            svg.append(
+                svg_text(
+                    cx,
+                    ay1 + 32.0,
+                    blbl,
+                    fill=col if is_hero else p["ink_secondary"],
+                    size=10.4,
+                    weight=700 if is_hero else 400,
+                    anchor="middle",
+                )
+            )
+        svg.append(
+            svg_text(
+                g_mid,
+                ay1 + 51.0,
+                grp["title"],
+                fill=p["ink_primary"],
+                size=11.5,
+                weight=700,
+                anchor="middle",
+            )
+        )
+
+    # Anti-sycophancy & Compute Accounting Card (flat hairline surface, aligned to y=558)
+    ledger_y = 426.0
+    ledger_h = 132.0
+    svg.append(
+        f'<rect x="0" y="{ledger_y:.2f}" width="520" height="{ledger_h:.2f}" rx="3" '
+        f'fill="{p["surface"]}" stroke="{p["grid"]}" stroke-width="1.1" data-box-id="teamwork-ledger" />'
+    )
+    svg.append(
+        svg_text(
+            14,
+            ledger_y + 19,
+            "PAIRED FLIP, RESCUE & COMPUTE ACCOUNTING (ZERO SYCOPHANCY COLLAPSE)",
+            fill=p["ink_muted"],
+            size=9.9,
+            weight=700,
+            tracking="0.03em",
+            inside="teamwork-ledger",
+        )
+    )
+    svg.append(
+        f'<line x1="14" y1="{ledger_y + 28:.2f}" x2="506" y2="{ledger_y + 28:.2f}" stroke="{p["grid"]}" stroke-width="1.0" />'
+    )
+    svg.append(
+        svg_mixed_text(
+            14,
+            ledger_y + 49,
+            [
+                ("AIME 2026: ", {"size": 10.0, "weight": 700, "family": "IBM Plex Mono", "fill": col_3p}),
+                (
+                    f"{aime_rescues} rescues · Per-peer (/90 slots) R→W={aime_rw} / W→R={aime_wr}",
+                    {"size": 10.0, "family": "IBM Plex Mono", "fill": p["ink_primary"]},
+                ),
+            ],
+            inside="teamwork-ledger",
+        )
+    )
+    ac_e = lcb_ac["peer_teamwork_3x"]["by_difficulty"]["easy"]
+    ac_m = lcb_ac["peer_teamwork_3x"]["by_difficulty"]["medium"]
+    ac_h = lcb_ac["peer_teamwork_3x"]["by_difficulty"]["hard"]
+    svg.append(
+        svg_mixed_text(
+            14,
+            ledger_y + 72,
+            [
+                ("LCB AC60:  ", {"size": 10.0, "weight": 700, "family": "IBM Plex Mono", "fill": col_3p}),
+                (
+                    f"E {ac_e[0]}/{ac_e[1]} · M {ac_m[0]}/{ac_m[1]} · H {ac_h[0]}/{ac_h[1]} · {fmt_int(lcb_checks)} checks · {lcb_tok_m:.2f}× tok",
+                    {"size": 10.0, "family": "IBM Plex Mono", "fill": p["ink_primary"]},
+                ),
+            ],
+            inside="teamwork-ledger",
+        )
+    )
+    svg.append(
+        svg_text(
+            14,
+            ledger_y + 96,
+            f"AIME Peer-0 norm = {aime_p0_norm_pct:.1f}% ({aime_p0_norm_n}/30, +{aime_d_norm:.1f} pp); LCB paired flips n10={lcb_mcn[1]} / n01={lcb_mcn[2]} (n.s.).",
+            fill=p["ink_secondary"],
+            size=10.3,
+            inside="teamwork-ledger",
+        )
+    )
+    svg.append(
+        svg_text(
+            14,
+            ledger_y + 117,
+            "Protocol: Blind Round 1 (3 lenses) → Anonymized Round 2 → Sandbox Round 3 arbiter.",
+            fill=p["ink_secondary"],
+            size=10.3,
+            inside="teamwork-ledger",
+        )
+    )
+
+    # Vertical panel separator
+    svg.append(f'<line x1="536" y1="6" x2="536" y2="558" stroke="{p["grid"]}" stroke-width="1.2" />')
+
+    # =======================================================================
+    # PANEL B (Right, x = 552 .. 1112): Matched 2026 Suites vs. Grounded Peers
+    # =======================================================================
+    svg.append(
+        svg_text(
+            552,
+            14,
+            "Matched 2026 suites vs. frontier & open-weight peers (%)",
+            fill=p["ink_primary"],
+            size=14.6,
+            weight=700,
+            tracking="-0.01em",
+            role="panel-title",
+        )
+    )
+    svg.append(
+        svg_mixed_text(
+            552,
+            34,
+            [
+                ("● ", {"size": 11.2, "fill": col_3p}),
+                ("3× Team*", {"size": 11.0, "weight": 700, "fill": col_3p}),
+                ("◆ ", {"size": 11.0, "fill": col_1x, "dx": "14"}),
+                ("1× Qwen4-35B", {"size": 11.0, "weight": 700, "fill": col_1x}),
+                ("■ ", {"size": 10.8, "fill": col_cloud, "dx": "14"}),
+                ("2026 Cloud", {"size": 11.0, "fill": p["ink_secondary"]}),
+                ("▲ ", {"size": 10.8, "fill": col_open, "dx": "14"}),
+                ("2026 Open", {"size": 11.0, "fill": p["ink_secondary"]}),
+            ],
+        )
+    )
+
+    def _ref_rows(key: str) -> list[tuple[str, float, str]]:
+        out: list[tuple[str, float, str]] = []
+        for entry in refs.get(key, []):
+            kind = "cloud" if entry["tier"] == "frontier_cloud" else "open"
+            out.append((entry["model"], float(entry["score_pct"]), kind))
+        return out
+
+    b_groups: list[dict[str, Any]] = [
+        {
+            "header": f"AIME 2026 (n={aime['n']} · MATHARENA)",
+            "rows": sorted(
+                _ref_rows("aime_2026")
+                + [
+                    ("Qwen4-35B (3× Team*)", aime_3p, "local_3p"),
+                    ("Qwen4-35B (1× Single)", aime_1x, "local_1x"),
+                ],
+                key=lambda r: r[1],
+                reverse=True,
+            ),
+        },
+        {
+            "header": f"TAU2-BENCH MACRO (LOCAL† = SELF-HOSTED SIM · 20×2/DOM · {tau_cache:.1f}% KV)",
+            "rows": sorted(
+                _ref_rows("tau2_bench")
+                + [
+                    ("Qwen4-35B (1× macro†)", tau_macro, "local_1x"),
+                ],
+                key=lambda r: r[1],
+                reverse=True,
+            ),
+        },
+        {
+            "header": f"TERMINAL-BENCH 2.0 (LOCAL n={tb2['n']} [CI {tb2_ci_lo:.0f}–{tb2_ci_hi:.0f}%] VS. n=89 · 1.0× LIMIT)",
+            "rows": sorted(
+                _ref_rows("terminal_bench_2_0")
+                + [
+                    ("Qwen4-35B (1× n=30‡)", tb2["pct"], "local_1x"),
+                ]
+                + (
+                    [("Qwen4-35B (3× Team*)", float(ft["tb2_30_3peer"]["pct"]), "local_3p")]
+                    if has_tb2_3p
+                    else []
+                ),
+                key=lambda r: r[1],
+                reverse=True,
+            ),
+        },
+        {
+            "header": f"LIVECODEBENCH v6 FULL (LOCAL = test6 n={lcb_full_n}§ · 9,848-TOK CAP)",
+            "rows": sorted(
+                _ref_rows("livecodebench_v6")
+                + [
+                    ("Qwen4-35B (1× test6§)", lcb_full_pct, "local_1x"),
+                ],
+                key=lambda r: r[1],
+                reverse=True,
+            ),
+        },
+    ]
+    if has_swe:
+        swe = ft["swebench_verified_50"]
+        b_groups.append(
+            {
+                "header": f"SWE-BENCH VERIFIED (n={swe.get('n', 50)})",
+                "rows": sorted(
+                    _ref_rows("swebench_verified")
+                    + [("Qwen4-35B (1× Single)", float(swe["pct"]), "local_1x")],
+                    key=lambda r: r[1],
+                    reverse=True,
+                ),
+            }
+        )
+
+    rx0, rx1 = 758.0, 1044.0
+
+    def rsx(pct: float) -> float:
+        return rx0 + (pct / 100.0) * (rx1 - rx0)
+
+    row_step = 18.2
+    cur_y = 54.0
+    group_layouts: list[dict[str, Any]] = []
+    for gi, grp in enumerate(b_groups):
+        if gi > 0:
+            div_y = cur_y + 1.5
+            cur_y += 15.0
+        else:
+            div_y = None
+        hdr_y = cur_y
+        first_row_y = hdr_y + 15.5
+        row_ys = [first_row_y + r_i * row_step for r_i in range(len(grp["rows"]))]
+        last_row_y = row_ys[-1]
+        group_layouts.append(
+            {
+                "div_y": div_y,
+                "hdr_y": hdr_y,
+                "row_ys": row_ys,
+                "band_top": first_row_y - 8.5,
+                "band_bot": last_row_y + 9.0,
+                "group": grp,
+            }
+        )
+        cur_y = last_row_y + 12.0
+
+    y_axis_r = group_layouts[-1]["band_bot"] + 3.0
+
+    # Segmented vertical gridlines per group (zero lines slicing micro-headers)
+    for tv in (0, 25, 50, 75, 100):
+        xx = rsx(tv)
+        sc = p["rule_strong"] if tv == 0 else p["grid"]
+        sw = 1.3 if tv == 0 else 1.0
+        for gl in group_layouts:
+            b_bot = y_axis_r if gl is group_layouts[-1] else gl["band_bot"]
+            svg.append(f'<line x1="{xx:.2f}" y1="{gl["band_top"]:.2f}" x2="{xx:.2f}" y2="{b_bot:.2f}" stroke="{sc}" stroke-width="{sw}" />')
+        svg.append(
+            svg_text(
+                xx,
+                y_axis_r + 15.0,
+                f"{tv}%",
+                fill=p["ink_muted"],
+                size=10.6,
+                family="IBM Plex Mono",
+                anchor="middle",
+            )
+        )
+    svg.append(f'<line x1="{rx0:.2f}" y1="{y_axis_r:.2f}" x2="{rx1:.2f}" y2="{y_axis_r:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.3" />')
+    svg.append(
+        svg_text(
+            (rx0 + rx1) / 2.0,
+            y_axis_r + 31.0,
+            "Matched-version pass rate (% solved, zero-origin; TB 2.0 excludes TB 2.1 & 4.1)",
+            fill=p["ink_secondary"],
+            size=10.5,
+            anchor="middle",
+        )
+    )
+
+    kind_style = {
+        "local_3p": (col_3p, "circle", True),
+        "local_1x": (col_1x, "diamond", True),
+        "cloud": (col_cloud, "square", False),
+        "open": (col_open, "triangle", False),
+    }
+
+    for gl in group_layouts:
+        if gl["div_y"] is not None:
+            svg.append(
+                f'<line x1="552" y1="{gl["div_y"]:.2f}" x2="1112" y2="{gl["div_y"]:.2f}" '
+                f'stroke="{p["rule_strong"]}" stroke-width="1.0" stroke-dasharray="4 3" data-role="ref-line" />'
+            )
+        svg.append(
+            svg_text(
+                552,
+                gl["hdr_y"],
+                gl["group"]["header"],
+                fill=p["ink_muted"],
+                size=9.9,
+                weight=700,
+                tracking="0.025em",
+            )
+        )
+        for (lbl, pct, kind), cy in zip(gl["group"]["rows"], gl["row_ys"]):
+            col, shp, is_local = kind_style[kind]
+            if is_local:
+                band_fill = hero_band_3p if kind == "local_3p" else hero_band_1x
+                svg.append(
+                    f'<rect x="548" y="{cy - 8.8:.2f}" width="564" height="17.6" rx="2" fill="{band_fill}" />'
+                )
+            svg.append(
+                svg_text(
+                    552,
+                    cy,
+                    lbl,
+                    fill=col if is_local else p["ink_primary"],
+                    size=10.9 if is_local else 10.6,
+                    weight=700 if is_local else 400,
+                    baseline="central",
+                )
+            )
+            x_tip = rsx(pct)
+            bar_h = 7.4 if is_local else 5.2
+            bar_op = 0.92 if is_local else (0.78 if kind == "cloud" else 0.82)
+            svg.append(
+                f'<rect x="{rx0:.2f}" y="{cy - bar_h / 2.0:.2f}" width="{max(2.0, x_tip - rx0):.2f}" '
+                f'height="{bar_h:.2f}" rx="1.4" fill="{col}" fill-opacity="{bar_op:.2f}" />'
+            )
+            if shp == "circle":
+                svg.append(marker_circle(x_tip, cy, 4.3, col, p["ground"], 1.3))
+            elif shp == "diamond":
+                svg.append(marker_diamond(x_tip, cy, 4.5, col, p["ground"], 1.2))
+            elif shp == "square":
+                svg.append(marker_square(x_tip, cy, 6.8, col, p["ground"], 1.1))
+            else:
+                svg.append(marker_triangle(x_tip, cy, 4.5, col, p["ground"], 1.1))
+            svg.append(
+                svg_text(
+                    rx1 + 10.0,
+                    cy,
+                    f"{pct:.1f}%",
+                    fill=col if is_local else p["ink_secondary"],
+                    size=10.7 if is_local else 10.3,
+                    weight=700 if is_local else 400,
+                    family="IBM Plex Mono",
+                    baseline="central",
+                )
+            )
+
+    # Bottom Right Honesty Strip aligned flush with Left Panel bottom (y = 558.0)
+    note_y = y_axis_r + 41.0
+    note_h = max(62.0, 558.0 - note_y) if not has_swe else 64.0
+    svg.append(
+        f'<rect x="552" y="{note_y:.2f}" width="560" height="{note_h:.2f}" rx="3" '
+        f'fill="{p["surface"]}" stroke="{p["grid"]}" stroke-width="1.1" data-box-id="right-honesty" />'
+    )
+    svg.append(
+        svg_text(
+            564,
+            note_y + 18,
+            f"TB 2.0 (1.0× limit): {tb2['non_timeout_passed']}/{tb2['non_timeout_total']} non-timeout; {tb2['timeout_passed']}/{tb2['timeout_errors']} timed-out ({tb2['cache_hit_pct']:.1f}% KV hit; Dec 21 2400s cap = 63.3–73.3%).",
+            fill=p["ink_primary"],
+            size=10.1,
+            weight=700,
+            inside="right-honesty",
+        )
+    )
+    svg.append(
+        svg_text(
+            564,
+            note_y + 37,
+            f"LCB v6 test6: {lcb_cap['capped'][1]}/{lcb_full_n} hit 9,848-tok cap ({lcb_cap['capped_pct']:.1f}% capped vs. {lcb_cap['uncapped_pct']:.1f}% uncapped); τ² Tel {tau_tel:.0f}/Ret {tau_ret:.0f}/Air {tau_air:.0f}%.",
+            fill=p["ink_secondary"],
+            size=10.1,
+            inside="right-honesty",
+        )
+    )
+    svg.append(
+        svg_text(
+            564,
+            note_y + 55,
+            f"Also verified (1×): LoCoDiff 8K cap {loco['pct']:.1f}% ({loco['passed']}/{loco['n']}, ~33K ctx, 0 err); Aider 0-shot omitted.",
+            fill=p["ink_secondary"],
+            size=10.1,
+            inside="right-honesty",
+        )
+    )
+
+    html_doc = build_plate_html(
+        font_css=font_css,
+        theme=theme,
+        width=W,
+        height=H,
+        headline=headline,
+        subtitle=subtitle,
+        footer=footer,
+        svg_body="".join(svg),
+        svg_height=svg_h,
+    )
+    return html_doc, W, H, 2
+
+
+# ---------------------------------------------------------------------------
 # Pre-Snapshot DOM & Privacy Verifier
 # ---------------------------------------------------------------------------
 def load_privacy_denylist() -> list[str]:
@@ -4600,7 +5305,7 @@ def verify_png_pixels(png_path: Path, expected_w: int, expected_h: int, ground_h
 # ---------------------------------------------------------------------------
 # Main Render Pipeline
 # ---------------------------------------------------------------------------
-def build_specs(*, include_fig10: bool = False) -> list[dict[str, Any]]:
+def build_specs(*, include_fig10: bool = False, include_fig12: bool = False) -> list[dict[str, Any]]:
     specs: list[dict[str, Any]] = [
         {"slug": "social", "filename": "strata-agx-social-preview.png", "theme": "dark", "fn": "social"},
         {"slug": "fig1", "filename": "fig1_ada_serving_scaling_dark.png", "theme": "dark", "fn": render_fig1},
@@ -4635,18 +5340,31 @@ def build_specs(*, include_fig10: bool = False) -> list[dict[str, Any]]:
             {"slug": "fig11", "filename": "fig11_tokens_to_answer_pareto_light.png", "theme": "light", "fn": render_fig11},
         ]
     )
+    if include_fig12:
+        specs.extend(
+            [
+                {"slug": "fig12", "filename": "fig12_frontier_teamwork_scaling_dark.png", "theme": "dark", "fn": render_fig12},
+                {"slug": "fig12", "filename": "fig12_frontier_teamwork_scaling_light.png", "theme": "light", "fn": render_fig12},
+            ]
+        )
     return specs
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render Strata-AGX v3 Silicon Monograph showcase.")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for PNGs & manifest.")
-    parser.add_argument("--only", type=str, default="", help="Optional comma-separated slugs (e.g. social,fig1,fig5,fig10,fig11).")
+    parser.add_argument("--only", type=str, default="", help="Optional comma-separated slugs (e.g. social,fig1,fig5,fig10,fig11,fig12).")
     parser.add_argument(
         "--community-scaling-json",
         type=Path,
         default=None,
         help="Optional path to community_scaling_summary.json for Figure 10 (defaults to docs/results/2026-12-22/community_scaling_summary.json when present).",
+    )
+    parser.add_argument(
+        "--frontier-teamwork-json",
+        type=Path,
+        default=None,
+        help="Optional path to frontier_teamwork_summary.json for Figure 12 (defaults to docs/results/2026-12-22/frontier_teamwork_summary.json when present).",
     )
     args = parser.parse_args()
 
@@ -4655,10 +5373,17 @@ def main() -> int:
     only_set = {s.strip() for s in args.only.split(",") if s.strip()}
 
     font_css = build_font_css()
-    data = load_all_data(community_scaling_path=args.community_scaling_json)
+    data = load_all_data(
+        community_scaling_path=args.community_scaling_json,
+        frontier_teamwork_path=args.frontier_teamwork_json,
+    )
     denylist = load_privacy_denylist()
     has_fig10_data = "community_scaling" in data
-    specs = build_specs(include_fig10=has_fig10_data or ("fig10" in only_set))
+    has_fig12_data = "frontier_teamwork" in data
+    specs = build_specs(
+        include_fig10=has_fig10_data or ("fig10" in only_set),
+        include_fig12=has_fig12_data or ("fig12" in only_set),
+    )
     if only_set:
         specs = [s for s in specs if s["slug"] in only_set]
 
@@ -4761,6 +5486,8 @@ def main() -> int:
     manifest_sources = list(SOURCE_FILES.values())
     if has_fig10_data and args.community_scaling_json is None:
         manifest_sources.append(OPTIONAL_COMMUNITY_SCALING_REL)
+    if has_fig12_data and args.frontier_teamwork_json is None:
+        manifest_sources.append(OPTIONAL_FRONTIER_TEAMWORK_REL)
     manifest = {
         "schema_version": "strata-agx-showcase-manifest/v3",
         "design_system": "Silicon Monograph",
