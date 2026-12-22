@@ -11192,6 +11192,11 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
     if (f.had_gu || f.had_d || f.tail_off) return false;
     const bool fp8_ok = fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
     if (!mp.layer[(size_t) l] && !((!mmq::built() || fp8_ok) && mp.any && mp.fo[(size_t) l])) return false;
+#if defined(STRATA_AGX_EXT)
+    // lm_run does not bind the FP16 activation context for AGX-only E4M3 MoE pairs (e.g. IQ1_M/IQ2_XXS),
+    // so decline them here (routing cleanly to MMQ) instead of aborting in experts_native on std::exit(1).
+    if (!strata::agx::prefill::moe_kscalar_prefill_t_ok(f.gu_type, f.d_type, 0)) return false;  // AGX-HOOK:lane-a-lm-agx-only
+#endif
     return fused::native_supported(f.gu_type, f.d_type) || fp8_ok;
 #endif
 }
