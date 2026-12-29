@@ -20,7 +20,7 @@ BANNED_BRANCH_RE = re.compile(
 ALLOWED_PUBLIC_BRANCH_RE = re.compile(
     r"^(?:main|(?:feat|fix|perf|docs|chore|release)/[a-z0-9][a-z0-9._-]*)$"
 )
-ALLOWED_PR_PREFIX_RE = re.compile(r"^\[(?:Engine|GUI|TUI|Benchmark|Docs|Other)\]\s+\S")
+ALLOWED_PR_PREFIX_RE = re.compile(r"^\[(?:Engine|GUI|TUI|Benchmark|Docs|Other)\] \S")
 
 GENERIC_LEAK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("rfc1918_ip", re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.25\.\d{1,3}\.\d{1,3})\b")),
@@ -38,7 +38,7 @@ AGENTS_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "Niko1221/Strata/releases/latest",
     "local-agent-lab",
 )
-AGENTS_MAX_LINES = 100
+AGENTS_MAX_LINES = 80
 
 
 def check_repo_tree(root: Path) -> list[str]:
@@ -98,10 +98,10 @@ def check_repo_tree(root: Path) -> list[str]:
     if len(pngs) < 19:
         violations.append(f"SHOWCASE_ASSETS_MISSING: found {len(pngs)} PNGs in docs/assets/ (expected >= 19 preserved charts)")
 
-    # 6. Scan Strata-AGX owned public docs for generic leaks
+    # 6. Scan Strata-AGX owned public docs recursively for generic leaks
     scan_docs = [root / "CHANGELOG.md"]
     if (root / "docs" / "agx").is_dir():
-        scan_docs.extend(sorted((root / "docs" / "agx").glob("*.md")))
+        scan_docs.extend(sorted((root / "docs" / "agx").rglob("*.md")))
     for p in scan_docs:
         if not p.is_file():
             continue
@@ -111,6 +111,19 @@ def check_repo_tree(root: Path) -> list[str]:
             for m in rx.finditer(txt):
                 violations.append(f"DOC_LEAK({label}) in {rel}: {m.group(0)}")
                 break
+
+    # 7. Workflow inventory allowlist (blocks unreviewed upstream workflow auto-enable)
+    manifest_p = root / "tools" / "agx" / "ci_mirror_manifest.json"
+    wf_dir = root / ".github" / "workflows"
+    if manifest_p.is_file() and wf_dir.is_dir():
+        try:
+            known = set(json.loads(manifest_p.read_text(encoding="utf-8")).get("known_workflows") or ())
+        except json.JSONDecodeError:
+            known = set()
+        if known:
+            for wf in sorted(wf_dir.glob("*.y*ml")):
+                if wf.name not in known:
+                    violations.append(f"UNAPPROVED_WORKFLOW_FILE: .github/workflows/{wf.name} not in ci_mirror_manifest.json")
 
     return violations
 
@@ -136,11 +149,12 @@ def check_pr_title(title: str) -> list[str]:
     return []
 
 
-def check_commit_messages(root: Path, base: str, head: str) -> list[str]:
+def check_commit_messages(root: Path, base: str, head: str, *, git_dir: Path | None = None) -> list[str]:
     if not base or not head:
         return []
+    git_cmd = ["git", "--git-dir", str(git_dir)] if git_dir else ["git", "-C", str(root)]
     r = subprocess.run(
-        ["git", "-C", str(root), "log", "--format=%h %s", f"{base}..{head}"],
+        [*git_cmd, "log", "--format=%h %s", f"{base}..{head}"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -157,9 +171,44 @@ def check_commit_messages(root: Path, base: str, head: str) -> list[str]:
     return violations
 
 
+def check_added_diff_leaks(root: Path, base: str, head: str, *, git_dir: Path | None = None) -> list[str]:
+    if not base or not head:
+        return []
+    git_cmd = ["git", "--git-dir", str(git_dir)] if git_dir else ["git", "-C", str(root)]
+    r = subprocess.run(
+        [*git_cmd, "diff", "--unified=0", base, head],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if r.returncode != 0:
+        return []
+    violations: list[str] = []
+    cur_file = "<unknown>"
+    skip_tests = False
+    for raw in r.stdout.splitlines():
+        if raw.startswith("+++ b/"):
+            cur_file = raw[6:]
+            skip_tests = cur_file.endswith(("test_check_public_boundary.py", "test_local_ci_mirror.py"))
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            if skip_tests:
+                continue
+            line = raw[1:]
+            for label, rx in GENERIC_LEAK_PATTERNS:
+                m = rx.search(line)
+                if m:
+                    violations.append(f"DIFF_LEAK({label}) in {cur_file}: {m.group(0)}")
+                    if len(violations) >= 10:
+                        return violations
+                    break
+    return violations
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Strata-AGX public boundary & portfolio hygiene gate.")
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    ap.add_argument("--git-dir", type=Path, default=None, help="Optional git-dir when --root is a .git-less clean archive.")
     ap.add_argument("--mode", choices=("ci", "push", "repo"), default="repo")
     ap.add_argument("--branch", default="")
     ap.add_argument("--pr-title", default="")
@@ -173,7 +222,8 @@ def main(argv: list[str] | None = None) -> int:
     violations.extend(check_branch_name(args.branch))
     violations.extend(check_pr_title(args.pr_title))
     if args.mode in ("push", "ci") and args.base and args.head:
-        violations.extend(check_commit_messages(args.root, args.base, args.head))
+        violations.extend(check_commit_messages(args.root, args.base, args.head, git_dir=args.git_dir))
+        violations.extend(check_added_diff_leaks(args.root, args.base, args.head, git_dir=args.git_dir))
 
     if violations:
         for v in violations:
