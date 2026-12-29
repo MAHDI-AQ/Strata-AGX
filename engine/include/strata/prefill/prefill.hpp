@@ -15,8 +15,11 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/green_ctx.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/agx/ext_state.hpp"   // AGX-HOOK:prefill-hpp-inc
+#include "strata/agx/hooks.hpp"
 #include "strata/core/weights.hpp"
 
 #include <cstdint>
@@ -51,9 +54,6 @@ struct PrefillStats {
 
 }  // namespace strata::prefill
 namespace strata::core { class MtpDrafter; }
-#ifdef STRATA_AGX_EXT
-namespace strata::agx { struct PrefillExt; }
-#endif
 namespace strata::prefill {
 
 /// HIP: one tiny BF16 and one tiny FP16 product on a private handle, so the first prompt does not pay hipBLAS's one-time
@@ -93,6 +93,14 @@ public:
     void reset();
     /// Redirect the prompt compute stream (and optional dequant side stream) between idle runs (#8962).
     void set_compute_stream(void* stream, void* side_stream = nullptr);
+    /// Opt-in G2 disjoint Green Context partition (#8962): bind auxiliary prefill compute streams (e.g. ex_stream)
+    /// to prefill_ctx when active. Call before/between idle runs; partition must outlive Prefill::release().
+    void set_green_ctx(const core::GreenPartition* gp);
+    const core::GreenPartition* green_ctx() const noexcept { return green_; }
+    /// Create an auxiliary prefill compute stream bound to `gp`'s prefill Green Context when active on `device`,
+    /// falling back cleanly to a primary-context non-blocking stream when inactive or unsupported.
+    static bool create_aux_prefill_stream(const core::GreenPartition* gp, int device, void** out_stream,
+                                          bool* used_green_out = nullptr) noexcept;
 
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
     /// `borrow`/`borrow_bytes`: device memory to carve every buffer from (the top slots of the expert cache,
@@ -308,6 +316,10 @@ public:
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
+    STRATA_AGX_FIELD(std::function<int64_t(int64_t)> on_stage_ckpt_due;)   // AGX-HOOK:pf-ckpt-due
+    STRATA_AGX_FIELD(strata::agx::ExtPtr<strata::agx::PrefillExt>& agx_ext() noexcept { return agx_; })   // AGX-HOOK:pf-agx-ext
+    STRATA_AGX_FIELD(bool run_nodrain_agx(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, const std::vector<core::SessionState*>* stage_ss = nullptr, size_t seg_idx = 0, const int32_t* mrope_table = nullptr, int64_t mrope_cells = 0);)   // AGX-HOOK:pf-conv-nodrain
+    STRATA_AGX_FIELD(bool drain_conveyor_agx(std::string& err, bool commit_shadow = true);)   // AGX-HOOK:pf-conv-drain
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
@@ -392,6 +404,7 @@ public:
     /// STRATA_PREFILL_CPU_SHARE_BATCH=1 (batch slots beside the pool): set before each read - true while a slot decodes
     /// (its windows use the pool), so no chunk of that read takes the share; false lets the read's chunks take it.
     static void set_share_blocked(bool blocked);
+    static bool share_blocked() noexcept;
     /// --draft-costs (repeatable output): the default-armed share at a fixed value learned once on this machine (< 0: measured
     /// again, as before).  STRATA_PREFILL_CPU_SHARE, when set, still wins.  The balance's EMA and the per-layer gate are then skipped.
     static void fix_cpu_share(double share);
@@ -408,6 +421,11 @@ public:
         int64_t n = 0;
         int64_t pos0 = 0;
         std::vector<core::SessionState*> stage_ss;
+#ifdef STRATA_AGX_EXT
+        const float* const* embd_rows = nullptr;
+        const int32_t* mrope_table = nullptr;
+        int64_t mrope_cells = 0;
+#endif
     };
     /// Several prompts in ONE layer-major pass (the streamed experts of a layer are read once for all of them).  Each
     /// prompt fills its own sessions; `on_chunk` / `on_stage_chunk` report the FIRST prompt only.  Returns false with `err`
@@ -423,6 +441,13 @@ public:
     /// (with the prefill stream synchronized), allowing followers to populate their own `slot_mtp` draft KV.
     std::function<bool(size_t seg_idx, const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_multi_chunk;
 
+    /// Opt-in (STRATA_SPARSE_GDN_ANCHORS=1): per-stage, per-segment anchor capture callback fired for ALL
+    /// segments `seg_idx = 0..C-1` across ALL stages (intermediate & final) in `run_packed_conveyor_agx`,
+    /// `run_suffix_batch`, and `lm_run` when a slice completes a natural chunk-aligned anchor boundary.
+    STRATA_AGX_FIELD(
+        std::function<bool(size_t seg_idx, int64_t done, core::SessionState* seg_ss, void* stream, std::string& err)>
+            on_multi_stage_anchor_agx;)   // AGX-HOOK:pf-multi-stage-anchor
+
     /// Check whether `run_suffix_batch` can run `segs` on this instance without mutating any session state.
     bool suffix_batch_can_run(const std::vector<Seg>& segs, std::string* why = nullptr) const;
 
@@ -430,6 +455,12 @@ public:
     /// multiple segments (each with its own `pos0` and `stage_ss[0]`). Runs PLE/HC/attention/router/shared-expert
     /// per segment at exact M=S_i and runs routed MoE experts ONCE across all packed tokens in existing `m.T` buffers.
     bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err);
+
+    /// Opt-in (STRATA_PF_PACKED_CONVEYOR=1): multi-stage PP2/PP4 (and single-stage) zero-extra-VRAM packed
+    /// multi-agent super-batch prefill conveyor. Batches row-independent HC/dense GEMMs & routed MoE at M = T_tot
+    /// while isolating per-agent stateful PLE/GDN/KV/QSA slices (0 cross-tenant bleed).
+    STRATA_AGX_FIELD(bool packed_conveyor_can_run_agx(const std::vector<Seg>& segs, std::string* why = nullptr) const;)   // AGX-HOOK:pf-packed-conv-can
+    STRATA_AGX_FIELD(bool run_packed_conveyor_agx(const std::vector<Seg>& segs, std::string& err);)   // AGX-HOOK:pf-packed-conv-run
 
     bool layer_major_mid() const {
         const Prefill* p = this;
@@ -445,7 +476,7 @@ private:
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.
     int64_t lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap = 0);
-    int64_t lm_prepare_chain(int64_t n, std::string& why, bool has_img, int64_t max_super = 0);
+    int64_t lm_prepare_chain(int64_t n, std::string& why, bool has_img);
     void lm_release_chain();
     bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     struct LmSub { int seg = 0; int64_t c0 = 0, T = 0, t0 = 0; };   ///< a sub-chunk: prompt, first token, tokens, row in the super-chunk
@@ -462,6 +493,25 @@ private:
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     bool drain_pipeline(std::string& err);
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:pf-packed-conv-priv
+    struct PackedSliceArgAgx {
+        size_t  seg_idx = 0;
+        int64_t seg_c0  = 0;
+        int64_t pos0    = 0;
+        int64_t n       = 0;
+        int64_t off     = 0;
+    };
+    bool run_packed_stage_batch_agx(
+        const std::vector<Seg>& segs,
+        const std::vector<PackedSliceArgAgx>& slices,
+        int64_t T_tot,
+        int stage_idx,
+        std::vector<std::array<int32_t, 2>>* stage0_prev,
+        const float* hand_in_ptr,
+        const void* hand_ev_ptr,
+        bool hand_is_p2p,
+        std::string& err);
+#endif
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
     bool tap_block_ = false;
@@ -512,11 +562,10 @@ private:
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
+    const core::GreenPartition* green_ = nullptr;   ///< set_green_ctx (survives `reset`)
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
-#ifdef STRATA_AGX_EXT
-    std::unique_ptr<strata::agx::PrefillExt> agx_; // AGX-HOOK:ext-ptr
-#endif
+    STRATA_AGX_FIELD(strata::agx::ExtPtr<strata::agx::PrefillExt> agx_;)   // AGX-HOOK:prefill-ext
 };
 
 }  // namespace strata::prefill

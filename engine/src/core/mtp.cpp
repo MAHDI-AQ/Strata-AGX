@@ -1,11 +1,8 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/mtp.hpp"
-#include "strata/agx/hooks.hpp" // AGX-HOOK:mtp-inc
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
-#include "strata/agx/dispatch_conv_mtp.hpp"
-#endif
+#include "strata/agx/core_hooks.hpp"   // AGX-HOOK:mtp-core-hooks-inc
+#include "strata/agx/mtp_merged_pass.hpp"   // AGX-HOOK:mtp-merged-inc
 #include "strata/core/batch_wide_groups.hpp"
 #include "strata/core/mtp_geometry_error.hpp"
 #include "strata/core/mtp_head_rule.hpp"
@@ -20,6 +17,11 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/swarm_mtp.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/env.hpp"
+#include "strata/agx/l2_policy_arbiter.hpp"      // AGX-HOOK:l2-mtp-dense-inc
+#include "strata/agx/vulcan_sparsity_mtp24.hpp"   // AGX-HOOK:vulcan-mtp24-inc
+#endif
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -292,12 +294,12 @@ namespace { void flush_mtp_profile_and_timing(); }  // defined below with g_mp /
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     cs_busy_ = false;
-    STRATA_AGX_HOOK(strata::agx::lane_c::mtp_on_destroy(*this)); // AGX-HOOK:mtp-dtor
+    STRATA_AGX_HOOK(strata::agx::mtp_merged_on_destroy_agx(*this));   // AGX-HOOK:mtp-merged-dtor
     flush_mtp_profile_and_timing();
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    if (dense4_) cudaFree(dense4_);
+    if (dense4_) { STRATA_AGX_HOOK(strata::agx::l2_arbiter_unregister_mtp_dense_agx(device_, dense4_)); cudaFree(dense4_); }   // AGX-HOOK:l2-mtp-dense4-unreg
     for (int tr = 0; tr < 2; ++tr) {
         for (auto& e : round_exec_[tr]) if (e) cudaGraphExecDestroy(e);
         for (auto& e : step_exec_[tr]) if (e) cudaGraphExecDestroy(e);
@@ -324,6 +326,10 @@ MtpDrafter::~MtpDrafter() {
     if (sh_fork_) cudaEventDestroy(sh_fork_);
     if (sh_join_) cudaEventDestroy(sh_join_);
     if (owns_weights_ && dense_) {
+#ifdef STRATA_AGX_EXT
+        strata::agx::cuda::vulcan_mtp24_release_device(device_);   // AGX-HOOK:vulcan-mtp24-rel
+        strata::agx::l2_arbiter_unregister_mtp_dense_agx(device_, dense_);   // AGX-HOOK:l2-mtp-dense-unreg
+#endif
         for (const auto& t : tensors_)   // the STRATA_MTP_Q8_SM60 registrations first (a no-op for the rest)
             if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
         cudaFree(dense_);
@@ -394,6 +400,7 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
     }
     if (cudaMalloc((void**) &dense4_, (size_t) total) != cudaSuccess) { err = "mtp: the Q4_0 projections do not fit"; return false; }
     cudaMemcpy(dense4_, host.data(), (size_t) total, cudaMemcpyHostToDevice);
+    STRATA_AGX_HOOK(strata::agx::l2_arbiter_register_mtp_dense_agx(device_, dense4_, (size_t) total));   // AGX-HOOK:l2-mtp-dense4-reg
     vram_ += total;
     std::fprintf(stderr, "strata mtp: --mtp-q4: %zu projections as Q4_0 (%.1f MiB)\n", plan.size(), (double) total / 1048576.0);
     return true;
@@ -470,6 +477,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         tensors_ = shared->tensors_;
         owns_weights_ = false;
         owns_draft_head_ = false;
+        if (green_ == nullptr && shared->green_ != nullptr && shared->green_->device() == device_) {
+            green_ = shared->green_;
+        }
     }
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
@@ -525,8 +535,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         }
         cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+        STRATA_AGX_HOOK(strata::agx::l2_arbiter_register_mtp_dense_agx(device_, dense_, blob.size()));   // AGX-HOOK:l2-mtp-dense-reg
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
+#ifdef STRATA_AGX_EXT
+        if (strata::agx::env().vulcan_mtp_24_sparse > 0)   // AGX-HOOK:vulcan-mtp24-reg
+            for (const auto& t : tensors_) if (t.kind == "q8_0") { int tp = 0; const void* kp = wq(t.name.c_str(), tp);
+                strata::agx::cuda::vulcan_mtp24_register_device_weight_with_key(kp, dense_ + t.off, t.name.c_str(), GGML_Q8_0, tp, (int) t.rows, (int) t.cols, device_); }
+#endif
     }
 #if defined(STRATA_HAVE_Q4S)
     // ---- the routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF or q4s .strata)
@@ -1042,10 +1058,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         carve(real, (uint64_t) shared->max_t_, shared_W);
     } else {
         if (cudaMalloc(&arena_, count.used) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }
-        STRATA_AGX_HOOK(if (!strata::agx::lane_c::mtp_memset_arena_async(*this, arena_, 0, count.used, cs_, true)) cudaMemset(arena_, 0, count.used)); // AGX-HOOK:mtp-memset-arena
-#ifndef STRATA_AGX_EXT
         cudaMemset(arena_, 0, count.used);
-#endif
         arena_bytes_ = count.used;
         owns_arena_ = true;
         Bump real;
@@ -1062,6 +1075,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
     // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
     bool prio = false;
+    bool made_green = false;
 #if !defined(STRATA_USE_HIP)
     int prio_hi = 0;
 #endif
@@ -1073,7 +1087,25 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #else
     const bool want_hi_prio = force_on_ && hi_prio;
 #endif
-    if (want_hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
+    if (green_ != nullptr && green_->active() && green_->device() == device_) {
+        int g_prio = 0;
+        if (want_hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) {
+            g_prio = prio_hi;
+        } else if (want_hi_prio) {
+            (void) cudaGetLastError();
+        }
+        // Bind BOTH cs_ and side_ to the SAME Decode Green Context so every captured MTP graph
+        // (including dual-stream sh_fork_/sh_join_ edges) has zero cross-Green-Context graph edges.
+        if (green_->create_decode_stream(&cs_, g_prio) && green_->create_decode_stream(&side_, g_prio)) {
+            made_green = true;
+            prio = (g_prio != 0);
+        } else {
+            if (cs_) { (void) cudaStreamDestroy(cs_); cs_ = nullptr; }
+            if (side_) { (void) cudaStreamDestroy(side_); side_ = nullptr; }
+            (void) cudaGetLastError();
+        }
+    }
+    if (!made_green && want_hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
         prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
     cudaGetLastError();
 #endif
@@ -1100,12 +1132,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         (void) cudaGetLastError();
     }
 #endif
-    if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
+    if (!made_green && !prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
 #if !defined(STRATA_USE_HIP)
-    bool side_ok = prio && cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
+    bool side_ok = made_green;
     if (!side_ok) {
-        (void) cudaGetLastError();
-        side_ok = cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) == cudaSuccess;
+        side_ok = prio && cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
+        if (!side_ok) {
+            (void) cudaGetLastError();
+            side_ok = cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) == cudaSuccess;
+        }
     }
     if (!side_ok ||
         cudaEventCreateWithFlags(&sh_fork_, cudaEventDisableTiming) != cudaSuccess ||
@@ -1142,14 +1177,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             h_qsa_floor_ = (int32_t*) hqf;
             m_qsa_floor_ = (int32_t*) mqf;
             *h_qsa_floor_ = 0;
-            STRATA_AGX_HOOK(if (!strata::agx::lane_c::mtp_memset_arena_async(*this, d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_, true)) cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t))); // AGX-HOOK:mtp-memset-qsasel
-#ifndef STRATA_AGX_EXT
             cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
-#endif
             mtp_sparse_kv_on_ = true;
             if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_SPARSE_K"); e && e[0]) mtp_sparse_k_ = std::clamp(std::atoi(e), 32, 1024);
             if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_LOCAL_WIN"); e && e[0]) mtp_local_win_ = std::clamp(std::atoi(e), 64, 2048);
             std::fprintf(stderr, "strata mtp: R9700 QSA-sparse attention active (sparse<=%d + local=%d cells)\n", mtp_sparse_k_, mtp_local_win_);
+        }
+    } else if (STRATA_AGX_IF(strata::agx::mtp_reuse_qsa_index_enabled_agx())) {   // AGX-HOOK:mtp-qsa-reuse-alloc
+        void *hqf = nullptr, *mqf = nullptr;
+        if (cudaMalloc((void**) &d_qsa_sel_, 4128 * sizeof(int32_t)) == cudaSuccess && mapped(sizeof(int32_t), &hqf, &mqf)) {
+            h_qsa_floor_ = (int32_t*) hqf; m_qsa_floor_ = (int32_t*) mqf; *h_qsa_floor_ = 0; cudaMemsetAsync(d_qsa_sel_, 0xff, 4128 * sizeof(int32_t), cs_);
         }
     }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
@@ -1499,7 +1536,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             std::getenv("STRATA_RDNA23_NO_MTP_SUB") == nullptr) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (1600ull << 20)) {
-                const int64_t prefix_n = strata::core::rdna23_device_card(device_) == strata::core::Rdna23Card::Rx7900Xt
+                const int64_t prefix_n = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(device_))
                     ? int64_t(49152) : int64_t(32768);
                 const int64_t tail_start = std::min<int64_t>(248000, n_vocab_);
                 const int64_t p_end = std::min<int64_t>(prefix_n, tail_start);
@@ -1553,7 +1590,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             const int head_dev = head->device();
-            if (head_dev >= 0 && head_dev != device_) {
+            if (STRATA_AGX_IF(head->is_split())) {   // AGX-HOOK:tp-head-mtp-gather
+                if (!head->gather_rows(dvocab_host_.data(), n_dvocab_, device_, (uint8_t*) dhead_, err)) return false;
+            } else if (head_dev >= 0 && head_dev != device_) {
                 // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
                 // gathered where the head is and the subset copied over once
                 void* tmp = nullptr;
@@ -1570,7 +1609,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                         ok_x = cudaDeviceSynchronize() == cudaSuccess;
                     }
                 }
-                ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
+                ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDefault) == cudaSuccess;
                 {
                     const OnDevice on_head(head_dev);
                     if (tmp) cudaFree(tmp);
@@ -1646,6 +1685,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                                                  : "installed draft_vocab.bin is single-tier or too small to split"),
                      dhead_ == nullptr ? "full" : "subset");
     }
+    if (STRATA_AGX_IF(dhead_ == nullptr && head != nullptr && head->is_split())) { err = "mtp: sharded output head requires --mtp-draft-vocab"; return false; }   // AGX-HOOK:tp-head-mtp-req-dvocab
+    STRATA_AGX_HOOK(if (dhead_ == nullptr && head != nullptr) strata::agx::native_head_register_raw_reader_agx(head, "mtp_full_vocab"));   // AGX-HOOK:planar-q6k-mtp-raw-lock
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
 }
@@ -2016,7 +2057,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const int T = 1;
-    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
+    const int64_t N = g.n_embd, HC = g.hc, K = STRATA_AGX_OR(strata::agx::mtp_top_k_eff_agx(ss.k), ss.k), NH = g.n_head, HD = g.head_dim;   // AGX-HOOK:mtp-topk-eff
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const int32_t* step = step_ + step_row * 4;
@@ -2053,6 +2094,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
+        if (STRATA_AGX_IF(strata::agx::mtp_try_qsa_sparse_reuse_agx(d_qsa_sel_, m_qsa_floor_, const_cast<int32_t*>(step), T, step_row >= max_t_ && step_row < 2 * max_t_ - 1, ident_, cap_, (int) window_, cs))) {} else   // AGX-HOOK:mtp-qsa-reuse
         if (mtp_sparse_kv_on_ && d_qsa_sel_ != nullptr && m_qsa_floor_ != nullptr)
             df2_mtp_qsa_sparse_ids(const_cast<int32_t*>(step), T, d_qsa_sel_, 2064, mtp_sparse_k_, mtp_local_win_, ident_, cap_, m_qsa_floor_, cs);
         else if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
@@ -2146,6 +2188,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             native_router_topk_logits(logits_, ids_, w_, T, cs);
         }
 #endif
+        else if (STRATA_AGX_IF(K < ss.k)) { bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs); router_top10(logits_, T, (int) g.n_expert, (int) K, ids_, w_, cs); }   // AGX-HOOK:mtp-topk-route1
         else {
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
@@ -2461,7 +2504,8 @@ bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::st
         coupled_rec_ = false;
         select_j_ = -1;
     }
-    if (ok && m_top4_tok_ != nullptr && !coupled && strata::core::r9700_q4_draft_active()) {
+    if (ok && m_top4_tok_ != nullptr && !coupled &&
+        (strata::core::r9700_q4_draft_active() || STRATA_AGX_IF(strata::agx::env().token_tree))) {   // AGX-HOOK:mtp-top4-round
         const bool sub_t4 = dhead_ != nullptr;
         mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
                       m_top4_tok_, m_top4_prob_, cs, top4_scratch_);
@@ -2507,7 +2551,8 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
     kv_defer_rec_ = false;
     coupled_rec_ = false;
     select_j_ = -1;
-    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps && strata::core::r9700_q4_draft_active()) {
+    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps &&
+        (strata::core::r9700_q4_draft_active() || STRATA_AGX_IF(strata::agx::env().token_tree))) {   // AGX-HOOK:mtp-top4-step
         const bool sub_t4 = dhead_ != nullptr;
         mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
                       m_top4_tok_ + j * 4, m_top4_prob_ + j * 4, cs, top4_scratch_);
@@ -2771,7 +2816,6 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
         return false;
     }
     pf_cap_ = n * per_row;
-    STRATA_AGX_HOOK((void) strata::agx::lane_c::mtp_reserve_persistent_bounce(*this, g_ ? (g_->hc * g_->n_embd) : 0, 256, err)); // AGX-HOOK:mtp-bounce-reserve
     return true;
 }
 
@@ -2819,6 +2863,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         int32_t* tk = rec.data();
         int32_t* stp = tk + n;
         int32_t* ps = stp + 4 * n;
+        const bool agx_mpf = STRATA_AGX_IF(strata::agx::mrope_decoupled_pf_is_active_agx());   // AGX-HOOK:mtp-pf-mrope
+        const int32_t agx_md = agx_mpf ? 0 : STRATA_AGX_OR(strata::agx::mrope_decoupled_mtp_delta_agx(this), 0);
         for (int64_t i = 0; i < n; ++i) {
             const int64_t cell = cell0 + i;
             tk[i] = next_tokens[i];
@@ -2826,7 +2872,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             stp[i * 4 + 1] = (int32_t) (cell + 1);
             stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
             stp[i * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
+            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) (cell + agx_md);
         }
         if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
             err = "mtp prefill: the input records upload failed";
@@ -2838,16 +2884,17 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         for (int64_t c = 0; c < n; c += max_t_) {
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= first_needed) continue;
-            if (!capture_prefill_dev(T, err)) return false;
+            if (!agx_mpf && !capture_prefill_dev(T, err)) return false;   // AGX-HOOK:mtp-pf-mrope-cap
             if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
+                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDefault,
                                 cs_) != cudaSuccess ||
-                cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
+                (!agx_mpf && cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess)) {   // AGX-HOOK:mtp-pf-mrope-run
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            if (agx_mpf && !record_forward(T, -1, cs_, err)) return false;   // AGX-HOOK:mtp-pf-mrope-eager
         }
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
             (void) cudaStreamQuery(cs_);
@@ -2861,10 +2908,12 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         ms_prefill += ms_since(t0);
         return true;
     }
+    const bool agx_mpf = STRATA_AGX_IF(strata::agx::mrope_decoupled_pf_is_active_agx());   // AGX-HOOK:mtp-pf-mrope-s
+    const int32_t agx_md = agx_mpf ? 0 : STRATA_AGX_OR(strata::agx::mrope_decoupled_mtp_delta_agx(this), 0);
     for (int64_t c = 0; c < n; c += max_t_) {
         const int T = (int) std::min<int64_t>(max_t_, n - c);
         if (cell0 + c + T <= first_needed) continue;
-        if (!capture_prefill(T, err)) return false;
+        if (!agx_mpf && !capture_prefill(T, err)) return false;   // AGX-HOOK:mtp-pf-mrope-cap2
         for (int t = 0; t < T; ++t) {
             const int64_t cell = cell0 + c + t;
             h_tok_[t] = next_tokens[c + t];
@@ -2872,13 +2921,14 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_step_[t * 4 + 1] = (int32_t) (cell + 1);
             h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
+            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) (cell + agx_md);
         }
-        if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
+        if (agx_mpf) { using namespace strata::kernels; copy_i32_from_mapped(tok_, m_tok_, T, cs_); copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_); copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_); }   // AGX-HOOK:mtp-pf-mrope-cp
+        if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDefault,
                             cs_) != cudaSuccess ||
-            cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||
+            (agx_mpf ? !record_forward(T, -1, cs_, err) : (cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess)) ||
             cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+            if (err.empty()) err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
     }
@@ -2947,11 +2997,17 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
 #endif
     const OnDevice on_device(device_);
+    STRATA_AGX_FIELD(strata::agx::ScopedDecodeMropeNull agx_mtp_dec_null;)   // AGX-HOOK:mtp-dec-mrope-null
+    STRATA_AGX_FIELD(strata::agx::ScopedL2MtpDensePin agx_l2_mtp_pin(device_, cs_, (q4_ && dense4_) ? dense4_ : dense_);)   // AGX-HOOK:l2-mtp-dense-draft
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
+    if (STRATA_AGX_IF(strata::agx::mtp_merged_enabled_agx())) {   // AGX-HOOK:mtp-merged-draft
+        const int mr = STRATA_AGX_OR(strata::agx::mtp_try_draft_single_merged_agx(*this, T, tokens, p, a, drafts, err, probs, min_p, n_drafts, result), -1);
+        if (mr >= 0) return mr != 0;
+    }
     // #783 PR-i (stuchapin909): the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
@@ -3011,12 +3067,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
+    const int32_t agx_md = STRATA_AGX_OR(strata::agx::mrope_decoupled_mtp_delta_agx(this), 0);   // AGX-HOOK:mtp-draft-mrope
     auto put = [&](int row, int64_t cell) {
         h_step_[row * 4 + 0] = (int32_t) cell;
         h_step_[row * 4 + 1] = (int32_t) (cell + 1);
         h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) (cell + agx_md);
     };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
@@ -3044,6 +3101,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         } else {
             cudaMemsetAsync(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
         }
+    } else if (STRATA_AGX_IF(strata::agx::mtp_reuse_qsa_index_enabled_agx()) && d_qsa_sel_ != nullptr && h_qsa_floor_ != nullptr) {   // AGX-HOOK:mtp-qsa-reuse-stage
+        int64_t fl = first_needed(); if (floor_on_ && h_floor_ != nullptr && *h_floor_ > fl) fl = *h_floor_;
+        STRATA_AGX_HOOK(strata::agx::mtp_stage_qsa_reuse_agx(d_qsa_sel_, h_qsa_floor_, qsa_sel_row_, qsa_sel_cap_, (int32_t) fl, cs_));
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
@@ -3248,6 +3308,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
 bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                             float* probs, float min_p, int* n_drafts, DraftResult* result) {
+    STRATA_AGX_FIELD(strata::agx::ScopedL2MtpDensePin agx_l2_mtp_pin(device_, cs_, (q4_ && dense4_) ? dense4_ : dense_);)   // AGX-HOOK:l2-mtp-dense-dlong
     if (kv_skipped_) {
         if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
         err = "mtp: this drafter owns shared weights only (no private K/V)";
@@ -3256,6 +3317,11 @@ bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int3
     if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
         return false;
+    }
+    STRATA_AGX_FIELD(strata::agx::ScopedDecodeMropeNull agx_mtp_dec_null;)   // AGX-HOOK:mtp-dlong-mrope-null
+    if (STRATA_AGX_IF(strata::agx::mtp_merged_enabled_agx())) {   // AGX-HOOK:mtp-merged-draft-long
+        const int mr = STRATA_AGX_OR(strata::agx::mtp_try_draft_long_merged_agx(*this, T, tokens, p, a, drafts, err, probs, min_p, n_drafts, result), -1);
+        if (mr >= 0) return mr != 0;
     }
     if (a < max_t_) return draft(std::min(T, max_t_), tokens, p, a, drafts, err, probs, min_p, n_drafts, result);
     // the window's rows: the bound buffer, or the rows draft() would stage from
@@ -3277,7 +3343,7 @@ bool MtpDrafter::stage_source_R(int T, std::string& err) {
     const Clock::time_point t_src = Clock::now();
     struct SrcTime { MtpDrafter& d; Clock::time_point t; ~SrcTime() { d.ms_src += ms_since(t); ++d.n_src; } } src_time{*this, t_src};
     if (cudaMemcpyAsync((void*) window_R_, src_R_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                        cudaMemcpyDefault, cs_) != cudaSuccess) {
         err = "mtp: staging the window's residual rows failed";
         return false;
     }
@@ -3287,6 +3353,7 @@ bool MtpDrafter::stage_source_R(int T, std::string& err) {
 bool MtpDrafter::prepare_chain(std::string& err) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
+    STRATA_AGX_FIELD(strata::agx::ScopedDecodeMropeNull agx_mtp_dec_null;)   // AGX-HOOK:mtp-pchain-mrope-null
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
@@ -3308,6 +3375,7 @@ bool MtpDrafter::prepare_chain(std::string& err) {
             err = "mtp: event creation failed";
             return false;
         }
+    if (STRATA_AGX_IF(strata::agx::mtp_merged_enabled_agx()) && !STRATA_AGX_OR(strata::agx::mtp_prepare_chain_merged_agx(*this, err), true)) return false;   // AGX-HOOK:mtp-merged-prep-chain
     return true;
 }
 
@@ -3315,6 +3383,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
                               int n_out, int n_early, std::string& err) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
+    STRATA_AGX_FIELD(strata::agx::ScopedDecodeMropeNull agx_mtp_dec_null;)   // AGX-HOOK:mtp-chain-mrope-null
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
@@ -3322,10 +3391,27 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
     if (!force_on_ || ev_chain_ == nullptr) { err = "mtp: chains need prepare_chain"; return false; }
     if (!owns_arena_) { err = "mtp: async chains require a private scratch arena"; return false; }
-    if (T < 1 || T > max_t_ || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 || n_force < 0 || n_force > n_out ||
-        n_force > 16) {
+    if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 ||
+        n_force < 0 || n_force > n_out || n_force > 16) {
         err = "mtp: chain arguments out of range";
         return false;
+    }
+    if (a >= max_t_) {
+        // Chunk >max_t_ accepted bursts through KV-only prefill (sync=false on cs_), then launch
+        // a 1-row chain from row `a` (mirroring draft_long; never widens MtpDrafter::max_t_ > 8).
+        const float* rows = (src_R_ != nullptr && src_R_ != window_R_) ? src_R_ : window_R_;
+        if (rows == nullptr) { err = "mtp: no window rows bound"; return false; }
+        if (!prefill(rows, tokens, a, p, err, false)) return false;
+        const float* saved = src_R_;
+        src_R_ = rows + (size_t) a * (size_t) (g_->hc * g_->n_embd);
+        const bool ok = chain_launch(1, tokens + a, p + a, 0, force, n_force, n_out, n_early, err);
+        src_R_ = saved;
+        return ok;
+    }
+    if (T > max_t_) T = max_t_;
+    if (STRATA_AGX_IF(strata::agx::mtp_merged_enabled_agx())) {   // AGX-HOOK:mtp-merged-chain-launch
+        const int mr = STRATA_AGX_OR(strata::agx::mtp_try_chain_launch_merged_agx(*this, T, tokens, p, a, force, n_force, n_out, n_early, err), -1);
+        if (mr >= 0) return mr != 0;
     }
     const int tier = vocab_tier_.step_round(tokens, T);
     if (round_exec_[tier][T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
@@ -3337,12 +3423,13 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         if (end_c > p && !shared_kv_prepare_write(*st_.shared_kv, p, end_c - p, cs_, err)) return false;
     }
     const int64_t NH = g_->n_head;
+    const int32_t agx_md = STRATA_AGX_OR(strata::agx::mrope_decoupled_mtp_delta_agx(this), 0);   // AGX-HOOK:mtp-draft-mrope
     auto put = [&](int row, int64_t cell) {
         h_step_[row * 4 + 0] = (int32_t) cell;
         h_step_[row * 4 + 1] = (int32_t) (cell + 1);
         h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
         h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) (cell + agx_md);
     };
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
@@ -3354,6 +3441,10 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;
     h_row_[1] = 0;
+    if (STRATA_AGX_IF(strata::agx::mtp_reuse_qsa_index_enabled_agx()) && d_qsa_sel_ != nullptr && h_qsa_floor_ != nullptr) {   // AGX-HOOK:mtp-qsa-reuse-chain
+        int64_t fl = first_needed(); if (floor_on_ && h_floor_ != nullptr && *h_floor_ > fl) fl = *h_floor_;
+        STRATA_AGX_HOOK(strata::agx::mtp_stage_qsa_reuse_agx(d_qsa_sel_, h_qsa_floor_, qsa_sel_row_, qsa_sel_cap_, (int32_t) fl, cs_));
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_tier_ = tier;
@@ -3383,6 +3474,10 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (chain_n_ < 1 || n_out <= chain_n_) return true;
+    if (STRATA_AGX_IF(strata::agx::mtp_merged_enabled_agx())) {   // AGX-HOOK:mtp-merged-chain-ext
+        const int mr = STRATA_AGX_OR(strata::agx::mtp_try_chain_extend_merged_agx(*this, n_out, err), -1);
+        if (mr >= 0) return mr != 0;
+    }
     if (!decode_ready(err)) return false;
     if (n_out > max_t_ - 1 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
     for (int j = chain_n_; j < n_out; ++j)
@@ -3469,7 +3564,7 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
     (void) items; (void) n_items; (void) n_drafts;
     return false;
 #else
-    if (items == nullptr || n_items < 1 || n_drafts < 1 || n_drafts > 3 || g_ == nullptr || head_ == nullptr || wt_ == nullptr) return false;
+    if (items == nullptr || n_items < 1 || n_drafts < 1 || n_drafts > STRATA_AGX_OR(strata::agx::mtp_wide_max_drafts_agx(), 3) || g_ == nullptr || head_ == nullptr || wt_ == nullptr) return false;
     if (experts_ == nullptr || dense_ == nullptr || ss_ == nullptr || ss_->k < 1) return false;
     if (experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
     if (strata::core::batch_mtp_fused_chunk_cap(max_t_, strata::kernels::kFusedGrMaxT,
@@ -3483,12 +3578,12 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
         const BatchSlotDraft& it = items[i];
         const MtpDrafter* sl = it.slot;
         if (sl == nullptr || it.R_rows == nullptr || it.tokens == nullptr || it.out_drafts == nullptr) return false;
-        if (it.keep < 1 || it.keep > 4 || it.pos0 < 0) return false;
+        if (it.keep < 1 || it.keep > STRATA_AGX_OR(strata::agx::mtp_wide_max_keep_agx(), 4) || it.pos0 < 0) return false;
         for (int j = 0; j < i; ++j)
             if (items[j].slot == sl) return false;
         if (sl->device_ != device_ || sl->window_ != sl_win || sl->cap_ != sl_cap || sl->g_ != g_) return false;
         if (!sl->kv_only_slot_ && (sl->max_t_ < 2 || std::min(sl->max_t_ - 1, sl->max_drafts_) < n_drafts)) return false;
-        if (sl->coupled_active_ || sl->cell_floor_enabled() || sl->chain_live_ || sl->experts_lent_) return false;
+        if ((sl->coupled_active_ && !STRATA_AGX_IF(strata::agx::mtp_wide_allow_coupled_agx())) || sl->cell_floor_enabled() || sl->chain_live_ || sl->experts_lent_) return false;
         if (sl->rr_res_ != nullptr) return false;
         if (sl->hnorm_stream_ != hnorm_stream_ || (sl->owns_weights_ && sl->q4_ != q4_) || (sl->owns_draft_head_ && sl->q4_head_ != q4_head_)) return false;
         if (sl->experts_ != experts_ || sl->dense_ != dense_ || sl->ss_ == nullptr || sl->ss_->k != ss_->k) return false;
@@ -3584,13 +3679,14 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
         bm_cascade_slots_ = 0;
     };
 
+    const uint64_t kBmD = STRATA_AGX_OR(strata::agx::mtp_wide_bm_depth_agx(), uint64_t(4));
     const bool ok_map = mapped((size_t) (2 * M * 4 + 64), (void**) &h_bm_tok_, (void**) &m_bm_tok_) &&
-                        mapped((size_t) (5 * M * 4 * 4 + 64), (void**) &h_bm_step_, (void**) &m_bm_step_) &&
-                        mapped((size_t) (5 * M * NH * 4 + 64), (void**) &h_bm_pos_, (void**) &m_bm_pos_) &&
-                        mapped((size_t) (5 * M * NKV * 4 + 64), (void**) &h_bm_pos_kv_, (void**) &m_bm_pos_kv_) &&
+                        mapped((size_t) ((kBmD + 1) * M * 4 * 4 + 64), (void**) &h_bm_step_, (void**) &m_bm_step_) &&
+                        mapped((size_t) ((kBmD + 1) * M * NH * 4 + 64), (void**) &h_bm_pos_, (void**) &m_bm_pos_) &&
+                        mapped((size_t) ((kBmD + 1) * M * NKV * 4 + 64), (void**) &h_bm_pos_kv_, (void**) &m_bm_pos_kv_) &&
                         mapped((size_t) (M * 4 + 64), (void**) &h_bm_floor_, (void**) &m_bm_floor_) &&
-                        mapped((size_t) (4 * M * 4 + 64), (void**) &h_bm_out_, (void**) &m_bm_out_) &&
-                        mapped((size_t) (4 * M * 4 + 64), (void**) &h_bm_prob_, (void**) &m_bm_prob_) &&
+                        mapped((size_t) (kBmD * M * 4 + 64), (void**) &h_bm_out_, (void**) &m_bm_out_) &&
+                        mapped((size_t) (kBmD * M * 4 + 64), (void**) &h_bm_prob_, (void**) &m_bm_prob_) &&
                         (cascade_slots < 2 || mapped(sizeof(strata::kernels::QsaCascadeDesc) + 64,
                                                      (void**) &h_bm_cascade_, (void**) &m_bm_cascade_)) &&
                         (imode < 1 || (mapped((size_t) (2 * M * sizeof(strata::kernels::QsaAttnPools) + 64),
@@ -3606,9 +3702,9 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
 
     auto carve = [&](Bump& b) {
         bm_tok_ = b.take<int32_t>(2 * M);
-        bm_step_ = b.take<int32_t>(5 * M * 4);
-        bm_pos_ = b.take<int32_t>(5 * M * NH);
-        bm_pos_kv_ = b.take<int32_t>(5 * M * NKV);
+        bm_step_ = b.take<int32_t>((kBmD + 1) * M * 4);
+        bm_pos_ = b.take<int32_t>((kBmD + 1) * M * NH);
+        bm_pos_kv_ = b.take<int32_t>((kBmD + 1) * M * NKV);
         bm_floor_ = b.take<int32_t>(M);
         if (imode >= 1) {
             bm_pools_ = b.take<strata::kernels::QsaAttnPools>(2 * M);
@@ -3648,10 +3744,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
         err = "mtp batch: staging buffers do not fit";
         return false;
     }
-    STRATA_AGX_HOOK(if (!strata::agx::lane_c::mtp_memset_arena_async(*this, bm_arena_, 0, count.used, cs_, true)) cudaMemset(bm_arena_, 0, count.used)); // AGX-HOOK:mtp-memset-bm
-#ifndef STRATA_AGX_EXT
     cudaMemset(bm_arena_, 0, count.used);
-#endif
     Bump real;
     real.base = (uint8_t*) bm_arena_;
     carve(real);
@@ -3865,7 +3958,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
     if (!decode_ready(err)) return false;
     const ModelGeometry& g = *g_;
     const SessionState& ss = *ss_;
-    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
+    const int64_t N = g.n_embd, HC = g.hc, K = STRATA_AGX_OR(strata::agx::mtp_top_k_eff_agx(ss.k), ss.k), NH = g.n_head, HD = g.head_dim;   // AGX-HOOK:mtp-topk-eff
     const int64_t use_win = slot_window >= 0 ? slot_window : window_;
     const int64_t use_cap = slot_cap > 0 ? slot_cap : cap_;
     const QsaShapes s = shapes_of(g);
@@ -4030,6 +4123,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             native_router_topk_logits(logits_, ids_, w_, T, cs);
         }
 #endif
+        else if (STRATA_AGX_IF(K < ss.k)) { bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs); router_top10(logits_, T, (int) g.n_expert, (int) K, ids_, w_, cs); }   // AGX-HOOK:mtp-topk-route2
         else {
             for (int t = 0; t < T; ++t) {
                 bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
@@ -4289,10 +4383,16 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         return false;
     }
     const OnDevice on_device(device_);
+    STRATA_AGX_FIELD(strata::agx::ScopedDecodeMropeNull agx_mtp_dec_null;)   // AGX-HOOK:mtp-slots-mrope-null
+    STRATA_AGX_FIELD(strata::agx::ScopedL2MtpDensePin agx_l2_mtp_pin(device_, cs_, (q4_ && dense4_) ? dense4_ : dense_);)   // AGX-HOOK:l2-mtp-dense-slots
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (!ensure_batch_mtp_buffers(err, items[0].slot->cap_)) return false;
+    if (STRATA_AGX_IF(strata::agx::mtp_merged_or_wide_slots_needed_agx(items, n_items))) {   // AGX-HOOK:mtp-merged-slots
+        const int mr = STRATA_AGX_OR(strata::agx::mtp_try_draft_slots_merged_agx(*this, items, n_items, err, n_drafts), -1);
+        if (mr >= 0) return mr != 0;
+    }
 
     // Canonicalize order by slot pointer so round-robin slot rotation reuses the exact same captured graphs.
     std::vector<int> order((size_t) n_items);
@@ -4305,13 +4405,13 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
     const int M = bm_max_t_;
     const int64_t sl_win = items[0].slot->window_;
     const int64_t sl_cap = items[0].slot->cap_;
-    auto put_step = [&](int row, int64_t cell) {
+    auto put_step = [&](int row, int64_t cell, int32_t md = 0) {   // AGX-HOOK:mtp-slots-mrope-delta
         h_bm_step_[row * 4 + 0] = (int32_t) cell;
         h_bm_step_[row * 4 + 1] = (int32_t) (cell + 1);
         h_bm_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
         h_bm_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_bm_pos_[row * NH + h] = (int32_t) cell;
-        for (int64_t h = 0; h < NKV; ++h) h_bm_pos_kv_[row * NKV + h] = (int32_t) cell;
+        for (int64_t h = 0; h < NH; ++h) h_bm_pos_[row * NH + h] = (int32_t) (cell + md);
+        for (int64_t h = 0; h < NKV; ++h) h_bm_pos_kv_[row * NKV + h] = (int32_t) (cell + md);
     };
 
     static const bool direct_r97 = strata::core::r9700_q4_env_sub("STRATA_BATCH_MTP_NOGRAPH", true);
@@ -4464,7 +4564,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 const int32_t fl = (int32_t) std::min<int64_t>(it.slot->cell_floor(), 0x7fffffff);
                 h_bm_floor_[i] = fl;
                 if (fl > 0) has_floor = true;
-                for (int d = 0; d < n_drafts; ++d) put_step((1 + d) * M + i, it.pos0 + a + d);
+                for (int d = 0; d < n_drafts; ++d) put_step((1 + d) * M + i, it.pos0 + a + d, STRATA_AGX_OR(strata::agx::mrope_decoupled_mtp_delta_agx(it.slot), 0));   // AGX-HOOK:mtp-slots-md1
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             // Catch-up passes for slots with keep > 1 (rows 0 .. keep-2 in chronological order)
@@ -4477,7 +4577,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                         cu_items[nc] = idx;
                         states_cu[nc] = states_acc[i];
                         h_bm_tok_[nc] = it.tokens[c_pass];
-                        put_step(nc, it.pos0 + c_pass);
+                        put_step(nc, it.pos0 + c_pass, STRATA_AGX_OR(strata::agx::mrope_decoupled_mtp_delta_agx(it.slot), 0));   // AGX-HOOK:mtp-slots-md2
                         ++nc;
                     }
                 }
@@ -4523,7 +4623,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 const char* v = std::getenv("STRATA_BATCH_MTP_NOGRAPH");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
-            const bool chunk_pow2 = (chunk == 16 || chunk == 32 || chunk == 64 || chunk == bm_max_t_);
+            const bool chunk_pow2 = (chunk == 16 || chunk == 32 || chunk == 64 || chunk == bm_max_t_ || STRATA_AGX_IF(strata::agx::mtp_wide_chunk_graph_ok_agx(chunk, bm_max_t_)));
             const bool use_multi_graph = !multi_nograph && !strata::core::r9700_q4_active() && chunk_pow2;
             if (use_multi_graph) {
                 std::vector<uintptr_t> gkey;
@@ -4574,7 +4674,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             for (int c = 0; c < n_cu; ++c) {
                 const BatchSlotDraft& it = items[cu_items[c]];
                 h_bm_tok_[c] = it.tokens[0];
-                put_step(c, it.pos0);
+                put_step(c, it.pos0, STRATA_AGX_OR(strata::agx::mrope_decoupled_mtp_delta_agx(it.slot), 0));   // AGX-HOOK:mtp-slots-md3
                 if (use_indirect) {
                     h_bm_pools_[c] = qsa_attn_pools(*states_cu[c]);
                     h_bm_R_src_[c] = it.R_rows;
@@ -4584,7 +4684,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
                 const int a = it.keep - 1;
                 h_bm_tok_[M + i] = it.tokens[a];
-                put_step(M + i, it.pos0 + a);
+                put_step(M + i, it.pos0 + a, STRATA_AGX_OR(strata::agx::mrope_decoupled_mtp_delta_agx(it.slot), 0));   // AGX-HOOK:mtp-slots-md4
                 if (use_indirect) {
                     h_bm_pools_[M + i] = qsa_attn_pools(*states_acc[i]);
                     h_bm_R_src_[M + i] = it.R_rows + (size_t) a * HCN;

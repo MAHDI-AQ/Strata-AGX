@@ -19,6 +19,7 @@
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#include "strata/core/per_device_scratch.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/prefill/rtx30_pf_exp.hpp"
@@ -39,9 +40,10 @@
 
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
-#include "strata/agx/hooks.hpp"  // AGX-HOOK:qsa-select-inc
-#include "strata/agx/dispatch_qsa_agx.hpp"  // AGX-HOOK:qsa-select-inc
 #include "strata/kernels/native_qsa_indexer.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/qsa_indexer_tc.hpp"   // AGX-HOOK:qsa-select-inc
+#endif
 
 #include "strata/core/dispatch_stats.hpp"
 
@@ -4010,6 +4012,9 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
         std::exit(1);
     }
     if (nq > MQ || !scores_multi_on()) return false;   // the single-query call would not run the multi kernel
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_qsa_zs_block_scores_slots(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return true;   // AGX-HOOK:qsa-zs-sc-slots
+#endif
 #if !defined(__HIPCC__)
     if (e12_decode::e12_decode_enabled() &&
         qsa_block_scores_e12_slots(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream))
@@ -4035,6 +4040,9 @@ bool qsa_block_scores_slot_groups(const ::strata::operations::SelectorOp& dispat
         std::exit(1);
     }
     if (groups.ng > kScoreMaxGroups || !dispatch_policy.multi) return false;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_qsa_zs_block_scores_groups(groups, q_idx, steps, max_blocks, s, scores, stream)) return true;   // AGX-HOOK:qsa-zs-sc-groups
+#endif
 #if !defined(__HIPCC__)
     if (dispatch_policy.e12 &&
         qsa_block_scores_e12_slot_groups(groups, q_idx, steps, max_blocks, s, scores, stream))
@@ -4202,7 +4210,9 @@ void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, c
         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
         std::exit(1);
     }
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks), );  // AGX-HOOK:qsa-scores
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_qsa_zs_block_scores_single(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks)) return;   // AGX-HOOK:qsa-zs-sc-single
+#endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if ((strata::core::r9700_q4_qsa_scores_thread() || strata::core::kqp_amd_dec()) && dispatch_policy.multi && active_blocks <= 0 && nq >= 4 && nq <= 32) {
         cudaStream_t st = (cudaStream_t) stream;
@@ -4356,6 +4366,9 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
         std::fprintf(stderr, "qsa_block_scores_rows: unsupported geometry\n");
         std::exit(1);
     }
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_qsa_zs_block_scores_rows(rows, q_idx, steps, nq, max_blocks, s, scores, stream)) return;   // AGX-HOOK:qsa-zs-sc-rows
+#endif
 #if !defined(__HIPCC__)
     if (e12_decode::e12_decode_enabled() &&
         qsa_block_scores_e12_rows(rows, q_idx, steps, nq, max_blocks, s, scores, stream))
@@ -4372,6 +4385,9 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_qsa_zs_block_scores_single(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks)) return true;   // AGX-HOOK:qsa-zs-sc-tc
+#endif
 #if defined(__HIPCC__)
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
@@ -4441,37 +4457,34 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         strata::dispatch::Stats::get().note("qsa_pf_wmma");
-        int dev = 0;
-        const bool r97_on = (cudaGetDevice(&dev) == cudaSuccess) && strata::core::r9700_pf_active(dev);
+        int dev = -1;
+        const bool dev_ok = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
+        if (!dev_ok) (void) cudaGetLastError();
+        const bool r97_on = dev_ok && strata::core::r9700_pf_active(dev);
         static const int sel_f16_env = [] {
             const char* e = std::getenv("STRATA_R9700_Q4_PF_SEL_F16");
             return (e != nullptr && e[0] != '\0') ? std::atoi(e) : -1;
         }();
         const int sel_f16 = r97_on ? (sel_f16_env >= 0 ? sel_f16_env : (strata::core::r9700_pf_fast(dev) ? 1 : 0)) : 0;
         if (sel_f16 == 1) {
-            static _Float16* s_pf16 = nullptr;
-            static int64_t s_pf16_cap = 0;
+            static strata::core::PerDeviceScratch<_Float16> s_pf16;
             const int64_t need = reach * IDX_DIM;
-            if (need > s_pf16_cap) {
-                if (s_pf16) {
-                    (void) cudaStreamSynchronize((cudaStream_t) stream);
-                    (void) cudaFree(s_pf16);
-                }
-                s_pf16 = nullptr; s_pf16_cap = 0;
-                const int64_t alloc_n = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
-                if (cudaMalloc((void**) &s_pf16, (size_t) alloc_n * sizeof(_Float16)) == cudaSuccess) s_pf16_cap = alloc_n;
-                else {
+            const int64_t alloc_n = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
+            const auto pf16_res = s_pf16.ensure(
+                dev, need, alloc_n,
+                [&] { (void) cudaStreamSynchronize((cudaStream_t) stream); },
+                [](_Float16* p) { (void) cudaFree(p); },
+                [](_Float16** p, int64_t elems) {
+                    if (cudaMalloc((void**) p, (size_t) elems * sizeof(_Float16)) == cudaSuccess) return true;
                     (void) cudaGetLastError();
-                    if (alloc_n > need && cudaMalloc((void**) &s_pf16, (size_t) need * sizeof(_Float16)) == cudaSuccess) s_pf16_cap = need;
-                    else (void) cudaGetLastError();
-                }
-            }
-            if (s_pf16 != nullptr) {
+                    return false;
+                });
+            if (pf16_res.ptr != nullptr) {
                 const int64_t nv8 = need / 8;
-                pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(pooled, s_pf16, nv8);
+                pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(pooled, pf16_res.ptr, nv8);
                 const int64_t per = (int64_t) 8 * WITER_R97 * 16;
                 const dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
-                block_scores_wmma_f16_r9700_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(s_pf16, q_idx, steps, nq, max_blocks, reach, scores);
+                block_scores_wmma_f16_r9700_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(pf16_res.ptr, q_idx, steps, nq, max_blocks, reach, scores);
             } else {
                 const int64_t per = (int64_t) 4 * WITER_R97 * 16;
                 const dim3 grid((unsigned) ((nq + WQT - 1) / WQT), (unsigned) ((reach + per - 1) / per));
@@ -5248,7 +5261,6 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     const bool old=dispatch_policy.old;
     if (nq <= 0) return;
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks), );  // AGX-HOOK:qsa-topk
 #if !defined(__HIPCC__)
     // sm_90+: a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids.
     // STRATA_QSA_CLUSTER=0: the one-CTA kernels below
@@ -5570,6 +5582,9 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_qsa_zs_block_scores_single(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks)) return;   // AGX-HOOK:qsa-zs-sc-long
+#endif
 #if STRATA_SELECT_LONG_BUILT
 #if !defined(__HIPCC__)
     if (nq > 0 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R &&
@@ -8139,7 +8154,9 @@ uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) {
 
 bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
                        uint64_t scratch_bytes, void* stream) {
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_two_pass_keys(pooled, n_blocks, nq_cap, max_blocks, scratch, scratch_bytes, stream), true);  // AGX-HOOK:qsa-tp-keys
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::qsa_zs_is_inplace_ptr(pooled)) return false;   // AGX-HOOK:qsa-zs-no-2p
+#endif
     if (!qsa_two_pass_on() || n_blocks > max_blocks || nq_cap <= 0 || nq_cap > 4096) return false;
     const int f16_m = tp_f16_status().mode();
     if (f16_m >= 2) {
@@ -8177,8 +8194,10 @@ bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, in
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks, const operations::SelectorOp& op) {
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::qsa_zs_is_inplace_ptr(pooled)) return false;   // AGX-HOOK:qsa-zs-no-2p-scores
+#endif
     if (nq <= 0) return true;
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_two_pass(pooled, dead, q_idx, steps, nq, nq_cap, max_blocks, s, scores, scratch, scratch_bytes, stream, active_blocks), true);  // AGX-HOOK:qsa-tp-scores
     if (!qsa_two_pass_on() || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
         nq > nq_cap || nq_cap > 4096)
         return false;
@@ -9946,34 +9965,31 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
 #endif
         scratch != nullptr && scratch_bytes >= (uint64_t) nq * (uint64_t) ((reach + 7) & ~7) * sizeof(uint16_t)) {
         const int64_t sc_ld = (reach + 7) & ~7;
-        static _Float16* s_h16_pf = nullptr;
-        static int64_t s_h16_pf_cap = 0;
+        int h16_dev = -1;
+        if (cudaGetDevice(&h16_dev) != cudaSuccess) { (void) cudaGetLastError(); h16_dev = -1; }
+        static strata::core::PerDeviceScratch<_Float16> s_h16_pf;
         const int64_t conv_blocks = pooled_prep_blocks > reach ? pooled_prep_blocks : reach;
         const int64_t need_f16 = conv_blocks * IDX_DIM;
+        const int64_t alloc_f16 = (max_blocks > conv_blocks ? max_blocks : conv_blocks) * IDX_DIM;
         cudaStream_t st = (cudaStream_t) stream;
-        if (need_f16 > s_h16_pf_cap) {
-            if (s_h16_pf) {
-                (void) cudaStreamSynchronize(st);
-                (void) cudaFree(s_h16_pf);
-            }
-            s_h16_pf = nullptr; s_h16_pf_cap = 0;
-            const int64_t alloc_f16 = (max_blocks > conv_blocks ? max_blocks : conv_blocks) * IDX_DIM;
-            if (cudaMalloc((void**) &s_h16_pf, (size_t) alloc_f16 * sizeof(_Float16)) == cudaSuccess) s_h16_pf_cap = alloc_f16;
-            else {
+        const auto h16_res = s_h16_pf.ensure(
+            h16_dev, need_f16, alloc_f16,
+            [&] { (void) cudaStreamSynchronize(st); },
+            [](_Float16* p) { (void) cudaFree(p); },
+            [](_Float16** p, int64_t elems) {
+                if (cudaMalloc((void**) p, (size_t) elems * sizeof(_Float16)) == cudaSuccess) return true;
                 (void) cudaGetLastError();
-                if (alloc_f16 > need_f16 && cudaMalloc((void**) &s_h16_pf, (size_t) need_f16 * sizeof(_Float16)) == cudaSuccess) s_h16_pf_cap = need_f16;
-                else (void) cudaGetLastError();
-            }
-        }
-        if (s_h16_pf != nullptr) {
-            if (pooled_prep_blocks >= 0) {
+                return false;
+            });
+        if (h16_res.ptr != nullptr) {
+            if (pooled_prep_blocks >= 0 || h16_res.allocated) {
                 const int64_t nv8 = need_f16 / 8;
-                pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, s_h16_pf, nv8);
+                pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, h16_res.ptr, nv8);
             }
             const int64_t per = (int64_t) 8 * WITER_R97 * 16;
             const dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
             uint16_t* h16_sc = reinterpret_cast<uint16_t*>(scratch);
-            block_scores_wmma_h16_r9700_kernel<<<grid, 256, 0, st>>>(s_h16_pf, q_idx, steps, nq, sc_ld, reach, h16_sc);
+            block_scores_wmma_h16_r9700_kernel<<<grid, 256, 0, st>>>(h16_res.ptr, q_idx, steps, nq, sc_ld, reach, h16_sc);
             block_topk_wide_h16_r9700_kernel<<<(unsigned) nq, 256, 0, st>>>(h16_sc, steps, sc_ld, cap, ids);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_select_h16_r9700: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -10027,30 +10043,27 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
     bool hip_wmma_used = false;
 #if defined(__HIPCC__)
     if (!exact && nq >= 8 && sel_gfx12_device() && strata::core::r9700_pf_fast()) {
-        static _Float16* s_lsa_pf16 = nullptr;
-        static int64_t s_lsa_pf16_cap = 0;
+        int lsa_dev = -1;
+        if (cudaGetDevice(&lsa_dev) != cudaSuccess) { (void) cudaGetLastError(); lsa_dev = -1; }
+        static strata::core::PerDeviceScratch<_Float16> s_lsa_pf16;
         const int64_t need_f16 = reach * IDX_DIM;
-        if (need_f16 > s_lsa_pf16_cap) {
-            if (s_lsa_pf16) {
-                (void) cudaStreamSynchronize(st);
-                (void) cudaFree(s_lsa_pf16);
-            }
-            s_lsa_pf16 = nullptr; s_lsa_pf16_cap = 0;
-            const int64_t alloc_f16 = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
-            if (cudaMalloc((void**) &s_lsa_pf16, (size_t) alloc_f16 * sizeof(_Float16)) == cudaSuccess) s_lsa_pf16_cap = alloc_f16;
-            else {
+        const int64_t alloc_f16 = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
+        const auto lsa_res = s_lsa_pf16.ensure(
+            lsa_dev, need_f16, alloc_f16,
+            [&] { (void) cudaStreamSynchronize(st); },
+            [](_Float16* p) { (void) cudaFree(p); },
+            [](_Float16** p, int64_t elems) {
+                if (cudaMalloc((void**) p, (size_t) elems * sizeof(_Float16)) == cudaSuccess) return true;
                 (void) cudaGetLastError();
-                if (alloc_f16 > need_f16 && cudaMalloc((void**) &s_lsa_pf16, (size_t) need_f16 * sizeof(_Float16)) == cudaSuccess) s_lsa_pf16_cap = need_f16;
-                else (void) cudaGetLastError();
-            }
-        }
-        if (s_lsa_pf16 != nullptr) {
+                return false;
+            });
+        if (lsa_res.ptr != nullptr) {
             const int64_t nv8 = need_f16 / 8;
-            pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, s_lsa_pf16, nv8);
+            pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, lsa_res.ptr, nv8);
             const int64_t per = (int64_t) 8 * WITER_R97 * 16;
             const dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
             k_qsa_wmma_shortlist_r9700<<<grid, 256, 0, st>>>(
-                s_lsa_pf16, dead, q_idx, steps, nq, max_blocks, reach, d_theta, d_shortlist, d_cnt);
+                lsa_res.ptr, dead, q_idx, steps, nq, max_blocks, reach, d_theta, d_shortlist, d_cnt);
             hip_wmma_used = true;
         }
     }
@@ -11911,7 +11924,6 @@ void qsa_idx_gather_paged(float* dst_linear, const float* pooled_arena, const in
     const int64_t total_rows = dead != nullptr ? (n_completed + 1) : n_completed;
     if (total_rows <= 0) return;
     strata::dispatch::note("qsa_idx_gather_paged");
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_idx_gather_paged_fp8(dst_linear, pooled_arena, page_table, n_completed, dead, stream), );  // AGX-HOOK:b2-gather-fp8
     const unsigned gx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (total_rows + 7) / 8));
     idx_gather_paged_kernel<<<gx, 256, 0, (cudaStream_t) stream>>>(dst_linear, pooled_arena, page_table,
                                                                    n_completed, dead);
@@ -11933,7 +11945,6 @@ void qsa_block_scores_paged(const ::strata::operations::SelectorOp& dispatch_pol
     }
     strata::dispatch::note("qsa_select_shared_idx_pool");
     const bool rows_env=dispatch_policy.rows;
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_paged_fp8(pooled, dead, page_table, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, rows_env, dispatch_policy.early_exit), );  // AGX-HOOK:b2-scores-fp8
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (reach + SCORE_WARPS - 1) / SCORE_WARPS));
@@ -11972,7 +11983,6 @@ bool qsa_block_scores_slot_groups_paged(const ::strata::operations::SelectorOp& 
     }
     strata::dispatch::note("qsa_select_shared_idx_pool");
     const bool rows_env=dispatch_policy.rows;
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_slot_groups_paged_fp8(groups, pts, q_idx, steps, max_blocks, s, scores, stream, rows_env, dispatch_policy.early_exit), true);  // AGX-HOOK:b2-sg-fp8
     const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
     const dim3 grid(bx, (unsigned) groups.ng);
     const cudaStream_t st = (cudaStream_t) stream;
@@ -12004,7 +12014,6 @@ bool qsa_block_scores_slots_paged(const float* const* pooled, const float* const
     }
     if (nq > MQ || !scores_multi_on()) return false;
     strata::dispatch::note("qsa_select_shared_idx_pool");
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_slots_paged_fp8(pooled, dead, page_tables, q_idx, steps, nq, max_blocks, s, scores, stream, scores_early_exit()), true);  // AGX-HOOK:b2-slots-fp8
     ScoreSlotKeysPaged keys{};
     for (int64_t z = 0; z < nq; ++z) {
         keys.pooled[z] = pooled[z];
@@ -12030,7 +12039,6 @@ void qsa_block_scores_rows_paged(const QsaScoreRows& rows, const int32_t* const*
     ScoreRowPts rpts{};
     for (int i = 0; i < (int) nq; ++i) rpts.pt[i] = page_tables != nullptr ? page_tables[i] : nullptr;
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_select_try_block_scores_rows_paged_fp8(rows, page_tables, q_idx, steps, nq, max_blocks, s, scores, stream, early), );  // AGX-HOOK:b2-rows-fp8
     block_scores_multi_paged_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
         nullptr, nullptr, nullptr, q_idx, steps, (int) nq, max_blocks, scores, early, rows, rpts);
     const cudaError_t e = cudaGetLastError();

@@ -1,6 +1,8 @@
 # Strata guides
 
-**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.37.
+> **Strata-AGX Docs Start Here:** Looking for NVIDIA `RTX 4090 (sm_89)` / `RTX 3090 (sm_86)` multi-GPU CUDA architecture, benchmarks, quality evaluations, or turnkey recipes? Start at **[Strata-AGX Documentation Hub](agx/README.md)**. Upstream multi-vendor Strata guides (`v0.2.42`, including AMD HIP, Intel Arc, and Apple Silicon) remain intact below for upstream parity.
+
+**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.42.
 
 ## Use Strata
 

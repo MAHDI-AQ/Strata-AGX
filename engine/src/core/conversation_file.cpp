@@ -1,7 +1,8 @@
 #include "strata/core/conversation_file.hpp"
-#include "strata/agx/hooks.hpp" // AGX-HOOK:conv-file-inc
+#include "strata/agx/hooks.hpp"   // AGX-HOOK:conv-file-inc
 #ifdef STRATA_AGX_EXT
-#include "strata/agx/dispatch_conv_mtp.hpp"
+#include "strata/agx/gdn_compress.hpp"
+#include "strata/agx/gdn_transposed_zbarrier.hpp"
 #endif
 
 #include <algorithm>
@@ -682,20 +683,31 @@ void put_kv_header(Out& o, int format, int64_t cells, int64_t heads, int64_t hea
     for (int64_t v : {int64_t(format), cells, heads, head_dim, page_size, pooled_rows, idx_dim}) o.i64(v);
 }
 
-void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
+void put_checkpoint(Out& o, const ConversationCheckpoint& c, const std::array<int64_t, 18>* geom = nullptr) {
     o.vec(c.ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
-    o.vec(ckpt_gdn(c)); o.vec(ckpt_ple(c)); o.vec(ckpt_tails(c)); o.vec(ckpt_dead(c)); o.vec(ckpt_block_pos(c));
+    [[maybe_unused]] std::vector<uint8_t> gdn_tr;   // AGX-HOOK:conv-file-gdn-save
+    [[maybe_unused]] std::vector<uint8_t> gdn_l2_raw;
+    const std::vector<uint8_t>* gdn_src = &ckpt_gdn(c);
+#ifdef STRATA_AGX_EXT
+    if (c.gdn_l2_compressed) {
+        std::string derr;
+        if (gdn_l2_decompress_raw_bytes(gdn_src->data(), gdn_src->size(), c.gdn_uncompressed_bytes, gdn_l2_raw, derr)) {
+            gdn_src = &gdn_l2_raw;
+        }
+    }
+#endif
+    o.vec(geom ? STRATA_AGX_OR(strata::agx::gdn_conv_file_save_view_agx(*gdn_src, *geom, gdn_tr), *gdn_src) : *gdn_src); o.vec(ckpt_ple(c)); o.vec(ckpt_tails(c)); o.vec(ckpt_dead(c)); o.vec(ckpt_block_pos(c));
     o.u64(c.used);
 }
 
 void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
     for (int64_t g : s.geometry) o.i64(g);
     o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
-    put_checkpoint(o, s.live);
+    put_checkpoint(o, s.live, &s.geometry);   // AGX-HOOK:conv-file-put-live
     o.u64(s.checkpoints.size());
-    for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+    for (const auto& c : s.checkpoints) put_checkpoint(o, c, &s.geometry);   // AGX-HOOK:conv-file-put-ckpt
 #ifdef STRATA_WITH_LOOP
     constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
 #endif
@@ -764,7 +776,7 @@ struct In {
     }
 };
 
-bool get_checkpoint(In& in, ConversationCheckpoint& c) {
+bool get_checkpoint(In& in, ConversationCheckpoint& c, const std::array<int64_t, 18>* geom = nullptr) {
     if (!in.vec(c.ids, in.limits.max_tokens)) return false;
     uint64_t n = 0;
     if (!in.count(n, 16, in.limits.max_tokens)) return false;
@@ -772,7 +784,9 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
     c.shared_payload.reset();
-    return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
+    if (!in.vec(c.gdn, m[0])) return false;   // AGX-HOOK:conv-file-gdn-load
+    STRATA_AGX_HOOK(if (geom && !strata::agx::gdn_conv_file_load_fixup_agx(c.gdn, *geom)) return in.fail("gdn transposed state load failed"));
+    return in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
@@ -788,12 +802,12 @@ bool get_payload(In& in, SavedConversation& s) {
         return in.fail("saved with another layer range than this runtime's");
     if (cvec > 1) return in.fail("invalid cvec flag");
     s.cvec = cvec == 1;
-    if (!get_checkpoint(in, s.live)) return false;
+    if (!get_checkpoint(in, s.live, &s.geometry)) return false;   // AGX-HOOK:conv-file-get-live
     uint64_t n = 0;
     // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
     if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
     s.checkpoints.resize((size_t) n);
-    for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
+    for (auto& c : s.checkpoints) if (!get_checkpoint(in, c, &s.geometry)) return false;   // AGX-HOOK:conv-file-get-ckpt
     if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
     s.kv.resize((size_t) n);
     for (auto& k : s.kv) {
@@ -1131,7 +1145,6 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
             return false;
         }
     }
-    STRATA_AGX_HOOK({ std::string agx_tbw_why; if (!strata::agx::lane_c::conv_file_v2_write_allowed((size_t) total, agx_tbw_why)) { st.error = SessionError::storage; error = agx_tbw_why; return false; } }); // AGX-HOOK:conv-file-tbw-gate
     Publisher pub;
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
     RawFile raw;
@@ -1173,7 +1186,6 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         if (pub.publish(why, opt.durable, st, fault)) {
             st.error = SessionError::none;
             bytes = (size_t) total;
-            STRATA_AGX_HOOK(strata::agx::lane_c::conv_file_v2_note_write((size_t) total)); // AGX-HOOK:conv-file-tbw-note
             return true;
         }
     }
@@ -1284,11 +1296,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
     std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
     std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
-    if (std::memcmp(h, kMagic, 8) != 0) {
-        STRATA_AGX_HOOK(if (strata::agx::lane_c::conv_file_is_v2_magic(h)) { error = "session file: STRSESS v2 container requires streaming hydrate path"; return false; }); // AGX-HOOK:strsess-v2-magic
-        error = "session file: not a Strata session file (magic)";
-        return false;
-    }
+    if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
     if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
     if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }

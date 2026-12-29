@@ -1,8 +1,5 @@
 #include "strata/core/native_head.hpp"
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:zero-dram-head
-#include "strata/agx/ext_decode.hpp"
-#endif
+#include "strata/core/p2p_safe.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/core/spill_gate.hpp"
@@ -13,6 +10,10 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/agx/hooks.hpp"   // AGX-HOOK:native-head-hooks
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/core_hooks.hpp"   // AGX-HOOK:native-head-inc
+#endif
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -51,6 +52,7 @@ NativeHead::~NativeHead() {
 #ifdef STRATA_RTX30_CUDA
 bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
     if (bitplane_ != nullptr) return true;
+    if (STRATA_AGX_IF(strata::agx::env().split_head_bm64_topk64 || is_split())) return false;   // AGX-HOOK:single-head-skip-bp-rtx30
     if (host_ != nullptr || weights_ == nullptr) return false;
     if (!(type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14)) return false;
     if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) return false;
@@ -76,9 +78,7 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
 
 #endif  // STRATA_RTX30_CUDA
 void NativeHead::unload() {
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::on_native_head_destroy(this); // AGX-HOOK:zero-dram-dtor
-#endif
+    STRATA_AGX_HOOK(strata::agx::native_head_on_unload_agx(this));   // AGX-HOOK:native-head-unload
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; ++bitplane_gen_; }
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
@@ -164,6 +164,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = std::getenv("STRATA_HEAD_HOST") != nullptr;
+        if (STRATA_AGX_IF(strata::agx::native_head_try_load_tp_agx(this, dev0, ask_host, (int) tensor->type, gguf.tensor_data(*tensor), bytes, n_in, n_out, weights_, scratch_, peer_weights_, device_, peer_device_, split_rows0_, split_rows1_, max_split_t_, bytes_, n_in_, n_out_, type_, err))) return true;   // AGX-HOOK:tp-head-load
 #if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
         const char* np = std::getenv("STRATA_PEER_NO_P2P");
@@ -173,7 +174,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
             cudaDeviceCanAccessPeer(&p10, peer_device, dev0);
-            if (p01 && p10) {
+            if (p01 && p10 && strata::core::p2p_topology_safe(dev0, peer_device)) {
                 cudaError_t e0 = cudaDeviceEnablePeerAccess(peer_device, 0);
                 if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e0 = cudaSuccess; }
                 cudaError_t e1 = cudaSuccess;
@@ -240,6 +241,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                                      "and peer GPU %d (%d rows, %.1f MiB) over P2P\n",
                                      strata::gguf_type_name(tensor->type), dev0, rows0, (double) bytes0 / 1048576.0,
                                      peer_device, rows1, (double) bytes1 / 1048576.0);
+                        STRATA_AGX_HOOK((void) strata::agx::native_head_try_split_bm64_agx(this, dev0, peer_device, type_, weights_, peer_weights_, n_in_, n_out_, split_rows0_, split_rows1_, max_split_t_, nullptr, peer_xq_, 0, 0, nullptr, nullptr, nf1_, peer_nf_, nullptr, peer_stream_, ev_in_, ev_done_));   // AGX-HOOK:split-head-prep
                         return true;
                     }
                     (void) cudaGetLastError();
@@ -299,7 +301,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
-        if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
+        if (!STRATA_AGX_IF(strata::agx::native_head_prepare_single_bm64_agx(this, device_, type_, weights_, n_in_, n_out_)) && host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&   // AGX-HOOK:single-head-prep-skip-bp
             strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::kqp_amd_active())) {
 #ifdef STRATA_RTX30_CUDA
@@ -364,6 +366,7 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         err = "native head requires loaded weights, device buffers and an explicit stream";
         return false;
     }
+    if (int rc_tp = STRATA_AGX_OR(strata::agx::native_head_try_run_tp_agx(this, mixed, scratch_, logits, stream, err), 0)) return rc_tp > 0;   // AGX-HOOK:tp-head-run
     try {
         if (is_split()) {
             auto cs0 = static_cast<cudaStream_t>(stream);
@@ -409,6 +412,7 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
         err = "native head gather_rows: split head not active or invalid arguments";
         return false;
     }
+    if (int rc_tp = STRATA_AGX_OR(strata::agx::native_head_try_gather_rows_tp_agx(this, vocab_host, n_rows, dst_dev, dst, err), 0)) return rc_tp > 0;   // AGX-HOOK:tp-head-gather
     const size_t rb = row_bytes();
     std::vector<int32_t> id0, id1;
     std::vector<int64_t> pos0, pos1;
@@ -478,10 +482,7 @@ bool NativeHead::gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_
 void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                                   void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const {
     if (!is_split() || HT <= 0) throw std::runtime_error("run_verify_split: split head not active");
-#ifdef STRATA_AGX_EXT
-    bool zd_used = false;
-    if (strata::agx::decode::native_head_try_verify_split_zero_dram(*this, xq, xil, head_logits_dev0, h0, HT, use_il, arg_scratch0, m_out_row, m_nf_row, stream0, false, false, &zd_used) && zd_used) return; // AGX-HOOK:zero-dram-split
-#endif
+    STRATA_AGX_TRY_RETURN(strata::agx::native_head_try_split_bm64_agx(this, device_, peer_device_, type_, weights_, peer_weights_, n_in_, n_out_, split_rows0_, split_rows1_, max_split_t_, xq, peer_xq_, h0, HT, m_out_row, m_nf_row, nf1_, peer_nf_, stream0, peer_stream_, ev_in_, ev_done_));   // AGX-HOOK:split-head-bm64
     auto cs0 = static_cast<cudaStream_t>(stream0);
     auto ps = static_cast<cudaStream_t>(peer_stream_);
     const size_t q8_bytes = (size_t) strata::kernels::native_q8_1_bytes(n_in_, HT);
@@ -533,6 +534,7 @@ void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_
 
 void NativeHead::materialize_logits(float* head_logits_dev0, int T, void* stream0) const {
     if (!is_split() || head_logits_dev0 == nullptr || T <= 0 || T > max_split_t_) return;
+    STRATA_AGX_TRY_RETURN(strata::agx::native_head_try_materialize_bm64_agx(this, device_, peer_device_, type_, weights_, peer_weights_, n_in_, n_out_, split_rows0_, split_rows1_, peer_xq_, peer_logits_, head_logits_dev0, T, stream0, peer_stream_, ev_in_, ev_done_));   // AGX-HOOK:split-head-mat
     auto cs0 = static_cast<cudaStream_t>(stream0);
     for (int t = T - 1; t >= 1; --t) {
         cudaMemcpyAsync(head_logits_dev0 + (size_t) t * (size_t) n_out_,
@@ -590,9 +592,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         // prompt's scattered row reads go: over a PCIe Gen2 x4 link they cost more than the table's size in VRAM
         // is worth. Taken only with the table plus 512 MiB free; otherwise, or when the upload fails, the mapped
         // placement below is used as before (and the fallback is said).
-        const char* ev = std::getenv("STRATA_EMBED_VRAM");
-        if (ev == nullptr || ev[0] == '\0') ev = std::getenv("STRATA_EMBED_IN_VRAM"); // AGX-HOOK:embed-in-vram
-        if (ev != nullptr && ev[0] == '1') {
+        if (const char* ev = std::getenv("STRATA_EMBED_VRAM"); ev != nullptr && ev[0] == '1') {
             size_t free_b = 0, total_b = 0;
             const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
             void* d = nullptr;

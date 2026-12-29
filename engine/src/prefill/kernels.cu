@@ -3,7 +3,6 @@
 #include "strata/core/dispatch_stats.hpp"
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
-#include "strata/agx/dispatch_prefill.hpp"  // AGX-HOOK:lane-a-kern-inc
 #include "strata/prefill/qsa_query_rows.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
@@ -22,6 +21,11 @@
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/agx/hooks.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/env.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -34,6 +38,11 @@
 #include <cstring>
 
 #include "strata/core/geometry.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/gdn_tc_fp16_cross.hpp"
+#include "strata/agx/gdn_transposed_zbarrier.hpp"
+#include "strata/agx/prefill_s28_agx.hpp"
+#endif
 
 namespace strata::prefill {
 namespace {
@@ -525,6 +534,8 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 
 #if defined(__GFX12__)
     constexpr bool V8 = (N == 2048 && GRW_PER4 == 2 && (R16 || DM16 || FUSE_INJ));
+#elif defined(STRATA_AGX_EXT)   // AGX-HOOK:pf-dm16-v8-ldg128
+    constexpr bool V8 = (N == 2048 && GRW_PER4 == 2 && DM16 && !R16);
 #else
     constexpr bool V8 = false;
 #endif
@@ -1565,6 +1576,7 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
 // added in another order than gdn_l2_kernel's (FP32-level difference).  The first three inputs of a run are re-read from
 // qkv (L2 hits; 3 / CONVW_TOK extra reads).  Bytes a token: 41 KB read, 41 KB written, against 114 KB for conv + l2.
 constexpr int CONVW_TOK = 32;
+template <bool QKV_BF16 = false>
 __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                          const float* __restrict__ w, float* __restrict__ h, int64_t T,
                                                          float eps,
@@ -1583,15 +1595,20 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
 #pragma unroll
         for (int k = 0; k < 4; ++k) wr[i][k] = w[(c0 + i) * 4 + k];
     float4 p0, p1, p2;   // inputs t - 3, t - 2, t - 1
+    auto ld_qkv4 = [&](int64_t t) -> float4 {
+        if constexpr (!QKV_BF16) return *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        const uint2 u = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(qkv) + t * C + c0);
+        return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+    };
     auto input = [&](int64_t t) -> float4 {
-        if (t >= 0) return *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        if (t >= 0) return ld_qkv4(t);
         return make_float4(hist[(c0 + 0) * 3 + (int) (t + 3)], hist[(c0 + 1) * 3 + (int) (t + 3)],
                            hist[(c0 + 2) * 3 + (int) (t + 3)], hist[(c0 + 3) * 3 + (int) (t + 3)]);
     };
     p0 = input(tb - 3); p1 = input(tb - 2); p2 = input(tb - 1);
 #pragma unroll 4
     for (int64_t t = tb; t < te; ++t) {
-        const float4 x = *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        const float4 x = ld_qkv4(t);
         const float xv[4] = {x.x, x.y, x.z, x.w}, a0[4] = {p0.x, p0.y, p0.z, p0.w}, a1[4] = {p1.x, p1.y, p1.z, p1.w},
                     a2[4] = {p2.x, p2.y, p2.z, p2.w};
         float o[4];
@@ -1614,13 +1631,14 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
     }
 }
 // the history after the chunk: its last three inputs (the older history where the chunk is shorter than 3)
+template <bool QKV_BF16 = false>
 __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int64_t T, int64_t qkv_ld = C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float v[3];
     for (int k = 0; k < 3; ++k) {
         const int64_t t = T - 3 + k;
-        v[k] = t >= 0 ? qkv[t * qkv_ld + c] : hist[c * 3 + (int) (t + 3)];
+        v[k] = t >= 0 ? (QKV_BF16 ? __uint_as_float((uint32_t) reinterpret_cast<const uint16_t*>(qkv)[t * qkv_ld + c] << 16) : qkv[t * qkv_ld + c]) : hist[c * 3 + (int) (t + 3)];
     }
     hist[c * 3] = v[0]; hist[c * 3 + 1] = v[1]; hist[c * 3 + 2] = v[2];
 }
@@ -2710,6 +2728,8 @@ struct GdnTcNorm {
     float eps;
     uint16_t* y16;
     int64_t ld16;
+    bool out_bf16 = false;
+    bool z_bf16 = false;
 };
 struct GdnTcFusedQk {
     float* history;
@@ -2717,6 +2737,7 @@ struct GdnTcFusedQk {
     const float* conv_w;
     float* hbuf;
     float l2eps;
+    bool qkv_bf16 = false;
 };
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1,
@@ -2857,22 +2878,28 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     }
     if (fqk != nullptr) {
         // V-only conv + SiLU (leaves old history intact for gdn_tc_prep_fused_qk_kernel's fused Q/K conv)
-        gdn_conv_w_kernel<<<dim3(HV, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, s>>>(
-            fqk->history, fqk->qkv, fqk->conv_w, fqk->hbuf, T, fqk->l2eps, 2 * HK);
+        const dim3 cg(HV, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK)));
+        if (fqk->qkv_bf16) gdn_conv_w_kernel<true><<<cg, 128, 0, s>>>(fqk->history, fqk->qkv, fqk->conv_w, fqk->hbuf, T, fqk->l2eps, 2 * HK);
+        else gdn_conv_w_kernel<false><<<cg, 128, 0, s>>>(fqk->history, fqk->qkv, fqk->conv_w, fqk->hbuf, T, fqk->l2eps, 2 * HK);
     }
     const bool use_8c8 = tiles == 8 && np == 1 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     const bool use_8c4 = (tiles == 4 || (tiles == 8 && !use_8c8)) && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
+    const bool use_8c4_fused = STRATA_AGX_OR(tiles == 4 && split && nm != nullptr && !hist && strata::agx::env().gdn_tc_tiles4_fuse_norm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0), false);   // AGX-HOOK:gdn-tc-t4-norm
+    const int64_t tc_step = use_8c4_fused ? STRATA_AGX_OR(strata::agx::cuda::gdn_tc_tiles4_step_agx(-1), (int64_t) GSB) : (int64_t) GSB;
     if (hist) {
         if (!use_8c4 || np!=3 || !qkv || !weights || h!=values || GSB<8 || C!=2*HV*S) return cudaErrorNotSupported;
         // qkv and y may have a common base. Before each later prepare the earlier scan
         // has overwritten at most t0/2 input rows. The next read starts at t0-3.
         only_values<<<dim3(HV,(unsigned)((T+127)/128)),128,0,s>>>(hist,qkv,weights,values,T,1e-6f);
     }
-    for (int64_t t0 = 0; t0 < T; t0 += GSB) {
-        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+    for (int64_t t0 = 0; t0 < T; t0 += tc_step) {
+        const int nch = (int) ((std::min<int64_t>(tc_step, T - t0) + GCH - 1) / GCH);
         if (hist) conv_prep<3><<<dim3((unsigned)nch,HK),256,kTcPrepSmem,s>>>(
             hist,qkv,weights,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,t0,T);
-        else if (fqk != nullptr) {
+        else if (STRATA_AGX_IF((!fqk || !fqk->qkv_bf16) && strata::agx::cuda::try_gdn_tc_prep_agx(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, nch, T, np, fqk ? fqk->qkv : nullptr, fqk ? fqk->conv_w : nullptr, fqk ? fqk->history : nullptr, fqk ? fqk->l2eps : 1e-6f, s))) {   // AGX-HOOK:gdn-tc-prep-agx
+        } else if (fqk != nullptr && fqk->qkv_bf16) {
+            if (np == 1) gdn_tc_prep_fused_qk_kernel<1, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps); else if (np == 2) gdn_tc_prep_fused_qk_kernel<2, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps); else gdn_tc_prep_fused_qk_kernel<3, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
+        } else if (fqk != nullptr) {
             if (np == 1) gdn_tc_prep_fused_qk_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
             else if (np == 2) gdn_tc_prep_fused_qk_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
             else gdn_tc_prep_fused_qk_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
@@ -2881,10 +2908,14 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             else if (np == 2) gdn_tc_prep_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
             else gdn_tc_prep_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         }
-        if (use_8c8) {   // 8 x HV blocks of 2 warps (64 threads, 2 blocks/SM in compact 44 KiB SMEM -> all 170 SMs busy in 1 wave)
+        if (use_8c4_fused) {   // AGX-HOOK:gdn-tc-t4-norm-launch
+            if (nm->z_bf16) { if (!STRATA_AGX_OR(strata::agx::cuda::try_gdn_tc_scan_8c_cross_fused_norm_zbf16_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, reinterpret_cast<const uint16_t*>(nm->z), nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s) || strata::agx::cuda::try_gdn_tc_scan_8c_fused_norm_zbf16_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, reinterpret_cast<const uint16_t*>(nm->z), nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s), false)) return cudaErrorNotSupported; }
+            else if (!STRATA_AGX_OR(strata::agx::cuda::try_gdn_tc_scan_8c_cross_fused_norm_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s) || strata::agx::cuda::try_gdn_tc_scan_8c_fused_norm_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s), false)) return cudaErrorNotSupported;
+        } else if (use_8c8) {   // 8 x HV blocks of 2 warps (64 threads, 2 blocks/SM in compact 44 KiB SMEM -> all 170 SMs busy in 1 wave)
             gdn_tc_scan_8c_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
-            if (np == 2) gdn_tc_scan_8c_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            if (STRATA_AGX_IF(strata::agx::cuda::try_gdn_tc_scan_8c_cross_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, np, s))) {   // AGX-HOOK:gdn-tc-scan-fp16-cross
+            } else if (np == 2) gdn_tc_scan_8c_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
             else if (np == 1) gdn_tc_scan_8c_kernel<4, 1><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
             else gdn_tc_scan_8c_kernel<4, 3><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (tiles == 2 && split && !nm && np == 3) {
@@ -2905,7 +2936,8 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
     }
     if (fqk != nullptr) {
-        gdn_conv_hist_kernel<<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(fqk->history, fqk->qkv, T);
+        if (fqk->qkv_bf16) gdn_conv_hist_kernel<true><<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(fqk->history, fqk->qkv, T);
+        else gdn_conv_hist_kernel<false><<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(fqk->history, fqk->qkv, T);
     }
     static std::atomic<bool> announced[64] = {};
     if (hist) gdn_conv_hist_kernel<<<C/128,128,0,s>>>(hist,qkv,T);
@@ -5292,7 +5324,6 @@ bool f16_range_read(float& max_abs, unsigned long long& over, bool reset) {
 #endif
 }
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-tof16
     if (n <= 0) return;
     to_f16_kernel<<<(unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, (cudaStream_t) stream>>>(x, y, n);
     check("to_f16");
@@ -5315,14 +5346,12 @@ void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t
 }
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                 uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grnorm
     gr_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, w_norm, eps, rs, xn16, xn16_lo,
                                                                                 ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_norm_rs");
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grmix
 #if defined(__HIPCC__)
     if constexpr ((N & 3) == 0) {
         if (T > 0 && strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MIX4", false) &&
@@ -5393,7 +5422,6 @@ bool gr_upmix_swz(int on) {
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grupmix
 #if defined(__HIPCC__)
     // per card (#4431): a gfx11 + gfx12 layer split asks this from both; a process-wide answer made by the first card launched the gfx11 kernel on the other
     static strata::core::PerDeviceFlag<> gfx11_dev;
@@ -5540,10 +5568,6 @@ bool pf_fuse_combine_write_on() {
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img, bool r16) {
     if (T <= 0) return;
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grw
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::prefill::try_gr_write_norm_rs_vec128(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img, r16)) return;  // AGX-HOOK:lane-a-hc-vec128
-#endif
     const int64_t eff_ldx = ldx ? ldx : D;
     if (r16) {
         gr_write_norm_rs_tok_kernel<false, false, false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
@@ -5588,8 +5612,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
                              int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img, bool r16) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grwinj
-    STRATA_AGX_TRY_RETURN(strata::agx::prefill::try_gr_write_norm_rs_inject_vec128(R, bo, inj, inj_ld, w_norm_next, w_inj_next, eps, rs, xn16, inj_next_out, T, stream, xn16_lo, ldx, f16img, r16), true);  // AGX-HOOK:lane-a-hc-vec128-inj
 #if !defined(__HIPCC__)
     if (f16img) return false;
 #endif
@@ -5615,8 +5637,6 @@ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                                   uint16_t* xn16_lo, int64_t ldx, bool f16img, bool dm16, bool r16) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grcf32
-    STRATA_AGX_TRY_RETURN(strata::agx::prefill::try_gr_combine_write_norm_rs_vec128(R, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr, eps, rs, xn16, nullptr, T, stream, xn16_lo, ldx, f16img, dm16, r16), true);  // AGX-HOOK:lane-a-hc-vec128-comb
     if (T <= 0) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -5658,8 +5678,6 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
                                          uint16_t* xn16_lo, int64_t ldx, bool f16img, bool dm16, bool r16) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grcf32inj
-    STRATA_AGX_TRY_RETURN(strata::agx::prefill::try_gr_combine_write_norm_rs_vec128(R, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next, eps, rs, xn16, inj_next_out, T, stream, xn16_lo, ldx, f16img, dm16, r16), true);  // AGX-HOOK:lane-a-hc-vec128-combinj
 #if !defined(__HIPCC__)
     if (f16img) return false;
 #endif
@@ -5696,8 +5714,6 @@ bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t*
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                                   uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grcf16
-    STRATA_AGX_TRY_RETURN(strata::agx::prefill::try_gr_combine_write_norm_rs_vec128(R, reinterpret_cast<const float*>(Dm16), slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr, eps, rs, xn16, nullptr, T, stream, xn16_lo, ldx, f16img, true, false), true);  // AGX-HOOK:lane-a-hc-vec128-dm16
 #if defined(__HIPCC__)
     (void) R; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
     (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
@@ -5720,8 +5736,6 @@ bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const i
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
                                          uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    STRATA_AGX_HOOK(strata::agx::prefill::bump_act_write_epoch(stream));  // AGX-HOOK:lane-a-b05a-grcf16inj
-    STRATA_AGX_TRY_RETURN(strata::agx::prefill::try_gr_combine_write_norm_rs_vec128(R, reinterpret_cast<const float*>(Dm16), slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next, eps, rs, xn16, inj_next_out, T, stream, xn16_lo, ldx, f16img, true, false), true);  // AGX-HOOK:lane-a-hc-vec128-dm16inj
 #if defined(__HIPCC__)
     (void) R; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
     (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T;
@@ -6061,6 +6075,7 @@ void f32_to_r16(const float* src, uint16_t* dst, int64_t n, void* stream) {
 }
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
     if (T <= 0) return;
+    STRATA_AGX_TRY_RETURN(strata::agx::cuda::try_gdn_gates4_base2_sfu_agx(ab, dt, ssm_a, gate, beta, T, stream));   // AGX-HOOK:gdn-gates-base2-sfu
     if constexpr ((HV & 3) == 0) {
         if ((((uintptr_t) ab | (uintptr_t) dt | (uintptr_t) ssm_a | (uintptr_t) gate | (uintptr_t) beta) & 15u) == 0) {
             gdn_gates4_kernel<<<blocks_for(T * (HV / 4)), 256, 0, (cudaStream_t) stream>>>(
@@ -6129,6 +6144,7 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,
                                 const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                                 void* stream, int64_t ld16, bool with_out) {
+    STRATA_AGX_HOOK(strata::agx::cuda::ScopedGdnStateLegacyViewAgx agx_gdn_tr(state, HV, stream));   // AGX-HOOK:gdn-tr-pf-rec
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
 #if defined(__HIPCC__)
@@ -6253,7 +6269,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         static const bool tc_fuse = [] { const char* v = std::getenv("STRATA_GDN_TC_FUSE"); return v == nullptr || std::atoi(v) != 0; }();
         const GdnTcNorm tcn = {z, gamma, eps, y16, ld16};
         const int tcl = gdn_tc_tiles();
-        const GdnTcNorm* tcnp = with_out && tc_fuse && tcl == 1 ? &tcn : nullptr;   // 2 tiles a head: the norm kernel (a head's norm spans both)
+        const GdnTcNorm* tcnp = with_out && tc_fuse && (tcl == 1 || (tcl == 4 && STRATA_AGX_IF(strata::agx::env().gdn_tc_tiles4_fuse_norm))) ? &tcn : nullptr;   // AGX-HOOK:gdn-tc-t4-norm-rec
         if (force != kGdnAuto) {
             if (force == kGdnTc || force == kGdnTcSplit || force == kGdnTcS2 || force == kGdnTcS1) {
                 const bool sp = force != kGdnTc;
@@ -6327,11 +6343,14 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
 #endif
         if (with_out && !normed_any) {
 #if !defined(__HIPCC__)
-            if (gdn_norm_warp_ok())
+            if (STRATA_AGX_IF(strata::agx::cuda::try_pf_gdn_out_norm_i8_agx(y, nullptr, z, gamma, eps, y16, ld16, T, HV, S, true, stream))) {   // AGX-HOOK:pf-gdn-norm-i8-rec
+            } else if (gdn_norm_warp_ok())
                 gdn_out_norm_warp4_kernel<<<dim3((unsigned) T, HV / 4), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
             else
 #endif
                 gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+        } else {
+            STRATA_AGX_HOOK(strata::agx::cuda::pf_invalidate_prequant_i8_agx(stream));   // AGX-HOOK:pf-gdn-norm-i8-inv
         }
     }
     check("gdn_recurrence");
@@ -6356,9 +6375,6 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16, bool* out_bf16, int64_t qkv_ld, int64_t z_ld, bool qkv_bf16, bool z_bf16) {
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::prefill::try_gdn_conv_recurrence_fused(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld, qkv_bf16, z_bf16)) return true;  // AGX-HOOK:lane-a-gdn-fused
-#endif
 #if defined(__HIPCC__)
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld, qkv_bf16, z_bf16);
 #else
@@ -6373,6 +6389,7 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
         }();
         if (eligible && T>=2048 && T<=32768 && !qkv_ld && !z_ld && !qkv_bf16 && !z_bf16 && eps==1e-6f &&
             l2eps==eps && !gdn_probe_get() && gdn_tc_tiles()==4) {
+            STRATA_AGX_HOOK(strata::agx::cuda::ScopedGdnStateLegacyViewAgx agx_gdn_tr(state, HV, stream));   // AGX-HOOK:gdn-tr-pf-inline
             const auto cs=(cudaStream_t)stream;
             int dev=0, major=0, minor=0;
             if (cudaGetDevice(&dev)==cudaSuccess &&
@@ -6437,7 +6454,10 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
     static const bool serial_conv = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;
     static const bool serial_rec = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
     if (serial_conv || serial_rec || gdn_probe_get() != nullptr) return false;
-    if (qkv_bf16 || z_bf16 || (qkv_ld > 0 && qkv_ld != C) || (z_ld > 0 && z_ld != (int64_t) HV * S)) return false;
+    if ((qkv_ld > 0 && qkv_ld != C) || (z_ld > 0 && z_ld != (int64_t) HV * S)) return false;
+#ifndef STRATA_AGX_EXT
+    if (qkv_bf16 || z_bf16) return false;
+#endif
     const cudaStream_t cs = (cudaStream_t) stream;
     const int64_t eff_ld16 = ld16 > 0 ? ld16 : (int64_t) HV * S;
     if (fuse_qk && !tc_off && T >= kGdnTcMin &&
@@ -6452,23 +6472,28 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 #else
         static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
 #endif
-        const GdnTcNorm tcn = {z, gamma, eps, y16, eff_ld16};
+        const GdnTcNorm tcn = {z, gamma, eps, y16, eff_ld16, false, z_bf16};
         const int tcl = gdn_tc_tiles();
-        const GdnTcNorm* tcnp = tc_fuse && tcl == 1 ? &tcn : nullptr;
-        const GdnTcFusedQk fqk = {history, qkv, conv_w, hbuf, l2eps};
-        cudaError_t e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, false, 3, nullptr, 1, nullptr, nullptr, nullptr, nullptr, &fqk);
+        const GdnTcNorm* tcnp = tc_fuse && ((!z_bf16 && tcl == 1) || (tcl == 4 && STRATA_AGX_IF(strata::agx::env().gdn_tc_tiles4_fuse_norm))) ? &tcn : nullptr;   // AGX-HOOK:gdn-tc-t4-norm-fqk
+        const GdnTcFusedQk fqk = {history, qkv, conv_w, hbuf, l2eps, qkv_bf16};
+        STRATA_AGX_HOOK(strata::agx::cuda::ScopedGdnStateLegacyViewAgx agx_gdn_tr(state, HV, stream));   // AGX-HOOK:gdn-tr-pf-fqk
+        cudaError_t e = (z_bf16 && tcnp != nullptr) ? cudaErrorNotSupported : gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, false, 3, nullptr, 1, nullptr, nullptr, nullptr, nullptr, &fqk);
         bool normed = false;
         if (e != cudaSuccess) {
             e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, true, tc_np, tcnp, tcl, nullptr, nullptr, nullptr, nullptr, &fqk);
             if (e == cudaSuccess) normed = (tcnp != nullptr);
         }
         if (e == cudaSuccess) {
+            if (out_bf16) *out_bf16 = false;
             if (!normed) {
+                bool z_normed = false;   // AGX-HOOK:pf-gdn-norm-zbf16
+                if (z_bf16) { z_normed = STRATA_AGX_OR(strata::agx::cuda::gdn_out_norm_zbf16_agx(y, reinterpret_cast<const uint16_t*>(z), gamma, eps, y16, T, HV, S, eff_ld16, false, cs), false); if (!z_normed) STRATA_AGX_HOOK(strata::agx::cuda::bf16_inplace_to_f32_agx(const_cast<float*>(z), T * HV * S, cs)); }
+                if (z_normed || STRATA_AGX_IF(strata::agx::cuda::try_pf_gdn_out_norm_i8_agx(y, nullptr, z, gamma, eps, y16, eff_ld16, T, HV, S, true, cs))) {} else   // AGX-HOOK:pf-gdn-norm-i8
                 if (gdn_norm_warp_ok())
                     gdn_out_norm_warp4_kernel<<<dim3((unsigned) T, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, eff_ld16);
                 else
                     gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, cs>>>(z, gamma, eps, y, y16, eff_ld16);
-            }
+            } else STRATA_AGX_HOOK(strata::agx::cuda::pf_invalidate_prequant_i8_agx(cs));   // AGX-HOOK:pf-gdn-norm-i8-inv2
             check("gdn_conv_recurrence_fused(tc)");
             return true;
         }
@@ -6484,9 +6509,6 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
                         stream, 0, /*with_out=*/false);
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t ld) {
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::prefill::try_route_exact_fp64(logits, ids, weights, T, n_expert, stream, ld)) return;  // AGX-HOOK:lane-a-route-fp64
-#endif
     const int64_t stride = ld > 0 ? ld : n_expert;
     if (n_expert == 512)
         route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, stride);

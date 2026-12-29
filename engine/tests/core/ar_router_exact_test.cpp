@@ -82,7 +82,7 @@ float model_cuda_fast_expf(float x) noexcept {
     constexpr float kLog2E = 1.4426950408889634f;
     const float t = model_cuda_ftz(x) * kLog2E;
     if (t < -126.0f) return 0.0f;  // .ftz flush to zero
-    const float y = std::exp2(t);
+    const float y = std::exp2f(t);
     if (y == 0.0f || !std::isfinite(y)) return y;
     // Preserve exact 1.0f at x == 0.0f (exp2f(0.0f) == 1.0f on NVIDIA SFU).
     if (x == 0.0f) return 1.0f;
@@ -175,7 +175,7 @@ void host_topk_256x8(const float logits[256], int32_t out_ids[8], float out_weig
         if (lane < 8) {
             const float diff = FAST_MATH ? model_cuda_ftz(sel_logit[lane] - top0_logit)
                                          : (sel_logit[lane] - top0_logit);
-            w_raw[lane] = FAST_MATH ? model_cuda_fast_expf(diff) : std::expf(diff);
+            w_raw[lane] = FAST_MATH ? model_cuda_fast_expf(diff) : std::exp(diff);
         } else {
             w_raw[lane] = 0.0f;
         }

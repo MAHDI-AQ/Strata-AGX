@@ -1,5 +1,9 @@
 // src/core/nv_defaults.cpp - see include/strata/core/nv_defaults.hpp.
 #include "strata/core/nv_defaults.hpp"
+#include "strata/agx/hooks.hpp"   // AGX-HOOK:nv-defaults-inc
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/env.hpp"
+#endif
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
@@ -11,10 +15,6 @@
 #endif  // STRATA_RTX30_CUDA
 #include "strata/core/sm120_series.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/env.hpp"
-#include "strata/agx/hooks.hpp"
-#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -152,7 +152,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_KQP_CUDA_FAST", "1"});
             t.push_back({"STRATA_HC_BF16TC", "1"});
             t.push_back({"STRATA_K256_CPASYNC", "1"});
-            t.push_back({"STRATA_PF_GEMM_W8A8", "1"});
+            // #10804: STRATA_PF_GEMM_W8A8=1 breaks 128K deep-context needle recall on sm_86 (4/5 vs 5/5); keep opt-in only.
             t.push_back({"STRATA_PA_I8_TR", "1"});
             t.push_back({"STRATA_DQ_FAST", "1"});
             t.push_back({"STRATA_Q8_V70", "1"});
@@ -433,9 +433,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     }
-#ifdef STRATA_AGX_EXT
-    STRATA_AGX_HOOK(strata::agx::filter_nv_defaults(t, major, minor)); // AGX-HOOK:nv-defaults-ruling4
-#endif
+    STRATA_AGX_HOOK(strata::agx::filter_nv_defaults(t, major, minor));   // AGX-HOOK:ruling4
     return t;
 }
 

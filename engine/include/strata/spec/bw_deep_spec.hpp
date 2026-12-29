@@ -9,6 +9,11 @@
 // high-acceptance structured/code/editing prompts and backs off to T=5..8 on low-acceptance prose (zero regression).
 #pragma once
 
+#include "strata/agx/hooks.hpp"   // AGX-HOOK:bw-deep-inc
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/env.hpp"
+#include "strata/agx/ratio_of_sums_gov.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +36,7 @@ struct BwDeepSpec {
     double cal_look = 0.94;
     double acc_ema = 0.65;
     int64_t rounds = 0;
+    STRATA_AGX_FIELD(strata::agx::BwDeepRatioState agx_ratio_;)   // AGX-HOOK:bw-deep-ratio-st
 
     BwDeepSpec() { reset_costs(3.55); }
 
@@ -77,6 +83,7 @@ struct BwDeepSpec {
                     if (!seen[i]) cw[i] = ms * (1.0 + 0.048 * (double) (i - 1));
             }
         } else {
+            if (STRATA_AGX_IF(strata::agx::env().ratio_of_sums_governor)) ms = STRATA_AGX_OR(strata::agx::bw_deep_clamp_verify_ms_agx(ms, cw[t]), ms);   // AGX-HOOK:bw-deep-clamp-ms
             cw[t] = 0.85 * cw[t] + 0.15 * ms;
         }
     }
@@ -90,6 +97,7 @@ struct BwDeepSpec {
                          double pred_sum_b2 = 0.0, int b2_n = 0) {
         ++rounds;
         if (drafted <= 0) return;
+        if (STRATA_AGX_IF(strata::agx::env().ratio_of_sums_governor)) { STRATA_AGX_HOOK(agx_ratio_.observe(drafted, accepted, from_look, pred_sum_b1, b1_n, pred_sum_b2, b2_n, acc_ema, cal_look, cal_b1, cal_b2)); return; }   // AGX-HOOK:bw-deep-ratio-obs
         const double rate = (double) accepted / (double) drafted;
         acc_ema = 0.88 * acc_ema + 0.12 * rate;
         if (from_look) {

@@ -5,7 +5,8 @@ NVMe v2 Persistent Context Cache Reaper & Catalog Manager (Lever 2).
 Manages <v2_root>/{sessions/<2hex>/<64hex>.strsess, bases/b_<64hex>.strsess, tmp/*.tmp}:
 - Startup os.scandir catalog (< 200 ms) + dead-PID tmp/*.tmp orphan sweep.
 - Background reaper (STRATA_NVME_REAPER=1):
-  1. 7-day TTL (STRATA_NVME_TTL_SEC=604800) on st_mtime.
+  1. Split TTLs on st_mtime: bases/ 7-day TTL (STRATA_NVME_BASE_TTL_SEC=604800) vs
+     sessions/ 1-day TTL (STRATA_NVME_SESSION_TTL_SEC=86400; STRATA_NVME_TTL_SEC fallback).
   2. Watermark LRU (STRATA_NVME_HIGH_GIB=700 -> STRATA_NVME_LOW_GIB=600) evicting
      sessions/ before bases/, oldest st_mtime first.
   3. statvfs emergency free-space floor (STRATA_NVME_MIN_FREE_GIB=350).
@@ -577,10 +578,15 @@ class DailyTbwBudget:
             self.cpp_state_path = ""
         if daily_budget_gib is None:
             raw_gib = os.environ.get("STRATA_NVME_DAILY_BUDGET_GIB", "").strip()
-            raw_soft_gb = os.environ.get("STRATA_TBW_SOFT_GB_DAY", "").strip()
+            raw_hard_gb = os.environ.get("STRATA_NVME_TBW_HARD_GB", "").strip()
+            raw_soft_gb = os.environ.get("STRATA_TBW_SOFT_GB_DAY", "").strip() or os.environ.get("STRATA_NVME_TBW_SOFT_GB", "").strip()
             if raw_gib.isdigit() and int(raw_gib) > 0:
                 self.daily_budget_bytes = int(raw_gib) * _GIB
             elif raw_gib == "0":
+                self.daily_budget_bytes = 0
+            elif raw_hard_gb.isdigit() and int(raw_hard_gb) > 0:
+                self.daily_budget_bytes = int(raw_hard_gb) * _GB_DEC
+            elif raw_hard_gb == "0":
                 self.daily_budget_bytes = 0
             elif raw_soft_gb.isdigit() and int(raw_soft_gb) > 0:
                 self.daily_budget_bytes = int(raw_soft_gb) * _GB_DEC
@@ -1072,6 +1078,8 @@ class NvmeReaper:
         root_dir: str | None = None,
         *,
         ttl_sec: float | None = None,
+        base_ttl_sec: float | None = None,
+        session_ttl_sec: float | None = None,
         high_bytes: int | None = None,
         low_bytes: int | None = None,
         min_free_bytes: int | None = None,
@@ -1102,6 +1110,20 @@ class NvmeReaper:
             else DailyTbwBudget(self.root_dir, daily_budget_gib=daily_budget_gib)
         )
         self.ttl_sec = float(ttl_sec) if ttl_sec is not None else float(env_int("STRATA_NVME_TTL_SEC", 604800))
+        if base_ttl_sec is not None:
+            self.base_ttl_sec = float(base_ttl_sec)
+        elif os.environ.get("STRATA_NVME_BASE_TTL_SEC", "").strip():
+            self.base_ttl_sec = float(env_int("STRATA_NVME_BASE_TTL_SEC", 604800))
+        else:
+            self.base_ttl_sec = float(self.ttl_sec)
+        if session_ttl_sec is not None:
+            self.session_ttl_sec = float(session_ttl_sec)
+        elif os.environ.get("STRATA_NVME_SESSION_TTL_SEC", "").strip():
+            self.session_ttl_sec = float(env_int("STRATA_NVME_SESSION_TTL_SEC", 86400))
+        elif ttl_sec is not None or os.environ.get("STRATA_NVME_TTL_SEC", "").strip():
+            self.session_ttl_sec = float(self.ttl_sec)
+        else:
+            self.session_ttl_sec = 86400.0
         _p1_watermarks = (
             os.environ.get("STRATA_NVME_DELTA_V2", "0").strip() == "1"
             or os.environ.get("STRATA_SEGPOOL_V2", "0").strip() == "1"
@@ -1587,7 +1609,8 @@ class NvmeReaper:
             if fcntl is not None:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-            if os.name != "nt":
+            use_dir_fd = os.name != "nt" and os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd
+            if use_dir_fd:
                 try:
                     dir_fd = os.open(entry.shard_dir, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
                 except OSError:
@@ -1596,10 +1619,11 @@ class NvmeReaper:
             for (t_name, t_path), t_fd in zip(targets, fds):
                 st_fd = os.fstat(t_fd)
                 try:
-                    if dir_fd >= 0:
-                        st_path = os.stat(t_name, dir_fd=dir_fd, follow_symlinks=False)
-                    else:
-                        st_path = os.stat(t_path, follow_symlinks=False)
+                    st_path = (
+                        os.stat(t_name, dir_fd=dir_fd, follow_symlinks=False)
+                        if dir_fd >= 0
+                        else os.stat(t_path, follow_symlinks=False)
+                    )
                 except OSError:
                     return False
                 if st_fd.st_ino != st_path.st_ino or st_fd.st_dev != st_path.st_dev:
@@ -1610,12 +1634,14 @@ class NvmeReaper:
                     return False
 
             if os.name == "nt":
-                # Windows forbids unlinking an open file handle.
-                while fds:
-                    try:
-                        os.close(fds.pop())
-                    except OSError:
-                        pass
+                # Windows forbids unlinking a file with an open descriptor without FILE_SHARE_DELETE.
+                for t_fd in reversed(fds):
+                    if t_fd >= 0:
+                        try:
+                            os.close(t_fd)
+                        except OSError:
+                            pass
+                fds.clear()
 
             for t_name, t_path in targets:
                 if dir_fd >= 0:
@@ -1693,15 +1719,19 @@ class NvmeReaper:
             reaped_session_keys: set[str] = set()
             surviving: list[NvmeCatalogEntry] = []
 
-            # Pass 1: Active namespace uses ttl_sec (default 7d) + respects pinned keys;
-            # inactive namespaces use inactive_ns_ttl_sec (default 30d) so prod->test->prod
-            # never deletes valid sibling caches on startup.
-            active_cutoff = cur - self.ttl_sec if self.ttl_sec > 0 else None
+            # Pass 1: Active namespace uses split TTLs (bases/ 7d vs sessions/ 1d by default)
+            # + respects pinned keys; inactive namespaces use inactive_ns_ttl_sec (default 30d)
+            # so prod->test->prod never deletes valid sibling caches on startup.
+            active_base_cutoff = cur - self.base_ttl_sec if self.base_ttl_sec > 0 else None
+            active_session_cutoff = cur - self.session_ttl_sec if self.session_ttl_sec > 0 else None
             inactive_cutoff = cur - self.inactive_ns_ttl_sec if self.inactive_ns_ttl_sec > 0 else None
             touched_inactive_ns: set[str] = set()
             for e in entries:
                 is_active_ns = e.compat_key == self.active_compat_key
-                cutoff = active_cutoff if is_active_ns else inactive_cutoff
+                if is_active_ns:
+                    cutoff = active_base_cutoff if e.kind == "base" else active_session_cutoff
+                else:
+                    cutoff = inactive_cutoff
                 is_pinned = is_active_ns and e.key in pinned
                 if cutoff is not None and not is_pinned and e.mtime < cutoff:
                     if self._safe_unlink(e, verify_expired_before=cutoff):

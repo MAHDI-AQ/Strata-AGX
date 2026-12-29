@@ -4,6 +4,9 @@
 
 #include "strata/core/ckpt_cow.hpp"
 #include "strata/core/conversation_buffer.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/gdn_compress.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -27,11 +30,6 @@
 #include <malloc.h>
 #endif
 
-#include "strata/agx/hooks.hpp" // AGX-HOOK:conv-cache-inc
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/dispatch_conv_mtp.hpp"
-namespace strata::agx { struct ConvCacheExt; }
-#endif
 namespace strata::core {
 
 /// #5697: hands the memory this process freed back to the system where the C library keeps it in its heap (glibc:
@@ -89,6 +87,10 @@ struct ConversationCheckpoint {
     std::vector<ConversationCheckpoint> stage_parts;
     // STRATA_CKPT_COW=1 (opt-in, default off): immutable shared payload backing for zero-copy multi-slot checkpoints.
     std::shared_ptr<const CheckpointSharedPayload> shared_payload;
+    // STRATA_L2_GDN_COMPRESS=1 / STRATA_GDN_PARK_BF16_LZ4=2 (opt-in, default off):
+    // lossless 0-ULP Fp32ExpSplitLz4 compression of `gdn` while parked in L2 ConversationCache (KL=0.0).
+    bool gdn_l2_compressed = false;
+    size_t gdn_uncompressed_bytes = 0;
 
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
@@ -252,6 +254,10 @@ struct SavedConversation {
     uint32_t gdsf_hits = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+#ifdef STRATA_AGX_EXT
+    // Bounded off-serve-thread L2 Fp32ExpSplitLz4 compression handle (non-null only while in flight).
+    std::shared_ptr<L2GdnAsyncJob> l2_async_job;
+#endif
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -267,6 +273,9 @@ struct SavedConversation {
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
                    kv.capacity() * sizeof(ConversationKv);
+#ifdef STRATA_AGX_EXT
+        if (l2_async_job) n += l2_async_job->accounted_bytes;
+#endif
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
@@ -374,7 +383,13 @@ public:
     };
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
-        : budget_(budget), slots_(slots), min_tokens_(min_tokens), gdsf_(conv_cache_gdsf_env()) {
+        : budget_(budget), slots_(slots), min_tokens_(min_tokens), gdsf_(conv_cache_gdsf_env())
+#ifdef STRATA_AGX_EXT
+        , l2_gdn_compress_(l2_gdn_compress_env())
+        , l2_gdn_compress_min_tokens_(l2_gdn_compress_min_tokens_env())
+        , l2_gdn_compress_async_(l2_gdn_compress_async_env())
+#endif
+    {
         if (enabled() && gdsf_) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed)) {
@@ -384,8 +399,105 @@ public:
             }
         }
     }
+    ~ConversationCache() { cancel_all_async(); }
     void set_gdsf(bool on) { gdsf_ = on; }
     bool gdsf_enabled() const { return gdsf_; }
+    void set_l2_gdn_compress(bool on) noexcept {
+#ifdef STRATA_AGX_EXT
+        l2_gdn_compress_ = on;
+#else
+        (void) on;
+#endif
+    }
+    bool l2_gdn_compress_enabled() const noexcept {
+#ifdef STRATA_AGX_EXT
+        return l2_gdn_compress_;
+#else
+        return false;
+#endif
+    }
+    void set_l2_gdn_compress_min_tokens(size_t n) noexcept {
+#ifdef STRATA_AGX_EXT
+        l2_gdn_compress_min_tokens_ = n;
+#else
+        (void) n;
+#endif
+    }
+    size_t l2_gdn_compress_min_tokens() const noexcept {
+#ifdef STRATA_AGX_EXT
+        return l2_gdn_compress_min_tokens_;
+#else
+        return 0;
+#endif
+    }
+    void set_l2_gdn_compress_async(bool on) noexcept {
+#ifdef STRATA_AGX_EXT
+        l2_gdn_compress_async_ = on;
+#else
+        (void) on;
+#endif
+    }
+    bool l2_gdn_compress_async() const noexcept {
+#ifdef STRATA_AGX_EXT
+        return l2_gdn_compress_async_;
+#else
+        return false;
+#endif
+    }
+    /// Non-blocking reap of finished background L2 GDN compression jobs, immediately crediting saved RAM to `bytes_`.
+    size_t reap_async_l2() {
+#ifdef STRATA_AGX_EXT
+        size_t reaped = 0;
+        for (auto& e : entries_) {
+            if (!e.l2_async_job || !e.l2_async_job->done.load(std::memory_order_acquire)) continue;
+            const size_t before = e.bytes();
+            apply_finished_l2_job(e);
+            const size_t after = e.bytes();
+            bytes_ = (bytes_ >= before ? bytes_ - before : 0) + after;
+            ++reaped;
+        }
+        return reaped;
+#else
+        return 0;
+#endif
+    }
+    /// Wait for any in-flight async L2 compression on entry `serial` before read-only inspection (e.g. idle NVMe spill).
+    void wait_async_for(uint64_t serial) {
+#ifdef STRATA_AGX_EXT
+        const size_t idx = index_of(serial);
+        if (idx == SIZE_MAX) return;
+        auto& e = entries_[idx];
+        if (!e.l2_async_job) return;
+        e.l2_async_job->wait_done();
+        const size_t before = e.bytes();
+        apply_finished_l2_job(e);
+        const size_t after = e.bytes();
+        bytes_ = (bytes_ >= before ? bytes_ - before : 0) + after;
+#else
+        (void) serial;
+#endif
+    }
+    /// Wait for all in-flight background L2 compression jobs to finish and apply their savings.
+    void wait_all_async() {
+#ifdef STRATA_AGX_EXT
+        for (auto& e : entries_) {
+            if (!e.l2_async_job) continue;
+            e.l2_async_job->wait_done();
+            const size_t before = e.bytes();
+            apply_finished_l2_job(e);
+            const size_t after = e.bytes();
+            bytes_ = (bytes_ >= before ? bytes_ - before : 0) + after;
+        }
+#endif
+    }
+    /// Cancel any in-flight background L2 compression jobs without blocking (safe on shutdown/clear).
+    void cancel_all_async() noexcept {
+#ifdef STRATA_AGX_EXT
+        for (auto& e : entries_) {
+            if (e.l2_async_job) e.l2_async_job->cancelled.store(true, std::memory_order_release);
+        }
+#endif
+    }
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth one of `slots`.  Every
     /// parked conversation costs a whole slot whatever its length, so a client that interleaves short side requests
@@ -507,6 +619,69 @@ public:
         return best;
     }
 
+#ifdef STRATA_AGX_EXT
+    /// Read-only parked-conversation donor scan for `SparseGdnAnchorTable`: finds the parked entry
+    /// whose `live` linear QSA KV covers the deepest snapped sparse anchor boundary matched by
+    /// `anchor_matcher(lcp_tokens, donor_stage_count, best_so_far)` without evicting or mutating the cache.
+    template<class Token, class AnchorMatchFn>
+#ifdef STRATA_WITH_LOOP
+    Match best_sparse_anchor_donor(const std::vector<Token>& prompt,
+                                   const std::vector<ConversationImageKey>& images,
+                                   bool cvec, uint64_t loop_key,
+                                   AnchorMatchFn&& anchor_matcher) const {
+#else
+    Match best_sparse_anchor_donor(const std::vector<Token>& prompt,
+                                   const std::vector<ConversationImageKey>& images,
+                                   bool cvec,
+                                   AnchorMatchFn&& anchor_matcher) const {
+#endif
+        Match best;
+        const size_t max_pre = prompt.size() > 1u ? (prompt.size() - 1u) : 0u;
+        if (max_pre == 0u) return best;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& e = entries_[i];
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+#else
+            if (e.cvec != cvec) continue;
+#endif
+            const size_t lim = std::min(max_pre, e.live.ids.size());
+            if (lim == 0u) continue;
+            size_t lcp = 0u;
+            while (lcp < lim && e.live.ids[lcp] == static_cast<int32_t>(prompt[lcp])) ++lcp;
+            if (lcp == 0u) continue;
+            // Clip LCP strictly before the first image mismatch (position or hash).
+            if (!e.live.imgs.empty() || !images.empty()) {
+                size_t ia = 0u, ib = 0u;
+                while (ia < e.live.imgs.size() && static_cast<size_t>(e.live.imgs[ia].start) < lcp &&
+                       ib < images.size() && static_cast<size_t>(images[ib].start) < lcp) {
+                    if (e.live.imgs[ia] == images[ib]) {
+                        ++ia;
+                        ++ib;
+                        continue;
+                    }
+                    const int64_t mis = std::min(e.live.imgs[ia].start, images[ib].start);
+                    lcp = mis > 0 ? static_cast<size_t>(mis) : 0u;
+                    break;
+                }
+                if (ia < e.live.imgs.size() && static_cast<size_t>(e.live.imgs[ia].start) < lcp) {
+                    lcp = e.live.imgs[ia].start > 0 ? static_cast<size_t>(e.live.imgs[ia].start) : 0u;
+                }
+                if (ib < images.size() && static_cast<size_t>(images[ib].start) < lcp) {
+                    lcp = images[ib].start > 0 ? static_cast<size_t>(images[ib].start) : 0u;
+                }
+            }
+            if (static_cast<int64_t>(lcp) <= best.tokens) continue;
+            const size_t donor_stages = e.stage_images.size() + 1u;
+            const int64_t matched = anchor_matcher(static_cast<int64_t>(lcp), donor_stages, best.tokens);
+            if (matched > best.tokens) {
+                best = {i, matched, false, serials_[i]};
+            }
+        }
+        return best;
+    }
+#endif
+
     /// A parked conversation holds this state already (its live tokens or one of its checkpoints start with `ids`,
     /// same pictures, same steering): see conversation_covers.  Read-only; no LRU effect.
     template<class Token>
@@ -533,14 +708,11 @@ public:
         SavedConversation out = std::move(entries_.at(index));
         bytes_ -= out.bytes();
         erase(index);
+        cancel_and_materialize_l2_async(out);
+        decompress_l2_gdn_if_needed(out);
         if (gdsf_) record_taken(out);
         return out;
     }
-#ifdef STRATA_AGX_EXT
-    ~ConversationCache() {
-        STRATA_AGX_HOOK(strata::agx::lane_c::conv_cache_on_destroy(*this)); // AGX-HOOK:conv-cache-dtor
-    }
-#endif
 
     // A checkpoint inside a parked conversation that a NEW conversation starts with - a sibling subagent sharing the
     // system prompt and tool list, a compacted history - is borrowed: restored from the entry, which stays parked.
@@ -598,6 +770,7 @@ public:
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
+        reap_async_l2();
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         auto stays = [&](size_t i) { return sticky(i); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
@@ -661,6 +834,7 @@ public:
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
     // may carry the poison.  Returns how many were parked.
     size_t clear() {
+        cancel_all_async();
         const size_t n = entries_.size();
         entries_.clear();
         serials_.clear();
@@ -822,8 +996,17 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
+        reap_async_l2();
+#ifdef STRATA_AGX_EXT
+        const bool defer_async = l2_gdn_compress_ && l2_gdn_compress_async_ &&
+                                 image.live.ids.size() >= l2_gdn_compress_min_tokens_;
+        if (!defer_async) compress_l2_gdn_if_enabled(image);
+#endif
         const size_t n = image.bytes();
-        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        if (!enabled() || held > budget_ || n > budget_ - held) {
+            decompress_l2_gdn_if_needed(image);
+            return false;   // make_room's refusal, first
+        }
         bool had_sup = false;
         uint32_t sup_hits = 0;
 #ifdef STRATA_WITH_LOOP
@@ -833,7 +1016,10 @@ public:
         drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
                              &had_sup, &sup_hits);
 #endif
-        if (!make_room(n, held)) return false;
+        if (!make_room(n, held)) {
+            decompress_l2_gdn_if_needed(image);
+            return false;
+        }
         // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
         // first and is undone when the image's push throws; the image moves last (a deque's push_back has no effect when its
         // allocation throws, so the caller keeps its image); next_serial_ advances only when both are in.  Before, a bad_alloc
@@ -845,13 +1031,30 @@ public:
         ++next_serial_;
         bytes_ += n;
         if (gdsf_) stamp_gdsf(entries_.back(), had_sup, sup_hits);
+#ifdef STRATA_AGX_EXT
+        if (defer_async) {
+            const size_t before_async = entries_.back().bytes();
+            enqueue_async_l2_gdn_compress(entries_.back());
+            const size_t after_async = entries_.back().bytes();
+            bytes_ = (bytes_ >= before_async ? bytes_ - before_async : 0) + after_async;
+        }
+#endif
         return true;
     }
 
     // Exchange publication must finish every fallible step before removing old entries.
     bool put_exchanged(SavedConversation&& image, size_t held = 0) {
+        reap_async_l2();
+#ifdef STRATA_AGX_EXT
+        const bool defer_async = l2_gdn_compress_ && l2_gdn_compress_async_ &&
+                                 image.live.ids.size() >= l2_gdn_compress_min_tokens_;
+        if (!defer_async) compress_l2_gdn_if_enabled(image);
+#endif
         const size_t n = image.bytes();
-        if (!can_fit(n, held)) return false;
+        if (!can_fit(n, held)) {
+            decompress_l2_gdn_if_needed(image);
+            return false;
+        }
         static_assert(std::is_nothrow_move_constructible_v<SavedConversation> &&
                       std::is_nothrow_move_assignable_v<SavedConversation>);
         serials_.push_back(next_serial_);
@@ -880,6 +1083,14 @@ public:
         entries_.back() = std::move(staged);
         ++next_serial_;
         bytes_ += n;
+#ifdef STRATA_AGX_EXT
+        if (defer_async) {
+            const size_t before_async = entries_.back().bytes();
+            enqueue_async_l2_gdn_compress(entries_.back());
+            const size_t after_async = entries_.back().bytes();
+            bytes_ = (bytes_ >= before_async ? bytes_ - before_async : 0) + after_async;
+        }
+#endif
         return true;
     }
 
@@ -1074,6 +1285,9 @@ private:
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 if (had_dropped) *had_dropped = true;
                 if (max_hits && e.gdsf_hits > *max_hits) *max_hits = e.gdsf_hits;
+#ifdef STRATA_AGX_EXT
+                if (e.l2_async_job) e.l2_async_job->cancelled.store(true, std::memory_order_release);
+#endif
                 bytes_ -= e.bytes();
                 erase(i);
                 ++dropped;
@@ -1101,10 +1315,129 @@ private:
         if (i == SIZE_MAX) return false;
         bytes_ -= entries_[i].bytes();
         SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+#ifdef STRATA_AGX_EXT
+        if (!sink_ && entries_[i].l2_async_job) {
+            entries_[i].l2_async_job->cancelled.store(true, std::memory_order_release);
+        }
+#endif
         erase(i);
         ++evictions_;
-        if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+        if (sink_) {
+            cancel_and_materialize_l2_async(victim);
+            decompress_l2_gdn_if_needed(victim);
+            sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+        }
         return true;
+    }
+    static void apply_finished_l2_job(SavedConversation& image) {
+#ifdef STRATA_AGX_EXT
+        if (!image.l2_async_job) return;
+        auto job = std::move(image.l2_async_job);
+        job->wait_done();
+        auto restore_slice = [](SavedConversation& target, L2GdnAsyncJob::StageSlice& sl) {
+            if (!sl.eligible) return;
+            if (sl.compressed && !sl.comp.empty()) {
+                target.live.gdn = std::move(sl.comp);
+                target.live.gdn_l2_compressed = true;
+                target.live.gdn_uncompressed_bytes = sl.orig_bytes;
+            } else {
+                target.live.gdn = std::move(sl.raw);
+                target.live.gdn_l2_compressed = false;
+                target.live.gdn_uncompressed_bytes = 0;
+            }
+        };
+        if (!job->stages.empty()) restore_slice(image, job->stages[0]);
+        for (size_t k = 0; k < image.stage_images.size() && (k + 1u) < job->stages.size(); ++k) {
+            restore_slice(image.stage_images[k], job->stages[k + 1u]);
+        }
+#else
+        (void) image;
+#endif
+    }
+    static void cancel_and_materialize_l2_async(SavedConversation& image) {
+#ifdef STRATA_AGX_EXT
+        if (!image.l2_async_job) return;
+        image.l2_async_job->cancelled.store(true, std::memory_order_release);
+        apply_finished_l2_job(image);
+#else
+        (void) image;
+#endif
+    }
+    static void enqueue_async_l2_gdn_compress(SavedConversation& image) {
+#ifdef STRATA_AGX_EXT
+        if (image.l2_async_job) return;
+        auto job = std::make_shared<L2GdnAsyncJob>();
+        const size_t total_stages = 1u + image.stage_images.size();
+        job->stages.resize(total_stages);
+        bool any_eligible = false;
+        size_t accounted = 0;
+        auto take_stage = [&](SavedConversation& s, size_t idx) {
+            if (s.live_pending || s.live.shared_payload || s.live.gdn_l2_compressed) return;
+            const size_t orig = s.live.gdn.size();
+            if (orig < 4096u || (orig % sizeof(float)) != 0u) return;
+            auto& sl = job->stages[idx];
+            sl.orig_bytes = orig;
+            sl.eligible = true;
+            accounted += s.live.gdn.capacity();
+            sl.raw = std::move(s.live.gdn);
+            any_eligible = true;
+        };
+        take_stage(image, 0u);
+        for (size_t k = 0; k < image.stage_images.size(); ++k) take_stage(image.stage_images[k], k + 1u);
+        if (!any_eligible) return;
+        job->accounted_bytes = accounted;
+        if (!L2GdnAsyncPool::instance().enqueue(job)) {
+            // Bounded pool full: restore raw vectors immediately with zero stall on serve thread!
+            if (job->stages[0].eligible) image.live.gdn = std::move(job->stages[0].raw);
+            for (size_t k = 0; k < image.stage_images.size(); ++k) {
+                if (job->stages[k + 1u].eligible) image.stage_images[k].live.gdn = std::move(job->stages[k + 1u].raw);
+            }
+            return;
+        }
+        image.l2_async_job = std::move(job);
+#else
+        (void) image;
+#endif
+    }
+    void compress_l2_gdn_if_enabled(SavedConversation& image) const {
+#ifdef STRATA_AGX_EXT
+        if (!l2_gdn_compress_ || image.live.ids.size() < l2_gdn_compress_min_tokens_) return;
+        auto compress_one = [](SavedConversation& s) {
+            if (s.live_pending || s.live.shared_payload || s.live.gdn_l2_compressed) return;
+            const size_t orig = s.live.gdn.size();
+            if (orig < 4096u || (orig % sizeof(float)) != 0u) return;
+            std::vector<uint8_t> comp;
+            std::string cerr;
+            if (gdn_l2_compress_raw_bytes(s.live.gdn.data(), orig, comp, cerr)) {
+                s.live.gdn = std::move(comp);
+                s.live.gdn_l2_compressed = true;
+                s.live.gdn_uncompressed_bytes = orig;
+            }
+        };
+        compress_one(image);
+        for (auto& st : image.stage_images) compress_one(st);
+#else
+        (void) image;
+#endif
+    }
+    static void decompress_l2_gdn_if_needed(SavedConversation& image) {
+#ifdef STRATA_AGX_EXT
+        auto decompress_one = [](SavedConversation& s) {
+            if (!s.live.gdn_l2_compressed) return;
+            std::vector<uint8_t> raw;
+            std::string derr;
+            if (gdn_l2_decompress_raw_bytes(s.live.gdn.data(), s.live.gdn.size(),
+                                            s.live.gdn_uncompressed_bytes, raw, derr)) {
+                s.live.gdn = std::move(raw);
+                s.live.gdn_l2_compressed = false;
+                s.live.gdn_uncompressed_bytes = 0;
+            }
+        };
+        decompress_one(image);
+        for (auto& st : image.stage_images) decompress_one(st);
+#else
+        (void) image;
+#endif
     }
     // #2255: the newest parked conversation that holds a pinned shared prefix stays, so the prefix stays findable.
     // Older holders may go after every unpinned conversation: a client that pins its prompt on every request (an
@@ -1128,15 +1461,17 @@ private:
     uint64_t next_serial_ = 1, guarded_ = 0, last_guarded_ = 0;
     bool guard_blocked_ = false;
     bool gdsf_ = false;                     // STRATA_CONV_CACHE_GDSF=1 (opt-in constraint-aware GDSF eviction)
+#ifdef STRATA_AGX_EXT
+    bool l2_gdn_compress_ = false;          // STRATA_L2_GDN_COMPRESS=1 / STRATA_GDN_PARK_BF16_LZ4=2 (lossless Fp32ExpSplitLz4)
+    size_t l2_gdn_compress_min_tokens_ = 4096u;
+    bool l2_gdn_compress_async_ = true;
+#endif
     uint64_t tick_ = 0;
     size_t taken_head_ = 0;
     std::array<TakenHint, 16> taken_ring_{};
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
-#ifdef STRATA_AGX_EXT
-    std::unique_ptr<strata::agx::ConvCacheExt, void (*)(strata::agx::ConvCacheExt*)> agx_{nullptr, nullptr}; // AGX-HOOK:ext-ptr
-#endif
 };
 
 } // namespace strata::core

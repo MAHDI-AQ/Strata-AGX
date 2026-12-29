@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <string>
 #include <type_traits>
+#include "strata/agx/hooks.hpp"   // AGX-HOOK:green-ctx-hooks
 
 #if !defined(STRATA_GREEN_CTX_FORCE_STUB) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL)
@@ -34,6 +35,9 @@
     !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL) && \
     defined(CUDART_VERSION) && (CUDART_VERSION >= 12040) && defined(CUDA_VERSION) && (CUDA_VERSION >= 12040)
 #define STRATA_HAVE_CUDA_GREEN_CTX 1
+#if defined(STRATA_AGX_EXT)   // AGX-HOOK:green-ctx-124-inc
+#include "strata/agx/green_ctx_pp4_agx.hpp"
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -230,6 +234,7 @@ public:
     bool create_prefill_stream(cudaStream_t* out, int priority = 0) const {
         if (!active_ || out == nullptr || prefill_ctx_ == nullptr) return false;
         CUstream s = nullptr;
+        if (!api_.stream_create) { void* raw = nullptr; if (!STRATA_AGX_OR(strata::agx::green_ctx_create_stream_124_agx((void*) prefill_ctx_, device_, &raw, priority), false)) return false; *out = (cudaStream_t) raw; return true; }   // AGX-HOOK:green-pf-124
         if (api_.stream_create(&s, prefill_ctx_, CU_STREAM_NON_BLOCKING, priority) != CUDA_SUCCESS) return false;
         *out = (cudaStream_t) s;
         return true;
@@ -238,6 +243,7 @@ public:
     bool create_decode_stream(cudaStream_t* out, int priority = 0) const {
         if (!active_ || out == nullptr || decode_ctx_ == nullptr) return false;
         CUstream s = nullptr;
+        if (!api_.stream_create) { void* raw = nullptr; if (!STRATA_AGX_OR(strata::agx::green_ctx_create_stream_124_agx((void*) decode_ctx_, device_, &raw, priority), false)) return false; *out = (cudaStream_t) raw; return true; }   // AGX-HOOK:green-dec-124
         if (api_.stream_create(&s, decode_ctx_, CU_STREAM_NON_BLOCKING, priority) != CUDA_SUCCESS) return false;
         *out = (cudaStream_t) s;
         return true;
@@ -309,7 +315,7 @@ private:
         load_sym(loaded.stream_create, "cuGreenCtxStreamCreate");
         load_sym(loaded.get_res, "cuGreenCtxGetDevResource");
         if (!loaded.dev_get || !loaded.dev_res || !loaded.split || !loaded.gen_desc ||
-            !loaded.create || !loaded.destroy || !loaded.stream_create || !loaded.get_res) {
+            !loaded.create || !loaded.destroy || !(loaded.stream_create || STRATA_AGX_OR(strata::agx::green_ctx_has_124_fallback_agx(), false)) || !loaded.get_res) {   // AGX-HOOK:green-api-124
 #if defined(_WIN32)
             FreeLibrary(h);
 #else

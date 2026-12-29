@@ -56,6 +56,11 @@ __device__ __forceinline__ void t32_mma_m8n8k16_z(int32_t (&d)[2], uint32_t a0, 
         : "r"(a0), "r"(b0), "r"(z));
 }
 #endif
+#if defined(STRATA_AGX_EXT) && defined(__CUDACC__)
+#pragma push_macro("__launch_bounds__")
+#undef __launch_bounds__
+#define __launch_bounds__(t, b) __attribute__((launch_bounds(t, 1)))
+#endif
 
 // ============================================================================
 // Kernel 1: 512-thread (2 CTAs/SM) 0-ULP Q8_0 Fast T=17..32 (1/2/3-matrix fused)
@@ -610,6 +615,10 @@ q6k_tc_exact_w32_kernel(const uint8_t* __restrict__ weights,
     (void) weights; (void) xq_; (void) y_; (void) n_in; (void) n_out; (void) T;
 #endif
 }
+
+#if defined(STRATA_AGX_EXT) && defined(__CUDACC__)
+#pragma pop_macro("__launch_bounds__")
+#endif
 
 static bool t32_dense_exact_device_ready(cudaStream_t stream, int& dev_out) {
     dev_out = -1;

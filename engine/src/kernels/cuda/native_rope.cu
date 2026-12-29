@@ -24,7 +24,14 @@
 // SOFTWARE.
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/agx/hooks.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/mrope_decoupled.hpp"
+#endif
 #include <cuda_runtime.h>
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
+#include "strata/agx/vulcan_sfu_ldc_const_lut.cuh"   // AGX-HOOK:vulcan-rope-ldc-inc
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -140,7 +147,11 @@ int mrope_dev() {
 }
 }  // namespace
 void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
-const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
+const int32_t* mrope_table() {
+    const int d = mrope_dev();
+    const int32_t* raw = mrope_tab[d].load(std::memory_order_relaxed);
+    return STRATA_AGX_OR(strata::agx::mrope_decoupled_active_table_agx(d, raw), raw);   // AGX-HOOK:mrope-decoupled-tab
+}
 namespace {
 // #280: the float64 angle table of each device, set at session init (before any graph is captured)
 struct RopeReg {
@@ -210,6 +221,9 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
     // Match pinned host-side float powf before device fast powf/trigonometry.
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
     const RopeKernelArgs k = scaling.kernel_args(n_rot);   // none: the identity constants
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
+    if (strata::agx::cuda::try_vulcan_rope_apply_agx(x, out, rows, head_dim, n_rot, scaling.freq_base, k.freq_scale, k.ext_factor, k.corr_low, k.corr_high, (scaling.type == RopeScalingType::None ? 1.0 : scaling.mscale()), positions, mrope_table(), stream)) return;   // AGX-HOOK:vulcan-rope-ldc
+#endif
     const RopeTab rt = rope_table_for(scaling);
     const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
     const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), rows);

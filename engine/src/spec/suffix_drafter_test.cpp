@@ -12,6 +12,7 @@
 // No model runs; this measures the drafter on text, not on the model's own outputs.
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/pack_bpe_codec.hpp"
+#include "strata/spec/draft_controller.hpp"
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
@@ -1058,6 +1059,218 @@ void unit_tests() {
         }
         SuffixDrafter::set_v2_default(saved_v2);
         SuffixDrafter::set_sam_default(saved_sam);
+    }
+
+    // 14. Shadow-JSON + Tool-Schema Jump-Forward unit tests (4 tests: tool-schema, cursor, fallback, cooldown)
+    {
+        struct ToolToyCodec {
+            std::vector<std::string> vocab;
+            std::unordered_map<std::string, int32_t> to_id;
+            int encode_calls = 0;
+
+            int32_t intern(const std::string& p) {
+                auto it = to_id.find(p);
+                if (it != to_id.end()) return it->second;
+                const int32_t id = (int32_t) vocab.size();
+                vocab.push_back(p);
+                to_id[p] = id;
+                return id;
+            }
+
+            void encode_str(const std::string& s, std::vector<int32_t>& out) {
+                size_t i = 0;
+                while (i < s.size()) {
+                    if (s.compare(i, 11, "<tool_call>") == 0) { out.push_back(intern("<tool_call>")); i += 11; continue; }
+                    if (s.compare(i, 12, "</tool_call>") == 0) { out.push_back(intern("</tool_call>")); i += 12; continue; }
+                    if (s.compare(i, 2, "\\n") == 0) { out.push_back(intern("\\n")); i += 2; continue; }
+                    if (s.compare(i, 2, "\\\"") == 0) { out.push_back(intern("\\\"")); i += 2; continue; }
+                    if (std::isalnum((unsigned char) s[i]) || s[i] == '_') {
+                        size_t j = i + 1;
+                        while (j < s.size() && (std::isalnum((unsigned char) s[j]) || s[j] == '_')) ++j;
+                        out.push_back(intern(s.substr(i, j - i)));
+                        i = j;
+                    } else {
+                        out.push_back(intern(s.substr(i, 1)));
+                        ++i;
+                    }
+                }
+            }
+
+            strata::spec::ShadowCodec api() {
+                strata::spec::ShadowCodec c;
+                c.ctx = this;
+                c.piece = [](void* ctx, int32_t id, const char** data, size_t* len) -> bool {
+                    auto* tc = static_cast<ToolToyCodec*>(ctx);
+                    if (id < 0 || (size_t) id >= tc->vocab.size()) return false;
+                    *data = tc->vocab[(size_t) id].data();
+                    *len = tc->vocab[(size_t) id].size();
+                    return true;
+                };
+                c.decode = [](void* ctx, const int32_t* ids, size_t n, std::string& out) -> bool {
+                    auto* tc = static_cast<ToolToyCodec*>(ctx);
+                    out.clear();
+                    for (size_t i = 0; i < n; ++i) {
+                        if (ids[i] >= 0 && (size_t) ids[i] < tc->vocab.size()) out.append(tc->vocab[(size_t) ids[i]]);
+                    }
+                    return true;
+                };
+                c.encode = [](void* ctx, const char* data, size_t len, std::vector<int32_t>& out) -> bool {
+                    auto* tc = static_cast<ToolToyCodec*>(ctx);
+                    ++tc->encode_calls;
+                    tc->encode_str(std::string(data, len), out);
+                    return true;
+                };
+                return c;
+            }
+        };
+
+        // Test 1: Tool-schema extraction & Turn-1 jump (Hermes JSON + Qwen4 XML + per-slot isolation)
+        {
+            ToolToyCodec tc;
+            std::vector<int32_t> prompt, schema_ids, seg1, seg2;
+            tc.encode_str("Please edit main.cpp now.", prompt);
+            tc.encode_str("<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"file_path\": \"", seg1);
+            tc.encode_str("\", \"old_string\": \"", seg2);
+            schema_ids = seg1;
+            schema_ids.push_back(-1);
+            schema_ids.insert(schema_ids.end(), seg2.begin(), seg2.end());
+
+            SuffixDrafter d(3, 32, 2048);
+            d.set_shadow_codec(tc.api());
+            d.append(prompt.data(), prompt.size());
+            d.set_prompt_len(prompt.size());
+            d.set_tool_schema_tokens(schema_ids.data(), schema_ids.size());
+
+            // Emit `<tool_call>\n` (2 tokens): Turn-1 tool-schema shadow MUST jump cleanly at src=8!
+            d.append(seg1[0]);
+            d.append(seg1[1]);
+            check(d.has_active_shadow_cue(), "tool-schema Turn-1 <tool_call> sets O(1) active shadow cue");
+            int32_t out[32] = {};
+            const int k = d.propose(32, out);
+            check(k == (int) (seg1.size() - 2) && d.last_source() == SuffixDrafter::kSourceToolSchema,
+                  "Hermes JSON Turn-1 jump proposes exact open+first-param scaffolding and stops at segment break");
+            bool exact = (k == (int) (seg1.size() - 2));
+            for (int i = 0; exact && i < k; ++i) exact = (out[i] == seg1[(size_t) (i + 2)]);
+            check(exact, "Hermes JSON Turn-1 jump tokens match schema verbatim");
+
+            // Qwen4 XML dialect Turn-1 jump + cross-tenant reset isolation (tenant B sees ZERO of tenant A's schema!).
+            std::vector<int32_t> xml_seg;
+            tc.encode_str("<tool_call>\n<function=read_file>\n<parameter=path>\n", xml_seg);
+            d.reset();
+            d.append(prompt.data(), prompt.size());
+            d.set_prompt_len(prompt.size());
+            // Tenant B has NO tool_schema_tokens -> MUST NOT see tenant A's edit_file schema!
+            d.append(seg1[0]);
+            d.append(seg1[1]);
+            check(d.propose(16, out) == 0, "per-slot reset wipes tenant A tool_schema_tokens (0 cross-tenant leak)");
+
+            d.set_tool_schema_tokens(xml_seg.data(), xml_seg.size());
+            const int kx = d.propose(32, out);
+            check(kx == (int) (xml_seg.size() - 2) && d.last_source() == SuffixDrafter::kSourceToolSchema,
+                  "Qwen4 XML Turn-1 jump proposes exact <function=read_file><parameter=path> scaffolding");
+        }
+
+        // Test 2: Shadow-JSON early arming (`"arguments":`) + forward cursor advancement across repeated boilerplate
+        {
+            ToolToyCodec tc;
+            const std::string file_src =
+                "fn hunk1() {\n    return alpha_one;\n}\n"
+                "fn hunk2() {\n    return beta_two;\n}\n"
+                "fn hunk3() {\n    return gamma_three;\n}\n";
+            std::vector<int32_t> prompt, reply_head, hunk1_body, shared_boiler;
+            tc.encode_str(file_src, prompt);
+            // Early JSON cue via `"arguments":` (BEFORE any \n or \" appears!)
+            tc.encode_str("<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"old_string\": \"fn hunk1", reply_head);
+
+            SuffixDrafter d(3, 32, 4096);
+            d.set_v3(true);
+            d.set_shadow_codec(tc.api());
+            d.append(prompt.data(), prompt.size());
+            d.set_prompt_len(prompt.size());
+            for (int32_t t : reply_head) d.append(t);
+            check(d.has_active_shadow_cue(), "early JSON arming triggers on \"arguments\": before first escape");
+
+            int32_t out[32] = {};
+            const int k0 = d.propose(16, out);
+            check(k0 >= 4 && d.last_source() == 3, "Shadow-JSON proposes hunk1 continuation after early arming");
+            // Advance shadow cursor past hunk1 into hunk2 via observe()
+            d.observe(k0, k0, 3);
+            for (int i = 0; i < k0; ++i) d.append(out[i]);
+            // Now emit boilerplate `() {\n    ` (which appears identically in hunk1, hunk2, hunk3!).
+            // Without cursor lock-on, global ShadowSam jumps to hunk3 (`gamma_three`); with cursor lock-on
+            // (+16 bonus in [cursor, cursor+512]), it MUST stay locked onto hunk2 (`beta_two`)!
+            tc.encode_str("fn hunk2", hunk1_body);
+            for (int32_t t : hunk1_body) d.append(t);
+            const int k1 = d.propose(12, out);
+            check(k1 >= 4 && d.last_source() == 3, "Shadow-JSON cursor continues into hunk2");
+            std::string got1;
+            tc.api().decode(&tc, out, (size_t) k1, got1);
+            check(got1.find("beta_two") != std::string::npos,
+                  "Shadow-JSON cursor advancement locks onto hunk2 beta_two instead of jumping to hunk3");
+        }
+
+        // Test 3: O(1) has_active_shadow_cue() SUS24 fallback gate (0 overhead on prose, live on tool/JSON cue)
+        {
+            ToolToyCodec tc;
+            std::vector<int32_t> prompt, prose, tool_toks;
+            tc.encode_str("System instructions for coding assistant.", prompt);
+            tc.encode_str("Let me think carefully about the problem and explain the algorithm step by step without any tools.", prose);
+            tc.encode_str("<tool_call>\n", tool_toks);
+
+            SuffixDrafter slot_sfx(3, 32, 2048);
+            slot_sfx.set_shadow_codec(tc.api());
+            slot_sfx.append(prompt.data(), prompt.size());
+            slot_sfx.set_prompt_len(prompt.size());
+            for (int32_t t : prose) {
+                slot_sfx.append(t);
+                check(!slot_sfx.has_active_shadow_cue(), "O(1) shadow cue stays false across plain prose (0 SUS24 fallback probes)");
+            }
+            check(tc.encode_calls == 0, "zero shadow encode calls during plain prose");
+            // Now emit `"arguments":` — O(1) cue flips true immediately on append(tok) without calling propose()!
+            std::vector<int32_t> arg_cue;
+            tc.encode_str("\"arguments\":", arg_cue);
+            for (int32_t t : arg_cue) slot_sfx.append(t);
+            check(slot_sfx.has_active_shadow_cue(), "O(1) shadow cue flips true immediately on tool/JSON cue for SUS24 fallback");
+        }
+
+        // Test 4: Confidence streak ramp (0 -> 16 -> 32), 6-round miss cooldown & DraftController veto bypass
+        {
+            SuffixDrafter d(3, 32, 1024);
+            check(d.wide_target_t() == 0 && !d.confident_wide(), "wide_target_t starts at 0");
+            d.observe(8, 5, 3);  // accepted >= 4 -> copy_streak = 1 -> T=16
+            check(d.wide_target_t() == 16 && d.confident_wide(), "accepted>=4 ramps wide_target_t to 16");
+            d.observe(15, 12, 3);  // proposed >= 12 && accepted >= 10 -> copy_streak >= 2 -> T=32
+            check(d.wide_target_t() == 32 && d.confident_wide(), "proposed>=12 & accepted>=10 ramps wide_target_t to 32");
+            // Wide miss (proposed >= 4 && accepted <= 2) triggers 6-round cooldown!
+            d.observe(8, 1, 3);
+            check(d.wide_cooldown() == 6 && d.wide_target_t() == 0 && !d.confident_wide(),
+                  "wide miss triggers 6-round cooldown and resets wide_target_t to 0");
+            for (int r = 0; r < 5; ++r) {
+                d.observe(3, 2, 1);
+                check(d.wide_cooldown() == 5 - r && d.wide_target_t() == 0, "cooldown ticks down without re-arming early");
+            }
+            d.observe(4, 4, 3);  // 6th round clears cooldown AND increments copy_streak to 1 -> recovers T=16
+            check(d.wide_cooldown() == 0 && d.wide_target_t() == 16, "cooldown clears after 6 rounds and recovers cleanly");
+
+            // DraftController veto bypass: src=8 (match>=3) & src=3 (match>=10 or confident_wide) bypass T1 mismatch,
+            // while short non-schema match (src=3, match=5, !confident_wide) STILL enforces strict T1 agreement!
+            strata::spec::DraftPolicy pol(32);
+            const int32_t lk_ids[16] = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115};
+            const int32_t mtp_t1_diff = 999;
+            using DC = strata::spec::DraftController;
+            const auto off_short = DC::offer(pol, {lk_ids, 6, 5, 3, false, false},
+                                             {4, DC::Readiness::ready, &mtp_t1_diff}, 6);
+            check(!off_short.eligible, "short Shadow-JSON match (len=5, !confident_wide) respects T1 disagreement veto");
+            const auto off_long = DC::offer(pol, {lk_ids, 12, 10, 3, false, false},
+                                            {4, DC::Readiness::ready, &mtp_t1_diff}, 12);
+            check(off_long.eligible, "long Shadow-JSON match (match>=10) bypasses T1 disagreement veto");
+            const auto off_schema = DC::offer(pol, {lk_ids, 6, 3, SuffixDrafter::kSourceToolSchema, false, false},
+                                              {4, DC::Readiness::ready, &mtp_t1_diff}, 6);
+            check(off_schema.eligible, "Tool-Schema shadow (src=8, match>=3) bypasses T1 disagreement veto");
+            const auto off_wide = DC::offer(pol, {lk_ids, 12, 6, 3, false, true},
+                                            {4, DC::Readiness::ready, &mtp_t1_diff}, 12);
+            check(off_wide.eligible, "confident_wide Shadow-JSON bypasses T1 disagreement veto");
+        }
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }

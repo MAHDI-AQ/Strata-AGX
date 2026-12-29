@@ -3066,3 +3066,33 @@ def extract_base_prefix(
         semantic_roots=sem_roots,
         tail_anchor_len=_tail_anchor_len,
     )
+
+
+# Heterogeneous CHBL KV-sticky prefix router & ASGI/gateway re-exports.
+from serve.agx.chbl_router import (  # noqa: E402
+    CHBLRouter,
+    DEFAULT_BOUNDED_LOAD_FACTOR,
+    DEFAULT_COLD_PREFILL_TOKENS,
+    DEFAULT_WARM_WAIT_S,
+    FAILOVER_HTTP_STATUSES,
+    FleetWarmReceipt,
+    NoHealthyBackendError,
+    NodeHealthState,
+    RetryableUpstreamError,
+    RouteDecision,
+    RouteLease,
+    RouterBackend,
+    STICKY_SESSION_HEADERS,
+    SessionPin,
+    StickyKeyResult,
+    WarmNodeReceipt,
+    build_heterogeneous_router,
+    canonical_prefix_sha256,
+    estimate_prompt_tokens,
+    extract_sticky_routing_key,
+)
+from serve.agx.gpustack_chbl_asgi import (  # noqa: E402
+    CHBLASGIMiddleware,
+    GPUStackRouteAdapter,
+)
+

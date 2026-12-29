@@ -58,33 +58,6 @@ int main() {
         for (size_t j = i; j < std::size(each); ++j) s.*each[j] = true;
         CHECK(same(concurrent_read_off(s), named[i]));
     }
-#ifdef STRATA_AGX_EXT
-    // resident_experts_only bypasses staged_source / other_source (100% VRAM resident)
-    {
-        ConcurrentReadSetup s;
-        s.staged_source = true;
-        s.other_source = true;
-        CHECK(concurrent_read_off(s) != nullptr);
-        s.resident_experts_only = true;
-        CHECK(concurrent_read_off(s) == nullptr);
-        s.prefill_help = true;
-        CHECK(same(concurrent_read_off(s), "STRATA_PREFILL_HELP"));
-    }
-    // split_mtp_batch requires disjoint_draft_scratch readiness to allow concurrent read
-    {
-        ConcurrentReadSetup s;
-        s.split_mtp_batch = true;
-        CHECK(same(concurrent_read_off(s), "STRATA_SPLIT_MTP_BATCH"));
-        int dummy_sp = 0;
-        CHECK(!strata::program::prefill_disjoint_draft_scratch_ready(&dummy_sp));
-        strata::program::set_prefill_disjoint_draft_scratch_ready(&dummy_sp, true);
-        CHECK(strata::program::prefill_disjoint_draft_scratch_ready(&dummy_sp));
-        s.disjoint_draft_scratch = strata::program::prefill_disjoint_draft_scratch_ready(&dummy_sp);
-        CHECK(concurrent_read_off(s) == nullptr);
-        strata::program::set_prefill_disjoint_draft_scratch_ready(&dummy_sp, false);
-        CHECK(!strata::program::prefill_disjoint_draft_scratch_ready(&dummy_sp));
-    }
-#endif
     // piped_read_piece (#1906): off -> one run; whole chunks, at least one, at most 32
     CHECK(piped_read_piece(0, 8192) == 0);
     CHECK(piped_read_piece(-5, 8192) == 0);

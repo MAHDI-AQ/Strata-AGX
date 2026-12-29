@@ -897,11 +897,11 @@ private:
     }
 
     void add_object_unique(SchemaObject obj) {
-        if (obj.fields.size() < 2 || objects_.size() >= 16) return;
+        if (obj.fields.empty() || objects_.size() >= 16) return;
         for (const auto& ex : objects_) {
             if (ex.fields.size() == obj.fields.size() &&
                 ex.fields[0].key == obj.fields[0].key &&
-                ex.fields[1].key == obj.fields[1].key &&
+                (ex.fields.size() < 2 || ex.fields[1].key == obj.fields[1].key) &&
                 ex.parent_key == obj.parent_key) {
                 return;
             }
@@ -1047,11 +1047,11 @@ private:
                 const size_t val_start = i;
                 if (i >= prompt_raw_.size() || prompt_raw_[i] != '{') break;
                 if (!skip_balanced(prompt_raw_, i, '{', '}', scan_budget)) break;
-                const size_t body_len = (i - val_start) < 64 ? (i - val_start) : size_t{64};
+                const size_t body_len = (i - val_start) < 512 ? (i - val_start) : size_t{512};
                 const std::string_view body(prompt_raw_.data() + val_start, body_len);
                 std::string ftype = "string";
                 const size_t tp = body.find("\"type\"");
-                if (tp != std::string_view::npos && tp < 48) {
+                if (tp != std::string_view::npos && tp < 480) {
                     size_t ti = tp + 6;
                     skip_ws(body, ti);
                     if (ti < body.size() && body[ti] == ':') {

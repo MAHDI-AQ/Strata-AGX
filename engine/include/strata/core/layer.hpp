@@ -49,14 +49,8 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
-#ifdef STRATA_AGX_EXT
-#include <memory>
-#endif
 #include <string>
 
-#ifdef STRATA_AGX_EXT
-namespace strata::agx { struct LayerQsaExt; }
-#endif
 namespace strata::core {
 
 /// Select pinned CUDA BF16/F32 projections for SSM gates, routing and the sparse indexer.
@@ -273,9 +267,6 @@ struct QsaState {
     uint32_t* idx_pooled_q8_meta = nullptr;  ///< STRATA_E12_DECODE=1: packed {f16 scale, bf16_ru r_eff} [idx_pooled_rows]
     float* idx_pooled_host_cpu = nullptr;    ///< STRATA_E12_DECODE_HOST_FP32=1: pinned UVA host backing for idx_pooled
     bool idx_pooled_shared = false;  ///< STRATA_SHARED_IDX_POOL=1: idx_pooled lives in SharedKvArena (paged via page_table)
-#ifdef STRATA_AGX_EXT
-    bool idx_pooled_fp8 = false;     ///< STRATA_QSA_IDX_FP8=1: co-paged idx_pooled holds FP8 E4M3 (1 B/elem)
-#endif
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -301,9 +292,6 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
-#ifdef STRATA_AGX_EXT
-    std::shared_ptr<strata::agx::LayerQsaExt> agx_; // AGX-HOOK:ext-ptr
-#endif
 };
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every

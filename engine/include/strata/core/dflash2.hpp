@@ -166,7 +166,11 @@ public:
     bool has_eagle_proj() const { return has_eagle_proj_; }
     void reset_long_pool(int prompt_stride = 1);
     bool context_long(const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err);
-    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
+    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) {
+        qsa_sel_row_ = stage_qsa_row(sel_row_dev, sel_cap);
+        qsa_sel_cap_ = (qsa_sel_row_ == d_qsa_row_ && sel_cap > 2064) ? 2064 : sel_cap;
+    }
+    const int32_t* stage_qsa_row(const int32_t* sel_row_dev, int sel_cap);
     /// Eagle-3 feature-conditioned overlap draft (uses Block-1 saved fn_ + kdraft_/vdraft_ + eagle_proj.weight).
     bool draft_block_eagle(int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix, int n_draft_kv,
                            int32_t* drafts, float* probs, int& n_out, std::string& err);
@@ -223,10 +227,18 @@ public:
     bool prepare_spec_ctx(const float* taps_dev, std::string& err);
     /// Queue speculative context update for `n` rows at `pos0` on cs2_, waiting on `taps_ready_ev` before running ctx_exec_[n].
     void spec_ctx_launch(cudaEvent_t taps_ready_ev, int n, int64_t pos0);
+#ifdef STRATA_AGX_EXT
+    void spec_ctx_launch_ready(int n, int64_t pos0);
+    cudaStream_t spec_ctx_stream() const { return cs2_; }
+#endif
     /// Synchronize (bounded by timeout_ms) and discard any in-flight speculative context update, invalidating host and GPU ring tags.
     void spec_ctx_cancel(int timeout_ms = 5000);
     bool spec_ctx_ready() const { return spec_ctx_ready_; }
     bool spec_ctx_in_flight() const { return spec_ctx_in_flight_; }
+#endif
+
+#ifdef STRATA_AGX_EXT
+    void invalidate_ring_range(int64_t pos0, int count);
 #endif
 
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
@@ -389,6 +401,7 @@ private:
     uint16_t* ksparse_all_ = nullptr;
     uint16_t* vsparse_all_ = nullptr;
     int32_t* pos_to_slot_ = nullptr;
+    int32_t* d_qsa_row_ = nullptr;
     int32_t* d_sparse_slots_ = nullptr;
     int32_t* d_nlong_ = nullptr;
     int32_t* d_long_slots_tmp_ = nullptr;
@@ -497,6 +510,11 @@ private:
     int short_live_ = 0;
     bool short_shared_ = false;
     bool short_live_on_ = false;
+#ifdef STRATA_AGX_EXT
+    void init_split_shortlist_agx(const NativeHead* head, const std::vector<int32_t>& vocab);
+    void observe_split_shortlist_agx(const int32_t* add, int n_add, int dst_off);
+    const NativeHead* split_head_agx_ = nullptr;
+#endif
     std::vector<uint8_t> short_in_base_;
     std::vector<uint8_t> short_in_live_;
     std::vector<int32_t> short_live_list_;

@@ -104,16 +104,7 @@ def alloc_aligned(size: int):
     if _lib:
         return _lib.nvme_alloc_aligned(size)
     import mmap
-    if os.name == "nt":
-        return mmap.mmap(-1, size)
     return mmap.mmap(-1, size, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-
-
-def _os_pwrite(fd: int, data, offset: int) -> int:
-    if hasattr(os, "pwrite"):
-        return os.pwrite(fd, data, offset)
-    os.lseek(fd, offset, os.SEEK_SET)
-    return os.write(fd, data)
 
 
 def _buf_write(buf, offset: int, data: bytes) -> None:
@@ -374,7 +365,7 @@ def write_session_checkpoint(session_id: str,
             dur = sec
         else:
             t0 = time.time()
-            flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0) | getattr(os, "O_BINARY", 0)
+            flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0)
             fd = os.open(path, flags, 0o644)
             chunk = 4 * 1024 * 1024
             chunk_buf = alloc_aligned(chunk)
@@ -390,11 +381,11 @@ def write_session_checkpoint(session_id: str,
             dur = t1 - t0
 
         # Overwrite first 8MiB (HEADER_SIZE) with valid header
-        fd_hdr = os.open(path, os.O_RDWR | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0) | getattr(os, "O_BINARY", 0))
+        fd_hdr = os.open(path, os.O_RDWR | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0))
         hdr_aligned = alloc_aligned(HEADER_SIZE)
         _buf_write(hdr_aligned, 0, hdr_bytes)
         mv_hdr = _buf_mv(hdr_aligned, HEADER_SIZE)
-        _os_pwrite(fd_hdr, mv_hdr, 0)
+        os.pwrite(fd_hdr, mv_hdr, 0)
         os.close(fd_hdr)
         free_aligned(hdr_aligned)
     else:
@@ -437,10 +428,10 @@ def write_session_checkpoint(session_id: str,
         try:
             _buf_zero(tr_buf, trailer_aligned_len)
             _buf_write(tr_buf, 0, trailer_bytes)
-            fd_tr = os.open(path, os.O_RDWR | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0) | getattr(os, "O_BINARY", 0))
+            fd_tr = os.open(path, os.O_RDWR | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0))
             try:
                 mv_tr = _buf_mv(tr_buf, trailer_aligned_len)
-                _os_pwrite(fd_tr, mv_tr, total_size)
+                os.pwrite(fd_tr, mv_tr, total_size)
             finally:
                 os.close(fd_tr)
         finally:
@@ -494,7 +485,7 @@ def read_session_checkpoint(session_id: str,
             dur = sec
         else:
             t0 = time.time()
-            flags = os.O_RDONLY | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0) | getattr(os, "O_BINARY", 0)
+            flags = os.O_RDONLY | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0)
             fd = os.open(path, flags)
             chunk = 4 * 1024 * 1024
             chunk_buf = alloc_aligned(chunk)
@@ -525,7 +516,7 @@ def read_session_checkpoint(session_id: str,
             dur = sec
         else:
             t0 = time.time()
-            flags = os.O_RDONLY | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0) | getattr(os, "O_BINARY", 0)
+            flags = os.O_RDONLY | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0)
             fd = os.open(path, flags)
             mv = _buf_mv(raw_ptr, direct_size)
             os.readinto(fd, mv)

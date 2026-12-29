@@ -27,8 +27,6 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
-#include "strata/agx/hooks.hpp"  // AGX-HOOK:dispatch_moe_iq
-#include "strata/agx/dispatch_moe_iq_agx.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -63,6 +61,10 @@
 #if !defined(__HIPCC__)
 #include "strata_ampere_i8.cuh"
 #include "strata_pascal_dp4a.cuh"
+#endif
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
+#include "strata/agx/vulcan_sparsity_mtp24.hpp"   // AGX-HOOK:vulcan-mtp24-inc
+#include "strata/agx/cuda/moe_wide_tc_agx.hpp"     // AGX-HOOK:moe-wide-tc-inc
 #endif
 
 #include <atomic>
@@ -1351,7 +1353,7 @@ bool g_multi_exact = true;   // until the upstream layout is timed on an idle GP
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
 // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
 int g_b6_rows = -1;
-int b6_rows_mode() { if (const int sr = strata::agx::moe_iq::native_mmvq_agx_small_rows_mode(); sr > 0) return sr; if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }  // AGX-HOOK:mmvq_small_rows
+int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
@@ -1766,7 +1768,7 @@ bool ad102_b6_on() {
     if (supported[dev] == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
-        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount >= 114 &&
+        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount >= 114 &&   // AGX-HOOK:ad102-sm-fix
                          p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
     }
     return supported[dev] == 1;
@@ -1982,7 +1984,6 @@ template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    STRATA_AGX_TRY_RETURN((std::is_same_v<F, SmallTraits<Q80Block, 8>> && g_multi_exact && strata::agx::moe_iq::native_mmvq_agx_try_ampere_q80_2048(w, x, y, n_in, n_out, NCOLS, s)), );  // AGX-HOOK:ampere_q80_2048
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70
@@ -3570,8 +3571,6 @@ int il_pad() {
 template <typename I, int R>
 void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols, cudaStream_t s, int pf) {
     const auto* w = static_cast<const typename I::F::Block*>(weights);
-    STRATA_AGX_TRY_RETURN((strata::agx::moe_iq::native_mmvq_agx_try_ampere_il_2048(I::F::TYPE, w, x_il, y, n_in, n_out, ncols, s)), );  // AGX-HOOK:ampere_il_2048
-    STRATA_AGX_TRY_RETURN((strata::agx::moe_iq::native_mmvq_agx_try_ilq5k_nospill(I::F::TYPE, w, x_il, y, n_in, n_out, ncols, R, s)), );  // AGX-HOOK:ilq5k_nospill
     const unsigned blocks = unsigned(((n_out + R - 1) / R + 3) / 4);
     if (ncols == 1) {   // 143-dense: one column reads the plain q8_1 blocks (x_il is then the caller's x_q8_1)
         launch_il_one<I, 1, R>(blocks, w, static_cast<const int*>(x_il), nullptr, y, n_in, n_out, s, pf);
@@ -6154,6 +6153,9 @@ bool native_t32_dense_exact_q8_multi(const void* x_q8_1, int n_in, int ncols,
                                      const void* w1, float* y1, int n1,
                                      const void* w2, float* y2, int n2,
                                      void* stream) {
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 16)
+    if (strata::agx::cuda::try_t32_dense_2cta_q8_multi_agx(g_multi_exact && (q8_packed_registry().empty() || (!q8_packed_registry().count(w0) && (n1 <= 0 || !q8_packed_registry().count(w1)) && (n2 <= 0 || !q8_packed_registry().count(w2)))), x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) return true;   // AGX-HOOK:t32-dense-2cta-q8m
+#endif
     return t32_dense_exact_q8_multi_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream);
 }
 
@@ -6218,7 +6220,15 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
+    if (strata::agx::cuda::try_vulcan_mtp24_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {   // AGX-HOOK:vulcan-mtp24-mmvq
+        strata::dispatch::kernel(strata::dispatch::kDense, 34, ggml_type, n_in, n_out, ncols); return; }
+#endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
+#if defined(STRATA_AGX_EXT)
+    if (ncols > 16 && ncols <= 32 && ((ggml_type == 8 && strata::agx::cuda::try_t32_dense_2cta_q8_multi_agx(g_multi_exact && (q8_packed_registry().empty() || !q8_packed_registry().count(weights)), x_q8_1, n_in, ncols, weights, y, n_out, nullptr, nullptr, 0, nullptr, nullptr, 0, stream)) || (ggml_type == 14 && strata::agx::cuda::try_t32_dense_2cta_q6_single_agx(g_multi_exact && (q6_packed_registry().empty() || g_q6_bypass || q6_packed_registry().find(weights) == q6_packed_registry().end()), weights, x_q8_1, y, n_in, n_out, ncols, stream)))) {   // AGX-HOOK:t32-dense-2cta-single
+        strata::dispatch::kernel(strata::dispatch::kDense, 33, ggml_type, n_in, n_out, ncols); return; }
+#endif
     if (ncols > 16 && ncols <= 32 && (ggml_type == 8 || ggml_type == 14) &&
         t32_dense_exact_try_single(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         strata::dispatch::kernel(strata::dispatch::kDense, 33, ggml_type, n_in, n_out, ncols);
@@ -6235,17 +6245,22 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         return;
     }
 #if !defined(__HIPCC__)
-    // 0.000000-ULP exact CUDA path under STRATA_KQP_CUDA=1 (EXACT) / STRATA_KQP_PARALLEL=1 (EXACT):
-    // handles Q8_0 (dense/trunk/HC) and Q6_K (LM head) across T=8..128 bit-identically to T=1 DP4A.
-    // Non-{Q8_0, Q6_K} types, ncols < 8, inplace Q8_0, Q6_K LM head bm64, and STRATA_KQP_CUDA_FAST=1
-    // fall through cleanly to dense_i8_tc_mmvq below.
-    const bool kqp_exact = strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact();
+    // Opt-in 0-ULP Q8_0 INT8 Tensor Core v2 path (STRATA_Q8_TC_EXACT_V2=1|2|3, ncols=5..16):
+    // tried directly before kqp_exact so any declined matrix falls cleanly to kqp_exact
+    // instead of scalar DP4A, leaving Q6_K LM Head and ncols>16 untouched.
+    const bool q8_v2_takes =
+        ggml_type == 8 &&
+        q8_tc_exact_v2::blocks_dense_tc(q8_tc_exact_v2_mode(), g_multi_exact, ggml_type, n_out, ncols, MAX_NCOLS);
+    if (q8_v2_takes && q8_tc_exact_v2_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+    // 0.000000-ULP exact CUDA path under STRATA_KQP_CUDA=1 / STRATA_KQP_PARALLEL=1:
+    // handles Q8_0 (dense/trunk/HC) and Q6_K (LM head) across T=8..128 bit-identically to T=1 DP4A,
+    // preserving 100% lossless bit-exact speculative parity across T=1..17 even when STRATA_KQP_CUDA_FAST=1 is active.
+    const bool kqp_exact = strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact();
     if (kqp_exact) {
-        const bool q6k_lm_head_bm64 =
-            (ggml_type == 14 && n_out >= 16384 && ncols >= 1 && ncols <= 16 &&
-             (((uintptr_t) weights & 1u) == 0) && (((uintptr_t) x_q8_1 & 3u) == 0) &&
-             strata::agx::moe_iq::dense_i8_tc_agx_q6k_bm64_dec_enabled());  // AGX-HOOK:q6k_bm64_bypass_kqp
-        if (!q6k_lm_head_bm64 && n_out >= 256 && ncols >= 8 && ncols <= 128 &&
+        if (n_out >= 256 && ncols >= 8 && ncols <= 128 &&
             (ggml_type == 8 || ggml_type == 14) && dense_i8_tc_decode_enabled()) {
             const int8_t* qs = nullptr;
             const bool inplace = ggml_type == 8 && native_q8_0_packed_lookup(weights, &qs, nullptr, nullptr, nullptr) &&
@@ -6255,14 +6270,14 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                 return;
             }
         }
-    }
+    } else
 #endif
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 256 && (ncols >= dense_i8_tc_min_t() || strata::agx::moe_iq::dense_i8_tc_agx_bm64_allow(ggml_type, n_out, ncols)) && ncols <= 64 &&  // AGX-HOOK:bm64_dec_allow
+    if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
-        (strata::agx::moe_iq::dense_i8_tc_agx_bm64_allow(ggml_type, n_out, ncols) || dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) &&
+        dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols) &&
         !q8_tc_exact::blocks_dense_tc(q8_tc_exact_mode(), ggml_type, ncols, MAX_NCOLS) &&
         !(ggml_type == 8 && native_q8_0_is_inplace(weights))) {   // an in-place Q8_0 matrix has no GGUF blocks for the TC reader
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
@@ -6732,7 +6747,6 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
         if (!wide) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
-        STRATA_AGX_TRY_RETURN((cc == 89 && strata::agx::moe_iq::native_mmvq_agx_il_89_rows(type, ncols, n_out) != 0), strata::agx::moe_iq::native_mmvq_agx_il_89_rows(type, ncols, n_out));  // AGX-HOOK:il_89_rows
         for (const Il58Arch& a : kIl58Arch)
             if (a.cc == cc && (cc != 89 || il_89_opt_in()))
                 for (size_t i = 0; i < a.n; ++i)
@@ -6782,8 +6796,9 @@ int il_cc() {
         if (cc[dev] == 120 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
             cc[dev] = 1201;
 #ifdef STRATA_RTX30_CUDA
-        if (cc[dev] == 86 && strata::core::rtx30_q4_active(dev) &&
-            strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_MMVQ_IL58", true))
+        const char* il_w = std::getenv("STRATA_MMVQ_IL_WIDE");
+        if (cc[dev] == 86 && strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_MMVQ_IL58", true) &&
+            (strata::core::rtx30_q4_active(dev) || (il_w && il_w[0] && il_w[0] != '0' && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)))
             cc[dev] = 861;
 #endif  // STRATA_RTX30_CUDA
         // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
@@ -6804,7 +6819,6 @@ int il_rows(int type, int ncols, int n_out) {
 }
 int il_pf_table(int type, int ncols, int n_out) {
     const int cc = il_cc();
-    STRATA_AGX_TRY_RETURN((cc == 89 && strata::agx::moe_iq::native_mmvq_agx_il_89_pf(type, ncols, n_out) != 0), strata::agx::moe_iq::native_mmvq_agx_il_89_pf(type, ncols, n_out));  // AGX-HOOK:il_89_pf
 #ifdef STRATA_RTX30_CUDA
     if ((cc != 80 && cc != 70 && cc != 861 && cc != 1201 && cc != 121) || ncols < 2 || ncols > 8) return 0;
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -6867,7 +6881,7 @@ int il_pf_86_q4(int type, int ncols, int n_out) {
     if (!strata::core::q4_opt_enabled()) return 0;
     static const bool env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_86Q"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
-    if (!env || g_tune_rows != 0 || il_pf_env() >= 0 || (ncols > 4 && !wide) || ncols < 2 || ncols > 8 || il_cc() != 86) return 0;
+    if (!env || g_tune_rows != 0 || il_pf_env() >= 0 || (ncols > 4 && !wide) || ncols < 2 || ncols > 8 || (il_cc() != 86 && il_cc() != 861)) return 0;
     for (const IlEnvRow& e : il_env_rows())   // a STRATA_MMVQ_IL_ROWS cell wins
         if (e.type == type && e.ncols == ncols) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
@@ -6966,9 +6980,9 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
-    if (g_tune_rows == 0 && n_out >= 256 && (ncols >= dense_i8_tc_min_t() || strata::agx::moe_iq::dense_i8_tc_agx_bm64_allow(ggml_type, n_out, ncols)) && ncols <= 64 &&  // AGX-HOOK:bm64_dec_allow
+    if (g_tune_rows == 0 && n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
-        (strata::agx::moe_iq::dense_i8_tc_agx_bm64_allow(ggml_type, n_out, ncols) || dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols))) {
+        dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
         return false;
     }
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
@@ -6977,7 +6991,6 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
-    STRATA_AGX_TRY_RETURN(strata::agx::moe_iq::native_mmvq_il_v2_agx_launch(ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream), );  // AGX-HOOK:mmvq_il_v2
 #if !defined(__HIPCC__)
     if (ggml_type == 14 && q6_packed_mmvq_il(weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream)) {
         strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);

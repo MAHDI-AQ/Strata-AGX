@@ -17,6 +17,10 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/grid_pad.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/l2_hot_kernels_agx.hpp"
+#include "strata/agx/bf16_hmma_wide.hpp"   // AGX-HOOK:bf16-hmma-wide-inc
+#endif
 
 #include <cuda_runtime.h>
 #include <atomic>
@@ -1504,8 +1508,6 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     const int aux_max_t =
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         strata::core::r9700_q4_active() ? 16 : 8;
-#elif !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16)
-        strata::core::q4_opt_enabled() ? 16 : 8;
 #else
         8;
 #endif
@@ -1583,16 +1585,6 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                 case 6: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 6>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 7: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 7>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 8: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 8>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16)
-                case 9:  launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 9>,  dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 10: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 10>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 11: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 11>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 12: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 12>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 13: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 13>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 14: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 14>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 15: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 15>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 16: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 16>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-#endif
             }
         } else {
             switch (n_tok) {
@@ -1603,7 +1595,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                 case 6: bf16_f32_mmvf_multi_aux_cta_kernel<256, 6><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 7: bf16_f32_mmvf_multi_aux_cta_kernel<256, 7><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 8: bf16_f32_mmvf_multi_aux_cta_kernel<256, 8><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-#if (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)) || (!defined(__HIPCC__) && (STRATA_VERIFY_MAX_T >= 16))
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
                 case 9: bf16_f32_mmvf_multi_aux_cta_kernel<256, 9> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 10: bf16_f32_mmvf_multi_aux_cta_kernel<256, 10><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
                 case 11: bf16_f32_mmvf_multi_aux_cta_kernel<256, 11><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
@@ -1656,6 +1648,9 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
             (reinterpret_cast<uintptr_t>(w_aux) & 3u) == 0) {
             // Default SM80+ STRATA_BF16_TC=1: keep exact stock TC router + stock scalar aux gate on L2-hot x,
             // returning true so shared_expert_multi skips launch_sigmoid_scale_rows and combine kind 3 folds it (0-ULP).
+#ifdef STRATA_AGX_EXT
+            if (strata::agx::cuda::try_bf16_router_aux_tc_l2hot_agx(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_in, n_out, n_tok, stream)) return true;
+#endif
             bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream);
             bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, 1, n_tok, stream);
             return true;
@@ -2165,7 +2160,7 @@ static bool bf16_kqp_exact() {
 #else
     return strata::core::kqp_parallel_exact()
 #if STRATA_NATIVE_BF16_HAS_KQP_CUDA
-           || strata::core::kqp_cuda_exact()
+           || strata::core::kqp_cuda_active()
 #endif
         ;
 #endif
@@ -2235,6 +2230,9 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_bf16_hmma_wide_agx(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;   // AGX-HOOK:bf16-hmma-wide
+#endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (strata::core::r9700_q4_bf16_wmma() &&
         n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= 64 &&

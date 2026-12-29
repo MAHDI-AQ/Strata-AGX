@@ -63,8 +63,6 @@ def anthropic_collect(events) -> dict:
             msg["stop_reason"] = e["delta"]["stop_reason"]
             msg["stop_sequence"] = e["delta"].get("stop_sequence")
             msg["usage"].update(e["usage"])
-            if e.get("strata_cache"):
-                msg["strata_cache"] = e["strata_cache"]
             if e.get("strata_rejected_tool_calls"):
                 msg["strata_rejected_tool_calls"] = e["strata_rejected_tool_calls"]
             if e.get("strata_unread_tool_markup"):

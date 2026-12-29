@@ -18,6 +18,10 @@
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/agx/hooks.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/ubtree_evict_agx.hpp"
+#endif
 
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include <cuda_runtime.h>
@@ -134,6 +138,8 @@ struct R9700LinearDinkelbach {
     int    obs[kMaxN + 1] = {};
     double rank_hit[kMaxN + 1] = {};
     int rank_obs[kMaxN + 1] = {};
+    double depth_gamma[kMaxN + 1] = {};
+    int    depth_obs[kMaxN + 1] = {};
 
     R9700LinearDinkelbach() { reset(); }
 
@@ -199,7 +205,14 @@ struct R9700LinearDinkelbach {
             obs[t] = 0;
             rank_hit[t] = 0.0;
             rank_obs[t] = 0;
+            depth_gamma[t] = 1.0;
+            depth_obs[t] = 0;
         }
+    }
+
+    void observe_tree_path_depths(const strata::spec::TreePlan16& plan, const int32_t* path, int n_keep, int T_used) {
+        observe_tree_path(path, n_keep, T_used);
+        STRATA_AGX_HOOK(strata::agx::ubtree_evict_observe_depths_agx(plan, path, n_keep, T_used, depth_gamma, depth_obs, kMaxN));
     }
 
     void observe_tree_path(const int32_t* path, int n_keep, int T_used) {
@@ -286,6 +299,8 @@ struct R9700LinearDinkelbach {
     int choose_tree16_T(const strata::spec::TreePlan16& plan, int cap, double draft_ms_saved = 0.0) const {
         const int lim = std::min({cap, plan.T, kMaxN});
         if (lim <= 1) return std::max(1, lim);
+        if (STRATA_AGX_IF(strata::agx::ubtree_evict_enabled_agx()))
+            return STRATA_AGX_OR(strata::agx::ubtree_evict_choose_tree16_agx(plan, lim, draft_ms_saved, ms, obs, prior_of(1), depth_gamma, depth_obs, kMaxN), 1);
         static const double beta = [] {
             const char* e = std::getenv("STRATA_R9700_Q4_REACH_BETA");
             return (e && e[0]) ? std::clamp(std::atof(e), 0.25, 1.0) : 1.0;

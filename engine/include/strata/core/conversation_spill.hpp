@@ -20,6 +20,9 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/nvme_delta_v2.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -69,6 +72,16 @@ inline uint64_t spill_default_budget(uint64_t free_bytes, uint64_t floor_bytes) 
     if (b > (uint64_t(32) << 30)) b = uint64_t(32) << 30;
     if (b > free_bytes - floor_bytes) b = free_bytes - floor_bytes;
     return b;
+}
+
+/// The smallest SSD tier worth opening: under it the tier stays off ("the disk is full").
+inline constexpr uint64_t kSpillMinCap = uint64_t(64) << 20;
+
+/// The SSD tier's cap at start from `free_bytes`: `--conversation-spill-mib` (`flag_mib` > 0) or the default, above the floor.
+inline uint64_t spill_start_cap(uint64_t free_bytes, int64_t flag_mib, uint64_t floor_bytes) {
+    if (flag_mib > 0)
+        return std::min<uint64_t>((uint64_t) flag_mib << 20, free_bytes > floor_bytes ? free_bytes - floor_bytes : 0);
+    return spill_default_budget(free_bytes, floor_bytes);
 }
 
 /// What the tier holds and has promised: `used` (written entries) + `reserved` (writes in flight) never pass `cap`.
@@ -157,12 +170,22 @@ struct SpillCost {
     static constexpr double kAlpha = 0.3, kMargin = 1.25;
     double reread_tokens_per_ms = 2.0;
     double write_bytes_per_ms = 1.0e6, read_bytes_per_ms = 1.0e6;
+    double comp_ratio = 1.0;   // logical / on-disk (default 1.0 keeps uncompressed V1 & unit tests unchanged)
     static void blend(double& avg, double sample) {
         if (sample > 0.0 && sample < 1e300) avg = avg * (1.0 - kAlpha) + sample * kAlpha;
     }
     void saw_prompt(int64_t tokens, double ms) { if (tokens >= kMinTokens && ms > 0.0) blend(reread_tokens_per_ms, (double) tokens / ms); }
     void saw_write(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(write_bytes_per_ms, (double) bytes / ms); }
     void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
+    void saw_ratio(uint64_t logical_bytes, uint64_t disk_bytes) {
+        if (logical_bytes > 0 && disk_bytes > 0) {
+            const double r = (double) logical_bytes / (double) disk_bytes;
+            blend(comp_ratio, r < 1.0 ? 1.0 : r);
+        }
+    }
+    uint64_t est_disk_bytes(uint64_t logical_bytes) const {
+        return comp_ratio > 1.0 ? (uint64_t) ((double) logical_bytes / comp_ratio) : logical_bytes;
+    }
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
@@ -317,9 +340,13 @@ public:
     /// whose identity is `*persist` (model and config) are adopted (`*adopted` counts them, oldest use first), any other file of
     /// that folder is deleted.  The folders of other fingerprints go.  Reads leave the entries in place; a per-process folder
     /// (persist null, or the stable one held by another engine) behaves as before.
+    /// `size` (persistent only): the cap from the on-disk bytes (session and index files) of the entries adopted from this
+    /// tier's own folder (validated, before any peer is listed).  Those files already lower the disk's free space, so a cap
+    /// taken from free space alone would shrink at every restart and drop valid entries.  A result under kSpillMinCap removes
+    /// nothing and leaves the tier off (cap 0).  Without `size`, `cap` stands.  What exceeds the cap goes, oldest first.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
               const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
-              const std::vector<std::filesystem::path>& peers = {}) {
+              const std::vector<std::filesystem::path>& peers = {}, const std::function<uint64_t(uint64_t)>& size = {}) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         peers_.clear();
@@ -329,7 +356,7 @@ public:
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
-            const size_t n = adopt_locked(*persist, ns_.dir());
+            const size_t n = adopt_locked(*persist, ns_.dir(), false, 0, size ? &size : nullptr);
             if (adopted) *adopted = n;
         }
         if (ok && persist) {   // the other replicas' folders: read-only, listed beside our own entries
@@ -374,7 +401,8 @@ public:
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
@@ -394,10 +422,35 @@ public:
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
+        bool ok = false;
+#ifdef STRATA_AGX_EXT
+        if (strata::agx::conv_nvme_delta_v2_enabled_agx() && !image.live.ids.empty()) {
+            std::string v2_err;
+            ok = strata::agx::conv_nvme_spill_write_v2_agx(
+                ns_.dir(), serial, f, image, id, written, v2_err, write_opts.durable);
+            if (!ok) {
+                // Fail-closed: if V2 is unsupported on this OS (e.g. Windows) and single-stage, fall back to V1;
+                // multi-stage or TBW hard-cap denials propagate cleanly without V1 double-write.
+                if (image.stage_images.empty() && v2_err.find("POSIX O_DIRECT") != std::string::npos) {
+                    ok = session_file_write(f.string(), image, id, written, error, write_opts);
+                } else {
+                    error = std::move(v2_err);
+                }
+            }
+        } else if (!image.stage_images.empty()) {
+            error = "multi-stage spill requires STRATA_NVME_DELTA_V2=1";
+            ok = false;
+        } else
+#endif
+        {
+            ok = session_file_write(f.string(), image, id, written, error, write_opts);
+        }
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
+#ifdef STRATA_AGX_EXT
+            strata::agx::nvme_bridge_detail::v2_remove_files_for_serial(ns_.dir(), serial);
+#endif
         }
         Entry e;
         if (ok) {
@@ -464,7 +517,8 @@ public:
     /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
     /// failed): the file is intact and reads back once RAM allows.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error, bool* ram_short = nullptr) {
+                     std::string& error, bool* ram_short = nullptr,
+                     const std::vector<SessionReadLimits>* stage_limits = nullptr) {
         if (ram_short) *ram_short = false;
         std::filesystem::path f;
         bool peer = false, keep = false;
@@ -490,7 +544,27 @@ public:
         SessionStatus st;
         bool ok = false;
         try {
+#ifdef STRATA_AGX_EXT
+            bool is_v2 = false;
+            ok = strata::agx::conv_nvme_spill_read_v2_agx(
+                f.parent_path(), f, id, limits, image, read, is_v2, error, stage_limits);
+            if (!ok && is_v2) {
+                st.error = (error.find("RAM") != std::string::npos || error.find("memory") != std::string::npos)
+                    ? SessionError::memory
+                    : SessionError::invalid;
+            } else if (!is_v2) {
+                if (stage_limits && !stage_limits->empty()) {
+                    st.error = SessionError::invalid;
+                    error = "V1 session file cannot restore into multi-stage runtime";
+                } else {
+                    // Cold-boot V1 (STRSESS\x01) read fallback intact!
+                    ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+                }
+            }
+#else
+            (void) stage_limits;
             ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+#endif
         } catch (const std::bad_alloc&) {
             st.error = SessionError::memory;
             error = "not enough RAM to read it";
@@ -500,6 +574,9 @@ public:
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
+#ifdef STRATA_AGX_EXT
+            strata::agx::nvme_bridge_detail::v2_remove_files_for_serial(f.parent_path(), serial & 0xFFFFFFFFULL);
+#endif
         } else if (!ok && !short_of_ram) {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
@@ -545,9 +622,11 @@ public:
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
 #ifdef STRATA_WITH_LOOP
-            if (superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
+                superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
 #else
-            if (superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec)) &&
+                superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
 #endif
         return out;
     }
@@ -558,6 +637,27 @@ public:
         while (!entries_.empty()) drop_locked(entries_.size() - 1);
         return n;
     }
+    /// Read-only, before a start: the on-disk bytes (session and index files) of the valid entries in the stable folder of
+    /// `persist` under `root`, as open() would adopt them.  Nothing is removed or created but the folder's lock file; 0 when
+    /// the folder is missing or another engine holds it (its files are not this tier's).
+    static uint64_t retained_bytes(const std::filesystem::path& root, const SessionFileIdentity& persist) {
+        namespace fs = std::filesystem;
+        const fs::path dir = root / spill_detail::persist_name(persist.model);
+        std::error_code ec;
+        if (fs::is_symlink(dir, ec) || !fs::is_directory(dir, ec)) return 0;
+        const spill_detail::LockHandle h = spill_detail::try_lock(dir / ".lock");
+        if (h == spill_detail::no_lock()) return 0;
+        ConversationSpill probe;
+        uint64_t b = 0;
+        {
+            std::lock_guard<std::mutex> lk(probe.mu_);
+            probe.adopt_locked(persist, dir, true);   // the peer listing: validated the same way, nothing removed
+            b = probe.disk_bytes_locked(true);
+            probe.entries_.clear();
+        }
+        spill_detail::unlock(h);
+        return b;
+    }
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
@@ -567,6 +667,16 @@ public:
     }
 
 private:
+    uint64_t disk_bytes_locked(bool peers = false) const {   // the session and index files of the own (or peer) entries
+        uint64_t b = 0;
+        for (const auto& e : entries_) {
+            if (e.peer != peers) continue;
+            std::error_code ec;
+            const uint64_t meta = std::filesystem::file_size(std::filesystem::path(e.file).replace_extension(".meta"), ec);
+            b += e.bytes + (ec ? 0 : meta);
+        }
+        return b;
+    }
     bool enabled_locked() const { return ns_.is_open() && budget_.cap > 0; }
     size_t index_locked(uint64_t serial) const {
         for (size_t i = 0; i < entries_.size(); ++i)
@@ -650,6 +760,19 @@ private:
             if (b == SIZE_MAX || entries_[i].used < entries_[b].used) b = i;
         }
         return b;
+    }
+    /// `e` holds the exact same live snapshot (same length, tokens, pictures, steering, and loop key): not extended (#11200).
+    static bool same_live(const Entry& e, const std::vector<int32_t>& ids,
+                          const std::vector<ConversationImageKey>& imgs, bool cvec
+#ifdef STRATA_WITH_LOOP
+                          , uint64_t loop_key
+#endif
+                          ) {
+        return e.cvec == cvec
+#ifdef STRATA_WITH_LOOP
+               && e.loop_key == loop_key
+#endif
+               && e.live.ids == ids && e.live.imgs == imgs;
     }
     /// `e` is a prefix (equal or shorter) of `ids`, same steering and pictures: the newer snapshot serves every resume `e` could
     static bool superseded_by(const Entry& e, const std::vector<int32_t>& ids,
@@ -747,7 +870,8 @@ private:
     /// Lists the entries `dir` holds (mu_ held): a session file whose index file reads back, whose size is the one written and
     /// whose identity is `id` is adopted, oldest use (the index file's time) first.  `peer`: another replica's folder - nothing
     /// is deleted there, and each serial is prefixed with the folder's number so two folders may hold the same serial.
-    size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool peer = false, uint64_t prefix = 0) {
+    size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool peer = false, uint64_t prefix = 0,
+                        const std::function<uint64_t(uint64_t)>* size = nullptr) {
         namespace fs = std::filesystem;
         struct Found { Entry e; fs::file_time_type t; };
         std::vector<Found> found;
@@ -785,7 +909,15 @@ private:
                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
 #endif
                     f.e.bytes = r.pod<uint64_t>();
-                    good = !r.bad && model == id.model && config == id.config && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
+                    uint64_t disk_sz = fs::file_size(sess, e2);
+#ifdef STRATA_AGX_EXT
+                    if (!e2 && strata::agx::nvme_bridge_detail::is_v2_stub_file(sess)) {
+                        const uint64_t v2_sz = strata::agx::nvme_bridge_detail::v2_disk_bytes_on_disk(dir, serial);
+                        if (v2_sz > 0) disk_sz += v2_sz;
+                        else good = false;
+                    }
+#endif
+                    good = good && !r.bad && model == id.model && config == id.config && disk_sz == f.e.bytes && !e2 &&
                            get_ckpt(r, f.e.live, f.e.bytes);
                     const uint64_t nc = good ? r.pod<uint64_t>() : 0;
                     for (uint64_t i = 0; good && i < nc; ++i) { ConversationCheckpoint c; good = get_ckpt(r, c, f.e.bytes); if (good) f.e.checkpoints.push_back(std::move(c)); }
@@ -794,11 +926,36 @@ private:
                 if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
             }
             if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
-            else if (!peer) { fs::remove(p, e2); fs::remove(sess, e2); }
+            else if (!peer) {
+                fs::remove(p, e2);
+                fs::remove(sess, e2);
+#ifdef STRATA_AGX_EXT
+                if (serial != 0) strata::agx::nvme_bridge_detail::v2_remove_files_for_serial(dir, serial);
+#endif
+            }
         }
         if (!peer) {
             for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
                 if (p.filename() == ".lock") continue;
+#ifdef STRATA_AGX_EXT
+                if (p.filename() == "agx_v2" && fs::is_directory(p, ec)) {
+                    for (fs::directory_iterator vit(p, ec), vend; !ec && vit != vend; vit.increment(ec)) {
+                        const std::string vn = vit->path().filename().string();
+                        if (vn == ".shard.lock") continue;
+                        uint64_t vser = 0;
+                        bool keep_v2 = false;
+                        if (vn.size() > 18 && vn.compare(0, 2, "s_") == 0) {
+                            char* ep = nullptr;
+                            vser = std::strtoull(vn.c_str() + 2, &ep, 16);
+                            if (ep == vn.c_str() + 18 && std::find(seen.begin(), seen.end(), vser) != seen.end()) {
+                                keep_v2 = true;
+                            }
+                        }
+                        if (!keep_v2) { std::error_code e2; fs::remove_all(vit->path(), e2); }
+                    }
+                    continue;
+                }
+#endif
                 uint64_t serial = 0;
                 const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
                                     std::find(seen.begin(), seen.end(), serial) != seen.end();
@@ -814,8 +971,15 @@ private:
             if (!peer) {
                 if (f.e.serial >= next_serial_) next_serial_ = f.e.serial + 1;
                 budget_.used += f.e.bytes;
+#ifdef STRATA_AGX_EXT
+                strata::agx::conv_nvme_on_spill_adopted_agx(f.e.serial, id, f.e.live.ids);
+#endif
             }
             entries_.push_back(std::move(f.e));
+        }
+        if (size && !peer) {   // (this folder's own adopted entries only)
+            budget_.cap = (*size)(disk_bytes_locked());
+            if (budget_.cap < kSpillMinCap) { budget_.cap = 0; return entries_.size(); }   // under the minimum: nothing removed
         }
         while (budget_.over() && entries_.size() > 1) {   // (the cap is now smaller than what was kept)
             const size_t victim = lru_locked();
@@ -832,6 +996,10 @@ private:
         std::error_code ec;
         std::filesystem::remove(meta_path(entries_.at(i).file), ec);
         std::filesystem::remove(entries_.at(i).file, ec);
+#ifdef STRATA_AGX_EXT
+        strata::agx::nvme_bridge_detail::v2_remove_files_for_serial(ns_.dir(), entries_.at(i).serial);
+        strata::agx::conv_nvme_on_spill_dropped_agx(entries_.at(i).serial, entries_.at(i).live.ids);
+#endif
         budget_.drop(entries_[i].bytes);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
     }
@@ -988,7 +1156,29 @@ private:
     std::thread th_;   // (last: it starts once the rest exists)
 };
 
+/// The SSD tier's start (generate.cpp and its test): the cap from `avail` free bytes (spill_start_cap), off under kSpillMinCap.
+/// A persistent tier counts its own retained files as free space (they are disk it already has): the minimum is checked
+/// with them read-only before anything is opened, and again on what open() adopted; under it nothing is removed and the
+/// tier stays off.  Another replica's folder is never counted.  Returns the cap (0: off, `why` says why).
+inline uint64_t spill_start(ConversationSpill& spill, const std::filesystem::path& root, uint64_t avail, int64_t flag_mib,
+                            uint64_t floor_bytes, const SessionFileIdentity* persist, std::string& why,
+                            size_t* cleaned = nullptr, size_t* adopted = nullptr) {
+    const uint64_t cap = spill_start_cap(avail, flag_mib, floor_bytes);
+    const uint64_t retained = persist ? ConversationSpill::retained_bytes(root, *persist) : 0;
+    if (spill_start_cap(avail + retained, flag_mib, floor_bytes) < kSpillMinCap) {
+        why = retained ? "the disk is full (also counting the " + std::to_string(retained >> 20) + " MiB the tier holds)"
+                       : "the disk is full";
+        return 0;
+    }
+    const std::function<uint64_t(uint64_t)> own = [&](uint64_t b) { return spill_start_cap(avail + b, flag_mib, floor_bytes); };
+    if (!spill.open(root, cap, why, cleaned, persist, adopted, {}, persist ? own : std::function<uint64_t(uint64_t)>{})) return 0;
+    const uint64_t got = spill.budget().cap;
+    if (got < kSpillMinCap) {   // (a folder held by another engine, or files changed since the look: its files stay)
+        spill.close();
+        why = "the disk is full";
+        return 0;
+    }
+    return got;
+}
+
 }  // namespace strata::core
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/core/conversation_spill_nvme.hpp" // AGX-HOOK:nvme-v2-sidecar
-#endif

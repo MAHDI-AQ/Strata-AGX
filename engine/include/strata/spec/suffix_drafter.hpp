@@ -86,6 +86,9 @@ class SuffixDrafter {
 public:
     static constexpr int WAYS = 8;
     static constexpr size_t kSamMaxTokens = 135168;
+    static constexpr int kSourceToolSchema = 8;
+    static constexpr size_t kToolSchemaMaxTokens = 1024;
+    static constexpr size_t kPredShadowMaxTokens = 16384;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
@@ -138,6 +141,20 @@ public:
     void set_shadow_codec(ShadowCodec codec);
     /// Mark where the prompt ends and the reply begins (cue scanning inspects only indices >= prompt_len).
     void set_prompt_len(size_t prompt_len);
+    /// Seed per-slot tool-schema scaffolding tokens (`<= 1,024` tokens, `-1` = segment break).
+    /// Stored strictly per-slot and cleared on reset()/set_prompt_len() (zero cross-tenant leak).
+    void set_tool_schema_tokens(const int32_t* tokens, size_t n);
+    /// Seed dedicated prediction tokens (`<= 16,384` tokens) for JSON-escaped shadow lookup
+    /// so `>32K` prompts never evict OpenAI `prediction` spans out of chunk 0.
+    void set_prediction_tokens(const int32_t* tokens, size_t n);
+    /// O(1) gate for SUS24 hybrid fallback: true iff a JSON/diff/tool-call/prediction shadow cue is active.
+    bool has_active_shadow_cue() const noexcept;
+    /// Recommended wide verify target (`0`, `16`, or `32`) from accepted copy streak & cooldown.
+    int wide_target_t() const noexcept;
+    /// True when accepted copy streak justifies wide `T=16/32` verify and cooldown is 0.
+    bool confident_wide() const noexcept { return wide_target_t() >= 16; }
+    int wide_cooldown() const noexcept { return wide_cooldown_; }
+    int copy_streak() const noexcept { return copy_streak_; }
     /// Feed verification outcome for the last proposal into per-shadow silence trackers.
     /// `source_override >= 0` attributes to that specific source (useful for pipelined windows).
     void observe(int proposed, int accepted, int source_override = -1);
@@ -162,7 +179,7 @@ public:
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
     /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow,
-    /// 6 = draft_copy_schema, 7 = draft_copy_source
+    /// 6 = draft_copy_schema, 7 = draft_copy_source, 8 = tool_schema_shadow
     int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
@@ -217,6 +234,8 @@ private:
     size_t confirmed_cur_ = 0;
     bool has_cursor_ = false;
     bool cursor_confirmed_ = false;
+    int copy_streak_ = 0;
+    int wide_cooldown_ = 0;
     std::unique_ptr<ShadowState> shadow_;
     std::unique_ptr<SamEngine> sam_;
 };

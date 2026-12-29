@@ -26,6 +26,9 @@
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/geometry.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/gdn_transposed_zbarrier.hpp"
+#endif
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -117,6 +120,9 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_gdn_transposed_native_step_agx(state, q, k, v, gate, beta, output, shape.h_k, shape.h_v, scale, stream)) return;   // AGX-HOOK:gdn-tr-native-step
+#endif
     step<<<dim3(unsigned(shape.h_v), 1, S / 4), dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(
         state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     const auto error = cudaGetLastError();

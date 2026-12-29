@@ -61,6 +61,20 @@ class EnvBlockToUser(unittest.TestCase):
         self.assertEqual(self.convert(False)[0]["content"], SYS)
         self.assertEqual(self.convert(True, system="Plain system prompt.")[0]["content"], "Plain system prompt.")
 
+    def test_single_line_large_prompt_no_redos(self):
+        import time
+        big = ("alpha bravo charlie delta echo foxtrot golf hotel ") * 16384
+        t0 = time.monotonic()
+        out = self.convert(True, system=big)
+        self.assertEqual(out[0]["content"], big)
+        self.assertLess(time.monotonic() - t0, 0.25)
+        with_env = big + "\nHere is the environment you are running in:\n<env>\ndate: 2026-12-27\n</env>\n"
+        t1 = time.monotonic()
+        moved = self.convert(True, system=with_env)
+        self.assertNotIn("<env>", moved[0]["content"])
+        self.assertIn("<env>", moved[1]["content"])
+        self.assertLess(time.monotonic() - t1, 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

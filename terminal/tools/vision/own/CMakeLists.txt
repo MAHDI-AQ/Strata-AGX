@@ -75,6 +75,7 @@ add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp 
             vit_cpu.cpp cpu_ops.cpp cpu_kernels_scalar.cpp cpu_kernels_sse41.cpp cpu_kernels_avx.cpp cpu_kernels_avx2.cpp cpu_kernels_avx512.cpp cpu_kernels_neon.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(strata_vit_own PUBLIC Threads::Threads)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../../../engine/cmake/agx_vision_libspng.cmake OPTIONAL)
 # the resize weights are double expressions whose last bit can decide a fixed-point rounding: no float contraction in this file
 if(MSVC)
   set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
@@ -128,6 +129,7 @@ if(_vit_cuda)
   target_compile_definitions(strata_vit_own PUBLIC STRATA_VIT_GPU STRATA_VIT_CUDA)
   target_link_libraries(strata_vit_own PUBLIC CUDA::cublas CUDA::cudart)
   set_target_properties(strata_vit_own PROPERTIES CUDA_STANDARD 17 CUDA_SEPARABLE_COMPILATION OFF)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/../../../../engine/cmake/agx_vit_fa2.cmake OPTIONAL)
 endif()
 
 if(_vit_hip)

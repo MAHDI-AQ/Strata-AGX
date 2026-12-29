@@ -531,6 +531,33 @@ public:
         return {};
     }
 
+    Match match_near(const std::vector<int32_t>& hist, int min_match, int max_match,
+                     size_t cursor_pos, size_t window = 512) const {
+        if (empty() || hist.empty() || max_match <= 0 || min_match <= 0) return {};
+        const size_t N = tokens_.size();
+        if (cursor_pos >= N) return {};
+        const size_t hi = std::min<size_t>(N - 1, cursor_pos + window);
+        const size_t hlen = hist.size();
+        const int32_t last_tok = hist[hlen - 1];
+        Match best{};
+        for (size_t cont = cursor_pos; cont <= hi; ++cont) {
+            if (cont == 0 || tokens_[cont] == kShadowSentinel) continue;
+            if (tokens_[cont - 1] != last_tok) continue;
+            int len = 1;
+            while (len < max_match && (size_t) len < hlen && (size_t) len < cont &&
+                   tokens_[cont - 1 - (size_t) len] == hist[hlen - 1 - (size_t) len] &&
+                   tokens_[cont - 1 - (size_t) len] != kShadowSentinel) {
+                ++len;
+            }
+            if (len >= min_match && len > best.len) {
+                best.len = len;
+                best.cont_pos = cont;
+                if (len >= max_match) break;
+            }
+        }
+        return best;
+    }
+
     int emit(size_t cont_pos, int max_k, int32_t* out) const {
         int k = 0;
         const size_t N = tokens_.size();
@@ -654,19 +681,28 @@ struct SilenceTracker {
 struct JsonCueState {
     bool triggered = false;
     bool saw_json_struct = false;
+    bool saw_tool_tag = false;
     bool prev_backslash = false;
     bool pending_bs_n = false;
     int esc_quote_count = 0;
     char tail[4]{};
     int tail_len = 0;
+    char ring[16]{};
+    int ring_len = 0;
 
     void reset() {
         triggered = false;
         saw_json_struct = false;
+        saw_tool_tag = false;
         prev_backslash = false;
         pending_bs_n = false;
         esc_quote_count = 0;
         tail_len = 0;
+        ring_len = 0;
+    }
+
+    bool ring_ends_with(const char* lit, int n) const {
+        return ring_len >= n && std::memcmp(ring + (ring_len - n), lit, (size_t) n) == 0;
     }
 
     void push_byte(char c, bool struct_only) {
@@ -677,6 +713,14 @@ struct JsonCueState {
         } else {
             tail[tail_len++] = c;
         }
+        if (ring_len == 16) {
+            std::memmove(ring, ring + 1, 15);
+            ring[15] = c;
+        } else {
+            ring[ring_len++] = c;
+        }
+        if (ring_ends_with("<tool_call>", 11)) saw_tool_tag = true;
+        else if (ring_ends_with("</tool_call>", 12)) saw_tool_tag = false;
         // Detect JSON string-value framing: {" or [" or ":" or ": " (strictly immune to prose ": $..." or LaTeX).
         if (!saw_json_struct) {
             if (tail_len >= 2) {
@@ -694,6 +738,14 @@ struct JsonCueState {
             }
         }
         if (struct_only) return;
+
+        // Early JSON arming inside tool calls: trigger immediately on `"arguments":` or `<tool_call>` + `{"`
+        // (avoids waiting for the first `\n` / `\"` escape inside long file_path / old_string values).
+        if (ring_ends_with("\"arguments\":", 12) || (saw_tool_tag && saw_json_struct)) {
+            saw_json_struct = true;
+            triggered = true;
+            return;
+        }
 
         if (pending_bs_n) {
             pending_bs_n = false;
@@ -733,6 +785,54 @@ struct JsonCueState {
                 if (b1 == 0x8Du) { push_byte('\r', struct_only); ++i; continue; }
             }
             push_byte((char) b0, struct_only);
+        }
+    }
+};
+
+struct ToolCallCueState {
+    bool triggered = false;
+    bool in_tool_call = false;
+    char ring[16]{};
+    int ring_len = 0;
+
+    void reset() {
+        triggered = false;
+        in_tool_call = false;
+        ring_len = 0;
+    }
+
+    bool ring_ends_with(const char* lit, int n) const {
+        return ring_len >= n && std::memcmp(ring + (ring_len - n), lit, (size_t) n) == 0;
+    }
+
+    void push_byte(char c) {
+        if (ring_len == 16) {
+            std::memmove(ring, ring + 1, 15);
+            ring[15] = c;
+        } else {
+            ring[ring_len++] = c;
+        }
+        if (ring_ends_with("<tool_call>", 11) || ring_ends_with("<function=", 10) ||
+            ring_ends_with("{\"name\"", 7)) {
+            triggered = true;
+            in_tool_call = true;
+        } else if (ring_ends_with("</tool_call>", 12)) {
+            in_tool_call = false;
+        }
+    }
+
+    void feed_piece(const char* data, size_t len) {
+        if (data == nullptr || len == 0) return;
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t b0 = (uint8_t) data[i];
+            if (b0 == 0xC4u && i + 1 < len) {
+                const uint8_t b1 = (uint8_t) data[i + 1];
+                if (b1 == 0xA0u) { push_byte(' '); ++i; continue; }
+                if (b1 == 0x8Au) { push_byte('\n'); ++i; continue; }
+                if (b1 == 0x89u) { push_byte('\t'); ++i; continue; }
+                if (b1 == 0x8Du) { push_byte('\r'); ++i; continue; }
+            }
+            push_byte((char) b0);
         }
     }
 };
@@ -917,6 +1017,7 @@ struct SuffixDrafter::ShadowState {
     JsonCueState json_cue;
     DiffCueState diff_cue;
     ThinkCueState think_cue;
+    ToolCallCueState tool_cue;
     size_t json_cue_pos = 0;
     size_t diff_cue_pos = 0;
     size_t think_close_pos = 0;
@@ -924,6 +1025,26 @@ struct SuffixDrafter::ShadowState {
     SilenceTracker json_silence;
     SilenceTracker diff_silence;
     SilenceTracker line_silence;
+    SilenceTracker tool_silence;
+
+    // Dedicated per-slot Tool-Schema Shadow SAM (src = 8, <= 1,024 tokens, < 64 KiB RAM).
+    std::vector<int32_t> tool_schema_tokens;
+    ShadowSam tool_schema_sam;
+    bool tool_schema_built = false;
+    int32_t tool_open_tok = -1;
+    int32_t tool_close_tok = -1;
+
+    // Dedicated OpenAI `prediction` JSON-escaped shadow SAM (never evicted by >32K prompts).
+    std::vector<int32_t> pred_tokens;
+    ShadowSam pred_json_sam;
+    bool pred_json_built = false;
+
+    // Shadow-JSON / diff / line / tool-schema forward cursor lock-on state (+16 bonus in [cursor, cursor+512]).
+    const ShadowSam* shadow_cursor_sam = nullptr;
+    size_t shadow_cursor_pos = 0;
+    size_t shadow_confirmed_pos = 0;
+    bool shadow_cursor_active = false;
+    bool shadow_cursor_confirmed = false;
 
     struct ChunkData {
         bool decoded = false;
@@ -969,18 +1090,109 @@ struct SuffixDrafter::ShadowState {
         json_cue.reset();
         diff_cue.reset();
         think_cue.reset();
+        tool_cue.reset();
         json_cue_pos = 0;
         diff_cue_pos = 0;
         think_close_pos = 0;
         json_silence.reset();
         diff_silence.reset();
         line_silence.reset();
+        tool_silence.reset();
+        tool_schema_tokens.clear();
+        tool_schema_sam.clear();
+        tool_schema_built = false;
+        tool_open_tok = -1;
+        tool_close_tok = -1;
+        pred_tokens.clear();
+        pred_json_sam.clear();
+        pred_json_built = false;
+        shadow_cursor_sam = nullptr;
+        shadow_cursor_pos = 0;
+        shadow_confirmed_pos = 0;
+        shadow_cursor_active = false;
+        shadow_cursor_confirmed = false;
         for (auto& ch : chunks) ch.clear();
         json_reply_indexed_to = 0;
         diff_reply_indexed_to = 0;
         reply_json_sam.clear();
         reply_diff_sam.clear();
         if (draft_copy) draft_copy->reset_session();
+    }
+
+    bool has_tool_schema() const noexcept { return tool_schema_tokens.size() >= 2; }
+    bool has_pred_tokens() const noexcept { return pred_tokens.size() >= 2; }
+
+    void ensure_tool_schema_built() {
+        if (tool_schema_built) return;
+        tool_schema_built = true;
+        if (tool_schema_tokens.size() < 2) return;
+        tool_schema_sam.build(tool_schema_tokens, true);
+    }
+
+    void ensure_pred_json_built(bool v3) {
+        if (pred_json_built) return;
+        pred_json_built = true;
+        if (pred_tokens.size() < 2 || codec.decode == nullptr || codec.encode == nullptr) return;
+        std::string raw;
+        if (!codec.decode(codec.ctx, pred_tokens.data(), pred_tokens.size(), raw) || raw.empty()) return;
+        const std::string esc = shadow_json_escape(raw);
+        std::vector<int32_t> combined;
+        if (!esc.empty()) {
+            std::vector<int32_t> toks;
+            if (codec.encode(codec.ctx, esc.data(), esc.size(), toks) && toks.size() >= 2) {
+                combined = std::move(toks);
+            }
+            // Opening-quote BPE merge variant (`"` + escaped) recovers line-1 matches inside JSON string values.
+            std::string q_esc;
+            q_esc.reserve(esc.size() + 1);
+            q_esc.push_back('"');
+            q_esc.append(esc);
+            std::vector<int32_t> qtoks;
+            if (codec.encode(codec.ctx, q_esc.data(), q_esc.size(), qtoks) && qtoks.size() >= 2) {
+                if (!combined.empty()) combined.push_back(kShadowSentinel);
+                combined.insert(combined.end(), qtoks.begin(), qtoks.end());
+            }
+        }
+        if (combined.size() >= 2) pred_json_sam.build(std::move(combined), v3);
+    }
+
+    void scan_tool_token(int32_t tok, ToolCallCueState& tc) const {
+        if (tool_open_tok >= 0 && tok == tool_open_tok) {
+            tc.triggered = true;
+            tc.in_tool_call = true;
+            return;
+        }
+        if (tool_close_tok >= 0 && tok == tool_close_tok) {
+            tc.in_tool_call = false;
+            return;
+        }
+        const char* data = nullptr;
+        size_t len = 0;
+        if (codec.piece != nullptr && codec.piece(codec.ctx, tok, &data, &len)) {
+            tc.feed_piece(data, len);
+            return;
+        }
+        if (codec.decode != nullptr) {
+            std::string tmp;
+            if (codec.decode(codec.ctx, &tok, 1, tmp)) tc.feed_piece(tmp.data(), tmp.size());
+        }
+    }
+
+    /// O(1) incremental live cue scan called on single emitted reply tokens so `has_active_shadow_cue()`
+    /// stays live even in SUS24 when `gpu_sam_trie` runs instead of `slot_sfx.propose()`.
+    void advance_live_cue(int32_t tok, size_t new_hist_size, bool v3) {
+        if (prompt_len == 0 || new_hist_size <= prompt_len) return;
+        if (cue_scanned < prompt_len) cue_scanned = prompt_len;
+        if (cue_scanned + 1 != new_hist_size) return;
+        const bool had_j = json_cue.triggered;
+        const bool had_d = diff_cue.triggered;
+        const bool had_t = think_cue.saw_close;
+        scan_token(tok, json_cue, diff_cue, v3 ? &think_cue : nullptr);
+        if (has_tool_schema()) scan_tool_token(tok, tool_cue);
+        cue_scanned = new_hist_size;
+        if (!had_j && json_cue.triggered) json_cue_pos = cue_scanned;
+        if (!had_d && diff_cue.triggered) diff_cue_pos = cue_scanned;
+        if (v3 && !had_t && think_cue.saw_close) think_close_pos = cue_scanned;
     }
 
     size_t num_chunks(size_t n_avail, bool v3) const {
@@ -1050,6 +1262,19 @@ struct SuffixDrafter::ShadowState {
             std::vector<int32_t> toks;
             if (codec.encode(codec.ctx, escaped.data(), escaped.size(), toks) && toks.size() >= 2) {
                 combined = std::move(toks);
+            }
+            // Under v3, also index an opening-quote BPE merge head slice to recover line-1 matches.
+            if (v3) {
+                const size_t q_len = std::min<size_t>(escaped.size(), 4096);
+                std::string q_head;
+                q_head.reserve(q_len + 1);
+                q_head.push_back('"');
+                q_head.append(escaped, 0, q_len);
+                std::vector<int32_t> qtoks;
+                if (codec.encode(codec.ctx, q_head.data(), q_head.size(), qtoks) && qtoks.size() >= 2) {
+                    if (!combined.empty()) combined.push_back(kShadowSentinel);
+                    combined.insert(combined.end(), qtoks.begin(), qtoks.end());
+                }
             }
         }
         if (v3 && !ch.stripped.empty()) {
@@ -1825,11 +2050,109 @@ void SuffixDrafter::set_prompt_len(size_t prompt_len) {
     shadow_->reset_session();
     shadow_->prompt_len = prompt_len;
     shadow_->cue_scanned = prompt_len;
+    copy_streak_ = 0;
+    wide_cooldown_ = 0;
+}
+
+void SuffixDrafter::set_tool_schema_tokens(const int32_t* tokens, size_t n) {
+    if (!shadow_) shadow_ = std::make_unique<ShadowState>();
+    shadow_->tool_schema_tokens.clear();
+    shadow_->tool_schema_sam.clear();
+    shadow_->tool_schema_built = false;
+    shadow_->tool_open_tok = -1;
+    shadow_->tool_close_tok = -1;
+    shadow_->tool_cue.reset();
+    shadow_->tool_silence.reset();
+    if (tokens == nullptr || n < 2) return;
+    const size_t cap = std::min(n, kToolSchemaMaxTokens);
+    shadow_->tool_schema_tokens.reserve(cap);
+    for (size_t i = 0; i < cap; ++i) {
+        const int32_t t = tokens[i];
+        shadow_->tool_schema_tokens.push_back((t < 0 || t >= 0x7FFFFFF0) ? kShadowSentinel : t);
+    }
+    // Enable O(1) token-ID cue detection when the first/closing tokens are dedicated `<tool_call>` / `</tool_call>`
+    // special tokens (or in pure token-ID mode without a byte codec). Never bind plain punctuation like '<'.
+    auto piece_equals = [&](int32_t tid, const char* target, size_t tlen) -> bool {
+        if (tid < 0 || tid == kShadowSentinel) return false;
+        const char* data = nullptr;
+        size_t len = 0;
+        if (shadow_->codec.piece != nullptr && shadow_->codec.piece(shadow_->codec.ctx, tid, &data, &len)) {
+            return len == tlen && std::memcmp(data, target, tlen) == 0;
+        }
+        if (shadow_->codec.decode != nullptr) {
+            std::string s;
+            if (shadow_->codec.decode(shadow_->codec.ctx, &tid, 1, s)) {
+                return s.size() == tlen && std::memcmp(s.data(), target, tlen) == 0;
+            }
+        }
+        return false;
+    };
+    const bool pure_id_mode = (shadow_->codec.piece == nullptr && shadow_->codec.decode == nullptr);
+    const int32_t first_tok = shadow_->tool_schema_tokens.front();
+    if (first_tok >= 0 && first_tok != kShadowSentinel &&
+        (pure_id_mode || piece_equals(first_tok, "<tool_call>", 11))) {
+        shadow_->tool_open_tok = first_tok;
+    }
+    for (size_t i = shadow_->tool_schema_tokens.size(); i-- > 0;) {
+        const int32_t tid = shadow_->tool_schema_tokens[i];
+        if (tid >= 0 && tid != kShadowSentinel && piece_equals(tid, "</tool_call>", 12)) {
+            shadow_->tool_close_tok = tid;
+            break;
+        }
+    }
+    // If reply tokens were already appended before tool_ids were attached (e.g. BGEN sl.x), sync tool_cue now.
+    if (shadow_->prompt_len > 0 && hist_.size() > shadow_->prompt_len) {
+        for (size_t i = shadow_->prompt_len; i < hist_.size(); ++i) {
+            shadow_->scan_tool_token(hist_[i], shadow_->tool_cue);
+        }
+    }
+}
+
+void SuffixDrafter::set_prediction_tokens(const int32_t* tokens, size_t n) {
+    if (!shadow_) shadow_ = std::make_unique<ShadowState>();
+    shadow_->pred_tokens.clear();
+    shadow_->pred_json_sam.clear();
+    shadow_->pred_json_built = false;
+    if (tokens == nullptr || n < 2) return;
+    const size_t cap = std::min(n, kPredShadowMaxTokens);
+    shadow_->pred_tokens.reserve(cap);
+    for (size_t i = 0; i < cap; ++i) {
+        const int32_t t = tokens[i];
+        if (t >= 0 && t < 0x7FFFFFF0) shadow_->pred_tokens.push_back(t);
+    }
+}
+
+bool SuffixDrafter::has_active_shadow_cue() const noexcept {
+    if (!shadow_) return false;
+    return shadow_->json_cue.triggered || shadow_->diff_cue.triggered ||
+           shadow_->tool_cue.in_tool_call || shadow_->tool_cue.triggered ||
+           shadow_->has_pred_tokens();
+}
+
+int SuffixDrafter::wide_target_t() const noexcept {
+    if (wide_cooldown_ > 0) return 0;
+    if (copy_streak_ >= 2) return 32;
+    if (copy_streak_ >= 1) return 16;
+    return 0;
 }
 
 void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
     if (proposed <= 0) return;
     const int src = source_override >= 0 ? source_override : last_source_;
+    // Wide-window confidence streak & 6-round miss cooldown gate (protects plain prose from wide speculative misses).
+    if (proposed >= 4 && accepted <= 2) {
+        wide_cooldown_ = 6;
+        copy_streak_ = 0;
+    } else if (accepted >= 4) {
+        if (wide_cooldown_ > 0) --wide_cooldown_;
+        if (proposed >= 12 && accepted >= 10) {
+            copy_streak_ = std::max(copy_streak_ + 1, 2);
+        } else {
+            copy_streak_ = std::min(copy_streak_ + 1, 4);
+        }
+    } else if (wide_cooldown_ > 0) {
+        --wide_cooldown_;
+    }
     // Stage 3A partial-accept cursor retention (cooldown = 0): advance confirmed cursor on accept,
     // revert to last confirmed anchor on 0-accept miss so a spurious hit inside an edit hunk never loses lock.
     if (v3_ && src == 1 && has_cursor_) {
@@ -1845,9 +2168,20 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
         }
     }
     if (!shadow_) return;
+    // ShadowSam forward cursor lock-on for JSON/diff/line/tool-schema sources (src in {3, 4, 5, 8}).
+    if ((src == 3 || src == 4 || src == 5 || src == kSourceToolSchema) && shadow_->shadow_cursor_active) {
+        if (accepted > 0) {
+            shadow_->shadow_cursor_pos += (size_t) accepted;
+            shadow_->shadow_confirmed_pos = shadow_->shadow_cursor_pos;
+            shadow_->shadow_cursor_confirmed = true;
+        } else if (shadow_->shadow_cursor_confirmed) {
+            shadow_->shadow_cursor_pos = shadow_->shadow_confirmed_pos;
+        }
+    }
     if (src == 3) shadow_->json_silence.observe(proposed, accepted, v3_);
     else if (src == 4) shadow_->diff_silence.observe(proposed, accepted, v3_);
     else if (src == 5) shadow_->line_silence.observe(proposed, accepted, v3_);
+    else if (src == kSourceToolSchema) shadow_->tool_silence.observe(proposed, accepted, true);
     else if ((src == kSourceDraftCopySchema || src == kSourceDraftCopySource) && shadow_->draft_copy) {
         shadow_->draft_copy->observe(proposed, accepted);
     }
@@ -1882,6 +2216,8 @@ void SuffixDrafter::reset() {
     confirmed_cur_ = 0;
     has_cursor_ = false;
     cursor_confirmed_ = false;
+    copy_streak_ = 0;
+    wide_cooldown_ = 0;
     if (shadow_) shadow_->reset_session();
 }
 
@@ -1929,6 +2265,7 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         hist_.insert(hist_.end(), tokens, tokens + n);
         if (!sam_) sam_ = std::make_unique<SamEngine>();
         sam_->append_batch(tokens, n, base);
+        if (n == 1 && shadow_) shadow_->advance_live_cue(tokens[0], hist_.size(), v3_);
         return;
     }
     for (size_t i = 0; i < n; ++i) {
@@ -1949,6 +2286,7 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
             }
         }
     }
+    if (n == 1 && shadow_) shadow_->advance_live_cue(tokens[0], hist_.size(), v3_);
 }
 
 int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
@@ -2159,9 +2497,11 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
     }
     if (nl > 0) last_source_ = 1;
 
-    // Fast path: confident full-length raw hit or no shadow codec bound / still inside prompt.
+    // Fast path: confident full-length raw hit or no shadow codec/tool-schema bound / still inside prompt.
     if (max_k <= 0 || (nl >= max_k && last_match_ >= 12)) return nl;
-    if (!shadow_ || shadow_->codec.encode == nullptr || shadow_->prompt_len == 0 || hist_.size() <= shadow_->prompt_len) {
+    const bool has_tool_schema = shadow_ && shadow_->has_tool_schema();
+    if (!shadow_ || (shadow_->codec.encode == nullptr && !has_tool_schema) ||
+        shadow_->prompt_len == 0 || hist_.size() <= shadow_->prompt_len) {
         return nl;
     }
 
@@ -2179,8 +2519,10 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         const bool had_j = shadow_->json_cue.triggered;
         const bool had_d = shadow_->diff_cue.triggered;
         const bool had_t = shadow_->think_cue.saw_close;
-        shadow_->scan_token(hist_[shadow_->cue_scanned], shadow_->json_cue, shadow_->diff_cue,
+        const int32_t ctok = hist_[shadow_->cue_scanned];
+        shadow_->scan_token(ctok, shadow_->json_cue, shadow_->diff_cue,
                             v3_ ? &shadow_->think_cue : nullptr);
+        if (has_tool_schema) shadow_->scan_tool_token(ctok, shadow_->tool_cue);
         ++shadow_->cue_scanned;
         if (!had_j && shadow_->json_cue.triggered) shadow_->json_cue_pos = shadow_->cue_scanned;
         if (!had_d && shadow_->diff_cue.triggered) shadow_->diff_cue_pos = shadow_->cue_scanned;
@@ -2188,45 +2530,70 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
     }
 
     // Speculative tail [committed_len .. hist_.size()) uses local copies so rejected drafts never mutate cue state.
-    bool want_json = shadow_->json_cue.triggered;
-    bool want_diff = shadow_->diff_cue.triggered;
-    if (hist_.size() > committed_len && (!want_json || !want_diff)) {
+    bool want_json = shadow_->codec.encode != nullptr && shadow_->json_cue.triggered;
+    bool want_diff = shadow_->codec.encode != nullptr && shadow_->diff_cue.triggered;
+    bool want_tool = has_tool_schema && (shadow_->tool_cue.in_tool_call || shadow_->json_cue.saw_tool_tag);
+    if (hist_.size() > committed_len && (!want_json || !want_diff || (has_tool_schema && !want_tool))) {
         JsonCueState j_probe = shadow_->json_cue;
         DiffCueState d_probe = shadow_->diff_cue;
+        ToolCallCueState t_probe = shadow_->tool_cue;
         for (size_t i = std::max(committed_len, shadow_->prompt_len); i < hist_.size(); ++i) {
-            shadow_->scan_token(hist_[i], j_probe, d_probe);
-            if (j_probe.triggered && d_probe.triggered) break;
+            if (shadow_->codec.encode != nullptr) shadow_->scan_token(hist_[i], j_probe, d_probe);
+            if (has_tool_schema) shadow_->scan_tool_token(hist_[i], t_probe);
+            if (j_probe.triggered && d_probe.triggered && (!has_tool_schema || t_probe.in_tool_call)) break;
         }
-        want_json = j_probe.triggered;
-        want_diff = d_probe.triggered;
+        want_json = shadow_->codec.encode != nullptr && j_probe.triggered;
+        want_diff = shadow_->codec.encode != nullptr && d_probe.triggered;
+        want_tool = has_tool_schema && (t_probe.in_tool_call || j_probe.saw_tool_tag);
     }
-    const bool want_line = v3_;
-    const bool want_dc = dc_eligible && shadow_->draft_copy && shadow_->draft_copy->json_armed();
-    if (!want_json && !want_diff && !want_line && !want_dc) return nl;
+    const bool want_line = v3_ && shadow_->codec.encode != nullptr;
+    const bool want_dc = dc_eligible && shadow_->codec.encode != nullptr && shadow_->draft_copy && shadow_->draft_copy->json_armed();
+    if (!want_json && !want_diff && !want_line && !want_dc && !want_tool) return nl;
 
     int cur_k = nl;
-    if (want_json || want_diff || want_line) {
+    if (want_json || want_diff || want_line || want_tool) {
         const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
         const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
         int best_src = 0;
+        int best_score = 0;
         ShadowSam::Match best_m{};
         const ShadowSam* best_sam = nullptr;
 
-        auto consider = [&](const ShadowSam& sam, int src) {
+        auto consider = [&](const ShadowSam& sam, int src, int eff_min_match) {
             if (sam.empty()) return;
-            const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
-            if (m.len > best_m.len) {
+            ShadowSam::Match m = sam.match(hist_, eff_min_match, max_match_);
+            int score = m.len;
+            // Forward-proximity cursor lock-on (+16 bonus in [cursor, cursor + 512]) avoids boilerplate jumps.
+            if (shadow_->shadow_cursor_active && shadow_->shadow_cursor_sam == &sam) {
+                const ShadowSam::Match nm = sam.match_near(hist_, eff_min_match, max_match_, shadow_->shadow_cursor_pos, 512);
+                if (nm.len >= eff_min_match && nm.len + 16 >= score) {
+                    m = nm;
+                    score = nm.len + 16;
+                }
+            }
+            if (m.len >= eff_min_match && score > best_score) {
                 best_m = m;
+                best_score = score;
                 best_src = src;
                 best_sam = &sam;
             }
         };
 
+        const bool tool_silenced = want_tool && (tick_silence ? shadow_->tool_silence.check_and_tick() : shadow_->tool_silence.is_silenced());
+        if (want_tool && !tool_silenced) {
+            shadow_->ensure_tool_schema_built();
+            // Inside `<tool_call>` spans, `min_match = 2` unlocks Turn-1 tool/parameter jumps cleanly.
+            consider(shadow_->tool_schema_sam, kSourceToolSchema, 2);
+        }
         const bool json_silenced = want_json && (tick_silence ? shadow_->json_silence.check_and_tick() : shadow_->json_silence.is_silenced());
         if (want_json && !json_silenced) {
+            if (shadow_->has_pred_tokens()) {
+                shadow_->ensure_pred_json_built(v3_);
+                consider(shadow_->pred_json_sam, 3, min_match_);
+            }
             if (v3_) {
                 shadow_->ensure_reply_json_built(hist_);
-                consider(shadow_->reply_json_sam, 3);
+                consider(shadow_->reply_json_sam, 3, min_match_);
             }
             // Reverse-chunked lazy lookup: build chunk 0 first, lazily decode/build earlier 32K chunks only on miss.
             for (size_t c = 0; c < n_chunks; ++c) {
@@ -2235,14 +2602,14 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
                     if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
                     shadow_->ensure_json_chunk_built(hist_, c, v3_);
                 }
-                consider(shadow_->chunks[c].json_sam, 3);
+                consider(shadow_->chunks[c].json_sam, 3, min_match_);
             }
         }
         const bool diff_silenced = want_diff && (tick_silence ? shadow_->diff_silence.check_and_tick() : shadow_->diff_silence.is_silenced());
         if (want_diff && !diff_silenced) {
             if (v3_) {
                 shadow_->ensure_reply_diff_built(hist_);
-                consider(shadow_->reply_diff_sam, 4);
+                consider(shadow_->reply_diff_sam, 4, min_match_);
             }
             for (size_t c = 0; c < n_chunks; ++c) {
                 const bool already = shadow_->chunks[c].diff_built;
@@ -2250,7 +2617,7 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
                     if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
                     shadow_->ensure_diff_chunk_built(hist_, c, v3_);
                 }
-                consider(shadow_->chunks[c].diff_sam, 4);
+                consider(shadow_->chunks[c].diff_sam, 4, min_match_);
             }
         }
         const bool line_silenced = want_line && (tick_silence ? shadow_->line_silence.check_and_tick() : shadow_->line_silence.is_silenced());
@@ -2262,17 +2629,22 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
                     if (c > 0 && best_src == 5 && best_m.len >= min_match_) break;
                     shadow_->ensure_line_chunk_built(hist_, c);
                 }
-                consider(shadow_->chunks[c].line_sam, 5);
+                consider(shadow_->chunks[c].line_sam, 5, min_match_);
             }
         }
 
-        // Shadow beats raw ONLY when raw missed or shadow strictly exceeds raw_match (raw wins ties!).
-        if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_)) {
+        // Shadow beats raw when raw missed or shadow strictly exceeds raw_match (or locked cursor wins).
+        if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_ || best_score > last_match_)) {
             const int sk = best_sam->emit(best_m.cont_pos, max_k, out);
             if (sk > 0) {
                 last_match_ = best_m.len;
                 last_source_ = best_src;
                 cur_k = sk;
+                if (tick_silence) {
+                    shadow_->shadow_cursor_sam = best_sam;
+                    shadow_->shadow_cursor_pos = best_m.cont_pos;
+                    shadow_->shadow_cursor_active = true;
+                }
             }
         }
     }
@@ -2518,6 +2890,9 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     const size_t prev_end = last_hit_end_, prev_cur = last_hit_cur_;
     const size_t prev_cend = confirmed_end_, prev_ccur = confirmed_cur_;
     const int prev_match = last_match_, prev_source = last_source_;
+    const ShadowSam* prev_sc_sam = shadow_ ? shadow_->shadow_cursor_sam : nullptr;
+    const size_t prev_sc_pos = shadow_ ? shadow_->shadow_cursor_pos : 0;
+    const bool prev_sc_act = shadow_ ? shadow_->shadow_cursor_active : false;
     if (n_extra > 0 && extra != nullptr) hist_.insert(hist_.end(), extra, extra + n_extra);
     const int k = propose_impl(n0, max_k, out, /*tick_silence=*/false);
     if (match_out != nullptr) *match_out = last_match_;
@@ -2531,6 +2906,11 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     confirmed_cur_ = prev_ccur;
     last_match_ = prev_match;
     last_source_ = prev_source;
+    if (shadow_) {
+        shadow_->shadow_cursor_sam = prev_sc_sam;
+        shadow_->shadow_cursor_pos = prev_sc_pos;
+        shadow_->shadow_cursor_active = prev_sc_act;
+    }
     return k;
 }
 

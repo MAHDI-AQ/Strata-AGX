@@ -2,6 +2,9 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/geometry.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/gdn_transposed_zbarrier.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -165,6 +168,9 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_gdn_transposed_single_step_agx(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, SILU, stream)) return;   // AGX-HOOK:gdn-tr-fused-step
+#endif
     gdn_step_norm_kernel<SILU><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta,
                                                                                          z, gamma, eps, y, h_k, h_v);
     const cudaError_t e = cudaGetLastError();

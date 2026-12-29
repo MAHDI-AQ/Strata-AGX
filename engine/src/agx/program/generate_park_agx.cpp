@@ -1,37 +1,121 @@
-// src/agx/program/generate_park_agx.cpp - Strata-AGX Lane C Floor-Evict, Fast-Init & Park sidecar.
-//
-// Implements:
-//   - A-14b: conv_floor_evict pressure recovery & STRATA_KV_HOST_FAST_INIT routing predicate
-#include "strata/agx/dispatch_conv_mtp.hpp"
-#include "strata/core/conversation_cache.hpp"
+// src/agx/program/generate_park_agx.cpp - `CONV_DROP` / `SLOT_DROP` stdin IPC & `!DELTA_V2` TBW pre-check.
 
-namespace strata::agx::lane_c {
+#include "strata/agx/core_hooks.hpp"
 
-ParkFloorEvictResult generate_conv_floor_evict(strata::core::ConversationCache& cache,
-                                               uint64_t extra_bytes_needed,
-                                               uint64_t ram_floor_bytes) {
-    ParkFloorEvictResult res{};
-    if (!flags().conv_floor_evict && extra_bytes_needed == 0) return res;
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 
-    // Bounded loop: evict oldest evictable entries until either extra_bytes_needed is reclaimed
-    // or cache has no further evictable entries (preserving pinned bases and guarded donors).
-    const size_t target = static_cast<size_t>(extra_bytes_needed + ram_floor_bytes);
-    const size_t max_iters = cache.size() + 1;
-    for (size_t iter = 0; iter < max_iters && res.bytes_freed < target; ++iter) {
-        const size_t next_b = cache.oldest_evictable_bytes();
-        if (next_b == 0) break;
-        if (!cache.evict_oldest()) break;
-        ++res.entries_evicted;
-        res.bytes_freed += next_b;
+namespace strata::agx {
+
+namespace {
+
+std::string trim_copy(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string sanitize_one_line(std::string s) {
+    for (char& c : s) {
+        if (c == '\n' || c == '\r') c = ' ';
     }
-    return res;
+    return s;
 }
 
-bool generate_should_route_kv_host_fast_init(int64_t prompt_tokens,
-                                             int64_t kv_resident_tokens,
-                                             bool nvme_hydrated) noexcept {
-    if (!flags().kv_host_fast_init) return false;
-    return nvme_hydrated && kv_resident_tokens > 0 && prompt_tokens > kv_resident_tokens;
+}  // namespace
+
+bool serve_try_handle_drop_cmd_agx(const std::string& line, const ParkDropCallbacks& cbs) {
+    if (line.rfind("CONV_DROP ", 0) == 0 || line == "CONV_DROP") {
+        const std::string key = (line.size() > 10) ? trim_copy(line.substr(10)) : std::string();
+        if (key.empty()) {
+            std::printf("ERR CONV_DROP missing_key\n");
+            std::fflush(stdout);
+            return true;
+        }
+        std::string detail;
+        if (!cbs.drop_conversation) {
+            std::printf("ERR CONV_DROP unsupported\n");
+            std::fflush(stdout);
+            return true;
+        }
+        const bool ok = cbs.drop_conversation(key, detail);
+        detail = sanitize_one_line(detail);
+        if (ok) {
+            std::printf("OK CONV_DROP %s %s\n", key.c_str(), detail.empty() ? "dropped" : detail.c_str());
+        } else {
+            std::printf("ERR CONV_DROP %s %s\n", key.c_str(), detail.empty() ? "failed" : detail.c_str());
+        }
+        std::fflush(stdout);
+        return true;
+    }
+
+    if (line.rfind("SLOT_DROP ", 0) == 0 || line == "SLOT_DROP") {
+        const std::string arg = (line.size() > 10) ? trim_copy(line.substr(10)) : std::string();
+        if (arg.empty()) {
+            std::printf("ERR SLOT_DROP missing_slot\n");
+            std::fflush(stdout);
+            return true;
+        }
+        char* endp = nullptr;
+        const long slot_l = std::strtol(arg.c_str(), &endp, 10);
+        if (endp == arg.c_str() || *endp != '\0' || slot_l < 0 || slot_l > 1024) {
+            std::printf("ERR SLOT_DROP invalid_slot %s\n", arg.c_str());
+            std::fflush(stdout);
+            return true;
+        }
+        std::string detail;
+        if (!cbs.drop_slot) {
+            std::printf("ERR SLOT_DROP unsupported\n");
+            std::fflush(stdout);
+            return true;
+        }
+        const bool ok = cbs.drop_slot(static_cast<int>(slot_l), detail);
+        detail = sanitize_one_line(detail);
+        if (ok) {
+            std::printf("OK SLOT_DROP %ld%s%s\n", slot_l, detail.empty() ? "" : " ", detail.c_str());
+        } else {
+            std::printf("ERR SLOT_DROP %ld %s\n", slot_l, detail.empty() ? "failed" : detail.c_str());
+        }
+        std::fflush(stdout);
+        return true;
+    }
+
+    if (line == "NVME_FLUSH_ALL") {
+        std::string detail;
+        bool ok = true;
+        if (cbs.flush_all) {
+            ok = cbs.flush_all(detail);
+        } else {
+            const size_t n = conv_nvme_flush_all_agx();
+            detail = "flushed=" + std::to_string(n);
+        }
+        detail = sanitize_one_line(detail);
+        if (ok) {
+            std::printf("NVME_FLUSH_ALL OK %s\n", detail.empty() ? "flushed=0" : detail.c_str());
+        } else {
+            std::printf("NVME_FLUSH_ALL ERR %s\n", detail.empty() ? "failed" : detail.c_str());
+        }
+        std::fflush(stdout);
+        return true;
+    }
+
+    if (line == "NVME_CACHE_STATUS") {
+        std::string detail;
+        if (cbs.nvme_cache_status) {
+            (void) cbs.nvme_cache_status(detail);
+        } else {
+            detail = conv_nvme_cache_status_agx();
+        }
+        detail = sanitize_one_line(detail);
+        std::printf("NVME_CACHE_STATUS %s\n", detail.c_str());
+        std::fflush(stdout);
+        return true;
+    }
+
+    return false;
 }
 
-}  // namespace strata::agx::lane_c
+}  // namespace strata::agx

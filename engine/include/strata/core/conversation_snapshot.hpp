@@ -243,4 +243,46 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);
 
+#ifdef STRATA_AGX_EXT
+} // namespace strata::core
+namespace strata::agx {
+struct SparseGdnAnchorStagePayload;
+} // namespace strata::agx
+namespace strata::core {
+
+/// Canonical 18-field geometry tuple matching `conversation_state.cpp` for SHA-256 anchor keying.
+std::array<int64_t, 18> conversation_geometry_key_agx(const ModelGeometry& g) noexcept;
+
+/// Capture ALL 5 recurrent states (`z.gdn`, `z.ple` + `ple_prev[2]`, `z.tails`, `z.dead`, `z.block_pos`)
+/// plus per-layer `qsa_indexer_tc_snapshot_tag_agx` from one stage using strictly per-session stream drain
+/// ONLY (ZERO `cudaDeviceSynchronize()`, flushes `gdn_defer`, rejects `gdn_cow_fork!=0`).
+bool conversation_sparse_anchor_capture_stage_agx(
+    const SessionState& session, const ModelGeometry& g, int64_t anchor_tokens,
+    int32_t ple_prev0, int32_t ple_prev1, void* session_stream,
+    strata::agx::SparseGdnAnchorStagePayload& out, std::string& error);
+
+/// Verify intact QSA KV `[0..anchor_tokens)`, session carve, byte sizes, `gdn_cow_fork==0`,
+/// `shared_kv_mapped_prefix_cells >= anchor_tokens`, ring bounds, and `qsa_indexer_tc_snapshot_tag_agx`
+/// BEFORE mounting a sparse GDN anchor onto `session`.
+bool conversation_sparse_anchor_verify_kv_intact_agx(
+    const strata::agx::SparseGdnAnchorStagePayload& payload, int64_t anchor_tokens,
+    const SessionState& session, const ModelGeometry& g, std::string& error,
+    bool* zs_tag_mismatch_out = nullptr);
+
+/// Restore ALL 5 recurrent states (`z.gdn` from pre-decompressed lossless FP32 buffer, `z.ple` + `ple_prev[2]`,
+/// `z.tails`, `z.dead`, `z.block_pos`), write pooled dead row + `qsa_indexer_tc_resync_pooled_agx` + E12 q8
+/// resync, reset `gdn_defer`, using strictly per-session stream drain ONLY (ZERO `cudaDeviceSynchronize()`).
+bool conversation_sparse_anchor_restore_stage_agx(
+    const strata::agx::SparseGdnAnchorStagePayload& payload,
+    const uint8_t* decompressed_gdn, size_t decompressed_gdn_bytes,
+    int64_t anchor_tokens, SessionState& session, const ModelGeometry& g,
+    void* session_stream, std::string& error);
+
+/// Multi-stage-safe prefix-only QSA KV restore (`[0..upto)`) from a parked donor's stage image without
+/// removing the donor from `ConversationCache`, draining ONLY `session_stream` (ZERO `cudaDeviceSynchronize()`).
+ConversationRestore conversation_sparse_anchor_restore_parked_kv_prefix_agx(
+    const SavedConversation& image, int64_t upto, SessionState& session, const ModelGeometry& g,
+    const QsaState* draft, void* session_stream, std::string& error);
+#endif
+
 } // namespace strata::core

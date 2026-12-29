@@ -19,7 +19,10 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "strata/core/green_ctx.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/agx/ext_state.hpp"   // AGX-HOOK:mtp-hpp-inc
+#include "strata/agx/hooks.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
@@ -38,9 +41,6 @@
 #include <string>
 #include <vector>
 
-#ifdef STRATA_AGX_EXT
-namespace strata::agx { struct MtpExt; }
-#endif
 namespace strata::core {
 
 // The drafter keeps one captured graph per window width T (1..max_t_), per draft step j and per tier.  max_t_ is at most
@@ -179,6 +179,9 @@ public:
     /// a free waits for the device, whose windows wait for the main thread's doorbell service (#31).
     bool reserve_prefill(int64_t n, std::string& err);
     cudaStream_t stream() const { return cs_; }
+    /// Opt-in G2 disjoint Green Context partition (#8962): bind drafter streams and graphs to decode_ctx. Before `load`.
+    void set_green_ctx(const GreenPartition* gp) { green_ = gp; }
+    const GreenPartition* green_ctx() const noexcept { return green_; }
 
     /// Successful producer result, including a generated row that failed admission.
     /// budget is the actual producer max_steps; failure/entry resets both fields.
@@ -426,6 +429,7 @@ private:
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
+    const GreenPartition* green_ = nullptr;
     cudaGraphExec_t prefill_exec_[kMtpGraphT] = {};
     cudaGraphExec_t prefill_dev_exec_[kMtpGraphT] = {};
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
@@ -562,9 +566,8 @@ private:
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
-#ifdef STRATA_AGX_EXT
-    std::unique_ptr<strata::agx::MtpExt> agx_; // AGX-HOOK:ext-ptr
-#endif
+    STRATA_AGX_FIELD(strata::agx::ExtPtr<strata::agx::MtpDrafterExt> agx_;)   // AGX-HOOK:mtp-ext
+    STRATA_AGX_FIELD(friend struct strata::agx::MtpMergedPassFriend;)
 };
 
 }  // namespace strata::core

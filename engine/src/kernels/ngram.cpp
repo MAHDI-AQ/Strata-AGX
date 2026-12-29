@@ -2,6 +2,12 @@
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
+#include "strata/agx/hooks.hpp"   // AGX-HOOK:ngram-inc
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/env.hpp"
+#include "strata/agx/ple_copy_pool.hpp"
+#include "strata/agx/ple_vram_cache.hpp"
+#endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -29,7 +35,7 @@
 #include <vector>
 #include <stdexcept>
 
-#if defined(__AVX__) || defined(__AVX2__)
+#if defined(__AVX__)   // the AVX path and bf16_dequant_row's AVX2 path both need <immintrin.h> (#10712)
 #include <immintrin.h>
 #endif
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
@@ -41,10 +47,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#endif
-
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/core/ple_hugepage_pool.hpp" // AGX-HOOK:ple-hugepage-pool
 #endif
 
 namespace strata::kernels {
@@ -373,6 +375,7 @@ static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     uint8_t* anon = nullptr;
+    size_t anon_map_len = 0;   // AGX-HOOK:ple-anon-len
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
     const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
@@ -392,9 +395,6 @@ struct PleTable::Impl {
 #endif
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
-#ifdef STRATA_AGX_EXT
-    strata::agx::ple::PleTableAgxState agx; // AGX-HOOK:ple-hugepage-pool
-#endif
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -600,6 +600,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
+#if defined(STRATA_AGX_EXT) && !defined(_WIN32)   // AGX-HOOK:ple-anon-uva
+        if (strata::agx::ple_try_open_anon_agx(gguf_path, offset, need, impl_->anon, impl_->anon_map_len)) {
+            impl_->data = impl_->anon; impl_->faulted = true; impl_->mode = io.mode; return true;
+        }
+#endif
 
         auto fail = [&](const char* why) {
             err = std::string("PLE table: ") + why + ": " + gguf_path;
@@ -616,6 +621,9 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         if (fseeko(f.get(), offset, SEEK_SET) != 0) return fail("cannot seek to table");
         void* p = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return fail("anonymous allocation failed");
+#ifdef MADV_HUGEPAGE
+        STRATA_AGX_HOOK(if (strata::agx::env().ple_hugepage_ram) (void) madvise(p, need, MADV_HUGEPAGE));   // AGX-HOOK:ple-anon-thp
+#endif
 #endif
         impl_->anon = static_cast<uint8_t*>(p);
         constexpr size_t chunk = 4u << 20;
@@ -628,15 +636,12 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = impl_->anon;
         impl_->faulted = true;
     }
-    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
-#if defined(STRATA_AGX_EXT) && !defined(_WIN32)
-        if ((strata::agx::decode_env::ple_hugepage_ram() || strata::agx::decode_env::ple_vram_cache_mib() > 0) && impl_->file != nullptr) { // AGX-HOOK:ple-hugepage
-            const uint64_t table_off = impl_->file->data_start() + t->offset;
-            if (impl_->agx.try_open_hugepage_ram(gguf_path, table_off, need, impl_->data, impl_->faulted, impl_->locked)) {
-                delete impl_->file; impl_->file = nullptr; impl_->mode = io.mode; return true;
-            }
-        }
+#if defined(STRATA_AGX_EXT) && !defined(_WIN32)   // AGX-HOOK:ple-mmap-uva
+    if (io.mode == PleIo::Mmap && !io.lock && impl_->data != nullptr && strata::agx::ple_try_upgrade_mmap_to_anon_agx(gguf_path, impl_->file->data_start() + t->offset, need, impl_->anon, impl_->anon_map_len)) {
+        delete impl_->file; impl_->file = nullptr; impl_->data = impl_->anon; impl_->faulted = true;
+    }
 #endif
+    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
 #if defined(_WIN32)
         // Windows has no mlock: the platform helper raises the process's minimum working set and
         // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
@@ -662,13 +667,22 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             (void) sink;
         }
 #else
+#if defined(STRATA_AGX_EXT)   // AGX-HOOK:ple-ram-uva
+        if (strata::agx::ple_try_upgrade_ram_to_anon_agx(gguf_path, impl_->file->data_start() + t->offset, need, impl_->anon, impl_->anon_map_len)) {
+            delete impl_->file; impl_->file = nullptr; impl_->data = impl_->anon; impl_->faulted = true;
+        }
+#endif
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
         madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+#if defined(MADV_HUGEPAGE)
+        STRATA_AGX_HOOK(if (strata::agx::env().ple_hugepage_ram) (void) madvise((void*) a0, a1 - a0, MADV_HUGEPAGE));   // AGX-HOOK:ple-thp
+#endif
         // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
         // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
         // and mlock only pins them.
+        if (!impl_->faulted)   // AGX-HOOK:ple-ram-skip-touch
         {
             constexpr uintptr_t kPiece = 64ull << 20;
             const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
@@ -761,6 +775,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 }
 
 void PleTable::close() {
+    STRATA_AGX_HOOK(strata::agx::ple_invoke_pre_close_hook());   // AGX-HOOK:ple-pre-close
     wait_prefetches();
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // SpecMoEOff++ (the q4_lite shape only, cmake/strata_geometry.cmake): every other build compiles the text it had
     if (impl_->batch_pending && impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
@@ -772,9 +787,6 @@ void PleTable::close() {
     impl_->batch_out_raw = nullptr;
 #endif
     impl_->reader.close();
-#ifdef STRATA_AGX_EXT
-    impl_->agx.on_close(impl_->locked); // AGX-HOOK:ple-hugepage-pool
-#endif
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
@@ -786,7 +798,8 @@ void PleTable::close() {
 #if defined(_WIN32)
         VirtualFree(impl_->anon, 0, MEM_RELEASE);
 #else
-        munmap(impl_->anon, table_bytes());
+        munmap(impl_->anon, impl_->anon_map_len ? impl_->anon_map_len : table_bytes());
+        impl_->anon_map_len = 0;
 #endif
         impl_->anon = nullptr;
     }
@@ -802,76 +815,20 @@ bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
-#if defined(STRATA_AGX_EXT) && !defined(_WIN32)
-    if (impl_->agx.anon_buf != nullptr) { // AGX-HOOK:ple-hugepage
-        if (impl_->agx.anon_is_hugetlb) return false;
-        (void) ::munlock(impl_->agx.anon_buf, impl_->agx.anon_map_len); impl_->locked = false; return true;
-    }
-#endif
     const uint64_t bytes = impl_->n_rows * (uint64_t) impl_->rb;
     strata::platform::unlock_resident((void*) impl_->data, bytes);
-    strata::platform::trim_resident((void*) impl_->data, bytes);   // the callers want the RAM back, not only the lock (#8918)
+    if (!impl_->anon) strata::platform::trim_resident((void*) impl_->data, bytes);   // AGX-HOOK:ple-unlock-anon-guard
     impl_->locked = false;
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
-#ifdef STRATA_AGX_EXT
-const char* PleTable::ram_backing_tier() const { // AGX-HOOK:ple-hugepage
-#if !defined(_WIN32)
-    return impl_->agx.ram_backing;
-#else
-    return impl_->data != nullptr ? "file-mmap" : "none";
-#endif
-}
-uint64_t PleTable::hugepage_bytes() const {
-#if !defined(_WIN32)
-    return impl_->agx.anon_huge_bytes;
-#else
-    return 0;
-#endif
-}
-const void* PleTable::anon_mapping_base() const {
-#if !defined(_WIN32)
-    return impl_->agx.anon_buf;
-#else
-    return nullptr;
-#endif
-}
-size_t PleTable::anon_mapping_len() const {
-#if !defined(_WIN32)
-    return impl_->agx.anon_map_len;
-#else
-    return 0;
-#endif
-}
-unsigned PleTable::gather_pool_workers() const { return impl_->agx.gather_pool ? impl_->agx.gather_pool->worker_count() : 0u; }
-uint64_t PleTable::gather_pool_dispatches() const { return impl_->agx.gather_pool ? impl_->agx.gather_pool->dispatches() : 0ull; }
-const uint8_t* PleTable::raw_data_ptr() const { return impl_->data; }
-PleFormat PleTable::format_id() const { return impl_->fmt != nullptr ? impl_->fmt->id : PleFormat::IQ4_NL; }
-uint32_t PleTable::raw_row_bytes() const { return impl_->rb; }
-bool PleTable::is_hugetlb_backed() const {
-#if !defined(_WIN32)
-    return impl_->agx.anon_buf != nullptr && impl_->agx.anon_is_hugetlb;
-#else
-    return false;
-#endif
-}
-bool PleTable::prepare_uva_writable() {
-#if !defined(_WIN32)
-    if (impl_->agx.anon_buf != nullptr && impl_->agx.anon_map_len > 0 && !impl_->agx.anon_is_hugetlb)
-        return ::mprotect(impl_->agx.anon_buf, impl_->agx.anon_map_len, PROT_READ | PROT_WRITE) == 0;
-#endif
-    return true;
-}
-void PleTable::set_pre_close_hook(void (*fn)(void*), void* ctx) {
-    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    impl_->agx.pre_close_fn = fn;
-    impl_->agx.pre_close_ctx = ctx;
-}
-#endif
 uint64_t PleTable::rows() const { return impl_->n_rows; }
+const uint8_t* PleTable::raw_table_ptr() const { return impl_->data; }   // AGX-HOOK:ple-raw-ptr
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:ple-uva-writable
+bool PleTable::prepare_uva_writable(std::string& err) { return strata::agx::ple_prepare_table_uva_writable_agx(impl_->data, impl_->anon, table_bytes(), err); }
+#endif
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
@@ -1325,6 +1282,12 @@ namespace {
 // The mapped table's raw rows `rows[0..n)` (`rb` bytes each) into `out`, a row past the table zero-filled (all-zero
 // Q8_0 blocks and all-zero BF16 values both decode to +0.0f, matching read_row).  Large batches copy on up to 8 threads.
 void copy_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n, uint8_t* out) {
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::ple_copy_pool_enabled_agx()) {
+        (void) strata::agx::PleCopyPool::instance().copy_rows(data, n_rows, rb, rows, n, out);
+        return;
+    }
+#endif
     auto copy_range = [&](size_t lo, size_t hi) {
         const size_t pf = (hi - lo) >= 64 ? 16 : 4;
         for (size_t i = lo; i < hi; ++i) {
@@ -1350,18 +1313,37 @@ void copy_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32
         copy_range(0, n);
     }
 }
+// Issue OS page read-ahead for a mapped table's raw rows before copying (#10560), matching issue_batch_raw().
+void prefetch_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+    if (n == 0) return;
+#if defined(_WIN32)
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    ranges.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        WIN32_MEMORY_RANGE_ENTRY e;
+        e.VirtualAddress = (PVOID) (data + (size_t) rows[i] * rb);
+        e.NumberOfBytes = rb;
+        ranges.push_back(e);
+    }
+    if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+#else
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+        (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+    }
+#endif
+}
 }  // namespace
 
 bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode_env::ple_gather_pool()) { // AGX-HOOK:ple-gather-pool
-        strata::agx::ple::copy_raw_rows_pooled((n >= 2048) ? impl_->agx.get_gather_pool() : nullptr, impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
-        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0; return true;
-    }
-#endif
+    if (g_ple_prefetch && !impl_->locked && !impl_->faulted)
+        prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n);
     copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
     return true;
@@ -1371,12 +1353,8 @@ bool PleTable::gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* o
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode_env::ple_gather_pool()) { // AGX-HOOK:ple-gather-pool
-        strata::agx::ple::copy_raw_rows_pooled((n >= 2048) ? impl_->agx.get_gather_pool() : nullptr, impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
-        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_BF16; return true;
-    }
-#endif
+    if (g_ple_prefetch && !impl_->locked && !impl_->faulted)
+        prefetch_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n);
     copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_BF16;
     return true;

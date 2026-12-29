@@ -41,6 +41,14 @@ public:
     /// (prefill's xn16 with its f16img writers): that path skips the conversion; any other converts back.
     void bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
               float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false);
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    /// 0-ULP strip-matched BF16->FP32 GEMM (`STRATA_PF_HC_STRIP`): runs slice height `Ts` using a
+    /// verified 0-ULP cuBLASLt algorithm matching monolithic `bf16(..., T_ref, ...)`'s split-K order.
+    bool can_bf16_strip_exact(int64_t T_ref, int64_t strip_t, int64_t N, int64_t K,
+                              int64_t ldy = 0, int64_t ldx = 0) const;
+    bool bf16_for_ref_T(const uint16_t* X, const uint16_t* W, float* Y, int64_t Ts, int64_t N, int64_t K,
+                        int64_t T_ref, int64_t strip_t, int64_t ldy = 0, int64_t ldx = 0);
+#endif
     /// true when bf16() runs its products through FP16 tensor cores here (Turing, STRATA_BF16_TC): where X may be FP16
     bool bf16_converts_x() const;
 
@@ -76,6 +84,28 @@ public:
                    int64_t T, int64_t N1, int64_t N2, int64_t K);
     bool native_bf16_cat2(const uint16_t* X_bf16, int t1, const void* W1, int t2, const void* W2, float* Y,
                           int64_t T, int64_t N1, int64_t N2, int64_t K);
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    /// Opt-in CUDA zero-extra-VRAM dual-output GDN in-proj fusion (`STRATA_PF_GDN_QKVZ_CAT2=1`, T>=128):
+    /// computes `Y1[T, N1] = X @ W1^T` and `Y2[T, N2] = X @ W2^T` in a single kernel launch
+    /// (W8A8 FP32/BF16 on Ada sm_89 or W8I8 K_GRP=32 on Ampere sm_86; strict 0-ULP, weight-epoch guarded).
+    bool native_cat2_split_agx(const uint16_t* X_f16, int t1, const void* W1, int t2, const void* W2,
+                               float* Y1, float* Y2, int64_t T, int64_t N1, int64_t N2, int64_t K,
+                               bool out_bf16 = false, const uint16_t* X_bf16 = nullptr);
+
+    /// Opt-in CUDA zero-extra-VRAM triple-output QSA QKV fusion (`STRATA_PF_QSA_QKV_CAT3=1` W8A8 or
+    /// `STRATA_PF_QSA_QKV_CAT3_KGRP32=1` K_GRP=32, T>=128): computes `Y1[T,N1], Y2[T,N2], Y3[T,N3]`
+    /// (e.g. `wk 512 + wv 512 + wq 8192`) in a single kernel launch at strict 0-ULP, weight-epoch guarded.
+    bool native_cat3_split_agx(const uint16_t* X_f16, int t1, const void* W1, int t2, const void* W2,
+                               int t3, const void* W3, float* Y1, float* Y2, float* Y3,
+                               int64_t T, int64_t N1, int64_t N2, int64_t N3, int64_t K,
+                               const uint16_t* X_bf16 = nullptr);
+
+    /// Boot-time `w8a8_` cache pre-warm under `reserve >= 600 MiB` (eliminates lazy `cudaMalloc` stalls on
+    /// small-T interactive requests when fused W8A8 / Cat2 / Cat3 paths are enabled). Returns cached entry count.
+    size_t prewarm_w8a8_weights_agx(const int* types, const void* const* ptrs,
+                                    const int64_t* ns, const int64_t* ks, size_t count,
+                                    int device = -1);
+#endif
     bool native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, int t_g, const void* W_gate,
                              int t_u, const void* W_up, const uint16_t* W_sg, float* Y,
                              int64_t T, int64_t N_route, int64_t N_ff, int64_t N_sg_pad, int64_t K);
@@ -153,7 +183,11 @@ private:
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     // Persistent row-scaled W8A8 weight cache (STRATA_PF_GEMM_W8A8=1): caches (int8_t* wi8, float* wsc) once per
     // dense weight matrix while keeping safe VRAM headroom, plus shared X_i8 activation reuse within each HC step.
+#ifdef STRATA_AGX_EXT
+    struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; uint64_t epoch = 0; };
+#else
     struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; };
+#endif
     std::vector<W8A8Entry> w8a8_;
     int64_t w8a8_budget_ = -1;
     int64_t w8a8_used_ = 0;
@@ -165,6 +199,11 @@ private:
     int64_t w8a8_x_K_ = 0;
     uint64_t w8a8_x_epoch_ = 0;
     void* w8a8_x_stream_ = nullptr;
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-bf16out-flag
+    bool w8a8_bf16_out_ = false;
+    void* hc_strip_lt_state_ = nullptr;
+    void* ab_cat2_lt_state_ = nullptr;
+#endif
 #endif
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
     int64_t w16_used_ = 0;

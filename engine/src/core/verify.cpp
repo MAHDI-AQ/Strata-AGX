@@ -10,16 +10,6 @@
 #endif
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
-#include "strata/agx/ext_decode.hpp"
-#include "strata/agx/env_decode.hpp"
-#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:lane-b-decode
-#include "strata/agx/dispatch_moe_iq_agx.hpp"
-#include "strata/agx/dispatch_qsa_agx.hpp"
-#include "strata/agx/core/batch_meta.hpp"
-#include "strata/agx/core/ple_vram_cache.hpp"
-#endif
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -28,12 +18,23 @@
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/agx/core_hooks.hpp"   // AGX-HOOK:verify-cpp-inc
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/lora_runtime.hpp"
+#include "strata/agx/gdn_replay_ssm.hpp"
+#endif
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_switches.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/gdn_transposed_zbarrier.hpp"
+#include "strata/agx/pipeline_windows_agx.hpp"
+#include "strata/agx/l2_temporal_prefetch_agx.hpp"
+#endif
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/p2p_safe.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -64,6 +65,9 @@
 #endif
 
 #include "strata/core/native_head.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/cuda/moe_wide_tc_agx.hpp"   // AGX-HOOK:moe-wide-tc-inc
+#endif
 #include "strata/core/on_device.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -216,7 +220,7 @@ void window_set_token_mask(void* w, const uint32_t* words, int64_t n_words, int 
 const float* window_logits(void* w, int t);   // row t of the last window's head logits, null past its rows (#879)
 bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
-bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
+bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool need_logits = false);
 bool window_run_slots_nohead(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
 bool window_commit_slot_prefixes(void* w, const int* keep, std::string& err);
 bool window_mtp_draft_slots(void* w, int A, const int* slots, const int* first_row, const int* keep,
@@ -591,7 +595,7 @@ bool batch_attn_rows_on() {
 bool batch_gdn_groups_on() { static const bool v = r9700_batch_env("STRATA_BATCH_GDN_GROUPS"); return v; }
 #define g_batch_attn_rows (batch_attn_rows_on())
 #define g_batch_gdn_groups (batch_gdn_groups_on())
-bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
+bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v && !STRATA_AGX_OR(strata::agx::gdn_state_transposed_enabled_agx(), false); }   // AGX-HOOK:gdn-tr-no-defer
 
 // every row of a batch window is another slot's (no slot has proposal rows)
 bool one_row_per_slot(const int* rows, int S) {
@@ -786,7 +790,7 @@ bool mapped(size_t bytes, void** h, void** d) {
         return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
     }
 #endif
-    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;   // multi-GPU: portable only with a peer - the peer card writes its rows into them
+    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;   // portable: safe for any peer GPU / strict Linux IOMMU mapping
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
@@ -988,18 +992,6 @@ void Verifier::diag(std::FILE* f) const {
 
 
 Verifier::~Verifier() {
-#ifdef STRATA_AGX_EXT
-    if (cs_ && strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-dtor
-        const OnDevice on_dev(device_);
-        std::vector<int> dkey;
-        std::string ferr;
-        if (strata::agx::decode::verifier_take_pending_dcommit_agx(this, dkey, cs_, ferr)) {
-            const auto it = dcommit_bm_.find(dkey);
-            if (it != dcommit_bm_.end() && it->second != nullptr) (void) cudaGraphLaunch(it->second, cs_);
-        }
-    }
-    strata::agx::decode::on_verifier_destroy(this); // AGX-HOOK:lane-b-dtor
-#endif
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -1079,6 +1071,7 @@ Verifier::~Verifier() {
 #endif
     if (tap_ev_) cudaEventDestroy(tap_ev_);
     if (tap_cs_) cudaStreamDestroy(tap_cs_);
+    STRATA_AGX_HOOK(strata::agx::verifier_on_destroy_agx(agx_));   // AGX-HOOK:verify-dtor
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
@@ -1204,9 +1197,10 @@ void Verifier::set_split_tap_forward(float* landing, int landing_device) {
 void Verifier::forward_stage_taps(int rows, bool wait_cs) {
     tap_fwd_rows_ = 0;
     if (tap_fwd_landing_ == nullptr || !tap_on_ || tap_layers_.empty() || device_ == tap_fwd_dev_ || batch_rec_ || rows <= 0) return;
+    if (!strata::core::p2p_topology_safe(device_, tap_fwd_dev_)) return;   // defer to host-staged gather_taps under strict IOMMU / PHB
     const OnDevice on_stage(device_);
     if (tap_cs_ == nullptr &&
-        (cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+        (!((green_ != nullptr && green_->active()) ? green_->create_decode_stream(&tap_cs_, 0) : (cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking) == cudaSuccess)) ||   // AGX-HOOK:verify-tap-green
          cudaEventCreateWithFlags(&tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
         (void) cudaGetLastError();
         return;
@@ -1269,17 +1263,37 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
                                                       (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
-            for (int r = 0; r < rows; ++r) {
-                const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
-                float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
-                const cudaError_t ce = v->device_ == landing_device
-                    ? cudaMemcpyAsync(dst, src, (size_t) (nv * N) * 4, cudaMemcpyDeviceToDevice, v->tap_cs_)
-                    : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, (size_t) (nv * N) * 4, v->tap_cs_);
-                if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+            if (v->device_ != landing_device && !strata::core::p2p_topology_safe(v->device_, landing_device)) {
+                const size_t row_bytes = (size_t) (nv * N) * 4;
+                std::vector<uint8_t> stage((size_t) rows * row_bytes);
+                for (int r = 0; r < rows; ++r) {
+                    const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
+                    const cudaError_t ce = cudaMemcpyAsync(stage.data() + (size_t) r * row_bytes, src, row_bytes, cudaMemcpyDeviceToHost, v->tap_cs_);
+                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather D2H copy: ") + cudaGetErrorString(ce); return false; }
+                }
+                const cudaError_t se = cudaStreamSynchronize(v->tap_cs_);
+                if (se != cudaSuccess) { err = std::string("verify: the tap gather D2H sync: ") + cudaGetErrorString(se); return false; }
+                const OnDevice on_dst(landing_device);
+                for (int r = 0; r < rows; ++r) {
+                    float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+                    const cudaError_t ce = cudaMemcpyAsync(dst, stage.data() + (size_t) r * row_bytes, row_bytes, cudaMemcpyHostToDevice, wait_stream);
+                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather H2D copy: ") + cudaGetErrorString(ce); return false; }
+                }
+                const cudaError_t hs = cudaStreamSynchronize(wait_stream);
+                if (hs != cudaSuccess) { err = std::string("verify: the tap gather H2D sync: ") + cudaGetErrorString(hs); return false; }
+            } else {
+                for (int r = 0; r < rows; ++r) {
+                    const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
+                    float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+                    const cudaError_t ce = v->device_ == landing_device
+                        ? cudaMemcpyAsync(dst, src, (size_t) (nv * N) * 4, cudaMemcpyDeviceToDevice, v->tap_cs_)
+                        : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, (size_t) (nv * N) * 4, v->tap_cs_);
+                    if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+                }
+                if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+                const OnDevice on_dst(landing_device);
+                if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
             }
-            if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
-            const OnDevice on_dst(landing_device);
-            if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
         }
         if (v->le_ >= g_->n_layers) break;
     }
@@ -1289,12 +1303,12 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
 bool Verifier::enable_taps_ready_event(std::string& err) {
     if (taps_ready_ev_ != nullptr) return true;
-    if (!tap_on_ || g_ == nullptr || lb_ != 0 || le_ != g_->n_layers || next_ != nullptr
+    if (!tap_on_ || g_ == nullptr || le_ != g_->n_layers || next_ != nullptr
 #ifdef STRATA_WITH_LOOP
         || cyclic()
 #endif
     ) {
-        err = "verify: taps_ready_event requires single-stage tapping verifier";
+        err = "verify: taps_ready_event requires final tapping verifier stage";
         return false;
     }
     for (const auto& row : exec_)
@@ -1376,10 +1390,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_fn().store(&release_live_verifiers);
     release_gpu_within_fn().store(&release_live_verifiers_within);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_on_init_agx(this, lb_, le_, &wt, device_, err); // AGX-HOOK:lane-b-init
-    if (!err.empty()) return false;
-#endif
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     provider_ = providers_ ? providers_->at(device_) : nullptr;
     if (!provider_) { err = "verify: missing CUDA provider for stage"; return false; }
@@ -1479,6 +1489,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #else
     const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
 #endif
+    STRATA_AGX_HOOK(agx_arena_ = strata::agx::verifier_compute_stage_arena_agx(g, lb_, le_, nG, nQ));   // AGX-HOOK:verify-stage-arena-plan
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
@@ -1726,6 +1737,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
         }
 #endif
+        STRATA_AGX_HOOK(if (ab_alpha_ == nullptr && strata::agx::LoraRuntime::instance().loaded()) { ab_alpha_ = b.take<float>(T * HV); ab_beta_ = b.take<float>(T * HV); });   // AGX-HOOK:verify-lora-ab-buf
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
@@ -1734,8 +1746,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
         sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
         xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
-        qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
-        gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
+        const uint64_t aG = STRATA_AGX_OR(agx_arena_.nG_alloc, nG), aQ = STRATA_AGX_OR(agx_arena_.nQ_alloc, nQ);   // AGX-HOOK:verify-arena-sz
+        qkv_L_ = b.take<float>(aG * T * C); h_L_ = b.take<float>(aG * T * C);
+        gate_L_ = b.take<float>(aG * T * HV); beta_L_ = b.take<float>(aG * T * HV);
         z_ = b.take<float>(T * ZV);
         if (!head_union) y_ = b.take<float>(T * ZV);
         y_dummy_ = b.take<float>(T * ZV);
@@ -1743,7 +1756,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
             kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         }
-        idx_raw_L_ = b.take<float>(nQ * T * ID);
+        idx_raw_L_ = b.take<float>(aQ * T * ID);
         if (!head_union) {
             qidx_ = b.take<float>(T * IQ * ID);
             scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
@@ -1753,7 +1766,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
             attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         }
-        tail_snap_ = b.take<float>(nQ * TS);
+        tail_snap_ = b.take<float>(aQ * TS);
         if (!head_union) {
             logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
             shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
@@ -1792,7 +1805,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         d_tree_anc_ = b.take<uint32_t>(kTreeCap);
         step_tree_attn_ = b.take<int32_t>(kTreeCap * strata::kernels::kStepCount);
         d_tree_commit_ = b.take<int32_t>(64);
-        hist_snap_ = b.take<float>(T * HS);
+        hist_snap_ = b.take<float>((T + 1) * HS);   // + the history before the window (drop_window)
         if (head_union) {
             // STRATA_PF_ALIAS=1: union non-commit per-layer scratch (Phase A) against head_logits_ (Phase B).
             // All commit-live buffers (qkv_L_, h_L_, gate_L_, beta_L_, idx_raw_L_, tail_snap_, hist_snap_,
@@ -1840,9 +1853,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         std::fprintf(stderr, "strata verify trace (#649): on\n");
 #endif
     }
-    prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+    prof_on_ = [] { const char* v = std::getenv("STRATA_VERIFY_PROFILE"); return v != nullptr && std::atoi(v) != 0; }();
     if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
-        const size_t nrs = (size_t) 17 * (size_t) g.n_layers * 16;   // [T 0..16][layer][row 0..15]
+        const int kRsMax = std::min(32, strata::kernels::kVerifyMaxT);
+        const size_t nrs = (size_t) (kRsMax + 1) * (size_t) g.n_layers * (size_t) kRsMax;   // [T 0..kRsMax][layer][row]
         if (cudaMalloc((void**) &rs_dev_, nrs * 8) == cudaSuccess) {
             cudaMemset(rs_dev_, 0, nrs * 8);
             rs_on_ = true;
@@ -2107,6 +2121,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
+    STRATA_AGX_HOOK(strata::agx::verifier_on_init_agx(agx_, device_, lb_, le_, wt, err); if (!err.empty()) return false);   // AGX-HOOK:verify-init
     return true;
 }
 
@@ -2205,11 +2220,13 @@ void Verifier::cyc_select(int visit) {
     std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
     std::memcpy(out.launched, launched_, sizeof launched_);
     std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+    out.bp_solo = bp_state_.solo;
     const CycGraphs& in = cyc_graphs_[(size_t) visit];
     std::memcpy(exec_, in.exec, sizeof exec_);
     std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
     std::memcpy(launched_, in.launched, sizeof launched_);
     std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+    bp_state_.solo = in.bp_solo;
     cyc_loaded_ = visit;
 }
 
@@ -2227,10 +2244,12 @@ void Verifier::select_loop_bypass(bool bypass) {
         std::memcpy(tmp.exec_nr, exec_nr_, sizeof exec_nr_);
         std::memcpy(tmp.launched, launched_, sizeof launched_);
         std::memcpy(tmp.launched_nr, launched_nr_, sizeof launched_nr_);
+        tmp.bp_solo = bp_state_.solo;
         std::memcpy(exec_, bypass_graphs_.exec, sizeof exec_);
         std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
         std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
         std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
+        bp_state_.solo = bypass_graphs_.bp_solo;
         bypass_graphs_ = tmp;
     } else if (bypass) {
         if (cyc_loaded_ >= 0 && cyc_loaded_ < (int) cyc_graphs_.size()) {
@@ -2239,27 +2258,32 @@ void Verifier::select_loop_bypass(bool bypass) {
             std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
             std::memcpy(out.launched, launched_, sizeof launched_);
             std::memcpy(out.launched_nr, launched_nr_, sizeof launched_nr_);
+            out.bp_solo = bp_state_.solo;
         }
         std::memcpy(exec_, bypass_graphs_.exec, sizeof exec_);
         std::memcpy(exec_nr_, bypass_graphs_.exec_nr, sizeof exec_nr_);
         std::memcpy(launched_, bypass_graphs_.launched, sizeof launched_);
         std::memcpy(launched_nr_, bypass_graphs_.launched_nr, sizeof launched_nr_);
+        bp_state_.solo = bypass_graphs_.bp_solo;
     } else {
         std::memcpy(bypass_graphs_.exec, exec_, sizeof exec_);
         std::memcpy(bypass_graphs_.exec_nr, exec_nr_, sizeof exec_nr_);
         std::memcpy(bypass_graphs_.launched, launched_, sizeof launched_);
         std::memcpy(bypass_graphs_.launched_nr, launched_nr_, sizeof launched_nr_);
+        bypass_graphs_.bp_solo = bp_state_.solo;
         if (cyc_loaded_ >= 0 && cyc_loaded_ < (int) cyc_graphs_.size()) {
             const CycGraphs& in = cyc_graphs_[(size_t) cyc_loaded_];
             std::memcpy(exec_, in.exec, sizeof exec_);
             std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
             std::memcpy(launched_, in.launched, sizeof launched_);
             std::memcpy(launched_nr_, in.launched_nr, sizeof launched_nr_);
+            bp_state_.solo = in.bp_solo;
         } else {
             std::memset(exec_, 0, sizeof exec_);
             std::memset(exec_nr_, 0, sizeof exec_nr_);
             std::memset(launched_, 0, sizeof launched_);
             std::memset(launched_nr_, 0, sizeof launched_nr_);
+            bp_state_.solo.clear_all();
         }
     }
     std::swap(commit_exec_, bypass_commit_exec_);
@@ -2432,10 +2456,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     const bool wide_lfuse = strata::core::wide_lfuse_16_enabled();
 #endif
-    const int lfuse_max_n =
-        (strata::agx::decode_env::dec_t16_fuse() && strata::kernels::kVerifyMaxT >= 16)
-            ? 16
-            : strata::core::wide_lfuse_16_max_n(strata::kernels::kVerifyMaxT, wide_lfuse);
+    const int lfuse_max_n = strata::core::wide_lfuse_16_max_n(strata::kernels::kVerifyMaxT, wide_lfuse);
     const int sh_w64_min_t =
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
         wide_lfuse ? strata::kernels::shared_expert_w64_tc_min_tok() : 0;
@@ -2451,10 +2472,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        if (strata::core::kqp_cuda_active()) {
+        if (strata::core::kqp_cuda_active() || STRATA_AGX_OR(strata::agx::sh9_agx_opt_max_n() > 0 || strata::agx::moe_lfuse_agx_max_n() > 16, false)) {   // AGX-HOOK:sh9-lfuse-max
             const char* v = std::getenv("STRATA_LFUSE");
             if (v == nullptr || v[0] == '\0' || v[0] != '0') {
-                return ar_on() && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= 16 &&
+                return ar_on() && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= std::max(STRATA_AGX_OR(strata::agx::moe_lfuse_agx_max_n(), 16), STRATA_AGX_OR(strata::agx::sh9_agx_opt_max_n(), 0)) &&   // AGX-HOOK:sh9-lfuse-cap
                        shared_expert_native_bf16_enabled();
             }
         }
@@ -2489,6 +2510,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     Sh9State sh9_[2];
 #endif
     if (!batch_rec_ && !tree_rec_) groups_[T] = G;
+    STRATA_AGX_HOOK(strata::agx::verifier_epilogue_reset_window_agx(agx_, T));   // AGX-HOOK:dec-epilogue-reset
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
@@ -2611,6 +2633,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          l2pf_env, (double) max_layer / 1048576.0, l2pf_mib > 0 ? ", capped" : "");
         }
     }
+    STRATA_AGX_FIELD(const auto agx_l2_pf = strata::agx::L2TemporalPrefetchPlan::build(wt, g.n_layers, lb_, le_, prof_on_);)   // AGX-HOOK:l2-tpf-plan
     const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // STRATA_SIDE_MIXER wins
     auto fork = [&](int i) {
         cudaEventRecord(df_fork_, cs);
@@ -2620,7 +2643,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         cudaEventRecord(df_join_[i], df_side_[i]);
         cudaStreamWaitEvent(cs, df_join_[i], 0);
     };
-    const int64_t nQall = g.n_qsa_layers();
+    const int64_t nQall = STRATA_AGX_OR((int64_t) agx_arena_.nQ_alloc, g.n_qsa_layers());   // AGX-HOOK:verify-nq-loc
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
@@ -2628,6 +2651,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const SessionState& scratch_ss =
         ss.meta_only && !slots_.empty() && slots_[0] != nullptr ? *slots_[0] : ss;
     const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
+    STRATA_AGX_HOOK(if (batch_rec_ && strata::agx::verifier_indirect_active_agx(agx_)) (void) strata::agx::verifier_indirect_materialize_qsa_pools_agx(agx_, cs););   // AGX-HOOK:indirect-qsa-pools
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
@@ -2666,34 +2690,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     if (lb_ > 0) {
         const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
 #endif
+        STRATA_AGX_FIELD(strata::agx::ScopedL2TemporalPrefetch agx_l2_entry(agx_l2_pf, lb_, true, 0, cs, side2_, pfork_, pjoin_, sh_cs_, ev_fork_, ev_join_);)   // AGX-HOOK:l2-tpf-entry
         // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
+        if (!STRATA_AGX_IF(hflag_in_d_ != nullptr && !batch_rec_ && !STRATA_AGX_CYC_FLAG && strata::agx::verifier_try_wait_unpack_handoff_agx(agx_, hflag_in_d_, 1u, herr_d_, g_split_wait_ns, hin, HB, T, N, HC, R_, bo_, inj2_, cs))) {   // AGX-HOOK:wddm-lockfree-in
 #ifdef STRATA_WITH_LOOP
         if (hflag_in_d_ != nullptr && !batch_rec_ && !cyc) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
 #else
         if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
 #endif
-#ifdef STRATA_AGX_EXT
-        const int agx_dh_rx = (hflag_in_d_ != nullptr && !batch_rec_ && (N & 31) == 0 && ((HB * 4ll) & 15ll) == 0) ? strata::agx::decode_env::dec_handoff_mode() : 0; // AGX-HOOK:handoff-unpack
-        const auto* agx_hm_rx = strata::agx::decode::verifier_batch_meta_collapsed_agx(this)
-            ? strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this) : nullptr;
-#ifdef STRATA_WITH_LOOP
-        if (agx_dh_rx != 0 && !cyc) {
-#else
-        if (agx_dh_rx != 0) {
-#endif
-            strata::agx::decode::handoff_unpack_compressed_agx(hin, HB, 0, T, N, HC, agx_dh_rx, R_, bo_, inj2_, agx_hm_rx, cs);
-        } else if (agx_hm_rx != nullptr) {
-            strata::agx::decode::copy_mapped_handoff_meta_agx(R_, hand_in_, HB, 0, (int64_t) HC * N, agx_hm_rx, false, cs);
-            strata::agx::decode::copy_mapped_handoff_meta_agx(bo_, hand_in_, HB, (int64_t) T * HC * N, (int64_t) N, agx_hm_rx, false, cs);
-            strata::agx::decode::copy_mapped_handoff_meta_agx(inj2_, hand_in_, HB, (int64_t) T * (HC + 1) * N, (int64_t) HC, agx_hm_rx, false, cs);
+        if (STRATA_AGX_IF(!STRATA_AGX_CYC_FLAG && strata::agx::verifier_try_unpack_handoff_agx(agx_, hin, HB, T, N, HC, R_, bo_, inj2_, cs))) {   // AGX-HOOK:handoff-bf16-in
         } else {
-#endif
         copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
         copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
         copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
-#ifdef STRATA_AGX_EXT
-        }
-#endif
+        }   // AGX-HOOK:handoff-bf16-in-end
+        }   // AGX-HOOK:wddm-lockfree-in-end
 #ifdef STRATA_WITH_LOOP
         // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
         // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
@@ -2735,6 +2746,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
     }
 #endif
+    STRATA_AGX_FIELD(const auto agx_dc = strata::agx::verifier_make_dc_direct_ctx_agx(g, lb_, le_, batch_rec_, staging_deferred_, dc_rows_, row_base_, T, dc_qkv_, dc_h_, dc_gate_, dc_beta_, dc_idx_, dc_hist_);)   // AGX-HOOK:dc-direct-ctx
 
 #ifdef STRATA_WITH_LOOP
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
@@ -2779,39 +2791,38 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool pending = loop_on
                            ? (stp.pending_before && sidx > 0 && !cvec().covers(loop_plan[sidx - 1].layer))
                            : (l > 0 && !cvec().covers(l - 1));
+        STRATA_AGX_HOOK(if (strata::agx::verifier_epilogue_r_updated_agx(agx_, l, grp)) pending = false);   // AGX-HOOK:dec-epilogue-pending
         if (l == 1 && pass == 0 && ple_on) {
 #else
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
         bool pending = l > 0 && !cvec().covers(l - 1);
+        STRATA_AGX_HOOK(if (strata::agx::verifier_epilogue_r_updated_agx(agx_, l, grp)) pending = false);   // AGX-HOOK:dec-epilogue-pending-noloop
         if (l == 1 && ple_on) {
 #endif
             if (grp == 0) {
-#ifdef STRATA_AGX_EXT
-                if (!strata::agx::decode::verifier_try_ple_vram_gather_agx(this, nullptr, (int64_t) T * PLE_N_HEADS, ple_, cs)) // AGX-HOOK:ple-vram-gather
-#endif
-                {
-                    if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
-                    copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
-                }
+                if (ar_on() && !STRATA_AGX_IF(strata::agx::verifier_ple_early_stage_agx(agx_))) wait_flag_ge(m_flag_, 1, cs);
+                if (!STRATA_AGX_IF(strata::agx::verifier_try_ple_vram_gather_agx(agx_, nullptr, (int64_t) T * PLE_N_HEADS, ple_, cs))) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);   // AGX-HOOK:verify-ple-gather
+                if (!batch_rec_ && !self_commit) copy_from_mapped(hist_snap_ + (size_t) max_t_ * HS, ss.ple.hist, HS, cs);   // drop_window
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             static const bool ple_batch_env = [] {
                 const char* e = std::getenv("STRATA_PLE_BATCH");
                 return !e || e[0] != '0';
             }();
-            const bool ple_batch_kv = ple_batch_env && dec_batch && n > 1 && ss.ple.w.key_bf16 != nullptr &&
-                                      ss.ple.w.value_bf16 != nullptr && ple_native_bf16_enabled() &&
-                                      ple_native_postops_enabled();
+            const bool ple_ind_on = batch_rec_ && STRATA_AGX_IF(strata::agx::verifier_indirect_active_agx(agx_));   // AGX-HOOK:indirect-ple-on
+            const bool ple_batch_kv = (ple_batch_env || ple_ind_on) && (dec_batch || ple_ind_on) && (n > 1 || ple_ind_on) &&
+                                      ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr &&
+                                      ple_native_bf16_enabled() && ple_native_postops_enabled();
             // S25 (STRATA_PLE_BATCH=1): the key and value projections depend only on each row's n-gram embedding, so
             // the group's rows run through the multi-row forms of the same kernels (the weights read once); every
             // row's arithmetic is the single-row call's. The history-dependent rest stays row by row.
             static const bool ple_batch = [] { const char* e = std::getenv("STRATA_PLE_BATCH"); return e && e[0] == '1'; }();
             PleWeights pw = ss.ple.w;
             const bool nkey = pw.key_native_data != nullptr && pw.key_bf16 == nullptr;
-            const bool ple_tree_proj = tree_rec_ && !ple_batch_kv && n > 1 &&
+            const bool ple_tree_proj = (tree_rec_ || ple_ind_on) && !ple_batch_kv && (n > 1 || ple_ind_on) &&
                                        (pw.key_bf16 != nullptr || nkey) && pw.value_bf16 != nullptr;
-            const bool batched = !ple_batch_kv && (ple_batch || ple_tree_proj) && n > 1 &&
+            const bool batched = !ple_batch_kv && (ple_batch || ple_tree_proj) && (n > 1 || ple_ind_on) &&
                                  (pw.key_bf16 != nullptr || nkey) && (ple_native_bf16_enabled() || ple_tree_proj);
             if (ple_batch_kv) {
                 try {
@@ -2862,8 +2873,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 : strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_DF_PLE", true);
 #endif  // STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
-                                  (ple_post_env || tree_rec_);
+            const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_ || ple_ind_on))) &&
+                                  (ple_post_env || tree_rec_ || ple_ind_on);
 #else
             const bool ple_r97 = (strata::core::r9700_q4_active() &&
                                   strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_PLE_POST", true)) ||
@@ -2878,6 +2889,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
             const bool multi_write = pending && !ple_post && dec_batch && !g_no_multi_gr && n > 1;
             if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
+            float* const ple_hsnap = STRATA_AGX_OR(strata::agx::verifier_dc_direct_hist_ptr_agx(agx_, agx_dc, ss.ple.ready() && ple_stage(), tree_rec_, HS, hist_snap_), hist_snap_);   // AGX-HOOK:dc-direct-ple
             if (ple_post) {
                 float* qn = parts_ + (size_t) tb * K * N;           // n x 10240 (K * N = 25600 per row)
                 float* gated = hit_out_ + (size_t) tb * K * N;      // n x 10240
@@ -2899,34 +2911,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                      hist_snap_ + (size_t) tb * HS, cs);
                     } else
 #endif
-#ifdef STRATA_AGX_EXT
-                    if (strata::agx::decode::verifier_batch_meta_collapsed_agx(this)) { // AGX-HOOK:collapse-ple
-                        const auto* agx_m = strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this);
-                        float* const* agx_ph = strata::agx::decode::verifier_collapse_ple_hist_agx(this);
-                        if (!strata::agx::decode::try_ple_postops_meta_batch(
-                                pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N,
-                                tb, n, agx_m, agx_ph, ss.ple.w,
-                                keep_rows ? nullptr : hist_snap_, HS, cs)) {
-                            for (int t = tb; t < te; ++t) {
-                                PleOut po;
-                                po.normalized = normalized;
-                                po.result = Rt(t);
-                                strata::kernels::ple_block_projected_meta(
-                                    pk_buf + (size_t) t * HC * N, pv_buf + (size_t) t * N, Rt(t),
-                                    t, agx_m, agx_ph, ss.ple.w, po, ss.ple.scratch, cs);
-                                strata::agx::decode::ple_history_advance_meta(t, agx_m, agx_ph, normalized, cs);
-                                if (!keep_rows) strata::agx::decode::ple_hist_snap_meta(t, agx_m, agx_ph, hist_snap_, HS, cs);
-                            }
-                        }
-                    } else
-#endif
                     if (batch_rec_) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (!STRATA_AGX_IF(strata::agx::verifier_try_indirect_ple_postops_agx(agx_, pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N, ss.ple.w.norm_key, ss.ple.w.norm_query, ss.ple.w.norm_conv, ss.ple.w.conv1d_f16, n, ple_hsnap, tb, keep_rows, tree_rec_, cs))) {   // AGX-HOOK:indirect-ple-postops
                         float* histories[kVerifyMaxT];
                         for (int t = tb; t < te; ++t) histories[t - tb] = slot_ss(t).ple_hist;
+                        if (!STRATA_AGX_IF(strata::agx::verifier_try_ple_postops_slot_batch_agx(agx_, pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N, histories, ss.ple.w.norm_key, ss.ple.w.norm_query, ss.ple.w.norm_conv, ss.ple.w.conv1d_f16, n, ple_hsnap, cs, tb, brow_ + tb, keep_rows, tree_rec_)))   // AGX-HOOK:ple-postops-24cta
                         native_ple_postops_slot_batch(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N,
                                                       histories, ss.ple.w, qn, gated, pgate, n,
-                                                      keep_rows ? nullptr : hist_snap_ + (size_t) tb * HS, cs);
+                                                      keep_rows ? nullptr : ple_hsnap + (size_t) tb * HS, cs);
+                        }
 #else
                         for (int t = tb; t < te;) {
                             const int first = t;
@@ -2934,10 +2928,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const int m = t - first;
                             native_ple_postops_batch_snap(pk_buf + (size_t) first * HC * N, Rt(first), pv_buf + (size_t) first * N,
                                                           slot_ss(first).ple_hist, ss.ple.w, qn, gated, pgate, m,
-                                                          hist_snap_ + (size_t) first * HS, cs);
+                                                          ple_hsnap + (size_t) first * HS, cs);
                         }
 #endif
                     } else {
+                        if (!STRATA_AGX_IF(strata::agx::verifier_try_ple_postops_solo_agx(agx_, pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N, ss.ple.hist, ss.ple.w.norm_key, ss.ple.w.norm_query, ss.ple.w.norm_conv, ss.ple.w.conv1d_f16, n, hist_snap_, cs, tb, tree_rec_)))   // AGX-HOOK:ple-postops-solo
                         native_ple_postops_batch_snap(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N, ss.ple.hist,
                                                       ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
                     }
@@ -2960,17 +2955,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else {
                         ple_block(ple_ + t * N, Rt(t), hist, pw, po, ss.ple.scratch, cs);
                     }
+                    STRATA_AGX_HOOK(strata::agx::verifier_ple_rewind_save_prev_row_agx(agx_, batch_rec_, tree_rec_, keep_rows, brow_, tb, t, hist, cs));   // AGX-HOOK:ple-rewind-prev
                     ple_history_advance(hist, normalized, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
                 }
-                if (!keep_rows) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
+                if (!keep_rows && !STRATA_AGX_IF(strata::agx::verifier_try_ple_rewind_save_row_agx(agx_, batch_rec_, tree_rec_, ple_hsnap, t, normalized, cs))) copy_from_mapped(ple_hsnap + (size_t) t * HS, hist, HS, cs);   // AGX-HOOK:ple-rewind-save
             }
             pending = false;
         }
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
+            if (STRATA_AGX_IF(strata::agx::verifier_try_fused_hc_read_agx(agx_, l, grp, half, apply, tb, n, N, HC, g.hc_lr, EPS, Rt(tb), bo_ + tb * N, inj_prev + tb * HC, (const float*) wn[half]->data, (const uint8_t*) wd[half]->hc_q8, (const uint8_t*) wu[half]->hc_q8, (const uint8_t*) wi[half]->hc_q8, (const uint16_t*) wi[half]->data, lo_ + tb * g.hc_lr, rs_ + tb * HC, xn_ + (size_t) tb * HC * N, inj_out + tb * HC, mixed_ + tb * N, (half == 0) ? xq_ : (strata::kernels::cpu::expert_layout().native ? (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr), cs))) return (half == 0) || strata::kernels::cpu::expert_layout().native;   // AGX-HOOK:dec-epilogue-gr
             FusedGrArgs fa[kFusedGrWideT];
             for (int t = tb; t < te; ++t) {
                 FusedGrArgs& a = fa[t - tb];
@@ -2998,7 +2995,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's completed output
         // in post() instead (df2_tap_gr); each style writes the layer's own tap slot only, so neither can overwrite the other.
 #if defined(STRATA_HAVE_DFLASH2)
+#ifdef STRATA_WITH_LOOP
+        if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+            loop_tap_pass(stp, loop_adapter(), bypass_loaded_)) {
+#else
         if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+#endif
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
@@ -3045,6 +3047,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         try {
             if (!is_qsa_layer(g, l)) {
                 // ======================= GDN =======================
+                STRATA_AGX_HOOK(strata::agx::verifier_kv_lookahead_on_layer_agx(agx_, g, ss, l, lb_, le_, cs));   // AGX-HOOK:kv-prefetch-gdn-trigger
                 const WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
                                 *wout = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
                                 *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
@@ -3061,18 +3064,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                float* qkv = qkv_L_ + (size_t) gi * MT * C;
-                float* hb = h_L_ + (size_t) gi * MT * C;
-                float* gate = gate_L_ + (size_t) gi * MT * HV;
-                float* beta = beta_L_ + (size_t) gi * MT * HV;
+                const int64_t gi_l = gi - STRATA_AGX_OR(agx_arena_.g0, int64_t(0));   // AGX-HOOK:verify-gdn-loc
+                float* qkv = qkv_L_ + (size_t) gi_l * MT * C;
+                float* hb = h_L_ + (size_t) gi_l * MT * C;
+                float* gate = gate_L_ + (size_t) gi_l * MT * HV;
+                float* beta = beta_L_ + (size_t) gi_l * MT * HV;
 #ifdef STRATA_WITH_LOOP
                 const bool has_gdn_l = loop_on && loop_adapter().has_gdn_lora(pass, l);
+                const bool agx_lora_d = STRATA_AGX_IF(strata::agx::LoraRuntime::instance().needs_runtime_delta());   // AGX-HOOK:verify-lora-mk
                 const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
-                const bool gdn_sidem = sidem && !has_gdn_l;
-                const bool gdn_side_proj = side_proj && !has_gdn_l;
-                const bool gdn_br = br && !has_gdn_l;
-                const bool use_mk = !has_gdn_l && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
+                const bool gdn_sidem = sidem && !has_gdn_l && !agx_lora_d;
+                const bool gdn_side_proj = side_proj && !has_gdn_l && !agx_lora_d;
+                const bool gdn_br = br && !has_gdn_l && !agx_lora_d;
+                const bool use_mk = !has_gdn_l && !agx_lora_d && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !gdn_br && !gdn_sidem && !gdn_side_proj && !batch_rec_ && !self_commit &&
 #else
                 const bool use_mk = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
@@ -3084,6 +3089,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     !strata::kernels::native_q8_0_is_inplace(wqkv->native_data) &&
                                     !strata::kernels::native_q8_0_is_inplace(wg->native_data) &&
                                     !strata::kernels::native_q8_0_is_inplace(wout->native_data);
+                STRATA_AGX_HOOK(strata::agx::verifier_dc_direct_gdn_ptrs_agx(agx_dc, gi, C, HV, qkv, hb, gate, beta));   // AGX-HOOK:dc-direct-gdn
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -3142,20 +3148,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
 #endif
                 const bool dense_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
-                const bool t8_batch_fuse = strata::agx::decode_env::dec_t8_batch_fuse();
-                static const int dense_fuse_min_t = [t8_batch_fuse] {
+                static const int dense_fuse_min_t = [] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-                    if (e != nullptr && e[0] != '\0') return std::max(1, std::atoi(e));
-                    return t8_batch_fuse ? 4 : 9;
+                    return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
                 }();
-                const bool gdn_batch_fuse_ok = !batch_rec_ || t8_batch_fuse;
 #ifdef STRATA_WITH_LOOP
-                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !has_gdn_l && gdn_batch_fuse_ok && !tree_rec_ &&
+                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !has_gdn_l && !batch_rec_ && !tree_rec_ &&
                                                n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                wqkv->native_type == 8 && wg->native_type == 8 &&
                                                dense_i8_tc_decode_enabled();
 #else
-                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && gdn_batch_fuse_ok && !tree_rec_ &&
+                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !batch_rec_ && !tree_rec_ &&
                                                n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                wqkv->native_type == 8 && wg->native_type == 8 &&
                                                dense_i8_tc_decode_enabled();
@@ -3223,9 +3226,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 #ifdef STRATA_WITH_LOOP
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !tree_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
+                [[maybe_unused]] const bool gdn_prep_can = !gdn_br && !tree_rec_ && !gdn_sidem && !has_ab_l && !agx_lora_d;   // AGX-HOOK:verify-gdn-prep-can
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) gdn_sidem, (long) gdn_side_proj, (long) gdn_br);
 #else
                 const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !tree_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
+                [[maybe_unused]] const bool gdn_prep_can = !br && !tree_rec_ && !sidem;   // AGX-HOOK:verify-gdn-prep-can
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
@@ -3244,6 +3249,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
                 }
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+                STRATA_AGX_HOOK(strata::agx::verifier_lora_delta_agx(device_, xm, qkv + (size_t) tb * C, l, LoopTarget::kGdnQkv, n, cs));   // AGX-HOOK:verify-lora-qkv
 #else
                 if (!side_proj && !gdn_qkvz_fused) {   // with side_proj: above, first
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -3289,18 +3295,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
 #endif
                 if (!gdn_coop_done) {
-#ifdef STRATA_AGX_EXT
-                if (strata::agx::decode::verifier_batch_meta_collapsed_agx(this)) { // AGX-HOOK:collapse-gdn-conv
-                    const int64_t lgi = gi - strata::agx::decode::verifier_collapse_gdn0_agx(this);
-                    const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-                    const int cap_runs = std::min<int>(n, strata::kernels::kBatchMaxRuns);
-                    strata::agx::decode::gdn_conv_l2_meta_agx(
-                        strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
-                        strata::agx::decode::verifier_collapse_gdn_table_agx(this) + (size_t) lgi * ns_t,
-                        qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows,
-                        n, cap_runs, cs, strata::agx::decode::verifier_gdn_pingpong_mode_agx(this));
-                } else
-#endif
+                bool gdn_conv_ind_done = false;
+                bool gdn_prep_fused = STRATA_AGX_OR(batch_rec_ && gdn_prep_can && strata::agx::verifier_try_indirect_gdn_prep_agx(agx_, (int) gi_l, gdn_floats, (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv, (const float*) wc->data, hb, (int) C, (int) HK, (int) HV, (int) N, EPS, tb, te, keep_rows, true, xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, cs), false);   // AGX-HOOK:indirect-gdn-prep
+                if (!gdn_prep_fused && batch_rec_ && STRATA_AGX_IF(strata::agx::verifier_indirect_active_agx(agx_)))
+                    gdn_conv_ind_done = STRATA_AGX_OR(strata::agx::verifier_try_indirect_gdn_prep_agx(agx_, (int) gi_l, gdn_floats, (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv, (const float*) wc->data, hb, (int) C, (int) HK, (int) HV, (int) N, EPS, tb, te, keep_rows, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, cs), false);   // AGX-HOOK:indirect-gdn-conv
+                if (!gdn_prep_fused && !gdn_conv_ind_done)
+                    gdn_prep_fused = STRATA_AGX_OR(gdn_prep_can && strata::agx::verifier_try_gdn_decode_prep_fused_agx(batch_rec_, slots_, brow_, conv, gi, gdn_floats, (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv, (const float*) wc->data, hb, (int) C, (int) HK, (int) HV, (int) N, EPS, tb, te, self_commit, keep_rows, xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, cs), false);   // AGX-HOOK:verify-gdn-prep
+                if (!gdn_prep_fused && !gdn_conv_ind_done) {   // AGX-HOOK:verify-gdn-prep-if
 #if !defined(STRATA_GPU_METAL)
                 if (batch_rec_ && g_batch_gdn_groups &&
 #if defined(STRATA_USE_HIP)
@@ -3352,6 +3353,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                   self_commit);
+                }   // AGX-HOOK:verify-gdn-prep-end
                 stamp(l, 3, grp);
 #ifdef STRATA_WITH_LOOP
                 if (gdn_br) {   // gate, beta and z, before the recurrence reads them
@@ -3362,17 +3364,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!gdn_qkvz_fused) join(1);
                 } else {
 #ifdef STRATA_WITH_LOOP
-                if (has_ab_l) {
+                if (has_ab_l || agx_lora_d) {   // AGX-HOOK:verify-lora-ab
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, ab_alpha_ + (size_t) tb * HV, HV, N, HV, n, cs);
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV, HV, N, HV, n, cs);
-                    loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs);
-                    loop_lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnB, n, cs);
+                    if (has_ab_l) { loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs); loop_lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnB, n, cs); }
+                    STRATA_AGX_HOOK(strata::agx::verifier_lora_delta_agx(device_, xm, ab_alpha_ + (size_t) tb * HV, l, LoopTarget::kGdnA, n, cs); strata::agx::verifier_lora_delta_agx(device_, xm, ab_beta_ + (size_t) tb * HV, l, LoopTarget::kGdnB, n, cs));
                     loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
                                          (const float*) wdt->data, (const float*) wsa->data,
                                          gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, n, cs);
-                } else if (!fuse_ab && !gdn_sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
+                } else if (!fuse_ab && !gdn_sidem && !gdn_prep_fused)   // AGX-HOOK:verify-gdn-prep-ab
 #else
-                if (!fuse_ab && !sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
+                if (!fuse_ab && !sidem && !gdn_prep_fused)   // AGX-HOOK:verify-gdn-prep-ab
 #endif
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
@@ -3381,6 +3383,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
                 if (!gdn_side_proj && !gdn_qkvz_fused && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                STRATA_AGX_HOOK(strata::agx::verifier_lora_delta_agx(device_, xm, z_ + (size_t) tb * ZV, l, LoopTarget::kGdnZ, n, cs));   // AGX-HOOK:verify-lora-z
 #else
                 if (!side_proj && !gdn_qkvz_fused && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
@@ -3403,6 +3406,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 // the recurrence from the untouched state over tokens [0, te); parallel across up to kVerifyMaxT slot runs!
+                STRATA_AGX_FIELD(strata::agx::ScopedL2TemporalPrefetch agx_l2_gdn(agx_l2_pf, l + 1, false, 1, cs, side2_, pfork_, pjoin_, sh_cs_, ev_fork_, ev_join_);)   // AGX-HOOK:l2-tpf-gdn
                 int n_gdn_grp = 0;
                 if (batch_rec_ && g_batch_gdn_groups) {
                     for (int t = tb; t < te;) {
@@ -3411,22 +3415,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ++n_gdn_grp;
                     }
                 }
-#ifdef STRATA_AGX_EXT
-                if (strata::agx::decode::verifier_batch_meta_collapsed_agx(this)) { // AGX-HOOK:collapse-gdn-step
-                    const int64_t lgi = gi - strata::agx::decode::verifier_collapse_gdn0_agx(this);
-                    const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-                    const int cap_runs = std::min<int>(n, strata::kernels::kBatchMaxRuns);
-                    const bool agx_gdn_qfuse = g_qfuse();
-                    strata::agx::decode::gdn_step_norm_meta_agx(
-                        strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
-                        strata::agx::decode::verifier_collapse_gdn_table_agx(this) + (size_t) lgi * ns_t,
-                        hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
-                        (int) HK, (int) HV, keep_rows ? one_ : nullptr, cap_runs, cs,
-                        agx_gdn_qfuse ? (void*) xq_ : nullptr, tb,
-                        strata::agx::decode::verifier_gdn_inline_commit_agx(this));
-                    if (agx_gdn_qfuse) gdn_q_done = true;
+                bool gdn_rec_ind_done = false;
+                if (batch_rec_ && STRATA_AGX_IF(strata::agx::verifier_indirect_active_agx(agx_))) {   // AGX-HOOK:indirect-gdn-rec
+                    void* gdn_ind_xq = (g_qfuse() && !keep_rows && tb == 0) ? (void*) xq_ : nullptr;
+                    gdn_rec_ind_done = STRATA_AGX_IF(strata::agx::verifier_try_indirect_gdn_recurrence_agx(agx_, (int) gi_l, gdn_floats, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, n, keep_rows, one_, gdn_ind_xq, cs));
+                    if (gdn_rec_ind_done && gdn_ind_xq != nullptr) gdn_q_done = true;
+                }
+                if (gdn_rec_ind_done) {
+                    // Handled by indirect GDN recurrence (DeltaLog Split-4 or w64 fallback).
                 } else
-#endif
                 if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
                     (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kGdnGroupsMax : te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
                     strata::kernels::GdnGroups gg;
@@ -3466,15 +3463,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::kernels::gdn_step_norm_groups_deferred(dg, hb, (int) C, gate, beta, z_,
                             (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs);
 #endif
+                    } else if (STRATA_AGX_OR(!batch_gdn_deferred_on() && strata::agx::verifier_try_gdn_replay_ssm_verify_groups_agx(gg, gi, gdn_floats, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, keep_rows, tb, (g_qfuse() && !keep_rows && tb == 0) ? (void*) xq_ : nullptr, device_, cs, [&]{ for (int t = tb; t < te; ++t) if (slot_ss(t).gdn_defer != nullptr) return true; return false; }()), false)) {   // AGX-HOOK:verify-gdn-rssm-grp
+                        if (g_qfuse() && !keep_rows && tb == 0) gdn_q_done = true;
                     } else {
                         for (int t = tb; t < te;) {
                             const int first = t;
                             while (t < te && brow_[t] == brow_[first]) ++t;
                             slot_ss(first).flush_gdn_deferred_layer(gi, cs);
                         }
-                        if (g_qfuse() && (!keep_rows || strata::agx::decode_env::gdn_groups_qfuse_commit()) && tb == 0) {
+#ifdef STRATA_AGX_EXT
+                        if (g_qfuse() && !keep_rows && tb > 0 && strata::agx::verifier_try_gdn_step_norm_groups_q8_agx(gg, tb, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, (void*) xq_, cs)) gdn_q_done = true;
+                        else
+#endif
+                        if (g_qfuse() && !keep_rows && tb == 0) {
                             strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                                     y_, (int) HK, (int) HV, keep_rows, cs, false, (void*) xq_);
+                                                                     y_, (int) HK, (int) HV, false, cs, false, (void*) xq_);
                             gdn_q_done = true;
                         } else
                             strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
@@ -3516,9 +3519,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else
 #endif
                 {
+                    if (!STRATA_AGX_OR(strata::agx::gdn_solo_sidecar_allowed_agx(always_publish_, (int) max_t_, !split_ && G == 1 && tb == 0 && !tree_rec_) && strata::agx::verifier_try_gdn_replay_ssm_verify_single_agx(ss, gi, gdn_floats, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, te, self_commit, tb, gdn_qfuse ? (void*) xq_ : nullptr, device_, cs, !STRATA_AGX_LOOP_ACTIVE(loop_on), (int) max_t_), false)) {   // AGX-HOOK:verify-gdn-rssm
                     ss.flush_gdn_deferred_layer(gi, cs);
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, gdn_qfuse ? (void*) xq_ : nullptr);
+                    }
                 }
                 } // !gdn_coop_done
                 stamp(l, 6, grp);
@@ -3529,6 +3534,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+                STRATA_AGX_HOOK(strata::agx::verifier_lora_delta_agx(device_, y_ + (size_t) tb * ZV, bo_ + (size_t) tb * N, l, LoopTarget::kGdnOut, n, cs));   // AGX-HOOK:verify-lora-gdnout
 #endif
                 }
             } else {
@@ -3582,7 +3588,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     norm_rope_on(data, norm, rows, cols, pos, cs);
                 };
-                float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
+                const int64_t qi_l = qi - STRATA_AGX_OR(agx_arena_.q0, int64_t(0));   // AGX-HOOK:verify-qsa-loc
+                float* idx_raw = idx_raw_L_ + (size_t) qi_l * MT * ID;
+                STRATA_AGX_HOOK(strata::agx::verifier_dc_direct_qsa_ptr_agx(agx_dc, qi, ID, idx_raw));   // AGX-HOOK:dc-direct-qsa
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (STRATA_DEC_BATCH=0: token by token)
                 // STRATA_DF_QB_Q4 (default on since 0.1.45; STRATA_DF_QB_Q4=0 gives the old token-by-token path): a Q4_0 KV cache
@@ -3644,14 +3652,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     try_fuse_qsa_qkv();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                     const bool qsa_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
-                    const bool qsa_t8_batch_fuse = strata::agx::decode_env::dec_t8_batch_fuse();
-                    static const int qsa_fuse_min_t = [qsa_t8_batch_fuse] {
+                    static const int qsa_fuse_min_t = [] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-                        if (e != nullptr && e[0] != '\0') return std::max(1, std::atoi(e));
-                        return qsa_t8_batch_fuse ? 4 : 9;
+                        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
                     }();
-                    const bool qsa_batch_fuse_ok = !batch_rec_ || qsa_t8_batch_fuse;
-                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && qsa_batch_fuse_ok && !tree_rec_ && !side_proj &&
+                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && !batch_rec_ && !tree_rec_ && !side_proj &&
                                                   n >= qsa_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                   wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
                                                   dense_i8_tc_decode_enabled();
@@ -3729,41 +3734,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 auto idx_snap = [&](cudaStream_t ns) {
 #ifdef STRATA_AGX_EXT
-                    if (strata::agx::decode::verifier_batch_meta_collapsed_agx(this)) { // AGX-HOOK:collapse-idx-snap
-                        if (!keep_rows) {
-                            const int64_t lqi = qi - strata::agx::decode::verifier_collapse_qsa0_agx(this);
-                            const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-                            strata::agx::decode::copy_tail_snaps_meta_agx(
-                                strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
-                                strata::agx::decode::verifier_collapse_qsa_table_agx(this) + (size_t) lqi * ns_t,
-                                tail_snap_b_, nQall, qi, TS, n, ns);
-                        }
-                        return;
-                    }
+                    if (batch_rec_ && !keep_rows && strata::agx::verifier_try_indirect_qsa_idx_snap_agx(agx_, (int) qi_l, nQall, TS, tail_snap_b_, ns)) return;   // AGX-HOOK:indirect-qsa-idx-snap
+                    if (batch_rec_ && !keep_rows && strata::agx::verifier_try_qsa_idx_snap_multi_agx(slots_, brow_, tb, te, nQall, qi, TS, tail_snap_b_, ns, qi_l)) return;   // AGX-HOOK:qsa-idx-snap-multi
 #endif
                     if (batch_rec_) {   // snapshot each slot's indexer tail before its first proposed row
                         for (int t = tb; t < te && !keep_rows; ++t)
                             if (t == tb || brow_[t] != brow_[t - 1])
-                                copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
+                                copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi_l) * TS,
                                                  slot_ss(t).qsa_states[qi].idx_tail, TS, ns);
                     } else
-                    if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
+                    if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi_l * TS, st.idx_tail, TS, ns);
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (tree_rec_) return;
 #ifdef STRATA_AGX_EXT
-                    if (strata::agx::decode::verifier_batch_meta_collapsed_agx(this)) { // AGX-HOOK:collapse-idx-append
-                        const int64_t lqi = qi - strata::agx::decode::verifier_collapse_qsa0_agx(this);
-                        const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-                        const int cap_runs = std::min<int>(n, strata::kernels::kBatchMaxRuns);
-                        strata::agx::decode::native_qsa_indexer_append_meta(
-                            strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
-                            strata::agx::decode::verifier_collapse_qsa_table_agx(this) + (size_t) lqi * ns_t,
-                            idx_raw + tb * ID, step_ + tb * kStepCount, kStepCount,
-                            (const float*) wikn->data, EPS, s, st.idx_pooled_f16, st.max_cells,
-                            rope_scaling(), cap_runs, ns, st.idx_pooled_fp8, st.idx_pooled_fp8 && !keep_rows);
-                        return;
-                    }
+                    if (batch_rec_ && !g_no_batch_kv && strata::agx::verifier_try_indirect_qsa_idx_append_agx(agx_, (int) qi_l, idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount, (const float*) wikn->data, EPS, s, rope_scaling(), ns)) return;   // AGX-HOOK:indirect-qsa-idx-append
 #endif
                     auto make_idx_bufs = [](const QsaState& sx) -> QsaIndexerBuffers {
                         const int32_t* pt = sx.idx_pooled_shared ? sx.page_table : nullptr;
@@ -3868,9 +3853,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return e != nullptr && e[0] == '0' && e[1] == '\0';
                 }();
                 bool stream_opt_ok = batch_rec_ && te > tb &&
-#ifdef STRATA_AGX_EXT
-                    !strata::agx::decode::verifier_batch_meta_collapsed_agx(this) &&
-#endif
                     (strata::program::batch_window_planner::qsa_stream_opt_wanted(
                         batch_qsa_stream_opt_on(), te - tb, strata::kernels::kAttnRowsMax,
                         strata::program::batch_window_planner::planner_enabled()) ||
@@ -3939,37 +3921,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 static const bool split_attn_env = [] { const char* ev = std::getenv("STRATA_QSA_SPLIT_ATTN"); return ev != nullptr && std::atoi(ev) != 0; }();
                 const bool prefer_slot_split = batch_rec_ && slot_runs && split_attn_env && !stream_opt_ok;
                 bool rows_ok = batch_rec_ && !stream_opt_ok && !prefer_slot_split && g_batch_attn_rows &&
-                               te - tb <= (nv8211_batch_wide() ? (strata::core::kqp_parallel_or_amd_batch() ? strata::kernels::kVerifyMaxT : strata::kernels::kAttnRowsMax)   // the full window is the KQP switches'; off: 16 rows as in 0.2.33
+                               te - tb <= (nv8211_batch_wide() ? (strata::core::kqp_parallel_or_amd_batch() ? strata::kernels::kVerifyMaxT : STRATA_AGX_OR(strata::agx::verifier_wide_attn_rows_limit_agx(strata::kernels::kAttnRowsMax, strata::kernels::kVerifyMaxT), strata::kernels::kAttnRowsMax))   // AGX-HOOK:wt32-attn-rows
                                                          : std::min(8, strata::kernels::kAttnRowsMax));
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 auto idx_select = [&](cudaStream_t ns) {
-#ifdef STRATA_AGX_EXT
-                    if (strata::agx::decode::verifier_batch_meta_collapsed_agx(this)) { // AGX-HOOK:collapse-idx-select
-                        const auto* agx_m = strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this);
-                        const int64_t lqi = qi - strata::agx::decode::verifier_collapse_qsa0_agx(this);
-                        const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-                        const auto* agx_qsa = strata::agx::decode::verifier_collapse_qsa_table_agx(this) + (size_t) lqi * ns_t;
-                        const int n_rows = te - tb;
-                        const int cap_runs = std::min<int>(n_rows, strata::kernels::kBatchMaxRuns);
-                        const bool defer_uncomm = st.idx_pooled_fp8 && !keep_rows;
-                        qsa_block_scores_meta(agx_m, agx_qsa, qidx_ + tb * IQ * ID,
-                                              step_ + tb * kStepCount, n_rows, cap_runs, max_blocks_, s,
-                                              scores_ + (size_t) tb * max_blocks_, ns, st.idx_pooled_f16,
-                                              st.idx_pooled_shared, st.idx_pooled_fp8, defer_uncomm, false);
-                        if (sel_long_ && qsa_select_long_meta_on())
-                            qsa_block_topk_long_meta(agx_m, scores_ + (size_t) tb * max_blocks_,
-                                                     step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
-                                                     sel_ + (size_t) tb * cap_, ns, topk_scratch_);
-                        else
-                            qsa_block_topk_meta(agx_m, scores_ + (size_t) tb * max_blocks_,
-                                                step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
-                                                sel_ + (size_t) tb * cap_, ns);
-                        return;
-                    }
-#endif
                     if (batch_rec_) {
                         const int n_rows = te - tb;
+#ifdef STRATA_AGX_EXT
+                        if (strata::agx::verifier_indirect_active_agx(agx_)) {   // AGX-HOOK:indirect-qsa-idx-select
+                            bool ind_need_topk = false;
+                            if (strata::agx::verifier_try_indirect_qsa_idx_select_agx(agx_, (int) qi_l, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s, scores_ + (size_t) tb * max_blocks_, sel_ + (size_t) tb * cap_, ind_need_topk, ns)) {
+                                if (ind_need_topk)
+                                    qsa_block_topk(selector_op_, scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
+                                                   max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
+                                return;
+                            }
+                        }
+#endif
                         if (stream_opt_ok) {
+                            STRATA_AGX_TRY_RETURN(!sg_any_paged && strata::agx::verifier_try_qsa_indexer_tc_select_groups_agx(sg, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns));   // AGX-HOOK:qsa-idx-tc-grp
                             const bool ok_sg = sg_any_paged
                                 ? strata::kernels::qsa_block_scores_slot_groups_paged(selector_op_,
                                       sg, spt, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, max_blocks_, s,
@@ -3998,6 +3968,46 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             bool rows_paged = false;
                             for (int t = tb; t < te && !rows_paged; ++t)
                                 rows_paged = slot_ss(t).qsa_states[qi].idx_pooled_shared;
+                            // Rank 5A: Pack contiguous same-slot runs into QsaScoreGroups (TileB R>=2 key reuse, 0-ULP, 2x BW cut).
+                            strata::kernels::QsaScoreGroups sg_r{};
+                            strata::kernels::QsaScorePageTables spt_r{};
+                            bool sg_r_ok = true;
+                            bool sg_r_has_multi = false;
+                            for (int t = tb; t < te && sg_r_ok;) {
+                                const int first = t;
+                                while (t < te && brow_[t] == brow_[first]) ++t;
+                                const int ntok = t - first;
+                                const QsaState& sx = slot_ss(first).qsa_states[qi];
+                                if (sg_r.ng >= strata::kernels::kScoreMaxGroups || ntok > 8 || !sx.idx_pooled || !sx.idx_dead) {
+                                    sg_r_ok = false; break;
+                                }
+                                if (ntok >= 2) sg_r_has_multi = true;
+                                sg_r.pooled[sg_r.ng] = sx.idx_pooled;
+                                sg_r.dead[sg_r.ng] = sx.idx_dead;
+                                sg_r.first[sg_r.ng] = first - tb;
+                                sg_r.ntok[sg_r.ng] = ntok;
+                                spt_r.pt[sg_r.ng] = sx.idx_pooled_shared ? sx.page_table : nullptr;
+                                ++sg_r.ng;
+                            }
+                            if (STRATA_AGX_IF(!rows_paged && (strata::agx::env().qsa_indexer_tc != 0 || strata::agx::env().qsa_indexer_tc_zeroshadow != 0 || (strata::agx::env().vulcan_qsa_coarse_s4 != 0 && strata::agx::env().qsa_indexer_tc_zeroshadow == 0)))) {   // AGX-HOOK:qsa-idx-tc-rows
+                                if (sg_r_ok && sg_r.ng > 0) {
+                                    STRATA_AGX_TRY_RETURN(strata::agx::verifier_try_qsa_indexer_tc_select_groups_agx(sg_r, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns));
+                                }
+                                const float* p_r[kVerifyMaxT]; const float* d_r[kVerifyMaxT];
+                                for (int t = 0; t < n_rows; ++t) { const QsaState& sx = slot_ss(tb + t).qsa_states[qi]; p_r[t] = sx.idx_pooled; d_r[t] = sx.idx_dead; }
+                                STRATA_AGX_TRY_RETURN(strata::agx::verifier_try_qsa_indexer_tc_select_slots_agx(p_r, d_r, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns));
+                            }
+                            bool sg_r_done = false;
+                            if (sg_r_ok && sg_r_has_multi && sg_r.ng > 0) {
+                                sg_r_done = rows_paged
+                                    ? strata::kernels::qsa_block_scores_slot_groups_paged(selector_op_,
+                                          sg_r, spt_r, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, max_blocks_, s,
+                                          scores_ + (size_t) tb * max_blocks_, ns)
+                                    : strata::kernels::qsa_block_scores_slot_groups(selector_op_,
+                                          sg_r, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, max_blocks_, s,
+                                          scores_ + (size_t) tb * max_blocks_, ns);
+                            }
+                            if (!sg_r_done) {
                             if (rows_paged) {
                                 strata::kernels::qsa_block_scores_window_paged(tb, te, [&](int t) {
                                     const QsaState& sx = slot_ss(t).qsa_states[qi];
@@ -4009,6 +4019,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     const QsaState& sx = slot_ss(t).qsa_states[qi];
                                     return strata::kernels::QsaScoreKeys{sx.idx_pooled, sx.idx_dead};
                                 }, qidx_, step_, max_blocks_, s, scores_, ns);
+                            }
                             }
                             qsa_block_topk(selector_op_, scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
                                            max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
@@ -4029,6 +4040,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     pts[i] = sx.idx_pooled_shared ? sx.page_table : nullptr;
                                     if (sx.idx_pooled_shared) any_paged = true;
                                 }
+                                if (STRATA_AGX_IF(!any_paged && !strata::core::kqp_parallel_active() && strata::agx::verifier_try_qsa_indexer_tc_select_slots_agx(pooled, dead, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, cap_, s, sel_ + (size_t) t0 * cap_, ns))) continue;   // AGX-HOOK:qsa-idx-tc-slots
                                 const bool ok_slots = any_paged
                                     ? qsa_block_scores_slots_paged(pooled, dead, pts, qidx_ + t0 * IQ * ID,
                                                                    step_ + t0 * kStepCount, m, max_blocks_, s,
@@ -4075,9 +4087,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
 #if !defined(STRATA_GPU_METAL)
 #ifdef STRATA_RTX30_CUDA
-                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact())) {
+                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact() || strata::core::kqp_draft_exact() || STRATA_AGX_IF(strata::agx::token_tree_enabled_agx()))) {
 #else  // not STRATA_RTX30_CUDA: the base text
-                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::kqp_draft_exact())) {
+                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::kqp_draft_exact() || STRATA_AGX_IF(strata::agx::token_tree_enabled_agx()))) {
 #endif  // STRATA_RTX30_CUDA
                         // Exact per-node intra-window QSA block scoring & remapping along each node's ancestor path:
                         // fixes pos0 > 2048 divergence where newly completed 4-token blocks inside the tree window
@@ -4107,6 +4119,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
 #endif
+                    STRATA_AGX_TRY_RETURN(!tree_rec_ && !st.idx_pooled_shared && strata::agx::verifier_try_qsa_indexer_tc_select_single_agx(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns));   // AGX-HOOK:qsa-idx-tc-single
                     if (sel_long_ && !split_topk_at_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         if (st.idx_pooled_shared)
                             qsa_block_scores_paged(selector_op_, st.idx_pooled, st.idx_dead, st.page_table, qidx_ + tb * IQ * ID,
@@ -4166,7 +4179,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
                                       LoopTarget::kQsaQ, n, ns);
 #endif
+                    STRATA_AGX_HOOK(strata::agx::verifier_lora_delta_agx(device_, xm, qfull_ + (size_t) tb * NH * 2 * HD, l, LoopTarget::kQsaQ, n, ns));   // AGX-HOOK:verify-lora-qsaq
                     if (qb) {
+                        if (!(fuse_nr && STRATA_AGX_IF(strata::agx::verifier_try_qsa_fused_q_norm_rope_fwht_agx(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data, qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos_ + tb * NH, st.kv_rot, ns)))) {   // AGX-HOOK:qsa-fuse-q-post
                         if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                             native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
                                                      qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS,
@@ -4176,6 +4191,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             norm_rope_s(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, ns);
                         }
                         if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, ns);   // <Hq, Hk> = <q, k>
+                        }
                     } else {
                         for (int t = tb; t < te; ++t) {
                             float* qc = qcur_ + t * NH * HD;
@@ -4253,7 +4269,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
                                   LoopTarget::kQsaV, n, cs);
                 }
+                STRATA_AGX_HOOK(strata::agx::verifier_lora_delta_agx(device_, xm, kcur_ + (size_t) tb * NKV * HD, l, LoopTarget::kQsaK, n, cs); strata::agx::verifier_lora_delta_agx(device_, xm, vcur_ + (size_t) tb * NKV * HD, l, LoopTarget::kQsaV, n, cs));   // AGX-HOOK:verify-lora-qsakv
 #endif
+                if (!(qb && STRATA_AGX_IF(strata::agx::verifier_try_qsa_fused_kv_norm_rope_fwht_agx(kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (const float*) wkn->data, (int) (n * NKV), (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos_k + tb * NKV, st.kv_rot, st.kv_hybrid, cs)))) {   // AGX-HOOK:qsa-fuse-kv-post
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -4262,15 +4280,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else if (st.kv_hybrid) {   // K8V4: only V is rotated
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
+                }
                 stamp(l, 8, grp);
                 if (!sidem) idx_snap(cs);
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
 #if !defined(STRATA_GPU_METAL)
                 if (batch_rec_ && !g_no_batch_kv
-#ifdef STRATA_AGX_EXT
-                    && !strata::agx::decode::verifier_batch_meta_collapsed_agx(this)
-#endif
 #if defined(STRATA_USE_HIP)
                     && (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch())
 #endif
@@ -4324,26 +4340,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
 #endif
+#ifdef STRATA_AGX_EXT
+                if (!appended_q8_groups && batch_rec_ && !g_no_batch_kv && strata::agx::verifier_indirect_active_agx(agx_))
+                    appended_q8_groups = strata::agx::verifier_try_indirect_kv_append_q4_agx(agx_, (int) qi_l, n, step_ + tb * kStepCount, kStepCount, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (int) (NKV * HD), s, cs);   // AGX-HOOK:indirect-kv-append-q4
+                if (!appended_q8_groups && batch_rec_ && !g_no_batch_kv && strata::agx::env().dec_qsa_batch_append)
+                    appended_q8_groups = strata::agx::verifier_try_kv_append_q4_batch_agx(slots_, brow_, tb, te, qi, step_, kStepCount, kcur_, vcur_, (int) (NKV * HD), s, cs);   // AGX-HOOK:qsa-kv-q4-batch
+#endif
                 if (appended_q8_groups) {
                     // Already appended all slot runs in one launch.
-#ifdef STRATA_AGX_EXT
-                } else if (strata::agx::decode::verifier_batch_meta_collapsed_agx(this)) { // AGX-HOOK:collapse-kv-append
-                    const auto* agx_m = strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this);
-                    const int64_t lqi = qi - strata::agx::decode::verifier_collapse_qsa0_agx(this);
-                    const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-                    const auto* agx_qsa = strata::agx::decode::verifier_collapse_qsa_table_agx(this) + (size_t) lqi * ns_t;
-                    const int32_t* step_b = step_ + tb * kStepCount;
-                    const float* kc_b = kcur_ + tb * NKV * HD;
-                    const float* vc_b = vcur_ + tb * NKV * HD;
-                    if (st.kv_hybrid) {
-                        strata::agx::decode::kv_append_q8_meta(agx_m, agx_qsa, step_b, kStepCount, kc_b, kc_b, (int) (NKV * HD), n, true, s, cs);
-                        strata::agx::decode::kv_append_q4_meta(agx_m, agx_qsa, step_b, kStepCount, n, true, vc_b, vc_b, s, cs);
-                    } else if (st.kv_q4) {
-                        strata::agx::decode::kv_append_q4_meta(agx_m, agx_qsa, step_b, kStepCount, n, false, kc_b, vc_b, s, cs);
-                    } else if (st.kv_int8) {
-                        strata::agx::decode::kv_append_q8_meta(agx_m, agx_qsa, step_b, kStepCount, kc_b, vc_b, (int) (NKV * HD), n, false, s, cs);
-                    }
-#endif
                 } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
@@ -4438,40 +4442,35 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 stamp(l, 10, grp);
+                STRATA_AGX_FIELD(strata::agx::ScopedL2TemporalPrefetch agx_l2_qsa(agx_l2_pf, l + 1, false, 1, cs, (!side_proj && !qbr) ? side2_ : nullptr, pfork_, pjoin_, sh_cs_, ev_fork_, ev_join_);)   // AGX-HOOK:l2-tpf-qsa
                 bool qsa_gated_q8_done = false;
                 bool qsa_fused_gq = false;
 #ifdef STRATA_AGX_EXT
-                if (strata::agx::decode::verifier_batch_meta_collapsed_agx(this)) { // AGX-HOOK:collapse-qsa-attn
-                    const auto* agx_m = strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this);
-                    const int64_t lqi = qi - strata::agx::decode::verifier_collapse_qsa0_agx(this);
-                    const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-                    const auto* agx_qsa = strata::agx::decode::verifier_collapse_qsa_table_agx(this) + (size_t) lqi * ns_t;
-                    const int n_rows = te - tb;
-                    const int cap_runs = std::min<int>(n_rows, strata::kernels::kBatchMaxRuns);
-                    const int kv_fmt = st.kv_q4 ? 2 : (st.kv_hybrid ? 3 : (st.kv_int8 ? 1 : 0));
+                strata::agx::VerifierQsaGateEpilogueScope qsa_gate_ep(native_qsa_enabled(), STRATA_AGX_QSA_HAS_LORA(has_qsa_l), attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, xq_, n, (int) NH, (int) HD, st.kv_rot || st.kv_hybrid, cs);   // AGX-HOOK:qsa-gate-ep-begin
+#endif
+                if (batch_rec_ && STRATA_AGX_IF(strata::agx::verifier_indirect_active_agx(agx_))) {   // AGX-HOOK:indirect-qsa-attn
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                         err = "verify: the indexer's branch could not join";
                         return false;
                     }
+                    stamp(l, 11, grp);
+                    stamp(l, 12, grp);
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
-                    stamp(l, 11, grp);
-                    if (st.kv_mode == 1)
-                        strata::agx::decode::kv_stream_resolve_meta(
-                            agx_m, agx_qsa, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
-                            cap_runs, kv_fmt, cap_, s, cs);
-                    stamp(l, 12, grp);
-                    if (qbr) join(0);
-                    qsa_decode_attn_batch_meta(qcur_ + tb * NH * HD, agx_m, agx_qsa,
-                                               sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
-                                               cap_, kv_fmt, s,
-                                               attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                               attn_ + tb * NH * HD, n_rows, cs);
+                    const QsaAttnPools* ind_pools = STRATA_AGX_OR(strata::agx::verifier_indirect_row_pools_agx(agx_, (int) qi_l), nullptr);
+                    const int ind_kv_mode = STRATA_AGX_OR(strata::agx::verifier_indirect_qsa_kv_mode_agx(agx_), 2);
+                    if (ind_pools == nullptr ||
+                        !qsa_decode_attn_slots_indirect(qcur_ + tb * NH * HD, ind_pools, ind_kv_mode, false,
+                                                        sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_, s,
+                                                        attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                        attn_ + tb * NH * HD, n, cs)) {
+                        err = "verify: indirect QSA decode attention failed";
+                        return false;
+                    }
                 } else
-#endif
                 if (stream_opt_ok) {
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
@@ -4514,7 +4513,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
-                    for (int t0 = tb; t0 < te; t0 += strata::kernels::kAttnRowsMax) {
+                    for (int t0 = STRATA_AGX_IF((strata::agx::verifier_try_qsa_worksteal_rows_agx<QsaAttnSlotPools>([&](int t) { return qsa_attn_pools(slot_ss(t).qsa_states[qi]); }, qcur_, sel_, step_, cap_, s, attn_scratch_, attn_scratch_floats_, attn_, tb, te, cs))) ? te : tb; t0 < te; t0 += strata::kernels::kAttnRowsMax) {   // AGX-HOOK:qsa-worksteal-ver
                         const int n_rows = std::min(te - t0, strata::kernels::kAttnRowsMax);
                         strata::kernels::QsaAttnPoolsRows pr;
                         pr.n = n_rows;
@@ -4717,6 +4716,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
+#ifdef STRATA_AGX_EXT
+                if (qsa_gate_ep.finish()) { qsa_gated_q8_done = true; il_ready = false; }   // AGX-HOOK:qsa-gate-ep-end
+#endif
                 bool gate_quantized = false;
                 if (!qsa_gated_q8_done && !qsa_fused_gq) {
                     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
@@ -4751,6 +4753,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (has_qsa_l)
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
+                STRATA_AGX_HOOK(strata::agx::verifier_lora_delta_agx(device_, attn32_ + (size_t) tb * NH * HD, bo_ + (size_t) tb * N, l, LoopTarget::kQsaO, n, cs));   // AGX-HOOK:verify-lora-qsao
 #endif
             }
         } catch (const std::exception& e) {
@@ -4765,6 +4768,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 16, grp);
         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
+        STRATA_AGX_HOOK(if (l + 1 == le_ && le_ < g.n_layers && !STRATA_AGX_CYC_FLAG) strata::agx::verifier_try_dec_p2p_push_r_inj_agx(agx_, hand_out_ ? (hand_out_ + (size_t) hrow0 * HB) : nullptr, T, tb, n, N, HC, grp, dev_pcie_loop_block, tap_on_, remote_opt_ != nullptr, cvec().covers(l), Rt(tb), inj2_ + tb * HC, cs));   // AGX-HOOK:dec-p2p-push-r
         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
         // competes with it for the GPU's first microseconds); STRATA_SH_FORK_LATE=0 forks at the top as before
         static const bool sh_fork_late_env = [] {
@@ -4775,14 +4779,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sh9_want = false;
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
-            static const bool t16_sh9_ok = [] {
-                if (!strata::agx::decode_env::dec_t16_fuse() || strata::kernels::kVerifyMaxT < 16) return false;
-                const char* ks = std::getenv("STRATA_QWEN4_DECODE_MOE_KSCALAR");
-                if ((ks != nullptr && ks[0] != '\0' && std::atoi(ks) != 0) || strata::agx::decode_env::sh9_iq3s()) return true;
-                const int vm = strata::agx::decode_env::sh9_vec128();
-                return vm == 1 || vm == 2;
-            }();
-            const int sh9_max_n = ((strata::core::kqp_cuda_active() && !strata::core::kqp_parallel_active()) || t16_sh9_ok) ? 16 : 8;
+            const int sh9_opt_n = STRATA_AGX_OR(strata::agx::sh9_agx_opt_max_n(), 0);   // AGX-HOOK:sh9-max-n
+            const int sh9_max_n = sh9_opt_n > 0 ? sh9_opt_n : ((strata::core::kqp_cuda_active() && !strata::core::kqp_parallel_active()) ? 16 : 8);
             if (ar_on() && n >= 1 && n <= sh9_max_n && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
 #if defined(STRATA_HAVE_Q4S)
@@ -4796,9 +4794,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::kernels::native_expert_sh9_enabled() &&
                 strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff) &&
                 (n == 1 ||
-#ifdef STRATA_AGX_EXT
-                 strata::agx::moe_iq::moe_sh9_agx_any_enabled() || // AGX-HOOK:sh9-q3k-t2-16
-#endif
                  ((lay_sh9.fmt[(size_t) l].gu_type != 10 && lay_sh9.fmt[(size_t) l].gu_type != 11 && lay_sh9.fmt[(size_t) l].gu_type != 42) &&
                   (lay_sh9.fmt[(size_t) l].d_type != 10 && lay_sh9.fmt[(size_t) l].d_type != 11 && lay_sh9.fmt[(size_t) l].d_type != 42)))) {
                 const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
@@ -4814,6 +4809,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                     sh9_want = true;
 #endif
+                    STRATA_AGX_HOOK(if (strata::agx::marlin_layer_on_agx(l)) sh9_want = false);   // AGX-HOOK:marlin-no-sh9
                 }
             }
         }
@@ -4849,6 +4845,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         bool sg_ready = false;
         bool rsh_coop_done = false;
+        bool router_fused_trunc_done = false;
+        (void) router_fused_trunc_done;
         moe_ac_done_[grp] = false;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
@@ -4923,12 +4921,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // Router + ScalarGate + VRAM-sorted RoutePlan + SharedGU + SwiGLU+Q8 + SharedDown already done in 1 coop launch!
         } else
 #ifdef STRATA_WITH_LOOP
-        if (has_gate_l && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr) {
+        if ((has_gate_l || STRATA_AGX_IF(strata::agx::LoraRuntime::instance().needs_runtime_delta())) && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr) {   // AGX-HOOK:verify-lora-gate
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
-                              LoopTarget::kMoeGate, n, cs);
+                if (has_gate_l) loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l, LoopTarget::kMoeGate, n, cs);
+                STRATA_AGX_HOOK(strata::agx::verifier_lora_delta_agx(device_, mixed_ + (size_t) tb * N, logits_ + (size_t) tb * NE, l, LoopTarget::kMoeGate, n, cs));
                 if (native_router_enabled() && NE == 512 && K == 10)
                     native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
                 else
@@ -4967,9 +4965,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }();
                     (void) ar_router_logged;
                 }
-                bool router_fused_done = false;
-                const int rf_max_n = (strata::agx::decode_env::dec_t16_fuse() && strata::kernels::kVerifyMaxT >= 16) ? 16 : 8;
-                if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= rf_max_n)) &&
+                bool router_fused_done = STRATA_AGX_OR(
+                    strata::agx::router_fused_wide_enabled() && plan_ != nullptr &&
+                    strata::agx::cuda::dispatch_router_fused_wide_hook(NE, K, N, n, ar_want_fused_plan, !ar_want_fused_plan || strata::core::ar_router_use_fast_math(true, ar_router_exact), mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE, (w_sgi && w_sgi->kind == WeightKind::Bf16InF32) ? (const uint16_t*) w_sgi->data : nullptr, sh_g_ + tb, ids_ + tb * K, w_ + tb * K, hits_.d_res ? (hits_.d_res + l * g.n_expert) : nullptr, hits_.cache_base, slot_off_d_, (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), plan_i32_, (long long) max_t_ * K, m_plan_err_, cs, sg_ready, plan_fused, strata::agx::verifier_moe_trunc_desc_agx(agx_, batch_rec_, n), tb, ids_, &router_fused_trunc_done), false);   // AGX-HOOK:router-fused-wide
+                if (!router_fused_done && NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
                     router_gemv_and_plan_256x8_enabled()) {
                     const bool want_plan = ar_want_fused_plan;
                     const uint16_t* w_aux_ptr = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
@@ -5069,13 +5068,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
-        if (rs_on_ && G == 1 && n <= 16 && T <= 16)
-            strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
+        const int kRsMax = std::min(32, strata::kernels::kVerifyMaxT);
+        if (rs_on_ && G == 1 && n <= kRsMax && T <= kRsMax)
+            strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * (size_t) kRsMax, cs);
         if (tail_renorm_env && !layer_ar_here && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
             strata::core::tail_skip_rank() > 0) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
+        STRATA_AGX_HOOK(if (!router_fused_trunc_done && strata::agx::verifier_try_moe_trunc_mask_agx(agx_, ids_, tb, n, (int) K, cs, batch_rec_)) STRATA_AGX_CLEAR_PLAN_FUSED(plan_fused););   // AGX-HOOK:moe-trunc-mask
         if (layer_ar_here) {
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
@@ -5186,7 +5187,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const bool sh_reuse_opt =
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 strata::core::sh_q8_reuse_eligible(
-                    g_sh_q8_reuse(), q8_ffn, strata::kernels::cpu::expert_layout().native,
+                    g_sh_q8_reuse() || STRATA_AGX_IF(strata::agx::env().dec_fuse_epilogue_q8 || strata::agx::moe_sh9_w32_mode() > 0), q8_ffn, strata::kernels::cpu::expert_layout().native,   // AGX-HOOK:dec-epilogue-sh-q8
                     (size_t) l < strata::kernels::cpu::expert_layout().fmt.size(),
                     ((size_t) l < strata::kernels::cpu::expert_layout().fmt.size()) &&
                         strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu,
@@ -5208,6 +5209,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (sh9_want && sg_ready) {
                 sh9_[grp] = {true, false, wsg->native_data, wsu->native_data, wsd->native_data};
+                sg_gated_[grp] = true;
+            } else if (STRATA_AGX_IF(sg_ready && sh_q8_ready && !dev_pcie_loop_block && strata::agx::moe_sh9_w32_mode() > 0 &&
+                       strata::agx::cuda::dispatch_moe_sh9_w32_hook(n, nat_xq_ + strata::core::sh_q8_reuse_byte_offset(tb, N), nsw.gate_type, nsw.gate_data, nsw.up_type, nsw.up_data, nsw.down_type, nsw.down_data, nsw.q8_1, shared_ + tb * N, (int) N, (int) g.n_ff, sh_stream))) {   // AGX-HOOK:moe-sh9-w32
                 sg_gated_[grp] = true;
             } else
 #endif
@@ -5337,7 +5341,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const auto& block = moe_plan.at((int) l, grp);
                     const auto& op = block.op;
                     const auto& route = vram ? block.resident_route : block.staged_route;
-                    if (route.direct()) {
+                    if (!L.marlin && route.direct()) {   // AGX-HOOK:marlin-no-direct-route
                         const bool bound = op.all_resident == layer_ar_here && op.rows == n && op.geometry.routes == K;
                         if (!bound || !cuda_provider::launch_routed(route, L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                                                  x, hit_scratch_, dst_buf, cs, gy)) {
@@ -5365,6 +5369,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     (void) vram;
                     NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
+                    STRATA_AGX_HOOK(if (vram && strata::agx::marlin_layer_on_agx(l)) L.marlin = true);   // AGX-HOOK:marlin-dec-q4s
                     if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                     launch_native(L);
                 }
@@ -5379,6 +5384,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 (void) vram;
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
+                STRATA_AGX_HOOK(if (vram && strata::agx::marlin_layer_on_agx(l)) L.marlin = true);   // AGX-HOOK:marlin-dec
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                 launch_native(L);
 #endif
@@ -5389,6 +5395,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         };
         bool hits_in_combine = false;
         if (layer_ar_here) {
+            STRATA_AGX_FIELD(strata::agx::ScopedL2TemporalPrefetch agx_l2_moe(agx_l2_pf, l + 1, false, 2, cs, side2_, pfork_, pjoin_, nullptr, nullptr, nullptr);)   // AGX-HOOK:l2-tpf-moe
             strata::dispatch::note(ar_on()
                 ? "experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)"
                 : "experts layer: per-layer all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
@@ -5637,6 +5644,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
 #endif
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+        if (STRATA_AGX_IF(strata::agx::verifier_try_decode_epilogue_agx(agx_, wt, g, l, le_, grp, G, tb, n, ple_on, tap_on_, dev_pcie_loop_block, remote_opt_ != nullptr, cvec().covers(l), fuse_head_gr, moe_ac_done_[grp], sg_gated_[grp], hits_in_combine, parts_out, hits_in_combine ? hit_out : nullptr, hits_in_combine ? p_dst : nullptr, hits_in_combine ? (p_counts + 1) : nullptr, w_ + tb * K, shared_ + tb * N, sg_gated_[grp] ? (sh_g_ + tb) : nullptr, Rt(tb), inj2_ + tb * HC, rs_ + tb * HC, xn_ + (size_t) tb * HC * N, EPS, cs, hand_out_ ? (hand_out_ + (size_t) hrow0 * HB) : nullptr, bo_ + tb * N, T, (!batch_rec_ && !STRATA_AGX_CYC_FLAG) ? hcount_d_ : nullptr, (!batch_rec_ && !STRATA_AGX_CYC_FLAG) ? hflag_out_d_ : nullptr, g_test_drop > 0 ? hdrop_d_ : nullptr, STRATA_AGX_CYC_FLAG, dec_batch && n > 1 && native_moe_combine_enabled()))) {   // AGX-HOOK:dec-epilogue-post
+            STRATA_AGX_HOOK(STRATA_AGX_CLEAR_MOE_PLAN(moe_group[grp]));
+            stamp(l, 24, grp); return true;
+        }
         if (moe_ac_done_[grp]) {
             // Fused atomic combine already accumulated shared + weighted MoE directly into bo_ + tb * N!
         } else if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
@@ -5762,6 +5773,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:sm86-l2-window
+    strata::agx::VerifierSm86L2Guard sm86_l2_guard(agx_, R_, xil_, strata::kernels::native_q8_1_il_bytes(g.n_embd * g.hc, std::max(4, T)), cs);
+#endif
     for (int grp = 0; grp < G; ++grp)
 #ifdef STRATA_WITH_LOOP
         if (!pre(0, grp)) return false;
@@ -5792,35 +5806,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
 #endif
+        STRATA_AGX_HOOK(strata::agx::verifier_scan_stage_output_agx(agx_, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, cs));   // AGX-HOOK:vram-stage-nf
         float* hout = hand_out_ + (size_t) hrow0 * HB;
-#ifdef STRATA_AGX_EXT
-        const auto* agx_hm_tx = strata::agx::decode::verifier_batch_meta_collapsed_agx(this)
-            ? strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this) : nullptr;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
-            if (const int agx_dh = ((N & 31) == 0 && ((HB * 4ll) & 15ll) == 0) ? strata::agx::decode_env::dec_handoff_mode() : 0) { // AGX-HOOK:handoff-publish
-                strata::agx::decode::handoff_publish_compressed_agx(hout, HB, 0, T, N, HC, agx_dh, R_, bo_, inj2_, hcount_d_, hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);
-                return true;
-            }
+            if (!STRATA_AGX_IF(strata::agx::verifier_try_publish_handoff_agx(agx_, hout, HB, T, N, HC, R_, bo_, inj2_, hcount_d_, hflag_out_d_, g_test_drop > 0 ? hdrop_d_ : nullptr, cs)))   // AGX-HOOK:handoff-bf16-pub
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
                             hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
             return true;
         }
-        if (agx_hm_tx != nullptr) {
-            strata::agx::decode::copy_mapped_handoff_meta_agx(hand_out_, R_, HB, 0, (int64_t) HC * N, agx_hm_tx, true, cs);
-            strata::agx::decode::copy_mapped_handoff_meta_agx(hand_out_, bo_, HB, (int64_t) T * HC * N, (int64_t) N, agx_hm_tx, true, cs);
-            strata::agx::decode::copy_mapped_handoff_meta_agx(hand_out_, inj2_, HB, (int64_t) T * (HC + 1) * N, (int64_t) HC, agx_hm_tx, true, cs);
-            return true;
-        }
-#else
-        if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
-            handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
-                            hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
-            return true;
-        }
-#endif
+        if (STRATA_AGX_IF(strata::agx::verifier_try_pack_handoff_agx(agx_, hout, HB, T, N, HC, R_, bo_, inj2_, cs))) {   // AGX-HOOK:handoff-bf16-out
+        } else {
         copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
         copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
+        }   // AGX-HOOK:handoff-bf16-out-end
         return true;
     }
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
@@ -5874,7 +5873,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
-        const int h_step = (single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT;
+        const int h_step = STRATA_AGX_OR(strata::agx::native_head_bm64_hstep_agx((single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT, T, kVerifyMaxT, kFusedGrWideT, head_ != nullptr && head_->is_split(), head_ != nullptr ? head_->max_split_t() : 0), (single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT);   // AGX-HOOK:bm64-hstep
       for (int h0 = 0; h0 < T; h0 += h_step) {
         const int HT = std::min(T - h0, h_step);   // this chunk's columns: h0 .. h0 + HT
         const size_t xq_off = single_pass_head ? (size_t) h0 * (size_t) (N / 32) * 36 : 0;
@@ -5886,6 +5885,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (head_ != nullptr && head_->loaded())   // the head matrix itself is counted by native_mmvq / native_mmvq_il (n_out = the vocabulary)
             strata::dispatch::notef("head: type %ld, T=%ld columns, vocabulary %ld", (long) head_->type(), (long) T, (long) n_vocab_);
         if (mix_q8) {
+            if (STRATA_AGX_IF(!fuse_head_gr && strata::agx::verifier_try_fused_head_hc_read_agx(agx_, g.n_layers, h0, HT, N, HC, g.hc_lr, EPS, Rt(h0), (const float*) hn->data, (const uint8_t*) hd->hc_q8, (const uint8_t*) hu->hc_q8, lo_ + (size_t) h0 * g.hc_lr, rs_ + (size_t) h0 * HC, xn_ + (size_t) h0 * HC * N, head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (!single_pass_head && head_ != nullptr && head_->is_split() && T <= head_->max_split_t()) ? (const void*) head_ : nullptr, cs))) {   // AGX-HOOK:dec-epilogue-head
+                q8_head = true;
+            } else {
             FusedGrArgs fa[kFusedGrWideT];
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
@@ -5902,6 +5904,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + xq_off + (size_t) (t - h0) * (N / 32) * 36; }
             }
             q8_head = gr_read(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
+            }   // AGX-HOOK:dec-epilogue-head-end
         }
         else if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrWideT];
@@ -5963,20 +5966,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                  ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                                  : nullptr;
                     if (head_->is_split() && T <= head_->max_split_t()) {
-#ifdef STRATA_AGX_EXT
-                        if (strata::agx::decode::verifier_zero_dram_topk_rec_agx(this)) { // AGX-HOOK:zero-dram-topk-rec
-                            bool zd_used = false;
-                            if (!strata::agx::decode::native_head_try_verify_split_zero_dram(
-                                    *head_, xq_, xil_, nullptr, h0, HT, g_mmvq_il(), arg_scratch_,
-                                    m_out_ + h0, nf_dst, cs, /*skip_argmax=*/true, /*zero_dram_topk=*/true,
-                                    &zd_used) || !zd_used) {
-                                err = "verify head: zero-dram split topk64 capture requested but inactive";
-                                return false;
-                            }
-                        } else
-#endif
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
+                    } else if (STRATA_AGX_IF(strata::agx::native_head_try_single_bm64_agx(head_, head_->device(), head_->type(), head_->weights(), (int) N, (int) n_vocab_, max_t_, xq_, h0, HT, m_out_ + h0, nf_dst, cs))) {   // AGX-HOOK:single-head-bm64
+                        rec_bitplane = true;
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
                         rec_bitplane = true;
@@ -5997,7 +5990,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (single_pass_head) {
             try {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
-                if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
+                if (STRATA_AGX_IF(strata::agx::native_head_try_single_bm64_agx(head_, head_->device(), head_->type(), head_->weights(), (int) N, (int) n_vocab_, max_t_, xq_, 0, T, m_out_, nf_dst, cs))) {   // AGX-HOOK:single-head-bm64-wide
+                    rec_bitplane = true;
+                } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     rec_bitplane = true;
                 } else {
@@ -6023,6 +6018,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         }
+        STRATA_AGX_HOOK(strata::agx::verifier_record_deferred_eos_agx(agx_, m_out_, T, cs));   // AGX-HOOK:deferred-gpu-eos
         last_rec_bitplane_ = rec_bitplane ? 1 : 0;
     }
     stamp(g.n_layers, 1, 0);
@@ -6067,15 +6063,16 @@ std::string Verifier::profile_by_t_report() {
 std::string Verifier::route_stats_report() {
     if (!rs_on_ || rs_dev_ == nullptr || g_ == nullptr) return std::string();
     const int64_t L = g_->n_layers;
-    std::vector<unsigned long long> h((size_t) 17 * (size_t) L * 16);
+    const int kRsMax = std::min(32, strata::kernels::kVerifyMaxT);
+    std::vector<unsigned long long> h((size_t) (kRsMax + 1) * (size_t) L * (size_t) kRsMax);
     cudaMemcpy(h.data(), rs_dev_, h.size() * 8, cudaMemcpyDeviceToHost);
     std::string out;
     char b[160];
-    for (int T = 1; T <= 16; ++T) {
+    for (int T = 1; T <= kRsMax; ++T) {
         if (rs_win_[T] == 0) continue;
-        double row[16] = {};
+        double row[32] = {};
         for (int64_t l = 0; l < L; ++l)
-            for (int r = 0; r < 16; ++r) row[r] += (double) h[((size_t) T * (size_t) L + (size_t) l) * 16 + (size_t) r];
+            for (int r = 0; r < kRsMax; ++r) row[r] += (double) h[((size_t) T * (size_t) L + (size_t) l) * (size_t) kRsMax + (size_t) r];
         const double denom = (double) rs_win_[T] * (double) L;
         double sum = 0;
         for (int r = 0; r < T; ++r) sum += row[r] / denom;
@@ -6130,13 +6127,13 @@ void Verifier::invalidate_solo_graphs() {
                 if (*e != nullptr) { (void) cudaGraphExecDestroy(*e); *e = nullptr; }
             launched_[s][t] = launched_nr_[s][t] = false;
         }
-        for (int t = 0; t <= strata::spec::TreePlan::kMaxT; ++t) {
+        for (int t = 0; t <= kTreeCap; ++t) {
             for (cudaGraphExec_t* e : {&exec_tree_[s][t], &exec_tree_nr_[s][t]})
                 if (*e != nullptr) { (void) cudaGraphExecDestroy(*e); *e = nullptr; }
             launched_tree_[s][t] = launched_tree_nr_[s][t] = false;
         }
     }
-    bitplane_logits_materialized_ = false;
+    bp_state_.clear_solo_all();
     solo_layer_ar_captured_ = false;
     solo_layer_ar_active_ = false;
     solo_layer_ar_mask_ = 0;
@@ -6219,6 +6216,7 @@ bool Verifier::capture(int T, std::string& err) {
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
+    STRATA_AGX_HOOK(strata::agx::park_ring_quiesce_all_devices_agx());   // AGX-HOOK:park-ring-solo-quiesce
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -6239,9 +6237,6 @@ bool Verifier::capture(int T, std::string& err) {
     cuda_provider::WindowPlan moe_plan;
     if (!prepare_window(T, false, is_tree, moe_plan, err)) return false;
 #endif
-#ifdef STRATA_AGX_EXT
-    if (ple_stage() && ss_->ple.ready()) strata::agx::decode::verifier_ple_vram_ensure_init_agx(this, ss_->ple.table, &ss_->ple.consts, device_, max_t_); // AGX-HOOK:ple-vram-init-solo
-#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -6260,9 +6255,6 @@ bool Verifier::capture(int T, std::string& err) {
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_on_capture_boundary_agx(this); // AGX-HOOK:capture-boundary
-#endif
     if (!ok) {
         if (graph) cudaGraphDestroy(graph);
         err = rerr;
@@ -6402,6 +6394,7 @@ bool Verifier::capture(int T, std::string& err) {
                 }
             launched_[1][t] = launched_nr_[1][t] = false;
         }
+        bp_state_.clear_solo_sel(1);
         split_topk_at_ = 0;
         sel_long_ = 0;
         capture_oom_ = false;
@@ -6409,8 +6402,8 @@ bool Verifier::capture(int T, std::string& err) {
         return capture(T, err);
     }
     if (!made) return false;
-    if (last_rec_bitplane_ >= 0 && T >= 1 && T <= strata::kernels::kVerifyLongT)
-        head_bitplane_used_[T] = (last_rec_bitplane_ != 0);
+    if (last_rec_bitplane_ >= 0)
+        bp_state_.record_solo(is_tree, ar_off_, sel_long_, T, last_rec_bitplane_ != 0);
     solo_layer_ar_captured_ = true;
     solo_layer_ar_active_ = layer_ar_.active;
     solo_layer_ar_mask_ = layer_ar_.mask;
@@ -6449,6 +6442,7 @@ bool Verifier::capture_commit(std::string& err) {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        const int64_t ag0 = STRATA_AGX_OR(agx_arena_.g0, int64_t(0)), aq0 = STRATA_AGX_OR(agx_arena_.q0, int64_t(0));   // AGX-HOOK:verify-cm-loc
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
         // state in two launches instead of two per layer (~70 graph nodes fewer; the same arithmetic per layer, bitwise).
         // The commit runs between a window and the draft round, which on HIP waits for it.
@@ -6460,6 +6454,7 @@ bool Verifier::capture_commit(std::string& err) {
 #ifdef STRATA_WITH_LOOP
         const bool commit_loop_on = loop_adapter().loaded() && !bypass_loaded_;
         const bool commit_batch_eff = commit_batch && !commit_loop_on;
+        STRATA_AGX_HOOK(if (commit_loop_on && ss.gdn_state) strata::agx::session_flush_gdn_replay_ssm_all_force_agx(ss.gdn_state, cs_));   // AGX-HOOK:commit-gdn-rssm-loop-flush
 #endif
         bool gdn_batched = false;
 #ifdef STRATA_WITH_LOOP
@@ -6475,13 +6470,15 @@ bool Verifier::capture_commit(std::string& err) {
                     norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
             if (!norms_ok) ok = false;
-            else if (n_gdn > 0)
-                gdn_batched = gdn_commit_layers(
+            else if (n_gdn > 0) {
+                STRATA_AGX_HOOK(gdn_batched = strata::agx::gdn_solo_sidecar_allowed_agx(always_publish_, (int) MT, !split_) && strata::agx::verifier_try_gdn_replay_ssm_commit_layers_agx(ss, gdn_index, gdn_floats, (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) (gdn_index - ag0) * MT * C, MT * C, (int) C, (int) HV, (int) n_gdn, commit_, cs_, (int) MT, (int) g.ssm_k_heads));   // AGX-HOOK:commit-gdn-rssm
+                if (!gdn_batched) gdn_batched = gdn_commit_layers(
                     ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
-                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
-                    MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
-                    beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
+                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) (gdn_index - ag0) * MT * C,
+                    MT * C, h_L_ + (size_t) (gdn_index - ag0) * MT * C, MT * C, gate_L_ + (size_t) (gdn_index - ag0) * MT * HV,
+                    beta_L_ + (size_t) (gdn_index - ag0) * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
                     (int) n_gdn, commit_, cs_);
+            }
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
@@ -6502,7 +6499,7 @@ bool Verifier::capture_commit(std::string& err) {
                 if (nq >= QsaIndexerLayers::kMax || (mc >= 0 && st.max_cells != mc)) { fits = false; break; }
                 mc = st.max_cells;
                 il.gamma[nq] = (const float*) wikn->data;
-                il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
+                il.tail_src[nq] = tail_snap_ + (size_t) (qi - aq0) * TS;
                 il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
                 il.block_pos[nq] = st.idx_block_pos;
                 il.page_table[nq] = st.idx_pooled_shared ? st.page_table : nullptr;
@@ -6512,7 +6509,7 @@ bool Verifier::capture_commit(std::string& err) {
                 ++qi;
             }
             if (ok && fits && nq > 0) {
-                native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, commit_ + 2, 1,
+                native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) (qsa_index - aq0) * MT * ID, MT * ID, commit_ + 2, 1,
                                                        (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), cs_);
                 qsa_batched = true;
             }
@@ -6551,17 +6548,17 @@ bool Verifier::capture_commit(std::string& err) {
 #endif
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
 #ifdef STRATA_WITH_LOOP
-                const float* qkv = qkv_L_ + (size_t) gi * MT * C;
+                const float* qkv = qkv_L_ + (size_t) (gi - ag0) * MT * C;
 #else
-                const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
+                const float* qkv = qkv_L_ + (size_t) (gdn_index - ag0) * MT * C;
 #endif
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
 #ifdef STRATA_WITH_LOOP
-                gdn_step_norm_multi(state, h_L_ + (size_t) gi * MT * C, (int) C, gate_L_ + (size_t) gi * MT * HV,
-                                    beta_L_ + (size_t) gi * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
+                gdn_step_norm_multi(state, h_L_ + (size_t) (gi - ag0) * MT * C, (int) C, gate_L_ + (size_t) (gi - ag0) * MT * HV,
+                                    beta_L_ + (size_t) (gi - ag0) * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
 #else
-                gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C, (int) C, gate_L_ + (size_t) gdn_index * MT * HV,
-                                    beta_L_ + (size_t) gdn_index * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
+                gdn_step_norm_multi(state, h_L_ + (size_t) (gdn_index - ag0) * MT * C, (int) C, gate_L_ + (size_t) (gdn_index - ag0) * MT * HV,
+                                    beta_L_ + (size_t) (gdn_index - ag0) * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
 #endif
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_,
                                     (int) MT);   // S26: t_out_begin = MT - the replay's outputs (y_dummy_) are never read
@@ -6576,9 +6573,9 @@ bool Verifier::capture_commit(std::string& err) {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
 #ifdef STRATA_WITH_LOOP
-                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs_);
+                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) (qi - aq0) * TS, TS, cs_);
 #else
-                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
+                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) (qsa_index - aq0) * TS, TS, cs_);
 #endif
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
                                            st.idx_pooled_shared ? st.page_table : nullptr,
@@ -6586,17 +6583,17 @@ bool Verifier::capture_commit(std::string& err) {
                                                ? st.shared_kv->arena->total_pages : 0};
                 if (!g_no_batch_kv) {
 #ifdef STRATA_WITH_LOOP
-                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qi * MT * ID, commit_ + 2, 1, (int) MT, 0,
+                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) (qi - aq0) * MT * ID, commit_ + 2, 1, (int) MT, 0,
 #else
-                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qsa_index * MT * ID, commit_ + 2, 1, (int) MT, 0,
+                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) (qsa_index - aq0) * MT * ID, commit_ + 2, 1, (int) MT, 0,
 #endif
                                                     (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), cs_);
                 } else {
                     for (int64_t t = 0; t < MT; ++t)
 #ifdef STRATA_WITH_LOOP
-                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qi * MT + t) * ID, commit_ + 2 + t, 0,
+                        native_qsa_indexer_append(idx_raw_L_ + (size_t) ((qi - aq0) * MT + t) * ID, commit_ + 2 + t, 0,
 #else
-                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + t) * ID, commit_ + 2 + t, 0,
+                        native_qsa_indexer_append(idx_raw_L_ + (size_t) ((qsa_index - aq0) * MT + t) * ID, commit_ + 2 + t, 0,
 #endif
                                                   (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                   rope_scaling(), cs_);
@@ -6604,7 +6601,7 @@ bool Verifier::capture_commit(std::string& err) {
                 ++qsa_index;
             }
         }
-        if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ok && ss.ple.ready() && ple_stage() && !STRATA_AGX_IF(strata::agx::verifier_try_ple_rewind_commit_solo_agx(agx_, ss.ple.hist, hist_snap_, max_t_, commit_, cs_))) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);   // AGX-HOOK:ple-rewind-solo-commit
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
@@ -6646,7 +6643,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
             const int64_t wh = std::min<int64_t>(qsa_selection_width(pos0, s),
                                                  cap_ - (int64_t) (active_tree16_->depth[t] + 1));
             st[kStepWidth] = (int32_t) std::max<int64_t>(0, wh);
-            const int32_t pos_t = (int32_t) (pos0 + active_tree16_->depth[t]);
+            const int32_t pos_t = (int32_t) (pos0 + active_tree16_->depth[t] + STRATA_AGX_OR(strata::agx::mrope_decoupled_solo_delta_agx(), 0));   // AGX-HOOK:mrope-decoupled-tree16
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
@@ -6664,7 +6661,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
             const int64_t wh = std::min<int64_t>(qsa_selection_width(pos0, s),
                                                  cap_ - (int64_t) (active_tree_->depth[t] + 1));
             st[kStepWidth] = (int32_t) std::max<int64_t>(0, wh);
-            const int32_t pos_t = (int32_t) (pos0 + active_tree_->depth[t]);
+            const int32_t pos_t = (int32_t) (pos0 + active_tree_->depth[t] + STRATA_AGX_OR(strata::agx::mrope_decoupled_solo_delta_agx(), 0));   // AGX-HOOK:mrope-decoupled-tree
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
@@ -6673,7 +6670,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int t = 0; t < T; ++t) {
             h_tok_[t] = tokens[t];
             qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
-            const int32_t pos_t = (int32_t) (pos0 + t);
+            const int32_t pos_t = (int32_t) (pos0 + t + STRATA_AGX_OR(strata::agx::mrope_decoupled_solo_delta_agx(), 0));   // AGX-HOOK:mrope-decoupled-solo
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
@@ -6689,7 +6686,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     }
 #endif
     *(volatile uint32_t*) h_seq_ = 0;
-    *(volatile uint32_t*) h_flag_ = 0;
+    *(volatile uint32_t*) h_flag_ = (ar_on() && ss_->ple.ready() && ple_stage() && STRATA_AGX_IF(strata::agx::verifier_ple_early_stage_agx(agx_))) ? 1u : 0u;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
     if (h_dev_skip_ != nullptr && dev_skip_n_ > 0) std::memset(h_dev_skip_, 0, dev_skip_n_ * sizeof(uint32_t));
@@ -6700,7 +6697,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     last_t_ = T;
-    if (rs_on_ && T >= 1 && T <= 16) ++rs_win_[T];
+    if (rs_on_ && T >= 1 && T <= std::min(32, strata::kernels::kVerifyMaxT)) ++rs_win_[T];
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     staged_ = true;
@@ -6824,7 +6821,7 @@ bool Verifier::chain_overlap() const {
 #else
     return next_ != nullptr && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
 #endif
-           next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage();
+           next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage() && !has_active_tree();
 }
 
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
@@ -6847,7 +6844,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
+    STRATA_AGX_HOOK(if (head_ != nullptr && head_->loaded() && (!head_->is_split() || T <= head_->max_split_t())) (void) strata::agx::native_head_stage_bm64_mask_agx(head_, T, (int) n_vocab_, tmask_, tmask_words_, tmask_rows_, hist_d_, hist_len_, sampling_, spec_measure_ || active_tree16_ != nullptr || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && !strata::agx::split_head_flash_spec_verify_bypass_agx(head_, sampling_, spec_measure_, active_tree16_ != nullptr)), cs_, pos0, head_sampling_));   // AGX-HOOK:bm64-pre-stage
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    bp_state_.select_solo(/*is_tree=*/false, ar_off_, sel_long_, T);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -6951,10 +6950,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const OnDevice on_device(device_);
     last_batch_ = false;
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-run
-#endif
+    bp_state_.reset_materialized();
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -6983,6 +6979,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
+    STRATA_AGX_HOOK(if (!loop_adapter().loaded() && strata::agx::LoraRuntime::instance().loaded()) select_loop_bypass(strata::agx::LoraRuntime::instance().needs_runtime_delta()));   // AGX-HOOK:verify-lora-bank
+    STRATA_AGX_HOOK(if (ple_stage()) strata::agx::verifier_maybe_install_ple_agx(agx_, cs_));   // AGX-HOOK:verify-ple-install
     // Layer splits keep their existing STRATA_SELECT_LONG choice on every stage.
     sel_long_ = select_graph(pos0, T, true);
     if (!capture(T, err)) return false;
@@ -7008,12 +7006,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool do_ple = ss.ple.ready() && ple_stage();
 #endif
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
-#ifdef STRATA_AGX_EXT
-    const bool ple_vram_hit = do_ple && strata::agx::decode::verifier_ple_vram_active_agx(this); // AGX-HOOK:ple-vram-solo
-#else
-    const bool ple_vram_hit = false;
-#endif
-    const bool do_ple_cpu = do_ple && !ple_vram_hit;
     if (do_ple) {
         if (has_active_tree()) {
             const int32_t* tpar = active_tree16_ ? active_tree16_->parent : active_tree_->parent;
@@ -7029,7 +7021,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     prev[1] = tokens[p1];
                 }
                 ngram_rows(&tokens[u], prev, 1, ss.ple.consts, ple_rows + u * PLE_N_HEADS);
-                if (!ple_vram_hit) ss.ple.table->prefetch_rows(ple_rows + u * PLE_N_HEADS);
+                ss.ple.table->prefetch_rows(ple_rows + u * PLE_N_HEADS);
             }
         } else {
             int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -7037,12 +7029,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
-                if (!ple_vram_hit) ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
+                ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
         }
-#ifdef STRATA_AGX_EXT
-        if (ple_vram_hit) (void) strata::agx::decode::verifier_ple_vram_stage_rows_agx(this, ple_rows, T);
-#endif
     }
 #if defined(STRATA_VERIFY_HGL)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
@@ -7059,19 +7048,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, active_tree_ != nullptr, /*loop_on=*/false);
 #endif
     const bool layer_ar_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar_on(), do_ple);
-    if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
-        if (do_ple_cpu) {
+    if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched) || STRATA_AGX_IF(strata::agx::verifier_ple_early_stage_agx(agx_)))) {
+        if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!STRATA_AGX_IF(strata::agx::verifier_stage_ple_ids_agx(agx_, ple_rows, (int64_t) T * PLE_N_HEADS)) && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;   // AGX-HOOK:ple-stage-1
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
         }
         *(volatile uint32_t*) h_flag_ = 1;
         flag_raised = true;
-    } else if (!pre && (peer_autonomous_ || dev_pcie_run || layer_ar_ple) && do_ple_cpu) {
+    } else if (!pre && (peer_autonomous_ || dev_pcie_run || layer_ar_ple) && do_ple) {
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+        if (!STRATA_AGX_IF(strata::agx::verifier_stage_ple_ids_agx(agx_, ple_rows, (int64_t) T * PLE_N_HEADS)) && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;   // AGX-HOOK:ple-stage-2
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);
@@ -7092,9 +7081,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-#ifdef STRATA_AGX_EXT
-        if (ple_vram_hit) strata::agx::decode::verifier_ple_vram_maybe_promote_agx(this, cs_); // AGX-HOOK:ple-vram-promote-solo
-#endif
+        STRATA_AGX_HOOK(strata::agx::verifier_kv_lookahead_on_window_agx(agx_, g, ss, lb_, le_, pos0, T, cs_));   // AGX-HOOK:kv-prefetch-solo-win
+        STRATA_AGX_HOOK(if (head_ != nullptr && head_->loaded() && (!head_->is_split() || T <= head_->max_split_t())) (void) strata::agx::native_head_stage_bm64_mask_agx(head_, T, (int) n_vocab_, tmask_, tmask_words_, tmask_rows_, hist_d_, hist_len_, sampling_, measure || active_tree16_ != nullptr || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && !strata::agx::split_head_flash_spec_verify_bypass_agx(head_, sampling_, measure, active_tree16_ != nullptr)), cs_, pos0, head_sampling_));   // AGX-HOOK:bm64-stage-mask
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
@@ -7136,6 +7124,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
         launch_o.emplace(run_exec, cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
@@ -7158,6 +7147,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
         const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -7218,9 +7208,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (ar_on() && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
-        } else if (do_ple_cpu) {
+        } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+            if (!STRATA_AGX_IF(strata::agx::verifier_stage_ple_ids_agx(agx_, ple_rows, (int64_t) T * PLE_N_HEADS)) && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {   // AGX-HOOK:ple-stage-3
                 (void) release_gpu_waits(5000);
                 return false;
             }
@@ -7332,6 +7322,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             (((size_t) l < adapt_gate_->has.size() && adapt_gate_->has[(size_t) l] != 0) ||
              ((size_t) l < adapt_gate_->peer_has.size() && adapt_gate_->peer_has[(size_t) l] != 0)) &&
             !adapt_gate_wait((int32_t) l, err)) return false;
+        STRATA_AGX_HOOK(if (grp == 0) strata::agx::verifier_kv_lookahead_on_layer_agx(agx_, g, ss, l, lb_, le_, cs_));   // AGX-HOOK:kv-prefetch-doorbell
         cur_layer_ = want - 1;
         set_plan_slot(grp);
         sink_.host_zeroes_hits = dev_pcie_run;
@@ -7371,9 +7362,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run
         // Layer 0's VRAM experts, and before raising *flag = 1), the NVMe PLE reads overlap with both
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
-        if (k == 0 && do_ple_cpu && !dev_pcie_run && !layer_ar_ple) {
+        if (k == 0 && do_ple && !dev_pcie_run && !layer_ar_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!STRATA_AGX_IF(strata::agx::verifier_stage_ple_ids_agx(agx_, ple_rows, (int64_t) T * PLE_N_HEADS)) && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;   // AGX-HOOK:ple-stage-8
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -7393,7 +7384,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         nl.handed = true;
         ++windows;
         if (tap_fwd_landing_ != nullptr) forward_stage_taps(T, true);
-        const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
+        const bool ok = (active_tree16_ != nullptr) ? next_->run_tree16(T, *active_tree16_, pos0, pool, next_user_, out, err) : next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (copy_used_) {
@@ -7464,7 +7455,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
         ++windows;
         if (tap_fwd_landing_ != nullptr) forward_stage_taps(T, false);
-        if (next_ != nullptr && !next_->run(T, tokens, pos0, pool, next_user_, out, err)) return false;
+        if (next_ != nullptr && !(active_tree16_ != nullptr ? next_->run_tree16(T, *active_tree16_, pos0, pool, next_user_, out, err) : next_->run(T, tokens, pos0, pool, next_user_, out, err))) return false;
         // a layer split's first stage owns STRATA_TAP_FILE: it writes once the rest of the chain has run
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
@@ -7477,9 +7468,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // and is always rejected; the residual is drawn from the masked distribution).  Host-side for now: D2H the
     // mask's rows, set the outside tokens to kMaskedLogit, H2D them back - the row-0 dance of mask=1 widened.
     // tmask_ holds tmask_rows_ rows of tmask_words_ words (the MKN layout); row t is words + t * n_words.
-    const bool tmask_on = tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0;
+    bool agx_bm64_err = false;   // AGX-HOOK:bm64-finish-mask
+    const bool agx_bm64_done = STRATA_AGX_IF(head_ != nullptr && head_->loaded() && strata::agx::native_head_try_finish_bm64_mask_agx(head_, T, (int) n_vocab_, pos0, tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0, tmask_rows_ > 0 ? std::min(tmask_rows_, T) : 1, sampling_, head_sampling_, measure || active_tree16_ != nullptr || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && !strata::agx::split_head_flash_spec_verify_bypass_agx(head_, sampling_, measure, active_tree16_ != nullptr)), (int32_t*) h_out_, err, agx_bm64_err, m_out_, cs_));
+    if (agx_bm64_err) return false;
+    if (agx_bm64_done) { spec_q_ = nullptr; spec_nq_ = 0; }
+    const bool tmask_on = !agx_bm64_done && tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0;
     const int tmask_rows = tmask_on ? std::min(tmask_rows_ > 0 ? tmask_rows_ : 1, T) : 0;   // 2-arg call: 1 row
     if (tmask_on) {
+        ensure_full_logits(T, false);
+        ensure_head_logits(T, false);
         const size_t row_bytes = (size_t) n_vocab_ * sizeof(float);
         const size_t bytes = (size_t) tmask_rows * row_bytes;
         tmask_row_.resize((size_t) tmask_rows * n_vocab_);
@@ -7500,14 +7497,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (!agx_bm64_done && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {   // AGX-HOOK:bm64-skip-mat
         ensure_full_logits(T, false);
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
-        bool judged = false;
-        if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
+        bool judged = STRATA_AGX_IF(sampled && active_tree16_ != nullptr && strata::agx::verifier_try_sample_token_tree_agx(agx_, head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, *active_tree16_, m_out_, cs_));   // AGX-HOOK:token-tree-sample
+        if (!judged && sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
             if (d_spec_ == nullptr &&
                 cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
                     cudaSuccess) {
@@ -7803,9 +7800,11 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
     (void) T;
     (void) sync;
 #else
-    if (bitplane_logits_materialized_ || T < 1 || T > strata::kernels::kVerifyLongT || !head_bitplane_used_[T] ||
+    if (!bp_state_.needs_materialize() || T < 1 ||
         head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
         return;
+    if (STRATA_AGX_IF(head_->is_split())) return;   // AGX-HOOK:tp-head-ensure-logits-guard
+    if (STRATA_AGX_IF(strata::agx::native_head_try_single_planar_materialize_agx(head_, head_mixed_, xq_, head_logits_, T, (int) g_->n_embd, (int) n_vocab_, max_t_, cs_, sync))) { bp_state_.mark_materialized(); return; }
     const OnDevice on_device(device_);
     const int64_t N = g_->n_embd;
     // Materialize in chunks of xq_'s full capacity (min(max_t_, kVerifyMaxT)) rather than kFusedGrMaxT (=8),
@@ -7819,7 +7818,7 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
                                      (int) N, (int) n_vocab_, HT, cs_);
     }
     if (sync) (void) cudaStreamSynchronize(cs_);
-    bitplane_logits_materialized_ = true;
+    bp_state_.mark_materialized();
 #endif
 }
 
@@ -8019,7 +8018,8 @@ bool Verifier::capture_commit_tree(std::string& err) {
         if (ok && tap_dev_ != nullptr && !tap_layers_.empty()) {
             tap_tree_compact(tap_dev_, (int64_t) tap_layers_.size() * N, d_tree_commit_, cs_);
         }
-        if (ok && R_ != nullptr && strata::core::r9700_q4_draft_active()) {
+        if (ok && R_ != nullptr &&
+            (strata::core::r9700_q4_draft_active() || STRATA_AGX_IF(strata::agx::token_tree_enabled_agx()))) {   // AGX-HOOK:tree-compact-r
             tap_tree_compact(R_, (int64_t) g.hc * N, d_tree_commit_, cs_);
         }
     } catch (const std::exception& e) {
@@ -8051,11 +8051,11 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
     return false;
 #else
 #ifdef STRATA_RTX30_CUDA
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
-        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !STRATA_AGX_IF(strata::agx::token_tree_enabled_agx())) {
+        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_TOKEN_TREE=1";
 #else  // not STRATA_RTX30_CUDA: the base text
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
-        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !STRATA_AGX_IF(strata::agx::token_tree_enabled_agx())) {
+        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, or STRATA_TOKEN_TREE=1";
 #endif  // STRATA_RTX30_CUDA
         return false;
     }
@@ -8086,11 +8086,11 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
 #else
     const OnDevice on_device(device_);
 #ifdef STRATA_RTX30_CUDA
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active()) {
-        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA or STRATA_RTX30_Q4=1 on sm_86";
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !strata::core::rtx30_q4_active() && !STRATA_AGX_IF(strata::agx::token_tree_enabled_agx())) {
+        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, STRATA_RTX30_Q4=1 on sm_86, or STRATA_TOKEN_TREE=1";
 #else  // not STRATA_RTX30_CUDA: the base text
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
-        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
+    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active() && !STRATA_AGX_IF(strata::agx::token_tree_enabled_agx())) {
+        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201, STRATA_KQP_CUDA=1 on CUDA, or STRATA_TOKEN_TREE=1";
 #endif  // STRATA_RTX30_CUDA
         return false;
     }
@@ -8115,6 +8115,11 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
         return false;
     }
     const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
+    if (path[n_keep - 1] != n_keep - 1) {
+        // Invalidate any eagerly forwarded uncompacted tree taps so gather_taps() re-gathers the
+        // compacted tap_dev_ rows instead of feeding stale pre-compaction tree rows to DFlash2!
+        tap_fwd_rows_ = 0;
+    }
     if (!g_commit_async || next_ != nullptr || non_linear_taps) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) {
@@ -8145,6 +8150,7 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
             kept_toks, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
     }
 #endif
+    if (next_ != nullptr && !next_->commit_tree16(path, n_keep, err)) return false;
     ms_commit += ms_since(t0);
     return true;
 #endif
@@ -8179,6 +8185,9 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
     }
     // If non-linear path compacted tap_dev_, sync before DFlash2's separate stream reads tap_dev_.
     const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
+    if (path[n_keep - 1] != n_keep - 1) {
+        tap_fwd_rows_ = 0;
+    }
     if (!g_commit_async || next_ != nullptr || non_linear_taps) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) {
@@ -8302,31 +8311,39 @@ bool Verifier::commit_deferred() const {
 #endif
 }
 
+bool Verifier::drop_window(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    err = "verify: a Metal window is never dropped";   // commit_deferred() is false there
+    return false;
+#else
+    using namespace strata::kernels;
+    const OnDevice on_device(device_);
+    SessionState& ss = *ss_;
+    const ModelGeometry& g = *g_;
+    const QsaShapes s = shapes_of(g);
+    const int64_t TS = (s.idx_block - 1) * g.idx_key_dim, HS = (int64_t) NG_HIST * NG_HC_DIM;
+    auto tail_back = [&](int64_t qi) { copy_from_mapped(ss.qsa_states[qi].idx_tail, tail_snap_ + (size_t) (qi - STRATA_AGX_OR(agx_arena_.q0, int64_t(0))) * TS, TS, cs_); };
+#ifdef STRATA_WITH_LOOP   // the commit's own plan
+    for (const LoopStep& stp : cyclic() && !bypass_loaded_ ? cyc_owner_steps() : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_))
+        if (is_qsa_layer(g, stp.layer)) tail_back(stp.qsa_slot);
+#else
+    for (int64_t l = 0, qi = 0; l < le_; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        if (l >= lb_) tail_back(qi);
+        ++qi;
+    }
+#endif
+    if (ss.ple.ready() && ple_stage()) copy_from_mapped(ss.ple.hist, hist_snap_ + (size_t) max_t_ * HS, HS, cs_);
+    const cudaError_t e = cudaStreamSynchronize(cs_);
+    if (e != cudaSuccess) { err = std::string("verify: drop window: ") + cudaGetErrorString(e); return false; }
+    return next_ == nullptr || next_->drop_window(err);
+#endif
+}
+
 bool Verifier::wait_commit(std::string& err) {
 #if defined(STRATA_GPU_METAL)
     (void) err;
     return true;
-#endif
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-wait
-        const OnDevice on_device(device_);
-        std::vector<int> dkey;
-        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, dkey, cs_, err)) return false;
-        const auto it = dcommit_bm_.find(dkey);
-        if (it == dcommit_bm_.end() || it->second == nullptr) {
-            err = "verify: flush pending deferred commit without captured commit graph";
-            return false;
-        }
-        const cudaError_t le = cudaGraphLaunch(it->second, cs_);
-        if (le != cudaSuccess) {
-            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(le);
-            return false;
-        }
-        if (!commit_pending_) {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
-            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
-        }
-    }
 #endif
     if (commit_pending_) {
         const OnDevice on_device(device_);
@@ -8392,7 +8409,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 #endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = STRATA_AGX_OR((int64_t) agx_arena_.nQ_alloc, g_->n_qsa_layers());   // AGX-HOOK:verify-slots-nq
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
@@ -8407,32 +8424,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
+    STRATA_AGX_HOOK(strata::agx::indirect_slot_table_bump_epoch_agx());   // AGX-HOOK:indirect-init-slots-epoch
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_bias_dev_.assign(slots.size(), nullptr);
     slot_tail_.assign(slots.size(), {});
-#ifdef STRATA_AGX_EXT
-    { // AGX-HOOK:collapse-init
-        int64_t gdn0_s = 0, n_gdn_s = 0, qsa0_s = 0, n_qsa_s = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(*g_, l) ? qsa0_s : gdn0_s) += 1;
-        std::vector<const float*> qsa_gammas;
-        for (int64_t l = lb_; l < le_; ++l) {
-            if (!is_qsa_layer(*g_, l)) ++n_gdn_s;
-            else {
-                ++n_qsa_s;
-                const WeightRef* wikn = wt_ != nullptr ? LayerView(*wt_, l).get("indexer.k_norm.weight") : nullptr;
-                qsa_gammas.push_back(wikn != nullptr ? (const float*) wikn->data : nullptr);
-            }
-        }
-        const uint64_t gdn_floats = (uint64_t) g_->ssm_state_size * g_->ssm_v_heads * g_->ssm_state_size +
-                                    (uint64_t) g_->ssm_conv_channels * (g_->ssm_d_conv - 1);
-        const int64_t gdn_conv_off = (int64_t) g_->ssm_state_size * g_->ssm_v_heads * g_->ssm_state_size;
-        if (!strata::agx::decode::verifier_init_collapse_agx(
-                this, slots, gdn0_s, n_gdn_s, qsa0_s, n_qsa_s,
-                (int64_t) gdn_floats, gdn_conv_off, tail_snap_b_, nQ, TS,
-                qsa_gammas, cs_, device_, err))
-            return false;
-    }
-#endif
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     if (g_batch_attn_rows || g_batch_gdn_groups) {   // #2234: which are on, and when attention cannot use its own
@@ -8477,7 +8472,7 @@ static bool try_graph_exec_update(cudaGraphExec_t exec, cudaGraph_t graph) {
 #endif
 }
 
-bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err) {
+bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err, bool capture_graph) {   // AGX-HOOK:lazy-eager-rec
 #if defined(STRATA_PAIRED_Q8_BUILD) && STRATA_VERIFY_MAX_T == 32 && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // Scope the choice to graph recording. Existing executables keep their
     // baked entry points for the lifetime of the immutable process policy.
@@ -8501,142 +8496,25 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
     PairedScope paired(allow);
 #endif
     graph = nullptr;
-#ifdef STRATA_AGX_EXT
-    const bool agx_collapsed = use_collapsed_batch_key(rows, S); // AGX-HOOK:collapse-record
-    const bool agx_defer_exec = strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) &&
-                                staging_deferred_ && dc_rows_ >= 1;
-    const bool agx_head_commit = agx_defer_exec &&
-                                 strata::agx::decode::verifier_in_collapse_head_commit_agx(this);
-    const bool agx_coalesce_save = agx_defer_exec &&
-                                   strata::agx::decode::verifier_coalesce_save_enabled_agx();
-    const int cap_S = agx_collapsed ? effective_s_key(S) : S;
-#else
-    const int cap_S = S;
-#endif
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     cuda_provider::WindowPlan moe_plan;
-    if (!prepare_window(cap_S, true, false, moe_plan, err)) return false;
+    if (!prepare_window(S, true, false, moe_plan, err)) return false;
 #endif
-#ifdef STRATA_AGX_EXT
-    if (ple_stage() && ss_ != nullptr && ss_->ple.ready()) strata::agx::decode::verifier_ple_vram_ensure_init_agx(this, ss_->ple.table, &ss_->ple.consts, device_, max_t_); // AGX-HOOK:ple-vram-init-batch
-#endif
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin batch capture failed";
-        return false;
-    }
+    if (capture_graph) { if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "verify: begin batch capture failed"; return false; } }
+    else { staging_deferred_ = true; if (ar_on() && ss_->ple.ready() && ple_stage() && !batch_ple_pending_) { std::atomic_thread_fence(std::memory_order_seq_cst); strata_store_fence(); *h_flag_ = 1; } }   // AGX-HOOK:lazy-eager-begin
     batch_rec_ = true;
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_batch_meta_collapsed_agx(this, agx_collapsed);
-#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     prio_forks_.clear();
     prio_tails_.clear();
 #endif
     std::string rerr;
     sel_long_ = 0;   // batch rows: the one-CTA select
-    bool ok = true;
-#ifdef STRATA_AGX_EXT
-    if (agx_head_commit) { // AGX-HOOK:collapse-head-commit
-        try {
-            using namespace strata::kernels;
-            const ModelGeometry& g = *g_;
-            const QsaShapes s = shapes_of(g);
-            const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, CB = 2 + max_t_;
-            const int64_t R = dc_rows_;
-            const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-            const bool ple = ss_->ple.ready() && ple_stage();
-            const int64_t gdn0 = strata::agx::decode::verifier_collapse_gdn0_agx(this);
-            const int64_t n_gdn_s = strata::agx::decode::verifier_collapse_n_gdn_stage_agx(this);
-            const int64_t qsa0 = strata::agx::decode::verifier_collapse_qsa0_agx(this);
-            const int64_t n_qsa_s = strata::agx::decode::verifier_collapse_n_qsa_stage_agx(this);
-            const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-            const auto* cmeta = strata::agx::decode::verifier_collapse_commit_meta_ptr_agx(this);
-            const int cap_runs = std::max(1, std::min<int>((int) slots_.size(), strata::kernels::kBatchMaxRuns));
-            const int n_max_commit = std::min<int>((int) max_t_, strata::kernels::kVerifyLongT);
-            copy_i32_from_mapped(commitd_, m_commitd_, (int64_t) slots_.size() * CB, cs_);
-            if (n_gdn_s > 0 && !strata::agx::decode::gdn_commit_layers_meta_agx(
-                    cmeta, strata::agx::decode::verifier_collapse_gdn_table_agx(this), ns_t, n_gdn_s, gdn0,
-                    R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
-                    (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
-                    strata::agx::decode::verifier_gdn_inline_commit_agx(this))) {
-                rerr = "verify: graph collapse head commit requires gdn_commit_layers_meta_agx";
-                ok = false;
-            }
-            if (ok && n_qsa_s > 0) {
-                const QsaState& qr0 = slots_[0]->qsa_states[(size_t) qsa0];
-                strata::agx::decode::native_qsa_indexer_append_steps_layers_meta(
-                    cmeta, strata::agx::decode::verifier_collapse_qsa_table_agx(this), ns_t,
-                    dc_idx_, qsa0, R, commitd_, CB,
-                    strata::agx::decode::verifier_collapse_qsa_gammas_agx(this), (int) n_qsa_s,
-                    EPS, s, qr0.idx_pooled_f16, qr0.max_cells, rope_scaling(), cap_runs, cs_, qr0.idx_pooled_fp8);
-            }
-            if (ok && ple) {
-                strata::agx::decode::copy_indexed_ple_meta_agx(
-                    strata::agx::decode::verifier_collapse_ple_hist_agx(this), dc_hist_, HS,
-                    commitd_, CB, cmeta, cap_runs, cs_);
-            }
-        } catch (const std::exception& e) {
-            rerr = std::string("verify graph collapse head commit: ") + e.what();
-            ok = false;
-        }
-    }
-#endif
-    if (ok) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-        ok = record_window(cap_S, cs_, rerr, moe_plan);
+    const bool ok = record_window(S, cs_, rerr, moe_plan);
 #else
-        ok = record_window(cap_S, cs_, rerr);
-#endif
-    }
-#ifdef STRATA_AGX_EXT
-    if (ok && agx_coalesce_save) { // AGX-HOOK:coalesce-dc-save
-        using namespace strata::kernels;
-        const ModelGeometry& g = *g_;
-        const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
-        const int64_t R = dc_rows_;
-        const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-        const bool ple = ss_->ple.ready() && ple_stage();
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
-        if (agx_collapsed) {
-            try {
-                strata::agx::decode::dc_save_rows_meta_agx(
-                    strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
-                    dc_qkv_, dc_h_, dc_gate_, dc_beta_, dc_idx_, dc_hist_,
-                    qkv_L_, h_L_, gate_L_, beta_L_, idx_raw_L_, hist_snap_, R,
-                    gdn_index, strata::agx::decode::verifier_collapse_n_gdn_stage_agx(this),
-                    qsa_index, strata::agx::decode::verifier_collapse_n_qsa_stage_agx(this),
-                    C, HV, ID, HS, MT, ple, cs_);
-            } catch (const std::exception& e) {
-                rerr = std::string("verify save meta: ") + e.what();
-                ok = false;
-            }
-        } else {
-            auto copy = [&](float* dst, const float* src, int64_t n) {
-                ok = ok && cudaMemcpyAsync(dst, src, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
-            };
-            for (int64_t l = lb_; l < le_; ++l) {
-                if (!is_qsa_layer(g, l)) {
-                    copy(dc_qkv_ + (size_t) (gdn_index * R + hbase) * C, qkv_L_ + (size_t) gdn_index * MT * C, S * C);
-                    copy(dc_h_ + (size_t) (gdn_index * R + hbase) * C, h_L_ + (size_t) gdn_index * MT * C, S * C);
-                    copy(dc_gate_ + (size_t) (gdn_index * R + hbase) * HV, gate_L_ + (size_t) gdn_index * MT * HV, S * HV);
-                    copy(dc_beta_ + (size_t) (gdn_index * R + hbase) * HV, beta_L_ + (size_t) gdn_index * MT * HV, S * HV);
-                    ++gdn_index;
-                } else {
-                    copy(dc_idx_ + (size_t) (qsa_index * R + hbase) * ID, idx_raw_L_ + (size_t) qsa_index * MT * ID, S * ID);
-                    ++qsa_index;
-                }
-            }
-            if (ple) copy(dc_hist_ + (size_t) hbase * HS, hist_snap_, S * HS);
-        }
-    }
-    if (ok && ar_on() && strata::agx::decode_env::batch_doorbell() && m_seq_ != nullptr) // AGX-HOOK:batch-doorbell-exec
-        strata::kernels::doorbell_ring(m_seq_, cs_);
-#endif
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_batch_meta_collapsed_agx(this, false);
+    const bool ok = record_window(S, cs_, rerr);
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     prio_forks_.clear();
@@ -8644,6 +8522,7 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
 #endif
     batch_rec_ = false;
     row_base_ = 0;
+    if (!capture_graph) { staging_deferred_ = false; bp_state_.select_single_slot((int8_t) last_rec_bitplane_); if (!ok) err = rerr; return ok; }   // AGX-HOOK:lazy-eager-end
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok || ce != cudaSuccess) {
         if (graph) {
@@ -8657,32 +8536,18 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
-    auto key = bkey(rows, S, hbase);
-#ifdef STRATA_AGX_EXT
-    const bool use_zd = strata::agx::decode::verifier_last_batch_zero_dram_agx(this); // AGX-HOOK:zero-dram-cap-batch
-    if (strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) && dc_rows_ >= 1) { // AGX-HOOK:coalesce-bkey
-        if (strata::agx::decode::verifier_in_collapse_head_commit_agx(this)) key.push_back(-4);
-        else if (strata::agx::decode::verifier_coalesce_save_enabled_agx()) key.push_back(-3);
-    }
-    if (use_zd) key.push_back(-5);
-#endif
-    cudaGraphExec_t& ex = exec_bm_[key];
+    auto bk = bkey(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, bk, S, lb_ > 0 || le_ < g_->n_layers, staging_deferred_, ar_off_));   // AGX-HOOK:bkey-cap
+    cudaGraphExec_t& ex = exec_bm_[bk];
     if (ex != nullptr) return true;
+    STRATA_AGX_HOOK(strata::agx::park_ring_quiesce_all_devices_agx());   // AGX-HOOK:park-ring-cap-quiesce
     cudaGraph_t graph = nullptr;
-#ifdef STRATA_AGX_EXT
-    struct ZdRecScope {
-        Verifier* v;
-        ZdRecScope(Verifier* self, bool on) : v(self) { strata::agx::decode::verifier_set_zero_dram_topk_rec_agx(v, on); }
-        ~ZdRecScope() { strata::agx::decode::verifier_set_zero_dram_topk_rec_agx(v, false); }
-    } zd_scope(this, use_zd);
-#endif
     if (!record_batch_window_graph(rows, S, hbase, graph, err)) return false;
-    const bool made = instantiate_evicting(ex, graph, key, "verify: batch instantiate: ", err);
+    const bool made = instantiate_evicting(ex, graph, bk, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
-    if (last_rec_bitplane_ >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT)
-        head_bitplane_used_[S] = (last_rec_bitplane_ != 0);
-    if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
+    if (last_rec_bitplane_ >= 0)
+        bp_state_.record_batch(bk, last_rec_bitplane_ != 0);
+    if (cudaGraphUpload(ex, cs_) != cudaSuccess || (!STRATA_AGX_IF(strata::agx::verifier_skip_upload_sync_agx()) && cudaStreamSynchronize(cs_) != cudaSuccess))   // AGX-HOOK:skip-upload-sync
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
     std::string list;
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
@@ -8693,6 +8558,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std::string& err) {
     const auto skey = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
     SingleSlotGraphEntry& entry = single_slot_bm_[skey];
+    STRATA_AGX_HOOK(if (entry.exec == nullptr || entry.slot != rows[0]) strata::agx::park_ring_quiesce_all_devices_agx());   // AGX-HOOK:park-ring-ss-quiesce
     if (entry.exec != nullptr &&
         (entry.layer_ar_active != layer_ar_.active ||
          (layer_ar_.active && entry.layer_ar_mask != layer_ar_.mask))) {
@@ -8735,8 +8601,6 @@ bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std:
         entry.layer_ar_active = layer_ar_.active;
         entry.layer_ar_mask = layer_ar_.mask;
     }
-    if (entry.bitplane >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT)
-        head_bitplane_used_[S] = (entry.bitplane != 0);
     if (res.instantiated_new) {
         std::fprintf(stderr, "strata verify: captured reusable single-slot batch window (S=%d, slot %d%s)\n",
                      S, slot, res.destroyed_prior ? ", replaced after update mismatch" : "");
@@ -8762,40 +8626,6 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
     }
     bool ok = true;
     try {
-#ifdef STRATA_AGX_EXT
-        if (use_collapsed_batch_key(rows, S)) { // AGX-HOOK:collapse-commit-graph
-            const int64_t gdn0 = strata::agx::decode::verifier_collapse_gdn0_agx(this);
-            const int64_t n_gdn_s = strata::agx::decode::verifier_collapse_n_gdn_stage_agx(this);
-            const int64_t qsa0 = strata::agx::decode::verifier_collapse_qsa0_agx(this);
-            const int64_t n_qsa_s = strata::agx::decode::verifier_collapse_n_qsa_stage_agx(this);
-            const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-            const auto* cmeta = strata::agx::decode::verifier_collapse_commit_meta_ptr_agx(this);
-            const int cap_runs = std::max(1, std::min<int>((int) slots_.size(), strata::kernels::kBatchMaxRuns));
-            const int n_max_commit = std::min<int>((int) MT, strata::kernels::kVerifyLongT);
-            copy_i32_from_mapped(commitb_, m_commitb_, (int64_t) slots_.size() * CB, cs_);
-            if (n_gdn_s > 0 && !strata::agx::decode::gdn_commit_layers_meta_agx(
-                    cmeta, strata::agx::decode::verifier_collapse_gdn_table_agx(this), ns_t, n_gdn_s, gdn0,
-                    MT, qkv_L_, h_L_, gate_L_, beta_L_, commitb_, CB, (int) C,
-                    (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
-                    strata::agx::decode::verifier_gdn_inline_commit_agx(this))) {
-                err = "verify: graph collapse commit requires gdn_commit_layers_meta_agx";
-                ok = false;
-            }
-            if (ok && n_qsa_s > 0) {
-                const QsaState& qr0 = slots_[0]->qsa_states[(size_t) qsa0];
-                strata::agx::decode::native_qsa_indexer_append_steps_layers_meta(
-                    cmeta, strata::agx::decode::verifier_collapse_qsa_table_agx(this), ns_t,
-                    idx_raw_L_, qsa0, MT, commitb_, CB,
-                    strata::agx::decode::verifier_collapse_qsa_gammas_agx(this), (int) n_qsa_s,
-                    EPS, s, qr0.idx_pooled_f16, qr0.max_cells, rope_scaling(), cap_runs, cs_, qr0.idx_pooled_fp8);
-            }
-            if (ok && ss_->ple.ready() && ple_stage()) {
-                strata::agx::decode::copy_indexed_ple_meta_agx(
-                    strata::agx::decode::verifier_collapse_ple_hist_agx(this), hist_snap_, HS,
-                    commitb_, CB, cmeta, cap_runs, cs_);
-            }
-        } else {
-#endif
         bool commit_slots_unique = true;
         for (int t = 0; t < S && commit_slots_unique;) {
             const int first = t;
@@ -8803,6 +8633,9 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
             for (int u = 0; u < first; ++u)
                 if (rows[u] == rows[first]) { commit_slots_unique = false; break; }
         }
+        bool mega_ple_done = false;
+        const bool mega_committed = STRATA_AGX_IF(commit_slots_unique && !batch_gdn_deferred_on() && !strata::kernels::e12_decode::e12_decode_enabled() && strata::agx::verifier_try_commit_mega_batch_agx(g, *wt_, slots_, lb_, le_, rows, S, 0, (int) MT, (int) MT, ss_->ple.ready() && ple_stage(), EPS, s, rope_scaling(), qkv_L_, h_L_, gate_L_, beta_L_, idx_raw_L_, hist_snap_, tail_snap_b_, commitb_, m_commitb_, cs_, false, &mega_ple_done));   // AGX-HOOK:commit-mega
+        if (!mega_committed) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
         const bool wide_commit_grp = batch_wide_commit_groups_enabled() && commit_slots_unique;
         if (wide_commit_grp) {
@@ -8822,6 +8655,7 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        const int64_t ag0 = STRATA_AGX_OR(agx_arena_.g0, int64_t(0)), aq0 = STRATA_AGX_OR(agx_arena_.q0, int64_t(0)), nQ_b = STRATA_AGX_OR(((void) nQ, (int64_t) agx_arena_.nQ_alloc), nQ);   // AGX-HOOK:verify-cb-loc
         const uint64_t gdn_conv_off = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
         bool fused = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -8842,7 +8676,8 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
             runs.ntok[runs.n++] = row - first;
         }
         fused = fused && runs.n >= 2;
-        if (fused) gdn_commit_slots(runs, gdn_floats, g.ssm_state_size * HV * g.ssm_state_size,
+        if (STRATA_AGX_OR(strata::agx::verifier_try_gdn_replay_ssm_commit_batch_agx(slots_, rows, S, commitb_, CB, gdn_index, (int) (le_ - lb_ - (le_ / g.qsa_interval - lb_ / g.qsa_interval)), gdn_floats, gdn_conv_off, qkv_L_ + (size_t) (gdn_index - ag0) * MT * C, MT * C, (int) C, (int) HV, cs_), false)) fused = true;   // AGX-HOOK:commit-gdn-rssm-batch
+        else if (fused) gdn_commit_slots(runs, gdn_floats, g.ssm_state_size * HV * g.ssm_state_size,
                                    qkv_L_, h_L_, gate_L_, beta_L_, C, g.ssm_k_heads, HV, MT, 30, cs_);
 #endif
         for (int64_t l = lb_; l < le_ && ok; ++l) {
@@ -8887,7 +8722,7 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                         ccg.first[ccg.n] = first;
                         ++ccg.n;
                     } else if (!grp_conv_commit) {
-                        gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
+                        gdn_conv_commit(conv, qkv_L_ + (size_t) (gdn_index - ag0) * MT * C + (size_t) first * C,
                                         (int) C, keep, cs_);
                     }
                     if (grp_commit) {
@@ -8898,23 +8733,23 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                         ++gg.n;
                         continue;
                     }
-                    gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, (int) C,
-                                        gate_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
-                                        beta_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
+                    gdn_step_norm_multi(state, h_L_ + (size_t) (gdn_index - ag0) * MT * C + (size_t) first * C, (int) C,
+                                        gate_L_ + (size_t) (gdn_index - ag0) * MT * HV + (size_t) first * HV,
+                                        beta_L_ + (size_t) (gdn_index - ag0) * MT * HV + (size_t) first * HV,
                                         z_ + (size_t) first * ZV, (const float*) wnm->data, EPS,
                                         y_dummy_ + (size_t) first * ZV, (int) g.ssm_k_heads,
                                         (int) HV, t - first, keep, cs_,
                                         t - first > 1 ? t - first : 0);   // a 1-row group keeps the 0.1.39 kernel
                 }
                 if (ccg.n > 0)
-                    gdn_conv_commit_groups(ccg, qkv_L_ + (size_t) gdn_index * MT * C, (int) C, cs_);
+                    gdn_conv_commit_groups(ccg, qkv_L_ + (size_t) (gdn_index - ag0) * MT * C, (int) C, cs_);
                 if (gg.n > 0) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                     if (grp_conv_commit)
-                        gdn_conv_commit_groups(gg, (int64_t) gdn_conv_off, qkv_L_ + (size_t) gdn_index * MT * C, (int) C, cs_);
+                        gdn_conv_commit_groups(gg, (int64_t) gdn_conv_off, qkv_L_ + (size_t) (gdn_index - ag0) * MT * C, (int) C, cs_);
 #endif
-                    gdn_step_norm_groups(gg, h_L_ + (size_t) gdn_index * MT * C, (int) C,
-                                         gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
+                    gdn_step_norm_groups(gg, h_L_ + (size_t) (gdn_index - ag0) * MT * C, (int) C,
+                                         gate_L_ + (size_t) (gdn_index - ag0) * MT * HV, beta_L_ + (size_t) (gdn_index - ag0) * MT * HV,
                                          z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV, true,
                                          cs_, true);
                 }
@@ -8939,24 +8774,28 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                             const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                             auto& gr = cg.group[cg.ng++];
                             gr.buffers = QsaIndexerBuffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                            gr.tail_src = tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS;
+                            gr.tail_src = tail_snap_b_ + ((size_t) rows[first] * nQ_b + (qsa_index - aq0)) * TS;
                             gr.pos = commitb_ + (size_t) rows[first] * CB + 2;
                             gr.first = first;
                             gr.ntok = t - first;
                             gr.max_cells = (int) st.max_cells;
                             if (cg.ng == strata::kernels::QsaIndexerCommitGroups::kMax) {
-                                native_qsa_indexer_commit_groups(idx_raw_L_ + (size_t) qsa_index * MT * ID,
+                                native_qsa_indexer_commit_groups(idx_raw_L_ + (size_t) (qsa_index - aq0) * MT * ID,
                                                                  (const float*) wikn->data, EPS, cg, s, rope_scaling(), cs_);
                                 cg = strata::kernels::QsaIndexerCommitGroups{};
                             }
                         }
                         if (cg.ng > 0)
-                            native_qsa_indexer_commit_groups(idx_raw_L_ + (size_t) qsa_index * MT * ID,
+                            native_qsa_indexer_commit_groups(idx_raw_L_ + (size_t) (qsa_index - aq0) * MT * ID,
                                                              (const float*) wikn->data, EPS, cg, s, rope_scaling(), cs_);
                         qsa_commit_grouped = true;
                     }
                 }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+#ifdef STRATA_AGX_EXT
+                if (!qsa_commit_grouped && wide_commit_grp && strata::agx::env().commit_qsa_chunk16)
+                    qsa_commit_grouped = strata::agx::verifier_try_qsa_commit_chunk16_agx(slots_, rows, S, qsa_index, nQ_b, MT, ID, TS, CB, idx_raw_L_, tail_snap_b_, commitb_, (const float*) wikn->data, EPS, s, rope_scaling(), cs_, qsa_index - aq0);   // AGX-HOOK:qsa-commit-chunk16
+#endif
                 if (!qsa_commit_grouped && wide_commit_grp) {
                     QsaIndexerAppendGroups ig{};
                     bool ig_ok = true;
@@ -8985,10 +8824,10 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                         gr.first = first;
                         gr.ntok = t - first;
                         gr.pos_ptr = commitb_ + (size_t) rows[first] * CB + 2;
-                        gr.tail_src = tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS;
+                        gr.tail_src = tail_snap_b_ + ((size_t) rows[first] * nQ_b + (qsa_index - aq0)) * TS;
                     }
                     if (ig_ok && ig.ng > 0) {
-                        native_qsa_indexer_append_groups(idx_raw_L_ + (size_t) (qsa_index * MT) * ID,
+                        native_qsa_indexer_append_groups(idx_raw_L_ + (size_t) ((qsa_index - aq0) * MT) * ID,
                                                          nullptr, 1, (const float*) wikn->data, EPS, ig, s,
                                                          rope_scaling(), cs_);
                         qsa_commit_grouped = true;
@@ -9000,14 +8839,14 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
                     const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
-                    copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
+                    copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ_b + (qsa_index - aq0)) * TS,
                                      TS, cs_);
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
                                                st.idx_pooled_shared ? st.page_table : nullptr,
                                                (st.idx_pooled_shared && st.shared_kv && st.shared_kv->arena)
                                                    ? st.shared_kv->arena->total_pages : 0};
                     for (int u = first; u < t; ++u)
-                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
+                        native_qsa_indexer_append(idx_raw_L_ + (size_t) ((qsa_index - aq0) * MT + u) * ID,
                                                   commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
                                                   0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                   rope_scaling(), cs_);
@@ -9015,24 +8854,18 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                 ++qsa_index;
             }
         }
-        if (ok && ss_->ple.ready() && ple_stage())
+        }
+        if (ok && ss_->ple.ready() && ple_stage() && !mega_ple_done && !STRATA_AGX_IF(strata::agx::verifier_try_ple_rewind_commit_batch_agx(agx_, slots_, rows, S, 0, hist_snap_, commitb_, CB, cs_)))   // AGX-HOOK:ple-rewind-batch-commit
             for (int t = 0; t < S;) {
                 const int first = t;
                 while (t < S && rows[t] == rows[first]) ++t;
                 copy_indexed(slots_[(size_t) rows[first]]->ple_hist, hist_snap_ + (size_t) first * HS,
                              HS, commitb_ + (size_t) rows[first] * CB + 1, HS, cs_);
             }
-#ifdef STRATA_AGX_EXT
-        }
-#endif
     } catch (const std::exception& e) {
         err = std::string("verify batch commit: ") + e.what();
         ok = false;
     }
-#ifdef STRATA_AGX_EXT
-    if (ok && ar_on() && strata::agx::decode_env::batch_doorbell() && m_seq_ != nullptr) // AGX-HOOK:batch-doorbell-commit
-        strata::kernels::doorbell_ring(m_seq_, cs_);
-#endif
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
         if (graph) {
@@ -9054,11 +8887,13 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
 
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
     if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
-    cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
+    auto bk = bkey(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, bk, S, false, false, ar_off_));   // AGX-HOOK:bkey-ccom
+    cudaGraphExec_t& cex = commit_bm_[bk];
     if (cex != nullptr) return true;
+    STRATA_AGX_HOOK(strata::agx::park_ring_quiesce_all_devices_agx());   // AGX-HOOK:park-ring-ccom-quiesce
     cudaGraph_t graph = nullptr;
     if (!record_commit_batch_graph(rows, S, hbase, graph, err)) return false;
-    const bool made = instantiate_evicting(cex, graph, bkey(rows, S, hbase), "verify: batch commit instantiate: ", err);
+    const bool made = instantiate_evicting(cex, graph, bk, "verify: batch commit instantiate: ", err);
     cudaGraphDestroy(graph);
     return made;
 }
@@ -9100,10 +8935,11 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
     const ModelGeometry& g = *g_;
     const uint64_t R = (uint64_t) rows, C = (uint64_t) g.ssm_conv_channels, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) std::max<int64_t>(g.n_gdn_layers(), 1), nQ = (uint64_t) std::max<int64_t>(g.n_qsa_layers(), 1);
+    uint64_t nG = (uint64_t) std::max<int64_t>(g.n_gdn_layers(), 1), nQ = (uint64_t) std::max<int64_t>(g.n_qsa_layers(), 1);
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+    uint64_t nH = R * HS; STRATA_AGX_HOOK(strata::agx::verifier_dc_stage_counts_agx(agx_, g, lb_, le_, ss_ && ss_->ple.ready() && ple_stage(), rows, slots_.size(), nG, nQ, nH));   // AGX-HOOK:dc-stage-size
     const uint64_t CB = 2 + (uint64_t) max_t_, nS = (uint64_t) slots_.size();
-    const uint64_t floats[6] = {nG * R * C, nG * R * C, nG * R * HV, nG * R * HV, nQ * R * ID, R * HS};
+    const uint64_t floats[6] = {nG * R * C, nG * R * C, nG * R * HV, nG * R * HV, nQ * R * ID, nH};
     uint64_t bytes = (nS * CB * 4 + 255) & ~255ull;
     for (uint64_t f : floats) bytes += (f * 4 + 255) & ~255ull;
     if (cudaMalloc(&dc_arena_, bytes) != cudaSuccess) {
@@ -9128,22 +8964,103 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
     return true;
 }
 
+#ifdef STRATA_AGX_EXT
+bool Verifier::prewarm_indirect_deferred(int group_rows, int batch_groups, std::string& err) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    (void) group_rows; (void) batch_groups; (void) err;
+    return false;
+#else
+    if (!strata::agx::env().indirect_knapsack) return false;
+    if (g_ == nullptr || wt_ == nullptr || ss_ == nullptr || cs_ == nullptr ||
+        slots_.empty() || dc_rows_ < 1 || dc_arena_ == nullptr ||
+        dc_qkv_ == nullptr || dc_h_ == nullptr || dc_gate_ == nullptr ||
+        dc_beta_ == nullptr || dc_idx_ == nullptr || dc_hist_ == nullptr ||
+        commitd_ == nullptr || m_commitd_ == nullptr ||
+        batch_gdn_deferred_on() || b_running_ || released_.load() ||
+        group_rows < 1 || batch_groups < 1) {
+        return false;
+    }
+    const OnDevice on_device(device_);
+    refresh_ar();
+    if (ple_stage()) {
+        strata::agx::verifier_maybe_install_ple_agx(agx_, cs_);
+        strata::agx::verifier_ensure_ple_prev_b_agx(agx_, slots_.size(), cs_);
+    }
+    const bool ple_active = ss_->ple.ready() && ple_stage();
+    const int hlim = handoff_rows_ > 0 ? handoff_rows_ : strata::kernels::kVerifyNarrowT;
+    const size_t eff_lim = strata::agx::verifier_batch_graph_cap_agx(batch_graph_limit_);
+    const int max_groups = std::min(batch_groups, strata::agx::kIndirectMaxGroups);
+    static constexpr int kPrewarmS[2] = {16, 12};
+    int warmed = 0;
+    bool keep_going = true;
+
+    for (int S : kPrewarmS) {
+        if (!keep_going) break;
+        if (S > group_rows || S > max_t_ || S > strata::kernels::kVerifyMaxT || S > strata::agx::kIndirectMaxT) {
+            continue;
+        }
+        // Build valid contiguous multi-row layout with >= 2 rows per slot (`keep_rows=false`).
+        int rows[strata::kernels::kVerifyMaxT]{};
+        const int n_runs = std::min<int>(static_cast<int>(slots_.size()), std::max<int>(1, S / 2));
+        int pos_i = 0;
+        for (int r = 0; r < n_runs; ++r) {
+            const int take = (S - pos_i) / (n_runs - r);
+            for (int j = 0; j < take; ++j) rows[pos_i++] = r;
+        }
+        if (batch_self_commits(rows, S)) continue;
+
+        for (int gi = 0; gi < max_groups && keep_going; ++gi) {
+            const int hbase = gi * group_rows;
+            if (hbase + S > dc_rows_) continue;
+            if ((next_ != nullptr || lb_ > 0) && hbase + S > hlim) continue;
+            if (eff_lim > 0 && exec_bm_.size() >= eff_lim) break;
+
+            struct PrewarmGuard {
+                strata::agx::ExtPtr<strata::agx::VerifierExt>& ext;
+                bool& staging_def;
+                ~PrewarmGuard() noexcept {
+                    staging_def = false;
+                    strata::agx::verifier_indirect_finish_launch_agx(ext, /*succeeded=*/false);
+                }
+            } guard{agx_, staging_deferred_};
+
+            if (!strata::agx::verifier_indirect_prepare_launch_agx(
+                    agx_, *g_, lb_, le_, slots_, rows, S, hbase,
+                    /*keep_rows=*/false, ple_active, /*gdn_deferred_on=*/false, cs_)) {
+                keep_going = false;
+                break;
+            }
+            staging_deferred_ = true;
+            auto bk = bkey(rows, S, hbase);
+            strata::agx::verifier_collapse_bkey_agx(agx_, bk, S, lb_ > 0 || le_ < g_->n_layers, true, ar_off_);
+            bm_used_[bk] = ++bm_tick_;
+            if (!capture_batch(rows, S, hbase, err)) { keep_going = false; break; }
+            staging_deferred_ = false;
+            if (!capture_deferred(rows, S, hbase, err)) { keep_going = false; break; }
+            ++warmed;
+        }
+    }
+    if (warmed > 0) {
+        (void) cudaStreamSynchronize(cs_);
+        std::fprintf(stderr,
+                     "[strata-agx] indirect_knapsack: pre-warmed %d deferred graph pair(s) (dev=%d, groups=%d, S={16,12})\n",
+                     warmed, device_, max_groups);
+    }
+    return warmed > 0;
+#endif
+}
+#endif
+
 bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& err) {
     using namespace strata::kernels;
-    auto key = bkey(rows, S, hbase);
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) && dc_rows_ >= 1) { // AGX-HOOK:coalesce-capdef-bkey
-        if (strata::agx::decode::verifier_in_collapse_head_commit_agx(this)) key.push_back(-4);
-        else if (strata::agx::decode::verifier_coalesce_save_enabled_agx()) key.push_back(-3);
-    }
-    const bool skip_save = strata::agx::decode::verifier_coalesce_save_enabled_agx();
-#else
-    const bool skip_save = false;
-#endif
-    const auto dkey = bkey_deferred(rows, S, hbase);
-    cudaGraphExec_t& sex = save_bm_[dkey];
+    auto key = bkey(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, key, S, lb_ > 0 || le_ < g_->n_layers, true, ar_off_));   // AGX-HOOK:bkey-def
+    auto dkey = bkey_deferred(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_indirect_dkey_agx(agx_, dkey, hbase, S, ar_off_));   // AGX-HOOK:indirect-dkey-cap
+    cudaGraphExec_t& sex = save_bm_[STRATA_AGX_OR(strata::agx::verifier_save_bkey_agx(dkey, hbase, S), dkey)];   // AGX-HOOK:save-bkey
     cudaGraphExec_t& cex = dcommit_bm_[dkey];
-    if ((skip_save || sex != nullptr) && cex != nullptr) return true;
+    const bool agx_dc_opt = STRATA_AGX_IF(strata::agx::env().dec_async_barrier_opt || strata::agx::env().dc_direct_write);   // AGX-HOOK:dc-opt-flag
+    STRATA_AGX_HOOK(strata::agx::verifier_touch_dcommit_key_agx(agx_, dkey));
+    if ((sex != nullptr || agx_dc_opt) && cex != nullptr) return true;
+    STRATA_AGX_HOOK(strata::agx::park_ring_quiesce_all_devices_agx());   // AGX-HOOK:park-ring-dcap-quiesce
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
@@ -9170,7 +9087,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         return made;
     };
     // the save: the window's rows [0, S) of the scratch the commit replays -> the group's saved rows [hbase, +S)
-    if (!skip_save && sex == nullptr) {
+    if (sex == nullptr && !agx_dc_opt) {
         if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "verify: begin save capture failed";
             return false;
@@ -9178,43 +9095,23 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         bool ok = true;
         int64_t qsa_index = 0, gdn_index = 0;
         layer_index(qsa_index, gdn_index);
-#ifdef STRATA_AGX_EXT
-        if (use_collapsed_batch_key(rows, S)) { // AGX-HOOK:collapse-dc-save
-            try {
-                strata::agx::decode::dc_save_rows_meta_agx(
-                    strata::agx::decode::verifier_collapse_step_meta_ptr_agx(this),
-                    dc_qkv_, dc_h_, dc_gate_, dc_beta_, dc_idx_, dc_hist_,
-                    qkv_L_, h_L_, gate_L_, beta_L_, idx_raw_L_, hist_snap_, R,
-                    gdn_index, strata::agx::decode::verifier_collapse_n_gdn_stage_agx(this),
-                    qsa_index, strata::agx::decode::verifier_collapse_n_qsa_stage_agx(this),
-                    C, HV, ID, HS, MT, ple, cs_);
-            } catch (const std::exception& e) {
-                err = std::string("verify save meta: ") + e.what();
-                ok = false;
-            }
-        } else {
-#endif
+        const int64_t dc_g0 = STRATA_AGX_OR(gdn_index, int64_t(0)), dc_q0 = STRATA_AGX_OR(qsa_index, int64_t(0)), ag0 = STRATA_AGX_OR(agx_arena_.g0, int64_t(0)), aq0 = STRATA_AGX_OR(agx_arena_.q0, int64_t(0));   // AGX-HOOK:dc-save-base
         auto copy = [&](float* dst, const float* src, int64_t n) {
             ok = ok && cudaMemcpyAsync(dst, src, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
         };
         for (int64_t l = lb_; l < le_; ++l) {
             if (!is_qsa_layer(g, l)) {
-                copy(dc_qkv_ + (size_t) (gdn_index * R + hbase) * C, qkv_L_ + (size_t) gdn_index * MT * C, S * C);
-                copy(dc_h_ + (size_t) (gdn_index * R + hbase) * C, h_L_ + (size_t) gdn_index * MT * C, S * C);
-                copy(dc_gate_ + (size_t) (gdn_index * R + hbase) * HV, gate_L_ + (size_t) gdn_index * MT * HV, S * HV);
-                copy(dc_beta_ + (size_t) (gdn_index * R + hbase) * HV, beta_L_ + (size_t) gdn_index * MT * HV, S * HV);
+                copy(dc_qkv_ + (size_t) ((gdn_index - dc_g0) * R + hbase) * C, qkv_L_ + (size_t) (gdn_index - ag0) * MT * C, S * C);
+                copy(dc_h_ + (size_t) ((gdn_index - dc_g0) * R + hbase) * C, h_L_ + (size_t) (gdn_index - ag0) * MT * C, S * C);
+                copy(dc_gate_ + (size_t) ((gdn_index - dc_g0) * R + hbase) * HV, gate_L_ + (size_t) (gdn_index - ag0) * MT * HV, S * HV);
+                copy(dc_beta_ + (size_t) ((gdn_index - dc_g0) * R + hbase) * HV, beta_L_ + (size_t) (gdn_index - ag0) * MT * HV, S * HV);
                 ++gdn_index;
             } else {
-                copy(dc_idx_ + (size_t) (qsa_index * R + hbase) * ID, idx_raw_L_ + (size_t) qsa_index * MT * ID, S * ID);
+                copy(dc_idx_ + (size_t) ((qsa_index - dc_q0) * R + hbase) * ID, idx_raw_L_ + (size_t) (qsa_index - aq0) * MT * ID, S * ID);
                 ++qsa_index;
             }
         }
-        if (ple) copy(dc_hist_ + (size_t) hbase * HS, hist_snap_, S * HS);
-#ifdef STRATA_AGX_EXT
-        }
-        if (ok && ar_on() && strata::agx::decode_env::batch_doorbell() && m_seq_ != nullptr) // AGX-HOOK:batch-doorbell-save
-            strata::kernels::doorbell_ring(m_seq_, cs_);
-#endif
+        if (ple) { const int64_t ple_rf = STRATA_AGX_OR(strata::agx::verifier_ple_row_floats_agx(agx_, HS), HS); copy(dc_hist_ + (size_t) hbase * ple_rf, hist_snap_, S * ple_rf); }   // AGX-HOOK:ple-rewind-dcsave
         if (!finish(sex, ok, "verify: save capture: ")) {
             if (ok && err.empty()) err = "verify: save capture failed";
             return false;
@@ -9227,46 +9124,16 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             return false;
         }
         bool ok = true;
+        int agx_gdc = STRATA_AGX_OR(strata::agx::verifier_try_indirect_dcommit_agx(agx_, *g_, *wt_, lb_, le_, S, hbase, dc_rows_, max_t_, ple, EPS, s, rope_scaling(), dc_qkv_, dc_h_, dc_gate_, dc_beta_, dc_idx_, dc_hist_, tail_snap_b_, commitd_, m_commitd_, cs_, err), 0);   // AGX-HOOK:indirect-dcommit
+        if (agx_gdc == 0) agx_gdc = STRATA_AGX_OR(strata::agx::verifier_try_record_grouped_dcommit_agx(agx_, *g_, *wt_, slots_, lb_, le_, rows, S, hbase, dc_rows_, max_t_, ple, EPS, s, rope_scaling(), dc_qkv_, dc_h_, dc_gate_, dc_beta_, dc_idx_, dc_hist_, z_, y_dummy_, tail_snap_b_, commitd_, m_commitd_, cs_, err), 0);   // AGX-HOOK:dc-grouped-commit
+        if (agx_gdc != 0) { ok = (agx_gdc > 0); } else
         try {
-#ifdef STRATA_AGX_EXT
-            if (use_collapsed_batch_key(rows, S)) { // AGX-HOOK:collapse-dc-commit
-                const int64_t gdn0 = strata::agx::decode::verifier_collapse_gdn0_agx(this);
-                const int64_t n_gdn_s = strata::agx::decode::verifier_collapse_n_gdn_stage_agx(this);
-                const int64_t qsa0 = strata::agx::decode::verifier_collapse_qsa0_agx(this);
-                const int64_t n_qsa_s = strata::agx::decode::verifier_collapse_n_qsa_stage_agx(this);
-                const int ns_t = strata::agx::decode::verifier_collapse_n_slots_agx(this);
-                const auto* cmeta = strata::agx::decode::verifier_collapse_commit_meta_ptr_agx(this);
-                const int cap_runs = std::max(1, std::min<int>((int) slots_.size(), strata::kernels::kBatchMaxRuns));
-                const int n_max_commit = std::min<int>((int) MT, strata::kernels::kVerifyLongT);
-                copy_i32_from_mapped(commitd_, m_commitd_, (int64_t) slots_.size() * CB, cs_);
-                if (n_gdn_s > 0 && !strata::agx::decode::gdn_commit_layers_meta_agx(
-                        cmeta, strata::agx::decode::verifier_collapse_gdn_table_agx(this), ns_t, n_gdn_s, gdn0,
-                        R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
-                        (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
-                        strata::agx::decode::verifier_gdn_inline_commit_agx(this))) {
-                    err = "verify: graph collapse deferred commit requires gdn_commit_layers_meta_agx";
-                    ok = false;
-                }
-                if (ok && n_qsa_s > 0) {
-                    const QsaState& qr0 = slots_[0]->qsa_states[(size_t) qsa0];
-                    strata::agx::decode::native_qsa_indexer_append_steps_layers_meta(
-                        cmeta, strata::agx::decode::verifier_collapse_qsa_table_agx(this), ns_t,
-                        dc_idx_, qsa0, R, commitd_, CB,
-                        strata::agx::decode::verifier_collapse_qsa_gammas_agx(this), (int) n_qsa_s,
-                        EPS, s, qr0.idx_pooled_f16, qr0.max_cells, rope_scaling(), cap_runs, cs_, qr0.idx_pooled_fp8);
-                }
-                if (ok && ple) {
-                    strata::agx::decode::copy_indexed_ple_meta_agx(
-                        strata::agx::decode::verifier_collapse_ple_hist_agx(this), dc_hist_, HS,
-                        commitd_, CB, cmeta, cap_runs, cs_);
-                }
-            } else {
-#endif
             for (int t = 0; t < S; ++t)
                 if (t == 0 || rows[t] != rows[t - 1])
                     copy_i32_from_mapped(commitd_ + (size_t) rows[t] * CB, m_commitd_ + (size_t) rows[t] * CB, CB, cs_);
             int64_t qsa_index = 0, gdn_index = 0;
             layer_index(qsa_index, gdn_index);
+            const int64_t dc_g0 = STRATA_AGX_OR(gdn_index, int64_t(0)), dc_q0 = STRATA_AGX_OR(qsa_index, int64_t(0)), aq0 = STRATA_AGX_OR(agx_arena_.q0, int64_t(0)), nQ_b = STRATA_AGX_OR(((void) nQ, (int64_t) agx_arena_.nQ_alloc), nQ);   // AGX-HOOK:dc-commit-base
             for (int64_t l = lb_; l < le_ && ok; ++l) {
                 const LayerView v(*wt_, l);
                 if (!is_qsa_layer(g, l)) {
@@ -9280,7 +9147,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         sx.flush_gdn_deferred_layer(gdn_index, cs_);
                         float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        const int64_t row = gdn_index * R + hbase + first;
+                        const int64_t row = (gdn_index - dc_g0) * R + hbase + first;   // AGX-HOOK:dc-commit-gdn
                         gdn_conv_commit(conv, dc_qkv_ + (size_t) row * C, (int) C, keep, cs_);
                         // z only feeds the norm's output, which the commit discards (y_dummy_): the window scratch will do
                         gdn_step_norm_multi(state, dc_h_ + (size_t) row * C, (int) C, dc_gate_ + (size_t) row * HV,
@@ -9297,13 +9164,13 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         const int first = t;
                         while (t < S && rows[t] == rows[first]) ++t;
                         const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
-                        copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
+                        copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ_b + (qsa_index - aq0)) * TS, TS, cs_);
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
                                                    st.idx_pooled_shared ? st.page_table : nullptr,
                                                    (st.idx_pooled_shared && st.shared_kv && st.shared_kv->arena)
                                                        ? st.shared_kv->arena->total_pages : 0};
                         for (int u = first; u < t; ++u)
-                            native_qsa_indexer_append(dc_idx_ + (size_t) (qsa_index * R + hbase + u) * ID,
+                            native_qsa_indexer_append(dc_idx_ + (size_t) ((qsa_index - dc_q0) * R + hbase + u) * ID,   // AGX-HOOK:dc-commit-qsa
                                                       commitd_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
                                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                       rope_scaling(), cs_);
@@ -9311,16 +9178,13 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                     ++qsa_index;
                 }
             }
-            if (ok && ple)
+            if (ok && ple && !STRATA_AGX_IF(strata::agx::verifier_try_ple_rewind_commit_batch_agx(agx_, slots_, rows, S, hbase, dc_hist_, commitd_, CB, cs_)))   // AGX-HOOK:ple-rewind-def-commit
                 for (int t = 0; t < S;) {
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
                     copy_indexed(slots_[(size_t) rows[first]]->ple_hist, dc_hist_ + (size_t) (hbase + first) * HS, HS,
                                  commitd_ + (size_t) rows[first] * CB + 1, HS, cs_);
                 }
-#ifdef STRATA_AGX_EXT
-            }
-#endif
         } catch (const std::exception& e) {
             err = std::string("verify deferred commit: ") + e.what();
             ok = false;
@@ -9329,6 +9193,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             if (ok && err.empty()) err = "verify: deferred commit capture failed";
             return false;
         }
+        STRATA_AGX_HOOK(strata::agx::verifier_touch_dcommit_key_agx(agx_, dkey); strata::agx::verifier_evict_deferred_maps_agx(agx_, save_bm_, dcommit_bm_, &dkey, strata::agx::verifier_batch_graph_cap_agx(64), cs_, err));   // AGX-HOOK:dc-cap-evict
     }
     return true;
 }
@@ -9337,79 +9202,30 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
                                  std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-blr
-#endif
+    bp_state_.reset_materialized();
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
 #ifdef STRATA_AGX_EXT
-    const bool coalesce_save = strata::agx::decode::verifier_coalesce_save_enabled_agx(); // AGX-HOOK:coalesce-launch-rows
-    const bool will_collapse_piggyback =
-        strata::agx::decode::verifier_can_collapse_piggyback_agx(this, use_collapsed_batch_key(rows, S));
-    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this) && !will_collapse_piggyback) {
-        std::vector<int> pdkey;
-        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
-        const auto pit = dcommit_bm_.find(pdkey);
-        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
-            err = "verify: flush pending deferred commit without captured commit graph";
-            return false;
-        }
-        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
-        if (ple != cudaSuccess) {
-            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
-            return false;
-        }
-    }
-    struct DeferredExecScope {
-        Verifier* v;
-        DeferredExecScope(Verifier* self, bool head) : v(self) {
-            strata::agx::decode::verifier_set_deferred_exec_scope_agx(v, true, head);
-        }
-        ~DeferredExecScope() {
-            strata::agx::decode::verifier_set_deferred_exec_scope_agx(v, false, false);
-        }
-    } defer_scope(this, will_collapse_piggyback);
-#else
-    const bool coalesce_save = false;
-    const bool will_collapse_piggyback = false;
+    struct AgxIndLaunchGuard {
+        strata::agx::ExtPtr<strata::agx::VerifierExt>& ext;
+        bool ok = false;
+        ~AgxIndLaunchGuard() noexcept { strata::agx::verifier_indirect_finish_launch_agx(ext, ok); }
+    } agx_ind_guard{agx_, false};
+    (void) strata::agx::verifier_indirect_prepare_launch_agx(agx_, *g_, lb_, le_, slots_, rows, S, hbase, batch_self_commits(rows, S), ss_->ple.ready() && ple_stage(), batch_gdn_deferred_on(), cs_);   // AGX-HOOK:indirect-launch-prep
 #endif
     staging_deferred_ = true;
     const bool staged = stage_batch(rows, S, hbase, tokens, pos, err);
     staging_deferred_ = false;
-    if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
-    auto key = bkey(rows, S, hbase);
-#ifdef STRATA_AGX_EXT
-    if (will_collapse_piggyback) key.push_back(-4);
-    else if (coalesce_save) key.push_back(-3);
-    const bool run_zd = strata::agx::decode::verifier_last_batch_zero_dram_agx(this); // AGX-HOOK:zero-dram-key-blr
-    if (run_zd) key.push_back(-5);
-    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, run_zd);
-#endif
-    const auto exec_it = exec_bm_.find(key);
-    if (exec_it == exec_bm_.end() || exec_it->second == nullptr) {
-        err = "verify: batch_launch_rows without captured window graph";
-        return false;
-    }
-#ifdef STRATA_AGX_EXT
-    if (will_collapse_piggyback && !strata::agx::decode::verifier_stage_piggyback_commit_meta_agx(this, cs_, err))
-        return false;
-#endif
-    cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
-    if (le == cudaSuccess && !coalesce_save) {
-        const auto dkey = bkey_deferred(rows, S, hbase);
-        le = cudaGraphLaunch(save_bm_[dkey], cs_);   // the rows the commit replays, kept for it
-    }
+    const bool agx_eager = STRATA_AGX_IF(strata::agx::verifier_lazy_consume_eager_agx(agx_) && staged); if (!staged || (!agx_eager && !capture_deferred(rows, S, hbase, err))) return false;   // AGX-HOOK:lazy-eager-launch
+    auto key = bkey(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, key, S, lb_ > 0 || le_ < g_->n_layers, true, ar_off_); strata::agx::verifier_arm_deferred_eos_agx(agx_));   // AGX-HOOK:bkey-launch-def
+    auto dkey = bkey_deferred(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_indirect_dkey_agx(agx_, dkey, hbase, S, ar_off_));   // AGX-HOOK:indirect-dkey-launch
+    cudaGraph_t agx_g = nullptr; cudaError_t le = cudaSuccess; if (agx_eager) { if (!record_batch_window_graph(rows, S, hbase, agx_g, err, false)) return false; } else { bp_state_.select_batch(key); auto it = exec_bm_.find(key); le = (it != exec_bm_.end() && it->second != nullptr) ? cudaGraphLaunch(it->second, cs_) : cudaErrorInvalidValue; }   // AGX-HOOK:lazy-eager-run
+    if (le == cudaSuccess && !STRATA_AGX_IF(strata::agx::verifier_try_fused_dc_save_agx(agx_, *g_, lb_, le_, dc_rows_, max_t_, hbase, S, ss_->ple.ready() && ple_stage(), dc_qkv_, qkv_L_, dc_h_, h_L_, dc_gate_, gate_L_, dc_beta_, beta_L_, dc_idx_, idx_raw_L_, dc_hist_, hist_snap_, cs_, agx_eager))) { if (agx_eager && !capture_deferred(rows, S, hbase, err)) return false; auto sit = save_bm_.find(STRATA_AGX_OR(strata::agx::verifier_save_bkey_agx(dkey, hbase, S), dkey)); le = (sit != save_bm_.end() && sit->second != nullptr) ? cudaGraphLaunch(sit->second, cs_) : cudaErrorInvalidValue; }   // AGX-HOOK:dc-fused-save
+    STRATA_AGX_HOOK(if (le == cudaSuccess) { agx_ind_guard.ok = true; if (agx_eager) strata::agx::verifier_lazy_mark_eager_dkey_agx(agx_, dkey); else strata::agx::verifier_touch_dcommit_key_agx(agx_, dkey); strata::agx::verifier_arm_done_seq_agx(agx_, ar_on(), cs_); });   // AGX-HOOK:dc-done-seq
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_batch_doorbell_agx(
-        this,
-        ar_on() && strata::agx::decode_env::batch_doorbell() && m_seq_ != nullptr && h_seq_ != nullptr,
-        coalesce_save ? 1u : 2u);
-#endif
     const int64_t steps = ar_on() ? 0 : (layer_ar_.active ? layer_ar_.step_count(1) : (le_ - lb_));
     ring_now();
     b_state_.store(strata::core::batch_state_pack(steps, 0), std::memory_order_release);
@@ -9420,73 +9236,18 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
-    const auto dkey = bkey_deferred(rows, S, hbase);
-    const auto it = dcommit_bm_.find(dkey);
-    if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
-    const int64_t CB = 2 + max_t_;
 #ifdef STRATA_AGX_EXT
-    const bool will_collapse_piggyback =
-        strata::agx::decode::verifier_can_collapse_piggyback_agx(this, use_collapsed_batch_key(rows, S));
-    if (will_collapse_piggyback) { // AGX-HOOK:collapse-queue-dcommit
-        if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) {
-            const bool overlap = strata::agx::decode::verifier_pending_dcommit_overlaps_agx(this, rows, S);
-            std::vector<int> pdkey;
-            if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
-            const auto pit = dcommit_bm_.find(pdkey);
-            if (pit == dcommit_bm_.end() || pit->second == nullptr) {
-                err = "verify: flush pending deferred commit without captured commit graph";
-                return false;
-            }
-            const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
-            if (ple != cudaSuccess) {
-                err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
-                return false;
-            }
-            if (overlap && cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = "verify: pending commit overlap sync failed";
-                return false;
-            }
-        }
-        for (int t = 0; t < S;) {
-            const int first = t;
-            while (t < S && rows[t] == rows[first]) ++t;
-            const int n = keep[rows[first]];
-            if (n < 1 || n > t - first) { err = "verify: accepted prefix is outside its slot group"; return false; }
-            int32_t* c = h_commitd_ + (size_t) rows[first] * CB;
-            c[0] = n;
-            c[1] = n - 1;
-            for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) pos[first + j] : -1;
-        }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (!strata::agx::decode::verifier_queue_pending_dcommit_agx(this, rows, S, hbase, keep, dkey, err))
-            return false;
-        if (ple_stage())
-            for (int t = 0; t < S;) {
-                const int first = t;
-                while (t < S && rows[t] == rows[first]) ++t;
-                SessionState& sx = *slots_[(size_t) rows[first]];
-                for (int u = first; u < first + keep[rows[first]]; ++u) {
-                    sx.ple_prev[0] = sx.ple_prev[1];
-                    sx.ple_prev[1] = tokens[u];
-                }
-            }
-        return true;
-    }
-    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) {
-        std::vector<int> pdkey;
-        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
-        const auto pit = dcommit_bm_.find(pdkey);
-        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
-            err = "verify: flush pending deferred commit without captured commit graph";
-            return false;
-        }
-        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
-        if (ple != cudaSuccess) {
-            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
-            return false;
-        }
-    }
+    struct AgxIndCommitGuard {
+        strata::agx::ExtPtr<strata::agx::VerifierExt>& ext;
+        ~AgxIndCommitGuard() noexcept { strata::agx::verifier_indirect_finish_commit_agx(ext); }
+    } agx_ind_commit_guard{agx_};
+    (void) strata::agx::verifier_indirect_prepare_commit_agx(agx_, rows, S, hbase);   // AGX-HOOK:indirect-commit-prep
 #endif
+    auto dkey = bkey_deferred(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_indirect_dkey_agx(agx_, dkey, hbase, S, ar_off_));   // AGX-HOOK:indirect-dkey-commit
+    const auto it = dcommit_bm_.find(dkey);
+    const bool agx_eager_dc = (it == dcommit_bm_.end() || it->second == nullptr) && STRATA_AGX_IF(strata::agx::verifier_lazy_consume_eager_dkey_agx(agx_, dkey));   // AGX-HOOK:lazy-eager-dcommit-chk
+    if (!agx_eager_dc && (it == dcommit_bm_.end() || it->second == nullptr)) { err = "verify: a deferred commit without its window"; return false; }
+    const int64_t CB = 2 + max_t_;
     // Each slot's accepted prefix.  The graph reads it from mapped memory when it runs; this slot's entry is written
     // again only at its next verdict, which comes after its next window has passed this stage - behind this commit.
     for (int t = 0; t < S;) {
@@ -9500,13 +9261,10 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) pos[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-#ifdef STRATA_AGX_EXT
-    if (use_collapsed_batch_key(rows, S) &&
-        !strata::agx::decode::verifier_upload_commit_meta_agx(this, rows, S, hbase, cs_, err, keep))
-        return false;
-#endif
+    if (agx_eager_dc) { const int gdc = STRATA_AGX_OR(strata::agx::verifier_try_record_grouped_dcommit_agx(agx_, *g_, *wt_, slots_, lb_, le_, rows, S, hbase, dc_rows_, max_t_, ss_->ple.ready() && ple_stage(), EPS, shapes_of(*g_), strata::kernels::rope_scaling(), dc_qkv_, dc_h_, dc_gate_, dc_beta_, dc_idx_, dc_hist_, z_, y_dummy_, tail_snap_b_, commitd_, m_commitd_, cs_, err, true), 0); if (gdc < 0) return false; if (gdc == 0) { if (!capture_deferred(rows, S, hbase, err)) return false; const auto it2 = dcommit_bm_.find(dkey); if (it2 == dcommit_bm_.end() || it2->second == nullptr || cudaGraphLaunch(it2->second, cs_) != cudaSuccess) { err = "verify: eager deferred commit fallback failed"; return false; } } } else {   // AGX-HOOK:lazy-eager-dcommit
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
+    }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens), the accepted rows only
         for (int t = 0; t < S;) {
@@ -9524,25 +9282,6 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
 bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err,
                                  const strata::program::batch_direct_slot::SingleSlotGraphKey* keep_single) {
     evicted = false;
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-evict
-        const OnDevice on_device(device_);
-        std::vector<int> pdkey;
-        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
-        const auto pit = dcommit_bm_.find(pdkey);
-        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
-            err = "verify: flush pending deferred commit without captured commit graph";
-            return false;
-        }
-        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
-        if (ple != cudaSuccess) {
-            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
-            return false;
-        }
-    }
-    const bool async_retire = graph_key_collapse_on(); // AGX-HOOK:collapse-evict
-    if (async_retire && !strata::agx::decode::verifier_drain_retired_graphs_agx(this, false, err)) return false;
-#endif
     auto old = exec_bm_.end();
     uint64_t oldest = UINT64_MAX;
     for (auto it = exec_bm_.begin(); it != exec_bm_.end(); ++it) {
@@ -9569,6 +9308,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
         for (const auto& kv : single_slot_bm_) consider(kv.first, kv.second.exec);
         for (const auto& kv : single_slot_commit_bm_) consider(kv.first, kv.second.exec);
         if (!have_victim) return true;
+        STRATA_AGX_HOOK(strata::agx::park_ring_quiesce_all_devices_agx());   // AGX-HOOK:park-ring-evict-quiesce
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = "verify: synchronizing before single-slot graph eviction failed";
             return false;
@@ -9587,29 +9327,22 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
         evicted = true;
         return true;
     }
+    STRATA_AGX_HOOK(strata::agx::park_ring_quiesce_all_devices_agx());   // AGX-HOOK:park-ring-evict-quiesce2
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "verify: synchronizing before batch graph eviction failed";
+        return false;
+    }
     const auto old_key = old->first;
-    void* ex0 = old->second;
+    if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
-    void* ex1 = nullptr;
+    bp_state_.erase_batch(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
-        ex1 = commit_old->second;
+        if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
         commit_bm_.erase(commit_old);
     }
-#ifdef STRATA_AGX_EXT
-    if (async_retire) {
-        if (!strata::agx::decode::verifier_retire_graph_agx(this, ex0, ex1, nullptr, cs_, err)) return false;
-    } else
-#endif
-    {
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = "verify: synchronizing before batch graph eviction failed";
-            return false;
-        }
-        if (ex0) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(ex0));
-        if (ex1) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(ex1));
-    }
+    STRATA_AGX_HOOK(strata::agx::verifier_evict_deferred_maps_agx(agx_, save_bm_, dcommit_bm_, nullptr, strata::agx::verifier_batch_graph_cap_agx(64), cs_, err));   // AGX-HOOK:dc-evict-lru
     evicted = true;
     return true;
 }
@@ -9620,23 +9353,6 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: a prelaunched window is pending; its graph cannot be dropped";
         return false;
     }
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-drop
-        const OnDevice on_device(device_);
-        std::vector<int> pdkey;
-        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
-        const auto pit = dcommit_bm_.find(pdkey);
-        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
-            err = "verify: flush pending deferred commit without captured commit graph";
-            return false;
-        }
-        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
-        if (ple != cudaSuccess) {
-            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
-            return false;
-        }
-    }
-#endif
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
@@ -9659,6 +9375,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 }
                 bank.launched[s][t] = bank.launched_nr[s][t] = false;
             }
+        bank.bp_solo.clear_all();
     };
 #endif
     for (int s = 0; s < 2; ++s)
@@ -9671,6 +9388,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
         }
+    bp_state_.clear_solo_linear();
     {
         bool any_tree = false;
         for (int s = 0; s < 2 && !any_tree; ++s)
@@ -9713,6 +9431,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
     const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
     if (victim == 0) return true;
+    STRATA_AGX_HOOK(strata::agx::park_ring_quiesce_all_devices_agx());   // AGX-HOOK:park-ring-wevict-quiesce
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before window graph eviction failed";
         return false;
@@ -9721,6 +9440,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     cudaGraphExecDestroy(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    bp_state_.clear_solo_entry(ar_off_, sel_long_, victim);
     evicted = true;
     return true;
 }
@@ -9840,14 +9560,6 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         return false;
     }
     int freed = 0;
-#ifdef STRATA_AGX_EXT
-    if (ie == cudaErrorMemoryAllocation && graph_key_collapse_on() &&
-        strata::agx::decode::verifier_collapse_has_retired_agx(this)) { // AGX-HOOK:collapse-oom-drain
-        (void) cudaGetLastError();
-        if (!strata::agx::decode::verifier_drain_retired_graphs_agx(this, true, err)) return false;
-        ie = cudaGraphInstantiate(&got, graph, flags);
-    }
-#endif
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted;) {
         (void) cudaGetLastError();
         if (!evict_batch_graph(key, evicted, err, keep_single)) return false;
@@ -9907,24 +9619,6 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err, int64_t pos0) {
 #endif
 }
 
-bool Verifier::use_collapsed_batch_key(const int* rows, int S) const noexcept {
-#ifdef STRATA_AGX_EXT
-    static const bool bh_on = [] {
-        const char* v = std::getenv("STRATA_BATCH_HANDOFF");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    const bool ple_ready = ss_ != nullptr && ss_->ple.ready() && ple_stage();
-    const bool ple_bkv = ple_ready && ss_->ple.w.key_bf16 != nullptr && ss_->ple.w.value_bf16 != nullptr &&
-                         strata::kernels::ple_native_bf16_enabled() &&
-                         strata::kernels::ple_native_postops_enabled();
-    return strata::agx::decode::verifier_use_collapsed_batch_key_agx(
-        this, slots_, rows, S, g_batch_self_commit, bh_on, ple_ready, ple_bkv);
-#else
-    (void) rows; (void) S;
-    return false;
-#endif
-}
-
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err, bool allow_ple_overlap) {
     using namespace strata::kernels;
@@ -9948,60 +9642,40 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         if (sx.shared_kv && !shared_kv_prepare_write(sx, pos[t], 1, (void*) cs_, err)) return false;
     }
     refresh_ar();
+    STRATA_AGX_HOOK(if (ple_stage()) { strata::agx::verifier_maybe_install_ple_agx(agx_, cs_); strata::agx::verifier_ensure_ple_prev_b_agx(agx_, slots_.size(), cs_); });   // AGX-HOOK:batch-ple-install
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
-    const bool single_slot_cache = use_single_slot_cache(rows, S);
+    const bool single_slot_cache = use_single_slot_cache(rows, S) && !STRATA_AGX_IF(strata::agx::verifier_indirect_active_agx(agx_));   // AGX-HOOK:indirect-no-ss-cache
     const auto single_slot_key = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_last_batch_zero_dram_agx(this, false); // AGX-HOOK:zero-dram-stage
-    bool want_zd = !single_slot_cache && g_ != nullptr && le_ >= g_->n_layers &&
-        strata::agx::decode::verifier_can_use_batch_zero_dram_topk_agx(
-            this, head_, rows, S, use_collapsed_batch_key(rows, S) ? effective_s_key(S) : S,
-            slot_sp_, slot_bias_dev_, head_sampling_, /*need_logits=*/false) &&
-        strata::agx::decode::native_head_prepare_zero_dram_topk(
-            *head_, use_collapsed_batch_key(rows, S) ? effective_s_key(S) : S);
-    if (want_zd) {
-        std::string zd_err;
-        if (!strata::agx::decode::verifier_stage_batch_zero_dram_penalties_agx(
-                head_, rows, S, tokens, slots_.size(), slot_sp_, slot_tail_, cs_, zd_err)) {
-            want_zd = false;
-        }
-    }
-    strata::agx::decode::verifier_set_last_batch_zero_dram_agx(this, want_zd);
-#endif
     if (single_slot_cache) {
         single_slot_used_[single_slot_key] = ++bm_tick_;
         if (!capture_batch_single_slot(rows, S, hbase, err) ||
             (!staging_deferred_ && !capture_commit_batch_single_slot(rows, S, hbase, err)))
             return false;
     } else {
-        auto key = bkey(rows, S, hbase);
-#ifdef STRATA_AGX_EXT
-        if (strata::agx::decode::verifier_in_deferred_exec_scope_agx(this) && dc_rows_ >= 1) { // AGX-HOOK:coalesce-stage-bkey
-            if (strata::agx::decode::verifier_in_collapse_head_commit_agx(this)) key.push_back(-4);
-            else if (strata::agx::decode::verifier_coalesce_save_enabled_agx()) key.push_back(-3);
-        }
-        if (want_zd) key.push_back(-5);
-#endif
+        auto key = bkey(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, key, S, lb_ > 0 || le_ < g_->n_layers, staging_deferred_, ar_off_));   // AGX-HOOK:bkey-stage
         bool evicted = false;
-        if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
+        if (STRATA_AGX_IF(strata::agx::verifier_lazy_should_run_eager_agx(agx_, key, rows, S, slots_.size(), dc_rows_, max_t_, g_->n_layers, lb_, le_, staging_deferred_, ar_on(), prof_on_, exec_bm_.find(key) != exec_bm_.end() && exec_bm_.find(key)->second != nullptr))) {} else {   // AGX-HOOK:lazy-eager-stage
+        if (const size_t eff_lim = STRATA_AGX_OR(strata::agx::verifier_batch_graph_cap_agx(batch_graph_limit_), batch_graph_limit_); eff_lim > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= eff_lim &&   // AGX-HOOK:batch-graph-cap
             !evict_batch_graph(key, evicted, err))
             return false;
         bm_used_[key] = ++bm_tick_;
         // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
         if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
             return false;
+        }
     }
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
-        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
+        const int32_t rpos = (int32_t) (pos[t] + STRATA_AGX_OR(strata::agx::mrope_decoupled_slot_delta_agx(rows[t]), 0));   // AGX-HOOK:mrope-decoupled-batch
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rpos;
         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
         int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
-        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos[t];
-        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos[t];
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rpos;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rpos;
     }
     if (ss_->ple.ready() && ple_stage()) {
         uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
@@ -10015,16 +9689,12 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
         }
         static const bool overlap = env_on("STRATA_BATCH_PLE_OVERLAP");
-#ifdef STRATA_AGX_EXT
-        if (strata::agx::decode::verifier_ple_vram_stage_rows_agx(this, ple_rows, S)) { // AGX-HOOK:ple-vram-batch
-            batch_ple_pending_ = false;
-        } else
-#endif
         if (overlap && allow_ple_overlap && ar_on() && lb_ == 0 && le_ >= g.n_layers && next_ == nullptr &&
-            (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
+            (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0 &&
+            !STRATA_AGX_IF(strata::agx::verifier_ple_early_stage_agx(agx_))) {
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
             batch_ple_pending_ = true;
-        } else if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+        } else if (!STRATA_AGX_IF(strata::agx::verifier_stage_ple_ids_agx(agx_, ple_rows, (int64_t) S * PLE_N_HEADS)) && !ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;   // AGX-HOOK:ple-stage-4
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
     // decoding may change the prefix length after comparing the draft with these picks.
@@ -10039,7 +9709,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
     }
     *(volatile uint32_t*) h_seq_ = 0;
-    *(volatile uint32_t*) h_flag_ = 0;
+    *(volatile uint32_t*) h_flag_ = (ar_on() && ss_->ple.ready() && ple_stage() && STRATA_AGX_IF(strata::agx::verifier_ple_early_stage_agx(agx_) || (!batch_ple_pending_ && strata::agx::env().park_per_device_ring))) ? 1u : 0u;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
@@ -10048,6 +9718,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     strata_store_fence();
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
         !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+    STRATA_AGX_HOOK(if (head_ != nullptr && head_->loaded() && (!head_->is_split() || S <= head_->max_split_t())) (void) strata::agx::native_head_stage_bm64_batch_agx(head_, rows, S, tokens, slot_tail_, slot_sp_, (int) n_vocab_, cs_, nullptr, 0, pos));   // AGX-HOOK:bm64-stage-batch
     last_t_ = S;
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];
     row_base_ = hbase;   // the graphs' key (and nothing else) reads it until the next stage_batch
@@ -10056,15 +9727,6 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     last_batch_skey_ = single_slot_key;
     for (int t = 0; t < S; ++t) { last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     ms_host += ms_since(t0);
-#ifdef STRATA_AGX_EXT
-    if (use_collapsed_batch_key(rows, S)) { // AGX-HOOK:collapse-stage-meta
-        if (!strata::agx::decode::verifier_stage_collapse_meta_agx(
-                this, slots_, rows, S, effective_s_key(S), hbase, cs_, err))
-            return false;
-    } else {
-        strata::agx::decode::verifier_sync_gdn_pingpong_slots_agx(this, rows, S, cs_);
-    }
-#endif
     return true;
 }
 
@@ -10081,7 +9743,18 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // each row runs in its slot's state and commits there (a one-token window); nothing is left for commit_slots
     if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
     (void) pool; (void) user;
-    if (!strata::metal_engine::window_run_slots(metal_, rows, S, tokens, pos, out, err)) return false;
+    bool need_logits = false;
+    for (int t = 0; t < S; ++t) {
+        const int b = rows[t];
+        if (b < 0 || (size_t) b >= slot_sp_.size()) continue;
+        const auto& sp = slot_sp_[(size_t) b];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (!(sp.greedy || sp.temperature <= 0.0f) || pen || sp.logit_bias != nullptr) {
+            need_logits = true;
+            break;
+        }
+    }
+    if (!strata::metal_engine::window_run_slots(metal_, rows, S, tokens, pos, out, err, need_logits)) return false;
     last_t_ = S;
     for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     last_batch_ = true;
@@ -10114,10 +9787,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-rsr
-#endif
+    bp_state_.reset_materialized();
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
@@ -10129,18 +9799,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             return false;
         }
         run_exec = it->second.exec;
+        bp_state_.select_single_slot(it->second.bitplane);
     } else {
-        auto bk = bkey(rows, S, 0);
-#ifdef STRATA_AGX_EXT
-        const bool run_zd = strata::agx::decode::verifier_last_batch_zero_dram_agx(this); // AGX-HOOK:zero-dram-key-rsr
-        if (run_zd) bk.push_back(-5);
-        strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, run_zd);
-#endif
+        auto bk = bkey(rows, S, 0); STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, bk, S, lb_ > 0 || le_ < g_->n_layers, false, ar_off_));   // AGX-HOOK:bkey-run-slots
         run_exec = exec_bm_[bk];
+        bp_state_.select_batch(bk);
     }
-#ifdef STRATA_AGX_EXT
-    if (ple_stage() && ss_->ple.ready()) strata::agx::decode::verifier_ple_vram_maybe_promote_agx(this, cs_); // AGX-HOOK:ple-vram-promote-batch
-#endif
+    STRATA_AGX_HOOK(strata::agx::verifier_kv_lookahead_on_batch_agx(agx_, g, slots_.data(), (int) slots_.size(), rows, S, pos, lb_, le_, cs_));   // AGX-HOOK:kv-prefetch-batch-win
     const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -10162,7 +9827,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                 const Clock::time_point tp = Clock::now();
                 bool ok = false;
                 try {
-                    ok = ss_->ple.table->gather_batch(batch_ple_rows_.data(), (size_t) S, h_ple_, err);
+                    ok = STRATA_AGX_IF(strata::agx::verifier_stage_ple_ids_agx(agx_, batch_ple_rows_.data(), (int64_t) S * PLE_N_HEADS)) || ss_->ple.table->gather_batch(batch_ple_rows_.data(), (size_t) S, h_ple_, err);   // AGX-HOOK:ple-stage-5
                 } catch (const std::exception& e) {
                     err = std::string("verify batch: PLE gather: ") + e.what();
                 } catch (...) {
@@ -10376,13 +10041,9 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
             }
             commit_exec = cit->second.exec;
         } else {
-            commit_exec = commit_bm_[bkey(last_rows_, S, row_base_)];
+            auto bk = bkey(last_rows_, S, row_base_); STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, bk, S, false, false, ar_off_));   // AGX-HOOK:bkey-commit-slots
+            commit_exec = commit_bm_[bk];
         }
-#ifdef STRATA_AGX_EXT
-        if (use_collapsed_batch_key(last_rows_, S) &&
-            !strata::agx::decode::verifier_upload_commit_meta_agx(this, last_rows_, S, row_base_, cs_, err, keep))
-            return false;
-#endif
         const cudaError_t le = cudaGraphLaunch(commit_exec, cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
         (void) cudaStreamQuery(cs_);   // kick the command buffer so commit overlaps immediately with drafting
@@ -10407,47 +10068,17 @@ bool Verifier::commit_slot_prefixes_wait(std::string& err) {
     (void) err;
     return true;
 #endif
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-cpw
-        const OnDevice on_device(device_);
-        std::vector<int> pdkey;
-        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
-        const auto pit = dcommit_bm_.find(pdkey);
-        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
-            err = "verify: flush pending deferred commit without captured commit graph";
-            return false;
-        }
-        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
-        if (ple != cudaSuccess) {
-            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
-            return false;
-        }
-    }
-#endif
     if (batch_commit_pending_) {
         const OnDevice on_device(device_);
         const bool need_sync = batch_commit_need_sync_;
         batch_commit_pending_ = false;
         batch_commit_need_sync_ = false;
         if (need_sync) {
-#ifdef STRATA_AGX_EXT
-            if (g_commit_async && strata::agx::decode_env::async_stage_wait() && commit_done_ != nullptr) { // AGX-HOOK:async-stage-wait
-                const cudaError_t re = cudaEventRecord(commit_done_, cs_);
-                if (re != cudaSuccess) {
-                    err = std::string("verify: batch commit event: ") + cudaGetErrorString(re);
-                    if (next_ != nullptr) { std::string ign; (void) next_->commit_slot_prefixes_wait(ign); }
-                    return false;
-                }
-                commit_pending_ = true;
-            } else
-#endif
-            {
-                const cudaError_t se = cudaStreamSynchronize(cs_);
-                if (se != cudaSuccess) {
-                    err = std::string("verify: batch commit: ") + cudaGetErrorString(se);
-                    if (next_ != nullptr) { std::string ign; (void) next_->commit_slot_prefixes_wait(ign); }
-                    return false;
-                }
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) {
+                err = std::string("verify: batch commit: ") + cudaGetErrorString(se);
+                if (next_ != nullptr) { std::string ign; (void) next_->commit_slot_prefixes_wait(ign); }
+                return false;
             }
         }
         ms_commit += ms_since(batch_commit_t0_);
@@ -10545,35 +10176,21 @@ bool Verifier::sample_rows(int S, std::string& err) {
             any = true;
         }
         if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+        STRATA_AGX_HOOK(if (any) strata::agx::verifier_refresh_deferred_eos_agx(agx_, (const int32_t*) h_out_, S));   // AGX-HOOK:eos-refresh-leg
         return true;
     }
 #endif
     const OnDevice on_device(device_);
+    STRATA_AGX_HOOK(if (head_ != nullptr && head_->loaded() && strata::agx::native_head_try_finish_bm64_batch_agx(head_, last_rows_, S, last_pos_b_, slot_sp_, (int) n_vocab_, (int32_t*) h_out_, m_out_, cs_)) { strata::agx::verifier_refresh_deferred_eos_agx(agx_, (const int32_t*) h_out_, S); return true; });   // AGX-HOOK:bm64-finish-batch
     using strata::kernels::SamplerSlotRow;
     constexpr int kSlotHistMax = 4096;
     std::vector<SamplerSlotRow> draws;
     draws.reserve(S);
     int max_hlen = 0;
-#ifdef STRATA_AGX_EXT
-    const bool zd_active = last_batch_ && strata::agx::decode::verifier_last_run_zero_dram_topk_agx(this) &&
-                           !split_logits_materialized_ && head_ != nullptr && head_->loaded() &&
-                           head_->is_split() && S > 0 && S <= head_->max_split_t(); // AGX-HOOK:zero-dram-sample
-#else
-    const bool zd_active = false;
-#endif
     for (int t = 0; t < S; ++t) {
         auto sp = slot_sp_[(size_t) last_rows_[t]];
         const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) {
-            if (zd_active) {
-                sp.greedy = true;
-                sp.temperature = 0.0f;
-                sp.penalty_last_n = 0;
-                SamplerSlotRow row{}; row.params = sp; row.logits_row = t; row.out_idx = t;
-                draws.push_back(row);
-            }
-            continue;
-        }
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
         sp.counter = (uint64_t) last_pos_b_[t];
         if (!pen) sp.penalty_last_n = 0;
         else max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
@@ -10581,15 +10198,8 @@ bool Verifier::sample_rows(int S, std::string& err) {
         draws.push_back(row);
     }
     if (draws.empty()) return true;
-    bool zd_sampled = false;
-#ifdef STRATA_AGX_EXT
-    if (zd_active) {
-        zd_sampled = strata::agx::decode::native_head_sample_split_dist_topk_slots(
-            *head_, nullptr, S, draws.data(), (int) draws.size(), nullptr, nullptr, 0, m_out_, cs_, nullptr);
-    }
-#endif
     std::vector<int32_t> hrows_fallback;
-    if (!zd_sampled && max_hlen > 0) {
+    if (max_hlen > 0) {
         std::vector<const int32_t*> tails(slots_.size(), nullptr);
         std::vector<int64_t> n_tails(slots_.size(), 0);
         for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
@@ -10631,31 +10241,24 @@ bool Verifier::sample_rows(int S, std::string& err) {
             row.history = slot_hist_d_ + (size_t) row.logits_row * max_hlen; row.history_len = max_hlen;
         }
     }
-    if (!zd_sampled) {
-        ensure_full_logits(S, false);
-        ensure_head_logits(S, false);
-        std::vector<SamplerSlotRow> sampled;
-        sampled.reserve(draws.size());
-        for (const auto& row : draws) {
-            if (row.params.greedy || strata::kernels::sampler_temperature_greedy(row.params.temperature))
-                strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
-                                              row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
-            else sampled.push_back(row);
-        }
-        if (!sampled.empty() && !strata::kernels::sample_tokens_slots(head_logits_, (int) n_vocab_, sampled.data(),
-                                                                      (int) sampled.size(), m_out_, cs_)) {
-            for (const auto& row : sampled)
-                strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
-                                              row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
-        }
+    ensure_full_logits(S, false);
+    ensure_head_logits(S, false);
+    std::vector<SamplerSlotRow> sampled;
+    sampled.reserve(draws.size());
+    for (const auto& row : draws) {
+        if (row.params.greedy || strata::kernels::sampler_temperature_greedy(row.params.temperature))
+            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+        else sampled.push_back(row);
     }
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_sample_want_async_agx(this)) { // AGX-HOOK:sampler-async
-        if (strata::agx::decode::verifier_record_sample_event_agx(this, cs_, err)) return true;
-        if (!err.empty()) return false;
+    if (!sampled.empty() && !strata::kernels::sample_tokens_slots(head_logits_, (int) n_vocab_, sampled.data(),
+                                                                  (int) sampled.size(), m_out_, cs_)) {
+        for (const auto& row : sampled)
+            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
     }
-#endif
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    STRATA_AGX_HOOK(strata::agx::verifier_refresh_deferred_eos_agx(agx_, (const int32_t*) h_out_, S));   // AGX-HOOK:eos-refresh-smp
     return true;
 #endif
 }
@@ -10693,7 +10296,7 @@ bool Verifier::batch_repack_rows(const int* rows, int S, int hbase, const int* s
                 if (source[i] != i) copy(base + i * width, base + source[i] * width, width);
         };
         int64_t qi = 0, gi = 0;
-        for (int64_t l = 0; l < le_; ++l) {
+        for (int64_t l = STRATA_AGX_OR(lb_, int64_t(0)); l < le_; ++l) {   // AGX-HOOK:dc-repack-local
             if (is_qsa_layer(g, l)) {
                 if (l >= lb_) compact(dc_idx_, qi, g.idx_key_dim);
                 ++qi;
@@ -10708,12 +10311,13 @@ bool Verifier::batch_repack_rows(const int* rows, int S, int hbase, const int* s
             }
         }
         if (ss_->ple.ready() && ple_stage())
-            compact(dc_hist_, 0, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM);
+            compact(dc_hist_, 0, STRATA_AGX_OR(strata::agx::verifier_ple_row_floats_agx(agx_, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM), (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM));   // AGX-HOOK:ple-rewind-repack
     }
     if (handoff) {
         // Only the last completed stage still has a live handoff. It can be mapped host
         // memory or peer VRAM. Use one idle residual row as scratch for overlapping moves.
         float* hand = hand_out_ + hbase * handoff_floats(g);
+        if (const int rh = STRATA_AGX_OR(strata::agx::verifier_try_repack_handoff_agx(hand, handoff_floats(g), S, source, g.n_embd, g.hc, R_, cs_), 0); rh != 0) { if (rh < 0) status = cudaErrorUnknown; } else   // AGX-HOOK:handoff-bf16-repack
         batch_repack_handoff(old_S, S, source, g.n_embd, g.hc, [&](int64_t dst, int64_t src, int64_t width) {
             copy(R_, hand + src, width);
             copy(hand + dst, R_, width);
@@ -10736,28 +10340,9 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
                                      const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-bls
-#endif
+    bp_state_.reset_materialized();
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_has_pending_dcommit_agx(this)) { // AGX-HOOK:flush-pending-dcommit-bls
-        std::vector<int> pdkey;
-        if (!strata::agx::decode::verifier_take_pending_dcommit_agx(this, pdkey, cs_, err)) return false;
-        const auto pit = dcommit_bm_.find(pdkey);
-        if (pit == dcommit_bm_.end() || pit->second == nullptr) {
-            err = "verify: flush pending deferred commit without captured commit graph";
-            return false;
-        }
-        const cudaError_t ple = cudaGraphLaunch(pit->second, cs_);
-        if (ple != cudaSuccess) {
-            err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(ple);
-            return false;
-        }
-    }
-#endif
     if (!stage_batch(rows, S, hbase, tokens, pos, err)) return false;
     cudaGraphExec_t run_exec = nullptr;
     cudaGraphExec_t commit_exec = nullptr;
@@ -10768,6 +10353,7 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
             return false;
         }
         run_exec = it->second.exec;
+        bp_state_.select_single_slot(it->second.bitplane);
         if (!batch_self_commits(rows, S)) {
             const auto cit = single_slot_commit_bm_.find(last_batch_skey_);
             if (cit == single_slot_commit_bm_.end() || cit->second.exec == nullptr || cit->second.slot != rows[0]) {
@@ -10777,32 +10363,17 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
             commit_exec = cit->second.exec;
         }
     } else {
-        auto bk = bkey(rows, S, hbase);
-        if (!batch_self_commits(rows, S)) commit_exec = commit_bm_[bk];
-#ifdef STRATA_AGX_EXT
-        const bool run_zd = strata::agx::decode::verifier_last_batch_zero_dram_agx(this); // AGX-HOOK:zero-dram-key-bls
-        if (run_zd) bk.push_back(-5);
-        strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, run_zd);
-#endif
+        auto bk = bkey(rows, S, hbase); STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, bk, S, lb_ > 0 || le_ < g_->n_layers, false, ar_off_));   // AGX-HOOK:bkey-launch-sel
         run_exec = exec_bm_[bk];
+        bp_state_.select_batch(bk);
+        if (!batch_self_commits(rows, S)) { auto cbk = bk; STRATA_AGX_HOOK(strata::agx::verifier_collapse_bkey_agx(agx_, cbk, S, false, false, ar_off_)); commit_exec = commit_bm_[cbk]; }
     }
-#ifdef STRATA_AGX_EXT
-    if (commit_exec != nullptr && use_collapsed_batch_key(rows, S) &&
-        !strata::agx::decode::verifier_upload_commit_meta_agx(this, rows, S, hbase, cs_, err))
-        return false;
-#endif
+    STRATA_AGX_HOOK(strata::agx::verifier_arm_deferred_eos_agx(agx_); strata::agx::verifier_disarm_moe_trunc_agx(agx_));   // AGX-HOOK:arm-deferred-eos
     cudaError_t le = cudaGraphLaunch(run_exec, cs_);
     if (le == cudaSuccess && commit_exec != nullptr)   // (else the window has kept its rows itself)
         le = cudaGraphLaunch(commit_exec, cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_batch_doorbell_agx(
-        this,
-        ar_on() && strata::agx::decode_env::batch_doorbell() && !last_batch_single_slot_ &&
-            m_seq_ != nullptr && h_seq_ != nullptr,
-        commit_exec != nullptr ? 2u : 1u); // AGX-HOOK:batch-doorbell-bls
-#endif
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {
             SessionState& sx = *slots_[(size_t) rows[t]];
@@ -10878,21 +10449,6 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
 
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (!b_running_) return 1;
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_is_sampling_agx(this)) { // AGX-HOOK:sampler-async-poll
-        const OnDevice on_device(device_);
-        const int sr = strata::agx::decode::verifier_poll_sample_event_agx(this, err);
-        if (sr == 0) return 0;
-        if (sr < 0) { b_running_ = false; return -1; }
-        const int S = last_t_;
-        for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
-        note_nonfinite(S, last_pos_b_);
-        ++windows;
-        b_running_ = false;
-        progress_beat();
-        return 1;
-    }
-#endif
     auto step_layer = [&](int64_t k) -> int64_t {
         return layer_ar_.active ? layer_ar_.layer_for_step(k, 1) : (lb_ + k);
     };
@@ -10926,6 +10482,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
             return 0;
         }
     }
+    if (STRATA_AGX_IF(strata::agx::verifier_fast_poll_pending_agx(agx_, ar_on(), last_ring()))) return 0;   // AGX-HOOK:dec-fast-poll
     const OnDevice on_device(device_);
     const int S = last_t_;
     // the layers that have rung so far (batch_serve); with one still to ring: did the graph finish without it, or
@@ -10950,39 +10507,11 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         }
         return 0;
     }
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode_env::batch_doorbell() && ar_on() &&
-        strata::agx::decode::verifier_batch_doorbell_active_agx(this)) { // AGX-HOOK:batch-doorbell-poll
-        volatile uint32_t* const seq = h_seq_;
-        const uint32_t want = strata::agx::decode::verifier_batch_seq_want_agx(this);
-        if (*seq < want) {
-            const auto now = Clock::now();
-            if (now - last_ring() > std::chrono::milliseconds(2)) {
-                const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
-                    err = "verify batch: the window never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                    b_running_ = false;
-                    return -1;
-                }
-                if (now - last_ring() > std::chrono::seconds(20)) {
-                    err = "verify batch: timed out waiting for the window ring" +
-                          released_note(release_gpu_waits(5000));
-                    b_running_ = false;
-                    return -1;
-                }
-            }
-            return 0;
-        }
-        strata_load_fence();
-    } else
-#endif
-    {
-        const cudaError_t q = cudaStreamQuery(cs_);
-        if (q == cudaErrorNotReady) return 0;
-        if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
-    }
-    const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
+    const cudaError_t q = cudaStreamQuery(cs_);
+    if (q == cudaErrorNotReady) return 0;
+    if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
+    const bool agx_skip_copy = STRATA_AGX_IF(strata::agx::verifier_finish_fast_poll_agx(agx_, ar_on()));   // AGX-HOOK:dec-skip-copy-q
+    const cudaError_t qc = agx_skip_copy ? cudaSuccess : cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -10992,26 +10521,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     }
     if (prof_on_) collect_profile();
     if (last_stage()) {
-#ifdef STRATA_AGX_EXT
-        if (strata::agx::decode_env::sampler_async()) { // AGX-HOOK:sampler-async-launch
-            strata::agx::decode::verifier_set_sample_pending_agx(this, false);
-            strata::agx::decode::verifier_set_sample_want_async_agx(this, true);
-            const bool ok_s = sample_rows(S, err);
-            strata::agx::decode::verifier_set_sample_want_async_agx(this, false);
-            if (!ok_s) { b_running_ = false; return -1; }
-            if (strata::agx::decode::verifier_sample_pending_agx(this)) {
-                const int sr = strata::agx::decode::verifier_poll_sample_event_agx(this, err);
-                if (sr == 0) {
-                    strata::agx::decode::verifier_set_sampling_agx(this, true);
-                    return 0;
-                }
-                if (sr < 0) { b_running_ = false; return -1; }
-            }
-        } else
-#endif
-        {
-            if (!sample_rows(S, err)) { b_running_ = false; return -1; }
-        }
+        if (!sample_rows(S, err)) { b_running_ = false; return -1; }
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
     }
@@ -11078,6 +10588,7 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     for (int t = 0; t < T && nf_row_ < 0; ++t)
         if ((nf_mask_ >> t) & 1u) nf_row_ = t;
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
+    STRATA_AGX_HOOK(if (nf_row_ >= 0) strata::agx::verifier_note_nonfinite_agx(agx_, nf_row_, nf_pos_));   // AGX-HOOK:vram-nf-pinpoint
 }
 
 void Verifier::ensure_full_logits(int T, bool sync) const {
@@ -11087,20 +10598,6 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
 #else
     if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
     const OnDevice on_device(device_);
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::decode::verifier_last_run_zero_dram_topk_agx(this) && head_mixed_ != nullptr &&
-        head_logits_ != nullptr && g_ != nullptr) { // AGX-HOOK:zero-dram-materialize
-        const int64_t N = g_->n_embd;
-        const int step = std::max(1, std::min(max_t_, strata::kernels::kVerifyMaxT));
-        for (int h0 = 0; h0 < T; h0 += step) {
-            const int HT = std::min(T - h0, step);
-            strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
-            head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_,
-                                    m_out_ + h0, nullptr, cs_);
-        }
-        strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(const_cast<Verifier*>(this), false);
-    }
-#endif
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
@@ -11165,7 +10662,7 @@ bool Verifier::capture_all(std::string& err) {
     // shrink or a swap can take some of its experts out of VRAM while pipelined windows run (a prompt read beside them,
     // STRATA_PIPED_CONCURRENT), and those windows then need the doorbell graph, as run() takes (exec_nr_).  Nothing can
     // be captured once pipelined windows are in flight, so the doorbell variants are captured here too.
-    if (all_resident_) {
+    if (all_resident_ && !STRATA_AGX_IF(strata::agx::pipeline_should_skip_nr_capture_agx(all_resident_, ar_off_))) {   // AGX-HOOK:pipe-skip-nr-cap
         const bool off0 = ar_off_;
         ar_off_ = true;
         for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
@@ -11250,13 +10747,11 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+    STRATA_AGX_HOOK(if (ple_stage()) strata::agx::verifier_maybe_install_ple_agx(agx_, cs_));   // AGX-HOOK:pl-ple-install
     const Clock::time_point t0 = Clock::now();
     last_batch_ = false;
     split_logits_materialized_ = false;
-    bitplane_logits_materialized_ = false;
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::verifier_set_last_run_zero_dram_topk_agx(this, false); // AGX-HOOK:zero-dram-reset-run
-#endif
+    bp_state_.reset_materialized();
     bool staged = pl_prestaged_ && last_t_ == T && last_pos0_ == pos0;
     for (int t = 0; staged && t < T; ++t) staged = last_tokens_[t] == tokens[t];
     if (staged && ss.ple.ready() && ple_stage())
@@ -11273,18 +10768,14 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
+    STRATA_AGX_HOOK(if (head_ != nullptr && head_->loaded() && (!head_->is_split() || T <= head_->max_split_t())) (void) strata::agx::native_head_stage_bm64_mask_agx(head_, T, (int) n_vocab_, nullptr, 0, 0, hist_d_, hist_len_, sampling_, false, cs_, pos0, head_sampling_));   // AGX-HOOK:bm64-pl-stage
     strata::dispatch::Stats::get().graph_launch(T, ar ? 0 : 1);
     const bool pl_pre_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar, fl_ple_);
-#ifdef STRATA_AGX_EXT
-    if (fl_ple_ && strata::agx::decode::verifier_ple_vram_stage_rows_agx(this, pl_ple_rows_.data(), T)) { // AGX-HOOK:ple-vram-pipe
-        strata::agx::decode::verifier_ple_vram_maybe_promote_agx(this, cs_);
-        fl_ple_ = false;
-    }
-#endif
-    if ((peer_autonomous_ || pl_pre_ple) && fl_ple_) {
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+    if ((peer_autonomous_ || pl_pre_ple || STRATA_AGX_IF(strata::agx::verifier_ple_early_stage_agx(agx_))) && fl_ple_) {
+        if (!STRATA_AGX_IF(strata::agx::verifier_stage_ple_ids_agx(agx_, pl_ple_rows_.data(), (int64_t) T * strata::kernels::PLE_N_HEADS)) && !ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;   // AGX-HOOK:ple-stage-6
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
+        if (ar && STRATA_AGX_IF(strata::agx::verifier_ple_early_stage_agx(agx_))) *(volatile uint32_t*) h_flag_ = 1;
         fl_ple_ = false;
     }
     if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
@@ -11294,6 +10785,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         }
     }
     fl_ar_ = ar;
+    bp_state_.select_solo(/*is_tree=*/false, ar_off_, sl, T);
     const cudaError_t le = cudaGraphLaunch(exec_w, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -11330,7 +10822,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     auto gather_ple = [&]() -> bool {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (!STRATA_AGX_IF(strata::agx::verifier_stage_ple_ids_agx(agx_, pl_ple_rows_.data(), (int64_t) T * strata::kernels::PLE_N_HEADS)) && !ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;   // AGX-HOOK:ple-stage-7
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);
@@ -11459,7 +10951,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) && !STRATA_AGX_IF(head_ != nullptr && head_->loaded() && strata::agx::native_head_try_finish_bm64_pl_agx(head_, T, (int) n_vocab_, last_pos0_, sampling_, m_out_, cs_))) {   // AGX-HOOK:bm64-pl-finish
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;

@@ -25,10 +25,6 @@
 #include "strata/core/green_ctx.hpp"
 #include <array>
 #include <cstdio>
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/core/graph_collapse.hpp"
-#include "strata/agx/env_decode.hpp"
-#endif
 
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/expert_source.hpp"
@@ -36,6 +32,9 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/layer_ar_plan.hpp"
 #include "strata/core/session.hpp"
+#include "strata/agx/ext_state.hpp"   // AGX-HOOK:verify-hpp-inc
+#include "strata/agx/hooks.hpp"
+#include "strata/core/verify_bitplane_state.hpp"
 #include "strata/program/batch_direct_slot.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
@@ -52,17 +51,11 @@
 #include <functional>
 #include <map>
 #include <cstdint>
-#ifdef STRATA_AGX_EXT
-#include <memory>
-#endif
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
-#ifdef STRATA_AGX_EXT
-namespace strata::agx { struct VerifierExt; }
-#endif
 
 namespace strata::core {
 
@@ -349,6 +342,9 @@ public:
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
     /// before it drops a window nobody will read.
     bool commit_deferred() const;
+    /// Undo what a window did before its commit (the QSA indexer tails and the PLE history advance inside the window graph):
+    /// for a window that is dropped instead of committed.  Only while commit_deferred().
+    bool drop_window(std::string& err);
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
@@ -422,6 +418,11 @@ public:
     // after the verdict, replays from there.  Everything else the commit reads is per slot already.
     /// The saved buffers for `rows` hand-off rows (after init_slots).
     bool init_deferred_commit(int rows, std::string& err);
+#ifdef STRATA_AGX_EXT
+    /// Pre-warm indirect deferred batch graphs (`S in {16, 12}`, `keep_rows=false`) ONLY after live
+    /// `slots_` + `dc_*` init and `verifier_indirect_prepare_launch_agx == true` (fail-safe skip).
+    bool prewarm_indirect_deferred(int group_rows, int batch_groups, std::string& err);
+#endif
     bool deferred_commit_on() const { return dc_rows_ > 0; }
     /// The window over the slots `rows` (a slot's rows contiguous) at hand-off rows [hbase, hbase + S), its save right
     /// behind it, and no commit (batch_commit_rows, after the verdict).  The PLE history advances at the commit.
@@ -562,6 +563,10 @@ public:
     bool enable_taps_ready_event(std::string& err);
     cudaEvent_t taps_ready_event() const { return taps_ready_ev_; }
     void set_taps_launch_cb(std::function<void(int T, int64_t pos0)> cb) { taps_launch_cb_ = std::move(cb); }
+#ifdef STRATA_AGX_EXT
+    bool prepare_spec_ctx_landing_async(float* landing, int landing_device, int rows,
+                                        cudaStream_t wait_stream, cudaEvent_t last_taps_ev);
+#endif
 #endif
     /// Batch windows tap too (default off: the graphs of --batch windows carry no tap kernels): the slot drafters of DFlash2 read rows of tap_dev().  Before init.
     void set_batch_taps(bool on) { tap_batch_ = on; }
@@ -642,6 +647,8 @@ public:
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+    STRATA_AGX_FIELD(strata::agx::ExtPtr<strata::agx::VerifierExt>& agx_ext() noexcept { return agx_; })   // AGX-HOOK:verify-ext-get
+    STRATA_AGX_FIELD(const strata::agx::ExtPtr<strata::agx::VerifierExt>& agx_ext() const noexcept { return agx_; })   // AGX-HOOK:verify-ext-cget
 
 private:
     const GreenPartition* green_ = nullptr;
@@ -675,50 +682,14 @@ private:
         return strata::program::batch_direct_slot::use_single_slot_graph_cache(
             single_slot_reuse_, staging_deferred_, rows, S);
     }
-    bool record_batch_window_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err);
+    bool record_batch_window_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err, bool capture_graph = true);   // AGX-HOOK:lazy-eager-rec
     bool record_commit_batch_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err);
     bool capture_batch_single_slot(const int* rows, int S, int hbase, std::string& err);
     bool capture_commit_batch_single_slot(const int* rows, int S, int hbase, std::string& err);
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
-    static bool graph_key_collapse_on() noexcept {
-#ifdef STRATA_AGX_EXT
-        return strata::agx::decode_env::graph_key_collapse();
-#else
-        return false;
-#endif
-    }
-    static bool graph_s_tiers_on() noexcept {
-#ifdef STRATA_AGX_EXT
-        return strata::agx::decode_env::graph_s_tiers();
-#else
-        return false;
-#endif
-    }
-    static int batch_s_tier(int S, int b_group_max = 4) noexcept {
-#ifdef STRATA_AGX_EXT
-        return strata::agx::decode::batch_s_tier(S, b_group_max, strata::agx::decode_env::batch_group_graphs());
-#else
-        return S;
-#endif
-    }
-    int effective_s_key(int S) const noexcept {
-#ifdef STRATA_AGX_EXT
-        const int t = strata::agx::decode::effective_s_key(
-            S, max_t_, graph_s_tiers_on(), 4, strata::agx::decode_env::batch_group_graphs());
-        return t;
-#else
-        return S;
-#endif
-    }
-    bool use_collapsed_batch_key(const int* rows, int S) const noexcept;
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
-        if (use_collapsed_batch_key(rows, S)) {
-            std::vector<int> k = {-1, effective_s_key(S), ar_off_ ? 1 : 0};
-            strata::core::append_layer_ar_bkey(k, layer_ar_);
-            return k;
-        }
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
         strata::core::append_layer_ar_bkey(k, layer_ar_);
@@ -726,9 +697,6 @@ private:
     }
     /// Key for deferred save/commit graphs (independent of per-layer MoE residency bitmask).
     std::vector<int> bkey_deferred(const int* rows, int S, int hbase) const {
-        if (use_collapsed_batch_key(rows, S)) {
-            return {-2, effective_s_key(S), ar_off_ ? 1 : 0};
-        }
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
         return k;
@@ -882,10 +850,9 @@ private:
     uint32_t* h_dev_skip_ = nullptr;      ///< mapped host per-step device-skip indicator (1 = device handled step k)
     uint32_t* m_dev_skip_ = nullptr;
     size_t dev_skip_n_ = 0;
-    bool head_bitplane_used_[strata::kernels::kVerifyLongT + 1] = {};   ///< per-T: captured graph ran vhead_bitplane_argmax into m_out_ (head_logits_ lazy)
+    strata::core::VerifyBitplaneState<strata::kernels::kVerifyLongT, strata::spec::TreePlan16::kMaxT> bp_state_;
     int last_rec_bitplane_ = -1;                                        ///< transient capture result from record_window(): -1 no head, 0 full, 1 bitplane
-    mutable bool bitplane_logits_materialized_ = false;                 ///< current window's head_logits_ already materialized from head_mixed_
-    void ensure_head_logits(int T, bool sync = false) const;            ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_[T]
+    void ensure_head_logits(int T, bool sync = false) const;            ///< materialize full head_logits_ from head_mixed_ on demand when the last launched graph used bit-plane head
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -918,6 +885,7 @@ private:
         cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        strata::core::SoloBitplaneBank<strata::kernels::kVerifyLongT> bp_solo;
     };
     std::vector<strata::kernels::LoopVisit> cyc_visits_;
     std::vector<float*> cyc_out_;
@@ -1171,11 +1139,10 @@ private:
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
-    float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    float* hist_snap_ = nullptr;                              // (T + 1) * NG_HIST * NG_HC_DIM: after each row, then before the window
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
-#ifdef STRATA_AGX_EXT
-    std::unique_ptr<strata::agx::VerifierExt> agx_; // AGX-HOOK:ext-ptr
-#endif
+    STRATA_AGX_FIELD(strata::agx::ExtPtr<strata::agx::VerifierExt> agx_;)   // AGX-HOOK:verify-ext
+    STRATA_AGX_FIELD(strata::agx::VerifierStageArenaPlan agx_arena_{};)   // AGX-HOOK:verify-stage-arena
 };
 
 }  // namespace strata::core

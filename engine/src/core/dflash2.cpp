@@ -1,5 +1,8 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/core_hooks.hpp"  // AGX-HOOK:planar-head-raw-reader-inc
+#endif
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
@@ -19,6 +22,7 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/p2p_safe.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
@@ -115,7 +119,7 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 bool mapped(size_t bytes, void** h, void** d) {
-    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
@@ -193,9 +197,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     dpend_bytes_ = 0;
     dpend_pinned_ = true;
     dpend_pooled_ = false;
-    fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+    fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
 #else  // not STRATA_RTX30_CUDA: the base text
-    fr(landing_); dpend_.clear([](float* p) { cudaFreeHost(p); }); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+    fr(landing_); dpend_.clear([](float* p) { cudaFreeHost(p); }); fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
 #endif  // STRATA_RTX30_CUDA
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -518,32 +522,66 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
 bool Dflash2Drafter::make_streams(std::string& err) {
     // the draft round runs while the verifier's async commit still has work on the card: a high-priority stream keeps it from queueing behind that
     // (CUDA by default; on HIP only with STRATA_DF2_PRIO=1, where the engine's other streams keep the default priority)
+    auto reset_streams = [&] {
+        if (cs_) { (void) cudaStreamDestroy(cs_); cs_ = nullptr; }
+        if (cs2_) { (void) cudaStreamDestroy(cs2_); cs2_ = nullptr; }
+    };
     int prio_lo = 0, prio_hi = 0;
+    cudaError_t ce = cudaSuccess;
 #if defined(STRATA_USE_HIP)
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
-    if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
+    if (hi_prio && hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != hipSuccess) {
+        (void) hipGetLastError();
+        prio_lo = prio_hi = 0;
+    }
+    const int dprio = hi_prio ? prio_hi : 0;
+    ce = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, dprio);
+    if (ce == cudaSuccess) ce = hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, dprio);
+    if (ce != cudaSuccess) {
+        // #10735: some ROCm drivers/cards (e.g. gfx906) reject hipStreamCreateWithPriority even at priority 0;
+        // fall back cleanly to default non-blocking streams before failing.
+        reset_streams();
+        (void) cudaGetLastError();
+        ce = hipStreamCreateWithFlags(&cs_, hipStreamNonBlocking);
+        if (ce == cudaSuccess) ce = hipStreamCreateWithFlags(&cs2_, hipStreamNonBlocking);
+    }
+    if (ce != cudaSuccess) {
+        reset_streams();
+        err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
 #else
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
-    cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+    if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prio_lo = prio_hi = 0;
+    }
     const int dprio = hi_prio ? prio_hi : 0;
     bool made_green = false;
     if (green_ != nullptr && green_->active()) {
         if (green_->create_decode_stream(&cs_, dprio) && green_->create_decode_stream(&cs2_, dprio)) {
             made_green = true;
         } else {
-            if (cs_) { (void) cudaStreamDestroy(cs_); cs_ = nullptr; }
-            if (cs2_) { (void) cudaStreamDestroy(cs2_); cs2_ = nullptr; }
+            reset_streams();
         }
     }
-    if (!made_green &&
-        (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, dprio) != cudaSuccess ||
-         cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, dprio) != cudaSuccess)) {
-#endif
-        err = "dflash2: stream";
-        return false;
+    if (!made_green) {
+        ce = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, dprio);
+        if (ce == cudaSuccess) ce = cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, dprio);
+        if (ce != cudaSuccess) {
+            // #10735: fall back to default-priority non-blocking streams when priority stream creation fails.
+            reset_streams();
+            (void) cudaGetLastError();
+            ce = cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking);
+            if (ce == cudaSuccess) ce = cudaStreamCreateWithFlags(&cs2_, cudaStreamNonBlocking);
+        }
+        if (ce != cudaSuccess) {
+            reset_streams();
+            err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
     }
+#endif
     for (auto& e : ev_hs_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: head events"; return false; }
     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -559,6 +597,35 @@ bool Dflash2Drafter::make_streams(std::string& err) {
         cudaEventCreate(&ev_b_);
     }
     return true;
+}
+
+/// Stage the verifier's QSA selection row into the draft-device-local buffer (#10809).
+/// In a multi-GPU layer split the verifier lives on another card, so build_sparse_slots_kernel
+/// must never dereference a cross-device pointer directly. Returns the draft-local row, or
+/// nullptr so the kernel takes its existing landmark fallback instead of faulting.
+const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int sel_cap) {
+    if (sel_row_dev == nullptr) return nullptr;
+    const int n = (sel_cap < 2064) ? sel_cap : 2064;
+    if (n <= 0) return nullptr;
+#if defined(STRATA_USE_HIP)
+    hipPointerAttribute_t at{};
+    const bool known = (hipPointerGetAttributes(&at, sel_row_dev) == cudaSuccess);
+    const int pdev = known ? (int) at.device : -1;
+#else
+    cudaPointerAttributes at{};
+    const bool known = (cudaPointerGetAttributes(&at, sel_row_dev) == cudaSuccess);
+    const int pdev = known ? (int) at.device : -1;
+#endif
+    (void) cudaGetLastError();
+    if (known && pdev == device_) return sel_row_dev;   // already on the draft card: direct is fine
+    if (d_qsa_row_ == nullptr) return nullptr;
+    // Capture-safe async copy on the draft stream (becomes a graph memcpy node during capture).
+    if (cudaMemcpyAsync(d_qsa_row_, sel_row_dev, sizeof(int32_t) * (size_t) n,
+                        cudaMemcpyDefault, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return d_qsa_row_;
 }
 
 bool Dflash2Drafter::alloc(std::string& err) {
@@ -704,7 +771,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
             if (pok) vram_ += 2 * (uint64_t) pool_bytes;
         }
         pok = pok && dev(&pos_to_slot_, (size_t) kPosMapCap) && dev(&d_sparse_slots_, 1024) &&
-              dev(&d_nlong_, 1) && dev(&d_long_slots_tmp_, 1024) &&
+              dev(&d_nlong_, 1) && dev(&d_long_slots_tmp_, 1024) && dev(&d_qsa_row_, 2064) &&
               dev(&ksparse_all_, sp_elems) && dev(&vsparse_all_, sp_elems);
         if (pok) {
             cudaMemset(pos_to_slot_, 0xff, (size_t) kPosMapCap * sizeof(int32_t));
@@ -715,6 +782,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
             (void) cudaGetLastError();
             for (int l = 0; l < L_; ++l) { if (kpool_[l]) cudaFree(kpool_[l]); if (vpool_[l]) cudaFree(vpool_[l]); kpool_[l] = vpool_[l] = nullptr; }
             if (pos_to_slot_) { cudaFree(pos_to_slot_); pos_to_slot_ = nullptr; }
+            if (d_qsa_row_) { cudaFree(d_qsa_row_); d_qsa_row_ = nullptr; }
             if (d_sparse_slots_) { cudaFree(d_sparse_slots_); d_sparse_slots_ = nullptr; }
             if (d_nlong_) { cudaFree(d_nlong_); d_nlong_ = nullptr; }
             if (d_long_slots_tmp_) { cudaFree(d_long_slots_tmp_); d_long_slots_tmp_ = nullptr; }
@@ -828,7 +896,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         dhead_shared_ = true;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
+#ifdef STRATA_AGX_EXT
+    } else if (!vocab.empty() && !head->is_split() && head_device >= 0 && head_device != device_) {   // AGX-HOOK:tp-head-df2-split-first
+#else
     } else if (!vocab.empty() && head_device >= 0 && head_device != device_) {
+#endif
         // the head is on another card: gather the subset's rows there, copy them over once
         const size_t bytes = (size_t) ((int64_t) vocab.size() * row_bytes);
         uint8_t* tmp = nullptr;
@@ -850,7 +922,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
-        const cudaError_t pe = cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
+        const cudaError_t pe = strata::core::p2p_safe_memcpy_sync(dhead_, device_, tmp, head_device, bytes);
         { const OnDevice on_head(head_device); cudaFree(tmp); }
         if (pe != cudaSuccess) { err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe); return false; }
         vram_ += bytes;
@@ -885,6 +957,10 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
+#ifdef STRATA_AGX_EXT
+    if (vocab.empty() && head->is_split()) { err = "dflash2: sharded output head requires a draft vocabulary subset"; return false; }   // AGX-HOOK:tp-head-df2-req-vocab
+    if (vocab.empty()) strata::agx::native_head_register_raw_reader_agx(head, "dflash2_full_vocab");
+#endif
     int eff_head_type = head->type();
     int64_t eff_row_bytes = row_bytes;
 #ifdef STRATA_DF2_Q4_HEAD
@@ -978,6 +1054,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                 }
                 if (ok) {
                     full_head_w_ = head->weights();
+                    STRATA_AGX_HOOK(strata::agx::native_head_register_raw_reader_agx(head, "dflash2_shortlist"));   // AGX-HOOK:planar-q6k-df2-raw-lock
                     full_head_type_ = head->type();
                     full_head_rows_ = full_rows;
                     short_base_ = n_base;
@@ -1004,6 +1081,9 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
         }
     }
+#ifdef STRATA_AGX_EXT
+    if (shortlist_on && short_i8_ == nullptr && head->is_split()) init_split_shortlist_agx(head, vocab);   // AGX-HOOK:df2-split-shortlist-init
+#endif
 #endif
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * eff_row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
@@ -1680,7 +1760,8 @@ cudaError_t Dflash2Drafter::clear_ring_tags_gpu(int64_t pos0, int count, cudaStr
 }
 
 void Dflash2Drafter::spec_ctx_launch(cudaEvent_t taps_ready_ev, int n, int64_t pos0) {
-    if (!spec_ctx_ready_ || spec_ctx_in_flight_ || ctx_pending_ || launched_ || has_deferred() || tree_mode_ ||
+    if (!spec_ctx_ready_ || spec_ctx_in_flight_ || ctx_pending_ || launched_ || has_deferred() ||
+        tree_mode_ || tree16_mode_ ||
         prof_ != nullptr || taps_ready_ev == nullptr || pos0 < 0 || n < 1 || n > kRows ||
         ctx_exec_[n] == nullptr || exec_[0] == nullptr) {
         return;
@@ -1863,7 +1944,11 @@ void Dflash2Drafter::shortlist_reset_live() {
 
 void Dflash2Drafter::shortlist_observe_tokens(const int32_t* toks, int64_t n) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#ifdef STRATA_AGX_EXT
+    if (!short_live_on_ || short_i8_ == nullptr || (full_head_w_ == nullptr && split_head_agx_ == nullptr) || toks == nullptr || n <= 0) return;   // AGX-HOOK:df2-split-shortlist-obs
+#else
     if (!short_live_on_ || short_i8_ == nullptr || full_head_w_ == nullptr || toks == nullptr || n <= 0) return;
+#endif
     if (short_live_ >= kShortlistLiveMax) return;
     std::vector<int32_t> add;
     const int rem = kShortlistLiveMax - short_live_;
@@ -1885,6 +1970,10 @@ void Dflash2Drafter::shortlist_observe_tokens(const int32_t* toks, int64_t n) {
     const OnDevice on_device(device_);
     (void) cudaMemcpy(short_live_ids_dev_, add.data(), (size_t) n_add * sizeof(int32_t), cudaMemcpyHostToDevice);
     (void) cudaMemcpy(short_vocab_ + dst_off, add.data(), (size_t) n_add * sizeof(int32_t), cudaMemcpyHostToDevice);
+#ifdef STRATA_AGX_EXT
+    if (full_head_w_ == nullptr && split_head_agx_ != nullptr) observe_split_shortlist_agx(add.data(), n_add, dst_off);   // AGX-HOOK:df2-split-shortlist-repack
+    else
+#endif
     (void) kernels::df2_head_repack_i8(full_head_type_, full_head_w_, short_live_ids_dev_, n_add, N_,
                                        short_i8_ + (size_t) dst_off * (size_t) N_, short_sc_ + dst_off, cs_);
     (void) cudaMemcpy(short_n_dev_, &new_total, sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -2482,7 +2571,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     int spec_ctx_n_hit = 0;
     if (spec_ctx_in_flight_) {
         const bool taps_ok = (graph_taps_ == nullptr || graph_taps_ == taps);
-        if (!prof_ && !wide && !tree_mode_ && taps_ok && spec_ctx_ev_valid_ &&
+        if (!prof_ && !wide && !tree_mode_ && !tree16_mode_ && taps_ok && spec_ctx_ev_valid_ &&
             taps == spec_ctx_taps_ && pos0 == spec_ctx_pos0_ && pos0 >= 0 &&
             n_new >= 1 && n_new <= spec_ctx_n_ && epoch_ == spec_ctx_epoch_ &&
             exec_[0] != nullptr) {
@@ -3304,7 +3393,7 @@ bool Dflash2Drafter::ensure_batch_work(std::string& err) {
         return cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess;
     };
     auto mapped = [&](size_t bytes, void** h, void** d) {
-        return cudaHostAlloc(h, bytes, cudaHostAllocMapped) == cudaSuccess &&
+        return cudaHostAlloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
     };
     const size_t tap_n = taps_.size() * (size_t) N_;
