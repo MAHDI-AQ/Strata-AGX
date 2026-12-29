@@ -4,7 +4,7 @@ Generated deterministically from [`configs/agx-profiles.json`](../../../configs/
 
 - **Default Split (display):** `--layer-split 14 --split-device 1`
 - **Default Capacity:** `4 × 512K` (`--kv q4_0`)
-- **Status:** Verified baseline available in [`docs/COMMUNITY-RECIPES.md`](../../../docs/COMMUNITY-RECIPES.md).
+- **Status:** Verified baseline available in [`docs/agx/COMMUNITY-RECIPES.md`](../../../docs/agx/COMMUNITY-RECIPES.md).
 - **Power Cap:** Lock each card to **`300 W`** (`sudo nvidia-smi -pl 300`) on consumer `1000 W` PSUs.
 
 ## Files in This Folder

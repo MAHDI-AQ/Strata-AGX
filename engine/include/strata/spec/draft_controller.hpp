@@ -26,7 +26,7 @@ public:
     struct Span {
         Source source=Source::anchor;
         int width=0;
-        std::array<int32_t,15> ids{};
+        std::array<int32_t,32> ids{};
     };
     bool attach(std::unique_ptr<Proposer> p) {
         if(!p || started_ || !plugin(p->source()))return false;
@@ -52,6 +52,7 @@ public:
         const int32_t* ids;
         int length, match, source;
         bool copy;
+        bool confident_wide = false;
     };
     struct Incumbent {
         int width;
@@ -87,8 +88,13 @@ public:
     static Offer offer(const Policy& policy,Lookup lookup,Incumbent base,int available,int pad_cap=0) {
         if (!lookup.ids || lookup.length<1 || available<1 || base.width<1) return {};
         if (base.status==Readiness::deferred && !base.may_skip)return {};
+        const bool veto_bypass =
+            draft_copy_veto_bypass(lookup.copy,lookup.source,lookup.length) ||
+            (lookup.source==8 && lookup.match>=3 && lookup.length>=2) ||
+            ((lookup.source==3 || lookup.source==4 || lookup.source==5) &&
+             (lookup.match>=10 || lookup.confident_wide) && lookup.length>=2);
         if (base.status==Readiness::ready && (!base.first ||
-            (*base.first!=lookup.ids[0] && !draft_copy_veto_bypass(lookup.copy,lookup.source,lookup.length))))return {};
+            (*base.first!=lookup.ids[0] && !veto_bypass)))return {};
         const int k=std::min(available,lookup.length);
         auto pick=policy.choose(base.width,k,lookup.match,base.status==Readiness::probabilistic?0:pad_cap);
         if(pick.lookup && (pick.t<2 || pick.pad<0 || pick.pad>pad_cap || pick.t-1-pick.pad>k))return {};

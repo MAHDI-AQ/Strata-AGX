@@ -40,6 +40,9 @@
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/l2_hot_kernels_agx.hpp"
+#endif
 #include <atomic>
 
 #include <cuda_fp16.h>
@@ -608,7 +611,7 @@ static int mode() {
     if (e != nullptr && e[0] != '\0') {
         want = std::atoi(e);
         if (want <= 0) return 0;
-    } else if (strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact()) {
+    } else if (strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact()) {
         // In 0-ULP exact / KQP_CUDA mode, skip non-0-ULP sh_w64_tc so wide windows stay bit-exact with T<=8.
         return 0;
     }
@@ -676,6 +679,11 @@ static bool launch(int n_tok, const float* x_f32, const NativeSharedWeights& nw,
     const bool do_gate = want_fuse_gate && x_f32 != nullptr && gate_inp_bf16 != nullptr && g_out != nullptr &&
                          ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0) &&
                          ((reinterpret_cast<uintptr_t>(gate_inp_bf16) & 7u) == 0);
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_sh_w64_tc_l2hot_agx(static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data), static_cast<const uint8_t*>(nw.down_data), x_q8_1, hq_dst, do_gate ? x_f32 : nullptr, do_gate ? gate_inp_bf16 : nullptr, do_gate ? g_out : nullptr, out, (int) n_embd, (int) n_ff, n_tok, do_gate, cs)) {
+        fused_gate_done = do_gate; return true;
+    }
+#endif
     const unsigned nt_tiles = (unsigned) ((n_tok + kBN - 1) / kBN);
     const dim3 g_gu((unsigned) (n_ff >> 5) + (do_gate ? 1u : 0u), nt_tiles);
     const dim3 g_dn((unsigned) (n_embd >> 6), nt_tiles);

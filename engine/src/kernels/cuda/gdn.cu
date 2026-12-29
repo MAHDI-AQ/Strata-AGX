@@ -4,6 +4,9 @@
 // barrier at all: every line of it touches only one (j, h) column, so one thread owns a column end to end.
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/gdn_transposed_zbarrier.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -159,6 +162,9 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, cons
                      (long long) s.S);
         std::exit(1);
     }
+#ifdef STRATA_AGX_EXT
+    if (s.S == 128 && strata::agx::cuda::try_gdn_transposed_native_step_agx(state, q, k, v, gate, beta, o, (int) s.h_k, (int) s.h_v, 1.0f, stream)) { if (!stream) cudaDeviceSynchronize(); return; }   // AGX-HOOK:gdn-tr-step
+#endif
     const dim3 grid((unsigned) ((s.S + JTHREADS - 1) / JTHREADS),
                     (unsigned) ((s.h_v + MAX_H - 1) / MAX_H));
     gdn_step_kernel<<<grid, JTHREADS, 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta, o, (int) s.S,

@@ -32,6 +32,10 @@
 #include "strata/cuda/blackwell_sm120_common.cuh"
 #endif
 #include "strata/kernels/dp4a.hpp"
+#include "strata/agx/hooks.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/vhead_l2_ef.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -553,6 +557,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     const uint2* hi2_base = hi_tiled + (size_t) tile * nb32 * 32u + lane;
     const uint16_t* dt_base = d_tiled + (size_t) tile * nb32 * 16u;
     const uint16_t* mt_base = HAS_OFF ? (m_tiled + (size_t) tile * nb32 * 16u) : nullptr;
+    STRATA_AGX_FIELD(const uint64_t l2_ef_pol = strata::agx::vhead_l2_ef_policy();)   // AGX-HOOK:vhead-l2-ef-pol
 
     for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
         for (int idx = tid; idx < MAX_T * 8; idx += 128) {
@@ -583,19 +588,19 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 
 #pragma unroll
         for (int b = 0; b < 8; ++b) {
-            const uint2 pk = __ldg(hi2_base + (size_t) (k_blk0 + b) * 32u);
+            const uint2 pk = STRATA_AGX_OR(strata::agx::vhead_ldg_ef_u2(hi2_base + (size_t) (k_blk0 + b) * 32u, l2_ef_pol), __ldg(hi2_base + (size_t) (k_blk0 + b) * 32u));   // AGX-HOOK:vhead-l2-ef-hi
             const uint32_t a0 = unpack_s4x4((uint16_t) (pk.x & 0xFFFFu));
             const uint32_t a1 = unpack_s4x4((uint16_t) (pk.x >> 16));
             const uint32_t a2 = unpack_s4x4((uint16_t) (pk.y & 0xFFFFu));
             const uint32_t a3 = unpack_s4x4((uint16_t) (pk.y >> 16));
             const uint16_t* db = dt_base + (size_t) (k_blk0 + b) * 16u;
-            const float dw0 = __half2float(__ushort_as_half(__ldg(db + g)));
-            const float dw1 = __half2float(__ushort_as_half(__ldg(db + 8 + g)));
+            const float dw0 = __half2float(__ushort_as_half(STRATA_AGX_OR(strata::agx::vhead_ldg_ef_u16(db + g, l2_ef_pol), __ldg(db + g))));   // AGX-HOOK:vhead-l2-ef-db0
+            const float dw1 = __half2float(__ushort_as_half(STRATA_AGX_OR(strata::agx::vhead_ldg_ef_u16(db + 8 + g, l2_ef_pol), __ldg(db + 8 + g))));   // AGX-HOOK:vhead-l2-ef-db1
             float off0 = 0.0f, off1 = 0.0f;
             if constexpr (HAS_OFF) {
                 const uint16_t* mb = mt_base + (size_t) (k_blk0 + b) * 16u;
-                off0 = __half2float(__ushort_as_half(__ldg(mb + g)));
-                off1 = __half2float(__ushort_as_half(__ldg(mb + 8 + g)));
+                off0 = __half2float(__ushort_as_half(STRATA_AGX_OR(strata::agx::vhead_ldg_ef_u16(mb + g, l2_ef_pol), __ldg(mb + g))));   // AGX-HOOK:vhead-l2-ef-mb0
+                off1 = __half2float(__ushort_as_half(STRATA_AGX_OR(strata::agx::vhead_ldg_ef_u16(mb + 8 + g, l2_ef_pol), __ldg(mb + 8 + g))));   // AGX-HOOK:vhead-l2-ef-mb1
             }
 
 #pragma unroll
@@ -636,10 +641,10 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     // Load 8 fp16 per-group residual norms in a single 16B coalesced transaction per row!
     float r0_g[kRhoGroups], r1_g[kRhoGroups];
     {
-        const uint4 pk0 = v0 ? __ldg(reinterpret_cast<const uint4*>(rho_sb + (size_t) r0 * kRhoGroups))
-                             : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 pk1 = v1 ? __ldg(reinterpret_cast<const uint4*>(rho_sb + (size_t) r1 * kRhoGroups))
-                             : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 pk0 = v0 ? STRATA_AGX_OR(strata::agx::vhead_ldg_ef_u4(reinterpret_cast<const uint4*>(rho_sb + (size_t) r0 * kRhoGroups), l2_ef_pol), __ldg(reinterpret_cast<const uint4*>(rho_sb + (size_t) r0 * kRhoGroups)))
+                             : make_uint4(0u, 0u, 0u, 0u);   // AGX-HOOK:vhead-l2-ef-rho0
+        const uint4 pk1 = v1 ? STRATA_AGX_OR(strata::agx::vhead_ldg_ef_u4(reinterpret_cast<const uint4*>(rho_sb + (size_t) r1 * kRhoGroups), l2_ef_pol), __ldg(reinterpret_cast<const uint4*>(rho_sb + (size_t) r1 * kRhoGroups)))
+                             : make_uint4(0u, 0u, 0u, 0u);   // AGX-HOOK:vhead-l2-ef-rho1
         const __half2* h0 = reinterpret_cast<const __half2*>(&pk0);
         const __half2* h1 = reinterpret_cast<const __half2*>(&pk1);
 #pragma unroll

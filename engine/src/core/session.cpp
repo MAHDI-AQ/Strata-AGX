@@ -1,10 +1,5 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
-#include "strata/agx/hooks.hpp" // AGX-HOOK:session-inc
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/dispatch_conv_mtp.hpp"
-#include "strata/agx/dispatch_decode.hpp"
-#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -23,6 +18,10 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:session-rssm-inc
+#include "strata/agx/core_hooks.hpp"
+#include "strata/agx/gdn_replay_ssm.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -154,6 +153,7 @@ int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(Vmm
 
 void session_gdn_elastic_release(SessionState& s) {
     if (s.gdn_vmm_idx < 0) return;
+    STRATA_AGX_HOOK(strata::agx::indirect_slot_table_bump_epoch_agx());   // AGX-HOOK:indirect-gdn-elastic-epoch
     const int32_t idx = s.gdn_vmm_idx;
     s.gdn_vmm_idx = -1;
     s.gdn_vmm_bytes = 0;
@@ -543,12 +543,15 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
     gdn_defer_device = device;
     gdn_defer_layers = gdn_alloc;
     gdn_defer_state_stride = gdn_state_floats(g);
+    STRATA_AGX_HOOK(strata::agx::indirect_slot_table_bump_epoch_agx());   // AGX-HOOK:indirect-gdn-defer-epoch
     return true;
 #endif
 }
 
 void SessionState::flush_gdn_deferred_layer(int64_t ordinal, void* stream) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    STRATA_AGX_HOOK(if (gdn_state && !strata::agx::session_gdn_cow_ensure_writable_layer_agx(gdn_state, ordinal - gdn_ord0, stream)) { std::fprintf(stderr, "gdn_cow_fork: ensure_writable_layer failed\n"); std::abort(); });   // AGX-HOOK:session-gdn-cow-write1
+    STRATA_AGX_HOOK(if (gdn_state) strata::agx::session_flush_gdn_replay_ssm_layer_agx(gdn_state, ordinal - gdn_ord0, stream));   // AGX-HOOK:session-rssm-flush1
     if (!gdn_defer) return;
     if (ordinal < gdn_ord0 || ordinal >= gdn_ord0 + gdn_defer_layers) {
         std::fprintf(stderr, "deferred GDN: layer ordinal outside session\n"); std::abort();
@@ -562,11 +565,14 @@ void SessionState::flush_gdn_deferred_layer(int64_t ordinal, void* stream) const
 }
 
 void SessionState::flush_gdn_deferred(void* stream) const {
+    STRATA_AGX_HOOK(if (gdn_state && !strata::agx::session_gdn_cow_ensure_all_writable_agx(gdn_state, stream)) { std::fprintf(stderr, "gdn_cow_fork: ensure_all_writable failed\n"); std::abort(); });   // AGX-HOOK:session-gdn-cow-flush
+    STRATA_AGX_HOOK(if (gdn_state) strata::agx::session_flush_gdn_replay_ssm_all_agx(gdn_state, stream));   // AGX-HOOK:session-rssm-flush
     if (gdn_defer) for (int64_t i = 0; i < gdn_alloc; ++i) flush_gdn_deferred_layer(gdn_ord0 + i, stream);
 }
 
 bool SessionState::reset_gdn_deferred(void* stream) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    STRATA_AGX_HOOK(if (gdn_state) strata::agx::session_reset_gdn_replay_ssm_agx(gdn_state, stream, gdn_alloc));   // AGX-HOOK:session-rssm-reset
     if (gdn_defer) return cudaMemset2DAsync(gdn_defer, sizeof(strata::kernels::GdnDeferredHead), 0, sizeof(int32_t),
                                             (size_t)gdn_alloc * gdn_defer_heads, (cudaStream_t)stream) == cudaSuccess;
 #else
@@ -577,6 +583,9 @@ bool SessionState::reset_gdn_deferred(void* stream) const {
 
 
 void session_release(SessionState& s) {
+    STRATA_AGX_HOOK(strata::agx::indirect_slot_table_bump_epoch_agx());   // AGX-HOOK:indirect-session-release-epoch
+    STRATA_AGX_HOOK(if (s.gdn_state) strata::agx::session_gdn_cow_unregister_agx(s.gdn_state));   // AGX-HOOK:session-gdn-cow-release
+    STRATA_AGX_HOOK(if (s.gdn_state) strata::agx::session_release_gdn_replay_ssm_agx(s.gdn_state));   // AGX-HOOK:session-rssm-release
     s.gdn_defer = nullptr;
     s.gdn_defer_owner.reset();
     s.gdn_defer_heads = 0;
@@ -598,6 +607,7 @@ void session_release(SessionState& s) {
         s.qsa_states = nullptr;
         s.meta_only = false;
     }
+    STRATA_AGX_HOOK(if (s.shared_kv) strata::agx::session_on_release_shared_kv_agx(*s.shared_kv));   // AGX-HOOK:session-radix-release
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -635,11 +645,9 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         }
     }
     // every owned GDN layer's recurrence and conv history (skip unmapped elastic VMM GDN; zeroed on map)
+    STRATA_AGX_HOOK(if (s.gdn_state && !strata::agx::session_gdn_cow_detach_overwrite_agx(s.gdn_state, stream)) { std::fprintf(stderr, "session_zero: GDN COW detach failed\n"); std::abort(); });   // AGX-HOOK:session-gdn-cow-zero
     if (s.gdn_state != nullptr && session_gdn_elastic_is_mapped(s))
         cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
-#ifdef STRATA_AGX_EXT
-    strata::agx::decode::gdn_pingpong_reset_slot_agx(s.gdn_state, stream);
-#endif
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
@@ -1054,10 +1062,7 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
     // The host's core is the pool's reserved one: the first physical core, or the last with --host-core last (F12),
     // or the first core's SMT sibling with --host-core sibling.
     const int host_core = strata::kernels::cpu::planned_host_core();
-    bool agx_ccd0_pinned = false;
-    STRATA_AGX_HOOK(agx_ccd0_pinned = strata::agx::lane_c::session_apply_host_ccd0_affinity()); // AGX-HOOK:session-ccd0-pin
-    if (agx_ccd0_pinned) {
-    } else if (host_core >= 0) {
+    if (host_core >= 0) {
         pinned_core = strata::kernels::cpu::pin_current_thread(host_core);
         pinned = pinned_core.valid;
     } else {
@@ -1073,7 +1078,6 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
 }
 
 void SessionLoopScratch::free() {
-    STRATA_AGX_HOOK(strata::agx::lane_c::session_restore_host_ccd0_affinity()); // AGX-HOOK:session-ccd0-restore
     // Restores the caller's affinity on every path, including teardown: a library that silently leaves its
     // caller's thread nailed to one core is worse than one that never pinned at all.
     if (pinned) {

@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 184 folders and 9 loose files, 2618 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 184 folders and 3 loose files, 2612 files in all.
 
 
 ## 2026-09
@@ -215,12 +215,6 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | File |
 | --- |
-| [2026-11-27-badmit-stage2.md](2026-11-27-badmit-stage2.md) |
-| [2026-11-27-phase2-inc.md](2026-11-27-phase2-inc.md) |
-| [2026-11-28-phase3-final-qualification.md](2026-11-28-phase3-final-qualification.md) |
-| [2026-11-28-phase3-kernels.md](2026-11-28-phase3-kernels.md) |
-| [2026-11-28-phase3-levers-rejected.md](2026-11-28-phase3-levers-rejected.md) |
-| [2026-11-28-phase3-q4-imma-rejected.md](2026-11-28-phase3-q4-imma-rejected.md) |
 | [COMMUNITY.md](COMMUNITY.md) |
 | [exchange-rotation-ab.json](exchange-rotation-ab.json) |
 | [exchange-rotation-token-ids.json](exchange-rotation-token-ids.json) |

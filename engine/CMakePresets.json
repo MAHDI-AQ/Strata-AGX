@@ -41,6 +41,22 @@
       }
     },
     {
+      "name": "cuda-dev-fast",
+      "displayName": "CUDA fast dev build (ccache + fixed nvcc threads, non-split-compile)",
+      "description": "Inherits cuda-compile and enables ccache with unified sloppiness and constant --threads=4. Export CCACHE_DIR in your environment to share the cache across worktrees. STRATA_AGX_DEV_QUANTS_ONLY stays OFF by default (never for prod or Tier-2).",
+      "inherits": "cuda-compile",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "environment": {
+        "CCACHE_SLOPPINESS": "pch_defines,time_macros,include_file_mtime,include_file_ctime"
+      },
+      "cacheVariables": {
+        "STRATA_CUDA_USE_CCACHE": "ON",
+        "STRATA_CUDA_NVCC_THREADS": "4",
+        "STRATA_CUDA_SPLIT_COMPILE_ZERO": "OFF",
+        "STRATA_AGX_DEV_QUANTS_ONLY": "OFF"
+      }
+    },
+    {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
       "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. A release build links no ggml; if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
@@ -60,6 +76,7 @@
     { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
+    { "name": "cuda-dev-fast", "configurePreset": "cuda-dev-fast", "targets": ["strata"], "jobs": 0 },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [

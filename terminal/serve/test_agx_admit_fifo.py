@@ -1,4 +1,4 @@
-"""Tests for Wave K20c _refresh_env_settings() and opt-in STRATA_ADMIT_FIFO=1 admission."""
+"""Tests for _refresh_env_settings() and opt-in STRATA_ADMIT_FIFO=1 admission."""
 from __future__ import annotations
 
 import collections
@@ -45,14 +45,11 @@ class TestRefreshEnvSettings(unittest.TestCase):
             "STRATA_COALESCE_PREFILL": "4",
         }
         with mock.patch.dict(os.environ, env_patch, clear=False):
-            try:
-                srv._refresh_env_settings()
-                self.assertEqual(srv.ADMIT_SHORT_FIRST, 2048)
-                self.assertAlmostEqual(srv.ADMIT_MAX_WAIT_S, 12.5)
-                self.assertTrue(srv.ADMIT_FIFO)
-                self.assertEqual(srv.COALESCE_PREFILL, 4)
-            finally:
-                pass
+            srv._refresh_env_settings()
+            self.assertEqual(srv.ADMIT_SHORT_FIRST, 2048)
+            self.assertAlmostEqual(srv.ADMIT_MAX_WAIT_S, 12.5)
+            self.assertTrue(srv.ADMIT_FIFO)
+            self.assertEqual(srv.COALESCE_PREFILL, 4)
         srv._refresh_env_settings()
         self.assertFalse(srv.ADMIT_FIFO)
 
@@ -67,7 +64,6 @@ class TestAdmitFifo(unittest.TestCase):
             srv._refresh_env_settings()
             self.assertTrue(srv.ADMIT_FIFO)
 
-            # Hold ctl initially so all 8 threads queue up in deterministic order
             eng.ctl.acquire()
             order = []
             ready_events = [threading.Event() for _ in range(8)]
@@ -77,8 +73,6 @@ class TestAdmitFifo(unittest.TestCase):
                 try:
                     cancel = threading.Event()
                     gen = eng._take_control(cancel, 1000 + idx, new=(idx % 2 == 0))
-                    # Step once to register in _ctl_fifo_q? Actually _take_control enters wait_lens
-                    # before the loop; let's run the generator to completion.
                     ready_events[idx].set()
                     for _ in gen:
                         pass
@@ -91,7 +85,6 @@ class TestAdmitFifo(unittest.TestCase):
             for i in range(8):
                 t = threading.Thread(target=worker, args=(i,))
                 t.start()
-                # Wait until thread i is registered in _ctl_fifo_q
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline:
                     with eng.slot_cv:
@@ -132,7 +125,6 @@ class TestAdmitFifo(unittest.TestCase):
                 time.sleep(0.02)
                 eng._release_control()
 
-            # 1. Long waiter arrives first
             t_long = threading.Thread(target=worker, args=("long", 4096, True))
             t_long.start()
             deadline = time.monotonic() + 2.0
@@ -142,7 +134,6 @@ class TestAdmitFifo(unittest.TestCase):
                         break
                 time.sleep(0.005)
 
-            # 2. Short waiter (new=False retry too!) arrives second -> should preempt long waiter
             t_short1 = threading.Thread(target=worker, args=("short1", 256, False))
             t_short1.start()
             while time.monotonic() < deadline:
@@ -151,12 +142,10 @@ class TestAdmitFifo(unittest.TestCase):
                         break
                 time.sleep(0.005)
 
-            # Release ctl: short1 should go before long
             eng.ctl.release()
             with eng.slot_cv:
                 eng.slot_cv.notify_all()
 
-            # Wait 0.16s (> ADMIT_MAX_WAIT_S=0.15) then enqueue short2 -> long has waited >= max_wait, so long goes before short2
             time.sleep(0.16)
             t_short2 = threading.Thread(target=worker, args=("short2", 256, True))
             t_short2.start()

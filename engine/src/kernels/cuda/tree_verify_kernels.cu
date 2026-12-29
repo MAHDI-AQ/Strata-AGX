@@ -8,6 +8,9 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/geometry.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/gdn_transposed_zbarrier.hpp"
+#endif
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -1036,6 +1039,9 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
     if (T < 1 || T > 32) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 32]");
     if (d_dfs_ops == nullptr) throw std::invalid_argument("gdn_tree_wy_norm: d_dfs_ops required");
     (void) d_parent;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::gdn_state_transposed_enabled_agx()) { state = strata::agx::cuda::gdn_state_temp_legacy_view_agx(state, h_v, stream); if (!state) throw std::runtime_error("gdn_tree_wy_norm: transposed legacy view failed"); }   // AGX-HOOK:gdn-tr-tree
+#endif
 #if !defined(__HIPCC__)
     // Raise SMEM carveout to 65% (~64 KiB on sm_120) so 4 CTAs x 9.2 KiB <= 64 KiB fit in 1 wave across 170 SMs.
     static std::atomic<bool> carve_done[64] = {};

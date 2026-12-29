@@ -141,6 +141,16 @@ int main() {
 #endif
     }
 
+    // Ada sm_89 96/32 and 112/16 (decode/prefill) splits used by STRATA_SM86_GREEN_CTX
+    {
+        const auto p32 = plan_disjoint_split(128, 32, 8);
+        check(p32.valid && p32.prefill_sms == 32 && p32.decode_sms == 96,
+              "128 SMs (RTX 4090), req_pf=32 -> 32 PF + 96 DEC");
+        const auto p16 = plan_disjoint_split(128, 16, 8);
+        check(p16.valid && p16.prefill_sms == 16 && p16.decode_sms == 112,
+              "128 SMs (RTX 4090), req_pf=16 -> 16 PF + 112 DEC");
+    }
+
     std::printf("%s\n", g_fail == 0 ? "green_ctx_test: all passed" : "green_ctx_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }

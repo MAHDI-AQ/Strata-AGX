@@ -1,6 +1,5 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
-#include "strata/agx/dispatch_prefill.hpp"  // AGX-HOOK:lane-a-gemm-inc
 #if !defined(__HIPCC__)
 #include "dense_dp4a.cuh"
 #endif
@@ -8,8 +7,17 @@
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)   // AGX-HOOK:gemm-w8i8-kgrp-inc
+#include "strata/agx/cuda/moe_prefill_types.hpp"
+#include "strata/agx/cuda_capture_guard.hpp"
+#include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/env_prefill.hpp"
+#endif
 #if defined(STRATA_HALO_Q4_BUILD)
 #include "strata/core/halo_q4.hpp"
+#endif
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)   // AGX-HOOK:gemm-s28-inc
+#include "strata/agx/prefill_s28_agx.hpp"
 #endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
@@ -284,6 +292,13 @@ bool run_w8a8_f16_prequant(cublasHandle_t handle, cudaStream_t stream, const int
     if ((ldy & 3) != 0 || T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy > INT_MAX) return false;
     if ((((uintptr_t) X_i8 | (uintptr_t) X_scale | (uintptr_t) W_i8 | (uintptr_t) W_scale | (uintptr_t) Y) & 15u) != 0)
         return false;
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-fused
+    if (strata::agx::prefill_env().pf_w8a8_fused &&
+        strata::agx::cuda::try_gemm_w8a8_f32_fused_agx(
+            X_i8, X_scale, W_i8, W_scale, Y, T, N, K, ldy, stream)) {
+        return true;
+    }
+#endif
     const int32_t i1 = 1, i0 = 0;
     const cublasStatus_t st = cublasGemmEx(
         handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &i1,
@@ -320,6 +335,51 @@ bool run_w8a8_f16(cublasHandle_t handle, cudaStream_t stream, const uint16_t* X,
         reinterpret_cast<const __half*>(X), X_i8, X_scale, T, K);
     if (cudaGetLastError() != cudaSuccess) return false;
     return run_w8a8_f16_prequant(handle, stream, X_i8, X_scale, W_i8, W_scale, Y, T, N, K, ldy);
+}
+
+bool run_w8a8_f16_tiled(cublasHandle_t handle, cudaStream_t stream, const uint16_t* X, const int8_t* W_i8,
+                        const float* W_scale, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                        void* x_scratch, size_t x_scratch_bytes) {
+    if (T <= 0 || N <= 0 || K <= 0 || (N & 3) != 0 || (K & 3) != 0) return false;
+    const int64_t eff_ldy = (ldy > 0) ? ldy : N;
+    if ((eff_ldy & 3) != 0 || eff_ldy > INT_MAX) return false;
+    const size_t x_i8_bytes = ((size_t) T * (size_t) K + 255u) & ~size_t(255u);
+    const size_t x_s_bytes = (size_t) T * sizeof(float);
+    if (x_i8_bytes + x_s_bytes <= x_scratch_bytes) {
+        return run_w8a8_f16(handle, stream, X, W_i8, W_scale, Y, T, N, K, eff_ldy, x_scratch, x_scratch_bytes);
+    }
+    if (x_scratch == nullptr || x_scratch_bytes <= 512u) return false;
+    const size_t row_bytes = (size_t) K + sizeof(float);
+    int64_t max_t = (int64_t) ((x_scratch_bytes - 512u) / row_bytes);
+    // Keep t0 even so (t0 * K * sizeof(uint16_t)) is always 16B-aligned when (K & 3) == 0.
+    max_t &= ~int64_t(1);
+    if (max_t < 2) return false;
+    for (int64_t t0 = 0; t0 < T; t0 += max_t) {
+        const int64_t nt = std::min<int64_t>(max_t, T - t0);
+        if (!run_w8a8_f16(handle, stream, X + t0 * K, W_i8, W_scale, Y + t0 * eff_ldy,
+                          nt, N, K, eff_ldy, x_scratch, x_scratch_bytes)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool dequant_quant_w8a8_rows(int ggml_type, const void* W_blocks, int64_t row0, int64_t rows, int64_t K,
+                             uint16_t* wf16_scratch, size_t wf16_bytes, int8_t* wi8_out, float* wsc_out,
+                             void* stream) {
+    if (rows <= 0 || K <= 0 || wf16_scratch == nullptr || wi8_out == nullptr || wsc_out == nullptr) return false;
+    const size_t row_f16_bytes = (size_t) K * sizeof(uint16_t);
+    int64_t chunk_rows = (row_f16_bytes > 0) ? (int64_t) (wf16_bytes / row_f16_bytes) : 0;
+    if (chunk_rows >= 4) chunk_rows &= ~int64_t(3);
+    if (chunk_rows <= 0) return false;
+    for (int64_t r = 0; r < rows; r += chunk_rows) {
+        const int64_t nr = std::min<int64_t>(chunk_rows, rows - r);
+        strata::kernels::dequant_f16(ggml_type, W_blocks, row0 + r, nr, K, wf16_scratch, stream);
+        quant_f16_to_i8_rows_kernel<<<(unsigned) nr, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const __half*>(wf16_scratch), wi8_out + r * K, wsc_out + r, nr, K);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
 }
 #endif
 #if defined(__HIPCC__)
@@ -1088,12 +1148,15 @@ bool gemm_dequant_side() {
 }
 
 Gemm::~Gemm() {
-    STRATA_AGX_HOOK(strata::agx::prefill::gemm_destroy(this));  // AGX-HOOK:lane-a-gemm-dtor
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
     for (WCatEntry& e : wcat_) if (e.d) (void) cudaFree(e.d);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     for (W8A8Entry& e : w8a8_) if (e.wi8) (void) cudaFree(e.wi8);
     if (w8a8_x_buf_) (void) cudaFree(w8a8_x_buf_);
+#ifdef STRATA_AGX_EXT
+    strata::agx::cuda::destroy_pf_hc_strip_lt_state_agx(hc_strip_lt_state_);
+    strata::agx::cuda::destroy_pf_gdn_ab_cat2_lt_state_agx(ab_cat2_lt_state_);
+#endif
 #endif
     for (void* e : side_ready_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
@@ -1158,7 +1221,6 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
 
 #ifdef STRATA_RTX30_CUDA
 void Gemm::invalidate_x_cache() {
-    STRATA_AGX_HOOK(strata::agx::prefill::gemm_invalidate_x(this));  // AGX-HOOK:lane-a-gemm-invx
     ++x_epoch_;
     q81_x_ = nullptr;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
@@ -1193,7 +1255,6 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-    STRATA_AGX_HOOK(strata::agx::prefill::gemm_rebind(this, scratch_, scratch_elems_, workspace_, ws_bytes_));  // AGX-HOOK:lane-a-gemm-rebind
 #ifdef STRATA_RTX30_CUDA
     invalidate_x_cache();
 #endif  // STRATA_RTX30_CUDA
@@ -1862,6 +1923,43 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+bool Gemm::can_bf16_strip_exact(int64_t T_ref, int64_t strip_t, int64_t N, int64_t K,
+                                int64_t ldy, int64_t ldx) const {
+    if (f16_io_ || handle_ == nullptr || T_ref <= strip_t || strip_t <= 0 || N <= 0 || K <= 0) return false;
+    if (bf16_path() != 0) return false;
+    const int64_t eff_ldx = (ldx > K) ? ldx : K;
+    const int64_t eff_ldy = (ldy > 0) ? ldy : N;
+#if defined(STRATA_CUBLASLT_MXFP8)
+    if (eff_ldx == K && T_ref >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
+        strata::prefill::mxfp8::enabled()) {
+        return false;
+    }
+#ifdef STRATA_RTX30_CUDA
+    if (eff_ldx == K && T_ref >= 64 && N >= 64 && K >= 128) {
+        int a86_dev = 0;
+        if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::prefill::ampere_i8::enabled_for_device(a86_dev)) {
+            return false;
+        }
+    }
+#endif
+#endif
+    return strata::agx::cuda::pf_hc_strip_lt_supported_agx(
+        hc_strip_lt_state_, T_ref, strip_t, N, K, eff_ldy, eff_ldx, ws_bytes_, stream_);
+}
+
+bool Gemm::bf16_for_ref_T(const uint16_t* X, const uint16_t* W, float* Y, int64_t Ts, int64_t N, int64_t K,
+                          int64_t T_ref, int64_t strip_t, int64_t ldy, int64_t ldx) {
+    if (Ts <= 0 || N <= 0) return true;
+    const int64_t eff_ldx = (ldx > K) ? ldx : K;
+    const int64_t eff_ldy = (ldy > 0) ? ldy : N;
+    if (!can_bf16_strip_exact(T_ref, strip_t, N, K, eff_ldy, eff_ldx)) return false;
+    return strata::agx::cuda::try_pf_hc_strip_bf16_lt_agx(
+        hc_strip_lt_state_, workspace_, ws_bytes_, stream_,
+        X, W, Y, Ts, N, K, T_ref, strip_t, eff_ldy, eff_ldx);
+}
+#endif
+
 bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
                                int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
@@ -2207,10 +2305,6 @@ __global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
-#ifdef STRATA_AGX_EXT
-    if (strata::agx::prefill::gemm_check_and_sync_act_epoch(this, stream_)) invalidate_x_cache();  // AGX-HOOK:lane-a-b05a-epoch
-    if (strata::agx::prefill::try_gemm_native(this, handle_, stream_, scratch_, scratch_elems_, workspace_, ws_bytes_, X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx)) return;  // AGX-HOOK:lane-a-gemm-native
-#endif
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -2308,7 +2402,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
     }
 #ifdef STRATA_RTX30_CUDA
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-rtx30-b32-bf16out-guard
+    if (!w8a8_bf16_out_ && (ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
+#else
     if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
+#endif
         int a86_dev = 0;
         if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::core::rtx30_q4_fast(a86_dev)) {
             // Block-32 Q8_1 dense_i8_tc path with shared Q8_1 activation reuse within the same HC step
@@ -2419,6 +2517,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif  // STRATA_RTX30_CUDA
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8i8-kgrp
+    if (!w8a8_bf16_out_ && !(ggml_type == 8 && strata::kernels::native_q8_0_is_inplace(W_blocks)) && strata::agx::cuda::dispatch_gemm_w8i8_kgrp_hook(ggml_type, X, W_blocks, Y, T, N, K, ldx, ldy, beta, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t), stream_, X_bf16, STRATA_AGX_GEMM_X_EPOCH(x_epoch_))) return;
+#endif
     static const int w8a8_mode = [] {
         const char* v = std::getenv("STRATA_PF_GEMM_W8A8");
         return v ? std::atoi(v) : 0;
@@ -2447,41 +2548,82 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 w8a8_budget_ = 3ll << 30;   // 3 GiB cap (entire Qwen4-35B-A3B dense trunk is ~1.3 GiB in INT8)
             }
         }
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-smallt-guard
+        const auto& agx_penv_w8 = strata::agx::prefill_env();
+        const bool agx_no_small_t_alloc =
+            (T < 128) && (agx_penv_w8.pf_w8a8_fused || agx_penv_w8.pf_gdn_qkvz_cat2 || agx_penv_w8.pf_qsa_qkv_cat3);
+#else
+        const bool agx_no_small_t_alloc = false;
+#endif
         const int8_t* wi8_cached = nullptr;
         const float* wsc_cached = nullptr;
         if (w8a8_budget_ > 0 && W_blocks != nullptr) {
-            for (const W8A8Entry& e : w8a8_) {
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-epoch
+            const uint64_t cur_w_epoch = strata::agx::w8i8_kgrp_weight_epoch().load(std::memory_order_acquire);
+            const bool cap_active_lookup = strata::agx::cuda_is_capture_error(cudaSuccess, (cudaStream_t) stream_);
+#endif
+            bool found_w8a8_entry = false;
+            const size_t row_f16_bytes = (size_t) K * sizeof(uint16_t);
+            for (W8A8Entry& e : w8a8_) {
                 if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
+                    found_w8a8_entry = true;
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-epoch-refresh
+                    if (e.epoch != cur_w_epoch) {
+                        if (!cap_active_lookup && row_f16_bytes > 0 && scr_bytes >= row_f16_bytes) {
+                            if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                            const bool dq_ok = dequant_quant_w8a8_rows(
+                                ggml_type, W_blocks, 0, N, K, scratch_, scr_bytes, e.wi8, e.wsc, stream_);
+                            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                            if (dq_ok) {
+                                e.epoch = cur_w_epoch;
+                                wi8_cached = e.wi8;
+                                wsc_cached = e.wsc;
+                            } else {
+                                e.epoch = ~uint64_t(0);
+                            }
+                        }
+                        break;
+                    }
+#endif
                     wi8_cached = e.wi8;
                     wsc_cached = e.wsc;
                     break;
                 }
             }
-            if (wi8_cached == nullptr && f16_bytes <= scr_bytes) {
+            if (!found_w8a8_entry && wi8_cached == nullptr && row_f16_bytes > 0 && scr_bytes >= row_f16_bytes) {
                 const size_t entry_bytes = wi8_bytes + wsc_bytes;
                 size_t free_vram = 0, total_vram = 0;
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-reserve
+                const int64_t reserve = std::max<int64_t>(strata::agx::pf_w8a8_reserve_bytes(), int64_t(600) << 20);
+                const bool cap_active = cap_active_lookup;
+#else
                 const int64_t reserve = 3ll << 30;
-                if (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_ &&
+                const bool cap_active = false;
+#endif
+                if (!cap_active && !agx_no_small_t_alloc && w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_ &&
                     cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
                     free_vram > entry_bytes + (size_t) reserve) {
                     int8_t* buf = nullptr;
                     if (cudaMalloc((void**) &buf, entry_bytes) == cudaSuccess) {
                         float* sc = reinterpret_cast<float*>(buf + wi8_bytes);
                         if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
-                        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
-                        quant_f16_to_i8_rows_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
-                            reinterpret_cast<const __half*>(scratch_), buf, sc, N, K);
+                        const bool dq_ok = dequant_quant_w8a8_rows(
+                            ggml_type, W_blocks, 0, N, K, scratch_, scr_bytes, buf, sc, stream_);
                         if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
-                        if (cudaGetLastError() == cudaSuccess) {
+                        if (dq_ok) {
+#ifdef STRATA_AGX_EXT
+                            w8a8_.push_back({W_blocks, ggml_type, N, K, buf, sc, entry_bytes, cur_w_epoch});
+#else
                             w8a8_.push_back({W_blocks, ggml_type, N, K, buf, sc, entry_bytes});
+#endif
                             w8a8_used_ += (int64_t) entry_bytes;
                             wi8_cached = buf;
                             wsc_cached = sc;
                             if (!w8a8_logged_) {
                                 w8a8_logged_ = true;
                                 std::fprintf(stderr, "prefill gemm: persistent row-scaled W8A8 dense weight cache active "
-                                                     "(budget %lld MiB, reserve 3072 MiB)\n",
-                                             (long long) (w8a8_budget_ >> 20));
+                                                     "(budget %lld MiB, reserve %lld MiB)\n",
+                                             (long long) (w8a8_budget_ >> 20), (long long) (reserve >> 20));
                             }
                         } else {
                             (void) cudaFree(buf);
@@ -2490,6 +2632,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         (void) cudaGetLastError();
                     }
                 }
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-telemetry
+                strata::agx::pf_w8a8_note_cache_attempt_agx(wi8_cached != nullptr, cap_active, w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_, entry_bytes, free_vram, reserve, w8a8_.size(), w8a8_used_);
+#endif
             }
         }
 
@@ -2510,7 +2655,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);
                 x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
             } else if (cur_epoch != 0) {
-                if (x_need > w8a8_x_cap_) {
+                bool x_grow = (x_need > w8a8_x_cap_);
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-xcap
+                if (x_grow && (agx_no_small_t_alloc || strata::agx::cuda_is_capture_error(cudaSuccess, (cudaStream_t) stream_))) x_grow = false;
+#endif
+                if (x_grow) {
                     if (w8a8_x_buf_) {
                         (void) cudaStreamSynchronize((cudaStream_t) stream_);
                         (void) cudaFree(w8a8_x_buf_);
@@ -2544,14 +2693,17 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
 
         if (wi8_cached != nullptr && wsc_cached != nullptr) {
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-bf16out-launch
+            if (w8a8_bf16_out_) { if (x_i8_ptr && x_sc_ptr && strata::agx::cuda::try_gemm_w8a8_bf16_out_agx(x_i8_ptr, x_sc_ptr, wi8_cached, wsc_cached, reinterpret_cast<uint16_t*>(Y), T, N, K, stream_)) w8a8_bf16_out_ = false; return; }
+#endif
             bool ok = false;
             if (x_i8_ptr != nullptr && x_sc_ptr != nullptr) {
                 ok = run_w8a8_f16_prequant((cublasHandle_t) handle_, (cudaStream_t) stream_, x_i8_ptr, x_sc_ptr,
                                            wi8_cached, wsc_cached, Y, T, N, K, ldy);
-            } else if (x_need <= scr_bytes) {
+            } else {
                 if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
-                ok = run_w8a8_f16((cublasHandle_t) handle_, (cudaStream_t) stream_, X, wi8_cached, wsc_cached,
-                                  Y, T, N, K, ldy, scratch_, scr_bytes);
+                ok = run_w8a8_f16_tiled((cublasHandle_t) handle_, (cudaStream_t) stream_, X, wi8_cached, wsc_cached,
+                                        Y, T, N, K, ldy, scratch_, scr_bytes);
                 if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
             }
             if (ok) {
@@ -2563,22 +2715,47 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 return;
             }
         }
-        if (f16_bytes <= scr_bytes && wi8_bytes + wsc_bytes + x_need <= scr_bytes &&
-            f16_bytes + wi8_bytes + wsc_bytes <= scr_bytes) {
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-bf16out-miss-guard
+        if (w8a8_bf16_out_) return;
+#endif
+        // Uncached W8A8 path: row-chunk FP16 dequant -> INT8 quant (and N/T-tile when scratch is tight,
+        // e.g. STRATA_PF_ALIAS=1 34 MiB scratch on N=8192,K=2048!) so W8A8 cache misses stay 0-ULP bit-exact
+        // to cached W8A8 instead of silently falling back to FP16 GEMM (fixes KL=0.383 / 1.148).
+        const bool have_x_prequant = (x_i8_ptr != nullptr && x_sc_ptr != nullptr);
+        const size_t row_f16_bytes = (size_t) K * sizeof(uint16_t);
+        const size_t min_x_tile_bytes = have_x_prequant ? 0u : (2u * ((size_t) K + sizeof(float)) + 512u);
+        const size_t min_wf16_bytes = std::max<size_t>(std::min<size_t>(f16_bytes, 4u * row_f16_bytes), min_x_tile_bytes);
+        int64_t n_chunk = 0;
+        if (wi8_bytes + wsc_bytes + min_wf16_bytes <= scr_bytes) {
+            n_chunk = N;
+        } else if (scr_bytes > min_wf16_bytes + 512u) {
+            const size_t half_scr = std::min<size_t>(scr_bytes - min_wf16_bytes, scr_bytes / 2u);
+            if (half_scr > 512u) {
+                n_chunk = (int64_t) ((half_scr - 512u) / ((size_t) K + sizeof(float)));
+                n_chunk &= ~int64_t(3);
+                if (n_chunk > N) n_chunk = N;
+            }
+        }
+        if (n_chunk >= 4) {
+            const int64_t eff_ldy = (ldy > 0) ? ldy : N;
             if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
             uint8_t* base = reinterpret_cast<uint8_t*>(scratch_);
-            uint16_t* wf16 = reinterpret_cast<uint16_t*>(base + wi8_bytes + wsc_bytes);
-            int8_t* wi8 = reinterpret_cast<int8_t*>(base);
-            float* wsc = reinterpret_cast<float*>(base + wi8_bytes);
-            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, wf16, stream_);
-            quant_f16_to_i8_rows_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
-                reinterpret_cast<const __half*>(wf16), wi8, wsc, N, K);
-            const bool ok = cudaGetLastError() == cudaSuccess &&
-                            ((x_i8_ptr != nullptr && x_sc_ptr != nullptr)
-                                 ? run_w8a8_f16_prequant((cublasHandle_t) handle_, (cudaStream_t) stream_, x_i8_ptr,
-                                                         x_sc_ptr, wi8, wsc, Y, T, N, K, ldy)
-                                 : run_w8a8_f16((cublasHandle_t) handle_, (cudaStream_t) stream_, X, wi8, wsc, Y, T, N,
-                                                K, ldy, wf16, scr_bytes - wi8_bytes - wsc_bytes));
+            bool ok = true;
+            for (int64_t n0 = 0; n0 < N && ok; n0 += n_chunk) {
+                const int64_t nn = std::min<int64_t>(n_chunk, N - n0);
+                const size_t c_wi8 = (((size_t) nn * (size_t) K + 255u) & ~size_t(255u));
+                const size_t c_wsc = (((size_t) nn * sizeof(float) + 255u) & ~size_t(255u));
+                const size_t rem_bytes = scr_bytes - c_wi8 - c_wsc;
+                int8_t* wi8 = reinterpret_cast<int8_t*>(base);
+                float* wsc = reinterpret_cast<float*>(base + c_wi8);
+                uint16_t* wf16 = reinterpret_cast<uint16_t*>(base + c_wi8 + c_wsc);
+                ok = dequant_quant_w8a8_rows(ggml_type, W_blocks, n0, nn, K, wf16, rem_bytes, wi8, wsc, stream_) &&
+                     (have_x_prequant
+                          ? run_w8a8_f16_prequant((cublasHandle_t) handle_, (cudaStream_t) stream_, x_i8_ptr,
+                                                  x_sc_ptr, wi8, wsc, Y + n0, T, nn, K, eff_ldy)
+                          : run_w8a8_f16_tiled((cublasHandle_t) handle_, (cudaStream_t) stream_, X, wi8, wsc,
+                                               Y + n0, T, nn, K, eff_ldy, wf16, rem_bytes));
+            }
             if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
             if (ok) {
                 static std::atomic<bool> logged{false};
@@ -2590,6 +2767,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             }
         }
     }
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-bf16out-guard
+    if (w8a8_bf16_out_) return;
+#endif
 #endif
 #if !defined(STRATA_USE_HIP) || defined(__HIPCC__)
     // R9700 (gfx1201, STRATA_R9700_Q4=1): unlock bit-exact FP16 dense weight cache (keeps >= 4 GiB free VRAM for 128K KV/verify!).
@@ -2663,6 +2843,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             w16_reserve_ = kW16AutoReserve;
 #endif  // STRATA_RTX30_CUDA
         }
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)   // AGX-HOOK:gemm-w16-reserve
+        if (const int64_t r = strata::agx::prefill_env().pf_w16_reserve_mib; r > 0) w16_reserve_ = r << 20;
+#endif
     }
 #ifdef STRATA_RTX30_CUDA
 #if defined(__HIPCC__)
@@ -2684,7 +2867,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         uint16_t* cw = nullptr;
         for (const W16Entry& e : w16_)
             if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.is_bf16 == want_bf16) { cw = e.d; break; }
-        if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
+        bool w16_cap = false;
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)   // AGX-HOOK:gemm-w16-cap
+        w16_cap = strata::agx::cuda_is_capture_error(cudaSuccess, (cudaStream_t) stream_);
+#endif
+        if (!w16_cap && cw == nullptr && w16_used_ + bytes <= w16_budget_) {
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
@@ -2769,11 +2956,608 @@ bool Gemm::bf16_cat2(const uint16_t* X, const uint16_t* W1, const uint16_t* W2, 
     }
     bf16(X, cw, Y, T, N1 + N2, K);
     return true;
+#elif defined(STRATA_AGX_EXT) && !defined(STRATA_USE_HIP)
+    if (!strata::agx::prefill_env().pf_gdn_ab_cat2) return false;
+    if (f16_io_) { strata::agx::cuda::pf_gdn_ab_cat2_note_bypass_agx("gemm_f16_io"); return false; }
+    if (bf16_path() != 0) { strata::agx::cuda::pf_gdn_ab_cat2_note_bypass_agx("gemm_non_bf16_tc_path"); return false; }
+    if (handle_ == nullptr) { strata::agx::cuda::pf_gdn_ab_cat2_note_bypass_agx("gemm_null_handle"); return false; }
+    struct AbBaseCtx {
+        Gemm* self;
+        int64_t T, N1, N2, K, ldy;
+    } base_ctx{this, T, N1, N2, K, N1 + N2};
+    auto run_base_ref = [](void* ctx_raw, const uint16_t* x_p, const uint16_t* w1_p,
+                           const uint16_t* w2_p, float* y_ref) {
+        auto* c = static_cast<AbBaseCtx*>(ctx_raw);
+        c->self->bf16(x_p, w1_p, y_ref, c->T, c->N1, c->K, c->ldy);
+        c->self->bf16(x_p, w2_p, y_ref + c->N1, c->T, c->N2, c->K, c->ldy);
+    };
+    if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+    const bool ok = strata::agx::cuda::try_gemm_bf16_ab_cat2_lt_agx(
+        ab_cat2_lt_state_, workspace_, ws_bytes_,
+        scratch_, scratch_elems_ > 0 ? (size_t) scratch_elems_ * sizeof(uint16_t) : 0u,
+        stream_, X, W1, W2, Y, T, N1, N2, K, N1 + N2, run_base_ref, &base_ctx);
+    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    return ok;
 #else
     (void) X; (void) W1; (void) W2; (void) Y; (void) T; (void) N1; (void) N2; (void) K;
     return false;
 #endif
 }
+
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+bool Gemm::native_cat2_split_agx(const uint16_t* X_f16, int t1, const void* W1, int t2, const void* W2,
+                                 float* Y1, float* Y2, int64_t T, int64_t N1, int64_t N2, int64_t K,
+                                 bool out_bf16, const uint16_t* X_bf16) {
+    (void) X_bf16;
+    const bool diag = strata::agx::prefill_env().pf_gdn_qkvz_cat2;
+    auto note_bp = [&](const char* reason) {
+        if (diag && !out_bf16) strata::agx::cuda::pf_gdn_qkvz_cat2_note_bypass_agx(reason);
+    };
+    if (f16_io_) { note_bp("gemm_f16_io"); return false; }
+    if (!X_f16 || !W1 || !W2 || !Y1 || !Y2) { note_bp("gemm_null_ptrs"); return false; }
+    if (T < 128) { note_bp("T_lt_128"); return false; }
+    if (N1 <= 0 || N2 <= 0 || K <= 0 || (N1 & 63) != 0 || (K & 63) != 0 || (out_bf16 && (N2 & 7) != 0)) {
+        note_bp("gemm_invalid_dims");
+        return false;
+    }
+
+    // 1. Ampere sm_86 / explicit W8I8 K_GRP=32 path (yields on sm_89 when W8A8 is active).
+    if (!out_bf16) {
+        const bool q8_inplace =
+            (t1 == 8 && strata::kernels::native_q8_0_is_inplace(W1)) ||
+            (t2 == 8 && strata::kernels::native_q8_0_is_inplace(W2));
+        if (!q8_inplace) {
+            strata::agx::cuda::AgxW8I8KgrpCat2Args ka{};
+            ka.t1 = t1;
+            ka.w1_blocks = W1;
+            ka.t2 = t2;
+            ka.w2_blocks = W2;
+            ka.x_f16 = X_f16;
+            ka.y1_f32 = Y1;
+            ka.y2_f32 = Y2;
+            ka.T = T;
+            ka.N1 = N1;
+            ka.N2 = N2;
+            ka.K = K;
+            ka.scratch = scratch_;
+            ka.scratch_bytes = scratch_elems_ > 0 ? (size_t) scratch_elems_ * sizeof(uint16_t) : 0u;
+            ka.stream = stream_;
+            ka.x_epoch = STRATA_AGX_GEMM_X_EPOCH(x_epoch_);
+            if (strata::agx::cuda::try_gemm_w8i8_kgrp32_cat2_agx(ka)) {
+                return true;
+            }
+        } else if (!strata::agx::prefill_env().pf_gemm_w8a8_on || !w8a8_arch_ok()) {
+            note_bp("q8_0_inplace_weight");
+            return false;
+        }
+    }
+
+    // 2. Ada sm_89 / per-row W8A8 path (both FP32 and BF16 output; reuses existing w8a8_ + w8a8_x_buf_ -> 0 extra VRAM).
+    if (!strata::agx::prefill_env().pf_gemm_w8a8_on || !w8a8_arch_ok() || scratch_ == nullptr || handle_ == nullptr) {
+        note_bp("w8a8_disabled_or_unavailable");
+        return false;
+    }
+    if ((((uintptr_t) X_f16 | (uintptr_t) Y1 | (uintptr_t) Y2 | (uintptr_t) scratch_) & 15u) != 0u) {
+        note_bp("w8a8_unaligned_ptrs");
+        return false;
+    }
+
+    if (w8a8_budget_ < 0) {
+        const char* ce = std::getenv("STRATA_PF_W8A8_CACHE");
+        if (ce != nullptr && ce[0] == '0') {
+            w8a8_budget_ = 0;
+        } else if (const char* mb = std::getenv("STRATA_PF_W8A8_CACHE_MIB"); mb != nullptr && mb[0] != '\0') {
+            w8a8_budget_ = std::max<int64_t>(0, std::atoll(mb)) << 20;
+        } else {
+            w8a8_budget_ = 3ll << 30;
+        }
+    }
+    if (w8a8_budget_ <= 0) {
+        note_bp("w8a8_cache_budget_zero");
+        return false;
+    }
+
+    const size_t scr_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
+    const size_t row_f16_bytes = (size_t) K * sizeof(uint16_t);
+    const uint64_t cur_w_epoch = strata::agx::w8i8_kgrp_weight_epoch().load(std::memory_order_acquire);
+    const bool cap_active = strata::agx::cuda_is_capture_error(cudaSuccess, (cudaStream_t) stream_);
+    const int64_t reserve = std::max<int64_t>(strata::agx::pf_w8a8_reserve_bytes(), int64_t(600) << 20);
+
+    auto ensure_w8a8_weight = [&](int ggml_type, const void* w_ptr, int64_t nw,
+                                  const int8_t*& wi8_out, const float*& wsc_out) -> bool {
+        wi8_out = nullptr;
+        wsc_out = nullptr;
+        for (W8A8Entry& e : w8a8_) {
+            if (e.p == w_ptr && e.type == ggml_type && e.n == nw && e.k == K) {
+                if (e.epoch != cur_w_epoch) {
+                    if (cap_active || row_f16_bytes == 0 || scr_bytes < row_f16_bytes) return false;
+                    if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                    const bool dq_ok = dequant_quant_w8a8_rows(
+                        ggml_type, w_ptr, 0, nw, K, scratch_, scr_bytes, e.wi8, e.wsc, stream_);
+                    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    if (!dq_ok) {
+                        e.epoch = ~uint64_t(0);
+                        return false;
+                    }
+                    e.epoch = cur_w_epoch;
+                }
+                wi8_out = e.wi8;
+                wsc_out = e.wsc;
+                return true;
+            }
+        }
+        if (cap_active || row_f16_bytes == 0 || scr_bytes < row_f16_bytes) return false;
+        const size_t wi8_b = (((size_t) nw * (size_t) K + 255u) & ~size_t(255u));
+        const size_t wsc_b = (((size_t) nw * sizeof(float) + 255u) & ~size_t(255u));
+        const size_t entry_bytes = wi8_b + wsc_b;
+        size_t free_vram = 0, total_vram = 0;
+        const bool budget_ok = (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_);
+        if (budget_ok && cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
+            free_vram > entry_bytes + (size_t) reserve) {
+            int8_t* buf = nullptr;
+            if (cudaMalloc((void**) &buf, entry_bytes) == cudaSuccess) {
+                float* sc = reinterpret_cast<float*>(buf + wi8_b);
+                if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                const bool dq_ok = dequant_quant_w8a8_rows(
+                    ggml_type, w_ptr, 0, nw, K, scratch_, scr_bytes, buf, sc, stream_);
+                if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                if (dq_ok) {
+                    w8a8_.push_back({w_ptr, ggml_type, nw, K, buf, sc, entry_bytes, cur_w_epoch});
+                    w8a8_used_ += (int64_t) entry_bytes;
+                    wi8_out = buf;
+                    wsc_out = sc;
+                    if (!w8a8_logged_) {
+                        w8a8_logged_ = true;
+                        std::fprintf(stderr, "prefill gemm: persistent row-scaled W8A8 dense weight cache active "
+                                             "(budget %lld MiB, reserve %lld MiB)\n",
+                                     (long long) (w8a8_budget_ >> 20), (long long) (reserve >> 20));
+                    }
+                } else {
+                    (void) cudaFree(buf);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        strata::agx::pf_w8a8_note_cache_attempt_agx(
+            wi8_out != nullptr, cap_active, budget_ok, entry_bytes, free_vram, reserve, w8a8_.size(), w8a8_used_);
+        return wi8_out != nullptr && wsc_out != nullptr;
+    };
+
+    const int8_t *wi8_1 = nullptr, *wi8_2 = nullptr;
+    const float *wsc_1 = nullptr, *wsc_2 = nullptr;
+    if (!ensure_w8a8_weight(t1, W1, N1, wi8_1, wsc_1) || !ensure_w8a8_weight(t2, W2, N2, wi8_2, wsc_2)) {
+        note_bp("w8a8_weight_cache_unavailable");
+        return false;
+    }
+
+    // Resolve shared X_i8 activation buffer (writer-stamped cache or scratch fallback).
+    const size_t x_i8_bytes = (((size_t) T * (size_t) K + 255u) & ~size_t(255u));
+    const size_t x_s_bytes = (((size_t) T * sizeof(float) + 255u) & ~size_t(255u));
+    const size_t x_need = x_i8_bytes + x_s_bytes;
+    int8_t* x_i8_ptr = nullptr;
+    float* x_sc_ptr = nullptr;
+    bool used_scratch_x = false;
+    constexpr size_t kMaxW8A8XCache = 48ull << 20;
+    if (x_need <= kMaxW8A8XCache) {
+#ifdef STRATA_RTX30_CUDA
+        const uint64_t cur_x_epoch = x_epoch_;
+#else
+        const uint64_t cur_x_epoch = 0;
+#endif
+        const bool x_hit = (cur_x_epoch != 0 && w8a8_x_buf_ != nullptr && w8a8_x_ptr_ == X_f16 &&
+                            w8a8_x_T_ == T && w8a8_x_K_ == K && w8a8_x_epoch_ == cur_x_epoch &&
+                            w8a8_x_stream_ == stream_);
+        if (x_hit) {
+            x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);
+            x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
+        } else if (cur_x_epoch != 0) {
+            bool x_grow = (x_need > w8a8_x_cap_);
+            if (x_grow && cap_active) x_grow = false;
+            if (x_grow) {
+                if (w8a8_x_buf_) {
+                    (void) cudaStreamSynchronize((cudaStream_t) stream_);
+                    (void) cudaFree(w8a8_x_buf_);
+                    w8a8_x_buf_ = nullptr;
+                    w8a8_x_cap_ = 0;
+                }
+                const size_t alloc = (x_need + 65535u) & ~size_t(65535u);
+                if (cudaMalloc(&w8a8_x_buf_, alloc) == cudaSuccess) {
+                    w8a8_x_cap_ = alloc;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (w8a8_x_buf_ != nullptr && w8a8_x_cap_ >= x_need) {
+                x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);
+                x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
+                quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+                    reinterpret_cast<const __half*>(X_f16), x_i8_ptr, x_sc_ptr, T, K);
+                if (cudaGetLastError() == cudaSuccess) {
+                    w8a8_x_ptr_ = X_f16;
+                    w8a8_x_T_ = T;
+                    w8a8_x_K_ = K;
+                    w8a8_x_epoch_ = cur_x_epoch;
+                    w8a8_x_stream_ = stream_;
+                } else {
+                    x_i8_ptr = nullptr;
+                    x_sc_ptr = nullptr;
+                }
+            }
+        }
+    }
+    if (x_i8_ptr == nullptr) {
+        if (x_need > scr_bytes) { note_bp("w8a8_x_scratch_too_small"); return false; }
+        if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+        x_i8_ptr = reinterpret_cast<int8_t*>(scratch_);
+        x_sc_ptr = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch_) + x_i8_bytes);
+        quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+            reinterpret_cast<const __half*>(X_f16), x_i8_ptr, x_sc_ptr, T, K);
+        if (cudaGetLastError() != cudaSuccess) {
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            note_bp("w8a8_x_quant_launch_failed");
+            return false;
+        }
+        used_scratch_x = true;
+    }
+
+    const bool ok = strata::agx::cuda::try_gemm_w8a8_cat2_agx(
+        x_i8_ptr, x_sc_ptr, wi8_1, wsc_1, wi8_2, wsc_2, Y1, Y2, T, N1, N2, K, out_bf16, stream_);
+    if (!ok) note_bp("w8a8_cat2_kernel_declined");
+    if (used_scratch_x && side_scratch_) {
+        (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    }
+    return ok;
+}
+
+bool Gemm::native_cat3_split_agx(const uint16_t* X_f16, int t1, const void* W1, int t2, const void* W2,
+                                 int t3, const void* W3, float* Y1, float* Y2, float* Y3,
+                                 int64_t T, int64_t N1, int64_t N2, int64_t N3, int64_t K,
+                                 const uint16_t* X_bf16) {
+    (void) X_bf16;
+    const auto& penv = strata::agx::prefill_env();
+    const bool diag = penv.pf_qsa_qkv_cat3 || penv.pf_qsa_qkv_cat3_kgrp32;
+    auto note_bp = [&](const char* reason) {
+        if (diag) strata::agx::cuda::pf_qsa_qkv_cat3_note_bypass_agx(reason);
+    };
+    if (!diag) return false;
+    if (f16_io_) { note_bp("gemm_f16_io"); return false; }
+    if (!X_f16 || !W1 || !W2 || !W3 || !Y1 || !Y2 || !Y3) { note_bp("gemm_null_ptrs"); return false; }
+    if (T < 128) { note_bp("T_lt_128"); return false; }
+    if (N1 <= 0 || N2 <= 0 || N3 <= 0 || K <= 0 ||
+        (N1 & 63) != 0 || (N2 & 63) != 0 || (K & 63) != 0) {
+        note_bp("gemm_invalid_dims");
+        return false;
+    }
+
+    // 1. Companion Ampere sm_86 / explicit W8I8 K_GRP=32 path behind separate STRATA_PF_QSA_QKV_CAT3_KGRP32=1.
+    if (penv.pf_qsa_qkv_cat3_kgrp32) {
+        const bool q8_inplace =
+            (t1 == 8 && strata::kernels::native_q8_0_is_inplace(W1)) ||
+            (t2 == 8 && strata::kernels::native_q8_0_is_inplace(W2)) ||
+            (t3 == 8 && strata::kernels::native_q8_0_is_inplace(W3));
+        if (!q8_inplace) {
+            strata::agx::cuda::AgxW8I8KgrpCat3Args ka{};
+            ka.t1 = t1; ka.w1_blocks = W1;
+            ka.t2 = t2; ka.w2_blocks = W2;
+            ka.t3 = t3; ka.w3_blocks = W3;
+            ka.x_f16 = X_f16;
+            ka.y1_f32 = Y1; ka.y2_f32 = Y2; ka.y3_f32 = Y3;
+            ka.T = T; ka.N1 = N1; ka.N2 = N2; ka.N3 = N3; ka.K = K;
+            ka.scratch = scratch_;
+            ka.scratch_bytes = scratch_elems_ > 0 ? (size_t) scratch_elems_ * sizeof(uint16_t) : 0u;
+            ka.stream = stream_;
+            ka.x_epoch = STRATA_AGX_GEMM_X_EPOCH(x_epoch_);
+            if (strata::agx::cuda::try_gemm_w8i8_kgrp32_cat3_agx(ka)) {
+                return true;
+            }
+        } else if (!penv.pf_qsa_qkv_cat3) {
+            note_bp("q8_0_inplace_weight");
+            return false;
+        }
+    }
+
+    // 2. Ada sm_89 / per-row W8A8 Cat3 path (`STRATA_PF_QSA_QKV_CAT3=1`, 0 extra VRAM, strict 0-ULP).
+    if (!penv.pf_qsa_qkv_cat3) return false;
+    if (!penv.pf_gemm_w8a8_on || !w8a8_arch_ok() || scratch_ == nullptr || handle_ == nullptr) {
+        note_bp("w8a8_disabled_or_unavailable");
+        return false;
+    }
+    if ((((uintptr_t) X_f16 | (uintptr_t) scratch_) & 15u) != 0u ||
+        (((uintptr_t) Y1 | (uintptr_t) Y2 | (uintptr_t) Y3) & 3u) != 0u) {
+        note_bp("w8a8_unaligned_ptrs");
+        return false;
+    }
+
+    if (w8a8_budget_ < 0) {
+        const char* ce = std::getenv("STRATA_PF_W8A8_CACHE");
+        if (ce != nullptr && ce[0] == '0') {
+            w8a8_budget_ = 0;
+        } else if (const char* mb = std::getenv("STRATA_PF_W8A8_CACHE_MIB"); mb != nullptr && mb[0] != '\0') {
+            w8a8_budget_ = std::max<int64_t>(0, std::atoll(mb)) << 20;
+        } else {
+            w8a8_budget_ = 3ll << 30;
+        }
+    }
+    if (w8a8_budget_ <= 0) {
+        note_bp("w8a8_cache_budget_zero");
+        return false;
+    }
+
+    const size_t scr_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
+    const size_t row_f16_bytes = (size_t) K * sizeof(uint16_t);
+    const uint64_t cur_w_epoch = strata::agx::w8i8_kgrp_weight_epoch().load(std::memory_order_acquire);
+    const bool cap_active = strata::agx::cuda_is_capture_error(cudaSuccess, (cudaStream_t) stream_);
+    const int64_t reserve = std::max<int64_t>(strata::agx::pf_w8a8_reserve_bytes(), int64_t(600) << 20);
+
+    auto ensure_w8a8_weight = [&](int ggml_type, const void* w_ptr, int64_t nw,
+                                  const int8_t*& wi8_out, const float*& wsc_out) -> bool {
+        wi8_out = nullptr;
+        wsc_out = nullptr;
+        for (W8A8Entry& e : w8a8_) {
+            if (e.p == w_ptr && e.type == ggml_type && e.n == nw && e.k == K) {
+                if (e.epoch != cur_w_epoch) {
+                    if (cap_active || row_f16_bytes == 0 || scr_bytes < row_f16_bytes) return false;
+                    if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                    const bool dq_ok = dequant_quant_w8a8_rows(
+                        ggml_type, w_ptr, 0, nw, K, scratch_, scr_bytes, e.wi8, e.wsc, stream_);
+                    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    if (!dq_ok) {
+                        e.epoch = ~uint64_t(0);
+                        return false;
+                    }
+                    e.epoch = cur_w_epoch;
+                }
+                wi8_out = e.wi8;
+                wsc_out = e.wsc;
+                return true;
+            }
+        }
+        if (cap_active || row_f16_bytes == 0 || scr_bytes < row_f16_bytes) return false;
+        const size_t wi8_b = (((size_t) nw * (size_t) K + 255u) & ~size_t(255u));
+        const size_t wsc_b = (((size_t) nw * sizeof(float) + 255u) & ~size_t(255u));
+        const size_t entry_bytes = wi8_b + wsc_b;
+        size_t free_vram = 0, total_vram = 0;
+        const bool budget_ok = (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_);
+        if (budget_ok && cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
+            free_vram > entry_bytes + (size_t) reserve) {
+            int8_t* buf = nullptr;
+            if (cudaMalloc((void**) &buf, entry_bytes) == cudaSuccess) {
+                float* sc = reinterpret_cast<float*>(buf + wi8_b);
+                if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                const bool dq_ok = dequant_quant_w8a8_rows(
+                    ggml_type, w_ptr, 0, nw, K, scratch_, scr_bytes, buf, sc, stream_);
+                if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                if (dq_ok) {
+                    w8a8_.push_back({w_ptr, ggml_type, nw, K, buf, sc, entry_bytes, cur_w_epoch});
+                    w8a8_used_ += (int64_t) entry_bytes;
+                    wi8_out = buf;
+                    wsc_out = sc;
+                    if (!w8a8_logged_) {
+                        w8a8_logged_ = true;
+                        std::fprintf(stderr, "prefill gemm: persistent row-scaled W8A8 dense weight cache active "
+                                             "(budget %lld MiB, reserve %lld MiB)\n",
+                                     (long long) (w8a8_budget_ >> 20), (long long) (reserve >> 20));
+                    }
+                } else {
+                    (void) cudaFree(buf);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        strata::agx::pf_w8a8_note_cache_attempt_agx(
+            wi8_out != nullptr, cap_active, budget_ok, entry_bytes, free_vram, reserve, w8a8_.size(), w8a8_used_);
+        return wi8_out != nullptr && wsc_out != nullptr;
+    };
+
+    const int8_t *wi8_1 = nullptr, *wi8_2 = nullptr, *wi8_3 = nullptr;
+    const float *wsc_1 = nullptr, *wsc_2 = nullptr, *wsc_3 = nullptr;
+    if (!ensure_w8a8_weight(t1, W1, N1, wi8_1, wsc_1) ||
+        !ensure_w8a8_weight(t2, W2, N2, wi8_2, wsc_2) ||
+        !ensure_w8a8_weight(t3, W3, N3, wi8_3, wsc_3)) {
+        note_bp("w8a8_weight_cache_unavailable");
+        return false;
+    }
+
+    const size_t x_i8_bytes = (((size_t) T * (size_t) K + 255u) & ~size_t(255u));
+    const size_t x_s_bytes = (((size_t) T * sizeof(float) + 255u) & ~size_t(255u));
+    const size_t x_need = x_i8_bytes + x_s_bytes;
+    int8_t* x_i8_ptr = nullptr;
+    float* x_sc_ptr = nullptr;
+    bool used_scratch_x = false;
+    constexpr size_t kMaxW8A8XCache = 48ull << 20;
+    if (x_need <= kMaxW8A8XCache) {
+#ifdef STRATA_RTX30_CUDA
+        const uint64_t cur_x_epoch = x_epoch_;
+#else
+        const uint64_t cur_x_epoch = 0;
+#endif
+        const bool x_hit = (cur_x_epoch != 0 && w8a8_x_buf_ != nullptr && w8a8_x_ptr_ == X_f16 &&
+                            w8a8_x_T_ == T && w8a8_x_K_ == K && w8a8_x_epoch_ == cur_x_epoch &&
+                            w8a8_x_stream_ == stream_);
+        if (x_hit) {
+            x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);
+            x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
+        } else if (cur_x_epoch != 0) {
+            bool x_grow = (x_need > w8a8_x_cap_);
+            if (x_grow && cap_active) x_grow = false;
+            if (x_grow) {
+                if (w8a8_x_buf_) {
+                    (void) cudaStreamSynchronize((cudaStream_t) stream_);
+                    (void) cudaFree(w8a8_x_buf_);
+                    w8a8_x_buf_ = nullptr;
+                    w8a8_x_cap_ = 0;
+                }
+                const size_t alloc = (x_need + 65535u) & ~size_t(65535u);
+                if (cudaMalloc(&w8a8_x_buf_, alloc) == cudaSuccess) {
+                    w8a8_x_cap_ = alloc;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (w8a8_x_buf_ != nullptr && w8a8_x_cap_ >= x_need) {
+                x_i8_ptr = static_cast<int8_t*>(w8a8_x_buf_);
+                x_sc_ptr = reinterpret_cast<float*>(static_cast<uint8_t*>(w8a8_x_buf_) + x_i8_bytes);
+                quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+                    reinterpret_cast<const __half*>(X_f16), x_i8_ptr, x_sc_ptr, T, K);
+                if (cudaGetLastError() == cudaSuccess) {
+                    w8a8_x_ptr_ = X_f16;
+                    w8a8_x_T_ = T;
+                    w8a8_x_K_ = K;
+                    w8a8_x_epoch_ = cur_x_epoch;
+                    w8a8_x_stream_ = stream_;
+                } else {
+                    x_i8_ptr = nullptr;
+                    x_sc_ptr = nullptr;
+                }
+            }
+        }
+    }
+    if (x_i8_ptr == nullptr) {
+        if (x_need > scr_bytes) { note_bp("w8a8_x_scratch_too_small"); return false; }
+        if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+        x_i8_ptr = reinterpret_cast<int8_t*>(scratch_);
+        x_sc_ptr = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch_) + x_i8_bytes);
+        quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+            reinterpret_cast<const __half*>(X_f16), x_i8_ptr, x_sc_ptr, T, K);
+        if (cudaGetLastError() != cudaSuccess) {
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            note_bp("w8a8_x_quant_launch_failed");
+            return false;
+        }
+        used_scratch_x = true;
+    }
+
+    const bool ok = strata::agx::cuda::try_gemm_w8a8_cat3_agx(
+        x_i8_ptr, x_sc_ptr, wi8_1, wsc_1, wi8_2, wsc_2, wi8_3, wsc_3,
+        Y1, Y2, Y3, T, N1, N2, N3, K, N1, N2, N3, stream_);
+    if (!ok) note_bp("w8a8_cat3_kernel_declined");
+    if (used_scratch_x && side_scratch_) {
+        (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    }
+    return ok;
+}
+
+size_t Gemm::prewarm_w8a8_weights_agx(const int* types, const void* const* ptrs,
+                                      const int64_t* ns, const int64_t* ks, size_t count,
+                                      int device) {
+    const auto& penv = strata::agx::prefill_env();
+    if (!penv.pf_gemm_w8a8_on) return 0;
+    if (!penv.pf_w8a8_fused && !penv.pf_gdn_qkvz_cat2 && !penv.pf_qsa_qkv_cat3) return 0;
+    if (f16_io_ || !w8a8_arch_ok() || scratch_ == nullptr || handle_ == nullptr) return 0;
+    if (!types || !ptrs || !ns || !ks || count == 0) return 0;
+
+    int prev_dev = -1;
+    const bool need_switch = (device >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device);
+    if (need_switch && cudaSetDevice(device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    auto restore_dev = [&]() {
+        if (need_switch && prev_dev >= 0) {
+            (void) cudaSetDevice(prev_dev);
+        }
+    };
+
+    if (w8a8_budget_ < 0) {
+        const char* ce = std::getenv("STRATA_PF_W8A8_CACHE");
+        if (ce != nullptr && ce[0] == '0') {
+            w8a8_budget_ = 0;
+        } else if (const char* mb = std::getenv("STRATA_PF_W8A8_CACHE_MIB"); mb != nullptr && mb[0] != '\0') {
+            w8a8_budget_ = std::max<int64_t>(0, std::atoll(mb)) << 20;
+        } else {
+            w8a8_budget_ = 3ll << 30;
+        }
+    }
+    if (w8a8_budget_ <= 0) {
+        restore_dev();
+        return 0;
+    }
+
+    const size_t scr_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
+    const uint64_t cur_w_epoch = strata::agx::w8i8_kgrp_weight_epoch().load(std::memory_order_acquire);
+    const int64_t reserve = std::max<int64_t>(strata::agx::pf_w8a8_reserve_bytes(), int64_t(600) << 20);
+    size_t cached_now = 0;
+    size_t skipped_now = 0;
+
+    for (size_t i = 0; i < count; ++i) {
+        const void* w_ptr = ptrs[i];
+        const int ggml_type = types[i];
+        const int64_t nw = ns[i];
+        const int64_t kw = ks[i];
+        if (!w_ptr || nw <= 0 || kw <= 0 || (nw & 3) != 0 || (kw & 3) != 0) continue;
+        const size_t row_f16_bytes = (size_t) kw * sizeof(uint16_t);
+        if (row_f16_bytes == 0 || scr_bytes < row_f16_bytes) {
+            ++skipped_now;
+            continue;
+        }
+
+        bool found = false;
+        for (W8A8Entry& e : w8a8_) {
+            if (e.p == w_ptr && e.type == ggml_type && e.n == nw && e.k == kw) {
+                found = true;
+                if (e.epoch != cur_w_epoch) {
+                    if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                    const bool dq_ok = dequant_quant_w8a8_rows(
+                        ggml_type, w_ptr, 0, nw, kw, scratch_, scr_bytes, e.wi8, e.wsc, stream_);
+                    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    e.epoch = dq_ok ? cur_w_epoch : ~uint64_t(0);
+                    if (dq_ok) ++cached_now;
+                    else ++skipped_now;
+                }
+                break;
+            }
+        }
+        if (found) continue;
+
+        const size_t wi8_b = (((size_t) nw * (size_t) kw + 255u) & ~size_t(255u));
+        const size_t wsc_b = (((size_t) nw * sizeof(float) + 255u) & ~size_t(255u));
+        const size_t entry_bytes = wi8_b + wsc_b;
+        size_t free_vram = 0, total_vram = 0;
+        const bool budget_ok = (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_);
+        bool ok_entry = false;
+        if (budget_ok && cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
+            free_vram > entry_bytes + (size_t) reserve) {
+            int8_t* buf = nullptr;
+            if (cudaMalloc((void**) &buf, entry_bytes) == cudaSuccess) {
+                float* sc = reinterpret_cast<float*>(buf + wi8_b);
+                if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                const bool dq_ok = dequant_quant_w8a8_rows(
+                    ggml_type, w_ptr, 0, nw, kw, scratch_, scr_bytes, buf, sc, stream_);
+                if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                if (dq_ok) {
+                    w8a8_.push_back({w_ptr, ggml_type, nw, kw, buf, sc, entry_bytes, cur_w_epoch});
+                    w8a8_used_ += (int64_t) entry_bytes;
+                    ok_entry = true;
+                    ++cached_now;
+                } else {
+                    (void) cudaFree(buf);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (!ok_entry) ++skipped_now;
+        strata::agx::pf_w8a8_note_cache_attempt_agx(
+            ok_entry, false, budget_ok, entry_bytes, free_vram, reserve, w8a8_.size(), w8a8_used_);
+    }
+
+    if (cached_now > 0) {
+        (void) cudaStreamSynchronize((cudaStream_t) stream_);
+        if (!w8a8_logged_) w8a8_logged_ = true;
+    }
+    int cur_dev = device;
+    if (cur_dev < 0) (void) cudaGetDevice(&cur_dev);
+    std::fprintf(stderr,
+                 "[strata-agx] prefill: w8a8_prewarm active=%d dev=%d cached=%zu skipped=%zu total_entries=%zu used=%.1f MiB reserve=%lld MiB\n",
+                 cached_now > 0 ? 1 : 0, cur_dev, cached_now, skipped_now, w8a8_.size(),
+                 static_cast<double>(w8a8_used_) / (1024.0 * 1024.0),
+                 static_cast<long long>(reserve >> 20));
+    restore_dev();
+    return cached_now;
+}
+#endif
 
 bool Gemm::native_bf16_cat2(const uint16_t* X_bf16, int t1, const void* W1, int t2, const void* W2, float* Y,
                             int64_t T, int64_t N1, int64_t N2, int64_t K) {
@@ -2900,6 +3684,11 @@ bool Gemm::native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_
     if (cw == nullptr) return false;
     return bf16_out(X_bf16, cw, Y_bf16, T, N, K);
 #else
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:gemm-w8a8-bf16out-entry
+    if (strata::agx::prefill_env().pf_gdn_qkvz_bf16 && strata::agx::prefill_env().pf_gemm_w8a8_on && w8a8_arch_ok() && X_bf16 && W_blocks && Y_bf16 && T >= 16 && (N & 7) == 0 && (K & 63) == 0) {
+        w8a8_bf16_out_ = true; native(X_bf16, ggml_type, W_blocks, reinterpret_cast<float*>(Y_bf16), T, N, K); const bool ok = !w8a8_bf16_out_; w8a8_bf16_out_ = false; return ok;
+    }
+#endif
     (void) X_bf16; (void) ggml_type; (void) W_blocks; (void) Y_bf16; (void) T; (void) N; (void) K;
     return false;
 #endif

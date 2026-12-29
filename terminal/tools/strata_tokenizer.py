@@ -76,9 +76,9 @@ QWEN35_PATTERN = (
 # JoyAI and Hunyuan-dense).  UNLIKE the single-pattern families it is a SEQUENCE: each pattern splits the pieces the
 # one before it left (a span a pattern does not match stays a piece of its own), so digits (runs of 1..3) and CJK
 # runs are cut out before the general word / punctuation / whitespace pattern sees the rest.
-# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") splits like the deepseek3 sequence; no other name is added here (a model whose pre-tokenizer
-# is another type is still refused with its name).
-DEEPSEEK3_PRES = ("hy_v4",)
+# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") and DeepSeek-V4.1-Flash-1214 GGUFs ("joyai-llm") split like the
+# deepseek3 sequence; any other unknown pre-tokenizer name is still refused with its name.
+DEEPSEEK3_PRES = ("hy_v4", "joyai-llm")
 
 DEEPSEEK3_PATTERNS = (
     r"\p{N}{1,3}",
@@ -99,6 +99,9 @@ O200K_PATTERN = (
     r"|\s+"
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
+# Muse Glimmer's `tokenizer.ggml.pre` is "llama4": llama.cpp maps it to the GPT4O rule and leaves ignore_merges OFF
+# (src/llama-vocab.cpp: the llama4 arm sets clean_spaces = false only), unlike the o200k names above.
+LLAMA4_PRES = ("llama4",)
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
 IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 
@@ -184,7 +187,7 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "nemochonk"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
-    if p in O200K_PRES:
+    if p in O200K_PRES or p in LLAMA4_PRES:
         return "o200k"
     return None
 
@@ -206,7 +209,6 @@ class Tokenizer:
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
             raise UnknownPreTokenizer("This model splits text with a rule Strata doesn't have yet (%r), so it isn't loaded: "
                                       "running it with the wrong rule would change what it reads." % (pre,))
-        self._piece_lock = threading.Lock()
         self.token_types = token_types
         self.special_ids = special_ids or {}
         if pre == "hy_v4":
@@ -441,8 +443,7 @@ class Tokenizer:
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
         for piece in self._split(text):
-            with self._piece_lock:
-                got = cache.get(piece)
+            got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 if self.ignore_merges and mapped in self.ids:
@@ -454,9 +455,8 @@ class Tokenizer:
                         if i is None:
                             raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                         got.append(i)
-                with self._piece_lock:
-                    if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
-                        cache[piece] = got
+                if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
+                    cache[piece] = got
             out.extend(got)
         return out
 
@@ -610,7 +610,6 @@ class PromptEncoder:
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
         self.lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
-        self._inflight: dict[tuple[str, tuple], list] = {}  # [event, result_tuple_or_None, exc_or_None]
 
     def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
         plain = tuple(sorted(plain))
@@ -624,34 +623,9 @@ class PromptEncoder:
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
         if src is None:
-            key = (text, plain)
-            leader = False
-            with self.lock:
-                flight = self._inflight.get(key)
-                if flight is None:
-                    flight = [threading.Event(), None, None]
-                    self._inflight[key] = flight
-                    leader = True
-            if not leader:
-                flight[0].wait()
-                if flight[2] is not None:
-                    raise flight[2]
-                ids, ends, counts = flight[1]
-                return list(ids)
-            try:
-                ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
-                ends, counts = [m[0] for m in marks], [m[1] for m in marks]
-                with self.lock:
-                    self.last_reused = 0
-                    flight[1] = (ids, ends, counts)
-                    self._inflight.pop(key, None)
-                    flight[0].set()
-            except BaseException as exc:
-                with self.lock:
-                    flight[2] = exc
-                    self._inflight.pop(key, None)
-                    flight[0].set()
-                raise
+            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
+            ends, counts = [m[0] for m in marks], [m[1] for m in marks]
+            self.last_reused = 0
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
@@ -659,8 +633,7 @@ class PromptEncoder:
             ids = src[2][:n] + tail
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
-            with self.lock:
-                self.last_reused = c
+            self.last_reused = c
         if not store:
             return ids
         # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
@@ -672,19 +645,18 @@ class PromptEncoder:
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""
-        if not isinstance(ids, list):
-            ids = list(ids)
         with self.lock:
             self.entries = [e for e in self.entries if e[2] != ids]
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
-def extract(gguf_path, out_dir) -> dict:
-    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
-    out = pathlib.Path(out_dir) / "tokenizer"
+def extract_dir(gguf_path, tok_dir) -> dict:
+    """Write the tokenizer directly into `tok_dir` (e.g. `<pack>/tokenizer` or any explicit serve tokenizer path)."""
+    out = pathlib.Path(tok_dir)
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
-    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
+    kind = pre_tokenizer_kind(tk.pre)
+    is_o200k = kind == "o200k"
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -693,10 +665,11 @@ def extract(gguf_path, out_dir) -> dict:
         "special_ids": tk.special_ids,
         "add_bos_token": False,
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
-        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
-        # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed for the declared `pre` type.
+        "pre_pattern": O200K_PATTERN if is_o200k else (list(DEEPSEEK3_PATTERNS) if kind == "deepseek3" else QWEN35_PATTERN),
+        "pre_pattern_source": ("o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
+                               else "deepseek3 sequence pre_tokenizer" if kind == "deepseek3"
+                               else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
@@ -710,6 +683,11 @@ def extract(gguf_path, out_dir) -> dict:
     if tpl:
         (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
     return cfg
+
+
+def extract(gguf_path, out_dir) -> dict:
+    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
+    return extract_dir(gguf_path, pathlib.Path(out_dir) / "tokenizer")
 
 
 def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> dict:

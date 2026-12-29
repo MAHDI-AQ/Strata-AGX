@@ -20,9 +20,6 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
-#ifdef STRATA_AGX_EXT  // AGX-HOOK:dispatch_moe_iq
-#include "strata/agx/dispatch_moe_iq_agx.hpp"
-#endif
 
 namespace strata::kernels {
 
@@ -37,9 +34,6 @@ struct FusedGrArgs {
     const uint16_t* w_up = nullptr;    ///< bf16 [hc*n_embd][hc_lr]
     const uint16_t* w_inject = nullptr;///< bf16 [hc][hc*n_embd], or null (the final mixer)
     float eps = 1e-6f;
-#ifdef STRATA_AGX_EXT  // AGX-HOOK:q8_ieee
-    bool q8_ieee = false;              ///< match quantize_q8_1_rows (IEEE a/b) instead of native_quantize_q8_1
-#endif
     float* lo = nullptr;               ///< workspace, hc_lr floats
     float* rs = nullptr;               ///< workspace, hc floats
     float* inject_out = nullptr;       ///< hc floats (when w_inject or q8_inject)
@@ -73,6 +67,8 @@ void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks
 bool fused_gr_hc_soa128_enabled();
 bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1, bool is_up, void* stream);
 void fused_gr_hc_soa128_unregister(const void* q8_dev);
+/// Query registered SoA128 layout for `q8_dev`: 0 = AoS Q8_0, 1 = SoA128 down, 2 = SoA128 up.
+int fused_gr_hc_soa128_layout(const void* q8_dev);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four

@@ -1,12 +1,6 @@
 // src/core/shared_kv_pool.cpp - S10 Shared Paged KV Pool & Cross-Slot Prefix CoW (#9057).
 #include "strata/core/shared_kv_pool.hpp"
-#include "strata/agx/hooks.hpp" // AGX-HOOK:skv-inc
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/ext_state.hpp" // AGX-HOOK:ext-dtor
-#include "strata/agx/dispatch_conv_mtp.hpp"
-#include "strata/agx/env_decode.hpp"
-#include "strata/agx/qsa_idx_fp8_reg.hpp"
-#endif
+#include "strata/agx/core_hooks.hpp"   // AGX-HOOK:shared-kv-cpp-inc
 
 #include "strata/core/device.hpp"
 #include "strata/core/layer.hpp"
@@ -68,7 +62,7 @@ bool prefix_cow_enabled() {
     static const bool on = [] {
         bool v = false;
         if (env_flag_set("STRATA_PREFIX_COW", v)) return v;
-        return shared_kv_pool_enabled() || mtp_prefix_cascade_env();
+        return shared_kv_pool_enabled() || mtp_prefix_cascade_env() || STRATA_AGX_IF(strata::agx::kv_radix_cow_enabled_agx());   // AGX-HOOK:shared-kv-radix-cow-def
     }();
     return on;
 }
@@ -84,12 +78,6 @@ int64_t shared_kv_pool_cells_env() {
 }
 
 SharedKvArena::~SharedKvArena() {
-    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_arena_destroy(*this)); // AGX-HOOK:skv-arena-dtor
-#ifdef STRATA_AGX_EXT
-    if (idx_pooled_fp8) {
-        for (float* p : idx_pooled) strata::agx::qsa_idx_fp8_unregister_pooled(p);
-    }
-#endif
     if (device_buf != nullptr) {
         const ScopedDevice on(device);
         (void) cudaFree(device_buf);
@@ -117,14 +105,13 @@ SharedKvStats SharedKvArena::stats() {
 
 int64_t SharedKvArena::free_pages() {
     std::lock_guard<std::mutex> lk(mu);
-    return core.free_pages();
+    return core.free_pages() + STRATA_AGX_OR(strata::agx::shared_kv_arena_reclaimable_agx(*this), int64_t(0));   // AGX-HOOK:shared-kv-radix-free
 }
 
 void SharedKvArena::note_eviction(int64_t pages_freed) {
     std::lock_guard<std::mutex> lk(mu);
     ++core.evict_ops;
     if (pages_freed > 0) core.evicted_pages += (uint64_t) pages_freed;
-    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_note_eviction(*this, pages_freed)); // AGX-HOOK:skv-evict
 }
 
 void* SharedKvArena::layer_array_ptr(int64_t local_layer, int array_idx) const {
@@ -162,7 +149,6 @@ SharedKvBinding::~SharedKvBinding() {
     if (arena && host_page_table != nullptr) {
         shared_kv_release_from(*this, 0, nullptr);
     }
-    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_binding_destroy(*this)); // AGX-HOOK:skv-bind-dtor
     if (host_page_table != nullptr) {
         if (host_pinned) {
             (void) cudaFreeHost(host_page_table);
@@ -225,26 +211,17 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->array_page_bytes[a]);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-#ifdef STRATA_AGX_EXT
-    const bool want_fp8 = enable_idx_pool && strata::agx::decode_env::qsa_idx_fp8();
-#else
-    const bool want_fp8 = false;
-#endif
     const bool want_idx = enable_idx_pool &&
-                          (shared_idx_pool::shared_idx_pool_enabled() || want_fp8) &&
+                          shared_idx_pool::shared_idx_pool_enabled() &&
                           strata::kernels::native_qsa_indexer_enabled() &&
                           shared_idx_pool::shared_idx_pool_eligible(s.idx_block, s.page_size, s.idx_dim, total_pages);
 #else
     (void) enable_idx_pool;
-    const bool want_fp8 = false;
     const bool want_idx = false;
 #endif
     if (want_idx) {
         arena->idx_pooled_enabled = true;
-#ifdef STRATA_AGX_EXT
-        arena->idx_pooled_fp8 = want_fp8;
-#endif
-        arena->idx_page_bytes = (size_t) s.idx_dim * (want_fp8 ? sizeof(uint8_t) : sizeof(float));
+        arena->idx_page_bytes = (size_t) s.idx_dim * sizeof(float);
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->idx_page_bytes);
     }
     const uint64_t total_bytes = per_layer_bytes * (uint64_t) n_qsa_layers;
@@ -292,29 +269,19 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
         if (arena->idx_pooled_enabled) {
             arena->idx_pooled[(size_t) l] =
                 reinterpret_cast<float*>(take((uint64_t) total_pages * (uint64_t) arena->idx_page_bytes));
-#ifdef STRATA_AGX_EXT
-            if (arena->idx_pooled_fp8) strata::agx::qsa_idx_fp8_register_pooled(arena->idx_pooled[(size_t) l]);
-#endif
         }
     }
 
     if (arena->idx_pooled_enabled) {
         const double idx_mib = (double) ((uint64_t) n_qsa_layers * (uint64_t) total_pages *
                                          (uint64_t) arena->idx_page_bytes) / 1048576.0;
-#ifdef STRATA_AGX_EXT
-        std::fprintf(stderr, "strata: %s: pooled CoW %s idx_pooled active on CUDA%d "
-                             "(%lld pages x %lld layers = %.1f MiB, %zu B/page/layer, 1:1 with KV pages)\n",
-                     arena->idx_pooled_fp8 ? "STRATA_QSA_IDX_FP8=1" : "STRATA_SHARED_IDX_POOL=1",
-                     arena->idx_pooled_fp8 ? "FP8 E4M3" : "FP32",
-                     device, (long long) total_pages, (long long) n_qsa_layers, idx_mib, arena->idx_page_bytes);
-#else
         std::fprintf(stderr, "strata: STRATA_SHARED_IDX_POOL=1: pooled CoW idx_pooled active on CUDA%d "
                              "(%lld pages x %lld layers = %.1f MiB, 1:1 with KV pages)\n",
                      device, (long long) total_pages, (long long) n_qsa_layers, idx_mib);
-#endif
     }
 
     arena->core.init(total_pages, s.page_size);
+    STRATA_AGX_HOOK(strata::agx::shared_kv_arena_on_init_agx(*arena));   // AGX-HOOK:shared-kv-radix-init
     return arena;
 }
 
@@ -345,6 +312,7 @@ std::shared_ptr<SharedKvBinding> shared_kv_create_binding(const std::shared_ptr<
         err = std::string("shared_kv_pool: init page_table upload failed: ") + cudaGetErrorString(ce);
         return nullptr;
     }
+    STRATA_AGX_HOOK(strata::agx::shared_kv_on_bind_agx(b->agx_, max_pages));   // AGX-HOOK:shared-kv-bind
     return b;
 }
 
@@ -352,11 +320,9 @@ void shared_kv_release_from(SharedKvBinding& b, int64_t first_logical_page, void
     if (!b.arena || b.host_page_table == nullptr) return;
     SharedKvArena& a = *b.arena;
     std::lock_guard<std::mutex> lk(a.mu);
-    const int64_t old_active = b.active_pages;
-    bool any_shared = false;
-    STRATA_AGX_HOOK(for (int64_t p = std::max<int64_t>(0, first_logical_page); p < std::min<int64_t>(old_active, b.max_pages); ++p) { const int32_t phys = b.host_page_table[p]; if (phys >= 0 && (size_t) phys < a.core.refcount.size() && a.core.refcount[(size_t) phys] > 1u) { any_shared = true; break; } }); // AGX-HOOK:skv-release
-    a.core.release_from(b.host_page_table, b.active_pages, first_logical_page);
-    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_release_from(b, first_logical_page, old_active, any_shared));
+    if (!STRATA_AGX_IF(strata::agx::shared_kv_radix_release_from_agx(a, b, first_logical_page)))   // AGX-HOOK:shared-kv-radix-rel
+        a.core.release_from(b.host_page_table, b.active_pages, first_logical_page);
+    STRATA_AGX_HOOK(strata::agx::shared_kv_on_release_agx(b.agx_, &b, first_logical_page));   // AGX-HOOK:shared-kv-release
 }
 
 void shared_kv_truncate(SharedKvBinding& b, int64_t upto_cells, void* stream) {
@@ -404,7 +370,6 @@ int64_t shared_kv_mapped_prefix_cells(const SharedKvBinding& b, int64_t upto_cel
 
 static bool copy_physical_page_d2d(SharedKvArena& a, int32_t src_phys, int32_t dst_phys, cudaStream_t cs,
                                    std::string& err) {
-    STRATA_AGX_TRY_RETURN(strata::agx::lane_c::flags().no_hot_dev_sync && strata::agx::lane_c::shared_kv_copy_page_d2d_ptx(a, src_phys, dst_phys, cs, err), err.empty()); // AGX-HOOK:skv-ptx-d2d
     for (int64_t l = 0; l < a.n_qsa_layers; ++l) {
         for (int arr = 0; arr < a.n_arrays; ++arr) {
             const size_t pb = a.array_page_bytes[arr];
@@ -433,6 +398,8 @@ static bool copy_physical_page_d2d(SharedKvArena& a, int32_t src_phys, int32_t d
 
 bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err) {
     if (n_tokens <= 0 || !b.arena) return true;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::shared_kv_radix_active_agx(*b.arena),
+                              strata::agx::shared_kv_radix_prepare_write_agx(b, pos0, n_tokens, stream, err));   // AGX-HOOK:shared-kv-radix-prep
     SharedKvArena& a = *b.arena;
     SharedKvPrepareResult res;
     {
@@ -440,7 +407,6 @@ bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens,
         res = a.core.prepare_write(b.host_page_table, b.max_pages, b.active_pages, pos0, n_tokens, err);
     }
     if (!res.ok) return false;
-    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_prepare_write(b, pos0, !res.cow_copies.empty(), res.dirty_hi >= res.dirty_lo)); // AGX-HOOK:skv-prepare
     if (res.dirty_hi < res.dirty_lo && res.cow_copies.empty()) return true;
 
     const ScopedDevice on(a.device);
@@ -473,6 +439,8 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     }
     if (&from == &to) return true;
     SharedKvArena& a = *from.arena;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::shared_kv_radix_active_agx(a),
+                              strata::agx::shared_kv_radix_share_prefix_agx(from, to, upto_cells, stream, err));   // AGX-HOOK:shared-kv-radix-share
     int64_t n_pages = 0;
     {
         std::lock_guard<std::mutex> lk(a.mu);
@@ -481,7 +449,6 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
             return false;
     }
     if (n_pages > 0) {
-        STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_share_prefix(from, to, upto_cells)); // AGX-HOOK:skv-share
         const ScopedDevice on(a.device);
         const cudaError_t ce = cudaMemcpyAsync(to.dev_page_table, to.host_page_table,
                                                (size_t) n_pages * sizeof(int32_t), cudaMemcpyHostToDevice,
@@ -491,6 +458,7 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
             return false;
         }
     }
+    STRATA_AGX_HOOK(strata::agx::shared_kv_note_prefix_mutation_agx(to.agx_, true));   // AGX-HOOK:shared-kv-epoch
     return true;
 }
 
@@ -502,6 +470,8 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     }
     if (&from == &to) return true;
     SharedKvArena& a = *from.arena;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::shared_kv_radix_active_agx(a),
+                              strata::agx::shared_kv_radix_clone_prefix_agx(from, to, upto_cells, stream, err));   // AGX-HOOK:shared-kv-radix-clone
     std::vector<int32_t> src_pages, dst_pages;
     {
         std::lock_guard<std::mutex> lk(a.mu);
@@ -510,7 +480,6 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
             return false;
     }
     const int64_t n_pages = (int64_t) src_pages.size();
-    STRATA_AGX_HOOK(strata::agx::lane_c::shared_kv_on_clone_prefix(to)); // AGX-HOOK:skv-clone
     std::vector<SharedKvCopyRun> runs;
     shared_kv_coalesce_copy_runs(src_pages, dst_pages, runs);
 
@@ -559,6 +528,8 @@ bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, i
                                 const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
                                 std::string& err) {
     if (!b.arena || array_idx < 0 || array_idx >= b.arena->n_arrays) return true;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::shared_kv_radix_active_agx(*b.arena),
+                              strata::agx::shared_kv_radix_save_layer_array_agx(b, local_layer, array_idx, n_pages, emit, err));   // AGX-HOOK:shared-kv-radix-save
     const SharedKvArena& a = *b.arena;
     const size_t pb = a.array_page_bytes[array_idx];
     const uint8_t* base = static_cast<const uint8_t*>(a.layer_array_ptr(local_layer, array_idx));
@@ -576,6 +547,8 @@ bool shared_kv_restore_layer_array(const SharedKvBinding& b, int64_t local_layer
                                    const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
                                    std::string& err) {
     if (!b.arena || array_idx < 0 || array_idx >= b.arena->n_arrays) return true;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::shared_kv_radix_active_agx(*b.arena),
+                              strata::agx::shared_kv_radix_restore_layer_array_agx(b, local_layer, array_idx, n_pages, fill, err));   // AGX-HOOK:shared-kv-radix-rest
     const SharedKvArena& a = *b.arena;
     const size_t pb = a.array_page_bytes[array_idx];
     uint8_t* base = static_cast<uint8_t*>(a.layer_array_ptr(local_layer, array_idx));
@@ -593,6 +566,8 @@ bool shared_kv_save_idx_pooled(const SharedKvBinding& b, int64_t local_layer, in
                                const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
                                std::string& err) {
     if (!b.arena || !b.arena->idx_pooled_enabled || n_completed_blocks <= 0) return true;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::shared_kv_radix_active_agx(*b.arena),
+                              strata::agx::shared_kv_radix_save_idx_pooled_agx(b, local_layer, n_completed_blocks, emit, err));   // AGX-HOOK:shared-kv-radix-isave
     const SharedKvArena& a = *b.arena;
     const size_t ib = a.idx_page_bytes;
     const uint8_t* base = reinterpret_cast<const uint8_t*>(a.layer_idx_pooled_ptr(local_layer));
@@ -610,6 +585,8 @@ bool shared_kv_restore_idx_pooled(const SharedKvBinding& b, int64_t local_layer,
                                   const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
                                   std::string& err) {
     if (!b.arena || !b.arena->idx_pooled_enabled || n_completed_blocks <= 0) return true;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::shared_kv_radix_active_agx(*b.arena),
+                              strata::agx::shared_kv_radix_restore_idx_pooled_agx(b, local_layer, n_completed_blocks, fill, err));   // AGX-HOOK:shared-kv-radix-irest
     const SharedKvArena& a = *b.arena;
     const size_t ib = a.idx_page_bytes;
     uint8_t* base = reinterpret_cast<uint8_t*>(a.layer_idx_pooled_ptr(local_layer));

@@ -137,11 +137,11 @@
                         else if (k < 8) { a = bb + 16; e = a + 32; dk = k - 5; }
                         else { a = bb; e = a + 16; dk = k - 8; }
                         const uint8_t* cs = (const uint8_t*) ((uintptr_t) a & ~(uintptr_t) 15) + 16 * dk;
-                        if (cs < e) cp16(d + rr * SW_ROW + 16 * k, cs);
+                        if (cs < e) cp16_w(d + rr * SW_ROW + 16 * k, cs);   // AGX-HOOK:moe-pf-sw-ef-q5
                     } else {   // (the S1 form, unchanged)
                         const uint8_t* a = rp + (size_t) j * SW_SB;
                         const uint8_t* cs = (const uint8_t*) ((uintptr_t) a & ~(uintptr_t) 15) + 16 * k;
-                        if (cs < a + SW_SB) cp16(d + rr * SW_ROW + 16 * k, cs);
+                        if (cs < a + SW_SB) { if constexpr (WT == T_Q2_K) cp16(d + rr * SW_ROW + 16 * k, cs); else cp16_w(d + rr * SW_ROW + 16 * k, cs); }   // AGX-HOOK:moe-pf-sw-ef-s1
                     }
                 }
             }

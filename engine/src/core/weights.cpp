@@ -1,9 +1,9 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
-#ifdef STRATA_AGX_EXT
-#include "strata/agx/dispatch_decode.hpp" // AGX-HOOK:l2-persist-crc
-#endif
 #include "strata/artifact/pack_file.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/l2_hot_arena.hpp"
+#endif
 #include <vector>
 #include <cmath>
 
@@ -96,6 +96,11 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
     const std::string path = pack_dir + "/index.txt";
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
+#ifdef STRATA_AGX_EXT
+    const bool l2_hot_active = strata::agx::l2_hot_arena_active_on_current_device_agx();
+#else
+    const bool l2_hot_active = false;
+#endif
     char line[1024];
     out = 0;
     uint64_t pool = 0, compact = 0;
@@ -107,19 +112,22 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
             if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) == 3) { pool = p; align = a; }
             continue;
         }
-        if (skip == nullptr) continue;
+        if (skip == nullptr && !l2_hot_active) continue;
         char name[256] = {0};
         unsigned long long dst_bytes = 0, dummy = 0;
         int i1 = 0, i2 = 0;
         if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
             continue;
-        if (skip->count(name)) continue;
+        if (skip != nullptr && skip->count(name)) continue;
+#ifdef STRATA_AGX_EXT
+        if (l2_hot_active && strata::agx::l2_hot_arena_has_wt_tensor_agx(name)) continue;
+#endif
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
         compact += (dst_bytes + a - 1) / a * a;
     }
     std::fclose(f);
     if (pool == 0) { err = "no '# align ... pool ...' header in " + path; return false; }
-    out = skip ? compact : pool;
+    out = (skip != nullptr || l2_hot_active) ? compact : pool;
     return true;
 }
 
@@ -307,13 +315,28 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 
     if (pool == 0 || rows.empty()) { err = "index.txt has no header or no rows"; return false; }
     // Plan v0.3 P1: a skip set compacts the arena.  Kept rows are re-placed in index order at the index's
-    // alignment; skipped rows keep their metadata and get no bytes.
+    // alignment; skipped rows keep their metadata and get no bytes.  When sm_89 L2HotArena is active,
+    // admitted Priority 2/3 rows are routed directly into the contiguous <= 48 MiB L2HotArena (+0 MiB VRAM).
     std::vector<bool> skipped(rows.size(), false);
-    if (skip != nullptr) {
+    std::vector<void*> hot_dst(rows.size(), nullptr);
+#ifdef STRATA_AGX_EXT
+    const bool l2_hot_active = strata::agx::l2_hot_arena_active_on_current_device_agx();
+#else
+    const bool l2_hot_active = false;
+#endif
+    if (skip != nullptr || l2_hot_active) {
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
         uint64_t at = 0;
         for (size_t i = 0; i < rows.size(); ++i) {
-            if (skip->count(rows[i].name)) { skipped[i] = true; continue; }
+            if (skip != nullptr && skip->count(rows[i].name)) { skipped[i] = true; continue; }
+#ifdef STRATA_AGX_EXT
+            if (l2_hot_active) {
+                if (void* hp = strata::agx::l2_hot_arena_wt_ptr_agx(rows[i].name, rows[i].dst_bytes)) {
+                    hot_dst[i] = hp;
+                    continue;
+                }
+            }
+#endif
             rows[i].dst_off = at;
             at += (rows[i].dst_bytes + a - 1) / a * a;
         }
@@ -546,22 +569,20 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 }
 
                 const double u0 = now_ms();
-                if (cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice) !=
+                uint8_t* const row_dst = hot_dst[row_i] ? static_cast<uint8_t*>(hot_dst[row_i]) : (dst_base + r.dst_off);
+                if (cudaMemcpy(row_dst + out_at, host_src, out_bytes, cudaMemcpyHostToDevice) !=
                     cudaSuccess) {
                     err = "cudaMemcpy failed for " + r.name;
                     cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                     return false;
                 }
-#ifdef STRATA_AGX_EXT
-                strata::agx::decode::weight_table_crc_record(-1, "wt", r.name.c_str(), dst_base + r.dst_off + out_at, out_bytes, host_src); // AGX-HOOK:boot-crc
-#endif
                 upload_ms += now_ms() - u0;
                 done += n;
             }
         }
 
         WeightRef wr;
-        wr.data = dst_base + r.dst_off;
+        wr.data = hot_dst[row_i] ? hot_dst[row_i] : static_cast<const void*>(dst_base + r.dst_off);
         wr.bytes = r.dst_bytes;
         wr.ne0 = r.ne0;
         wr.ne1 = r.ne1;
@@ -678,18 +699,9 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         w->q8_scale = scales;
         w->resident = true;
         w->bytes = q.size() + sc.size() * 4;
-#ifdef STRATA_AGX_EXT
-        strata::agx::decode::weight_table_crc_record(-1, "wt", "hc_q8", codes, q.size(), q.data()); // AGX-HOOK:boot-crc
-        strata::agx::decode::weight_table_crc_record(-1, "wt", "hc_q8.s", scales, sc.size() * 4, sc.data()); // AGX-HOOK:boot-crc
-#endif
     }
     bytes = total;
     return true;
 }
-
-#ifdef STRATA_AGX_EXT
-WeightTable::~WeightTable() { strata::agx::decode::weight_table_release_l2_persist(*this); } // AGX-HOOK:l2-persist
-bool WeightTable::pack_l2_persist(int dev, std::string& err) { return strata::agx::decode::weight_table_pack_l2_persist(*this, dev, err); } // AGX-HOOK:l2-persist
-#endif
 
 }  // namespace strata::core

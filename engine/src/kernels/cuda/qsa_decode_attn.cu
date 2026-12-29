@@ -2,8 +2,6 @@
 #include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/agx/hooks.hpp"  // AGX-HOOK:qsa-dec-inc
-#include "strata/agx/dispatch_qsa_agx.hpp"  // AGX-HOOK:qsa-dec-inc
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
@@ -33,6 +31,10 @@
 #include "strata/kernels/gfx_arch.hpp"
 #endif
 #include "strata/program/batch_window_planner.hpp"
+#include "strata/agx/hooks.hpp"   // AGX-HOOK:qsa-smem-hooks
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/qsa_smem_carveout_agx.hpp"   // AGX-HOOK:qsa-smem-inc
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -41,6 +43,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/cuda_dispatch.hpp"   // AGX-HOOK:qsa-merge-gate-inc
+#include "strata/agx/qsa_flashdec_worksteal.hpp"   // AGX-HOOK:qsa-worksteal-inc
+#endif
 
 namespace strata::kernels {
 namespace {
@@ -3001,6 +3007,9 @@ int attn_merge_v2() {
 // the merge of `n_q` queries' partials: v2 = 0 attn_merge_kernel, 1 attn_merge_v2_kernel (bitwise the same output)
 void launch_merge(int v2, const float* part_acc, const float* part_m, const float* part_l, int n_chunks,
                   const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st) {
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_qsa_decode_merge_fwht_gate_q8_hook_agx(v2, part_acc, part_m, part_l, n_chunks, steps, attn, stride, n_head, n_q, st)) return;   // AGX-HOOK:qsa-merge-gate-q8
+#endif
     if (v2)
         launch_pdl(attn_merge_v2_kernel<kMergeU>, dim3(n_head, n_q), dim3(HD), 0, st, part_acc, part_m, part_l,
                    n_chunks, steps, attn, stride);
@@ -3298,6 +3307,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     // (not for fp8 pools: attn_chunk_kernel<kKvModeFp8, true> spills on gfx1100 - 256 VGPRs, 2.7 KB scratch per lane - where
     // the warp-scored kernel takes 39 VGPRs; the lane-cell scores are the warp kernel's bit for bit, so the output is the same)
     const bool lane_cell = kernel < 0 && lane_cell_attn() && kv_mode != kKvModeFp8;
+    if (kernel < 0 && !lane_cell && kv_mode == 2 && STRATA_AGX_IF(strata::agx::cuda::try_qsa_decode_chunk_q4_vec128_single_agx(q, pools, ids, steps, cap, s, scratch, n_q, st))) return;   // AGX-HOOK:qsa-dec-q4-vec128-single
 #if defined(STRATA_HIP_GFX906)
     static const bool query_swizzle = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
@@ -3451,12 +3461,12 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
+    STRATA_AGX_HOOK(strata::agx::qsa_apply_smem_carveout_once_agx<0>(attn_chunk_kernel<0>, attn_chunk_kernel<1>, attn_chunk_kernel<2>, attn_chunk_kernel<3>, attn_chunk_kernel_pre75<0, 2, false>, attn_chunk_kernel_pre75<1, 2, false>, attn_chunk_kernel_pre75<2, 2, false>, attn_chunk_kernel_pre75<3, 2, false>, attn_chunk_i8_fp16tc_kernel));   // AGX-HOOK:qsa-carveout-b
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || n_q > 65535) {
         std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_decode_attn_try_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream), );  // AGX-HOOK:qsa-dec-batch
     cudaStream_t st = (cudaStream_t) stream;
     strata::dispatch::Stats::get().note(pools.k_q?"kv_decode_int8":
         pools.storage==memory::KvFormat::Bf16?"kv_decode_bf16":"kv_decode_fp16");
@@ -3608,12 +3618,13 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+    STRATA_AGX_HOOK(strata::agx::qsa_apply_smem_carveout_once_agx<1>(attn_chunk_slots_kernel<0, false>, attn_chunk_slots_kernel<1, false>, attn_chunk_slots_kernel<2, false>, attn_chunk_slots_kernel<3, false>, attn_chunk_slots64_kernel<0, false>, attn_chunk_slots64_kernel<1, false>, attn_chunk_slots64_kernel<2, false>, attn_chunk_slots64_kernel<3, false>, attn_chunk_slots_pre75_kernel<2, 2, false>, attn_chunk_slots64_pre75_kernel<2, 2, false>));   // AGX-HOOK:qsa-carveout-s
     if (n_q > kQsaAttnMaxSlots) return false;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::try_qsa_decode_attn_worksteal_slots_agx(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream), true);   // AGX-HOOK:qsa-worksteal-slots
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
         std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_decode_attn_try_slots(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream), true);  // AGX-HOOK:qsa-dec-slots
     static const bool batch64 = [] {
         const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
         if (!v || !*v) {
@@ -3694,6 +3705,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     }
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
+    if (!lane_cell && kv_mode == 2 && STRATA_AGX_IF(strata::agx::cuda::try_qsa_decode_chunk_q4_vec128_slots_agx(q, pools, ids, steps, cap, s, scratch, n_q, st))) {} else   // AGX-HOOK:qsa-dec-q4-vec128-slots
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
         const int pm = attn_pre75_pipe_mode();
@@ -3793,6 +3805,7 @@ bool qsa_decode_attn_slots_indirect(const float* q, const QsaAttnPools* pools_d,
     return false;
 #else
     if (n_q <= 0) return true;
+    STRATA_AGX_TRY_RETURN_VAL(strata::agx::try_qsa_decode_attn_worksteal_indirect_agx(q, pools_d, kv_mode, fp8, ids, steps, cap, s, scratch, attn, n_q, stream), true);   // AGX-HOOK:qsa-worksteal-ind
     if (fp8 || kv_mode == kKvModeFp8) return false;
     if (pools_d == nullptr || n_q > kQsaAttnMaxSlots || kv_mode < 0 || kv_mode > 3) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
@@ -3813,6 +3826,7 @@ bool qsa_decode_attn_slots_indirect(const float* q, const QsaAttnPools* pools_d,
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
+    if (!lane_cell && kv_mode == 2 && STRATA_AGX_IF(strata::agx::cuda::try_qsa_decode_chunk_q4_vec128_indirect_agx(q, pools_d, kv_mode, fp8, ids, steps, cap, s, scratch, n_q, st))) {} else   // AGX-HOOK:qsa-dec-q4-vec128-indirect
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
 #if defined(__HIPCC__)
@@ -3864,13 +3878,14 @@ bool qsa_decode_attn_slots_indirect(const float* q, const QsaAttnPools* pools_d,
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
+    STRATA_AGX_HOOK(strata::agx::qsa_apply_smem_carveout_once_agx<2>(attn_chunk_rows_kernel<0>, attn_chunk_rows_kernel<1>, attn_chunk_rows_kernel<2>, attn_chunk_rows_kernel<3>, attn_chunk_rows_pre75_kernel<0, 2, false>, attn_chunk_rows_pre75_kernel<1, 2, false>, attn_chunk_rows_pre75_kernel<2, 2, false>, attn_chunk_rows_pre75_kernel<3, 2, false>));   // AGX-HOOK:qsa-carveout-r
     const QsaAttnPools& pools = rows.p[0];
+    STRATA_AGX_TRY_RETURN(strata::agx::try_qsa_decode_attn_worksteal_rows_agx(q, rows, ids, steps, cap, s, scratch, attn, n_q, stream));   // AGX-HOOK:qsa-worksteal-rows
     if (rows.n != n_q || n_q > kAttnRowsMax || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 ||
         !scratch || !ids || !steps) {
         std::fprintf(stderr, "qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_decode_attn_try_batch_rows(q, rows, ids, steps, cap, s, scratch, attn, n_q, stream), );  // AGX-HOOK:qsa-dec-rows
     const int kv_mode = attn_kernel_mode(pools);
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
@@ -3915,6 +3930,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                                   attn + (size_t) r * s.n_head * HD, 1, stream);
         return;
     }
+    if (kv_mode == 2 && STRATA_AGX_IF(strata::agx::cuda::try_qsa_decode_chunk_q4_vec128_rows_agx(q, rows, ids, steps, cap, s, scratch, n_q, st))) {} else   // AGX-HOOK:qsa-dec-q4-vec128-rows
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
         const int pm = attn_pre75_pipe_mode();
@@ -3982,7 +3998,6 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
-    STRATA_AGX_TRY_RETURN(strata::agx::qsa_decode_attn_try_step(q, pools, ids, step, cap, s, scratch, attn, stream), );  // AGX-HOOK:qsa-dec-step
     const int kv_mode = attn_kv_mode(pools);
     if (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
                      : (kv_mode == 2 ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)

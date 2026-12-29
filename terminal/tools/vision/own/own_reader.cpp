@@ -1,14 +1,20 @@
 // tools/vision/own/own_reader.cpp - see own_reader.h
+#include "../../../../engine/include/strata/agx/vision_zero_downscale.hpp"
+#include "../../../../engine/include/strata/agx/vision_shm_ipc.hpp"
 #include "own_reader.h"
 
 #include "cpu_caps.h"
 #include "vit_cpu.h"
 #include "vit_ref.h"
+#define STRATA_AGX_ENABLE_OWN_READER_ENCB 1
+#include "../../../../engine/include/strata/agx/vision_patch_delta.hpp"
 #ifdef STRATA_VIT_GPU
 #include "vit_gpu.h"
 #endif
+#include "../../../../engine/include/strata/agx/vulcan_vision_tex_dma_prep.hpp"
 
 #include <algorithm>
+#include "../../../../engine/include/strata/agx/vision_graph_pipeline.hpp"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -115,36 +121,48 @@ int own_reader_run(const OwnReaderOptions& o) {
                          std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0);
         else
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
+        STRATA_AGX_VISION_PREWARM_FHD(gpu, geo, o, encode, clock);
     }
 #endif
     std::printf("READY %d own\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
     std::fflush(stdout);
 
+    strata::agx::VisionPatchDeltaRuntime agx_delta_rt;
     std::string line;
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
+        if (STRATA_AGX_VULCAN_ENCB_TRY(line, geo, o, encode, agx_delta_rt, gpu)) continue;
         std::string img, out;
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
+        STRATA_AGX_VISION_ZERO_COPY_SCOPE(gpu, out, o.out_shm);
         const auto t0 = clock::now();
+        std::vector<float> rows; int nx = 0, ny = 0; bool tex_done = false;
+#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
+        if (gpu && strata::agx::vulcan_vision_tex_hw_enabled()) tex_done = gpu->encode_file_tex_hw(img, o.min_tokens, o.max_tokens, rows, nx, ny, err);
+#endif
+        if (!tex_done) {
         ImageU8 src;
         PreparedImage prep;
         if (!image_load_file(img, src, err)) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
         if (!prepare_image(src, geo, o.min_tokens, o.max_tokens, prep, err)) { std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
         const int n_expect = (prep.w / geo.align()) * (prep.h / geo.align());
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth) the picture is refused
-        if (o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8) {
+        if (o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8 && !strata::agx::vision_zero_downscale_enabled()) {
             std::printf("ERR the picture became %d image tokens, over the limit of %d (vision.max_tokens); send a smaller picture or raise the limit\n", n_expect,
                         o.max_tokens);
             std::fflush(stdout);
             continue;
         }
-        std::vector<float> rows;
-        int nx = 0, ny = 0;
         if (std::getenv("STRATA_VIT_PROF"))
             std::fprintf(stderr, "vit-prof: read + decode + prepare %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - t0).count());
         if (!encode(prep, rows, nx, ny, err)) { std::printf("ERR the vision encoder failed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        }
         const int n = nx * ny;
+        if (strata::agx::vision_shm_try_write_out(out, o.out_shm, rows, n, nx, ny, geo.out_dim, err, STRATA_AGX_VISION_SHM_GPU_PTR(gpu))) {
+            if (!err.empty()) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
+            std::printf("OK %d %d %d %.0f\n", n, nx, ny, std::chrono::duration<double, std::milli>(clock::now() - t0).count()); std::fflush(stdout); continue;
+        }
         FILE* f = std::fopen(out.c_str(), "wb");
         if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); continue; }
         const int32_t hdr[5] = {0x31455653, n, nx, ny, geo.out_dim};

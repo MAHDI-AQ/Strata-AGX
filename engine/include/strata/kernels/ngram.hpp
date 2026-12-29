@@ -245,6 +245,10 @@ public:
     /// conversation cache no room (#4518).
     bool unlock();
     uint64_t rows() const;
+    const uint8_t* raw_table_ptr() const;   // AGX-HOOK:ple-raw-ptr
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:ple-uva-writable
+    bool prepare_uva_writable(std::string& err);
+#endif
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed.  The residency policy in
     /// generate.cpp sizes the table with this before it decides to keep it in RAM.
     uint64_t table_bytes() const;
@@ -265,20 +269,6 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
-#ifdef STRATA_AGX_EXT
-    const char* ram_backing_tier() const; // AGX-HOOK:ple-hugepage
-    uint64_t hugepage_bytes() const;
-    const void* anon_mapping_base() const;
-    size_t anon_mapping_len() const;
-    unsigned gather_pool_workers() const;
-    uint64_t gather_pool_dispatches() const;
-    const uint8_t* raw_data_ptr() const;
-    PleFormat format_id() const;
-    uint32_t raw_row_bytes() const;
-    bool is_hugetlb_backed() const;
-    bool prepare_uva_writable();
-    void set_pre_close_hook(void (*fn)(void*), void* ctx);
-#endif
 
 private:
     struct Impl;

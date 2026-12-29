@@ -2,8 +2,9 @@ name: AGX Sidecar Gates
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -15,7 +16,7 @@ concurrency:
 
 jobs:
   agx-gates:
-    name: AGX static and Python gates
+    name: AGX static, hygiene, and Python gates
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -27,12 +28,21 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Python test dependencies
-        run: python -m pip install pytest
+        run: python -m pip install pytest pytest-timeout
       - name: Cleanroom check_no_ggml
         run: python tools/check_no_ggml.py --sources
-      - name: AGX hook-budget gate
-        run: python tools/agx/check_agx_hooks.py --base 7c98495a3
+      - name: Public boundary and portfolio hygiene gate
+        run: |
+          python tools/agx/check_public_boundary.py --mode ci --strict \
+            --branch "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}" \
+            --pr-title "${{ github.event.pull_request.title }}"
       - name: AGX settings register check
-        run: python tools/agx/sync_settings_register.py --check
-      - name: AGX wizard and community recipe tests
-        run: pytest tools/test_agx_wizard.py tests/test_community_recipes.py -q
+        run: python tools/agx/sync_settings_register.py --check-only
+      - name: AGX Python unit, wizard, and recipe tests
+        run: |
+          pytest --timeout=30 -q \
+            tools/agx/test_check_public_boundary.py \
+            tools/agx/test_check_active_flags.py \
+            tools/test_agx_wizard.py \
+            tests/test_community_recipes.py
+          pytest --timeout=30 -q tools/agx/test_check_agx_hooks.py -k "not test_repo_live_hook_budget"

@@ -21,6 +21,9 @@
 #pragma once
 
 #include "strata/kernels/cpu/expert_layout.hpp"
+#if defined(STRATA_AGX_EXT) && !defined(__CUDA_ARCH__)
+#include "strata/agx/marlin_runtime_agx.hpp"   // AGX-HOOK:marlin-nibble-inc
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -386,6 +389,9 @@ inline bool any_on() {
 inline uint64_t slot_bytes(int64_t l) {
     const auto& t = detail::table();
     if (l >= 0 && (size_t) l < t.size()) return t[(size_t) l].slot_bytes;
+#if defined(STRATA_AGX_EXT) && !defined(__CUDA_ARCH__)
+    if (strata::agx::marlin_layer_on_agx(l)) return strata::agx::marlin_slot_bytes_agx(l, 0);   // AGX-HOOK:marlin-slot-bytes
+#endif
     return strata::kernels::cpu::expert_layout().blob_bytes(l);
 }
 
@@ -405,6 +411,9 @@ inline uint64_t slot_bytes(int64_t l) {
 /// (with `ExpertCache::seal()` for the API's own fills).
 inline void guard_raw(int64_t l, const char* where) {
     if (layer(l).on) fatal(l, where, "a raw slot copy at the GGUF size");
+#if defined(STRATA_AGX_EXT) && !defined(__CUDA_ARCH__)
+    strata::agx::marlin_guard_raw_agx(l, where);   // AGX-HOOK:marlin-guard-raw
+#endif
 }
 
 // ------------------------------------------------------------------------------------------------ the decode kernels

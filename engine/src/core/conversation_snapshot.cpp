@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/agx/core_hooks.hpp"   // AGX-HOOK:conv-snap-inc
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
@@ -34,6 +35,7 @@ struct Layout {
 
 bool sync_e12_shadow_quantize(const QsaState& st, int64_t rows, bool queued, std::string& error) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    STRATA_AGX_HOOK(if (rows > 0) { cudaStream_t acs = nullptr; if (conversation_detail::private_stream(acs) == cudaSuccess) strata::agx::qsa_indexer_tc_resync_pooled_agx(st.idx_pooled, 0, rows, acs, !queued); });   // AGX-HOOK:qsa-idx-tc-snap-q
     if (st.idx_pooled_q8 == nullptr || st.idx_pooled_q8_meta == nullptr || rows <= 0) return true;
     cudaStream_t cs = nullptr;
     const cudaError_t se = conversation_detail::private_stream(cs);
@@ -64,6 +66,7 @@ bool sync_e12_shadow_quantize(const QsaState& st, int64_t rows, bool queued, std
 
 bool sync_e12_shadow_copy(const QsaState& from, const QsaState& to, int64_t rows, int64_t idx_dim,
                           bool queued, std::string& error) {
+    STRATA_AGX_HOOK(if (rows > 0) { cudaStream_t acs = nullptr; if (conversation_detail::private_stream(acs) == cudaSuccess) strata::agx::qsa_indexer_tc_resync_pooled_agx(to.idx_pooled, 0, rows, acs, !queued); });   // AGX-HOOK:qsa-idx-tc-snap-c
     if (to.idx_pooled_q8 == nullptr || to.idx_pooled_q8_meta == nullptr || rows <= 0) return true;
     if (from.idx_pooled_q8 != nullptr && from.idx_pooled_q8_meta != nullptr) {
         const size_t row_bytes = idx_dim == strata::kernels::e12_decode::kIdxDim
@@ -123,22 +126,15 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-#ifdef STRATA_AGX_EXT
-    const int fp16_pool = st.idx_pooled_fp8 ? 256 : (st.idx_pooled_f16 ? 64 : 0);
-#else
     const int fp16_pool = st.idx_pooled_f16 ? 64 : 0;
-#endif
     const int ring_kv = st.kv_ring_cells > 0 ? 128 : 0;
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + fp16_pool + ring_kv + memory::snapshot_tag(st.storage), cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    const int zs_tag = STRATA_AGX_OR(strata::agx::qsa_indexer_tc_snapshot_tag_agx(st.idx_pooled), 0);   // AGX-HOOK:qsa-zs-snap-tag
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + fp16_pool + ring_kv + zs_tag + memory::snapshot_tag(st.storage), cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-#ifdef STRATA_AGX_EXT
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, (uint64_t) (st.idx_pooled_fp8 ? 1 : (st.idx_pooled_f16 ? 2 : sizeof(float)))})) {
-#else
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, (uint64_t) (st.idx_pooled_f16 ? 2 : sizeof(float))})) {
-#endif
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) STRATA_AGX_OR(strata::agx::qsa_indexer_tc_pooled_row_bytes_for_ptr_agx(st.idx_pooled, (size_t) g.idx_key_dim * (st.idx_pooled_f16 ? 2 : sizeof(float))), (size_t) g.idx_key_dim * (st.idx_pooled_f16 ? 2 : sizeof(float)))})) {   // AGX-HOOK:qsa-zs-snap-b
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -209,21 +205,10 @@ struct VramKvSlot {
     std::vector<Part> parts;
 };
 struct VramKv {
-    std::mutex mu;
     std::vector<std::unique_ptr<VramKvSlot>> slots;
     uint64_t next_tag = 1;   // slot and layer tags, never reused
 };
 VramKv& vram_kv() { static VramKv v; return v; }
-uint64_t vram_kv_next_tag() {
-    VramKv& v = vram_kv();
-    std::lock_guard<std::mutex> lk(v.mu);
-    return v.next_tag++;
-}
-void vram_kv_add_part(VramKvSlot& s, VramKvSlot::Part part) {
-    VramKv& v = vram_kv();
-    std::lock_guard<std::mutex> lk(v.mu);
-    s.parts.push_back(part);
-}
 size_t park_vram_budget() {
     static const size_t b = [] {
         const char* v = std::getenv("STRATA_PARK_VRAM_MIB");
@@ -242,17 +227,12 @@ void vram_kv_free(VramKvSlot& s) {
     (void) cudaGetLastError();
     s.p = nullptr; s.cap = 0;
 }
-void vram_kv_release_locked(VramKvSlot& s) { s.tag = 0; s.used = 0; s.parts.clear(); }   // free, kept for reuse
-void vram_kv_release(VramKvSlot& s) {
-    std::lock_guard<std::mutex> lk(vram_kv().mu);
-    vram_kv_release_locked(s);
-}
+void vram_kv_release(VramKvSlot& s) { s.tag = 0; s.used = 0; s.parts.clear(); }   // free, kept for reuse
 // A slot of `need` bytes on `dev`: the best-fitting free one, else (the free ones freed first) a new one, rounded up
 // to 64 MiB so a growing conversation's next parks reuse it, while the slots' total stays within the budget and
 // 1.5 GB of VRAM stays free beside it.  nullptr, with `why`, otherwise.
 VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
     VramKv& v = vram_kv();
-    std::lock_guard<std::mutex> lk(v.mu);
     const size_t budget = park_vram_budget();
     if (budget == 0) { why = "off"; return nullptr; }
     VramKvSlot* best = nullptr;
@@ -290,9 +270,7 @@ const VramKvSlot* vram_kv_find(uint64_t tag) {
     if (tag == 0) return nullptr;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
-    VramKv& v = vram_kv();
-    std::lock_guard<std::mutex> lk(v.mu);
-    for (const auto& s : v.slots) {
+    for (const auto& s : vram_kv().slots) {
         if (s->tag == 0 || s->dev != dev) continue;
         for (const auto& p : s->parts)
             if (p.tag == tag) return s.get();
@@ -319,57 +297,11 @@ struct ParkAsync {
     void* host[2] = {nullptr, nullptr};   // pinned, 4 MiB each
     cudaStream_t stream = nullptr;
     int dev = -1;
-    std::atomic<bool> active{false};
-    std::atomic<bool> in_use{false};      // exclusive owner between begin() and launch()/abandon()
+    bool active = false;
     VramKvSlot* slot = nullptr;   // STRATA_PARK_VRAM_MIB: the begun park's slot (the stage is not used then)
     uint64_t slot_tag = 0;        // its tag, kept past launch for the image's and its layers' tokens
 };
-// Per-device ParkAsync slots: STRATA_PARALLEL_STAGE_PARK=1 calls conversation_snapshot_save concurrently
-// across layer-split GPUs, so a single process-wide ParkAsync raced on a.dev/a.stream/a.stage/a.host and
-// double-destroyed a.stream inside libcuda. Leaked intentionally like CopyHandlePool.
-struct ParkAsyncRegistry {
-    std::mutex mu;
-    std::vector<std::unique_ptr<ParkAsync>> by_dev;
-};
-ParkAsyncRegistry& park_async_registry() {
-    static ParkAsyncRegistry* r = new ParkAsyncRegistry;
-    return *r;
-}
-ParkAsync& park_async_for(int dev) {
-    if (dev < 0) dev = 0;
-    ParkAsyncRegistry& r = park_async_registry();
-    std::lock_guard<std::mutex> lk(r.mu);
-    if ((size_t) dev >= r.by_dev.size()) r.by_dev.resize((size_t) dev + 1);
-    if (!r.by_dev[(size_t) dev]) {
-        auto p = std::make_unique<ParkAsync>();
-        p->dev = dev;
-        r.by_dev[(size_t) dev] = std::move(p);
-    }
-    return *r.by_dev[(size_t) dev];
-}
-std::vector<ParkAsync*> park_async_snapshot() {
-    ParkAsyncRegistry& r = park_async_registry();
-    std::lock_guard<std::mutex> lk(r.mu);
-    std::vector<ParkAsync*> out;
-    out.reserve(r.by_dev.size());
-    for (auto& p : r.by_dev)
-        if (p) out.push_back(p.get());
-    return out;
-}
-thread_local ParkAsync* tl_park_async = nullptr;
-thread_local uint64_t tl_last_park_slot_tag = 0;
-ParkAsync* active_park_async() { return tl_park_async; }
-bool join_park_one(ParkAsync& a) {
-    std::lock_guard<std::mutex> lk(a.mu);
-    if (a.pending.valid()) {
-        const cudaError_t e = a.pending.get();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
-            return false;
-        }
-    }
-    return true;
-}
+ParkAsync& park_async() { static ParkAsync a; return a; }
 constexpr size_t kParkPiece = (size_t) 4 << 20;
 bool park_async_on() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
@@ -392,7 +324,7 @@ bool on_device(const void* p) {
 // STRATA_PARK_TRACE: where conversation_kv_save's time goes since the park's begin (ms): the pointer-attribute
 // queries, the host buffer resizes and the copies (into the stage, or the synchronous ones).  Read by the park trace.
 struct KvSaveTrace { double attrs = 0, resize = 0, copy = 0; long resize_faults = 0; };
-KvSaveTrace& kv_save_trace() { thread_local KvSaveTrace t; return t; }
+KvSaveTrace& kv_save_trace() { static KvSaveTrace t; return t; }
 bool park_trace_on() {
     static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr;
     return on;
@@ -616,12 +548,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         dst[4]->resize(sizes[4]);
         if (sizes[4] > 0) {
             if (st.idx_pooled_shared) {
-#ifdef STRATA_AGX_EXT
-                const bool is_fp8 = st.idx_pooled_fp8;
-                const size_t row_b = (size_t) g.idx_key_dim * (is_fp8 ? 1u : sizeof(float));
-#else
                 const size_t row_b = (size_t) g.idx_key_dim * sizeof(float);
-#endif
                 const int64_t n_completed = l.pooled_rows > 0 ? (l.pooled_rows - 1) : 0;
                 if (n_completed > 0 && !shared_kv_save_idx_pooled(*st.shared_kv, st.shared_kv_layer_idx, n_completed,
                         [&](size_t logical_off, const void* dev_src, size_t bytes) {
@@ -629,35 +556,6 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                                 return transfer(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
                             });
                         }, error)) return false;
-#ifdef STRATA_AGX_EXT
-                if (l.pooled_rows > 0 && is_fp8) {
-                    std::vector<float> dead_f32((size_t) g.idx_key_dim, 0.0f);
-                    if (!transfer(dead_f32.data(), st.idx_dead, dead_f32.size() * sizeof(float), error)) return false;
-                    std::vector<uint8_t> dead_f8((size_t) g.idx_key_dim, 0u);
-                    for (size_t di = 0; di < dead_f32.size(); ++di) {
-                        uint32_t bits = 0;
-                        std::memcpy(&bits, &dead_f32[di], sizeof(bits));
-                        const uint32_t sign = (bits >> 24) & 0x80u;
-                        const uint32_t abs_bits = bits & 0x7fffffffu;
-                        if (abs_bits > 0x7f800000u) dead_f8[di] = static_cast<uint8_t>(sign | 0x7fu);
-                        else if (abs_bits >= 0x43e00000u) dead_f8[di] = static_cast<uint8_t>(sign | 0x7eu);
-                        else if (abs_bits < 0x3c800000u) {
-                            const uint32_t q = static_cast<uint32_t>(std::rint(std::fabs(dead_f32[di]) * 512.0f));
-                            dead_f8[di] = static_cast<uint8_t>(sign | (q > 8u ? 8u : q));
-                        } else {
-                            const uint32_t rounded = abs_bits + 0x7ffffu + ((abs_bits >> 20) & 1u);
-                            uint32_t code = (((rounded >> 23) - 120u) << 3) | ((rounded >> 20) & 0x7u);
-                            if (code > 0x7eu) code = 0x7eu;
-                            dead_f8[di] = static_cast<uint8_t>(sign | code);
-                        }
-                    }
-                    if (!dst[4]->visit((size_t) n_completed * row_b, row_b,
-                            [&](uint8_t* p, size_t n, size_t at) {
-                                std::memcpy(p, dead_f8.data() + (at - (size_t) n_completed * row_b), n);
-                                return true;
-                            })) return false;
-                } else
-#endif
                 if (l.pooled_rows > 0 && !dst[4]->visit((size_t) n_completed * row_b, row_b,
                         [&](uint8_t* p, size_t n, size_t at) {
                             const size_t off = at - (size_t) n_completed * row_b;
@@ -670,14 +568,13 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         return true;
     }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
-    ParkAsync* pa = active_park_async();
-    image.dev_tag = (pa != nullptr && pa->slot != nullptr) ? vram_kv_next_tag() : 0;
+    image.dev_tag = STRATA_AGX_IF(strata::agx::env().park_per_device_ring) ? STRATA_AGX_OR(strata::agx::park_ring_kv_next_img_tag_cur_dev_agx(), 0ULL) : (park_async().slot != nullptr ? vram_kv().next_tag++ : 0);   // AGX-HOOK:park-ring-kv-tag
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_pooled_f16 ? 2 : 4) : 0)
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * STRATA_AGX_OR(strata::agx::qsa_indexer_tc_pooled_row_bytes_for_ptr_agx(st.idx_pooled, (size_t) g.idx_key_dim * (st.idx_pooled_f16 ? 2 : 4)), (size_t) g.idx_key_dim * (st.idx_pooled_f16 ? 2 : 4)) : 0)   // AGX-HOOK:qsa-zs-snap-keep
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {
@@ -697,12 +594,17 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             if (reused_bytes) *reused_bytes += keep;
             continue;
         }
+        if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) {   // AGX-HOOK:park-ring-kv-stage
+            const int pr = STRATA_AGX_OR(strata::agx::park_ring_kv_stage_buf_cur_dev_agx(image.dev_tag, i, src[i], st.kv_mode == 0 || on_device(src[i]), sizes[i], keep, *dst[i], error), 0);
+            if (pr < 0) return false;
+            if (pr > 0) { if (reused_bytes) *reused_bytes += keep; continue; }
+        }
         {   // STRATA_PARK_VRAM_MIB: with a slot, the whole part goes device to device into it (a restore of this image
             // reads it from there) and the host buffer gets only the bytes past the kept prefix, read from the slot on
             // the background thread; a part the slot cannot take is copied synchronously - never through the stage,
             // whose offsets launch would read from the slot
-            if (pa != nullptr && pa->slot != nullptr) {
-                ParkAsync& a = *pa;
+            ParkAsync& a = park_async();
+            if (a.slot != nullptr) {
                 VramKvSlot& s = *a.slot;
                 const bool fits = src[i] != nullptr && sizes[i] > 0 && s.used + sizes[i] <= s.cap &&
                                   (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
@@ -710,7 +612,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                     const size_t at0 = s.used;
                     const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
                     if (e != cudaSuccess) { error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e); return false; }
-                    vram_kv_add_part(s, {image.dev_tag, i, at0, sizes[i]});
+                    s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
                     s.used += sizes[i];
                     dst[i]->resize_for_overwrite(sizes[i]);
                     if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
@@ -728,12 +630,12 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             }
         }
         // STRATA_PARK_ASYNC: device bytes go to the VRAM stage now and into the buffer on the background thread
+        ParkAsync& a = park_async();
         const bool trace = park_trace_on();
         auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
         const auto t0 = tick();
         // (kv_mode 0: the pools are device memory by construction, so no pointer-attribute query)
-        const bool staged = pa != nullptr && pa->active.load(std::memory_order_acquire) &&
-                            src[i] != nullptr && sizes[i] > keep && pa->used + (sizes[i] - keep) <= pa->cap &&
+        const bool staged = a.active && src[i] != nullptr && sizes[i] > keep && a.used + (sizes[i] - keep) <= a.cap &&
                             (st.kv_mode == 0 || on_device(src[i]));
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
@@ -744,7 +646,6 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
                 if (!staged) return transfer(p, s, n, error);
-                ParkAsync& a = *pa;
                 const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
                 if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
                 a.items.push_back({p, n, a.used});
@@ -937,7 +838,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
                              int64_t upto, bool index, std::string& error) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
-    if (slot == nullptr) conversation_park_join();
+    if (slot == nullptr && !STRATA_AGX_IF(strata::agx::park_ring_kv_has_tag_cur_dev_agx(image.dev_tag))) conversation_park_join();   // AGX-HOOK:park-ring-kv-nojoin
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
@@ -977,6 +878,11 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring) && image.dev_tag != 0) {   // AGX-HOOK:park-ring-kv-restore
+        const int rr = STRATA_AGX_OR(strata::agx::park_ring_kv_restore_cur_dev_agx(image.dev_tag, dst, sizes, error), 0);
+        if (rr < 0) return false;
+        if (rr > 0) { if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false; sync_ring_positions(st, upto, upto); return refresh_residency(st, g, upto, error); } else conversation_park_join();
+    }
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
@@ -1014,7 +920,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
-    if (slot == nullptr) conversation_park_join();
+    if (slot == nullptr && !STRATA_AGX_IF(strata::agx::park_ring_kv_has_tag_cur_dev_agx(image.dev_tag))) conversation_park_join();   // AGX-HOOK:park-ring-kv-nojoin-p
     if (upto < 0 || upto > captured) {
         error = "conversation snapshot: prefix beyond the captured K/V";
         return false;
@@ -1066,6 +972,11 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring) && image.dev_tag != 0) {   // AGX-HOOK:park-ring-kv-restore-p
+        const int rr = STRATA_AGX_OR(strata::agx::park_ring_kv_restore_cur_dev_agx(image.dev_tag, dst, sizes, error), 0);
+        if (rr < 0) return false;
+        if (rr > 0) { if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false; sync_ring_positions(st, captured, upto); return refresh_residency(st, g, upto, error); } else conversation_park_join();
+    }
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
@@ -1332,7 +1243,7 @@ bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeomet
     // transfer path, then invalidate streaming slots or refill the draft ring.
     for (auto& layer : plan.layers) {
         void* target = pools(*layer.state)[4];
-        const size_t row_bytes = (size_t) g.idx_key_dim * sizeof(float);
+        const size_t row_bytes = STRATA_AGX_OR(strata::agx::qsa_indexer_tc_pooled_row_bytes_for_ptr_agx(layer.state->idx_pooled, (size_t) g.idx_key_dim * sizeof(float)), (size_t) g.idx_key_dim * sizeof(float));   // AGX-HOOK:qsa-zs-swap-rb
         const int64_t incoming_rows = row_bytes > 0 ? (int64_t) (layer.incoming_bytes[4] / row_bytes) : 0;
         if (!layer.image->pooled.visit(0, layer.incoming_bytes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(target ? static_cast<uint8_t*>(target) + at : nullptr, p, n, error);
@@ -1421,10 +1332,17 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
 }
 
 bool conversation_park_join() {
-    bool ok = true;
-    for (ParkAsync* p : park_async_snapshot())
-        if (!join_park_one(*p)) ok = false;
-    return ok;
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) return STRATA_AGX_OR(strata::agx::park_ring_kv_join_agx(-1), true);   // AGX-HOOK:park-ring-kv-join
+    ParkAsync& a = park_async();
+    std::lock_guard<std::mutex> lk(a.mu);
+    if (a.pending.valid()) {
+        const cudaError_t e = a.pending.get();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
+            return false;
+        }
+    }
+    return true;
 }
 
 void conversation_kv_save_trace(double& attrs_ms, double& resize_ms, double& copy_ms) {
@@ -1435,27 +1353,18 @@ void conversation_kv_save_trace(double& attrs_ms, double& resize_ms, double& cop
 long conversation_kv_save_trace_faults() { return kv_save_trace().resize_faults; }
 
 bool conversation_park_async_begin(size_t need) {
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) return STRATA_AGX_OR(strata::agx::park_ring_kv_begin_cur_dev_agx(need), false);   // AGX-HOOK:park-ring-kv-begin
     if (park_trace_on()) kv_save_trace() = {};   // (the sums cover this park's saves)
-    tl_park_async = nullptr;
-    tl_last_park_slot_tag = 0;
-    if (!park_async_on() || need == 0) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    ParkAsync& a = park_async_for(dev);
-    bool expected = false;
-    if (!a.in_use.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
-        return false;   // another thread is already staging a park on this device: fall back to sync copy
-    struct Release {
-        ParkAsync* p;
-        bool keep = false;
-        ~Release() { if (!keep && p != nullptr) p->in_use.store(false, std::memory_order_release); }
-    } rel{&a, false};
-    (void) join_park_one(a);   // (this device's stage is reused)
-    a.active.store(false, std::memory_order_release);
+    conversation_park_join();   // (the stage is reused)
+    ParkAsync& a = park_async();
+    a.active = false;
     a.items.clear();
     a.used = 0;
     a.slot = nullptr;
     a.slot_tag = 0;
+    if (!park_async_on() || need == 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     // STRATA_PARK_VRAM_MIB: a slot of the whole K/V instead of the stage, while the budget allows - taken before the
     // stage would be re-allocated, so a growing conversation's park pays no cudaFree (a device sync) when it gets one
     const char* why = "";
@@ -1491,9 +1400,7 @@ bool conversation_park_async_begin(size_t need) {
         return false;
     }
     if (a.slot != nullptr) {   // STRATA_PARK_VRAM_MIB: the slot stands in for the stage this park
-        a.active.store(true, std::memory_order_release);
-        tl_park_async = &a;
-        rel.keep = true;
+        a.active = true;
         return true;
     }
     if (a.stage == nullptr) {
@@ -1509,48 +1416,32 @@ bool conversation_park_async_begin(size_t need) {
         }
         a.cap = want;
     }
-    a.active.store(true, std::memory_order_release);
-    tl_park_async = &a;
-    rel.keep = true;
+    a.active = true;
     return true;
 }
 
 void conversation_park_async_abandon() {
-    ParkAsync* pa = tl_park_async;
-    tl_park_async = nullptr;
-    tl_last_park_slot_tag = 0;
-    if (pa == nullptr) return;
-    ParkAsync& a = *pa;
-    if (!a.active.exchange(false, std::memory_order_acq_rel)) {
-        a.in_use.store(false, std::memory_order_release);
-        return;
-    }
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) { STRATA_AGX_HOOK(strata::agx::park_ring_kv_abandon_cur_dev_agx()); return; }   // AGX-HOOK:park-ring-kv-abandon
+    ParkAsync& a = park_async();
+    if (!a.active) return;
+    a.active = false;
     a.items.clear();
     cudaStream_t s = nullptr;
     if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);   // nothing reads the stage after
     (void) cudaGetLastError();
     if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
-    a.in_use.store(false, std::memory_order_release);
 }
 
 bool conversation_park_async_launch(std::string& error) {
-    ParkAsync* pa = tl_park_async;
-    tl_park_async = nullptr;
-    tl_last_park_slot_tag = 0;
-    if (pa == nullptr) return true;
-    ParkAsync& a = *pa;
-    struct Release {
-        ParkAsync& a;
-        ~Release() { a.in_use.store(false, std::memory_order_release); }
-    } rel{a};
-    if (!a.active.exchange(false, std::memory_order_acq_rel)) return true;
-    tl_last_park_slot_tag = a.slot_tag;
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) return STRATA_AGX_OR(strata::agx::park_ring_kv_launch_cur_dev_agx(error), true);   // AGX-HOOK:park-ring-kv-launch
+    ParkAsync& a = park_async();
+    if (!a.active) return true;
+    a.active = false;
     cudaStream_t s = nullptr;
     cudaError_t e = conversation_detail::private_stream(s);
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);   // the device-to-device copies into the stage
     if (e != cudaSuccess) {
         a.items.clear();
-        tl_last_park_slot_tag = 0;
         if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
         error = std::string("conversation snapshot stage: ") + cudaGetErrorString(e);
         return false;
@@ -1598,51 +1489,46 @@ bool conversation_park_async_launch(std::string& error) {
     return true;
 }
 
-uint64_t conversation_park_slot_tag() { return tl_last_park_slot_tag; }
+uint64_t conversation_park_slot_tag() {
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) return STRATA_AGX_OR(strata::agx::park_ring_kv_slot_tag_cur_dev_agx(), 0ULL);   // AGX-HOOK:park-ring-kv-stag
+    return park_async().slot_tag;
+}
 
 void conversation_park_slot_release(uint64_t tag) {
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) { STRATA_AGX_HOOK(strata::agx::park_ring_kv_release_tag_agx(tag)); return; }   // AGX-HOOK:park-ring-kv-rel
     if (tag == 0) return;
-    VramKv& v = vram_kv();
-    std::lock_guard<std::mutex> lk(v.mu);
-    for (auto& s : v.slots)
-        if (s->tag == tag) { vram_kv_release_locked(*s); return; }
+    for (auto& s : vram_kv().slots)
+        if (s->tag == tag) { vram_kv_release(*s); return; }
 }
 
 size_t conversation_park_vram_release_all() {
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) return STRATA_AGX_OR(strata::agx::park_per_device_ring_release_all_agx(), size_t{0});   // AGX-HOOK:park-ring-rel-all
     if (park_vram_budget() == 0) return 0;   // off: nothing was taken, and the stage stays as it was
     conversation_park_join();   // the background copy may be reading a slot or the stage
-    const std::vector<ParkAsync*> all = park_async_snapshot();
+    ParkAsync& a = park_async();
     VramKv& v = vram_kv();
     size_t freed = 0;
-    {
-        std::lock_guard<std::mutex> lk(v.mu);
-        for (size_t i = 0; i < v.slots.size();) {
-            bool busy = false;
-            for (ParkAsync* p : all)
-                if (p->active.load(std::memory_order_acquire) && v.slots[i].get() == p->slot) { busy = true; break; }
-            if (busy) { ++i; continue; }   // a park in progress keeps its own
-            freed += v.slots[i]->cap;
-            vram_kv_free(*v.slots[i]);
-            v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
-        }
+    for (size_t i = 0; i < v.slots.size();) {
+        if (a.active && v.slots[i].get() == a.slot) { ++i; continue; }   // a park in progress keeps its own
+        freed += v.slots[i]->cap;
+        vram_kv_free(*v.slots[i]);
+        v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
     }
-    for (ParkAsync* p : all) {
-        if (p->stage != nullptr && !p->active.load(std::memory_order_acquire) &&
-            !p->in_use.load(std::memory_order_acquire)) {
-            int cur = p->dev;
-            (void) cudaGetDevice(&cur);
-            if (cur != p->dev) (void) cudaSetDevice(p->dev);
-            (void) cudaFree(p->stage);
-            if (cur != p->dev) (void) cudaSetDevice(cur);
-            (void) cudaGetLastError();
-            freed += p->cap;
-            p->stage = nullptr; p->cap = 0;
-        }
+    if (a.stage != nullptr && !a.active) {
+        int cur = a.dev;
+        (void) cudaGetDevice(&cur);
+        if (cur != a.dev) (void) cudaSetDevice(a.dev);
+        (void) cudaFree(a.stage);
+        if (cur != a.dev) (void) cudaSetDevice(cur);
+        (void) cudaGetLastError();
+        freed += a.cap;
+        a.stage = nullptr; a.cap = 0;
     }
     return freed;
 }
 
 void conversation_park_join_for(const SavedConversation& image) {
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) { size_t rh = 0; for (const auto& k : image.kv) rh += STRATA_AGX_IF(strata::agx::park_ring_kv_has_tag_cur_dev_agx(k.dev_tag)) ? 1 : 0; if (rh < image.kv.size()) STRATA_AGX_HOOK((void) strata::agx::park_ring_kv_join_cur_dev_agx()); return; }   // AGX-HOOK:park-ring-join-for
     size_t hits = 0;
     for (const auto& k : image.kv) hits += vram_kv_find(k.dev_tag) != nullptr ? 1 : 0;
     if (park_trace() && park_vram_budget() != 0)

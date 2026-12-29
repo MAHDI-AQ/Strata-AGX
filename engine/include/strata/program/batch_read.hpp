@@ -7,10 +7,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#ifdef STRATA_AGX_EXT
-#include <mutex>
-#include <unordered_set>
-#endif
 
 namespace strata::program {
 
@@ -60,32 +56,18 @@ struct ConcurrentReadSetup {
     bool staged_source = false;     ///< the GGUF source stages its blobs (in place, unbuffered, STRATA_IO_PREFETCH):
                                     ///< it recycles the buffers it hands out, one thread at a time
     bool other_source = false;      ///< an expert source that is neither the GGUF source nor the arena
-#ifdef STRATA_AGX_EXT
-    bool resident_experts_only = false;  ///< --resident-experts-only: 100% VRAM resident, zero host blob staging
-    bool disjoint_draft_scratch = false; ///< STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1: boot-preallocated draft scratch
-#endif
 };
 
 /// Why the concurrent read stays off with `s` (the first reason, for the log line), or nullptr when it can run.
 inline const char* concurrent_read_off(const ConcurrentReadSetup& s) {
     if (s.prefill_help) return "STRATA_PREFILL_HELP";
-#ifdef STRATA_AGX_EXT
-    if (s.split_mtp_batch && !s.disjoint_draft_scratch) return "STRATA_SPLIT_MTP_BATCH";
-#else
     if (s.split_mtp_batch) return "STRATA_SPLIT_MTP_BATCH";
-#endif
     if (s.fs_slots) return "STRATA_FS_SLOTS";
     if (s.pcie_dma) return "--pcie-mode dma";
     if (s.helper_caches) return "the helper caches (--expert-cache-device1..3)";
-#ifdef STRATA_AGX_EXT
-    if (!s.resident_experts_only && s.staged_source)
-        return "an expert source that stages its blobs (the GGUF in place, unbuffered, STRATA_IO_PREFETCH)";
-    if (!s.resident_experts_only && s.other_source) return "this expert source";
-#else
     if (s.staged_source)
         return "an expert source that stages its blobs (the GGUF in place, unbuffered, STRATA_IO_PREFETCH)";
     if (s.other_source) return "this expert source";
-#endif
     return nullptr;
 }
 
@@ -119,59 +101,5 @@ inline bool piped_read_lead_in(bool enabled, bool beside_slots, double ms_since_
     return enabled && beside_slots && ms_since_prev_end >= 0.0 &&
            ms_since_prev_end <= kPipedLeadInWindowMs + std::max(0.0, budget_ms);
 }
-
-#ifdef STRATA_AGX_EXT
-/// Exact persistent last-stage disjoint draft_kv scratch slab size (>= 24 MiB) guaranteed to hold `min_rows` (64)
-/// blk.40 batch activations + dedicated Q8_0 dequant scratch + dedicated cuBLAS workspace
-/// so Prefill::draft_kv never declines under --prefill-slim-workspace.
-inline uint64_t disjoint_draft_scratch_bytes(int64_t n_embd, int64_t hc, int64_t hc_lr, int64_t kv_dim,
-                                             int64_t min_rows = 64) {
-    auto up256 = [](uint64_t v) -> uint64_t { return (v + 255ull) & ~255ull; };
-    const uint64_t Nn = static_cast<uint64_t>(std::max<int64_t>(1, n_embd));
-    const uint64_t HC = static_cast<uint64_t>(std::max<int64_t>(1, hc));
-    const uint64_t HCN = Nn * HC;
-    const uint64_t LR = static_cast<uint64_t>(std::max<int64_t>(1, hc_lr));
-    const uint64_t KV = static_cast<uint64_t>(std::max<int64_t>(1, kv_dim));
-    const uint64_t rows = static_cast<uint64_t>(std::max<int64_t>(64, min_rows));
-    const uint64_t per_row = 4ull * (2ull * Nn + 4ull * HCN + LR + HC + Nn + 2ull * KV + 1ull) +
-                             2ull * (Nn + 2ull * HCN + LR + Nn) + 64ull;
-    const uint64_t region_min = up256(rows * per_row + 32ull * 256ull);
-    const uint64_t gs_elems = std::max<uint64_t>(Nn * Nn, Nn * KV);
-    const uint64_t gs_bytes = up256(gs_elems * sizeof(uint16_t));
-    const uint64_t ws_bytes = uint64_t(2) << 20;
-    const uint64_t need = up256(region_min + gs_bytes + ws_bytes);
-    return std::max<uint64_t>(uint64_t(24) << 20, need);
-}
-
-/// Thread-safe registry tracking which Prefill instances successfully initialized their disjoint
-/// last-stage draft_kv scratch slab (STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1).
-/// Remains false unless the prefill layer explicitly registers readiness for that instance.
-inline std::mutex& disjoint_draft_scratch_mu() {
-    static std::mutex mu;
-    return mu;
-}
-
-inline std::unordered_set<const void*>& disjoint_draft_scratch_ready_set() {
-    static std::unordered_set<const void*> s;
-    return s;
-}
-
-inline void set_prefill_disjoint_draft_scratch_ready(const void* prefill_inst, bool ready) {
-    if (prefill_inst == nullptr) return;
-    std::lock_guard<std::mutex> lk(disjoint_draft_scratch_mu());
-    auto& s = disjoint_draft_scratch_ready_set();
-    if (ready) {
-        s.insert(prefill_inst);
-    } else {
-        s.erase(prefill_inst);
-    }
-}
-
-inline bool prefill_disjoint_draft_scratch_ready(const void* prefill_inst) {
-    if (prefill_inst == nullptr) return false;
-    std::lock_guard<std::mutex> lk(disjoint_draft_scratch_mu());
-    return disjoint_draft_scratch_ready_set().count(prefill_inst) != 0;
-}
-#endif
 
 }  // namespace strata::program

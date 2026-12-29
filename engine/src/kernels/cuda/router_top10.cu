@@ -53,6 +53,10 @@
 //     version was O(k*n) with a serial `exp` inside.
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/nv8211.hpp"
+#include "strata/agx/hooks.hpp"   // AGX-HOOK:sm86-router-inc
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/env_prefill.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -431,7 +435,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     static const bool old_cuda_router = std::getenv("STRATA_CUDA_ROUTER_OLD") != nullptr;
     // REVIEW-NV: the batched 256x8 route (#7812, merged with #8211) is opt-in with the #8211 parts (strata/core/nv8211.hpp); otherwise the
     // 0.1.75.1 kernel below
-    if (!old_cuda_router && n_tokens > 0 && n_expert == 256 && k == 8 && strata::nv8211_current()) {
+    if (!old_cuda_router && n_tokens > 0 && n_expert == 256 && k == 8 && (strata::nv8211_current() || STRATA_AGX_IF(strata::agx::prefill_env().sm86_router_batched))) {   // AGX-HOOK:sm86-router-batched
         launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {

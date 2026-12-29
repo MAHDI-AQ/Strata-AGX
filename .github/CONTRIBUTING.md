@@ -1,4 +1,6 @@
-# Contributing to Strata
+# Contributing to Strata-AGX
+
+> **Fork Routing Note:** For NVIDIA Ada (`sm_89` / RTX 4090), Ampere (`sm_86` / RTX 3090), CUDA kernel, or AGX multi-GPU serving PRs and issues, open them directly on **[MAHDI-AQ/Strata-AGX](https://github.com/MAHDI-AQ/Strata-AGX)**. For cross-vendor backends (AMD HIP, Intel Arc, Apple Metal) or desktop GUI features, contribute upstream to **[Niko1221/Strata](https://github.com/Niko1221/Strata)**.
 
 **AI assistance is welcome only when a human contributor understands every changed line, ran the checks themselves, and supplies real evidence.**
 

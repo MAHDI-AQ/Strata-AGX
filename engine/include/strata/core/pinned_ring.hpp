@@ -26,7 +26,7 @@ namespace strata::core {
 
 class PinnedRing {
 public:
-    static constexpr int kSlots = 4;
+    static constexpr int kSlots = 32;
 
     PinnedRing() = default;
     PinnedRing(const PinnedRing&) = delete;

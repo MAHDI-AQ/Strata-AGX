@@ -1,88 +1,175 @@
-# engine/cmake/agx_extensions.cmake - Zero-conflict Strata-AGX sidecar build registration.
+# cmake/agx_extensions.cmake - Strata-AGX self-contained sidecar build registration.
 #
-# Included twice via 1-line OPTIONAL includes:
-#   1) engine/CMakeLists.txt (right after strata_geometry.cmake): sets STRATA_AGX_EXT_ENABLED and
-#      defines STRATA_AGX_EXT=1 strictly under the exact STRATA_Q4_OPT condition so flash_next has
-#      0-byte / 0-symbol diff.
-#   2) engine/cmake/strata_gpu_engine.cmake (after strata targets are declared): registers sidecar
-#      sources from engine/src/agx/ onto the engine libraries without editing upstream source lists.
+# Included twice (1-line OPTIONAL hooks):
+#   1. From engine/CMakeLists.txt (before strata_gpu_engine()): sets STRATA_AGX_EXT option and
+#      compile definition strictly fenced to STRATA_GEOMETRY == "q4_lite" + native NVIDIA CUDA.
+#   2. From engine/cmake/strata_gpu_engine.cmake (end of strata_gpu_engine()): attaches
+#      src/agx/{env.cpp,core/*_agx.cpp,program/*_agx.cpp,cuda/*_agx.cu} to the GPU engine targets.
+#
+# Zero-symbol diff invariant: flash_next, glimmer, dsv41, nemochonk, HIP, Metal, SYCL, and CPU-only
+# presets never define STRATA_AGX_EXT and never compile any src/agx/* translation units.
 
-if(NOT DEFINED _STRATA_AGX_EXT_CONFIGURED)
-  set(_STRATA_AGX_EXT_CONFIGURED ON)
-  set(STRATA_AGX_EXT_ENABLED OFF)
-  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
-    set(STRATA_AGX_EXT_ENABLED ON)
+if(NOT DEFINED _STRATA_AGX_STAGE1_DONE)
+  set(_STRATA_AGX_STAGE1_DONE ON)
+  option(STRATA_AGX_EXT "Enable Strata-AGX sidecar extensions (q4_lite native CUDA only)" ON)
+  option(STRATA_AGX_BUILD_EXPERIMENTAL_KERNELS
+    "Build 0-caller experimental CUDA sidecar TUs (kv_turboquant, batch_meta_kernels, qsa_select)" OFF)
+  set(STRATA_AGX_EXT_ACTIVE OFF)
+  if(STRATA_AGX_EXT
+     AND NOT STRATA_GEOMETRY_FILE
+     AND STRATA_GEOMETRY STREQUAL "q4_lite"
+     AND STRATA_ENABLE_CUDA
+     AND NOT STRATA_ENABLE_HIP
+     AND NOT STRATA_HIP_GFX906)
+    set(STRATA_AGX_EXT_ACTIVE ON)
     add_compile_definitions(STRATA_AGX_EXT=1)
-    message(STATUS "strata-agx: sidecar extensions enabled (STRATA_AGX_EXT=1; q4_lite only)")
-  endif()
-endif()
-
-if(STRATA_AGX_EXT_ENABLED AND NOT DEFINED _STRATA_AGX_TARGETS_WIRED AND TARGET strata_engine)
-  set(_STRATA_AGX_TARGETS_WIRED ON)
-  # Core host-side AGX environment / Ruling 4 defaults filter.
-  target_sources(strata_engine PRIVATE src/agx/env.cpp)
-
-  # Per-lane sidecar registrations (each deduplicates safely and guards on STRATA_AGX_EXT_ENABLED).
-  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_a.cmake OPTIONAL)
-  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_b.cmake OPTIONAL)
-  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_c.cmake OPTIONAL)
-  # Ensure strata_pf_own receives Lane A MoE sidecars even when declared after strata_gpu_engine.cmake.
-  if(NOT DEFINED _STRATA_AGX_LANE_A_PF_OWN_WIRED)
-    cmake_language(DEFER DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" CALL include "${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_lane_a.cmake" OPTIONAL)
-  endif()
-
-  # Fallback registration for any extra sidecars not explicitly claimed by a lane cmake file.
-  set(_agx_core_sources
-    src/agx/core/verify_agx.cpp
-    src/agx/core/mtp_agx.cpp
-    src/agx/core/layer_agx.cpp
-    src/agx/core/conv_cache_agx.cpp
-    src/agx/core/shared_kv_agx.cpp
-    src/agx/core/native_head_ple_agx.cpp
-  )
-  get_target_property(_agx_eng_existing strata_engine SOURCES)
-  foreach(_src ${_agx_core_sources})
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}")
-      if(NOT _agx_eng_existing OR NOT "${_src}" IN_LIST _agx_eng_existing)
-        target_sources(strata_engine PRIVATE "${_src}")
-      endif()
+    if(STRATA_AGX_BUILD_EXPERIMENTAL_KERNELS)
+      add_compile_definitions(STRATA_AGX_BUILD_EXPERIMENTAL_KERNELS=1)
     endif()
-  endforeach()
-
-  # Lane A owns src/agx/core/prefill_agx.cpp and its 5 CUDA sidecar TUs
-  # (linked strictly into strata_pf_own / strata_prefill, NEVER strata_kernels).
-  if(TARGET strata_prefill AND NOT DEFINED _STRATA_AGX_LANE_A_PREFILL_WIRED AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/prefill_agx.cpp")
-    target_sources(strata_prefill PRIVATE src/agx/core/prefill_agx.cpp)
+    message(STATUS "strata-agx: sidecar extensions enabled (STRATA_AGX_EXT=1, geometry=q4_lite, CUDA, experimental=${STRATA_AGX_BUILD_EXPERIMENTAL_KERNELS})")
+  else()
+    message(STATUS "strata-agx: sidecar extensions inactive (geometry=${STRATA_GEOMETRY}, CUDA=${STRATA_ENABLE_CUDA}, AGX_EXT=${STRATA_AGX_EXT})")
   endif()
+  return()
+endif()
 
-  if(TARGET strata_kernels AND STRATA_ENABLE_CUDA)
-    set(_agx_lane_a_cuda_exclude
-      "src/agx/cuda/moe_prefill_dm16_agx.cu"
-      "src/agx/cuda/moe_prefill_i8_2cta_agx.cu"
-      "src/agx/cuda/gemm_fp8_e4m3_agx.cu"
-      "src/agx/cuda/gdn_kgrp128_agx.cu"
-      "src/agx/cuda/hc_wide_fused_agx.cu"
-      "src/agx/cuda/handoff_bf16_agx.cu"
-    )
-    file(GLOB _agx_cuda_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/cuda/*.cu")
-    list(REMOVE_ITEM _agx_cuda_sources ${_agx_lane_a_cuda_exclude})
-    list(SORT _agx_cuda_sources)
-    get_target_property(_agx_kern_existing strata_kernels SOURCES)
-    foreach(_src ${_agx_cuda_sources})
-      if(NOT _agx_kern_existing OR NOT "${_src}" IN_LIST _agx_kern_existing)
-        target_sources(strata_kernels PRIVATE "${_src}")
-      endif()
-    endforeach()
+if(NOT STRATA_AGX_EXT_ACTIVE)
+  return()
+endif()
+
+if(DEFINED _STRATA_AGX_STAGE2_DONE)
+  return()
+endif()
+set(_STRATA_AGX_STAGE2_DONE ON)
+
+# ---- Host C++ sidecar sources (owned by sidecar-core) ----
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/env.cpp" AND TARGET strata_core)
+  target_sources(strata_core PRIVATE src/agx/env.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/mrope_decoupled_agx.cpp" AND TARGET strata_core)
+  target_sources(strata_core PRIVATE src/agx/core/mrope_decoupled_agx.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/tp4_head_epilogue_bcast_agx.cpp" AND TARGET strata_core)
+  target_sources(strata_core PRIVATE src/agx/core/tp4_head_epilogue_bcast_agx.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/l2_hot_arena_agx.cpp" AND TARGET strata_core)
+  target_sources(strata_core PRIVATE src/agx/core/l2_hot_arena_agx.cpp)
+endif()
+
+file(GLOB _strata_agx_core_sources CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/*_agx.cpp")
+list(SORT _strata_agx_core_sources)
+
+set(_strata_agx_engine_sources)
+set(_strata_agx_prefill_cpp_sources)
+set(_strata_agx_kernels_cpp_sources)
+foreach(_src IN LISTS _strata_agx_core_sources)
+  get_filename_component(_fname "${_src}" NAME)
+  if(_fname STREQUAL "mrope_decoupled_agx.cpp" OR _fname STREQUAL "tp4_head_epilogue_bcast_agx.cpp" OR _fname STREQUAL "l2_hot_arena_agx.cpp")
+    # Already linked into strata_core so strata_kernels & standalone CUDA tests resolve it cleanly.
+  elseif(_fname MATCHES "^(prefill|lm_prefill|pf_p2p_pieced_dma_ce).*_agx\\.cpp$")
+    list(APPEND _strata_agx_prefill_cpp_sources "${_src}")
+  elseif(_fname STREQUAL "vulcan_sparsity_mtp24_agx.cpp")
+    list(APPEND _strata_agx_kernels_cpp_sources "${_src}")
+  else()
+    list(APPEND _strata_agx_engine_sources "${_src}")
   endif()
+endforeach()
 
-  if(TARGET strata)
-    file(GLOB _agx_prog_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/program/*.cpp")
-    list(SORT _agx_prog_sources)
-    get_target_property(_agx_prog_existing strata SOURCES)
-    foreach(_src ${_agx_prog_sources})
-      if(NOT _agx_prog_existing OR NOT "${_src}" IN_LIST _agx_prog_existing)
-        target_sources(strata PRIVATE "${_src}")
-      endif()
-    endforeach()
+if(_strata_agx_kernels_cpp_sources AND TARGET strata_kernels)
+  target_sources(strata_kernels PRIVATE ${_strata_agx_kernels_cpp_sources})
+endif()
+if(_strata_agx_engine_sources AND TARGET strata_engine)
+  target_sources(strata_engine PRIVATE ${_strata_agx_engine_sources})
+endif()
+if(_strata_agx_prefill_cpp_sources AND TARGET strata_prefill)
+  target_sources(strata_prefill PRIVATE ${_strata_agx_prefill_cpp_sources})
+endif()
+
+file(GLOB _strata_agx_program_sources CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/program/*_agx.cpp")
+list(SORT _strata_agx_program_sources)
+if(_strata_agx_program_sources AND TARGET strata)
+  target_sources(strata PRIVATE ${_strata_agx_program_sources})
+endif()
+
+# ---- Standalone -rdc=false CUDA sidecar TUs (owned by sidecar-kernels) ----
+file(GLOB _strata_agx_cuda_sources CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/cuda/*_agx.cu")
+list(SORT _strata_agx_cuda_sources)
+
+set(_strata_agx_cuda_kernels)
+set(_strata_agx_cuda_kernels_fastmath)
+set(_strata_agx_cuda_prefill)
+set(_strata_agx_cuda_excluded 0)
+foreach(_cu IN LISTS _strata_agx_cuda_sources)
+  get_filename_component(_fname "${_cu}" NAME)
+  # vit_fa2_hd72_agx.cu is built exclusively by engine/cmake/agx_vit_fa2.cmake for strata_vit_own
+  # (eliminates duplicate compilation in strata_kernels while preserving strata-vision).
+  if(_fname STREQUAL "vit_fa2_hd72_agx.cu")
+    math(EXPR _strata_agx_cuda_excluded "${_strata_agx_cuda_excluded} + 1")
+    continue()
+  endif()
+  # Gate the 3 verified 0-caller experimental CUDA TUs behind STRATA_AGX_BUILD_EXPERIMENTAL_KERNELS=OFF.
+  if(NOT STRATA_AGX_BUILD_EXPERIMENTAL_KERNELS AND
+     (_fname STREQUAL "kv_turboquant_agx.cu" OR
+      _fname STREQUAL "batch_meta_kernels_agx.cu" OR
+      _fname STREQUAL "qsa_select_agx.cu"))
+    math(EXPR _strata_agx_cuda_excluded "${_strata_agx_cuda_excluded} + 1")
+    continue()
+  endif()
+  if(_fname MATCHES "^(moe_prefill_.*|qsa_indexer_tc_zeroshadow|ple_postops_fast|dec_p2p_direct)_agx\\.cu$")
+    list(APPEND _strata_agx_cuda_kernels_fastmath "${_cu}")
+  elseif(_fname MATCHES "^(gemm_fp8_|prefill_).*_agx\\.cu$")
+    list(APPEND _strata_agx_cuda_prefill "${_cu}")
+  else()
+    list(APPEND _strata_agx_cuda_kernels "${_cu}")
+  endif()
+endforeach()
+
+if(_strata_agx_cuda_kernels AND TARGET strata_kernels)
+  target_sources(strata_kernels PRIVATE ${_strata_agx_cuda_kernels})
+  target_include_directories(strata_kernels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
+  set_source_files_properties(${_strata_agx_cuda_kernels} PROPERTIES
+    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>")
+endif()
+
+if(_strata_agx_cuda_kernels_fastmath AND TARGET strata_kernels)
+  target_sources(strata_kernels PRIVATE ${_strata_agx_cuda_kernels_fastmath})
+  target_include_directories(strata_kernels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
+  set_source_files_properties(${_strata_agx_cuda_kernels_fastmath} PROPERTIES
+    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-use_fast_math>")
+endif()
+
+if(_strata_agx_cuda_prefill AND TARGET strata_prefill)
+  target_sources(strata_prefill PRIVATE ${_strata_agx_cuda_prefill})
+  target_include_directories(strata_prefill PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
+  set_source_files_properties(${_strata_agx_cuda_prefill} PROPERTIES
+    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-use_fast_math>")
+endif()
+
+# Link CUDA::cublasLt into AGX sidecar targets on CUDA 12.x+ so 0-ULP cuBLASLt BF16 GEMMs
+# (hc_strip_lt_agx.cu, gdn_inproj_cat2_agx.cu) are available on sm_86/sm_89 even below CUDA 12.8 MXFP8.
+if(TARGET CUDA::cublasLt)
+  if(TARGET strata_kernels)
+    target_link_libraries(strata_kernels PUBLIC CUDA::cublasLt)
+    target_compile_definitions(strata_kernels PUBLIC STRATA_AGX_CUBLASLT=1)
+  endif()
+  if(TARGET strata_prefill)
+    target_link_libraries(strata_prefill PUBLIC CUDA::cublasLt)
+    target_compile_definitions(strata_prefill PUBLIC STRATA_AGX_CUBLASLT=1)
   endif()
 endif()
+
+# Optional per-lane / kernel test extensions (owned by sidecar-kernels / sidecar-core)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_cuda_tests.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_core_tests.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_vulcan_sparsity.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_vulcan_sfu_ldc.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_vulcan_vision_dma.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_arch_perf_tests.cmake OPTIONAL)
+
+list(LENGTH _strata_agx_core_sources _n_core)
+list(LENGTH _strata_agx_program_sources _n_prog)
+list(LENGTH _strata_agx_cuda_sources _n_cuda)
+message(STATUS "strata-agx: registered ${_n_core} core, ${_n_prog} program, ${_n_cuda} CUDA sidecar TUs")

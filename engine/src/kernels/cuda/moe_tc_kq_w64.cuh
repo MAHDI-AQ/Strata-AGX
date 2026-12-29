@@ -22,6 +22,11 @@
 #include "strata/core/nv8211.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/program/batch_window_planner.hpp"
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-l2-ef-inc
+}
+#include "strata/agx/sm86_l2_evict.cuh"
+namespace strata::kernels {
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -33,6 +38,11 @@
 #include <cuda_runtime.h>
 
 namespace {
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-l2-ef-sym
+__constant__ int g_agx_w64_l2_ef = 0;
+static void w64_sync_l2_ef_dev(int dev, cudaStream_t s) noexcept { strata::agx::sm86_l2_ef_sync_sym(dev, s, [](int v) { return cudaMemcpyToSymbol(g_agx_w64_l2_ef, &v, sizeof(int)); }); }
+[[maybe_unused]] static const bool g_agx_w64_l2_ef_reg = (strata::agx::sm86_w64_l2_ef_sync_slot().store([](int d) noexcept { w64_sync_l2_ef_dev(d, nullptr); }, std::memory_order_release), true);
+#endif
 
 constexpr int kW64TcBN = 16;
 constexpr int kW64TcExactBN = 8;
@@ -789,6 +799,9 @@ __device__ __forceinline__ void w64_tc_cpasync_w64(
     if (hl < SEGS) {
         const uint8_t* base = (!SPLIT_HALF || hw < 4) ? w_base0 : w_base1;
         const int r0 = (!SPLIT_HALF || hw < 4) ? (hw * 8) : ((hw - 4) * 8);
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-l2-ef-dispatch
+        if (g_agx_w64_l2_ef != 0) { strata::agx::sm86_w64_cpasync_ef_loop<SB_S, kUnaligned>(s_w, base, r0, row_bytes, k_off, hw, hl, blob_lo, blob_hi); return; }
+#endif
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int sr = hw * 8 + i;
@@ -2658,12 +2671,18 @@ static int launch_moe_w64_tc_kq(
     // while Q2_K/Q2_0/IQ4_XS/Q4_K/Q5_K/Q6_K take Swap-AB INT8 TC (-4.5% to -20.0%).
     const bool q3k_auto_dp4a = (mode == 8) && (L.gu_type == 11 || L.d_type == 11) && !tc_min_set;
     const auto is_fast_g8 = [](int t) { return t == kW64TcIQ4XS || t == kW64TcQ2K || t == kW64TcQ2_0; };
-    const bool exact_all_tc = (mode == 10) && !tc_min_set && is_fast_g8(L.gu_type) && is_fast_g8(L.d_type);
+    bool exact_all_tc = (mode == 10) && !tc_min_set && is_fast_g8(L.gu_type) && is_fast_g8(L.d_type);
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-4cta-buckets
+    if (strata::agx::prefill_env().sm86_w64_exact_4cta == 2 && hot_cold_ok) exact_all_tc = false;
+#endif
     const bool exact_gu_dp4a = (mode == 10) && !tc_min_set &&
                                (L.gu_type == kW64TcQ4K || L.gu_type == kW64TcQ5K || L.gu_type == kW64TcQ6K);
     const bool hot_only = (mode >= 5 && mode != 9 && mode != 11) && !exact_all_tc;
     if (hot_only && !hot_cold_ok) return 0;
-    const int min_ent = exact_0ulp ? (tc_min_set ? 32 : 192) : (kqp_ext ? 64 : ((mode == 2 || mode == 4 || mode == 6) ? 384 : 256));
+    int min_ent = exact_0ulp ? (tc_min_set ? 32 : 192) : (kqp_ext ? 64 : ((mode == 2 || mode == 4 || mode == 6) ? 384 : 256));
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-min-ent
+    if (const int64_t agx_me = strata::agx::prefill_env().moe_w64_tc_min_ent; agx_me >= 32) min_ent = static_cast<int>(agx_me);
+#endif
     if (cap_entries < min_ent) return 0;
 
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
@@ -2684,6 +2703,11 @@ static int launch_moe_w64_tc_kq(
     } else {
         min_cnt = hot_only ? 9 : 1;
     }
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-4cta-mincnt
+    if (mode == 10 && !tc_min_set && hot_only && strata::agx::prefill_env().sm86_w64_exact_4cta == 2) {
+        min_cnt = strata::agx::sm86_w64_exact_4cta_min_cnt(L.gu_type, L.d_type, cap_entries, min_cnt);
+    }
+#endif
     // Phase 2C safety fix: always size max_tiles = cap_entries so lowering min_cnt (e.g., 256 groups of 2 at T=64)
     // can NEVER overflow tile_desc[].
     const int max_tiles = (int) cap_entries;
@@ -2716,8 +2740,16 @@ static int launch_moe_w64_tc_kq(
 
     // If min_cnt > cap_entries (e.g. STRATA_KQP_PARALLEL_MOE_TC_MIN=9999 for DP4A-only exact), skip launching empty TC grids!
     const bool skip_tc = (hot_only && min_cnt > (int) cap_entries);
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-l2-ef-sync
+    if (!skip_tc) { int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) w64_sync_l2_ef_dev(dev, s); }
+#endif
     if (!skip_tc) {
         if (exact_0ulp) {
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-exact-4cta
+            if (strata::agx::prefill_env().sm86_w64_exact_4cta && (L.gu_type == kW64TcIQ4XS || L.gu_type == kW64TcQ4K || L.gu_type == kW64TcQ3K || L.gu_type == kW64TcQ2K) &&
+                strata::agx::cuda::try_moe_w64_gu_exact_4cta_agx(L.gu_type, grid_gu.x, grid_gu.y, grp_ptr, ent_tok, total_ntiles, tile_desc, X, L.n_ff, L.up_off, L.bytes, hq, s)) {
+            } else
+#endif
             switch (L.gu_type) {
                 case kW64TcQ2K:
                     launch_pdl(moe_tc_kq_gu_exact_g8_kernel<kW64TcQ2K>, grid_gu, dim3(128), 0, s,
@@ -2792,6 +2824,11 @@ static int launch_moe_w64_tc_kq(
 
     if (!skip_tc) {
         if (exact_0ulp) {
+#ifdef STRATA_AGX_EXT   // AGX-HOOK:w64-down-exact-4cta
+            if (strata::agx::prefill_env().sm86_w64_exact_4cta && (L.d_type == kW64TcIQ4XS || L.d_type == kW64TcQ4K) &&
+                strata::agx::cuda::try_moe_w64_down_exact_4cta_agx(L.d_type, grid_dn.x, grid_dn.y, grp_ptr, ent_dst, total_ntiles, tile_desc, hq, L.n_embd, L.n_ff, L.down_off, L.bytes, out, s)) {
+            } else
+#endif
             switch (L.d_type) {
                 case kW64TcQ2K:
                     launch_pdl(moe_tc_kq_down_exact_g8_kernel<kW64TcQ2K>, grid_dn, dim3(128), 0, s,

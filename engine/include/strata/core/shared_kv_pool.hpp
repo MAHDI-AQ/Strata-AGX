@@ -22,6 +22,8 @@
 
 #include "strata/core/geometry.hpp"
 #include "strata/core/shared_kv_plan.hpp"
+#include "strata/agx/ext_state.hpp"   // AGX-HOOK:shared-kv-hpp-inc
+#include "strata/agx/hooks.hpp"
 #include "strata/kernels/kv_stream.hpp"
 
 #include <cstddef>
@@ -32,9 +34,6 @@
 #include <string>
 #include <vector>
 
-#ifdef STRATA_AGX_EXT
-namespace strata::agx { struct SharedKvExt; }
-#endif
 namespace strata::core {
 
 struct QsaState;
@@ -95,17 +94,11 @@ struct SharedKvArena {
     // B2 (STRATA_SHARED_IDX_POOL=1): pooled CoW FP32 idx_pooled plane carved inside device_buf
     // (1:1 bijection with KV pages: logical block b == logical KV page b -> phys page via page_table).
     bool idx_pooled_enabled = false;
-#ifdef STRATA_AGX_EXT
-    bool idx_pooled_fp8 = false;
-#endif
     size_t idx_page_bytes = 0;
     std::vector<float*> idx_pooled;
 
     std::mutex mu;
     SharedKvPageCore core;
-#ifdef STRATA_AGX_EXT
-    std::unique_ptr<strata::agx::SharedKvExt> agx_; // AGX-HOOK:ext-ptr
-#endif
 
     SharedKvArena() = default;
     SharedKvArena(const SharedKvArena&) = delete;
@@ -117,6 +110,7 @@ struct SharedKvArena {
     void note_eviction(int64_t pages_freed);
     void* layer_array_ptr(int64_t local_layer, int array_idx) const;
     float* layer_idx_pooled_ptr(int64_t local_layer) const;
+    STRATA_AGX_FIELD(strata::agx::ExtPtr<strata::agx::SharedKvArenaExt> agx_;)   // AGX-HOOK:shared-kv-arena-ext
 };
 
 struct SharedKvBinding {
@@ -131,6 +125,7 @@ struct SharedKvBinding {
     SharedKvBinding(const SharedKvBinding&) = delete;
     SharedKvBinding& operator=(const SharedKvBinding&) = delete;
     ~SharedKvBinding();
+    STRATA_AGX_FIELD(strata::agx::ExtPtr<strata::agx::SharedKvExt> agx_;)   // AGX-HOOK:shared-kv-ext
 };
 
 /// Configuration passed optionally to session_bytes / session_init for shared paged KV and/or slim batch slots.

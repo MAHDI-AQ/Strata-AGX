@@ -2,6 +2,8 @@
 //
 // smart_resize, resize_bicubic and resize_pad_ceil are in image_resize.cpp.
 #include "image_prep.h"
+#include "../../../../engine/include/strata/agx/vision_zero_downscale.hpp"
+#include "../../../../engine/include/strata/agx/vision_libspng.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +20,7 @@ namespace strata_vit {
 bool image_decode(const uint8_t* data, size_t n, ImageU8& out, std::string& err) {
     int nx = 0, ny = 0, nc = 0;
     if (n == 0 || n > 0x7FFFFFFFu) { err = "the picture is empty or too large"; return false; }
+    if (strata::agx::try_decode_png_libspng(data, n, out)) return true;
     unsigned char* px = stbi_load_from_memory(data, (int) n, &nx, &ny, &nc, 3);
     if (!px) { err = std::string("cannot decode the picture: ") + stbi_failure_reason(); return false; }
     out.w = nx;
@@ -31,6 +34,7 @@ bool image_load_file(const std::string& path, ImageU8& out, std::string& err) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path; return false; }
     std::vector<uint8_t> buf;
+    strata::agx::reserve_file_bytes(f, buf);
     uint8_t tmp[1 << 16];
     size_t k;
     while ((k = std::fread(tmp, 1, sizeof tmp, f)) > 0) buf.insert(buf.end(), tmp, tmp + k);
@@ -39,6 +43,8 @@ bool image_load_file(const std::string& path, ImageU8& out, std::string& err) {
 }
 
 Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_tokens) {
+    if (strata::agx::vision_zero_downscale_enabled())
+        return Size2{strata::agx::ceil_align_dim(w, g.align()), strata::agx::ceil_align_dim(h, g.align())};
     const int patch_area = g.patch * g.patch * g.merge * g.merge;
     const int min_px = (min_tokens > 0 ? min_tokens : g.min_tokens) * patch_area;
     const int max_px = (max_tokens > 0 ? max_tokens : g.max_tokens) * patch_area;
@@ -50,7 +56,9 @@ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int
     const Size2 t = prepared_size(src.w, src.h, g, min_tokens, max_tokens);
     if (t.w <= 0 || t.h <= 0) { err = "the picture has no usable size"; return false; }
     ImageU8 r;
-    resize_pad_ceil(src, r, t);
+    if (strata::agx::vision_zero_downscale_enabled()) {
+        r.w = t.w; r.h = t.h; strata::agx::pad_exact_no_resample(src.rgb.data(), src.w, src.h, r.rgb, t.w, t.h);
+    } else { resize_pad_ceil(src, r, t); }
     out.w = t.w;
     out.h = t.h;
     const size_t n = (size_t) t.w * t.h;

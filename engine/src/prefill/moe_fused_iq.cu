@@ -20,7 +20,6 @@
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 #include "strata/prefill/moe_fused_iq.hpp"
-#include "strata/agx/dispatch_prefill.hpp"  // AGX-HOOK:lane-a-moe-inc
 #include "../backends/cuda/schedule_scope.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -38,6 +37,10 @@
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)   // AGX-HOOK:moe-i8-2cta-inc
+#include "strata/agx/cuda/moe_prefill_types.hpp"
+#include "strata/agx/moe_kqp_marlin_env.hpp"
+#endif
 
 #if defined(__HIPCC__)
 #include "moe_f16_common.cuh"
@@ -342,6 +345,9 @@ __global__ void hadamard128_kernel(float* __restrict__ x, int64_t nblk, int cols
 #pragma unroll
     for (int k = 0; k < 4; ++k) p[32 * k + lane] = v[k];
 }
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD) && !defined(__HIPCC__)   // AGX-HOOK:moe-pf-ro-ef
+__device__ __constant__ uint64_t g_agx_pf_ro_ef = strata::agx::kAgxL2EvictNormalPol; struct AgxPfRoEfTag {};
+#endif
 // the FP32 H rows the trellis gate/up wrote (a folded down; n_ff values at the start of each row's n_embd-float down-output row): rotated,
 // then int8 per 32 values into the down product's activation layout (quant_act_nat_kernel's: 64 codes, the two scales, the two code sums
 // per 80 bytes), for the rows of experts e0..e1 only (tb.off on the device)
@@ -387,6 +393,11 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src));
 }
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD) && !defined(__HIPCC__)   // AGX-HOOK:moe-pf-cp16-ef
+__device__ __forceinline__ void cp16_w(void* d, const void* s) { strata::agx::agx_cp16_ro_ef(d, s, g_agx_pf_ro_ef); }
+#else
+__device__ __forceinline__ void cp16_w(void* d, const void* s) { cp16(d, s); }
+#endif
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
@@ -434,6 +445,7 @@ __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
 // the s8 MMAs as m8n8k16 - m16n8k32 is four (rows g / g + 8 by k 0-15 / 16-31), m16n8k16 two (rows g / g + 8), each
 // pair starting from MAGIC.  The int32 sums are exact in any order: the same d as the sm_80 instructions.
 __device__ __forceinline__ void cp16(void* dst, const void* src) { *(uint4*) dst = __ldg((const uint4*) src); }
+__device__ __forceinline__ void cp16_w(void* dst, const void* src) { cp16(dst, src); }   // AGX-HOOK:moe-pf-cp16-sm75
 __device__ __forceinline__ void cp_commit() {}
 __device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
 template <int N> __device__ __forceinline__ void cp_wait() {}
@@ -3718,11 +3730,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (d.w12 && r9700_fused_moe_on() && r9700_d_ok(t)) return true;
     if (((d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())) && kqp_d_ok(t)) return true;
 #else
-#ifdef STRATA_AGX_EXT
-    if (iq_down_format(t)) return d.occ_iq_down > 0 && !d.ws;
-#else
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
-#endif
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_IQ4_XS) return d.iq4xs_d;
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
@@ -4108,9 +4116,6 @@ static void pp890_note(int gu_type, int d_type, bool own) {
 #endif
 
 bool native_supported(int gu_type, int d_type) {
-#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-    STRATA_AGX_TRY_RETURN(strata::agx::prefill::moe_native_supported(gu_type, d_type), true);  // AGX-HOOK:lane-a-moe-sup
-#endif
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
     if (pp890_takes_pair(gu_type, d_type)) return true;   // the PP890 pairs; every other pair goes on to the rules below (the Control's STRATA_PF_FUSED=1: the int8 kernels)
 #endif
@@ -4132,6 +4137,9 @@ bool native_supported(int gu_type, int d_type) {
     if (off || env == 0) return false;
     if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
 #if !defined(__HIPCC__)
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)   // AGX-HOOK:moe-i8-2cta-supported
+    if (strata::agx::cuda::moe_prefill_i8_2cta_native_supported(gu_type, d_type)) return true;
+#endif
     if constexpr (kKqDownGeo) {
         if (strata::core::kqp_cuda_fast()) {
             const DevInfo& d = dev_info();
@@ -4357,9 +4365,6 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 // Per host thread, like g_rot_* below: on a layer split each stage reads its chunks on a thread of its own, at the same time as the
 // others (prefill.cpp run_impl hands the next stage its chunk and goes on), and asks, launches and reads back on that thread.
 static thread_local bool g_dm16_want = false, g_dm16_used = false;
-#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-static thread_local bool g_agx_in_wide_fallback = false;
-#endif
 void want_dm_f16(bool on) { g_dm16_want = on; }
 bool dm_f16_used() { return g_dm16_used; }
 
@@ -4527,10 +4532,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     g_dm16_used = false;
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
-#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-    if (!g_agx_in_wide_fallback && strata::agx::prefill::try_experts_native_batch(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-batch
-#endif
     const DevInfo& d = dev_info();
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)   // AGX-HOOK:moe-i8-2cta-batch
+    if (strata::agx::cuda::dispatch_moe_i8_2cta_hook(b.e0, b.e1, b.blob, g.gu_type, g.d_type, g.gu_row, g.d_row, g.up_off, g.down_off, n_expert, n, tables(const_cast<void*>(scratch), n_expert).off, xa, src, ha, dm, g_dm16_want, &g_dm16_used, g_rot_on, stream, g_rot_signs)) return;
+    strata::agx::agx_sync_ro_ef_const_symbol<AgxPfRoEfTag>(g_agx_pf_ro_ef, (cudaStream_t) stream);
+#endif
 #if !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
         if (d.kqp_active && strata::core::kqp_cuda_fast()) {
@@ -4941,11 +4947,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         return;
     }
 #endif
-    if ((d.occ_nt > 0 || d.ws)
-#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-        && !g_agx_in_wide_fallback
-#endif
-    ) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
+    if (d.occ_nt > 0 || d.ws) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
         WideBatch w;
         w.e0 = b.e0;
         w.e1 = b.e1;
@@ -5108,34 +5110,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     ck(cudaGetLastError(), "experts_native");
 }
 
-bool native_wide() {
-#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-    STRATA_AGX_TRY_RETURN(strata::agx::prefill::moe_native_wide(), true);  // AGX-HOOK:lane-a-moe-wide
-#endif
-    const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws;
-}
+bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws; }
 
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
-#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)
-    if (strata::agx::prefill::try_experts_native_wide(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, &g_dm16_used)) return;  // AGX-HOOK:lane-a-moe-wb
-    if (iq_down_format(g.d_type) || g.d_type == T_IQ4_XS || g.d_type == T_Q4_K || g.d_type == T_Q5_K || g.d_type == T_Q6_K || g.d_type == T_Q8_0 || g.d_type == T_Q5_1 || g.d_type == T_Q5_0) {
-        // Non-I8TC / non-E4M3 layer routed into WideBatch because moe_native_wide() is true:
-        // slice cleanly into Batch chunks (<= kMaxBatch) so it executes the exact native_kernel for its format.
-        const bool prev_fb = g_agx_in_wide_fallback;
-        g_agx_in_wide_fallback = true;
-        for (int32_t e = b.e0; e < b.e1; e += kMaxBatch) {
-            Batch sub;
-            sub.e0 = e;
-            sub.e1 = std::min<int32_t>(b.e1, e + kMaxBatch);
-            for (int32_t j = 0; j < sub.e1 - sub.e0; ++j) sub.blob[j] = b.blob[e - b.e0 + j];
-            experts_native(sub, g, n_expert, n, scratch, xa, src, ha, dm, stream);
-        }
-        g_agx_in_wide_fallback = prev_fb;
-        return;
-    }
+#if defined(STRATA_AGX_EXT) && !defined(STRATA_FUSED_GEO_N_EMBD)   // AGX-HOOK:moe-i8-2cta-wide
+    if (strata::agx::cuda::dispatch_moe_i8_2cta_hook(b.e0, b.e1, b.blob, g.gu_type, g.d_type, g.gu_row, g.d_row, g.up_off, g.down_off, n_expert, n, tables(const_cast<void*>(scratch), n_expert).off, xa, src, ha, dm, g_dm16_want, &g_dm16_used, g_rot_on, stream, g_rot_signs)) return;
+    strata::agx::agx_sync_ro_ef_const_symbol<AgxPfRoEfTag>(g_agx_pf_ro_ef, (cudaStream_t) stream);
 #endif
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)

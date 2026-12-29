@@ -12,8 +12,6 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
-#include "strata/agx/hooks.hpp"  // AGX-HOOK:dispatch_moe_iq
-#include "strata/agx/dispatch_moe_iq_agx.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -26,6 +24,9 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/program/batch_window_planner.hpp"
+#ifdef STRATA_AGX_EXT
+#include "strata/agx/cuda/moe_wide_tc_agx.hpp"   // AGX-HOOK:dense-exact-nospill-inc
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -6433,6 +6434,10 @@ bool dense_i8_tc_mmvq_exact_cuda(int ggml_type, const void* weights, const void*
     if (weights == nullptr || x_q8_1 == nullptr || y == nullptr || T < 1 || T > 128 || n_out <= 0 || n_in <= 0)
         return false;
     if ((n_in % 256) != 0 || !dense_i8_tc_exact_cuda_hw_ok()) return false;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::try_dense_exact_nospill_cuda_agx(ggml_type, weights, x_q8_1, y, n_in, n_out, T, stream))
+        return true;   // AGX-HOOK:dense-exact-nospill
+#endif
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -6754,7 +6759,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_k256_cpasync_kernel(
 #endif
 }
 
-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__)
 namespace {
 // ---- Row-Scaled W8A8 Dense Trunk Verify (mma.sync.m16n8k32, zero inner-loop scale multiplies, cp.async.cg + PDL) ----
 __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {
@@ -7051,7 +7056,7 @@ bool verify_w8a8_enabled() {
 #endif
 
 bool dense_i8_tc_w8a8_prepare(int ggml_type, const void* weights, int n_in, int n_out, void* stream) {
-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__)
     if (!verify_w8a8_enabled() || weights == nullptr || n_in < 512 || n_out < 512 || (n_in % 256) != 0) return false;
     if (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ6_K) return false;
     int dev = 0;
@@ -7111,7 +7116,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     if ((n_in % align_k) != 0) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__)
     if (verify_w8a8_enabled() && T >= 1 && T <= 32 && n_in >= 512 && n_out >= 512 && (n_in % 256) == 0 &&
         (ggml_type == kTypeQ8_0 || ggml_type == kTypeQ6_K)) {
         int cur_dev = 0;
@@ -7159,12 +7164,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     }
     return r97_dense::launch(ggml_type, weights, x_q8_1, y, n_in, n_out, T, s);
 #else
-    const bool q6k_lm_head_bm64 =
-        (ggml_type == kTypeQ6_K && n_out >= 16384 && T >= 1 && T <= 16 &&
-         (((uintptr_t) weights & 1u) == 0) && (((uintptr_t) x_q8_1 & 3u) == 0) &&
-         strata::agx::moe_iq::dense_i8_tc_agx_q6k_bm64_dec_enabled());  // AGX-HOOK:q6k_bm64_bypass_kqp
-    if (!q6k_lm_head_bm64 &&
-        (strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact()) &&
+    if ((strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact()) &&
         (ggml_type == kTypeQ8_0 || ggml_type == kTypeQ6_K)) {
         if (dense_i8_tc_mmvq_exact_cuda(ggml_type, weights, x_q8_1, y, n_in, n_out, T, stream)) {
             return true;
@@ -7184,7 +7184,6 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     const unsigned grid = (unsigned) ((n_out + 15) / 16);
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
-    STRATA_AGX_TRY_RETURN(strata::agx::moe_iq::dense_i8_tc_agx_try_bm64_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, T, stream), true);  // AGX-HOOK:bm64_dec_mmvq
 
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 32)
     if (T > 32 && dense_i8_tc_l2act_ok(ggml_type, w, xq, n_in, T)) {
@@ -7312,12 +7311,6 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
             else        dense_i8_tc_k256_cpasync_kernel<kTypeIQ4_XS, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
             return cudaGetLastError() == cudaSuccess;
         }
-    }
-    // Match 4be7c9604: avoid slow dense_i8_tc_decode_ksplit_kernel<Q4_K/Q5_K> when k256_cpasync is not taken.
-    // Q5_K n_out>=8192 T<=16 already hit bm64 above; k256_cpasync already ran above when enabled and ready.
-    // Returning false lets native_mmvq use its faster native Q4_K/Q5_K kernel.
-    if ((ggml_type == kTypeQ4_K || ggml_type == kTypeQ5_K) && T <= 32) {
-        return false;
     }
 #endif
 
@@ -7536,8 +7529,8 @@ bool dense_i8_tc_q8_multi_mmvq(
     void* stream) {
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     if (!dense_i8_tc_supported() || !dense_i8_tc_decode_enabled() || ggml_type != kTypeQ8_0) return false;
-    // In 0-ULP exact mode (STRATA_KQP_CUDA=1 exact / STRATA_KQP_PARALLEL=1 exact), route Q8_0 through dense_i8_tc_mmvq_exact_cuda.
-    if (strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact()) return false;
+    // In 0-ULP exact mode (including STRATA_KQP_CUDA_FAST=1), route Q8_0 through dense_i8_tc_mmvq_exact_cuda for bit-exact T=1..17 parity.
+    if (strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact()) return false;
     static const int min_t = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;

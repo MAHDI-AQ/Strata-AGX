@@ -23,7 +23,67 @@ macro(strata_cuda_toolchain)
     set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures")
     set(_strata_cuda_arch_defaulted ON)
   endif()
+  # Opt-in CUDA build velocity knobs (all default OFF / 0 => identical flags & symbols to release builds).
+  # Rule: never pass -ccbin and always use -Xcompiler= (equals syntax) so ccache hashes cleanly.
+  option(STRATA_CUDA_USE_CCACHE "Use ccache as CMAKE_CUDA_COMPILER_LAUNCHER when available" OFF)
+  set(STRATA_CUDA_NVCC_THREADS "0" CACHE STRING
+      "Fixed nvcc --threads=<N> value (0 = off; keep N constant across builds so ccache hashes do not churn)")
+  option(STRATA_CUDA_SPLIT_COMPILE_ZERO
+      "Pass --split-compile=0 to nvcc (NON-CCACHE BUILDS ONLY; ignored when ccache is active)" OFF)
+  option(STRATA_AGX_DEV_QUANTS_ONLY
+      "DEV-ONLY: compile only active Qwen4 quant formats in iq_kernels.cu (NEVER for prod or Tier-2)" OFF)
+  set(_strata_cuda_ccache_active OFF)
+  set(_strata_ccache_re "(^|[\\\\/;])ccache(\\.exe)?(;|$)")
+  if(DEFINED CMAKE_CUDA_COMPILER_LAUNCHER)
+    if(CMAKE_CUDA_COMPILER_LAUNCHER MATCHES "${_strata_ccache_re}")
+      set(_strata_cuda_ccache_active ON)
+    endif()
+  elseif(DEFINED ENV{CMAKE_CUDA_COMPILER_LAUNCHER})
+    if("$ENV{CMAKE_CUDA_COMPILER_LAUNCHER}" MATCHES "${_strata_ccache_re}")
+      set(_strata_cuda_ccache_active ON)
+    endif()
+  elseif(STRATA_CUDA_USE_CCACHE)
+    find_program(_strata_ccache_exe ccache)
+    if(_strata_ccache_exe)
+      set(CMAKE_CUDA_COMPILER_LAUNCHER "${_strata_ccache_exe}" CACHE STRING "CUDA compiler launcher" FORCE)
+      set(_strata_cuda_ccache_active ON)
+      message(STATUS "Strata: CMAKE_CUDA_COMPILER_LAUNCHER set to ${_strata_ccache_exe}")
+    else()
+      message(WARNING "Strata: STRATA_CUDA_USE_CCACHE=ON requested, but ccache was not found on PATH")
+    endif()
+  endif()
+  if(_strata_cuda_ccache_active AND (NOT DEFINED ENV{CCACHE_SLOPPINESS} OR "$ENV{CCACHE_SLOPPINESS}" STREQUAL ""))
+    message(STATUS "Strata: ccache active; recommended env: CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime (plus CCACHE_DIR)")
+  endif()
   enable_language(CUDA)
+  if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+    if(NOT STRATA_CUDA_NVCC_THREADS MATCHES "^[0-9]+$")
+      message(FATAL_ERROR "Strata: STRATA_CUDA_NVCC_THREADS must be a non-negative integer (got '${STRATA_CUDA_NVCC_THREADS}')")
+    endif()
+    if(STRATA_CUDA_NVCC_THREADS GREATER 0)
+      add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--threads=${STRATA_CUDA_NVCC_THREADS}>)
+      message(STATUS "Strata: nvcc --threads=${STRATA_CUDA_NVCC_THREADS} enabled (keep N constant across builds to preserve ccache hits)")
+    endif()
+    if(STRATA_CUDA_SPLIT_COMPILE_ZERO)
+      if(_strata_cuda_ccache_active)
+        message(WARNING "Strata: STRATA_CUDA_SPLIT_COMPILE_ZERO=ON ignored because ccache is active "
+                        "(ccache 4.12.3 lacks --split-compile support and would silently bypass caching)")
+      else()
+        add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--split-compile=0>)
+        message(STATUS "Strata: nvcc --split-compile=0 enabled (non-ccache build)")
+      endif()
+    endif()
+  endif()
+  if(STRATA_AGX_DEV_QUANTS_ONLY)
+    add_compile_definitions(STRATA_AGX_DEV_QUANTS_ONLY=1)
+    message(WARNING
+      "==========================================================================\n"
+      "Strata-AGX: STRATA_AGX_DEV_QUANTS_ONLY=ON (NON-PRODUCTION DEV BUILD!)\n"
+      "  Only the active staged Qwen4 quant formats are compiled into iq_kernels.cu.\n"
+      "  DO NOT use this binary for production serving, Tier-2/Tier-3 evals,\n"
+      "  or public releases. Prod/eval scripts must reject dev_quants_only=true.\n"
+      "==========================================================================")
+  endif()
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)

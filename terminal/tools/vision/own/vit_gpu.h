@@ -62,12 +62,22 @@ public:
     // Uploads the weights to `device` and sizes the work buffers for pictures of up to `max_patches` patches (grown by encode when a picture
     // needs more).  `g` must be supported().
     bool load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err);
+#ifdef STRATA_VIT_CUDA
+    void set_skip_host_d2h(bool skip) noexcept;
+#endif
 
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
+    bool encode_file_tex_hw(const std::string& img_path, int min_tokens, int max_tokens, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+    bool encode_u8_tex_hw(const ImageU8& src, int min_tokens, int max_tokens, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+#endif
 
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
+#ifdef STRATA_VIT_CUDA
+    const float* cuda_last_output() const noexcept;
+#endif
 
 private:
     std::unique_ptr<VitGpuImpl> impl_;
