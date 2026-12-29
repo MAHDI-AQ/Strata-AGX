@@ -12,6 +12,7 @@ Welcome to the dedicated documentation namespace for **Strata-AGX** — the opt-
 | **[QUALITY-LIFT.md](QUALITY-LIFT.md)** | Paired intelligence benchmarks (`MRCR`, `RULER`, `Terminal-Bench 2.0`, `GPQA`, `AIME`, `LiveCodeBench`, `BFCL`), reasoning failure tax, and anti-yapping LoRA analysis |
 | **[COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md)** | Turnkey `1×3090`, `2×3090`, `1×4090`, `2×4090`, `3×4090`, and `4×4090` community recipes (`recipes/community/`) |
 | **[OPERATOR-GUIDE.md](OPERATOR-GUIDE.md)** | Multi-GPU deployment, `2 MiB` THP setup, RAM-locked `BF16` PLE, prefix caching, and production verification |
+| **[CONTRIBUTING-CI.md](CONTRIBUTING-CI.md)** | Local-first CI mirror (`tools/agx/local_ci_mirror.py`), Linux Python 3.12 parity setup, and failure remediation workbook |
 | **[TEAM-PROXY.md](TEAM-PROXY.md)** | Equal-peer teamwork proxy (`clients/`) and OpenAI-compatible multi-agent gateway integration |
 | **[ATTRIBUTION.md](ATTRIBUTION.md)** & **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** | Upstream `Niko1221/Strata` credit, cleanroom guarantees, and MIT / third-party license notices |
 

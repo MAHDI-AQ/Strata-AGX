@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "description": "Single source of truth mapping all active public GitHub Actions workflows to deterministic local mirror steps.",
+  "python_target": "3.12",
+  "node_min_major": 22,
+  "known_workflows": [
+    "agx-ci.yml",
+    "backends.yml",
+    "check.yml",
+    "docker-images.yml",
+    "docs.yml",
+    "intake.yml",
+    "intel-runner.yml",
+    "metal-build.yml",
+    "reopen.yml",
+    "scripts-test.yml",
+    "snapshot.yml",
+    "terminal-minimal-server.yml",
+    "terminal-portable-monitor.yml",
+    "title-area.yml"
+  ],
+  "active_workflows": {
+    "agx-ci.yml": {
+      "name": "AGX Sidecar Gates",
+      "always": true,
+      "steps": [
+        "boundary",
+        "settings-sync",
+        "check-no-ggml",
+        "agx-pytest",
+        "scripts-test",
+        "workflow-parity"
+      ]
+    },
+    "docs.yml": {
+      "name": "Docs",
+      "paths": [
+        ".github/workflows/docs.yml",
+        "**/*.md",
+        "docs/data/release.json",
+        "docs/data/capabilities.json",
+        "terminal/data/settings-register.json",
+        "tools/check",
+        "tools/check_links.py",
+        "tools/doc_pages.py",
+        "tools/release_manifest.py",
+        "tools/capability_table.py",
+        "tools/settings_register.py",
+        "terminal/strata_cli/__init__.py",
+        "engine/CMakeLists.txt",
+        "app/host/package.json",
+        "app/desktop/package.json"
+      ],
+      "steps": [
+        "docs"
+      ]
+    },
+    "title-area.yml": {
+      "name": "Title area",
+      "pr_title_required_for_pr": true,
+      "steps": [
+        "title-area"
+      ]
+    },
+    "scripts-test.yml": {
+      "name": "Scripts test",
+      "paths": [
+        ".github/scripts/**",
+        ".github/workflows/intake.yml",
+        ".github/workflows/reopen.yml"
+      ],
+      "steps": [
+        "scripts-test"
+      ]
+    }
+  },
+  "pytest_targets": [
+    "tools/agx/test_check_public_boundary.py",
+    "tools/agx/test_check_active_flags.py",
+    "tools/agx/test_local_ci_mirror.py",
+    "tools/test_agx_wizard.py",
+    "tools/test_settings_register.py",
+    "tests/test_community_recipes.py"
+  ],
+  "pytest_hook_target": "tools/agx/test_check_agx_hooks.py",
+  "pytest_hook_filter": "not test_repo_live_hook_budget"
+}
