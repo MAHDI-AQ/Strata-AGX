@@ -11,7 +11,7 @@ Technical architecture, multi-GPU topology profiles, subsystem optimizations, ve
 - **Unified Dual-Model Tree:** Compiles two Ada Lovelace (`sm_89`) binaries from the same source tree:
   - `build-q4lite/strata` (`-DSTRATA_GEOMETRY=q4_lite`) for **`Qwen4-35B-A3B`** (`40`-layer hybrid linear-attention + sparse-attention MoE, `16×512K` serving profile).
   - `build/strata` (`-DSTRATA_GEOMETRY=flash_next`) for **`Qwen3.8-Flash-Next`** (`48`-layer `125B` hybrid MoE, `8×512K` serving profile, preprocessor-identical to upstream).
-- **Opt-In Parity Invariant:** Every `sm_89` engine and serving optimization is gated behind opt-in switches documented in [SETTINGS.md](SETTINGS.md) (`terminal/data/settings-register.json`). When opt-in switches are unset or `0`, execution stays byte-identical to upstream (`KL = 0.0`).
+- **Opt-In Parity Invariant:** Every `sm_89` engine and serving optimization is gated behind opt-in switches documented in [SETTINGS.md](../SETTINGS.md) (`terminal/data/settings-register.json`). When opt-in switches are unset or `0`, execution stays byte-identical to upstream (`KL = 0.0`).
 - **Release Branch Discipline:** `main` and `green` remain synchronized at the latest verified commit. Every optimization develops on its own branch and promotes only after passing zero-spill checks, CUDA sanitizer and parity suites, interleaved live A/B benchmarks, behavioral and frontier evaluations, and CI checks.
 
 ---
@@ -82,7 +82,7 @@ Every optimization must pass all four offline and live qualification layers befo
    python3 -m unittest tools.test_settings_register
    PYTHONPATH=terminal python3 -m unittest terminal/tests/benchmarks/test_publish_scorecard.py
    ```
-   After regenerating `docs/SETTINGS.md` with `python3 tools/settings_register.py --docs`, confirm the Terminal serve-side switch section (`STRATA_VISION_LAZY`, `STRATA_NVME_REAPER`, `STRATA_BINARY_IPC`, etc.) renders cleanly at the bottom of [SETTINGS.md](SETTINGS.md).
+   After regenerating `docs/SETTINGS.md` with `python3 tools/settings_register.py --docs`, confirm the Terminal serve-side switch section (`STRATA_VISION_LAZY`, `STRATA_NVME_REAPER`, `STRATA_BINARY_IPC`, etc.) renders cleanly at the bottom of [SETTINGS.md](../SETTINGS.md).
 3. **Idle-GPU Parity & 4-Tool NVIDIA `compute-sanitizer`:**
    Run affected `*_parity` and `*_test` binaries under `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`, `synccheck`) with `0` errors and `0` bit/token mismatches.
 4. **Live Interleaved `A1 / B / A2` & Behavioral / Frontier Qualification:**

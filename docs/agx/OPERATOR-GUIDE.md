@@ -2,13 +2,13 @@
 
 Strata-AGX adds opt-in multi-GPU CUDA optimizations, Merkle prefix caching, bounded direct-NVMe session persistence, and quality-lift add-ons (`BF16 PLE`, single-pass LoRA) on top of [Niko1221/Strata](https://github.com/Niko1221/Strata). Every optimization is opt-in: with `STRATA_Q4_OPT=0`, the engine stays byte-identical to the upstream baseline.
 
-For the exhaustive auto-generated flag register, see [docs/SETTINGS.md](SETTINGS.md). For dual-3090 benchmarks and power guidance, see [docs/AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md). For quantization/PLE/LoRA tradeoffs, see [docs/QUALITY-LIFT.md](QUALITY-LIFT.md).
+For the exhaustive auto-generated flag register, see [docs/SETTINGS.md](../SETTINGS.md). For dual-3090 benchmarks and power guidance, see [docs/AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md). For quantization/PLE/LoRA tradeoffs, see [docs/QUALITY-LIFT.md](QUALITY-LIFT.md).
 
 ---
 
 ## 1. Quickstart: Curated Profiles & Turnkey Recipes
 
-Start from one of the four checked-in server configs in `configs/` or the preset catalog in [configs/agx-profiles.json](../configs/agx-profiles.json). All four checked-in configs ship with `STRATA_THP_DISABLE=0`, `STRATA_PLE_HUGEPAGE_RAM=1`, `STRATA_CONV_NOHUGEPAGE=1`, `STRATA_SHARED_KV_POOL=1`, `STRATA_MERKLE_CACHE=1`, and `STRATA_QWEN4_W8_SAFE=3`.
+Start from one of the four checked-in server configs in `configs/` or the preset catalog in [configs/agx-profiles.json](../../configs/agx-profiles.json). All four checked-in configs ship with `STRATA_THP_DISABLE=0`, `STRATA_PLE_HUGEPAGE_RAM=1`, `STRATA_CONV_NOHUGEPAGE=1`, `STRATA_SHARED_KV_POOL=1`, `STRATA_MERKLE_CACHE=1`, and `STRATA_QWEN4_W8_SAFE=3`.
 
 ### Ready-to-Run Server Configs
 
@@ -102,7 +102,7 @@ python3 terminal/serve/server.py --config configs/qwen4-35b-q3kxxs-2x3090-asym.j
 
 ### Config Precedence
 
-When resolving settings from [configs/agx-profiles.json](../configs/agx-profiles.json) and a recipe JSON:
+When resolving settings from [configs/agx-profiles.json](../../configs/agx-profiles.json) and a recipe JSON:
 1. Explicit process environment variables (`os.environ`) — highest priority
 2. Recipe JSON `"env": { ... }`
 3. Selected profile `"env"` + `"quant_overrides"`
@@ -123,5 +123,5 @@ Run `python3 tools/settings_register.py --check` after any engine flag edit.
 - [BENCHMARKS.md](BENCHMARKS.md) — Dual-rig serving, energy, token efficiency, ROI, and provenance.
 - [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) — Dual RTX 3090 (`sm_86`) guide and standalone report.
 - [QUALITY-LIFT.md](QUALITY-LIFT.md) — Quant × PLE × LoRA Pareto matrix and external `BF16` / peer context.
-- [SETTINGS.md](SETTINGS.md) — Exhaustive auto-generated flag register.
+- [SETTINGS.md](../SETTINGS.md) — Exhaustive auto-generated flag register.
 - [ATTRIBUTION.md](ATTRIBUTION.md) & [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Licenses and citations.

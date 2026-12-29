@@ -4,7 +4,7 @@ Generated deterministically from [`configs/agx-profiles.json`](../../../configs/
 
 - **Default Split (headless):** `--layer-split 9,21,33 --split-device 3,2,1`
 - **Default Capacity:** `24 × 512K` (`--kv q4_0`)
-- **Status:** Verified baseline available in [`docs/COMMUNITY-RECIPES.md`](../../../docs/COMMUNITY-RECIPES.md).
+- **Status:** Verified baseline available in [`docs/agx/COMMUNITY-RECIPES.md`](../../../docs/agx/COMMUNITY-RECIPES.md).
 
 ## Files in This Folder
 

@@ -1,5 +1,7 @@
 # Strata-AGX — Contributor & Coding Agent Guide
 
+Version 0.2.42, engine 0.1.94.
+
 **Strata-AGX** (`v0.2.42-agx`) is an opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`v0.2.42`, MIT, zero-GGML).
 
 ## Architecture Boundaries (Upstream-Safe Sidecar Layout)

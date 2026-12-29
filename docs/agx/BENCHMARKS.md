@@ -20,7 +20,7 @@ Every Upstream Vanilla and Strata-AGX comparison runs on identical hardware, OS,
 
 ## Methodology and Scorer Disclosures
 
-All metrics trace directly to [docs/results/2026-12-21/dual_rig_showcase_summary.json](results/2026-12-21/dual_rig_showcase_summary.json) and [docs/results/2026-12-21/token_efficiency_summary.json](results/2026-12-21/token_efficiency_summary.json). Three scoring/reporting corrections committed in this repository apply across all `Qwen4-35B-A3B` tables:
+All metrics trace directly to [docs/results/2026-12-21/dual_rig_showcase_summary.json](../results/2026-12-21/dual_rig_showcase_summary.json) and [docs/results/2026-12-21/token_efficiency_summary.json](../results/2026-12-21/token_efficiency_summary.json). Three scoring/reporting corrections committed in this repository apply across all `Qwen4-35B-A3B` tables:
 
 1. **`EVAL-1` — BFCL Schema Irrelevance Polarity Fix:** Fixed inverted `expect_irrelevance=True` polarity in `scorecard_stats.validate_strict_json_or_tool_call`. The previous scorer rewarded hallucinated tool calls on irrelevance prompts and failed proper refusals. We report corrected overall (`n=5,051`), valid tool calls (`n=3,929`), and irrelevance refusal (`n=1,122`) side-by-side.
 2. **`EVAL-2` — GPQA Markdown Heading Regex Fix:** Added markdown heading + bold choice pattern (`## Answer\n\n**C.`) to `inspect_tasks._MMLU_CHOICE_PATTERNS`, recovering answers previously mis-parsed by fallback letter matching.
@@ -214,7 +214,7 @@ Every row below runs the **exact same benchmark, harness, and sample count** on 
 
 ## 5. Dec 2026 Open Rivals, Western Frontier Context & Energy ROI
 
-Live December 21, 2026 [Artificial Analysis](https://artificialanalysis.ai/) & official model-card context ([docs/results/2026-12-21/frontier_2026_reference.json](results/2026-12-21/frontier_2026_reference.json)). **Never mix `Terminal-Bench` versions** (`2.0` vs. `2.1` vs. `Hard` vs. `4.1`) or **`AA Intelligence Index` versions** (`v4.x` vs. `v5.1`). Early-2026 Western models (`Claude Opus 4.6`, `Gemini 3.1 Pro`, `GPT-5.4`) predate `AA v5.1` and carry `—` in that column; `Qwen4-35B-A3B`'s `AA v5.1` (`23.92`) and `TB 4.1` (`21.21%`) scores reflect full **`BF16` weights**, not local quantized `IQ3_XXS` / `Q3_K_XXS`.
+Live December 21, 2026 [Artificial Analysis](https://artificialanalysis.ai/) & official model-card context ([docs/results/2026-12-21/frontier_2026_reference.json](../results/2026-12-21/frontier_2026_reference.json)). **Never mix `Terminal-Bench` versions** (`2.0` vs. `2.1` vs. `Hard` vs. `4.1`) or **`AA Intelligence Index` versions** (`v4.x` vs. `v5.1`). Early-2026 Western models (`Claude Opus 4.6`, `Gemini 3.1 Pro`, `GPT-5.4`) predate `AA v5.1` and carry `—` in that column; `Qwen4-35B-A3B`'s `AA v5.1` (`23.92`) and `TB 4.1` (`21.21%`) scores reflect full **`BF16` weights**, not local quantized `IQ3_XXS` / `Q3_K_XXS`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/fig9_local_vs_2026_western_frontier_dark.png">
@@ -277,7 +277,7 @@ All wall-power measurements apply **`(GPU_W + CPU_Package_W) × 1.10`** (`+10%` 
 
 ## 6. 2026 Frontier Suites & 3-Peer Equal-Teamwork Test-Time Scaling (`4× RTX 4090`)
 
-Evaluated on `4× RTX 4090` (`96 GiB`, `Qwen4-35B-A3B IQ3_XXS` + `BF16 PLE` with `100%` `2 MiB` THP + `4 GiB` Hot VRAM PLE + `310/310` static load-time merged LoRA + `24 × 512K` context pool + Vision, `VmSwap = 0 kB`, `0` Xid errors, `0` HTTP/TLS errors) via the OpenAI-compatible HTTPS gateway. Full machine-readable receipt: [docs/results/2026-12-22/frontier_teamwork_summary.json](results/2026-12-22/frontier_teamwork_summary.json).
+Evaluated on `4× RTX 4090` (`96 GiB`, `Qwen4-35B-A3B IQ3_XXS` + `BF16 PLE` with `100%` `2 MiB` THP + `4 GiB` Hot VRAM PLE + `310/310` static load-time merged LoRA + `24 × 512K` context pool + Vision, `VmSwap = 0 kB`, `0` Xid errors, `0` HTTP/TLS errors) via the OpenAI-compatible HTTPS gateway. Full machine-readable receipt: [docs/results/2026-12-22/frontier_teamwork_summary.json](../results/2026-12-22/frontier_teamwork_summary.json).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/fig12_frontier_teamwork_scaling_dark.png">
@@ -334,13 +334,13 @@ We also ran `Aider Polyglot` (`n=60`, `3m51s`) in **single-turn 0-shot Inspect m
 
 ## 7. Provenance & Reproducibility
 
-Reproduce smoke and benchmark checks locally with [`scripts/reproduce_showcase.sh`](../scripts/reproduce_showcase.sh). Commit hashes are recorded strictly in this provenance table:
+Reproduce parity and kernel verification checks locally with [`tools/agx/verify_active_kernels.py`](../../tools/agx/verify_active_kernels.py) and [`tools/agx/kl_suite_extended.py`](../../tools/agx/kl_suite_extended.py). Commit hashes are recorded strictly in this provenance table:
 
 | Campaign Date | Scope | Commit Reference | Primary Receipts |
 | --- | --- | --- | --- |
-| **2026-12-22** | `1×–4×` consumer GPU scaling, `4× 4090` `24×512K` BF16 PLE + static LoRA prod serving, 2026 frontier suites (`AIME 2026`, `LCB v6`, `τ²-bench`, `TB 2.0`, `LoCoDiff`) & 3-Peer Equal-Teamwork scaling | `Strata-AGX` `4be7c9604` (engine) · `c33e838f0` (harness fixes) | [frontier_teamwork_summary.json](results/2026-12-22/frontier_teamwork_summary.json), [community_scaling_summary.json](results/2026-12-22/community_scaling_summary.json), [prod_verified_summary.json](results/2026-12-22/prod_verified_summary.json) |
-| **2026-12-21** | Dual-rig (`4× RTX 4090` + `2× RTX 3090`) serving, energy, chaos, `2×4` quality-lift, `EVAL-1`/`EVAL-2` rescored full certification, token efficiency, Terminal-Bench 2.0 trajectories & Dec 2026 peer reference | `Strata-AGX` `61cb995f5` | [dual_rig_showcase_summary.json](results/2026-12-21/dual_rig_showcase_summary.json), [token_efficiency_summary.json](results/2026-12-21/token_efficiency_summary.json), [frontier_2026_reference.json](results/2026-12-21/frontier_2026_reference.json) |
-| **2026-12-17** | Matched-gateway `Qwen4` vs. `Qwen3.8` serving & parity baseline (Section 4B reference rows) | `Strata-AGX` `494641132` | [wave3_summary.json](results/2026-12-17/wave3_summary.json) |
-| **2026-12-14** | Matched `Qwen4` vs. `Qwen3.8` cross-model gateway run | `Strata-AGX` `a754e3e24` vs. Vanilla `c6957016d` | [fair_bench_summary.json](results/2026-12-14/fair_bench_summary.json) |
-| **2026-12-13** | `Qwen4-35B-A3B` 27-suite capability & Vision-5 | `Strata-AGX` `36fa869ea` / `a754e3e24` | [qwen4_summary.json](results/2026-12-13/qwen4_summary.json) |
-| **2026-12-08** | `Qwen3.8-Flash-Next` (`125B`) standalone & 9-suite paired McNemar (`n=1,160`) | `Strata-AGX` `b97299e73` vs. Vanilla `58ee32277` | [serving_summary.json](results/2026-12-08/serving_summary.json), [frontier_summary.json](results/2026-12-08/frontier_summary.json) |
+| **2026-12-22** | `1×–4×` consumer GPU scaling, `4× 4090` `24×512K` BF16 PLE + static LoRA prod serving, 2026 frontier suites (`AIME 2026`, `LCB v6`, `τ²-bench`, `TB 2.0`, `LoCoDiff`) & 3-Peer Equal-Teamwork scaling | `Strata-AGX` `4be7c9604` (engine) · `c33e838f0` (harness fixes) | [frontier_teamwork_summary.json](../results/2026-12-22/frontier_teamwork_summary.json), [community_scaling_summary.json](../results/2026-12-22/community_scaling_summary.json), [prod_verified_summary.json](../results/2026-12-22/prod_verified_summary.json) |
+| **2026-12-21** | Dual-rig (`4× RTX 4090` + `2× RTX 3090`) serving, energy, chaos, `2×4` quality-lift, `EVAL-1`/`EVAL-2` rescored full certification, token efficiency, Terminal-Bench 2.0 trajectories & Dec 2026 peer reference | `Strata-AGX` `61cb995f5` | [dual_rig_showcase_summary.json](../results/2026-12-21/dual_rig_showcase_summary.json), [token_efficiency_summary.json](../results/2026-12-21/token_efficiency_summary.json), [frontier_2026_reference.json](../results/2026-12-21/frontier_2026_reference.json) |
+| **2026-12-17** | Matched-gateway `Qwen4` vs. `Qwen3.8` serving & parity baseline (Section 4B reference rows) | `Strata-AGX` `494641132` | [wave3_summary.json](../results/2026-12-17/wave3_summary.json) |
+| **2026-12-14** | Matched `Qwen4` vs. `Qwen3.8` cross-model gateway run | `Strata-AGX` `a754e3e24` vs. Vanilla `c6957016d` | [fair_bench_summary.json](../results/2026-12-14/fair_bench_summary.json) |
+| **2026-12-13** | `Qwen4-35B-A3B` 27-suite capability & Vision-5 | `Strata-AGX` `36fa869ea` / `a754e3e24` | [qwen4_summary.json](../results/2026-12-13/qwen4_summary.json) |
+| **2026-12-08** | `Qwen3.8-Flash-Next` (`125B`) standalone & 9-suite paired McNemar (`n=1,160`) | `Strata-AGX` `b97299e73` vs. Vanilla `58ee32277` | [serving_summary.json](../results/2026-12-08/serving_summary.json), [frontier_summary.json](../results/2026-12-08/frontier_summary.json) |

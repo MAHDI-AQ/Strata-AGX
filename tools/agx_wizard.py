@@ -670,7 +670,7 @@ def render_topology_readme(topo_id: str, topo: dict[str, Any], profiles: dict[st
         else ""
     )
     status_line = (
-        "Verified baseline available in [`docs/COMMUNITY-RECIPES.md`](../../../docs/COMMUNITY-RECIPES.md)."
+        "Verified baseline available in [`docs/agx/COMMUNITY-RECIPES.md`](../../../docs/agx/COMMUNITY-RECIPES.md)."
         if topo["measurement_status"] == "measured"
         else "Pending live multi-GPU sweep (no performance numbers published yet)."
     )

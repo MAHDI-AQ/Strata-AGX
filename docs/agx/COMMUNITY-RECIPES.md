@@ -2,7 +2,7 @@
 
 Run `Qwen4-35B-A3B` across **consumer `1×` to `4×` 24 GiB NVIDIA GPUs** — both Ampere (`RTX 3090`, `sm_86`) and Ada Lovelace (`RTX 4090`, `sm_89`) — with schema-validated recipes, automatic hardware detection, explicit VRAM/RAM budgets, and zero magic-flag guesswork.
 
-Every recipe lives under [`recipes/community/`](../recipes/community/) and is validated against [`recipes/community/schema.json`](../recipes/community/schema.json).
+Every recipe lives under [`recipes/community/`](../../recipes/community/) and is validated against [`recipes/community/schema.json`](../../recipes/community/schema.json).
 
 ---
 
@@ -23,28 +23,28 @@ python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080
 > **Copy-Paste Prompt for Coding Agents:**
 > *"Run `python3 tools/agx_wizard.py --non-interactive --write-config ./strata-local.json --json`, run the printed `cmake_command`, start `terminal/serve/server.py --engine strata --port 8080 --config ./strata-local.json` from the repository root, and confirm `python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080` passes."*
 
-Turnkey per-rig folders (each containing `README.md`, `docker-compose.yml`, `config-32g.json`, `config-64g.json`, and `config-96g.json`) are generated deterministically from [`configs/agx-profiles.json`](../configs/agx-profiles.json) (`$schema: agx-profiles-v2`):
-[`1x3090`](../recipes/community/1x3090/) ·
-[`2x3090`](../recipes/community/2x3090/) ·
-[`1x4090`](../recipes/community/1x4090/) ·
-[`2x4090`](../recipes/community/2x4090/) ·
-[`3x4090`](../recipes/community/3x4090/) ·
-[`4x4090`](../recipes/community/4x4090/).
+Turnkey per-rig folders (each containing `README.md`, `docker-compose.yml`, `config-32g.json`, `config-64g.json`, and `config-96g.json`) are generated deterministically from [`configs/agx-profiles.json`](../../configs/agx-profiles.json) (`$schema: agx-profiles-v2`):
+[`1x3090`](../../recipes/community/1x3090/) ·
+[`2x3090`](../../recipes/community/2x3090/) ·
+[`1x4090`](../../recipes/community/1x4090/) ·
+[`2x4090`](../../recipes/community/2x4090/) ·
+[`3x4090`](../../recipes/community/3x4090/) ·
+[`4x4090`](../../recipes/community/4x4090/).
 
 ---
 
 ## 2. Hardware Sizing & Recipe Matrix (`Qwen4-35B-A3B`)
 
-All six consumer NVIDIA topologies — **`1×` & `2× RTX 3090`** (`sm_86`, `300 W`/GPU cap) and **`1×`, `2×`, `3×`, & `4× RTX 4090`** (`sm_89`) — are empirically verified in [`docs/results/2026-12-22/community_scaling_summary.json`](results/2026-12-22/community_scaling_summary.json).
+All six consumer NVIDIA topologies — **`1×` & `2× RTX 3090`** (`sm_86`, `300 W`/GPU cap) and **`1×`, `2×`, `3×`, & `4× RTX 4090`** (`sm_89`) — are empirically verified in [`docs/results/2026-12-22/community_scaling_summary.json`](../results/2026-12-22/community_scaling_summary.json).
 
 | Topology | Arch / VRAM | Single-Agent Quality (`Q3_K_XXS`) | Multi-Agent Concurrency (`IQ3_XXS`) | Layer Split / Devices | Verified Slots × Max Context | Est. Peak RAM (`Q8_0` / `BF16` PLE) | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`1× RTX 3090`** | `sm_86` (`24 GiB`, `300 W`) | [`1x3090-24gb-quality.json`](../recipes/community/1x3090-24gb-quality.json) | [`1x3090-24gb-concurrency.json`](../recipes/community/1x3090-24gb-concurrency.json) | *(single GPU)* | `2 × 128K` (`1 × 256K` solo & `2 × 256K` probe verified) | `8.91 GiB` (`--ple-io direct`, `32 GB` PC) · `49.6 GiB` (`BF16`) | **Verified** (`1×` sweep) |
-| **`2× RTX 3090`** | `sm_86` (`48 GiB`, `300 W`/GPU) | [`2x3090-48gb-quality.json`](../recipes/community/2x3090-48gb-quality.json) | [`2x3090-48gb-concurrency.json`](../recipes/community/2x3090-48gb-concurrency.json) | `14` (`display`) / `20` (`headless`) · dev `1` | `4 × 512K` (`display`) / `12 × 256K` (`headless`, `3.1M`) | `36.9 GiB` / `54.8 GiB` | **Verified** (`2×` prod + `M-I1`/`M-Q3`) |
-| **`1× RTX 4090`** | `sm_89` (`24 GiB`) | [`1x4090-24gb-quality.json`](../recipes/community/1x4090-24gb-quality.json) | [`1x4090-24gb-concurrency.json`](../recipes/community/1x4090-24gb-concurrency.json) | *(single GPU)* | `2 × 128K` (`1 × 256K` solo verified) | `32.9 GiB` (`Q8_0`; `--ple-io direct` on `32 GB`) · `55.5 GiB` (`BF16`) | **Verified** (`1×` sweep) |
-| **`2× RTX 4090`** | `sm_89` (`48 GiB`) | [`2x4090-48gb-quality.json`](../recipes/community/2x4090-48gb-quality.json) | [`2x4090-48gb-concurrency.json`](../recipes/community/2x4090-48gb-concurrency.json) | `20` · dev `1` | `4 × 512K` (`2.1M` pool) | `38.9 GiB` / `46.5 GiB` | **Verified** (`2×` sweep) |
-| **`3× RTX 4090`** | `sm_89` (`72 GiB`) | [`3x4090-72gb-quality.json`](../recipes/community/3x4090-72gb-quality.json) | [`3x4090-72gb-concurrency.json`](../recipes/community/3x4090-72gb-concurrency.json) | `14,27` · dev `2,1` | `8 × 512K` (`4.2M` pool) | `42.9 GiB` / `50.9 GiB` | **Verified** (`3×` sweep) |
-| **`4× RTX 4090`** | `sm_89` (`96 GiB`) | [`4x4090-96gb-quality.json`](../recipes/community/4x4090-96gb-quality.json) | [`4x4090-96gb-concurrency.json`](../recipes/community/4x4090-96gb-concurrency.json) | `9,21,33` (`c=24 × 512K` turnkey) · dev `3,2,1` | `24 × 512K` (`12.6M` pool) | `52.9 GiB` / `70.8 GiB` | **Verified** (`4×` prod + `A-I1`/`A-Q3`) |
+| **`1× RTX 3090`** | `sm_86` (`24 GiB`, `300 W`) | [`1x3090-24gb-quality.json`](../../recipes/community/1x3090-24gb-quality.json) | [`1x3090-24gb-concurrency.json`](../../recipes/community/1x3090-24gb-concurrency.json) | *(single GPU)* | `2 × 128K` (`1 × 256K` solo & `2 × 256K` probe verified) | `8.91 GiB` (`--ple-io direct`, `32 GB` PC) · `49.6 GiB` (`BF16`) | **Verified** (`1×` sweep) |
+| **`2× RTX 3090`** | `sm_86` (`48 GiB`, `300 W`/GPU) | [`2x3090-48gb-quality.json`](../../recipes/community/2x3090-48gb-quality.json) | [`2x3090-48gb-concurrency.json`](../../recipes/community/2x3090-48gb-concurrency.json) | `14` (`display`) / `20` (`headless`) · dev `1` | `4 × 512K` (`display`) / `12 × 256K` (`headless`, `3.1M`) | `36.9 GiB` / `54.8 GiB` | **Verified** (`2×` prod + `M-I1`/`M-Q3`) |
+| **`1× RTX 4090`** | `sm_89` (`24 GiB`) | [`1x4090-24gb-quality.json`](../../recipes/community/1x4090-24gb-quality.json) | [`1x4090-24gb-concurrency.json`](../../recipes/community/1x4090-24gb-concurrency.json) | *(single GPU)* | `2 × 128K` (`1 × 256K` solo verified) | `32.9 GiB` (`Q8_0`; `--ple-io direct` on `32 GB`) · `55.5 GiB` (`BF16`) | **Verified** (`1×` sweep) |
+| **`2× RTX 4090`** | `sm_89` (`48 GiB`) | [`2x4090-48gb-quality.json`](../../recipes/community/2x4090-48gb-quality.json) | [`2x4090-48gb-concurrency.json`](../../recipes/community/2x4090-48gb-concurrency.json) | `20` · dev `1` | `4 × 512K` (`2.1M` pool) | `38.9 GiB` / `46.5 GiB` | **Verified** (`2×` sweep) |
+| **`3× RTX 4090`** | `sm_89` (`72 GiB`) | [`3x4090-72gb-quality.json`](../../recipes/community/3x4090-72gb-quality.json) | [`3x4090-72gb-concurrency.json`](../../recipes/community/3x4090-72gb-concurrency.json) | `14,27` · dev `2,1` | `8 × 512K` (`4.2M` pool) | `42.9 GiB` / `50.9 GiB` | **Verified** (`3×` sweep) |
+| **`4× RTX 4090`** | `sm_89` (`96 GiB`) | [`4x4090-96gb-quality.json`](../../recipes/community/4x4090-96gb-quality.json) | [`4x4090-96gb-concurrency.json`](../../recipes/community/4x4090-96gb-concurrency.json) | `9,21,33` (`c=24 × 512K` turnkey) · dev `3,2,1` | `24 × 512K` (`12.6M` pool) | `52.9 GiB` / `70.8 GiB` | **Verified** (`4×` prod + `A-I1`/`A-Q3`) |
 
 > **Power Safety (RTX 3090):** Keep Ampere `RTX 3090` cards power-capped at **`300 W`/GPU** (`sudo nvidia-smi -pl 300`) on `1000 W` consumer PSUs. See [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) for full details.
 
@@ -54,7 +54,7 @@ All six consumer NVIDIA topologies — **`1×` & `2× RTX 3090`** (`sm_86`, `300
 
 ### 3a. Multi-GPU Scaling Matrix (`IQ3_XXS + BF16 PLE`, `2026-12-22`)
 
-All numbers below are sourced directly from [`docs/results/2026-12-22/community_scaling_summary.json`](results/2026-12-22/community_scaling_summary.json) (`64K` cold HTTP prompt processing, `512`-token steady HTTP decode, `0%` prefix cache, `VmSwap = 0`).
+All numbers below are sourced directly from [`docs/results/2026-12-22/community_scaling_summary.json`](../results/2026-12-22/community_scaling_summary.json) (`64K` cold HTTP prompt processing, `512`-token steady HTTP decode, `0%` prefix cache, `VmSwap = 0`).
 
 | Topology | Verified Pool | `64K` Cold PF (AGX / Vanilla) | `c=1` Decode (AGX / Vanilla) | `c=max` Decode (AGX / Vanilla) | Per-GPU (`c=max`) | GPU Energy (`tok/J_gpu`) | Min Free VRAM (Post) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -70,7 +70,7 @@ All numbers below are sourced directly from [`docs/results/2026-12-22/community_
 
 ### 3b. Dual-Rig Quantization & PLE Reference (`2026-12-21`)
 
-All metrics below are from [`docs/results/2026-12-21/dual_rig_showcase_summary.json`](results/2026-12-21/dual_rig_showcase_summary.json) (`512`-token steady decode, cold HTTP prompt processing).
+All metrics below are from [`docs/results/2026-12-21/dual_rig_showcase_summary.json`](../results/2026-12-21/dual_rig_showcase_summary.json) (`512`-token steady decode, cold HTTP prompt processing).
 
 | Topology & Arm | Quant / PLE | `c=1` Decode (tok/s) | `c=4` Decode (tok/s) | `c=16` Decode (tok/s) | `64K` Cold Prefill (tok/s) | `256K` Cold Prefill (tok/s) | Boot Free VRAM (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -142,8 +142,8 @@ Keep these hard safety bans at `0` (verified automatically by `terminal/tests/be
 
 ## 6. Drop-In Coding-Agent Clients & A/B Verifier
 
-Copy-paste client templates live under [`clients/`](../clients/README.md) with `X-Strata-Session-Id` prefix-cache affinity and low tool-calling temperature (`0.0–0.2`):
-[`cline.json`](../clients/cline.json), [`roo-code.json`](../clients/roo-code.json), [`opencode.json`](../clients/opencode.json), [`cursor.json`](../clients/cursor.json), [`continue.yaml`](../clients/continue.yaml), [`hermes.yaml`](../clients/hermes.yaml), and [`anthropic-sdk.py`](../clients/anthropic-sdk.py).
+Copy-paste client templates live under [`clients/`](../../clients/README.md) with `X-Strata-Session-Id` prefix-cache affinity and low tool-calling temperature (`0.0–0.2`):
+[`cline.json`](../../clients/cline.json), [`roo-code.json`](../../clients/roo-code.json), [`opencode.json`](../../clients/opencode.json), [`cursor.json`](../../clients/cursor.json), [`continue.yaml`](../../clients/continue.yaml), [`hermes.yaml`](../../clients/hermes.yaml), and [`anthropic-sdk.py`](../../clients/anthropic-sdk.py).
 
 Compare stock Upstream Vanilla (`STRATA_Q4_OPT=0`) vs `Strata-AGX` back-to-back on your own GPU(s):
 
