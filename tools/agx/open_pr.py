@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
@@ -21,9 +22,23 @@ if str(HERE) not in sys.path:
 import local_ci_mirror as lcm  # noqa: E402
 
 
+def _origin_repo_slug(repo: Path) -> str:
+    r = subprocess.run(
+        ["git", "-C", str(repo), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return ""
+    url = r.stdout.strip().rstrip("/")
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Validate PR title & local Linux CI receipt before opening a GitHub PR.")
     ap.add_argument("--repo", type=Path, default=REPO_ROOT)
+    ap.add_argument("--github-repo", default="", help="Target GitHub owner/repo (defaults to origin remote).")
     ap.add_argument("--title", required=True, help="PR title starting with [Engine], [GUI], [TUI], [Benchmark], [Docs], or [Other].")
     ap.add_argument("--base", default="main")
     ap.add_argument("--body", default="")
@@ -63,7 +78,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     gh_exe = shutil.which("gh") or "gh"
-    cmd = [gh_exe, "pr", "create", "--base", args.base, "--head", branch, "--title", args.title]
+    gh_repo = args.github_repo or _origin_repo_slug(repo)
+    cmd = [gh_exe, "pr", "create"]
+    if gh_repo:
+        cmd.extend(["-R", gh_repo])
+    cmd.extend(["--base", args.base, "--head", branch, "--title", args.title])
     if args.body_file is not None:
         cmd.extend(["--body-file", str(args.body_file)])
     elif args.body:
