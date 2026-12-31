@@ -458,6 +458,14 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve.agx.reasoning_loop_breaker import (  # noqa: E402
+    LOOP_BREAKER_CHECK_EVERY as AGX_LOOP_BREAKER_CHECK_EVERY,
+    MAX_LOOP_RECOVERIES as AGX_MAX_LOOP_RECOVERIES,
+    advance_fence_parity as agx_advance_fence_parity,
+    check_reasoning_loop as agx_check_reasoning_loop,
+    closure_text as agx_loop_closure_text,
+    loop_breaker_enabled as agx_loop_breaker_enabled,
+)
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -8058,8 +8066,32 @@ class Service:
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
-        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        agx_lb = agx_loop_breaker_enabled() and not self.inkling
+        looped, next_loop_check = False, (AGX_LOOP_BREAKER_CHECK_EVERY if agx_lb else LOOP_CHECK_EVERY)       # #728: reasoning that repeats whole passages
         loop_wrap = False       # a loop closed like the budget (no effort sentence to swap)
+        loop_wrap_mode, loop_score, ban_think_reopen = None, 0.0, False
+        loop_token_start, fence_open, fence_carry = 0, False, ""
+        think_open_ban_id = None
+        if (agx_lb and isinstance(getattr(self.engine, "info", None), dict)
+                and self.engine.info.get("logit_bias") == 1
+                and not getattr(self.engine, "split_engine", False)):
+            explicit_tid = getattr(self, "think_id", None)
+            if isinstance(explicit_tid, int) and explicit_tid >= 0:
+                think_open_ban_id = explicit_tid
+            else:
+                try:
+                    op_s = self.tok.encode("<think>", parse_special=True)
+                    op_p = self.tok.encode("<think>", parse_special=False)
+                    if len(op_s) == 1 and op_s != op_p:
+                        think_open_ban_id = op_s[0]
+                except Exception:                       # noqa: BLE001
+                    think_open_ban_id = None
+                if think_open_ban_id is None and getattr(self, "family", None) == "qwen4":
+                    think_open_ban_id = int(qwen4_dialect.THINK_ID)
+            _toks = getattr(self.tok, "tokens", None)
+            if (think_open_ban_id is not None and isinstance(_toks, (list, tuple))
+                    and _toks and think_open_ban_id >= len(_toks)):
+                think_open_ban_id = None
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -8217,10 +8249,13 @@ class Service:
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
                             # (STRATA_INKLING_PROMPT_CKPT=0: no pass saves one: for an exactness A/B against an engine that has none)
                             pass_sampling = {**(pass_sampling or {}), KEEP_CKPT_KEY: True}
-                        if was_banned_step:
+                        if was_banned_step or (ban_think_reopen and think_open_ban_id is not None):
                             merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
-                            for tid in ban_ids:
-                                merged_bias[tid] = -100.0
+                            if was_banned_step:
+                                for tid in ban_ids:
+                                    merged_bias[tid] = -100.0
+                            if ban_think_reopen and think_open_ban_id is not None:
+                                merged_bias[think_open_ban_id] = -100.0
                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         if pass_n > 0:
                             setattr(cancel, "_strata_is_continuation", True)
@@ -8291,7 +8326,12 @@ class Service:
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
-                                        reasoning_text += ev.text or ""
+                                        chunk = ev.text or ""
+                                        reasoning_text += chunk
+                                        if agx_lb and chunk:
+                                            fence_open, fence_carry = agx_advance_fence_parity(
+                                                fence_open, fence_carry, chunk
+                                            )
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
@@ -8320,29 +8360,48 @@ class Service:
                                             if not noted and thought >= landing[0] and ended:
                                                 note = True
                                                 break
-                                if (not raw and self.reasoning_loop_recovery and not recovery_count
+                                max_recoveries = AGX_MAX_LOOP_RECOVERIES if agx_lb else 1
+                                if (not raw and self.reasoning_loop_recovery and recovery_count < max_recoveries
                                         and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
                                         and n >= next_loop_check and parser.clean and not parser.pending
                                         and not detok.pending()):
-                                    next_loop_check = n + LOOP_CHECK_EVERY
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
-                                        if self.reasoning_loop_recovery == "stop":
-                                            looped = True        # #728: end the reply here, as for a repeated token
-                                            break
-                                        if not emb:              # "recover": not for a request with pictures
-                                            recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
-                                            if recover_prompt is not None:
+                                    next_loop_check = n + (AGX_LOOP_BREAKER_CHECK_EVERY if agx_lb else LOOP_CHECK_EVERY)
+                                    if agx_lb:
+                                        lb_mode, lb_score = agx_check_reasoning_loop(
+                                            reasoning_text,
+                                            raw_ids[loop_token_start:],
+                                            fence_open=fence_open,
+                                        )
+                                        if lb_mode is not None:
+                                            repeat_coverage = lb_score
+                                            if self.reasoning_loop_recovery == "stop":
+                                                looped = True
                                                 break
-                                        if parser.clean:
-                                            # #8669, #2906: no xhigh sentence to swap (a low, medium or high request,
-                                            # or one with pictures): close the thinking the way the budget does and let
-                                            # the model answer, instead of thinking on in the loop to
-                                            # reasoning_budget_tokens or the end of the context.
                                             recovery_count += 1
                                             loop_wrap = True
+                                            loop_wrap_mode = lb_mode
+                                            loop_score = lb_score
                                             wrap = True
                                             break
+                                    else:
+                                        repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                        if repeat_coverage >= LOOP_COVERAGE:
+                                            if self.reasoning_loop_recovery == "stop":
+                                                looped = True        # #728: end the reply here, as for a repeated token
+                                                break
+                                            if not emb:              # "recover": not for a request with pictures
+                                                recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                                if recover_prompt is not None:
+                                                    break
+                                            if parser.clean:
+                                                # #8669, #2906: no xhigh sentence to swap (a low, medium or high request,
+                                                # or one with pictures): close the thinking the way the budget does and let
+                                                # the model answer, instead of thinking on in the loop to
+                                                # reasoning_budget_tokens or the end of the context.
+                                                recovery_count += 1
+                                                loop_wrap = True
+                                                wrap = True
+                                                break
                                 if force:
                                     # Muse's parser may rescue a bogus partial call from its reasoning channel; only a
                                     # complete tool_call means the model really wrote its own call and the force is done.
@@ -8412,8 +8471,9 @@ class Service:
                             # Only the two settings that keep the same words coming are raised (temperature to at
                             # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
                             # touched, and its own request dict is copied, not changed.
-                            want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
-                                    max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
+                            cur_pres = float((sampling or {}).get("presence_penalty") or 0)
+                            want_pres = cur_pres if getattr(self, "family", None) == "qwen4" else max(1.5, cur_pres)
+                            want = (max(1.0, float((sampling or {}).get("temperature") or 0)), want_pres)
                             if want != tuple(float((sampling or {}).get(k) or 0)
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
@@ -8613,8 +8673,11 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = ((getattr(parser, "wrap_up_for_force", None) if force else None)
-                                    or self.wrap_up_text(parser)) + opener + (force or "")
+                            if loop_wrap and loop_wrap_mode is not None:
+                                text = agx_loop_closure_text(loop_wrap_mode, self.think_end) + (force or "")
+                            else:
+                                text = ((getattr(parser, "wrap_up_for_force", None) if force else None)
+                                        or self.wrap_up_text(parser)) + opener + (force or "")
                         else:
                             # a forced call while Muse is inside an open channel (to=self, to=user, to=commentary) closes that channel first
                             closing = (getattr(parser, "wrap_up_for_force", "")
@@ -8631,11 +8694,24 @@ class Service:
                         force = None
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
+                        was_agx_loop_wrap = bool(wrap and loop_wrap and loop_wrap_mode is not None)
                         if wrap and loop_wrap:
+                            if loop_wrap_mode is not None:
+                                print(f"[strata-agx] reasoning loop broken at {n} tokens "
+                                      f"(mode={loop_wrap_mode}, score={loop_score:.3f}): closing thinking",
+                                      flush=True)
+                                ban_think_reopen = True
+                                with self.status_lock:
+                                    st["reasoning_recoveries"] = recovery_count
+                                if trace is not None:
+                                    trace["reasoning_recoveries"] = recovery_count
+                                    trace["reasoning_repeat_coverage"] = round(loop_score, 3)
+                            else:
+                                print(f"[strata] repeated reasoning detected at {n} tokens (coverage={repeat_coverage:.3f}) "
+                                      "and no effort sentence to swap: wrapping up the thinking (reasoning_loop_recovery)",
+                                      flush=True)
                             loop_wrap = False
-                            print(f"[strata] repeated reasoning detected at {n} tokens (coverage={repeat_coverage:.3f}) "
-                                  "and no effort sentence to swap: wrapping up the thinking (reasoning_loop_recovery)",
-                                  flush=True)
+                            loop_wrap_mode = None
                         elif wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else "")
@@ -8655,6 +8731,11 @@ class Service:
                                     yield "event", ev
                         finally:
                             parser._force_think_end = False
+                        if was_agx_loop_wrap:
+                            reasoning_text = ""
+                            loop_token_start = len(raw_ids)
+                            fence_open, fence_carry = False, ""
+                            next_loop_check = n + AGX_LOOP_BREAKER_CHECK_EVERY
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
