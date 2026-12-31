@@ -1,28 +1,8 @@
 #pragma once
-// include/strata/agx/gpu_sam_trie.hpp - < 32 MiB GPU-Resident Lock-Free Rolling N-Gram Hash-Trie
-// for 0-CPU-Sync Lookahead Drafting (`STRATA_GPU_SAM_TRIE=1`, default=0).
-//
-// Eliminates the CPU D2H verdict round-trip + host-side SuffixDrafter tree traversal by keeping
-// per-slot 262K rolling token histories (24-bit packed, covering vocab <= 16.7M with 67x headroom
-// over Qwen4's 248,320 vocab) and a shared 2^20 (1,048,576-entry, 2^18 x 4-way L2-sector-aligned)
-// lock-free 64-bit open-addressed N-gram hash-trie strictly inside GPU VRAM:
-//
-//   - Per-slot 262,144-token 24-bit ring x 24 slots : 18,874,368 B (18.0000 MiB)
-//   - Shared 2^20 x 64-bit 4-way hash-trie table    :  8,388,608 B ( 8.0000 MiB)
-//   - Per-slot 64 B metadata + 64 B lookup out + 64B:      3,136 B ( 0.0030 MiB)
-//   - Total per-GPU VRAM footprint (24 slots)       : 27,266,112 B (26.0030 MiB < 28 MiB <= 32 MiB)
-//
-// Design invariants:
-//   1. Opt-in `STRATA_GPU_SAM_TRIE=1` (default=0): zero allocations or launches when off.
-//   2. 100% CUDA-Graph-capturable: `ingest_accepted`, `lookup_drafts`, and `reset_slots` perform
-//      zero host syncs, zero allocations, and zero cudaMemset inside capture.
-//   3. Zero cross-slot contamination: `(slot_id, epoch, order_idx)` are mixed into BOTH the 18-bit
-//      set index and 32-bit signature tag, explicitly packed into bits [31:25] of every 64-bit
-//      entry, and verified token-by-token against the owning slot's ring window (up to 32-token LCS).
-//   4. O(1) lock-free abort/reset: bumping `slot_meta[s].epoch` invalidates all prior entries for
-//      slot `s` in 1 cache line without clearing the 8 MiB table or disturbing the other 23 slots.
-//   5. Exact CPU/GPU algorithmic parity: all hashing, 64-bit packing, 24-bit ring I/O, 4-way
-//      replacement, and 64-bit candidate scoring live in shared __host__ __device__ helpers below.
+// include/strata/agx/gpu_sam_trie.hpp - GPU-resident rolling N-gram hash-trie for lookahead drafting
+// (`STRATA_GPU_SAM_TRIE=1`, default 0; ~26 MiB VRAM for 24 slots x 262K 24-bit rings + 2^20 4-way table).
+// CUDA-Graph-capturable ingest/lookup/reset with per-slot `(slot_id, epoch, order_idx)` isolation,
+// O(1) epoch-bump invalidation, and shared `__host__ __device__` hash/packing helpers.
 
 #include "strata/agx/env.hpp"
 
@@ -66,7 +46,7 @@ inline constexpr uint32_t kGpuSamInvalidPos        = 0xFFFFFFFFu;
 //   [ 9.00 .. 12.00 MiB) : 1,048,576 (2^20) cross-agent shared ring x 3 B = 3.00 MiB
 //   [12.00 .. 16.00 MiB) : 1,048,576 x uint32_t per-token adapter_epoch = 4.00 MiB
 //   [16.00 .. 16.00 MiB+64B) : GpuSamSharedMeta (64 B)
-// Total used = 16.0001 MiB <= 18.0000 MiB -> 0 extra VRAM, total arena remains exactly 26.0030 MiB (< 28 MiB)!
+// Total used = 16.0001 MiB <= 18.0000 MiB -> 0 extra VRAM, total arena remains exactly 26.0030 MiB (< 28 MiB)
 inline constexpr uint32_t kGpuSamArcticLocalLog2         = 17u;
 inline constexpr uint32_t kGpuSamArcticLocalCap          = 1u << kGpuSamArcticLocalLog2;        // 131,072 tokens / slot
 inline constexpr uint32_t kGpuSamArcticLocalMask         = kGpuSamArcticLocalCap - 1u;          // 0x1FFFFu
@@ -344,7 +324,7 @@ STRATA_AGX_SAM_HD bool hash_ngram_ring(const uint8_t* slot_ring, uint32_t end_po
                                   out_set, out_tag32, out_way_hint);
 }
 
-/// Pure register-only 4-way set-associative slot selector (0 dynamic local arrays -> 0 STACK spills):
+/// Pure register-only 4-way set-associative slot selector (0 dynamic local arrays -> 0 B ptxas reg-spills):
 ///   - Allows up to 2 distinct recent occurrences of the same key when empty ways exist (improves LCS).
 ///   - Never lets a repeated key evict unrelated keys in a full set (overwrites its own existing way).
 ///   - Breaks ties deterministically via `start_way`.
@@ -518,7 +498,7 @@ bool gpu_sam_cond_graph_supported_agx() noexcept;
 ///           mapped `d_batch` via coherent `ld.global.cv` and setting `need_blk40 = (all_matched == 0) ? 1 : 0`
 ///           directly on GPU via `cudaGraphSetConditional`.
 ///   Node 2: `cudaGraphNodeTypeConditional` (`cudaGraphCondTypeIf`) executing `capture_blk40_fn(body_stream)`
-///           ONLY when `need_blk40 != 0` (ZERO host sync, ZERO graph re-instantiation across rounds!).
+///           ONLY when `need_blk40 != 0` (ZERO host sync, ZERO graph re-instantiation across rounds).
 bool gpu_sam_build_cond_mtp_graph_agx(int device,
                                       const GpuSamTrieDevView& view,
                                       GpuSamLookupBatch* d_batch,
@@ -610,7 +590,7 @@ public:
     }
 
     /// O(1) slot reset / abort: bumps slot epoch + clears slot metadata ONLY (never touches 8 MiB table
-    /// or other 23 concurrent slots!).
+    /// or other 23 concurrent slots).
     void reset_slot(uint32_t slot_id) noexcept {
         if (slot_id >= kGpuSamMaxSlots) return;
         GpuSamSlotMeta& m = meta_[slot_id];
@@ -830,7 +810,7 @@ public:
 
             // Stage 2b: Tenant-Scoped Arctic Dual-Tree shared cross-agent fallback (local checked first ->
             // shared accepted ONLY when ad_ep != 0 && shared_lcs >= max(6, local_lcs + 1) AND per-token
-            // tenant/adapter_epoch matches!).
+            // tenant/adapter_epoch matches).
             if (arctic_shared_ && batch.arctic_shared != 0u && can_probe_shared && ad_ep != kGpuSamNoTenantKey) {
                 const GpuSamSharedMeta& sm = *shared_meta_ptr();
                 const uint32_t sh_total = sm.total_len;

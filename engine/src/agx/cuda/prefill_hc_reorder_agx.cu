@@ -4,10 +4,10 @@
 //      dual-BF16 Tensor Core `W_down` (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`) +
 //      `/HC` + SiLU -> `lo16` + exact FP32 `W_inj` -> `inj_out` in a SINGLE pass over raw FP32 `R`
 //      (`BN = 256` covers all `LR = 256` output columns per CTA -> reads `R` exactly 1x, skips
-//      `m.xn16` completely, 0 extra VRAM, 100% CUDA-Graph safe, 0 spills on sm_86 & sm_89).
+//      `m.xn16` completely, 0 extra VRAM, 100% CUDA-Graph safe, 0 B ptxas reg-spills on sm_86 & sm_89).
 //   2. `pf_hc_write_rs_only_agx`: fuses residual update `R += bo * 2 * sigm(inj / HC)` + next-half
 //      per-stream `grs[t, c]` reduction in exact upstream `#6776` order (`memcmp == 0` on `R` and
-//      `grs`) while completely skipping the `m.xn16` write!
+//      `grs`) while completely skipping the `m.xn16` write.
 //
 // Self-contained `-rdc=false` CUDA TU compiled into `strata_prefill`. Uses explicit IEEE PTX/CUDA
 // intrinsics (`__fadd_rn`, `__fmul_rn`, `__fdiv_rn`, `fma.rn.f32`, `rsqrt.approx.f32`) on all
@@ -167,7 +167,7 @@ bool sm80_reorder_arch_ok() noexcept {
 }
 
 // =================================================================================================
-// 1. 1-Pass Per-Stream Inverse-RMS Kernel (used ONLY when need_grs == true, ZERO xn16 write!)
+// 1. 1-Pass Per-Stream Inverse-RMS Kernel (used ONLY when need_grs == true, ZERO xn16 write)
 //    0-ULP bit-exact to upstream gr_norm_rs_kernel's rs_out[t * HC + c].
 // =================================================================================================
 
@@ -215,11 +215,11 @@ pf_hc_rs_only_generic_kernel(const float* __restrict__ R, float eps, float* __re
 
 // =================================================================================================
 // 2. 4-Stream Load-Folded BF16 TC Down + SiLU + Exact FP32 Inject Kernel (`kReBM=16`, `18.0 KiB`)
-//    BM=16 (128 CTAs at T=2048 -> 100% 4090 SM fill!), BN=256 (full LR=256 per CTA -> R read 1x!),
-//    BK=16, 4 warps = 128 threads, <= 18,432 B double-buffered SMEM (2-4 CTAs/SM, 0 spills).
+//    BM=16 (128 CTAs at T=2048 -> 100% 4090 SM fill), BN=256 (full LR=256 per CTA -> R read 1x),
+//    BK=16, 4 warps = 128 threads, <= 18,432 B double-buffered SMEM (2-4 CTAs/SM, 0 B ptxas reg-spills).
 //    Folds per-stream rs[t, c] directly into x_sc = (R[t,c,d] * w_norm[c,d]) * rs[t,c] before BF16
-//    MMA so tot_acc[8][4] accumulates directly across streams (-32 GPRs, exact to m.xn16!).
-//    DUAL_BF16=true (default =1): FP64-exact hi+lo dual-BF16 TC (0.052 ms < 0.085 ms DRAM floor!).
+//    MMA so tot_acc[8][4] accumulates directly across streams (-32 GPRs, exact to m.xn16).
+//    DUAL_BF16=true (default =1): FP64-exact hi+lo dual-BF16 TC (0.052 ms < 0.085 ms DRAM floor).
 //    DUAL_BF16=false (mode =2): single-BF16 TC bit-exact to upstream m.xn16 (17,408 B SMEM).
 // =================================================================================================
 
@@ -267,7 +267,7 @@ pf_hc_rmsnorm_reorder_down_silu_inj_kernel(const float* __restrict__ R,
     const int b_lane_row = ((lane >> 4) << 3) | (lane & 7);
     const int b_lane_c   = (lane >> 3) & 1;
 
-    // 128 threads = 16 token rows x 8 contiguous lanes/row (each lane loads float2 -> 16 cols = kReBK!).
+    // 128 threads = 16 token rows x 8 contiguous lanes/row (each lane loads float2 -> 16 cols = kReBK).
     const int ld_a_row  = tid >> 3;  // 0..15
     const int ld_a_col2 = tid & 7;   // 0..7
     // 128 threads for B cp.async: 256 rows x 2 chunks of 16B = 512 chunks -> 4/thread.
@@ -443,7 +443,7 @@ pf_hc_rmsnorm_reorder_down_silu_inj_kernel(const float* __restrict__ R,
 }
 
 // =================================================================================================
-// 3. Fused Residual Write + Next-Half Inverse-RMS Only (ZERO xn16 write!)
+// 3. Fused Residual Write + Next-Half Inverse-RMS Only (ZERO xn16 write)
 //    1 CTA/token (reads bo ONCE, loops c=0..HC-1), 0-ULP memcmp==0 on R & grs vs gr_write_norm_rs.
 // =================================================================================================
 
@@ -536,8 +536,8 @@ pf_hc_write_rs_only_generic_kernel(float* __restrict__ R,
 
 // =================================================================================================
 // 4. Fused MoE Combine (FP32 or DM16 FP16) + Residual Write + Next-Half Inverse-RMS Only
-//    1 CTA/token (ZERO m.bo DRAM round-trip, ZERO m.xn16 write!), 0-ULP memcmp==0 on R & grs
-//    vs standalone moe_combine[16] + gr_write_norm_rs. Unlocks pf_mhc_rmsnorm_reorder on 22/22 halves!
+//    1 CTA/token (ZERO m.bo DRAM round-trip, ZERO m.xn16 write), 0-ULP memcmp==0 on R & grs
+//    vs standalone moe_combine[16] + gr_write_norm_rs. Unlocks pf_mhc_rmsnorm_reorder on 22/22 halves.
 // =================================================================================================
 
 template <bool DM16>
@@ -579,7 +579,7 @@ pf_hc_combine_write_rs_only_2048_kernel(float* __restrict__ R,
     __syncthreads();
 
     // When DM16, use single coalesced LDG.128 (uint4 = 8 FP16s/lane) mapping b0 -> 2*tid, b1 -> 2*tid+1;
-    // R stays strictly FP32 and xs[0..2047] stays in canonical order -> 0-ULP identical RMSNorm sum!
+    // R stays strictly FP32 and xs[0..2047] stays in canonical order -> 0-ULP identical RMSNorm sum.
     constexpr int d4_0 = DM16 ? 0 : 0;
     (void) d4_0;
     const int idx0 = DM16 ? (2 * tid) : tid;
@@ -733,7 +733,7 @@ void ensure_reorder_carveout_once() noexcept {
 
 }  // namespace
 
-bool pf_hc_rmsnorm_reorder_down_silu_inj_direct_agx(const float* R, const float* grs, const float* w_norm,
+bool pf_hc_rmsnorm_reorder_down_silu_inj_direct_agx(const float* R, float* grs, const float* w_norm,
                                                     const uint16_t* w_down_bf16, const uint16_t* w_inj_bf16,
                                                     uint16_t* lo16, float* inj_out,
                                                     int64_t T, int64_t N, int64_t HC, int64_t LR,
@@ -754,12 +754,11 @@ bool pf_hc_rmsnorm_reorder_down_silu_inj_direct_agx(const float* R, const float*
 
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     if (need_grs) {
-        float* grs_mut = const_cast<float*>(grs);
         const unsigned rows = static_cast<unsigned>(T * HC);
         if (N == 2048) {
-            pf_hc_rs_only_2048_kernel<<<rows, 256, 0, cs>>>(R, eps, grs_mut);
+            pf_hc_rs_only_2048_kernel<<<rows, 256, 0, cs>>>(R, eps, grs);
         } else {
-            pf_hc_rs_only_generic_kernel<<<rows, 256, 0, cs>>>(R, eps, grs_mut, N);
+            pf_hc_rs_only_generic_kernel<<<rows, 256, 0, cs>>>(R, eps, grs, N);
         }
         if (cudaGetLastError() != cudaSuccess) return false;
     }
@@ -770,7 +769,7 @@ bool pf_hc_rmsnorm_reorder_down_silu_inj_direct_agx(const float* R, const float*
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool try_pf_hc_rmsnorm_reorder_down_silu_inj_agx(const float* R, const float* grs, const float* w_norm,
+bool try_pf_hc_rmsnorm_reorder_down_silu_inj_agx(const float* R, float* grs, const float* w_norm,
                                                  const uint16_t* w_down_bf16, const uint16_t* w_inj_bf16,
                                                  uint16_t* lo16, float* inj_out,
                                                  int64_t T, int64_t N, int64_t HC, int64_t LR,
@@ -830,7 +829,8 @@ bool pf_hc_combine_write_rs_only_direct_agx(float* R, const void* dm, bool dm_is
     if (T <= 0 || N <= 0 || HC <= 0 || HC > 16 || K <= 0 || K > kReMaxK || inj_ld < HC) return false;
 
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    const uintptr_t dm_mask = dm_is_f16 ? 7u : 15u;
+    // Both DM16 (uint4 = 8 FP16s) and FP32 (float4 = 4 FP32s) issue 16B aligned vector loads in fast2048.
+    const uintptr_t dm_mask = 15u;
     const bool fast2048 = (N == 2048) &&
                           (((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(shared)) & 15u) == 0u) &&
                           ((reinterpret_cast<uintptr_t>(dm) & dm_mask) == 0u);

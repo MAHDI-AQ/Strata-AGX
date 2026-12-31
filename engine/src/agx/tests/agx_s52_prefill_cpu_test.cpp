@@ -1,6 +1,6 @@
-// src/agx/tests/agx_s52_prefill_cpu_test.cpp - Standalone pure-CPU C++20 unit tests for K-S52
+// src/agx/tests/agx_s52_prefill_cpu_test.cpp - Standalone pure-CPU C++20 unit tests for prefill-v4
 // (Stages 1, 2A, 2B, 3 + r5 chunk-plan/conveyor additions):
-//   1. Strict default=OFF env parsing for all K-S52 opt-in flags (ZERO env.hpp edits)
+//   1. Strict default=OFF env parsing for all prefill-v4 opt-in flags (ZERO env.hpp edits)
 //   2. Stage 1 kscalar_v4 3-bucket tile partitioning & split-K coverage (cnt in 0..512)
 //   3. Stage 2A QSA V4 2-warp FWHT-256 hs=128 exchange & Q4_0 V-unpack alignment
 //   4. Stage 2B QSA Select u16 2-level radix + exact FP32 cut-bin tie-rescore (100% exact recall)
@@ -202,7 +202,7 @@ void test_stage2b_qsa_select_u16_exact_recall() {
 
     std::vector<float> scores(kNBlocks, 0.0f);
     for (int b = 0; b < kNBlocks; ++b) scores[static_cast<size_t>(b)] = ud(rng);
-    // Inject a dense BF16 cut-bin tie cluster including high-index needles at b = 3900..4095!
+    // Inject a dense BF16 cut-bin tie cluster including high-index needles at b = 3900..4095.
     const float base_cut = 8.75f;
     for (int b = 3900; b < 4096; ++b) {
         scores[static_cast<size_t>(b)] = base_cut + 1e-5f * static_cast<float>(b - 3900);
@@ -316,7 +316,7 @@ void test_r5_chunk_plan_eff_cap() {
     clear_s52_env();
     set_env_var("STRATA_PP4_RAMP_CHUNKS", "1");
     strata::agx::reset_prefill_env_for_tests();
-    // When --prefill-pipe sets base_plan=2048 or 3840 (< 4096), RAMP_CHUNKS must preserve base_plan!
+    // When --prefill-pipe sets base_plan=2048 or 3840 (< 4096), RAMP_CHUNKS must preserve base_plan.
     CHECK(strata::agx::prefill_plan_chunk_cap_agx(131072, 4096, 4096, 2048, 4, 1024) == 2048,
           "r5 eff_cap preserves --prefill-pipe 350 base_plan=2048 under RAMP_CHUNKS=1");
     CHECK(strata::agx::prefill_plan_chunk_cap_agx(34263, 4096, 4096, 3840, 4, 1024) == 3840,
@@ -343,6 +343,6 @@ int main() {
         std::fprintf(stderr, "[SUMMARY] agx_s52_prefill_cpu_test FAILED (%d failures)\n", g_failures);
         return 1;
     }
-    std::printf("[SUMMARY] ALL K-S52 PREFILL CPU UNIT TESTS PASSED\n");
+    std::printf("[SUMMARY] ALL prefill-v4 PREFILL CPU UNIT TESTS PASSED\n");
     return 0;
 }

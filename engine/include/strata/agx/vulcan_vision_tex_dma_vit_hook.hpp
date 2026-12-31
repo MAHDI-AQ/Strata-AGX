@@ -5,9 +5,9 @@
 //
 // Keeps upstream hunks in `vit_gpu.h`, `vit_gpu.cu`, and `own_reader.cpp` strictly <= 4 lines each
 // while preserving:
-//   - I7 `#3690` `max_tokens` guard (never bypassed!)
+//   - I7 `#3690` `max_tokens` guard (never bypassed)
 //   - `gpu->cuda_last_output()` (`m.d_out` populated identically by `VitGpu::encode`)
-//   - Explicit `vis_stream -> stream 0` GPU event fence before cuBLAS `patch_embed` (zero stream race!)
+//   - Explicit `vis_stream -> stream 0` GPU event fence before cuBLAS `patch_embed` (zero stream race)
 //   - Full reachability from BOTH `ENC` (`own_reader.cpp`) and `ENCB` (`vision_patch_delta.hpp`).
 
 #if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
@@ -113,7 +113,7 @@ inline bool vulcan_vit_prepare_d_ctx_from_u8(
 }
 
 /// Read raw image file bytes, attempt direct GPU-resident `nvJPEG -> VRAM -> TEX.B.P` for eligible
-/// baseline JPEGs (zero CPU decode!), and fall back cleanly to `image_decode -> TEX.B.P` for PNG
+/// baseline JPEGs (zero CPU decode), and fall back cleanly to `image_decode -> TEX.B.P` for PNG
 /// or progressive/unsupported JPEGs.
 template <typename SizeBufFn, typename GetCtxFn>
 inline bool vulcan_vit_prepare_d_ctx_from_file(
@@ -142,7 +142,7 @@ inline bool vulcan_vit_prepare_d_ctx_from_file(
     const int mode = vulcan_vision_tex_hw_mode();
     const bool zero_ds = vision_zero_downscale_enabled();
 
-    // Direct GPU-resident baseline JPEG decode via dlopen'd libnvjpeg (zero CPU stb_image decode!).
+    // Direct GPU-resident baseline JPEG decode via dlopen'd libnvjpeg (zero CPU stb_image decode).
     // Eligible when zero_downscale=1, OR 1:1 exact match, OR explicit linear mode (STRATA_VISION_TEX_HW=2).
     int jsw = 0, jsh = 0;
     if (mode >= 1 && vulcan_tex_jpeg_parse_baseline_sof(raw.data(), raw.size(), &jsw, &jsh)) {
@@ -188,7 +188,7 @@ inline bool vulcan_vit_prepare_d_ctx_from_file(
                     err = nvj_err;
                     return false;
                 }
-                // Otherwise nvJPEG cleanly failed closed -> fall through to stb_image + TEX.B.P!
+                // Otherwise nvJPEG cleanly failed closed -> fall through to stb_image + TEX.B.P.
             }
         }
     }

@@ -4,12 +4,6 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
     add_executable(agx_core_unit_test src/agx/tests/agx_core_unit_test.cpp src/agx/program/generate_park_agx.cpp)
     target_include_directories(agx_core_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(agx_core_unit_test PRIVATE strata_engine strata_prefill ${_strata_gpu_runtime_target} Threads::Threads)
-    function(_strata_agx_link_pf_own_to_kernels)
-      if(TARGET strata_pf_own AND TARGET strata_kernels)
-        target_link_libraries(strata_pf_own PUBLIC strata_kernels)
-      endif()
-    endfunction()
-    cmake_language(DEFER CALL _strata_agx_link_pf_own_to_kernels)
     add_test(NAME agx_core_unit_test COMMAND agx_core_unit_test)
     set_tests_properties(agx_core_unit_test PROPERTIES TIMEOUT 120)
   endif()
@@ -193,7 +187,7 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
     set_source_files_properties(src/agx/cuda/agx_cow_radix_cuda_test.cu PROPERTIES
       COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>")
     add_test(NAME agx_cow_radix_cuda_test COMMAND agx_cow_radix_cuda_test)
-    set_tests_properties(agx_cow_radix_cuda_test PROPERTIES TIMEOUT 180)
+    set_tests_properties(agx_cow_radix_cuda_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_kv_lookahead_prefetch_test.cpp")
     add_executable(agx_kv_lookahead_prefetch_test
@@ -213,6 +207,14 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
     target_link_libraries(agx_mtp_4pool_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
     add_test(NAME agx_mtp_4pool_test COMMAND agx_mtp_4pool_test)
     set_tests_properties(agx_mtp_4pool_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_pp2_stage0_mtp_test.cpp")
+    add_executable(agx_pp2_stage0_mtp_test src/agx/tests/agx_pp2_stage0_mtp_test.cpp src/agx/env.cpp)
+    target_include_directories(agx_pp2_stage0_mtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_compile_features(agx_pp2_stage0_mtp_test PRIVATE cxx_std_20)
+    target_link_libraries(agx_pp2_stage0_mtp_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
+    add_test(NAME agx_pp2_stage0_mtp_test COMMAND agx_pp2_stage0_mtp_test)
+    set_tests_properties(agx_pp2_stage0_mtp_test PROPERTIES TIMEOUT 120)
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_canonical_cascade_unit_test.cpp")
     add_executable(agx_canonical_cascade_unit_test
@@ -545,6 +547,15 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
     add_test(NAME agx_l2_hot_arena_test COMMAND agx_l2_hot_arena_test)
     set_tests_properties(agx_l2_hot_arena_test PROPERTIES TIMEOUT 120)
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_lora_static_merge_test.cpp")
+    add_executable(agx_lora_static_merge_test
+      src/agx/tests/agx_lora_static_merge_test.cpp)
+    target_include_directories(agx_lora_static_merge_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_lora_static_merge_test PRIVATE cxx_std_17)
+    target_link_libraries(agx_lora_static_merge_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME agx_lora_static_merge_test COMMAND agx_lora_static_merge_test)
+    set_tests_properties(agx_lora_static_merge_test PROPERTIES TIMEOUT 120)
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_packed_conveyor_64gc_test.cpp")
     add_executable(agx_packed_conveyor_64gc_test
       src/agx/tests/agx_packed_conveyor_64gc_test.cpp
@@ -577,5 +588,146 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
     target_link_libraries(agx_sparse_gdn_anchors_test PRIVATE Threads::Threads)
     add_test(NAME agx_sparse_gdn_anchors_test COMMAND agx_sparse_gdn_anchors_test)
     set_tests_properties(agx_sparse_gdn_anchors_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_async_park_pipeline_test.cpp")
+    add_executable(agx_async_park_pipeline_test
+      src/agx/tests/agx_async_park_pipeline_test.cpp
+      src/agx/core/async_park_pipeline_agx.cpp
+      src/agx/core/park_per_device_ring_agx.cpp
+      src/agx/env.cpp)
+    target_compile_definitions(agx_async_park_pipeline_test PRIVATE
+      STRATA_ASYNC_PARK_PIPELINE_CPU_STANDALONE=1
+      STRATA_PARK_RING_CPU_STANDALONE=1)
+    target_include_directories(agx_async_park_pipeline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_async_park_pipeline_test PRIVATE cxx_std_20)
+    target_link_libraries(agx_async_park_pipeline_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME agx_async_park_pipeline_test COMMAND agx_async_park_pipeline_test)
+    set_tests_properties(agx_async_park_pipeline_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_badmit_primary_prio_conc_test.cpp")
+    add_executable(agx_badmit_primary_prio_conc_test
+      src/agx/tests/agx_badmit_primary_prio_conc_test.cpp
+      src/agx/env.cpp)
+    target_compile_definitions(agx_badmit_primary_prio_conc_test PRIVATE STRATA_BADMIT_CPU_STANDALONE=1)
+    target_include_directories(agx_badmit_primary_prio_conc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_badmit_primary_prio_conc_test PRIVATE cxx_std_20)
+    target_link_libraries(agx_badmit_primary_prio_conc_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME agx_badmit_primary_prio_conc_test COMMAND agx_badmit_primary_prio_conc_test)
+    set_tests_properties(agx_badmit_primary_prio_conc_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_badmit_vision_concurrency_test.cpp")
+    add_executable(agx_badmit_vision_concurrency_test
+      src/agx/tests/agx_badmit_vision_concurrency_test.cpp
+      src/agx/core/contig_snapshot_clone_agx.cpp
+      src/agx/core/mrope_decoupled_agx.cpp
+      src/agx/env.cpp)
+    target_compile_definitions(agx_badmit_vision_concurrency_test PRIVATE
+      STRATA_BADMIT_CPU_STANDALONE=1
+      STRATA_CONTIG_SNAPSHOT_CPU_STANDALONE=1
+      STRATA_MROPE_DECOUPLED_CPU_STANDALONE=1)
+    target_include_directories(agx_badmit_vision_concurrency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_badmit_vision_concurrency_test PRIVATE cxx_std_20)
+    target_link_libraries(agx_badmit_vision_concurrency_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME agx_badmit_vision_concurrency_test COMMAND agx_badmit_vision_concurrency_test)
+    set_tests_properties(agx_badmit_vision_concurrency_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_parallel_restore_codec_test.cpp")
+    add_executable(agx_parallel_restore_codec_test
+      src/agx/tests/agx_parallel_restore_codec_test.cpp)
+    target_include_directories(agx_parallel_restore_codec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_parallel_restore_codec_test PRIVATE cxx_std_20)
+    target_link_libraries(agx_parallel_restore_codec_test PRIVATE Threads::Threads)
+    add_test(NAME agx_parallel_restore_codec_test COMMAND agx_parallel_restore_codec_test)
+    set_tests_properties(agx_parallel_restore_codec_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_pmtp_zeroalloc_atomic_pump_test.cpp")
+    add_executable(agx_pmtp_zeroalloc_atomic_pump_test
+      src/agx/tests/agx_pmtp_zeroalloc_atomic_pump_test.cpp
+      src/agx/env.cpp)
+    target_include_directories(agx_pmtp_zeroalloc_atomic_pump_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_pmtp_zeroalloc_atomic_pump_test PRIVATE cxx_std_20)
+    target_link_libraries(agx_pmtp_zeroalloc_atomic_pump_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME agx_pmtp_zeroalloc_atomic_pump_test COMMAND agx_pmtp_zeroalloc_atomic_pump_test)
+    set_tests_properties(agx_pmtp_zeroalloc_atomic_pump_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_qsa_worksteal_min_ctx_gate_unit_test.cpp")
+    add_executable(agx_qsa_worksteal_min_ctx_gate_unit_test
+      src/agx/tests/agx_qsa_worksteal_min_ctx_gate_unit_test.cpp
+      src/agx/env.cpp)
+    target_include_directories(agx_qsa_worksteal_min_ctx_gate_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_qsa_worksteal_min_ctx_gate_unit_test PRIVATE cxx_std_20)
+    target_link_libraries(agx_qsa_worksteal_min_ctx_gate_unit_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME agx_qsa_worksteal_min_ctx_gate_unit_test COMMAND agx_qsa_worksteal_min_ctx_gate_unit_test)
+    set_tests_properties(agx_qsa_worksteal_min_ctx_gate_unit_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_split_head_dynamic_flash_unit_test.cpp")
+    add_executable(agx_split_head_dynamic_flash_unit_test
+      src/agx/tests/agx_split_head_dynamic_flash_unit_test.cpp
+      src/agx/env.cpp)
+    target_include_directories(agx_split_head_dynamic_flash_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_split_head_dynamic_flash_unit_test PRIVATE cxx_std_20)
+    target_link_libraries(agx_split_head_dynamic_flash_unit_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME agx_split_head_dynamic_flash_unit_test COMMAND agx_split_head_dynamic_flash_unit_test)
+    set_tests_properties(agx_split_head_dynamic_flash_unit_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/agx/prefill_async_handoff_agx_test.cpp")
+    add_executable(prefill_async_handoff_agx_test
+      tests/agx/prefill_async_handoff_agx_test.cpp
+      src/agx/env.cpp)
+    target_include_directories(prefill_async_handoff_agx_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(prefill_async_handoff_agx_test PRIVATE cxx_std_20)
+    target_link_libraries(prefill_async_handoff_agx_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME prefill_async_handoff_agx_test COMMAND prefill_async_handoff_agx_test)
+    set_tests_properties(prefill_async_handoff_agx_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/agx/prefill_chunk_plan_agx_test.cpp")
+    add_executable(prefill_chunk_plan_agx_test
+      tests/agx/prefill_chunk_plan_agx_test.cpp
+      src/agx/core/prefill_chunk_plan_agx.cpp
+      src/agx/env.cpp)
+    target_compile_definitions(prefill_chunk_plan_agx_test PRIVATE STRATA_PF_CONVEYOR_CPU_STANDALONE=1)
+    target_include_directories(prefill_chunk_plan_agx_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(prefill_chunk_plan_agx_test PRIVATE cxx_std_20)
+    target_link_libraries(prefill_chunk_plan_agx_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME prefill_chunk_plan_agx_test COMMAND prefill_chunk_plan_agx_test)
+    set_tests_properties(prefill_chunk_plan_agx_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/program/badmit_mixed_swarm_cap_test.cpp")
+    add_executable(badmit_mixed_swarm_cap_test
+      tests/program/badmit_mixed_swarm_cap_test.cpp
+      src/agx/env.cpp)
+    target_compile_definitions(badmit_mixed_swarm_cap_test PRIVATE STRATA_BADMIT_CPU_STANDALONE=1)
+    target_include_directories(badmit_mixed_swarm_cap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(badmit_mixed_swarm_cap_test PRIVATE cxx_std_20)
+    target_link_libraries(badmit_mixed_swarm_cap_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME badmit_mixed_swarm_cap_test COMMAND badmit_mixed_swarm_cap_test)
+    set_tests_properties(badmit_mixed_swarm_cap_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/program/mtp_zero_thrash_test.cpp")
+    add_executable(mtp_zero_thrash_test
+      tests/program/mtp_zero_thrash_test.cpp)
+    target_include_directories(mtp_zero_thrash_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${_strata_gpu_include_directories})
+    target_compile_features(mtp_zero_thrash_test PRIVATE cxx_std_20)
+    target_link_libraries(mtp_zero_thrash_test PRIVATE
+      strata_kernels strata_core strata_engine ${_strata_gpu_runtime_target} Threads::Threads)
+    add_test(NAME mtp_zero_thrash_test COMMAND mtp_zero_thrash_test)
+    set_tests_properties(mtp_zero_thrash_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/program/sarathi_drr_test.cpp")
+    add_executable(sarathi_drr_test
+      tests/program/sarathi_drr_test.cpp
+      src/agx/env.cpp)
+    target_compile_definitions(sarathi_drr_test PRIVATE
+      STRATA_PF_CONVEYOR_CPU_STANDALONE=1
+      STRATA_BADMIT_CPU_STANDALONE=1)
+    target_include_directories(sarathi_drr_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/program)
+    target_compile_features(sarathi_drr_test PRIVATE cxx_std_20)
+    target_link_libraries(sarathi_drr_test PRIVATE strata_warnings Threads::Threads)
+    add_test(NAME sarathi_drr_test COMMAND sarathi_drr_test)
+    set_tests_properties(sarathi_drr_test PROPERTIES TIMEOUT 120)
   endif()
 endif()

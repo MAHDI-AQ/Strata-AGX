@@ -120,7 +120,7 @@ __global__ void simulated_compute_kernel(float* __restrict__ buf, int64_t n, int
 
 // Test (a): Bit-exact BF16 pack-push (mode=1 & mode=2) + release/acquire semaphores + unpack + reverse free credit + dual canaries.
 bool test_bf16_direct_push_and_semaphores(cudaStream_t prod_s, cudaStream_t cons_s) {
-    constexpr int64_t kT = 513;  // Odd tail row count!
+    constexpr int64_t kT = 513;  // Odd tail row count.
     constexpr int64_t kD = 8192;
     constexpr int64_t kN = kT * kD;  // ~8.4 MiB BF16, ~16.8 MiB FP32
 
@@ -500,7 +500,7 @@ bool test_fp32_0ulp_bar1_p2p_direct_and_stress(cudaStream_t prod_s, cudaStream_t
     {
         constexpr int64_t kT = 256;
         constexpr int64_t kD = 8192;
-        constexpr size_t kN = static_cast<size_t>(kT) * static_cast<size_t>(kD);  // 8 MiB FP32 -> 128 CTAs!
+        constexpr size_t kN = static_cast<size_t>(kT) * static_cast<size_t>(kD);  // 8 MiB FP32 -> 128 CTAs.
 
         std::mt19937 rng(20261227u);
         std::vector<float> h_in_prev(kN), h_out_self(kN);
@@ -559,7 +559,7 @@ bool test_fp32_0ulp_bar1_p2p_direct_and_stress(cudaStream_t prod_s, cudaStream_t
     }
 
     // Anti-Xid mapped abortFlag immediate escape on wait_copy_fp32 (proves wait escapes cleanly and
-    // copy_fp32_signal_free early-outs without modifying dst or signaling free_sem!).
+    // copy_fp32_signal_free early-outs without modifying dst or signaling free_sem).
     {
         constexpr size_t kN = 4096;
         std::vector<float> h_src(kN, 123.456f);
@@ -617,7 +617,7 @@ bool test_pow2_fp16_decode_128bit_and_graph(cudaStream_t stream) {
     for (float& v : h_R) v = nd(rng);
     for (float& v : h_bo) v = nd(rng);
     for (float& v : h_inj) v = nd(rng);
-    // Include extreme magnitude streams to verify pow2 scaling with 128-bit coalesced stores!
+    // Include extreme magnitude streams to verify pow2 scaling with 128-bit coalesced stores.
     h_R[0] = 50000.0f;
     h_R[2048 + 7] = 1e-6f;
     h_bo[31] = -90000.0f;
@@ -643,7 +643,7 @@ bool test_pow2_fp16_decode_128bit_and_graph(cudaStream_t stream) {
     const uint32_t* d_abort = const_cast<const uint32_t*>(&d_ctrl->abort_flag);
     uint32_t* d_fault = const_cast<uint32_t*>(&d_ctrl->fault_flag);
 
-    // Capture publish(gen=7) -> wait_bar1_sem(gen=7) -> unpack inside a single CUDA Graph and replay!
+    // Capture publish(gen=7) -> wait_bar1_sem(gen=7) -> unpack inside a single CUDA Graph and replay.
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -668,7 +668,7 @@ bool test_pow2_fp16_decode_128bit_and_graph(cudaStream_t stream) {
     d_inj_out.download(got_inj);
     d_flag.download(got_flag);
 
-    // Compare against exact host pow2-FP16 reference (0-bit diff!) AND verify <= 5e-4 relative accuracy on normal range!
+    // Compare against exact host pow2-FP16 reference (0-bit diff) AND verify <= 5e-4 relative accuracy on normal range.
     auto host_pow2_scale = [](const float* vec, int64_t len) noexcept -> std::pair<float, float> {
         float amax = 0.0f;
         for (int64_t i = 0; i < len; ++i) amax = std::fmax(amax, std::fabs(vec[i]));
@@ -737,7 +737,7 @@ bool test_pow2_fp16_decode_128bit_and_graph(cudaStream_t stream) {
     return pass;
 }
 
-// Test (c) & (d): Anti-Xid abortFlag immediate escape (< 5 ms clean exit!) and %globaltimer watchdog timeout (`d_fault == 1`)!
+// Test (c) & (d): Anti-Xid abortFlag immediate escape (< 5 ms clean exit) and %globaltimer watchdog timeout (`d_fault == 1`)
 bool test_anti_xid_abort_and_watchdog_timeout(cudaStream_t stream) {
     GuardedBuf<uint32_t> d_never_signaled;
     d_never_signaled.alloc(1);
@@ -750,7 +750,7 @@ bool test_anti_xid_abort_and_watchdog_timeout(cudaStream_t stream) {
     const uint32_t* d_abort = const_cast<const uint32_t*>(&d_ctrl->abort_flag);
     uint32_t* d_fault = const_cast<uint32_t*>(&d_ctrl->fault_flag);
 
-    // (c) Anti-Xid host-mapped abortFlag immediate escape test (< 5 ms clean exit, 0 hang!).
+    // (c) Anti-Xid host-mapped abortFlag immediate escape test (< 5 ms clean exit, 0 hang).
     std::memset(h_ctrl, 0, sizeof(Bar1P2pHostCtrl));
     const bool ok_launch_abort = try_bar1_p2p_sem_wait_agx(
         d_never_signaled.ptr, 1u, d_abort, d_fault, bar1_p2p_timeout_ms_to_ns(5000), stream);
@@ -764,7 +764,7 @@ bool test_anti_xid_abort_and_watchdog_timeout(cudaStream_t stream) {
     std::printf("[Test C: Anti-Xid Mapped abortFlag Escape] exit_latency=%.3f ms (< 5.0 ms) fault=%u -> %s\n",
                 abort_ms, static_cast<unsigned>(h_ctrl->fault_flag), abort_ok ? "PASS" : "FAIL");
 
-    // (d) %globaltimer watchdog timeout test (`timeout_ms = 10 ms`, `d_fault == 1`, clean exit!).
+    // (d) %globaltimer watchdog timeout test (`timeout_ms = 10 ms`, `d_fault == 1`, clean exit).
     std::memset(h_ctrl, 0, sizeof(Bar1P2pHostCtrl));
     const auto t_to0 = std::chrono::steady_clock::now();
     const bool ok_launch_to = try_bar1_p2p_sem_wait_agx(
@@ -881,7 +881,7 @@ void run_bench(cudaStream_t main_s, cudaStream_t p2p_s, cudaStream_t cons_s) {
     CK(cudaEventElapsedTime(&ms_direct1, ev0, ev1));
     ms_direct1 /= kIters;
 
-    // 3. STRATA_PF_P2P_DIRECT=2: Zero-copy fused pack_bf16_p2p_direct_publish (no d_bf16_out, -64 MiB VRAM!)
+    // 3. STRATA_PF_P2P_DIRECT=2: Zero-copy fused pack_bf16_p2p_direct_publish (no d_bf16_out, -64 MiB VRAM)
     // Pure transfer+pack comparison (pack + copy vs fused pack_push_direct):
     for (int i = 0; i < kWarm; ++i) {
         (void) try_handoff_pack_bf16(d_R.ptr, d_bf16_out.ptr, kN, main_s);

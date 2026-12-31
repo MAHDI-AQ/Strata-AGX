@@ -1,28 +1,9 @@
 #pragma once
-// include/strata/agx/radix_cow_kv_pool.hpp - Opt-in Zero-Copy Shared-Prefix Radix-COW Paged KV Pool.
-//
-// Gated strictly behind STRATA_KV_RADIX_COW=1 (default=0, zero overhead and upstream-identical when off).
-//
-// Architecture:
-//   - Content-addressed prefix registry indexed by rolling 128-bit page hashes:
-//       H(p) = Sponge128(H(p-1), token_slice[0..page_tokens-1], lora_epoch, kv_format, kv_rot, idx_pooled, p)
-//     paired with exact token-slice & metadata equality checks (0% false-positive aliasing).
-//   - Zero-copy read sharing: fresh or resuming slots matching an existing committed prefix bind directly
-//     to the existing physical page IDs via refcount++ (0 KV bytes copied, 0 duplicate VRAM pages).
-//   - Concurrent cold-prefill / snapshot-restore coalescing: `commit_prefix` deduplicates full committed
-//     pages already present in the registry, rebinding duplicate physical pages to the canonical physical
-//     page and immediately freeing redundant VRAM pages.
-//   - Sub-page Copy-on-Write on divergence: when a slot writes into a shared page (refcount > 1) at a
-//     partial-page boundary (0 < pos0 % page_tokens < page_tokens), allocates a fresh physical page and
-//     emits a sub-page copy of ONLY the valid shared prefix slice (`copy_tokens = pos0 % page_tokens`),
-//     never copying trailing cells past the divergence point.
-//   - Leaf-first O(1) LRU eviction ring: when a slot releases/drops a committed radix page whose refcount
-//     reaches 0, the physical page is retained in an unreferenced LRU ring for instant zero-copy resurrection
-//     by subsequent slots, and reclaimed leaf-first (`evict_lru_unreferenced`) under pool pressure BEFORE
-//     ever failing with pool OOM.
-//   - CUDA-Graph-Capture Safe: all pool pointers and per-session `dev_page_table` device addresses remain
-//     fixed for process lifetime; all page-table mutations, sub-page D2D CoW copies, and H2D page-table
-//     uploads execute strictly outside CUDA graph capture.
+// include/strata/agx/radix_cow_kv_pool.hpp - Shared-prefix Radix-COW paged KV pool
+// (`STRATA_KV_RADIX_COW=1`, default 0).
+// Content-addressed by rolling 128-bit page hashes with exact token-slice and metadata verification,
+// refcounted read sharing, sub-page copy-on-write on partial-page divergence, and leaf-first LRU
+// reclamation of unreferenced pages. Page-table mutations and CoW copies run outside graph capture.
 
 #include "strata/core/shared_kv_plan.hpp"
 
@@ -307,7 +288,7 @@ public:
                       int64_t upto_cells, int64_t& n_pages_out, std::string& err);
 
     /// Radix-safe physical page clone (`from_pt -> to_pt`): releases `to_pt` through `RadixCowKvPool::release_from`
-    /// (preserving radix/LRU invariants!), reclaims LRU pages if needed, and allocates fresh ascending physical pages.
+    /// (preserving radix/LRU invariants), reclaims LRU pages if needed, and allocates fresh ascending physical pages.
     bool clone_prefix(strata::core::SharedKvPageCore& core,
                       const int32_t* from_pt, int64_t from_max,
                       int32_t* to_pt, int64_t to_max, int64_t& to_active,

@@ -5,7 +5,7 @@
 // Replaces per-token 9-row channel-major `[D][9]` history snapshots with 1-row normalized conv inputs
 // `[T][D]` (`1*HCD` vs `9*HCD`, 8/9 VRAM reduction on Stage-0 deferred commit arenas) plus one
 // pre-window history snapshot per slot (`[n_slots][D][9]`), reconstructing the exact committed
-// channel-major `[D][9]` history bitwise (`memcmp == 0`) via a 0-spill 128-ch/CTA SMEM kernel.
+// channel-major `[D][9]` history bitwise (`memcmp == 0`) via a 0-reg-spill 128-ch/CTA SMEM kernel.
 
 #include "strata/kernels/window_limits.hpp"
 

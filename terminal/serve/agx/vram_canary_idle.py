@@ -13,6 +13,7 @@ upstream diff hunks in `terminal/serve/server.py`.
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
@@ -20,9 +21,29 @@ import os
 import tempfile
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
+
+_ACTIVE_CANARIES: list[weakref.ref["IdleGoldenCanaryMonitor"]] = []
+_ACTIVE_CANARIES_LOCK = threading.Lock()
+
+
+def _stop_active_canaries() -> None:
+    with _ACTIVE_CANARIES_LOCK:
+        refs = list(_ACTIVE_CANARIES)
+        _ACTIVE_CANARIES.clear()
+    for ref in refs:
+        mon = ref()
+        if mon is not None:
+            try:
+                mon.stop(timeout_s=1.0)
+            except Exception:
+                pass
+
+
+atexit.register(_stop_active_canaries)
 
 logger = logging.getLogger("strata.agx.vram_canary_idle")
 
@@ -252,7 +273,15 @@ def _default_service_runner(
     for kind, payload in svc._run(ids, thinking, None, max_tokens, sampling, cancel):
         if cancel.is_set():
             raise RuntimeError("idle golden canary cancelled")
-        if kind in ("text", "content", "delta") and isinstance(payload, str):
+        if kind == "event" and payload is not None:
+            ev_kind = getattr(payload, "kind", None)
+            ev_text = getattr(payload, "text", None)
+            if isinstance(ev_text, str) and ev_text:
+                if ev_kind in ("content", "text", "delta"):
+                    content_parts.append(ev_text)
+                elif ev_kind == "reasoning":
+                    reasoning_parts.append(ev_text)
+        elif kind in ("text", "content", "delta") and isinstance(payload, str):
             content_parts.append(payload)
         elif kind == "reasoning" and isinstance(payload, str):
             reasoning_parts.append(payload)
@@ -317,7 +346,14 @@ class IdleGoldenCanaryMonitor:
 
     def _service_epoch(self) -> int:
         eng = getattr(self._svc, "engine", None)
-        return int(getattr(eng, "load_epoch", 0) or getattr(self._svc, "started_at", 0) or 0)
+        if eng is not None:
+            le = getattr(eng, "load_epoch", None)
+            if le is not None:
+                return int(le)
+            gen = getattr(eng, "gen", None)
+            if gen is not None:
+                return int(gen)
+        return int(getattr(self._svc, "started_at", 0) or 0)
 
     def _is_quiescent_idle(self) -> tuple[bool, str]:
         svc = self._svc
@@ -523,6 +559,9 @@ class IdleGoldenCanaryMonitor:
             self._stop.clear()
             self._thread = threading.Thread(target=self._loop, name="strata-idle-golden-canary", daemon=True)
             self._thread.start()
+        with _ACTIVE_CANARIES_LOCK:
+            _ACTIVE_CANARIES[:] = [r for r in _ACTIVE_CANARIES if r() is not None]
+            _ACTIVE_CANARIES.append(weakref.ref(self))
         return True
 
     def stop(self, timeout_s: float = 2.0) -> None:
@@ -580,15 +619,17 @@ def install(server_ns: dict[str, Any]) -> None:
     orig_service_init = Service.__init__
     orig_begin_drain = getattr(Service, "begin_drain", None)
 
-    def _agx_canary_service_init(self, *args, **kwargs):
-        orig_service_init(self, *args, **kwargs)
-        self.vram_canary_monitor = IdleGoldenCanaryMonitor(self)
-        if self.vram_canary_monitor.enabled():
-            self.vram_canary_monitor.start()
+    if not getattr(orig_service_init, "_agx_canary_wrapped", False):
+        def _agx_canary_service_init(self, *args, **kwargs):
+            orig_service_init(self, *args, **kwargs)
+            self.vram_canary_monitor = IdleGoldenCanaryMonitor(self)
+            if self.vram_canary_monitor.enabled():
+                self.vram_canary_monitor.start()
 
-    Service.__init__ = _agx_canary_service_init
+        _agx_canary_service_init._agx_canary_wrapped = True
+        Service.__init__ = _agx_canary_service_init
 
-    if callable(orig_begin_drain):
+    if callable(orig_begin_drain) and not getattr(orig_begin_drain, "_agx_canary_wrapped", False):
         def _agx_canary_begin_drain(self, *args, **kwargs):
             mon = getattr(self, "vram_canary_monitor", None)
             if mon is not None:
@@ -598,7 +639,25 @@ def install(server_ns: dict[str, Any]) -> None:
                     pass
             return orig_begin_drain(self, *args, **kwargs)
 
+        _agx_canary_begin_drain._agx_canary_wrapped = True
         Service.begin_drain = _agx_canary_begin_drain
+
+    for close_name in ("close", "shutdown"):
+        orig_close = getattr(Service, close_name, None)
+        if callable(orig_close) and not getattr(orig_close, "_agx_canary_wrapped", False):
+            def _make_close_wrapper(_orig):
+                def _agx_canary_close(self, *args, **kwargs):
+                    mon = getattr(self, "vram_canary_monitor", None)
+                    if mon is not None:
+                        try:
+                            mon.stop(timeout_s=1.0)
+                        except Exception:
+                            pass
+                    return _orig(self, *args, **kwargs)
+                _agx_canary_close._agx_canary_wrapped = True
+                return _agx_canary_close
+
+            setattr(Service, close_name, _make_close_wrapper(orig_close))
 
     server_ns["IdleGoldenCanaryMonitor"] = IdleGoldenCanaryMonitor
 

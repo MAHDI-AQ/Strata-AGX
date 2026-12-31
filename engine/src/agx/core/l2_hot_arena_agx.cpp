@@ -17,7 +17,7 @@
 namespace strata::agx {
 namespace {
 
-constexpr int kL2HotMaxDevices = 32;
+constexpr int kL2HotMaxDevices = kDeviceProfileMaxDevices;
 
 struct L2HotSlot {
     void*           ptr    = nullptr;
@@ -46,22 +46,15 @@ L2HotDeviceArena g_l2_hot_dev[kL2HotMaxDevices];
 bool query_arch_caps(int device, L2HotArchCaps& out) noexcept {
     out = L2HotArchCaps{};
     if (device < 0 || device >= kL2HotMaxDevices) return false;
-    int maj = 0, mnr = 0, l2 = 0, max_p = 0, max_w = 0;
-    const bool ok =
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess &&
-        cudaDeviceGetAttribute(&max_p, cudaDevAttrMaxPersistingL2CacheSize, device) == cudaSuccess &&
-        cudaDeviceGetAttribute(&max_w, cudaDevAttrMaxAccessPolicyWindowSize, device) == cudaSuccess;
-    if (!ok) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    out.cc_major          = maj;
-    out.cc_minor          = mnr;
-    out.l2_cache_bytes    = static_cast<int64_t>(l2);
-    out.max_persist_bytes = static_cast<int64_t>(max_p);
-    out.max_window_bytes  = static_cast<int64_t>(max_w);
+    const DeviceProfile prof = device_profile_agx(device);
+    if (!prof.is_initialized() || !prof.is_cuda()) return false;
+    out.cc_major          = prof.cc_major();
+    out.cc_minor          = prof.cc_minor();
+    out.l2_cache_bytes    = static_cast<int64_t>(prof.l2_cache_bytes);
+    out.max_persist_bytes = static_cast<int64_t>(prof.max_persist_l2_bytes);
+    out.max_window_bytes  = static_cast<int64_t>(prof.max_access_policy_win_bytes);
+    out.is_cuda           = prof.is_cuda();
+    out.is_wddm           = prof.is_wddm();
     return true;
 }
 
@@ -112,20 +105,23 @@ bool l2_hot_arena_prepare_from_candidates_agx(int device,
                                               const std::vector<L2HotCandidate>& candidates,
                                               bool force_enable) noexcept {
     if (device < 0 || device >= kL2HotMaxDevices) return false;
-    const bool env_on = force_enable || l2_hot_arena_env_enabled();
+    const DevicePolicyOverrides ov = read_device_policy_overrides_from_env_agx();
+    if (!force_enable && ov.disable_auto) return false;
+    const bool env_on = force_enable || ov.l2_hot_arena_opt_in || l2_hot_arena_env_enabled();
     if (!env_on) return false;
 
     L2HotArchCaps caps{};
     if (!query_arch_caps(device, caps)) return false;
     const L2HotArenaPlan plan = plan_l2_hot_arena_admission(env_on, caps, lb, le, candidates);
-    if (!plan.enabled || plan.total_bytes == 0u || plan.total_bytes > kL2HotArenaHardCapBytes) {
+    if (!plan.enabled || plan.total_bytes == 0u || plan.total_bytes > plan.cap_bytes) {
         if (plan.sm86_or_wddm_skipped) {
             std::fprintf(stderr,
                          "[strata-agx] l2_hot_arena: clean no-op on dev=%d (sm_%d%d, L2=%.1f MiB, "
-                         "max_persist=%.2f MiB; sm_89-only)\n",
+                         "max_persist=%.2f MiB, wddm=%d; requires sm_89+ L2>=64MiB !wddm)\n",
                          device, caps.cc_major, caps.cc_minor,
                          static_cast<double>(caps.l2_cache_bytes) / 1048576.0,
-                         static_cast<double>(caps.max_persist_bytes) / 1048576.0);
+                         static_cast<double>(caps.max_persist_bytes) / 1048576.0,
+                         caps.is_wddm ? 1 : 0);
         }
         return false;
     }

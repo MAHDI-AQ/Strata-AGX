@@ -33,6 +33,19 @@ bool in_ranges(const uint32_t (&r)[N][2], uint32_t cp) {
     return false;
 }
 
+bool in_vec_ranges(const std::vector<uint32_t>& r, uint32_t cp) {
+    size_t lo = 0, hi = r.size() >> 1;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) >> 1;
+        const uint32_t a = r[mid * 2];
+        const uint32_t b = r[mid * 2 + 1];
+        if (cp < a) hi = mid;
+        else if (cp > b) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
 inline bool is_L(uint32_t c) {
     if (c < 0x80u) return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
     return in_ranges(kBpeUniL, c);
@@ -376,8 +389,203 @@ bool PackBpeCodec::load(const std::string& pack_or_tok_dir, std::string& err) {
         auto it = bpe_to_id_.find(byte_to_bpe_[b]);
         if (it != bpe_to_id_.end()) byte_to_id_[b] = it->second;
     }
+    merges_loaded_ = false;
     ready_ = true;
     return true;
+}
+
+bool PackBpeCodec::load_from_memory(
+    const char* const* tokens,
+    const uint32_t* token_lens,
+    size_t n_tokens,
+    const uint32_t* merge_quads,
+    size_t n_merges,
+    bool ignore_merges,
+    bool pre_qwen35) {
+    ready_ = false;
+    merges_loaded_ = false;
+    merges_path_.clear();
+    if (tokens == nullptr || token_lens == nullptr || n_tokens == 0 || n_tokens > (1u << 24)) {
+        return false;
+    }
+
+    ignore_merges_ = ignore_merges;
+    pre_qwen35_ = pre_qwen35;
+
+    bool kept[256]{};
+    uint32_t cp_of[256]{};
+    for (int b = 0x21; b <= 0x7E; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+    for (int b = 0xA1; b <= 0xAC; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+    for (int b = 0xAE; b <= 0xFF; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+    int extra = 0;
+    for (int b = 0; b < 256; ++b) {
+        if (!kept[b]) cp_of[b] = (uint32_t) (256 + extra++);
+    }
+    int16_t uni_to_byte[512];
+    for (int i = 0; i < 512; ++i) uni_to_byte[i] = -1;
+    for (int b = 0; b < 256; ++b) {
+        byte_to_bpe_[b].clear();
+        append_utf8(cp_of[b], byte_to_bpe_[b]);
+        uni_to_byte[cp_of[b]] = (int16_t) b;
+        byte_to_id_[b] = -1;
+    }
+
+    id_to_bpe_.assign(n_tokens, std::string());
+    id_to_utf8_.assign(n_tokens, std::string());
+    bpe_to_id_.clear();
+    bpe_to_id_.reserve(n_tokens * 2);
+
+    std::string decoded;
+    for (size_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] == nullptr && token_lens[i] > 0) return false;
+        std::string tok(tokens[i] ? tokens[i] : "", token_lens[i]);
+        bpe_to_id_[tok] = (int32_t) i;
+        if (decode_bpe_str_to_utf8(tok, uni_to_byte, decoded)) {
+            id_to_utf8_[i] = decoded;
+        } else {
+            id_to_utf8_[i] = tok;
+        }
+        id_to_bpe_[i] = std::move(tok);
+    }
+
+    // Fail-closed: every single byte token must exist in the vocabulary for lossless byte-level BPE.
+    for (int b = 0; b < 256; ++b) {
+        auto it = bpe_to_id_.find(byte_to_bpe_[b]);
+        if (it == bpe_to_id_.end()) return false;
+        byte_to_id_[b] = it->second;
+    }
+
+    constexpr size_t kMaxMerges = (size_t(1) << 26);
+    if (n_merges > kMaxMerges) return false;
+    const size_t need_cap = (n_merges + 16) * 2;
+    size_t cap = 16;
+    while (cap < need_cap) {
+        if (cap > (SIZE_MAX >> 1)) return false;
+        cap <<= 1;
+    }
+    merges_tab_.assign(cap, MergeEntry{});
+    merges_mask_ = cap - 1;
+    if (n_merges > 0) {
+        if (merge_quads == nullptr) return false;
+        for (size_t m = 0; m < n_merges; ++m) {
+            const uint32_t left_id = merge_quads[m * 4 + 0];
+            const uint32_t right_id = merge_quads[m * 4 + 1];
+            const uint32_t rank = merge_quads[m * 4 + 2];
+            const uint32_t merged_id = merge_quads[m * 4 + 3];
+            if (left_id >= n_tokens || right_id >= n_tokens || merged_id >= n_tokens || rank == MergeEntry::kEmpty) {
+                return false;
+            }
+            const uint64_t key = ((uint64_t) left_id << 32) | right_id;
+            size_t idx = (size_t) mix64(key) & merges_mask_;
+            while (merges_tab_[idx].rank != MergeEntry::kEmpty && merges_tab_[idx].key != key) {
+                idx = (idx + 1) & merges_mask_;
+            }
+            if (merges_tab_[idx].rank == MergeEntry::kEmpty || rank < merges_tab_[idx].rank) {
+                merges_tab_[idx] = {key, rank, (int32_t) merged_id};
+            }
+        }
+    }
+
+    merges_loaded_ = true;
+    ready_ = true;
+    return true;
+}
+
+bool PackBpeCodec::set_unicode_ranges(
+    const uint32_t* l_pairs, size_t n_l_pairs,
+    const uint32_t* m_pairs, size_t n_m_pairs,
+    const uint32_t* n_pairs, size_t n_n_pairs,
+    const uint32_t* s_pairs, size_t n_s_pairs) {
+    auto copy_pairs = [](const uint32_t* src, size_t n_pairs, std::vector<uint32_t>& dst) -> bool {
+        if (n_pairs > 0 && src == nullptr) return false;
+        dst.assign(src, src + n_pairs * 2);
+        for (size_t i = 0; i < n_pairs; ++i) {
+            if (dst[i * 2] > dst[i * 2 + 1]) return false;
+            if (i > 0 && dst[(i - 1) * 2 + 1] >= dst[i * 2]) return false;
+        }
+        return true;
+    };
+    std::vector<uint32_t> l, m, n, s;
+    if (!copy_pairs(l_pairs, n_l_pairs, l) ||
+        !copy_pairs(m_pairs, n_m_pairs, m) ||
+        !copy_pairs(n_pairs, n_n_pairs, n) ||
+        !copy_pairs(s_pairs, n_s_pairs, s)) {
+        return false;
+    }
+    uni_l_ = std::move(l);
+    uni_m_ = std::move(m);
+    uni_n_ = std::move(n);
+    uni_s_ = std::move(s);
+    has_custom_uni_ = true;
+    return true;
+}
+
+bool PackBpeCodec::is_L_cp(uint32_t cp) const {
+    if (cp < 0x80u) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    return has_custom_uni_ ? in_vec_ranges(uni_l_, cp) : in_ranges(kBpeUniL, cp);
+}
+
+bool PackBpeCodec::is_M_cp(uint32_t cp) const {
+    if (cp < 0x80u) return false;
+    return has_custom_uni_ ? in_vec_ranges(uni_m_, cp) : in_ranges(kBpeUniM, cp);
+}
+
+bool PackBpeCodec::is_N_cp(uint32_t cp) const {
+    if (cp < 0x80u) return cp >= '0' && cp <= '9';
+    return has_custom_uni_ ? in_vec_ranges(uni_n_, cp) : in_ranges(kBpeUniN, cp);
+}
+
+bool PackBpeCodec::is_S_cp(uint32_t cp) const {
+    if (cp < 0x80u) return cp == ' ' || (cp >= 0x09u && cp <= 0x0du) || (cp >= 0x1cu && cp <= 0x1fu);
+    return has_custom_uni_ ? in_vec_ranges(uni_s_, cp) : in_ranges(kBpeUniS, cp);
+}
+
+size_t PackBpeCodec::match_pre_at_codec(const std::vector<uint32_t>& c, size_t i) const {
+    if (!has_custom_uni_) {
+        return match_pre_at(c, i, pre_qwen35_);
+    }
+    const size_t n = c.size();
+    const bool with_m = pre_qwen35_;
+    auto is_lm = [&](uint32_t cp) { return is_L_cp(cp) || (with_m && is_M_cp(cp)); };
+    auto is_other = [&](uint32_t cp) { return !is_S_cp(cp) && !is_lm(cp) && !is_N_cp(cp); };
+
+    if (c[i] == '\'' && i + 1 < n) {
+        const uint32_t a = c[i + 1];
+        if (a == 's' || a == 'S' || a == 't' || a == 'T' || a == 'm' || a == 'M' || a == 'd' || a == 'D')
+            return i + 2;
+        if (i + 2 < n) {
+            const uint32_t b = c[i + 2];
+            if ((a == 'r' || a == 'R') && (b == 'e' || b == 'E')) return i + 3;
+            if ((a == 'v' || a == 'V') && (b == 'e' || b == 'E')) return i + 3;
+            if ((a == 'l' || a == 'L') && (b == 'l' || b == 'L')) return i + 3;
+        }
+    }
+    {
+        size_t k = i;
+        if (!is_crlf(c[i]) && !is_L_cp(c[i]) && !is_N_cp(c[i]) && i + 1 < n && is_lm(c[i + 1])) k = i + 1;
+        if (k < n && is_lm(c[k])) {
+            while (k < n && is_lm(c[k])) ++k;
+            return k;
+        }
+    }
+    if (is_N_cp(c[i])) return i + 1;
+    {
+        size_t k = i;
+        if (c[i] == ' ' && i + 1 < n && is_other(c[i + 1])) k = i + 1;
+        if (k < n && is_other(c[k])) {
+            while (k < n && is_other(c[k])) ++k;
+            while (k < n && is_crlf(c[k])) ++k;
+            return k;
+        }
+    }
+    size_t w = i;
+    while (w < n && is_S_cp(c[w])) ++w;
+    if (w == i) return i + 1;
+    for (size_t k = w; k > i; --k)
+        if (is_crlf(c[k - 1])) return k;
+    if (w == n) return w;
+    if (w - i >= 2) return w - 1;
+    return w;
 }
 
 bool PackBpeCodec::preload_merges() const {
@@ -387,6 +595,7 @@ bool PackBpeCodec::preload_merges() const {
 }
 
 void PackBpeCodec::ensure_merges() const {
+    if (merges_loaded_) return;
     std::call_once(merges_once_, [&] {
         std::string buf;
         if (merges_path_.empty() || !read_file_all(merges_path_, buf)) return;
@@ -453,10 +662,11 @@ const PackBpeCodec::MergeEntry* PackBpeCodec::find_merge(int32_t a, int32_t b) c
 void PackBpeCodec::bpe_encode_piece(const char* data, size_t len, std::vector<int32_t>& out) const {
     if (len == 0) return;
     if (ignore_merges_) {
-        std::string mapped;
-        mapped.reserve(len * 2);
-        for (size_t i = 0; i < len; ++i) mapped.append(byte_to_bpe_[(uint8_t) data[i]]);
-        auto it = bpe_to_id_.find(mapped);
+        thread_local std::string tl_mapped;
+        tl_mapped.clear();
+        tl_mapped.reserve(len * 2);
+        for (size_t i = 0; i < len; ++i) tl_mapped.append(byte_to_bpe_[(uint8_t) data[i]]);
+        auto it = bpe_to_id_.find(tl_mapped);
         if (it != bpe_to_id_.end()) {
             out.push_back(it->second);
             return;
@@ -468,9 +678,25 @@ void PackBpeCodec::bpe_encode_piece(const char* data, size_t len, std::vector<in
         return;
     }
 
-    std::vector<int32_t> sym(len);
-    std::vector<int32_t> nxt(len);
-    std::vector<int32_t> prv(len);
+    // Stack-allocated linked-list arrays eliminate 3 heap malloc/free pairs per word for >99.9% of pieces.
+    static constexpr size_t kStackCap = 64;
+    int32_t sym_stack[kStackCap];
+    int32_t nxt_stack[kStackCap];
+    int32_t prv_stack[kStackCap];
+    std::vector<int32_t> sym_vec;
+    std::vector<int32_t> nxt_vec;
+    std::vector<int32_t> prv_vec;
+    int32_t* sym = sym_stack;
+    int32_t* nxt = nxt_stack;
+    int32_t* prv = prv_stack;
+    if (len > kStackCap) {
+        sym_vec.resize(len);
+        nxt_vec.resize(len);
+        prv_vec.resize(len);
+        sym = sym_vec.data();
+        nxt = nxt_vec.data();
+        prv = prv_vec.data();
+    }
     for (size_t i = 0; i < len; ++i) {
         sym[i] = byte_to_id_[(uint8_t) data[i]];
         nxt[i] = (i + 1 < len) ? (int32_t) (i + 1) : -1;
@@ -578,14 +804,26 @@ bool PackBpeCodec::encode(const char* data, size_t len, std::vector<int32_t>& ou
     decode_utf8_lossless(data, len, cps, offs);
     out.reserve(len / 3 + 16);
 
+    const size_t ncp = cps.size();
+    if (ncp < 64) {
+        size_t i = 0;
+        while (i < ncp) {
+            const size_t j = match_pre_at_codec(cps, i);
+            const size_t b0 = offs[i];
+            const size_t b1 = offs[j];
+            bpe_encode_piece(data + b0, b1 - b0, out);
+            i = j;
+        }
+        return true;
+    }
+
     std::unordered_map<std::string_view, std::vector<int32_t>> local_cache;
-    local_cache.reserve(4096);
+    local_cache.reserve(std::min<size_t>(4096, ncp / 2 + 16));
     std::vector<int32_t> tmp;
 
-    const size_t ncp = cps.size();
     size_t i = 0;
     while (i < ncp) {
-        const size_t j = match_pre_at(cps, i, pre_qwen35_);
+        const size_t j = match_pre_at_codec(cps, i);
         const size_t b0 = offs[i];
         const size_t b1 = offs[j];
         const size_t plen = b1 - b0;
@@ -624,3 +862,107 @@ ShadowCodec PackBpeCodec::shadow_codec() const {
 }
 
 }  // namespace strata::spec
+
+extern "C" {
+
+STRATA_BPE_API int32_t strata_bpe_abi_version(void) {
+    return 1;
+}
+
+STRATA_BPE_API void* strata_bpe_create_from_dir(const char* dir_path, char* err_buf, size_t err_cap) {
+    if (dir_path == nullptr || dir_path[0] == '\0') return nullptr;
+    try {
+        auto* codec = new strata::spec::PackBpeCodec();
+        std::string err;
+        if (!codec->load(dir_path, err)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                const size_t n = std::min(err.size(), err_cap - 1);
+                std::memcpy(err_buf, err.data(), n);
+                err_buf[n] = '\0';
+            }
+            delete codec;
+            return nullptr;
+        }
+        codec->preload_merges();
+        return codec;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+STRATA_BPE_API void* strata_bpe_create_from_memory(
+    const char* const* tokens,
+    const uint32_t* token_lens,
+    size_t n_tokens,
+    const uint32_t* merge_quads,
+    size_t n_merges,
+    int ignore_merges,
+    int pre_qwen35) {
+    try {
+        auto* codec = new strata::spec::PackBpeCodec();
+        if (!codec->load_from_memory(
+                tokens,
+                token_lens,
+                n_tokens,
+                merge_quads,
+                n_merges,
+                ignore_merges != 0,
+                pre_qwen35 != 0)) {
+            delete codec;
+            return nullptr;
+        }
+        return codec;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+STRATA_BPE_API void strata_bpe_destroy(void* handle) {
+    if (handle == nullptr) return;
+    try {
+        delete static_cast<strata::spec::PackBpeCodec*>(handle);
+    } catch (...) {
+    }
+}
+
+STRATA_BPE_API int32_t strata_bpe_set_unicode_ranges(
+    void* handle,
+    const uint32_t* l_pairs, size_t n_l_pairs,
+    const uint32_t* m_pairs, size_t n_m_pairs,
+    const uint32_t* n_pairs, size_t n_n_pairs,
+    const uint32_t* s_pairs, size_t n_s_pairs) {
+    if (handle == nullptr) return 0;
+    try {
+        auto* codec = static_cast<strata::spec::PackBpeCodec*>(handle);
+        return codec->set_unicode_ranges(
+            l_pairs, n_l_pairs, m_pairs, n_m_pairs, n_pairs, n_n_pairs, s_pairs, n_s_pairs) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+STRATA_BPE_API int64_t strata_bpe_encode_plain(
+    void* handle,
+    const char* utf8_data,
+    size_t utf8_len,
+    int32_t* out_ids,
+    size_t out_cap) {
+    if (handle == nullptr) return -1;
+    if (utf8_len == 0) return 0;
+    if (utf8_data == nullptr) return -1;
+    try {
+        const auto* codec = static_cast<const strata::spec::PackBpeCodec*>(handle);
+        thread_local std::vector<int32_t> tl_out;
+        tl_out.clear();
+        if (!codec->encode(utf8_data, utf8_len, tl_out)) return -1;
+        const size_t n = tl_out.size();
+        if (out_ids != nullptr && n <= out_cap && n > 0) {
+            std::memcpy(out_ids, tl_out.data(), n * sizeof(int32_t));
+        }
+        return (int64_t) n;
+    } catch (...) {
+        return -1;
+    }
+}
+
+}  // extern "C"

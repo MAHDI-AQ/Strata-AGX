@@ -2,13 +2,13 @@
 //
 // Runs strictly solo on a single GPU (< 128 MiB VRAM, zero device reset, Anti-Xid clean):
 //   Suite 1: Zero-D2H mapped GPU_SAM_TRIE + sam_done_ev async harvest vs GpuSamTrieHostRef (memcmp == 0),
-//            plus solo C1 L1 pre-filter fast-miss path (zero lookup sync!).
+//            plus solo C1 L1 pre-filter fast-miss path (zero lookup sync).
 //   Suite 2: STRATA_DC_DIRECT_WRITE=1 direct stage-local writes vs dc_save_rows_fused_agx (memcmp == 0
 //            across all 6 buffers) + anti-clobber guard when STRATA_DEC_ASYNC_BARRIER_OPT=1 is also ON.
 //   Suite 3: In-flight dcommit_bm_ recency protection (>= 24 ticks) + disjoint save_bm_ {hbase,S,'SAVE'}
-//            key eviction with real CUDA Graph executables (zero premature in-flight eviction!).
+//            key eviction with real CUDA Graph executables (zero premature in-flight eviction).
 //   Suite 4: Coupled batched-row sampling (`coupled_draft_stage` + `coupled_draft_sample`, n_drafts=5,
-//            6 slots with distinct seeds/params/dvocab/dinv) vs serial single-slot calls (0-ULP exact!).
+//            6 slots with distinct seeds/params/dvocab/dinv) vs serial single-slot calls (0-ULP exact).
 
 #include "strata/agx/core_hooks.hpp"
 #include "strata/agx/cuda_dispatch.hpp"
@@ -152,7 +152,7 @@ void test_gpu_sam_mapped_async_parity(int dev) {
         ref.lookup_drafts(lb);
     }
 
-    // Async launch + mapped zero-D2H harvest via sam_done_ev[0]!
+    // Async launch + mapped zero-D2H harvest via sam_done_ev[0]
     CHECK(st.gpu_sam_launch_group_async(0, slot_ids, acc_ptrs, n_acc, k_draft, 6, 6, 3),
           "gpu_sam_launch_group_async ok");
     GpuSamLookupResult gpu_res[6]{};
@@ -175,7 +175,7 @@ void test_gpu_sam_mapped_async_parity(int dev) {
     }
 
     // Overlapping 2-group async SAM test: launch gi=0 (all-hit slots 6,8) and gi=1 (all-miss slots 7,9)
-    // back-to-back BEFORE harvesting either -> proves per-group h_sam_grp[gi] NEVER clobbers across groups!
+    // back-to-back BEFORE harvesting either -> proves per-group h_sam_grp[gi] NEVER clobbers across groups.
     CHECK(st.gpu_sam_ingest_prompt(6, code_prompt.data(), code_prompt.size()), "ingest slot 6");
     CHECK(st.gpu_sam_ingest_prompt(8, code_prompt.data(), code_prompt.size()), "ingest slot 8");
     CHECK(st.gpu_sam_ingest_prompt(7, cold_prompt.data(), cold_prompt.size()), "ingest slot 7");
@@ -200,7 +200,7 @@ void test_gpu_sam_mapped_async_parity(int dev) {
           "overlapping gi=1 all_matched=false intact");
 
     // 40-iteration 32-ring wraparound stress test (> kSamAccRings = 32): alternating all-hit gi=0,
-    // all-miss gi=1, and zero-ingest gi=2 calls verified bit-for-bit against GpuSamTrieHostRef!
+    // all-miss gi=1, and zero-ingest gi=2 calls verified bit-for-bit against GpuSamTrieHostRef.
     {
         GpuSamTrieHostRef stress_ref;
         CHECK(st.gpu_sam_ingest_prompt(10, code_prompt.data(), code_prompt.size()), "stress ingest slot 10");
@@ -278,7 +278,7 @@ void test_gpu_sam_mapped_async_parity(int dev) {
         }
     }
 
-    // Solo C1 L1 pre-filter fast-miss test on slot 1 (cold stream -> 0 GPU lookup sync!)
+    // Solo C1 L1 pre-filter fast-miss test on slot 1 (cold stream -> 0 GPU lookup sync)
     int solo_id[1] = {1};
     int32_t solo_cold[2] = {88001, 88002};
     const int32_t* solo_ptr[1] = {solo_cold};
@@ -353,7 +353,7 @@ void test_dc_direct_write_zero_ulp(cudaStream_t stream) {
     CK(cudaMemsetAsync(dc_idx_a, 0x33, sz_dc_idx, stream)); CK(cudaMemsetAsync(dc_idx_b, 0x33, sz_dc_idx, stream));
     CK(cudaMemsetAsync(dc_hist_a, 0x33, sz_dc_hs, stream)); CK(cudaMemsetAsync(dc_hist_b, 0x33, sz_dc_hs, stream));
 
-    // Path A: STRATA_DC_DIRECT_WRITE=1 writes directly into dc_*_a via verifier_dc_direct_*_agx!
+    // Path A: STRATA_DC_DIRECT_WRITE=1 writes directly into dc_*_a via verifier_dc_direct_*_agx.
     set_env_var("STRATA_DC_DIRECT_WRITE", "1");
     set_env_var("STRATA_DEC_ASYNC_BARRIER_OPT", "1");
     reset_env_for_tests();
@@ -401,7 +401,7 @@ void test_dc_direct_write_zero_ulp(cudaStream_t stream) {
     launch_fill(verifier_dc_direct_hist_ptr_agx(ctx, true, HS, hist_s), static_cast<int>(S * HS), 90.0f);
 
     // Anti-clobber proof: poison *_L AFTER Path A wrote dc_*_a, then call verifier_try_fused_dc_save_agx
-    // with BOTH STRATA_DC_DIRECT_WRITE=1 AND STRATA_DEC_ASYNC_BARRIER_OPT=1! dc_*_a MUST NOT be overwritten!
+    // with BOTH STRATA_DC_DIRECT_WRITE=1 AND STRATA_DEC_ASYNC_BARRIER_OPT=1. dc_*_a MUST NOT be overwritten.
     ExtPtr<VerifierExt> null_ext;
     CHECK(verifier_try_fused_dc_save_agx(
               null_ext, g, lb, le, dc_rows, max_t, hbase, S, true,
@@ -445,7 +445,7 @@ void test_dc_direct_write_zero_ulp(cudaStream_t stream) {
 }
 
 // =================================================================================================
-// Suite 3: In-Flight dcommit_bm_ Recency Protection & Disjoint save_bm_ Key Eviction (Real Graphs!)
+// Suite 3: In-Flight dcommit_bm_ Recency Protection & Disjoint save_bm_ Key Eviction (Real Graphs)
 // =================================================================================================
 void test_dcommit_inflight_eviction_guard(int dev, cudaStream_t stream) {
     using namespace strata::agx;
@@ -501,7 +501,7 @@ void test_dcommit_inflight_eviction_guard(int dev, cudaStream_t stream) {
 
     // Evict down to cap=8 while keeping only inflight_keys[3] explicitly:
     // Exactly 8 stale entries (ts=1..8) MUST be evicted, ALL 4 in-flight groups MUST survive via the
-    // >= 24-tick recency guard, AND both collapsed save_bm_ keys MUST survive!
+    // >= 24-tick recency guard, AND both collapsed save_bm_ keys MUST survive.
     const size_t evicted = verifier_evict_deferred_maps_agx(
         ext, save_bm, dcommit_bm, &inflight_keys[3], /*cap=*/8, stream, err);
     CHECK(err.empty() && evicted == 8u, "exactly 8 stale dcommit_bm_ entries evicted cleanly");
@@ -513,7 +513,7 @@ void test_dcommit_inflight_eviction_guard(int dev, cudaStream_t stream) {
           "disjoint collapsed save_bm_ {hbase,S,'SAVE'} entries untouched by dcommit_bm_ eviction");
 
     // Stress guard when live in-flight count (10) exceeds cap (8): evicts only the last 4 stale
-    // entries and refuses to evict ANY of the 10 live in-flight graphs!
+    // entries and refuses to evict ANY of the 10 live in-flight graphs.
     for (int g = 4; g < 10; ++g) {
         std::vector<int> dk = {g * 32, 20 + g, 20 + g};
         dcommit_bm[dk] = make_exec();
@@ -542,7 +542,7 @@ void test_dcommit_inflight_eviction_guard(int dev, cudaStream_t stream) {
 }
 
 // =================================================================================================
-// Suite 4: Coupled Batched-Row Sampling (6 slots x n_drafts=5) vs Serial Calls (0-ULP Parity!)
+// Suite 4: Coupled Batched-Row Sampling (6 slots x n_drafts=5) vs Serial Calls (0-ULP Parity)
 // =================================================================================================
 void test_coupled_batched_vs_serial_parity(cudaStream_t stream) {
     using namespace strata::kernels;
@@ -568,7 +568,7 @@ void test_coupled_batched_vs_serial_parity(cudaStream_t stream) {
     CK(cudaMemcpy(d_dinv, h_dinv.data(), kFullV * sizeof(int32_t), cudaMemcpyHostToDevice));
 
     // Random logits [kDrafts, kSlots, kSubV] — separate copies for Path A and Path B because
-    // coupled_draft_sample applies repeat/presence penalties in place!
+    // coupled_draft_sample applies repeat/presence penalties in place.
     std::vector<float> h_logits(static_cast<size_t>(kDrafts * kSlots * kSubV));
     for (float& v : h_logits) v = nd(rng);
     float *d_logits_a = nullptr, *d_logits_b = nullptr;
@@ -641,7 +641,7 @@ void test_coupled_batched_vs_serial_parity(cudaStream_t stream) {
         CK(cudaMemcpy(ser_probs[i].data(), sb[i].d_prob, kDrafts * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
-    // Path B: Batched single CUDA Graph (exact capture_merged_batch_slots order: stage all slots, then step ds=0..4!)
+    // Path B: Batched single CUDA Graph (exact capture_merged_batch_slots order: stage all slots, then step ds=0..4)
     int32_t* d_bat_out = nullptr;
     float* d_bat_prob = nullptr;
     CK(cudaMalloc(&d_bat_out, kDrafts * kSlots * sizeof(int32_t)));
@@ -725,7 +725,7 @@ void test_arctic_dual_tree_gpu_parity(int dev, cudaStream_t stream) {
     }
     CK(cudaStreamSynchronize(stream));
 
-    // Multi-CTA concurrent accepted-token ingest across ALL 6 slots simultaneously (racecheck stress!)
+    // Multi-CTA concurrent accepted-token ingest across ALL 6 slots simultaneously (racecheck stress)
     int32_t* d_acc = nullptr;
     CK(cudaMalloc(&d_acc, 6 * 8 * sizeof(int32_t)));
     std::array<std::array<int32_t, 8>, 6> h_acc{};
@@ -780,7 +780,7 @@ void test_arctic_dual_tree_gpu_parity(int dev, cudaStream_t stream) {
     mv.out = m_out;
     mv.group_flag = m_gf;
 
-    // Lookup slot 19 (epoch=77) -> MUST hit Agent 2's shared continuation bit-identically!
+    // Lookup slot 19 (epoch=77) -> MUST hit Agent 2's shared continuation bit-identically.
     GpuSamLookupBatch lb19{};
     lb19.n_slots = 1; lb19.slot_ids[0] = 19u; lb19.k_draft[0] = 5;
     lb19.min_match = 3; lb19.min_lcs_confident = 3; lb19.min_drafts_confident = 3;
@@ -793,7 +793,7 @@ void test_arctic_dual_tree_gpu_parity(int dev, cudaStream_t stream) {
     CHECK(std::memcmp(&h_out[19], &ref.result(19u), sizeof(GpuSamLookupResult)) == 0,
           "GPU Arctic cross-agent result memcmp==0 vs GpuSamTrieHostRef");
 
-    // Lookup slot 20 (epoch=78) -> MUST have ZERO cross-tenant leak!
+    // Lookup slot 20 (epoch=78) -> MUST have ZERO cross-tenant leak.
     GpuSamLookupBatch lb20{};
     lb20.n_slots = 1; lb20.slot_ids[0] = 20u; lb20.k_draft[0] = 5;
     lb20.min_match = 3; lb20.min_lcs_confident = 3; lb20.min_drafts_confident = 3;
@@ -804,7 +804,7 @@ void test_arctic_dual_tree_gpu_parity(int dev, cudaStream_t stream) {
     CHECK(h_out[20].n_drafts == 0 && h_out[20].matched_flag == 0u,
           "GPU Arctic epoch=78 MUST have ZERO cross-tenant leak from epoch=77");
 
-    // Reset shared corpus to epoch=99 -> slot 19 querying under epoch=99 gets 0 hits!
+    // Reset shared corpus to epoch=99 -> slot 19 querying under epoch=99 gets 0 hits.
     CHECK(cuda::gpu_sam_reset_shared_agx(pool.view(), 99u, stream), "GPU Arctic reset_shared(99)");
     lb19.adapter_epoch = 99u;
     CHECK(cuda::gpu_sam_lookup_drafts_agx(mv, lb19, stream), "Arctic lookup after reset_shared");
@@ -833,8 +833,8 @@ void test_cuda_conditional_graph_sam_handoff(int dev, cudaStream_t stream) {
     cuda::GpuSamTrieDevicePool pool;
     CHECK(pool.init(dev, stream, /*arctic_shared=*/false), "cond graph pool init");
 
-    // Slot 0: has repeated pattern -> confident SAM hit (all_matched=1 -> cond=0 -> SKIP body!)
-    // Slot 1: has unique pattern   -> SAM miss          (all_matched=0 -> cond=1 -> TAKE body!)
+    // Slot 0: has repeated pattern -> confident SAM hit (all_matched=1 -> cond=0 -> SKIP body)
+    // Slot 1: has unique pattern   -> SAM miss          (all_matched=0 -> cond=1 -> TAKE body)
     std::vector<int32_t> p0 = {501, 502, 503, 504, 505, 506, 511, 512, 513, 514, 515,
                                501, 502, 503, 504, 505, 506};
     std::vector<int32_t> p1 = {601, 602, 603, 604, 605, 606, 607, 608, 609, 610};
@@ -866,7 +866,7 @@ void test_cuda_conditional_graph_sam_handoff(int dev, cudaStream_t stream) {
                                                  record_body, stream, cg, cerr),
           "gpu_sam_build_cond_mtp_graph_agx built CU_GRAPH_COND_TYPE_IF graph cleanly");
 
-    // Run 100 alternating rounds (50 SKIPPED + 50 TAKEN) via ONE instantiated cudaGraphExec_t!
+    // Run 100 alternating rounds (50 SKIPPED + 50 TAKEN) via ONE instantiated cudaGraphExec_t.
     double skip_us_sum = 0.0, take_us_sum = 0.0;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     CK(cudaEventCreate(&ev0));
@@ -931,7 +931,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
     h_desc->slot_first[0] = 0; h_desc->slot_len[0] = 5;
     h_desc->draft_prob[0] = 1.0f; h_desc->draft_prob[1] = 0.9f; h_desc->draft_prob[2] = 0.8f;
     h_desc->draft_prob[3] = 0.1f; h_desc->draft_prob[4] = 0.1f;
-    // Slot 1: [5..9] (len=5), probs {1, 0.05, 0.05, 0.05, 0.05} -> active_len = 2 (cut rows 7,8,9 -> copy row 6, straddling tb=8!)
+    // Slot 1: [5..9] (len=5), probs {1, 0.05, 0.05, 0.05, 0.05} -> active_len = 2 (cut rows 7,8,9 -> copy row 6, straddling tb=8)
     h_desc->slot_first[1] = 5; h_desc->slot_len[1] = 5;
     h_desc->draft_prob[5] = 1.0f; h_desc->draft_prob[6] = 0.05f; h_desc->draft_prob[7] = 0.05f;
     h_desc->draft_prob[8] = 0.05f; h_desc->draft_prob[9] = 0.05f;
@@ -950,7 +950,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
     CK(cudaMalloc(&d_ids, h_ids_orig.size() * sizeof(int32_t)));
     CK(cudaMemcpy(d_ids, h_ids_orig.data(), h_ids_orig.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
-    // Capture inside CUDA Graph across G=2 split (tb=0 n=8, then tb=8 n=12 -> tests cross-group straddle!)
+    // Capture inside CUDA Graph across G=2 split (tb=0 n=8, then tb=8 n=12 -> tests cross-group straddle)
     cudaGraph_t mg = nullptr;
     cudaGraphExec_t mex = nullptr;
     CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -989,7 +989,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
     }
 
     // 20-replay coherence check: mutate mapped VerifyMoeTruncDesc (alternating tau=0.12 vs tau=0.0) across
-    // 20 replays of the SAME cudaGraphExec_t to verify ld.global.cv sees every host update with 0 stale L1!
+    // 20 replays of the SAME cudaGraphExec_t to verify ld.global.cv sees every host update with 0 stale L1.
     for (int r = 0; r < 20; ++r) {
         const bool cut_on = ((r & 1) == 0);
         h_desc->tau = cut_on ? 0.12f : 0.0f;
@@ -1009,7 +1009,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
     CK(cudaFreeHost(h_desc));
 
     // 7b. STRATA_MTP_REUSE_QSA_INDEX=1: Split 4128-int buffer ([0..2063] read-only input, [2064..4127] mutable cache)
-    //     + multi-row n_rows=4 init (0 WAR race) + steps 1..3 append + dup suppression + n_kv=8192 > cap dense window!
+    //     + multi-row n_rows=4 init (0 WAR race) + steps 1..3 append + dup suppression + n_kv=8192 > cap dense window.
     int32_t *d_sel = nullptr, *d_ident = nullptr, *d_step = nullptr, *d_floor = nullptr;
     constexpr int64_t kCap = 2064;
     constexpr int kMultiRows = 4;
@@ -1025,7 +1025,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
     for (int i = 0; i < 600; ++i) h_src[static_cast<size_t>(i)] = 100 + (i / 2) * 5;
     CK(cudaMemcpy(d_sel, h_src.data(), h_src.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
-    // Multi-row n_rows=4 init (verifies zero global WAR race + immutable input half untouched!)
+    // Multi-row n_rows=4 init (verifies zero global WAR race + immutable input half untouched)
     int32_t h_steps4[kMultiRows * 4]{};
     for (int r = 0; r < kMultiRows; ++r) {
         const int nkv = 4093 + r;
@@ -1049,7 +1049,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
     CHECK(cnt0 > 512 && cnt0 <= 1024 && h_steps4[(kMultiRows - 1) * 4 + 3] == cnt0,
           "multi-row step-0 compacted count in (512..1024] stored at [4127]");
 
-    // Draft steps j=1,2,3: append 4096, 4097, 4098 -> count grows +1 each time with zero duplicates!
+    // Draft steps j=1,2,3: append 4096, 4097, 4098 -> count grows +1 each time with zero duplicates.
     int32_t h_step[4] = {4095, 4096, 1024, 4096};
     for (int j = 1; j <= 3; ++j) {
         h_step[0] = 4095 + j; h_step[1] = 4096 + j; h_step[2] = (4096 + j) / 4; h_step[3] = 4096 + j;
@@ -1061,7 +1061,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
         CK(cudaMemcpy(&cntj, d_sel + cuda::kMtpQsaReuseCountIdx, sizeof(int32_t), cudaMemcpyDeviceToHost));
         CHECK(cntj == cnt0 + j, "append step adds exactly 1 newly drafted position");
     }
-    // Duplicate suppression: re-running at n_kv=4099 MUST NOT duplicate 4098!
+    // Duplicate suppression: re-running at n_kv=4099 MUST NOT duplicate 4098.
     CHECK(cuda::try_mtp_qsa_sparse_reuse_append_agx(d_step, d_sel, 2048, d_ident, kCap, d_floor, stream),
           "MTP QSA reuse idempotent duplicate suppression");
     CK(cudaStreamSynchronize(stream));
@@ -1077,8 +1077,8 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
               "zero duplicate KV indices in ident_out across entire draft chain");
     }
 
-    // Dense sentinel (-1) untouched at LONG CONTEXT (n_kv=8192 > cap=2048!):
-    // MUST select the MOST RECENT 2048 tokens [6144..8191] (NOT [0..2047]!) on BOTH init & append!
+    // Dense sentinel (-1) untouched at LONG CONTEXT (n_kv=8192 > cap=2048):
+    // MUST select the MOST RECENT 2048 tokens [6144..8191] (NOT [0..2047]) on BOTH init & append.
     CK(cudaMemset(d_sel, 0xff, cuda::kMtpQsaReuseTotalInts * sizeof(int32_t)));
     h_step[0] = 8191; h_step[1] = 8192; h_step[2] = 2048; h_step[3] = 8192;
     CK(cudaMemcpy(d_step, h_step, sizeof(h_step), cudaMemcpyHostToDevice));
@@ -1106,7 +1106,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
 
     CK(cudaFree(d_sel)); CK(cudaFree(d_ident)); CK(cudaFree(d_step)); CK(cudaFree(d_floor));
 
-    // ---- Suite 7b (S11): Multi-Slot (T=6 SUS24) QSA Sparse Reuse Init + Append + Per-Slot Isolation ----
+    // ---- Suite 7b: Multi-Slot (T=6) QSA Sparse Reuse Init + Append + Per-Slot Isolation ----
     {
         constexpr int kSlots = 6;
         int32_t *ds_sel = nullptr, *ds_ident = nullptr, *ds_step = nullptr, *ds_floor = nullptr;
@@ -1118,7 +1118,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
 
         int32_t h_fl[kSlots] = {0, 0, 128, 0, 64, 0};
         int32_t h_nkv[kSlots] = {4096, 8192, 6000, 500, 5000, 4200};
-        // Slot 0, 2, 4, 5: sparse selections; Slot 1: dense sentinel (-1) at long ctx 8192; Slot 3: short ctx 500!
+        // Slot 0, 2, 4, 5: sparse selections; Slot 1: dense sentinel (-1) at long ctx 8192; Slot 3: short ctx 500.
         for (int q = 0; q < kSlots; ++q) {
             if (q == 1) continue;  // keep -1 dense sentinel
             std::vector<int32_t> row(cuda::kMtpQsaReuseHalfInts, -1);
@@ -1141,7 +1141,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
 
         CHECK(cuda::try_mtp_qsa_sparse_reuse_init_slots_agx(
                   ds_step, kSlots, ds_sel, 512, 512, 2048, ds_ident, kCap, ds_floor, stream),
-              "S11 multi-slot T=6 QSA sparse reuse init");
+              "multi-slot T=6 QSA sparse reuse init");
         CK(cudaStreamSynchronize(stream));
         CK(cudaMemcpy(h_st, ds_step, sizeof(h_st), cudaMemcpyDeviceToHost));
         int32_t init_cnts[kSlots]{};
@@ -1159,7 +1159,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
         CHECK(id1[0] == 6144 && id1[2047] == 8191, "slot 1 dense init selects [6144..8191]");
         CHECK(id3[0] == 0 && id3[499] == 499, "slot 3 short ctx init selects [0..499]");
 
-        // Append step d=1 across all 6 slots simultaneously (each slot advances n_kv + 1 independently!)
+        // Append step d=1 across all 6 slots simultaneously (each slot advances n_kv + 1 independently)
         for (int q = 0; q < kSlots; ++q) {
             h_st[q * 4 + 0] = h_nkv[q];
             h_st[q * 4 + 1] = h_nkv[q] + 1;
@@ -1169,7 +1169,7 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
         CK(cudaMemcpy(ds_step, h_st, sizeof(h_st), cudaMemcpyHostToDevice));
         CHECK(cuda::try_mtp_qsa_sparse_reuse_append_slots_agx(
                   ds_step, kSlots, ds_sel, 2048, ds_ident, kCap, ds_floor, stream),
-              "S11 multi-slot T=6 QSA sparse reuse append");
+              "multi-slot T=6 QSA sparse reuse append");
         CK(cudaStreamSynchronize(stream));
         CK(cudaMemcpy(h_st, ds_step, sizeof(h_st), cudaMemcpyHostToDevice));
         CHECK(h_st[0 * 4 + 3] == init_cnts[0] + 1 &&
@@ -1178,12 +1178,12 @@ void test_moe_trunc_and_mtp_qsa_reuse_gpu(cudaStream_t stream) {
               h_st[3 * 4 + 3] == 501 &&
               h_st[4 * 4 + 3] == init_cnts[4] + 1 &&
               h_st[5 * 4 + 3] == init_cnts[5] + 1,
-              "S11 multi-slot append advances each sparse/dense/short slot independently with 0 cross-slot clobber");
+              "multi-slot append advances each sparse/dense/short slot independently with 0 cross-slot clobber");
 
         CK(cudaFree(ds_sel)); CK(cudaFree(ds_ident)); CK(cudaFree(ds_step)); CK(cudaFree(ds_floor));
     }
 
-    std::printf("[PASS] GPU Suite 7: MoE trunc 0-ULP kept rows (unique experts %d->%d) + QSA reuse (cnt=%d->%d, 0 dup, dense -1 intact) + S11 T=6 multi-slot\n",
+    std::printf("[PASS] GPU Suite 7: MoE trunc 0-ULP kept rows (unique experts %d->%d) + QSA reuse (cnt=%d->%d, 0 dup, dense -1 intact) + T=6 multi-slot\n",
                 uniq_before, uniq_after, cnt0, cnt_dup);
     std::fflush(stdout);
 }
@@ -1209,7 +1209,7 @@ void test_deferred_gpu_eos_parity(int dev, cudaStream_t stream) {
     int32_t* d_out = nullptr;
     CK(cudaMalloc(&d_out, kT * sizeof(int32_t)));
 
-    // Capture deferred GPU EOS check once in a static CUDA Graph (zero recapture across launches!)
+    // Capture deferred GPU EOS check once in a static CUDA Graph (zero recapture across launches)
     cudaGraph_t eg = nullptr;
     cudaGraphExec_t eex = nullptr;
     CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -1218,7 +1218,7 @@ void test_deferred_gpu_eos_parity(int dev, cudaStream_t stream) {
     CK(cudaGraphInstantiate(&eex, eg, 0));
     CK(cudaGraphDestroy(eg));
 
-    // 8a. Non-EOS window -> fast_clear == true!
+    // 8a. Non-EOS window -> fast_clear == true.
     std::array<int32_t, kT> h_toks{};
     for (int t = 0; t < kT; ++t) h_toks[static_cast<size_t>(t)] = 1000 + t;
     CK(cudaMemcpyAsync(d_out, h_toks.data(), kT * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1227,7 +1227,7 @@ void test_deferred_gpu_eos_parity(int dev, cudaStream_t stream) {
     CK(cudaStreamSynchronize(stream));
     CHECK(verifier_deferred_eos_fast_clear_agx(ext), "non-EOS window returns fast_clear == true");
 
-    // 8b. Accepted-row EOS hit (248044 at row 2) -> fast_clear == false!
+    // 8b. Accepted-row EOS hit (248044 at row 2) -> fast_clear == false.
     h_toks[2] = 248044;
     CK(cudaMemcpyAsync(d_out, h_toks.data(), kT * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     verifier_arm_deferred_eos_agx(ext);
@@ -1236,7 +1236,7 @@ void test_deferred_gpu_eos_parity(int dev, cudaStream_t stream) {
     CHECK(!verifier_deferred_eos_fast_clear_agx(ext), "accepted-row EOS returns fast_clear == false (exact host check)");
 
     // 8c. Rejected-row EOS: EOS ONLY at rejected row 4 while blk.keep == 2 ->
-    //     fast_clear == false falls through to exact host check strictly on [0..blk.keep-1] -> ZERO false stop!
+    //     fast_clear == false falls through to exact host check strictly on [0..blk.keep-1] -> ZERO false stop.
     h_toks[2] = 1002;
     h_toks[4] = 151645;
     CK(cudaMemcpyAsync(d_out, h_toks.data(), kT * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1259,7 +1259,7 @@ void test_deferred_gpu_eos_parity(int dev, cudaStream_t stream) {
     verifier_refresh_deferred_eos_agx(ext, h_toks.data(), kT);
     CHECK(!verifier_deferred_eos_fast_clear_agx(ext), "sampled refresh catches sampled EOS token");
 
-    // 8e. 20 alternating replays of SAME cudaGraphExec_t + PP4 launch_first snapshot/consume verification!
+    // 8e. 20 alternating replays of SAME cudaGraphExec_t + PP4 launch_first snapshot/consume verification.
     for (int r = 0; r < 20; ++r) {
         const bool inject_eos = ((r & 1) == 1);
         for (int t = 0; t < kT; ++t) h_toks[static_cast<size_t>(t)] = 2000 + r * 32 + t;
@@ -1269,14 +1269,14 @@ void test_deferred_gpu_eos_parity(int dev, cudaStream_t stream) {
         CK(cudaGraphLaunch(eex, stream));
         CK(cudaStreamSynchronize(stream));
         verifier_snapshot_deferred_eos_agx(ext);
-        // Simulate next group arming before deferred verdict consumes snapshot!
+        // Simulate next group arming before deferred verdict consumes snapshot.
         verifier_arm_deferred_eos_agx(ext);
         const bool snap_clear = verifier_consume_deferred_eos_agx(ext, /*is_live_buf=*/false);
         CHECK(snap_clear == !inject_eos,
               "20-replay coherent ld.global.cv + launch_first snapshot survives subsequent arm");
     }
 
-    // 8f. Overflow >16 EOS IDs -> fail-closed (fast_clear == false even on non-EOS tokens!)
+    // 8f. Overflow >16 EOS IDs -> fail-closed (fast_clear == false even on non-EOS tokens)
     int64_t eos17[17]{};
     for (int i = 0; i < 17; ++i) eos17[i] = 50000 + i;
     verifier_configure_deferred_eos_agx(ext, eos17, 17);
@@ -1306,8 +1306,8 @@ void test_canonical_pad_moe_trunc_gpu(cudaStream_t stream) {
     constexpr int kRows = 12;
     constexpr int kK = 8;
     // 4 uniform slots of bucket width 3:
-    //   Slot 0 (rows 0..2): real_len = 1 -> rows 1,2 MUST copy anchor row 0 (even when tau=0.0!)
-    //   Slot 1 (rows 3..5): real_len = 2 -> row 5 MUST copy row 4 (rows 3,4 bitwise untouched!)
+    //   Slot 0 (rows 0..2): real_len = 1 -> rows 1,2 MUST copy anchor row 0 (even when tau=0.0)
+    //   Slot 1 (rows 3..5): real_len = 2 -> row 5 MUST copy row 4 (rows 3,4 bitwise untouched)
     //   Slot 2 (rows 6..8): real_len = 3 -> rows 6,7,8 all real (high probs -> untouched; low p[8] -> row 8 cut under tau=0.12)
     //   Slot 3 (rows 9..11): real_len = 2, p[10]=0.9 -> row 11 copies row 10 under both tau=0.0 and tau=0.12
     cuda::VerifyMoeTruncDesc* h_desc = nullptr;
@@ -1350,7 +1350,7 @@ void test_canonical_pad_moe_trunc_gpu(cudaStream_t stream) {
     CK(cudaGraphInstantiate(&mex, mg, 0));
     CK(cudaGraphDestroy(mg));
 
-    // 9a. tau = 0.0f, has_pad_rows = 1: real_len=1 copies f+0; real_len=2 copies f+1; real_len=3 untouched!
+    // 9a. tau = 0.0f, has_pad_rows = 1: real_len=1 copies f+0; real_len=2 copies f+1; real_len=3 untouched.
     std::atomic_thread_fence(std::memory_order_release);
     CK(cudaGraphLaunch(mex, stream));
     CK(cudaStreamSynchronize(stream));
@@ -1367,7 +1367,7 @@ void test_canonical_pad_moe_trunc_gpu(cudaStream_t stream) {
         }
     }
 
-    // 9b. Mutate same cudaGraphExec_t to tau = 0.12f: slot 2 row 8 ALSO cuts to row 7 while slot 0/1/3 keep pad masks!
+    // 9b. Mutate same cudaGraphExec_t to tau = 0.12f: slot 2 row 8 ALSO cuts to row 7 while slot 0/1/3 keep pad masks.
     h_desc->tau = 0.12f;
     std::atomic_thread_fence(std::memory_order_release);
     CK(cudaMemcpyAsync(d_ids, h_ids_orig.data(), h_ids_orig.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1542,7 +1542,7 @@ void test_shared_swarm_sam_tenant_isolation_and_entropy_gpu(int dev, cudaStream_
     CHECK(pool.init(dev, stream, /*arctic_shared=*/true), "Shared Swarm SAM pool init");
     GpuSamTrieHostRef ref(true);
 
-    // Deliberately share low 16 bits (0xE001) between Tenant A and Tenant B to verify full 32-bit mixing!
+    // Deliberately share low 16 bits (0xE001) between Tenant A and Tenant B to verify full 32-bit mixing.
     const uint32_t tk_a = 0xA11CE001u;
     const uint32_t tk_b = 0xB0B0E001u;
     std::vector<int32_t> sec_a(20), sec_b(20), sec_u(20);
@@ -1572,10 +1572,10 @@ void test_shared_swarm_sam_tenant_isolation_and_entropy_gpu(int dev, cudaStream_
 
     // Concurrent same-batch multi-tenant accepted ingest across 5 slots:
     //   slot 10 (Tenant A) <- sec_a[0..7] -> MUST hit Tenant A D=6 [61008..61013]
-    //   slot 11 (Tenant B) <- sec_a[0..7] -> MUST get 0 bleed from Tenant A!
+    //   slot 11 (Tenant B) <- sec_a[0..7] -> MUST get 0 bleed from Tenant A.
     //   slot 12 (Tenant B) <- sec_b[0..7] -> MUST hit Tenant B D=6 [62008..62013]
-    //   slot 13 (Tenant A) <- sec_b[0..7] -> MUST get 0 bleed from Tenant B!
-    //   slot 14 (Unscoped) <- sec_u[0..7] -> MUST get 0 shared hits (slot 2 never wrote slot_id=31)!
+    //   slot 13 (Tenant A) <- sec_b[0..7] -> MUST get 0 bleed from Tenant B.
+    //   slot 14 (Unscoped) <- sec_u[0..7] -> MUST get 0 shared hits (slot 2 never wrote slot_id=31)
     int32_t* d_acc = nullptr;
     CK(cudaMalloc(&d_acc, 5 * 8 * sizeof(int32_t)));
     const int32_t* src_h[5] = {sec_a.data(), sec_a.data(), sec_b.data(), sec_b.data(), sec_u.data()};

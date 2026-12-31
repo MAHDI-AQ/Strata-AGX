@@ -1,5 +1,5 @@
-"""Unit tests for protected-GPU exclusion (CUDA1/3f guard), incremental VisionPool streaming,
-GENI_S streaming ViT-to-LLM overlap over VisionShmRing, grid prediction parity, and WSL2 /dev/dxg guards."""
+"""Unit tests for protected-GPU exclusion (excluded GPU guard), incremental VisionPool streaming,
+streaming ViT-to-LLM overlap over VisionShmRing, grid prediction parity, and WSL2 /dev/dxg guards."""
 from __future__ import annotations
 
 import os
@@ -9,9 +9,13 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+import unittest
 from unittest import mock
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures and raises)")
 
 _TERMINAL_DIR = Path(__file__).resolve().parents[1]
 if str(_TERMINAL_DIR) not in sys.path:
@@ -98,26 +102,26 @@ class _FakeShmWorker:
 
 
 # =================================================================================================
-# 1. Protected GPU Exclusion (`CUDA1` / `0000:3f:00.0` NEVER touched!)
+# 1. Protected GPU Exclusion (excluded GPU `0000:02:00.0` NEVER touched!)
 # =================================================================================================
 
 def test_protected_gpu_exclusion_explicit_auto_and_single() -> None:
     def _mock_smi(cmd, **_kwargs) -> str:
         q = " ".join(cmd)
         if "pci.bus_id,memory.free" in q:
-            # GPU 1 (0000:3f:00.0) intentionally has the HIGHEST free VRAM — MUST still be excluded!
+            # GPU 1 (0000:02:00.0) intentionally has the HIGHEST free VRAM — MUST still be excluded!
             return (
-                "0, 00000000:21:00.0, 2100\n"
-                "1, 00000000:3F:00.0, 9999\n"
-                "2, 00000000:40:00.0, 3200\n"
-                "3, 00000000:61:00.0, 2800\n"
+                "0, 00000000:01:00.0, 2100\n"
+                "1, 00000000:02:00.0, 9999\n"
+                "2, 00000000:03:00.0, 3200\n"
+                "3, 00000000:04:00.0, 2800\n"
             )
         if "pci.bus_id" in q:
             return (
-                "0, 00000000:21:00.0\n"
-                "1, 00000000:3F:00.0\n"
-                "2, 00000000:40:00.0\n"
-                "3, 00000000:61:00.0\n"
+                "0, 00000000:01:00.0\n"
+                "1, 00000000:02:00.0\n"
+                "2, 00000000:03:00.0\n"
+                "3, 00000000:04:00.0\n"
             )
         return (
             "0, GPU-000, 2100\n"
@@ -129,19 +133,19 @@ def test_protected_gpu_exclusion_explicit_auto_and_single() -> None:
     # Explicit dev list filtered by dev index & PCI bus ID.
     assert vision_mod.parse_vision_gpu_devs("0,1,2,3", exclude_devs_raw="1") == [0, 2, 3]
     assert vision_mod.parse_vision_gpu_devs(
-        "0,1,2,3", exclude_pci_raw="0000:3f:00.0", smi_runner=_mock_smi
+        "0,1,2,3", exclude_pci_raw="0000:02:00.0", smi_runner=_mock_smi
     ) == [0, 2, 3]
 
     # auto:3 MUST pick [2, 3, 0] and NEVER GPU 1 even though GPU 1 has 9,999 MiB free!
     picked = vision_mod.parse_vision_gpu_devs(
-        "auto:3", exclude_pci_raw="0000:3f:00.0", smi_runner=_mock_smi
+        "auto:3", exclude_pci_raw="0000:02:00.0", smi_runner=_mock_smi
     )
     assert picked == [2, 3, 0]
     assert 1 not in picked
 
-    # Single-GPU auto (`pick_max_free_vram_gpu`) MUST ALSO exclude 0000:3f:00.0!
+    # Single-GPU auto (`pick_max_free_vram_gpu`) MUST ALSO exclude 0000:02:00.0!
     with mock.patch.object(vision_lazy, "_subprocess_mod", return_value=SimpleNamespace(check_output=_mock_smi)):
-        best = vision_lazy.pick_max_free_vram_gpu(exclude_pci_raw="0000:3f:00.0")
+        best = vision_lazy.pick_max_free_vram_gpu(exclude_pci_raw="0000:02:00.0")
         assert best == 2
         best_by_dev = vision_lazy.pick_max_free_vram_gpu(exclude_devs_raw="1,2")
         assert best_by_dev == 3
@@ -215,10 +219,10 @@ def test_vision_pool_encode_stream_yields_wave0_before_wave1_finishes(tmp_path: 
 
 
 # =================================================================================================
-# 4. GENI_S Streaming Overlap (Cold & Warm Paths + ShmBatchDescriptor Lifecycle + Fail-Closed)
+# 4. Streaming Overlap (Cold & Warm Paths + ShmBatchDescriptor Lifecycle + Fail-Closed)
 # =================================================================================================
 
-def test_geni_s_streaming_overlap_cold_and_warm_paths(tmp_path: Path) -> None:
+def test_stream_prefill_overlap_cold_and_warm_paths(tmp_path: Path) -> None:
     wave1_gate = threading.Event()
     ring_holder: list[vshm.VisionShmRing | None] = [None]
 
@@ -241,7 +245,7 @@ def test_geni_s_streaming_overlap_cold_and_warm_paths(tmp_path: Path) -> None:
         [0, 2, 3],
         worker_factory=_factory,
         base_env=base_env,
-        work_dir=tmp_path / "vis_geni_s",
+        work_dir=tmp_path / "vis_stream_prefill",
         settle_s=0.0,
     )
     ring_holder[0] = pool._shm_ring
@@ -314,7 +318,7 @@ def test_geni_s_streaming_overlap_cold_and_warm_paths(tmp_path: Path) -> None:
         pool.shutdown()
 
 
-def test_geni_s_streaming_fail_closed_on_error_and_mismatch(tmp_path: Path) -> None:
+def test_stream_prefill_fail_closed_on_error_and_mismatch(tmp_path: Path) -> None:
     ring_holder: list[vshm.VisionShmRing | None] = [None]
 
     # 1. Producer error on Wave 1 sets OWNER_STREAM_ABORTED cleanly.
@@ -409,7 +413,132 @@ def test_geni_s_streaming_fail_closed_on_error_and_mismatch(tmp_path: Path) -> N
 
 
 # =================================================================================================
-# 5. WSL2 `/dev/dxg` Guard: `STRATA_VISION_CUDA_IPC` NEVER propagated under WSL2!
+# 5. Opt-in 1-Worker Streaming (`STRATA_VISION_STREAM_MIN_WORKERS=1`) + Strict FIFO Order
+# =================================================================================================
+
+def test_stream_prefill_one_worker_min_workers_opt_in_and_fifo_order(tmp_path: Path) -> None:
+    # Default min_workers is strictly 2 (byte-identical when unset / 0 / invalid).
+    assert vsp.vision_stream_min_workers(env={}) == 2
+    assert vsp.vision_stream_min_workers(env={"STRATA_VISION_STREAM_MIN_WORKERS": ""}) == 2
+    assert vsp.vision_stream_min_workers(env={"STRATA_VISION_STREAM_MIN_WORKERS": "0"}) == 2
+    assert vsp.vision_stream_min_workers(env={"STRATA_VISION_STREAM_MIN_WORKERS": "-3"}) == 2
+    assert vsp.vision_stream_min_workers(env={"STRATA_VISION_STREAM_MIN_WORKERS": "invalid"}) == 2
+    assert vsp.vision_stream_min_workers(env={"STRATA_VISION_STREAM_MIN_WORKERS": "1"}) == 1
+    assert vsp.vision_stream_min_workers(env={"STRATA_VISION_STREAM_MIN_WORKERS": "3"}) == 3
+
+    # 1. With 1 worker and STRATA_VISION_STREAM_MIN_WORKERS unset -> try_encode_all_streaming declines (returns None).
+    ring_off: list[vshm.VisionShmRing | None] = [None]
+
+    def _factory_off(cfg, log=None, env=None, lazy=False, work_dir=None):
+        return _FakeShmWorker(cfg, log=log, env=env, lazy=lazy, work_dir=work_dir, ring_ref=ring_off)
+
+    pool_off = vision_mod.VisionPool(
+        {"gpu": True, "max_tokens": 8192},
+        [1],
+        worker_factory=_factory_off,
+        base_env={
+            "STRATA_VISION_SHM_IPC": "1",
+            "STRATA_VISION_STREAM_PREFILL": "1",
+            "STRATA_VISION_ZERO_DOWNSCALE": "1",
+            "STRATA_VISION_SHM_SLOTS": "16",
+            "STRATA_VISION_SHM_SLOT_MIB": "1",
+        },
+        work_dir=tmp_path / "vis_1w_off",
+        settle_s=0.0,
+    )
+    ring_off[0] = pool_off._shm_ring
+    try:
+        imgs = [_make_fake_png(64, 64, f"off-{i}".encode()) for i in range(4)]
+        assert vsp.try_encode_all_streaming(pool_off, imgs) is None
+    finally:
+        pool_off.shutdown()
+
+    # 2. With 1 worker and STRATA_VISION_STREAM_MIN_WORKERS=1 -> streams Wave 0 (1 image) immediately,
+    #    then encodes tail images 1..3 in strict FIFO prompt order!
+    tail_gate = threading.Event()
+    encode_order: list[bytes] = []
+    ring_on: list[vshm.VisionShmRing | None] = [None]
+
+    def _gate_1w(data: bytes, _out: str) -> None:
+        if b"fifo-tail-" in data:
+            assert tail_gate.wait(timeout=5.0)
+        for tag in (b"fifo-w0-0", b"fifo-tail-1", b"fifo-tail-2", b"fifo-tail-3",
+                    b"warm1w-0", b"fifo-tail-w1", b"fifo-tail-w2"):
+            if tag in data:
+                encode_order.append(tag)
+                break
+
+    def _factory_on(cfg, log=None, env=None, lazy=False, work_dir=None):
+        return _FakeShmWorker(cfg, log=log, env=env, lazy=lazy, work_dir=work_dir, ring_ref=ring_on, gate_fn=_gate_1w)
+
+    pool_on = vision_mod.VisionPool(
+        {"gpu": True, "max_tokens": 8192},
+        [1],
+        worker_factory=_factory_on,
+        base_env={
+            "STRATA_VISION_SHM_IPC": "1",
+            "STRATA_VISION_STREAM_PREFILL": "1",
+            "STRATA_VISION_STREAM_MIN_WORKERS": "1",
+            "STRATA_VISION_ZERO_DOWNSCALE": "1",
+            "STRATA_VISION_SHM_SLOTS": "16",
+            "STRATA_VISION_SHM_SLOT_MIB": "1",
+        },
+        work_dir=tmp_path / "vis_1w_on",
+        settle_s=0.0,
+    )
+    ring_on[0] = pool_on._shm_ring
+    assert pool_on._shm_ring is not None
+    try:
+        cold_imgs = [
+            _make_fake_png(64, 64, b"fifo-w0-0"),
+            _make_fake_png(96, 64, b"fifo-tail-1"),
+            _make_fake_png(64, 96, b"fifo-tail-2"),
+            _make_fake_png(128, 64, b"fifo-tail-3"),
+        ]
+        res = pool_on.encode_all(cold_imgs)
+        assert len(res) == 4
+        assert [nt for _r, nt in res] == [4, 6, 6, 8]
+        # Wave 0 (index 0) is already READY while tail indices 1..3 are STREAMING!
+        assert pool_on._shm_ring.slot_state(res[0][0].slot_idx)["state"] == vshm.SLOT_READY
+        for i in (1, 2, 3):
+            ref = res[i][0]
+            assert isinstance(ref, vshm.ShmSlotRef) and ref.streaming_pending is True
+            st = pool_on._shm_ring.slot_state(ref.slot_idx)
+            assert st["state"] == vshm.SLOT_WRITING
+            assert (st["owner_flags"] & vshm.OWNER_STREAMING) != 0
+
+        tail_gate.set()
+        res[1][0].stream_handle.wait_all(timeout=5.0)
+        assert encode_order == [b"fifo-w0-0", b"fifo-tail-1", b"fifo-tail-2", b"fifo-tail-3"]
+        for i, expected_tok in enumerate((4, 6, 6, 8)):
+            ref = res[i][0]
+            meta = pool_on._shm_ring.verify_slot_ready(ref.slot_idx, ref.generation, verify_payload_crc=True)
+            assert meta["n_tokens"] == expected_tok
+
+        # Warm path (cached _verified_n_embd == 16): strict FIFO 1-worker streaming works too!
+        encode_order.clear()
+        tail_gate.clear()
+        warm_imgs = [
+            _make_fake_png(64, 64, b"warm1w-0"),
+            _make_fake_png(64, 64, b"fifo-tail-w1"),
+            _make_fake_png(64, 64, b"fifo-tail-w2"),
+        ]
+        res2 = pool_on.encode_all(warm_imgs)
+        assert len(res2) == 3
+        assert pool_on._shm_ring.slot_state(res2[0][0].slot_idx)["state"] == vshm.SLOT_READY
+        for i in (1, 2):
+            st = pool_on._shm_ring.slot_state(res2[i][0].slot_idx)
+            assert st["state"] == vshm.SLOT_WRITING and (st["owner_flags"] & vshm.OWNER_STREAMING) != 0
+        tail_gate.set()
+        res2[1][0].stream_handle.wait_all(timeout=5.0)
+        assert encode_order == [b"warm1w-0", b"fifo-tail-w1", b"fifo-tail-w2"]
+    finally:
+        tail_gate.set()
+        pool_on.shutdown()
+
+
+# =================================================================================================
+# 6. WSL2 `/dev/dxg` Guard: `STRATA_VISION_CUDA_IPC` NEVER propagated under WSL2!
 # =================================================================================================
 
 def test_wsl2_dxg_guard_blocks_cuda_ipc_propagation() -> None:

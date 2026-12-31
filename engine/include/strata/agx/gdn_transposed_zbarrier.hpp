@@ -1,17 +1,10 @@
-// include/strata/agx/gdn_transposed_zbarrier.hpp - FP32 Transposed Zero-Barrier GDN Decode
-// (`STRATA_GDN_STATE_TRANSPOSED=1`, default 0 -> byte-identical upstream path).
-//
-// Zero-fanout dedicated AGX header (NO edits to env.hpp / env_prefill.hpp / cuda_dispatch.hpp).
-// Strictly preserves FP32 recurrent state (Dossier Trap #3: NEVER FP16/BF16 GDN recurrent state!):
-//   - Legacy layout:     S_legacy[((dk * h_v) + hv) * 128 + dv]   (16 KiB stride along dk)
-//   - Transposed layout: S_trans [((hv * 128) + dv) * 128 + dk]   (4 B contiguous along dk -> float4!)
-//   - Exact same byte footprint (h_v * 128 * 128 * 4 B = 2.00 MiB/layer -> +0 B VRAM), trailing conv
-//     history at `state + h_v * 128 * 128` unchanged; opaque byte-copy modules need zero changes.
-//   - Pass 1: 0 B SMEM, 0 BAR.SYNC, 512*G CTAs (block 128, __launch_bounds__(128, 8)), 0 B spills,
-//             warp-hoisted __expf(gate), float4 coalesced __ldg (verify) / ld.global.cs.v4 + st.global.cs.v4 (commit).
-//   - Pass 2: 128-thread RMSNorm(128) + sigmoid(z)/SiLU(z) + optional Q8_1 (skipped on state_only commit).
-//   - Boundary consistency: 1-shot bank-free GPU transpose RAII guard for prefill handoff & read-only
-//     tree view, plus inline CPU host transpose so on-disk `.strata-conv` stays 100% v1 backward-compatible.
+// include/strata/agx/gdn_transposed_zbarrier.hpp - FP32 transposed zero-barrier GDN decode
+// (`STRATA_GDN_STATE_TRANSPOSED=1`, default 0 -> upstream path).
+// Preserves FP32 recurrent state in `S[hv][dv][dk]` layout (4 B contiguous along dk for float4 loads;
+// identical byte footprint to legacy layout, trailing conv history unchanged).
+// Pass 1: 0 B SMEM, 0 BAR.SYNC, 512*G CTAs, 0 B ptxas reg-spills.
+// Pass 2: 128-thread RMSNorm(128) + sigmoid/SiLU + optional Q8_1 (skipped on state_only commit).
+// Boundary guard performs 1-shot GPU/CPU transpose so `.strata-conv` stays v1-compatible.
 #pragma once
 
 #include <array>
@@ -204,41 +197,68 @@ const float* gdn_state_temp_legacy_view_agx(const float* state, int h_v, void* s
 
 /// Nesting-safe RAII boundary guard for prefill kernels expecting legacy `[dk][hv][dv]` layout:
 /// converts `state` `[hv][dv][dk] -> [dk][hv][dv]` on entry and `[dk][hv][dv] -> [hv][dv][dk]` on exit.
-/// Zero cost (single relaxed atomic check) when `STRATA_GDN_STATE_TRANSPOSED=0`.
+/// Tracks nesting depth per distinct `state*` (zero heap allocation, `noexcept`) and propagates
+/// transpose failure via `ok()`. Zero cost (single relaxed atomic check) when `STRATA_GDN_STATE_TRANSPOSED=0`.
 class ScopedGdnStateLegacyViewAgx {
 public:
     ScopedGdnStateLegacyViewAgx(float* state, int h_v, void* stream) noexcept
         : state_(state), h_v_(h_v), stream_(stream), armed_(false) {
         if (!gdn_state_transposed_enabled_agx() || state_ == nullptr || h_v_ <= 0) return;
-        int& depth = nesting_depth();
-        if (depth == 0) {
-            (void) gdn_state_transpose_inplace_agx(state_, h_v_, 1, 0, /*to_transposed=*/false, stream_);
+        DepthSlot* slot = find_or_alloc_slot(state_);
+        if (slot == nullptr) {
+            ok_ = false;
+            return;
+        }
+        if (slot->depth == 0) {
+            if (!gdn_state_transpose_inplace_agx(state_, h_v_, 1, 0, /*to_transposed=*/false, stream_)) {
+                ok_ = false;
+                return;
+            }
             armed_ = true;
         }
-        ++depth;
+        ++slot->depth;
+        slot_ = slot;
         entered_ = true;
     }
     ~ScopedGdnStateLegacyViewAgx() noexcept {
-        if (!entered_) return;
-        int& depth = nesting_depth();
-        --depth;
+        if (!entered_ || slot_ == nullptr) return;
+        if (slot_->depth > 0) --slot_->depth;
+        if (slot_->depth == 0) slot_->state = nullptr;
         if (armed_) {
             (void) gdn_state_transpose_inplace_agx(state_, h_v_, 1, 0, /*to_transposed=*/true, stream_);
         }
     }
+    bool ok() const noexcept { return ok_; }
+    explicit operator bool() const noexcept { return ok_; }
     ScopedGdnStateLegacyViewAgx(const ScopedGdnStateLegacyViewAgx&) = delete;
     ScopedGdnStateLegacyViewAgx& operator=(const ScopedGdnStateLegacyViewAgx&) = delete;
 
 private:
-    static int& nesting_depth() noexcept {
-        static thread_local int s_depth = 0;
-        return s_depth;
+    struct DepthSlot {
+        float* state = nullptr;
+        int    depth = 0;
+    };
+    static constexpr size_t kMaxNestedStates = 32u;
+    static DepthSlot* find_or_alloc_slot(float* state) noexcept {
+        static thread_local DepthSlot s_slots[kMaxNestedStates]{};
+        DepthSlot* first_free = nullptr;
+        for (size_t i = 0; i < kMaxNestedStates; ++i) {
+            if (s_slots[i].state == state && s_slots[i].depth > 0) return &s_slots[i];
+            if (first_free == nullptr && s_slots[i].depth == 0) first_free = &s_slots[i];
+        }
+        if (first_free != nullptr) {
+            first_free->state = state;
+            first_free->depth = 0;
+        }
+        return first_free;
     }
-    float* state_ = nullptr;
-    int h_v_ = 0;
-    void* stream_ = nullptr;
-    bool armed_ = false;
-    bool entered_ = false;
+    float*     state_ = nullptr;
+    int        h_v_ = 0;
+    void*      stream_ = nullptr;
+    DepthSlot* slot_ = nullptr;
+    bool       armed_ = false;
+    bool       entered_ = false;
+    bool       ok_ = true;
 };
 
 #else
@@ -270,6 +290,8 @@ inline const float* gdn_state_temp_legacy_view_agx(const float*, int, void*) noe
 class ScopedGdnStateLegacyViewAgx {
 public:
     ScopedGdnStateLegacyViewAgx(float*, int, void*) noexcept {}
+    bool ok() const noexcept { return true; }
+    explicit operator bool() const noexcept { return true; }
 };
 
 #endif  // STRATA_AGX_EXT

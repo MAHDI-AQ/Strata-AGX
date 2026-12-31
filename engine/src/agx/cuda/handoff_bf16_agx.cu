@@ -7,7 +7,7 @@
 // 3. Per-stream exact power-of-2 scaled FP16 (e5m10, 10-bit mantissa, 0-ULP pow2 scale, exact FP32 inj2)
 //    in-graph decode handoff pack/unpack/publish upgraded to 128-bit `st.global.cs.v4.u32` posted stores
 //    and local-VRAM CTA arrival + single `st.release.sys.global.u32` (1x STG.E.STRONG.SYS).
-// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 spills on sm_86 & sm_89).
+// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 B ptxas reg-spills on sm_86 & sm_89).
 
 #include "strata/agx/bar1_p2p_sem.hpp"
 #include "strata/agx/cuda_dispatch.hpp"
@@ -131,7 +131,7 @@ unpack_activations_bf16_agx_kernel(const uint16_t* __restrict__ src, float* __re
 }
 
 // =================================================================================================
-// Native BAR1-P2P Direct-Store + Device-Memory Release/Acquire Semaphore Kernels (0 spills!)
+// Native BAR1-P2P Direct-Store + Device-Memory Release/Acquire Semaphore Kernels (0 B ptxas reg-spills)
 // =================================================================================================
 
 __global__ void __launch_bounds__(32)
@@ -150,30 +150,37 @@ p2p_push_bf16_publish_agx_kernel(const uint16_t* __restrict__ src_bf16,
                                  uint32_t* peer_ready_sem,
                                  uint32_t gen,
                                  const uint32_t* d_abort) {
-    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const bool can_vec8 =
-        ((reinterpret_cast<uintptr_t>(src_bf16) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(peer_dst_bf16) & 15u) == 0u);
-    if (can_vec8) {
-        const int64_t n8 = count >> 3;
-        const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(src_bf16);
-        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(peer_dst_bf16);
-        for (int64_t i = gid; i < n8; i += stride) {
-            const uint4 v = __ldg(src4 + i);
-            bar1_st_global_cs_v4_u32(dst4 + i, v);
-        }
-        const int64_t tail_base = n8 << 3;
-        if (gid < count - tail_base) {
-            peer_dst_bf16[tail_base + gid] = src_bf16[tail_base + gid];
-        }
-    } else {
-        for (int64_t i = gid; i < count; i += stride) {
-            peer_dst_bf16[i] = src_bf16[i];
+    __shared__ uint32_t s_aborted;
+    if (threadIdx.x == 0u) {
+        s_aborted = (d_abort != nullptr && bar1_ld_acquire_sys_u32(d_abort) != 0u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_aborted == 0u) {
+        const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const bool can_vec8 =
+            ((reinterpret_cast<uintptr_t>(src_bf16) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(peer_dst_bf16) & 15u) == 0u);
+        if (can_vec8) {
+            const int64_t n8 = count >> 3;
+            const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(src_bf16);
+            uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(peer_dst_bf16);
+            for (int64_t i = gid; i < n8; i += stride) {
+                const uint4 v = __ldg(src4 + i);
+                bar1_st_global_cs_v4_u32(dst4 + i, v);
+            }
+            const int64_t tail_base = n8 << 3;
+            if (gid < count - tail_base) {
+                peer_dst_bf16[tail_base + gid] = src_bf16[tail_base + gid];
+            }
+        } else {
+            for (int64_t i = gid; i < count; i += stride) {
+                peer_dst_bf16[i] = src_bf16[i];
+            }
         }
     }
     if (peer_ready_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, peer_ready_sem, gen, d_abort);
+        bar1_multi_cta_publish_gen_abort_safe(local_cta_ctr, peer_ready_sem, gen, d_abort, s_aborted);
     }
 }
 
@@ -185,36 +192,43 @@ pack_bf16_p2p_direct_publish_agx_kernel(const float* __restrict__ src_fp32,
                                         uint32_t* peer_ready_sem,
                                         uint32_t gen,
                                         const uint32_t* d_abort) {
-    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const bool can_vec8 =
-        ((reinterpret_cast<uintptr_t>(src_fp32) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(peer_dst_bf16) & 15u) == 0u);
-    if (can_vec8) {
-        const int64_t n8 = count >> 3;
-        const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src_fp32);
-        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(peer_dst_bf16);
-        for (int64_t i = gid; i < n8; i += stride) {
-            const float4 a = __ldg(src4 + i * 2);
-            const float4 b = __ldg(src4 + i * 2 + 1);
-            uint4 out;
-            out.x = f32x2_to_bf16x2_rn(a.x, a.y);
-            out.y = f32x2_to_bf16x2_rn(a.z, a.w);
-            out.z = f32x2_to_bf16x2_rn(b.x, b.y);
-            out.w = f32x2_to_bf16x2_rn(b.z, b.w);
-            bar1_st_global_cs_v4_u32(dst4 + i, out);
-        }
-        const int64_t tail_base = n8 << 3;
-        if (gid < count - tail_base) {
-            peer_dst_bf16[tail_base + gid] = f32_to_bf16_rn_scalar(src_fp32[tail_base + gid]);
-        }
-    } else {
-        for (int64_t i = gid; i < count; i += stride) {
-            peer_dst_bf16[i] = f32_to_bf16_rn_scalar(src_fp32[i]);
+    __shared__ uint32_t s_aborted;
+    if (threadIdx.x == 0u) {
+        s_aborted = (d_abort != nullptr && bar1_ld_acquire_sys_u32(d_abort) != 0u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_aborted == 0u) {
+        const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const bool can_vec8 =
+            ((reinterpret_cast<uintptr_t>(src_fp32) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(peer_dst_bf16) & 15u) == 0u);
+        if (can_vec8) {
+            const int64_t n8 = count >> 3;
+            const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src_fp32);
+            uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(peer_dst_bf16);
+            for (int64_t i = gid; i < n8; i += stride) {
+                const float4 a = __ldg(src4 + i * 2);
+                const float4 b = __ldg(src4 + i * 2 + 1);
+                uint4 out;
+                out.x = f32x2_to_bf16x2_rn(a.x, a.y);
+                out.y = f32x2_to_bf16x2_rn(a.z, a.w);
+                out.z = f32x2_to_bf16x2_rn(b.x, b.y);
+                out.w = f32x2_to_bf16x2_rn(b.z, b.w);
+                bar1_st_global_cs_v4_u32(dst4 + i, out);
+            }
+            const int64_t tail_base = n8 << 3;
+            if (gid < count - tail_base) {
+                peer_dst_bf16[tail_base + gid] = f32_to_bf16_rn_scalar(src_fp32[tail_base + gid]);
+            }
+        } else {
+            for (int64_t i = gid; i < count; i += stride) {
+                peer_dst_bf16[i] = f32_to_bf16_rn_scalar(src_fp32[i]);
+            }
         }
     }
     if (peer_ready_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, peer_ready_sem, gen, d_abort);
+        bar1_multi_cta_publish_gen_abort_safe(local_cta_ctr, peer_ready_sem, gen, d_abort, s_aborted);
     }
 }
 
@@ -233,36 +247,37 @@ unpack_bf16_signal_free_agx_kernel(const uint16_t* __restrict__ local_src_bf16,
                      (d_fault != nullptr && bar1_ld_acquire_sys_u32(d_fault) != 0u)) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
-    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const bool can_vec8 =
-        ((reinterpret_cast<uintptr_t>(local_src_bf16) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(dst_fp32) & 15u) == 0u);
-    if (can_vec8) {
-        const int64_t n8 = count >> 3;
-        const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(local_src_bf16);
-        float4* __restrict__ dst4 = reinterpret_cast<float4*>(dst_fp32);
-        for (int64_t i = gid; i < n8; i += stride) {
-            const uint4 p = src4[i];
-            const float2 f0 = bf16x2_to_f32x2(p.x);
-            const float2 f1 = bf16x2_to_f32x2(p.y);
-            const float2 f2 = bf16x2_to_f32x2(p.z);
-            const float2 f3 = bf16x2_to_f32x2(p.w);
-            dst4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
-            dst4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
-        }
-        const int64_t tail_base = n8 << 3;
-        if (gid < count - tail_base) {
-            dst_fp32[tail_base + gid] = bf16_to_f32_scalar(local_src_bf16[tail_base + gid]);
-        }
-    } else {
-        for (int64_t i = gid; i < count; i += stride) {
-            dst_fp32[i] = bf16_to_f32_scalar(local_src_bf16[i]);
+    if (s_aborted == 0u) {
+        const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const bool can_vec8 =
+            ((reinterpret_cast<uintptr_t>(local_src_bf16) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst_fp32) & 15u) == 0u);
+        if (can_vec8) {
+            const int64_t n8 = count >> 3;
+            const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(local_src_bf16);
+            float4* __restrict__ dst4 = reinterpret_cast<float4*>(dst_fp32);
+            for (int64_t i = gid; i < n8; i += stride) {
+                const uint4 p = src4[i];
+                const float2 f0 = bf16x2_to_f32x2(p.x);
+                const float2 f1 = bf16x2_to_f32x2(p.y);
+                const float2 f2 = bf16x2_to_f32x2(p.z);
+                const float2 f3 = bf16x2_to_f32x2(p.w);
+                dst4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+                dst4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+            }
+            const int64_t tail_base = n8 << 3;
+            if (gid < count - tail_base) {
+                dst_fp32[tail_base + gid] = bf16_to_f32_scalar(local_src_bf16[tail_base + gid]);
+            }
+        } else {
+            for (int64_t i = gid; i < count; i += stride) {
+                dst_fp32[i] = bf16_to_f32_scalar(local_src_bf16[i]);
+            }
         }
     }
     if (prev_free_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, prev_free_sem, free_gen, d_abort);
+        bar1_multi_cta_publish_gen_abort_safe(local_cta_ctr, prev_free_sem, free_gen, d_abort, s_aborted);
     }
 }
 
@@ -279,36 +294,36 @@ p2p_push_fp32_publish_agx_kernel(const float* __restrict__ src_fp32,
         s_aborted = (d_abort != nullptr && bar1_ld_acquire_sys_u32(d_abort) != 0u) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
-
-    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const bool can_vec4 =
-        ((reinterpret_cast<uintptr_t>(src_fp32) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(peer_dst_fp32) & 15u) == 0u);
-    if (can_vec4) {
-        const int64_t n4 = count >> 2;
-        const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(src_fp32);
-        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(peer_dst_fp32);
-        for (int64_t i = gid; i < n4; i += stride) {
-            const uint4 v = __ldg(src4 + i);
-            bar1_st_global_cs_v4_u32(dst4 + i, v);
-        }
-        const int64_t tail_base = n4 << 2;
-        if (gid < count - tail_base) {
+    if (s_aborted == 0u) {
+        const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const bool can_vec4 =
+            ((reinterpret_cast<uintptr_t>(src_fp32) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(peer_dst_fp32) & 15u) == 0u);
+        if (can_vec4) {
+            const int64_t n4 = count >> 2;
+            const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(src_fp32);
+            uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(peer_dst_fp32);
+            for (int64_t i = gid; i < n4; i += stride) {
+                const uint4 v = __ldg(src4 + i);
+                bar1_st_global_cs_v4_u32(dst4 + i, v);
+            }
+            const int64_t tail_base = n4 << 2;
+            if (gid < count - tail_base) {
+                const uint32_t* __restrict__ src_u = reinterpret_cast<const uint32_t*>(src_fp32);
+                uint32_t* __restrict__ dst_u = reinterpret_cast<uint32_t*>(peer_dst_fp32);
+                dst_u[tail_base + gid] = __ldg(src_u + tail_base + gid);
+            }
+        } else {
             const uint32_t* __restrict__ src_u = reinterpret_cast<const uint32_t*>(src_fp32);
             uint32_t* __restrict__ dst_u = reinterpret_cast<uint32_t*>(peer_dst_fp32);
-            dst_u[tail_base + gid] = __ldg(src_u + tail_base + gid);
-        }
-    } else {
-        const uint32_t* __restrict__ src_u = reinterpret_cast<const uint32_t*>(src_fp32);
-        uint32_t* __restrict__ dst_u = reinterpret_cast<uint32_t*>(peer_dst_fp32);
-        for (int64_t i = gid; i < count; i += stride) {
-            dst_u[i] = __ldg(src_u + i);
+            for (int64_t i = gid; i < count; i += stride) {
+                dst_u[i] = __ldg(src_u + i);
+            }
         }
     }
     if (peer_ready_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, peer_ready_sem, gen, d_abort);
+        bar1_multi_cta_publish_gen_abort_safe(local_cta_ctr, peer_ready_sem, gen, d_abort, s_aborted);
     }
 }
 
@@ -327,35 +342,35 @@ copy_fp32_signal_free_agx_kernel(const float* __restrict__ local_src_fp32,
                      (d_fault != nullptr && bar1_ld_acquire_sys_u32(d_fault) != 0u)) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
-
-    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const bool can_vec4 =
-        ((reinterpret_cast<uintptr_t>(local_src_fp32) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(dst_fp32) & 15u) == 0u);
-    if (can_vec4) {
-        const int64_t n4 = count >> 2;
-        const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(local_src_fp32);
-        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dst_fp32);
-        for (int64_t i = gid; i < n4; i += stride) {
-            dst4[i] = src4[i];
-        }
-        const int64_t tail_base = n4 << 2;
-        if (gid < count - tail_base) {
+    if (s_aborted == 0u) {
+        const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const bool can_vec4 =
+            ((reinterpret_cast<uintptr_t>(local_src_fp32) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst_fp32) & 15u) == 0u);
+        if (can_vec4) {
+            const int64_t n4 = count >> 2;
+            const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(local_src_fp32);
+            uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dst_fp32);
+            for (int64_t i = gid; i < n4; i += stride) {
+                dst4[i] = src4[i];
+            }
+            const int64_t tail_base = n4 << 2;
+            if (gid < count - tail_base) {
+                const uint32_t* __restrict__ src_u = reinterpret_cast<const uint32_t*>(local_src_fp32);
+                uint32_t* __restrict__ dst_u = reinterpret_cast<uint32_t*>(dst_fp32);
+                dst_u[tail_base + gid] = src_u[tail_base + gid];
+            }
+        } else {
             const uint32_t* __restrict__ src_u = reinterpret_cast<const uint32_t*>(local_src_fp32);
             uint32_t* __restrict__ dst_u = reinterpret_cast<uint32_t*>(dst_fp32);
-            dst_u[tail_base + gid] = src_u[tail_base + gid];
-        }
-    } else {
-        const uint32_t* __restrict__ src_u = reinterpret_cast<const uint32_t*>(local_src_fp32);
-        uint32_t* __restrict__ dst_u = reinterpret_cast<uint32_t*>(dst_fp32);
-        for (int64_t i = gid; i < count; i += stride) {
-            dst_u[i] = src_u[i];
+            for (int64_t i = gid; i < count; i += stride) {
+                dst_u[i] = src_u[i];
+            }
         }
     }
     if (prev_free_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, prev_free_sem, free_gen, d_abort);
+        bar1_multi_cta_publish_gen_abort_safe(local_cta_ctr, prev_free_sem, free_gen, d_abort, s_aborted);
     }
 }
 
@@ -517,7 +532,7 @@ __device__ __forceinline__ void dh_compute_pow2_scale(float amax, float& scale, 
 // Per-stream exact power-of-2 scaled FP16 (e5m10, 10-bit mantissa -> ~160x lower MSE than BF16,
 // 0-ULP power-of-2 scaling, zero overflow up to 3.4e38, zero underflow down to 1e-35, 2.00x smaller wire payload).
 // For N=2048 (n4=512, 256 threads/CTA), each thread holds 2 adjacent float4s in 8 registers and emits a single
-// coalesced 128-bit `st.global.cs.v4.u32` (512 B/warp contiguous posted PCIe MWr burst!).
+// coalesced 128-bit `st.global.cs.v4.u32` (512 B/warp contiguous posted PCIe MWr burst).
 __device__ __forceinline__ void dh_pow2_fp16_pack_rows(
     uint8_t* dst_base, const float* __restrict__ R, const float* __restrict__ bo,
     const float* __restrict__ inj2, int active_rows, DecHandoffLayout lay) {
@@ -546,7 +561,7 @@ __device__ __forceinline__ void dh_pow2_fp16_pack_rows(
         float a = 0.0f;
         float4 reg0{}, reg1{};
         if (n4 == 512u) {
-            // Read adjacent float4 pairs so packed output coalesces directly into 1x 128-bit `uint4` store!
+            // Read adjacent float4 pairs so packed output coalesces directly into 1x 128-bit `uint4` store.
             reg0 = src4[tid_b * 2u];
             reg1 = src4[tid_b * 2u + 1u];
             a = fmaxf(fmaxf(fabsf(reg0.x), fabsf(reg0.y)), fmaxf(fabsf(reg0.z), fabsf(reg0.w)));
@@ -684,7 +699,7 @@ handoff_unpack_pow2_fp16_agx_kernel(const uint8_t* hand_base, int64_t hb_bytes, 
 }
 
 // Upgraded decode publish: 128-bit `st.global.cs.v4.u32` posted stores + local-VRAM CTA arrival +
-// single `st.release.sys.global.u32` (1x STG.E.STRONG.SYS replacing 3x MEMBAR.SC.SYS!).
+// single `st.release.sys.global.u32` (1x STG.E.STRONG.SYS replacing 3x MEMBAR.SC.SYS).
 __global__ void __launch_bounds__(256)
 handoff_publish_pow2_fp16_agx_kernel(uint8_t* hand_base, int64_t hb_bytes, int64_t hrow0, int n_rows,
                                      DecHandoffLayout lay, const float* __restrict__ R,
@@ -784,7 +799,7 @@ __device__ __forceinline__ float dh_unpack1_fp16(uint16_t u, float sc) {
 
 // Per-stream exact power-of-2 scaled FP16 pack for prefill inter-stage handoffs `[T, D]`.
 // 1 CTA (256 threads) per `(row, group)` vector; for Qwen4 D=8192 (4 HC streams of 2048 floats),
-// each thread holds 2x float4 in registers for a single coalesced global read (REG<=40, 0 spills, 100% occ).
+// each thread holds 2x float4 in registers for a single coalesced global read (REG<=40, 0 B ptxas reg-spills, 100% occ).
 __global__ void __launch_bounds__(256)
 pack_activations_pow2_fp16_prefill_agx_kernel(const float* __restrict__ src, uint8_t* __restrict__ dst,
                                               int64_t T, PfHandoffPow2Layout lay) {
@@ -936,6 +951,7 @@ pack_pow2_fp16_prefill_p2p_direct_publish_agx_kernel(const float* __restrict__ s
                                                      uint32_t* peer_ready_sem,
                                                      uint32_t gen,
                                                      const uint32_t* d_abort) {
+    __shared__ uint32_t s_aborted;
     __shared__ float s_wmax[8];
     __shared__ float s_inv_s;
     const uint64_t n_groups = static_cast<uint64_t>(lay.n_groups);
@@ -943,8 +959,12 @@ pack_pow2_fp16_prefill_p2p_direct_publish_agx_kernel(const float* __restrict__ s
     const uint32_t tid_b = threadIdx.x;
     const uint32_t lane = tid_b & 31u;
     const uint32_t warp = tid_b >> 5;
+    if (tid_b == 0u) {
+        s_aborted = (d_abort != nullptr && bar1_ld_acquire_sys_u32(d_abort) != 0u) ? 1u : 0u;
+    }
+    __syncthreads();
 
-    for (uint64_t v_idx = static_cast<uint64_t>(blockIdx.x); v_idx < total_vecs; v_idx += static_cast<uint64_t>(gridDim.x)) {
+    for (uint64_t v_idx = static_cast<uint64_t>(blockIdx.x); s_aborted == 0u && v_idx < total_vecs; v_idx += static_cast<uint64_t>(gridDim.x)) {
         const uint64_t row = v_idx / n_groups;
         const uint64_t g = v_idx - row * n_groups;
         const int64_t c0 = static_cast<int64_t>(g) * lay.group_dim;
@@ -1034,7 +1054,7 @@ pack_pow2_fp16_prefill_p2p_direct_publish_agx_kernel(const float* __restrict__ s
     }
 
     if (peer_ready_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, peer_ready_sem, gen, d_abort);
+        bar1_multi_cta_publish_gen_abort_safe(local_cta_ctr, peer_ready_sem, gen, d_abort, s_aborted);
     }
 }
 
@@ -1056,12 +1076,11 @@ unpack_pow2_fp16_prefill_signal_free_agx_kernel(const uint8_t* __restrict__ loca
                      (d_fault != nullptr && bar1_ld_acquire_sys_u32(d_fault) != 0u)) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
 
     const uint64_t n_groups = static_cast<uint64_t>(lay.n_groups);
     const uint64_t total_vecs = static_cast<uint64_t>(T) * n_groups;
 
-    for (uint64_t v_idx = static_cast<uint64_t>(blockIdx.x); v_idx < total_vecs; v_idx += static_cast<uint64_t>(gridDim.x)) {
+    for (uint64_t v_idx = static_cast<uint64_t>(blockIdx.x); s_aborted == 0u && v_idx < total_vecs; v_idx += static_cast<uint64_t>(gridDim.x)) {
         const uint64_t row = v_idx / n_groups;
         const uint64_t g = v_idx - row * n_groups;
         const int64_t c0 = static_cast<int64_t>(g) * lay.group_dim;
@@ -1105,7 +1124,7 @@ unpack_pow2_fp16_prefill_signal_free_agx_kernel(const uint8_t* __restrict__ loca
     }
 
     if (prev_free_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, prev_free_sem, free_gen, d_abort);
+        bar1_multi_cta_publish_gen_abort_safe(local_cta_ctr, prev_free_sem, free_gen, d_abort, s_aborted);
     }
 }
 

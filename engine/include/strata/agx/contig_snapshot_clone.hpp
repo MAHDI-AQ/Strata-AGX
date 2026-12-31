@@ -2,21 +2,21 @@
 // include/strata/agx/contig_snapshot_clone.hpp - Track N: 0.0%-Decode-Overhead Admission-Time
 // Contiguous Snapshot Cloning (`STRATA_CONTIG_SNAPSHOT_CLONE=1`, default=0).
 //
-// Preserves 100% flat contiguous private slot buffers (`STRATA_SHARED_KV_POOL=0`, `WS-12 v2`
+// Preserves 100% flat contiguous private slot buffers (`STRATA_SHARED_KV_POOL=0`, in-place Zero-Shadow
 // 144 B/blk INT8 `idx_pooled`, `30L GDN`, `BADMIT run_multi`, `BUCKET_GRAPH`, `PIPED_CONCURRENT`)
 // with ZERO touches to `verify.cpp` decode loop or `shared_kv_pool.cpp` -> literal 0.0% runtime
-// decode overhead!
+// decode overhead.
 //
 // Components:
 //   1. Single-launch 1D `uint4` (16 B) multi-region 1-to-1 and 1-to-N multicast D2D kernel
 //      (`contig_snapshot_clone_agx.cu`) using PTX `ld.global.ca.v4.u32` on immutable shared src
 //      and `st.global.cs.v4.u32` (streaming/evict-first) on destinations to avoid L2 decode-weight
 //      eviction on sm_89 (72 MiB L2) & sm_86 (6 MiB L2), plus exact byte-tail & unaligned handling
-//      (0 spills STACK:0 LOCAL:0 on sm_86 & sm_89).
+//      (0 B ptxas reg-spills STACK:0 LOCAL:0 on sm_86 & sm_89).
 //   2. Per-stage immutable refcounted VRAM-bounded LRU snapshot pool (`contig_snapshot_clone_agx.cpp`)
 //      keyed by `(hash128(ids[0..L)), L, lora_epoch, kv_format, kv_rot, zs_mode, stage_idx, device)`
 //      with O(1) LoRA epoch invalidation, `cudaEventDisableTiming` async refcount release,
-//      hard >= 1,200 MiB free VRAM floor, and BAR1-P2P peer-source support.
+//      hard per-device free VRAM floor, and BAR1-P2P peer-source support.
 
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +58,11 @@ inline constexpr bool contig_kv_mode1_policy_ok_agx(uint64_t min_free_mib,
 
 /// Pure CPU-testable parser for per-device park-ring VRAM floor (`default = 600 MiB` uniformly across GPUs 0..3).
 uint64_t contig_parse_park_floor_mib_agx(const std::string& spec, int dev) noexcept;
+
+/// Parse a comma-separated per-device MiB list (e.g. "2048,512,1536,1280" or "600,512,600,600").
+/// If `spec` is empty or contains no valid entries, returns `fallback_mib`.
+/// If `spec` has fewer entries than `dev + 1`, repeats its last entry.
+uint64_t contig_parse_dev_mib_agx(const std::string& spec, int dev, uint64_t fallback_mib) noexcept;
 
 /// Single contiguous device region descriptor for fused 1-to-1 or 1-to-N multicast cloning.
 struct ContigCopyRegion {
@@ -128,7 +133,7 @@ struct ContigImageSpan {
 
 /// Compute expanded-span image-aware prefix key hash for `[0, prefix_len)`.
 /// Rejects mid-image-span partial matches (`span.start < prefix_len < span.start + span.count`)
-/// by returning `false` (fail-closed!). Returns `true` and sets `out_image_key_hash` (0 if no
+/// by returning `false` (fail-closed). Returns `true` and sets `out_image_key_hash` (0 if no
 /// images fall inside `[0, prefix_len)`).
 bool contig_compute_image_prefix_key_agx(const std::vector<ContigImageSpan>& spans,
                                          int64_t prefix_len,
@@ -168,7 +173,7 @@ struct ContigPoolStats {
     uint64_t clone_fanout_sum = 0;
 };
 
-/// Immutable read-only snapshot entry held in a per-stage VRAM pool (2-segment Protected 50% SLRU).
+/// Immutable read-only snapshot entry held in a per-stage VRAM pool (2-segment Protected 75% SLRU).
 struct ContigSnapshotEntry {
     ContigSnapshotKey key{};
     void*             slab_ptr   = nullptr;
@@ -179,9 +184,9 @@ struct ContigSnapshotEntry {
     uint64_t          lru_tick   = 0;
     uint32_t          hit_count  = 0;
     uint32_t          refcount   = 0;
-    bool              is_protected  = false;  // Protected SLRU segment (<= 50% of budget_bytes)
+    bool              is_protected  = false;  // Protected SLRU segment (<= 75% of budget_bytes)
     bool              evict_pending = false;
-    // Host-RAM KV mirror for `kv_mode==1` streamed KV (0 B GPU VRAM!).
+    // Host-RAM KV mirror for `kv_mode==1` streamed KV (0 B GPU VRAM).
     std::vector<uint8_t> host_kv_blob;
     ContigSlabLayout     host_layout{};
 
@@ -197,7 +202,8 @@ struct ContigSnapshotEntry {
 };
 
 /// Injectable memory/event ops so CPU standalone unit tests can exercise every LRU, refcount,
-/// LoRA-epoch, and >= 1,200 MiB free-VRAM floor invariant without a GPU.
+/// LoRA-epoch, shared per-device allocation mutex, live park-ring accounting, and free-VRAM floor
+/// invariant without a GPU.
 struct ContigPoolOps {
     std::function<bool(int dev, size_t& free_b, size_t& total_b)> mem_info;
     std::function<void*(int dev, size_t bytes)>                   alloc_slab;
@@ -206,13 +212,15 @@ struct ContigPoolOps {
     std::function<void*(int dev, void* stream)>                   record_done_event;
     std::function<bool(int dev, void* ev)>                        query_done_event;
     std::function<void(int dev, void* ev)>                        destroy_event;
+    std::function<std::mutex&(int dev)>                           dev_alloc_mutex;
+    std::function<uint64_t(int dev)>                              park_live_bytes;
 };
 
 /// Thread-safe per-stage VRAM-bounded LRU pool of immutable read-only flat contiguous snapshots.
 /// Enforces:
 ///   - ZERO in-place mutation of pooled slabs (parent immutability).
 ///   - Refcount pinned across async clone launches, released strictly on `cudaEventQuery == Ready`.
-///   - Hard `min_free_bytes` floor (default 1,200 MiB) checked BEFORE every new slab allocation.
+///   - Hard `min_free_bytes` floor checked BEFORE every new slab allocation.
 ///   - O(1) LoRA epoch invalidation.
 class ContigSnapshotPool {
 public:
@@ -229,7 +237,7 @@ public:
 
     /// Allocate & insert an immutable slab (pinned with `refcount = 1` so caller can populate it
     /// and optionally fan it out before calling `release_async` / `release_sync`).
-    /// Returns nullptr if VRAM floor or pool budget prevents allocation (fail-open, never OOMs!).
+    /// Returns nullptr if VRAM floor or pool budget prevents allocation (fail-open, never OOMs).
     /// If `key` already exists, pins & returns the existing entry (`already_existed = true`).
     ContigSnapshotEntry* create_pinned(const ContigSnapshotKey& key,
                                        const ContigSlabLayout& layout,
@@ -324,25 +332,38 @@ void contig_snapshot_release_cuda_staging() noexcept;
 // =================================================================================================
 
 /// Global per-stage snapshot pool registry (`stage_idx` in `0..7`).
-ContigSnapshotPool& contig_snapshot_stage_pool_agx(int stage_idx) noexcept;
+/// Pass the real owning CUDA `device >= 0` whenever known so non-identity stage->device layouts
+/// bind the exact per-device budget (`STRATA_CONTIG_SNAPSHOT_POOL_MIB_BY_DEV`) and free floor
+/// (`STRATA_CONTIG_SNAPSHOT_MIN_FREE_MIB_BY_DEV`) rather than `stage_idx`.
+ContigSnapshotPool& contig_snapshot_stage_pool_agx(int stage_idx, int device = -1) noexcept;
 
 /// Sibling per-device snapshot pool for MTP draft KV (`blk.40`, `<= 8` regions, capped <= 128 MiB).
 /// Kept separate from main stage pools so single-GPU layouts (10 QSA layers = 62 regions)
 /// never exceed `kContigMaxRegions` (64).
 ContigSnapshotPool& contig_snapshot_mtp_pool_agx(int device) noexcept;
 
+/// Reset global stage/MTP pool registries (CPU standalone unit tests only).
+void contig_snapshot_reset_stage_pools_for_tests_agx() noexcept;
+
 /// Canonical MTP snapshot cell count for shared prefix length `shared_len`:
 /// strictly `[0 .. shared_len - 1)` so cell `shared_len - 1` (which pairs `R_{shared_len - 1}`
-/// with leader's unique suffix token `ids[shared_len]`) is NEVER captured or broadcast to peers!
+/// with leader's unique suffix token `ids[shared_len]`) is NEVER captured or broadcast to peers.
 inline int64_t contig_mtp_prefix_cells_agx(int64_t shared_len) noexcept {
     return (shared_len > 1) ? (shared_len - 1) : 0;
 }
 
-/// Bounded MTP sibling pool budget in bytes (strictly capped <= 128 MiB; 0 when main pool is 0).
-uint64_t contig_snapshot_mtp_pool_budget_bytes_agx() noexcept;
+/// Effective per-device main snapshot pool budget in bytes, reading opt-in
+/// `STRATA_CONTIG_SNAPSHOT_POOL_MIB_BY_DEV` (e.g. "2048,512,1536,1280") with fallback to
+/// scalar `STRATA_CONTIG_SNAPSHOT_POOL_MIB` (default 512 MiB).
+uint64_t contig_snapshot_pool_budget_bytes_for_dev_agx(int device) noexcept;
 
-/// Effective per-device free VRAM floor in bytes, harmonizing `STRATA_CONTIG_SNAPSHOT_MIN_FREE_MIB`
-/// with `STRATA_PARK_PER_DEVICE_RING` per-device floors (`>= 1,200 MiB` on protected GPU1).
+/// Bounded MTP sibling pool budget in bytes for `device` (strictly capped <= 128 MiB; 0 when
+/// the device's main pool budget is 0).
+uint64_t contig_snapshot_mtp_pool_budget_bytes_agx(int device = 0) noexcept;
+
+/// Effective per-device free VRAM floor in bytes, reading opt-in
+/// `STRATA_CONTIG_SNAPSHOT_MIN_FREE_MIB_BY_DEV` (fallback: scalar `STRATA_CONTIG_SNAPSHOT_MIN_FREE_MIB`)
+/// and harmonizing with `STRATA_PARK_PER_DEVICE_RING` per-device floors.
 uint64_t contig_snapshot_effective_min_free_bytes_agx(int device) noexcept;
 
 // =================================================================================================
@@ -433,6 +454,15 @@ struct ContigPrefixCluster {
     int64_t          shared_len = 0;
 };
 
+/// Vision-aware cluster of >= 2 requests sharing BOTH an aligned token prefix strictly longer than
+/// `base_pfx` AND an identical non-zero expanded-span `image_key_hash` over `[0..shared_len)`.
+struct ContigVisionPrefixCluster {
+    std::vector<int> member_indices;
+    int64_t          base_pfx       = 0;
+    int64_t          shared_len     = 0;
+    uint64_t         image_key_hash = 0;
+};
+
 /// Bucket `count` sequences by `(base_pfxs[i], hash128(seqs[i][base_pfx .. base_pfx + min_delta)))`
 /// and compute exact `idx_block`-aligned `shared_len` per bucket of size >= 2 (isolating stray
 /// probes and enabling multi-level hierarchical prefix trees).
@@ -443,6 +473,22 @@ std::vector<ContigPrefixCluster> contig_cluster_prefixes_agx(const int64_t* cons
                                                              int64_t idx_block,
                                                              int64_t min_prefix) noexcept;
 
+/// Image-keyed prefix clustering for vision cohorts (`STRATA_BADMIT_VISION_SNAPSHOT_CLONE=1` +
+/// `STRATA_CONTIG_SNAPSHOT_IMAGE_KEYS=1`). Requires non-empty expanded image spans and
+/// `delta_clean[i] != 0` (`mrope_decoupled_compute_delta_agx == true`) for every member, buckets
+/// strictly by `(base_pfx, req_total, token_hash128, image_key_hash)`, clamps before any mid-image
+/// cut or diverging image span, and guarantees identical non-zero `image_key_hash` across all
+/// returned cluster members (zero cross-image foreign leak even for identical-resolution frames).
+std::vector<ContigVisionPrefixCluster> contig_cluster_vision_prefixes_agx(
+    const int64_t* const* seqs,
+    const int64_t* lens,
+    const int64_t* base_pfxs,
+    const std::vector<ContigImageSpan>* const* spans,
+    const uint8_t* delta_clean,
+    int count,
+    int64_t idx_block,
+    int64_t min_prefix) noexcept;
+
 /// Choose the best cluster leader offset in `member_indices` (preferring a slot whose `slot_mtp`
 /// resides on `last_dev_pfx` for zero-copy MTP residual prefill under `STRATA_GROUP_DIST_MTP=3`).
 int contig_pick_cluster_leader_index_agx(const int* member_mtp_devs,
@@ -451,7 +497,7 @@ int contig_pick_cluster_leader_index_agx(const int* member_mtp_devs,
 
 /// Cross-GPU BAR1-P2P MTP copy (`1x cudaMemcpyPeerAsync` per region over `[0..prefix_len-1)`) from
 /// `src` on `src_dev` into `dst_rep` on `dst_dev`, then local pool capture + multicast to
-/// `dst_peers_rest[0..n_rest-1]` on `dst_dev` (zero cross-device kernel dereference -> zero Xid 31!).
+/// `dst_peers_rest[0..n_rest-1]` on `dst_dev` (zero cross-device kernel dereference -> zero Xid 31).
 bool contig_snapshot_p2p_copy_mtp_to_peer_agx(int src_dev,
                                               const strata::core::QsaState& src,
                                               int dst_dev,
@@ -537,7 +583,7 @@ struct ContigSessionLayoutInfo {
 };
 
 /// Extract all flat contiguous device regions of a private `SessionState` for prefix length `upto`.
-/// Returns false (fail-closed!) if the session uses `shared_kv`, `idx_pooled_shared`, `kv_mode != 0`,
+/// Returns false (fail-closed) if the session uses `shared_kv`, `idx_pooled_shared`, `kv_mode != 0`,
 /// `gdn_defer`, `gdn_cow_fork`, `ReplaySSM/State16`, `E12` shadow, or non-contiguous layout.
 bool contig_extract_session_regions_agx(const strata::core::SessionState& ss,
                                         const strata::core::ModelGeometry& g,
@@ -571,8 +617,9 @@ bool contig_snapshot_multicast_from_session_agx(const strata::core::SessionState
                                                 void* stream,
                                                 std::string& err) noexcept;
 
-/// Try immutable snapshot HIT in stage `stage_idx`'s pool for `(ids[0..prefix_len), lora_epoch)`
-/// and multicast-clone directly into `dsts[0..n_dst-1]` in ONE kernel launch!
+/// Try immutable snapshot HIT in stage `stage_idx`'s pool for
+/// `(ids[0..prefix_len), lora_epoch, image_key_hash)` and multicast-clone directly into
+/// `dsts[0..n_dst-1]` in ONE kernel launch.
 /// Returns true on HIT + successful async clone launch; false on MISS (or ineligible layout).
 bool contig_snapshot_try_restore_multicast_agx(int stage_idx,
                                                int device,
@@ -583,7 +630,9 @@ bool contig_snapshot_try_restore_multicast_agx(int stage_idx,
                                                int n_dst,
                                                const strata::core::ModelGeometry& g,
                                                void* stream,
-                                               std::string& err) noexcept;
+                                               std::string& err,
+                                               uint64_t image_key_hash = 0,
+                                               int32_t* out_mrope_delta = nullptr) noexcept;
 
 /// Build expanded `ContigImageSpan` descriptors from prompt token IDs, image key starts/hashes,
 /// and 3D `mrope_host` `(t, h, w)` coordinates (hashing exact per-image preprocess geometry).
@@ -613,9 +662,9 @@ bool contig_snapshot_try_restore_single_i32_agx(int stage_idx,
                                                 int32_t* out_mrope_delta = nullptr) noexcept;
 
 /// Capture an immutable snapshot of `src` at prefix `ids[0..prefix_len)` into stage `stage_idx`'s
-/// VRAM-bounded LRU pool (respecting >= 1,200 MiB free VRAM floor), and optionally fan out to
+/// VRAM-bounded LRU pool (respecting configured free VRAM floor), and optionally fan out to
 /// `peers[0..n_peers-1]` in ONE multicast launch directly from the immutable snapshot (or directly
-/// from `src` if VRAM floor declined pool insertion!).
+/// from `src` if VRAM floor declined pool insertion).
 bool contig_snapshot_capture_and_multicast_agx(int stage_idx,
                                                int device,
                                                const int64_t* ids,

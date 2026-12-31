@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -122,11 +123,14 @@ struct LeaseUploadTracker {
     std::vector<std::pair<int, cudaStream_t>> streams;
 
     void record(int dev, cudaStream_t stream) noexcept {
-        std::lock_guard<std::mutex> lk(mu);
-        for (const auto& p : streams) {
-            if (p.first == dev && p.second == stream) return;
+        try {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto& p : streams) {
+                if (p.first == dev && p.second == stream) return;
+            }
+            streams.emplace_back(dev, stream);
+        } catch (...) {
         }
-        streams.emplace_back(dev, stream);
     }
 
     void sync_all() noexcept {
@@ -289,7 +293,7 @@ struct VisionShmRequestLease::Impl {
             registered_los.clear();
         }
         // Synchronize every Stage-0 stream that launched async D2D (CUDA IPC) or pinned H2D DMA
-        // BEFORE closing CUDA IPC handles or releasing SHM ring slots back to the producer!
+        // BEFORE closing CUDA IPC handles or releasing SHM ring slots back to the producer.
         if (upload_tracker) {
             upload_tracker->sync_all();
         }
@@ -541,13 +545,29 @@ bool vision_shm_zero_copy_out_env_agx() noexcept {
 }
 
 template <typename RangeT>
+bool vision_shm_range_forbids_host_fallback_agx(const RangeT& r,
+                                                bool zc_env,
+                                                bool eff_ipc_base_present,
+                                                bool eff_ipc_only) noexcept {
+    return !vision_pack_host_fallback_allowed_agx(
+        /*in_shm_registry=*/true, eff_ipc_only, zc_env, eff_ipc_base_present, r.host_pinned);
+}
+
+template <typename RangeT>
 bool vision_shm_range_forbids_host_fallback_agx(const RangeT& r, bool zc_env) noexcept {
+    bool ipc_base_present = (r.cuda_ipc_base != nullptr);
     bool ipc_only = false;
     if constexpr (requires(const RangeT& x) { x.cuda_ipc_only; }) {
         ipc_only = r.cuda_ipc_only;
     }
-    return !vision_pack_host_fallback_allowed_agx(
-        /*in_shm_registry=*/true, ipc_only, zc_env, r.cuda_ipc_base != nullptr, r.host_pinned);
+    if constexpr (requires(const RangeT& x) { x.streaming_slot; x.stream_state; }) {
+        if (r.streaming_slot && r.stream_state) {
+            std::lock_guard<std::mutex> lk(r.stream_state->mu);
+            if (r.stream_state->lazy_cuda_ipc_floats != nullptr) ipc_base_present = true;
+            ipc_only = ipc_only || r.stream_state->lazy_cuda_ipc_only;
+        }
+    }
+    return vision_shm_range_forbids_host_fallback_agx(r, zc_env, ipc_base_present, ipc_only);
 }
 
 bool prefill_try_upload_vision_shm_run_agx(float* dst_dev,
@@ -616,7 +636,7 @@ bool prefill_try_upload_vision_shm_run_agx(float* dst_dev,
         int eff_ipc_dev = s.range.cuda_ipc_dev;
         bool eff_ipc_only = s.range.cuda_ipc_only;
 
-        // GENI_S streaming ViT-to-LLM overlap: await READY + verify CRC32 once per in-flight slot before DMA.
+        // streaming streaming ViT-to-LLM overlap: await READY + verify CRC32 once per in-flight slot before DMA.
         if (s.in_registry && s.range.streaming_slot && s.range.stream_state && s.range.cached_ring &&
             s.range.cached_ring->ring) {
             auto& ss = *s.range.stream_state;
@@ -690,7 +710,8 @@ bool prefill_try_upload_vision_shm_run_agx(float* dst_dev,
         }
         if (uploaded) continue;
         if (s.in_registry && (eff_ipc_only ||
-                              vision_shm_range_forbids_host_fallback_agx(s.range, vision_shm_zero_copy_out_env_agx()))) {
+                              vision_shm_range_forbids_host_fallback_agx(
+                                  s.range, vision_shm_zero_copy_out_env_agx(), eff_ipc_base != nullptr, eff_ipc_only))) {
             // Never fall back to unwritten host SHM bytes on a CUDA-IPC-only slot.
             std::fprintf(stderr,
                          "[strata-agx] vision_shm_ipc: ERROR CUDA-IPC-only D2D upload failed (cur_dev=%d, ipc_dev=%d)\n",
@@ -709,7 +730,8 @@ bool prefill_try_upload_vision_shm_run_agx(float* dst_dev,
         if (out_fatal != nullptr &&
             (any_ipc_only ||
              (s.in_registry && (eff_ipc_only ||
-                                vision_shm_range_forbids_host_fallback_agx(s.range, vision_shm_zero_copy_out_env_agx()))))) {
+                                vision_shm_range_forbids_host_fallback_agx(
+                                    s.range, vision_shm_zero_copy_out_env_agx(), eff_ipc_base != nullptr, eff_ipc_only))))) {
             *out_fatal = true;
         }
         return false;

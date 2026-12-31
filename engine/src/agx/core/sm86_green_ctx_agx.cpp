@@ -6,7 +6,9 @@
 
 #include "strata/agx/sm86_green_ctx.hpp"
 
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env_prefill.hpp"
+#include "strata/agx/green_ctx_pp4_agx.hpp"
 #include "strata/core/on_device.hpp"
 
 #include <cuda.h>
@@ -41,6 +43,7 @@ struct GreenCtxDriverApi {
     CUresult(CUDAAPI* fn_green_ctx_destroy)(CUgreenCtx) = nullptr;
     CUresult(CUDAAPI* fn_green_ctx_stream_create)(CUstream*, CUgreenCtx, unsigned int, int) = nullptr;
     CUresult(CUDAAPI* fn_ctx_from_green_ctx)(CUcontext*, CUgreenCtx) = nullptr;
+    CUresult(CUDAAPI* fn_green_ctx_get_res)(CUgreenCtx, CUdevResource*, CUdevResourceType) = nullptr;
 #endif
 };
 
@@ -60,7 +63,7 @@ const GreenCtxDriverApi& green_ctx_driver_api() noexcept {
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12040)
         void* lib = nullptr;
 #if defined(_WIN32)
-        lib = static_cast<void*>(LoadLibraryA("nvcuda.dll"));
+        lib = static_cast<void*>(LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
 #else
         lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (lib == nullptr) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
@@ -91,12 +94,15 @@ const GreenCtxDriverApi& green_ctx_driver_api() noexcept {
             load_cuda_driver_sym(lib, "cuGreenCtxStreamCreate"));
         a.fn_ctx_from_green_ctx =
             reinterpret_cast<decltype(a.fn_ctx_from_green_ctx)>(load_cuda_driver_sym(lib, "cuCtxFromGreenCtx"));
+        a.fn_green_ctx_get_res =
+            reinterpret_cast<decltype(a.fn_green_ctx_get_res)>(load_cuda_driver_sym(lib, "cuGreenCtxGetDevResource"));
 
         a.available =
             a.fn_init != nullptr && a.fn_device_get != nullptr && a.fn_stream_destroy != nullptr &&
             a.fn_stream_sync != nullptr && a.fn_device_get_res != nullptr && a.fn_sm_split_by_count != nullptr &&
             a.fn_res_gen_desc != nullptr && a.fn_green_ctx_create != nullptr && a.fn_green_ctx_destroy != nullptr &&
-            a.fn_green_ctx_stream_create != nullptr && a.fn_ctx_from_green_ctx != nullptr;
+            (a.fn_green_ctx_stream_create != nullptr || green_ctx_has_124_fallback_agx()) &&
+            a.fn_ctx_from_green_ctx != nullptr;
 #endif
         return a;
     }();
@@ -157,8 +163,11 @@ Sm86GreenCtxPair& Sm86GreenCtxPair::operator=(Sm86GreenCtxPair&& other) noexcept
 
 void Sm86GreenCtxPair::reset() noexcept {
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12040)
+    int probe_dev = -1;
+    const cudaError_t probe = cudaGetDevice(&probe_dev);
+    const bool unloading = (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError);
     const auto& api = green_ctx_driver_api();
-    if (device_ >= 0) {
+    if (!unloading && device_ >= 0) {
         const strata::core::OnDevice on(device_);
         if (primary_stream_ != nullptr) {
             if (api.fn_stream_sync != nullptr) (void) api.fn_stream_sync(static_cast<CUstream>(primary_stream_));
@@ -308,11 +317,20 @@ bool Sm86GreenCtxPair::init(int device, const char* spec_override) noexcept {
         return false;
     }
 
+    const DeviceProfile prof = device_profile_agx(device);
+    const int driver_version = prof.driver_version;
+    const unsigned int split_flags = (driver_version >= 12050) ? 1u : 0u;
+
     CUdevResource primary_res{};
     CUdevResource aux_res{};
     unsigned int nb_groups = 1u;
-    const CUresult r_split = api.fn_sm_split_by_count(
-        &primary_res, &nb_groups, &sm_res, &aux_res, 0u, static_cast<unsigned int>(plan.primary_sms));
+    CUresult r_split = api.fn_sm_split_by_count(
+        &primary_res, &nb_groups, &sm_res, &aux_res, split_flags, static_cast<unsigned int>(plan.primary_sms));
+    if (r_split == CUDA_ERROR_INVALID_VALUE && split_flags != 0u) {
+        nb_groups = 1u;
+        r_split = api.fn_sm_split_by_count(
+            &primary_res, &nb_groups, &sm_res, &aux_res, 0u, static_cast<unsigned int>(plan.primary_sms));
+    }
     if (r_split == CUDA_ERROR_NOT_SUPPORTED) {
         status_reason_ = "split_not_supported";
         return false;
@@ -327,8 +345,7 @@ bool Sm86GreenCtxPair::init(int device, const char* spec_override) noexcept {
 
     CUdevResourceDesc desc_p = nullptr;
     CUdevResourceDesc desc_a = nullptr;
-    if (api.fn_res_gen_desc(&desc_p, &primary_res, 1u) != CUDA_SUCCESS ||
-        api.fn_res_gen_desc(&desc_a, &aux_res, 1u) != CUDA_SUCCESS) {
+    if (api.fn_res_gen_desc(&desc_p, &primary_res, 1u) != CUDA_SUCCESS) {
         status_reason_ = "gen_desc_failed";
         return false;
     }
@@ -344,10 +361,45 @@ bool Sm86GreenCtxPair::init(int device, const char* spec_override) noexcept {
         status_reason_ = "green_ctx_primary_create_failed";
         return false;
     }
-    const CUresult r_ca = api.fn_green_ctx_create(&gctx_a, desc_a, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM);
-    if (r_ca != CUDA_SUCCESS || gctx_a == nullptr) {
+
+    // Create auxiliary Green Context from `aux_res`. On non-8-multiple SM counts (46/58/66/70/76/84/170/188)
+    // and 12-SM GPCs (AD103/GB203), raw `aux_res` can fail direct creation: fall back to a 2nd aligned
+    // split or multi-group `grps[64]` split with IGNORE_SM_COSCHEDULING.
+    bool aux_ok = (api.fn_res_gen_desc(&desc_a, &aux_res, 1u) == CUDA_SUCCESS &&
+                   api.fn_green_ctx_create(&gctx_a, desc_a, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS &&
+                   gctx_a != nullptr);
+    if (!aux_ok) {
+        const unsigned int align_u = static_cast<unsigned int>(plan.cosched_align > 0 ? plan.cosched_align : 1);
+        const unsigned int aligned_aux = (aux_res.sm.smCount / align_u) * align_u;
+        CUdevResource aux2{}, rem2{};
+        unsigned int nb2 = 1u;
+        if (aligned_aux >= static_cast<unsigned int>(plan.min_sm_partition) &&
+            api.fn_sm_split_by_count(&aux2, &nb2, &aux_res, &rem2, split_flags, aligned_aux) == CUDA_SUCCESS &&
+            nb2 >= 1u &&
+            api.fn_res_gen_desc(&desc_a, &aux2, 1u) == CUDA_SUCCESS &&
+            api.fn_green_ctx_create(&gctx_a, desc_a, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS &&
+            gctx_a != nullptr) {
+            aux_ok = true;
+        }
+    }
+    if (!aux_ok) {
+        const unsigned int align_u = static_cast<unsigned int>(plan.cosched_align > 0 ? plan.cosched_align : 1);
+        CUdevResource grps[64]{};
+        CUdevResource rem3{};
+        unsigned int nb_grps = 64u;
+        if (api.fn_sm_split_by_count(grps, &nb_grps, &aux_res, &rem3, split_flags, align_u) == CUDA_SUCCESS &&
+            nb_grps >= 1u) {
+            if (nb_grps > 64u) nb_grps = 64u;
+            if (api.fn_res_gen_desc(&desc_a, grps, nb_grps) == CUDA_SUCCESS &&
+                api.fn_green_ctx_create(&gctx_a, desc_a, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS &&
+                gctx_a != nullptr) {
+                aux_ok = true;
+            }
+        }
+    }
+    if (!aux_ok) {
         (void) api.fn_green_ctx_destroy(gctx_p);
-        status_reason_ = (r_ca == CUDA_ERROR_NOT_SUPPORTED) ? "green_ctx_not_supported" : "green_ctx_aux_create_failed";
+        status_reason_ = "green_ctx_aux_create_failed";
         return false;
     }
 
@@ -361,11 +413,23 @@ bool Sm86GreenCtxPair::init(int device, const char* spec_override) noexcept {
         return false;
     }
 
-    // Create two strictly separate CU_STREAM_NON_BLOCKING streams (#385732 separate-graph law).
+    // Create two strictly separate CU_STREAM_NON_BLOCKING streams (#385732 separate-graph law),
+    // supporting CUDA 12.4 via green_ctx_create_stream_124_agx when cuGreenCtxStreamCreate is absent.
     CUstream st_p = nullptr;
     CUstream st_a = nullptr;
-    if (api.fn_green_ctx_stream_create(&st_p, gctx_p, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS ||
-        api.fn_green_ctx_stream_create(&st_a, gctx_a, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS) {
+    auto create_stream = [&](CUgreenCtx gctx, CUstream& out_st) noexcept -> bool {
+        if (api.fn_green_ctx_stream_create != nullptr) {
+            return api.fn_green_ctx_stream_create(&out_st, gctx, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
+                   out_st != nullptr;
+        }
+        void* raw = nullptr;
+        if (!green_ctx_create_stream_124_agx(reinterpret_cast<void*>(gctx), device, &raw, 0) || raw == nullptr) {
+            return false;
+        }
+        out_st = reinterpret_cast<CUstream>(raw);
+        return true;
+    };
+    if (!create_stream(gctx_p, st_p) || !create_stream(gctx_a, st_a)) {
         if (st_a != nullptr) (void) api.fn_stream_destroy(st_a);
         if (st_p != nullptr) (void) api.fn_stream_destroy(st_p);
         (void) api.fn_green_ctx_destroy(gctx_a);
@@ -374,9 +438,21 @@ bool Sm86GreenCtxPair::init(int device, const char* spec_override) noexcept {
         return false;
     }
 
+    int actual_p = static_cast<int>(primary_res.sm.smCount);
+    int actual_a = static_cast<int>(aux_res.sm.smCount);
+    if (api.fn_green_ctx_get_res != nullptr) {
+        CUdevResource qp{}, qa{};
+        if (api.fn_green_ctx_get_res(gctx_p, &qp, CU_DEV_RESOURCE_TYPE_SM) == CUDA_SUCCESS) {
+            actual_p = static_cast<int>(qp.sm.smCount);
+        }
+        if (api.fn_green_ctx_get_res(gctx_a, &qa, CU_DEV_RESOURCE_TYPE_SM) == CUDA_SUCCESS) {
+            actual_a = static_cast<int>(qa.sm.smCount);
+        }
+    }
+
     device_ = device;
-    primary_sms_ = static_cast<int>(primary_res.sm.smCount);
-    aux_sms_ = static_cast<int>(aux_res.sm.smCount);
+    primary_sms_ = actual_p;
+    aux_sms_ = actual_a;
     primary_gctx_ = static_cast<void*>(gctx_p);
     aux_gctx_ = static_cast<void*>(gctx_a);
     primary_stream_ = static_cast<void*>(st_p);

@@ -66,7 +66,7 @@ bool test_replay_ssm_multi_step_and_rollback() {
     // Diverse sequence of speculative windows (T, n_keep), including full rejects (0), partial accepts,
     // full accepts, wide windows (12, 16), and early-flush triggers (h + 2*T > 16).
     const int plan[][2] = {
-        {4, 3}, {4, 2}, {4, 4}, {4, 1}, {4, 0},  // triggers early flush around step 3-4 + tests full reject!
+        {4, 3}, {4, 2}, {4, 4}, {4, 1}, {4, 0},  // triggers early flush around step 3-4 + tests full reject.
         {3, 3}, {6, 4}, {8, 5}, {2, 2}, {1, 1},
         {4, 3}, {4, 4}, {4, 2}, {12, 7}, {16, 9},
         {1, 1}, {1, 1}, {1, 1}, {5, 0}, {5, 4},
@@ -84,7 +84,7 @@ bool test_replay_ssm_multi_step_and_rollback() {
     for (int step = 0; step < n_steps; ++step) {
         const int T = plan[step][0];
         const int n_keep = plan[step][1];
-        const bool abort_no_commit = (step == 11);  // Verify-without-commit abort safety check!
+        const bool abort_no_commit = (step == 11);  // Verify-without-commit abort safety check.
 
         std::vector<float> q_win(static_cast<size_t>(T * kS)), k_win(static_cast<size_t>(T * kS));
         std::vector<float> v_win(static_cast<size_t>(T * kS)), z_win(static_cast<size_t>(T * kS));
@@ -335,7 +335,7 @@ bool test_flashqla_long_context_and_fla792_canaries() {
     for (int T : {1, 7, 13, 31, 32, 33, 65, 129, 257}) {
         all_ok = all_ok && run_case(T, -1.0, -0.002, false, "odd-tail");
     }
-    // 262K-equivalent extreme cumulative decay stress (total Gamma < -25,000 across 128 chunks!)
+    // 262K-equivalent extreme cumulative decay stress (total Gamma < -25,000 across 128 chunks)
     all_ok = all_ok && run_case(4096, -12.0, -0.5, false, "262K-decay-stress");
     // Multimodal vision outlier canary (1e20 spikes + extreme V + beta=0.9999 + odd length T=77)
     all_ok = all_ok && run_case(77, -3.0, -1e-5, true, "fla792-multimodal-canary");
@@ -353,7 +353,7 @@ bool test_kgrp128_outlier_isolation_and_bf16out_clamp() {
     if (clamp_fp16_nan_preserving(123.5f) != 123.5f) return false;
 
     // Verify K_GRP=128 per-head INT8 quantization isolates a 100x multimodal channel spike in head 7
-    // on ssm_out shape (K=4096 = 32 GDN heads * 128, N=64, T=16) vs coarse per-row W8A8!
+    // on ssm_out shape (K=4096 = 32 GDN heads * 128, N=64, T=16) vs coarse per-row W8A8.
     std::mt19937 rng(1284096u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     constexpr int T = 16, N = 64, K = 4096, KG = 128;
@@ -458,7 +458,7 @@ bool test_roofline_math_30_gdn_layers() {
 
     // Prefill elementwise launches per chunk across 30 GDN layers on sm_86/sm_89:
     // Upstream: gdn_gates + gdn_conv_tiled + gdn_conv_hist + gdn_l2 = 4 launches/layer * 30 = 120 launches.
-    // FlashQLA fused prep epilogue: 1 launch/layer * 30 = 30 launches -> 90 launches eliminated/chunk!
+    // FlashQLA fused prep epilogue: 1 launch/layer * 30 = 30 launches -> 90 launches eliminated/chunk.
     const int launches_saved = (4 - 1) * 30;
     const bool ok = (std::fabs(kStateMiB - 2.0) < 1e-9) && (speedup_spec > 2.0) && (launches_saved == 90);
     std::printf("[Suite 4: 30-Layer Roofline Audit] upstream_spec=%.1f MiB/step replay_ssm=%.1f MiB/step (%.2fx BW gain), prefill_launches_saved=%d/chunk -> %s\n",
@@ -483,7 +483,7 @@ bool test_deltalog_split4_fp64_and_lifecycle_invariants() {
     //    - Tightened h + T > 8 predicate (h=4, T=4 MUST NOT flush; h=8, T=4 MUST flush)
     //    - Synchronized single-head -80.0f underflow early-flush across all 32 heads
     //    - Partial accepts, full rejects (n_keep=0), abort-without-commit
-    //    - Lifecycle flush-on-park / checkpoint-save / contig_snapshot_clone / rewind / prefill!
+    //    - Lifecycle flush-on-park / checkpoint-save / contig_snapshot_clone / rewind / prefill.
     constexpr int HK = 16, HV = 32, C = 2 * HK * kS + HV * kS, ZV = HV * kS;
     std::mt19937 rng(47002026u);
     std::normal_distribution<double> nd(0.0, 1.0);
@@ -512,7 +512,7 @@ bool test_deltalog_split4_fp64_and_lifecycle_invariants() {
     for (auto& w : proj_W) w = static_cast<float>(nd(rng) * 0.03);
 
     CpuDeltaLogLayer ring{};
-    // Lifecycle checkpoint/park/clone/rewind snapshots (stored strictly as canonical materialized FP32 state!).
+    // Lifecycle checkpoint/park/clone/rewind snapshots (stored strictly as canonical materialized FP32 state).
     std::vector<float> saved_ckpt_S;
     std::vector<std::vector<double>> saved_ckpt_ref;
     std::vector<float> cloned_peer_S;
@@ -520,22 +520,22 @@ bool test_deltalog_split4_fp64_and_lifecycle_invariants() {
 
     // Plan: (T, n_keep, action_tag):
     //   0 = normal speculative commit
-    //   1 = abort without commit (ring must preserve prior committed state!)
+    //   1 = abort without commit (ring must preserve prior committed state)
     //   2 = single-head (vh=27) triggers -80.0f underflow guard
-    //   3 = checkpoint save / park_ring (MUST flush ring before saving canonical S_0!)
-    //   4 = contig_snapshot_clone capture + clone to peer (MUST flush src & reset peer ring!)
-    //   5 = session rewind to saved_ckpt_S (MUST reset ring before/after overwriting S_0!)
-    //   6 = prefill transition read (MUST flush ring before direct S_0 read!)
+    //   3 = checkpoint save / park_ring (MUST flush ring before saving canonical S_0)
+    //   4 = contig_snapshot_clone capture + clone to peer (MUST flush src & reset peer ring)
+    //   5 = session rewind to saved_ckpt_S (MUST reset ring before/after overwriting S_0)
+    //   6 = prefill transition read (MUST flush ring before direct S_0 read)
     const int plan[][3] = {
         {4, 4, 0},  // step 0: h=0 -> 4 (no flush)
-        {4, 4, 0},  // step 1: h=4, T=4 -> 4+4=8 <= 8 -> MUST NOT flush! h -> 8
-        {4, 3, 0},  // step 2: h=8, T=4 -> 12 > 8 -> MUST flush [0..7]! h -> 3
+        {4, 4, 0},  // step 1: h=4, T=4 -> 4+4=8 <= 8 -> MUST NOT flush. h -> 8
+        {4, 3, 0},  // step 2: h=8, T=4 -> 12 > 8 -> MUST flush [0..7]. h -> 3
         {3, 0, 0},  // step 3: full reject (n_keep=0) -> h stays 3
-        {5, 5, 1},  // step 4: abort without commit -> h stays 3!
-        {2, 2, 3},  // step 5: commit h->5, then checkpoint save / park_ring flush -> h==0, snapshot saved!
+        {5, 5, 1},  // step 4: abort without commit -> h stays 3.
+        {2, 2, 3},  // step 5: commit h->5, then checkpoint save / park_ring flush -> h==0, snapshot saved.
         {3, 2, 2},  // step 6: vh=27 has gate=-30.0f * 3 = -90 <= -80 -> sets flush_flag=1, commit h->2
-        {2, 2, 0},  // step 7: h=2, T=2 (2+2<=8) BUT flush_flag==1 -> MUST flush synchronously across all 32 heads!
-        {3, 3, 4},  // step 8: contig_snapshot_clone capture -> flushes src (h->0), clones to peer with peer ring reset!
+        {2, 2, 0},  // step 7: h=2, T=2 (2+2<=8) BUT flush_flag==1 -> MUST flush synchronously across all 32 heads.
+        {3, 3, 4},  // step 8: contig_snapshot_clone capture -> flushes src (h->0), clones to peer with peer ring reset.
         {4, 2, 5},  // step 9: advance then REWIND to step 5 checkpoint (reset ring, restore S_0)
         {1, 1, 0},  // step 10: post-rewind odd-tail T=1
         {7, 5, 6},  // step 11: odd-tail T=7 + prefill transition flush -> h==0
@@ -608,11 +608,11 @@ bool test_deltalog_split4_fp64_and_lifecycle_invariants() {
             S_dl.data(), ring, hh.data(), C, hg.data(), hb.data(), hz.data(), norm_g32.data(), 1e-6f,
             hy.data(), HK, HV, T, /*self_commit=*/false, kS);
 
-        // Verify exact flush-predicate invariants!
-        if (step == 1 && did_flush) invariants_ok = false;       // h=4, T=4 -> 8<=8 must NOT flush!
-        if (step == 2 && !did_flush) invariants_ok = false;      // h=8, T=4 -> 12>8 MUST flush!
-        if (step == 6 && ring.flush_flag != 1) invariants_ok = false;  // single head <= -80 must set flush_flag!
-        if (step == 7 && !did_flush) invariants_ok = false;      // flush_flag==1 MUST force synchronized flush!
+        // Verify exact flush-predicate invariants.
+        if (step == 1 && did_flush) invariants_ok = false;       // h=4, T=4 -> 8<=8 must NOT flush.
+        if (step == 2 && !did_flush) invariants_ok = false;      // h=8, T=4 -> 12>8 MUST flush.
+        if (step == 6 && ring.flush_flag != 1) invariants_ok = false;  // single head <= -80 must set flush_flag.
+        if (step == 7 && !did_flush) invariants_ok = false;      // flush_flag==1 MUST force synchronized flush.
 
         for (int t = 0; t < T; ++t) {
             std::vector<float> lr(kLogitDim, 0.0f), lt(kLogitDim, 0.0f);
@@ -642,15 +642,15 @@ bool test_deltalog_split4_fp64_and_lifecycle_invariants() {
             deltalog_split4_commit_cpu(ring, n_keep);
         }
 
-        // Lifecycle invariants: flush-on-park/checkpoint, contig_snapshot_clone, rewind, prefill!
+        // Lifecycle invariants: flush-on-park/checkpoint, contig_snapshot_clone, rewind, prefill.
         if (tag == 3) {
-            // Checkpoint save / park_ring MUST flush pending DeltaLog updates into S_0 before copying!
+            // Checkpoint save / park_ring MUST flush pending DeltaLog updates into S_0 before copying.
             deltalog_split4_flush_cpu(S_dl.data(), ring, HK, HV, kS);
             if (ring.head_len != 0 || ring.pending_T != 0 || ring.flush_flag != 0) invariants_ok = false;
             saved_ckpt_S = S_dl;
             saved_ckpt_ref = S_ref;
         } else if (tag == 4) {
-            // contig_snapshot_clone capture MUST flush src and reset peer ring before D2D copy!
+            // contig_snapshot_clone capture MUST flush src and reset peer ring before D2D copy.
             cloned_peer_ring.head_len = 5;  // simulate stale peer ring prior to clone
             cloned_peer_ring.flush_flag = 1;
             deltalog_split4_flush_cpu(S_dl.data(), ring, HK, HV, kS);
@@ -670,13 +670,13 @@ bool test_deltalog_split4_fp64_and_lifecycle_invariants() {
                 }
             }
         } else if (tag == 5) {
-            // Session rewind to step-5 checkpoint MUST reset ring & restore canonical materialized S_0!
+            // Session rewind to step-5 checkpoint MUST reset ring & restore canonical materialized S_0.
             deltalog_split4_reset_cpu(ring);
             S_dl = saved_ckpt_S;
             S_ref = saved_ckpt_ref;
             if (ring.head_len != 0 || ring.pending_T != 0 || ring.flush_flag != 0) invariants_ok = false;
         } else if (tag == 6) {
-            // Prefill read transition MUST flush pending DeltaLog updates into S_0!
+            // Prefill read transition MUST flush pending DeltaLog updates into S_0.
             deltalog_split4_flush_cpu(S_dl.data(), ring, HK, HV, kS);
             if (ring.head_len != 0) invariants_ok = false;
         }

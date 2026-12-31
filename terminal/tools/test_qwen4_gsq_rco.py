@@ -26,8 +26,8 @@ UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q
 UD_029 = tuple(b for b in UD if b != "UD-Q4_K_M")              # the Unsloth builds the 0.2.29 and 0.2.30 apps name (UD-Q4_K_M: app 0.2.31, qwen4_family.APP_FEATURE_MIN)
 GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 GSQ_OLD = GSQ                        # all four GSQ-RCO builds now offered on CUDA/HIP/SYCL; Q2_K_XL hardware-run by a user on CUDA (RTX 5070 Ti); no AMD run yet (was Intel Arc only in Control 0.1.78)
-UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); its Q2_K_XL stays sycl-only (Intel Arc), unlike ISTA's which is now offered on CUDA/HIP too
-UKIS_OLD = tuple(b for b in UKIS if not b.endswith("Q2_K_XL"))
+UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455): Q2_K_XL matches GSQ-RCO-Q2_K_XL on CUDA/HIP/SYCL
+UKIS_OLD = UKIS
 KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")                # ISTA-DASLab's kquants (0.2.32), appended last; never offered while their repo is not public (test_qwen4_kquants.py)
 ABL = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")                # SC117's abliterated GSQ-RCO files, appended after ISTA's four: GSQ builds too (same engine rule, same backends)
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")

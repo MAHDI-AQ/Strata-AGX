@@ -885,7 +885,7 @@ RadixCowPrepareResult RadixCowKvPool::prepare_write(strata::core::SharedKvPageCo
 
             if (head_keep > 0 && !(preserve_suffix && partial_tail)) {
                 // Sub-page prefix-only CoW copy: copy strictly [0 .. head_keep - 1] per KV head
-                // and ALWAYS preserve idx_pooled for all p >= 0 (fixes p > 0 idx_pooled drop!).
+                // and ALWAYS preserve idx_pooled for all p >= 0 (fixes p > 0 idx_pooled drop).
                 res.cow_copies.push_back(RadixCowCopy{
                     old_phys, new_phys, p, static_cast<int32_t>(head_keep), /*copy_idx_pooled=*/true});
                 ++cow_subpage_copies_;
@@ -986,7 +986,7 @@ bool RadixCowKvPool::clone_prefix(strata::core::SharedKvPageCore& core,
         src_pages[static_cast<size_t>(p)] = from_pt[p];
     }
 
-    // Properly release target's previous pages through RadixCowKvPool (NEVER bypass via core.release_from!).
+    // Properly release target's previous pages through RadixCowKvPool (NEVER bypass via core.release_from).
     release_from(core, to_pt, to_active, 0);
 
     if (n_pages > 0 && core.free_pages() < n_pages) {
@@ -1245,6 +1245,16 @@ struct SharedKvArenaExt {
     ~SharedKvArenaExt() {
         LiveRadixArenaRegistry::instance().remove(owner_arena);
 #ifndef STRATA_RADIX_COW_CPU_STANDALONE
+        int probe_dev = -1;
+        const cudaError_t probe = cudaGetDevice(&probe_dev);
+        if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+            cow_ready_event = nullptr;
+            upload_done_event = nullptr;
+            pack_stream = nullptr;
+            pack_stage_buf = nullptr;
+            pack_stage_bytes = 0;
+            return;
+        }
         const ScopedCudaDev on(device);
         if (pack_stream != nullptr) {
             (void) cudaStreamSynchronize(pack_stream);
@@ -1423,7 +1433,7 @@ bool shared_kv_radix_prepare_write_agx(strata::core::SharedKvBinding& b, int64_t
     {
         std::lock_guard<std::mutex> lk(a.mu);
         if (!a.agx_->radix.prepare_write_needs_mutation(a.core, b.host_page_table, b.max_pages, pos0, n_tokens)) {
-            return true;  // O(1) exclusive fast path (capture-safe!)
+            return true;  // O(1) exclusive fast path (capture-safe)
         }
         if (radix_stream_is_capturing(stream)) {
             a.agx_->radix.note_capture_blocked();
@@ -1624,7 +1634,7 @@ bool shared_kv_radix_commit_prefix_agx(strata::core::SharedKvBinding& b, const i
             upload_ok = false;
         } else {
             (void) a.agx_->record_cow_fence_locked(cs);
-            // Wait for dev_page_table H2D completion BEFORE returning duplicate phys pages to free_list!
+            // Wait for dev_page_table H2D completion BEFORE returning duplicate phys pages to free_list.
             if (!out.deferred_free_pages.empty()) {
                 if (!a.agx_->wait_upload_done_locked(cs)) {
                     err = "radix_cow_kv_pool: commit_prefix upload sync failed";
@@ -1634,7 +1644,8 @@ bool shared_kv_radix_commit_prefix_agx(strata::core::SharedKvBinding& b, const i
         }
     }
 #endif
-    if (!out.deferred_free_pages.empty()) {
+    // Gate deferred frees strictly on `upload_ok == true` so GPU dev_page_table never UAFs freed pages.
+    if (upload_ok && !out.deferred_free_pages.empty()) {
         std::lock_guard<std::mutex> lk(a.mu);
         out.freed_duplicate_pages += a.agx_->radix.finalize_deferred_frees(a.core, out.deferred_free_pages);
     }
@@ -1799,14 +1810,10 @@ int64_t shared_kv_radix_invalidate_lora_epoch_agx(strata::core::SharedKvArena& a
 }
 
 int64_t shared_kv_radix_invalidate_all_arenas_lora_epoch_agx(uint64_t lora_epoch) {
-    std::vector<strata::core::SharedKvArena*> snap;
-    {
-        auto& reg = LiveRadixArenaRegistry::instance();
-        std::lock_guard<std::mutex> lk(reg.mu);
-        snap = reg.arenas;
-    }
+    auto& reg = LiveRadixArenaRegistry::instance();
+    std::lock_guard<std::mutex> lk(reg.mu);
     int64_t total = 0;
-    for (strata::core::SharedKvArena* a : snap) {
+    for (strata::core::SharedKvArena* a : reg.arenas) {
         if (a != nullptr) {
             total += shared_kv_radix_invalidate_lora_epoch_agx(*a, lora_epoch);
         }

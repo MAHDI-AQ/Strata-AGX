@@ -5,7 +5,7 @@
 // (--ftz=true --prec-div=false --prec-sqrt=false --fmad=true) so `memcmp == 0` holds across all normal,
 // subnormal, negative-zero, and extreme-magnitude inputs on `hidden`, `histories[*]`, and `snap`.
 // Preserves runtime `n_cols` division (matching `rms_rep_rt_kernel`) and guards 8-byte `uint2` loads
-// of `w_conv1d_f16` with an automatic 2-byte scalar fallback. Zero STACK/LOCAL spills on sm_86 & sm_89!
+// of `w_conv1d_f16` with an automatic 2-byte scalar fallback. Zero ptxas reg-spills on sm_86 & sm_89.
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(1024, 1) ple_postops_slot_batch_24cta_sm89_ker
             float* const hist_h1 = hist_h0 + static_cast<size_t>(1024) * kPleHistory;
 
             // 100% coalesced load of [0..1023] x 9 and [1024..2047] x 9 into register-resident scalars.
-            // Bank = (tid * 9 + r) % 32 -> gcd(9, 32) == 1 -> zero SMEM bank conflicts!
+            // Bank = (tid * 9 + r) % 32 -> gcd(9, 32) == 1 -> zero SMEM bank conflicts.
 #pragma unroll
             for (int p = 0; p < kPleHistory; ++p) {
                 const int idx = p * 1024 + tid;
@@ -495,10 +495,10 @@ __global__ void __launch_bounds__(1024, 1) ple_postops_slot_batch_24cta_sm89_ker
 }
 
 // Stage 1 of 2-stage 100%-SM-saturated 0-ULP PLE postops (`kPleN == 2048`):
-// Grid: dim3(H=4, T) = 72 CTAs @ T=18 (96 @ T=24), Block: 512 threads (3 CTAs/SM, 448 B SMEM, 0 spills).
+// Grid: dim3(H=4, T) = 72 CTAs @ T=18 (96 @ T=24), Block: 512 threads (3 CTAs/SM, 448 B SMEM, 0 B ptxas reg-spills).
 // Each thread `tid` computes BOTH original 1024-thread lanes (`tid` and `tid + 512`) for exact 0-ULP
 // `rms_rep_rt_kernel` reduction order, then runs the native 512-thread `gate_kernel` reduction in registers
-// (ZERO `s_prod[2048]` SMEM, ZERO barrier for gate broadcast!), and writes `[gate_v, scale_c]` per `(t, h)`.
+// (ZERO `s_prod[2048]` SMEM, ZERO barrier for gate broadcast), and writes `[gate_v, scale_c]` per `(t, h)`.
 __global__ void __launch_bounds__(512, 2) ple_postops_gate_scale_512_kernel(
     const float* __restrict__ projected_key,
     const float* __restrict__ hidden,
@@ -530,7 +530,7 @@ __global__ void __launch_bounds__(512, 2) ple_postops_gate_scale_512_kernel(
         const float* const gn_k = w_norm_key + static_cast<size_t>(h) * kPleN;
         const float* const gn_q = w_norm_query + static_cast<size_t>(h) * kPleN;
 
-        // 1 + 2. Overlapped Key & Query weighted RMSNorm partials (exact 1024-thread reduction tree!).
+        // 1 + 2. Overlapped Key & Query weighted RMSNorm partials (exact 1024-thread reduction tree).
         float pk_v[kChunks];
         float hd_v[kChunks];
         float pk_lo = 0.0f, pk_hi = 0.0f;
@@ -570,7 +570,7 @@ __global__ void __launch_bounds__(512, 2) ple_postops_gate_scale_512_kernel(
         const float tot_q = ple_warp_sum(s_sums_q[lane]);
         const float scale_q = rsqrtf((tot_q / n_cols) + epsilon);
 
-        // 3. Exact 512-thread gate_kernel reduction in registers (zero s_prod SMEM!).
+        // 3. Exact 512-thread gate_kernel reduction in registers (zero s_prod SMEM).
         float sums[8] = {};
 #pragma unroll
         for (int k = 0; k < kChunks; ++k) {
@@ -584,7 +584,7 @@ __global__ void __launch_bounds__(512, 2) ple_postops_gate_scale_512_kernel(
         if (lane == 0) s_sums_g[warp] = gsum;
         __syncthreads();
 
-        // Every warp computes identical gate_v directly (eliminates broadcast barrier!).
+        // Every warp computes identical gate_v directly (eliminates broadcast barrier).
         float gtot = (lane < 16) ? s_sums_g[lane] : 0.0f;
         gtot = ple_warp_sum(gtot);
         const float s = __fmaf_rn(gate_scale, gtot, 0.0f);
@@ -626,9 +626,9 @@ __global__ void __launch_bounds__(512, 2) ple_postops_gate_scale_512_kernel(
 }
 
 // Stage 2 of 2-stage 100%-SM-saturated 0-ULP PLE postops (`kPleN == 2048`):
-// Grid: dim3(H * 8, groups) = 192 CTAs @ G=6 (32 CTAs @ C1 G=1!), Block: 256 threads (6 CTAs/SM, 9 KiB SMEM, 0 spills).
+// Grid: dim3(H * 8, groups) = 192 CTAs @ G=6 (32 CTAs @ C1 G=1), Block: 256 threads (6 CTAs/SM, 9 KiB SMEM, 0 B ptxas reg-spills).
 // Hoists `w_norm_conv` & `w_conv1d_f16` once into registers and runs ZERO `__syncthreads()` inside the token loop
-// for `REWIND || hist_snap == nullptr` (3 total barriers vs 18+ 1024-thread barriers in the 24-CTA kernel!).
+// for `REWIND || hist_snap == nullptr` (3 total barriers vs 18+ 1024-thread barriers in the 24-CTA kernel).
 template <bool REWIND>
 __global__ void __launch_bounds__(256, 4) ple_postops_conv_hist_256_kernel(
     float* __restrict__ hidden,
@@ -659,7 +659,7 @@ __global__ void __launch_bounds__(256, 4) ple_postops_conv_hist_256_kernel(
         }
         if (last_t < 0) return;
 
-        __shared__ float s_hist[kColTile * kPleHistory];  // 9,216 B; gcd(9, 32) == 1 -> 0 bank conflicts!
+        __shared__ float s_hist[kColTile * kPleHistory];  // 9,216 B; gcd(9, 32) == 1 -> 0 bank conflicts.
 
         constexpr size_t kHistStride = static_cast<size_t>(kPleHistory) * static_cast<size_t>(kPleD);
         const size_t tile_hist_off = (static_cast<size_t>(h) * static_cast<size_t>(kPleN) + static_cast<size_t>(col_base)) * kPleHistory;

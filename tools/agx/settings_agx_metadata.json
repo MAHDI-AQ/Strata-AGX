@@ -1,1445 +1,1404 @@
 {
-  "_about": "Hand-maintained Strata-AGX flag metadata overlay merged deterministically with upstream terminal/data/settings-register.json via tools/agx/sync_settings_register.py.",
-  "flags": {
-    "STRATA_ADAPTIVE_BYIELD": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+  "defaults": {
+    "agx_owner": "agx-sidecar",
+    "agx_note_opt_in": "Strata-AGX opt-in sidecar setting (default OFF); keeps upstream v0.2.42 baseline invariant unless explicitly enabled.",
+    "agx_note_on": "Strata-AGX fast path ON by default; set =0 to roll back to baseline behavior.",
+    "upstream_unsure_note": "Upstream v0.2.42 engine switch retained verbatim without AGX modification."
+  },
+  "entries": {
+    "STRATA_ADMIT_COHORT_AUTO_WIDTH": {
+      "status": "opt-in",
+      "note": "Opt-in automatic admission cohort width sizing removing small batch_max and mixed-cold caps while preserving solo zero-wait bypass (default 0 = off)."
+    },
+    "STRATA_ADMIT_DECODE_FAIR_STEPS": {
+      "status": "opt-in",
+      "note": "Opt-in number of decode windows forced between consecutive admissions when active batch slots are decoding (default 0 = off)."
     },
     "STRATA_ADMIT_INTERLEAVE_AGED": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:129."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in switch in terminal/serve/agx/badmit.py enabling aged-request interleaving during batch admission."
     },
-    "STRATA_ALLOW_UPSTREAM_NV_DEFAULTS": {
-      "default": "0",
-      "scope": "sm_86/sm_89",
-      "status": "diagnostic",
-      "note": "Bypass Ruling 4 filter_nv_defaults() stripping of STRATA_NV8211=1, STRATA_GU_SWIGLU=1, STRATA_EXP_MODE=8, STRATA_SIDE_MIXER=2."
+    "STRATA_ADMIT_VISION_FAIR_QUOTA": {
+      "status": "opt-in",
+      "note": "Opt-in max consecutive short text admissions before yielding one admission turn to queued vision requests under STRATA_ADMIT_SHORT_FIRST (default 0 = off)."
     },
-    "STRATA_AMPERE_SM86_STAGE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_AGX_RULING4": {
+      "status": "opt-in",
+      "note": "Opt-in GPU-architecture default-switch filter for AGX runtime; keeps upstream nv_defaults_test intact when unset."
     },
-    "STRATA_ASYNC_BASE_SAVE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_ASGI_MAX_BODY_MIB": {
+      "status": "opt-in",
+      "note": "Maximum ASGI request body size in MiB for the heterogeneous router bridge (0 = legacy 16 MiB, or 64 MiB when STRATA_ASGI_ZERO_PARSE_ROUTE=1)."
     },
-    "STRATA_ATTN_SPLIT_HEAD": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:2081."
+    "STRATA_ASGI_ZERO_PARSE_MIN_BYTES": {
+      "status": "opt-in",
+      "note": "Minimum request body size in bytes before engaging the C-speed depth-1 byte scanner under STRATA_ASGI_ZERO_PARSE_ROUTE=1 (default 65536)."
+    },
+    "STRATA_ASGI_ZERO_PARSE_ROUTE": {
+      "status": "opt-in",
+      "note": "Opt-in depth-1 byte scanner bypassing full JSON parsing on large vision/text request bodies in the ASGI router bridge with fail-closed fallback (default 0 = off)."
+    },
+    "STRATA_BADMIT_ASYNC_PREP": {
+      "status": "opt-in",
+      "note": "Opt-in pipelined async per-stage session zero and event-fenced MTP prefill prep inside BADMIT cohorts (default 0 = off)."
+    },
+    "STRATA_BADMIT_COLD_CAP": {
+      "status": "opt-in",
+      "note": "Cap concurrent cold prefills admitted by AGX batch admission controller (0 = unlimited)."
+    },
+    "STRATA_BADMIT_COLD_MAX_DELTA": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_QWEN4_BADMIT_COLD_MAX_DELTA: max token delta for cold BADMIT cohort admission."
+    },
+    "STRATA_BADMIT_CONC_PREFILL": {
+      "status": "opt-in",
+      "note": "Opt-in concurrent prefill admission path under AGX batch-admit scheduler."
     },
     "STRATA_BADMIT_HEAVY_MAX_DELTA": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:132."
+      "status": "opt-in",
+      "note": "Serving-plane threshold in terminal/serve/agx/badmit.py capping heavy prefill delta tokens admitted together."
     },
-    "STRATA_BADMIT_MAX_DELTA": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:131."
+    "STRATA_BADMIT_MTP_RING_ASYNC": {
+      "status": "opt-in",
+      "note": "Opt-in 2-slot event-fenced async MTP bounce ring eliminating per-segment host stalls during multi-prompt BADMIT cohorts (default 0 = off)."
     },
-    "STRATA_BADMIT_SINGLE_GPU_GUARD": {
-      "default": "0",
-      "scope": "single-gpu",
-      "status": "planned-lane-c",
-      "note": "BADMIT single-GPU draft guard."
+    "STRATA_BADMIT_PIGGYBACK_MAX_DELTA": {
+      "status": "opt-in",
+      "note": "Max warm-delta token length eligible for zero-drain piggybacked admission under STRATA_BADMIT_PIGGYBACK_WARM=1 (default 1024, range 64..2048)."
     },
-    "STRATA_BASE_CLONE_CACHE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_BADMIT_PIGGYBACK_ROWS": {
+      "status": "opt-in",
+      "note": "Max prompt rows per group window allocated to a piggybacking warm rd_on slot inside piped_pack_group_ragged_agx (default 16, range 2..32)."
+    },
+    "STRATA_BADMIT_PIGGYBACK_WARM": {
+      "status": "opt-in",
+      "note": "Opt-in zero-drain piggybacked warm-delta admission (default 0): bypasses full pipeline drain for idle-slot warm turns <=1K tokens and widens rd_on packing with decode-first priority and strict D2D/GDN recall safety."
+    },
+    "STRATA_BADMIT_SUBCOHORT_SIZE": {
+      "status": "opt-in",
+      "note": "Maximum slots per streamed sub-wave under STRATA_BADMIT_SUBCOHORT_STREAM=1 (default 8, clamped 1..64)."
+    },
+    "STRATA_BADMIT_SUBCOHORT_STREAM": {
+      "status": "opt-in",
+      "note": "Opt-in sub-cohort streaming admission releasing BADM per completed sub-wave with decode pump interleaving for lower burst TTFT (default 0 = off)."
+    },
+    "STRATA_BADMIT_VISION_PACK": {
+      "status": "opt-in",
+      "note": "Opt-in dedicated vision-only BADMIT BGBDI cohort packing with fail-closed per-segment M-RoPE validation (default 0 = off)."
+    },
+    "STRATA_BADMIT_VISION_PACK_MAX": {
+      "status": "opt-in",
+      "note": "Maximum packed vision tickets per dedicated BADMIT BGBDI cohort under STRATA_BADMIT_VISION_PACK=1 (default 4, clamped 1..16)."
+    },
+    "STRATA_BAR1_P2P_SEM_TIMEOUT_MS": {
+      "status": "opt-in",
+      "note": "Watchdog timeout in milliseconds for BAR1-P2P device-memory release/acquire semaphore waits (default 5000, clamped 10..60000)."
+    },
+    "STRATA_BASE2_EX2_SFU": {
+      "status": "opt-in",
+      "note": "Opt-in base-2 SFU MUFU.EX2/RCP online-softmax and GDN chunk-decay kernels hoisting log2(e) outside inner loops with exact base-e ABI preservation (default 0 = off)."
     },
     "STRATA_BASE_CLONE_DIRECT": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_BASE_CLONE_SINGLEFLIGHT": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:112."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in direct base-prefix clone path in terminal/serve/agx/nvme_tier.py."
     },
     "STRATA_BASE_PREFIX_CLONE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in base-prefix cloning in terminal/serve/session_router.py."
     },
-    "STRATA_BATCH_ADMIT": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_BF16_HMMA_WIDE": {
+      "status": "opt-in",
+      "note": "Opt-in single-pass 2-term FP32-accurate BF16 HMMA.16816.F32.BF16 GEMV/GEMM with cp.async + L2::evict_first for T=5..32 PLE key/value, QSA, GDN, and router projections (default 0 = off)."
     },
-    "STRATA_BATCH_ADMIT_MAX": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_BATCH_FIXED_GRAPH_BUCKETS": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_BATCH_HANDOFF": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/core/verify.cpp:9913."
-    },
-    "STRATA_BATCH_MTP_MODE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_BGENI_BINARY_IPC": {
+      "status": "opt-in",
+      "note": "Opt-in binary int32 LE BGENIB framing for vision requests replacing ASCII token-ID lists (default 0 = off; fail-closed fallback to BGENI)."
     },
     "STRATA_BINARY_IPC": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in binary IPC transport in terminal/serve/agx/badmit.py and ipc_zerocopy.py."
     },
     "STRATA_BIN_TOKEN_IPC": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in binary token IPC framing in terminal/serve/session_router.py and nvme_reaper.py."
     },
-    "STRATA_BOOT_WEIGHT_CRC": {
-      "default": "0",
-      "scope": "all",
-      "status": "planned-lane-b",
-      "note": "Boot weight integrity CRC check."
+    "STRATA_BOUNCE_RING_CHIPSET_MASK": {
+      "status": "opt-in",
+      "note": "Opt-in GPU bitmask for chipset DMA pacing in AGX PinnedBounceRing (0 = unthrottled default; e.g. 0x8 paces GPU3)."
     },
     "STRATA_BOUNCE_RING_SLABS": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/pinned_bounce_ring.hpp:54."
+      "status": "opt-in",
+      "note": "Number of pinned host slabs allocated for AGX SegPool v2 bounce ring."
     },
     "STRATA_BOUNCE_RING_SLAB_MIB": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/pinned_bounce_ring.hpp:50."
+      "status": "opt-in",
+      "note": "Per-slab MiB size for AGX SegPool v2 pinned host bounce ring."
+    },
+    "STRATA_BOUNCE_RING_SLICE_MIB": {
+      "status": "opt-in",
+      "note": "Double-buffered D2H||H2D pipeline slice MiB for AGX PinnedBounceRing staged transfers (default 4 MiB)."
+    },
+    "STRATA_BURST_EDIT": {
+      "status": "opt-in",
+      "note": "Opt-in OpenAI prediction-content shadow SuffixDrafter seeding for code/file-edit acceleration (default 0 = off; caps predicted tokens at 16,384)."
     },
     "STRATA_CACHE_COMPAT_NS": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_CACHE_TELEMETRY": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane cache namespace compatibility switch in terminal/serve/agx/nvme_tier.py."
     },
     "STRATA_CANONICAL_TOOLS": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane canonical tool-definition sorting for stable KV prefixes in terminal/serve/session_router.py."
+    },
+    "STRATA_CHBL_VISION_FAST_TIER": {
+      "status": "opt-in",
+      "note": "Opt-in steering of cold multimodal vision requests toward the fastest prefill tier with fail-closed spillover when saturated or unhealthy (default 0 = off)."
+    },
+    "STRATA_COMMIT_QSA_CHUNK16": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP chunked QsaIndexerAppendGroups (slices of kMax=16) during Verifier batch commit, eliminating >16-slot serial commit launch explosions (default 0)."
+    },
+    "STRATA_CONST_LDC_LUT": {
+      "status": "opt-in",
+      "note": "Opt-in warp-uniform 64 KB __constant__ ULDC lookup tables for batched RoPE (rows >= 16), GDN ssm_a*log2(e), and IQ4_XS packed nibbles with capture-safe multi-GPU upload (default 0 = off)."
+    },
+    "STRATA_CONTIG_SNAPSHOT_CLONE": {
+      "status": "opt-in",
+      "note": "Opt-in 0.0%-decode-overhead admission-time flat contiguous snapshot cloning and 1-to-N multicast uint4 D2D copy across private batch slots (default 0 = off)."
+    },
+    "STRATA_CONTIG_SNAPSHOT_IMAGE_KEYS": {
+      "status": "opt-in",
+      "note": "Opt-in image-aware expanded-span snapshot keys (image digest + preprocess hash + encoder revision) for contiguous snapshot clone with fail-closed mid-image rejection (default 0 = off)."
+    },
+    "STRATA_CONTIG_SNAPSHOT_MIN_FREE_MIB": {
+      "status": "opt-in",
+      "note": "Hard minimum free VRAM floor in MiB preserved before allocating a new contiguous snapshot pool slab (default 1200)."
+    },
+    "STRATA_CONTIG_SNAPSHOT_MIN_PREFIX": {
+      "status": "opt-in",
+      "note": "Minimum aligned shared prefix length in tokens before caching or multicasting a contiguous snapshot (default 256)."
+    },
+    "STRATA_CONTIG_SNAPSHOT_MTP": {
+      "status": "opt-in",
+      "note": "Opt-in contiguous snapshot capture and 1-to-N multicast cloning of draft-layer MTP KV state alongside shared trunk prefixes (default 0 = off)."
+    },
+    "STRATA_CONTIG_SNAPSHOT_POOL_MIB": {
+      "status": "opt-in",
+      "note": "Per-stage VRAM-bounded LRU budget in MiB for immutable contiguous prefix snapshots (default 512)."
+    },
+    "STRATA_CONTIG_SNAPSHOT_STREAM_ST": {
+      "status": "opt-in",
+      "note": "Use streaming non-temporal st.global.cs.v4.u32 stores in contiguous snapshot multicast kernel to preserve L2-hot decode weights (default 1 when clone enabled)."
     },
     "STRATA_CONVERSATION_CACHE_DIR": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane directory path for persistent NVMe conversation caches in terminal/serve/nvme_reaper.py."
     },
-    "STRATA_CONV_ADMIT_GDSF": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_DC_DIRECT_WRITE": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP deferred-commit direct write in Verifier::record_window (default 0): writes stage-local GDN qkv/h/gate/beta, QSA idx_raw, and PLE hist_snap directly into dc_*[hbase..hbase+S), eliminating save_bm_ graph captures and D2D copies completely."
     },
-    "STRATA_CONV_BASE_DEDUP": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:110."
+    "STRATA_DEC_ASYNC_BARRIER_OPT": {
+      "status": "opt-in",
+      "note": "Opt-in decode step dead-air & deferred-graph collapse (default 0): grouped dcommit_bm_ kernels, single-launch fused dc_save kernel eliminating save_bm_ graphs, bounded LRU eviction of save_bm_/dcommit_bm_, mapped GPU completion sentinel poll, and SHM-ring fflush skip."
     },
-    "STRATA_CONV_FLOOR_EVICT": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:92."
+    "STRATA_DEC_COLD_EF_GEMV": {
+      "status": "opt-in",
+      "note": "Opt-in zero-VRAM L2::evict_first vectorized GEMV for cold Q4_K/IQ4_XS experts inside short-batch INT8 TC MoE decode (default 0)."
     },
-    "STRATA_CONV_MADV_DONTNEED": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_DEC_FUSE_EPILOGUE_Q8": {
+      "status": "opt-in",
+      "note": "Opt-in fused decode epilogue: Top-8 routed + shared expert + HC residual update + next-layer RMSNorm -> Q8_1 and 2-launch pre-normalized HC Down/Up+Mix -> Q8_1 (default 0)."
     },
-    "STRATA_CONV_NOHUGEPAGE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_DEC_HANDOFF_BF16": {
+      "status": "opt-in",
+      "note": "Opt-in BF16 decode tensor handoff path across AGX PP4 stages."
     },
-    "STRATA_CONV_NO_MLOCK": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_DEC_HANDOFF_FP32_FUSED": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP coalesced 128-bit streaming FP32 decode handoff (st.global.cs.v4.u32 pack/publish + coherent ld.global.L1::no_allocate.L2::cache_hint unpack; default 0 = upstream-identical)."
     },
-    "STRATA_CONV_PARK_KEEP_CKPTS": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_DEC_HANDOFF_WC": {
+      "status": "opt-in",
+      "note": "Opt-in Write-Combined (cudaHostAllocWriteCombined) mapped host payload buffers for layer-split decode handoffs while keeping sync flags (hflag_h) in separate non-WC coherent allocations (default 0 = off)."
     },
-    "STRATA_CONV_RAM_BASE_DEDUP": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_DEC_P2P_DIRECT": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP FP32 direct BAR1-P2P decode handoff (default 0): overlapped <=8-CTA side-stream R_+inj2_ push during layer le_-1 MoE GEMV, fused 0-ULP bo_ BAR1-P2P epilogue store + single-fence publish, and single coalesced consumer unpack; yields to STRATA_DEC_HANDOFF_BF16=1 and non-P2P hops."
     },
-    "STRATA_DISTRIBUTED_MTP": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/program/generate_cli_agx.cpp:338."
+    "STRATA_DEC_P2P_DIRECT_W32": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP FP32 direct BAR1-P2P decode handoff unlocked across wide T=1..32 and multi-group G in {1, 2} windows with grp=0 local bo_ mirror, final-group-only flag publish, and local-VRAM multi-CTA doorbell guard (default 0; yields to STRATA_DEC_HANDOFF_BF16=1)."
     },
-    "STRATA_DIST_TOPK": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-b",
-      "note": "Distributed top-k sampler reduction."
+    "STRATA_DEC_QSA_BATCH_APPEND": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP batched Q4_0 decode KV append (by-value CUDA-Graph-safe) + chunked copy_from_mapped_multi idx_snap + G==2 group-1 GDN Q8 fusion (default 0)."
     },
-    "STRATA_DROP_GGUF_PAGECACHE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_DEC_QSA_GATE_EPILOGUE": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP fused QSA decode epilogue merging attn_merge_v2 + optional FWHT256(ROT) + exact native_qsa sigmoid gate + warp-32 Q8_1 quantization directly into xq_ (default 0)."
     },
-    "STRATA_DYNAMIC_PREFILL": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/program/generate.cpp:31821."
+    "STRATA_DEC_SHORT_BATCH_MMA": {
+      "status": "opt-in",
+      "note": "Opt-in 40/40-layer short-batch Q2_K/Q3_K/Q4_K/IQ4_XS/IQ3_S/IQ3_XXS INT8 TC decode MoE kernel (T=2..16+, 4 CTAs/SM, 0-ULP integer dot)."
     },
-    "STRATA_E4M3_ASYNC_DM16": {
-      "default": "0",
-      "scope": "sm_89+",
-      "status": "planned-lane-a",
-      "note": "FP8 E4M3 async DM16 MoE prefill sidecar."
+    "STRATA_DEC_SHORT_BATCH_MMA_EXT": {
+      "status": "opt-in",
+      "note": "Opt-in sub-gate for extended short-batch INT8 TC MoE formats (Q2_K, Q3_K, IQ3_S, IQ3_XXS); unset follows STRATA_DEC_SHORT_BATCH_MMA, =0 isolates base IQ4_XS/Q4_K."
     },
-    "STRATA_EMBED_IN_VRAM": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/core/native_head.cpp:594."
+    "STRATA_DEC_SHORT_BATCH_MMA_MIN": {
+      "status": "opt-in",
+      "note": "Minimum active rows per expert routed to short-batch INT8 TC MoE kernel (default 2, range 1..8)."
+    },
+    "STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES": {
+      "status": "opt-in",
+      "note": "Optional minimum cap_entries gate for short-batch INT8 TC MoE decode (default 0 uses existing 16-entry floor; >0 bypasses single-stream overhead below threshold)."
+    },
+    "STRATA_DEFERRED_GPU_EOS": {
+      "status": "opt-in",
+      "note": "Opt-in 1-step-deferred GPU multi-EOS check writing a mapped pinned (step_seq << 1) | any_eos flag with __threadfence_system() for zero-sync non-EOS fast paths while preserving exact EOS termination (default 0 = off)."
+    },
+    "STRATA_DENSE_Q6K_NOSPILL": {
+      "status": "opt-in",
+      "note": "Opt-in 0-spill 0-ULP exact dense MMVQ replacement for Q6_K (K=2048, T=9..32, RPW=2) and Q8_0 swizzled (T=17..32) eliminating local-memory stack spills on sm_86 and sm_89 (default 0 = off)."
+    },
+    "STRATA_DEVICE_PROFILE_DISABLE_AUTO": {
+      "status": "opt-in",
+      "note": "Opt-in escape hatch disabling per-GPU DeviceProfile auto-derived policies and returning deterministic stock fallback defaults (default 0 = off)."
+    },
+    "STRATA_DISJOINT_DRAFT_SCRATCH": {
+      "status": "opt-in",
+      "note": "Opt-in disjoint draft scratch buffers for AGX speculative execution."
+    },
+    "STRATA_ENGINE_KILL_WAIT_S": {
+      "status": "opt-in",
+      "note": "Seconds to wait after SIGKILL before giving up on engine process teardown."
+    },
+    "STRATA_ENGINE_QUIT_WAIT_S": {
+      "status": "opt-in",
+      "note": "Seconds to wait after graceful QUIT before escalating to SIGTERM on engine teardown."
+    },
+    "STRATA_ENGINE_TERM_WAIT_S": {
+      "status": "opt-in",
+      "note": "Seconds to wait after SIGTERM before escalating to SIGKILL on engine teardown."
+    },
+    "STRATA_ENTROPY_DRAFT_BUDGET": {
+      "status": "opt-in",
+      "note": "Opt-in entropy-gated dynamic MTP/SAM draft allocation (D=0 skip blk.40 on H>=1.80 up to D=5 MTP and D=6 confident SAM spans with T=12->18 decode cliff guard) inside STRATA_SPEC_ROW_BUDGET & static CUDA Graph buckets (default 0)."
+    },
+    "STRATA_FAST_MARKED_TOK": {
+      "status": "opt-in",
+      "note": "Opt-in 100% bit-identical PromptEncoder.encode_marked accelerator: regex GIL-convoy shield, preforked offload pool, inter-special-token segment LRU cache, and exact newline-letter sync-barrier parallel chunking (default 0)."
+    },
+    "STRATA_FAST_MARKED_TOK_CACHE_MAX": {
+      "status": "opt-in",
+      "note": "Maximum cached plain text segments retained per tokenizer under STRATA_FAST_MARKED_TOK=1 (default 4096, range 64..65536)."
+    },
+    "STRATA_FAST_MARKED_TOK_CACHE_MIB": {
+      "status": "opt-in",
+      "note": "Memory cap in MiB for the exact segment LRU cache under STRATA_FAST_MARKED_TOK=1 (default 64, range 4..512)."
+    },
+    "STRATA_FAST_MARKED_TOK_SPLIT_CHARS": {
+      "status": "opt-in",
+      "note": "Minimum cold plain segment character length before applying exact newline-letter sync-barrier parallel chunking under STRATA_FAST_MARKED_TOK=1 (default 32768, range 4096..1048576)."
+    },
+    "STRATA_FAST_MARKED_TOK_WORKERS": {
+      "status": "opt-in",
+      "note": "Explicit preforked worker count for STRATA_FAST_MARKED_TOK=1 (default inherits STRATA_TOK_OFFLOAD_WORKERS on POSIX fork, 0 on Windows)."
     },
     "STRATA_FAST_PROMPT_PREP": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane fast prompt preparation path in terminal/serve/session_router.py and agx/gil_perf.py."
     },
-    "STRATA_GDN_AB_SPLIT_T": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_FUSE_COMMIT_MEGA": {
+      "status": "opt-in",
+      "note": "Opt-in single-launch per-GPU heterogeneous stage commit mega-kernel fusing mapped commit copy, GDN conv/state commits, QSA indexer commits, and PLE history copy (default 0 = off)."
     },
     "STRATA_GDN_BF16OUT": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-a",
-      "note": "GDN BF16 output path (clamped to T>=256)."
+      "status": "opt-in",
+      "note": "Alias for STRATA_PF_GDN_BF16OUT: opt-in BF16 output prefill path for GDN layers (paired with STRATA_GDN_KGRP128=1)."
     },
-    "STRATA_GDN_GROUPS_QFUSE_COMMIT": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_GDN_COW_FORK": {
+      "status": "opt-in",
+      "note": "Opt-in <0.2 ms GPU Copy-on-Write (COW) GDN recurrent state forking for subagent spawns: O(1) refcount fork + single-launch uint4 batched D2D clone outside CUDA Graph capture + ReplaySSM invalidation."
+    },
+    "STRATA_GDN_COW_POOL_MIB": {
+      "status": "opt-in",
+      "note": "Optional VRAM budget (MiB, default 64, fail-closed 700 MiB free-VRAM headroom guard) for pooled GPU snapshot blocks used on COW parent-mutation promotions under STRATA_GDN_COW_FORK=1."
+    },
+    "STRATA_GDN_DEC_FUSE_PREP": {
+      "status": "opt-in",
+      "note": "Opt-in single-launch fused GDN decode prep kernel (conv1d(4) + SiLU + max-scaled overflow-safe Q/K L2-norm + BF16 alpha/beta GEMV + softplus/A_log gate + sigmoid(beta)) for T=1..32 single-slot and batched verify_groups (default 0)."
+    },
+    "STRATA_GDN_FLASHQLA": {
+      "status": "opt-in",
+      "note": "Opt-in FlashQLA chunkwise GDN prefill: decoupled FP32 Gamma_[c] accumulators, fused conv4+SiLU+max-scaled Q/K L2-norm+gates+cumsum epilogue (-90 launches/chunk), and strict fla-#792 causal/tail masking."
+    },
+    "STRATA_GDN_FLASHQLA_V2": {
+      "status": "opt-in",
+      "note": "Opt-in FlashQLA v2 warp-specialized 64x128 ping-pong Tensor-Core GDN prefill (1=FP16-split, 2=BF16-split; cp.async.cg + named-barrier producer/consumer, <=48 KiB SMEM, Block-Schur W=(I+A)^-1, decoupled FP32 Gamma_[c], strict fla-#792 masking)."
+    },
+    "STRATA_GDN_GROUPS_W64_CS": {
+      "status": "opt-in",
+      "note": "Opt-in zero-barrier 512*G-CTA grouped GDN decode recurrence with warp-hoisted MUFU.EX2 and explicit st.global.cs.f32 streaming commit writeback (default 0 = off)."
     },
     "STRATA_GDN_KGRP128": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-a",
-      "note": "Single-head INT8 TC GDN scan (K_GRP=128)."
+      "status": "opt-in",
+      "note": "Opt-in per-head K_GRP=128 INT8 Tensor Core IMMA GEMM (with BF16/FP16 input and fused residual epilogue) for GDN ssm_out prefill."
     },
     "STRATA_GDN_PARK_BF16_LZ4": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/gdn_compress.hpp:49."
+      "status": "opt-in",
+      "note": "Opt-in BF16+LZ4 compression for parked GDN recurrent state in AGX KV tiering."
     },
     "STRATA_GDN_PARK_FP8": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/gdn_compress.hpp:39."
+      "status": "retired",
+      "retired_in": "v0.2.43-agx",
+      "note": "PERMANENTLY BANNED (outlier-row needle erasure); read only to emit warning and refuse at engine/include/strata/agx/gdn_compress.hpp:47."
     },
-    "STRATA_GDN_TC_VEC128": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:135."
+    "STRATA_GDN_PINGPONG": {
+      "status": "opt-in",
+      "note": "Opt-in ping-pong stream overlap for GDN layer execution in AGX sidecar."
     },
-    "STRATA_GROUP_DISTRIBUTED_MTP": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_GDN_REPLAY_SSM": {
+      "status": "opt-in",
+      "note": "Opt-in CUDA-graph-capturable ReplaySSM ring buffer for GDN decode/speculative verification (post-correction u_j caching, early flush h+2T>L, on-chip W=(I+A)^-1, zero-copy GPU pointer rollback)."
     },
-    "STRATA_GROUP_SPREAD_MTP": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/program/generate_cli_agx.cpp:337."
+    "STRATA_GDN_REPLAY_SSM_L": {
+      "status": "opt-in",
+      "note": "Opt-in ReplaySSM ring depth (0=default/off, 8=compact local-layer pure-FP32 ring, 16=v1 local-layer pure-FP32 ring, 32=v2 local-layer multi-slot ring pre-allocated outside CUDA Graph capture)."
     },
-    "STRATA_GR_DOWN_LOWREG": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/iq_dense_agx.cu:1746."
+    "STRATA_GDN_STATE_BF16": {
+      "status": "opt-in",
+      "note": "Opt-in 16-bit GDN recurrent state DRAM compression with FP32 register compute (0=off FP32, 1=bf16, 2=per-head dynamic pow2 scaled_fp16 + flush-only Local-ULP INT8 Kahan residual)."
     },
-    "STRATA_HANDOFF_BF16": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:189."
+    "STRATA_GDN_TC_BASE2_EX2": {
+      "status": "opt-in",
+      "note": "Opt-in base-2 MUFU.EX2 + rcp.approx.ftz offload for chunked WY GDN prefill gate/prep kernels (default 0 = off)."
     },
-    "STRATA_HANDOFF_FP8": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_GDN_TC_FP16_CROSS": {
+      "status": "opt-in",
+      "note": "Opt-in 2x-rate FP16-accumulate cross-term MMA (al*bh + ah*bl scaled by 2^-10 with mandatory per-k16 FP32 fold) for chunked WY GDN prefill on Ada/Ampere (default 0 = off)."
     },
-    "STRATA_HANDOFF_FP8_ASYNC": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_GDN_TC_TILES4_FUSE_NORM": {
+      "status": "opt-in",
+      "note": "Opt-in deadlock-free Last-Tile-Wins fused gdn_out_norm (FP16 or BF16OUT) inside TILES4=1 GDN Tensor Core prefill scan with compact NP=2 SMEM and L2-coherent __ldcg reads (default 0)."
     },
-    "STRATA_HC_VEC128_WRITE": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-a",
-      "note": "Decoupled vec128 hyper-connection write."
+    "STRATA_GDN_TC_TILES_PER_HEAD": {
+      "status": "opt-in",
+      "note": "Override GDN Tensor Core tiles per head in {2, 4, 8} (default 4; non-power-of-2 values rejected safely; 1-release fallback alias STRATA_GDN_TC_NTL)."
     },
-    "STRATA_HOST_CCD0_AFFINITY": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_GDN_Y_F16_NORM_I8": {
+      "status": "opt-in",
+      "note": "Opt-in fused prefill GDN output RMSNorm to W8A8 INT8 activation quantization with clamped FP16 y input support and pre-quantized ssm_out dispatch (default 0 = off)."
+    },
+    "STRATA_GPU_SAM_ARCTIC_SHARED": {
+      "status": "opt-in",
+      "note": "Opt-in dual-tree local + cross-agent shared rolling GPU SAM corpus partitioned cleanly inside the existing 26 MiB arena (0 extra VRAM, <= 28 MiB) with per-token adapter_epoch tenant isolation (default 0 = off)."
+    },
+    "STRATA_GPU_SAM_PER_SLOT_SKIP": {
+      "status": "opt-in",
+      "note": "Opt-in per-slot blk.40 bypass on confident SAM hit (default 0; auto-enabled when STRATA_PIPED_SUFFIX=1 and STRATA_GPU_SAM_TRIE=1 unless explicitly =0): routes confident GPU_SAM_TRIE hit slots to KV-only catch-up while remaining slots run blk.40 MTP drafting."
+    },
+    "STRATA_GPU_SAM_TRIE": {
+      "status": "opt-in",
+      "note": "Opt-in <32 MiB GPU-resident lock-free rolling N-gram hash-trie (24 slots x 262K 24-bit rings + 2^20 4-way 64-bit buckets = 26.00 MiB) for 0-CPU-sync CUDA-Graph-capturable lookahead drafting and full-group blk.40 skip (default 0)."
+    },
+    "STRATA_GRAPH_COALESCE": {
+      "status": "opt-in",
+      "note": "Opt-in CUDA graph coalesce path in AGX runtime."
+    },
+    "STRATA_GRAPH_COLLAPSE": {
+      "status": "opt-in",
+      "note": "Opt-in CUDA graph key collapse alias in AGX runtime."
+    },
+    "STRATA_GRAPH_KEY_COLLAPSE": {
+      "status": "opt-in",
+      "note": "Opt-in CUDA graph key collapse mode (0=off default, 1=hbase key collapse + cap=96, 2=canonical uniform-width group bucketing {2,3,4,6} + zero-expert-cost MoE pad masking + zero-KV-pollution verdict clamping + cap=128)."
+    },
+    "STRATA_GRAPH_LAZY_CAPTURE_HITS": {
+      "status": "opt-in",
+      "note": "Opt-in lazy deferred batch CUDA graph capture threshold N (0=off default, rec 12): runs unseen partial-group deferred batch shapes eagerly on cs_ until N hits (min(N,4) for solo 1-slot shapes) while capturing full-group shapes on Hit 1, eliminating transient drain-tail and ramp-up capture storms with fail-closed guards."
+    },
+    "STRATA_GREEN_PREFILL_MIN_TOKENS": {
+      "status": "opt-in",
+      "note": "Minimum concurrent prefill token threshold (default 512) for routing single-GPU or multi-stage PP2/PP4 prefill onto disjoint Green Context prefill streams (chunks below threshold stay on default full-GPU streams)."
+    },
+    "STRATA_GREEN_PREFILL_SMS": {
+      "status": "opt-in",
+      "note": "Opt-in two-way disjoint hardware CUDA Green Context SM count for prefill (e.g. 32 on 128-SM sm_89 -> 32 PF + 96 DEC; 16 on 82-SM sm_86 -> 16 PF + 64 DEC); AGX sidecar unlocks multi-stage PP2/PP4 separate-graph Green Contexts with CUDA 12.4 cuCtxFromGreenCtx stream fallback."
+    },
+    "STRATA_GROUP_DIST_MTP": {
+      "status": "opt-in",
+      "note": "Opt-in multi-pool group-distributed MTP drafting across PP stages (0=off default, 1|2=2-pool, 3=3-pool, 4=4-pool all-GPU with >=600 MiB per-GPU fail-closed VRAM degradation)."
+    },
+    "STRATA_GROUP_DIST_MTP_EXCLUDE_DEVS": {
+      "status": "opt-in",
+      "note": "Opt-in comma-separated CUDA device IDs excluded from peer MTP pool placement under STRATA_GROUP_DIST_MTP (default empty = none excluded; e.g. '1' places 3-pool strictly on {3,0,2} with 0 VRAM/launches on device 1)."
+    },
+    "STRATA_GROUP_DIST_MTP_POOLS": {
+      "status": "opt-in",
+      "note": "Opt-in explicit target pool count (2..4, default 0=off) for multi-pool group-distributed MTP across PP stages with per-GPU >=600 MiB VRAM degradation and per-pair STRATA_P2P_HOP_MASK routing."
+    },
+    "STRATA_HC_SOA128_WIDE": {
+      "status": "opt-in",
+      "note": "Opt-in single-weight-read T=9..32 SoA128 wide hyper-connection up (512-CTA) and down (128-CTA) decode kernels with zero register spills (default 0 = off)."
+    },
+    "STRATA_HTTP_KEEPALIVE_11": {
+      "status": "opt-in",
+      "note": "Opt-in HTTP/1.1 persistent keep-alive connections with strict framing validation and disconnect-watcher cleanup (default 0 = off)."
+    },
+    "STRATA_HTTP_KEEPALIVE_MAX_REQS": {
+      "status": "opt-in",
+      "note": "Maximum requests per persistent HTTP/1.1 keep-alive connection under STRATA_HTTP_KEEPALIVE_11=1 (default 256)."
+    },
+    "STRATA_HTTP_KEEPALIVE_TIMEOUT_S": {
+      "status": "opt-in",
+      "note": "Idle socket timeout in seconds for persistent HTTP/1.1 keep-alive connections under STRATA_HTTP_KEEPALIVE_11=1 (default 15)."
     },
     "STRATA_HTTP_TCP_NODELAY": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Opt-in TCP_NODELAY socket option on every accepted HTTP server connection to cut SSE and burst tail latency (default 0 = off)."
     },
-    "STRATA_INTERLEAVE_AGED": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:129."
+    "STRATA_IDLE_GOLDEN_CANARY_S": {
+      "status": "opt-in",
+      "note": "Opt-in interval in seconds (default 0 = off) for Layer-3 idle 16-token temperature=0 seed=42 determinism canary."
+    },
+    "STRATA_IDLE_GOLDEN_CANARY_SEED": {
+      "status": "opt-in",
+      "note": "Deterministic RNG seed (default 42) for Layer-3 idle golden canary."
+    },
+    "STRATA_IDLE_GOLDEN_CANARY_TOKENS": {
+      "status": "opt-in",
+      "note": "Deterministic max_tokens length (default 16) for Layer-3 idle golden canary."
+    },
+    "STRATA_IDLE_GOLDEN_EXPECTED_SHA256": {
+      "status": "opt-in",
+      "note": "Optional pinned golden SHA-256 digest for Layer-3 idle determinism canary (auto-captured on first clean run when unset)."
+    },
+    "STRATA_IDLE_GOLDEN_MIN_IDLE_S": {
+      "status": "opt-in",
+      "note": "Minimum continuous quiescent idle window in seconds (default 5) before firing Layer-3 idle golden canary."
     },
     "STRATA_IPC_DELTA": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in delta IPC framing in terminal/serve/agx/badmit.py."
     },
-    "STRATA_KV_HOST_FAST_INIT": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:91."
+    "STRATA_JETSPEC_BUDGET": {
+      "status": "opt-in",
+      "note": "Opt-in MoE expert-fanout row budget inside WT=32 granting 3-6 zero-cost SAM tokens to confident matched slots while capping novel-token MTP siblings at 1-2 tokens in mixed groups (default 0 = off)."
     },
-    "STRATA_KV_STREAM_WIDE": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/batch_meta_kernels_agx.cu:649."
+    "STRATA_KV_GDN_LOOKAHEAD_PREFETCH": {
+      "status": "opt-in",
+      "note": "Opt-in 3-GDN-layer lookahead asynchronous PCIe H2D KV prefetcher for kv_mode=1 streamed QSA blocks (dedicated non-blocking stream, double-buffered VRAM staging cache, WSL2 /dev/dxg small pinned ring; default 0)."
     },
-    "STRATA_LM_BATCH_DENSE_PROJS": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:191."
+    "STRATA_KV_PREFETCH_PINNED_RING_MIB": {
+      "status": "opt-in",
+      "note": "Bounded pre-allocated pinned host staging ring MiB for WSL2 /dev/dxg-safe KV lookahead prefetch (default 16, clamped 4..32 MiB; never calls cudaHostRegister on host KV slabs)."
     },
-    "STRATA_LM_HEAD_FP8": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_KV_PREFETCH_RECENCY_BLOCKS": {
+      "status": "opt-in",
+      "note": "Sliding-window trailing recency blocks unioned with previous round Top-K blocks by the 3-GDN-layer KV lookahead prefetcher (default 16, range 0..128)."
     },
-    "STRATA_LM_HEAD_FP8_FAST": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_KV_PREFETCH_STAGING_MIB": {
+      "status": "opt-in",
+      "note": "Double-buffered VRAM staging cache budget in MiB per GPU for the 3-GDN-layer KV lookahead prefetcher (default 64, range 4..512 MiB)."
     },
-    "STRATA_LM_STAGE_R_VRAM": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:192."
+    "STRATA_KV_RADIX_COW": {
+      "status": "opt-in",
+      "note": "Opt-in zero-copy shared-prefix Radix-COW paged KV pool (128-bit rolling page hash, LoRA-epoch isolation, sub-page prefix-slice CoW, leaf-first unreferenced LRU eviction ring; default=0)."
     },
-    "STRATA_LOGPROBS_OPENAI_COMPAT": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_KV_TURBOQUANT": {
+      "status": "opt-in",
+      "note": "Opt-in RHT-256 TurboQuant KV compression mode (0=off default, 1=TQ4_prod 3+1bK/4bV, 2=TQ4_mse 4bK/4bV, 3=TQ35_prod 3+1bK/3bV, 4=TQ3_prod 2+1bK/3bV, 5=TQ4_qjl 4+1bK/4bV, 6=TQ3_mse 3bK/3bV) with Beta(256) Lloyd-Max codebooks and Orthogonal SRHT-QJL residual correction."
+    },
+    "STRATA_L2_EVICT_LAST_HOT": {
+      "status": "opt-in",
+      "note": "Opt-in zero-arena sm_80+ L2::evict_last cache-hint pinning and 128-SM grid saturation for router and shared-expert decode kernels (default 0 = off; 0.0-ULP)."
+    },
+    "STRATA_L2_MTP_DENSE_PIN": {
+      "status": "opt-in",
+      "note": "Opt-in unified L2 policy arbiter (missProp=Normal) with contiguous MTP drafter dense weight cudaAccessPolicyWindow pinning on Ada L2 (default 0 = off)."
+    },
+    "STRATA_L2_PERSIST_MIB": {
+      "status": "opt-in",
+      "note": "Opt-in per-device L2 persisting cache set-aside budget in MiB (default 0 = off; strictly clamped to hardware persistingL2CacheMaxSize such as 49.5 MiB on AD102 / 4.125 MiB on GA102)."
+    },
+    "STRATA_LORA_D2D_HEADROOM_MIB": {
+      "status": "opt-in",
+      "note": "Minimum free VRAM headroom (MiB, default 256) preserved per stage GPU before allocating GPU-resident LoRA D2D backup slabs."
+    },
+    "STRATA_LORA_D2D_SLABS": {
+      "status": "opt-in",
+      "note": "Opt-in GPU-resident dual-slab D2D LoRA weight swapping (< 1.5 ms swap vs H2D) with per-GPU VRAM headroom guard."
     },
     "STRATA_LORA_FAST_BF16": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "rollback",
+      "note": "AGX fast BF16 LoRA runtime path ON by default; set =0 to fall back to baseline LoRA path."
     },
-    "STRATA_LORA_STATIC": {
-      "default": "0",
-      "scope": "all",
-      "status": "planned-lane-b",
-      "note": "Zero-tax static LoRA merge (0.00 MiB VRAM overhead when off)."
+    "STRATA_LORA_PROMOTE_Q8": {
+      "status": "rollback",
+      "note": "AGX Q8 LoRA promotion ON by default; set =0 to roll back."
     },
     "STRATA_LORA_STATIC_MERGE_Q8": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "rollback",
+      "note": "AGX static Q8 base+LoRA merge ON by default when unscaled; per-request lora_scale=0.0 bypasses safely on vision turns. Set =0 to disable."
     },
-    "STRATA_MAIN_SS_AUTO_RELEASE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_LORA_SWAP_TRACE": {
+      "status": "opt-in",
+      "note": "Opt-in stderr timing trace for AGX LoRA D2D/H2D weight swaps."
+    },
+    "STRATA_MARLIN_DIRECT_MAX_ENTRIES": {
+      "status": "opt-in",
+      "note": "Maximum decode cap_entries routed directly to M=1 Marlin GEMV without bucketizer/Swap-AB cascade when STRATA_MARLIN_REPACK=1 (default 48 covering --spec 4 T=5, 0 = legacy 8)."
+    },
+    "STRATA_MARLIN_M1_SPLITK2": {
+      "status": "opt-in",
+      "note": "Opt-in 256-thread 8-warp K-parallel Marlin M=1 Gate+Up+SwiGLU doubling SM warp occupancy on low-concurrency decode windows with zero global atomics or extra scratch (default 0 = off)."
+    },
+    "STRATA_MARLIN_REPACK": {
+      "status": "opt-in",
+      "note": "Opt-in Marlin-style pack-trunk40 v2 Tensor-Core B-operand weight pre-swizzle for Q4_K, IQ4_XS, and IQ3_S (default 0)."
+    },
+    "STRATA_MARLIN_STAGE_MAX_EXTRA_MIB": {
+      "status": "opt-in",
+      "note": "Optional deterministic per-stage cap (MiB, default 0 = unlimited) on extra VRAM bloat from STRATA_MARLIN_REPACK=1 boot planning so dense W8A8 caches are never evicted on tight stages."
+    },
+    "STRATA_MARLIN_SWAPAB_MIN_CNT": {
+      "status": "opt-in",
+      "note": "Minimum expert multiplicity routed to Marlin Swap-AB decode kernel under STRATA_MARLIN_REPACK=1 (default 3, range 2..8; lower multiplicities use cold M=1 GEMV)."
     },
     "STRATA_MERKLE_CACHE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in Merkle prefix cache indexing in terminal/serve/nvme_reaper.py and session_router.py."
     },
     "STRATA_MERKLE_CURSOR": {
-      "default": "0",
-      "scope": "all",
-      "status": "planned-lane-c",
-      "note": "AVX2 MerkleCursor immutable-base KV dedup."
+      "status": "opt-in",
+      "note": "Opt-in Merkle tree KV prefix cursor matching in AGX sidecar."
     },
-    "STRATA_MMVQ_IL_89_WIDE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_MOE_RO_EVICT_FIRST": {
+      "status": "opt-in",
+      "note": "Opt-in L2::evict_first cache policy (createpolicy.fractional.L2::evict_first.b64) on streaming routed MoE weight loads in prefill sw_copy and decode Split<> kernels (default 0 = upstream)."
     },
-    "STRATA_MMVQ_IL_V2": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_MOE_SH9_W32": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP Q8_0 INT8 Tensor Core fused shared-expert path (Gate+Up+SwiGLU->Q8_1 + Down, BN=16) for T<=32 decode windows, cutting shared-expert weight reads 4x at T=17..32 and widening lfuse gate eligibility to T<=32 (default 0 = off; 1 = T=17..32 or non-SH9, 2 = all T=1..32 non-SH9)."
     },
-    "STRATA_MMVQ_IL_V2_EXT": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_MOE_W64_TC_MIN_ENT": {
+      "status": "opt-in",
+      "note": "Opt-in minimum cap_entries override (>= 32) for launch_moe_w64_tc_kq unlocking 0-ULP W64_TC=10 calibrated 1/4/9999 per-quant dispatch for T=8..32 on sm_86 without setting tc_min_set (default 0 = upstream-identical)."
     },
-    "STRATA_MTP_ATTN_CHUNK256": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:119."
+    "STRATA_MOE_W64_TRIPLE_PIPE": {
+      "status": "opt-in",
+      "note": "Opt-in 2-stage SMEM with overlapped LDGSTS || PRMT+LOP3 dequant || IMMA, 0-spill 4-CTA/SM 0-ULP W64_TC=10 exact Gate/Up and Down kernels for IQ4_XS and Q4_K on sm_86 and sm_89 (default 0 = off; env name kept for backward compatibility)."
     },
-    "STRATA_MTP_CHAIN_WIDE": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:120."
+    "STRATA_MROPE_DECOUPLED_PREFILL": {
+      "status": "opt-in",
+      "note": "Opt-in decoupled Prefill/Decode M-RoPE keeping decode CUDA Graphs permanently mrope_table=nullptr with exact per-slot scalar mrope_delta for Q/K/q_idx/k_idx/MTP, unlocking concurrent vision prefill without global syncs (default 0 = off)."
     },
-    "STRATA_MTP_GROUP_DIST": {
-      "default": "0",
-      "scope": "multi-gpu",
-      "status": "planned-lane-c",
-      "note": "Group-distributed 2-pool MTP drafter."
+    "STRATA_MTP_24_CALIB_PATH": {
+      "status": "opt-in",
+      "note": "Optional path to a W24C Wanda 2:4 calibration/activation-norm manifest for STRATA_MTP_24_SPARSE (empty = magnitude 2:4 pruning)."
     },
-    "STRATA_MTP_Q4_SHARED": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:118."
+    "STRATA_MTP_24_SPARSE": {
+      "status": "opt-in",
+      "note": "Opt-in hardware 2:4 structured sparsity (IMMA.SP/HMMA.SP) on MTP drafter linear projections (0=off, 1=Wanda W4A8 2:4, 2=Mag W4A8 2:4, 3=Wanda INT8 2:4, 4=Mag INT8 2:4, 5=W24C activation-RMS collector running bit-exact dense native_mmvq)."
     },
-    "STRATA_MTP_QUAD_OPT": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_MTP_24_TIER_MASK": {
+      "status": "opt-in",
+      "note": "Optional bitmask selecting which MTP linear projection tiers use 2:4 sparse tensor cores under STRATA_MTP_24_SPARSE (default 0 = all eligible projections)."
     },
-    "STRATA_NO_HOT_DEV_SYNC": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:89."
+    "STRATA_MTP_FULL_CHAIN_GRAPH": {
+      "status": "opt-in",
+      "note": "Opt-in multi-pool captured CU_GRAPH_COND_TYPE_IF full-chain MTP graph (default 0 = off): executes committed multi-slot blk.40 KV catch-up unconditionally and gates WideLaunchBundle drafting on portable mapped GPU SAM all_matched across Home Pool 0 and Peer Pools with zero host sync."
     },
-    "STRATA_NVME_DAILY_BUDGET_GIB": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/conversation_spill_nvme.hpp:281."
+    "STRATA_MTP_MERGED_CATCHUP_DRAFT": {
+      "status": "opt-in",
+      "note": "Opt-in merged single-pass blk.40 MTP verify catch-up + first draft step with ephemeral zero-pollution draft KV overlay inside static CUDA graphs (single-slot, WideLaunchBundle WT=16/WT=32, and 2-Pool Group-Dist MTP)."
+    },
+    "STRATA_MTP_REUSE_QSA_INDEX": {
+      "status": "opt-in",
+      "note": "Opt-in sparse QSA indexer selection reuse across multi-step MTP draft chains (d=2..5): retains step-0 top-512 sparse indices (reserve 2059 entries, dense sentinel untouched) and appends newly drafted positions on GPU (default 0 = off)."
+    },
+    "STRATA_MTP_SAM_DIRECT_HANDOFF": {
+      "status": "opt-in",
+      "note": "Opt-in CUDA 12.4+ CU_GRAPH_COND_TYPE_IF zero-host-sync GPU SAM to blk.40 conditional graph handoff setting need_blk40 = !all_matched directly on GPU (default 0 = off)."
     },
     "STRATA_NVME_DELTA_KEEP_CKPTS": {
-      "default": "1",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/nvme_delta_v2.hpp:93."
+      "status": "opt-in",
+      "note": "Number of NVMe delta checkpoints retained per conversation slot."
     },
     "STRATA_NVME_DELTA_SLOT_MIB": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/nvme_delta_v2.hpp:77."
+      "status": "opt-in",
+      "note": "Slot buffer size in MiB for AGX NVMe delta v2/v3 streaming."
     },
     "STRATA_NVME_DELTA_V2": {
-      "default": "0",
-      "scope": "all",
-      "status": "planned-lane-c",
-      "note": "NVMe v2 O_DIRECT streaming session cache with TbwWriteGovernor."
+      "status": "opt-in",
+      "note": "Opt-in NVMe delta v2 incremental KV checkpoint persistence."
     },
     "STRATA_NVME_DELTA_V3": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:95."
-    },
-    "STRATA_NVME_FLUSH_ALL": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:98."
-    },
-    "STRATA_NVME_FORCE_RAM_ONLY": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/conversation_spill_nvme.hpp:298."
+      "status": "opt-in",
+      "note": "Opt-in NVMe delta v3 pipelined checkpoint persistence."
     },
     "STRATA_NVME_HIGH_GIB": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane NVMe cache high-watermark in GiB triggering reaper eviction in terminal/serve/nvme_reaper.py."
+    },
+    "STRATA_NVME_HOST_RAM_FLOOR_MIB": {
+      "status": "opt-in",
+      "note": "Host available RAM floor (MiB) below which speculative NVMe persist writes fall back to RAM-only."
+    },
+    "STRATA_NVME_IDLE_SHADOW_SYNC": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_IDLE_SHADOW_SYNC: enable background idle NVMe shadow sync."
     },
     "STRATA_NVME_LOW_GIB": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane NVMe cache low-watermark target in GiB for reaper eviction in terminal/serve/nvme_reaper.py."
+    },
+    "STRATA_NVME_LZ4": {
+      "status": "opt-in",
+      "note": "Opt-in AVX2 FP32 byte-plane shuffle + RFC LZ4 streaming compression for NVMe Delta V2/V3 persistence (default OFF; auto-bypasses incompressible chunks at >=92% with 0% expansion)."
     },
     "STRATA_NVME_MIN_FREE_GIB": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane minimum free disk space floor in GiB enforced by terminal/serve/nvme_reaper.py."
     },
     "STRATA_NVME_PERSIST": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Opt-in 3-tier VRAM -> Host RAM -> NVMe persistent session cache lifecycle."
     },
     "STRATA_NVME_PERSIST_DIR": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane NVMe persistence directory override in terminal/serve/nvme_reaper.py."
     },
     "STRATA_NVME_REAPER": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in background NVMe cache reaper in terminal/serve/nvme_reaper.py and agx/nvme_tier.py."
     },
-    "STRATA_NVME_SHUTDOWN_RESPECT_FORCE_RAM_ONLY": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/conversation_spill_nvme.hpp:349."
+    "STRATA_NVME_TBW_HARD_GB": {
+      "status": "opt-in",
+      "note": "Hard daily TBW wear ceiling (GB) enforced by AGX NVMe TBW governor."
     },
-    "STRATA_NVME_STREAM_HYDRATE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_NVME_TBW_PROFILE": {
+      "status": "opt-in",
+      "note": "Named TBW wear profile for AGX NVMe TBW governor (e.g. endurance_93gb = 75 GB soft / 93 GB hard/day)."
+    },
+    "STRATA_NVME_TBW_SOFT_GB": {
+      "status": "opt-in",
+      "note": "Soft daily TBW wear target (GB) enforced by AGX NVMe TBW governor."
     },
     "STRATA_NVME_TTL_SEC": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane NVMe cache entry TTL in seconds in terminal/serve/nvme_reaper.py and session_router.py."
     },
-    "STRATA_PARALLEL_STAGE_PARK": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/program/generate.cpp:19170."
+    "STRATA_NVME_WRITE_QUEUE_MIB": {
+      "status": "opt-in",
+      "note": "Hard byte cap (MiB) on AsyncParkWorker background NVMe write queue (default 2048 MiB)."
+    },
+    "STRATA_P2P_HOP_MASK": {
+      "status": "opt-in",
+      "note": "Per-hop BAR1-P2P bitmask (bit 0: stage 0->1, bit 1: 1->2, bit 2: 2->3, bit 3: GroupMtp 3<->0; unset = upstream-safe, 0 = force host-bounce everywhere)."
+    },
+    "STRATA_PARK_PER_DEVICE_RING": {
+      "status": "opt-in",
+      "note": "Opt-in per-device async park and checkpoint VRAM ring with independent per-GPU mutexes, non-blocking streams, reusable 2x4 MiB pinned bounce buffers, and fused D2D pack/restore (default 0 = off)."
+    },
+    "STRATA_PARK_RING_FLOOR_MIB_BY_DEV": {
+      "status": "opt-in",
+      "note": "Opt-in comma-separated per-device free VRAM safety floors in MiB for STRATA_PARK_PER_DEVICE_RING (default 600,512,600,600; hard minimum >= 350 MiB)."
+    },
+    "STRATA_PARK_RING_MIB_BY_DEV": {
+      "status": "opt-in",
+      "note": "Opt-in comma-separated per-device VRAM ring budgets in MiB for STRATA_PARK_PER_DEVICE_RING (default 256 per device)."
+    },
+    "STRATA_PARK_SLOT_ASYNC": {
+      "status": "opt-in",
+      "note": "Opt-in async worker thread for slot park/unpark in AGX runtime."
     },
     "STRATA_PARTIAL_P2P": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:139."
+      "status": "opt-in",
+      "note": "Opt-in partial P2P transfer matrix in AGX multi-GPU runtime."
     },
-    "STRATA_PF_FP8_FUSED_AMAX": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:166."
+    "STRATA_PF_ASYNC_CKPT": {
+      "status": "opt-in",
+      "note": "Opt-in non-blocking per-stage periodic prefill checkpoints (default 0; 1=intermediate stages 0..N-2, 2=all stages including final stage off-thread D2H + checkpoint assembly): boundary-gated on_stage_ckpt_due (0 ns on non-checkpoint chunks), per-stage dedicated ckpt_d2h_stream + 2x4 MiB cudaHostAllocPortable ping-pong ring, 600 MiB shadow VRAM floor, fail-closed on deferred/ReplaySSM/COW/cyclic paths, and RAII cancel-safe drain."
     },
-    "STRATA_PF_FP8_MIN_T": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/gemm_fp8_e4m3_agx.cu:808."
+    "STRATA_PF_CUDA_GRAPH": {
+      "status": "opt-in",
+      "note": "Opt-in CUDA-graph-captured fixed micro-chunk prefill (C in {512, 1024, 2048}) with device chunk descriptor update, LRU cache, LoRA epoch invalidation, and fail-closed eager fallback (default 0 = off; 2 = trace)."
     },
-    "STRATA_PF_FP8_PAD_ALIGN16": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:168."
+    "STRATA_PF_CUDA_GRAPH_CAP": {
+      "status": "opt-in",
+      "note": "Max live prefill CUDA graph executables per stage under STRATA_PF_CUDA_GRAPH=1 (default 60, range 1..256; bounded for coexistence with STRATA_BATCH_GRAPH_CAP=64)."
     },
-    "STRATA_PF_FP8_PAD_SMALL_T": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:167."
+    "STRATA_PF_CUDA_GRAPH_MAX_MIB": {
+      "status": "opt-in",
+      "note": "Hard per-GPU CUDA graph memory pool ceiling in MiB under STRATA_PF_CUDA_GRAPH=1 (default 48 MiB, range 4..256; evicts LRU + trims pool and fails closed to eager on pressure)."
     },
-    "STRATA_PF_FP8_PER_TOKEN": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:165."
+    "STRATA_PF_CUDA_GRAPH_MIN_FREE_MIB": {
+      "status": "opt-in",
+      "note": "Minimum free GPU VRAM safety floor in MiB before capturing a new prefill CUDA graph (default 700 MiB, range 600..4096; fails closed to eager below floor)."
     },
-    "STRATA_PF_FP8_SMALL_T_REUSE": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:169."
+    "STRATA_PF_DM16_MIN_T": {
+      "status": "opt-in",
+      "note": "Minimum prompt token count T for opt-in FP16 Down (DM16) MoE output in AGX sidecar (default 256 for short-prompt precision)."
     },
-    "STRATA_PF_FUSE_GATE_ATTN": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/prefill/prefill.cpp:7592."
+    "STRATA_PF_E4M3_DM16": {
+      "status": "opt-in",
+      "note": "Opt-in E4M3 DM16 prefill kernel path in AGX sidecar."
     },
-    "STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PF_FUSE_RMS_Q8": {
+      "status": "opt-in",
+      "note": "Opt-in producer-fused HC-Mix/RMSNorm to canonical 80B Q8_1 activation quantization in AGX prefill sidecar."
     },
-    "STRATA_PF_MOE_PREEMPT_NONPERSISTENT": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:124."
+    "STRATA_PF_GDN_BF16OUT": {
+      "status": "opt-in",
+      "note": "Opt-in BF16 output prefill path for GDN layers in AGX sidecar."
     },
-    "STRATA_PF_ROUTER_FP64": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:175."
+    "STRATA_PF_HANDOFF_ASYNC_H2D": {
+      "status": "opt-in",
+      "note": "Opt-in double-buffered consumer-stage async H2D prefetch stream for inter-stage prefill handoffs (supports exact 0-ULP FP32 when STRATA_PF_HANDOFF_BF16=0 guarded by a 600 MiB free VRAM floor, as well as compressed modes 1|2), overlapping non-P2P PCIe Gen4 x4 H2D with previous chunk compute (default 0 = off)."
     },
-    "STRATA_PF_W8_CACHE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PF_HANDOFF_BF16": {
+      "status": "opt-in",
+      "note": "Opt-in inter-stage prefill handoff precision mode (0 = exact 0-ULP FP32 default, 1 = raw 7-bit BF16, 2 = diagnostic per-stream pow2-scaled FP16 e5m10)."
     },
-    "STRATA_PF_W8_CACHE_MIB": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PF_HC_DOWN_SILU_BF16": {
+      "status": "opt-in",
+      "note": "Opt-in fused BF16->FP32 Tensor Core MMA + SiLU -> lo16 prefill hyper-connection down-projection sidecar (default 0)."
     },
-    "STRATA_PF_W8_FREEZE_ON_SERVE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PF_HC_IMMA": {
+      "status": "opt-in",
+      "note": "Opt-in IMMA prefill path for HC linear projections in AGX sidecar."
     },
-    "STRATA_PF_W8_MIN_WEIGHT_MIB": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:156."
+    "STRATA_PF_HC_UPMIX_Q8": {
+      "status": "opt-in",
+      "note": "Opt-in producer-fused prefill HC up-projection and residual mix emitting BF16/FP16 plus canonical 80B Q8_1 Xa for MoE halves while skipping dead FP32 m.mixed writes (default 0)."
     },
-    "STRATA_PF_W8_PER_ROW": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PF_LM_LATER_VRAM": {
+      "status": "opt-in",
+      "note": "Opt-in layer-major later-stage VRAM residual residency (default 0): allows stages with LB > 0 to hold super-chunk residual rows in VRAM (one H2D at stage entry and one D2H at stage exit) instead of bouncing R_host over PCIe on every layer during multi-prompt BADMIT admission."
     },
-    "STRATA_PF_W8_SIZE_PRIORITY": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:158."
+    "STRATA_PF_MHC_RMSNORM_REORDER": {
+      "status": "opt-in",
+      "note": "Opt-in 4-stream load-folded BF16 Tensor Core hyper-connection down+inject reorder skipping m.xn16 global DRAM writes and reads (default 0 = off)."
     },
-    "STRATA_PICK_SLOT_GROUP_SPREAD": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:127."
+    "STRATA_PF_MOE_2CTA_PAIR_MASK": {
+      "status": "opt-in",
+      "note": "Optional quant bitmask forcing selected formats onto 2-CTA/SM INT8 TC under STRATA_PF_MOE_HYBRID_DISPATCH=1 (default 0 = auto quant-pair crossover; bits: 0=IQ4_XS, 1=Q4_K, 2=Q5_K, 3=Q3_K, 4=Q2_K, 5=Q2_0)."
     },
-    "STRATA_PIPED_GRACE_FIX": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:134."
+    "STRATA_PF_MOE_HYBRID_DISPATCH": {
+      "status": "opt-in",
+      "note": "Opt-in per-layer 2D (quant_pair, n_rows) hybrid MoE prefill dispatcher routing short IQ4_XS batches to KQP-fast and long/K-quant batches to upgraded 2-CTA INT8 TC (default 0 = upstream)."
     },
-    "STRATA_PIPED_MTP_ADAPTIVE_DEPTH": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PF_MOE_HYBRID_TR64_MAX_T": {
+      "status": "opt-in",
+      "note": "Token-count threshold under STRATA_PF_MOE_HYBRID_DISPATCH=1 below which IQ4_XS delegates to KQP-fast and K-quant layers use TR=64 tiles (default 1024)."
     },
-    "STRATA_PIPED_MTP_WIDE": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/program/generate_cli_agx.cpp:280."
+    "STRATA_PF_MOE_I8_2CTA": {
+      "status": "opt-in",
+      "note": "Opt-in INT8 2-CTA prefill GEMM path for MoE layers in AGX sidecar."
     },
-    "STRATA_PIPED_SUFFIX": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PF_MOE_IQ_I8_2CTA": {
+      "status": "opt-in",
+      "note": "Opt-in 2-CTA/SM INT8 Tensor Core prefill path for signed-IQ MoE formats (IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, plus mixed signed-IQ/K-scalar pairs and FWHT-128 down_rot) on sm_86 and sm_89."
+    },
+    "STRATA_PF_MOE_KSCALAR_V3": {
+      "status": "opt-in",
+      "note": "Opt-in 4W x 2T (BM=64, BN=64, BK=256) 16B-aligned cp.async.cg raw-superblock MoE prefill INT8 Tensor Core kernel with deterministic SMEM prefix-sum persistent grid (0 global atomics) and 2-FFMA scale collapse across IQ4_XS and Q4_K pairs (default 0 = off)."
+    },
+    "STRATA_PF_MOE_TR64": {
+      "status": "opt-in",
+      "note": "Opt-in TR=64 MoE prefill tile dispatch threshold for low avg rows/expert (0 = off/auto via STRATA_SM86_TILE_SPEC, 1 = auto <= 72 rows/expert, >1 = explicit threshold)."
+    },
+    "STRATA_PF_P2P_DIRECT": {
+      "status": "opt-in",
+      "note": "Opt-in native BAR1-P2P 128-bit direct-store and device-memory release/acquire semaphores for prefill stage handoffs (0=off, 1=async p2p_stream overlap, 2=zero-copy direct push from m.R reclaiming outgoing handoff buffer VRAM; honors STRATA_PF_HANDOFF_BF16 format: 0=exact 0-ULP FP32, 1=raw BF16, 2=diagnostic pow2-FP16)."
+    },
+    "STRATA_PF_P2P_PIECED_DMA_CE": {
+      "status": "opt-in",
+      "note": "Opt-in early-queued 4x-pieced DMA Copy Engine BAR1-P2P prefill stage handoff overlapped ahead of next-stage completion without compute-stream sync or SM steal (default 0 = off)."
+    },
+    "STRATA_PF_PRODUCER_EPILOGUE_I8": {
+      "status": "opt-in",
+      "note": "Opt-in producer-epilogue activation INT8 quantization side-table for prefill W8A8 dense projections (default 0 = off)."
+    },
+    "STRATA_PF_QSA_GATE_EPILOGUE": {
+      "status": "opt-in",
+      "note": "Opt-in shared-KV Tensor-Core QSA prompt attention with in-epilogue FWHT-256 un-rotation and sigmoid attention gate into FP16."
+    },
+    "STRATA_PF_QSA_Q4_V3": {
+      "status": "opt-in",
+      "note": "Opt-in 4-warp/CTA Q4_0 V3 transposed Tensor-Core QSA prompt attention with 9x16B L2-cached cp.async.ca and fused FWHT-256 + sigmoid gate epilogue (0=off, 1=Ozaki exact, 2=1-pass FP16)."
+    },
+    "STRATA_PF_SHEXP_IMMA": {
+      "status": "opt-in",
+      "note": "Opt-in IMMA shared-expert prefill kernel in AGX sidecar."
+    },
+    "STRATA_PF_SKIP_UNREAD_L39": {
+      "status": "opt-in",
+      "note": "Opt-in 0.0-ULP multi-stage final-layer (layer 39) unread query/attention-out and stateless MoE FFN/HC skip after persistent QSA KV cache and indexer appends complete for chunks with p0 + T <= first_needed (default 0 = off; works across PP2/PP4, batch serving, and all KV formats)."
+    },
+    "STRATA_PF_SPLIT_MTP_BATCH": {
+      "status": "opt-in",
+      "note": "Opt-in multi-GPU batched draft KV prefill (default 0): enables Prefill::draft_kv() on multi-GPU layer splits without disabling STRATA_PIPED_CONCURRENT, capping draft batch rows to m.T / hc so dense W8A8 activation scratch never reallocates or frees mid-read."
+    },
+    "STRATA_PF_W16_RESERVE_MIB": {
+      "status": "opt-in",
+      "note": "Opt-in free VRAM reserve override (MiB, clamped >= 600 MiB floor when > 0) for the FP16 dense prefill weight cache in gemm.cu (default 0 = upstream-identical)."
+    },
+    "STRATA_PF_W8A8_RESERVE_MIB": {
+      "status": "opt-in",
+      "note": "Minimum free VRAM reserve (MiB, default 3072 = upstream-identical; e.g. 1024 unlocks 4/4 GPU W8A8 caching on 4x24 GiB rigs) with per-device W8A8 cache telemetry and one-time partial-miss warning when free VRAM falls below entry + reserve."
+    },
+    "STRATA_PF_W8I8_KGRP": {
+      "status": "opt-in",
+      "note": "Opt-in W8I8 k-group count for AGX prefill kernels."
+    },
+    "STRATA_PF_W8I8_KGRP_CACHE_MIB": {
+      "status": "opt-in",
+      "note": "Opt-in per-GPU VRAM budget (MiB) for persistent unpacked W8I8 K_GRP=32 dense weight cache (default 0 = off)."
+    },
+    "STRATA_PF_W8I8_KGRP_RESERVE_MIB": {
+      "status": "opt-in",
+      "note": "Minimum free VRAM reserve (MiB) preserved when populating the persistent W8I8 K_GRP=32 dense weight cache (default 1024)."
+    },
+    "STRATA_PIPED_MTP_ADAPTIVE_EMA": {
+      "status": "opt-in",
+      "note": "Opt-in calibrated MoE EMA depth controller under STRATA_PIPED_MTP_ADAPTIVE_DEPTH=1 (default 0 = off; keeps c_active > 8 base_pm=1 inside the T<=16 fast-kernel and low-graph-cardinality knee)."
+    },
+    "STRATA_PLE_EARLY_STAGE": {
+      "status": "opt-in",
+      "note": "Opt-in pre-graph PLE ID staging and wait_flag_ge(m_flag_, 1) elimination when PLE VRAM or compact cache is active (default 0 = off; 0.0-ULP)."
     },
     "STRATA_PLE_GATHER_POOL": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Opt-in persistent worker pool for parallel in-memory PLE gathers."
+    },
+    "STRATA_PLE_HISTORY_REWIND": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP PLE history rewind (default 0): stores 1-row normalized conv inputs (1*HCD vs 9*HCD) plus pre-window slot history and reconstructs exact channel-major [D][9] history on commit via 0-spill uint4 SMEM kernel, saving 8/9 of Stage-0 deferred PLE snapshot VRAM on sm_80+."
     },
     "STRATA_PLE_HUGEPAGE_RAM": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Opt-in hugepage host allocation for PLE staging buffers."
     },
-    "STRATA_PLE_VRAM_CACHE": {
-      "default": "0",
-      "scope": "all",
-      "status": "planned-lane-b",
-      "note": "4 GiB hot VRAM PLE cache."
+    "STRATA_PLE_POSTOPS_FAST": {
+      "status": "opt-in",
+      "note": "Opt-in fused PLE post-op path in AGX runtime."
     },
-    "STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/prefill/prefill.cpp:2100."
+    "STRATA_PLE_VRAM_CACHE_MIB": {
+      "status": "opt-in",
+      "note": "Total VRAM cache budget (MiB) for AGX PLE table caching."
     },
-    "STRATA_PREWARM_VRAM_GUARD": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:140."
+    "STRATA_PLE_VRAM_COMPACT": {
+      "status": "opt-in",
+      "note": "Opt-in compressed 4-GPU BAR1-P2P sharded VRAM-resident PLE cache (0 = off/BF16 baseline, 1 = Q8_0 1.88x capacity, 2 = Int4-LUT NF4 3.56x capacity with fail-closed non-P2P fallback)."
     },
-    "STRATA_PROMPT_ATTN_SPLIT_KV": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:75."
+    "STRATA_PLE_VRAM_DISTRIBUTED": {
+      "status": "rollback",
+      "note": "Distribute PLE VRAM cache across visible GPUs by default; set =0 to pin on single rank."
     },
-    "STRATA_Q4_IMMA_V4": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-b",
-      "note": "Q4 IMMA v4 decode path."
+    "STRATA_PLE_VRAM_PER_GPU_MIB": {
+      "status": "opt-in",
+      "note": "Per-GPU VRAM cache budget (MiB) for AGX distributed PLE caching."
     },
-    "STRATA_Q6K_BM64_DEC": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/iq_dense_agx.cu:3009."
+    "STRATA_PLE_VRAM_PER_GPU_MIB_LIST": {
+      "status": "opt-in",
+      "note": "Comma-separated asymmetric per-GPU PLE VRAM budgets in MiB (e.g. 3072,1536,1028,3072 or 2560,0,1028,2580; 0 skips that GPU, supporting non-power-of-two set counts via PleFastDiv32)."
     },
-    "STRATA_Q8_BM64_DEC": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PLE_VRAM_RESERVE_MIB": {
+      "status": "opt-in",
+      "note": "Free-VRAM safety reserve floor in MiB preserved per GPU when allocating distributed PLE VRAM shards (kPleVramMinReserveMib = 350 MiB minimum floor)."
     },
-    "STRATA_QSA_ATTN_FAST": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:2047."
+    "STRATA_PP4_DYNAMIC_SHRINK": {
+      "status": "opt-in",
+      "note": "Opt-in SGLang CPP-style dynamic context-length chunk shrinking across 131K-262K PP4 prefill stages (default 0 = off)."
     },
-    "STRATA_QSA_HALVE_SM89": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_PP4_GROUP_BALANCE": {
+      "status": "opt-in",
+      "note": "Opt-in PP4 layer/stage balancing across heterogeneous GPUs."
+    },
+    "STRATA_PP4_MICRO_CHUNK": {
+      "status": "opt-in",
+      "note": "Opt-in PP4 micro-chunking for overlapping prefill transfers (0=off; 1=auto PP4 cap 2048 for 4+ stages with n>2048 & chunk>=4096 resolved before --prefill-pipe 1, leaving short prompts n<=2048 untouched; >=512=explicit align64 cap; preserves BYIELD forced plans and reuses persistent hand_worker)."
+    },
+    "STRATA_PP4_RAMP_CHUNKS": {
+      "status": "opt-in",
+      "note": "Opt-in PP4 ramp chunk planner for 100%-resident 4+ stage pipelines (0=off; 1=symmetric 1024,2048,4096..,2048,1024 ramp for n>=10240; 2=tail-only 4096..,2048,1024 drain-bubble ramp for n>=7168; zero <1024 runt chunks, reuses persistent hand_worker)."
+    },
+    "STRATA_PREFILL_TAIL_BALANCE": {
+      "status": "opt-in",
+      "note": "Opt-in tail-balanced prefill chunk split eliminating <1024-token runt tails via k=ceil(n/C), C'=align_up(ceil(n/k),256) with 3072-token knee clause while keeping non-runt prompts bit-identical (default 0 = off)."
+    },
+    "STRATA_QSA_COARSE_S4": {
+      "status": "opt-in",
+      "note": "Opt-in 2-stage sub-byte INT4xINT4 Tensor-Core (IMMA.8832.S4.S4) coarse QSA block pre-filter (72 B/blk split-plane) + exact FP32 Stage-2 rescore (default 0 = off; disabled automatically when Zero-Shadow is active)."
+    },
+    "STRATA_QSA_COARSE_S4_OVERSAMPLE": {
+      "status": "opt-in",
+      "note": "Stage-1 coarse candidate oversampling factor for STRATA_QSA_COARSE_S4 (range 2..8, default 4 = 2048 candidates rescored in exact FP32)."
+    },
+    "STRATA_QSA_DEC_Q4_VEC128": {
+      "status": "opt-in",
+      "note": "Opt-in 0-spill 128-bit vectorized Q4_0 QSA decode attention chunk kernel using 9x LDG.E.128, lop3.b32 unpack, FP32 scale multiply, and pre-scaled MUFU.EX2 (default 0 = off)."
+    },
+    "STRATA_QSA_FUSE_POST_QKV": {
+      "status": "opt-in",
+      "note": "Opt-in single-launch fused QSA decode post-QKV Q/K/V RMSNorm, RoPE, and FWHT256 kernels eliminating intermediate round-trips (default 0 = off)."
     },
     "STRATA_QSA_IDX_FP16": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane compatibility switch in terminal/serve/session_router.py for QSA indexer cache fingerprinting."
     },
     "STRATA_QSA_IDX_FP8": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Opt-in FP8 QSA index compression in AGX sidecar."
     },
-    "STRATA_QSA_MERGE_SPLIT_MIN": {
-      "default": "64",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:2058."
+    "STRATA_QSA_INDEXER_TC": {
+      "status": "opt-in",
+      "note": "Opt-in Tensor-Core QSA sparse indexer block scoring (sm_86/sm_89 INT8 K_GRP=32 mma.m16n8k32 or sm_89 FP8 E4M3) with .L2::evict_first key streaming and fused In-Register Warp Bitonic Top-K (0=off, 1=INT8+exact rescore, 2=sm_89 FP8+exact rescore, 3=INT8 fast, 4=FP8 fast)."
     },
-    "STRATA_QSA_PROMPT_ATTN_POW2": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:1267."
-    },
-    "STRATA_QSA_Q4_COALESCE": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:1748."
-    },
-    "STRATA_QSA_SCORES_META_RUN_SHARE": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:5678."
-    },
-    "STRATA_QSA_SHARED_PREFIX_DEDUP": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_QSA_INDEXER_TC_ZEROSHADOW": {
+      "status": "opt-in",
+      "note": "Opt-in Zero-Shadow Negative-VRAM In-Place QSA TC Indexer replacing 512 B/block FP32 idx_pooled in-place with packed INT8 K_GRP=32 (1=144 B/block, -71.9% pooled VRAM, 3.56x less DRAM, full-rate IMMA.16832) or FP16 (2=256 B/block, -50.0% pooled VRAM, 2.00x less DRAM, HMMA.16816) + 0-CALL 10-bit Histogram Top-K (0=off default)."
     },
     "STRATA_QSA_SMEM_CARVEOUT": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_decode_attn_agx.cu:1644."
+      "status": "opt-in",
+      "note": "Opt-in 100 KiB SMEM carveout for QSA decode chunk attention kernels on sm_80+ (Ampere/Ada)."
     },
-    "STRATA_QSA_TAU_PRUNE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_QSA_SPLITKV_WORKSTEAL": {
+      "status": "opt-in",
+      "note": "Opt-in CUDA-graph-capturable LPT skew-resistant FlashDecoding Split-KV dynamic work-stealing scheduler with deterministic FP32 LSE merge (default 0)."
     },
     "STRATA_QSA_TOPK_GVR": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Opt-in QSA top-k global value gather/resolve path in AGX sidecar."
     },
-    "STRATA_QSA_TOPK_REG_NOSPILL": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_QSA_WORKSTEAL_T32": {
+      "status": "opt-in",
+      "note": "Opt-in lift of wide QSA decode row and work-stealing batch limits from 16 to 32 rows (default 0 = off)."
     },
-    "STRATA_QSA_TP_SCORE1_4CTA": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:5518."
+    "STRATA_QSA_ZS_PF_FUSED_TOPK": {
+      "status": "opt-in",
+      "note": "Opt-in Zero-Shadow 2-pass zero-DRAM-scores prefill Top-K selector using cp.async.ca TC scoring, warp-coalesced 10-bit coarse histogram, and super-tile pruned band-only exact emit inside m.sel_scores scratch (default 0)."
     },
-    "STRATA_QWEN4_ADAPTIVE_BYIELD": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:186."
+    "STRATA_QSA_ZS_PF_TILED": {
+      "status": "opt-in",
+      "note": "Opt-in QM=32 tiled Zero-Shadow INT8/FP16 prefill block scorer (16x key reuse via m16n8k32 INT8 IMMA / m16n8k16 FP16 HMMA) dispatched for nq >= 16 under STRATA_QSA_INDEXER_TC_ZEROSHADOW (default 0)."
     },
-    "STRATA_QWEN4_BADMIT_COLD_CAP": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:133."
-    },
-    "STRATA_QWEN4_DECODE_MOE_FUSED_IQ": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_DECODE_MOE_KSCALAR": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_DEC_HANDOFF_BF16": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_FP8_FAST_ACCUM": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:170."
-    },
-    "STRATA_QWEN4_GDN_PINGPONG": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_GDN_STATE_BF16": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_GDN_TC_SM_SPLIT": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:140."
-    },
-    "STRATA_QWEN4_GR_UP_ZERO_ULP": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_HANDOFF_Q8": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:188."
-    },
-    "STRATA_QWEN4_INGRAPH_ZERO_EPOCH": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_MOE_NC8": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_MOE_NC8_DOWN_ONLY": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_MOE_W64_TC": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_MTP_QUAD_FAST": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:121."
-    },
-    "STRATA_QWEN4_PA_F16TC_FAST": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PA_FP16_TC": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:1275."
-    },
-    "STRATA_QWEN4_PA_FP16_TC_MIN_NQ": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:1297."
-    },
-    "STRATA_QWEN4_PF_ASYNC_PP4": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_ASYNC_RING_WINS": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:180."
-    },
-    "STRATA_QWEN4_PF_COMBINE_GR_FUSE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_F16A_FAST": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_F16A_OPT": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_GDN_BF16OUT": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_GDN_FUSE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_HC_FP8": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_HC_VEC128": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_LM_HC_UPMIX": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_MICRO_CHUNK": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:182."
-    },
-    "STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:184."
-    },
-    "STRATA_QWEN4_PF_MOE_ASYNC_PIPE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_MOE_GROUPED": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_MOE_IQ1M_FUSED": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:123."
-    },
-    "STRATA_QWEN4_PF_MOE_IQ3_I8TC": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:127."
-    },
-    "STRATA_QWEN4_PF_MOE_KSCALAR_FP8": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:122."
-    },
-    "STRATA_QWEN4_PF_MOE_KSCALAR_I8TC": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_MOE_KSCALAR_TR128": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:129."
-    },
-    "STRATA_QWEN4_PF_PIPELINE_OVERLAP": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:179."
-    },
-    "STRATA_QWEN4_PF_POOL_BARRIERS": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:171."
-    },
-    "STRATA_QWEN4_PF_SHEXP_IMMA": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_W8I8": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_W8I8_G3": {
-      "default": "unset is off",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:148."
-    },
-    "STRATA_QWEN4_PF_W8I8_KGRP": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PF_W8I8_T256": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PLE_BATCH_GATHER": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PLE_COMPACT_Q8": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_PLE_POSTOPS_FAST": {
-      "default": "0",
-      "scope": "sm_89+",
-      "status": "planned-lane-b",
-      "note": "24-CTA coalesced PLE postops (sm_89+ only; regresses sm_86)."
-    },
-    "STRATA_QWEN4_PP4_GROUP_BALANCE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_QSA_IDX_I8": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:7790."
-    },
-    "STRATA_QWEN4_QSA_IDX_Q32": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_QSA_PAGED_TC": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:5233."
-    },
-    "STRATA_QWEN4_QSA_PA_IMMA": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_prompt_attn_agx.cu:2097."
-    },
-    "STRATA_QWEN4_QSA_TPSCORE_FP16_TC": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:5443."
+    "STRATA_QWEN4_PF_IQ_INT8_2CTA": {
+      "status": "opt-in",
+      "note": "Opt-in Ada sm_89 INT8 2-CTA IQ prefill MoE kernel in AGX CUDA sidecar."
     },
     "STRATA_QWEN4_SCHED_HRRN_LREM": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:128."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in HRRN remaining-length admission scheduler in terminal/serve/agx/badmit.py."
     },
-    "STRATA_QWEN4_SPLIT_HEAD_GPU0": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_SPLIT_HEAD_HOST": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_QWEN4_TP_SCORE1_I8": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:153."
-    },
-    "STRATA_QWEN4_W8_RESERVE_MIB": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_prefill.hpp:162."
-    },
-    "STRATA_QWEN4_W8_SAFE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_RATIO_OF_SUMS_GOVERNOR": {
+      "status": "opt-in",
+      "note": "Opt-in ratio-of-sums speculative decoding governors (KQP batch backoff with hysteresis and 4-step probe, BwDeepSpec capture-spike clamp and decaying sum pairs, DraftBandit tok/ms ratio, and bpolicy context binding; default 0 = off)."
     },
     "STRATA_READ_WIN_MAX_T": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "retired",
+      "retired_in": "v0.2.43-agx",
+      "note": "Legacy read-window guard superseded by automatic multi-stage --layer-split enforcement in engine/src/agx/core/prefill_agx.cpp:2157 (not read directly by env.cpp)."
     },
-    "STRATA_RMSNORM_HOIST": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
-    },
-    "STRATA_SCHED_HRRN": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:128."
+    "STRATA_ROUTER_FUSED_WIDE": {
+      "status": "opt-in",
+      "note": "Opt-in single-launch 0-ULP fused 256-expert BF16 router GEMV + shared-expert gate aux + top-8 + all-resident bucket plan covering decode windows n=1..32 (default 0 = off)."
     },
     "STRATA_SEGPOOL_V2": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:107."
-    },
-    "STRATA_SEGPOOL_V2_MIB": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/core/conversation_segment_pool.hpp:54."
-    },
-    "STRATA_SELECT_LONG_META": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/agx/cuda/qsa_select_agx.cu:6206."
+      "status": "opt-in",
+      "note": "Opt-in SegPool v2 pinned host bounce ring for non-P2P segment transfers."
     },
     "STRATA_SESSION_HASH": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in session hash routing in terminal/serve/session_router.py."
     },
     "STRATA_SESSION_HASH_V2": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in v2 session hash prefix routing in terminal/serve/session_router.py."
     },
-    "STRATA_SH9_IQ3S": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_SH9_ADA_ALL": {
+      "status": "opt-in",
+      "note": "Opt-in flag enabling 9th-route fused shared-expert decode (SH9) across all eligible IQ4_XS/Q4_K/Q5_K/Q6_K/Q8_0 layers up to T=16 on sm_80+ GPUs (default 0 = upstream)."
+    },
+    "STRATA_SH9_MAX_N": {
+      "status": "opt-in",
+      "note": "Opt-in maximum verify window width (1..16, default 0 = upstream) for 9th-route fused shared-expert decode (SH9) on sm_80+ GPUs, widening both verify.cpp and iq_kernels.cu together."
     },
     "STRATA_SHARED_KV_BATCH_PREP": {
-      "default": "0",
-      "scope": "all",
-      "status": "planned-lane-c",
-      "note": "Batched per-window SharedKvPool prep."
+      "status": "opt-in",
+      "note": "Opt-in batched shared-KV prefix preparation in AGX sidecar."
     },
     "STRATA_SHARED_KV_PREFIX_EPOCH": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:87."
-    },
-    "STRATA_SHARED_KV_TIER0_MAX_ENTRIES": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:90."
+      "status": "opt-in",
+      "note": "Opt-in epoch tracking for shared-KV prefix reuse in AGX sidecar."
     },
     "STRATA_SHARED_KV_TIER0_MAX_MIB": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Hard byte budget (MiB) for SharedKvTier0Index prefix anchors wired into conv_floor_evict (default 256 MiB)."
     },
-    "STRATA_SHEXP_IMMA": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-a",
-      "note": "INT8 tensor-core shared expert projection."
+    "STRATA_SHARED_SWARM_SAM": {
+      "status": "opt-in",
+      "note": "Opt-in tenant-scoped shared swarm GPU SAM corpus (dedicated slot_id=31 with strict per-slot 32-bit tenant key isolation, fail-closed 0 cross-tenant bleed, lossless KL=0.0 parity, and <think> early-exit disabled by default; default 0 = off)."
     },
-    "STRATA_SHORT_READ_MAX": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/program/generate.cpp:29886."
+    "STRATA_SHM_GRAMMAR_MASK": {
+      "status": "opt-in",
+      "note": "Opt-in zero-copy parallel shared-memory grammar bitmask pool replacing per-step base64 pipe exchange during constrained decoding (default 0 = off; fail-closed fallback to stdio MQ/MK/MKN on Windows or mismatch)."
     },
-    "STRATA_SKIP_SHORT_PARK_MAX": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/src/program/generate.cpp:18893."
+    "STRATA_SHM_GRAMMAR_MASK_FD": {
+      "status": "opt-in",
+      "note": "Internal inherited memfd/shm file descriptor passed to strata-host when STRATA_SHM_GRAMMAR_MASK=1."
     },
-    "STRATA_SOA128_HC": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-b",
-      "note": "SoA128 hyper-connection mid fusion (T<=8)."
+    "STRATA_SHM_GRAMMAR_MASK_MAX_ROWS": {
+      "status": "opt-in",
+      "note": "Maximum speculative bitmask rows per double-buffered slot in STRATA_SHM_GRAMMAR_MASK (default 8, clamped 1..32)."
     },
-    "STRATA_SPLIT_HEAD_ZERO_DRAM": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_SHM_GRAMMAR_MASK_MAX_SLOTS": {
+      "status": "opt-in",
+      "note": "Maximum concurrent masked slots in STRATA_SHM_GRAMMAR_MASK (default 64, clamped 1..64; slot 0 serves solo GEN)."
+    },
+    "STRATA_SHM_GRAMMAR_MASK_NAME": {
+      "status": "opt-in",
+      "note": "Internal POSIX shared-memory object name passed to strata-host when STRATA_SHM_GRAMMAR_MASK=1."
+    },
+    "STRATA_SHM_GRAMMAR_MASK_THREADS": {
+      "status": "opt-in",
+      "note": "Worker thread count for parallel grammar bitmask evaluation under STRATA_SHM_GRAMMAR_MASK=1 (0 = auto up to 16, clamped 0..32)."
+    },
+    "STRATA_SHM_TOKEN_RING": {
+      "status": "opt-in",
+      "note": "Opt-in lock-free SPSC shared-memory token IPC ring (POSIX shm + memfd fallback, cacheline-isolated 64 B head/tail, 24 B records, eventfd/futex adaptive wake) bypassing stdout pipe token parsing."
+    },
+    "STRATA_SHM_TOKEN_RING_CAPACITY": {
+      "status": "opt-in",
+      "note": "Power-of-two slot capacity for STRATA_SHM_TOKEN_RING (default 65536, range 64..1048576)."
+    },
+    "STRATA_SHM_TOKEN_RING_EVENTFD": {
+      "status": "opt-in",
+      "note": "Internal inherited Linux eventfd descriptor passed to strata-host when STRATA_SHM_TOKEN_RING=1."
+    },
+    "STRATA_SHM_TOKEN_RING_FD": {
+      "status": "opt-in",
+      "note": "Internal inherited memfd/shm file descriptor passed to strata-host when STRATA_SHM_TOKEN_RING=1."
+    },
+    "STRATA_SHM_TOKEN_RING_NAME": {
+      "status": "opt-in",
+      "note": "Internal POSIX shared-memory object name passed to strata-host when STRATA_SHM_TOKEN_RING=1."
+    },
+    "STRATA_SLOT_READ_COLD": {
+      "status": "opt-in",
+      "note": "Opt-in zero-drain slot_read admission for cold short text prompts (<= slot_read_max) with async per-stage session_zero (default 0 = off)."
+    },
+    "STRATA_SLOT_READ_COLD_NODRAIN": {
+      "status": "opt-in",
+      "note": "Opt-in zero-drain bypass exempting cold short slot_read=1 requests from pipe_drain while preserving INV-1..INV-6 safety guards (default 0 = off)."
+    },
+    "STRATA_SM86_GREEN_CTX": {
+      "status": "opt-in",
+      "note": "Opt-in separate-graph CUDA Green Context SM partition spec (e.g. 70,12 on 82-SM sm_86 GA102, 96,32 or 112,16 on 128-SM sm_89 AD102, or auto), live-wired into single-GPU and multi-stage PP2/PP4 Green Context prefill SM resolution when STRATA_GREEN_PREFILL_SMS is unset, with zero cross-Green-Context graph edges and graceful fallback on unsupported drivers/WDDM (default off)."
+    },
+    "STRATA_SM86_L2_EVICT_FIRST": {
+      "status": "opt-in",
+      "note": "Opt-in sm_80+ PTX cp.async.cg.shared.global.L2::128B prefetch weight loads (no .L2::cache_hint or .EF on cp.async for sm_86 safety; legacy env name retained for compatibility) in W64_TC MoE kernels on sm_86 and sm_89 (also honored via STRATA_MOE_RO_EVICT_FIRST=1; default 0 = off)."
+    },
+    "STRATA_SM86_L2_PERSIST_MIB": {
+      "status": "opt-in",
+      "note": "Opt-in persisting L2 cache set-aside budget (integer or fractional MiB e.g. 3.5, 2.5) with hard <= 3.5 MiB anti-thrash ceiling on L2 <= 8 MiB GPUs (e.g. GA102 6 MiB L2) and WDDM-safe no-op fallback (default 0 = off)."
+    },
+    "STRATA_SM86_PF_HANDOFF_WC": {
+      "status": "opt-in",
+      "note": "Opt-in double-buffered pinned/WC Zero-D2D and pipelined-DMA streaming prefill handoff channel live-wired on non-P2P host-staged hops on sm_86 & sm_89 with separate non-WC coherent release/acquire slice semaphores (0 = off/upstream-identical, 1 = exact 0-ULP FP32 Pipelined-DMA, 2 = per-stream pow2-FP16 Pipelined-DMA 2x wire cut, 3 = exact 0-ULP FP32 Zero-D2D kernel, 4 = per-stream pow2-FP16 Zero-D2D kernel)."
+    },
+    "STRATA_SM86_ROUTER_BATCHED": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP batched 256x8 router_top10_fast_kernel unlock on Ampere sm_86 without enabling non-0-ULP #8211 flags (default 0 = off)."
+    },
+    "STRATA_SM86_TILE_SPEC": {
+      "status": "opt-in",
+      "note": "Opt-in Ampere sm_86 82-SM tile specialization enabling 4-CTA/SM wave-aligned W8I8 K_GRP=32 dense tiles for N <= 512 and TR=64 MoE prefill tiles for avg rows/expert <= 72 (default 0 = off)."
+    },
+    "STRATA_SM86_W64_EXACT_4CTA": {
+      "status": "opt-in",
+      "note": "Opt-in dual-arch (sm_86 & sm_89) 0-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP W64_TC=10 exact Gate/Up (IQ4_XS, Q4_K, Q3_K, Q2_K) and Down (IQ4_XS, Q4_K) kernels using cp.async.cg.shared.global.L2::128B prefetch (no .L2::cache_hint on cp.async; 0 = upstream-identical, 1 = 4-CTA exact keeping upstream buckets, 2 = 4-CTA exact + silicon-calibrated per-quant min_cnt)."
+    },
+    "STRATA_SM86_WDDM_LOCKFREE_DEC": {
+      "status": "opt-in",
+      "note": "Opt-in single-CTA WDDM lock-free decode stage handoff fusing wait_handoff and 4x-unrolled coherent FP32 unpack (CONST=0) into one CUDA Graph node paired with streaming release-publish (default 0 = off)."
+    },
+    "STRATA_SPEC_ROW_BUDGET": {
+      "status": "opt-in",
+      "note": "Opt-in ragged speculative verification total active row budget across groups (Bole/TreeWY compute knee cap)."
+    },
+    "STRATA_SPLIT_HEAD_BM64_GRAMMAR_MASK": {
+      "status": "opt-in",
+      "note": "Opt-in in-CTA post-</think> packed uint32_t XGrammar-2 bitmask (128B-padded stride, warp-uniform uint2 load + all-zero tile fast-skip, double-buffered pinned H2D) inside zero-DRAM single-GPU and split-head BM=64 Top-64 (default OFF)."
+    },
+    "STRATA_SPLIT_HEAD_BM64_TOPK64": {
+      "status": "opt-in",
+      "note": "Opt-in 0-ULP zero-DRAM single-GPU & split-head BM=64 Top-64 (unified single-pass INT8 TC T=1..64 for Q6_K/Q5_K/Q8_0, L2::evict_first weight loads, 0-bank-conflict SMEM) + 512-bit SMEM penalty bitmap + Batcher bitonic merge + GPU Top-64 sampler + wide h_step (skips bitplane VRAM allocation; decoupled from GRAMMAR_MASK; default OFF)."
+    },
+    "STRATA_SPLIT_HEAD_DIST_TOPK": {
+      "status": "opt-in",
+      "note": "Opt-in distributed split-head top-k sampling in AGX sidecar."
+    },
+    "STRATA_SPLIT_HEAD_FLASH_SAMPLING": {
+      "status": "opt-in",
+      "note": "Opt-in 16 B/row zero-FP64 two-sided FP32 Gumbel-Max in-register epilogue (Philox4x32_10 keyed on global token id, TP1==TP2==TP3==TP4 bit-exact) for greedy and unconstrained categorical sampling on single-GPU and multi-shard heads (default OFF)."
+    },
+    "STRATA_SPLIT_HEAD_FLASH_SPEC_VERIFY": {
+      "status": "opt-in",
+      "note": "Opt-in position-keyed exact Gumbel-Max speculative verification bypass (4 B/row IDs-only, zero logit materialization; fail-closed on tree verify, proposal measurement, top_p<1, min_p>0, logit_bias, or non-finite temperature; default OFF)."
+    },
+    "STRATA_SPLIT_HEAD_PLANAR_Q6K": {
+      "status": "opt-in",
+      "note": "Opt-in in-place 16-row block-planar Q6_K (hi4/lo2, +0.00 MiB VRAM) exact 2-pass screening with PTX directed-rounding outward enclosure and 0.0-ULP Pass-2 rescore (default OFF)."
+    },
+    "STRATA_SPLIT_HEAD_TP2_WC_BRIDGE": {
+      "status": "opt-in",
+      "note": "Opt-in fenced Write-Combined host payload + separate coherent non-WC flag ring with mandatory 1-shot coalesced VRAM pull for non-P2P multi-shard LM-head peers (default OFF)."
+    },
+    "STRATA_SPLIT_HEAD_TP4": {
+      "status": "opt-in",
+      "note": "Opt-in multi-GPU 2/3/4-way vocab-sharded LM-head with BAR1-P2P and non-P2P host-bounce fallback, dual-mode 16 B/row FlashSampling and 576 B/row Top-64 gather, and lazy full-logit materialization (default OFF)."
+    },
+    "STRATA_SPLIT_HEAD_TP4_MASK": {
+      "status": "opt-in",
+      "note": "Opt-in stage bitmask for STRATA_SPLIT_HEAD_TP4 (default 0x9 = 2-way stage0+master; supports 0xD 3-way and 0xF 4-way; master stage bit always enforced)."
+    },
+    "STRATA_SPLIT_HEAD_TP4_MIN_FREE_MIB": {
+      "status": "opt-in",
+      "note": "Per-peer minimum free VRAM safety floor in MiB when auto-sizing or validating STRATA_SPLIT_HEAD_TP4 shards (default 900 MiB)."
+    },
+    "STRATA_SPLIT_HEAD_TP4_ROWS": {
+      "status": "opt-in",
+      "note": "Optional colon- or comma-separated 64-row-aligned per-shard row counts for STRATA_SPLIT_HEAD_TP4 (e.g. 100352:47616:100352 or 62080:62080:62080:62080)."
+    },
+    "STRATA_SPLIT_HEAD_TP4_SYNC_MODE": {
+      "status": "opt-in",
+      "note": "Opt-in inter-shard synchronization transport mode for STRATA_SPLIT_HEAD_TP4: events (default CUDA graph events), sem (device-resident BAR1 local semaphore), or ll (zero-fence uint2 FlashSampling gather)."
+    },
+    "STRATA_SSE_BATCH_MAX_BYTES": {
+      "status": "opt-in",
+      "note": "Maximum coalesced byte batch size for STRATA_SSE_FAST_BATCH (default 8192, range 256..131072)."
+    },
+    "STRATA_SSE_BATCH_MAX_FRAMES": {
+      "status": "opt-in",
+      "note": "Maximum coalesced SSE frame count per socket write for STRATA_SSE_FAST_BATCH (default 16, range 1..256)."
+    },
+    "STRATA_SSE_BATCH_MS": {
+      "status": "opt-in",
+      "note": "Micro-batch coalescing window in milliseconds for STRATA_SSE_FAST_BATCH (default 1.5, range 0.0..10.0)."
+    },
+    "STRATA_SSE_FAST_BATCH": {
+      "status": "opt-in",
+      "note": "Opt-in pre-compiled template SSE framing (C encode_basestring delta only, avoiding per-token dict/json.dumps allocations) and micro-batched burst write coalescing preserving exact OpenAI SSE wire compatibility."
     },
     "STRATA_SSE_KEEPALIVE_S": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Opt-in SSE keepalive comment interval in seconds emitted by AgxFastSseHandler during long prefill/queue waits (default 0 = off)."
     },
-    "STRATA_SUFFIX_EPOCH_TABLE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_T32_DENSE_2CTA": {
+      "status": "opt-in",
+      "note": "Opt-in 2-CTA/SM (512-thread, <=64 regs, 0 spills) 0-ULP exact Q8_0 multi-matrix and Q6_K single-matrix dense Tensor Core kernels for T=17..32 decode windows (default 0 = off)."
     },
-    "STRATA_SUFFIX_SAM_528K": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_TOKEN_TREE": {
+      "status": "opt-in",
+      "note": "Opt-in GDN-safe iso-budget confidence-gated dual-source token-tree verify and exact KL=0.0 multi-branch tree rejection sampler on Ada sm_89 and Ampere sm_86 PP4 pipelines (default 0)."
     },
-    "STRATA_TBW_HARD_GB": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:101."
+    "STRATA_TOKEN_TREE_FORK_THRESH": {
+      "status": "opt-in",
+      "note": "Confidence threshold (default 0.60, clamped 0.05..0.95) below which STRATA_TOKEN_TREE=1 permits iso-budget 2-branch root forking when p2 > p1^(W-1) or a distinct moderate SAM candidate qualifies."
     },
-    "STRATA_TBW_HARD_GB_DAY": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_TOKEN_TREE_ISO2": {
+      "status": "opt-in",
+      "note": "Opt-in iso-budget 2-branch token-tree speculative verification cascade preserving exact KL=0.0 rejection sampling (default 0 = off)."
     },
-    "STRATA_TBW_SOFT_GB": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:99."
+    "STRATA_TOKEN_TREE_ISO2_FORK_THRESH": {
+      "status": "opt-in",
+      "note": "Confidence threshold (default 0.60, clamped 0.05..0.95) controlling 2-branch iso-budget root forking under STRATA_TOKEN_TREE_ISO2=1."
     },
-    "STRATA_TBW_SOFT_GB_DAY": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_VERIFY_MOE_TRUNC_TAU": {
+      "status": "opt-in",
+      "note": "Opt-in in-graph adaptive verify truncation cutoff tau (default 0.0 = off, rec 0.12): masks cut rows (p_cum < tau, active_len >= 2) in top-k MoE router output to expert_ids[active_len - 1] for 0-ULP kept-row parity while skipping cut expert DRAM loads."
     },
-    "STRATA_THP_DISABLE": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_VISION_ASYNC_ENCODE": {
+      "status": "opt-in",
+      "note": "Opt-in out-of-lock concurrent GPU vision encoding outside Service.fifo and engine.ctl."
     },
-    "STRATA_THREAD_LOCAL_CUDA_DEV": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_VISION_BATCH_MAX_IMAGES": {
+      "status": "opt-in",
+      "note": "Maximum unique images coalesced into one ragged ViT micro-batch under STRATA_VISION_DYNAMIC_BATCH=1 (default 8, range 1-64)."
     },
-    "STRATA_TIER0_PINNED_ASYNC": {
-      "default": "0",
-      "scope": "agx-sidecar",
-      "status": "agx-overlay",
-      "note": "Opt-in AGX sidecar setting read in engine/include/strata/agx/env_conv_mtp.hpp:88."
+    "STRATA_VISION_BATCH_MAX_TOKENS": {
+      "status": "opt-in",
+      "note": "Maximum cumulative merged visual tokens per ragged ViT micro-batch under STRATA_VISION_DYNAMIC_BATCH=1 (default 16384, range 256-65536)."
     },
-    "STRATA_TOPK64_ZERO_DRAM": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-b",
-      "note": "Zero-DRAM split-head BM=64 top-64 sampler."
+    "STRATA_VISION_BATCH_WINDOW_MS": {
+      "status": "opt-in",
+      "note": "Micro-batch coalescing arrival window in milliseconds under STRATA_VISION_DYNAMIC_BATCH=1 (default 15, range 0.5-250)."
     },
-    "STRATA_TOPK_ACTIVE_SM89": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+    "STRATA_VISION_CACHE_MAX": {
+      "status": "opt-in",
+      "note": "Opt-in SHA-256 LRU embedding cache capacity for VisionPool (default 64, range 16-4096)."
     },
-    "STRATA_TP_SCORE1_I8": {
-      "default": "0",
-      "scope": "sm_80+",
-      "status": "planned-lane-b",
-      "note": "INT8 tensor-parallel score1 enclosure."
+    "STRATA_VISION_CUDA_IPC": {
+      "status": "opt-in",
+      "note": "Opt-in same-GPU cudaIpcMemHandle_t fast path for vision embedding transfer; verified via physical PCI Bus ID and fails closed back to POSIX shm across devices or under WSL2 /dev/dxg."
+    },
+    "STRATA_VISION_DYNAMIC_BATCH": {
+      "status": "opt-in",
+      "note": "Opt-in multi-agent dynamic ViT micro-batching coalescing concurrent arrivals into ragged cu_seqlens dispatches (default 0 = off)."
+    },
+    "STRATA_VISION_FORBID_CPU": {
+      "status": "opt-in",
+      "note": "Opt-in hard guard preventing silent GPU-to-CPU fallback on vision encoder startup failure."
     },
     "STRATA_VISION_GPU_DEV": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane CUDA device index override for lazy vision encoder in terminal/serve/agx/vision_lazy.py."
+    },
+    "STRATA_VISION_GPU_FORCE": {
+      "status": "opt-in",
+      "note": "Opt-in override forcing GPU mode on vision encoder configuration."
     },
     "STRATA_VISION_IDLE_S": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane idle timeout in seconds before unloading the lazy vision encoder in terminal/serve/agx/vision_lazy.py."
     },
     "STRATA_VISION_LAZY": {
-      "default": "0",
-      "scope": "agx-recipe",
-      "status": "agx-overlay",
-      "note": "Referenced by recipes/community/; wired via agx/ sidecar overlay (Lanes A-D)."
+      "status": "opt-in",
+      "note": "Serving-plane opt-in lazy on-demand vision encoder lifecycle in terminal/serve/agx/vision_lazy.py."
+    },
+    "STRATA_VISION_LORA_SCALE": {
+      "status": "opt-in",
+      "note": "Opt-in configurable trunk LoRA scale for multimodal vision requests."
+    },
+    "STRATA_VISION_PATCH_DELTA_CACHE": {
+      "status": "opt-in",
+      "note": "Opt-in exact bit-identical 32x32 patch-hash delta analyzer, full-frame SHA-256 dedup, and lossless pre-attention patch_embed reuse cache (default 0 = off)."
+    },
+    "STRATA_VISION_PATCH_DELTA_MAX_ENTRIES": {
+      "status": "opt-in",
+      "note": "Maximum recent frame fingerprints retained by the exact 32x32 patch-delta LRU cache (default 256, range 8-4096)."
+    },
+    "STRATA_VISION_PERSISTENT": {
+      "status": "opt-in",
+      "note": "Opt-in persistent warm GPU vision workers (elastic=false, zero cold-spawn stall)."
+    },
+    "STRATA_VISION_PIPELINE_DEPTH": {
+      "status": "opt-in",
+      "note": "Opt-in double-buffered vision worker pipeline depth overlapping image decode, H2D, and texture patch prep with the concurrent ViT stream (default 1 = serial, 2 = overlapped)."
+    },
+    "STRATA_VISION_SHM_FULL_CRC": {
+      "status": "opt-in",
+      "note": "Opt-in full-payload IEEE CRC32 verification on vision shared-memory ring slots instead of fast strided page-boundary canary CRC32."
+    },
+    "STRATA_VISION_SHM_IPC": {
+      "status": "opt-in",
+      "note": "Opt-in lock-free POSIX shared-memory ring (shm_open/mmap with Linux memfd fallback) for zero-copy bit-exact strata-vision to strata-host embedding transfer."
+    },
+    "STRATA_VISION_SHM_SKIP_PY_CRC": {
+      "status": "opt-in",
+      "note": "Opt-in skip for Python-side SHM payload CRC32 verification on the vision dispatcher thread while retaining header CRC32, geometry, and engine-side validation (default 0 = off)."
+    },
+    "STRATA_VISION_SHM_SLOTS": {
+      "status": "opt-in",
+      "note": "Fixed slot count for the opt-in vision shared-memory ring (default 16, range 4-128)."
+    },
+    "STRATA_VISION_SHM_SLOT_MIB": {
+      "status": "opt-in",
+      "note": "Per-slot capacity in MiB for the opt-in vision shared-memory ring (default 36 MiB, or 68 MiB under STRATA_VISION_ZERO_DOWNSCALE=1)."
+    },
+    "STRATA_VISION_STREAM_WORKERS": {
+      "status": "opt-in",
+      "note": "Opt-in streaming per-image ViT worker dispatch bypassing ENCB micro-batch convoy while preserving full-resolution zero-downscale encoding across all GPU workers (default 0 = off)."
+    },
+    "STRATA_VISION_TEX_HW": {
+      "status": "opt-in",
+      "note": "Opt-in GPU fixed-function texture-unit (TEX) + optional dlopen libnvjpeg hardware JPEG decode vision preprocessor bypassing CPU prepare_image (0=off, 1=exact point TEX, 2=hardware linear resize TEX)."
+    },
+    "STRATA_VISION_VIT_SCORES": {
+      "status": "opt-in",
+      "note": "Opt-in STRATA_VIT_SCORES value propagated to GPU vision workers under zero-downscale mode (default 64)."
+    },
+    "STRATA_VISION_ZERO_COPY_OUT": {
+      "status": "opt-in",
+      "note": "Opt-in zero-copy ViT output transport skipping pageable D2H and SHM double-copy on same-GPU CUDA IPC workers and streaming pinned D2H directly into SHM across GPUs (default 0 = off)."
+    },
+    "STRATA_VISION_ZERO_DOWNSCALE": {
+      "status": "opt-in",
+      "note": "Opt-in 100% native pixel fidelity for strata-vision (ceil patch-align pad only, zero downscale/resample)."
+    },
+    "STRATA_VISION_ZERO_DRAIN_LORA": {
+      "status": "opt-in",
+      "note": "Opt-in zero-drain multimodal trunk conditioning mode: off (default), keep_lora, prefill_only, or fast_d2d."
+    },
+    "STRATA_VIT_CUDA_GRAPH": {
+      "status": "opt-in",
+      "note": "Opt-in fixed-resolution CUDA Graph capture on a dedicated non-blocking stream plus constant-memory rotary frequency LUT for strata-vision ViT forward passes (default 0 = off)."
+    },
+    "STRATA_VIT_FA2_HD72": {
+      "status": "opt-in",
+      "note": "Opt-in fused sm_80+ Tensor-Core FlashAttention-2 kernel specialized for Vision Transformer head_dim=72 in strata-vision (default 0 = off; eliminates O(N^2) d_S score buffer)."
+    },
+    "STRATA_VIT_FP8_FAST_ACCUM": {
+      "status": "opt-in",
+      "note": "Opt-in cuBLASLt CUBLASLT_MATMUL_DESC_FAST_ACCUM control for STRATA_VIT_FP8_TC=1 on Ada sm_89 (default 1 = enabled, 0 = full FP32 accumulate)."
+    },
+    "STRATA_VIT_FP8_OUT_F16": {
+      "status": "opt-in",
+      "note": "Opt-in FP16 output layout + coalesced FP16->FP32 widen kernel for STRATA_VIT_FP8_TC=1 cuBLASLt path on Ada sm_89 (default 0 = off; halves output DRAM bandwidth)."
+    },
+    "STRATA_VIT_FP8_PROTECT_ENDS": {
+      "status": "opt-in",
+      "note": "Opt-in FP16 endpoint protection for STRATA_VIT_FP8_TC (0=off, 1=v.blk.0+26, 2=v.blk.0+26+merger mm.0+mm.2, 3=v.blk.0+1+25+26+mm.0+mm.2)."
+    },
+    "STRATA_VIT_FP8_TC": {
+      "status": "opt-in",
+      "note": "Opt-in Ada sm_89 FP8 E4M3 Tensor-Core ViT GEMM acceleration in strata-vision (0=off, 1=cuBLASLt per-tensor FP8, 2=per-row QMMA.16832.F32.E4M3, 3=K_GRP=128 block-scaled QMMA with zero-padded tail; clean no-op on sm_86)."
+    },
+    "STRATA_VRAM_CANARY_INTERVAL_S": {
+      "status": "opt-in",
+      "note": "Quiescent idle sweep interval in seconds (default 90) for Layer-1 GPU IEEE-CRC32 weight & 4 MiB canary-page verifier."
+    },
+    "STRATA_VRAM_CORRUPTION_REPORT_PATH": {
+      "status": "opt-in",
+      "note": "Atomic JSON corruption report path written on detected VRAM bitflip (default /run/strata-vram-corruption.json)."
+    },
+    "STRATA_VRAM_INTEGRITY_CANARY": {
+      "status": "opt-in",
+      "note": "Opt-in 3-Layer non-ECC GDDR6X VRAM integrity guard (default 0 = off): quiescent GPU IEEE-CRC32 + 4 MiB canary pages + Layer-2 NaN/Inf stage pinpointer."
+    },
+    "STRATA_VULCAN_DMA_CE": {
+      "status": "opt-in",
+      "note": "Opt-in dedicated hardware DMA Copy Engine asynchronous stream router for bulk cross-bus H2D/D2H/P2P transfers >= min_kib with bounded pinned bounce staging and zero SM contention (default 0 = off)."
+    },
+    "STRATA_VULCAN_DMA_CE_MIN_KIB": {
+      "status": "opt-in",
+      "note": "Payload crossover threshold in KiB for STRATA_VULCAN_DMA_CE (default 64; env parser clamps 16..4096 matching engine env.cpp, while the DMA CE router enforces a 32 KiB hard floor via max(32 KiB, min_kib * 1024); smaller transfers remain on inline SM/stream paths)."
+    },
+    "STRATA_VULCAN_L2_PERSIST": {
+      "status": "opt-in",
+      "note": "Opt-in partition-aware Split-L2 persistence policy capping GA102 (2x3 MiB split L2) at <= 2.8 MiB and AD102 (72 MiB unified L2) at 48-54 MiB without stomping existing limits (default 0 = off)."
+    },
+    "STRATA_VULCAN_L2_PERSIST_MIB": {
+      "status": "opt-in",
+      "note": "Optional MiB override for STRATA_VULCAN_L2_PERSIST (0 = architecture auto; clamped strictly to <= 2.8 MiB on GA102 and <= 54 MiB on AD102)."
+    },
+    "STRATA_VULCAN_TRIPLE_PIPE": {
+      "status": "opt-in",
+      "note": "Opt-in overlapped LOP3+PRMT || IMMA/HMMA || LDGSTS fused dequant-GEMV microkernels for Q4_K and IQ4_XS with 0-ULP integer dot parity (default 0 = off; env name kept for backward compatibility)."
+    },
+    "STRATA_X570_ASYNC_HOP_OVERLAP": {
+      "status": "opt-in",
+      "note": "Opt-in asymmetric CPU-direct + chipset-uplink hop scheduler: 4 MiB overlapped BF16 prefill micro-slices and GroupMtp priority arbitration on shared PCH uplinks (default 0 = off)."
+    },
+    "STRATA_X570_HOP_SLICE_MIB": {
+      "status": "opt-in",
+      "note": "Micro-slice size in MiB (clamped 1..16, default 4) for chipset-routed prefill hops under STRATA_X570_ASYNC_HOP_OVERLAP=1."
     }
   }
 }

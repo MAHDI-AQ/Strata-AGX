@@ -1,9 +1,9 @@
-// src/agx/cuda/kv_turboquant_agx.cu - Zero-Spill sm_86 / sm_89 Online RHT-256 TurboQuant KV Compression
+// src/agx/cuda/kv_turboquant_agx.cu - Zero-Reg-Spill sm_86 / sm_89 Online RHT-256 TurboQuant KV Compression
 // & Fused QSA Decode Attention Sidecar (opt-in STRATA_KV_TURBOQUANT=1..6, default=0).
 //
 // Self-contained -rdc=false CUDA TU compiled into strata_kernels by agx_extensions.cmake.
-// Design invariants for guaranteed 0 STACK / 0 LOCAL spills on sm_86 and sm_89:
-//   - 1 warp (32 lanes) owns 1 head (256 dims = 8 registers/lane); 0 shared memory needed!
+// Design invariants for guaranteed 0 B ptxas reg-spills on sm_86 and sm_89:
+//   - 1 warp (32 lanes) owns 1 head (256 dims = 8 registers/lane); 0 shared memory needed.
 //   - Orthonormal FWHT-256 in registers fused with 1-cycle Rademacher sign XOR (D_rot / D_qjl).
 //   - Branchless binary-search Lloyd-Max Beta(256) encoders (compile-time float constants).
 //   - 1-instruction warp-shuffle centroid LUT (__shfl_sync) for dequantize (0 SMEM, 0 local arrays).
@@ -80,7 +80,7 @@ __device__ __forceinline__ void warp_apply_qjl_signs(float (&reg)[8], int lane) 
     }
 }
 
-/// Preload per-lane centroid register for 1-instruction __shfl_sync LUT dequantize (0 spills!).
+/// Preload per-lane centroid register for 1-instruction __shfl_sync LUT dequantize (0 B ptxas reg-spills).
 __device__ __forceinline__ float preload_lut_2b(int lane) { return tq_centroid_2b(static_cast<uint32_t>(lane & 3)); }
 __device__ __forceinline__ float preload_lut_3b(int lane) { return tq_centroid_3b(static_cast<uint32_t>(lane & 7)); }
 __device__ __forceinline__ float preload_lut_4b(int lane) { return tq_centroid_4b(static_cast<uint32_t>(lane & 15)); }
@@ -307,7 +307,7 @@ tq_quantize_3prod_kernel(const float* __restrict__ src, TqHead3Prod* __restrict_
         const uint32_t code = tq_encode_2b(reg[i] * inv);
         p_q2 |= (code << (2 * i));
         const float hat = __shfl_sync(0xFFFFFFFFu, lut2, static_cast<int>(code)) * sc;
-        reg[i] -= hat;  // residual in-place!
+        reg[i] -= hat;  // residual in-place.
         rss = fmaf(reg[i], reg[i], rss);
     }
 
@@ -596,7 +596,7 @@ tq_score_prod_kernel(const float* __restrict__ q_rot,
     if (lane == 0) scores_out[static_cast<size_t>(h) * topk + j] = score;
 }
 
-/// Fused warp-level QSA decode attention over TurboQuant K/V pools (0 SMEM, 0 spills sm_86/sm_89).
+/// Fused warp-level QSA decode attention over TurboQuant K/V pools (0 SMEM, 0 B ptxas reg-spills sm_86/sm_89).
 /// Grid: (n_heads, batch), Block: (32, 1) -> 1 warp owns 1 query head end-to-end.
 template <int MODE_INT>
 __global__ void __launch_bounds__(32, 8)
@@ -621,7 +621,7 @@ tq_decode_attn_kernel(const float* __restrict__ q_raw,
     warp_apply_rht_signs(q_rot, lane);
     warp_fwht256_inplace(q_rot, lane);
 
-    // 2. If QJL-enabled, compute q_qjl = H_256 * D_qjl * q_rot ONCE (amortized across all topk keys!).
+    // 2. If QJL-enabled, compute q_qjl = H_256 * D_qjl * q_rot ONCE (amortized across all topk keys).
     float q_qjl[8];
     if constexpr (kModeUsesQjl<MODE_INT>) {
 #pragma unroll
@@ -681,7 +681,7 @@ tq_decode_attn_kernel(const float* __restrict__ q_raw,
 #pragma unroll
     for (int i = 0; i < 8; ++i) o_acc[i] *= inv_l;
 
-    // 3. Fused inverse RHT-256 directly in registers (no extra kernel launch or global roundtrip!).
+    // 3. Fused inverse RHT-256 directly in registers (no extra kernel launch or global roundtrip).
     warp_fwht256_inplace(o_acc, lane);
     warp_apply_rht_signs(o_acc, lane);
 

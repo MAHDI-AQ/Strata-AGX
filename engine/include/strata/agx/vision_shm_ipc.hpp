@@ -1,17 +1,9 @@
 #pragma once
-// include/strata/agx/vision_shm_ipc.hpp - Zero-copy POSIX shared-memory ring (`shm_open`/`mmap`
-// with Linux `memfd` fallback) and optional same-GPU `cudaIpcMemHandle_t` descriptor protocol for
-// bit-exact `strata-vision -> strata-host` embedding transfer (`STRATA_VISION_SHM_IPC=1`, default 0).
-//
-// Design guarantees:
-//   - Bit-identical FP32 embedding transfer (zero downscaling, zero lossy re-compression).
-//   - Lock-free fixed-slot ring with atomic state/generation transitions, cacheline-isolated control
-//     block, IEEE CRC32 header & strided page-boundary payload canary checks, and disjoint C++ vs
-//     owner lease counters (zero read-modify-write races across processes).
-//   - Explicit unlink-on-drop, dead-PID stale-slot GC, and orphan `/dev/shm/sv_*` ring GC.
-//   - Optional same-GPU `cudaIpcMemHandle_t` (`STRATA_VISION_CUDA_IPC=1`) verified via physical PCI
-//     Bus ID and fail-closed back to POSIX shared memory across devices or under WSL2 (`/dev/dxg`).
-//   - Pure C++17 portable header usable by both `strata-vision` (CPU or CUDA) and `strata-host`.
+// include/strata/agx/vision_shm_ipc.hpp - POSIX shared-memory ring (`shm_open`/`mmap` or Linux
+// `memfd`) and optional same-GPU `cudaIpcMemHandle_t` transport for FP32 `strata-vision -> strata-host`
+// embedding transfer (`STRATA_VISION_SHM_IPC=1`, `STRATA_VISION_CUDA_IPC=1`, default 0).
+// Slot state transitions use lock-free atomics with CRC32/canary checks and dead-PID stale-slot GC;
+// process-local IPC handle caches and lifecycle hooks are mutex-guarded.
 
 #include <algorithm>
 #include <atomic>
@@ -94,9 +86,10 @@ enum VisionShmSlotState : uint32_t {
 };
 
 enum VisionShmOwnerFlags : uint32_t {
-    kVisionOwnerCachePinned   = 1u << 0,
-    kVisionOwnerStreaming     = 1u << 1,  // Slot pre-announced in GENI_S streaming prefill; consumer awaits READY
-    kVisionOwnerStreamAborted = 1u << 2,  // Producer aborted streaming slot (error/cancel/mismatch); fail closed
+    kVisionOwnerCachePinned     = 1u << 0,
+    kVisionOwnerStreaming       = 1u << 1,  // Slot pre-announced in streaming streaming prefill; consumer awaits READY
+    kVisionOwnerStreamAborted   = 1u << 2,  // Producer aborted streaming slot (error/cancel/mismatch); fail closed
+    kVisionOwnerAmbiguousReader = 1u << 3,  // Multiple concurrent readers observed for this generation; skip PID-death reclaim
 };
 
 enum VisionShmSlotFlags : uint32_t {
@@ -318,6 +311,30 @@ inline uint32_t vision_shm_atomic_fetch_sub_u32(uint32_t* p, uint32_t delta) noe
 #else
     return __atomic_fetch_sub(p, delta, __ATOMIC_ACQ_REL);
 #endif
+}
+
+inline uint32_t vision_shm_atomic_fetch_or_u32(uint32_t* p, uint32_t mask) noexcept {
+#if defined(_MSC_VER)
+    return static_cast<uint32_t>(_InterlockedOr(reinterpret_cast<volatile long*>(p), static_cast<long>(mask)));
+#else
+    return __atomic_fetch_or(p, mask, __ATOMIC_ACQ_REL);
+#endif
+}
+
+inline uint32_t vision_shm_atomic_fetch_and_u32(uint32_t* p, uint32_t mask) noexcept {
+#if defined(_MSC_VER)
+    return static_cast<uint32_t>(_InterlockedAnd(reinterpret_cast<volatile long*>(p), static_cast<long>(mask)));
+#else
+    return __atomic_fetch_and(p, mask, __ATOMIC_ACQ_REL);
+#endif
+}
+
+inline uint32_t vision_shm_atomic_update_bits_u32(uint32_t* p, uint32_t clear_mask, uint32_t set_mask) noexcept {
+    uint32_t cur = vision_shm_atomic_load_u32(p);
+    for (;;) {
+        const uint32_t next = (cur & ~clear_mask) | set_mask;
+        if (vision_shm_atomic_cas_u32(p, cur, next)) return cur;
+    }
 }
 
 inline uint64_t vision_shm_atomic_load_u64(const uint64_t* p) noexcept {
@@ -627,13 +644,17 @@ public:
         uint64_t p = 0, f = 0;
         for (char c : rest.substr(0u, sl)) {
             if (c < '0' || c > '9') return false;
-            p = p * 10ull + static_cast<uint64_t>(c - '0');
+            const uint64_t d = static_cast<uint64_t>(c - '0');
+            if (p > (static_cast<uint64_t>(UINT32_MAX) - d) / 10ull) return false;
+            p = p * 10ull + d;
         }
         for (char c : rest.substr(sl + 1u)) {
             if (c < '0' || c > '9') return false;
-            f = f * 10ull + static_cast<uint64_t>(c - '0');
+            const uint64_t d = static_cast<uint64_t>(c - '0');
+            if (f > (1048576ull - d) / 10ull) return false;
+            f = f * 10ull + d;
         }
-        if (p == 0ull || f > 1048576ull) return false;
+        if (p == 0ull || p > static_cast<uint64_t>(UINT32_MAX) || f > 1048576ull) return false;
         pid_out = static_cast<uint32_t>(p);
         fd_out = static_cast<int>(f);
         return true;
@@ -829,12 +850,22 @@ public:
         ring->is_owner_ = false;
 
         const auto* hdr = ring->header();
-        if (hdr->magic != kVisionShmRingMagic || hdr->version != kVisionShmVersion ||
-            hdr->num_slots < 1u || hdr->num_slots > kVisionShmMaxSlots ||
-            hdr->ring_hdr_crc32 != vision_shm_compute_ring_header_crc32(*hdr) ||
-            hdr->total_bytes > file_size || hdr->data_offset < kVisionShmRingHeaderBytes ||
-            hdr->slot_stride < kVisionShmPageBytes ||
-            hdr->data_offset + static_cast<uint64_t>(hdr->num_slots) * hdr->slot_stride > hdr->total_bytes) {
+        bool header_bounds_ok = false;
+        if (hdr->magic == kVisionShmRingMagic && hdr->version == kVisionShmVersion &&
+            hdr->num_slots >= 1u && hdr->num_slots <= kVisionShmMaxSlots &&
+            hdr->ring_hdr_crc32 == vision_shm_compute_ring_header_crc32(*hdr) &&
+            hdr->total_bytes <= file_size && hdr->slot_stride >= kVisionShmPageBytes) {
+            const uint64_t desc_end = static_cast<uint64_t>(kVisionShmRingHeaderBytes) +
+                                      static_cast<uint64_t>(hdr->num_slots) * kVisionShmSlotDescBytes;
+            const bool stride_mul_ok = (hdr->slot_stride <= UINT64_MAX / static_cast<uint64_t>(hdr->num_slots));
+            const uint64_t slots_bytes =
+                stride_mul_ok ? (static_cast<uint64_t>(hdr->num_slots) * hdr->slot_stride) : 0ull;
+            header_bounds_ok = stride_mul_ok &&
+                               hdr->data_offset >= desc_end &&
+                               slots_bytes <= UINT64_MAX - hdr->data_offset &&
+                               hdr->data_offset + slots_bytes <= hdr->total_bytes;
+        }
+        if (!header_bounds_ok) {
             err = "vision shm ring header magic/CRC/bounds validation failed";
             ring->close();
             return nullptr;
@@ -854,25 +885,36 @@ public:
         for (uint32_t i = 0; i < n; ++i) {
             auto* s = slot_mut(i);
             const uint32_t st = vision_shm_atomic_load_u32(&s->state);
-            const uint64_t upd = vision_shm_atomic_load_u64(&s->updated_ns);
-            const bool write_expired = (now > upd) && (now - upd > stale_write_ns);
-            const bool read_expired = (now > upd) && (now - upd > stale_read_ns);
             if (st == kVisionSlotWriting) {
+                const uint64_t gen0 = vision_shm_atomic_load_u64(&s->generation);
                 const uint32_t wpid = vision_shm_atomic_load_u32(&s->writer_pid);
+                const uint64_t upd0 = vision_shm_atomic_load_u64(&s->updated_ns);
+                const bool w_expired = (now > upd0) && (now - upd0 > stale_write_ns);
                 const bool dead_writer = (wpid != 0u && !vision_shm_pid_alive(wpid));
                 const uint32_t ractive = vision_shm_atomic_load_u32(&s->readers_active);
-                if (dead_writer || write_expired) {
+                if (dead_writer || w_expired) {
+                    if (vision_shm_atomic_load_u64(&s->generation) != gen0 ||
+                        vision_shm_atomic_load_u64(&s->updated_ns) != upd0 ||
+                        vision_shm_atomic_load_u32(&s->writer_pid) != wpid) {
+                        continue;
+                    }
                     if (ractive > 0u) {
                         // Streaming consumer still holds a lease: signal abort so consumer wakes and drops readers_active.
-                        const uint32_t of = vision_shm_atomic_load_u32(&s->owner_flags);
-                        vision_shm_atomic_store_u32(&s->owner_flags, of | kVisionOwnerStreamAborted);
+                        (void) vision_shm_atomic_fetch_or_u32(&s->owner_flags, kVisionOwnerStreamAborted);
                         continue;
                     }
                     uint32_t expected = kVisionSlotWriting;
                     if (vision_shm_atomic_cas_u32(&s->state, expected, kVisionSlotReclaiming)) {
+                        if (vision_shm_atomic_load_u64(&s->generation) != gen0 ||
+                            vision_shm_atomic_load_u64(&s->updated_ns) != upd0 ||
+                            vision_shm_atomic_load_u32(&s->writer_pid) != wpid ||
+                            vision_shm_atomic_load_u32(&s->readers_active) != 0u) {
+                            vision_shm_atomic_store_u32(&s->state, kVisionSlotWriting);
+                            continue;
+                        }
                         vision_shm_atomic_store_u32(&s->readers_active, 0u);
                         vision_shm_atomic_store_u32(&s->owner_flags, 0u);
-                        s->owner_leases = 0u;
+                        vision_shm_atomic_store_u32(&s->owner_leases, 0u);
                         vision_shm_atomic_store_u32(&s->writer_pid, 0u);
                         (void) vision_shm_atomic_fetch_add_u64(&s->generation, 1ull);
                         vision_shm_atomic_store_u64(&s->updated_ns, now);
@@ -881,18 +923,41 @@ public:
                     }
                 }
             } else if (st == kVisionSlotReady) {
+                const uint64_t gen0 = vision_shm_atomic_load_u64(&s->generation);
+                const uint64_t upd0 = vision_shm_atomic_load_u64(&s->updated_ns);
                 const uint32_t ractive = vision_shm_atomic_load_u32(&s->readers_active);
                 if (ractive > 0u) {
                     const uint32_t rpid = vision_shm_atomic_load_u32(&s->last_reader_pid);
-                    if ((rpid != 0u && !vision_shm_pid_alive(rpid)) || read_expired) {
-                        vision_shm_atomic_store_u32(&s->readers_active, 0u);
+                    const uint32_t oflags = vision_shm_atomic_load_u32(&s->owner_flags);
+                    const bool sole_dead_reader =
+                        (ractive == 1u &&
+                         (oflags & kVisionOwnerAmbiguousReader) == 0u &&
+                         rpid != 0u &&
+                         !vision_shm_pid_alive(rpid));
+                    if (sole_dead_reader &&
+                        vision_shm_atomic_load_u64(&s->generation) == gen0 &&
+                        vision_shm_atomic_load_u64(&s->updated_ns) == upd0 &&
+                        vision_shm_atomic_load_u32(&s->last_reader_pid) == rpid) {
+                        uint32_t exp_r = 1u;
+                        if (vision_shm_atomic_cas_u32(&s->readers_active, exp_r, 0u)) {
+                            vision_shm_atomic_store_u32(&s->last_reader_pid, 0u);
+                        }
                     }
+                    // Do NOT force-zero live readers_active solely on stale_read_ns expiry without explicit force.
+                    (void) stale_read_ns;
                 }
                 if (vision_shm_atomic_load_u32(&s->readers_active) == 0u &&
-                    (s->owner_flags & kVisionOwnerCachePinned) == 0u && s->owner_leases == 0u) {
+                    (vision_shm_atomic_load_u32(&s->owner_flags) & kVisionOwnerCachePinned) == 0u &&
+                    vision_shm_atomic_load_u32(&s->owner_leases) == 0u &&
+                    vision_shm_atomic_load_u64(&s->generation) == gen0) {
                     uint32_t expected = kVisionSlotReady;
                     if (vision_shm_atomic_cas_u32(&s->state, expected, kVisionSlotReclaiming)) {
-                        if (vision_shm_atomic_load_u32(&s->readers_active) == 0u) {
+                        if (vision_shm_atomic_load_u64(&s->generation) == gen0 &&
+                            vision_shm_atomic_load_u32(&s->readers_active) == 0u &&
+                            (vision_shm_atomic_load_u32(&s->owner_flags) & kVisionOwnerCachePinned) == 0u &&
+                            vision_shm_atomic_load_u32(&s->owner_leases) == 0u) {
+                            vision_shm_atomic_store_u32(&s->owner_flags, 0u);
+                            vision_shm_atomic_store_u32(&s->last_reader_pid, 0u);
                             (void) vision_shm_atomic_fetch_add_u64(&s->generation, 1ull);
                             vision_shm_atomic_store_u64(&s->updated_ns, now);
                             vision_shm_atomic_store_u32(&s->state, kVisionSlotFree);
@@ -939,7 +1004,6 @@ public:
         if (!valid()) return res;
         auto* hdr = header_mut();
         const uint32_t n = hdr->num_slots;
-        const uint64_t now = vision_shm_monotonic_ns();
         const uint32_t me = vision_shm_current_pid();
 
         auto try_claim = [&]() -> bool {
@@ -950,13 +1014,14 @@ public:
                 if (vision_shm_atomic_load_u32(&s->state) != kVisionSlotFree) continue;
                 if (vision_shm_atomic_load_u32(&s->readers_active) != 0u) continue;
                 uint32_t expected = kVisionSlotFree;
-                if (vision_shm_atomic_cas_u32(&s->state, expected, kVisionSlotWriting)) {
+                if (vision_shm_atomic_cas_u32(&s->state, expected, kVisionSlotReclaiming)) {
                     uint64_t gen = vision_shm_atomic_fetch_add_u64(&s->generation, 1ull) + 1ull;
                     if (gen == 0ull) gen = vision_shm_atomic_fetch_add_u64(&s->generation, 1ull) + 1ull;
                     vision_shm_atomic_store_u32(&s->writer_pid, me);
-                    vision_shm_atomic_store_u64(&s->updated_ns, now);
-                    s->owner_flags = 0u;
-                    s->owner_leases = 0u;
+                    vision_shm_atomic_store_u64(&s->updated_ns, vision_shm_monotonic_ns());
+                    vision_shm_atomic_store_u32(&s->owner_flags, 0u);
+                    vision_shm_atomic_store_u32(&s->owner_leases, 0u);
+                    vision_shm_atomic_store_u32(&s->state, kVisionSlotWriting);
                     res.slot_idx = idx;
                     res.generation = gen;
                     res.uri = format_vision_shm_uri(ring_spec_, idx, gen);
@@ -1074,8 +1139,16 @@ public:
         }
         s->header_crc32 = vision_shm_compute_slot_header_crc32(*s, expected_gen);
         vision_shm_atomic_store_u64(&s->updated_ns, vision_shm_monotonic_ns());
-        // Release fence: publishes payload + metadata + CRCs atomically to readers.
-        vision_shm_atomic_store_u32(&s->state, kVisionSlotReady);
+        // Release fence: generation-checked CAS WRITING -> READY so stale-GC reclaim cannot race publish.
+        if (vision_shm_atomic_load_u64(&s->generation) != expected_gen) {
+            err = "vision shm slot generation changed before READY publish";
+            return false;
+        }
+        uint32_t exp_writing = kVisionSlotWriting;
+        if (!vision_shm_atomic_cas_u32(&s->state, exp_writing, kVisionSlotReady)) {
+            err = "vision shm slot state changed before READY publish";
+            return false;
+        }
         return true;
     }
 
@@ -1171,13 +1244,22 @@ public:
         }
         s->header_crc32 = vision_shm_compute_slot_header_crc32(*s, expected_gen);
         vision_shm_atomic_store_u64(&s->updated_ns, vision_shm_monotonic_ns());
-        vision_shm_atomic_store_u32(&s->state, kVisionSlotReady);
+        // Release fence: generation-checked CAS WRITING -> READY so stale-GC reclaim cannot race publish.
+        if (vision_shm_atomic_load_u64(&s->generation) != expected_gen) {
+            err = "vision shm slot generation changed before READY publish";
+            return false;
+        }
+        uint32_t exp_writing = kVisionSlotWriting;
+        if (!vision_shm_atomic_cas_u32(&s->state, exp_writing, kVisionSlotReady)) {
+            err = "vision shm slot state changed before READY publish";
+            return false;
+        }
         return true;
     }
 #endif
 
     /// Pre-populate a `WRITING` slot's preview geometry and mark `kVisionOwnerStreaming` so
-    /// `GENI_S` streaming prefill can lease it while the Vision GPU encodes asynchronously.
+    /// `streaming` streaming prefill can lease it while the Vision GPU encodes asynchronously.
     bool mark_streaming_preview(uint32_t slot_idx,
                                 uint64_t expected_gen,
                                 int32_t n_tokens,
@@ -1208,8 +1290,8 @@ public:
         if (image_key_hex16 != nullptr) {
             std::strncpy(s->image_key_hex, image_key_hex16, sizeof(s->image_key_hex) - 1u);
         }
-        const uint32_t of = vision_shm_atomic_load_u32(&s->owner_flags);
-        vision_shm_atomic_store_u32(&s->owner_flags, (of | kVisionOwnerStreaming) & ~kVisionOwnerStreamAborted);
+        (void) vision_shm_atomic_update_bits_u32(
+            &s->owner_flags, kVisionOwnerStreamAborted, kVisionOwnerStreaming);
         return true;
     }
 
@@ -1218,12 +1300,11 @@ public:
         if (!valid() || slot_idx >= header()->num_slots) return;
         auto* s = slot_mut(slot_idx);
         if (vision_shm_atomic_load_u64(&s->generation) != expected_gen) return;
-        const uint32_t of = vision_shm_atomic_load_u32(&s->owner_flags);
-        vision_shm_atomic_store_u32(&s->owner_flags, of | kVisionOwnerStreamAborted);
+        (void) vision_shm_atomic_fetch_or_u32(&s->owner_flags, kVisionOwnerStreamAborted);
     }
 
     /// Acquire a zero-copy read lease on a `READY` slot (or an in-flight `WRITING | kVisionOwnerStreaming`
-    /// slot for GENI_S streaming ViT-to-LLM overlap), verifying generation, magic, CRCs, and bounds.
+    /// slot for streaming streaming ViT-to-LLM overlap), verifying generation, magic, CRCs, and bounds.
     bool acquire_read(uint32_t slot_idx,
                       uint64_t expected_gen,
                       int32_t expected_n_embd,
@@ -1255,7 +1336,10 @@ public:
                     err = "vision shm slot not ready or generation mismatch";
                     return false;
                 }
-                (void) vision_shm_atomic_fetch_add_u32(&s->readers_active, 1u);
+                const uint32_t prev_r = vision_shm_atomic_fetch_add_u32(&s->readers_active, 1u);
+                if (prev_r > 0u) {
+                    (void) vision_shm_atomic_fetch_or_u32(&s->owner_flags, kVisionOwnerAmbiguousReader);
+                }
                 vision_shm_atomic_store_u32(&s->last_reader_pid, vision_shm_current_pid());
                 vision_shm_atomic_store_u64(&s->updated_ns, vision_shm_monotonic_ns());
                 const uint32_t st2 = vision_shm_atomic_load_u32(&s->state);
@@ -1267,7 +1351,7 @@ public:
                 }
                 if (st2 == kVisionSlotReady) {
                     (void) vision_shm_atomic_fetch_sub_u32(&s->readers_active, 1u);
-                    continue;  // Transitioned to READY; take full verified READY path!
+                    continue;  // Transitioned to READY; take full verified READY path.
                 }
                 auto fail_stream = [&](const char* msg) -> bool {
                     (void) vision_shm_atomic_fetch_sub_u32(&s->readers_active, 1u);
@@ -1310,7 +1394,10 @@ public:
                 err = "vision shm slot not ready or generation mismatch";
                 return false;
             }
-            (void) vision_shm_atomic_fetch_add_u32(&s->readers_active, 1u);
+            const uint32_t prev_r = vision_shm_atomic_fetch_add_u32(&s->readers_active, 1u);
+            if (prev_r > 0u) {
+                (void) vision_shm_atomic_fetch_or_u32(&s->owner_flags, kVisionOwnerAmbiguousReader);
+            }
             vision_shm_atomic_store_u32(&s->last_reader_pid, vision_shm_current_pid());
             vision_shm_atomic_store_u64(&s->updated_ns, vision_shm_monotonic_ns());
 
@@ -1484,10 +1571,15 @@ public:
     void release_read(uint32_t slot_idx) noexcept {
         if (!valid() || slot_idx >= header()->num_slots) return;
         auto* s = slot_mut(slot_idx);
-        const uint32_t prev = vision_shm_atomic_fetch_sub_u32(&s->readers_active, 1u);
-        if (prev == 0u) {
-            // Defensive guard against double-release underflow.
-            vision_shm_atomic_store_u32(&s->readers_active, 0u);
+        // Lock-free saturating decrement: prevents transient 0 -> 0xFFFFFFFF wrap on double-release.
+        uint32_t cur = vision_shm_atomic_load_u32(&s->readers_active);
+        while (cur > 0u) {
+            if (vision_shm_atomic_cas_u32(&s->readers_active, cur, cur - 1u)) {
+                if (cur == 1u) {
+                    vision_shm_atomic_store_u32(&s->last_reader_pid, 0u);
+                }
+                break;
+            }
         }
     }
 
@@ -1496,13 +1588,13 @@ public:
         if (!valid() || slot_idx >= header()->num_slots) return false;
         auto* s = slot_mut(slot_idx);
         if (vision_shm_atomic_load_u64(&s->generation) != expected_gen) return false;
-        const uint32_t of = vision_shm_atomic_load_u32(&s->owner_flags);
-        vision_shm_atomic_store_u32(&s->owner_flags, of & ~kVisionOwnerCachePinned);
+        (void) vision_shm_atomic_fetch_and_u32(&s->owner_flags, ~kVisionOwnerCachePinned);
         const uint32_t st = vision_shm_atomic_load_u32(&s->state);
         if (st != kVisionSlotReady && st != kVisionSlotWriting) return false;
         if (vision_shm_atomic_load_u32(&s->readers_active) != 0u) {
             if (st == kVisionSlotWriting) {
-                vision_shm_atomic_store_u32(&s->owner_flags, (of & ~kVisionOwnerCachePinned) | kVisionOwnerStreamAborted);
+                (void) vision_shm_atomic_update_bits_u32(
+                    &s->owner_flags, kVisionOwnerCachePinned, kVisionOwnerStreamAborted);
             }
             return false;
         }
@@ -1675,9 +1767,18 @@ struct ProducerCudaIpcPool {
             (void) cudaGetLastError();
             return false;
         }
-        const bool has_consumer_pci = (consumer_pci_bus_id != nullptr && consumer_pci_bus_id[0] != '\0');
+        size_t consumer_pci_len = 0u;
+        if (consumer_pci_bus_id != nullptr) {
+            while (consumer_pci_len < 16u && consumer_pci_bus_id[consumer_pci_len] != '\0') {
+                ++consumer_pci_len;
+            }
+        }
+        const bool has_consumer_pci = (consumer_pci_len > 0u);
+        const std::string_view consumer_pci_sv =
+            has_consumer_pci ? std::string_view(consumer_pci_bus_id, consumer_pci_len) : std::string_view{};
+        const std::string_view my_pci_sv(my_pci, ::strnlen(my_pci, sizeof my_pci));
         const bool same_gpu_verified =
-            has_consumer_pci && vision_cuda_ipc_same_gpu_allowed(true, false, my_pci, consumer_pci_bus_id);
+            has_consumer_pci && vision_cuda_ipc_same_gpu_allowed(true, false, my_pci_sv, consumer_pci_sv);
         if (has_consumer_pci && !same_gpu_verified) {
             return false;
         }
@@ -1827,6 +1928,13 @@ inline bool vision_shm_try_write_out(const std::string& out,
     }
     auto ring = detail::producer_cached_ring(refs[0].ring_spec, err);
     if (!ring) return true;
+
+    if (n_tokens < 1 || out_dim < 1 || nx < 1 || ny < 1 ||
+        static_cast<int64_t>(nx) * static_cast<int64_t>(ny) != static_cast<int64_t>(n_tokens) ||
+        static_cast<uint64_t>(n_tokens) > (static_cast<uint64_t>(SIZE_MAX) / sizeof(float)) / static_cast<uint64_t>(out_dim)) {
+        err = "invalid vision shm output geometry";
+        return true;
+    }
 
     VisionShmCudaExportInfo cuda_info{};
     bool same_gpu_verified = false;

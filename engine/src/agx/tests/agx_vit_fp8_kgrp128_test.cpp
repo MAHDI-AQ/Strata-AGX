@@ -77,7 +77,7 @@ bool test_kgrp128_prime269_outlier_accuracy() {
     std::mt19937 rng(20260409u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // Exact ViT ffn_down K=4304 (4304 % 128 == 80) with odd M=29 and N=64!
+    // Exact ViT ffn_down K=4304 (4304 % 128 == 80) with odd M=29 and N=64.
     constexpr int kM = 29;
     constexpr int kN = 64;
     constexpr int kK = 4304;
@@ -116,13 +116,13 @@ bool test_kgrp128_prime269_outlier_accuracy() {
         }
     }
 
-    // Compare K_GRP=128 block-scaled vs naive per-row FP8 on the exact same 50x outlier channels!
+    // Compare K_GRP=128 block-scaled vs naive per-row FP8 on the exact same 50x outlier channels.
     std::vector<uint8_t> A_q, W_q;
     std::vector<float> A_sc, W_sc;
     quantize_kgrp128_host(A.data(), kM, kK, A_q, A_sc);
     quantize_kgrp128_host(W.data(), kN, kK, W_q, W_sc);
 
-    // Verify zero-pad region [4304..4351] is strictly 0x00 in EVERY row of A_q & W_q!
+    // Verify zero-pad region [4304..4351] is strictly 0x00 in EVERY row of A_q & W_q.
     for (int m = 0; m < kM; ++m) {
         for (int k = kK; k < K_pad; ++k) {
             CHECK(A_q[static_cast<size_t>(m) * K_pad + k] == 0u, "A_q tail pad non-zero");

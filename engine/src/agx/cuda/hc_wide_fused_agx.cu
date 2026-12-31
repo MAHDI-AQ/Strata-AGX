@@ -2,7 +2,7 @@
 // Unlocked BF16->FP32 Tensor Core Fused HC Down+SiLU (`STRATA_PF_HC_DOWN_SILU_BF16=1`), and
 // K_GRP=32 INT8 IMMA Fused HC Down+SiLU (`STRATA_PF_HC_IMMA=1`, AoS Q8_0, SoA128 Q8_0 & BF16).
 //
-// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 spills on sm_86 & sm_89).
+// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 B ptxas reg-spills on sm_86 & sm_89).
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
@@ -162,7 +162,7 @@ __device__ __forceinline__ uint2 hc_bf16x8_to_q8_32(const uint4& v, float& out_s
 // =================================================================================================
 // 2. Unlocked BF16->FP32 Tensor Core Fused HC Down + SiLU -> BF16 lo16
 //    (`STRATA_PF_HC_DOWN_SILU_BF16=1`, default=0):
-//    L2-optimal AM-GM tiling with circular multi-stage cp.async.ca (1 __syncthreads()/kc, 0 spills):
+//    L2-optimal AM-GM tiling with circular multi-stage cp.async.ca (1 __syncthreads()/kc, 0 B ptxas reg-spills):
 //      - BN=64,  STAGES=4 (T <= 2048): BM=64, BN=64,  BK=32, 256 thr (4M x 2N warps, 32 KiB SMEM,
 //        128 CTAs @ T=2048 = 100% SM fill, 268 MB L2 vs 403 MB old / 570 MB 16x256, 2-stage prefetch).
 //      - BN=128, STAGES=3 (T >  2048): BM=64, BN=128, BK=32, 256 thr (2M x 4N warps, 36 KiB SMEM,
@@ -589,19 +589,30 @@ gr_down_silu_q8_imma_agx_kernel(const uint16_t* __restrict__ xn16, int64_t ldx,
 #endif
 }
 
-bool ensure_down_silu_bf16_dev_ok() noexcept {
+bool hc_wide_stream_is_capturing_fail_closed(cudaStream_t s) noexcept {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail closed on capture-status query error
+    }
+    return cap_st != cudaStreamCaptureStatusNone;
+}
+
+bool ensure_down_silu_bf16_dev_ok(cudaStream_t s = nullptr) noexcept {
     static std::mutex mu;
-    static int dev_ok[64]{};
+    static std::atomic<int> dev_ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
-    if (dev_ok[dev] != 0) return dev_ok[dev] > 0;
+    int cur = dev_ok[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur > 0;
     std::lock_guard<std::mutex> lk(mu);
-    if (dev_ok[dev] != 0) return dev_ok[dev] > 0;
-    cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+    cur = dev_ok[dev].load(std::memory_order_relaxed);
+    if (cur != 0) return cur > 0;
+    // Never call cudaFuncSetAttribute during active CUDA Graph capture (fail closed without caching).
+    if (hc_wide_stream_is_capturing_fail_closed(s)) return false;
     int maj = 0;
     const bool ok = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (maj >= 8);
     if (ok) {
@@ -613,8 +624,27 @@ bool ensure_down_silu_bf16_dev_ok() noexcept {
                                     cudaSharedmemCarveoutMaxShared);
     }
     (void) cudaGetLastError();
-    if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
-    dev_ok[dev] = ok ? 1 : -1;
+    dev_ok[dev].store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+
+bool ensure_down_silu_q8_imma_dev_ok() noexcept {
+    static std::mutex mu;
+    static std::atomic<int> dev_ok[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int cur = dev_ok[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur > 0;
+    std::lock_guard<std::mutex> lk(mu);
+    cur = dev_ok[dev].load(std::memory_order_relaxed);
+    if (cur != 0) return cur > 0;
+    int maj = 0;
+    const bool ok = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (maj >= 8);
+    (void) cudaGetLastError();
+    dev_ok[dev].store(ok ? 1 : -1, std::memory_order_release);
     return ok;
 }
 
@@ -643,8 +673,8 @@ bool try_pf_hc_down_silu_bf16_direct_agx(const uint16_t* xn16, int64_t ldx, cons
           reinterpret_cast<uintptr_t>(lo16)) & 15u) != 0u) {
         return false;
     }
-    if (!ensure_down_silu_bf16_dev_ok()) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!ensure_down_silu_bf16_dev_ok(s)) return false;
     if (T > 2048 && (LR % 128) == 0) {
         const dim3 grid(static_cast<unsigned>(LR / 128),
                         static_cast<unsigned>((T + kBfBM - 1) / kBfBM));
@@ -668,6 +698,7 @@ bool try_pf_hc_down_silu_q8_imma_direct_agx(const uint16_t* xn16, int64_t ldx, c
     if ((w_layout == 1 || w_layout == 2) && (reinterpret_cast<uintptr_t>(wd_raw) & 15u) != 0u) return false;
     if (w_layout == 1 && (kHcN % 1024) != 0) return false;
     if (w_layout == 0 && (reinterpret_cast<uintptr_t>(wd_raw) & 3u) != 0u) return false;
+    if (!ensure_down_silu_q8_imma_dev_ok()) return false;
 
     const dim3 grid(static_cast<unsigned>(kHcLR / kGdiBN),
                     static_cast<unsigned>((T + kGdiBM - 1) / kGdiBM));
@@ -724,7 +755,7 @@ bool try_pf_hc_down_silu_agx(const uint16_t* xn16, int64_t ldx,
 
 // =================================================================================================
 // 4. Fused HC Up-Projection + Residual Mix -> Optional FP32/BF16/FP16 + Canonical 80B Q8_1 `Xa`
-//    (`try_pf_hc_upmix_q8_agx`, `BM=32, BD=64, BK=32`, 256 thr, 36 KiB SMEM, 2 CTAs/SM, 0 spills):
+//    (`try_pf_hc_upmix_q8_agx`, `BM=32, BD=64, BK=32`, 256 thr, 36 KiB SMEM, 2 CTAs/SM, 0 B ptxas reg-spills):
 //    - Emits exact 64-elem 80B canonical Q8_1 blocks (bit-identical to `quant_act_nat_kernel`) directly
 //      from SMEM epilogue, skipping dead `mixed_f32` (16 MiB/L) and dead `mixed_h` (8 MiB/L) when null.
 // =================================================================================================
@@ -952,7 +983,7 @@ gr_upmix_q8_agx_kernel(const uint16_t* __restrict__ lo16,
     }
     __syncthreads();
 
-    // 8-warp epilogue: 1 warp per 64-elem row -> optional mixed_f32/bf/h + canonical 80B Q8_1 xq_q8_1!
+    // 8-warp epilogue: 1 warp per 64-elem row -> optional mixed_f32/bf/h + canonical 80B Q8_1 xq_q8_1.
     const int64_t nblk_row = N >> 6;
     const int64_t blk_x = static_cast<int64_t>(blockIdx.x);
 #pragma unroll 1
@@ -1009,19 +1040,21 @@ gr_upmix_q8_agx_kernel(const uint16_t* __restrict__ lo16,
 #endif
 }
 
-bool ensure_upmix_q8_dev_ok() noexcept {
+bool ensure_upmix_q8_dev_ok(cudaStream_t s = nullptr) noexcept {
     static std::mutex mu;
-    static int dev_ok[64]{};
+    static std::atomic<int> dev_ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
-    if (dev_ok[dev] != 0) return dev_ok[dev] > 0;
+    int cur = dev_ok[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur > 0;
     std::lock_guard<std::mutex> lk(mu);
-    if (dev_ok[dev] != 0) return dev_ok[dev] > 0;
-    cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+    cur = dev_ok[dev].load(std::memory_order_relaxed);
+    if (cur != 0) return cur > 0;
+    // Never call cudaFuncSetAttribute during active CUDA Graph capture (fail closed without caching).
+    if (hc_wide_stream_is_capturing_fail_closed(s)) return false;
     int maj = 0;
     const bool ok = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (maj >= 8);
     if (ok) {
@@ -1029,8 +1062,7 @@ bool ensure_upmix_q8_dev_ok() noexcept {
                                     cudaSharedmemCarveoutMaxShared);
     }
     (void) cudaGetLastError();
-    if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
-    dev_ok[dev] = ok ? 1 : -1;
+    dev_ok[dev].store(ok ? 1 : -1, std::memory_order_release);
     return ok;
 }
 
@@ -1051,11 +1083,12 @@ bool try_pf_hc_upmix_q8_direct_agx(const uint16_t* lo16, const uint16_t* wu_bf16
         return false;
     }
     if (xq_q8_1 != nullptr && (reinterpret_cast<uintptr_t>(xq_q8_1) & 15u) != 0u) return false;
-    if (!ensure_upmix_q8_dev_ok()) return false;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!ensure_upmix_q8_dev_ok(s)) return false;
 
     const dim3 grid(static_cast<unsigned>(N / kUqBD),
                     static_cast<unsigned>((T + kUqBM - 1) / kUqBM));
-    gr_upmix_q8_agx_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+    gr_upmix_q8_agx_kernel<<<grid, 256u, 0, s>>>(
         lo16, wu_bf16, R, grs, w_norm, mixed_f32, mixed_bf, mixed_h, xq_q8_1, T, N, LR);
     return cudaGetLastError() == cudaSuccess;
 }

@@ -5,8 +5,12 @@ import os
 import struct
 import sys
 import threading
+import unittest
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures, markers, and raises)")
 
 from serve import agx as agx_pkg
 from serve.agx import shm_grammar_mask as shm_gm

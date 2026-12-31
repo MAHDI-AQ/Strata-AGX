@@ -58,7 +58,7 @@ inline uint32_t wddm_lockfree_host_load_acquire_u32(const uint32_t* ptr) noexcep
 #endif
 }
 
-/// Separate NON-WriteCombined coherent pinned control page (NEVER co-located in a WC buffer!).
+/// Separate NON-WriteCombined coherent pinned control page (NEVER co-located in a WC buffer).
 /// Every cache-line-isolated field is accessed via lock-free acquire/release atomics on host
 /// and PTX `ld.acquire.sys.global.u32` / `st.release.sys.global.u32` on GPU.
 struct alignas(64) WddmLockfreeCtrlPage {
@@ -143,7 +143,7 @@ struct WddmLockfreeConfig {
 };
 
 /// Double-buffered ping-pong lock-free WDDM decode handoff channel (`[R][bo][inj2]` FP32, 0-ULP).
-/// Implemented in `engine/src/agx/cuda/wddm_lockfree_handoff_agx.cu` (0 spills, CUDA-Graph safe).
+/// Implemented in `engine/src/agx/cuda/wddm_lockfree_handoff_agx.cu` (0 B ptxas reg-spills, CUDA-Graph safe).
 class WddmLockfreeDecodeChannel {
 public:
     WddmLockfreeDecodeChannel() noexcept = default;

@@ -1,0 +1,444 @@
+{
+  "schema_version": "strata-agx-agentic-ttft-scenarios/v1",
+  "schema_profile": "agentic-ttft-v1",
+  "generated_at_utc": "2026-12-30T11:30:00Z",
+  "model": "Qwen4-35B-A3B",
+  "quant": "Q4_K_S",
+  "ple_quant": "BF16",
+  "ple_io": "anon",
+  "rig": "4x-rtx4090-sm89",
+  "unit": "ms",
+  "baseline_label": "Upstream Strata v0.2.42 (baseline_high_bg4)",
+  "candidate_label": "Strata-AGX v0.2.43-agx",
+  "title": "Heavy Agentic Time-to-First-Token Scenarios on 4x RTX 4090",
+  "subtitle": "Median TTFT (ms) across six paired multi-turn, cache-resume, concurrency, burst, and vision workloads; lower is faster.",
+  "footer": "Source: docs/results/2026-12-30/agentic_ttft_scenarios.json | Qwen4-35B-A3B Q4_K_S, BF16 PLE in RAM (--ple-io anon), daily prod (--lora :0.5 + async park/evict pipeline) vs. baseline_high_bg4 Vanilla v0.2.42. cold_repo_ingest, warm_prefix_multiturn, and concurrent_toolcall_mixed were measured on the companion STRATA_Q8_PACKED=1 arm (decode-only flag — Q8_PACKED=0 decode is in ablation_nolora_mtp_summary.json / official_oss_eval_summary.json). Parked 150K resume restored 100% from L2 host RAM (spilled=0, from SSD=0 on both arms). Chaos 110 p95: 19,849 ms vs 41,772 ms (0 vs 156 stalls).",
+  "scenarios": [
+    {
+      "id": "cold_repo_ingest",
+      "label": "Cold Repo-Ingest (64K)",
+      "n": 3,
+      "rig": "4x-rtx4090-sm89",
+      "cache_mode": "cold_salt_bust",
+      "baseline_median": 2979.83,
+      "agx_median": 1381.94,
+      "baseline_p95_ms": 2999.8,
+      "agx_p95_ms": 1386.95,
+      "speedup_p50_x": 2.16,
+      "tiers": {
+        "strata_agx": {
+          "16384": {
+            "ttft_p50_ms": 471.33,
+            "ttft_p95_ms": 475.76,
+            "prefill_tok_s_p50": 36950.5,
+            "prefix_hit_ratio_max": 0.0
+          },
+          "32768": {
+            "ttft_p50_ms": 777.87,
+            "ttft_p95_ms": 788.47,
+            "prefill_tok_s_p50": 44168.2,
+            "prefix_hit_ratio_max": 0.0
+          },
+          "65536": {
+            "ttft_p50_ms": 1381.94,
+            "ttft_p95_ms": 1386.95,
+            "prefill_tok_s_p50": 49199.1,
+            "prefix_hit_ratio_max": 0.0
+          },
+          "131072": {
+            "ttft_p50_ms": 2626.4,
+            "ttft_p95_ms": 2628.92,
+            "prefill_tok_s_p50": 51512.8,
+            "prefix_hit_ratio_max": 0.0
+          }
+        },
+        "vanilla_upstream": {
+          "16384": {
+            "ttft_p50_ms": 997.65,
+            "ttft_p95_ms": 1000.9,
+            "prefill_tok_s_p50": 16659.5,
+            "prefix_hit_ratio_max": 0.0
+          },
+          "32768": {
+            "ttft_p50_ms": 1648.43,
+            "ttft_p95_ms": 1648.63,
+            "prefill_tok_s_p50": 20203.0,
+            "prefix_hit_ratio_max": 0.0
+          },
+          "65536": {
+            "ttft_p50_ms": 2979.83,
+            "ttft_p95_ms": 2999.8,
+            "prefill_tok_s_p50": 22330.1,
+            "prefix_hit_ratio_max": 0.0
+          },
+          "131072": {
+            "ttft_p50_ms": 5784.84,
+            "ttft_p95_ms": 5810.54,
+            "prefill_tok_s_p50": 23022.9,
+            "prefix_hit_ratio_max": 0.0
+          }
+        }
+      },
+      "arm_provenance": "Measured on companion STRATA_Q8_PACKED=1 arm; Q8_PACKED=0 daily-prod 4x4090 prefill/decode ladders are reported in dual_rig_showcase_summary.json."
+    },
+    {
+      "id": "warm_prefix_multiturn",
+      "label": "Warm L1/L2 Multi-Turn (32K)",
+      "n": 33,
+      "rig": "4x-rtx4090-sm89",
+      "cache_mode": "warm_l1_l2_prefix",
+      "baseline_median": 119.04,
+      "agx_median": 89.93,
+      "baseline_p95_ms": 142.78,
+      "agx_p95_ms": 102.31,
+      "speedup_p50_x": 1.32,
+      "metrics_strata_agx": {
+        "ttft_p50_ms": 89.93,
+        "ttft_p95_ms": 102.31,
+        "prefix_hit_ratio": 0.985,
+        "prefix_hit_ratio_min": 0.9842,
+        "cache_read_tokens_mean": 33933.8,
+        "http_err": 0,
+        "unclosed_think": 0
+      },
+      "metrics_vanilla_upstream": {
+        "ttft_p50_ms": 119.04,
+        "ttft_p95_ms": 142.78,
+        "prefix_hit_ratio": 0.985,
+        "prefix_hit_ratio_min": 0.9844,
+        "cache_read_tokens_mean": 33922.5,
+        "http_err": 0,
+        "unclosed_think": 0
+      },
+      "sessions": 9,
+      "turns_note": "33 warm turns across 9 multi-turn sessions.",
+      "arm_provenance": "Measured on companion STRATA_Q8_PACKED=1 arm."
+    },
+    {
+      "id": "parked_l3_resume",
+      "label": "Parked L2 Host-RAM Resume (150K)",
+      "n": 2,
+      "rig": "4x-rtx4090-sm89",
+      "cache_mode": "parked_l2_host_ram_restore",
+      "baseline_median": 388.13,
+      "agx_median": 134.0,
+      "baseline_p95_ms": 468.73,
+      "agx_p95_ms": 146.33,
+      "speedup_p50_x": 2.9,
+      "by_ctx": {
+        "strata_agx": {
+          "65536": {
+            "ttft_p50_ms": 125.12,
+            "ttft_p95_ms": 131.17,
+            "prime_ttft_p50_ms": 1331.52,
+            "resume_hit_ratio_med": 0.9996,
+            "speedup_vs_prime_med": 10.5,
+            "anchor_recall_hits": 2,
+            "rep_count": 2,
+            "speedup_vs_prime_ratio_of_p50s": 10.64
+          },
+          "150000": {
+            "ttft_p50_ms": 134.0,
+            "ttft_p95_ms": 146.33,
+            "prime_ttft_p50_ms": 2880.67,
+            "resume_hit_ratio_med": 0.9998,
+            "speedup_vs_prime_med": 20.7,
+            "anchor_recall_hits": 2,
+            "rep_count": 2,
+            "speedup_vs_prime_ratio_of_p50s": 21.5
+          }
+        },
+        "vanilla_upstream": {
+          "65536": {
+            "ttft_p50_ms": 304.31,
+            "ttft_p95_ms": 329.8,
+            "prime_ttft_p50_ms": 2893.85,
+            "resume_hit_ratio_med": 0.9996,
+            "speedup_vs_prime_med": 9.45,
+            "anchor_recall_hits": 2,
+            "rep_count": 2,
+            "speedup_vs_prime_ratio_of_p50s": 9.51
+          },
+          "150000": {
+            "ttft_p50_ms": 388.13,
+            "ttft_p95_ms": 468.73,
+            "prime_ttft_p50_ms": 5956.94,
+            "resume_hit_ratio_med": 0.9998,
+            "speedup_vs_prime_med": 14.14,
+            "anchor_recall_hits": 2,
+            "rep_count": 2,
+            "speedup_vs_prime_ratio_of_p50s": 15.35
+          }
+        }
+      },
+      "speedup_aggregation_note": "by_ctx.*.speedup_vs_prime_med is statistics.median (2-rep arithmetic mean) of per-rep (prime_ttft_ms / resume_ttft_ms) ratios: at 150K, AGX mean(21.50, 19.91) = 20.70x vs. ratio of lower-rank p50s 2880.67/134.0 = 21.50x; Vanilla mean(12.71, 15.57) = 14.14x vs. ratio of lower-rank p50s 5956.94/388.13 = 15.35x.",
+      "n_per_tier": {
+        "65536": 2,
+        "150000": 2
+      },
+      "storage_tier_audit": {
+        "actual_restore_tier": "L2_host_ram",
+        "spilled_to_ssd": 0,
+        "restored_from_ssd": 0,
+        "agx_force_ram_only": 450,
+        "vanilla_ssd_tier": 0,
+        "agx_l2_restore_ms": [
+          31.4,
+          39.4
+        ],
+        "vanilla_l2_restore_ms": [
+          173.9,
+          171.1
+        ],
+        "note": "Live engine logs confirmed spilled=0 and from SSD=0 on both arms (AGX force_ram_only=450; Vanilla SSD tier=0, zero SSD spill). Both arms restored 100% from L2 host RAM (31.4/39.4 ms AGX vs. 173.9/171.1 ms Vanilla; end-to-end resume TTFT 134.0 vs. 388.13 ms). Legacy key parked_l3_resume is retained for schema compatibility."
+      }
+    },
+    {
+      "id": "concurrent_toolcall_mixed",
+      "label": "Concurrent Tool-Calls (c=12..36, pooled 108 req)",
+      "n": 108,
+      "rig": "4x-rtx4090-sm89",
+      "cache_mode": "mixed_shared_and_unique",
+      "baseline_median": 9044.44,
+      "agx_median": 4019.73,
+      "baseline_p95_ms": 23932.98,
+      "agx_p95_ms": 10420.4,
+      "speedup_p50_x": 2.25,
+      "by_concurrency": {
+        "strata_agx": {
+          "12": {
+            "requests": 36,
+            "completed": 36,
+            "http_err": 0,
+            "wall_s": 11.995,
+            "ttft_p50_ms": 3844.98,
+            "ttft_p95_ms": 4455.1,
+            "ttft_p99_ms": 5184.22,
+            "jains_fairness_index": 0.92317,
+            "tool_calls_total": 36,
+            "tool_parse_errors": 0,
+            "unclosed_think": 0,
+            "agg_tok_s": 137.2
+          },
+          "24": {
+            "requests": 36,
+            "completed": 36,
+            "http_err": 0,
+            "wall_s": 9.927,
+            "ttft_p50_ms": 4019.73,
+            "ttft_p95_ms": 6272.89,
+            "ttft_p99_ms": 6366.05,
+            "jains_fairness_index": 0.368911,
+            "tool_calls_total": 36,
+            "tool_parse_errors": 0,
+            "unclosed_think": 0,
+            "agg_tok_s": 165.8
+          },
+          "36": {
+            "requests": 36,
+            "completed": 36,
+            "http_err": 0,
+            "wall_s": 10.91,
+            "ttft_p50_ms": 7077.41,
+            "ttft_p95_ms": 10720.6,
+            "ttft_p99_ms": 10750.39,
+            "jains_fairness_index": 0.400707,
+            "tool_calls_total": 36,
+            "tool_parse_errors": 0,
+            "unclosed_think": 0,
+            "agg_tok_s": 150.9
+          }
+        },
+        "vanilla_upstream": {
+          "12": {
+            "requests": 36,
+            "completed": 36,
+            "http_err": 0,
+            "wall_s": 24.982,
+            "ttft_p50_ms": 6275.21,
+            "ttft_p95_ms": 9036.62,
+            "ttft_p99_ms": 9050.6,
+            "jains_fairness_index": 0.525322,
+            "tool_calls_total": 34,
+            "tool_parse_errors": 0,
+            "unclosed_think": 0,
+            "agg_tok_s": 70.7
+          },
+          "24": {
+            "requests": 36,
+            "completed": 36,
+            "http_err": 0,
+            "wall_s": 24.09,
+            "ttft_p50_ms": 15107.55,
+            "ttft_p95_ms": 15858.33,
+            "ttft_p99_ms": 15861.27,
+            "jains_fairness_index": 0.737845,
+            "tool_calls_total": 36,
+            "tool_parse_errors": 0,
+            "unclosed_think": 0,
+            "agg_tok_s": 72.1
+          },
+          "36": {
+            "requests": 36,
+            "completed": 36,
+            "http_err": 0,
+            "wall_s": 24.5,
+            "ttft_p50_ms": 15923.49,
+            "ttft_p95_ms": 23944.44,
+            "ttft_p99_ms": 23961.13,
+            "jains_fairness_index": 0.979899,
+            "tool_calls_total": 35,
+            "tool_parse_errors": 0,
+            "unclosed_think": 0,
+            "agg_tok_s": 71.2
+          }
+        }
+      },
+      "mixed_prefill_decode_64req_reference": {
+        "strata_agx": {
+          "submitted_total": 64,
+          "completed_total": 64,
+          "starved_requests": 0,
+          "jains_fairness_homogeneous_8slot": 0.9996627933251393,
+          "jains_fairness_mixed_short": 0.9828061431300555,
+          "sd_homogeneous_tok_s": 569.4256725482454,
+          "mpd_tok_s": 261.6562572354817,
+          "interactive_ttft_p50_ms": 1188.2251764909597,
+          "interactive_ttft_p95_ms": 1609.079174292856,
+          "interactive_ttft_p99_ms": 1610.8184652525233,
+          "interactive_ttft_p99_over_p50": 1.3556508455826166,
+          "pooled_interactive_itl_p95_ms": 24.59997699770608,
+          "pooled_interactive_itl_token_count": 1199,
+          "max_interactive_wait_s": 1.6112532879924402,
+          "canary_anchor_recall_rate": 1.0,
+          "cross_session_leaks": 0,
+          "server_5xx": 0,
+          "checks": {
+            "ignore_eos_enforced_on_latency_arms": true,
+            "completed_equals_submitted_zero_starvation": true,
+            "jains_homogeneous_8slot_ge_090": true,
+            "jains_mixed_short_ge_085": true,
+            "interactive_ttft_p99_over_p50_le_3_5x": true,
+            "interactive_ttft_p95_le_slo": false,
+            "max_interactive_wait_le_15s": true,
+            "mpd_throughput_ge_floor": false,
+            "canary_anchor_recall_100pct": true,
+            "zero_cross_session_leaks": true,
+            "hard_safety_invariants_zero": true
+          }
+        },
+        "vanilla_upstream": {
+          "submitted_total": 64,
+          "completed_total": 64,
+          "starved_requests": 0,
+          "jains_fairness_homogeneous_8slot": 0.9982451117459312,
+          "jains_fairness_mixed_short": 0.9927945214508851,
+          "sd_homogeneous_tok_s": 270.84127376447213,
+          "mpd_tok_s": 85.09553039205281,
+          "interactive_ttft_p50_ms": 1738.5976874938933,
+          "interactive_ttft_p95_ms": 3410.086333146318,
+          "interactive_ttft_p99_ms": 3995.971090621316,
+          "interactive_ttft_p99_over_p50": 2.298387441422012,
+          "pooled_interactive_itl_p95_ms": 18.09849411947651,
+          "pooled_interactive_itl_token_count": 1359,
+          "max_interactive_wait_s": 4.142442279990064,
+          "canary_anchor_recall_rate": 1.0,
+          "cross_session_leaks": 0,
+          "server_5xx": 0,
+          "checks": {
+            "ignore_eos_enforced_on_latency_arms": true,
+            "completed_equals_submitted_zero_starvation": true,
+            "jains_homogeneous_8slot_ge_090": true,
+            "jains_mixed_short_ge_085": true,
+            "interactive_ttft_p99_over_p50_le_3_5x": true,
+            "interactive_ttft_p95_le_slo": false,
+            "max_interactive_wait_le_15s": true,
+            "mpd_throughput_ge_floor": false,
+            "canary_anchor_recall_100pct": true,
+            "zero_cross_session_leaks": true,
+            "hard_safety_invariants_zero": true
+          }
+        },
+        "thresholds": {
+          "min_j_homogeneous": 0.9,
+          "min_j_short_mixed": 0.85,
+          "max_ttft_p99_over_p50": 3.5,
+          "slo_interactive_ttft_p95_ms": 1500.0,
+          "max_wait_limit_s": 15.0,
+          "min_mpd_tok_s": 280.0
+        }
+      },
+      "aggregation_method": "pooled_108_requests_across_c12_c24_c36",
+      "aggregation_note": "baseline_median (9,044.44 ms) and agx_median (4,019.73 ms), along with baseline_p95_ms and agx_p95_ms, are pooled across all 108 requests (36 requests x 3 concurrency tiers: c=12, c=24, c=36), not averages of per-tier medians.",
+      "tool_calls_expected": 108,
+      "tool_calls_completed_strata_agx": 108,
+      "tool_calls_completed_vanilla_upstream": 105,
+      "vanilla_toolcall_shortfall_note": "Upstream Strata v0.2.42 emitted 105/108 expected tool calls (34/36 at c=12, 36/36 at c=24, 35/36 at c=36; 3 responses omitted tool calls with 0 JSON parse errors), whereas Strata-AGX emitted 108/108.",
+      "arm_provenance": "Measured on companion STRATA_Q8_PACKED=1 arm."
+    },
+    {
+      "id": "chaos_110_burst_storm",
+      "label": "Chaos 110 Burst-Storm",
+      "n": 110,
+      "rig": "4x-rtx4090-sm89",
+      "cache_mode": "mixed_burst_storm",
+      "baseline_median": 4169.216,
+      "agx_median": 4024.097,
+      "baseline_p95_ms": 41771.736,
+      "agx_p95_ms": 19849.176,
+      "speedup_p50_x": 1.04,
+      "speedup_p95_x": 2.1,
+      "metrics_strata_agx": {
+        "ttft_p50_ms": 4024.097,
+        "ttft_p95_ms": 19849.176,
+        "stall_events_gt_2s": 0,
+        "bleed_count": 0,
+        "canary_leak_count": 0,
+        "unclosed_think": 0,
+        "hol_blocking_ratio": 2.083
+      },
+      "metrics_vanilla_upstream": {
+        "ttft_p50_ms": 4169.216,
+        "ttft_p95_ms": 41771.736,
+        "stall_events_gt_2s": 156,
+        "bleed_count": 0,
+        "canary_leak_count": 0,
+        "unclosed_think": 2,
+        "hol_blocking_ratio": 14.485
+      }
+    },
+    {
+      "id": "vision_fhd_screenshot_agent",
+      "label": "FHD 1080p Vision Agent",
+      "n": 12,
+      "rig": "4x-rtx4090-sm89",
+      "cache_mode": "cold_multimodal",
+      "baseline_median": 663.85,
+      "agx_median": 285.51,
+      "baseline_p95_ms": 668.99,
+      "agx_p95_ms": 298.06,
+      "speedup_p50_x": 2.33,
+      "metrics_strata_agx": {
+        "pass_count": 12,
+        "sample_count": 12,
+        "ttft_p50_ms": 285.51,
+        "ttft_p95_ms": 298.06,
+        "prompt_ms_p50": 171.8,
+        "http_err": 0,
+        "unclosed_think": 0
+      },
+      "metrics_vanilla_upstream": {
+        "pass_count": 8,
+        "sample_count": 12,
+        "ttft_p50_ms": 663.85,
+        "ttft_p95_ms": 668.99,
+        "prompt_ms_p50": 253.7,
+        "http_err": 0,
+        "unclosed_think": 0
+      },
+      "tools_schema_passed": false,
+      "pass_audit_note": "0 HTTP, OOM, or timeout errors on either arm. The 4 Vanilla misses hit max_tokens=128 inside verbose HTML boilerplate, while 6/12 AGX replies also emitted shorter HTML wrappers. No tools schema was passed (free-text screenshot QA, not structured action tool calls)."
+    }
+  ],
+  "ple_io_note": "Host-RAM-locked BF16 PLE via --ple-io anon on 4x RTX 4090."
+}

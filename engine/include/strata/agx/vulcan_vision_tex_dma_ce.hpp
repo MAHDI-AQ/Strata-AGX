@@ -155,7 +155,7 @@ inline VulcanDmaRouteDecision vulcan_dma_ce_decide(const VulcanDmaRouteRequest& 
 
 namespace cuda {
 
-/// 1-thread system-scope semaphore release kernel (0 spills, REG <= 8) queued on a DMA CE stream
+/// 1-thread system-scope semaphore release kernel (0 B ptxas reg-spills, REG <= 8) queued on a DMA CE stream
 /// immediately after cudaMemcpyPeerAsync / cudaMemcpyAsync so BAR1-P2P semaphore protocols run
 /// without 128-CTA SM copy kernels.
 bool vulcan_dma_ce_signal_sem_agx(uint32_t* d_sem, uint32_t gen, void* stream) noexcept;
@@ -249,8 +249,10 @@ private:
         void* ce_d2h = nullptr;
         void* ce_p2p = nullptr;
         void* ce_d2d = nullptr;
-        void* ev_src_ready = nullptr;
-        void* ev_ce_done = nullptr;
+        // Per-CE-stream event pairs (0=h2d, 1=d2h, 2=p2p, 3=d2d) prevent WAW/WAR races across concurrent CE transfers.
+        std::array<void*, 4> ev_src_ready = {nullptr, nullptr, nullptr, nullptr};
+        std::array<void*, 4> ev_ce_done   = {nullptr, nullptr, nullptr, nullptr};
+        std::array<bool, 4>  ev_ce_recorded = {false, false, false, false};
         std::array<void*, 2> pinned_slabs = {nullptr, nullptr};
         std::array<void*, 2> slab_done_ev = {nullptr, nullptr};
         size_t slab_bytes = 0;

@@ -38,7 +38,7 @@ namespace strata::agx {
 
 namespace cuda {
 
-/// 0-ULP 24-CTA coalesced Stage-0 PLE slot-batch postops (sm_89+ gated, 0 spills).
+/// 0-ULP 24-CTA coalesced Stage-0 PLE slot-batch postops (sm_89+ gated, 0 B ptxas reg-spills).
 /// Fuses all 6 native_ple_postops_slot_batch kernels into a single dim3(H=4, groups) launch with
 /// bank-conflict-free SMEM history staging (`gcd(9, 32) == 1`) and exact 0-ULP bitwise parity.
 /// Opt-in via STRATA_PLE_POSTOPS_FAST=1 (returns false when disabled, cc < 89, or invalid args).
@@ -200,8 +200,11 @@ bool prefill_arm_ckpt_stream_ev_agx(
 /// Producer stage Phase 1 (before on_stage_chunk & next_run_.get()): packs `src_R` FP32 -> BF16
 /// (64 MiB vs 128 MiB at C=4096; 32 MiB at C=2048). On host-staged links, streams pieces over a
 /// dedicated non-blocking D2H side stream into double-buffered pinned host RAM and syncs only
-/// `pack_done` (never the D2H). On direct P2P links, packs into `d_bf16` and defers peer copy to
-/// `prefill_bf16_handoff_finish_agx` once `next_run_.get()` completes.
+/// `pack_done` (or `pack_done[slot^1]` under `STRATA_PF_HANDOFF_ASYNC_H2D=1` with double-buffered
+/// outgoing staging). When `next_idle` is true (`!next_run_.valid()`), prewarms consumer async H2D
+/// buffers under `next_ext->h2d_mu` so Chunk 0 overlaps immediately. On direct P2P links, packs
+/// into `d_bf16_out[0]` and defers peer copy to `prefill_bf16_handoff_finish_agx` once
+/// `next_run_.get()` completes.
 /// Returns:  1 = handled (skip upstream FP32 D2H), 0 = disabled, -1 = error.
 int prefill_bf16_handoff_begin_agx(
     ExtPtr<PrefillExt>& ext,
@@ -212,7 +215,8 @@ int prefill_bf16_handoff_begin_agx(
     int64_t T,
     int64_t D,
     void* src_stream,
-    std::string& err) noexcept;
+    std::string& err,
+    bool next_idle = false) noexcept;
 
 /// Producer stage Phase 2 (right after next_run_.get()): completes P2P BF16 copy (if peer path)
 /// and populates `next_ext`'s BF16 receive descriptor before `next_->run_impl` is submitted.
@@ -229,6 +233,178 @@ int prefill_bf16_handoff_finish_agx(
 
 /// Clear incoming BF16 handoff marker on a stage (used before layer-major / non-BF16 handoffs).
 void prefill_bf16_handoff_clear_in_agx(ExtPtr<PrefillExt>& ext) noexcept;
+
+// =================================================================================================
+// 1b. Pure-Host State-Machine Policies & Packed-Conveyor Pieced-DMA-CE Handoff
+// =================================================================================================
+
+struct PrefillAsyncH2dOutPlan {
+    int out_slot = 0;               // 0 or (slot&1) when double-buffered d_bf16_out[2] is active
+    int d2h_fence_slot = -1;        // -1 = no prior D2H fence needed on cs before pack; 0/1 = d2h_done[slot]
+    bool sync_pack_host = false;    // true when begin_agx must host-sync pack_done[sync_pack_slot]
+    int sync_pack_slot = -1;        // slot^1 for async-H2D 1-chunk depth, or slot for blocking mode
+};
+
+/// Pure host-testable outgoing staging & pack_done sync planner for host-staged async D2H/H2D.
+/// Guarantees that when single-buffered (`!use_dbl_out`), `cs` fences `d2h_done[last_d2h_buf]`
+/// before packing so overwriting `d_bf16_out[0]` can never race an in-flight D2H copy; when
+/// double-buffered (`use_dbl_out`), `cs` fences only `d2h_done[slot]` (`slot` reuse) so chunk k
+/// packs in parallel with chunk k-1's D2H on `slot^1`.
+inline constexpr PrefillAsyncH2dOutPlan prefill_plan_async_h2d_out_agx(
+    int slot,
+    bool use_dbl_out,
+    int last_d2h_buf,
+    bool d2h_in_flight_0,
+    bool d2h_in_flight_1,
+    bool async_h2d,
+    bool shadow_skip_sync,
+    bool pack_done_rec_0,
+    bool pack_done_rec_1) noexcept {
+    PrefillAsyncH2dOutPlan p{};
+    const int s = slot & 1;
+    p.out_slot = use_dbl_out ? s : 0;
+    if (use_dbl_out) {
+        const bool slot_in_flight = (s == 0) ? d2h_in_flight_0 : d2h_in_flight_1;
+        p.d2h_fence_slot = slot_in_flight ? s : -1;
+    } else if (last_d2h_buf >= 0) {
+        const int lb = last_d2h_buf & 1;
+        const bool lb_in_flight = (lb == 0) ? d2h_in_flight_0 : d2h_in_flight_1;
+        p.d2h_fence_slot = lb_in_flight ? lb : -1;
+    }
+    if (shadow_skip_sync) {
+        p.sync_pack_host = false;
+        p.sync_pack_slot = -1;
+    } else if (async_h2d) {
+        const int prev = s ^ 1;
+        const bool prev_rec = (prev == 0) ? pack_done_rec_0 : pack_done_rec_1;
+        p.sync_pack_host = prev_rec;
+        p.sync_pack_slot = prev_rec ? prev : -1;
+    } else {
+        p.sync_pack_host = true;
+        p.sync_pack_slot = s;
+    }
+    return p;
+}
+
+/// Pure gate deciding whether host-staged handoff may borrow upstream `m.hand[0..1]` (`+0 MiB` pinned).
+inline constexpr bool prefill_can_borrow_upstream_hand_agx(
+    bool borrow_enabled,
+    const void* hand0,
+    const void* hand1,
+    size_t upstream_bytes,
+    size_t need_bytes) noexcept {
+    return borrow_enabled && hand0 != nullptr && hand1 != nullptr &&
+           need_bytes > 0u && upstream_bytes >= need_bytes;
+}
+
+/// Pure gate deciding whether Chunk-0 async H2D consumer prewarm is safe (`!next_run_.valid()`).
+inline constexpr bool prefill_should_prewarm_async_h2d_agx(
+    bool async_h2d,
+    bool next_idle,
+    bool slot_ready) noexcept {
+    return async_h2d && next_idle && !slot_ready;
+}
+
+/// Pure gate deciding whether final-stage non-P2P async-H2D consumer may skip blocking `m.cs` sync.
+inline constexpr bool prefill_should_async_h2d_tail_sync_agx(
+    bool tail_sync_enabled,
+    bool is_downstream,
+    bool has_next,
+    bool force_full_sync,
+    bool unpack_event_ready) noexcept {
+    return tail_sync_enabled && is_downstream && !has_next && !force_full_sync && unpack_event_ready;
+}
+
+struct PrefillPackedCeDecision {
+    bool active = false;
+    int fmt_mode = 0;           // 0 = exact 0-ULP FP32 (default), 1 = opt-in BF16
+    size_t row_bytes = 0u;
+    size_t total_bytes = 0u;
+    bool need_alloc = false;
+    const char* reason = "disabled";
+};
+
+/// Pure host-testable eligibility & format selector for packed-conveyor pieced DMA CE handoffs.
+/// Default opt-in `STRATA_PREFILL_PACKED_HANDOFF_CE=1` runs FP32 (`0-ULP` exact); BF16 requires
+/// explicit separate opt-in `STRATA_PREFILL_PACKED_HANDOFF_BF16=1`. Fails closed cleanly to the
+/// baseline `p2p_r_done_ev` path on ZC `R_slot[1]` collision, pointer alias, tiny payload, or
+/// insufficient free VRAM when buffers are not already sized `>= T_tot * row_bytes`.
+inline constexpr PrefillPackedCeDecision prefill_eval_packed_handoff_ce_agx(
+    bool ce_enabled,
+    bool bf16_opt_in,
+    int64_t T_tot,
+    int64_t D,
+    bool zc_busy,
+    bool pointer_alias,
+    size_t out_cap_bytes,
+    size_t in_cap_bytes,
+    bool alloc_floor_ok) noexcept {
+    PrefillPackedCeDecision d{};
+    if (!ce_enabled) {
+        d.reason = "disabled";
+        return d;
+    }
+    if (T_tot <= 0 || D <= 0) {
+        d.reason = "empty-payload";
+        return d;
+    }
+    if (zc_busy) {
+        d.reason = "zc-r-slot-busy";
+        return d;
+    }
+    if (pointer_alias) {
+        d.reason = "pointer-alias";
+        return d;
+    }
+    d.fmt_mode = bf16_opt_in ? 1 : 0;
+    d.row_bytes = static_cast<size_t>(D) * (bf16_opt_in ? sizeof(uint16_t) : sizeof(float));
+    d.total_bytes = static_cast<size_t>(T_tot) * d.row_bytes;
+    if (d.total_bytes < (size_t(64) << 10)) {
+        d.reason = "below-min-dma-ce-bytes";
+        return d;
+    }
+    const bool caps_ready = (out_cap_bytes >= d.total_bytes) && (in_cap_bytes >= d.total_bytes);
+    d.need_alloc = !caps_ready;
+    if (d.need_alloc && !alloc_floor_ok) {
+        d.reason = "vram-floor-fallback";
+        return d;
+    }
+    d.active = true;
+    d.reason = bf16_opt_in ? "packed-ce-bf16" : "packed-ce-fp32";
+    return d;
+}
+
+/// Producer-side packed-conveyor pieced DMA CE handoff (`STRATA_PREFILL_PACKED_HANDOFF_CE=1`,
+/// FP32 0-ULP default; `STRATA_PREFILL_PACKED_HANDOFF_BF16=1` opt-in BF16). Uses double-buffered
+/// `next_ext->d_bf16_in[slot]` + `PfP2pPiecedDmaCeRouter` to decouple stage P2P DMA from `cs`.
+/// Returns:  1 = enqueued on CE router (skip baseline `p2p_r_done_ev` wait + inline peer copy),
+///           0 = disabled or fell back cleanly to baseline `p2p_r_done_ev`,
+///          -1 = CUDA error (`err` populated).
+int prefill_packed_handoff_enqueue_agx(
+    ExtPtr<PrefillExt>& ext,
+    ExtPtr<PrefillExt>& next_ext,
+    int hand_buf,
+    const float* src_R,
+    int64_t T,
+    int64_t D,
+    void* src_stream,
+    std::string& err) noexcept;
+
+/// Consumer-side packed-conveyor pieced DMA CE receive: waits per-piece on `piece_ev[slot][i]`
+/// (or `p2p_ev[slot]`), unpacks/copies from `d_bf16_in[slot]` into `dst_R`, and records
+/// `unpack_done[slot]` on `stream` for the producer CE stream's next cycle.
+/// Returns:  1 = received & unpacked, 0 = inactive (use baseline receive), -1 = CUDA error.
+int prefill_packed_handoff_receive_agx(
+    ExtPtr<PrefillExt>& ext,
+    float* dst_R,
+    int64_t T,
+    int64_t D,
+    void* stream,
+    std::string& err) noexcept;
+
+/// Unconditionally drain the per-device `PfP2pPiecedDmaCeRouter` CE stream and clear packed CE
+/// handoff tracking state (called on error exits, `PackedDrainGuard`, Sarathi yield, and drain).
+void prefill_packed_handoff_drain_agx(ExtPtr<PrefillExt>& ext) noexcept;
 
 // =================================================================================================
 // 2. Opt-In Non-Blocking Per-Stage Periodic Checkpoints (STRATA_PF_ASYNC_CKPT=1, default 0)
@@ -655,7 +831,7 @@ bool prefill_mhc_next_half_ok_agx(
     int64_t HC,
     int64_t LR) noexcept;
 
-/// K-S52 Stage 3: Fused `hc_write` (+ optional deferred MoE combine) -> strictly FP32 `R` + `grs` +
+/// prefill-v4 Stage 3: Fused `hc_write` (+ optional deferred MoE combine) -> strictly FP32 `R` + `grs` +
 /// L2-hot K_GRP=256 `xn_i8`/`xn_sc` (skips dead `m.xn16` & `m.R` re-read when next half is K256-eligible).
 /// Keeps `FUSE_INJ=false` by default (`STRATA_PF_HC_K256_FUSE_INJ=1` opt-in).
 bool prefill_try_hc_k256_write_agx(

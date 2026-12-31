@@ -7,7 +7,7 @@
 //   - Covers T = 1, 3, 7, 16, 17, 23, 31, 32 (up to kWindowMaxT), accepted = 0, 1, 4, 8, 9, 15, 16, 32,
 //     adversarial s == 0.0f / -0.0f / subnormals, multi-slot runs, in-place & out-of-place rewind,
 //     dual 4 KiB 0xDEADBEEF guard canaries, and 8x mutating CUDA Graph capture & replay.
-//   - Verifies operation on ALL sm_80+ GPUs (sm_86 & sm_89) with STRATA_PLE_POSTOPS_FAST=0!
+//   - Verifies operation on ALL sm_80+ GPUs (sm_86 & sm_89) with STRATA_PLE_POSTOPS_FAST=0.
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
@@ -86,7 +86,7 @@ uint16_t f32_to_f16_bits(float f) {
 void fill_adversarial(std::vector<float>& v, uint32_t seed, bool zero_pk_test = false) {
     if (zero_pk_test) {
         for (size_t i = 0; i < v.size(); ++i) {
-            const uint32_t bits = (i & 1u) ? 0x80000000u : 0x00000000u;  // -0.0f / +0.0f -> s == 0.0f!
+            const uint32_t bits = (i & 1u) ? 0x80000000u : 0x00000000u;  // -0.0f / +0.0f -> s == 0.0f.
             std::memcpy(&v[i], &bits, 4);
         }
         return;
@@ -128,7 +128,7 @@ int main() {
         return 77;
     }
 
-    // Explicitly keep STRATA_PLE_POSTOPS_FAST=0 to prove rewind capture works independently on sm_86 & sm_89!
+    // Explicitly keep STRATA_PLE_POSTOPS_FAST=0 to prove rewind capture works independently on sm_86 & sm_89.
     set_env_var("STRATA_PLE_POSTOPS_FAST", "0");
     set_env_var("STRATA_PLE_HISTORY_REWIND", "1");
     strata::agx::reset_env_for_tests();
@@ -222,7 +222,7 @@ int main() {
     // ---- Suite 1: Solo C=1 capture + rewind commit vs REAL upstream native_ple_postops_batch_snap ----
     for (int T : solo_Ts) {
         if (T > kTestMaxT) continue;
-        const bool test_zero_s = (T == 3);  // Forces s == 0.0f -> gate == 0.5f exact check!
+        const bool test_zero_s = (T == 3);  // Forces s == 0.0f -> gate == 0.5f exact check.
         fill_adversarial(h_nk, seed++);
         fill_adversarial(h_nq, seed++);
         fill_adversarial(h_nc, seed++);
@@ -260,7 +260,7 @@ int main() {
         pw.norm_conv  = d_nc;
         pw.conv1d_f16 = d_conv;
 
-        // Upstream real oracle: produces hidden + full [T][D][9] snapshots (overwrites key in-place -> use d_pk_ref!)
+        // Upstream real oracle: produces hidden + full [T][D][9] snapshots (overwrites key in-place -> use d_pk_ref)
         strata::kernels::native_ple_postops_batch_snap(
             d_pk_ref, d_hd_ref, d_val, d_hist_ref[0], pw, d_qn, d_gated, d_gate, T, d_snap_ref, stream);
 
@@ -283,11 +283,11 @@ int main() {
         std::snprintf(lbl, sizeof lbl, "solo_T%d_hidden", T);
         bytes_equal(got_hd_ref.data(), got_hd_agx.data(), cur_pk_b, lbl);
 
-        // Verify post-window slot_hist matches upstream slot_hist bit-for-bit!
+        // Verify post-window slot_hist matches upstream slot_hist bit-for-bit.
         check_cuda(cudaMemcpy(got_hist_agx.data(), d_hist_agx[0], hist_bytes, cudaMemcpyDeviceToHost), "d2h hagx_post");
         bytes_equal(got_snap_ref.data() + static_cast<size_t>(T - 1) * kHistFloats, got_hist_agx.data(), hist_bytes, "solo_post_hist");
 
-        // Verify EVERY accepted count a in {0, 1, 4, 8, 9, 15, 16, 32} (clamped to T) both out-of-place & in-place!
+        // Verify EVERY accepted count a in {0, 1, 4, 8, 9, 15, 16, 32} (clamped to T) both out-of-place & in-place.
         for (int a_raw : solo_As) {
             if (a_raw > T) continue;
             const int32_t a = a_raw;
@@ -360,7 +360,7 @@ int main() {
             }
         }
 
-        // Capture AGX rewind capture + rewind commit graph ONCE!
+        // Capture AGX rewind capture + rewind commit graph ONCE.
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "beginCapture");
@@ -386,7 +386,7 @@ int main() {
         pw.norm_conv  = d_nc;
         pw.conv1d_f16 = d_conv;
 
-        // Replay 8 times with DIFFERENT payloads AND DIFFERENT per-slot accepted counts!
+        // Replay 8 times with DIFFERENT payloads AND DIFFERENT per-slot accepted counts.
         for (int iter = 0; iter < 8; ++iter) {
             fill_adversarial(h_pk, seed++, iter == 3);
             fill_adversarial(h_hd, seed++);
@@ -395,7 +395,7 @@ int main() {
 
             int32_t h_keep[kMaxSlots] = {};
             for (int s = 0; s < n_slots; ++s) {
-                h_keep[s] = (iter + s * 3) % (run_len[s] + 1);  // exercises 0, mid, 9+, full!
+                h_keep[s] = (iter + s * 3) % (run_len[s] + 1);  // exercises 0, mid, 9+, full.
             }
 
             check_cuda(cudaMemcpyAsync(d_pk, h_pk.data(), cur_pk_b, cudaMemcpyHostToDevice, stream), "g h2d pk");
@@ -409,11 +409,11 @@ int main() {
                 check_cuda(cudaMemcpyAsync(d_hist_agx[s], h_hist_init[s].data(), hist_bytes, cudaMemcpyHostToDevice, stream), "g h2d hagx");
             }
 
-            // Real upstream reference (overwrites key in-place -> use d_pk_ref!)
+            // Real upstream reference (overwrites key in-place -> use d_pk_ref)
             strata::kernels::native_ple_postops_slot_batch(
                 d_pk_ref, d_hd_ref, d_val, hs_ref, pw, d_qn, d_gated, d_gate, T, d_snap_ref, stream);
 
-            // Replay captured graph!
+            // Replay captured graph.
             check_cuda(cudaGraphLaunch(exec, stream), "graphLaunch");
             check_cuda(cudaStreamSynchronize(stream), "graphSync");
 

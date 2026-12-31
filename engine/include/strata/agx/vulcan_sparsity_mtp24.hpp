@@ -1,23 +1,10 @@
 #pragma once
-// include/strata/agx/vulcan_sparsity_mtp24.hpp - Structured 2:4 Tensor-Core Sparsity
-// (IMMA.SP.16832.S8.S8 / IMMA.SP.16864.S8.S8 / HMMA.SP.16832.F32.BF16) for blk.40 MTP Drafter
-// (`STRATA_MTP_24_SPARSE`: 0=off, 1=Wanda W4A8 2:4, 2=Magnitude W4A8 2:4,
-//  3=Wanda INT8 2:4 on Q8_0/Q6_K (strictly W4A8 on Q4_0), 4=Magnitude INT8 2:4,
-//  5=W24C Collector: runs bit-exact dense while recording live blk.40 x_rms into CALIB_PATH).
-//
-// Design invariants:
-//   - Target trunk layers 0..39 NEVER register weights -> O(1) atomic fast-path (~1 ns) leaves
-//     trunk execution 100% untouched (guaranteed 0.000000 target KL).
-//   - Strictly ordered 2:4 metadata nibbles: 0 <= i0 < i1 <= 3 (`{0x4,0x8,0x9,0xC,0xD,0xE}`),
-//     zero duplicate indices, post-prune scale re-fit strictly over surviving 50% weights.
-//   - Tile-major MMA-lane-aligned storage (zero SMEM, zero ldmatrix, 100% coalesced 128B sectors):
-//       * INT8 2:4 K_GRP=32 (5.50 bpw, -35.3% vs Q8_0 8.50 bpw): exact 1:1 Q8_1 scale match!
-//       * INT8 2:4 K_GRP=64 (5.25 bpw, -38.2% vs Q8_0 8.50 bpw): single IMMA.SP.16864 with dx_64.
-//       * W4A8 2:4 K_GRP=32 (3.50 bpw, -22.2% even vs --mtp-q4 Q4_0 4.50 bpw, -58.8% vs Q8_0):
-//         packed signed 4-bit nonzeros unpacked in-register to s8 for IMMA.SP.16832.S8.S8!
-//       * BF16 2:4 K_GRP=32 (10.0 bpw, -37.5% vs BF16 16.0 bpw): HMMA.SP.16832.F32.BF16 for HC mix.
-//   - Never converts Q4_K/Q4_0 (4.50 bpw) to FP16 2:4 (10.0 bpw) or INT8 2:4 (5.25 bpw).
-//   - Pure C++17/20 header: safe to include from host-only .cpp and CUDA .cu translation units.
+// include/strata/agx/vulcan_sparsity_mtp24.hpp - Structured 2:4 Tensor-Core sparsity
+// (IMMA.SP.16832 / IMMA.SP.16864 / HMMA.SP.16832) for blk.40 MTP drafter projections
+// (`STRATA_MTP_24_SPARSE`: 0=off, 1=Wanda W4A8 2:4, 2=Mag W4A8 2:4, 3=Wanda INT8 2:4,
+//  4=Mag INT8 2:4, 5=W24C collector running dense while recording live x_rms).
+// Trunk layers 0..39 never register weights and exit on an atomic bounds check; blk.40 hits and
+// lifecycle mutations are mutex-guarded. Pure C++17/20 header safe for host and CUDA TUs.
 
 #include <algorithm>
 #include <array>
@@ -35,9 +22,9 @@ enum class VulcanSparseFmt : int {
     kNone         = 0,
     kInt8_24_K32  = 1,  // 5.50 bpw: IMMA.SP.16832.S8.S8 (exact Q8_1 K_GRP=32 scales, 0-ULP scale match)
     kInt8_24_K64  = 2,  // 5.25 bpw: IMMA.SP.16864.S8.S8 (K_GRP=64 with shared dx_64 = max(dx0,dx1))
-    kW4A8_24_K32  = 3,  // 3.50 bpw: W4A8 s4 nonzeros -> s8 IMMA.SP.16832.S8.S8 (beats --mtp-q4 Q4_0 4.50 bpw!)
+    kW4A8_24_K32  = 3,  // 3.50 bpw: W4A8 s4 nonzeros -> s8 IMMA.SP.16832.S8.S8 (beats --mtp-q4 Q4_0 4.50 bpw)
     kBf16_24_K32  = 4,  // 10.0 bpw: HMMA.SP.16832.F32.BF16 (exact surviving bf16 values for HC mix mats)
-    kCollectCalib = 5,  // Mode 5 W24C collector: accumulates live Q8_1 x_rms, returns false -> bit-exact dense!
+    kCollectCalib = 5,  // Mode 5 W24C collector: accumulates live Q8_1 x_rms, returns false -> bit-exact dense.
 };
 
 /// Selective layer-eligibility bitmask (`STRATA_MTP_24_TIER_MASK`, default=1 Tier-1 primary).
@@ -57,7 +44,7 @@ enum VulcanMtp24TierBit : uint32_t {
 ///       a3: row gid+8, k=32+tid*8..+7
 ///   - `meta[lane]` (uint32_t): 8 ordered 4-bit nibbles (0 <= i0 < i1 <= 3) for
 ///       row = gid + (tid & 1)*8, k_half = tid >> 1 (0: k=0..31, 1: k=32..63).
-///     Works identically for IMMA.SP.16832.S8.S8 (fSel=0x0 then 0x1) AND IMMA.SP.16864.S8.S8 (fSel=0x0)!
+///     Works identically for IMMA.SP.16832.S8.S8 (fSel=0x0 then 0x1) AND IMMA.SP.16864.S8.S8 (fSel=0x0)
 ///   - `scales_h2[row]` (uint32_t): packed {half(scale_k0_31), half(scale_k32_63)} for row 0..15.
 struct alignas(16) VulcanSpInt8K32Tile {
     uint32_t comp[32][4];     // 512 B (4 contiguous 128B sectors; 1 LDG.E.128 per lane)
@@ -75,7 +62,7 @@ struct alignas(16) VulcanSpInt8K64Tile {
 static_assert(sizeof(VulcanSpInt8K64Tile) == 672, "VulcanSpInt8K64Tile must be 672 B (5.25 bpw)");
 
 /// Tile-major MMA-lane-aligned 16x64 tile for W4A8 2:4 K_GRP=32 (448 B / 1024 weights = 3.50 bpw).
-/// Beats even --mtp-q4 Q4_0 (4.50 bpw) by -22.2% DRAM bytes and Q8_0 (8.50 bpw) by -58.8%!
+/// Beats even --mtp-q4 Q4_0 (4.50 bpw) by -22.2% DRAM bytes and Q8_0 (8.50 bpw) by -58.8%.
 ///   - `comp4[lane][0]` packs the 8 signed 4-bit nibbles ([-7,+7]) for {a0 (nib 0..3), a1 (nib 4..7)} (k=0..31).
 ///   - `comp4[lane][1]` packs the 8 signed 4-bit nibbles ([-7,+7]) for {a2 (nib 0..3), a3 (nib 4..7)} (k=32..63).
 struct alignas(16) VulcanSpW4A8K32Tile {
@@ -95,12 +82,12 @@ static_assert(sizeof(VulcanSpW4A8K32Tile) == 448, "VulcanSpW4A8K32Tile must be 4
 struct alignas(16) VulcanSpBf16K32Tile {
     uint32_t comp_bf16[32][4];  // 512 B (4 contiguous 128B sectors; 1 LDG.E.128 per lane)
     uint32_t meta[16];          //  64 B (lane tid=0,1 load meta[gid*2 + tid])
-    uint32_t pad[16];           //  64 B alignment pad? Wait: keep compact 576 B (9.0 bpw) or 640 B!
+    uint32_t pad[16];           //  64 B alignment pad? Wait: keep compact 576 B (9.0 bpw) or 640 B.
 };
-// Wait: 512 + 64 = 576 B IS ALREADY A MULTIPLE OF 64 B AND 16 B! Zero wasted pad bytes!
+// Wait: 512 + 64 = 576 B IS ALREADY A MULTIPLE OF 64 B AND 16 B. Zero wasted pad bytes.
 struct alignas(16) VulcanSpBf16K32TileCompact {
     uint32_t comp_bf16[32][4];  // 512 B (4 contiguous 128B sectors)
-    uint32_t meta[16];          //  64 B (16-byte aligned; 576 B / 512 weights = 9.00 bpw = -43.75% vs BF16!)
+    uint32_t meta[16];          //  64 B (16-byte aligned; 576 B / 512 weights = 9.00 bpw = -43.75% vs BF16)
 };
 static_assert(sizeof(VulcanSpBf16K32TileCompact) == 576, "VulcanSpBf16K32TileCompact must be 576 B (9.00 bpw)");
 
@@ -279,7 +266,7 @@ bool vulcan_wanda_calib_load(const std::string& path, VulcanWandaCalibTable& out
 
 /// Host packers: FP32 row-major W[n_out, n_in] -> tile-major MMA-lane-aligned 2:4 buffers.
 /// Applies Wanda (`x_rms != nullptr`) or magnitude (`x_rms == nullptr`) 2:4 selection with
-/// post-prune scale re-fit strictly over the surviving 50% weights!
+/// post-prune scale re-fit strictly over the surviving 50% weights.
 /// `n_out` must be a multiple of 16; `n_in` must be a multiple of 64 (32 for BF16).
 bool vulcan_pack_int8_24_k32_host(const float* w_f32, const float* x_rms, int n_out, int n_in,
                                   std::vector<VulcanSpInt8K32Tile>& out_tiles);
@@ -310,7 +297,7 @@ uint32_t vulcan_mtp24_tier_mask() noexcept;
 
 namespace cuda {
 
-/// Direct CUDA launchers for all 4 tile-major 2:4 sparse kernels (0 spills on sm_86 & sm_89).
+/// Direct CUDA launchers for all 4 tile-major 2:4 sparse kernels (0 B ptxas reg-spills on sm_86 & sm_89).
 /// `x_q8_1` uses standard Strata/GGUF Q8_1 layout (36 bytes per 32 elements: half d, half s, int8[32]).
 bool launch_vulcan_int8_24_k32_mmvq(const void* d_tiles, const void* x_q8_1, float* y_f32,
                                     int n_out, int n_in, int ncols, void* stream) noexcept;

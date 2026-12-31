@@ -1,25 +1,9 @@
 #pragma once
-// include/strata/agx/gdn_state_bf16.hpp - 16-Bit Gated DeltaNet Recurrent State Compression
-// (Plain BF16 & Per-Head Dynamic Exponent-Scaled FP16 + Flush-Only Local-ULP INT8 Kahan Residual)
-// + ReplaySSM v2 (L=32) Multi-Slot Ring Buffer.
-//
-// Opt-in switches (default=0 -> upstream FP32 baseline untouched):
-//   STRATA_GDN_STATE_BF16=0   : Off (canonical FP32 recurrent state, 60 MiB/slot across 30 GDN layers).
-//   STRATA_GDN_STATE_BF16=1   : Plain BF16 storage (30 MiB/slot, FP32 register compute, RNE DRAM store).
-//   STRATA_GDN_STATE_BF16=2   : Per-Head Dynamic Power-of-2 Scaled FP16 (e5m10, 10-bit mantissa = 8x finer
-//                               precision & 64x lower variance than BF16) + Flush-Only Local-ULP INT8 Kahan
-//                               residual (17-bit effective mantissa across ReplaySSM flushes, eliminating
-//                               RNE decay-stall through 262K tokens at g_t up to 0.99999 with 0 extra DRAM
-//                               reads/writes on non-flush decode/verify steps!).
-//   STRATA_GDN_REPLAY_SSM_L=32: ReplaySSM v2 ring depth L=32 (pre-allocated strictly outside CUDA Graph
-//                               capture; cuts combined GDN state DRAM traffic from 180 -> ~40-42 MiB/step/slot).
-//
-// Sidecar invariants:
-//   - Zero upstream struct modifications; pools are keyed by SessionState::gdn_state base pointer.
-//   - CUDA-Graph-capture safe: NEVER calls cudaMalloc or stream-0 cudaMemset inside capture.
-//   - Seamless FP32 <-> 16-bit handoff via GPU-resident `state16_ready` flag: post-prefill FP32 state is
-//     ingested lazily on the first verify kernel replay, and session flush materializes exact FP32 back into
-//     `ss.gdn_state` before any prefill turn, snapshot, or upstream fallback.
+// include/strata/agx/gdn_state_bf16.hpp - 16-bit GDN recurrent state storage (`STRATA_GDN_STATE_BF16`:
+// 0=FP32 off, 1=BF16, 2=per-head power-of-2 scaled FP16 + flush-only INT8 Kahan residual) and
+// ReplaySSM L=32 ring buffer (`STRATA_GDN_REPLAY_SSM_L=32`).
+// Pools are keyed by `SessionState::gdn_state` outside CUDA Graph capture and materialize back to
+// FP32 before prefill turns, snapshots, or upstream fallbacks.
 
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -120,7 +104,9 @@ inline uint16_t f32_to_f16_rn(float f) noexcept {
     }
     if (abs_u < 0x38800000u) {
         // Subnormal or underflow to signed zero
-        const int shift = 113 - static_cast<int>(abs_u >> 23);
+        // Smallest normal binary16 is 2^-14 (biased fp32 exp 113); subnormals have biased exp in [102, 112],
+        // requiring right shift `126 - exp` in [14, 24] so 0x800000u maps to 0x0200u..0x0000u.
+        const int shift = 126 - static_cast<int>(abs_u >> 23);
         if (shift > 24) return static_cast<uint16_t>(sign);
         const uint32_t mant = (abs_u & 0x7FFFFFu) | 0x800000u;
         uint32_t res = mant >> shift;
@@ -184,7 +170,7 @@ inline void compute_head_pow2_scale(float amax, float& scale, float& inv_scale, 
 
 /// Encode per-element FP16 quantization residual `rem = exact_fp32 - f16_to_f32(h) * 2^{exp_k}` into
 /// an `int8_t` scaled by the exact local half-ULP of `h` divided by 128 (`2^{exp_k + p(E) - 7}`).
-/// Uses zero extra scale storage and preserves 17-bit effective mantissa across all magnitudes!
+/// Uses zero extra scale storage and preserves 17-bit effective mantissa across all magnitudes.
 inline int8_t encode_local_ulp_i8(uint16_t h, float rem, int exp_k) noexcept {
     const int h_exp = static_cast<int>((h >> 10) & 0x1Fu);
     if (h_exp == 31 || !std::isfinite(rem)) return 0;
@@ -211,7 +197,7 @@ inline float decode_local_ulp_i8(uint16_t h, int8_t c_i8, int exp_k) noexcept {
 }  // namespace gdn_state16_math
 
 // =================================================================================================
-// CUDA Kernel Launchers (Implemented in src/agx/cuda/gdn_state_bf16_agx.cu, 0 Spills sm_86/sm_89)
+// CUDA Kernel Launchers (Implemented in src/agx/cuda/gdn_state_bf16_agx.cu, 0 B ptxas reg-spills sm_86/sm_89)
 // =================================================================================================
 
 namespace cuda {
@@ -267,8 +253,8 @@ bool gdn_state16_commit_layers(float* state_base, int64_t state_stride,
 bool gdn_state16_commit_groups(const GdnReplayV2Groups& grp, int64_t state_stride,
                                int h_v, int n_layers, GdnStateFormat fmt, void* stream) noexcept;
 
-/// Unified ReplaySSM v2 (L=16 or L=32) single-slot verify supporting Fp32, Bf16, and ScaledFp16+Kahan!
-/// Static SMEM <= 47.5 KiB (< 48 KiB), 0 STACK / 0 LOCAL spills on sm_86 and sm_89.
+/// Unified ReplaySSM v2 (L=16 or L=32) single-slot verify supporting Fp32, Bf16, and ScaledFp16+Kahan.
+/// Static SMEM <= 47.5 KiB (< 48 KiB), 0 B ptxas reg-spills on sm_86 and sm_89.
 bool gdn_replay_ssm_v2_verify_single(float* state, GdnReplayRingHeadV2* ring,
                                      const float* hbuf, int C,
                                      const float* gate, const float* beta,
@@ -277,7 +263,7 @@ bool gdn_replay_ssm_v2_verify_single(float* state, GdnReplayRingHeadV2* ring,
                                      bool self_commit, GdnStateFormat fmt,
                                      void* xq_out, void* stream) noexcept;
 
-/// Unified ReplaySSM v2 (L=16 or L=32) multi-slot grouped verify supporting Fp32, Bf16, and ScaledFp16+Kahan!
+/// Unified ReplaySSM v2 (L=16 or L=32) multi-slot grouped verify supporting Fp32, Bf16, and ScaledFp16+Kahan.
 bool gdn_replay_ssm_v2_verify_groups(const GdnReplayV2Groups& grp,
                                      const float* hbuf, int C,
                                      const float* gate, const float* beta,
@@ -438,7 +424,7 @@ inline bool replay_ssm_v2_verify_cpu(
     const bool do_flush = (h > 0 && (h + 2 * T > ring_l));
     bool flushed = false;
 
-    // Step 1: Load state view (ONLY reads Kahan residual on flush; 0 Kahan traffic on non-flush!)
+    // Step 1: Load state view (ONLY reads Kahan residual on flush; 0 Kahan traffic on non-flush)
     std::vector<float> s_reg;
     load_state_view_cpu(canonical_fp32, hd, fmt, /*include_kahan=*/do_flush && use_kahan_i8, s_reg);
 

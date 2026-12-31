@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -58,21 +59,32 @@ public:
 
         static Config from_env() noexcept {
             Config c{};
+            auto parse_pos_u64 = [](const char* s, uint64_t& out) noexcept -> bool {
+                if (s == nullptr || s[0] == '\0') return false;
+                while (*s == ' ' || *s == '\t') ++s;
+                if (*s == '-' || *s == '\0') return false;
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long long v = std::strtoull(s, &end, 10);
+                if (end == s || errno == ERANGE || v == 0ULL) return false;
+                out = static_cast<uint64_t>(v);
+                return true;
+            };
+            constexpr uint64_t kMaxGb  = UINT64_MAX / 1000000000ULL;
+            constexpr uint64_t kMaxGib = UINT64_MAX >> 30;
             if (const char* prof = std::getenv("STRATA_NVME_TBW_PROFILE"); prof && std::strcmp(prof, "endurance_93gb") == 0) {
                 c = for_endurance_93gb();
             }
             const char* soft_v = std::getenv("STRATA_NVME_TBW_SOFT_GB");
             if (soft_v == nullptr || soft_v[0] == '\0') soft_v = std::getenv("STRATA_TBW_SOFT_GB_DAY");
-            if (soft_v != nullptr && soft_v[0] != '\0') {
-                const long long gb = std::atoll(soft_v);
-                if (gb > 0) c.soft_bytes_per_day = static_cast<uint64_t>(gb) * 1000000000ULL;
+            uint64_t parsed = 0;
+            if (parse_pos_u64(soft_v, parsed)) {
+                c.soft_bytes_per_day = (parsed > kMaxGb) ? UINT64_MAX : (parsed * 1000000000ULL);
             }
-            if (const char* v = std::getenv("STRATA_NVME_TBW_HARD_GB"); v && *v) {
-                const long long gb = std::atoll(v);
-                if (gb > 0) c.hard_bytes_per_day = static_cast<uint64_t>(gb) * 1000000000ULL;
-            } else if (const char* vg = std::getenv("STRATA_NVME_DAILY_BUDGET_GIB"); vg && *vg) {
-                const long long gib = std::atoll(vg);
-                if (gib > 0) c.hard_bytes_per_day = static_cast<uint64_t>(gib) * (1ULL << 30);
+            if (parse_pos_u64(std::getenv("STRATA_NVME_TBW_HARD_GB"), parsed)) {
+                c.hard_bytes_per_day = (parsed > kMaxGb) ? UINT64_MAX : (parsed * 1000000000ULL);
+            } else if (parse_pos_u64(std::getenv("STRATA_NVME_DAILY_BUDGET_GIB"), parsed)) {
+                c.hard_bytes_per_day = (parsed > kMaxGib) ? UINT64_MAX : (parsed << 30);
             }
             if (c.soft_bytes_per_day > c.hard_bytes_per_day) c.soft_bytes_per_day = c.hard_bytes_per_day;
             return c;
@@ -82,6 +94,7 @@ public:
     struct PreCheckDecision {
         bool allowed = false;
         bool ram_only_fallback = false;
+        bool reserved_as_hard_base = false;
         Regime regime = Regime::Green;
         uint64_t backoff_ms = 0;
         const char* reason = "ok";
@@ -95,12 +108,13 @@ public:
         return static_cast<uint64_t>(duration_cast<seconds>(steady_clock::now().time_since_epoch()).count());
     }
 
-    const Config& config() const noexcept { return cfg_; }
+    Config config() const noexcept { std::lock_guard<std::mutex> lk(mu_); return cfg_; }
     void set_config(const Config& cfg) noexcept { std::lock_guard<std::mutex> lk(mu_); cfg_ = cfg; }
     void reset_for_tests() noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         buckets_ = {};
         reserved_bytes_ = 0;
+        reserved_hard_base_bytes_ = 0;
         denied_count_ = 0;
         consecutive_denials_ = 0;
         cfg_ = Config::from_env();
@@ -157,8 +171,15 @@ public:
                        ? Regime::Hard
                        : ((projected >= cfg_.soft_bytes_per_day) ? Regime::Soft : Regime::Green);
         if (d.regime == Regime::Hard) {
+            const uint64_t hard_base_used = rolling_24h_hard_base_locked(now_s);
+            const uint64_t hb_plus_res =
+                (reserved_hard_base_bytes_ > UINT64_MAX - hard_base_used)
+                    ? UINT64_MAX
+                    : (hard_base_used + reserved_hard_base_bytes_);
+            const uint64_t hard_base_proj =
+                (est_bytes > UINT64_MAX - hb_plus_res) ? UINT64_MAX : (hb_plus_res + est_bytes);
             if (!is_base || tokens < cfg_.hard_base_min_tokens ||
-                (rolling_24h_hard_base_locked(now_s) + est_bytes) > cfg_.hard_base_trickle_per_day) {
+                hard_base_proj > cfg_.hard_base_trickle_per_day) {
                 d.allowed = false;
                 d.ram_only_fallback = true;
                 d.backoff_ms = compute_backoff_ms_locked();
@@ -168,6 +189,11 @@ public:
                 return d;
             }
         } else if (d.regime == Regime::Soft) {
+            if (is_base && tokens < cfg_.base_min_tokens) {
+                d.allowed = false;
+                d.reason = "below_base_min_tokens";
+                return d;
+            }
             if (!is_base && (tokens < cfg_.leaf_min_tokens_soft || hits < cfg_.leaf_min_hits_soft)) {
                 d.allowed = false;
                 d.ram_only_fallback = true;
@@ -178,7 +204,9 @@ public:
                 return d;
             }
             if (!is_base && cfg_.soft_leaf_pace_bps > 0) {
-                const uint64_t pace_ms = (est_bytes * uint64_t(1000)) / cfg_.soft_leaf_pace_bps;
+                const uint64_t pace_ms = (est_bytes > UINT64_MAX / 1000ULL)
+                                             ? cfg_.max_backoff_ms
+                                             : ((est_bytes * uint64_t(1000)) / cfg_.soft_leaf_pace_bps);
                 d.backoff_ms = cfg_.max_backoff_ms < pace_ms ? cfg_.max_backoff_ms : pace_ms;
             }
         } else {
@@ -193,7 +221,14 @@ public:
                 return d;
             }
         }
-        reserved_bytes_ += est_bytes;
+        reserved_bytes_ = (est_bytes > UINT64_MAX - reserved_bytes_) ? UINT64_MAX : (reserved_bytes_ + est_bytes);
+        if (d.regime == Regime::Hard && is_base) {
+            d.reserved_as_hard_base = true;
+            reserved_hard_base_bytes_ =
+                (est_bytes > UINT64_MAX - reserved_hard_base_bytes_)
+                    ? UINT64_MAX
+                    : (reserved_hard_base_bytes_ + est_bytes);
+        }
         consecutive_denials_ = 0;
         d.allowed = true;
         d.reason = "ok";
@@ -201,7 +236,7 @@ public:
     }
 
     void commit_reservation(uint64_t reserved_est, uint64_t actual_written, bool is_base,
-                            uint64_t now_s = 0) noexcept {
+                            uint64_t now_s = 0, bool reserved_as_hard_base = false) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         if (now_s == 0) now_s = steady_seconds_now();
         const uint64_t used = rolling_24h_bytes_locked(now_s);
@@ -209,12 +244,22 @@ public:
                              (actual_written >= cfg_.hard_bytes_per_day) ||
                              (used >= cfg_.hard_bytes_per_day - actual_written);
         reserved_bytes_ = (reserved_bytes_ >= reserved_est) ? (reserved_bytes_ - reserved_est) : 0ULL;
+        if (reserved_as_hard_base) {
+            reserved_hard_base_bytes_ =
+                (reserved_hard_base_bytes_ >= reserved_est) ? (reserved_hard_base_bytes_ - reserved_est) : 0ULL;
+        }
+        if (reserved_hard_base_bytes_ > reserved_bytes_) reserved_hard_base_bytes_ = reserved_bytes_;
         if (actual_written > 0) record_write_locked(actual_written, is_base, in_hard, now_s);
     }
 
-    void release_reservation(uint64_t reserved_est) noexcept {
+    void release_reservation(uint64_t reserved_est, bool reserved_as_hard_base = false) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         reserved_bytes_ = (reserved_bytes_ >= reserved_est) ? (reserved_bytes_ - reserved_est) : 0ULL;
+        if (reserved_as_hard_base) {
+            reserved_hard_base_bytes_ =
+                (reserved_hard_base_bytes_ >= reserved_est) ? (reserved_hard_base_bytes_ - reserved_est) : 0ULL;
+        }
+        if (reserved_hard_base_bytes_ > reserved_bytes_) reserved_hard_base_bytes_ = reserved_bytes_;
     }
 
 private:
@@ -230,7 +275,9 @@ private:
         const uint64_t cur_hr = (now_s / 3600ULL) + kHourOffset;
         uint64_t sum = 0;
         for (size_t i = 0; i < 24; ++i) {
-            if (cur_hr >= buckets_[i].hour && (cur_hr - buckets_[i].hour) < 24ULL) sum += buckets_[i].bytes;
+            if (cur_hr >= buckets_[i].hour && (cur_hr - buckets_[i].hour) < 24ULL) {
+                sum = (buckets_[i].bytes > UINT64_MAX - sum) ? UINT64_MAX : (sum + buckets_[i].bytes);
+            }
         }
         return sum;
     }
@@ -240,7 +287,11 @@ private:
         const uint64_t cur_hr = (now_s / 3600ULL) + kHourOffset;
         uint64_t sum = 0;
         for (size_t i = 0; i < 24; ++i) {
-            if (cur_hr >= buckets_[i].hour && (cur_hr - buckets_[i].hour) < 24ULL) sum += buckets_[i].hard_base_bytes;
+            if (cur_hr >= buckets_[i].hour && (cur_hr - buckets_[i].hour) < 24ULL) {
+                sum = (buckets_[i].hard_base_bytes > UINT64_MAX - sum)
+                          ? UINT64_MAX
+                          : (sum + buckets_[i].hard_base_bytes);
+            }
         }
         return sum;
     }
@@ -263,7 +314,9 @@ private:
 
     uint64_t compute_backoff_ms_locked() const noexcept {
         const uint32_t shift = consecutive_denials_ < 8u ? consecutive_denials_ : 8u;
-        const uint64_t delay = cfg_.base_backoff_ms << shift;
+        const uint64_t delay = (cfg_.base_backoff_ms > (UINT64_MAX >> shift))
+                                   ? UINT64_MAX
+                                   : (cfg_.base_backoff_ms << shift);
         return delay < cfg_.max_backoff_ms ? delay : cfg_.max_backoff_ms;
     }
 
@@ -276,8 +329,10 @@ private:
             b.bytes = 0;
             b.hard_base_bytes = 0;
         }
-        b.bytes += bytes;
-        if (is_base && in_hard) b.hard_base_bytes += bytes;
+        b.bytes = (bytes > UINT64_MAX - b.bytes) ? UINT64_MAX : (b.bytes + bytes);
+        if (is_base && in_hard) {
+            b.hard_base_bytes = (bytes > UINT64_MAX - b.hard_base_bytes) ? UINT64_MAX : (b.hard_base_bytes + bytes);
+        }
     }
 
     mutable std::mutex mu_;
@@ -285,6 +340,7 @@ private:
     std::array<HourBucket, 24> buckets_{};
     std::string force_ram_only_path_ = "/run/nvme-tbw-watchdog/force_ram_only";
     uint64_t reserved_bytes_ = 0;
+    uint64_t reserved_hard_base_bytes_ = 0;
     uint64_t denied_count_ = 0;
     uint32_t consecutive_denials_ = 0;
 };

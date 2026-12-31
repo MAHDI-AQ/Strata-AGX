@@ -1895,7 +1895,7 @@ GGUF_QUANTS = {
     "UkisAI-GSQ-RCO-Q2_K_XL": {"title": "UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)", "hint": "UkisAI's Swift fine-tune, 3.00 bits per weight K-quant mix (community-supported): compact mix for 12 to 16 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 16.5,
                             "trunk_view": 13_976_141_056, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.00,
                             "repo": "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "e7d39139c8de44ba535ae9b10c56bfa34870f160", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                            "split_args": [], "backends": ("sycl",), "ple_extra": ("BF16",), "credit": "fine-tuned by UkisAI on the GSQ-RCO allocation made at IST Austria",
+                            "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "fine-tuned by UkisAI on the GSQ-RCO allocation made at IST Austria",
                             "shard1": ("Swift-Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", 14_462_927_072, "37cf8b02c016857770d81d35972101ca27f08c6a6652ff1df576fdd6610c6ea4"),
                             "remote": "Swift-Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf"},
     "UkisAI-GSQ-RCO-IQ3_XXS": {"title": "UkisAI-GSQ-RCO-IQ3_XXS (Swift, UkisAI GGUF)", "hint": "UkisAI's Swift fine-tune, 3.25 bits per weight (community-supported): the best quality of the small builds, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,

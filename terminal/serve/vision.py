@@ -156,7 +156,7 @@ def filter_excluded_vision_gpus(
     pci_by_phys: dict[int, str] | None = None,
     smi_runner: Callable[..., str] | None = None,
 ) -> list[int]:
-    """Filter protected GPUs (e.g. `CUDA1` / `0000:3f:00.0`) out of candidate Vision GPU lists."""
+    """Filter protected GPUs (e.g. `CUDA1` / `0000:0a:00.0`) out of candidate Vision GPU lists."""
     excl_devs = _parse_excluded_gpu_devs(
         os.environ.get("STRATA_VISION_EXCLUDE_GPU_DEVS") if exclude_devs_raw is None else exclude_devs_raw
     )
@@ -261,7 +261,7 @@ def parse_vision_gpu_devs(
 ) -> list[int]:
     """Parse ``STRATA_VISION_GPU_DEVS`` into a deduplicated ordered list of non-negative GPU indices,
     strictly respecting protected-GPU exclusions (``STRATA_VISION_EXCLUDE_GPU_DEVS`` /
-    ``STRATA_VISION_EXCLUDE_PCI_BUS_IDS``, e.g. excluding ``CUDA1`` / ``0000:3f:00.0``).
+    ``STRATA_VISION_EXCLUDE_PCI_BUS_IDS``, e.g. excluding ``CUDA1`` / ``0000:0a:00.0``).
 
     Accepts:
       * Comma-separated non-negative integers: ``"0,2,3"``, ``"0, 1"``
@@ -675,11 +675,9 @@ class VisionPool:
                                 self._trim_cache_locked({str(p) for p in keep} | {str(shm_res[0])})
                             return self.cache[key]
                     n_tokens = slot.worker.encode_bytes_to(data, img_name, tmp_out_name)
-                    if tmp_out_path.exists():
-                        os.replace(tmp_out_path, final_out)
-                    else:
-                        # Mock workers in unit tests may write directly or skip disk output.
-                        final_out.touch(exist_ok=True)
+                    if not tmp_out_path.exists():
+                        raise RuntimeError("vision worker did not produce output file")
+                    os.replace(tmp_out_path, final_out)
                     with self.cache_lock:
                         self.cache[key] = (final_out, int(n_tokens))
                         if not self.cache_batches:

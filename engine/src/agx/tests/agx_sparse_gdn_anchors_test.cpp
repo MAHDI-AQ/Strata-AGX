@@ -1,7 +1,7 @@
 // src/agx/tests/agx_sparse_gdn_anchors_test.cpp
 // Standalone CPU verification for Zero-ULP SuffixReplay Global Sparse GDN Anchor Table:
 //   Suite 1: SHA-256 keying determinism & sensitivity (tokens, images, geom, cvec, loop_key, lora_key, stage_layout)
-//   Suite 2: Chunk-boundary snapping (K_anchor=4096, multiple of idx_block=4 & chunk=2048; NEVER mid-chunk!)
+//   Suite 2: Chunk-boundary snapping (K_anchor=4096, multiple of idx_block=4 & chunk=2048; NEVER mid-chunk)
 //   Suite 3: 16T lossless Fp32ExpSplitLz4 (mode=2 ONLY) bit-exact (memcmp==0) round-trip of ALL 5 states
 //            (z.gdn, z.ple + ple_prev[2], z.tails, z.dead, z.block_pos) + ban on lossy BF16/FP8 headers
 //   Suite 4: Host RAM cap (STRATA_GDN_ANCHOR_MAX_MIB) LRU eviction + HOST_RAM_FLOOR_MIB auto-eviction & refusal
@@ -135,7 +135,7 @@ void test_sha256_keying() {
     const std::vector<strata::core::ConversationImageKey> imgs = {
         {64, 0x1122334455667788ULL},
         {2048, 0xAABBCCDDEEFF0011ULL},
-        {8192, 0x9999999999999999ULL},  // beyond L=4096 -> MUST be ignored for L=4096 key!
+        {8192, 0x9999999999999999ULL},  // beyond L=4096 -> MUST be ignored for L=4096 key.
     };
     const std::vector<strata::core::ConversationImageKey> imgs_trimmed = {
         {64, 0x1122334455667788ULL},
@@ -150,9 +150,9 @@ void test_sha256_keying() {
 
     const auto k_base = compute_sparse_gdn_anchor_key(
         toks32.data(), 4096u, imgs, geom, true, 0xCAFEBABEULL, 0x1234ULL, 0x5678ULL, 4u, layout4);
-    const auto k_i64 = compute_sparse_gdn_anchor_key(
+    const auto key_i64 = compute_sparse_gdn_anchor_key(
         toks64.data(), 4096u, imgs_trimmed, geom, true, 0xCAFEBABEULL, 0x1234ULL, 0x5678ULL, 4u, layout4);
-    CHECK(k_base == k_i64, "int32/int64 token keys and images past L_anchor match bit-for-bit");
+    CHECK(k_base == key_i64, "int32/int64 token keys and images past L_anchor match bit-for-bit");
     CHECK(k_base.to_hex().size() == 64u, "SHA-256 hex digest is 64 chars");
     CHECK(k_base.bloom_key().rfind("gdn_anc_", 0) == 0 && k_base.bloom_key().size() == 24u,
           "bloom_key has gdn_anc_ prefix + 16 hex chars");
@@ -212,7 +212,7 @@ void test_sha256_keying() {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Suite 2: Chunk-Boundary Snapping (K_anchor = 4096, NEVER split mid-chunk!)
+// Suite 2: Chunk-Boundary Snapping (K_anchor = 4096, NEVER split mid-chunk)
 // -------------------------------------------------------------------------------------------------
 void test_chunk_boundary_snapping() {
     using namespace strata::agx;
@@ -293,7 +293,7 @@ void test_lossless_mode2_all5_states_roundtrip() {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     CHECK(decomp.size() == 4u, "decompressed all 4 stages");
 
-    // Bit-exact memcmp == 0 across ALL 5 recurrent states + ple_prev[2] + qsa_zs_tags!
+    // Bit-exact memcmp == 0 across ALL 5 recurrent states + ple_prev[2] + qsa_zs_tags.
     for (uint32_t s = 0u; s < 4u; ++s) {
         CHECK(decomp[s].size() == orig[s].gdn_blob.size() &&
               std::memcmp(decomp[s].data(), orig[s].gdn_blob.data(), orig[s].gdn_blob.size()) == 0,
@@ -306,7 +306,7 @@ void test_lossless_mode2_all5_states_roundtrip() {
         CHECK(entry->stages[s].qsa_zs_tags == orig[s].qsa_zs_tags, "qsa_zs_tags preserved exact");
     }
 
-    // Hard ban check: mutating mode byte from 2 (Fp32ExpSplitLz4) to 1 (Bf16ExpSplitLz4) or 3 (FP8) MUST be rejected!
+    // Hard ban check: mutating mode byte from 2 (Fp32ExpSplitLz4) to 1 (Bf16ExpSplitLz4) or 3 (FP8) MUST be rejected.
     std::vector<uint8_t> tampered_bf16 = entry->stages[0].gdn_blob;
     tampered_bf16[5] = static_cast<uint8_t>(strata::core::GdnCompressMode::Bf16ExpSplitLz4);
     std::vector<uint8_t> bad_out;
@@ -319,7 +319,7 @@ void test_lossless_mode2_all5_states_roundtrip() {
               tampered_bf16.data(), tampered_bf16.size(), kStageGdnBytes, 4u, bad_out, bad_err),
           "FP8 mode=3 blob strictly rejected");
 
-    // Pre-compressed payload with banned mode=1 MUST also be rejected by submit_stage()!
+    // Pre-compressed payload with banned mode=1 MUST also be rejected by submit_stage()
     SparseGdnAnchorStagePayload bad_payload = orig[0];
     bad_payload.gdn_compressed = true;
     bad_payload.gdn_blob = tampered_bf16;
@@ -357,7 +357,7 @@ void test_lru_cap_and_host_ram_floor() {
         return compute_sparse_gdn_anchor_key(t.data(), t.size(), {}, geom, true, 0ULL, 0ULL, 0ULL, 1u, 1ULL);
     };
 
-    // Insert A, B, touch A (so B becomes LRU), then insert C & D until budget evicts B before A!
+    // Insert A, B, touch A (so B becomes LRU), then insert C & D until budget evicts B before A.
     const auto kA = make_key(1);
     const auto kB = make_key(2);
     const auto kC = make_key(3);
@@ -378,13 +378,13 @@ void test_lru_cap_and_host_ram_floor() {
     CHECK(table.stats().used_bytes <= cfg.max_bytes, "used_bytes strictly <= max_bytes cap");
     CHECK(table.stats().evictions_lru >= 1ULL, "LRU eviction counter incremented");
 
-    // Simulate tight host RAM pressure: available host RAM drops to 4096 MiB - 1 MiB (breaching 4096 MiB floor!).
+    // Simulate tight host RAM pressure: available host RAM drops to 4096 MiB - 1 MiB (breaching 4096 MiB floor).
     sim_avail_ram.store((uint64_t(4096) << 20) - (uint64_t(1) << 20), std::memory_order_release);
     const size_t freed = table.enforce_host_ram_floor(/*force_probe=*/true);
     CHECK(freed >= (size_t(1) << 20), "enforce_host_ram_floor reclaimed >= deficit bytes");
     CHECK(table.stats().evictions_ram_floor >= 1ULL, "ram_floor eviction counter incremented");
 
-    // Simulate severe RAM pressure (3000 MiB free < 4096 MiB floor): new insert MUST be refused!
+    // Simulate severe RAM pressure (3000 MiB free < 4096 MiB floor): new insert MUST be refused.
     sim_avail_ram.store(uint64_t(3000) << 20, std::memory_order_release);
     const auto r_refuse = table.submit_stage(kD, 16384, 0u, 1u, "tok_D", make_stage_payload(0u, kRawBytes, 44u));
     CHECK(r_refuse == SparseAnchorSubmitResult::RejectedRamFloor, "insert refused when host RAM < floor");
@@ -392,7 +392,7 @@ void test_lru_cap_and_host_ram_floor() {
           "all existing anchors evicted under severe host RAM floor pressure");
     CHECK(table.stats().rejects_ram_floor >= 1ULL, "rejects_ram_floor counter incremented");
 
-    // Oversized single entry > max_bytes MUST be rejected cleanly!
+    // Oversized single entry > max_bytes MUST be rejected cleanly.
     sim_avail_ram.store(uint64_t(16384) << 20, std::memory_order_release);
     const auto r_big = table.submit_stage(kE, 20480, 0u, 1u, "tok_E", make_stage_payload(0u, size_t(8) << 20, 55u));
     CHECK(r_big == SparseAnchorSubmitResult::RejectedBudget, "entry > max_bytes rejected cleanly");
@@ -417,12 +417,12 @@ void test_atomic_stages_done_latch() {
     const auto key = compute_sparse_gdn_anchor_key(toks.data(), 4096u, {}, geom, true, 0ULL, 0ULL, 0ULL, 4u, 77ULL);
     constexpr size_t kGdn = size_t(512) << 10;
 
-    // Submit out-of-order: 3, 1, 0 -> MUST NOT be visible to readers until stage 2 arrives!
+    // Submit out-of-order: 3, 1, 0 -> MUST NOT be visible to readers until stage 2 arrives.
     CHECK(table.submit_stage(key, 4096, 3u, 4u, "tok_pp4", make_stage_payload(3u, kGdn, 3u)) ==
               SparseAnchorSubmitResult::Staged, "stage 3 staged");
     CHECK(table.lookup(key) == nullptr, "invisible at stages_done==1/4");
 
-    // Duplicate stage 3 submission MUST NOT prematurely bump stages_done!
+    // Duplicate stage 3 submission MUST NOT prematurely bump stages_done.
     CHECK(table.submit_stage(key, 4096, 3u, 4u, "tok_pp4", make_stage_payload(3u, kGdn, 3u)) ==
               SparseAnchorSubmitResult::Staged, "duplicate stage 3 is idempotent");
     CHECK(table.lookup(key) == nullptr, "still invisible after duplicate stage 3");
@@ -435,7 +435,7 @@ void test_atomic_stages_done_latch() {
               SparseAnchorSubmitResult::Staged, "stage 0 staged");
     CHECK(table.lookup(key) == nullptr, "invisible at stages_done==3/4");
 
-    // Final missing stage 2 -> atomically publishes!
+    // Final missing stage 2 -> atomically publishes.
     CHECK(table.submit_stage(key, 4096, 2u, 4u, "tok_pp4", make_stage_payload(2u, kGdn, 2u)) ==
               SparseAnchorSubmitResult::Published, "stage 2 triggers atomic stages_done==4 publish");
     auto got = table.lookup(key);
@@ -456,7 +456,7 @@ void test_atomic_stages_done_latch() {
     CHECK(table.clear_pending() > 0u && table.stats().pending_groups == 0u,
           "clear_pending() reclaims all incomplete staging groups");
 
-    // 4-stage concurrent thread torture across 12 keys: exactly 1 thread sees Published per key!
+    // 4-stage concurrent thread torture across 12 keys: exactly 1 thread sees Published per key.
     std::atomic<int> total_published{0};
     constexpr int kKeys = 12;
     std::vector<SparseGdnAnchorKey> mt_keys;
@@ -498,7 +498,7 @@ void test_packed_multi_segment_capture() {
     const auto geom = make_geom();
     // 6 multi-agent segments sharing a 4096-token root prefix, each with distinct suffixes:
     //   seg 0: pos0=0,    n=8192  -> boundaries at 4096, 8192
-    //   seg 1: pos0=0,    n=6000  -> boundary at 4096 (NOT 6000!)
+    //   seg 1: pos0=0,    n=6000  -> boundary at 4096 (NOT 6000)
     //   seg 2: pos0=4096, n=4096  -> boundary at 8192
     //   seg 3: pos0=2048, n=2048  -> boundary at 4096
     //   seg 4: pos0=0,    n=3000  -> NO boundary (< 4096)
@@ -511,13 +511,13 @@ void test_packed_multi_segment_capture() {
         const size_t total_len = static_cast<size_t>(seg_pos0[s] + seg_lens[s]);
         full_prompts[s].resize(total_len);
         for (size_t i = 0u; i < total_len; ++i) {
-            // Distinct per segment after token 1024 so every segment produces its own unique SHA-256!
+            // Distinct per segment after token 1024 so every segment produces its own unique SHA-256.
             full_prompts[s][i] = (i < 1024u) ? static_cast<int64_t>(i + 1u)
                                              : static_cast<int64_t>(100000u * (s + 1u) + i);
         }
     }
 
-    // 1. Test multi-stage packed conveyor (PP4, pack_cap=2048) across ALL seg_idx=0..5!
+    // 1. Test multi-stage packed conveyor (PP4, pack_cap=2048) across ALL seg_idx=0..5.
     const auto packed_batches = plan_packed_conveyor_batches_agx(seg_lens, seg_pos0, 2048);
     CHECK(!packed_batches.empty(), "plan_packed_conveyor_batches_agx produced batches");
 
@@ -557,7 +557,7 @@ void test_packed_multi_segment_capture() {
     CHECK(table.stats().entries == 7u, "exact 7 multi-agent anchors published across seg_idx=0..5");
     CHECK(table.stats().packed_seg_captures == 7u * 4u, "packed_seg_captures counts all 7*4 stage captures");
 
-    // 2. Also verify suffix_batch_pack_groups (single-stage P=1) fires for all followers seg_idx=0..C-1!
+    // 2. Also verify suffix_batch_pack_groups (single-stage P=1) fires for all followers seg_idx=0..C-1.
     SparseGdnAnchorTable sb_table(cfg);
     const auto sb_batches = strata::prefill::suffix_batch_pack_groups(seg_lens, seg_pos0, 2048);
     for (const auto& sb : sb_batches) {
@@ -619,14 +619,14 @@ void test_bloom_digest_export_and_parked_donor() {
     CHECK(extract_kv(st, "gdn_anchors") == "1", "conv_nvme_cache_status_agx reports gdn_anchors=1");
     CHECK(extract_kv(st, "gdn_anchor_captures") == "1", "conv_nvme_cache_status_agx reports gdn_anchor_captures=1");
 
-    // Evicting the anchor MUST remove it from live Bloom and emit evicted_keys!
+    // Evicting the anchor MUST remove it from live Bloom and emit evicted_keys.
     (void) tbl.evict_bytes(size_t(64) << 20, /*ram_floor_reason=*/true);
     const std::string st_ev = conv_nvme_cache_status_agx();
     CHECK(extract_kv(st_ev, "gdn_anchors") == "0", "evicted anchor drops gdn_anchors to 0");
     CHECK(st_ev.find(key.bloom_key()) != std::string::npos, "evicted anchor key reported in evicted_keys=");
 
     // Verify ConversationCache::best_sparse_anchor_donor finds a parked 8192-tok conversation for a
-    // prompt branching at token 5000 (matching anchor at 4096) while respecting image boundaries!
+    // prompt branching at token 5000 (matching anchor at 4096) while respecting image boundaries.
     strata::core::ConversationCache cache(size_t(256) << 20, 4u, 1);
     strata::core::SavedConversation parked;
     parked.geometry = geom;
@@ -644,7 +644,7 @@ void test_bloom_digest_export_and_parked_donor() {
     for (size_t i = 5000u; i < 6000u; ++i) branch_prompt[i] = static_cast<int64_t>(999999 + i);
     const std::vector<strata::core::ConversationImageKey> branch_imgs = {{100, 0xAAAAULL}, {4500, 0xCCCCULL}};
 
-    // Upstream best() returns 0 because parked.live is 8192 > 5000 and has no checkpoint at 4096!
+    // Upstream best() returns 0 because parked.live is 8192 > 5000 and has no checkpoint at 4096.
 #ifdef STRATA_WITH_LOOP
     CHECK(cache.best(branch_prompt, branch_imgs, true, 0ULL).tokens == 0, "upstream best() misses un-checkpointed branch");
     const auto donor = cache.best_sparse_anchor_donor(
@@ -674,7 +674,7 @@ void test_bloom_digest_export_and_parked_donor() {
 #endif
     CHECK(donor.tokens == 4096, "best_sparse_anchor_donor matches 4096 anchor despite image mismatch at 4500");
 
-    // Now flip image at pos 100 -> LCP clips to 100 -> MUST NOT match 4096!
+    // Now flip image at pos 100 -> LCP clips to 100 -> MUST NOT match 4096.
     const std::vector<strata::core::ConversationImageKey> bad_imgs = {{100, 0xDEADULL}};
 #ifdef STRATA_WITH_LOOP
     const auto donor_bad = cache.best_sparse_anchor_donor(

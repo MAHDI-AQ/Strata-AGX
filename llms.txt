@@ -1,27 +1,39 @@
 # Strata-AGX
 
-> Opt-in multi-GPU CUDA LLM inference engine forked from Niko1221/Strata for consumer 1x to 4x NVIDIA RTX 3090 (sm_86) and RTX 4090 (sm_89) Linux and WSL2 hosts. Default-OFF flags keep upstream parity byte-identical.
+> Opt-in multi-GPU CUDA LLM inference sidecar forked from `Niko1221/Strata` (`v0.2.42 @ 64056e7d7`) for consumer 1x to 4x NVIDIA RTX 3090 (`sm_86`) and RTX 4090 (`sm_89`) Linux and WSL2 hosts. Release `v0.2.43-agx` headlines `Qwen4-35B-A3B` `Q4_K_S` with RAM-locked `BF16` PLE (`>= 64 GiB` host RAM min, `96 GiB+` recommended).
+>
+> **Mandatory Caveats:** (1) Multi-GPU `2x-4x RTX 4090*` benchmarks use community-patched `BAR1-P2P` + `gpu_unlock` (stock GeForce drivers disable PCIe P2P). (2) `STRATA_Q4_OPT` is default-ON (`=1`) on CUDA `q4_lite` builds, `STRATA_VIT_FP8_FAST_ACCUM=1` when ViT FP8 is active, and `engine/src/agx/env.cpp` has 5 `default=true` flags (`STRATA_CONTIG_SNAPSHOT_STREAM_ST`, `STRATA_PLE_VRAM_DISTRIBUTED`, `STRATA_LORA_STATIC_MERGE_Q8`, `STRATA_LORA_FAST_BF16`, `STRATA_LORA_PROMOTE_Q8`); strict upstream A/B compares against a separate clean `64056e7d7` checkout binary. (3) Daily-prod `v0.2.43-agx` runs include `--lora :0.5` (with `--conversation-spill-*` configured; `150K` resume served `100%` from L2 Host-RAM, `from SSD = 0`) while tuned Upstream `v0.2.42` runs without LoRA (factorized 4-arm ablation in `docs/results/2026-12-30/official_oss_eval_summary.json` and `ablation_nolora_mtp_summary.json`). (4) Always pass `--engine strata --port 8080` to `terminal/serve/server.py` (defaults are `--engine mock --port 8095`).
 
 ## Start Here
 
-- [README.md](README.md): Dual-rig benchmark highlights, architecture overview, and quickstart.
+- [README.md](README.md): Dual-rig `v0.2.43-agx` benchmark highlights, CUDA register/SMEM resource gate, architecture overview, and quickstart.
 - [AGENTS.md](AGENTS.md): Machine-readable onboarding, build/verify commands, and hard safety boundaries for coding agents.
-- [docs/COMMUNITY-RECIPES.md](docs/COMMUNITY-RECIPES.md): Sizing matrix across 1x-4x 24 GiB rigs and 32/64/96 GiB+ host RAM tiers.
-- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): Top Linux, WSL2, CUDA, display-GPU, 300 W PSU, and THP fixes.
+- [docs/agx/OPERATOR-GUIDE.md](docs/agx/OPERATOR-GUIDE.md): Flag classification, safety bans, `strata-vision` & `pack-trunk40` prep steps, Linux/WSL2 `285 W` RTX 3090 / `2 MiB` THP setup, and prompt-cache header contract.
+- [docs/agx/COMMUNITY-RECIPES.md](docs/agx/COMMUNITY-RECIPES.md): Sizing matrix across 1x-4x 24 GiB rigs, extended 12-96 GB GPU catalog, and RAM tiers.
+- [docs/agx/HARDWARE-AND-REPRODUCIBILITY.md](docs/agx/HARDWARE-AND-REPRODUCIBILITY.md): Stock vs. modded rigs (`BAR1-P2P`), display-GPU reserve, `285 W`/GPU RTX 3090 V/F curve, `2 MiB` THP setup, and clean-upstream A/B isolation.
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): Upstream Strata desktop app, Terminal, macOS notarization, and install troubleshooting.
 
-## Configuration & Turnkey Recipes
+## Configuration & Community Recipes
 
-- [configs/agx-profiles.json](configs/agx-profiles.json): Single-source-of-truth v2 preset catalog (6 topologies, 3 RAM tiers, 2 quants, `unsafe_guards`).
-- [recipes/community/README.md](recipes/community/README.md): Index of turnkey folders (`1x3090`, `2x3090`, `1x4090`, `2x4090`, `3x4090`, `4x4090`) and goal-based JSON presets.
-- [tools/agx_wizard.py](tools/agx_wizard.py): Zero-dependency hardware auto-detector, config generator, recipe renderer, and `--verify-server` checker.
-- [tools/agx_ab_verify.py](tools/agx_ab_verify.py): 1-command Vanilla (`STRATA_Q4_OPT=0`) vs Strata-AGX A/B verifier.
+- [configs/qwen4-35b-a3b-q4ks-4x4090.json](configs/qwen4-35b-a3b-q4ks-4x4090.json): Reference `v0.2.43-agx` daily-prod `Q4_K_S` + `BF16` PLE config for 4x RTX 4090 (`sm_89`, `24 x 262K`).
+- [configs/qwen4-35b-a3b-q4ks-2x3090.json](configs/qwen4-35b-a3b-q4ks-2x3090.json): Reference `v0.2.43-agx` daily-prod `Q4_K_S` + `BF16` PLE config for 2x RTX 3090 (`sm_86`, `285 W`/GPU, `12 x 262K`).
+- [configs/agx-profiles.json](configs/agx-profiles.json): Single-source-of-truth v2 preset catalog (6 topologies, 3 RAM tiers, extended GPU catalog, `unsafe_guards`).
+- [recipes/community/README.md](recipes/community/README.md): Index of per-rig recipe folders (`1x3090`, `2x3090`, `1x4090`, `2x4090`, `3x4090`, `4x4090`) and goal-based JSON presets.
+- [tools/agx_wizard.py](tools/agx_wizard.py): Zero-dependency hardware auto-detector (`--list`, `--probe`, `--fit`, `--check-rendered`, `--verify-server`).
+- [tools/agx_ab_verify.py](tools/agx_ab_verify.py): Same-binary `STRATA_Q4_OPT=0` vs Strata-AGX A/B verifier (for strict clean-upstream A/B, compare against a separate `64056e7d7` checkout binary).
 - [clients/README.md](clients/README.md): Drop-in Cline, Roo Code, OpenCode, Cursor, Continue, Hermes, and Anthropic SDK configs.
 
 ## Deep Technical References
 
-- [docs/STRATA-AGX-GUIDE.md](docs/STRATA-AGX-GUIDE.md): Flag classification, architecture rules, safety bans, and prompt-cache header contract.
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Full benchmark methodology, disclosures, confidence intervals, and provenance.
-- [docs/AMPERE-DUAL-3090.md](docs/AMPERE-DUAL-3090.md): Standalone Dual RTX 3090 (sm_86, 300 W/GPU cap) guide and measurements.
-- [docs/QUALITY-LIFT.md](docs/QUALITY-LIFT.md): Quantization, PLE, and LoRA Pareto matrix.
-- [docs/SETTINGS.md](docs/SETTINGS.md): Auto-generated exhaustive engine flag register.
-- [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md): Upstream attribution, MIT licensing, and third-party notices.
+- [docs/agx/BENCHMARKS.md](docs/agx/BENCHMARKS.md): Full `v0.2.43-agx` benchmark methodology, disclosures, McNemar/Wilson stats, and provenance.
+- [docs/agx/AMPERE-DUAL-3090.md](docs/agx/AMPERE-DUAL-3090.md): Standalone Dual RTX 3090 (`sm_86`, PSU-safe `285 W`/GPU V/F curve) guide and measurements.
+- [docs/agx/ARCHITECTURE.md](docs/agx/ARCHITECTURE.md): Sidecar file map (`137` runtime / `117` tests = `254`), hook budget (`check_agx_hooks.py`), and dual-rig profiles.
+- [docs/agx/QUALITY-LIFT.md](docs/agx/QUALITY-LIFT.md): Official `evalscope[bfcl,sandbox]` 12-benchmark dual-rig matrix, `AIME 2026`, `Terminal-Bench 2.0`, and archival Quant/PLE/LoRA Pareto matrix.
+- [docs/agx/NEGATIVE-RESULTS.md](docs/agx/NEGATIVE-RESULTS.md): `42` numbered + `9` related rejected optimization levers (`51` total) and physical ceilings.
+- [docs/agx/NAMING-MIGRATION.md](docs/agx/NAMING-MIGRATION.md): Wave-1 flag & kernel naming migration map (`v0.2.43-agx` frozen binary -> `v0.2.44+` aliases).
+- [docs/agx/AGENTIC-ENGINEERING.md](docs/agx/AGENTIC-ENGINEERING.md): Pre-silicon CPU warp/TSan verification, 3-tier quality/verbosity gates, and local pre-push CI parity.
+- [docs/agx/CONTRIBUTING-CI.md](docs/agx/CONTRIBUTING-CI.md): Local-first CI mirror (`tools/agx/local_ci_mirror.py`) and remediation workbook.
+- [docs/agx/TEAM-PROXY.md](docs/agx/TEAM-PROXY.md): TLS reverse proxy and client-side 3-peer teamwork guide.
+- [docs/agx/RELEASE-NOTES-v0.2.43-agx.md](docs/agx/RELEASE-NOTES-v0.2.43-agx.md): Summary of `v0.2.43-agx` changes and verified deltas.
+- [docs/SETTINGS.md](docs/SETTINGS.md): Auto-generated exhaustive engine flag register (`3,091` tracked settings).
+- [docs/agx/ATTRIBUTION.md](docs/agx/ATTRIBUTION.md), [docs/agx/THIRD_PARTY_NOTICES.md](docs/agx/THIRD_PARTY_NOTICES.md), & [SUPPORTERS.md](SUPPORTERS.md): Upstream attribution, MIT licensing, third-party notices, and supporters.

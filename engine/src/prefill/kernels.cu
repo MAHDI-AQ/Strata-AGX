@@ -24,6 +24,7 @@
 #include "strata/agx/hooks.hpp"
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env.hpp"
 #endif
 
@@ -2685,6 +2686,14 @@ int gdn_tc_tiles() {
     if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 4 ? 4 : pr->tc_tiles >= 2 ? 2 : 1;
     static const int e = [] { const char* v = std::getenv("STRATA_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
     if (e > 0) return e >= 8 ? 8 : e >= 4 ? 4 : e >= 2 ? 2 : 1;
+#ifdef STRATA_AGX_EXT
+    {
+        const auto ov = strata::agx::read_device_policy_overrides_from_env_agx();
+        if (strata::agx::is_valid_gdn_tc_tiles_per_head(ov.gdn_tc_tiles_per_head_override)) {
+            return ov.gdn_tc_tiles_per_head_override;
+        }
+    }
+#endif
     // automatic: two tiles when all 2 x HV blocks fit the card in one wave (measured: PRO 5000 / 110 SMs rec 1.47x; A6000 / 84 SMs
     // is 1.25x SLOWER with two tiles, its 96 blocks need a second wave)
     static int sms_of[64] = {};
@@ -2738,12 +2747,25 @@ struct GdnTcFusedQk {
     float* hbuf;
     float l2eps;
     bool qkv_bf16 = false;
+    const float* ab = nullptr;
+    const float* dt = nullptr;
+    const float* ssm_a = nullptr;
 };
+#ifdef STRATA_AGX_EXT
+inline bool gdn_scan_double_np2_enabled() noexcept {
+    const char* v = std::getenv("STRATA_GDN_SCAN_DOUBLE_NP2");
+    if (v == nullptr || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    return std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0;
+}
+#endif
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1,
                        float* hist=nullptr, const float* qkv=nullptr, const float* weights=nullptr, float* values=nullptr,
                        const GdnTcFusedQk* fqk = nullptr) {
     if (T <= 0) return cudaSuccess;
+    const bool inline_gates = (fqk != nullptr && fqk->ab != nullptr && fqk->dt != nullptr && fqk->ssm_a != nullptr);
     // STRATA_GDN_TC_ANY_SMS=1 (opt-in, off by default): lifts the sms >= HV (48) guard for the split GDN TC scan
     // on <48-SM CUDA cards (e.g. RTX 3060/4060/5060), running the 48 blocks across waves while keeping the
     // architecture (>= sm_80), shared-memory, and single-block SM guards intact. On Windows CUDA, STRATA_GDN_TC=1
@@ -2770,7 +2792,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             }
             if (raw75[dev] > 0) {
                 static const bool tc75 = [] { const char* v = std::getenv("STRATA_GDN_TC75"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!tc75) return cudaErrorNotSupported;
+                if (!tc75 || inline_gates) return cudaErrorNotSupported;
                 if (split || nm != nullptr) return cudaErrorNotSupported;   // the sm_75 kernel writes the FP32 output only
                 int smem = 0;
                 if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
@@ -2810,6 +2832,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             cudaGetLastError();
         }
     }
+    const bool agx_8c_fused_eligible = STRATA_AGX_OR((tiles == 2 || tiles == 4 || tiles == 8) && split && nm != nullptr && !hist && strata::agx::env().gdn_tc_tiles4_fuse_norm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0), false);   // AGX-HOOK:gdn-tc-t4-norm-elig
     {
         int major = 0, smem = 0;
         if (cudaGetDevice(&any_sms_dev) != cudaSuccess ||
@@ -2820,7 +2843,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             return cudaErrorNotSupported;
         }
         const GdnProbe* pr = gdn_probe_get();   // tests only: fewer SMs than value heads run the 48 blocks in several waves
-        const bool any_sms = (split && any_sms_env) || (pr != nullptr && pr->any_sms);
+        const bool any_sms = (split && any_sms_env) || agx_8c_fused_eligible || (pr != nullptr && pr->any_sms);
         if (strata::cc_major_of(major) < 8 || (!any_sms && sms_count < HV) ||
             (size_t) strata::smem_optin_of(smem) < (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>))
             return cudaErrorNotSupported;
@@ -2841,6 +2864,9 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
         if (ok80 < 0) return cudaErrorNotSupported;
     }
+#ifdef STRATA_AGX_EXT
+    static std::atomic<int> double_np2_ok[64]{};  // 0 = unchecked, 1 = ok, -1 = unsupported
+#endif
     {   // once a device
         static std::atomic<int> attrs[3][64]{};   // 0 = unchecked, 1 = ok, -1 = failed
         const int ai = nm && split ? 2 : (split ? 1 : 0);
@@ -2875,6 +2901,27 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             attrs[ai][dev].store(st_attr, std::memory_order_release);
         }
         if (st_attr < 0) return cudaErrorNotSupported;
+#ifdef STRATA_AGX_EXT
+        if (split && double_np2_ok[dev].load(std::memory_order_acquire) == 0) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap == cudaStreamCaptureStatusNone) {
+                bool dok = false;
+                if (cudaFuncSetAttribute(gdn_scan_double_agx<4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int) kTcScanDoubleCompactNp2Smem<4>) == cudaSuccess) {
+                    (void) cudaFuncSetAttribute(gdn_scan_double_agx<4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    int occ = 0;
+                    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, gdn_scan_double_agx<4, 2>,
+                                                                      (GTC_CW8 / 4) * 32,
+                                                                      kTcScanDoubleCompactNp2Smem<4>) == cudaSuccess &&
+                        occ >= 1) {
+                        dok = true;
+                    }
+                }
+                (void) cudaGetLastError();
+                double_np2_ok[dev].store(dok ? 1 : -1, std::memory_order_release);
+            }
+        }
+#endif
     }
     if (fqk != nullptr) {
         // V-only conv + SiLU (leaves old history intact for gdn_tc_prep_fused_qk_kernel's fused Q/K conv)
@@ -2884,8 +2931,19 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     }
     const bool use_8c8 = tiles == 8 && np == 1 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     const bool use_8c4 = (tiles == 4 || (tiles == 8 && !use_8c8)) && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
-    const bool use_8c4_fused = STRATA_AGX_OR(tiles == 4 && split && nm != nullptr && !hist && strata::agx::env().gdn_tc_tiles4_fuse_norm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0), false);   // AGX-HOOK:gdn-tc-t4-norm
+    const bool use_8c4_fused = agx_8c_fused_eligible;   // AGX-HOOK:gdn-tc-t4-norm
+#ifdef STRATA_AGX_EXT
+    const bool want_double_np2 =
+        gdn_scan_double_np2_enabled() && np == 2 && tiles == 4 &&
+        (C == 8192 && HV == 32 && S == 128) &&
+        ((reinterpret_cast<uintptr_t>(h) & 15u) == 0u);
+    const bool use_double_np2 = want_double_np2 && use_8c4 && (double_np2_ok[dev].load(std::memory_order_acquire) > 0);
+    const bool agx_prep_ok = (!fqk || !fqk->qkv_bf16) && !inline_gates;
+    const bool agx_scan_ok = (!fqk || !fqk->qkv_bf16) && !want_double_np2;
+#endif
     const int64_t tc_step = use_8c4_fused ? STRATA_AGX_OR(strata::agx::cuda::gdn_tc_tiles4_step_agx(-1), (int64_t) GSB) : (int64_t) GSB;
+    const bool use_base2_sfu = inline_gates && gdn_tc_prep_base2_sfu_enabled();
+    const bool prep_8warp = gdn_tc_prep_8warp_enabled();
     if (hist) {
         if (!use_8c4 || np!=3 || !qkv || !weights || h!=values || GSB<8 || C!=2*HV*S) return cudaErrorNotSupported;
         // qkv and y may have a common base. Before each later prepare the earlier scan
@@ -2896,25 +2954,44 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         const int nch = (int) ((std::min<int64_t>(tc_step, T - t0) + GCH - 1) / GCH);
         if (hist) conv_prep<3><<<dim3((unsigned)nch,HK),256,kTcPrepSmem,s>>>(
             hist,qkv,weights,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,t0,T);
-        else if (STRATA_AGX_IF((!fqk || !fqk->qkv_bf16) && strata::agx::cuda::try_gdn_tc_prep_agx(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, nch, T, np, fqk ? fqk->qkv : nullptr, fqk ? fqk->conv_w : nullptr, fqk ? fqk->history : nullptr, fqk ? fqk->l2eps : 1e-6f, s))) {   // AGX-HOOK:gdn-tc-prep-agx
+        else if (STRATA_AGX_IF(agx_prep_ok && strata::agx::cuda::try_gdn_tc_prep_agx(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, nch, T, np, fqk ? fqk->qkv : nullptr, fqk ? fqk->conv_w : nullptr, fqk ? fqk->history : nullptr, fqk ? fqk->l2eps : 1e-6f, s))) {   // AGX-HOOK:gdn-tc-prep-agx
         } else if (fqk != nullptr && fqk->qkv_bf16) {
-            if (np == 1) gdn_tc_prep_fused_qk_kernel<1, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps); else if (np == 2) gdn_tc_prep_fused_qk_kernel<2, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps); else gdn_tc_prep_fused_qk_kernel<3, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
+            if (use_base2_sfu) {
+                if (np == 1) gdn_tc_prep_fused_qk_kernel<1, true, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+                else if (np == 2) gdn_tc_prep_fused_qk_kernel<2, true, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+                else gdn_tc_prep_fused_qk_kernel<3, true, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+            } else {
+                if (np == 1) gdn_tc_prep_fused_qk_kernel<1, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+                else if (np == 2) gdn_tc_prep_fused_qk_kernel<2, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+                else gdn_tc_prep_fused_qk_kernel<3, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+            }
         } else if (fqk != nullptr) {
-            if (np == 1) gdn_tc_prep_fused_qk_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
-            else if (np == 2) gdn_tc_prep_fused_qk_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
-            else gdn_tc_prep_fused_qk_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
+            if (use_base2_sfu) {
+                if (np == 1) gdn_tc_prep_fused_qk_kernel<1, false, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+                else if (np == 2) gdn_tc_prep_fused_qk_kernel<2, false, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+                else gdn_tc_prep_fused_qk_kernel<3, false, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+            } else {
+                if (np == 1) gdn_tc_prep_fused_qk_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+                else if (np == 2) gdn_tc_prep_fused_qk_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+                else gdn_tc_prep_fused_qk_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps, prep_8warp, fqk->ab, fqk->dt, fqk->ssm_a);
+            }
         } else {
-            if (np == 1) gdn_tc_prep_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-            else if (np == 2) gdn_tc_prep_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-            else gdn_tc_prep_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+            if (np == 1) gdn_tc_prep_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, prep_8warp);
+            else if (np == 2) gdn_tc_prep_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, prep_8warp);
+            else gdn_tc_prep_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, prep_8warp);
         }
         if (use_8c4_fused) {   // AGX-HOOK:gdn-tc-t4-norm-launch
-            if (nm->z_bf16) { if (!STRATA_AGX_OR(strata::agx::cuda::try_gdn_tc_scan_8c_cross_fused_norm_zbf16_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, reinterpret_cast<const uint16_t*>(nm->z), nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s) || strata::agx::cuda::try_gdn_tc_scan_8c_fused_norm_zbf16_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, reinterpret_cast<const uint16_t*>(nm->z), nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s), false)) return cudaErrorNotSupported; }
-            else if (!STRATA_AGX_OR(strata::agx::cuda::try_gdn_tc_scan_8c_cross_fused_norm_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s) || strata::agx::cuda::try_gdn_tc_scan_8c_fused_norm_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s), false)) return cudaErrorNotSupported;
+            if (nm->z_bf16) { if (!STRATA_AGX_OR((agx_scan_ok && strata::agx::cuda::try_gdn_tc_scan_8c_cross_fused_norm_zbf16_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, reinterpret_cast<const uint16_t*>(nm->z), nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s, tiles)) || strata::agx::cuda::try_gdn_tc_scan_8c_fused_norm_zbf16_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, reinterpret_cast<const uint16_t*>(nm->z), nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s, tiles), false)) return cudaErrorNotSupported; }
+            else if (!STRATA_AGX_OR((agx_scan_ok && strata::agx::cuda::try_gdn_tc_scan_8c_cross_fused_norm_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s, tiles)) || strata::agx::cuda::try_gdn_tc_scan_8c_fused_norm_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->out_bf16, t0, nch, T, np, s, tiles), false)) return cudaErrorNotSupported;
         } else if (use_8c8) {   // 8 x HV blocks of 2 warps (64 threads, 2 blocks/SM in compact 44 KiB SMEM -> all 170 SMs busy in 1 wave)
             gdn_tc_scan_8c_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
-            if (STRATA_AGX_IF(strata::agx::cuda::try_gdn_tc_scan_8c_cross_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, np, s))) {   // AGX-HOOK:gdn-tc-scan-fp16-cross
+#ifdef STRATA_AGX_EXT
+            if (use_double_np2) {
+                gdn_scan_double_agx<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScanDoubleCompactNp2Smem<4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            } else
+#endif
+            if (STRATA_AGX_IF(agx_scan_ok && strata::agx::cuda::try_gdn_tc_scan_8c_cross_agx(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, np, s, 4))) {   // AGX-HOOK:gdn-tc-scan-fp16-cross
             } else if (np == 2) gdn_tc_scan_8c_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
             else if (np == 1) gdn_tc_scan_8c_kernel<4, 1><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
             else gdn_tc_scan_8c_kernel<4, 3><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
@@ -5468,6 +5545,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     return false;
 #else
     if (T <= 0 || (((uintptr_t) lo16 | (uintptr_t) w_up | (uintptr_t) R | (uintptr_t) rs | (uintptr_t) w_norm | (uintptr_t) mixed | (uintptr_t) mixed16 | (uintptr_t) mixed_h) & 15u) != 0) return false;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_hc_upmix_direct_l2_agx(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream, /*r16=*/false, /*act_f16=*/false)) {
+        check("gr_upmix_direct_l2");
+        return true;
+    }
+#endif
     static strata::core::PerDeviceFlag<> ok_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
@@ -5505,6 +5589,13 @@ bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R1
     return false;
 #else
     if (T <= 0 || (((uintptr_t) lo16 | (uintptr_t) w_up | (uintptr_t) R16 | (uintptr_t) rs | (uintptr_t) w_norm | (uintptr_t) mixed | (uintptr_t) mixed16 | (uintptr_t) mixed_h) & 15u) != 0) return false;
+#ifdef STRATA_AGX_EXT
+    if (strata::agx::cuda::try_hc_upmix_direct_l2_agx(
+            lo16, w_up, R16, rs, w_norm, mixed, mixed16, mixed_h, T, stream, /*r16=*/true, /*act_f16=*/false)) {
+        check("gr_upmix_r16_direct_l2");
+        return true;
+    }
+#endif
     static strata::core::PerDeviceFlag<> ok_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
@@ -6372,14 +6463,19 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 /// KVA: the same recurrence, bit for bit, without the output normalisation (its readers - the output projection
 /// and the gated residual write - have no consumer when only the state advances).  `y` is still the scratch the
 /// recurrence kernels write; `z`/`gamma` are not read.
-bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
-                               const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16, bool* out_bf16, int64_t qkv_ld, int64_t z_ld, bool qkv_bf16, bool z_bf16) {
+namespace {
+bool gdn_conv_recurrence_fused_cuda_impl(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state,
+                                         const float* gate, const float* beta, const float* ab, const float* dt,
+                                         const float* ssm_a, const float* z, const float* gamma, float eps, float l2eps,
+                                         float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16, bool* out_bf16,
+                                         int64_t qkv_ld, int64_t z_ld, bool qkv_bf16, bool z_bf16) {
 #if defined(__HIPCC__)
+    if (ab != nullptr) return false;
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld, qkv_bf16, z_bf16);
 #else
+    const bool inline_gates = (ab != nullptr && dt != nullptr && ssm_a != nullptr);
     const auto& schedule = cuda_provider::active_schedule;
-    if ((schedule.gdn_inline || schedule.gdn_inline_double_stage) && y16) {
+    if (!inline_gates && (schedule.gdn_inline || schedule.gdn_inline_double_stage) && y16) {
         static const bool eligible=[]{
             const auto* tc=std::getenv("STRATA_GDN_TC");
             const auto* mode=std::getenv("STRATA_GDN_CONVL2");
@@ -6475,7 +6571,7 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
         const GdnTcNorm tcn = {z, gamma, eps, y16, eff_ld16, false, z_bf16};
         const int tcl = gdn_tc_tiles();
         const GdnTcNorm* tcnp = tc_fuse && ((!z_bf16 && tcl == 1) || (tcl == 4 && STRATA_AGX_IF(strata::agx::env().gdn_tc_tiles4_fuse_norm))) ? &tcn : nullptr;   // AGX-HOOK:gdn-tc-t4-norm-fqk
-        const GdnTcFusedQk fqk = {history, qkv, conv_w, hbuf, l2eps, qkv_bf16};
+        const GdnTcFusedQk fqk = {history, qkv, conv_w, hbuf, l2eps, qkv_bf16, ab, dt, ssm_a};
         STRATA_AGX_HOOK(strata::agx::cuda::ScopedGdnStateLegacyViewAgx agx_gdn_tr(state, HV, stream));   // AGX-HOOK:gdn-tr-pf-fqk
         cudaError_t e = (z_bf16 && tcnp != nullptr) ? cudaErrorNotSupported : gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, false, 3, nullptr, 1, nullptr, nullptr, nullptr, nullptr, &fqk);
         bool normed = false;
@@ -6500,6 +6596,24 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
     }
     return false;
 #endif
+}
+}  // namespace
+bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
+                               const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16, bool* out_bf16, int64_t qkv_ld, int64_t z_ld, bool qkv_bf16, bool z_bf16) {
+    return gdn_conv_recurrence_fused_cuda_impl(history, qkv, conv_w, hbuf, state, gate, beta, nullptr, nullptr, nullptr,
+                                               z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld,
+                                               qkv_bf16, z_bf16);
+}
+bool gdn_conv_recurrence_fused_inline_gates(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state,
+                                            const float* ab, const float* dt, const float* ssm_a, const float* z,
+                                            const float* gamma, float eps, float l2eps, float* y, uint16_t* y16, int64_t T,
+                                            void* stream, int64_t ld16, bool* out_bf16, int64_t qkv_ld, int64_t z_ld,
+                                            bool qkv_bf16, bool z_bf16) {
+    if (ab == nullptr || dt == nullptr || ssm_a == nullptr) return false;
+    return gdn_conv_recurrence_fused_cuda_impl(history, qkv, conv_w, hbuf, state, nullptr, nullptr, ab, dt, ssm_a,
+                                               z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld,
+                                               qkv_bf16, z_bf16);
 }
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream) {

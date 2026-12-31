@@ -176,7 +176,7 @@ int test_part_a_hc_strip_and_cat(bool racecheck_slim) {
                     d_cat_out, CAT_N, d_lo_sep, d_inj_ref, T, LR, HC, diffs, cs),
                 "pf_hc_cat_compare_0ulp_agx failed");
         CK_TRUE(diffs == 0u, "pf_hc_cat_compare_0ulp_agx expected 0 diffs on exact match");
-        // Inject 1-ULP flip at tail element and verify detector catches it!
+        // Inject 1-ULP flip at tail element and verify detector catches it.
         {
             uint32_t flipped_bits = 0;
             std::memcpy(&flipped_bits, &h_cat_out[(T - 1) * CAT_N + LR + HC - 1], 4);
@@ -206,7 +206,7 @@ int test_part_a_hc_strip_and_cat(bool racecheck_slim) {
         cudaFree(d_inj_ref); cudaFree(d_lo16_got); cudaFree(d_lo16_ref);
     }
 
-    // 1d. cuBLAS [264, 8192] vs separate wd/wi 0-ULP probe + T_strip=512 vs monolithic HC transition (T=1025 odd tail!)
+    // 1d. cuBLAS [264, 8192] vs separate wd/wi 0-ULP probe + T_strip=512 vs monolithic HC transition (T=1025 odd tail)
     strata::prefill::Gemm gemm;
     std::string gerr;
     CK_TRUE(gemm.init(cs, /*scratch_elems=*/1024, gerr), ("Gemm::init failed: " + gerr).c_str());
@@ -241,7 +241,7 @@ int test_part_a_hc_strip_and_cat(bool racecheck_slim) {
 
     // 1e. End-to-end STRICT 0-ULP (memcmp==0) HC_STRIP vs monolithic BASE across T > strip boundaries:
     //     T in {544, 545, 1024, 1025, 2048, 4096} x strip in {256, 512} x hcr in {0, 1}
-    //     plus half==1 deferred dm16 combine (`gr_combine_f16_write_norm_rs`) and padded ldx=8256!
+    //     plus half==1 deferred dm16 combine (`gr_combine_f16_write_norm_rs`) and padded ldx=8256.
     {
         constexpr int64_t MAX_T = 4096;
         constexpr int64_t MAX_LDX = D + 64;  // 8256 (XN_PAD=64)
@@ -318,7 +318,7 @@ int test_part_a_hc_strip_and_cat(bool racecheck_slim) {
         auto a256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
 
         // Compute monolithic BASE reference ONCE per (T, deferred_combine, ldx), then compare
-        // all requested (strip_t, hcr_mode) combinations against it for strict 0-ULP memcmp==0!
+        // all requested (strip_t, hcr_mode) combinations against it for strict 0-ULP memcmp==0.
         auto compute_base_ref = [&](int64_t T, bool deferred_combine, int64_t ldx) -> int {
             if (deferred_combine) {
                 h_slot_sub.resize(static_cast<size_t>(T * K_EXP));
@@ -438,7 +438,7 @@ int test_part_a_hc_strip_and_cat(bool racecheck_slim) {
                 }
             }
         }
-        // Odd tail T=1025 (512 + 512 + 1) + half==1 deferred dm16 combine + padded ldx=8256!
+        // Odd tail T=1025 (512 + 512 + 1) + half==1 deferred dm16 combine + padded ldx=8256.
         if (!racecheck_slim) {
             if (int rc = compute_base_ref(1025, /*deferred_combine=*/false, D); rc != 0) return rc;
             if (int rc = check_strip_vs_ref(1025, 512, /*hcr_mode=*/1, /*deferred_combine=*/false, D); rc != 0) return rc;
@@ -568,7 +568,7 @@ int test_part_b_bn128_and_dm_cs() {
     cudaStream_t cs = nullptr;
     CK_CUDA(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
 
-    // Cover EVERY bucket boundary: 0, 1..32, 33..64, 65..128, 129..160, 161..192, 193..256, 257!
+    // Cover EVERY bucket boundary: 0, 1..32, 33..64, 65..128, 129..160, 161..192, 193..256, 257.
     const int cnts[] = {0, 1, 7, 32, 33, 63, 64, 65, 97, 128, 129, 160, 161, 192, 193, 257};
     constexpr int n_exp = static_cast<int>(sizeof(cnts) / sizeof(cnts[0]));
     std::vector<int32_t> h_off(n_exp + 1, 0);
@@ -613,12 +613,12 @@ int test_part_b_bn128_and_dm_cs() {
         const size_t d_row  = static_cast<size_t>(kFF / 256) * bs;
         const size_t mat_gu = static_cast<size_t>(kFF) * gu_row;
         const size_t mat_d  = static_cast<size_t>(kEmbd) * d_row;
-        // Intentionally test non-16B alignment for IQ4_XS (8B), Q2_K (4B), Q3_K (2B)!
+        // Intentionally test non-16B alignment for IQ4_XS (8B), Q2_K (4B), Q3_K (2B)
         const size_t pad_off = (wt == static_cast<int>(strata::quant::Type::Q4_K)) ? 0u
                              : (wt == static_cast<int>(strata::quant::Type::IQ4_XS)) ? 8u
                              : (wt == static_cast<int>(strata::quant::Type::Q2_K)) ? 4u : 2u;
         const size_t blob_bytes = 2u * mat_gu + mat_d;
-        // Allocate 2 distinct blobs and assign across the 16 experts to keep VRAM tiny (< 6 MiB!).
+        // Allocate 2 distinct blobs and assign across the 16 experts to keep VRAM tiny (< 6 MiB).
         constexpr int kUniqueBlobs = 2;
         const size_t stride_blob = ((pad_off + blob_bytes + 255u) & ~size_t(255u));
         std::vector<uint8_t> h_blobs(kUniqueBlobs * stride_blob, 0u);
@@ -741,7 +741,7 @@ int test_part_c_draft_kv_oob_guard() {
     std::printf("[Suite 3] Part C: draft_kv OOB guard negative & positive tests...\n");
     using strata::agx::prefill_resolve_draft_kv_batch_agx;
 
-    // Negative OOB cases: q8 || pf_gemm_w8a8_on MUST NEVER allow B * hc > m_T!
+    // Negative OOB cases: q8 || pf_gemm_w8a8_on MUST NEVER allow B * hc > m_T.
     CK_TRUE(prefill_resolve_draft_kv_batch_agx(2048, 2048, 4, /*q8=*/true,  /*w8a8=*/false, /*uncap=*/true) == 512,
             "q8=true MUST cap B=2048 to 512 at m_T=2048 even with uncap=true");
     CK_TRUE(prefill_resolve_draft_kv_batch_agx(2048, 2048, 4, /*q8=*/false, /*w8a8=*/true,  /*uncap=*/true) == 512,

@@ -593,7 +593,7 @@ bool test_suite4_qsa_cat3_w8a8(cudaStream_t st) {
 // =================================================================================================
 // Suite 5: Companion sm_86 K_GRP=32 QSA QKV-Cat3 (`STRATA_PF_QSA_QKV_CAT3_KGRP32=1`)
 //          Mixed N=512 (k64x64) + N=512 (k64x64) + N=8192 (k64x128) -> STRICT 0-ULP memcmp==0
-//          plus flag isolation & LoRA weight-epoch invalidation!
+//          plus flag isolation & LoRA weight-epoch invalidation.
 // =================================================================================================
 bool test_suite5_qsa_cat3_kgrp32(cudaStream_t st) {
     set_env_flag("STRATA_PF_GEMM_W8A8", "0");
@@ -642,7 +642,7 @@ bool test_suite5_qsa_cat3_kgrp32(cudaStream_t st) {
         g_k.alloc(c.T * c.N1); g_v.alloc(c.T * c.N2); g_q.alloc(c.T * c.N3);
         g_k.fill_byte(0xAA); g_v.fill_byte(0xBB); g_q.fill_byte(0xCC);
 
-        // Separate K_GRP=32 calls (k64x64 for N=512 + k64x128 for N=8192!)
+        // Separate K_GRP=32 calls (k64x64 for N=512 + k64x128 for N=8192)
         gm.invalidate_x_cache();
         gm.native(d_x.ptr, kTypeQ8_0, d_wk.ptr, r_k.ptr, c.T, c.N1, c.K);
         gm.native(d_x.ptr, kTypeQ8_0, d_wv.ptr, r_v.ptr, c.T, c.N2, c.K);

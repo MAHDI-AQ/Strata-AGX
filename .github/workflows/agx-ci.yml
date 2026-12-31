@@ -31,7 +31,7 @@ jobs:
         with:
           node-version: '22'
       - name: Install Python test dependencies
-        run: python -m pip install pytest pytest-timeout
+        run: python -m pip install pytest pytest-timeout jinja2 regex numpy pillow
       - name: Run AGX CI Mirror (Single Source of Truth)
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}

@@ -5,7 +5,7 @@ Strictly enforces `repeat_penalty = 1.0` (`repetition_penalty = 1.0`) on every r
 scores four objective pillars per `lora_scale`:
   1. `<tool_call>` JSON Validity & Schema Conformance (incl. irrelevance refusal & tight-budget safety).
   2. Coding Fidelity (AST syntax + isolated deterministic unit assertions).
-  3. `<think>` Cleanliness (0 tag leaks, 0 empty answers, 0 raw tool-markup leaks, 0 `L330` tail loops).
+  3. `<think>` Cleanliness (0 tag leaks, 0 empty answers, 0 raw tool-markup leaks, 0 tail repetition loops).
   4. Needle Recall (multi-depth haystack passkey recall).
 
 Zero hardcoded LAN IPs, hostnames, or credentials.
@@ -288,7 +288,7 @@ def default_probe_suite(*, needle_filler_lines: int = 80) -> list[dict[str, Any]
 # ----------------------------------------------------------------------------
 
 def has_tail_repetition_loop(text: str, *, window: int = 4000, min_unit: int = 16, min_repeats: int = 5) -> bool:
-    """Detect degenerate repetition loops strictly within `text[-4000:]` (per `L330`)."""
+    """Detect degenerate repetition loops strictly within `text[-4000:]`."""
     tail = text[-window:]
     if len(tail) < min_unit * min_repeats:
         return False
@@ -386,7 +386,13 @@ def extract_python_code(text: str) -> str:
     return m.group(1).strip() if m else (text or "").strip()
 
 
-def score_coding_task(task: dict[str, Any], resp: dict[str, Any], *, timeout_s: float = 5.0) -> dict[str, Any]:
+def score_coding_task(
+    task: dict[str, Any],
+    resp: dict[str, Any],
+    *,
+    timeout_s: float = 5.0,
+    allow_unsafe_exec: bool = False,
+) -> dict[str, Any]:
     ch0 = (resp.get("choices") or [{}])[0]
     content = str((ch0.get("message") or {}).get("content") or "")
     code = extract_python_code(content)
@@ -396,6 +402,8 @@ def score_coding_task(task: dict[str, Any], resp: dict[str, Any], *, timeout_s: 
         ast.parse(code)
     except SyntaxError as exc:
         return {"pass": False, "reason": f"syntax_error: {exc.msg}"}
+    if not allow_unsafe_exec:
+        return {"pass": False, "reason": "unsafe_exec_disabled: pass --allow-unsafe-exec to execute model-generated code"}
 
     entry = str(task["entry_point"])
     cases = task.get("test_cases") or []
@@ -448,6 +456,7 @@ def evaluate_scale_responses(
     responses: dict[str, dict[str, Any]],
     *,
     request_payloads: dict[str, dict[str, Any]] | None = None,
+    allow_unsafe_exec: bool = False,
 ) -> dict[str, Any]:
     """Score all 4 pillars for a single `lora_scale` and verify `repeat_penalty == 1.0`."""
     rp_violations: list[str] = []
@@ -481,7 +490,7 @@ def evaluate_scale_responses(
         if pillar == "tool_call":
             sc = score_tool_call_task(task, resp)
         elif pillar == "coding":
-            sc = score_coding_task(task, resp)
+            sc = score_coding_task(task, resp, allow_unsafe_exec=allow_unsafe_exec)
         elif pillar == "needle":
             sc = score_needle_task(task, resp)
         else:
@@ -538,6 +547,7 @@ def run_lora_scale_sweep(
     api_key: str = "",
     insecure: bool = False,
     timeout_s: float = 180.0,
+    allow_unsafe_exec: bool = False,
     transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     suite = list(tasks) if tasks is not None else default_probe_suite()
@@ -575,7 +585,11 @@ def run_lora_scale_sweep(
                 responses[tid] = {"_error": f"{type(exc).__name__}: {exc}"}
 
         raw_dump[str(scale)] = responses
-        scale_reports.append(evaluate_scale_responses(float(scale), suite, responses, request_payloads=payloads))
+        scale_reports.append(
+            evaluate_scale_responses(
+                float(scale), suite, responses, request_payloads=payloads, allow_unsafe_exec=allow_unsafe_exec
+            )
+        )
 
     passing = [r for r in scale_reports if r["safety_gate_pass"]]
     best = max(passing or scale_reports, key=lambda r: (r["composite_score"], r["tool_call_score"], -r["lora_scale"]))
@@ -609,6 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--suite-file", default="", help="Optional JSON task suite overriding default probes.")
     ap.add_argument("--needle-filler-lines", type=int, default=80)
     ap.add_argument("--offline-results", default="", help="Re-score a previously saved raw_responses JSON file offline.")
+    ap.add_argument("--allow-unsafe-exec", action="store_true", help="Explicitly opt in to executing model-generated Python coding probes locally.")
     ap.add_argument("--output-json", default="")
     return ap
 
@@ -626,7 +641,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         saved = json.loads(Path(args.offline_results).read_text(encoding="utf-8"))
         raw_map = saved.get("raw_responses") if isinstance(saved, dict) and "raw_responses" in saved else saved
         scale_reports = [
-            evaluate_scale_responses(float(s), suite, raw_map.get(str(s), {}))
+            evaluate_scale_responses(float(s), suite, raw_map.get(str(s), {}), allow_unsafe_exec=args.allow_unsafe_exec)
             for s in scales
         ]
         passing = [r for r in scale_reports if r["safety_gate_pass"]]
@@ -652,6 +667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             api_key=key,
             insecure=args.insecure,
             timeout_s=args.timeout,
+            allow_unsafe_exec=args.allow_unsafe_exec,
         )
 
     if args.output_json:

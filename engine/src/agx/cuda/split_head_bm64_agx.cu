@@ -1,20 +1,19 @@
 // src/agx/cuda/split_head_bm64_agx.cu - Genuine Zero-DRAM Split-Head & Single-GPU BM=64 cp.async.cg
-// Top-64 + In-CTA Penalty Bitmap + WS-20 XGrammar-2 Bitmask + GPU Top-64 Sampler Sidecar
-// (Q6_K, Q5_K, and Q8_0; single-pass T=1..64; sm_80+; 0 B STACK/LOCAL spills).
+// Top-64 + In-CTA Penalty Bitmap + XGrammar-2 Bitmask + GPU Top-64 Sampler Sidecar
+// (Q6_K, Q5_K, and Q8_0; single-pass T=1..64; sm_80+; 0 B ptxas reg-spills).
 //
 // Self-contained -rdc=false AGX sidecar TU implementing zero-DRAM BM=64 Top-64
 // (opt-in via `STRATA_SPLIT_HEAD_BM64_TOPK64=1` / `STRATA_SPLIT_HEAD_BM64_GRAMMAR_MASK=1`, default 0):
 //   - Unified INT8 TC (`mma.m16n8k16` / `mma.m16n8k32`) accumulation order across T=1..64:
 //       * `t16` (T=1..16): SMEM `s_topk[16][64]`, 2 CTAs/SM @ 100 KiB carveout
 //       * `wide` (T=17..64): single-pass over output.weight (reads weights ONCE per K-chunk across
-//         all ceil(T/16) token groups!), exact T*320 B dynamic SMEM (`2 CTAs/SM` through T=40!),
-//         L2-resident `sub_cand` Top-64 merge -> eliminates 2x/3x/4x multi-pass cliff at M=32/36/64!
+//         all ceil(T/16) token groups), exact T*320 B dynamic SMEM (`2 CTAs/SM` through T=40),
+//         L2-resident `sub_cand` Top-64 merge -> eliminates 2x/3x/4x multi-pass cliff at M=32/36/64.
 //   - Zero SMEM bank conflicts: Q6_K `sw[2][64][240]` (60 banks -> -4*g+tig bijection) + aligned
 //     LDS.32/__funnelshift_r + `s_xq` 272 B row stride (68 banks -> +4*g+tig bijection).
-//   - `L2::evict_first` (`createpolicy.fractional.L2::evict_first.b64` + `cp.async.cg.L2::cache_hint`)
-//     on output.weight streaming loads ONLY (preserves Stage-3 L2 residency for Shared+Router+Norms;
-//     keeps `xq`, penalty tables, and WS-20 bitmasks L2-cached!).
-//   - Warp-uniform `uint2` WS-20 bitmask loads (alignment+bounds guarded) + all-zero tile fast-skip.
+//   - Plain `cp.async.cg.shared.global` (L1-bypassing, no `.L2::cache_hint`) on output.weight
+//     streaming loads (keeps `xq`, penalty tables, and XGrammar-2 bitmasks L1/L2-cached).
+//   - Warp-uniform `uint2` XGrammar-2 bitmask loads (alignment+bounds guarded) + all-zero tile fast-skip.
 //   - Batcher register-only bitonic merge trees in `submerge` & `merge_final` + zero-NaN `all_masked`.
 //   - GPU `sampled_tail_warp` Top-64 sampler matching `sampler.cu:478-545` bit-for-bit.
 
@@ -40,8 +39,8 @@ constexpr int kTypeQ6_K = 14;
 constexpr int kTopk64SubParts = 8;      // 8 CTAs per 4096-row span -> 512 rows = 8 x BM=64 tiles/CTA
 constexpr int kTopk64TilesPerSub = 8;   // 8 * 64 = 512 rows per sub-block
 constexpr int kTopk64SubSpan = 512;
-constexpr int kXqRowStride = 272;       // 256 B + 16 B pad (68 banks -> +4*g+tig = 0 bank conflicts!)
-constexpr int kQ6kSwStride = 240;       // 224 B + 16 B pad (60 banks -> -4*g+tig = 0 bank conflicts!)
+constexpr int kXqRowStride = 272;       // 256 B + 16 B pad (68 banks -> +4*g+tig = 0 bank conflicts)
+constexpr int kQ6kSwStride = 240;       // 224 B + 16 B pad (60 banks -> -4*g+tig = 0 bank conflicts)
 constexpr int kWideMaxDynSmem = 24576;  // T=64 needs 64 * 320 = 20,480 B dynamic SMEM
 
 struct alignas(4) Bm64Q81Block {
@@ -71,7 +70,7 @@ __device__ __forceinline__ uint32_t bm64_ld32_b2_q6k(const uint8_t* p) {
     return __funnelshift_r(p4[0], p4[1], 16);
 }
 
-// Dossier Trap #2: NEVER emit .L2::cache_hint on cp.async.cg (triggers CUDA 715 illegal instruction on sm_89).
+// Strictly plain cp.async.cg without .L2::cache_hint (avoids illegal instruction on sm_86/sm_89).
 __device__ __forceinline__ void bm64_cp_async_cg_16_z(unsigned smem, uintptr_t src, int z) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                  :: "r"(smem), "l"(src), "r"(z) : "memory");
@@ -496,7 +495,7 @@ __device__ __forceinline__ void warp_merge_two_sorted_topk64(
 // Explicit IEEE rounding guards match sampler.cu (compiled without --use_fast_math, default --fmad=true):
 //   - repeat_penalty == 1.0f exact no-op fast path
 //   - __fmul_rn / __fdiv_rn prevent FMA contraction across repeat & subtraction
-//   - fmaf((float)count, freq, present) + __fsub_rn matches sampler.cu:89 bit-for-bit!
+//   - fmaf((float)count, freq, present) + __fsub_rn matches sampler.cu:89 bit-for-bit.
 __device__ __forceinline__ float topk64_apply_penalties(
     float logit, int count, float penalty_repeat, float penalty_freq, float penalty_present) {
     if (count <= 0) return logit;
@@ -589,7 +588,7 @@ __device__ __forceinline__ void warp_update_topk64(
 
     // 2. In-CTA post-</think> XGrammar-2 packed uint32_t vocab bitmask (NULL when <think> / unconstrained).
     //    When ((vocab_offset + m0) & 31) == 0, lane 0 loads the 64-bit tile mask once (8B uint2 when 8B-aligned
-    //    and in-bounds, else two guarded 4B __ldg loads) and broadcasts via __shfl_sync -> 0.125 B/token!
+    //    and in-bounds, else two guarded 4B __ldg loads) and broadcasts via __shfl_sync -> 0.125 B/token.
     //    All-zero 64-token tiles fast-skip penalty scan and bitonic sort/merge (>95% of tiles in strict JSON).
     bool allow0 = ok0;
     bool allow1 = ok1;
@@ -711,7 +710,7 @@ __device__ __forceinline__ void warp_update_topk64(
 }
 
 // Standard 10-round Philox4x32_10 keyed strictly on (seed, counter, global_tok_id >> 2, domain_salt),
-// 4-lane amortized via warp shuffle -> TP1==TP2==TP3==TP4 & B=1==B=36 bit-exact!
+// 4-lane amortized via warp shuffle -> TP1==TP2==TP3==TP4 & B=1==B=36 bit-exact.
 __device__ __forceinline__ void bm64_philox4x32_10_std(
     uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3, uint32_t k0, uint32_t k1) {
 #pragma unroll
@@ -913,7 +912,7 @@ split_head_zero_u32_kernel(uint32_t* __restrict__ dst, int n) {
 }
 
 // Single-CTA async GPU packer for device-resident verify penalty histories `[T, hist_len]` ->
-// `Topk64PenaltyTable` (zero host sync, CUDA-Graph-capture safe, 0 STACK/LOCAL spills).
+// `Topk64PenaltyTable` (zero host sync, CUDA-Graph-capture safe, 0 B ptxas reg-spills).
 __global__ void __launch_bounds__(256)
 split_head_bm64_pack_penalties_kernel(
     const int32_t* __restrict__ d_hist, int hist_len, int T,
@@ -1032,7 +1031,7 @@ split_head_bm64_pack_penalties_kernel(
 // Q6_K BM=64 Zero-DRAM Top-64 Kernels (Unified 0-ULP Accumulation Order across T=1..64)
 //   - `t16` (T=1..16): 43.5 KiB static SMEM (2 CTAs/SM), zero-bank-conflict `sw[2][64][240]`
 //   - `wide` (T=17..64): single-pass over output.weight, exact `T*320 B` dynamic SMEM (2 CTAs/SM
-//     through T=40!), L2-resident `sub_cand` Top-64 -> 0 spills on sm_86 & sm_89!
+//     through T=40), L2-resident `sub_cand` Top-64 -> 0 B ptxas reg-spills on sm_86 & sm_89.
 // =================================================================================================
 
 __global__ void __launch_bounds__(256, 2)
@@ -1217,11 +1216,11 @@ split_head_q6k_bm64_topk64_t16_kernel(
 
 // Register-accumulated single-pass Q6_K kernel for T=17..32 (`WT=32` peak batch):
 //   - Holds `acc0[4]` (tokens 0..15) and `acc1[4]` (tokens 16..T-1) strictly in registers across
-//     all K chunks -> ZERO `s_tile_y` SMEM round-trips inside K-loop!
+//     all K chunks -> ZERO `s_tile_y` SMEM round-trips inside K-loop.
 //   - Aliases `s_x1` (4,608 B) into the `s_tile_y` dynamic SMEM slice during the K-loop ->
 //     2 `__syncthreads()` per chunk (half of `wide`), dequantizes Q6_K weights ONCE across both
 //     token groups, overlaps both Q8_1 loads with `cp.async.cg`, keeps `2 CTAs/SM` through T=32,
-//     and uses host-guarded `uint32_t` weight offsets (0.000000 ULP vs `t16` & `wide`, 0 spills).
+//     and uses host-guarded `uint32_t` weight offsets (0-ULP vs `t16` & `wide`, 0 B ptxas reg-spills).
 __global__ void __launch_bounds__(256, 2)
 split_head_q6k_bm64_topk64_t32_reg_kernel(
     const uint8_t* __restrict__ weights, const Bm64Q81Block* __restrict__ xq,
@@ -1893,7 +1892,7 @@ split_head_q5k_bm64_topk64_wide_kernel(
 
 // =================================================================================================
 // Q8_0 BM=64 Zero-DRAM Top-64 Kernels (Unified 0-ULP Accumulation Order across T=1..64;
-// magic-multiply replaces inner-loop `idx / 17` division!)
+// magic-multiply replaces inner-loop `idx / 17` division)
 // =================================================================================================
 
 __global__ void __launch_bounds__(256, 2)
@@ -2187,7 +2186,7 @@ split_head_q8_0_bm64_topk64_wide_kernel(
 // =================================================================================================
 // Exact 0-ULP Full-Vocab Logit Materialization Kernels (Q6_K, Q5_K, Q8_0)
 // Executes the EXACT same `bm64_eval_*` math in the EXACT same chunk order as `t16` / `wide`
-// so `split_head_bm64_materialize_logits` + real `sampler.cu` is bit-for-bit identical (0-ULP!).
+// so `split_head_bm64_materialize_logits` + real `sampler.cu` is bit-for-bit identical (0-ULP).
 // =================================================================================================
 
 __global__ void __launch_bounds__(256, 2)
@@ -2494,7 +2493,7 @@ split_head_bm64_materialize_q8_0_kernel(const uint8_t* __restrict__ weights, con
 
 // L2-resident 8-way Batcher register-only warp merge per (blk, t): collapses P <= 8 sorted 512-row
 // sub-lists (stride kTopk64MaxK=64 in sub_cand) into one sorted 4096-row candidate list in
-// cand_half[(t * nb_half + blk) * k_stride + r]. Zero 64-iter serial loops, zero SMEM, strict 0.0-ULP!
+// cand_half[(t * nb_half + blk) * k_stride + r]. Zero 64-iter serial loops, zero SMEM, strict 0.0-ULP.
 __global__ void __launch_bounds__(32)
 split_head_topk64_submerge_kernel(const int2* __restrict__ sub_cand, int2* __restrict__ cand_half,
                                   int half_rows, int nb_half, int k_stride, int sentinel_id) {
@@ -2664,10 +2663,10 @@ split_head_topk64_merge_final_kernel(const int2* __restrict__ cand0, int nb0,
 }
 
 // Lightweight GPU Top-64 sampler kernel matching `sampler.cu:478-545` (`sampled_tail_warp`) bit-for-bit:
-//   - Uses device `exp`/`logf` (zero host glibc vs CUDA libm drift!)
-//   - Supports heterogeneous per-row `Topk64SampleRowParams` (solo + multi-slot batch in 1 launch!)
+//   - Uses device `exp`/`logf` (zero host glibc vs CUDA libm drift)
+//   - Supports heterogeneous per-row `Topk64SampleRowParams` (solo + multi-slot batch in 1 launch)
 //   - Strict zero-NaN `all_masked` guard (never enters softmax when valid==0 or !isfinite(top0_val))
-//   - 0 B STACK / 0 B LOCAL spills on sm_86 & sm_89.
+//   - 0 B ptxas reg-spills on sm_86 & sm_89.
 __global__ void __launch_bounds__(32)
 split_head_topk64_sample_tail_kernel(
     const int32_t* __restrict__ top_ids,
@@ -2812,7 +2811,7 @@ split_head_topk64_sample_tail_kernel(
 //   - Mode A (`kFlashSample_16B`): Q6_K/Q5_K/Q8_0 BM=64 in-register Greedy / Zero-FP64 Gumbel-Max ->
 //     local nb*8->1 warp reduction -> 16 B/row BAR1-P2P push -> coherent M<=4 master merge
 //   - Mode B (`kTopk64_576B`): local nb<=64->1 Batcher pre-merge (576 B/row) -> BAR1-P2P push ->
-//     coherent M<=4 Batcher 4-way master merge (zero `ld.global.nc` on peer-written RX buffers!)
+//     coherent M<=4 Batcher 4-way master merge (zero `ld.global.nc` on peer-written RX buffers)
 // =================================================================================================
 
 __global__ void __launch_bounds__(256, 2)
@@ -3610,7 +3609,7 @@ split_head_tp_push_topk64_576_bar1_kernel(
 #endif
 }
 
-// Master 2/3/4-way coherent merge of 16 B/row Flash16 packets (ZERO `.nc` / `LDG.E.CONSTANT` on peer RX!).
+// Master 2/3/4-way coherent merge of 16 B/row Flash16 packets (ZERO `.nc` / `LDG.E.CONSTANT` on peer RX).
 __global__ void __launch_bounds__(32)
 split_head_tp_merge_flash16_kernel(
     const TpHeadFlashPacket16B* pkt0, const TpHeadFlashPacket16B* pkt1,
@@ -3660,7 +3659,7 @@ split_head_tp_merge_flash16_kernel(
 }
 
 // Master 2/3/4-way coherent Batcher register-only warp bitonic merge of 576 B/row Top-64 packets
-// (ZERO `.nc` / `LDG.E.CONSTANT` on peer RX buffers; 18 warp shuffles for M=4, exact 0.0-ULP!).
+// (ZERO `.nc` / `LDG.E.CONSTANT` on peer RX buffers; 18 warp shuffles for M=4, exact 0.0-ULP).
 __global__ void __launch_bounds__(32)
 split_head_tp_merge_topk64_4way_kernel(
     const TpHeadTopk64Packet576B* pkt0, const TpHeadTopk64Packet576B* pkt1,
@@ -3809,27 +3808,29 @@ bool bm64_attrs_ok(int dev) noexcept {
         if (sm_ok) {
             (void) cudaFuncSetAttribute(split_head_q6k_bm64_topk64_t16_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(split_head_q6k_bm64_topk64_t32_reg_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(split_head_q6k_bm64_topk64_t32_reg_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem);
             (void) cudaFuncSetAttribute(split_head_q6k_bm64_topk64_wide_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(split_head_q6k_bm64_topk64_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem);
             (void) cudaFuncSetAttribute(split_head_q5k_bm64_topk64_t16_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(split_head_q5k_bm64_topk64_wide_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(split_head_q5k_bm64_topk64_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem);
             (void) cudaFuncSetAttribute(split_head_q8_0_bm64_topk64_t16_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(split_head_q8_0_bm64_topk64_wide_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(split_head_q8_0_bm64_topk64_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem);
             (void) cudaFuncSetAttribute(split_head_bm64_materialize_q6k_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(split_head_bm64_materialize_q5k_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(split_head_bm64_materialize_q8_0_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(split_head_q6k_bm64_flash16_t16_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             (void) cudaFuncSetAttribute(split_head_q6k_bm64_flash16_wide_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(split_head_q6k_bm64_flash16_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem);
             (void) cudaFuncSetAttribute(split_head_q5k_bm64_flash16_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(split_head_q5k_bm64_flash16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem);
             (void) cudaFuncSetAttribute(split_head_q8_0_bm64_flash16_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(split_head_q8_0_bm64_flash16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem);
             (void) cudaGetLastError();
-            v = 1;
+            const bool dyn_ok =
+                cudaFuncSetAttribute(split_head_q6k_bm64_topk64_t32_reg_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem) == cudaSuccess &&
+                cudaFuncSetAttribute(split_head_q6k_bm64_topk64_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem) == cudaSuccess &&
+                cudaFuncSetAttribute(split_head_q5k_bm64_topk64_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem) == cudaSuccess &&
+                cudaFuncSetAttribute(split_head_q8_0_bm64_topk64_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem) == cudaSuccess &&
+                cudaFuncSetAttribute(split_head_q6k_bm64_flash16_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem) == cudaSuccess &&
+                cudaFuncSetAttribute(split_head_q5k_bm64_flash16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem) == cudaSuccess &&
+                cudaFuncSetAttribute(split_head_q8_0_bm64_flash16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideMaxDynSmem) == cudaSuccess;
+            if (!dyn_ok) (void) cudaGetLastError();
+            v = dyn_ok ? 1 : -1;
         } else {
             (void) cudaGetLastError();
             v = -1;
@@ -4149,6 +4150,8 @@ bool split_head_bm64_flash_sample_mmvq(int ggml_type, const void* w, const void*
             n_in, shard_rows, vocab_offset, T, nb_half, sentinel_id);
     }
 
+    if (cudaGetLastError() != cudaSuccess) return false;
+
     split_head_tp_flash16_reduce_local_kernel<<<static_cast<unsigned>(T), 32u, 0, s>>>(
         sub_pkt, shard_rows, nb_half, sentinel_id, out_pkt);
     return cudaGetLastError() == cudaSuccess;
@@ -4172,6 +4175,9 @@ bool split_head_tp_push_flash16_bar1(const TpHeadFlashPacket16B* src_local,
                                      TpHeadFlashPacket16B* dst_peer_rx,
                                      int T, void* stream) noexcept {
     if (src_local == nullptr || dst_peer_rx == nullptr || T < 1 || T > kTopk64MaxT) return false;
+    if (((reinterpret_cast<uintptr_t>(src_local) | reinterpret_cast<uintptr_t>(dst_peer_rx)) & 15u) != 0u) {
+        return false;
+    }
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     split_head_tp_push_flash16_bar1_kernel<<<1u, 64u, 0, s>>>(src_local, dst_peer_rx, T);
     return cudaGetLastError() == cudaSuccess;
@@ -4181,6 +4187,9 @@ bool split_head_tp_push_topk64_576_bar1(const TpHeadTopk64Packet576B* src_local,
                                         TpHeadTopk64Packet576B* dst_peer_rx,
                                         int T, void* stream) noexcept {
     if (src_local == nullptr || dst_peer_rx == nullptr || T < 1 || T > kTopk64MaxT) return false;
+    if (((reinterpret_cast<uintptr_t>(src_local) | reinterpret_cast<uintptr_t>(dst_peer_rx)) & 15u) != 0u) {
+        return false;
+    }
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const unsigned n_ctas = (T < 4) ? static_cast<unsigned>(T) : 4u;
     split_head_tp_push_topk64_576_bar1_kernel<<<n_ctas, 128u, 0, s>>>(src_local, dst_peer_rx, T);
@@ -4196,6 +4205,10 @@ bool split_head_tp_merge_flash16_0ulp(const TpHeadFlashPacket16B* pkt0,
                                       uint32_t* all_masked_out, void* stream,
                                       int32_t fallback_token) noexcept {
     if (n_shards < 1 || n_shards > kTpHeadMaxShards || T < 1 || T > kTopk64MaxT || pkt0 == nullptr) {
+        return false;
+    }
+    if ((n_shards >= 2 && pkt1 == nullptr) || (n_shards >= 3 && pkt2 == nullptr) ||
+        (n_shards >= 4 && pkt3 == nullptr)) {
         return false;
     }
     const int sentinel_id = (full_n_vocab > 0) ? full_n_vocab : INT_MAX;
@@ -4216,6 +4229,10 @@ bool split_head_tp_merge_topk64_4way_0ulp(const TpHeadTopk64Packet576B* pkt0,
                                           uint32_t* all_masked_out) noexcept {
     if (n_shards < 1 || n_shards > kTpHeadMaxShards || T < 1 || T > kTopk64MaxT ||
         k_stride < 1 || k_stride > kTopk64MaxK || pkt0 == nullptr) {
+        return false;
+    }
+    if ((n_shards >= 2 && pkt1 == nullptr) || (n_shards >= 3 && pkt2 == nullptr) ||
+        (n_shards >= 4 && pkt3 == nullptr)) {
         return false;
     }
     const int sentinel_id = (full_n_vocab > 0) ? full_n_vocab : INT_MAX;

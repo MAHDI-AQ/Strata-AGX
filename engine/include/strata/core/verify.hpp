@@ -689,10 +689,12 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
+    bool ws_long_ = false;                 ///< 1-bit QSA split-KV worksteal min-ctx gate (max_pos >= STRATA_QSA_SPLITKV_WORKSTEAL_MIN_CTX)
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
         strata::core::append_layer_ar_bkey(k, layer_ar_);
+        if (ws_long_) k.push_back(0x57534C47);   // 'WSLG': isolate long-ctx worksteal batch graphs
         return k;
     }
     /// Key for deferred save/commit graphs (independent of per-layer MoE residency bitmask).

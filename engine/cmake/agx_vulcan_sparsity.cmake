@@ -7,8 +7,10 @@
 
 set(_vulcan_sp_engine_root "${CMAKE_CURRENT_LIST_DIR}/..")
 
+option(STRATA_AGX_EXT "Enable Strata-AGX sidecar extensions" ON)
+
 # ---- 1. Vision Tower (`strata_vit_own`) AD102 FP8 E4M3 Sidecar (`*_vit.cu`) ----
-if(TARGET strata_vit_own AND NOT DEFINED _AGX_VULCAN_SPARSITY_VIT_ADDED)
+if(STRATA_AGX_EXT AND TARGET strata_vit_own AND NOT DEFINED _AGX_VULCAN_SPARSITY_VIT_ADDED)
   set(_AGX_VULCAN_SPARSITY_VIT_ADDED TRUE)
   set(_vulcan_vit_fp8_src "${_vulcan_sp_engine_root}/src/agx/cuda/vulcan_sparsity_vit_fp8_vit.cu")
   if(EXISTS "${_vulcan_vit_fp8_src}")
@@ -18,12 +20,12 @@ if(TARGET strata_vit_own AND NOT DEFINED _AGX_VULCAN_SPARSITY_VIT_ADDED)
     if(TARGET CUDA::cublasLt)
       target_link_libraries(strata_vit_own PUBLIC CUDA::cublasLt)
     endif()
-    message(STATUS "strata-agx: linked AD102 ViT FP8 E4M3 TC sidecar (opt-in STRATA_VIT_FP8_TC=1|2)")
+    message(STATUS "strata-agx: linked AD102 ViT FP8 E4M3 TC sidecar (opt-in STRATA_VIT_FP8_TC=1|2|3)")
   endif()
 endif()
 
 # ---- 2. Main Engine Sparsity Unit & Real-Silicon GPU Test Targets ----
-if(STRATA_AGX_EXT_ACTIVE AND TARGET strata_kernels AND TARGET strata_core AND NOT DEFINED _AGX_VULCAN_SPARSITY_TESTS_ADDED)
+if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE AND TARGET strata_kernels AND TARGET strata_core AND NOT DEFINED _AGX_VULCAN_SPARSITY_TESTS_ADDED)
   set(_AGX_VULCAN_SPARSITY_TESTS_ADDED TRUE)
   if(EXISTS "${_vulcan_sp_engine_root}/src/agx/tests/agx_vulcan_sparsity_test.cpp")
     add_executable(agx_vulcan_sparsity_test

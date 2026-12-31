@@ -1,7 +1,7 @@
 // src/agx/cuda/gdn_decode_prep_fused_agx.cu - Fused GDN Decode Prep CUDA Kernel
 // (Conv1d(4) + SiLU + Overflow-Safe Max-Scaled Q/K L2-Norm + BF16 Alpha/Beta GEMV + Softplus/A_log + Sigmoid(beta)).
 //
-// Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (strict IEEE FP32, 0 spills on sm_86/sm_89).
+// Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (strict IEEE FP32, 0 B ptxas reg-spills on sm_86/sm_89).
 // Opt-in via STRATA_GDN_DEC_FUSE_PREP=1 (default=0). CUDA-Graph-capture safe (zero host syncs, zero allocations).
 //
 // Architectural highlights:
@@ -60,11 +60,19 @@ __device__ __forceinline__ float gdp_warp_max(float v) {
 }
 
 __device__ __forceinline__ float gdp_softplus(float v) {
+#if defined(__CUDA_ARCH__)
+    return (v > 20.0f) ? v : log1pf(__expf(v));
+#else
     return (v > 20.0f) ? v : log1pf(expf(v));
+#endif
 }
 
 __device__ __forceinline__ float gdp_sigmoid(float v) {
+#if defined(__CUDA_ARCH__)
+    return 1.0f / (1.0f + __expf(-v));
+#else
     return 1.0f / (1.0f + expf(-v));
+#endif
 }
 
 union GdpSharedMem {
@@ -96,7 +104,7 @@ __device__ __forceinline__ int32_t gdp_ind_ld_i8(const int8_t* base, int idx) {
 }
 
 // =================================================================================================
-// Unified Single-Launch Fused GDN Decode Prep Kernel (0 Spills on sm_86 & sm_89, 16 KiB Static SMEM)
+// Unified Single-Launch Fused GDN Decode Prep Kernel (0 B ptxas reg-spills on sm_86 & sm_89, 16 KiB Static SMEM)
 // MODE: 0 = single slot, 1 = direct GdnConvGroups, 2 = IndirectSlotMapDesc[g][buf] + IndirectSlotTableDev
 // =================================================================================================
 template <int MODE>
@@ -263,7 +271,7 @@ gdn_decode_prep_fused_kernel(
 
     // =============================================================================================
     // Path B: Streaming Conv1d(4) + SiLU + Overflow-Safe Max-Scaled Q/K L2-Norm (+ Optional Commit)
-    // 1 CTA = 1 128-channel head streaming all ntok rows of its slot/window in registers!
+    // 1 CTA = 1 128-channel head streaming all ntok rows of its slot/window in registers.
     // =============================================================================================
     const int conv_idx = bx - ab_blocks;
     float* hist = hist_single;
@@ -293,11 +301,13 @@ gdn_decode_prep_fused_kernel(
         if (st_base == nullptr) return;
         hist = st_base + static_cast<size_t>(gdn_local_idx) * static_cast<size_t>(gdn_floats) + conv_off;
         const int first_r = gdp_ind_ld_i8(d_desc->run_first, g);
+        const int ntok_r = gdp_ind_ld_i8(d_desc->run_ntok, g);
+        if (first_r < 0 || ntok_r <= 0) return;
         const size_t off = static_cast<size_t>(first_r) * static_cast<size_t>(C);
         qkv_g = qkv + off;
         h_g = hbuf + off;
         t0 = 0;
-        ntok = gdp_ind_ld_i8(d_desc->run_ntok, g);
+        ntok = ntok_r;
     } else {
         if (head >= n_conv_heads) return;
     }
@@ -324,8 +334,14 @@ gdn_decode_prep_fused_kernel(
     for (int lt = 0; lt < ntok; ++lt) {
         const size_t row_c = static_cast<size_t>(t0 + lt) * static_cast<size_t>(C) + static_cast<size_t>(c);
         const float xval = __ldg(&qkv_g[row_c]);
-        const float sum = fmaf(xval, cw.w, fmaf(p2, cw.z, fmaf(p1, cw.y, p0 * cw.x)));
+        // Match verify_kernels.cu::gdn_conv_l2_body expression verbatim so NVVM contracts
+        // p0*cw.x + p1*cw.y in the exact same FMA order (0-ULP bit-identical hbuf).
+        const float sum = p0 * cw.x + p1 * cw.y + p2 * cw.z + xval * cw.w;
+#if defined(__CUDA_ARCH__)
+        float y = sum / (1.0f + __expf(-sum));
+#else
         float y = sum / (1.0f + expf(-sum));
+#endif
 
         // Advance shift register in-place (zero global history mutation unless commit == true).
         p0 = p1;
@@ -462,6 +478,7 @@ bool try_gdn_decode_prep_fused_indirect_agx(
     const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
     const float* dt, const float* ssm_a, float* gate, float* beta,
     int n_embd, int h_v, int n_tok, void* stream) noexcept {
+    if (run_ab && !env().gdn_dec_fuse_prep) return false;
     if (!d_desc || !d_tbl || !qkv || !conv_w || !hbuf || !stream) return false;
     if (gdn_local_idx < 0 || channels <= 0 || (channels % kS) != 0 || qk_heads < 0 || qk_heads > (channels / kS)) return false;
     if (n_tok <= 0 || n_tok > kIndirectMaxT || !ptr_aligned_16(conv_w)) return false;

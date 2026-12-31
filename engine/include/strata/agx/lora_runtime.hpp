@@ -6,14 +6,14 @@
 //      never skipping stage boundaries or leaving le == -1 uncovered).
 //   2. Default text-only turns (`req_scale == default_scale`, e.g. 0.5):
 //      - Weights are statically merged in-place (`W_merged = W_base + s_0 * B_unit @ A`) into Q8_0 / BF16.
-//      - `needs_delta()` is FALSE -> ZERO extra kernel launches, 0.00% decode/prefill throughput regression!
+//      - `needs_delta()` is FALSE -> ZERO extra kernel launches, 0.00% decode/prefill throughput regression.
 //   3. Multimodal vision turns (`req_scale == 0.0`) or caller overrides (`req_scale != s_0`):
 //      - Keeps compact stage-sharded `(A, B_unit)` on each GPU (~15 MiB/GPU for rank-16 across 4 GPUs)
 //        AND optional exact-base backup mode (`STRATA_LORA_EXACT_BASE=1`: keeps `W_base` unmerged, runs
 //        `s * B_unit @ A` on text and ZERO ops on `scale=0.0` for bitwise KL == 0.0).
 //      - In default static-merge mode, applies exact runtime low-rank compensation
 //        `y += (req_scale - s_0) * (B_unit @ (A @ x))` per projection, cancelling the merged LoRA on
-//        vision turns without mutating shared stage weights (safe inside concurrent 36-slot batches!).
+//        vision turns without mutating shared stage weights (safe inside concurrent 36-slot batches).
 
 #include "strata/agx/peft_lora_loader.hpp"
 #include "strata/core/weights.hpp"
@@ -139,7 +139,7 @@ public:
 
     /// Per-request scale override (`lora_scale=<float>` on `GEN`/`GENI`/`BGEN`/`BGENI`).
     /// Passing default scale (or `reset_request_scale()`) keeps merged weights active (zero runtime tax).
-    /// Passing `0.0` (multimodal vision bypass) restores exact base weights across all stage GPUs!
+    /// Passing `0.0` (multimodal vision bypass) restores exact base weights across all stage GPUs.
     void set_request_scale(float req_scale) noexcept;
     void reset_request_scale() noexcept;
     uint64_t kv_cache_key_mix() const noexcept;
@@ -154,7 +154,7 @@ public:
 
     /// Apply runtime low-rank compensation `y += delta_scale * (B_unit @ (A @ x))` ONLY when
     /// `needs_runtime_delta()` is true (vision `lora_scale=0.0`, caller override, or unmerged target).
-    /// Fast-returns in 1 atomic load on default text-only turns!
+    /// Fast-returns in 1 atomic load on default text-only turns.
     bool apply_delta_if_needed(int device, const float* d_x_fp32, float* d_y_fp32,
                                int64_t layer, strata::kernels::LoopTarget tgt,
                                int n_tokens, void* stream) const noexcept;

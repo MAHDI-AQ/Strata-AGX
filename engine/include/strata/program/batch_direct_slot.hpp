@@ -337,25 +337,32 @@ inline bool use_single_slot_graph_cache(bool direct_slot_reuse_on, bool staging_
 }
 
 /// Slot-agnostic key for the O(1) reusable single-slot graph cache.
-/// At most one executable per (rows, hbase, ar_off) is retained across all B batch slots.
+/// At most one executable per (rows, hbase, ar_off, flash_step, ws_long) is retained across all B batch slots.
 struct SingleSlotGraphKey {
     int rows = 0;
     int hbase = 0;
     int ar_off = 0;
+    int flash_step = 0;
+    int ws_long = 0;
 
     bool operator==(const SingleSlotGraphKey& o) const noexcept {
-        return rows == o.rows && hbase == o.hbase && ar_off == o.ar_off;
+        return rows == o.rows && hbase == o.hbase && ar_off == o.ar_off &&
+               flash_step == o.flash_step && ws_long == o.ws_long;
     }
     bool operator!=(const SingleSlotGraphKey& o) const noexcept { return !(*this == o); }
     bool operator<(const SingleSlotGraphKey& o) const noexcept {
         if (rows != o.rows) return rows < o.rows;
         if (hbase != o.hbase) return hbase < o.hbase;
-        return ar_off < o.ar_off;
+        if (ar_off != o.ar_off) return ar_off < o.ar_off;
+        if (flash_step != o.flash_step) return flash_step < o.flash_step;
+        return ws_long < o.ws_long;
     }
 };
 
-inline SingleSlotGraphKey make_single_slot_graph_key(int S, int hbase, bool ar_off) noexcept {
-    return SingleSlotGraphKey{S, hbase, ar_off ? 1 : 0};
+inline SingleSlotGraphKey make_single_slot_graph_key(int S, int hbase, bool ar_off,
+                                                     bool flash_step = false,
+                                                     bool ws_long = false) noexcept {
+    return SingleSlotGraphKey{S, hbase, ar_off ? 1 : 0, flash_step ? 1 : 0, ws_long ? 1 : 0};
 }
 
 enum class SingleSlotGraphAction : int {

@@ -1,7 +1,7 @@
 #pragma once
 // include/strata/agx/vit_fa2_hd72.hpp - Opt-in fused FlashAttention-2 CUDA sidecar
 // (`STRATA_VIT_FA2_HD72=1`, `STRATA_VIT_FP8_FA2=1`, default OFF) specialized for Vision
-// Transformer `head_dim=72` (`sm_80+` / `sm_86` FP16/BF16 `HMMA.16816` & `sm_89` Ada `660 TF`
+// Transformer `head_dim=72` (`sm_80+` / `sm_86` FP16/BF16 `HMMA.16816` & `sm_89` Ada FP8 E4M3
 // FP8 E4M3 `QMMA.16832` with SageAttention K/V mean smoothing, per-channel `[72]` V scaling,
 // pre-transposed/permuted `V_T[72][64]`, and direct FP16/HF/BF16 output eliminating `k_cast`).
 //
@@ -35,7 +35,7 @@ constexpr size_t kVitFa2StaticSmemBytes =
 //   - K SMEM: [2][64][128] (16,384 B, 8 x 16B chunks, bank-conflict-free c ^ (r & 7) swizzle; chunk 5 zeroed once).
 //   - V_T SMEM: [2][72][64] (9,216 B, 4 x 16B chunks, bank-conflict-free c ^ ((r >> 1) & 3) swizzle).
 //   - s_sk SMEM: [2][64] FP32 per-token K scales (512 B).
-//   - Total static SMEM: 26,112 B (25.5 KiB -> 3 CTAs/SM = 12 warps/SM on sm_89, 0 B spills!).
+//   - Total static SMEM: 26,112 B (25.5 KiB -> 3 CTAs/SM = 12 warps/SM on sm_89, 0 B ptxas reg-spills).
 constexpr int kVitFp8Fa2GlobalKStride = 80;
 constexpr int kVitFp8Fa2SmemKCols     = 128;
 constexpr int kVitFp8Fa2KStepsQ       = 3;   // ceil(72 / 32) = 3 (internal pad 72 -> 96)
@@ -90,7 +90,7 @@ inline bool vit_fa2_hd72_enabled() noexcept {
     return vit_fa2_parse_bool_env("STRATA_VIT_FA2_HD72");
 }
 
-/// Opt-in (`default=0`): Ada sm_89 660 TF FP8 E4M3 ViT FlashAttention-2 with SageAttention K/V smooth.
+/// Opt-in (`default=0`): Ada sm_89 FP8 E4M3 ViT FlashAttention-2 with SageAttention K/V smooth.
 inline bool vit_fp8_fa2_enabled() noexcept {
     return vit_fa2_parse_bool_env("STRATA_VIT_FP8_FA2");
 }
@@ -231,8 +231,8 @@ bool vit_fa2_hd72_forward_bf16_out16(
     const int* d_cu_seqlens, int num_windows, int max_win_len,
     void* cuda_stream, std::string& err);
 
-// Ada sm_89 660 TF FP8 E4M3 ViT FlashAttention-2 with SageAttention Smooth-K + Smooth-V +
-// per-channel [72] V scaling + pre-transposed/permuted V_T[72][64] (0 B spills, capture-safe).
+// Ada sm_89 FP8 E4M3 ViT FlashAttention-2 with SageAttention Smooth-K + Smooth-V +
+// per-channel [72] V scaling + pre-transposed/permuted V_T[72][64] (0 B ptxas reg-spills, capture-safe).
 // When `out_kind == kVitFa2OutF32`, writes FP32 to `d_out`; otherwise writes direct 16-bit output to `d_out`.
 bool vit_fp8_fa2_hd72_forward_f16(
     const uint16_t* d_q, const uint16_t* d_k, const uint16_t* d_v,

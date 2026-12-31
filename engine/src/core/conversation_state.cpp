@@ -53,7 +53,7 @@ bool sync(std::string& error) {
 // Running-state copies use a private nonblocking stream. Drain the producing streams, materialize/reset on the
 // current device, and complete those operations before that stream can read or overwrite the state.
 bool prepare_deferred(const SessionState* from, const SessionState* to, std::string& error) {
-    STRATA_AGX_HOOK(if (strata::agx::gdn_deltalog_split4_enabled_agx() && (!from || !from->gdn_defer) && (!to || !to->gdn_defer)) { cudaStream_t acs = nullptr; const cudaError_t se = conversation_detail::private_stream(acs); const int de = (se == cudaSuccess) ? strata::agx::session_prepare_deltalog_for_snapshot_agx(from, to, acs) : static_cast<int>(se); if (de == 0) return true; error = std::string("conversation snapshot deltalog prepare: ") + cudaGetErrorString(static_cast<cudaError_t>(de)); return false; });   // AGX-HOOK:conv-state-rssm-defer
+    STRATA_AGX_HOOK(if (strata::agx::gdn_deltalog_split4_enabled_agx() && (!from || !from->gdn_defer) && (!to || !to->gdn_defer)) { cudaStream_t acs = parallel_restore_stage_active_agx() ? static_cast<cudaStream_t>(parallel_restore_stage_stream_agx()) : nullptr; const cudaError_t se = (acs != nullptr) ? cudaSuccess : conversation_detail::private_stream(acs); const int de = (se == cudaSuccess) ? strata::agx::session_prepare_deltalog_for_snapshot_agx(from, to, acs) : static_cast<int>(se); if (de == 0) return true; error = std::string("conversation snapshot deltalog prepare: ") + cudaGetErrorString(static_cast<cudaError_t>(de)); return false; });   // AGX-HOOK:conv-state-rssm-defer
     const bool agx_rssm = STRATA_AGX_OR(strata::agx::gdn_replay_ssm_or_state16_active_agx(), false);
     if (!agx_rssm && (!from || !from->gdn_defer) && (!to || !to->gdn_defer)) return true;
     if (!sync(error)) return false;
@@ -478,9 +478,10 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
-    if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
+    const bool par_restore = STRATA_AGX_IF(parallel_restore_stage_active_agx());
+    if (!par_restore && !sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
     if (!prepare_deferred(nullptr, &ss, error)) return false;
-    STRATA_AGX_HOOK(if (strata::agx::env().gdn_cow_fork && ss.gdn_state) { cudaStream_t acs = nullptr; if (conversation_detail::private_stream(acs) != cudaSuccess || !strata::agx::session_gdn_cow_detach_overwrite_agx(ss.gdn_state, acs)) return fail(error, "gdn_cow_fork: detach before restore failed"); });   // AGX-HOOK:gdn-cow-ckpt-restore
+    STRATA_AGX_HOOK(if (strata::agx::env().gdn_cow_fork && ss.gdn_state) { cudaStream_t acs = par_restore ? static_cast<cudaStream_t>(parallel_restore_stage_stream_agx()) : nullptr; if ((acs == nullptr && conversation_detail::private_stream(acs) != cudaSuccess) || !strata::agx::session_gdn_cow_detach_overwrite_agx(ss.gdn_state, acs)) return fail(error, "gdn_cow_fork: detach before restore failed"); });   // AGX-HOOK:gdn-cow-ckpt-restore
     const auto& cgdn_raw = ckpt_gdn(c);
     [[maybe_unused]] std::vector<uint8_t> cgdn_l2_buf;
     const std::vector<uint8_t>* cgdn_ptr = &cgdn_raw;
@@ -498,8 +499,15 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     const auto& ctails = ckpt_tails(c);
     const auto& cdead = ckpt_dead(c);
     const auto& cblock_pos = ckpt_block_pos(c);
+    auto copy_restore = [&](void* dst_p, const void* src_p, size_t n_bytes) -> bool {
+#ifdef STRATA_AGX_EXT
+        if (par_restore) return parallel_restore_h2d_agx(dst_p, src_p, n_bytes, error);
+#endif
+        return copy(dst_p, src_p, n_bytes, error);
+    };
     bool from_slot = false;
     if (c.dev_tag != 0 && STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) {   // AGX-HOOK:park-ring-ckpt-restore
+        STRATA_AGX_HOOK(if (par_restore && !parallel_restore_sync_stream_agx(error)) return false);
         const int rr = STRATA_AGX_OR(strata::agx::park_ring_ckpt_restore_cur_dev_gdn_agx(c.dev_tag, ss.gdn_state, cgdn.size(), error), 0);
         if (rr < 0) return false;
         from_slot = (rr > 0);
@@ -512,32 +520,38 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         for (VramSlot& x : vram_slots().s)
             if (x.tag == c.dev_tag && x.dev == dev && x.n == cgdn.size()) {
                 x.used = ++vram_slots().clock;
-                if (!copy(ss.gdn_state, x.p, cgdn.size(), error)) return false;
+                const bool d2d_ok = STRATA_AGX_IF(par_restore)
+                    ? STRATA_AGX_OR(parallel_restore_d2d_agx(ss.gdn_state, x.p, cgdn.size(), error), false)
+                    : copy(ss.gdn_state, x.p, cgdn.size(), error);
+                if (!d2d_ok) return false;
+                STRATA_AGX_HOOK(if (par_restore && !parallel_restore_sync_stream_agx(error)) return false);
                 from_slot = true;
                 break;
             }
     }
     if (!from_slot) {
         conversation_checkpoint_join(cgdn.data());
-        if (!copy(ss.gdn_state, cgdn.data(), cgdn.size(), error)) return false;
+        if (!copy_restore(ss.gdn_state, cgdn.data(), cgdn.size())) return false;
     }
-    if (!copy(ss.ple_hist, cple.data(), cple.size(), error)) return false;
+    if (!copy_restore(ss.ple_hist, cple.data(), cple.size())) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
-        if (!copy(st.idx_tail, ctails.data() + j * z.tail, z.tail, error) ||
-            !copy(st.idx_dead, cdead.data() + j * z.dead, z.dead, error) ||
-            !copy(st.idx_block_pos, cblock_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
+        if (!copy_restore(st.idx_tail, ctails.data() + j * z.tail, z.tail) ||
+            !copy_restore(st.idx_dead, cdead.data() + j * z.dead, z.dead) ||
+            !copy_restore(st.idx_block_pos, cblock_pos.data() + j * z.block_pos, z.block_pos)) return false;
         if (!c.ids.empty() && !st.idx_pooled_shared) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             bool agx_zs_wrote = false;   // AGX-HOOK:qsa-idx-zs-ckpt-r
-            STRATA_AGX_HOOK({ cudaStream_t acs = nullptr; if (conversation_detail::private_stream(acs) == cudaSuccess) agx_zs_wrote = strata::agx::qsa_indexer_tc_write_inplace_dead_row_agx(st.idx_pooled, (int64_t) row, reinterpret_cast<const float*>(cdead.data() + j * z.dead), true, acs, false); });
-            if (!agx_zs_wrote && !copy(st.idx_pooled + row * g.idx_key_dim, cdead.data() + j * z.dead, z.dead, error)) return false;
+            STRATA_AGX_HOOK({ cudaStream_t acs = par_restore ? static_cast<cudaStream_t>(parallel_restore_stage_stream_agx()) : nullptr; if (acs != nullptr || conversation_detail::private_stream(acs) == cudaSuccess) agx_zs_wrote = strata::agx::qsa_indexer_tc_write_inplace_dead_row_agx(st.idx_pooled, (int64_t) row, reinterpret_cast<const float*>(cdead.data() + j * z.dead), true, acs, false); });
+            if (!agx_zs_wrote && !copy_restore(st.idx_pooled + row * g.idx_key_dim, cdead.data() + j * z.dead, z.dead)) return false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-            STRATA_AGX_HOOK({ cudaStream_t acs = nullptr; if (conversation_detail::private_stream(acs) == cudaSuccess) strata::agx::qsa_indexer_tc_resync_pooled_agx(st.idx_pooled, (int64_t) row, 1, acs, false); });   // AGX-HOOK:qsa-idx-tc-ckpt-r
+            STRATA_AGX_HOOK({ cudaStream_t acs = par_restore ? static_cast<cudaStream_t>(parallel_restore_stage_stream_agx()) : nullptr; if (acs != nullptr || conversation_detail::private_stream(acs) == cudaSuccess) strata::agx::qsa_indexer_tc_resync_pooled_agx(st.idx_pooled, (int64_t) row, 1, acs, false); });   // AGX-HOOK:qsa-idx-tc-ckpt-r
             if (st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr) {
-                cudaStream_t cs = nullptr;
-                const cudaError_t se = conversation_detail::private_stream(cs);
-                if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
+                cudaStream_t cs = STRATA_AGX_OR(par_restore ? static_cast<cudaStream_t>(parallel_restore_stage_stream_agx()) : nullptr, nullptr);
+                if (cs == nullptr) {
+                    const cudaError_t se = conversation_detail::private_stream(cs);
+                    if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
+                }
                 try {
                     strata::kernels::e12_decode_quantize_pooled_rows(st.idx_pooled, st.idx_pooled_q8,
                                                                      st.idx_pooled_q8_meta, (int64_t) row, 1, cs);
@@ -551,6 +565,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
+    if (par_restore) return true;
     return sync(error);
 }
 
@@ -1050,7 +1065,7 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     for (const auto& c : image.checkpoints) conversation_checkpoint_join(ckpt_gdn(c).data());
     conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
-    if (!sync(error)) return ConversationRestore::transfer_failed;
+    if (!STRATA_AGX_IF(parallel_restore_stage_active_agx()) && !sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
@@ -1124,7 +1139,7 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         fail(error, "the borrowed prefix is not inside the parked conversation");
         return ConversationRestore::invalid;
     }
-    if (!sync(error)) return ConversationRestore::transfer_failed;
+    if (!STRATA_AGX_IF(parallel_restore_stage_active_agx()) && !sync(error)) return ConversationRestore::transfer_failed;
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;
@@ -1372,7 +1387,7 @@ ConversationRestore conversation_sparse_anchor_restore_parked_kv_prefix_agx(
         return ConversationRestore::invalid;
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-    if (session_stream != nullptr) {
+    if (session_stream != nullptr && !parallel_restore_stage_active_agx()) {
         const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(session_stream));
         if (se != cudaSuccess) {
             fail(error, cudaGetErrorString(se));

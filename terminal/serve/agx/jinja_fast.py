@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+import atexit
 from concurrent.futures import ProcessPoolExecutor
 import json
 import multiprocessing
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import threading
 from typing import Any
+import weakref
 
 from serve.agx.ipc_zerocopy import bin_token_ipc_enabled, to_i32_array
 
@@ -19,6 +21,35 @@ except ImportError:
 
 _TOK_WORKER_INST = None
 _PREFORK_TOK = None
+_ACTIVE_OFFLOAD_POOLS: list[weakref.ref[ProcessPoolExecutor]] = []
+_ACTIVE_OFFLOAD_POOLS_LOCK = threading.Lock()
+
+
+def _shutdown_offload_pool(pool: ProcessPoolExecutor | None) -> None:
+    if pool is None:
+        return
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        try:
+            pool.shutdown(wait=False)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _shutdown_all_offload_pools() -> None:
+    with _ACTIVE_OFFLOAD_POOLS_LOCK:
+        refs = list(_ACTIVE_OFFLOAD_POOLS)
+        _ACTIVE_OFFLOAD_POOLS.clear()
+    for ref in refs:
+        pool = ref()
+        if pool is not None:
+            _shutdown_offload_pool(pool)
+
+
+atexit.register(_shutdown_all_offload_pools)
 
 
 def fast_prompt_prep_enabled() -> bool:
@@ -54,12 +85,41 @@ def _tok_worker_noop() -> bool:
     return _TOK_WORKER_INST is not None
 
 
+def _parse_tok_worker_affinity(raw: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            bounds = tok.split("-", 1)
+            try:
+                lo, hi = int(bounds[0].strip()), int(bounds[1].strip())
+            except ValueError:
+                continue
+            if 0 <= lo <= hi:
+                cpus.update(range(lo, hi + 1))
+        else:
+            try:
+                cpu = int(tok)
+            except ValueError:
+                continue
+            if cpu >= 0:
+                cpus.add(cpu)
+    return cpus
+
+
 def _tok_worker_init(tpath_str: str) -> None:
     global _TOK_WORKER_INST
-    try:
-        os.sched_setaffinity(0, set(range(8, 16)) | set(range(24, 32)))
-    except (OSError, AttributeError):
-        pass
+    raw_affinity = os.environ.get("STRATA_TOK_WORKER_AFFINITY", "").strip()
+    if raw_affinity and hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
+        try:
+            requested = _parse_tok_worker_affinity(raw_affinity)
+            allowed = requested & set(os.sched_getaffinity(0))
+            if allowed:
+                os.sched_setaffinity(0, allowed)
+        except (OSError, AttributeError):
+            pass
     if _PREFORK_TOK is not None:
         _TOK_WORKER_INST = _PREFORK_TOK
         return
@@ -205,6 +265,11 @@ class OffloadTokenizerProxy:
             with self._inflight_lock:
                 self._inflight = max(0, self._inflight - 1)
 
+    def close(self) -> None:
+        pool = self._pool
+        self._pool = None
+        _shutdown_offload_pool(pool)
+
     def __getattr__(self, name: str):
         return getattr(self._tok, name)
 
@@ -312,6 +377,7 @@ def maybe_wrap_tokenizer(tok: Any, tpath: Path, tcfg: dict | None = None):
     n_workers = tok_offload_workers_from_env(8)
     if n_workers <= 0:
         return tok
+    pool: ProcessPoolExecutor | None = None
     try:
         mp_ctx = multiprocessing.get_context("fork") if hasattr(os, "fork") else multiprocessing.get_context("spawn")
         _PREFORK_TOK = tok if hasattr(os, "fork") else None
@@ -325,10 +391,15 @@ def maybe_wrap_tokenizer(tok: Any, tpath: Path, tcfg: dict | None = None):
             warm_futs = [pool.submit(_tok_worker_noop) for _ in range(n_workers)]
             for wf in warm_futs:
                 wf.result(timeout=15.0)
+        with _ACTIVE_OFFLOAD_POOLS_LOCK:
+            _ACTIVE_OFFLOAD_POOLS[:] = [r for r in _ACTIVE_OFFLOAD_POOLS if r() is not None]
+            _ACTIVE_OFFLOAD_POOLS.append(weakref.ref(pool))
         return OffloadTokenizerProxy(tok, pool)
     except Exception:
-        _PREFORK_TOK = None
+        _shutdown_offload_pool(pool)
         return tok
+    finally:
+        _PREFORK_TOK = None
 
 
 _SERVER_NS: dict[str, Any] = {}

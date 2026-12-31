@@ -336,7 +336,7 @@ public:
     explicit MerklePrefixRing(size_t capacity = 64, size_t chunk_tokens = 2048) noexcept
         : capacity_(capacity > 0 ? capacity : 1), cursor_(chunk_tokens) {}
 
-    /// Record a completed commit prefix into the bounded ring (never call from BGEND resume!).
+    /// Record a completed commit prefix into the bounded ring (never call from BGEND resume).
     void observe(const int32_t* tokens, size_t n, uint64_t tag) {
         if (tokens == nullptr || n == 0) return;
         std::lock_guard<std::mutex> lk(mu_);

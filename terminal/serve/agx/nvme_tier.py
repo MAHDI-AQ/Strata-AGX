@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import hmac
 import logging
 import os
 import queue
@@ -24,7 +25,6 @@ from serve.nvme_reaper import (
     tokens_hash64 as _tokens_hash64,
     tokens_prefix64_hash64 as _tokens_prefix64_hash64,
 )
-from serve.session_router import BasePrefixSingleflight
 
 logger = logging.getLogger("strata.agx.nvme_tier")
 
@@ -210,18 +210,23 @@ class SessionLeaseRegistry:
         cache_dir: str | None = None,
         compat_key: str = "",
         tbw_budget: DailyTbwBudget | None = None,
+        max_leases: int | None = None,
     ):
         if cache_dir is None:
             cache_dir = os.environ.get("STRATA_CONVERSATION_CACHE_DIR") or os.path.join(
                 os.path.expanduser("~"), ".cache", "strata", "conversation_cache"
             )
         self.lock = threading.Lock()
-        self.default_ttl = 600.0
+        self.default_ttl = max(0.0, float(default_ttl))
         default_ram_ttl = 604800.0 if _idle_shadow_sync_enabled() else 1800.0
         self.ram_ttl = float(_nvme_env_int("STRATA_RAM_TTL_SEC", int(default_ram_ttl)))
         self.compat_key = _normalize_compat_key(compat_key)
         self.cache_dir = cache_dir
-        self.leases: dict[str, dict] = {}
+        self.max_leases = max(
+            16,
+            int(max_leases if max_leases is not None else _nvme_env_int("STRATA_SESSION_LEASES_MAX", 4096)),
+        )
+        self.leases: OrderedDict[str, dict] = OrderedDict()
         self._key_to_sid: dict[str, str] = {}
         self._hydrating_keys: set[str] = set()
         self._recent_evicted: list[str] = []
@@ -231,6 +236,22 @@ class SessionLeaseRegistry:
             os.makedirs(self.cache_dir, exist_ok=True)
         except Exception:
             pass
+
+    def _evict_excess_leases_locked(self) -> None:
+        while len(self.leases) > self.max_leases:
+            victim_sid: str | None = None
+            for cand_sid, cand_info in self.leases.items():
+                if cand_info.get("tier") != "vram":
+                    victim_sid = cand_sid
+                    break
+            if victim_sid is None:
+                victim_sid = next(iter(self.leases))
+            removed = self.leases.pop(victim_sid, None)
+            if isinstance(removed, dict):
+                sk = removed.get("session_key") or _normalize_nvme_key(victim_sid)
+                if sk and self._key_to_sid.get(sk) == victim_sid:
+                    self._key_to_sid.pop(sk, None)
+                self._record_evicted_locked(victim_sid)
 
     def set_compat_key(self, compat_key: str) -> None:
         ck = _normalize_compat_key(compat_key)
@@ -441,8 +462,10 @@ class SessionLeaseRegistry:
                 "last_accessed": now,
             }
             self.leases[session_id] = lease
+            self.leases.move_to_end(session_id)
             if norm_key:
                 self._key_to_sid[norm_key] = session_id
+            self._evict_excess_leases_locked()
             return lease
 
     def demote_to_ram(self, session_id: str) -> dict | None:
@@ -455,6 +478,7 @@ class SessionLeaseRegistry:
             lease["slot"] = None
             lease["expires_at"] = now + self.ram_ttl
             lease["last_accessed"] = now
+            self.leases.move_to_end(session_id)
             return lease
 
     def demote_to_nvme(self, session_id: str) -> dict | None:
@@ -481,9 +505,10 @@ class SessionLeaseRegistry:
                     lease["token_ids"] = []
                 lease["expires_at"] = now + (sess_ttl if _nvme_env_flag("STRATA_NVME_PERSIST", "0") else 86400.0 * 30)
                 lease["last_accessed"] = now
+                self.leases.move_to_end(session_id)
                 return lease
             except Exception as exc:
-                logger.error("Failed to spill session %s to NVMe: %s", session_id, exc)
+                logger.error("Failed to offload session %s to NVMe: %s", session_id, exc)
                 return None
 
     def release(self, session_id: str) -> dict | None:
@@ -543,7 +568,7 @@ class SessionLeaseRegistry:
                         info["expires_at"] = now + (sess_ttl if persist_v2 else 86400.0 * 30)
                         cleaned += 1
                         if not persist_v2:
-                            def _spill_nvme(_sid=sid, _tokens=tokens, _tids=token_ids):
+                            def _offload_nvme(_sid=sid, _tokens=tokens, _tids=token_ids):
                                 try:
                                     from serve import nvme_session_streamer
                                     nvme_session_streamer.write_session_checkpoint(
@@ -553,8 +578,8 @@ class SessionLeaseRegistry:
                                         payload_size=2 * 1024 * 1024,
                                     )
                                 except Exception as exc:
-                                    logger.error("Background spill to NVMe failed for %s: %s", _sid, exc)
-                            threading.Thread(target=_spill_nvme, daemon=True).start()
+                                    logger.error("Background offload to NVMe failed for %s: %s", _sid, exc)
+                            threading.Thread(target=_offload_nvme, daemon=True).start()
                     elif tier == "nvme":
                         self.leases.pop(sid, None)
                         sk = info.get("session_key") or _normalize_nvme_key(sid)
@@ -640,23 +665,86 @@ class SessionLeaseRegistry:
             pass
         return "not_cached", None
 
-    def promote_from_nvme(self, session_id: str, slot: int, engine) -> bool:
+    def commit_nvme_promotion(self, staged: dict[str, Any], engine) -> bool:
+        """Commit a staged NVMe promotion while `engine.slot_cv` is held and generation/cancel are verified."""
+        if not isinstance(staged, dict) or not staged:
+            return False
+        mode = staged.get("mode")
+        session_id = staged.get("session_id")
+        slot = staged.get("slot")
+        if not session_id or slot is None:
+            return False
+        slot_i = int(slot)
+        if mode == "persist":
+            self.acquire(
+                session_id,
+                slot_i,
+                held_count=int(staged.get("held_count", 0) or 0),
+                session_key=str(staged.get("session_key", "") or ""),
+            )
+            return True
+        if mode == "streamer":
+            tids = staged.get("token_ids", [])
+            if hasattr(engine, "slot_held") and 0 <= slot_i < len(engine.slot_held):
+                if hasattr(engine, "_set_slot_held"):
+                    engine._set_slot_held(slot_i, tids)
+                else:
+                    engine.slot_held[slot_i] = tids
+            if hasattr(engine, "slot_used") and 0 <= slot_i < len(engine.slot_used):
+                engine.slot_used[slot_i] = time.time()
+            self.acquire(
+                session_id,
+                slot_i,
+                held_count=int(staged.get("held_count", len(tids)) or 0),
+                token_ids=tids,
+            )
+            return True
+        return False
+
+    def promote_from_nvme(
+        self,
+        session_id: str,
+        slot: int,
+        engine,
+        *,
+        cancel: Any = None,
+        staged_out: dict[str, Any] | None = None,
+    ) -> bool:
+        if cancel is not None and cancel.is_set():
+            return False
+        orig_gen = getattr(engine, "gen", None)
         if _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
             with self.lock:
                 lease = self.leases.get(session_id)
                 skey = (lease.get("session_key") if isinstance(lease, dict) else "") or _normalize_nvme_key(session_id)
                 held = int(lease.get("held_count", 0)) if isinstance(lease, dict) else 0
-            st, toks = engine.nvme_pre_admit_hydrate(skey, cancel=None)
+            st, toks = engine.nvme_pre_admit_hydrate(skey, cancel=cancel)
+            if getattr(engine, "gen", None) != orig_gen or (cancel is not None and cancel.is_set()):
+                return False
             if st in ("HIT_RAM", "READY"):
-                self.acquire(session_id, slot, held_count=toks or held, session_key=skey)
-                return True
+                stage = {
+                    "mode": "persist",
+                    "session_id": session_id,
+                    "slot": slot,
+                    "held_count": toks or held,
+                    "session_key": skey,
+                }
+                if staged_out is not None:
+                    staged_out.clear()
+                    staged_out.update(stage)
+                    return True
+                return self.commit_nvme_promotion(stage, engine)
             return False
         try:
             from serve import nvme_session_streamer
             if not nvme_session_streamer.has_session(session_id):
                 return False
+            if cancel is not None and cancel.is_set():
+                return False
             data = nvme_session_streamer.read_session_checkpoint(session_id)
             if not data:
+                return False
+            if getattr(engine, "gen", None) != orig_gen or (cancel is not None and cancel.is_set()):
                 return False
             meta = data["metadata"]
             tids = data.get("token_ids", [])
@@ -666,15 +754,18 @@ class SessionLeaseRegistry:
                 or meta.get("has_real_kv_state") is not True
             ):
                 return False
-            if hasattr(engine, "slot_held") and 0 <= slot < len(engine.slot_held):
-                if hasattr(engine, "_set_slot_held"):
-                    engine._set_slot_held(slot, tids)
-                else:
-                    engine.slot_held[slot] = tids
-            if hasattr(engine, "slot_used") and 0 <= slot < len(engine.slot_used):
-                engine.slot_used[slot] = time.time()
-            self.acquire(session_id, slot, held_count=meta.get("num_tokens", len(tids)), token_ids=tids)
-            return True
+            stage = {
+                "mode": "streamer",
+                "session_id": session_id,
+                "slot": slot,
+                "held_count": meta.get("num_tokens", len(tids)),
+                "token_ids": tids,
+            }
+            if staged_out is not None:
+                staged_out.clear()
+                staged_out.update(stage)
+                return True
+            return self.commit_nvme_promotion(stage, engine)
         except Exception as exc:
             logger.error("Failed to promote session %s from NVMe: %s", session_id, exc)
             return False
@@ -693,6 +784,7 @@ class SessionLeaseRegistry:
             if lease:
                 lease["expires_at"] = now + ttl
                 lease["last_accessed"] = now
+                self.leases.move_to_end(session_id)
             return lease
 
 
@@ -733,6 +825,7 @@ def slot_drop(engine: Any, slot: int, *, timeout: float = 10.0) -> dict[str, Any
 
 
 _SERVER_NS: dict[str, Any] = {}
+_TIER2_STATE_INIT_LOCK = threading.Lock()
 
 
 def _refresh_env_settings(cfg: dict | None = None) -> None:
@@ -813,16 +906,57 @@ def install(server_ns: dict[str, Any]) -> None:
     def _agx_engine_init(self, *args, **kwargs):
         if "nvme_lines" not in self.__dict__:
             self.nvme_lines = queue.Queue()
+        if "_tier2_ram_shadow" not in self.__dict__:
+            self.__dict__["_tier2_ram_shadow"] = OrderedDict()
+        if "_tier2_shadow_lock" not in self.__dict__:
+            self.__dict__["_tier2_shadow_lock"] = threading.RLock()
         orig_engine_init(self, *args, **kwargs)
         if "nvme_lines" not in self.__dict__:
             self.nvme_lines = queue.Queue()
 
     StrataEngine.__init__ = _agx_engine_init
 
+    def _nvme_reply_matches(cmd_head: str, cmd_arg: str, line: str) -> bool:
+        if cmd_head == "NVME_CACHE_STATUS":
+            return line.startswith("NVME_CACHE_STATUS ")
+        if cmd_head == "NVME_FLUSH_ALL":
+            return line.startswith("NVME_FLUSH_ALL ")
+        if cmd_head in ("NVME_HYDRATE_START", "NVME_CLONE_BASE"):
+            if line.startswith("QUEUED "):
+                parts = line.split()
+                return not cmd_arg or (len(parts) >= 2 and parts[1] == cmd_arg)
+            return line.startswith(("HIT_RAM ", "FAILED ")) or line == "MISS"
+        if cmd_head == "NVME_HYDRATE_POLL":
+            return line.startswith(("READY ", "FAILED ")) or line == "PENDING"
+        if cmd_head == "CONV_DROP":
+            if line.startswith("ERR CONV_DROP"):
+                parts = line.split()
+                if cmd_arg and len(parts) >= 3 and parts[2] not in ("missing_key", "missing_slot", "invalid_slot", "unsupported", "busy"):
+                    return parts[2] == cmd_arg
+                return True
+            if not line.startswith("OK CONV_DROP"):
+                return False
+            parts = line.split()
+            return not cmd_arg or len(parts) < 3 or parts[2] == cmd_arg
+        if cmd_head == "SLOT_DROP":
+            if line.startswith("ERR SLOT_DROP"):
+                parts = line.split()
+                if cmd_arg and len(parts) >= 3 and parts[2] not in ("missing_key", "missing_slot", "invalid_slot", "unsupported", "busy"):
+                    return parts[2] == cmd_arg
+                return True
+            if not line.startswith("OK SLOT_DROP"):
+                return False
+            parts = line.split()
+            return not cmd_arg or len(parts) < 3 or parts[2] == cmd_arg
+        return True
+
     def _nvme_ipc(self, cmd: str, timeout: float = 30.0) -> str:
         nvme_q = getattr(self, "nvme_lines", None)
         if nvme_q is None or not self.alive():
             return "MISS"
+        parts = cmd.split()
+        cmd_head = parts[0] if parts else ""
+        cmd_arg = parts[1] if len(parts) > 1 else ""
         lock = self.__dict__.setdefault("_nvme_cmd_lock", threading.Lock())
         with lock:
             while not nvme_q.empty():
@@ -830,14 +964,46 @@ def install(server_ns: dict[str, Any]) -> None:
                     nvme_q.get_nowait()
                 except queue.Empty:
                     break
+                pending = int(self.__dict__.get("_nvme_ipc_pending_orphans", 0) or 0)
+                if pending > 0:
+                    pending -= 1
+                    self.__dict__["_nvme_ipc_pending_orphans"] = pending
+                    if pending == 0:
+                        self.__dict__["_nvme_ipc_desync"] = False
             self._send(cmd)
-            try:
-                line = nvme_q.get(timeout=timeout)
-            except queue.Empty:
-                return "FAILED timeout"
-            if line is None:
-                return "FAILED engine_died"
-            return line.strip()
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    pending = int(self.__dict__.get("_nvme_ipc_pending_orphans", 0) or 0) + 1
+                    self.__dict__["_nvme_ipc_pending_orphans"] = pending
+                    self.__dict__["_nvme_ipc_desync"] = True
+                    self.__dict__["_nvme_ipc_desync_count"] = int(
+                        self.__dict__.get("_nvme_ipc_desync_count", 0) or 0
+                    ) + 1
+                    return "FAILED timeout"
+                try:
+                    line = nvme_q.get(timeout=rem)
+                except queue.Empty:
+                    pending = int(self.__dict__.get("_nvme_ipc_pending_orphans", 0) or 0) + 1
+                    self.__dict__["_nvme_ipc_pending_orphans"] = pending
+                    self.__dict__["_nvme_ipc_desync"] = True
+                    self.__dict__["_nvme_ipc_desync_count"] = int(
+                        self.__dict__.get("_nvme_ipc_desync_count", 0) or 0
+                    ) + 1
+                    return "FAILED timeout"
+                if line is None:
+                    return "FAILED engine_died"
+                sline = line.strip()
+                if _nvme_reply_matches(cmd_head, cmd_arg, sline):
+                    return sline
+                # Drain mismatched stale reply from an earlier timed-out command and keep waiting.
+                pending = int(self.__dict__.get("_nvme_ipc_pending_orphans", 0) or 0)
+                if pending > 0:
+                    pending -= 1
+                    self.__dict__["_nvme_ipc_pending_orphans"] = pending
+                    if pending == 0:
+                        self.__dict__["_nvme_ipc_desync"] = False
 
     def _engine_nvme_flag(self, name: str, default: str = "0") -> bool:
         raw = os.environ.get(name)
@@ -1105,12 +1271,15 @@ def install(server_ns: dict[str, Any]) -> None:
                     else:
                         rem_sf = deadline_sf - time.monotonic()
                     if rem_sf <= 0:
+                        was_promoted_on_exit = False
                         with sf_lock:
                             try:
                                 existing["waiters"].remove(w_item)
                                 return "FAILED", 0
                             except ValueError:
-                                pass
+                                was_promoted_on_exit = bool(wstate and wstate[0] == "promoted")
+                        if was_promoted_on_exit:
+                            self._finish_nvme_sf(sf_key, existing, None)
                         return "FAILED", 0
                     wev.wait(timeout=min(0.05, rem_sf))
                 with sf_lock:
@@ -1160,14 +1329,19 @@ def install(server_ns: dict[str, Any]) -> None:
 
     def _tier2_shadow_state(self):
         shadow = self.__dict__.get("_tier2_ram_shadow")
-        if shadow is None:
-            shadow = OrderedDict()
-            self.__dict__["_tier2_ram_shadow"] = shadow
         lock = self.__dict__.get("_tier2_shadow_lock")
-        if lock is None:
-            lock = threading.RLock()
-            self.__dict__["_tier2_shadow_lock"] = lock
-        return shadow, lock
+        if shadow is not None and lock is not None:
+            return shadow, lock
+        with _TIER2_STATE_INIT_LOCK:
+            shadow = self.__dict__.get("_tier2_ram_shadow")
+            if shadow is None:
+                shadow = OrderedDict()
+                self.__dict__["_tier2_ram_shadow"] = shadow
+            lock = self.__dict__.get("_tier2_shadow_lock")
+            if lock is None:
+                lock = threading.RLock()
+                self.__dict__["_tier2_shadow_lock"] = lock
+            return shadow, lock
 
     def _tier2_shadow_key(self, session_id_or_key: str | None) -> str:
         if not session_id_or_key:
@@ -1485,7 +1659,9 @@ def install(server_ns: dict[str, Any]) -> None:
             if line.startswith(("BT ", "BDONE ")) and slot_q:
                 try:
                     b = int(line.split()[1])
-                    if 0 <= b < len(slot_q) and not slot_busy[b]:
+                    if b < 0 or b >= len(slot_q):
+                        continue
+                    if not slot_busy[b]:
                         self.stale_frames = getattr(self, "stale_frames", 0) + 1
                         btrace("stale frame dropped", line.strip()[:60])
                         continue
@@ -1679,6 +1855,7 @@ def install(server_ns: dict[str, Any]) -> None:
             )
         self.nvme_reaper._active_keys_fn = self.session_leases.active_nvme_keys
         self.lineage_store = ResponseLineageStore(root_dir=self.nvme_reaper.root_dir)
+        from serve.session_router import BasePrefixSingleflight
         self.base_singleflight = BasePrefixSingleflight()
         if self.engine is not None:
             try:
@@ -1711,13 +1888,19 @@ def install(server_ns: dict[str, Any]) -> None:
             except Exception:
                 pass
 
-        # Include warm Tier-2 RAM shadow keys from engine if present.
+        # Include warm Tier-2 RAM shadow keys from engine if present (under shadow lock).
         eng = getattr(svc, "engine", None)
         cpp_bloom = bytes(BLOOM256_BYTES)
         if eng is not None:
-            t2_map = getattr(eng, "__dict__", {}).get("_tier2_shadow_map")
+            eng_dict = getattr(eng, "__dict__", {})
+            t2_map = eng_dict.get("_tier2_ram_shadow")
             if isinstance(t2_map, dict):
-                l2_keys.extend(str(k) for k in list(t2_map.keys()) if k)
+                t2_lock = eng_dict.get("_tier2_shadow_lock")
+                if t2_lock is not None:
+                    with t2_lock:
+                        l2_keys.extend(str(k) for k in t2_map.keys() if k)
+                else:
+                    l2_keys.extend(str(k) for k in list(t2_map.keys()) if k)
             # Refresh C++ `conv_nvme_cache_status_agx()` at most every min_interval (bounded timeout so /health never stalls).
             st = None
             try:
@@ -1771,15 +1954,48 @@ def install(server_ns: dict[str, Any]) -> None:
 
     orig_make_handler = server_ns.get("make_handler")
     v1_aliases = server_ns.get("V1_V1_ALIASES") or {}
+    key_matches_fn = server_ns.get("key_matches")
     if callable(orig_make_handler):
         def _agx_health_make_handler(svc):
             BaseHandler = orig_make_handler(svc)
+
+            def _telemetry_key_ok(handler) -> bool:
+                api_k = getattr(svc, "api_key", None)
+                tel_k = getattr(svc, "telemetry_key", None)
+                if not api_k and not tel_k:
+                    return True
+                hdrs = getattr(handler, "headers", None)
+                if hdrs is None:
+                    return False
+                auth = hdrs.get("Authorization", "") or ""
+                given = auth[7:].strip() if auth.lower().startswith("bearer ") else (hdrs.get("x-api-key", "") or "").strip()
+                if not given:
+                    return False
+                if callable(key_matches_fn):
+                    return bool((api_k and key_matches_fn(given, api_k)) or (tel_k and key_matches_fn(given, tel_k)))
+                given_bytes = given.encode("utf-8", errors="surrogatepass")
+                for cfg_k in (api_k, tel_k):
+                    if isinstance(cfg_k, str) and cfg_k and hmac.compare_digest(
+                        given_bytes, cfg_k.encode("utf-8", errors="surrogatepass")
+                    ):
+                        return True
+                return False
 
             class AgxHealthCacheDigestHandler(BaseHandler):
                 def do_GET(self):
                     path = self.path.split("?")[0].rstrip("/")
                     path = v1_aliases.get(path, path)
                     if path in ("/health", "/api/health") and health_cache_digest_enabled():
+                        thermal_fn = getattr(svc, "is_thermal_draining", None)
+                        thermal_drain = bool(thermal_fn()) if callable(thermal_fn) else False
+                        slock = getattr(svc, "status_lock", None)
+                        if slock is not None:
+                            with slock:
+                                manual_draining = bool(getattr(svc, "draining", False))
+                                inflight = int(getattr(svc, "admission_reserved", 0) or 0)
+                        else:
+                            manual_draining = bool(getattr(svc, "draining", False))
+                            inflight = int(getattr(svc, "admission_reserved", 0) or 0)
                         payload = {
                             "status": "ok",
                             "max_context": svc.reported_ctx(),
@@ -1790,8 +2006,18 @@ def install(server_ns: dict[str, Any]) -> None:
                             "image_generation": svc.images is not None,
                             "loaded": svc.loaded(),
                             "service": "strata",
+                            "draining": bool(manual_draining or thermal_drain),
+                            "thermal_drain": bool(thermal_drain),
+                            "inflight": inflight,
                         }
-                        payload.update(build_health_cache_digest(svc))
+                        eng_obj = getattr(svc, "engine", None)
+                        pc_stats_fn = getattr(eng_obj, "get_packed_conveyor_stats", None) if eng_obj is not None else None
+                        if callable(pc_stats_fn):
+                            pc_snap = pc_stats_fn()
+                            if pc_snap is not None:
+                                payload["packed_conveyor"] = pc_snap
+                        if _telemetry_key_ok(self):
+                            payload.update(build_health_cache_digest(svc))
                         self._json(200, payload)
                         return
                     return super().do_GET()

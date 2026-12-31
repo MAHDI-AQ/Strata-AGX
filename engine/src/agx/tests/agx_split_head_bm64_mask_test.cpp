@@ -228,11 +228,11 @@ bool test_3_post_think_grammar_isolation() {
     set_bit(json_mask, 248319);
 
     cuda::Topk64GrammarMaskTable gtab{};
-    // Row 0: unconstrained (even if caller passes non-null pointer -> MUST be forced NULL!)
+    // Row 0: unconstrained (even if caller passes non-null pointer -> MUST be forced NULL)
     pack_bm64_grammar_row_mask(gtab, 0, Bm64GrammarPhase::kUnconstrained, json_mask.data(), kWords);
-    // Row 1: inside <think>...</think> (even if caller passes non-null pointer -> MUST be forced NULL!)
+    // Row 1: inside <think>...</think> (even if caller passes non-null pointer -> MUST be forced NULL)
     pack_bm64_grammar_row_mask(gtab, 1, Bm64GrammarPhase::kInThink, json_mask.data(), kWords);
-    // Row 2: strictly post-</think> JSON schema -> MUST activate!
+    // Row 2: strictly post-</think> JSON schema -> MUST activate.
     pack_bm64_grammar_row_mask(gtab, 2, Bm64GrammarPhase::kPostThinkMask, json_mask.data(), kWords);
 
     CHECK(gtab.row_bitmask[0] == nullptr && ((gtab.active_mask >> 0) & 1ull) == 0ull,
@@ -262,7 +262,7 @@ bool run_mixed_batch_parity_for_T(int T, int split0, int split1, uint32_t seed, 
     //   mode 0: unconstrained + repeat=1.0 no-op
     //   mode 1: inside <think>...</think> + active speculative penalties (NULL grammar mask)
     //   mode 2: post-</think> JSON sparse mask (1..500 allowed tokens) + repeat=1.0 no-op
-    //   mode 3: post-</think> JSON mask + active per-row speculative penalties (progressive draft counts!)
+    //   mode 3: post-</think> JSON mask + active per-row speculative penalties (progressive draft counts)
     //   mode 4: post-</think> tie-breaking + boundary-straddling allowed tokens + raw NaN/Inf injection
     std::vector<std::vector<uint32_t>> masks(static_cast<size_t>(T));
     std::vector<const uint32_t*> mask_ptrs(static_cast<size_t>(T), nullptr);
@@ -291,7 +291,7 @@ bool run_mixed_batch_parity_for_T(int T, int split0, int split1, uint32_t seed, 
             row_histories[static_cast<size_t>(t)] = {10, 20, 30, 10};
         } else if (mode == 1) {
             phases[static_cast<size_t>(t)] = Bm64GrammarPhase::kInThink;
-            // Even with a dummy mask vector passed to packer, kInThink MUST stay NULL!
+            // Even with a dummy mask vector passed to packer, kInThink MUST stay NULL.
             masks[static_cast<size_t>(t)].assign(n_words, 0u);
             set_bit(masks[static_cast<size_t>(t)], 42);
             mask_ptrs[static_cast<size_t>(t)] = masks[static_cast<size_t>(t)].data();
@@ -317,7 +317,7 @@ bool run_mixed_batch_parity_for_T(int T, int split0, int split1, uint32_t seed, 
                                                                static_cast<uint32_t>(V));
                 set_bit(masks[static_cast<size_t>(t)], tok);
             }
-            // Place giant logits on forbidden tokens to prove bitmask suppresses them completely!
+            // Place giant logits on forbidden tokens to prove bitmask suppresses them completely.
             for (int f = 0; f < 32; ++f) {
                 const int32_t bad = (f * 6151 + 17) % V;
                 if (!bm64_bitmask_allows(masks[static_cast<size_t>(t)].data(), n_words, bad)) {
@@ -329,7 +329,7 @@ bool run_mixed_batch_parity_for_T(int T, int split0, int split1, uint32_t seed, 
         } else if (mode == 3) {
             phases[static_cast<size_t>(t)] = Bm64GrammarPhase::kPostThinkMask;
             masks[static_cast<size_t>(t)].assign(n_words, 0u);
-            // Allow 128 tokens including all edge tokens; penalize half of them so ranking swaps!
+            // Allow 128 tokens including all edge tokens; penalize half of them so ranking swaps.
             std::vector<int32_t> h;
             for (int j = 0; j < 128; ++j) {
                 const int32_t tok = (j < static_cast<int>(sizeof(edge_toks) / sizeof(edge_toks[0])))
@@ -341,33 +341,33 @@ bool run_mixed_batch_parity_for_T(int T, int split0, int split1, uint32_t seed, 
                     row[tok] = 15.0f;
                     h.push_back(tok);
                     h.push_back(tok);
-                    h.push_back(tok);  // repeated 3x -> penalized below unpenalized peers!
+                    h.push_back(tok);  // repeated 3x -> penalized below unpenalized peers.
                 } else if (j % 4 == 1) {
-                    row[tok] = 12.0f;  // unpenalized allowed peer should beat penalized 15.0!
+                    row[tok] = 12.0f;  // unpenalized allowed peer should beat penalized 15.0.
                 }
             }
             mask_ptrs[static_cast<size_t>(t)] = masks[static_cast<size_t>(t)].data();
             row_pen_params[static_cast<size_t>(t)] = {64, 1.35f, 0.45f, 0.80f};
             row_histories[static_cast<size_t>(t)] = std::move(h);
         } else {
-            // mode 4: exact tie-breaking across halves + raw NaN/Inf on masked-out AND allowed tokens!
+            // mode 4: exact tie-breaking across halves + raw NaN/Inf on masked-out AND allowed tokens.
             phases[static_cast<size_t>(t)] = Bm64GrammarPhase::kPostThinkMask;
             masks[static_cast<size_t>(t)].assign(n_words, 0u);
             for (int32_t tok : edge_toks) set_bit(masks[static_cast<size_t>(t)], tok);
-            // Inject exact equal logits across both halves -> smaller global ID MUST win!
+            // Inject exact equal logits across both halves -> smaller global ID MUST win.
             row[31] = 22.0f;
             row[split0 - 1] = 22.0f;
             row[split0] = 22.0f;
             row[V - 1] = 22.0f;
-            // Inject raw NaN on a masked-out token (must still set raw nonfinite_row==1!)
+            // Inject raw NaN on a masked-out token (must still set raw nonfinite_row==1)
             const int32_t masked_nan_tok = 777;
             if (!bm64_bitmask_allows(masks[static_cast<size_t>(t)].data(), n_words, masked_nan_tok)) {
                 row[masked_nan_tok] = std::numeric_limits<float>::quiet_NaN();
             }
-            // Inject raw -Inf on an allowed token (must be dropped from Top-64, not corrupting sort!)
+            // Inject raw -Inf on an allowed token (must be dropped from Top-64, not corrupting sort)
             row[split0 + 1] = -std::numeric_limits<float>::infinity();
             mask_ptrs[static_cast<size_t>(t)] = masks[static_cast<size_t>(t)].data();
-            row_pen_params[static_cast<size_t>(t)] = {32, 1.0f, 0.30f, 0.25f};  // repeat=1.0 with freq+present!
+            row_pen_params[static_cast<size_t>(t)] = {32, 1.0f, 0.30f, 0.25f};  // repeat=1.0 with freq+present.
             row_histories[static_cast<size_t>(t)] = {31, split0, split0};
         }
 
@@ -391,7 +391,7 @@ bool run_mixed_batch_parity_for_T(int T, int split0, int split1, uint32_t seed, 
 
     if (!compare_pipeline_bitexact(got, ref, T, cuda::kTopk64MaxK, label)) return false;
 
-    // Extra grammar-validity check: EVERY non-sentinel token in Top-64 for every post-</think> row MUST satisfy the mask!
+    // Extra grammar-validity check: EVERY non-sentinel token in Top-64 for every post-</think> row MUST satisfy the mask.
     for (int t = 0; t < T; ++t) {
         if (phases[static_cast<size_t>(t)] != Bm64GrammarPhase::kPostThinkMask) continue;
         for (int r = 0; r < cuda::kTopk64MaxK; ++r) {
@@ -442,13 +442,13 @@ bool test_5_all_masked_and_extreme_negative_fallback() {
     set_bit(mask_valid, 77);
     set_bit(mask_valid, V - 1);
 
-    // Row 0: all-zero bitmask -> all_masked=1, argmax=0, all sentinels, zero NaN!
-    // Row 1: 2 allowed tokens, one is NaN and one is -Inf -> all_masked=1, nonfinite=1, argmax=0, zero NaN!
+    // Row 0: all-zero bitmask -> all_masked=1, argmax=0, all sentinels, zero NaN.
+    // Row 1: 2 allowed tokens, one is NaN and one is -Inf -> all_masked=1, nonfinite=1, argmax=0, zero NaN.
     raw[1 * static_cast<size_t>(V) + 500] = std::numeric_limits<float>::quiet_NaN();
     raw[1 * static_cast<size_t>(V) + H0 + 700] = -std::numeric_limits<float>::infinity();
-    // Row 2: 1 allowed token with huge negative finite logit -1e30f -> NOT all-masked! Must survive!
+    // Row 2: 1 allowed token with huge negative finite logit -1e30f -> NOT all-masked. Must survive.
     raw[2 * static_cast<size_t>(V) + H0 + 12345] = -1e30f;
-    // Row 3: 2 allowed finite tokens, tie at +0.0f vs -0.0f -> smaller global id (77) wins!
+    // Row 3: 2 allowed finite tokens, tie at +0.0f vs -0.0f -> smaller global id (77) wins.
     raw[3 * static_cast<size_t>(V) + 77] = -0.0f;
     raw[3 * static_cast<size_t>(V) + V - 1] = +0.0f;
 
@@ -561,7 +561,7 @@ bool test_6_sampler_tail_parity_on_sparse_grammar_masks() {
 
 bool test_7_non32_aligned_split_boundary() {
     using namespace strata::agx;
-    // Odd split: 124,157 + 124,163 = 248,320 (non-32-aligned vocab_offset!) across T=18 (2 chunks: 16 + 2).
+    // Odd split: 124,157 + 124,163 = 248,320 (non-32-aligned vocab_offset) across T=18 (2 chunks: 16 + 2).
     if (!run_mixed_batch_parity_for_T(18, 124157, 124163, 20269999u, "non32_aligned_split_124157+124163_T18")) {
         return false;
     }

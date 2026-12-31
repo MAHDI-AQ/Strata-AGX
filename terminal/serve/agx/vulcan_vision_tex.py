@@ -5,7 +5,7 @@ Strictly opt-in (`default=0`):
     `cudaReadModeNormalizedFloat`, `cudaFilterModePoint`, `cudaAddressModeBorder`) + optional
     `dlopen` `nvJPEG` zero-SM 1440p patch pre-processing into `cfg['vision']['env']`.
     Value `2` enables optional linear TEX resize when `STRATA_VISION_ZERO_DOWNSCALE=0`.
-  * `STRATA_VULCAN_DMA_CE=1` / `STRATA_VULCAN_DMA_CE_MIN_KIB` (clamped `16..4096`, default `64`):
+  * `STRATA_VULCAN_DMA_CE=1` / `STRATA_VULCAN_DMA_CE_MIN_KIB` (env clamp `16..4096`, default `64`; engine DMA CE router enforces a `32 KiB` hard floor):
     Propagates dedicated Hardware DMA Copy Engine async stream routing into engine/vision env.
 
 Leaves upstream `terminal/serve/server.py` untouched (hooks via `vision_lazy.py`).
@@ -78,7 +78,7 @@ def vulcan_dma_ce_min_kib(
     env: dict[str, str] | None = None,
     cfg_env: dict[str, Any] | None = None,
 ) -> int:
-    """Parse `STRATA_VULCAN_DMA_CE_MIN_KIB` clamped to [16, 4096] (default 64 KiB)."""
+    """Parse `STRATA_VULCAN_DMA_CE_MIN_KIB` clamped to [16, 4096] (default 64 KiB; engine DMA CE router enforces a 32 KiB hard floor)."""
     raw = _env_lookup("STRATA_VULCAN_DMA_CE_MIN_KIB", env=env, cfg_env=cfg_env)
     if raw is None or not str(raw).strip():
         return _DMA_CE_MIN_KIB_DEFAULT

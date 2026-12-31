@@ -1,4 +1,6 @@
-# Supporters
+# Upstream Strata Supporters (`Niko1221/Strata`)
+
+> **Upstream Sponsors Notice:** The supporters listed on this page sponsor the upstream **[Niko1221/Strata](https://github.com/Niko1221/Strata)** project, **not** the Strata-AGX fork. Strata-AGX preserves this file verbatim to credit upstream sponsors; all sponsorship links below go directly to upstream Strata.
 
 Strata is free and open source. These people support it with a GitHub sponsorship or a coffee. Thank you.
 

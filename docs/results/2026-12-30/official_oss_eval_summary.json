@@ -1,0 +1,4822 @@
+{
+  "schema_version": "strata-agx-official-oss-eval/v1",
+  "date_utc": "2026-12-30",
+  "tools": {
+    "serving": {
+      "name": "NVIDIA aiperf",
+      "version": "0.14.0",
+      "flags": "--endpoint-type chat --streaming --extra-inputs ignore_eos:true --random-seed 42 (--gpu-telemetry pynvml on 4x4090)",
+      "prefill_prefix_reuse_disclosure": "aiperf with --random-seed 42 shares synthetic prompt prefixes sequentially across pf_8k -> pf_32k -> pf_64k -> pf_131k (4x4090 cache_read_pct: 0.0% @ 8K, 24.98% @ 32K, 49.98% @ 64K, 49.99% @ 131K, identical across R0..R3; 2x3090 cache_read_pct: 0.0% @ 8K & 32K on all arms, 41.00% on AGX vs. 24.99% on Vanilla @ 64K). Strict 0%-cache cold prefill ladders are preserved separately in dual_rig_showcase_summary.json."
+    },
+    "quality": {
+      "name": "evalscope[bfcl,sandbox]",
+      "generation_config": {
+        "temperature": 0.0,
+        "seed": 42,
+        "timeout_s": 300
+      },
+      "thinking_filter": {
+        "remove_until": "</think>"
+      },
+      "sandbox": "docker (enabled for humaneval_plus)",
+      "datasets_12": [
+        "aime25",
+        "gpqa_diamond",
+        "math_500",
+        "mmlu_pro",
+        "ifeval",
+        "humaneval_plus",
+        "live_code_bench",
+        "bfcl_v4",
+        "ocr_bench",
+        "docvqa",
+        "real_world_qa",
+        "openai_mrcr"
+      ]
+    }
+  },
+  "stack_provenance": {
+    "base_checkpoint": {
+      "repo": "ukisai/Swift-Qwen4-35B-A3B",
+      "quantization": "Q4_K_S via IST-DASLab GSQ-RCO",
+      "sha256_prefix": "47b07532",
+      "license": "Apache-2.0"
+    },
+    "ple_shard": {
+      "file": "Qwen4-35B-A3B-ngram-BF16.gguf",
+      "sha256_prefix": "7acac59c",
+      "io_mode": {
+        "4x-rtx4090-sm89": "anon",
+        "2x-rtx3090-sm86": "ram"
+      }
+    },
+    "vision_projector": {
+      "file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+      "sha256_prefix": "93d26db1"
+    },
+    "optional_lora": {
+      "repo": "jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA",
+      "version": "v5.0",
+      "sha256_prefix": "c1c600c2",
+      "scale": 0.5,
+      "opt_out": "omit --lora for pure 0-LoRA (R2 / agx_0l_bmtp1)"
+    },
+    "multi_gpu_p2p": "tinygrad/open-gpu-kernel-modules BAR1-P2P + gpu_unlock on 2x-4x RTX 4090*",
+    "upstream_baseline": "Niko1221/Strata v0.2.42 @ 64056e7d7",
+    "agx_release": "v0.2.43-agx",
+    "agx_4x4090_binary_sha256": "108ea1d1489cc4d6bf2a82fbf8845f5cfeea9d7332a0abe8c0f7932b224f0915",
+    "vision_shm_slot_fix": "Multi-worker Vision SHM write-lease ownership + 2s grace fix verified with 0 HTTP 400s and 0 slot mismatches on ocr_bench (R2=79.0%, R3=81.0%).",
+    "xids_total": 0
+  },
+  "silicon_gates": {
+    "kl_parity_4x4090": {
+      "agx_bmtp1_vs_bmtp0_c24": {
+        "prompts": 78,
+        "gt_2k_prompts": 72,
+        "top1_match": 78,
+        "max_kl": 0.0,
+        "mean_kl": 0.0,
+        "greedy32": "6/6"
+      },
+      "agx_bmtp1_all_slot_gt2k_mrope_vs_c1": {
+        "prompts": 72,
+        "slots": 24,
+        "top1_match": 72,
+        "max_kl": 0.0,
+        "mean_kl": 0.0
+      },
+      "agx_0l_bmtp1_vs_vanilla_64056e7d7_c24": {
+        "prompts": 78,
+        "top1_match": 57,
+        "max_kl": 4.7095,
+        "mean_kl": 0.5969,
+        "greedy32": "2/6"
+      }
+    },
+    "kl_parity_2x3090": {
+      "agx_bmtp1_vs_bmtp0_c12": {
+        "prompts": 42,
+        "gt_2k_prompts": 36,
+        "top1_match": 42,
+        "max_kl": 0.0,
+        "mean_kl": 0.0,
+        "greedy32": "6/6"
+      },
+      "agx_bmtp1_all_slot_gt2k_mrope_vs_c1": {
+        "prompts": 36,
+        "slots": 12,
+        "top1_match": 36,
+        "max_kl": 0.0,
+        "mean_kl": 0.0
+      },
+      "agx_0l_bmtp1_vs_vanilla_64056e7d7_c12": {
+        "prompts": 42,
+        "top1_match": 38,
+        "max_kl": 1.4891,
+        "mean_kl": 0.3134,
+        "greedy32": "4/6"
+      }
+    },
+    "chaos_110_4x4090": {
+      "passed": 110,
+      "total": 110,
+      "wall_s": 92.56,
+      "stalls_gt_2s": 0,
+      "max_gap_ms": 858.43,
+      "bleed": 0,
+      "canary_corruption": 0,
+      "unclosed_think": 0,
+      "verdict": "PASS"
+    },
+    "kv_150k_l2_host_ram_4x4090": {
+      "cold_tokens": 149840,
+      "cold_ttft_ms": 3126.27,
+      "l2_cached_tokens": 149842,
+      "l2_total_tokens": 149869,
+      "l2_hit_pct": 99.98,
+      "l2_ttft_ms": 110.16,
+      "speedup_vs_cold_x": 28.38,
+      "spilled_to_ssd": 0,
+      "restored_from_ssd": 0,
+      "l3_nvme_disclosure": "L3 NVMe O_DIRECT spill was blocked by the active TBW governor (force_ram_only); from_ssd=0 (100% L2 Host-RAM restore; zero SSD claims)."
+    }
+  },
+  "rigs": {
+    "4x-rtx4090-sm89": {
+      "arch": "sm_89",
+      "gpu_count": 4,
+      "arms": {
+        "R0_vanilla": {
+          "aiperf": {
+            "dec_128_512_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.67,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 76.54,
+                "p50": 72.86,
+                "p95": 83.75,
+                "min": 71.78,
+                "max": 84.96
+              },
+              "request_latency_ms": {
+                "avg": 1596.9,
+                "p50": 1644.23,
+                "p95": 1770.2
+              },
+              "output_token_throughput": 319.36,
+              "output_token_throughput_per_user": 340.41,
+              "prefill_throughput_per_user_avg": 1682.13,
+              "prefill_throughput_per_user_p50": 1756.75,
+              "nvidia_total_gpu_power_w": 475.59,
+              "nvidia_output_tokens_per_joule": 0.585,
+              "itl_ms": {
+                "avg": 2.98,
+                "p50": 3.08,
+                "p95": 3.3,
+                "min": 2.53,
+                "max": 3.33
+              }
+            },
+            "dec_128_512_c16": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.91,
+              "cache_read_pct": 6.08,
+              "ttft_ms": {
+                "avg": 468.71,
+                "p50": 308.5,
+                "p95": 1127.93,
+                "min": 88.84,
+                "max": 1248.21
+              },
+              "request_latency_ms": {
+                "avg": 7343.44,
+                "p50": 7341.71,
+                "p95": 7993.51
+              },
+              "output_token_throughput": 1112.59,
+              "output_token_throughput_per_user": 74.41,
+              "prefill_throughput_per_user_avg": 425.03,
+              "prefill_throughput_per_user_p50": 414.91,
+              "nvidia_total_gpu_power_w": 757.63,
+              "nvidia_output_tokens_per_joule": 1.417,
+              "itl_ms": {
+                "avg": 13.46,
+                "p50": 13.43,
+                "p95": 14.33,
+                "min": 12.35,
+                "max": 14.55
+              }
+            },
+            "dec_128_512_c24": {
+              "request_count": 48,
+              "completed_request_count": 48,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.77,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 607.61,
+                "p50": 230.43,
+                "p95": 1722.53,
+                "min": 86.8,
+                "max": 1903.11
+              },
+              "request_latency_ms": {
+                "avg": 9415.8,
+                "p50": 9404.2,
+                "p95": 10755.33
+              },
+              "output_token_throughput": 1300.93,
+              "output_token_throughput_per_user": 58.14,
+              "prefill_throughput_per_user_avg": 433.4,
+              "prefill_throughput_per_user_p50": 555.77,
+              "nvidia_total_gpu_power_w": 762.68,
+              "nvidia_output_tokens_per_joule": 1.67,
+              "itl_ms": {
+                "avg": 17.24,
+                "p50": 17.67,
+                "p95": 18.14,
+                "min": 15.05,
+                "max": 18.5
+              }
+            },
+            "dec_128_512_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 193.45,
+                "p50": 194.06,
+                "p95": 311.62,
+                "min": 75.73,
+                "max": 326.27
+              },
+              "request_latency_ms": {
+                "avg": 4409.01,
+                "p50": 4410.21,
+                "p95": 4442.92
+              },
+              "output_token_throughput": 463.64,
+              "output_token_throughput_per_user": 121.25,
+              "prefill_throughput_per_user_avg": 857.25,
+              "prefill_throughput_per_user_p50": 666.12,
+              "nvidia_total_gpu_power_w": 708.38,
+              "nvidia_output_tokens_per_joule": 0.61,
+              "itl_ms": {
+                "avg": 8.25,
+                "p50": 8.25,
+                "p95": 8.51,
+                "min": 7.94,
+                "max": 8.55
+              }
+            },
+            "dec_128_512_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.62,
+              "cache_read_pct": 6.08,
+              "ttft_ms": {
+                "avg": 283.42,
+                "p50": 285.59,
+                "p95": 532.96,
+                "min": 78.7,
+                "max": 591.29
+              },
+              "request_latency_ms": {
+                "avg": 5418.05,
+                "p50": 5414.07,
+                "p95": 5717.29
+              },
+              "output_token_throughput": 754.0,
+              "output_token_throughput_per_user": 99.55,
+              "prefill_throughput_per_user_avg": 609.36,
+              "prefill_throughput_per_user_p50": 448.2,
+              "nvidia_total_gpu_power_w": 725.44,
+              "nvidia_output_tokens_per_joule": 0.989,
+              "itl_ms": {
+                "avg": 10.06,
+                "p50": 10.15,
+                "p95": 10.41,
+                "min": 9.37,
+                "max": 10.51
+              }
+            },
+            "dec_2k256_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 434.04,
+                "p50": 260.07,
+                "p95": 730.52,
+                "min": 259.25,
+                "max": 782.79
+              },
+              "request_latency_ms": {
+                "avg": 1198.28,
+                "p50": 1043.68,
+                "p95": 1489.4
+              },
+              "output_token_throughput": 212.93,
+              "output_token_throughput_per_user": 333.77,
+              "prefill_throughput_per_user_avg": 6130.22,
+              "prefill_throughput_per_user_p50": 7874.75,
+              "nvidia_total_gpu_power_w": 393.79,
+              "nvidia_output_tokens_per_joule": 0.465,
+              "itl_ms": {
+                "avg": 3.0,
+                "p50": 2.97,
+                "p95": 3.06,
+                "min": 2.95,
+                "max": 3.07
+              }
+            },
+            "dec_2k256_c16": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.91,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 2139.64,
+                "p50": 2090.68,
+                "p95": 4257.87,
+                "min": 290.76,
+                "max": 4564.42
+              },
+              "request_latency_ms": {
+                "avg": 7129.38,
+                "p50": 7120.5,
+                "p95": 8438.68
+              },
+              "output_token_throughput": 572.82,
+              "output_token_throughput_per_user": 53.84,
+              "prefill_throughput_per_user_avg": 1728.57,
+              "prefill_throughput_per_user_p50": 979.6,
+              "nvidia_total_gpu_power_w": 570.62,
+              "nvidia_output_tokens_per_joule": 0.948,
+              "itl_ms": {
+                "avg": 19.58,
+                "p50": 19.03,
+                "p95": 26.18,
+                "min": 10.9,
+                "max": 27.11
+              }
+            },
+            "dec_2k256_c24": {
+              "request_count": 48,
+              "completed_request_count": 48,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.96,
+              "cache_read_pct": 6.24,
+              "ttft_ms": {
+                "avg": 2415.85,
+                "p50": 2256.83,
+                "p95": 5304.96,
+                "min": 279.44,
+                "max": 6020.53
+              },
+              "request_latency_ms": {
+                "avg": 9457.36,
+                "p50": 9439.69,
+                "p95": 12860.87
+              },
+              "output_token_throughput": 647.75,
+              "output_token_throughput_per_user": 38.55,
+              "prefill_throughput_per_user_avg": 1498.99,
+              "prefill_throughput_per_user_p50": 907.64,
+              "nvidia_total_gpu_power_w": 579.95,
+              "nvidia_output_tokens_per_joule": 1.076,
+              "itl_ms": {
+                "avg": 27.62,
+                "p50": 29.48,
+                "p95": 34.86,
+                "min": 12.95,
+                "max": 36.79
+              }
+            },
+            "dec_2k256_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 680.01,
+                "p50": 677.67,
+                "p95": 1089.65,
+                "min": 274.94,
+                "max": 1114.48
+              },
+              "request_latency_ms": {
+                "avg": 3025.64,
+                "p50": 3025.54,
+                "p95": 3033.55
+              },
+              "output_token_throughput": 337.42,
+              "output_token_throughput_per_user": 110.44,
+              "prefill_throughput_per_user_avg": 3881.32,
+              "prefill_throughput_per_user_p50": 3101.24,
+              "nvidia_total_gpu_power_w": 586.46,
+              "nvidia_output_tokens_per_joule": 0.502,
+              "itl_ms": {
+                "avg": 9.2,
+                "p50": 9.21,
+                "p95": 10.77,
+                "min": 7.52,
+                "max": 10.79
+              }
+            },
+            "dec_2k256_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 6.24,
+              "ttft_ms": {
+                "avg": 958.47,
+                "p50": 963.39,
+                "p95": 1831.0,
+                "min": 275.11,
+                "max": 2061.99
+              },
+              "request_latency_ms": {
+                "avg": 4388.83,
+                "p50": 4385.04,
+                "p95": 5336.27
+              },
+              "output_token_throughput": 465.69,
+              "output_token_throughput_per_user": 76.64,
+              "prefill_throughput_per_user_avg": 3146.56,
+              "prefill_throughput_per_user_p50": 2138.11,
+              "nvidia_total_gpu_power_w": 577.61,
+              "nvidia_output_tokens_per_joule": 0.733,
+              "itl_ms": {
+                "avg": 13.45,
+                "p50": 13.87,
+                "p95": 16.24,
+                "min": 8.71,
+                "max": 16.38
+              }
+            },
+            "pf_131k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 131072.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 49.99,
+              "ttft_ms": {
+                "avg": 3522.95,
+                "p50": 3522.95,
+                "p95": 3582.7,
+                "min": 3456.57,
+                "max": 3589.34
+              },
+              "request_latency_ms": {
+                "avg": 3522.95,
+                "p50": 3522.95,
+                "p95": 3582.7
+              },
+              "output_token_throughput": 0.28,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 37218.36,
+              "prefill_throughput_per_user_p50": 37218.36,
+              "nvidia_total_gpu_power_w": 732.87,
+              "nvidia_output_tokens_per_joule": 0.0
+            },
+            "pf_32k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 32768.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 24.98,
+              "ttft_ms": {
+                "avg": 1482.59,
+                "p50": 1482.59,
+                "p95": 1531.44,
+                "min": 1428.3,
+                "max": 1536.87
+              },
+              "request_latency_ms": {
+                "avg": 1482.59,
+                "p50": 1482.59,
+                "p95": 1531.44
+              },
+              "output_token_throughput": 0.67,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 22131.58,
+              "prefill_throughput_per_user_p50": 22131.58,
+              "nvidia_total_gpu_power_w": 544.92,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_64k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 65536.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 49.98,
+              "ttft_ms": {
+                "avg": 2007.67,
+                "p50": 2007.67,
+                "p95": 2060.42,
+                "min": 1949.05,
+                "max": 2066.28
+              },
+              "request_latency_ms": {
+                "avg": 2007.67,
+                "p50": 2007.67,
+                "p95": 2060.42
+              },
+              "output_token_throughput": 0.5,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 32670.7,
+              "prefill_throughput_per_user_p50": 32670.7,
+              "nvidia_total_gpu_power_w": 567.09,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_8k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 8192.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 946.4,
+                "p50": 946.4,
+                "p95": 1124.61,
+                "min": 748.4,
+                "max": 1144.41
+              },
+              "request_latency_ms": {
+                "avg": 946.4,
+                "p50": 946.4,
+                "p95": 1124.61
+              },
+              "output_token_throughput": 1.05,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 9052.17,
+              "prefill_throughput_per_user_p50": 9052.17,
+              "nvidia_total_gpu_power_w": 306.68,
+              "nvidia_output_tokens_per_joule": 0.002
+            },
+            "poisson_05rps": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 164.09,
+                "p50": 157.42,
+                "p95": 182.16,
+                "min": 152.91,
+                "max": 186.61
+              },
+              "request_latency_ms": {
+                "avg": 1185.44,
+                "p50": 1203.33,
+                "p95": 1548.71
+              },
+              "output_token_throughput": 114.16,
+              "output_token_throughput_per_user": 262.79,
+              "prefill_throughput_per_user_avg": 6270.71,
+              "prefill_throughput_per_user_p50": 6504.77,
+              "nvidia_total_gpu_power_w": 353.83,
+              "nvidia_output_tokens_per_joule": 0.332,
+              "itl_ms": {
+                "avg": 4.01,
+                "p50": 4.04,
+                "p95": 5.37,
+                "min": 2.85,
+                "max": 5.63
+              }
+            },
+            "poisson_10rps": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.92,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 167.37,
+                "p50": 159.11,
+                "p95": 182.17,
+                "min": 150.67,
+                "max": 257.22
+              },
+              "request_latency_ms": {
+                "avg": 1833.93,
+                "p50": 1814.71,
+                "p95": 2454.61
+              },
+              "output_token_throughput": 211.87,
+              "output_token_throughput_per_user": 171.05,
+              "prefill_throughput_per_user_avg": 6197.71,
+              "prefill_throughput_per_user_p50": 6435.77,
+              "nvidia_total_gpu_power_w": 483.71,
+              "nvidia_output_tokens_per_joule": 0.441,
+              "itl_ms": {
+                "avg": 6.54,
+                "p50": 6.4,
+                "p95": 8.95,
+                "min": 2.61,
+                "max": 9.0
+              }
+            },
+            "poisson_20rps": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.91,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 182.11,
+                "p50": 158.21,
+                "p95": 320.23,
+                "min": 147.34,
+                "max": 390.43
+              },
+              "request_latency_ms": {
+                "avg": 3055.4,
+                "p50": 3254.68,
+                "p95": 3773.59
+              },
+              "output_token_throughput": 423.17,
+              "output_token_throughput_per_user": 92.64,
+              "prefill_throughput_per_user_avg": 5988.12,
+              "prefill_throughput_per_user_p50": 6472.59,
+              "nvidia_total_gpu_power_w": 652.29,
+              "nvidia_output_tokens_per_joule": 0.63,
+              "itl_ms": {
+                "avg": 11.27,
+                "p50": 11.76,
+                "p95": 13.95,
+                "min": 5.67,
+                "max": 14.77
+              }
+            },
+            "vis_1080p_c1": {
+              "request_count": 4,
+              "completed_request_count": 4,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 841.2,
+                "p50": 827.75,
+                "p95": 878.01,
+                "min": 822.53,
+                "max": 886.77
+              },
+              "request_latency_ms": {
+                "avg": 1230.82,
+                "p50": 1224.02,
+                "p95": 1283.4
+              },
+              "output_token_throughput": 102.14,
+              "output_token_throughput_per_user": 326.95,
+              "prefill_throughput_per_user_avg": 152.31,
+              "prefill_throughput_per_user_p50": 154.64,
+              "nvidia_total_gpu_power_w": 397.25,
+              "nvidia_output_tokens_per_joule": 0.227,
+              "itl_ms": {
+                "avg": 3.07,
+                "p50": 3.14,
+                "p95": 3.2,
+                "min": 2.79,
+                "max": 3.2
+              }
+            },
+            "vis_1080p_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 12.48,
+              "ttft_ms": {
+                "avg": 1307.85,
+                "p50": 1202.38,
+                "p95": 2333.13,
+                "min": 434.96,
+                "max": 2521.95
+              },
+              "request_latency_ms": {
+                "avg": 2563.98,
+                "p50": 2287.97,
+                "p95": 3195.82
+              },
+              "output_token_throughput": 183.11,
+              "output_token_throughput_per_user": 108.64,
+              "prefill_throughput_per_user_avg": 128.05,
+              "prefill_throughput_per_user_p50": 108.03,
+              "nvidia_total_gpu_power_w": 509.94,
+              "nvidia_output_tokens_per_joule": 0.318,
+              "itl_ms": {
+                "avg": 9.89,
+                "p50": 9.81,
+                "p95": 13.59,
+                "min": 5.78,
+                "max": 14.45
+              }
+            }
+          },
+          "evalscope": {
+            "aime25": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8,
+              "score_pct": 80.0,
+              "num": 30,
+              "num_correct": 24,
+              "elapsed_s": 160.1
+            },
+            "gpqa_diamond": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.84,
+              "score_pct": 84.0,
+              "num": 50,
+              "num_correct": 42,
+              "elapsed_s": 153.9
+            },
+            "math_500": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9833,
+              "score_pct": 98.33,
+              "num": 60,
+              "num_correct": 59,
+              "elapsed_s": 60.8
+            },
+            "mmlu_pro": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8469,
+              "score_pct": 84.69,
+              "num": 98,
+              "num_correct": 83,
+              "elapsed_s": 63.9
+            },
+            "ifeval": {
+              "ok": true,
+              "metric": "prompt_level_strict",
+              "score": 0.8586,
+              "score_pct": 85.86,
+              "num": 99,
+              "num_correct": null,
+              "elapsed_s": 121.0,
+              "all_metrics": {
+                "prompt_level_strict": 0.8586,
+                "inst_level_strict": 0.9062,
+                "prompt_level_loose": 0.8889,
+                "inst_level_loose": 0.925
+              }
+            },
+            "humaneval_plus": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9024,
+              "score_pct": 90.24,
+              "num": 164,
+              "num_correct": 148,
+              "elapsed_s": 513.5
+            },
+            "live_code_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.875,
+              "score_pct": 87.5,
+              "num": 40,
+              "num_correct": 35,
+              "elapsed_s": 69.1
+            },
+            "bfcl_v4": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.5532,
+              "score_pct": 55.32,
+              "num": 141,
+              "num_correct": 78,
+              "elapsed_s": 566.0,
+              "subsets": {
+                "live_irrelevance": {
+                  "score": 0.76,
+                  "score_pct": 76.0,
+                  "num": 25
+                },
+                "live_multiple": {
+                  "score": 0.8,
+                  "score_pct": 80.0,
+                  "num": 25
+                },
+                "live_parallel": {
+                  "score": 0.8125,
+                  "score_pct": 81.25,
+                  "num": 16
+                },
+                "multi_turn_base": {
+                  "score": 0.6,
+                  "score_pct": 60.0,
+                  "num": 25
+                },
+                "multi_turn_miss_func": {
+                  "score": 0.24,
+                  "score_pct": 24.0,
+                  "num": 25
+                },
+                "multi_turn_miss_param": {
+                  "score": 0.2,
+                  "score_pct": 20.0,
+                  "num": 25
+                }
+              }
+            },
+            "ocr_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.81,
+              "score_pct": 81.0,
+              "num": 100,
+              "num_correct": 81,
+              "elapsed_s": 39.6
+            },
+            "docvqa": {
+              "ok": true,
+              "metric": "anls",
+              "score": 0.9721,
+              "score_pct": 97.21,
+              "num": 50,
+              "num_correct": null,
+              "elapsed_s": 31.5
+            },
+            "real_world_qa": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.88,
+              "score_pct": 88.0,
+              "num": 50,
+              "num_correct": 44,
+              "elapsed_s": 57.8
+            },
+            "openai_mrcr": {
+              "ok": true,
+              "metric": "mrcr_score",
+              "score": 1.0,
+              "score_pct": 100.0,
+              "num": 16,
+              "num_correct": null,
+              "elapsed_s": 75.2
+            }
+          },
+          "evalscope_summary": {
+            "datasets_completed": 12,
+            "macro_12_pct": 86.01,
+            "common_8_pct": 88.83
+          }
+        },
+        "R1_agx_0l_bmtp0": {
+          "aiperf": {
+            "dec_128_512_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.67,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 59.29,
+                "p50": 50.56,
+                "p95": 74.18,
+                "min": 50.5,
+                "max": 76.8
+              },
+              "request_latency_ms": {
+                "avg": 1673.63,
+                "p50": 1742.86,
+                "p95": 1764.05
+              },
+              "output_token_throughput": 304.87,
+              "output_token_throughput_per_user": 317.89,
+              "prefill_throughput_per_user_avg": 2244.33,
+              "prefill_throughput_per_user_p50": 2531.84,
+              "nvidia_total_gpu_power_w": 363.81,
+              "nvidia_output_tokens_per_joule": 0.78,
+              "itl_ms": {
+                "avg": 3.16,
+                "p50": 3.26,
+                "p95": 3.35,
+                "min": 2.86,
+                "max": 3.36
+              }
+            },
+            "dec_128_512_c16": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.78,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 339.59,
+                "p50": 424.8,
+                "p95": 504.29,
+                "min": 83.35,
+                "max": 504.64
+              },
+              "request_latency_ms": {
+                "avg": 4576.6,
+                "p50": 4567.49,
+                "p95": 4749.86
+              },
+              "output_token_throughput": 1754.46,
+              "output_token_throughput_per_user": 120.58,
+              "prefill_throughput_per_user_avg": 617.47,
+              "prefill_throughput_per_user_p50": 301.32,
+              "nvidia_total_gpu_power_w": 1029.57,
+              "nvidia_output_tokens_per_joule": 1.577,
+              "itl_ms": {
+                "avg": 8.3,
+                "p50": 8.31,
+                "p95": 8.55,
+                "min": 8.1,
+                "max": 8.57
+              }
+            },
+            "dec_128_512_c24": {
+              "request_count": 48,
+              "completed_request_count": 48,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.73,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 413.91,
+                "p50": 413.3,
+                "p95": 686.93,
+                "min": 84.19,
+                "max": 687.26
+              },
+              "request_latency_ms": {
+                "avg": 4752.67,
+                "p50": 4637.79,
+                "p95": 4945.35
+              },
+              "output_token_throughput": 2563.67,
+              "output_token_throughput_per_user": 117.77,
+              "prefill_throughput_per_user_avg": 438.53,
+              "prefill_throughput_per_user_p50": 309.7,
+              "nvidia_total_gpu_power_w": 1110.1,
+              "nvidia_output_tokens_per_joule": 2.155,
+              "itl_ms": {
+                "avg": 8.5,
+                "p50": 8.47,
+                "p95": 8.87,
+                "min": 8.21,
+                "max": 8.92
+              }
+            },
+            "dec_128_512_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 512.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 104.16,
+                "p50": 105.45,
+                "p95": 109.85,
+                "min": 94.04,
+                "max": 110.74
+              },
+              "request_latency_ms": {
+                "avg": 3851.28,
+                "p50": 3850.53,
+                "p95": 4002.4
+              },
+              "output_token_throughput": 530.78,
+              "output_token_throughput_per_user": 136.59,
+              "prefill_throughput_per_user_avg": 1232.04,
+              "prefill_throughput_per_user_p50": 1213.89,
+              "nvidia_total_gpu_power_w": 948.16,
+              "nvidia_output_tokens_per_joule": 0.514,
+              "itl_ms": {
+                "avg": 7.33,
+                "p50": 7.33,
+                "p95": 7.63,
+                "min": 7.04,
+                "max": 7.63
+              }
+            },
+            "dec_128_512_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 162.88,
+                "p50": 162.26,
+                "p95": 179.04,
+                "min": 148.17,
+                "max": 179.15
+              },
+              "request_latency_ms": {
+                "avg": 4108.85,
+                "p50": 4109.47,
+                "p95": 4146.86
+              },
+              "output_token_throughput": 994.35,
+              "output_token_throughput_per_user": 129.47,
+              "prefill_throughput_per_user_avg": 790.43,
+              "prefill_throughput_per_user_p50": 790.9,
+              "nvidia_total_gpu_power_w": 998.44,
+              "nvidia_output_tokens_per_joule": 0.904,
+              "itl_ms": {
+                "avg": 7.72,
+                "p50": 7.72,
+                "p95": 7.78,
+                "min": 7.67,
+                "max": 7.79
+              }
+            },
+            "dec_2k256_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.67,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 186.24,
+                "p50": 174.02,
+                "p95": 210.32,
+                "min": 170.35,
+                "max": 214.35
+              },
+              "request_latency_ms": {
+                "avg": 1022.92,
+                "p50": 1014.09,
+                "p95": 1055.83
+              },
+              "output_token_throughput": 248.97,
+              "output_token_throughput_per_user": 304.43,
+              "prefill_throughput_per_user_avg": 11115.27,
+              "prefill_throughput_per_user_p50": 11769.07,
+              "nvidia_total_gpu_power_w": 325.55,
+              "nvidia_output_tokens_per_joule": 0.633,
+              "itl_ms": {
+                "avg": 3.29,
+                "p50": 3.31,
+                "p95": 3.32,
+                "min": 3.23,
+                "max": 3.32
+              }
+            },
+            "dec_2k256_c16": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1185.67,
+                "p50": 1180.38,
+                "p95": 1880.48,
+                "min": 179.31,
+                "max": 1880.99
+              },
+              "request_latency_ms": {
+                "avg": 3968.81,
+                "p50": 3882.28,
+                "p95": 4413.16
+              },
+              "output_token_throughput": 1024.2,
+              "output_token_throughput_per_user": 94.07,
+              "prefill_throughput_per_user_avg": 2425.29,
+              "prefill_throughput_per_user_p50": 1735.04,
+              "nvidia_total_gpu_power_w": 835.7,
+              "nvidia_output_tokens_per_joule": 1.104,
+              "itl_ms": {
+                "avg": 10.92,
+                "p50": 10.83,
+                "p95": 13.81,
+                "min": 8.33,
+                "max": 14.63
+              }
+            },
+            "dec_2k256_c24": {
+              "request_count": 48,
+              "completed_request_count": 48,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.85,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1573.93,
+                "p50": 1552.33,
+                "p95": 2890.99,
+                "min": 179.31,
+                "max": 3056.68
+              },
+              "request_latency_ms": {
+                "avg": 5117.56,
+                "p50": 4921.15,
+                "p95": 6358.25
+              },
+              "output_token_throughput": 1172.73,
+              "output_token_throughput_per_user": 75.28,
+              "prefill_throughput_per_user_avg": 2154.97,
+              "prefill_throughput_per_user_p50": 1319.3,
+              "nvidia_total_gpu_power_w": 834.67,
+              "nvidia_output_tokens_per_joule": 1.306,
+              "itl_ms": {
+                "avg": 13.91,
+                "p50": 14.43,
+                "p95": 18.03,
+                "min": 8.38,
+                "max": 18.92
+              }
+            },
+            "dec_2k256_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 395.72,
+                "p50": 393.7,
+                "p95": 414.98,
+                "min": 374.4,
+                "max": 416.54
+              },
+              "request_latency_ms": {
+                "avg": 2103.13,
+                "p50": 2103.66,
+                "p95": 2158.1
+              },
+              "output_token_throughput": 485.57,
+              "output_token_throughput_per_user": 149.58,
+              "prefill_throughput_per_user_avg": 5181.81,
+              "prefill_throughput_per_user_p50": 5202.32,
+              "nvidia_total_gpu_power_w": 777.48,
+              "nvidia_output_tokens_per_joule": 0.474,
+              "itl_ms": {
+                "avg": 6.7,
+                "p50": 6.7,
+                "p95": 6.98,
+                "min": 6.41,
+                "max": 6.99
+              }
+            },
+            "dec_2k256_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.94,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 846.98,
+                "p50": 1035.51,
+                "p95": 1122.4,
+                "min": 171.75,
+                "max": 1138.5
+              },
+              "request_latency_ms": {
+                "avg": 2923.93,
+                "p50": 2934.51,
+                "p95": 3210.12
+              },
+              "output_token_throughput": 696.65,
+              "output_token_throughput_per_user": 128.41,
+              "prefill_throughput_per_user_avg": 3043.29,
+              "prefill_throughput_per_user_p50": 1977.92,
+              "nvidia_total_gpu_power_w": 811.07,
+              "nvidia_output_tokens_per_joule": 0.758,
+              "itl_ms": {
+                "avg": 8.15,
+                "p50": 8.17,
+                "p95": 10.1,
+                "min": 6.31,
+                "max": 10.12
+              }
+            },
+            "pf_131k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 131072.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 49.99,
+              "ttft_ms": {
+                "avg": 1629.29,
+                "p50": 1629.29,
+                "p95": 1631.09,
+                "min": 1627.3,
+                "max": 1631.29
+              },
+              "request_latency_ms": {
+                "avg": 1629.29,
+                "p50": 1629.29,
+                "p95": 1631.09
+              },
+              "output_token_throughput": 0.61,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 80447.25,
+              "prefill_throughput_per_user_p50": 80447.25,
+              "nvidia_total_gpu_power_w": 784.32,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_32k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 32768.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 24.98,
+              "ttft_ms": {
+                "avg": 709.94,
+                "p50": 709.94,
+                "p95": 721.02,
+                "min": 697.63,
+                "max": 722.25
+              },
+              "request_latency_ms": {
+                "avg": 709.94,
+                "p50": 709.94,
+                "p95": 721.02
+              },
+              "output_token_throughput": 1.4,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 46170.01,
+              "prefill_throughput_per_user_p50": 46170.01,
+              "nvidia_total_gpu_power_w": 355.23,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_64k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 65536.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 49.98,
+              "ttft_ms": {
+                "avg": 919.54,
+                "p50": 919.54,
+                "p95": 932.55,
+                "min": 905.09,
+                "max": 934.0
+              },
+              "request_latency_ms": {
+                "avg": 919.54,
+                "p50": 919.54,
+                "p95": 932.55
+              },
+              "output_token_throughput": 1.08,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 71287.67,
+              "prefill_throughput_per_user_p50": 71287.67,
+              "nvidia_total_gpu_power_w": 504.96,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_8k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 8192.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 481.23,
+                "p50": 481.23,
+                "p95": 631.07,
+                "min": 314.75,
+                "max": 647.72
+              },
+              "request_latency_ms": {
+                "avg": 481.23,
+                "p50": 481.23,
+                "p95": 631.07
+              },
+              "output_token_throughput": 2.07,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 19337.31,
+              "prefill_throughput_per_user_p50": 19337.31,
+              "nvidia_total_gpu_power_w": 231.23,
+              "nvidia_output_tokens_per_joule": 0.004
+            },
+            "poisson_05rps": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.94,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 301.89,
+                "p50": 124.71,
+                "p95": 623.61,
+                "min": 112.48,
+                "max": 631.38
+              },
+              "request_latency_ms": {
+                "avg": 1331.9,
+                "p50": 1199.88,
+                "p95": 2296.87
+              },
+              "output_token_throughput": 113.15,
+              "output_token_throughput_per_user": 278.2,
+              "prefill_throughput_per_user_avg": 6057.58,
+              "prefill_throughput_per_user_p50": 8223.06,
+              "nvidia_total_gpu_power_w": 304.23,
+              "nvidia_output_tokens_per_joule": 0.387,
+              "itl_ms": {
+                "avg": 4.04,
+                "p50": 3.33,
+                "p95": 8.09,
+                "min": 2.78,
+                "max": 8.09
+              }
+            },
+            "poisson_10rps": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 4.15,
+              "ttft_ms": {
+                "avg": 302.3,
+                "p50": 124.43,
+                "p95": 875.89,
+                "min": 70.61,
+                "max": 878.31
+              },
+              "request_latency_ms": {
+                "avg": 1878.26,
+                "p50": 1887.16,
+                "p95": 2916.95
+              },
+              "output_token_throughput": 206.21,
+              "output_token_throughput_per_user": 184.73,
+              "prefill_throughput_per_user_avg": 6601.12,
+              "prefill_throughput_per_user_p50": 8229.7,
+              "nvidia_total_gpu_power_w": 480.13,
+              "nvidia_output_tokens_per_joule": 0.431,
+              "itl_ms": {
+                "avg": 6.18,
+                "p50": 6.91,
+                "p95": 8.41,
+                "min": 2.94,
+                "max": 8.48
+              }
+            },
+            "poisson_20rps": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 380.95,
+                "p50": 147.59,
+                "p95": 962.77,
+                "min": 111.12,
+                "max": 1028.61
+              },
+              "request_latency_ms": {
+                "avg": 2449.33,
+                "p50": 2518.86,
+                "p95": 3472.97
+              },
+              "output_token_throughput": 435.96,
+              "output_token_throughput_per_user": 140.04,
+              "prefill_throughput_per_user_avg": 5352.2,
+              "prefill_throughput_per_user_p50": 7035.71,
+              "nvidia_total_gpu_power_w": 734.3,
+              "nvidia_output_tokens_per_joule": 0.581,
+              "itl_ms": {
+                "avg": 8.11,
+                "p50": 8.79,
+                "p95": 10.45,
+                "min": 3.01,
+                "max": 10.69
+              }
+            },
+            "vis_1080p_c1": {
+              "request_count": 4,
+              "completed_request_count": 4,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 377.67,
+                "p50": 371.61,
+                "p95": 412.81,
+                "min": 348.84,
+                "max": 418.65
+              },
+              "request_latency_ms": {
+                "avg": 768.86,
+                "p50": 766.11,
+                "p95": 797.94
+              },
+              "output_token_throughput": 162.13,
+              "output_token_throughput_per_user": 325.48,
+              "prefill_throughput_per_user_avg": 340.48,
+              "prefill_throughput_per_user_p50": 344.62,
+              "nvidia_total_gpu_power_w": 338.22,
+              "nvidia_output_tokens_per_joule": 0.399,
+              "itl_ms": {
+                "avg": 3.08,
+                "p50": 3.06,
+                "p95": 3.28,
+                "min": 2.89,
+                "max": 3.31
+              }
+            },
+            "vis_1080p_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 908.91,
+                "p50": 1111.23,
+                "p95": 1279.52,
+                "min": 292.81,
+                "max": 1280.46
+              },
+              "request_latency_ms": {
+                "avg": 1754.0,
+                "p50": 2002.67,
+                "p95": 2274.64
+              },
+              "output_token_throughput": 236.49,
+              "output_token_throughput_per_user": 177.63,
+              "prefill_throughput_per_user_avg": 183.94,
+              "prefill_throughput_per_user_p50": 115.19,
+              "nvidia_total_gpu_power_w": 554.86,
+              "nvidia_output_tokens_per_joule": 0.37,
+              "itl_ms": {
+                "avg": 6.65,
+                "p50": 6.78,
+                "p95": 9.16,
+                "min": 3.03,
+                "max": 9.16
+              }
+            }
+          },
+          "evalscope": {},
+          "evalscope_note": "Omitted: bit-identical KL=0.0 (78/78, 6/6 greedy32) to R2_agx_0l_bmtp1."
+        },
+        "R2_agx_0l_bmtp1": {
+          "aiperf": {
+            "dec_128_512_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 512.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 59.32,
+                "p50": 53.67,
+                "p95": 68.98,
+                "min": 53.62,
+                "max": 70.68
+              },
+              "request_latency_ms": {
+                "avg": 1562.91,
+                "p50": 1576.35,
+                "p95": 1685.1
+              },
+              "output_token_throughput": 326.58,
+              "output_token_throughput_per_user": 341.69,
+              "prefill_throughput_per_user_avg": 2194.47,
+              "prefill_throughput_per_user_p50": 2385.13,
+              "nvidia_total_gpu_power_w": 356.58,
+              "nvidia_output_tokens_per_joule": 0.828,
+              "itl_ms": {
+                "avg": 2.94,
+                "p50": 2.98,
+                "p95": 3.16,
+                "min": 2.66,
+                "max": 3.18
+              }
+            },
+            "dec_128_512_c16": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.81,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 325.92,
+                "p50": 243.26,
+                "p95": 627.38,
+                "min": 90.03,
+                "max": 627.86
+              },
+              "request_latency_ms": {
+                "avg": 4346.37,
+                "p50": 4225.69,
+                "p95": 5170.49
+              },
+              "output_token_throughput": 1752.09,
+              "output_token_throughput_per_user": 128.23,
+              "prefill_throughput_per_user_avg": 668.53,
+              "prefill_throughput_per_user_p50": 526.26,
+              "nvidia_total_gpu_power_w": 886.76,
+              "nvidia_output_tokens_per_joule": 1.905,
+              "itl_ms": {
+                "avg": 7.87,
+                "p50": 8.0,
+                "p95": 8.9,
+                "min": 6.37,
+                "max": 9.75
+              }
+            },
+            "dec_128_512_c24": {
+              "request_count": 48,
+              "completed_request_count": 48,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.81,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 481.6,
+                "p50": 345.8,
+                "p95": 1073.8,
+                "min": 97.43,
+                "max": 1073.9
+              },
+              "request_latency_ms": {
+                "avg": 4915.87,
+                "p50": 4822.01,
+                "p95": 5760.13
+              },
+              "output_token_throughput": 2365.38,
+              "output_token_throughput_per_user": 115.68,
+              "prefill_throughput_per_user_avg": 492.52,
+              "prefill_throughput_per_user_p50": 370.16,
+              "nvidia_total_gpu_power_w": 974.79,
+              "nvidia_output_tokens_per_joule": 2.336,
+              "itl_ms": {
+                "avg": 8.68,
+                "p50": 8.61,
+                "p95": 9.72,
+                "min": 7.76,
+                "max": 10.2
+              }
+            },
+            "dec_128_512_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.5,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 131.6,
+                "p50": 115.99,
+                "p95": 261.54,
+                "min": 77.32,
+                "max": 337.55
+              },
+              "request_latency_ms": {
+                "avg": 2279.0,
+                "p50": 2282.56,
+                "p95": 2527.86
+              },
+              "output_token_throughput": 831.85,
+              "output_token_throughput_per_user": 239.16,
+              "prefill_throughput_per_user_avg": 1181.97,
+              "prefill_throughput_per_user_p50": 1103.57,
+              "nvidia_total_gpu_power_w": 771.83,
+              "nvidia_output_tokens_per_joule": 0.956,
+              "itl_ms": {
+                "avg": 4.21,
+                "p50": 4.25,
+                "p95": 4.6,
+                "min": 3.56,
+                "max": 4.71
+              }
+            },
+            "dec_128_512_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.75,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 152.05,
+                "p50": 169.41,
+                "p95": 212.61,
+                "min": 85.93,
+                "max": 263.26
+              },
+              "request_latency_ms": {
+                "avg": 2905.51,
+                "p50": 2950.64,
+                "p95": 3213.36
+              },
+              "output_token_throughput": 1337.05,
+              "output_token_throughput_per_user": 186.72,
+              "prefill_throughput_per_user_avg": 940.1,
+              "prefill_throughput_per_user_p50": 755.61,
+              "nvidia_total_gpu_power_w": 860.49,
+              "nvidia_output_tokens_per_joule": 1.384,
+              "itl_ms": {
+                "avg": 5.39,
+                "p50": 5.47,
+                "p95": 5.95,
+                "min": 4.59,
+                "max": 6.05
+              }
+            },
+            "dec_2k256_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 188.31,
+                "p50": 176.21,
+                "p95": 209.78,
+                "min": 175.23,
+                "max": 213.51
+              },
+              "request_latency_ms": {
+                "avg": 1072.14,
+                "p50": 1062.4,
+                "p95": 1130.37
+              },
+              "output_token_throughput": 237.92,
+              "output_token_throughput_per_user": 288.95,
+              "prefill_throughput_per_user_avg": 10967.45,
+              "prefill_throughput_per_user_p50": 11622.52,
+              "nvidia_total_gpu_power_w": 352.64,
+              "nvidia_output_tokens_per_joule": 0.59,
+              "itl_ms": {
+                "avg": 3.47,
+                "p50": 3.48,
+                "p95": 3.61,
+                "min": 3.3,
+                "max": 3.63
+              }
+            },
+            "dec_2k256_c16": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.94,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1281.73,
+                "p50": 1316.71,
+                "p95": 2313.68,
+                "min": 251.4,
+                "max": 2327.79
+              },
+              "request_latency_ms": {
+                "avg": 4115.53,
+                "p50": 4012.23,
+                "p95": 4960.33
+              },
+              "output_token_throughput": 973.08,
+              "output_token_throughput_per_user": 95.01,
+              "prefill_throughput_per_user_avg": 2272.36,
+              "prefill_throughput_per_user_p50": 1555.4,
+              "nvidia_total_gpu_power_w": 716.94,
+              "nvidia_output_tokens_per_joule": 1.238,
+              "itl_ms": {
+                "avg": 11.12,
+                "p50": 12.18,
+                "p95": 14.44,
+                "min": 6.84,
+                "max": 16.38
+              }
+            },
+            "dec_2k256_c24": {
+              "request_count": 48,
+              "completed_request_count": 48,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1637.63,
+                "p50": 1262.44,
+                "p95": 4109.58,
+                "min": 270.6,
+                "max": 4116.31
+              },
+              "request_latency_ms": {
+                "avg": 5670.18,
+                "p50": 5420.01,
+                "p95": 8962.42
+              },
+              "output_token_throughput": 1043.93,
+              "output_token_throughput_per_user": 69.25,
+              "prefill_throughput_per_user_avg": 2321.95,
+              "prefill_throughput_per_user_p50": 1624.9,
+              "nvidia_total_gpu_power_w": 743.54,
+              "nvidia_output_tokens_per_joule": 1.314,
+              "itl_ms": {
+                "avg": 15.82,
+                "p50": 16.51,
+                "p95": 19.93,
+                "min": 7.08,
+                "max": 21.66
+              }
+            },
+            "dec_2k256_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 429.25,
+                "p50": 391.14,
+                "p95": 690.28,
+                "min": 252.34,
+                "max": 758.31
+              },
+              "request_latency_ms": {
+                "avg": 1722.21,
+                "p50": 1640.34,
+                "p95": 2222.89
+              },
+              "output_token_throughput": 537.43,
+              "output_token_throughput_per_user": 202.5,
+              "prefill_throughput_per_user_avg": 5358.51,
+              "prefill_throughput_per_user_p50": 5236.54,
+              "nvidia_total_gpu_power_w": 635.92,
+              "nvidia_output_tokens_per_joule": 0.713,
+              "itl_ms": {
+                "avg": 5.07,
+                "p50": 4.93,
+                "p95": 6.4,
+                "min": 4.05,
+                "max": 6.64
+              }
+            },
+            "dec_2k256_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 883.41,
+                "p50": 849.62,
+                "p95": 1365.22,
+                "min": 229.5,
+                "max": 1376.77
+              },
+              "request_latency_ms": {
+                "avg": 2712.54,
+                "p50": 2589.48,
+                "p95": 3043.68
+              },
+              "output_token_throughput": 731.7,
+              "output_token_throughput_per_user": 145.26,
+              "prefill_throughput_per_user_avg": 2943.03,
+              "prefill_throughput_per_user_p50": 2426.19,
+              "nvidia_total_gpu_power_w": 675.05,
+              "nvidia_output_tokens_per_joule": 0.972,
+              "itl_ms": {
+                "avg": 7.17,
+                "p50": 6.68,
+                "p95": 8.89,
+                "min": 5.21,
+                "max": 9.19
+              }
+            },
+            "pf_131k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 131072.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 49.99,
+              "ttft_ms": {
+                "avg": 1581.12,
+                "p50": 1581.12,
+                "p95": 1586.08,
+                "min": 1575.61,
+                "max": 1586.63
+              },
+              "request_latency_ms": {
+                "avg": 1581.12,
+                "p50": 1581.12,
+                "p95": 1586.08
+              },
+              "output_token_throughput": 0.63,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 82899.32,
+              "prefill_throughput_per_user_p50": 82899.32,
+              "nvidia_total_gpu_power_w": 807.01,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_32k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 32768.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 24.98,
+              "ttft_ms": {
+                "avg": 701.2,
+                "p50": 701.2,
+                "p95": 722.04,
+                "min": 678.06,
+                "max": 724.35
+              },
+              "request_latency_ms": {
+                "avg": 701.2,
+                "p50": 701.2,
+                "p95": 722.04
+              },
+              "output_token_throughput": 1.42,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 46782.01,
+              "prefill_throughput_per_user_p50": 46782.01,
+              "nvidia_total_gpu_power_w": 352.89,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_64k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 65536.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 49.98,
+              "ttft_ms": {
+                "avg": 897.91,
+                "p50": 897.91,
+                "p95": 913.66,
+                "min": 880.4,
+                "max": 915.42
+              },
+              "request_latency_ms": {
+                "avg": 897.91,
+                "p50": 897.91,
+                "p95": 913.66
+              },
+              "output_token_throughput": 1.11,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 73015.34,
+              "prefill_throughput_per_user_p50": 73015.34,
+              "nvidia_total_gpu_power_w": 494.03,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_8k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 8192.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 478.68,
+                "p50": 478.68,
+                "p95": 626.22,
+                "min": 314.74,
+                "max": 642.62
+              },
+              "request_latency_ms": {
+                "avg": 478.68,
+                "p50": 478.68,
+                "p95": 626.22
+              },
+              "output_token_throughput": 2.08,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 19387.78,
+              "prefill_throughput_per_user_p50": 19387.78,
+              "nvidia_total_gpu_power_w": 207.35,
+              "nvidia_output_tokens_per_joule": 0.004
+            },
+            "poisson_05rps": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.94,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 306.24,
+                "p50": 124.54,
+                "p95": 622.43,
+                "min": 113.42,
+                "max": 623.8
+              },
+              "request_latency_ms": {
+                "avg": 1174.35,
+                "p50": 1057.02,
+                "p95": 1496.02
+              },
+              "output_token_throughput": 113.18,
+              "output_token_throughput_per_user": 296.83,
+              "prefill_throughput_per_user_avg": 5933.52,
+              "prefill_throughput_per_user_p50": 8231.28,
+              "nvidia_total_gpu_power_w": 288.91,
+              "nvidia_output_tokens_per_joule": 0.409,
+              "itl_ms": {
+                "avg": 3.41,
+                "p50": 3.38,
+                "p95": 3.94,
+                "min": 2.88,
+                "max": 4.4
+              }
+            },
+            "poisson_10rps": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 369.34,
+                "p50": 151.96,
+                "p95": 894.67,
+                "min": 113.97,
+                "max": 897.48
+              },
+              "request_latency_ms": {
+                "avg": 1389.92,
+                "p50": 1270.64,
+                "p95": 2117.17
+              },
+              "output_token_throughput": 212.42,
+              "output_token_throughput_per_user": 255.82,
+              "prefill_throughput_per_user_avg": 5348.27,
+              "prefill_throughput_per_user_p50": 6756.5,
+              "nvidia_total_gpu_power_w": 385.27,
+              "nvidia_output_tokens_per_joule": 0.556,
+              "itl_ms": {
+                "avg": 4.0,
+                "p50": 3.9,
+                "p95": 5.06,
+                "min": 3.0,
+                "max": 5.3
+              }
+            },
+            "poisson_20rps": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 6.23,
+              "ttft_ms": {
+                "avg": 348.57,
+                "p50": 162.35,
+                "p95": 1039.84,
+                "min": 49.49,
+                "max": 1127.74
+              },
+              "request_latency_ms": {
+                "avg": 1610.22,
+                "p50": 1570.76,
+                "p95": 2377.37
+              },
+              "output_token_throughput": 448.63,
+              "output_token_throughput_per_user": 210.54,
+              "prefill_throughput_per_user_avg": 5513.14,
+              "prefill_throughput_per_user_p50": 6307.99,
+              "nvidia_total_gpu_power_w": 564.45,
+              "nvidia_output_tokens_per_joule": 0.781,
+              "itl_ms": {
+                "avg": 4.95,
+                "p50": 4.76,
+                "p95": 6.36,
+                "min": 3.33,
+                "max": 6.89
+              }
+            },
+            "vis_1080p_c1": {
+              "request_count": 4,
+              "completed_request_count": 4,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 375.65,
+                "p50": 368.75,
+                "p95": 406.94,
+                "min": 351.99,
+                "max": 413.09
+              },
+              "request_latency_ms": {
+                "avg": 798.46,
+                "p50": 799.06,
+                "p95": 824.12
+              },
+              "output_token_throughput": 155.97,
+              "output_token_throughput_per_user": 302.26,
+              "prefill_throughput_per_user_avg": 341.95,
+              "prefill_throughput_per_user_p50": 347.14,
+              "nvidia_total_gpu_power_w": 346.82,
+              "nvidia_output_tokens_per_joule": 0.38,
+              "itl_ms": {
+                "avg": 3.33,
+                "p50": 3.41,
+                "p95": 3.57,
+                "min": 2.93,
+                "max": 3.57
+              }
+            },
+            "vis_1080p_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 936.54,
+                "p50": 748.93,
+                "p95": 1356.11,
+                "min": 496.38,
+                "max": 1357.26
+              },
+              "request_latency_ms": {
+                "avg": 1491.92,
+                "p50": 1363.7,
+                "p95": 1897.99
+              },
+              "output_token_throughput": 306.74,
+              "output_token_throughput_per_user": 231.99,
+              "prefill_throughput_per_user_avg": 153.88,
+              "prefill_throughput_per_user_p50": 170.91,
+              "nvidia_total_gpu_power_w": 519.22,
+              "nvidia_output_tokens_per_joule": 0.479,
+              "itl_ms": {
+                "avg": 4.37,
+                "p50": 4.55,
+                "p95": 4.92,
+                "min": 3.41,
+                "max": 5.05
+              }
+            }
+          },
+          "evalscope": {
+            "aime25": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8,
+              "score_pct": 80.0,
+              "num": 30,
+              "num_correct": 24,
+              "elapsed_s": 99.4
+            },
+            "gpqa_diamond": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.88,
+              "score_pct": 88.0,
+              "num": 50,
+              "num_correct": 44,
+              "elapsed_s": 91.4
+            },
+            "math_500": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9833,
+              "score_pct": 98.33,
+              "num": 60,
+              "num_correct": 59,
+              "elapsed_s": 30.2
+            },
+            "mmlu_pro": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8367,
+              "score_pct": 83.67,
+              "num": 98,
+              "num_correct": 82,
+              "elapsed_s": 36.4
+            },
+            "ifeval": {
+              "ok": true,
+              "metric": "prompt_level_strict",
+              "score": 0.8384,
+              "score_pct": 83.84,
+              "num": 99,
+              "num_correct": null,
+              "elapsed_s": 90.3,
+              "all_metrics": {
+                "prompt_level_strict": 0.8384,
+                "inst_level_strict": 0.8875,
+                "prompt_level_loose": 0.8788,
+                "inst_level_loose": 0.9125
+              }
+            },
+            "humaneval_plus": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9024,
+              "score_pct": 90.24,
+              "num": 164,
+              "num_correct": 148,
+              "elapsed_s": 492.4
+            },
+            "live_code_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.825,
+              "score_pct": 82.5,
+              "num": 40,
+              "num_correct": 33,
+              "elapsed_s": 51.8
+            },
+            "bfcl_v4": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.5957,
+              "score_pct": 59.57,
+              "num": 141,
+              "num_correct": 84,
+              "elapsed_s": 342.4,
+              "subsets": {
+                "live_irrelevance": {
+                  "score": 0.76,
+                  "score_pct": 76.0,
+                  "num": 25
+                },
+                "live_multiple": {
+                  "score": 0.88,
+                  "score_pct": 88.0,
+                  "num": 25
+                },
+                "live_parallel": {
+                  "score": 0.75,
+                  "score_pct": 75.0,
+                  "num": 16
+                },
+                "multi_turn_base": {
+                  "score": 0.68,
+                  "score_pct": 68.0,
+                  "num": 25
+                },
+                "multi_turn_miss_func": {
+                  "score": 0.28,
+                  "score_pct": 28.0,
+                  "num": 25
+                },
+                "multi_turn_miss_param": {
+                  "score": 0.28,
+                  "score_pct": 28.0,
+                  "num": 25
+                }
+              }
+            },
+            "ocr_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.79,
+              "score_pct": 79.0,
+              "num": 100,
+              "num_correct": 79,
+              "elapsed_s": 75.0,
+              "http_400_count": 0,
+              "slot_mismatch_count": 0
+            },
+            "docvqa": {
+              "ok": true,
+              "metric": "anls",
+              "score": 0.9721,
+              "score_pct": 97.21,
+              "num": 50,
+              "num_correct": null,
+              "elapsed_s": 72.6
+            },
+            "real_world_qa": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.86,
+              "score_pct": 86.0,
+              "num": 50,
+              "num_correct": 43,
+              "elapsed_s": 33.0
+            },
+            "openai_mrcr": {
+              "ok": true,
+              "metric": "mrcr_score",
+              "score": 1.0,
+              "score_pct": 100.0,
+              "num": 16,
+              "num_correct": null,
+              "elapsed_s": 46.7
+            }
+          },
+          "evalscope_summary": {
+            "datasets_completed": 12,
+            "macro_12_pct": 85.7,
+            "common_8_pct": 88.32
+          }
+        },
+        "R3_agx_lora05_bmtp1": {
+          "aiperf": {
+            "dec_128_512_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.67,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 59.31,
+                "p50": 54.01,
+                "p95": 68.95,
+                "min": 53.31,
+                "max": 70.61
+              },
+              "request_latency_ms": {
+                "avg": 1803.4,
+                "p50": 1897.95,
+                "p95": 1923.63
+              },
+              "output_token_throughput": 282.92,
+              "output_token_throughput_per_user": 295.11,
+              "prefill_throughput_per_user_avg": 2194.59,
+              "prefill_throughput_per_user_p50": 2369.9,
+              "nvidia_total_gpu_power_w": 361.97,
+              "nvidia_output_tokens_per_joule": 0.734,
+              "itl_ms": {
+                "avg": 3.42,
+                "p50": 3.58,
+                "p95": 3.66,
+                "min": 3.0,
+                "max": 3.66
+              }
+            },
+            "dec_128_512_c16": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.69,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 287.77,
+                "p50": 171.99,
+                "p95": 589.23,
+                "min": 89.51,
+                "max": 589.34
+              },
+              "request_latency_ms": {
+                "avg": 4227.2,
+                "p50": 4307.12,
+                "p95": 5012.55
+              },
+              "output_token_throughput": 1802.47,
+              "output_token_throughput_per_user": 131.47,
+              "prefill_throughput_per_user_avg": 691.93,
+              "prefill_throughput_per_user_p50": 744.26,
+              "nvidia_total_gpu_power_w": 863.85,
+              "nvidia_output_tokens_per_joule": 1.974,
+              "itl_ms": {
+                "avg": 7.71,
+                "p50": 7.87,
+                "p95": 8.75,
+                "min": 5.8,
+                "max": 9.55
+              }
+            },
+            "dec_128_512_c24": {
+              "request_count": 48,
+              "completed_request_count": 48,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.85,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 504.94,
+                "p50": 412.17,
+                "p95": 1100.63,
+                "min": 94.47,
+                "max": 1101.25
+              },
+              "request_latency_ms": {
+                "avg": 4854.49,
+                "p50": 4708.77,
+                "p95": 5764.4
+              },
+              "output_token_throughput": 2402.06,
+              "output_token_throughput_per_user": 117.92,
+              "prefill_throughput_per_user_avg": 485.74,
+              "prefill_throughput_per_user_p50": 310.65,
+              "nvidia_total_gpu_power_w": 960.5,
+              "nvidia_output_tokens_per_joule": 2.385,
+              "itl_ms": {
+                "avg": 8.51,
+                "p50": 8.39,
+                "p95": 9.55,
+                "min": 7.6,
+                "max": 10.33
+              }
+            },
+            "dec_128_512_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 160.48,
+                "p50": 111.53,
+                "p95": 342.21,
+                "min": 78.25,
+                "max": 345.66
+              },
+              "request_latency_ms": {
+                "avg": 2274.67,
+                "p50": 2262.16,
+                "p95": 2619.98
+              },
+              "output_token_throughput": 830.16,
+              "output_token_throughput_per_user": 244.69,
+              "prefill_throughput_per_user_avg": 1076.97,
+              "prefill_throughput_per_user_p50": 1147.77,
+              "nvidia_total_gpu_power_w": 768.75,
+              "nvidia_output_tokens_per_joule": 0.957,
+              "itl_ms": {
+                "avg": 4.14,
+                "p50": 4.22,
+                "p95": 4.7,
+                "min": 3.33,
+                "max": 4.8
+              }
+            },
+            "dec_128_512_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.75,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 165.09,
+                "p50": 173.71,
+                "p95": 247.75,
+                "min": 76.9,
+                "max": 353.28
+              },
+              "request_latency_ms": {
+                "avg": 2963.27,
+                "p50": 2968.87,
+                "p95": 3357.76
+              },
+              "output_token_throughput": 1271.18,
+              "output_token_throughput_per_user": 183.83,
+              "prefill_throughput_per_user_avg": 903.14,
+              "prefill_throughput_per_user_p50": 736.85,
+              "nvidia_total_gpu_power_w": 832.09,
+              "nvidia_output_tokens_per_joule": 1.419,
+              "itl_ms": {
+                "avg": 5.48,
+                "p50": 5.52,
+                "p95": 6.04,
+                "min": 4.62,
+                "max": 6.64
+              }
+            },
+            "dec_2k256_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 187.31,
+                "p50": 175.79,
+                "p95": 207.41,
+                "min": 175.21,
+                "max": 210.92
+              },
+              "request_latency_ms": {
+                "avg": 1068.65,
+                "p50": 1040.09,
+                "p95": 1128.05
+              },
+              "output_token_throughput": 238.69,
+              "output_token_throughput_per_user": 289.72,
+              "prefill_throughput_per_user_avg": 11016.35,
+              "prefill_throughput_per_user_p50": 11650.36,
+              "nvidia_total_gpu_power_w": 335.0,
+              "nvidia_output_tokens_per_joule": 0.605,
+              "itl_ms": {
+                "avg": 3.46,
+                "p50": 3.39,
+                "p95": 3.61,
+                "min": 3.34,
+                "max": 3.63
+              }
+            },
+            "dec_2k256_c16": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1052.85,
+                "p50": 698.96,
+                "p95": 2495.87,
+                "min": 272.16,
+                "max": 2499.61
+              },
+              "request_latency_ms": {
+                "avg": 4143.63,
+                "p50": 4080.24,
+                "p95": 6020.65
+              },
+              "output_token_throughput": 954.64,
+              "output_token_throughput_per_user": 87.95,
+              "prefill_throughput_per_user_avg": 2990.58,
+              "prefill_throughput_per_user_p50": 2930.45,
+              "nvidia_total_gpu_power_w": 715.86,
+              "nvidia_output_tokens_per_joule": 1.21,
+              "itl_ms": {
+                "avg": 12.13,
+                "p50": 12.43,
+                "p95": 16.39,
+                "min": 6.39,
+                "max": 18.45
+              }
+            },
+            "dec_2k256_c24": {
+              "request_count": 48,
+              "completed_request_count": 48,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.92,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1561.32,
+                "p50": 1269.99,
+                "p95": 3666.94,
+                "min": 280.84,
+                "max": 4155.21
+              },
+              "request_latency_ms": {
+                "avg": 5633.96,
+                "p50": 5500.29,
+                "p95": 8207.83
+              },
+              "output_token_throughput": 1057.94,
+              "output_token_throughput_per_user": 67.77,
+              "prefill_throughput_per_user_avg": 2487.84,
+              "prefill_throughput_per_user_p50": 1612.61,
+              "nvidia_total_gpu_power_w": 733.07,
+              "nvidia_output_tokens_per_joule": 1.352,
+              "itl_ms": {
+                "avg": 15.98,
+                "p50": 16.98,
+                "p95": 20.0,
+                "min": 6.94,
+                "max": 21.43
+              }
+            },
+            "dec_2k256_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.75,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 491.14,
+                "p50": 480.91,
+                "p95": 669.82,
+                "min": 209.86,
+                "max": 679.61
+              },
+              "request_latency_ms": {
+                "avg": 1727.38,
+                "p50": 1698.24,
+                "p95": 1932.42
+              },
+              "output_token_throughput": 564.27,
+              "output_token_throughput_per_user": 210.96,
+              "prefill_throughput_per_user_avg": 4670.92,
+              "prefill_throughput_per_user_p50": 4258.99,
+              "nvidia_total_gpu_power_w": 609.67,
+              "nvidia_output_tokens_per_joule": 0.723,
+              "itl_ms": {
+                "avg": 4.85,
+                "p50": 4.81,
+                "p95": 5.95,
+                "min": 3.56,
+                "max": 6.25
+              }
+            },
+            "dec_2k256_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 818.48,
+                "p50": 794.94,
+                "p95": 1292.91,
+                "min": 199.42,
+                "max": 1313.96
+              },
+              "request_latency_ms": {
+                "avg": 2609.02,
+                "p50": 2600.42,
+                "p95": 3049.12
+              },
+              "output_token_throughput": 776.09,
+              "output_token_throughput_per_user": 148.29,
+              "prefill_throughput_per_user_avg": 3241.03,
+              "prefill_throughput_per_user_p50": 2583.66,
+              "nvidia_total_gpu_power_w": 652.15,
+              "nvidia_output_tokens_per_joule": 0.993,
+              "itl_ms": {
+                "avg": 7.02,
+                "p50": 6.29,
+                "p95": 9.8,
+                "min": 4.87,
+                "max": 11.65
+              }
+            },
+            "pf_131k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 131072.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 49.99,
+              "ttft_ms": {
+                "avg": 1595.91,
+                "p50": 1595.91,
+                "p95": 1598.49,
+                "min": 1593.05,
+                "max": 1598.77
+              },
+              "request_latency_ms": {
+                "avg": 1595.91,
+                "p50": 1595.91,
+                "p95": 1598.49
+              },
+              "output_token_throughput": 0.62,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 82129.99,
+              "prefill_throughput_per_user_p50": 82129.99,
+              "nvidia_total_gpu_power_w": 802.21,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_32k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 32768.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 24.98,
+              "ttft_ms": {
+                "avg": 695.13,
+                "p50": 695.13,
+                "p95": 695.25,
+                "min": 694.99,
+                "max": 695.26
+              },
+              "request_latency_ms": {
+                "avg": 695.13,
+                "p50": 695.13,
+                "p95": 695.25
+              },
+              "output_token_throughput": 1.43,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 47139.72,
+              "prefill_throughput_per_user_p50": 47139.72,
+              "nvidia_total_gpu_power_w": 370.37,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_64k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 65536.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 49.98,
+              "ttft_ms": {
+                "avg": 918.51,
+                "p50": 918.51,
+                "p95": 925.99,
+                "min": 910.2,
+                "max": 926.82
+              },
+              "request_latency_ms": {
+                "avg": 918.51,
+                "p50": 918.51,
+                "p95": 925.99
+              },
+              "output_token_throughput": 1.08,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 71356.28,
+              "prefill_throughput_per_user_p50": 71356.28,
+              "nvidia_total_gpu_power_w": 569.47,
+              "nvidia_output_tokens_per_joule": 0.001
+            },
+            "pf_8k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 8192.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 508.67,
+                "p50": 508.67,
+                "p95": 676.17,
+                "min": 322.56,
+                "max": 694.78
+              },
+              "request_latency_ms": {
+                "avg": 508.67,
+                "p50": 508.67,
+                "p95": 676.17
+              },
+              "output_token_throughput": 1.95,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 18593.7,
+              "prefill_throughput_per_user_p50": 18593.7,
+              "nvidia_total_gpu_power_w": 229.29,
+              "nvidia_output_tokens_per_joule": 0.003
+            },
+            "poisson_05rps": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 306.81,
+                "p50": 123.55,
+                "p95": 625.14,
+                "min": 113.19,
+                "max": 627.37
+              },
+              "request_latency_ms": {
+                "avg": 1194.61,
+                "p50": 1018.4,
+                "p95": 1545.13
+              },
+              "output_token_throughput": 113.08,
+              "output_token_throughput_per_user": 289.76,
+              "prefill_throughput_per_user_avg": 5922.26,
+              "prefill_throughput_per_user_p50": 8306.68,
+              "nvidia_total_gpu_power_w": 290.36,
+              "nvidia_output_tokens_per_joule": 0.406,
+              "itl_ms": {
+                "avg": 3.48,
+                "p50": 3.43,
+                "p95": 3.97,
+                "min": 3.11,
+                "max": 4.77
+              }
+            },
+            "poisson_10rps": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.96,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 370.74,
+                "p50": 164.9,
+                "p95": 892.56,
+                "min": 112.54,
+                "max": 896.52
+              },
+              "request_latency_ms": {
+                "avg": 1384.92,
+                "p50": 1280.92,
+                "p95": 2054.91
+              },
+              "output_token_throughput": 213.18,
+              "output_token_throughput_per_user": 258.65,
+              "prefill_throughput_per_user_avg": 5278.07,
+              "prefill_throughput_per_user_p50": 6211.16,
+              "nvidia_total_gpu_power_w": 386.19,
+              "nvidia_output_tokens_per_joule": 0.561,
+              "itl_ms": {
+                "avg": 3.98,
+                "p50": 3.82,
+                "p95": 5.45,
+                "min": 3.24,
+                "max": 5.59
+              }
+            },
+            "poisson_20rps": {
+              "request_count": 32,
+              "completed_request_count": 32,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.91,
+              "cache_read_pct": 6.23,
+              "ttft_ms": {
+                "avg": 339.84,
+                "p50": 160.43,
+                "p95": 964.11,
+                "min": 26.42,
+                "max": 1132.2
+              },
+              "request_latency_ms": {
+                "avg": 1630.2,
+                "p50": 1575.4,
+                "p95": 2538.85
+              },
+              "output_token_throughput": 452.56,
+              "output_token_throughput_per_user": 208.86,
+              "prefill_throughput_per_user_avg": 6082.38,
+              "prefill_throughput_per_user_p50": 6383.81,
+              "nvidia_total_gpu_power_w": 558.9,
+              "nvidia_output_tokens_per_joule": 0.791,
+              "itl_ms": {
+                "avg": 5.06,
+                "p50": 5.19,
+                "p95": 6.5,
+                "min": 2.97,
+                "max": 6.81
+              }
+            },
+            "vis_1080p_c1": {
+              "request_count": 4,
+              "completed_request_count": 4,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 381.08,
+                "p50": 375.62,
+                "p95": 414.19,
+                "min": 352.35,
+                "max": 420.75
+              },
+              "request_latency_ms": {
+                "avg": 778.11,
+                "p50": 770.05,
+                "p95": 803.35
+              },
+              "output_token_throughput": 160.13,
+              "output_token_throughput_per_user": 320.3,
+              "prefill_throughput_per_user_avg": 337.26,
+              "prefill_throughput_per_user_p50": 340.78,
+              "nvidia_total_gpu_power_w": 347.16,
+              "nvidia_output_tokens_per_joule": 0.399,
+              "itl_ms": {
+                "avg": 3.13,
+                "p50": 3.07,
+                "p95": 3.29,
+                "min": 3.05,
+                "max": 3.32
+              }
+            },
+            "vis_1080p_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 127.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 978.67,
+                "p50": 963.26,
+                "p95": 1476.17,
+                "min": 379.34,
+                "max": 1476.72
+              },
+              "request_latency_ms": {
+                "avg": 1520.59,
+                "p50": 1542.56,
+                "p95": 2164.89
+              },
+              "output_token_throughput": 278.76,
+              "output_token_throughput_per_user": 244.87,
+              "prefill_throughput_per_user_avg": 169.76,
+              "prefill_throughput_per_user_p50": 133.15,
+              "nvidia_total_gpu_power_w": 490.51,
+              "nvidia_output_tokens_per_joule": 0.467,
+              "itl_ms": {
+                "avg": 4.27,
+                "p50": 4.48,
+                "p95": 5.43,
+                "min": 2.95,
+                "max": 5.63
+              }
+            }
+          },
+          "evalscope": {
+            "aime25": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.7333,
+              "score_pct": 73.33,
+              "num": 30,
+              "num_correct": 22,
+              "elapsed_s": 114.9
+            },
+            "gpqa_diamond": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.86,
+              "score_pct": 86.0,
+              "num": 50,
+              "num_correct": 43,
+              "elapsed_s": 101.7
+            },
+            "math_500": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9833,
+              "score_pct": 98.33,
+              "num": 60,
+              "num_correct": 59,
+              "elapsed_s": 48.2
+            },
+            "mmlu_pro": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8367,
+              "score_pct": 83.67,
+              "num": 98,
+              "num_correct": 82,
+              "elapsed_s": 29.6
+            },
+            "ifeval": {
+              "ok": true,
+              "metric": "prompt_level_strict",
+              "score": 0.8586,
+              "score_pct": 85.86,
+              "num": 99,
+              "num_correct": null,
+              "elapsed_s": 84.7,
+              "all_metrics": {
+                "prompt_level_strict": 0.8586,
+                "inst_level_strict": 0.9062,
+                "prompt_level_loose": 0.8788,
+                "inst_level_loose": 0.9187
+              }
+            },
+            "humaneval_plus": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9329,
+              "score_pct": 93.29,
+              "num": 164,
+              "num_correct": 153,
+              "elapsed_s": 204.3
+            },
+            "live_code_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.95,
+              "score_pct": 95.0,
+              "num": 40,
+              "num_correct": 38,
+              "elapsed_s": 50.3
+            },
+            "bfcl_v4": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.5532,
+              "score_pct": 55.32,
+              "num": 141,
+              "num_correct": 78,
+              "elapsed_s": 866.3,
+              "subsets": {
+                "live_irrelevance": {
+                  "score": 0.84,
+                  "score_pct": 84.0,
+                  "num": 25
+                },
+                "live_multiple": {
+                  "score": 0.84,
+                  "score_pct": 84.0,
+                  "num": 25
+                },
+                "live_parallel": {
+                  "score": 0.75,
+                  "score_pct": 75.0,
+                  "num": 16
+                },
+                "multi_turn_base": {
+                  "score": 0.52,
+                  "score_pct": 52.0,
+                  "num": 25
+                },
+                "multi_turn_miss_func": {
+                  "score": 0.2,
+                  "score_pct": 20.0,
+                  "num": 25
+                },
+                "multi_turn_miss_param": {
+                  "score": 0.24,
+                  "score_pct": 24.0,
+                  "num": 25
+                }
+              }
+            },
+            "ocr_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.81,
+              "score_pct": 81.0,
+              "num": 100,
+              "num_correct": 81,
+              "elapsed_s": 77.0,
+              "http_400_count": 0,
+              "slot_mismatch_count": 0
+            },
+            "docvqa": {
+              "ok": true,
+              "metric": "anls",
+              "score": 0.9716,
+              "score_pct": 97.16,
+              "num": 50,
+              "num_correct": null,
+              "elapsed_s": 97.8
+            },
+            "real_world_qa": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9,
+              "score_pct": 90.0,
+              "num": 50,
+              "num_correct": 45,
+              "elapsed_s": 48.1
+            },
+            "openai_mrcr": {
+              "ok": true,
+              "metric": "mrcr_score",
+              "score": 0.9999,
+              "score_pct": 99.99,
+              "num": 16,
+              "num_correct": null,
+              "elapsed_s": 45.6
+            }
+          },
+          "evalscope_summary": {
+            "datasets_completed": 12,
+            "macro_12_pct": 86.58,
+            "common_8_pct": 89.43
+          }
+        }
+      }
+    },
+    "2x-rtx3090-sm86": {
+      "arch": "sm_86",
+      "gpu_count": 2,
+      "disclosures": [
+        "vanilla_0l lacked strata-vision binary on 2x3090 WSL2, so vis_1080p_c1/c4 and vision evalscope suites (ocr_bench, docvqa, real_world_qa) ran on AGX arms only.",
+        "vanilla_0l bfcl_v4 failed with APITimeoutError after 1,690.5s (rc=1); AGX arms completed bfcl_v4 cleanly in 401.9s (0-LoRA) and 377.9s (+LoRA :0.5).",
+        "2x3090 aiperf ran over the 2.5 GbE host link without remote pynvml telemetry (live NVML power/tok-per-J telemetry lives in dual_rig_showcase_summary.json)."
+      ],
+      "arms": {
+        "vanilla_0l": {
+          "vision_enabled": false,
+          "aiperf": {
+            "dec_128_512_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 305.24,
+                "p50": 147.91,
+                "p95": 574.08,
+                "min": 146.39,
+                "max": 621.43
+              },
+              "request_latency_ms": {
+                "avg": 2399.85,
+                "p50": 2330.54,
+                "p95": 2855.14
+              },
+              "output_token_throughput": 212.44,
+              "output_token_throughput_per_user": 246.02,
+              "prefill_throughput_per_user_avg": 648.59,
+              "prefill_throughput_per_user_p50": 865.38,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.11,
+                "p50": 4.28,
+                "p95": 4.47,
+                "min": 3.55,
+                "max": 4.49
+              }
+            },
+            "dec_128_512_c12": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.92,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1328.28,
+                "p50": 1324.82,
+                "p95": 2329.94,
+                "min": 166.16,
+                "max": 2505.16
+              },
+              "request_latency_ms": {
+                "avg": 10496.5,
+                "p50": 10500.67,
+                "p95": 10892.86
+              },
+              "output_token_throughput": 584.55,
+              "output_token_throughput_per_user": 55.92,
+              "prefill_throughput_per_user_avg": 147.05,
+              "prefill_throughput_per_user_p50": 96.88,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 17.94,
+                "p50": 17.93,
+                "p95": 19.49,
+                "min": 16.13,
+                "max": 19.81
+              }
+            },
+            "dec_128_512_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.75,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 624.78,
+                "p50": 612.78,
+                "p95": 1057.65,
+                "min": 148.48,
+                "max": 1112.46
+              },
+              "request_latency_ms": {
+                "avg": 5685.14,
+                "p50": 5686.6,
+                "p95": 5884.78
+              },
+              "output_token_throughput": 359.56,
+              "output_token_throughput_per_user": 101.06,
+              "prefill_throughput_per_user_avg": 299.78,
+              "prefill_throughput_per_user_p50": 209.02,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 9.91,
+                "p50": 9.91,
+                "p95": 10.4,
+                "min": 9.33,
+                "max": 10.46
+              }
+            },
+            "dec_128_512_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.56,
+              "cache_read_pct": 6.08,
+              "ttft_ms": {
+                "avg": 874.9,
+                "p50": 869.81,
+                "p95": 1435.97,
+                "min": 163.8,
+                "max": 1542.47
+              },
+              "request_latency_ms": {
+                "avg": 7683.54,
+                "p50": 7686.98,
+                "p95": 7792.3
+              },
+              "output_token_throughput": 531.92,
+              "output_token_throughput_per_user": 75.17,
+              "prefill_throughput_per_user_avg": 203.98,
+              "prefill_throughput_per_user_p50": 147.54,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 13.34,
+                "p50": 13.35,
+                "p95": 14.31,
+                "min": 12.22,
+                "max": 14.55
+              }
+            },
+            "dec_2k256_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 610.03,
+                "p50": 469.5,
+                "p95": 861.47,
+                "min": 455.55,
+                "max": 905.03
+              },
+              "request_latency_ms": {
+                "avg": 1749.59,
+                "p50": 1627.34,
+                "p95": 1966.7
+              },
+              "output_token_throughput": 145.9,
+              "output_token_throughput_per_user": 223.93,
+              "prefill_throughput_per_user_avg": 3706.87,
+              "prefill_throughput_per_user_p50": 4362.05,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.47,
+                "p50": 4.5,
+                "p95": 4.59,
+                "min": 4.31,
+                "max": 4.6
+              }
+            },
+            "dec_2k256_c12": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.92,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 3239.56,
+                "p50": 3243.44,
+                "p95": 5604.28,
+                "min": 508.09,
+                "max": 6020.13
+              },
+              "request_latency_ms": {
+                "avg": 9667.18,
+                "p50": 9664.53,
+                "p95": 9878.36
+              },
+              "output_token_throughput": 317.31,
+              "output_token_throughput_per_user": 42.47,
+              "prefill_throughput_per_user_avg": 963.03,
+              "prefill_throughput_per_user_p50": 631.7,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 25.22,
+                "p50": 25.23,
+                "p95": 34.93,
+                "min": 15.09,
+                "max": 35.26
+              }
+            },
+            "dec_2k256_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.75,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1395.6,
+                "p50": 1397.69,
+                "p95": 2161.93,
+                "min": 485.64,
+                "max": 2313.39
+              },
+              "request_latency_ms": {
+                "avg": 4459.87,
+                "p50": 4459.0,
+                "p95": 4691.3
+              },
+              "output_token_throughput": 229.05,
+              "output_token_throughput_per_user": 85.7,
+              "prefill_throughput_per_user_avg": 1835.85,
+              "prefill_throughput_per_user_p50": 1465.31,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 12.03,
+                "p50": 12.01,
+                "p95": 14.84,
+                "min": 9.22,
+                "max": 14.85
+              }
+            },
+            "dec_2k256_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.81,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 2404.84,
+                "p50": 2406.91,
+                "p95": 3988.99,
+                "min": 508.62,
+                "max": 4358.34
+              },
+              "request_latency_ms": {
+                "avg": 7039.19,
+                "p50": 7037.77,
+                "p95": 7351.18
+              },
+              "output_token_throughput": 290.43,
+              "output_token_throughput_per_user": 58.3,
+              "prefill_throughput_per_user_avg": 1186.54,
+              "prefill_throughput_per_user_p50": 850.94,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 18.19,
+                "p50": 18.18,
+                "p95": 24.62,
+                "min": 11.68,
+                "max": 24.87
+              }
+            },
+            "pf_32k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 32768.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 5268.13,
+                "p50": 5268.13,
+                "p95": 5472.61,
+                "min": 5040.94,
+                "max": 5495.33
+              },
+              "request_latency_ms": {
+                "avg": 5268.13,
+                "p50": 5268.13,
+                "p95": 5472.61
+              },
+              "output_token_throughput": 0.19,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 6231.63,
+              "prefill_throughput_per_user_p50": 6231.63,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "pf_64k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 65536.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 24.99,
+              "ttft_ms": {
+                "avg": 7049.05,
+                "p50": 7049.05,
+                "p95": 8196.39,
+                "min": 5774.23,
+                "max": 8323.87
+              },
+              "request_latency_ms": {
+                "avg": 7049.05,
+                "p50": 7049.05,
+                "p95": 8196.39
+              },
+              "output_token_throughput": 0.14,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 9611.5,
+              "prefill_throughput_per_user_p50": 9611.5,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "pf_8k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 8192.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1889.58,
+                "p50": 1889.58,
+                "p95": 2248.42,
+                "min": 1490.86,
+                "max": 2288.3
+              },
+              "request_latency_ms": {
+                "avg": 1889.58,
+                "p50": 1889.58,
+                "p95": 2248.42
+              },
+              "output_token_throughput": 0.53,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 4537.38,
+              "prefill_throughput_per_user_p50": 4537.38,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "poisson_05rps": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.94,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 387.78,
+                "p50": 305.84,
+                "p95": 709.75,
+                "min": 298.81,
+                "max": 735.19
+              },
+              "request_latency_ms": {
+                "avg": 2630.53,
+                "p50": 2606.84,
+                "p95": 3627.7
+              },
+              "output_token_throughput": 110.98,
+              "output_token_throughput_per_user": 126.72,
+              "prefill_throughput_per_user_avg": 2920.63,
+              "prefill_throughput_per_user_p50": 3348.2,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 8.8,
+                "p50": 8.97,
+                "p95": 12.61,
+                "min": 4.53,
+                "max": 13.27
+              }
+            },
+            "poisson_10rps": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.96,
+              "cache_read_pct": 8.3,
+              "ttft_ms": {
+                "avg": 413.89,
+                "p50": 316.91,
+                "p95": 734.52,
+                "min": 57.13,
+                "max": 768.72
+              },
+              "request_latency_ms": {
+                "avg": 3664.04,
+                "p50": 3680.73,
+                "p95": 4519.63
+              },
+              "output_token_throughput": 203.79,
+              "output_token_throughput_per_user": 83.26,
+              "prefill_throughput_per_user_avg": 3826.58,
+              "prefill_throughput_per_user_p50": 3231.28,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 12.75,
+                "p50": 13.14,
+                "p95": 16.24,
+                "min": 5.66,
+                "max": 16.53
+              }
+            }
+          },
+          "evalscope": {
+            "aime25": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8333,
+              "score_pct": 83.33,
+              "num": 30,
+              "num_correct": 25,
+              "elapsed_s": 288.3
+            },
+            "gpqa_diamond": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.88,
+              "score_pct": 88.0,
+              "num": 50,
+              "num_correct": 44,
+              "elapsed_s": 232.9
+            },
+            "math_500": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9833,
+              "score_pct": 98.33,
+              "num": 60,
+              "num_correct": 59,
+              "elapsed_s": 67.3
+            },
+            "mmlu_pro": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8571,
+              "score_pct": 85.71,
+              "num": 98,
+              "num_correct": 84,
+              "elapsed_s": 91.7
+            },
+            "ifeval": {
+              "ok": true,
+              "metric": "prompt_level_strict",
+              "score": 0.7778,
+              "score_pct": 77.78,
+              "num": 99,
+              "num_correct": null,
+              "elapsed_s": 200.9,
+              "all_metrics": {
+                "prompt_level_strict": 0.7778,
+                "inst_level_strict": 0.85,
+                "prompt_level_loose": 0.8081,
+                "inst_level_loose": 0.875
+              }
+            },
+            "humaneval_plus": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9207,
+              "score_pct": 92.07,
+              "num": 164,
+              "num_correct": 151,
+              "elapsed_s": 533.6
+            },
+            "live_code_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.925,
+              "score_pct": 92.5,
+              "num": 40,
+              "num_correct": 37,
+              "elapsed_s": 87.3
+            },
+            "bfcl_v4": {
+              "ok": false,
+              "status": "TIMEOUT",
+              "error": "APITimeoutError",
+              "elapsed_s": 1690.5
+            },
+            "openai_mrcr": {
+              "ok": true,
+              "metric": "mrcr_score",
+              "score": 1.0,
+              "score_pct": 100.0,
+              "num": 16,
+              "num_correct": null,
+              "elapsed_s": 171.6
+            }
+          },
+          "evalscope_summary": {
+            "datasets_completed": 8,
+            "macro_12_pct": null,
+            "common_8_pct": 89.72
+          }
+        },
+        "agx_0l_bmtp1": {
+          "vision_enabled": true,
+          "aiperf": {
+            "dec_128_512_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.67,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 310.59,
+                "p50": 132.21,
+                "p95": 614.86,
+                "min": 131.06,
+                "max": 668.49
+              },
+              "request_latency_ms": {
+                "avg": 2744.84,
+                "p50": 2919.32,
+                "p95": 3018.67
+              },
+              "output_token_throughput": 186.06,
+              "output_token_throughput_per_user": 212.18,
+              "prefill_throughput_per_user_avg": 712.09,
+              "prefill_throughput_per_user_p50": 968.15,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.77,
+                "p50": 4.62,
+                "p95": 5.37,
+                "min": 4.22,
+                "max": 5.46
+              }
+            },
+            "dec_128_512_c12": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.83,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 696.56,
+                "p50": 679.53,
+                "p95": 1383.14,
+                "min": 141.57,
+                "max": 1383.22
+              },
+              "request_latency_ms": {
+                "avg": 7786.35,
+                "p50": 7676.97,
+                "p95": 8858.8
+              },
+              "output_token_throughput": 765.98,
+              "output_token_throughput_per_user": 72.36,
+              "prefill_throughput_per_user_avg": 384.26,
+              "prefill_throughput_per_user_p50": 222.57,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 13.88,
+                "p50": 13.67,
+                "p95": 14.89,
+                "min": 12.04,
+                "max": 15.95
+              }
+            },
+            "dec_128_512_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 493.48,
+                "p50": 495.05,
+                "p95": 844.23,
+                "min": 137.45,
+                "max": 844.29
+              },
+              "request_latency_ms": {
+                "avg": 4127.31,
+                "p50": 4055.43,
+                "p95": 4830.27
+              },
+              "output_token_throughput": 476.69,
+              "output_token_throughput_per_user": 141.43,
+              "prefill_throughput_per_user_avg": 518.11,
+              "prefill_throughput_per_user_p50": 502.0,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 7.11,
+                "p50": 7.1,
+                "p95": 7.83,
+                "min": 6.34,
+                "max": 7.95
+              }
+            },
+            "dec_128_512_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.75,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 469.57,
+                "p50": 581.8,
+                "p95": 758.85,
+                "min": 139.47,
+                "max": 759.12
+              },
+              "request_latency_ms": {
+                "avg": 5770.89,
+                "p50": 5713.01,
+                "p95": 6731.59
+              },
+              "output_token_throughput": 684.14,
+              "output_token_throughput_per_user": 97.13,
+              "prefill_throughput_per_user_avg": 472.56,
+              "prefill_throughput_per_user_p50": 239.64,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 10.38,
+                "p50": 10.21,
+                "p95": 11.69,
+                "min": 8.68,
+                "max": 12.79
+              }
+            },
+            "dec_2k256_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.67,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 621.45,
+                "p50": 417.12,
+                "p95": 971.18,
+                "min": 414.5,
+                "max": 1032.74
+              },
+              "request_latency_ms": {
+                "avg": 1850.96,
+                "p50": 1689.99,
+                "p95": 2197.83
+              },
+              "output_token_throughput": 137.85,
+              "output_token_throughput_per_user": 207.28,
+              "prefill_throughput_per_user_avg": 3944.6,
+              "prefill_throughput_per_user_p50": 4909.82,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.83,
+                "p50": 4.79,
+                "p95": 4.98,
+                "min": 4.69,
+                "max": 5.0
+              }
+            },
+            "dec_2k256_c12": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.92,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 2435.33,
+                "p50": 1975.61,
+                "p95": 4377.5,
+                "min": 476.76,
+                "max": 4953.79
+              },
+              "request_latency_ms": {
+                "avg": 8005.26,
+                "p50": 7791.58,
+                "p95": 11071.96
+              },
+              "output_token_throughput": 376.8,
+              "output_token_throughput_per_user": 48.49,
+              "prefill_throughput_per_user_avg": 1287.26,
+              "prefill_throughput_per_user_p50": 1036.66,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 21.85,
+                "p50": 22.48,
+                "p95": 28.26,
+                "min": 12.57,
+                "max": 31.07
+              }
+            },
+            "dec_2k256_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.75,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1527.73,
+                "p50": 1748.45,
+                "p95": 1948.08,
+                "min": 687.2,
+                "max": 1948.12
+              },
+              "request_latency_ms": {
+                "avg": 3582.07,
+                "p50": 3593.28,
+                "p95": 3827.69
+              },
+              "output_token_throughput": 282.1,
+              "output_token_throughput_per_user": 127.12,
+              "prefill_throughput_per_user_avg": 1601.94,
+              "prefill_throughput_per_user_p50": 1184.62,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 8.06,
+                "p50": 7.38,
+                "p95": 10.51,
+                "min": 7.03,
+                "max": 10.65
+              }
+            },
+            "dec_2k256_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.94,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 2215.42,
+                "p50": 2543.05,
+                "p95": 3196.43,
+                "min": 502.71,
+                "max": 3226.88
+              },
+              "request_latency_ms": {
+                "avg": 6020.82,
+                "p50": 5955.83,
+                "p95": 7591.68
+              },
+              "output_token_throughput": 335.49,
+              "output_token_throughput_per_user": 71.11,
+              "prefill_throughput_per_user_avg": 1219.61,
+              "prefill_throughput_per_user_p50": 816.12,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 14.93,
+                "p50": 13.92,
+                "p95": 21.9,
+                "min": 10.13,
+                "max": 22.32
+              }
+            },
+            "pf_32k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 32768.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 4015.51,
+                "p50": 4015.51,
+                "p95": 4092.57,
+                "min": 3929.9,
+                "max": 4101.13
+              },
+              "request_latency_ms": {
+                "avg": 4015.51,
+                "p50": 4015.51,
+                "p95": 4092.57
+              },
+              "output_token_throughput": 0.25,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 8164.06,
+              "prefill_throughput_per_user_p50": 8164.06,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "pf_64k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 65536.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 41.0,
+              "ttft_ms": {
+                "avg": 4758.92,
+                "p50": 4758.92,
+                "p95": 4835.25,
+                "min": 4674.11,
+                "max": 4843.73
+              },
+              "request_latency_ms": {
+                "avg": 4758.92,
+                "p50": 4758.92,
+                "p95": 4835.25
+              },
+              "output_token_throughput": 0.21,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 13775.57,
+              "prefill_throughput_per_user_p50": 13775.57,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "pf_8k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 8192.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1755.23,
+                "p50": 1755.23,
+                "p95": 2273.83,
+                "min": 1179.01,
+                "max": 2331.45
+              },
+              "request_latency_ms": {
+                "avg": 1755.23,
+                "p50": 1755.23,
+                "p95": 2273.83
+              },
+              "output_token_throughput": 0.57,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 5230.93,
+              "prefill_throughput_per_user_p50": 5230.93,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "poisson_05rps": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 766.45,
+                "p50": 671.7,
+                "p95": 1686.36,
+                "min": 258.6,
+                "max": 1840.9
+              },
+              "request_latency_ms": {
+                "avg": 2271.73,
+                "p50": 2174.83,
+                "p95": 3303.02
+              },
+              "output_token_throughput": 111.32,
+              "output_token_throughput_per_user": 177.99,
+              "prefill_throughput_per_user_avg": 2075.08,
+              "prefill_throughput_per_user_p50": 1551.54,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 5.9,
+                "p50": 5.32,
+                "p95": 8.58,
+                "min": 4.49,
+                "max": 8.75
+              }
+            },
+            "poisson_10rps": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.88,
+              "cache_read_pct": 4.15,
+              "ttft_ms": {
+                "avg": 1020.54,
+                "p50": 862.62,
+                "p95": 2109.48,
+                "min": 261.64,
+                "max": 2310.94
+              },
+              "request_latency_ms": {
+                "avg": 3111.76,
+                "p50": 3156.06,
+                "p95": 5134.21
+              },
+              "output_token_throughput": 206.43,
+              "output_token_throughput_per_user": 137.93,
+              "prefill_throughput_per_user_avg": 1769.89,
+              "prefill_throughput_per_user_p50": 1190.25,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 8.2,
+                "p50": 7.3,
+                "p95": 12.64,
+                "min": 4.67,
+                "max": 13.23
+              }
+            },
+            "vis_1080p_c1": {
+              "request_count": 4,
+              "completed_request_count": 4,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 988.22,
+                "p50": 847.07,
+                "p95": 1334.42,
+                "min": 839.24,
+                "max": 1419.5
+              },
+              "request_latency_ms": {
+                "avg": 1582.21,
+                "p50": 1445.04,
+                "p95": 1946.35
+              },
+              "output_token_throughput": 79.46,
+              "output_token_throughput_per_user": 214.07,
+              "prefill_throughput_per_user_avg": 136.23,
+              "prefill_throughput_per_user_p50": 151.12,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.68,
+                "p50": 4.72,
+                "p95": 4.83,
+                "min": 4.43,
+                "max": 4.84
+              }
+            },
+            "vis_1080p_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 12.48,
+              "ttft_ms": {
+                "avg": 2746.86,
+                "p50": 2962.78,
+                "p95": 3934.42,
+                "min": 567.02,
+                "max": 3934.48
+              },
+              "request_latency_ms": {
+                "avg": 3829.02,
+                "p50": 3671.64,
+                "p95": 5233.05
+              },
+              "output_token_throughput": 114.54,
+              "output_token_throughput_per_user": 132.86,
+              "prefill_throughput_per_user_avg": 69.38,
+              "prefill_throughput_per_user_p50": 43.21,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 8.52,
+                "p50": 8.65,
+                "p95": 12.88,
+                "min": 4.92,
+                "max": 14.3
+              }
+            }
+          },
+          "evalscope": {
+            "aime25": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8,
+              "score_pct": 80.0,
+              "num": 30,
+              "num_correct": 24,
+              "elapsed_s": 254.4
+            },
+            "gpqa_diamond": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.88,
+              "score_pct": 88.0,
+              "num": 50,
+              "num_correct": 44,
+              "elapsed_s": 222.6
+            },
+            "math_500": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9833,
+              "score_pct": 98.33,
+              "num": 60,
+              "num_correct": 59,
+              "elapsed_s": 93.8
+            },
+            "mmlu_pro": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8265,
+              "score_pct": 82.65,
+              "num": 98,
+              "num_correct": 81,
+              "elapsed_s": 80.0
+            },
+            "ifeval": {
+              "ok": true,
+              "metric": "prompt_level_strict",
+              "score": 0.8384,
+              "score_pct": 83.84,
+              "num": 99,
+              "num_correct": null,
+              "elapsed_s": 197.6,
+              "all_metrics": {
+                "prompt_level_strict": 0.8384,
+                "inst_level_strict": 0.8812,
+                "prompt_level_loose": 0.8485,
+                "inst_level_loose": 0.8938
+              }
+            },
+            "humaneval_plus": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9146,
+              "score_pct": 91.46,
+              "num": 164,
+              "num_correct": 150,
+              "elapsed_s": 497.7
+            },
+            "live_code_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.875,
+              "score_pct": 87.5,
+              "num": 40,
+              "num_correct": 35,
+              "elapsed_s": 92.0
+            },
+            "bfcl_v4": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.5532,
+              "score_pct": 55.32,
+              "num": 141,
+              "num_correct": 78,
+              "elapsed_s": 401.9,
+              "subsets": {
+                "live_irrelevance": {
+                  "score": 0.76,
+                  "score_pct": 76.0,
+                  "num": 25
+                },
+                "live_multiple": {
+                  "score": 0.76,
+                  "score_pct": 76.0,
+                  "num": 25
+                },
+                "live_parallel": {
+                  "score": 0.8125,
+                  "score_pct": 81.25,
+                  "num": 16
+                },
+                "multi_turn_base": {
+                  "score": 0.64,
+                  "score_pct": 64.0,
+                  "num": 25
+                },
+                "multi_turn_miss_func": {
+                  "score": 0.2,
+                  "score_pct": 20.0,
+                  "num": 25
+                },
+                "multi_turn_miss_param": {
+                  "score": 0.24,
+                  "score_pct": 24.0,
+                  "num": 25
+                }
+              }
+            },
+            "ocr_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.81,
+              "score_pct": 81.0,
+              "num": 100,
+              "num_correct": 81,
+              "elapsed_s": 515.8
+            },
+            "docvqa": {
+              "ok": true,
+              "metric": "anls",
+              "score": 0.9721,
+              "score_pct": 97.21,
+              "num": 50,
+              "num_correct": null,
+              "elapsed_s": 231.4
+            },
+            "real_world_qa": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.92,
+              "score_pct": 92.0,
+              "num": 50,
+              "num_correct": 46,
+              "elapsed_s": 215.3
+            },
+            "openai_mrcr": {
+              "ok": true,
+              "metric": "mrcr_score",
+              "score": 1.0,
+              "score_pct": 100.0,
+              "num": 16,
+              "num_correct": null,
+              "elapsed_s": 131.3
+            }
+          },
+          "evalscope_summary": {
+            "datasets_completed": 12,
+            "macro_12_pct": 86.44,
+            "common_8_pct": 88.97
+          }
+        },
+        "agx_lora05_bmtp1": {
+          "vision_enabled": true,
+          "aiperf": {
+            "dec_128_512_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.67,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 304.16,
+                "p50": 129.2,
+                "p95": 603.4,
+                "min": 127.18,
+                "max": 656.09
+              },
+              "request_latency_ms": {
+                "avg": 2653.78,
+                "p50": 2713.92,
+                "p95": 3037.62
+              },
+              "output_token_throughput": 192.45,
+              "output_token_throughput_per_user": 219.45,
+              "prefill_throughput_per_user_avg": 730.76,
+              "prefill_throughput_per_user_p50": 990.73,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.6,
+                "p50": 4.73,
+                "p95": 5.03,
+                "min": 4.01,
+                "max": 5.06
+              }
+            },
+            "dec_128_512_c12": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.71,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 659.35,
+                "p50": 696.85,
+                "p95": 1366.9,
+                "min": 145.01,
+                "max": 1370.04
+              },
+              "request_latency_ms": {
+                "avg": 7770.63,
+                "p50": 7630.37,
+                "p95": 9245.31
+              },
+              "output_token_throughput": 771.7,
+              "output_token_throughput_per_user": 72.23,
+              "prefill_throughput_per_user_avg": 408.59,
+              "prefill_throughput_per_user_p50": 223.12,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 13.92,
+                "p50": 13.83,
+                "p95": 15.53,
+                "min": 12.1,
+                "max": 16.79
+              }
+            },
+            "dec_128_512_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 440.05,
+                "p50": 441.18,
+                "p95": 743.09,
+                "min": 135.03,
+                "max": 743.3
+              },
+              "request_latency_ms": {
+                "avg": 3894.38,
+                "p50": 3810.96,
+                "p95": 4517.78
+              },
+              "output_token_throughput": 510.42,
+              "output_token_throughput_per_user": 148.7,
+              "prefill_throughput_per_user_avg": 544.96,
+              "prefill_throughput_per_user_p50": 529.6,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 6.76,
+                "p50": 6.77,
+                "p95": 7.39,
+                "min": 6.09,
+                "max": 7.39
+              }
+            },
+            "dec_128_512_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 511.81,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 640.55,
+                "p50": 745.68,
+                "p95": 1094.79,
+                "min": 147.7,
+                "max": 1095.14
+              },
+              "request_latency_ms": {
+                "avg": 6060.11,
+                "p50": 5971.91,
+                "p95": 7104.15
+              },
+              "output_token_throughput": 657.01,
+              "output_token_throughput_per_user": 94.85,
+              "prefill_throughput_per_user_avg": 425.44,
+              "prefill_throughput_per_user_p50": 215.24,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 10.61,
+                "p50": 10.64,
+                "p95": 11.8,
+                "min": 9.05,
+                "max": 12.03
+              }
+            },
+            "dec_2k256_c1": {
+              "request_count": 3,
+              "completed_request_count": 3,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.67,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 595.38,
+                "p50": 427.09,
+                "p95": 887.3,
+                "min": 420.61,
+                "max": 938.44
+              },
+              "request_latency_ms": {
+                "avg": 1858.74,
+                "p50": 1700.01,
+                "p95": 2180.92
+              },
+              "output_token_throughput": 137.25,
+              "output_token_throughput_per_user": 201.73,
+              "prefill_throughput_per_user_avg": 3948.91,
+              "prefill_throughput_per_user_p50": 4795.28,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.96,
+                "p50": 5.02,
+                "p95": 5.08,
+                "min": 4.78,
+                "max": 5.08
+              }
+            },
+            "dec_2k256_c12": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 2281.14,
+                "p50": 1697.22,
+                "p95": 4390.84,
+                "min": 470.9,
+                "max": 4960.47
+              },
+              "request_latency_ms": {
+                "avg": 8014.72,
+                "p50": 7797.76,
+                "p95": 11375.52
+              },
+              "output_token_throughput": 373.82,
+              "output_token_throughput_per_user": 46.61,
+              "prefill_throughput_per_user_avg": 1578.06,
+              "prefill_throughput_per_user_p50": 1214.87,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 22.48,
+                "p50": 22.93,
+                "p95": 28.31,
+                "min": 12.84,
+                "max": 29.11
+              }
+            },
+            "dec_2k256_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 256.12,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1607.33,
+                "p50": 1754.84,
+                "p95": 1853.82,
+                "min": 466.21,
+                "max": 1853.84
+              },
+              "request_latency_ms": {
+                "avg": 3539.5,
+                "p50": 3562.76,
+                "p95": 3634.12
+              },
+              "output_token_throughput": 284.68,
+              "output_token_throughput_per_user": 135.71,
+              "prefill_throughput_per_user_avg": 1563.98,
+              "prefill_throughput_per_user_p50": 1169.94,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 7.57,
+                "p50": 7.0,
+                "p95": 10.04,
+                "min": 6.72,
+                "max": 11.45
+              }
+            },
+            "dec_2k256_c8": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 2048.0,
+              "osl_avg": 255.94,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 2246.14,
+                "p50": 2384.58,
+                "p95": 3299.42,
+                "min": 1090.09,
+                "max": 3299.43
+              },
+              "request_latency_ms": {
+                "avg": 6013.9,
+                "p50": 5979.92,
+                "p95": 7301.12
+              },
+              "output_token_throughput": 336.69,
+              "output_token_throughput_per_user": 69.94,
+              "prefill_throughput_per_user_avg": 1017.47,
+              "prefill_throughput_per_user_p50": 860.99,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 14.78,
+                "p50": 13.92,
+                "p95": 19.57,
+                "min": 10.41,
+                "max": 19.85
+              }
+            },
+            "pf_32k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 32768.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 4035.46,
+                "p50": 4035.46,
+                "p95": 4115.41,
+                "min": 3946.62,
+                "max": 4124.3
+              },
+              "request_latency_ms": {
+                "avg": 4035.46,
+                "p50": 4035.46,
+                "p95": 4115.41
+              },
+              "output_token_throughput": 0.25,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 8123.96,
+              "prefill_throughput_per_user_p50": 8123.96,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "pf_64k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 65536.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 41.0,
+              "ttft_ms": {
+                "avg": 4698.73,
+                "p50": 4698.73,
+                "p95": 4738.81,
+                "min": 4654.2,
+                "max": 4743.26
+              },
+              "request_latency_ms": {
+                "avg": 4698.73,
+                "p50": 4698.73,
+                "p95": 4738.81
+              },
+              "output_token_throughput": 0.21,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 13948.86,
+              "prefill_throughput_per_user_p50": 13948.86,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "pf_8k": {
+              "request_count": 2,
+              "completed_request_count": 2,
+              "request_error_rate": 0.0,
+              "isl_avg": 8192.0,
+              "osl_avg": 1.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1645.51,
+                "p50": 1645.51,
+                "p95": 2087.65,
+                "min": 1154.25,
+                "max": 2136.78
+              },
+              "request_latency_ms": {
+                "avg": 1645.51,
+                "p50": 1645.51,
+                "p95": 2087.65
+              },
+              "output_token_throughput": 0.61,
+              "output_token_throughput_per_user": null,
+              "prefill_throughput_per_user_avg": 5465.55,
+              "prefill_throughput_per_user_p50": 5465.55,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null
+            },
+            "poisson_05rps": {
+              "request_count": 16,
+              "completed_request_count": 16,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.81,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 816.04,
+                "p50": 764.67,
+                "p95": 1807.63,
+                "min": 256.91,
+                "max": 1834.14
+              },
+              "request_latency_ms": {
+                "avg": 2318.03,
+                "p50": 2180.08,
+                "p95": 3444.33
+              },
+              "output_token_throughput": 110.55,
+              "output_token_throughput_per_user": 178.0,
+              "prefill_throughput_per_user_avg": 1952.12,
+              "prefill_throughput_per_user_p50": 1339.93,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 5.89,
+                "p50": 5.21,
+                "p95": 8.57,
+                "min": 4.59,
+                "max": 8.91
+              }
+            },
+            "poisson_10rps": {
+              "request_count": 24,
+              "completed_request_count": 24,
+              "request_error_rate": 0.0,
+              "isl_avg": 1024.0,
+              "osl_avg": 255.83,
+              "cache_read_pct": 4.15,
+              "ttft_ms": {
+                "avg": 940.14,
+                "p50": 715.79,
+                "p95": 1988.24,
+                "min": 255.78,
+                "max": 2060.46
+              },
+              "request_latency_ms": {
+                "avg": 3004.11,
+                "p50": 3151.19,
+                "p95": 4836.49
+              },
+              "output_token_throughput": 206.07,
+              "output_token_throughput_per_user": 139.79,
+              "prefill_throughput_per_user_avg": 1975.03,
+              "prefill_throughput_per_user_p50": 1432.87,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 8.1,
+                "p50": 7.4,
+                "p95": 12.99,
+                "min": 4.3,
+                "max": 13.19
+              }
+            },
+            "vis_1080p_c1": {
+              "request_count": 4,
+              "completed_request_count": 4,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 128.0,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 1278.4,
+                "p50": 1154.51,
+                "p95": 1588.63,
+                "min": 1139.86,
+                "max": 1664.71
+              },
+              "request_latency_ms": {
+                "avg": 1910.06,
+                "p50": 1790.87,
+                "p95": 2205.41
+              },
+              "output_token_throughput": 66.29,
+              "output_token_throughput_per_user": 201.16,
+              "prefill_throughput_per_user_avg": 102.73,
+              "prefill_throughput_per_user_p50": 110.87,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.97,
+                "p50": 4.96,
+                "p95": 5.11,
+                "min": 4.83,
+                "max": 5.14
+              }
+            },
+            "vis_1080p_c4": {
+              "request_count": 8,
+              "completed_request_count": 8,
+              "request_error_rate": 0.0,
+              "isl_avg": 128.0,
+              "osl_avg": 127.88,
+              "cache_read_pct": 0.0,
+              "ttft_ms": {
+                "avg": 4999.66,
+                "p50": 6070.35,
+                "p95": 6329.28,
+                "min": 1387.6,
+                "max": 6428.5
+              },
+              "request_latency_ms": {
+                "avg": 5603.36,
+                "p50": 6668.23,
+                "p95": 6934.63
+              },
+              "output_token_throughput": 74.5,
+              "output_token_throughput_per_user": 210.8,
+              "prefill_throughput_per_user_avg": 33.15,
+              "prefill_throughput_per_user_p50": 21.09,
+              "nvidia_total_gpu_power_w": null,
+              "nvidia_output_tokens_per_joule": null,
+              "itl_ms": {
+                "avg": 4.76,
+                "p50": 4.66,
+                "p95": 5.2,
+                "min": 4.42,
+                "max": 5.22
+              }
+            }
+          },
+          "evalscope": {
+            "aime25": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.7333,
+              "score_pct": 73.33,
+              "num": 30,
+              "num_correct": 22,
+              "elapsed_s": 227.2
+            },
+            "gpqa_diamond": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.92,
+              "score_pct": 92.0,
+              "num": 50,
+              "num_correct": 46,
+              "elapsed_s": 211.6
+            },
+            "math_500": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9833,
+              "score_pct": 98.33,
+              "num": 60,
+              "num_correct": 59,
+              "elapsed_s": 92.6
+            },
+            "mmlu_pro": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8469,
+              "score_pct": 84.69,
+              "num": 98,
+              "num_correct": 83,
+              "elapsed_s": 102.5
+            },
+            "ifeval": {
+              "ok": true,
+              "metric": "prompt_level_strict",
+              "score": 0.798,
+              "score_pct": 79.8,
+              "num": 99,
+              "num_correct": null,
+              "elapsed_s": 171.7,
+              "all_metrics": {
+                "prompt_level_strict": 0.798,
+                "inst_level_strict": 0.875,
+                "prompt_level_loose": 0.8384,
+                "inst_level_loose": 0.9
+              }
+            },
+            "humaneval_plus": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9146,
+              "score_pct": 91.46,
+              "num": 164,
+              "num_correct": 150,
+              "elapsed_s": 498.9
+            },
+            "live_code_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.925,
+              "score_pct": 92.5,
+              "num": 40,
+              "num_correct": 37,
+              "elapsed_s": 73.2
+            },
+            "bfcl_v4": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.5461,
+              "score_pct": 54.61,
+              "num": 141,
+              "num_correct": 77,
+              "elapsed_s": 377.9,
+              "subsets": {
+                "live_irrelevance": {
+                  "score": 0.88,
+                  "score_pct": 88.0,
+                  "num": 25
+                },
+                "live_multiple": {
+                  "score": 0.88,
+                  "score_pct": 88.0,
+                  "num": 25
+                },
+                "live_parallel": {
+                  "score": 0.75,
+                  "score_pct": 75.0,
+                  "num": 16
+                },
+                "multi_turn_base": {
+                  "score": 0.56,
+                  "score_pct": 56.0,
+                  "num": 25
+                },
+                "multi_turn_miss_func": {
+                  "score": 0.08,
+                  "score_pct": 8.0,
+                  "num": 25
+                },
+                "multi_turn_miss_param": {
+                  "score": 0.2,
+                  "score_pct": 20.0,
+                  "num": 25
+                }
+              }
+            },
+            "ocr_bench": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.8,
+              "score_pct": 80.0,
+              "num": 100,
+              "num_correct": 80,
+              "elapsed_s": 608.8
+            },
+            "docvqa": {
+              "ok": true,
+              "metric": "anls",
+              "score": 0.9721,
+              "score_pct": 97.21,
+              "num": 50,
+              "num_correct": null,
+              "elapsed_s": 169.9
+            },
+            "real_world_qa": {
+              "ok": true,
+              "metric": "accuracy",
+              "score": 0.9,
+              "score_pct": 90.0,
+              "num": 50,
+              "num_correct": 45,
+              "elapsed_s": 304.7
+            },
+            "openai_mrcr": {
+              "ok": true,
+              "metric": "mrcr_score",
+              "score": 1.0,
+              "score_pct": 100.0,
+              "num": 16,
+              "num_correct": null,
+              "elapsed_s": 194.5
+            }
+          },
+          "evalscope_summary": {
+            "datasets_completed": 12,
+            "macro_12_pct": 86.16,
+            "common_8_pct": 89.01
+          }
+        }
+      }
+    }
+  },
+  "sanitized_repro_commands": {
+    "env_vars": {
+      "STRATA_URL": "http://127.0.0.1:8080",
+      "API_KEY": "local",
+      "MODEL_ID": "Swift-Qwen4-35B-A3B-Q4_K_S"
+    },
+    "aiperf_decode_c24_128_512": "aiperf profile --endpoint-type chat --streaming --url \"$STRATA_URL\" --model \"$MODEL_ID\" --api-key \"$API_KEY\" --extra-inputs ignore_eos:true --gpu-telemetry pynvml --random-seed 42 --concurrency 24 --request-count 48 --synthetic-input-tokens-mean 128 --synthetic-input-tokens-stddev 0 --output-tokens-mean 512 --output-tokens-stddev 0",
+    "aiperf_decode_c24_2k_256": "aiperf profile --endpoint-type chat --streaming --url \"$STRATA_URL\" --model \"$MODEL_ID\" --api-key \"$API_KEY\" --extra-inputs ignore_eos:true --gpu-telemetry pynvml --random-seed 42 --concurrency 24 --request-count 48 --synthetic-input-tokens-mean 2048 --synthetic-input-tokens-stddev 0 --output-tokens-mean 256 --output-tokens-stddev 0",
+    "aiperf_poisson_2rps": "aiperf profile --endpoint-type chat --streaming --url \"$STRATA_URL\" --model \"$MODEL_ID\" --api-key \"$API_KEY\" --extra-inputs ignore_eos:true --gpu-telemetry pynvml --random-seed 42 --request-rate 2.0 --request-rate-mode poisson --request-count 32 --synthetic-input-tokens-mean 1024 --synthetic-input-tokens-stddev 0 --output-tokens-mean 256 --output-tokens-stddev 0",
+    "aiperf_vision_1080p_c4": "aiperf profile --endpoint-type chat --streaming --url \"$STRATA_URL\" --model \"$MODEL_ID\" --api-key \"$API_KEY\" --extra-inputs ignore_eos:true --gpu-telemetry pynvml --random-seed 42 --concurrency 4 --request-count 8 --synthetic-input-tokens-mean 128 --synthetic-input-tokens-stddev 0 --output-tokens-mean 128 --output-tokens-stddev 0 --image-width-mean 1920 --image-height-mean 1080 --image-width-stddev 0 --image-height-stddev 0 --image-batch-size 1 --image-format png",
+    "evalscope_bfcl_v4": "evalscope eval --model \"$MODEL_ID\" --api-url \"$STRATA_URL/v1\" --api-key \"$API_KEY\" --eval-type openai_api --datasets bfcl_v4 --dataset-args '{\"bfcl_v4\":{\"subset_list\":[\"live_multiple\",\"live_parallel\",\"live_irrelevance\",\"multi_turn_base\",\"multi_turn_miss_func\",\"multi_turn_miss_param\"],\"extra_params\":{\"is_fc_model\":true,\"underscore_to_dot\":true},\"filters\":{\"remove_until\":\"</think>\"}}}' --generation-config '{\"temperature\":0.0,\"max_tokens\":4096,\"timeout\":300}' --seed 42 --eval-batch-size 8 --limit 25",
+    "evalscope_humaneval_plus_sandbox": "evalscope eval --model \"$MODEL_ID\" --api-url \"$STRATA_URL/v1\" --api-key \"$API_KEY\" --eval-type openai_api --datasets humaneval_plus --dataset-args '{\"humaneval_plus\":{\"filters\":{\"remove_until\":\"</think>\"}}}' --generation-config '{\"temperature\":0.0,\"max_tokens\":8192,\"timeout\":300}' --seed 42 --eval-batch-size 12 --sandbox '{\"enabled\":true,\"engine\":\"docker\"}'",
+    "evalscope_openai_mrcr": "evalscope eval --model \"$MODEL_ID\" --api-url \"$STRATA_URL/v1\" --api-key \"$API_KEY\" --eval-type openai_api --datasets openai_mrcr --dataset-hub huggingface --dataset-args '{\"openai_mrcr\":{\"dataset_id\":\"openai/mrcr\",\"extra_params\":{\"needle_count\":[4],\"min_context_size\":32768,\"max_context_size\":131072,\"tik_enc\":\"o200k_base\"},\"filters\":{\"remove_until\":\"</think>\"}}}' --generation-config '{\"temperature\":0.0,\"max_tokens\":2048,\"timeout\":300}' --seed 42 --eval-batch-size 4 --limit 16"
+  }
+}

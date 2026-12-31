@@ -7,34 +7,51 @@ Installs all AGX serving extensions (`ipc_zerocopy`, `jinja_fast`, `sse_fast`,
 """
 from __future__ import annotations
 
+import importlib
 import os
+import sys
 from typing import Any
 
-from serve.agx import (
-    badmit,
-    cache_warm,
-    chbl_router,
-    gil_perf,
-    gpustack_chbl_asgi,
-    ipc_zerocopy,
-    jinja_fast,
-    lora_api,
-    nvme_tier,
-    prediction_shadow,
-    prefix_cache,
-    shm_grammar_mask,
-    sse_fast,
-    think_tool_guard,
-    tok_fast_marked,
-    tool_schema_shadow,
-    vision_batch_delta,
-    vision_lazy,
-    vision_libspng,
-    vision_shm_ipc,
-    vision_stream_prefill,
-    vram_canary_idle,
-    vulcan_vision_tex,
+_SUBMODULES = (
+    "badmit",
+    "cache_warm",
+    "chbl_router",
+    "frontend_parser_patch",
+    "gil_perf",
+    "gpustack_chbl_asgi",
+    "greedy_sampling",
+    "ipc_zerocopy",
+    "jinja_fast",
+    "lora_api",
+    "nvme_tier",
+    "prediction_shadow",
+    "prefix_cache",
+    "shm_grammar_mask",
+    "sse_fast",
+    "think_tool_guard",
+    "tok_fast_marked",
+    "tool_schema_shadow",
+    "vision_batch_delta",
+    "vision_lazy",
+    "vision_libspng",
+    "vision_shm_ipc",
+    "vision_stream_prefill",
+    "vram_canary_idle",
+    "vulcan_vision_tex",
 )
+_SUBMODULE_SET = frozenset(_SUBMODULES)
+
+
+def _load_submodule(name: str):
+    mod = importlib.import_module(f".{name}", __name__)
+    globals()[name] = mod
+    return mod
+
+
+def __getattr__(name: str):
+    if name in _SUBMODULE_SET:
+        return _load_submodule(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _INSTALLED_ATTR = "_agx_extensions_installed"
 _SERVER_NS: dict[str, Any] | None = None
@@ -61,30 +78,30 @@ def _emit_flag_banner_once(flag_name: str) -> bool:
     except Exception:
         pass
     return True
-_ENV_MODULES = (
-    ipc_zerocopy,
-    jinja_fast,
-    sse_fast,
-    gil_perf,
-    vision_lazy,
-    vision_libspng,
-    vision_shm_ipc,
-    vision_stream_prefill,
-    lora_api,
-    chbl_router,
-    gpustack_chbl_asgi,
-    prediction_shadow,
-    prefix_cache,
-    nvme_tier,
-    badmit,
-    cache_warm,
-    shm_grammar_mask,
-    think_tool_guard,
-    tok_fast_marked,
-    tool_schema_shadow,
-    vision_batch_delta,
-    vram_canary_idle,
-    vulcan_vision_tex,
+_ENV_MODULE_NAMES = (
+    "ipc_zerocopy",
+    "jinja_fast",
+    "sse_fast",
+    "gil_perf",
+    "vision_lazy",
+    "vision_libspng",
+    "vision_shm_ipc",
+    "vision_stream_prefill",
+    "lora_api",
+    "chbl_router",
+    "gpustack_chbl_asgi",
+    "prediction_shadow",
+    "prefix_cache",
+    "nvme_tier",
+    "badmit",
+    "cache_warm",
+    "shm_grammar_mask",
+    "think_tool_guard",
+    "tok_fast_marked",
+    "tool_schema_shadow",
+    "vision_batch_delta",
+    "vram_canary_idle",
+    "vulcan_vision_tex",
 )
 
 
@@ -223,7 +240,10 @@ def refresh_all_env_settings(cfg: dict[str, Any] | None = None) -> dict[str, str
     """Propagate `cfg['env']` (`STRATA_*`) into `os.environ` and refresh server globals & all AGX sidecars."""
     applied = propagate_cfg_env(cfg)
     _refresh_server_globals(cfg)
-    for mod in _ENV_MODULES:
+    for mod_name in _ENV_MODULE_NAMES:
+        mod = sys.modules.get(f"{__name__}.{mod_name}")
+        if mod is None:
+            continue
         fn = getattr(mod, "_refresh_env_settings", None)
         if callable(fn):
             fn(cfg)
@@ -232,11 +252,16 @@ def refresh_all_env_settings(cfg: dict[str, Any] | None = None) -> dict[str, str
         if raw_v in ("1", "true", "yes", "on"):
             _emit_flag_banner_once(flag_name)
     if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict) and cfg["env"]:
-        import sys
-        active = sorted(
-            f"{k}={v}" for k, v in cfg["env"].items()
-            if str(k).startswith("STRATA_") and v is not None and str(v).strip() not in ("", "0", "false", "off")
-        )
+        active = []
+        for k, v in cfg["env"].items():
+            sk = str(k)
+            if not sk.startswith("STRATA_") or v is None or str(v).strip() in ("", "0", "false", "off"):
+                continue
+            if _is_sensitive_env_name(sk):
+                active.append(f"{sk}=[REDACTED]")
+            else:
+                active.append(f"{sk}={v}")
+        active.sort()
         if active:
             try:
                 sys.stderr.write(f"[strata-agx] server-env: active=[{','.join(active)}]\n")
@@ -246,37 +271,121 @@ def refresh_all_env_settings(cfg: dict[str, Any] | None = None) -> dict[str, str
     return applied
 
 
+_SENSITIVE_ENV_NAMES = frozenset({
+    "STRATA_API_KEY",
+    "STRATA_TELEMETRY_KEY",
+    "STRATA_OWNER_ATTEST_KEY",
+})
+_SENSITIVE_ENV_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDENTIAL", "_AUTH")
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    upper = name.upper()
+    return upper in _SENSITIVE_ENV_NAMES or upper.endswith(_SENSITIVE_ENV_SUFFIXES)
+
+
+_NON_AGX_STRATA_ENV = frozenset({
+    "STRATA_API_KEY",
+    "STRATA_CACHE_DIR",
+    "STRATA_CONFIG_DIR",
+    "STRATA_DEBUG",
+    "STRATA_HOME",
+    "STRATA_INSTALL_DIR",
+    "STRATA_NO_ACQUIRE",
+    "STRATA_NO_PRESET",
+    "STRATA_OFFLINE",
+    "STRATA_OWNER_ATTEST_KEY",
+    "STRATA_PROFILE_DIR",
+    "STRATA_RUNTIME_DIR",
+    "STRATA_RUNTIME_PROFILE",
+    "STRATA_STATE_DIR",
+    "STRATA_TELEMETRY_KEY",
+})
+
+
+def _has_active_agx_env(mapping: dict[str, Any] | None = None) -> bool:
+    src = os.environ if mapping is None else mapping
+    for k, v in src.items():
+        if not isinstance(k, str) or not k.startswith("STRATA_"):
+            continue
+        if k in _NON_AGX_STRATA_ENV:
+            continue
+        if v is not None and str(v).strip() not in ("", "0", "false", "False", "off", "OFF", "no", "NO"):
+            return True
+    return False
+
+
+def _install_all_agx_extensions(server_ns: dict[str, Any]) -> None:
+    global _SERVER_NS
+    if server_ns.get(_INSTALLED_ATTR) == "full":
+        _SERVER_NS = server_ns
+        return
+    _SERVER_NS = server_ns
+    for mod_name in (
+        "ipc_zerocopy",
+        "jinja_fast",
+        "sse_fast",
+        "gil_perf",
+        "vision_lazy",
+        "vision_libspng",
+        "vision_shm_ipc",
+        "vision_stream_prefill",
+        "vision_batch_delta",
+        "lora_api",
+        "greedy_sampling",
+        "prediction_shadow",
+        "prefix_cache",
+        "nvme_tier",
+        "badmit",
+        "cache_warm",
+        "think_tool_guard",
+        "shm_grammar_mask",
+        "tok_fast_marked",
+        "tool_schema_shadow",
+        "vram_canary_idle",
+        "vulcan_vision_tex",
+    ):
+        _load_submodule(mod_name).install(server_ns)
+    server_ns["propagate_cfg_env"] = propagate_cfg_env
+    server_ns["refresh_all_env_settings"] = refresh_all_env_settings
+    server_ns[_INSTALLED_ATTR] = "full"
+
+
 def install_agx_extensions(server_ns: dict[str, Any]) -> None:
-    """Idempotently install all Strata-AGX sidecar extensions into `serve.server`."""
+    """Idempotently install Strata-AGX sidecar extensions into `serve.server`.
+
+    When `serve/server.py` runs directly as a CLI (`__main__`) with no active
+    AGX `STRATA_*` env flags, defer loading the 21 opt-in sidecars until
+    `apply_vision_lazy_env(cfg)` observes `cfg["env"]` or `cfg["vision"]`
+    (zero-cost startup for plain stock configs and fake-engine smoke runs).
+    """
     global _SERVER_NS
     if server_ns.get(_INSTALLED_ATTR):
         _SERVER_NS = server_ns
         return
     _SERVER_NS = server_ns
-    ipc_zerocopy.install(server_ns)
-    jinja_fast.install(server_ns)
-    sse_fast.install(server_ns)
-    gil_perf.install(server_ns)
-    vision_lazy.install(server_ns)
-    vision_libspng.install(server_ns)
-    vision_shm_ipc.install(server_ns)
-    vision_stream_prefill.install(server_ns)
-    vision_batch_delta.install(server_ns)
-    lora_api.install(server_ns)
-    prediction_shadow.install(server_ns)
-    prefix_cache.install(server_ns)
-    nvme_tier.install(server_ns)
-    badmit.install(server_ns)
-    cache_warm.install(server_ns)
-    think_tool_guard.install(server_ns)
-    shm_grammar_mask.install(server_ns)
-    tok_fast_marked.install(server_ns)
-    tool_schema_shadow.install(server_ns)
-    vram_canary_idle.install(server_ns)
-    vulcan_vision_tex.install(server_ns)
-    server_ns["propagate_cfg_env"] = propagate_cfg_env
-    server_ns["refresh_all_env_settings"] = refresh_all_env_settings
-    server_ns[_INSTALLED_ATTR] = True
+    if server_ns.get("__name__") == "__main__" and not _has_active_agx_env():
+        _load_submodule("greedy_sampling").install(server_ns)
+        def _lazy_apply_vision_lazy_env(cfg: dict[str, Any]) -> dict[str, Any]:
+            cfg_env = cfg.get("env") if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict) else None
+            has_vision = isinstance(cfg, dict) and isinstance(cfg.get("vision"), dict)
+            if has_vision or _has_active_agx_env() or (cfg_env and _has_active_agx_env(cfg_env)):
+                _install_all_agx_extensions(server_ns)
+                return server_ns["apply_vision_lazy_env"](cfg)
+            return cfg
+
+        def _lazy_refresh_all(cfg: dict[str, Any] | None = None) -> dict[str, str]:
+            cfg_env = cfg.get("env") if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict) else None
+            if _has_active_agx_env() or (cfg_env and _has_active_agx_env(cfg_env)):
+                _install_all_agx_extensions(server_ns)
+            return refresh_all_env_settings(cfg)
+
+        server_ns["apply_vision_lazy_env"] = _lazy_apply_vision_lazy_env
+        server_ns["propagate_cfg_env"] = propagate_cfg_env
+        server_ns["refresh_all_env_settings"] = _lazy_refresh_all
+        server_ns[_INSTALLED_ATTR] = "lazy"
+        return
+    _install_all_agx_extensions(server_ns)
 
 
 __all__ = [
@@ -285,6 +394,7 @@ __all__ = [
     "chbl_router",
     "gil_perf",
     "gpustack_chbl_asgi",
+    "greedy_sampling",
     "install_agx_extensions",
     "ipc_zerocopy",
     "jinja_fast",

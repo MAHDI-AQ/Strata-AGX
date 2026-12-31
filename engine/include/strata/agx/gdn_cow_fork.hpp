@@ -1,26 +1,9 @@
 #pragma once
-// include/strata/agx/gdn_cow_fork.hpp - < 0.2 ms GPU Copy-on-Write (COW) GDN Recurrent State Forking.
-//
-// Opt-in Strata-AGX sidecar (STRATA_GDN_COW_FORK=1, default=0) that eliminates multi-second re-prefill
-// and PCIe host-bouncing when a coordinator spawns 10-35+ subagents sharing a common prefix across all
-// Gated DeltaNet (GDN) recurrent [H_v, 128, 128] + conv_hist [conv_channels, d_conv - 1] states:
-//
-//   1. Refcounted GPU-resident handle table: `(slot_id, layer) -> refcounted physical block`.
-//   2. O(1) instant fork (`fork_session(src_slot, dst_slot)`): pointer + refcount bump only (< 0.01 ms,
-//      0 bytes copied, 0 GPU launches), with automatic ReplaySSM ring flush on `src` and invalidation on `dst`.
-//   3. Copy-on-Write materialization (`ensure_writable(slot, layer, stream)` / `ensure_all_writable(slot, stream)`):
-//      - `refcount == 1` (and resident in fixed home buffer for pinned sessions): 0 copies, O(1) fast path.
-//      - `refcount > 1` (or foreign shared block): single-launch 128-bit (`uint4`) vectorized batched D2D clone
-//        (`gdn_cow_clone_all_layers_agx_kernel`, <= 0.15 ms across all 30 layers at 800+ GB/s VRAM bandwidth),
-//        strictly outside CUDA Graph capture so captured graphs retain fixed device pointers and determinism.
-//      - Parent-mutation snapshot promotion: when a shared parent mutates with >= 2 live children, clones
-//        ONCE to a pooled GPU snapshot block and rebinds all children in O(N) CPU time.
-//   4. Clean `detach_for_overwrite()` (0-copy detach for forked child on `session_zero`; protects children
-//      on parent `session_zero`), `release_slot()` refcount decrement, `unregister_slot()` safe evacuation,
-//      and ReplaySSM ring invalidation.
-//
-// Pure standard C++ header (no <cuda_runtime.h> dependency) so upstream files and offline CPU unit tests
-// compile cleanly across every backend (CUDA, HIP, Metal, SYCL, CPU-only).
+// include/strata/agx/gdn_cow_fork.hpp - GPU Copy-on-Write (COW) GDN recurrent state forking
+// (`STRATA_GDN_COW_FORK=1`, default 0). Pure C++ header (no `<cuda_runtime.h>` dependency).
+// Maintains a refcounted `(slot_id, layer) -> physical block` table for O(1) prefix forks,
+// batched 128-bit D2D materialization outside CUDA Graph capture, parent snapshot promotion
+// when `children >= 2`, and clean detach/release/ReplaySSM invalidation.
 
 #include <cstddef>
 #include <cstdint>
@@ -42,7 +25,7 @@ inline constexpr uint64_t kGdnCowAlignBytes = 16ull;
 inline constexpr uint64_t kGdnCowDefaultSnapshotCapBytes = 64ull << 20;    // 64 MiB default snapshot pool cap
 inline constexpr uint64_t kGdnCowMinFreeVramHeadroomBytes = 700ull << 20;  // 700 MiB free-VRAM headroom guard
 
-/// Single-launch batched D2D clone descriptor passed via __grid_constant__ (0 stack spills on sm_86/sm_89).
+/// Single-launch batched D2D clone descriptor passed via __grid_constant__ (0 B ptxas reg-spills on sm_86/sm_89).
 struct GdnCowCloneBatch {
     const void* src[kGdnCowMaxBatchLayers] = {};
     void*       dst[kGdnCowMaxBatchLayers] = {};
@@ -166,7 +149,7 @@ class GdnCowForkPool {
     bool ensure_all_writable(int32_t slot_id, void* stream = nullptr) noexcept;
 
     /// Prepare `slot_id` for a full overwrite (e.g., `session_zero`):
-    /// - If `slot_id` currently references a foreign shared block, detaches in O(1) with 0 bytes copied!
+    /// - If `slot_id` currently references a foreign shared block, detaches in O(1) with 0 bytes copied.
     /// - If `slot_id`'s own home block is still referenced by children, promotes/evacuates children FIRST
     ///   so overwriting `slot_id` never corrupts children.
     /// Invalidates `slot_id`'s ReplaySSM ring.

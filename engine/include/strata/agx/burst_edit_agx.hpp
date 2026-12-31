@@ -110,7 +110,7 @@ inline bool parse_burst_edit_pred_ids_agx(const std::string& val,
 
 /// Seed a `SuffixDrafter`-compatible object with `[SENTINEL, pred_ids..., SENTINEL, prompt_ids...]`
 /// and set `prompt_len` to the full seeded length so trailing reply suffix queries start cleanly
-/// after `prompt_ids` while hitting `pred_ids` on O(1) edit match!
+/// after `prompt_ids` while hitting `pred_ids` on O(1) edit match.
 /// Returns true iff `BurstEdit` shadow seeding was applied.
 template <typename SuffixT, typename PromptIntT>
 inline bool seed_suffix_drafter_burst_edit_agx(SuffixT& sx,

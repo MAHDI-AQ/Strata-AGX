@@ -6,15 +6,15 @@
 //      and unaligned 1080p (1920x1080 -> 1920x1088 = 2,040 blocks) lossless PNGs:
 //        * 100% identical frames -> FULL_FRAME_EXACT_HIT (0 changed blocks, <0.1ms lookup).
 //        * 1 single-pixel 1-LSB flip in a 1440p micro-text glyph -> detects exact 1/3,600 block,
-//          exact 1/14,400 sub-patch, exact 32x32 ROI bounding box, and PATCH_EMBED_BYPASS_FULL_ATTN!
+//          exact 1/14,400 sub-patch, exact 32x32 ROI bounding box, and PATCH_EMBED_BYPASS_FULL_ATTN.
 //   4. Zero-drift (0.0 ULP, memcmp-exact) pre-attention PatchEmbedCache parity against uncached
 //      reference patch_embed + bilinear pos_embed (including intra-frame duplicate tiles & LRU +
-//      adversarial hash-collision rejection via raw 768 B byte verification!).
+//      adversarial hash-collision rejection via raw 768 B byte verification).
 //   5. Mathematical non-locality proof (exact FP64 2-layer global bidirectional ViT self-attention):
 //        * Proves full-frame exact dedup has 0.0 error.
 //        * Proves patch_embed bypass + exact full-image self-attention has 0.0 error.
 //        * Proves naive stale cross-frame post-attention token splicing produces nonzero drift on
-//          100% of unchanged tokens whenever even 1 pixel changes in a single distant patch!
+//          100% of unchanged tokens whenever even 1 pixel changes in a single distant patch.
 //   6. Ragged ViT FA2 RaggedVitBatchPlan (`cu_seqlens_patches` / `cu_seqlens_tokens`) & ENCB
 //      protocol parser / zero-downscale verification.
 
@@ -84,7 +84,7 @@ static ImageU8 make_ui_screenshot(int w, int h) {
 
 // Exact FP64 2-layer global bidirectional ViT forward pass (QKV + Softmax + O + residual + MLP)
 // to mathematically prove why full-frame exact dedup & patch_embed bypass have 0.0 drift while
-// stale cross-frame post-attention token splicing corrupts 100% of unchanged tokens!
+// stale cross-frame post-attention token splicing corrupts 100% of unchanged tokens.
 struct TinyGlobalVitFp64 {
     int D = 16;
     int H = 2;
@@ -224,7 +224,7 @@ static void test_hashes_and_sha256_golden_vectors() {
     const uint64_t base_xxh = xxh3_64_bytes(block3072.data(), block3072.size(), 0ULL);
     const uint64_t base_fnv = fnv1a_64_bytes(block3072.data(), block3072.size());
 
-    // Every single bit flip at sampled offsets across all 3,072 bytes must change BOTH XXH3-64 and FNV-1a-64!
+    // Every single bit flip at sampled offsets across all 3,072 bytes must change BOTH XXH3-64 and FNV-1a-64.
     double total_hamming = 0.0;
     int trials = 0;
     for (size_t off = 0; off < block3072.size(); off += 17) {
@@ -268,7 +268,7 @@ static void test_1440p_and_1080p_1px_microtext_bitflip_sensitivity() {
     CHECK(rep_same.decision == ReuseDecision::FULL_FRAME_EXACT_HIT, "identical frame decision must be FULL_FRAME_EXACT_HIT");
     CHECK(rep_same.changed_blocks == 0 && rep_same.unchanged_blocks == 3600, "0 changed blocks on identical 1440p");
 
-    // Flip ONE SINGLE LSB of ONE CHANNEL (blue) of ONE PIXEL inside the 1px micro-text region (x=1301, y=657)!
+    // Flip ONE SINGLE LSB of ONE CHANNEL (blue) of ONE PIXEL inside the 1px micro-text region (x=1301, y=657)
     const int fx = 1301, fy = 657;
     const size_t flip_off = (static_cast<size_t>(fy) * static_cast<size_t>(frame_b.w) + static_cast<size_t>(fx)) * 3u + 2u;
     frame_b.rgb[flip_off] ^= 1u;
@@ -288,7 +288,7 @@ static void test_1440p_and_1080p_1px_microtext_bitflip_sensitivity() {
           "pixel ROI must contain exact flipped coordinate");
     CHECK(rep_1px.changed_block_mask[static_cast<size_t>(exp_by * 80 + exp_bx)] == 1u, "mask bit set at flipped block");
 
-    // 2. Unaligned 1080p (1920x1080 -> ceil-pad to 1920x1088, top=4): verify extreme bottom pixel flip!
+    // 2. Unaligned 1080p (1920x1080 -> ceil-pad to 1920x1088, top=4): verify extreme bottom pixel flip.
     const ImageU8 f1080_a = make_ui_screenshot(1920, 1080);
     ImageU8 f1080_b = f1080_a;
     f1080_b.rgb[(static_cast<size_t>(1079) * 1920u + 1919u) * 3u] ^= 1u;
@@ -319,7 +319,7 @@ static void test_1440p_and_1080p_1px_microtext_bitflip_sensitivity() {
 
 static void test_patch_embed_cache_zero_drift_and_global_attention_proof() {
     // Build a 128x128 RGB8 screenshot (4x4 = 16 merged 32x32 blocks = 64 pre-merge 16x16 patches)
-    // with D=16, pos_grid=8 so we can run BOTH exact PatchEmbedCache parity AND exact FP64 2L global ViT!
+    // with D=16, pos_grid=8 so we can run BOTH exact PatchEmbedCache parity AND exact FP64 2L global ViT.
     const int W = 128, H = 128, P = 16, M = 2, D = 16, G = 8;
     const int K0 = 3 * P * P;
     const float mean[3] = {0.5f, 0.5f, 0.5f};
@@ -337,7 +337,7 @@ static void test_patch_embed_cache_zero_drift_and_global_attention_proof() {
     for (float& v : patch_b) v = next_f();
     for (float& v : pos_table) v = next_f();
 
-    // Frame 0: uniform top half (intra-frame duplicates!) + detailed bottom half.
+    // Frame 0: uniform top half (intra-frame duplicates) + detailed bottom half.
     ImageU8 frame0;
     frame0.w = W; frame0.h = H;
     frame0.rgb.resize(static_cast<size_t>(W * H * 3));
@@ -353,7 +353,7 @@ static void test_patch_embed_cache_zero_drift_and_global_attention_proof() {
             }
         }
     }
-    // Frame 1: change ONE 16x16 sub-patch strongly (simulating a high-contrast red error badge / alert!).
+    // Frame 1: change ONE 16x16 sub-patch strongly (simulating a high-contrast red error badge / alert).
     ImageU8 frame1 = frame0;
     for (int y = 112; y < 128; ++y) {
         for (int x = 112; x < 128; ++x) {
@@ -390,18 +390,18 @@ static void test_patch_embed_cache_zero_drift_and_global_attention_proof() {
     const PatchEmbedRunMetrics m1 = compute_patch_embeddings_with_cache(
         frame1.rgb.data(), W, H, P, M, mean, stdv, patch_w.data(), patch_b.data(), pos_table.data(), G, D, cache, cached_x0_f1);
 
-    // 1. Frame 0 exploits intra-frame dedup on the 32 identical top-half patches -> only 33 computed out of 64!
+    // 1. Frame 0 exploits intra-frame dedup on the 32 identical top-half patches -> only 33 computed out of 64.
     CHECK(m0.computed_patches == 33 && m0.intra_frame_hits == 31, "Frame 0 must deduplicate identical intra-frame tiles");
-    // 2. Frame 1 computes ONLY the 1 changed sub-patch (63/64 = 98.44% patch_embed skip)!
+    // 2. Frame 1 computes ONLY the 1 changed sub-patch (63/64 = 98.44% patch_embed skip)
     CHECK(m1.computed_patches == 1 && m1.cache_hits == 63, "Frame 1 must compute ONLY 1 changed 16x16 sub-patch");
-    // 3. Bitwise 0.0 ULP equality against uncached reference on BOTH Frame 0 and Frame 1!
+    // 3. Bitwise 0.0 ULP equality against uncached reference on BOTH Frame 0 and Frame 1.
     CHECK(std::memcmp(ref_x0_f0.data(), cached_x0_f0.data(), ref_x0_f0.size() * sizeof(float)) == 0,
           "Frame 0 cached patch_embed must be 0.0 ULP bit-identical to uncached reference");
     CHECK(std::memcmp(ref_x0_f1.data(), cached_x0_f1.data(), ref_x0_f1.size() * sizeof(float)) == 0,
           "Frame 1 cached patch_embed must be 0.0 ULP bit-identical to uncached reference");
 
     // 4. Adversarial hash-collision defense: inject a fake cache entry under the same 128-bit key with
-    //    different raw bytes and verify find_exact() REJECTS it (0 false hits!).
+    //    different raw bytes and verify find_exact() REJECTS it (0 false hits).
     {
         std::vector<uint8_t> sub_real(static_cast<size_t>(K0));
         extract_subpatch_rgb_bytes(frame1.rgb.data(), W, 7, 7, P, sub_real.data());
@@ -420,7 +420,7 @@ static void test_patch_embed_cache_zero_drift_and_global_attention_proof() {
     const std::vector<double> out_f1_exact = vit.forward(ref_x0_f1, N);
     const std::vector<double> out_f1_bypass = vit.forward(cached_x0_f1, N);
 
-    // 5a. Patch-embed bypass + full-image global attention == 0.0 exact drift!
+    // 5a. Patch-embed bypass + full-image global attention == 0.0 exact drift.
     double bypass_max_err = 0.0;
     for (size_t i = 0; i < out_f1_exact.size(); ++i) {
         bypass_max_err = std::max(bypass_max_err, std::fabs(out_f1_exact[i] - out_f1_bypass[i]));
@@ -428,7 +428,7 @@ static void test_patch_embed_cache_zero_drift_and_global_attention_proof() {
     CHECK(bypass_max_err == 0.0, "patch_embed bypass + full-image ViT attention MUST have 0.0 drift");
 
     // 5b. Stale post-attention token splicing (reusing out_f0[t] for the 63 unchanged patches t=0..62)
-    //     MUST exhibit nonzero drift on ALL 63 unchanged patches!
+    //     MUST exhibit nonzero drift on ALL 63 unchanged patches.
     int drifted_unchanged_tokens = 0;
     double stale_splice_max_err = 0.0;
     for (int t = 0; t < N - 1; ++t) {
@@ -452,7 +452,7 @@ static void test_ragged_cu_seqlens_and_encb_parser() {
     const std::vector<std::pair<int, int>> dims = {
         {1920, 1080},  // 60x34 = 2,040 tokens, 8,160 patches
         {2560, 1440},  // 80x45 = 3,600 tokens, 14,400 patches
-        {1900, 1060},  // 60x34 = 2,040 tokens, 8,160 patches (zero-downscale ceil pad!)
+        {1900, 1060},  // 60x34 = 2,040 tokens, 8,160 patches (zero-downscale ceil pad)
         {3840, 2160},  // 120x68 = 8,160 tokens, 32,640 patches
     };
     const RaggedVitBatchPlan plan = build_ragged_vit_batch_plan(dims, 16, 2);

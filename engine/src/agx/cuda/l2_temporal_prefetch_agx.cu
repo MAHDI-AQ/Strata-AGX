@@ -2,7 +2,7 @@
 //
 // Issues pure asynchronous hardware `prefetch.global.L2` hints (128 B cache-line stride on
 // sm_86/sm_89, `cp.async.bulk.prefetch.L2.global` on sm_90+) over Layer L+1 dense/HC/router/shared
-// weights on an idle side stream. Uses 0 B SMEM, 0 MiB pinned L2, 0 B spills on sm_86/sm_89, and
+// weights on an idle side stream. Uses 0 B SMEM, 0 MiB pinned L2, 0 B ptxas reg-spills on sm_86/sm_89, and
 // performs zero memory writes -> mathematically KL == 0.0 bit-identical.
 
 #include "strata/agx/l2_temporal_prefetch_agx.hpp"
@@ -44,7 +44,7 @@ k_prefetch_l2_ranges_agx(const L2TemporalPrefetchSpanSet s, unsigned total_chunk
 }  // namespace
 
 void launch_l2_temporal_prefetch_agx(const L2TemporalPrefetchSpanSet& spans, int blocks, void* stream) noexcept {
-    if (spans.n <= 0 || stream == nullptr) return;
+    if (spans.n <= 0 || spans.n > L2TemporalPrefetchSpanSet::kMaxSpans || stream == nullptr) return;
     L2TemporalPrefetchSpanSet s = spans;
     unsigned total = 0u;
     for (int i = 0; i < s.n; ++i) {

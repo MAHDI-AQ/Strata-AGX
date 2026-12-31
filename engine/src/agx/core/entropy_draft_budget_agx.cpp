@@ -66,9 +66,13 @@ double layout_expected_tokens(const GroupLayoutEntry& e,
     return tot;
 }
 
-// Lock-free pointer to latest split-head BM=64 mapped host-pinned `[cap_t, 2]` (p_top1, H_bits) telemetry.
-std::atomic<const float*> g_head_ent_p1{nullptr};
-std::atomic<int> g_head_ent_cap_t{0};
+// Mutex-guarded pointer to latest split-head BM=64 mapped host-pinned `[cap_t, 2]` (p_top1, H_bits) telemetry.
+std::mutex& global_head_ent_mutex() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+const float* g_head_ent_p1 = nullptr;
+int g_head_ent_cap_t = 0;
 
 }  // namespace
 
@@ -260,7 +264,7 @@ void EntropyDraftBudgetController::update_slot_tier(SlotEntropyTelemetry& st, bo
         }
         if (wake && st.dwell_rounds >= cfg_.min_dwell_rounds) {
             st.skip_rounds_no_ent = 0;
-            // Fast-track directly to Tier 3 if entropy plummeted into deterministic code/JSON!
+            // Fast-track directly to Tier 3 if entropy plummeted into deterministic code/JSON.
             if (st.has_entropy && st.h_bits_ema <= cfg_.t3_enter_h && st.p_top1_ema >= cfg_.t3_enter_p1) {
                 want = DraftEntropyTier::kCodeDeterministic;
             } else if (st.fused_alpha >= cfg_.t2_enter_alpha) {
@@ -631,7 +635,7 @@ EntropyBatchAllocation EntropyDraftBudgetController::allocate_batch(const Entrop
                 }
             }
             // Reserve the final slot (cap_layouts - 1) for the universal floor (1,...,1) whenever
-            // cap_layouts >= 2 so fixed-membership groups NEVER evict or exceed cap_layouts keys!
+            // cap_layouts >= 2 so fixed-membership groups NEVER evict or exceed cap_layouts keys.
             const bool need_reserve_floor = (cap_layouts >= 2) && (floor_idx < 0) && (gc.count >= cap_layouts - 1);
 
             // Reuse best feasible cached layout when:
@@ -664,7 +668,7 @@ EntropyBatchAllocation EntropyDraftBudgetController::allocate_batch(const Entrop
             }
 
             // If reserving the last slot for the universal floor (and no cached layout was feasible),
-            // emit & cache (1, ..., 1) as the final slot so all future unseen masks project cleanly with 0 misses!
+            // emit & cache (1, ..., 1) as the final slot so all future unseen masks project cleanly with 0 misses.
             if (need_reserve_floor) {
                 out.total_batch_rows -= out.group_rows[g];
                 out.group_rows[g] = 0;
@@ -822,7 +826,7 @@ EntropyBatchAllocation EntropyDraftBudgetController::allocate_batch_guarded(
         int tier_max = static_cast<int>(tier);
         const bool low_conc_mtp_wide = (eff_c_active <= 4) && (group_active_cnt[gid] <= 2);
         if (tier == DraftEntropyTier::kCodeDeterministic && low_conc_mtp_wide) {
-            tier_max = mtp_cap_cfg;  // Up to kAdaptiveMaxMtpDrafts == 5 (NOT 4!)
+            tier_max = mtp_cap_cfg;  // Up to kAdaptiveMaxMtpDrafts == 5 (NOT 4)
         } else {
             tier_max = std::min(tier_max, std::min(kEntropyMaxDrafts, mtp_cap_cfg));
         }
@@ -1113,18 +1117,21 @@ EntropyDraftBudgetController& global_entropy_draft_controller() noexcept {
 void entropy_draft_reset_global_for_tests() noexcept {
     std::lock_guard<std::mutex> lk(global_entropy_draft_mutex());
     global_entropy_draft_controller().reset();
-    g_head_ent_p1.store(nullptr, std::memory_order_release);
-    g_head_ent_cap_t.store(0, std::memory_order_release);
+    std::lock_guard<std::mutex> hlk(global_head_ent_mutex());
+    g_head_ent_p1 = nullptr;
+    g_head_ent_cap_t = 0;
 }
 
 void entropy_draft_bind_head_top64_agx(const float* h_ent_p1, int cap_t) noexcept {
-    g_head_ent_cap_t.store(cap_t > 0 ? cap_t : 0, std::memory_order_relaxed);
-    g_head_ent_p1.store(h_ent_p1, std::memory_order_release);
+    std::lock_guard<std::mutex> hlk(global_head_ent_mutex());
+    g_head_ent_cap_t = (cap_t > 0) ? cap_t : 0;
+    g_head_ent_p1 = h_ent_p1;
 }
 
 bool entropy_draft_read_head_top64_agx(int row, float& p_top1_out, float& h_bits_out) noexcept {
-    const float* p = g_head_ent_p1.load(std::memory_order_acquire);
-    const int cap = g_head_ent_cap_t.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> hlk(global_head_ent_mutex());
+    const float* p = g_head_ent_p1;
+    const int cap = g_head_ent_cap_t;
     if (p == nullptr || row < 0 || row >= cap) return false;
     const float p1 = p[static_cast<size_t>(row) * 2u + 0u];
     const float hb = p[static_cast<size_t>(row) * 2u + 1u];

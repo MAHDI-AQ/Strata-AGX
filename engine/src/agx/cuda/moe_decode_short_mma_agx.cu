@@ -1,30 +1,9 @@
-// src/agx/cuda/moe_decode_short_mma_agx.cu - 40/40-Layer Short-Batch INT8 Tensor Core Decode MoE
-// Sidecar (`STRATA_DEC_SHORT_BATCH_MMA=1`, default 0; sub-gate `STRATA_DEC_SHORT_BATCH_MMA_EXT`)
-// for 2-8 active rows/expert (T in [2, 16+]) on NVIDIA Ampere (sm_86) and Ada (sm_89).
-//
-// Full 40/40-layer 0.000000-ULP bit-exact coverage across BOTH Q4_K_S and IQ3_S / IQ3_XXS packs:
-//   - Q4_K_S (40/40 trunk + L40 MTP):
-//       (IQ4_XS, IQ4_XS) [22], (IQ4_XS, Q4_K) [10], (Q3_K, IQ4_XS) [3], (Q4_K, Q4_K) [2+1],
-//       (Q2_K, IQ4_XS) [1, L00], (Q3_K, Q4_K) [1], (Q4_K, IQ4_XS) [1].
-//   - IQ3_S / IQ3_XXS (40/40 trunk + L40 MTP):
-//       all combinations of {IQ3_S, IQ3_XXS, IQ4_XS, Q4_K, Q3_K, Q2_K}.
-//
-// Key silicon properties (Iteration 2b — 0-ULP exact tree + PTX-strict Split-GU + 0 B spills @ 4 CTAs/SM):
-//   - Self-contained -rdc=false CUDA TU in strata_kernels (NO -use_fast_math; 0 B STACK / 0 B LOCAL spills on sm_86;sm_89).
-//   - 0.000000-ULP bit-exact match to iq_kernels.cu (`native_gu_fused_kernel` / `native_down_lds_kernel`):
-//       * ipb=8 formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ4_XS): exact bit-reversed kb tree {0,4,2,6,1,5,3,7}
-//         with Split-b (warps 0,2 own b=0..3; warps 1,3 own b=4..7), exact per-subblock FP32 expressions,
-//         exact __fadd_rn warp_sum xor {16,8,4,2,1} reduction, and 40-float peak register budget via 4 KiB s_park.
-//       * Q4_K (ipb=16): exact 4-warp q4-split m16n8k16 (2 passes of 16 rows) matching vec_dot_q4_K_q8_1_impl_vmmq
-//         and warp_sum xor {16,8,4,2,1} bit-for-bit (zero ds.y reads -> poison-safe).
-//       * IQ3_XXS: exact signed integer truncation (ls * sumi + sumi / 2) / 2 matching Split<18>::apply.
-//   - Split-GU (half=0: 32 Gate rows, half=1: 32 Up rows) with PTX-strict all-warp fence.acq_rel.gpu +
-//     atom.acq_rel.gpu + ld.acquire.gpu handoff in existing 3*fa scratch (0 extra VRAM, 100% CUDA-Graph safe).
-//   - 100% coalesced 16-lane half-warp cp.async.cg weights (zero .L2::cache_hint Trap #2 hazard, zero magic-div,
-//     hoisted pointers, UR warp pins) + overlapped 16-lane coalesced cp.async.ca SMEM X/hq (bank-free 76-word stride).
-//   - __launch_bounds__(128, 4) (128 GPRs/thread -> 0 B spills across ALL GU, DOWN, and cold_ef kernels!).
-//   - Flat 1D persistent grids across GU, DOWN, cold_ef_gu, and cold_ef_down (eliminates ~580K empty CTAs/step),
-//     plus 0-ULP bitrev3/even-odd cold_ef with L1::no_allocate.L2::cache_hint.L2::256B on regular weight LDGs.
+// src/agx/cuda/moe_decode_short_mma_agx.cu - Short-batch INT8 Tensor Core decode MoE sidecar
+// (`STRATA_DEC_SHORT_BATCH_MMA=1`, default 0; sub-gate `STRATA_DEC_SHORT_BATCH_MMA_EXT`)
+// for 2-8 active rows/expert on sm_86 and sm_89 across Q4_K_S and IQ3_S/IQ3_XXS quant packs.
+// Compiled without `-use_fast_math` for 0-ULP FP parity vs `iq_kernels.cu` (`native_gu_fused_kernel` /
+// `native_down_lds_kernel`) with 0 B ptxas local-memory register spills (`__launch_bounds__(128, 4)`),
+// Split-GU PTX acq/rel handoff in existing `3*fa` scratch, flat 1D grids, and cold-expert L2::evict_first.
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
@@ -41,6 +20,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 namespace strata::agx::cuda {
@@ -53,7 +33,7 @@ constexpr int kShortMmaIQ3XXS = 18;
 constexpr int kShortMmaIQ3S   = 21;
 constexpr int kShortMmaIQ4XS  = 23;
 constexpr int kShortMmaBN     = 8;
-constexpr int kShortMmaXStrideW = 76;  // 72 words (8 x 36B q8_1) + 4 pad -> 76 mod 32 = 12 (0-way SMEM bank conflicts!)
+constexpr int kShortMmaXStrideW = 76;  // 72 words (8 x 36B q8_1) + 4 pad -> 76 mod 32 = 12 (0-way SMEM bank conflicts)
 
 struct alignas(4) ShortMmaQ81Block {
     __half2 ds;       // low = d, high = s = sum(x)
@@ -222,7 +202,7 @@ __device__ __forceinline__ uint64_t short_mma_l2_evict_normal_policy() {
     return pol;
 }
 
-// Regular LDG read-once L1-bypass + L2::cache_hint + L2::256B prefetch (cold_ef ONLY — NEVER on cp.async!).
+// Regular LDG read-once L1-bypass + L2::cache_hint + L2::256B prefetch (cold_ef ONLY — NEVER on cp.async).
 __device__ __forceinline__ uint4 short_mma_ld_ef_u128(const void* p, uint64_t pol) {
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
@@ -239,7 +219,7 @@ __device__ __forceinline__ uint2 short_mma_ld_ef_u64(const void* p, uint64_t pol
 
 // PTX-strict GPU-scope release/acquire helpers for cross-CTA Split-GU partner handoff:
 //   - Producer warps 0..3: st.global.cg.f32 -> ALL-warp fence.acq_rel.gpu -> __syncthreads() -> tid 0 atom.acq_rel.gpu
-//   - Consumer warps 0..3: __syncthreads() -> ld.acquire.gpu.global.f32 (bypasses L1 + formal GPU acquire edge!)
+//   - Consumer warps 0..3: __syncthreads() -> ld.acquire.gpu.global.f32 (bypasses L1 + formal GPU acquire edge)
 __device__ __forceinline__ void short_mma_st_cg_f32(float* p, float v) {
     asm volatile("st.global.cg.f32 [%0], %1;\n" :: "l"(p), "f"(v) : "memory");
 }
@@ -280,7 +260,7 @@ __device__ __forceinline__ void mma_s8_m16n8k16(int32_t (&d)[4], uint32_t a0, ui
 
 // 100% coalesced 16-lane half-warp cp.async.cg weight staging for NROWS in {16, 32} rows.
 // Zero magic-div: 8 half-warps (hw = tid >> 4) each load kSegs contiguous 16B chunks of 1 row per iter.
-// Strictly plain cp.async.cg.shared.global (ZERO .L1::no_allocate / .L2::cache_hint -> Dossier Trap #2 safe!).
+// Strictly plain cp.async.cg.shared.global (ZERO .L1::no_allocate / .L2::cache_hint modifiers).
 template <int GTYPE, int NROWS>
 __device__ __forceinline__ void cpasync_w_slab(uint8_t* sw, const uint8_t* w_base,
                                                size_t row_bytes, int kb, int hw, int seg,
@@ -352,7 +332,7 @@ __device__ __forceinline__ void cpasync_x_slab(uint32_t* s_xw_stage,
                                                const int32_t* s_tok,
                                                int r_cnt, int r_start, bool use_tok_lut,
                                                int nb_blocks, int kb, int hw, int lane16) {
-    const int tk = hw;  // 0..7 (8 half-warps = 8 tokens!)
+    const int tk = hw;  // 0..7 (8 half-warps = 8 tokens)
     int row_idx = -1;
     if (tk < r_cnt) {
         row_idx = use_tok_lut ? s_tok[tk] : (r_start + tk);
@@ -378,7 +358,7 @@ __device__ __forceinline__ void cpasync_x_slab(uint32_t* s_xw_stage,
 }
 
 // Compile-time constant-index 4x4 accumulator writer: keeps #pragma unroll 1 loops compact while
-// guaranteeing 100% SROA promotion of dst[4][4] into GPRs (0 B .local stack on sm_86/sm_89!).
+// guaranteeing 100% SROA promotion of dst[4][4] into GPRs (0 B .local stack on sm_86/sm_89).
 template <bool ACCUM, bool FADD_RN, bool BARRIER = true>
 __device__ __forceinline__ void store_4x4_slot(float (&dst)[4][4], int bi,
                                                float v0, float v1, float v2, float v3) {
@@ -408,9 +388,9 @@ __device__ __forceinline__ void store_4x4_slot(float (&dst)[4][4], int bi,
     }
 }
 
-// Exact 0.000000-ULP 4-subblock (b = b_base .. b_base + 3) INT8 TC evaluator for ipb=8 formats:
+// Exact 0-ULP 4-subblock (b = b_base .. b_base + 3) INT8 TC evaluator for ipb=8 formats:
 // {IQ4_XS=23, Q3_K=11, Q2_K=10, IQ3_S=21, IQ3_XXS=18}.
-// Matches iq_kernels.cu Split<GTYPE>::apply FP32 expression and FMA/FADD semantics bit-for-bit!
+// Matches iq_kernels.cu Split<GTYPE>::apply FP32 expression and FMA/FADD semantics bit-for-bit.
 template <int GTYPE, bool ACCUM, bool FADD_RN>
 __device__ __forceinline__ void eval_sb_exact_4b(const uint8_t* blk0, const uint8_t* blk1,
                                                  const uint32_t* s_xw, const uint32_t* s_grid,
@@ -594,7 +574,7 @@ __device__ __forceinline__ void eval_sb_exact_4b(const uint8_t* blk0, const uint
                 (d1_all * dx1) * static_cast<float>(d[3] * ls1));
         }
     } else {
-        // IQ3_XXS (98 B): exact signed integer truncation (ls * sumi + sumi / 2) / 2 matching Split<18>::apply!
+        // IQ3_XXS (98 B): exact signed integer truncation (ls * sumi + sumi / 2) / 2 matching Split<18>::apply.
         const float d0_all = smem_ld_fp16_b2(blk0);
         const float d1_all = smem_ld_fp16_b2(blk1);
         const int sh_lo = 7 * (tig >> 1);
@@ -634,8 +614,8 @@ __device__ __forceinline__ void eval_sb_exact_4b(const uint8_t* blk0, const uint
     }
 }
 
-// Exact 0.000000-ULP Q4_K (ipb=16) single-slice evaluator matching vec_dot_q4_K_q8_1_impl_vmmq bit-for-bit.
-// Outputs into scalar refs (r0..r3) so callers update 4x4 accumulators via store_4x4_slot (0 B .local stack!).
+// Exact 0-ULP Q4_K (ipb=16) single-slice evaluator matching vec_dot_q4_K_q8_1_impl_vmmq bit-for-bit.
+// Outputs into scalar refs (r0..r3) so callers update 4x4 accumulators via store_4x4_slot (0 B .local stack).
 __device__ __forceinline__ void eval_sb_exact_q4k_j(const uint8_t* blk0, const uint8_t* blk1,
                                                     int j, int q4, const uint32_t* s_xw,
                                                     int g, int tig,
@@ -877,8 +857,8 @@ short_mma_build_tiles_kernel(const int32_t* __restrict__ grp_start,
 // Stage 1A: 0-ULP Exact Split-GU Gate/Up + SwiGLU + Q8_1 for ipb=8 formats
 //           {Q2_K=10, Q3_K=11, IQ3_XXS=18, IQ3_S=21, IQ4_XS=23}.
 //   - Flat 1D persistent grid (half=0 Gate 32 rows, half=1 Up 32 rows; adjacent pairing).
-//   - Split-b (warps 0,2 own b=0..3; warps 1,3 own b=4..7), 16-slot bank-free s_park -> peak 32 live floats!
-//   - <= 23.9 KiB static SMEM & 128 regs/thread -> 4 CTAs/SM & 0 B STACK/LOCAL spills across ALL 5 ipb=8 formats!
+//   - Split-b (warps 0,2 own b=0..3; warps 1,3 own b=4..7), 16-slot bank-free s_park -> peak 32 live floats.
+//   - <= 23.9 KiB static SMEM & 128 regs/thread -> 4 CTAs/SM & 0 B ptxas reg-spills across ALL 5 ipb=8 formats.
 // =================================================================================================
 template <int TG, bool FAST_NB8>
 __global__ void __launch_bounds__(128, 4)
@@ -954,7 +934,7 @@ short_mma_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
     for (int work = static_cast<int>(blockIdx.x); work < total_work; work += static_cast<int>(gridDim.x)) {
         const int ntile = work / work_per_tile;
         const int rem = work - ntile * work_per_tile;
-        const int half = rem & 1;       // 0 = Gate, 1 = Up (adjacent pairing keeps L2 hot!)
+        const int half = rem & 1;       // 0 = Gate, 1 = Up (adjacent pairing keeps L2 hot)
         const int m_tile = rem >> 1;
         const int m0 = m_tile * 32;
 
@@ -1172,7 +1152,7 @@ short_mma_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
 
         // PTX-strict lock-free Split-GU handoff:
         // ALL 4 warps store to L2 (st.global.cg.f32) and execute GPU-scope fence.acq_rel.gpu BEFORE __syncthreads(),
-        // ensuring warps 1..3's rows (t=1..7) are globally visible before tid==0 fires atom.acq_rel.gpu!
+        // ensuring warps 1..3's rows (t=1..7) are globally visible before tid==0 fires atom.acq_rel.gpu.
         float* const my_part = (half == 0) ? part_g : part_u;
         const float* const other_part = (half == 0) ? part_u : part_g;
         for (int t = warp; t < cur_rcnt; t += 4) {
@@ -1217,7 +1197,7 @@ short_mma_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
 
 // =================================================================================================
 // Stage 1B: 0-ULP Exact Split-GU Gate/Up + SwiGLU + Q8_1 for Q4_K (type 12, ipb=16).
-//   - 2 passes of 16 rows, 4 warps split q4 = bitrev2(warp), sequential kb=0..nb256-1, 10.5 KiB SMEM -> 4 CTAs/SM (0 spills)!
+//   - 2 passes of 16 rows, 4 warps split q4 = bitrev2(warp), sequential kb=0..nb256-1, 10.5 KiB SMEM -> 4 CTAs/SM (0 B ptxas reg-spills)
 // =================================================================================================
 __global__ void __launch_bounds__(128, 4)
 short_mma_gu_q4k_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -1427,8 +1407,8 @@ short_mma_gu_q4k_kernel(const unsigned long long* __restrict__ grp_ptr,
 //           {Q2_K=10, Q3_K=11, IQ3_XXS=18, IQ3_S=21, IQ4_XS=23}.
 //   - Flat 1D persistent grid, 32 output rows/CTA (64 m_tiles @ n_embd=2048 -> zero tail underfill).
 //   - Single-shot simultaneous kb=0 + kb=1 cp.async.cg (weights) + cp.async.ca (hq) at n_ff=512 (nb256=2).
-//   - 16-slot bank-free s_park holds b=0..3 so ONLY 16 accumulator floats stay live in GPRs!
-//   - <= 23.9 KiB static SMEM & 128 regs/thread -> 4 CTAs/SM & 0 B STACK/LOCAL spills across ALL 5 formats!
+//   - 16-slot bank-free s_park holds b=0..3 so ONLY 16 accumulator floats stay live in GPRs.
+//   - <= 23.9 KiB static SMEM & 128 regs/thread -> 4 CTAs/SM & 0 B ptxas reg-spills across ALL 5 formats.
 // =================================================================================================
 template <int TD, bool FAST_NB2>
 __global__ void __launch_bounds__(128, 4)
@@ -1533,7 +1513,7 @@ short_mma_down_kernel(const unsigned long long* __restrict__ grp_ptr,
         float acc[4][4];
 
         if constexpr (FAST_NB2) {
-            // Single-shot simultaneous kb=0 + kb=1 DRAM fetch (100% of n_ff=512 weights & hq in flight together!).
+            // Single-shot simultaneous kb=0 + kb=1 DRAM fetch (100% of n_ff=512 weights & hq in flight together).
             cpasync_w_slab<TD, 32>(u.sw[0], s_hdr.w_base, d_row_bytes, 0, hw, lane16, s_hdr.blob_lo, s_hdr.blob_hi);
             cpasync_w_slab<TD, 32>(u.sw[1], s_hdr.w_base, d_row_bytes, 1, hw, lane16, s_hdr.blob_lo, s_hdr.blob_hi);
             cpasync_x_slab(u_x.xw[0], hq, nullptr, s_hdr.r_cnt, s_hdr.r_start, false, nb_h, 0, hw, lane16);
@@ -1559,7 +1539,7 @@ short_mma_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                 for (int k = 0; k < 4; ++k) s_park[bi * 4 + k][tid] = acc[bi][k];
             eval_sb_exact_4b<TD, false, false>(blk0, blk1, u_x.xw[warp_kb], s_grid, 4, g, tig, acc);
         } else {
-            // General 0-ULP path for nb256 == 1 (F=256 tests) or nb256 > 2: two b-halves keep only 16 floats live!
+            // General 0-ULP path for nb256 == 1 (F=256 tests) or nb256 > 2: two b-halves keep only 16 floats live.
 #pragma unroll 1
             for (int half_b = 0; half_b < 2; ++half_b) {
                 const int b_base = half_b << 2;
@@ -1613,7 +1593,7 @@ short_mma_down_kernel(const unsigned long long* __restrict__ grp_ptr,
             }
         }
 
-        // Exact cross-warp xor 8 (kb=0 + kb=1) followed by xor 4, 2, 1 over b = 0..7!
+        // Exact cross-warp xor 8 (kb=0 + kb=1) followed by xor 4, 2, 1 over b = 0..7.
         __syncthreads();
         if (warp_kb != 0) {
 #pragma unroll
@@ -1674,7 +1654,7 @@ short_mma_down_kernel(const unsigned long long* __restrict__ grp_ptr,
 // =================================================================================================
 // Stage 2B: 0-ULP Lock-Free Short-Batch Down Projection for Q4_K (type 12, ipb=16).
 //   - Flat 1D persistent grid, 32 rows/CTA (2 passes of 16 rows, 4 warps split q4 = bitrev2(warp)).
-//   - Single-shot simultaneous kb=0 + kb=1 weights & hq load (16.7 KiB SMEM, 128 regs -> 4 CTAs/SM, 0 spills!).
+//   - Single-shot simultaneous kb=0 + kb=1 weights & hq load (16.7 KiB SMEM, 128 regs -> 4 CTAs/SM, 0 B ptxas reg-spills).
 // =================================================================================================
 template <bool FAST_NB2>
 __global__ void __launch_bounds__(128, 4)
@@ -1897,7 +1877,7 @@ short_mma_down_q4k_kernel(const unsigned long long* __restrict__ grp_ptr,
 }
 
 // =================================================================================================
-// Stage 3 (Opt-In STRATA_DEC_COLD_EF_GEMV=1): Zero-VRAM, 0-Spill Vectorized Read-Once Cold
+// Stage 3 (Opt-In STRATA_DEC_COLD_EF_GEMV=1): Zero-VRAM, 0-Reg-Spill Vectorized Read-Once Cold
 // Expert GEMV (cnt < min_cnt) for Q4_K & IQ4_XS with Flat 1D Persistent Grids (kills ~580K empty CTAs/step)
 // and L1::no_allocate.L2::cache_hint.L2::256B on regular weight LDGs.
 // =================================================================================================
@@ -2086,7 +2066,7 @@ short_mma_cold_ef_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
     __shared__ alignas(16) int32_t s_qsum[4][8];
     __shared__ float s_g[4][32];
     __shared__ float s_u[4][32];
-    // 16 KiB bank-free SMEM park ([slot][arr][ri][tid]) for 0-ULP bitrev3 / even-odd reduction with < 64 GPRs!
+    // 16 KiB bank-free SMEM park ([slot][arr][ri][tid]) for 0-ULP bitrev3 / even-odd reduction with < 64 GPRs.
     __shared__ alignas(16) float s_park[2][4][4][128];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -2181,7 +2161,7 @@ short_mma_cold_ef_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                         }
                     }
                 } else {
-                    // Exact even-kb + odd-kb Q4_K accumulation matching short_mma_gu_q4k_kernel!
+                    // Exact even-kb + odd-kb Q4_K accumulation matching short_mma_gu_q4k_kernel.
 #pragma unroll 1
                     for (int par = 0; par < 2; ++par) {
 #pragma unroll
@@ -2381,61 +2361,72 @@ short_mma_cold_ef_down_kernel(const unsigned long long* __restrict__ grp_ptr,
 }
 
 // Returns cached SM count (> 0) if device supports sm_80+ short_mma kernels, else 0.
-int short_mma_sm80_sms() noexcept {
+int short_mma_sm80_sms(cudaStream_t s = nullptr) noexcept {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return 0;
     }
+    static std::mutex mu;
     static std::atomic<int> cap_sms[64]{};
     int v = cap_sms[dev].load(std::memory_order_acquire);
     if (v == 0) {
-        int maj = 0, sms = 0;
-        cudaFuncAttributes fa0{}, fa1{};
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                        maj >= 8 && sms > 0 &&
-                        cudaFuncGetAttributes(&fa0, short_mma_gu_kernel<kShortMmaIQ4XS, true>) == cudaSuccess &&
-                        fa0.binaryVersion >= 80 && fa0.ptxVersion >= 80 &&
-                        cudaFuncGetAttributes(&fa1, short_mma_down_q4k_kernel<true>) == cudaSuccess &&
-                        fa1.binaryVersion >= 80 && fa1.ptxVersion >= 80;
-        if (ok) {
-            // Guarantee 100 KiB SMEM carveout on sm_86/sm_89 so <= 24.4 KiB + 1 KiB reserve hits 4 CTAs/SM.
-            auto set_max_smem = [](const void* fn) {
-                (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                            cudaSharedmemCarveoutMaxShared);
-            };
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaQ2K, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaQ2K, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaQ3K, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaQ3K, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_q4k_kernel));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ3XXS, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ3XXS, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ3S, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ3S, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ4XS, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ4XS, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaQ2K, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaQ2K, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaQ3K, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaQ3K, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_q4k_kernel<true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_q4k_kernel<false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ3XXS, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ3XXS, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ3S, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ3S, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ4XS, true>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ4XS, false>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_cold_ef_gu_kernel<kShortMmaQ4K>));
-            set_max_smem(reinterpret_cast<const void*>(short_mma_cold_ef_gu_kernel<kShortMmaIQ4XS>));
-            (void) cudaGetLastError();
-        } else {
-            (void) cudaGetLastError();
+        std::lock_guard<std::mutex> lk(mu);
+        v = cap_sms[dev].load(std::memory_order_relaxed);
+        if (v == 0) {
+            // Never call cudaFuncSetAttribute during active CUDA Graph capture (fail closed without caching).
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+                (void) cudaGetLastError();
+                return 0;
+            }
+            int maj = 0, sms = 0;
+            cudaFuncAttributes fa0{}, fa1{};
+            const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                            maj >= 8 && sms > 0 &&
+                            cudaFuncGetAttributes(&fa0, short_mma_gu_kernel<kShortMmaIQ4XS, true>) == cudaSuccess &&
+                            fa0.binaryVersion >= 80 && fa0.ptxVersion >= 80 &&
+                            cudaFuncGetAttributes(&fa1, short_mma_down_q4k_kernel<true>) == cudaSuccess &&
+                            fa1.binaryVersion >= 80 && fa1.ptxVersion >= 80;
+            if (ok) {
+                // Guarantee 100 KiB SMEM carveout on sm_86/sm_89 so <= 24.4 KiB + 1 KiB reserve hits 4 CTAs/SM.
+                auto set_max_smem = [](const void* fn) {
+                    (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared);
+                };
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaQ2K, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaQ2K, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaQ3K, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaQ3K, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_q4k_kernel));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ3XXS, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ3XXS, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ3S, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ3S, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ4XS, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_gu_kernel<kShortMmaIQ4XS, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaQ2K, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaQ2K, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaQ3K, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaQ3K, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_q4k_kernel<true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_q4k_kernel<false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ3XXS, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ3XXS, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ3S, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ3S, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ4XS, true>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_down_kernel<kShortMmaIQ4XS, false>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_cold_ef_gu_kernel<kShortMmaQ4K>));
+                set_max_smem(reinterpret_cast<const void*>(short_mma_cold_ef_gu_kernel<kShortMmaIQ4XS>));
+                (void) cudaGetLastError();
+            } else {
+                (void) cudaGetLastError();
+            }
+            v = ok ? sms : -1;
+            cap_sms[dev].store(v, std::memory_order_release);
         }
-        v = ok ? sms : -1;
-        cap_sms[dev].store(v, std::memory_order_release);
     }
     return v > 0 ? v : 0;
 }
@@ -2465,7 +2456,7 @@ int try_moe_decode_short_mma_agx(const MoeDecodeShortMmaArgs& a) noexcept {
     if (!a.grp_ptr || !a.grp_start || !a.n_groups || !a.ent_dst || !a.ent_tok || !a.x_q8_1 || !a.scratch || !a.out) {
         return 0;
     }
-    const int sms = short_mma_sm80_sms();
+    const int sms = short_mma_sm80_sms(static_cast<cudaStream_t>(a.stream));
     if (sms <= 0) return 0;
 
     int min_cnt = (a.min_cnt >= 1 && a.min_cnt <= 8) ? a.min_cnt : ef.dec_short_batch_mma_min;

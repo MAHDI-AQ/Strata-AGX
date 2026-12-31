@@ -107,7 +107,7 @@ inline AdaptivePipedSchedule compute_adaptive_piped_schedule(int c_active,
 /// Per-group / global decaying ratio-of-sums acceptance, latency/throughput & hysteresis controller
 /// for calibrated MoE marginal-utility depth selection (`STRATA_PIPED_MTP_ADAPTIVE_DEPTH=1`, WT=32 & WT=16).
 /// Uses strict 15/16 decaying ratio-of-sums (`ema_acc_sum / ema_draft_sum` and `ema_ms_sum / ema_tok_sum`)
-/// with > 4x stall/capture outlier rejection — NEVER mean-of-ratios!
+/// with > 4x stall/capture outlier rejection — NEVER mean-of-ratios.
 struct AdaptiveDepthEmaState {
     static constexpr double kDecay = 15.0 / 16.0;
     static constexpr double kLatencyOutlierRatio = 4.0;
@@ -224,7 +224,7 @@ inline void accumulate_slot_geometric_mle(int slot_drafted, int slot_accepted,
 
 /// M>=9-gated Pad-to-Draft survival floor (C1-safe):
 ///   - M <= 8 (C1..C4 flat MoE regime): max(tau, 0.12f)
-///   - M >= 9 (SUS24 MoE ramp, +90 MB/row -> q* = 0.435): max(tau, 0.44f)
+///   - M >= 9 (multi-slot MoE ramp, +90 MB/row -> q* = 0.435): max(tau, 0.44f)
 inline float compute_pad_to_draft_floor_p(int group_m_rows, float verify_moe_trunc_tau) noexcept {
     const float base_floor = (verify_moe_trunc_tau > 0.0f) ? verify_moe_trunc_tau : 0.12f;
     return (group_m_rows >= 9) ? std::max(base_floor, 0.44f) : base_floor;
@@ -409,7 +409,7 @@ inline int quantize_sam_bucket_drafts(int raw_sam_drafts, int base_drafts, int c
 /// `GPU_SAM_TRIE` (`min_match >= 3`) cannot have ANY match of length 3, 4, 6, or 8 -> skips GPU
 /// lookup + host sync completely on solo C1 cold prose / `<think>` turns (`~5 ns` CPU, `0.0 us` GPU).
 struct HostSam4GramPrefilter {
-    static constexpr size_t kWords = 64u;       // 64 * 64 = 4096 bits = 512 B/slot (12 KiB for 24 slots!)
+    static constexpr size_t kWords = 64u;       // 64 * 64 = 4096 bits = 512 B/slot (12 KiB for 24 slots)
     static constexpr uint32_t kBitMask = 4095u;
     uint64_t bits[kWords]{};
     int32_t tail[3]{-1, -1, -1};  ///< sliding last 3 tokens: tail[0]=oldest, tail[1]=prev, tail[2]=newest
@@ -456,7 +456,7 @@ struct HostSam4GramPrefilter {
 
     void push_token(int32_t tok) noexcept {
         // Before shifting `tok` into the new tail, the PREVIOUS trailing 3-gram now has `tok`
-        // as its continuation -> commit it into the bitset!
+        // as its continuation -> commit it into the bitset.
         if (n_seen >= 3u) {
             mark_3gram(tail[0], tail[1], tail[2]);
         }
@@ -519,12 +519,12 @@ struct RaggedGroupPlan {
 };
 
 /// Pack ragged per-slot row counts for one pipelined group:
-///   - Non-matching slots stay strictly at T_s = 1 + min(mtp_n, eff_pm_drafts, room) (NEVER rectangular-padded!).
+///   - Non-matching slots stay strictly at T_s = 1 + min(mtp_n, eff_pm_drafts, room) (NEVER rectangular-padded).
 ///   - Confident SAM-matching slots expand up to T_s = 1 + min(sam_n, eff_sam_k, room, per_slot_cap - 1)
 ///     within the remaining group_cap budget (sum T_s <= group_cap).
 ///   - When `jetspec_budget` (`STRATA_JETSPEC_BUDGET=1`) is enabled and confident SAM slots coexist
 ///     with novel-token MTP slots in the same group, caps novel-token MTP siblings at 1..2 drafts so
-///     confident SAM slots receive 3..6 zero-cost tokens while minimizing MoE unique-expert fanout!
+///     confident SAM slots receive 3..6 zero-cost tokens while minimizing MoE unique-expert fanout.
 inline RaggedGroupPlan pack_ragged_piped_group(const RaggedSlotInput* in,
                                                int n_slots,
                                                int eff_pm_drafts,

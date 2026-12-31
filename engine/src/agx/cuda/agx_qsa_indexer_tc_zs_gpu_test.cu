@@ -192,11 +192,11 @@ bool test_suite1_inplace_append_parity() {
         cuda::qsa_zs_register_inplace(zs_pooled_f, kRows, -1, mode);
 
         QsaIndexerBuffers bzs{d_tail_zs.ptr, d_dead_zs.ptr, zs_pooled_f, d_bpos_zs.ptr, nullptr, 0};
-        // Goes directly through native_qsa_indexer.cu thin AGX hooks!
+        // Goes directly through native_qsa_indexer.cu thin AGX hooks.
         native_qsa_indexer_append_batch(d_raw.ptr, kBatchN, 0, 0, d_gamma.ptr, 1e-6f, bzs, s, kMaxCells, scaling, stream);
         native_qsa_indexer_append_steps(d_raw.ptr + kBatchN * kD, d_pos.ptr, 1, kStepsN, 0,
                                         d_gamma.ptr, 1e-6f, bzs, s, kMaxCells, scaling, stream);
-        // Quantize upstream FP32 pooled rows into d_pool_expect for exact comparison!
+        // Quantize upstream FP32 pooled rows into d_pool_expect for exact comparison.
         if (!cuda::qsa_zs_quantize_fp32_to_inplace(d_pool_ref.ptr, d_pool_expect.ptr, (kBatchN + kStepsN) / kR + 1, mode, stream)) {
             std::fprintf(stderr, "FAIL: quantize_fp32_to_inplace failed\n");
             return false;
@@ -269,7 +269,7 @@ bool test_suite2_and_3_262k_needles_and_graph() {
     }
     std::vector<float> h_dead(h_pooled.begin(), h_pooled.begin() + kD);
 
-    // 10 planted needles spanning the ENTIRE 262K context (incl. block 0, odd edge 17, 65534, 65535!)
+    // 10 planted needles spanning the ENTIRE 262K context (incl. block 0, odd edge 17, 65534, 65535)
     const int32_t needle_blks[kNumNeedles] = {0, 17, 4096, 16384, 24576, 32768, 45056, 57344, 65534, 65535};
     std::vector<float> h_q(static_cast<size_t>(kNumNeedles) * kH * kD);
     for (int ni = 0; ni < kNumNeedles; ++ni) {
@@ -306,7 +306,7 @@ bool test_suite2_and_3_262k_needles_and_graph() {
 
     bool all_ok = true;
 
-    // ---- Suite 2: Short-context identity (n_kv <= 2051 -> 0 mismatches -> KL = 0.0!) ----
+    // ---- Suite 2: Short-context identity (n_kv <= 2051 -> 0 mismatches -> KL = 0.0) ----
     for (int64_t skv : {int64_t(1), int64_t(4), int64_t(17), int64_t(512), int64_t(2048), int64_t(2051)}) {
         std::vector<int32_t> h_st(kNumNeedles * kStepCount, 0);
         for (int q = 0; q < kNumNeedles; ++q) fill_step(h_st.data() + q * kStepCount, skv);
@@ -350,7 +350,7 @@ bool test_suite2_and_3_262k_needles_and_graph() {
         auto* p_in = reinterpret_cast<float*>((mode == kQsaZsFp16) ? d_pooled_m2.ptr : d_pooled_m1.ptr);
         cuda::qsa_zs_register_inplace(p_in, kMaxBlocks, -1, mode);
 
-        // Pre-warm scratch outside capture, then capture a CUDA Graph and replay 4x (proves self-zeroing g_hist!)
+        // Pre-warm scratch outside capture, then capture a CUDA Graph and replay 4x (proves self-zeroing g_hist)
         int dev = 0; CK(cudaGetDevice(&dev));
         if (!cuda::qsa_zs_prepare_scratch(dev, kNumNeedles, kMaxBlocks)) return false;
 
@@ -376,7 +376,7 @@ bool test_suite2_and_3_262k_needles_and_graph() {
         CK(cudaGraphExecDestroy(exec));
         CK(cudaGraphDestroy(graph));
 
-        // Also test fallback scores-only hook through qsa_block_scores (qsa_select.cu thin hook!)
+        // Also test fallback scores-only hook through qsa_block_scores (qsa_select.cu thin hook)
         d_scores_zs.zero();
         qsa_block_scores(p_in, d_dead.ptr, d_q.ptr, d_steps.ptr, kNumNeedles, kMaxBlocks, s, d_scores_zs.ptr, stream);
         CK(cudaStreamSynchronize(stream));
@@ -402,7 +402,7 @@ bool test_suite2_and_3_262k_needles_and_graph() {
             if (has_block(gid, kCap, needle_blks[q])) ++needle_hits;
             avg_rec += recall_at_k(rid, gid, kCap) / kNumNeedles;
             for (int i = 1; i < kCap; ++i) if (gid[i] <= gid[i - 1]) asc_ok = false;
-            // Verify tail cells (262144, 262145) ALWAYS selected!
+            // Verify tail cells (262144, 262145) ALWAYS selected.
             if (gid[kCap - 2] != static_cast<int32_t>(kNBid * kR) ||
                 gid[kCap - 1] != static_cast<int32_t>(kNBid * kR + 1)) tail_ok = false;
         }
@@ -456,7 +456,7 @@ bool test_suite2_and_3_262k_needles_and_graph() {
 
     // ---- Suite 3C: >32 Distinct Slots (nq=48) Multi-Flush Scores-Only & Fused Select Regression ----
     {
-        constexpr int kSlots48 = 48;  // Strictly > kQsaTcMaxPairs (32) -> forces multi-flush!
+        constexpr int kSlots48 = 48;  // Strictly > kQsaTcMaxPairs (32) -> forces multi-flush.
         constexpr int64_t kBlk48 = 600;
         constexpr int64_t kMaxBlk48 = kBlk48 + 1;
         constexpr int64_t kNKv48 = kBlk48 * kR + 2;  // 2,402 cells (> 2,051 -> active Top-K + tail=2)
@@ -536,7 +536,7 @@ bool test_suite2_and_3_262k_needles_and_graph() {
                 p_ptrs.data(), d_ptrs.data(), d_q48.ptr, d_st48.ptr,
                 kSlots48, kMaxBlk48, s, d_sc_zs48.ptr, stream);
 
-            // Also verify CUDA-Graph-captured multi-flush try_qsa_zs_select_slots on 48 distinct slots!
+            // Also verify CUDA-Graph-captured multi-flush try_qsa_zs_select_slots on 48 distinct slots.
             cudaGraph_t g48 = nullptr;
             cudaGraphExec_t e48 = nullptr;
             CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -600,7 +600,7 @@ bool test_suite2_and_3_262k_needles_and_graph() {
 // =================================================================================================
 
 bool run_suite4_cold_l2_microbench() {
-    std::printf("\n[Suite 4] Cold-L2 Microbenchmark (96 MiB L2 flush, 912 GB/s P2 / 1,008 GB/s Spec)\n");
+    std::printf("\n[Suite 4] Cold-L2 Microbenchmark (96 MiB L2 flush)\n");
     const QsaShapes s = make_shapes();
     cudaStream_t stream = nullptr;
     CK(cudaStreamCreate(&stream));
@@ -614,7 +614,7 @@ bool run_suite4_cold_l2_microbench() {
     };
 
     constexpr int64_t kMaxBlocks = 65537;  // 262K
-    constexpr int kMaxSlots = 16;          // 16 distinct slots x 32 MiB FP32 = 512 MiB (fits easily on solo GPU!)
+    constexpr int kMaxSlots = 16;          // 16 distinct slots x 32 MiB FP32 = 512 MiB (fits easily on solo GPU)
     constexpr int kMaxNq = 24;
 
     float *d_fp32_slots = nullptr, *d_dead = nullptr, *d_q = nullptr, *d_scores = nullptr;
@@ -846,7 +846,7 @@ bool test_suite5_pf_tiled_parity_and_bench(bool run_bench, bool fast_san) {
                 const int64_t mb = reach + 1;
                 std::vector<int32_t> h_st(static_cast<size_t>(nq) * kStepCount, 0);
                 for (int q = 0; q < nq; ++q) {
-                    // Causal varying n_kv across the prefill chunk + odd tail cells (reach == 1 includes n_bid==0!)
+                    // Causal varying n_kv across the prefill chunk + odd tail cells (reach == 1 includes n_bid==0)
                     int64_t nkv = 0;
                     if (reach == 1) {
                         nkv = (q == 0) ? 2 : (4 + (q % 3));
@@ -1016,16 +1016,12 @@ bool test_suite6_pf_fused_topk_parity_and_bench(bool run_bench, bool fast_san) {
     CK(cuda::qsa_zs_quantize_fp32_to_inplace(d_pooled_fp32.ptr, d_pooled_m1.ptr, max_mb, kQsaZsInt8KGrp32, stream) ? cudaSuccess : cudaErrorUnknown);
     CK(cuda::qsa_zs_quantize_fp32_to_inplace(d_pooled_fp32.ptr, d_pooled_m2.ptr, max_mb, kQsaZsFp16, stream) ? cudaSuccess : cudaErrorUnknown);
 
-    // Caller-owned scratch matching m.sel_scores (`256 * max_mb * 4 B`, zero extra VRAM!).
+    // Caller-owned scratch matching m.sel_scores (`256 * max_mb * 4 B`, zero extra VRAM).
     const size_t scratch_bytes = static_cast<size_t>(256) * static_cast<size_t>(max_mb) * sizeof(float);
     GuardedBuf<float> d_scratch;
     d_scratch.alloc(scratch_bytes / sizeof(float));
 
-    auto set_pf_tiled = [](bool on) {
-        setenv("STRATA_QSA_ZS_PF_TILED", on ? "1" : "0", 1);
-        strata::agx::reset_env_for_tests();
-    };
-    set_pf_tiled(true);
+    set_pf_tiled_env(true);
 
     bool all_ok = true;
     const std::vector<int> nq_list = fast_san ? std::vector<int>{16, 33} : std::vector<int>{16, 33, 256};
@@ -1054,7 +1050,7 @@ bool test_suite6_pf_fused_topk_parity_and_bench(bool run_bench, bool fast_san) {
                     pooled_ptr, d_dead.ptr, d_q.ptr, d_steps.ptr, nq, mb, s, d_scratch.ptr, stream, reach);
                 qsa_block_topk(d_scratch.ptr, d_steps.ptr, nq, mb, kCap, s, d_ids_ref.ptr, stream, reach);
 
-                // Candidate: 0-DRAM-scores fused 2-pass prefill Top-K reusing d_scratch!
+                // Candidate: 0-DRAM-scores fused 2-pass prefill Top-K reusing d_scratch.
                 const bool ok_fz = cuda::qsa_zs_pf_fused_select_direct_agx(
                     pooled_ptr, mode, d_dead.ptr, d_q.ptr, d_steps.ptr, nq, mb, kCap,
                     d_ids_got.ptr, d_scratch.ptr, scratch_bytes, reach, stream);
@@ -1079,14 +1075,14 @@ bool test_suite6_pf_fused_topk_parity_and_bench(bool run_bench, bool fast_san) {
 
         // Adversarial tie storms: Path B (all-zero > 1536 blocks) & Path C (constant positive single-bin > 1536 blocks).
         if (mode == kQsaZsInt8KGrp32) {
-            constexpr int64_t kAdvReach = 2560;  // > 1536 cut-bin cap!
+            constexpr int64_t kAdvReach = 2560;  // > 1536 cut-bin cap.
             constexpr int64_t kAdvMb    = kAdvReach + 2;
             constexpr int kAdvNq        = 32;
             std::vector<float> h_zero_k(static_cast<size_t>(kAdvMb) * kD, 0.0f);
             std::vector<float> h_const_k(static_cast<size_t>(kAdvMb) * kD, 0.25f);
             std::vector<float> h_pos_q(static_cast<size_t>(kAdvNq) * kH * kD, 0.25f);
             for (int b = 0; b < kAdvReach; ++b) {
-                // Slight perturbation inside same 10-bit positive bin to trigger Path C (eq_min != eq_max, eq_cnt > 1536)!
+                // Slight perturbation inside same 10-bit positive bin to trigger Path C (eq_min != eq_max, eq_cnt > 1536)
                 h_const_k[static_cast<size_t>(b) * kD] = 0.25f + static_cast<float>(b % 7) * 1e-4f;
             }
             GuardedBuf<float> d_adv_fp32, d_adv_q;
@@ -1189,7 +1185,7 @@ bool test_suite6_pf_fused_topk_parity_and_bench(bool run_bench, bool fast_san) {
         cuda::qsa_zs_unregister_inplace(pooled_ptr);
     }
 
-    set_pf_tiled(false);
+    set_pf_tiled_env(false);
     CK(cudaStreamDestroy(stream));
     return all_ok;
 }

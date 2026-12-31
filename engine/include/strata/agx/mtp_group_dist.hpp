@@ -17,6 +17,7 @@
 #include "strata/agx/green_ctx_pp4_agx.hpp"
 #include "strata/agx/indirect_slot_map.hpp"
 #include "strata/agx/iso_token_tree.hpp"
+#include "strata/agx/mtp_merged_pass.hpp"
 #include "strata/agx/piped_spec_cascade.hpp"
 #include "strata/agx/ple_vram_cache.hpp"
 #include "strata/core/device.hpp"
@@ -26,7 +27,14 @@
 #include "strata/core/shared_kv_plan.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
+    __has_include(<cuda_runtime.h>)
 #include <cuda_runtime.h>
+#define STRATA_AGX_MTP_GROUP_DIST_HAS_CUDA 1
+#else
+#define STRATA_AGX_MTP_GROUP_DIST_HAS_CUDA 0
+#endif
 
 #include <algorithm>
 #include <array>
@@ -49,6 +57,37 @@ inline constexpr uint64_t kGroupDistMtpMinHeadroomBytes = kGroupDistMtpMinHeadro
 /// + unallocated PLE/expert/stage reserves (fail-closed 4 -> 3 -> 2 -> 1 degradation).
 inline constexpr uint64_t kGroupDistMtpPostAllocFloorMib = 600ull;
 inline constexpr uint64_t kGroupDistMtpPostAllocFloorBytes = kGroupDistMtpPostAllocFloorMib << 20;
+
+/// Parse an opt-in boolean env flag (`default=0` when unset/empty; accepts `1|true|on|>0`).
+inline bool parse_mtp_optin_bool_agx(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return false;
+    if ((v[0] == '0' && v[1] == '\0') ||
+        std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+        std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+        return false;
+    }
+    if ((v[0] == '1' && v[1] == '\0') ||
+        std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
+        std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0) {
+        return true;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    return (end != v && *end == '\0' && parsed > 0);
+}
+
+/// Opt-in PP2 all-Stage-0 single-pool multi-group MTP placement (`STRATA_PP2_MTP_ALL_STAGE0=1`,
+/// default=0): routes all batch groups onto Stage 0 sharing read-only `blk.40 + dhead_` while
+/// assigning distinct per-group leaders and per-group bounce streams so groups never serialize.
+inline bool pp2_mtp_all_stage0_enabled_agx() noexcept {
+    return parse_mtp_optin_bool_agx(std::getenv("STRATA_PP2_MTP_ALL_STAGE0"));
+}
+
+/// Opt-in non-blocking `cudaStreamQuery` flush kick after recording async host-bounce events
+/// (`STRATA_MTP_BOUNCE_KICK=1`, default=0). Strictly isolated from `STRATA_PP2_MTP_ALL_STAGE0`.
+inline bool mtp_bounce_kick_enabled_agx() noexcept {
+    return parse_mtp_optin_bool_agx(std::getenv("STRATA_MTP_BOUNCE_KICK"));
+}
 
 /// Parse an env string for `STRATA_GROUP_DIST_MTP` or `STRATA_GROUP_DIST_MTP_POOLS`.
 /// Returns: -1 if unset/empty; 0 if explicitly disabled; 2..kGroupDistMtpMaxPools if enabled.
@@ -159,6 +198,7 @@ struct GroupDistMtpPeerCandidate {
 /// Multi-pool (up to 4-Pool) planner inputs with strict per-GPU >= 600 MiB post-alloc floor.
 struct GroupDistMtpMultiInputs {
     int requested_pools = 0;                 ///< 0 = disabled, 2..4 = requested pools
+    bool all_stage0_single_pool = false;     ///< STRATA_PP2_MTP_ALL_STAGE0=1 (route all PP2 groups onto Stage 0)
     bool explicit_distributed_mode = false;
     int num_stages = 1;
     int batch_size = 0;
@@ -208,7 +248,7 @@ struct GroupDistMtpPlan {
         if (np <= 1) return 0;
         const int g_safe = (g >= 0) ? g : 0;
         // 3-pool / 4-group PP4 ring (G0->G1->G2->G3->G0): map G3->P1 instead of P0 (home/Stage-3)
-        // so P0 carries 1 group (zero wrap collision) and P1's G1 & G3 are 2 full ticks apart!
+        // so P0 carries 1 group (zero wrap collision) and P1's G1 & G3 are 2 full ticks apart.
         if (np == 3 && ng == 4 && g_safe == 3) return 1;
         return g_safe % np;
     }
@@ -232,17 +272,17 @@ struct GroupDistMtpPlan {
         return map_group_to_pool(g, n_pools, n_groups);
     }
     int stage_for_group(int g) const noexcept {
-        if (!active || n_pools <= 1) return home_stage;
+        if (!active || n_pools <= 0) return home_stage;
         return pool_stages[pool_for_group(g)];
     }
     int device_for_group(int g) const noexcept {
-        if (!active || n_pools <= 1) return home_dev;
+        if (!active || n_pools <= 0) return home_dev;
         return pool_devs[pool_for_group(g)];
     }
     int pool_for_slot(int slot_idx) const noexcept { return pool_for_group(group_of_slot(slot_idx)); }
     int stage_for_slot(int slot_idx) const noexcept { return stage_for_group(group_of_slot(slot_idx)); }
     int device_for_slot(int slot_idx) const noexcept { return device_for_group(group_of_slot(slot_idx)); }
-    bool group_uses_peer(int g) const noexcept { return active && pool_for_group(g) != 0; }
+    bool group_uses_peer(int g) const noexcept { return active && device_for_group(g) != home_dev; }
     bool group_needs_host_bounce(int g, int last_dev) const noexcept { return device_for_group(g) != last_dev; }
 
     int groups_for_pool(int pool_idx) const noexcept {
@@ -252,14 +292,14 @@ struct GroupDistMtpPlan {
     int slots_for_pool(int pool_idx) const noexcept { return groups_for_pool(pool_idx) * group_size; }
 
     int pool_index_for_stage(int stage_idx) const noexcept {
-        if (!active || n_pools <= 1) return (stage_idx == home_stage) ? 0 : -1;
+        if (!active || n_pools <= 0) return (stage_idx == home_stage) ? 0 : -1;
         for (int p = 0; p < n_pools; ++p) {
             if (pool_stages[p] == stage_idx) return p;
         }
         return -1;
     }
     int pool_index_for_device(int dev) const noexcept {
-        if (!active || n_pools <= 1) return (dev == home_dev) ? 0 : -1;
+        if (!active || n_pools <= 0) return (dev == home_dev) ? 0 : -1;
         for (int p = 0; p < n_pools; ++p) {
             if (pool_devs[p] == dev) return p;
         }
@@ -315,6 +355,92 @@ inline GroupDistMtpPlan plan_group_distributed_mtp_multi(const GroupDistMtpMulti
     } else {
         p.n_groups = 1;
         p.group_size = (std::max)(1, in.batch_size);
+    }
+
+    if (in.all_stage0_single_pool) {
+        if (in.explicit_distributed_mode) { p.fallback_reason = "explicit distributed mode active"; return p; }
+        if (in.num_stages != 2) {
+            p.fallback_reason = "STRATA_PP2_MTP_ALL_STAGE0 requires 2-stage pipeline";
+            return p;
+        }
+        if (p.n_groups < 2 || in.batch_size < in.batch_groups || (in.batch_size % in.batch_groups) != 0) {
+            p.fallback_reason = "requires >= 2 evenly divided batch groups";
+            return p;
+        }
+        if (!in.draft_vocab_ok) { p.fallback_reason = "draft_vocab.bin unavailable"; return p; }
+        if (in.home_stage == 0) {
+            if (in.home_dev >= 0 && in.home_dev < 32 &&
+                (in.protected_dev_mask & (uint32_t(1u) << static_cast<uint32_t>(in.home_dev))) != 0u) {
+                p.fallback_reason = "Stage 0 device excluded by protected_dev_mask";
+                return p;
+            }
+            p.active = true;
+            p.degraded = false;
+            p.n_pools = 1;
+            p.requested_pools = 1;
+            p.pool_stages[0] = in.home_stage;
+            p.pool_devs[0] = in.home_dev;
+            p.peer_stage = in.home_stage;
+            p.peer_dev = in.home_dev;
+            p.fallback_reason = nullptr;
+            return p;
+        }
+        const int n_cand = (std::min)(in.n_peers, GroupDistMtpPlan::kMaxPools);
+        int stage0_ci = -1;
+        for (int i = 0; i < n_cand; ++i) {
+            const auto& c = in.peers[i];
+            if (c.stage == 0 && c.dev >= 0 && c.dev != in.home_dev) {
+                stage0_ci = i;
+                break;
+            }
+        }
+        if (stage0_ci < 0) {
+            p.fallback_reason = "Stage 0 peer device unavailable";
+            return p;
+        }
+        const auto& c = in.peers[stage0_ci];
+        if (c.dev < 32 && (in.protected_dev_mask & (uint32_t(1u) << static_cast<uint32_t>(c.dev))) != 0u) {
+            p.rejected_peer_mask |= (uint32_t(1u) << static_cast<uint32_t>(stage0_ci));
+            p.fallback_reason = "Stage 0 device excluded by protected_dev_mask";
+            return p;
+        }
+        if (!c.has_qsa) {
+            p.rejected_peer_mask |= (uint32_t(1u) << static_cast<uint32_t>(stage0_ci));
+            p.fallback_reason = "Stage 0 peer has no QSA layer";
+            return p;
+        }
+        const int slots_on_p = p.n_groups * p.group_size;
+        const uint64_t extra_slots_bytes =
+            (c.mtp_slots_override_bytes > 0)
+                ? c.mtp_slots_override_bytes
+                : (slots_on_p > 1 ? static_cast<uint64_t>(slots_on_p - 1) * c.mtp_extra_slot_bytes : 0ull);
+        const uint64_t post_free = estimate_pool_post_mtp_free_bytes(
+            c.free_now_bytes,
+            c.unalloc_experts_bytes,
+            c.unalloc_ple_vram_bytes,
+            c.unalloc_ple_raw_dev_bytes,
+            c.unalloc_stage_overhead_bytes,
+            c.mtp_blk40_bytes,
+            c.mtp_draft_vocab_bytes,
+            extra_slots_bytes);
+        if (post_free < in.min_post_alloc_free_bytes) {
+            p.rejected_peer_mask |= (uint32_t(1u) << static_cast<uint32_t>(stage0_ci));
+            p.degraded = true;
+            p.fallback_reason = "Stage 0 free VRAM below post-alloc headroom floor";
+            return p;
+        }
+        p.active = true;
+        p.degraded = false;
+        p.n_pools = 1;
+        p.requested_pools = 1;
+        p.pool_stages[0] = c.stage;
+        p.pool_devs[0] = c.dev;
+        p.pool_free_est_bytes[0] = post_free;
+        p.peer_stage = c.stage;
+        p.peer_dev = c.dev;
+        p.peer_free_est_bytes = post_free;
+        p.fallback_reason = nullptr;
+        return p;
     }
 
     if (in.requested_pools < 2) { p.fallback_reason = "STRATA_GROUP_DIST_MTP disabled"; return p; }
@@ -509,7 +635,7 @@ struct GroupResidualTransferPlan {
 ///   - Wrap hop (`stage 0 <-> stage N-1` for `num_stages >= 3`): bit 3 (`0x8`, `kP2pHopGroupMtp`).
 ///   - Adjacent or interior path `[lo, hi)` (e.g., `3 -> 2` needs bit 2 `0x4`; `3 -> 1` needs bits 1&2 `0x6`):
 ///     every intermediate hop bit in `[lo, hi)` must be set (so CPU-only mask `0x3` never enables
-///     chipset-isolated `CUDA3 <-> CUDA2` or `CUDA3 <-> CUDA1` -> zero Xid 31!).
+///     chipset-isolated `CUDA3 <-> CUDA2` or `CUDA3 <-> CUDA1` -> zero Xid 31).
 inline uint32_t group_mtp_required_p2p_mask(int num_stages, int last_stage, int dst_stage) noexcept {
     if (num_stages < 2 || last_stage < 0 || dst_stage < 0 ||
         last_stage >= num_stages || dst_stage >= num_stages ||
@@ -591,7 +717,9 @@ inline int group_mtp_ev_copied_device(int last_dev, int grp_dev,
 /// Pure host-testable CUDA resource ownership map consumed verbatim by `GroupMtpStageState::init`.
 struct GroupMtpResourceOwnership {
     static constexpr int kMaxPools = GroupDistMtpPlan::kMaxPools;
+    static constexpr int kMaxGroups = GroupDistMtpPlan::kMaxGroups;
     int n_pools = 1;
+    int n_groups = 1;
     int num_stages = 1;
     int last_dev = 0;
     int last_stage = 0;
@@ -599,9 +727,12 @@ struct GroupMtpResourceOwnership {
     int pool_stage[kMaxPools]{};
     bool pool_policy_allows_p2p[kMaxPools]{};
     bool pool_use_p2p[kMaxPools]{};
-    bool pool_needs_d2h_stream[kMaxPools]{};  ///< created on `last_dev`
-    bool pool_needs_h2d_stream[kMaxPools]{};  ///< created on `pool_dev[p]`
+    bool pool_needs_d2h_stream[kMaxPools]{};  ///< created on `last_dev` (allocated per bounce group)
+    bool pool_needs_h2d_stream[kMaxPools]{};  ///< created on `pool_dev[p]` (allocated per bounce group)
     GroupResidualTransferKind pool_transfer_kind[kMaxPools]{};
+    bool group_needs_d2h_stream[kMaxGroups]{};  ///< independent per-group `d2h_stream[gi]` on `last_dev`
+    bool group_needs_h2d_stream[kMaxGroups]{};  ///< independent per-group `h2d_stream[gi]` on `grp_dev[gi]`
+    int group_bounce_stream_slot[kMaxGroups]{-1, -1, -1, -1, -1, -1, -1, -1};  ///< distinct per-group stream index (`gi`) or `-1`
 };
 
 inline GroupMtpResourceOwnership plan_group_mtp_resources(
@@ -612,9 +743,10 @@ inline GroupMtpResourceOwnership plan_group_mtp_resources(
     res.last_dev = last_dev;
     res.num_stages = (std::max)(1, plan.num_stages);
     res.last_stage = res.num_stages - 1;
+    res.n_groups = (std::max)(1, (std::min)(plan.n_groups, GroupMtpResourceOwnership::kMaxGroups));
     const int base_dev = (default_mtp_dev >= 0) ? default_mtp_dev : last_dev;
 
-    if (plan.active && plan.n_pools >= 2) {
+    if (plan.active && plan.n_pools >= 1) {
         res.n_pools = (std::min)(plan.n_pools, GroupMtpResourceOwnership::kMaxPools);
         for (int p = 0; p < res.n_pools; ++p) {
             res.pool_dev[p] = plan.pool_devs[p];
@@ -657,13 +789,21 @@ inline GroupMtpResourceOwnership plan_group_mtp_resources(
             res.pool_needs_h2d_stream[p] = !res.pool_use_p2p[p];
         }
     }
+    for (int gi = 0; gi < res.n_groups; ++gi) {
+        const int gp = (plan.active && plan.n_pools >= 1) ? plan.pool_for_group(gi) : 0;
+        const bool need_d2h = (gp >= 0 && gp < res.n_pools) ? res.pool_needs_d2h_stream[gp] : false;
+        const bool need_h2d = (gp >= 0 && gp < res.n_pools) ? res.pool_needs_h2d_stream[gp] : false;
+        res.group_needs_d2h_stream[gi] = need_d2h;
+        res.group_needs_h2d_stream[gi] = need_h2d;
+        res.group_bounce_stream_slot[gi] = (need_d2h || need_h2d) ? gi : -1;
+    }
     return res;
 }
 
 /// Fail-closed cross-GPU draft head materialization guard:
 /// When a peer pool leader (`is_pool_leader == true`) binds on `dev_b != head_dev`, `bind()` MUST
 /// materialize a local `dhead_` subset on `dev_b` (strictly increasing `vram_bytes()`). Otherwise
-/// `record_rest` would dereference remote `head_->weights()` across a non-P2P link (Xid 31!).
+/// `record_rest` would dereference remote `head_->weights()` across a non-P2P link (Xid 31).
 inline bool mtp_validate_peer_bind_head_vram_agx(int dev_b, int head_dev, bool is_pool_leader,
                                                  uint64_t vram_before_bind, uint64_t vram_after_bind,
                                                  std::string& err) {
@@ -801,7 +941,7 @@ public:
     /// per-pool AsyncPinnedHostBounce (`d2h_stream[p]` -> pinned -> `h2d_stream[p]`).
     bool copy_group_residuals(int gi, int dst_dev, const float* src_on_last, int n_rows,
                               void* last_stream, std::string& err);
-    /// Cross-pool per-slot residual copy for S75A dynamic PGroup pulls (`STRATA_DYNAMIC_PGROUP=1`):
+    /// Cross-pool per-slot residual copy for dynamic PGroup pulls (`STRATA_DYNAMIC_PGROUP=1`):
     /// copies `n_rows` from `src_on_last` (on `last_dev`) directly into `dst_on_slot_dev` (on `dst_dev`)
     /// via same-device D2D, BAR1-P2P `cudaMemcpyPeerAsync`, or 0-VRAM host bounce, recording `out_event`.
     bool copy_slot_residual_async(int slot_idx, int dst_dev, float* dst_on_slot_dev,
@@ -818,7 +958,7 @@ public:
                                        int n_rows, std::string& err);
 
     /// True if `dst_dev` can run persistent async BAR1-P2P (or same-device D2D) `BADMIT` MTP
-    /// catchup staging through `GroupMtpStageState` (non-static 3-pool ring, zero per-BADMIT alloc!).
+    /// catchup staging through `GroupMtpStageState` (non-static 3-pool ring, zero per-BADMIT alloc).
     bool badmit_async_pool_ready(int dst_dev, int last_dev) const noexcept;
 
     /// Stage `bytes` of `src_on_last` (from `last_dev`, optionally ordered after `r_ready_stream`)
@@ -941,6 +1081,15 @@ public:
     bool check_grace_stall_elapsed(int gi, double threshold_ms) noexcept;
     void clear_grace_stall(int gi) noexcept;
 
+    // ---- Per-Slot 15/16 Ratio-of-Sums Calibration & Knapsack Bucket Hysteresis (`0 B` VRAM) ----
+    void observe_slot_spec_verdict(int b, uint64_t req_gen, bool is_sam,
+                                   int trials, int accepted) noexcept;
+    float slot_alpha_mtp(int b, uint64_t req_gen, bool& out_calibrated) const noexcept;
+    float slot_alpha_sam(int b, uint64_t req_gen) const noexcept;
+    bool slot_sam_gated(int b, uint64_t req_gen, bool advance_retry) noexcept;
+    int group_knapsack_target_s(int gi) const noexcept;
+    void record_group_knapsack_target_s(int gi, int target_s) noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -954,14 +1103,15 @@ GroupDistMtpPlan mtp_dist_plan_compute_agx(int num_stages, int batch_size, int b
                                            uint64_t unalloc_ple_vram_bytes,
                                            uint64_t unalloc_ple_raw_dev_bytes);
 
-/// Compute generalized multi-pool (2/3/4-Pool) `GroupDistMtpPlan` from live per-GPU `cudaMemGetInfo`
+/// Compute generalized multi-pool (1/2/3/4-Pool) `GroupDistMtpPlan` from live per-GPU `cudaMemGetInfo`
 /// across all candidate peer stages, enforcing >= 600 MiB post-alloc headroom and logging pool assignment.
 GroupDistMtpPlan mtp_dist_plan_compute_multi_agx(int requested_pools, int num_stages,
                                                  int batch_size, int batch_groups,
                                                  int home_stage, int home_dev,
                                                  bool draft_vocab_ok,
                                                  const GroupDistMtpPeerCandidate* peer_specs,
-                                                 int n_peers);
+                                                 int n_peers,
+                                                 bool all_stage0_single_pool = false);
 
 /// Cross-device safe MTP KV copy from solo `src` to slot `dst` during `copy_to_slot`.
 bool mtp_copy_kv_xdev_agx(strata::core::MtpDrafter& src, strata::core::MtpDrafter& dst,
@@ -1015,6 +1165,30 @@ inline void indirect_knapsack_max_d_reset_for_tests_agx() noexcept {
     detail::indirect_knapsack_max_d_cache_agx().store(-1, std::memory_order_release);
 }
 
+namespace detail {
+inline std::atomic<int>& indirect_knapsack_cost_aware_cache_agx() noexcept {
+    static std::atomic<int> cached{-1};
+    return cached;
+}
+}  // namespace detail
+
+/// Opt-in MoE-union-cost-aware calibrated knapsack (`STRATA_INDIRECT_KNAPSACK_COST_AWARE=1`,
+/// default 0 -> legacy Pass-2 top-up; read via `std::getenv`, 0 `env.hpp` bloat).
+inline bool indirect_knapsack_cost_aware_agx() noexcept {
+    int v = detail::indirect_knapsack_cost_aware_cache_agx().load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* s = std::getenv("STRATA_INDIRECT_KNAPSACK_COST_AWARE");
+        const int parsed_v = (s != nullptr && s[0] != '\0' && s[0] != '0') ? 1 : 0;
+        detail::indirect_knapsack_cost_aware_cache_agx().store(parsed_v, std::memory_order_release);
+        v = parsed_v;
+    }
+    return v != 0;
+}
+
+inline void indirect_knapsack_cost_aware_reset_for_tests_agx() noexcept {
+    detail::indirect_knapsack_cost_aware_cache_agx().store(-1, std::memory_order_release);
+}
+
 /// Opt-in multi-GPU wide lookup (`STRATA_PP_WIDE_LOOKUP=1`, default=0; 0 env.hpp edits).
 inline bool pp_wide_lookup_enabled_agx() noexcept {
     static const bool on = []() noexcept -> bool {
@@ -1062,7 +1236,7 @@ inline bool mtp_prefill_chunked_agx(strata::core::MtpDrafter* sm,
 
 inline int piped_adaptive_drafter_rows_agx(int stock_rows, int spec, int piped_win_lim) noexcept {
     static_assert(strata::program::piped_spec::kAdaptiveMaxMtpDrafts == 5,
-                  "Hard trap invariant: kAdaptiveMaxMtpDrafts MUST remain 5 (NOT 4)");
+                  "Invariant: kAdaptiveMaxMtpDrafts must remain 5");
     const int narrow_lim = static_cast<int>(strata::kernels::kVerifyNarrowT);
     const int stock_clamped = (std::min)(stock_rows, narrow_lim);
     const bool shared_sam_on = shared_swarm_sam_enabled_agx();
@@ -1133,13 +1307,13 @@ inline bool piped_plan_try_sam_ready_agx(BSlotT& sl, int room) noexcept {
 
 /// Grace-pick stall escape hatch in `generate.cpp` stage-0 group picker using
 /// `piped_grace_stall_threshold_ms(n_act, eff_pm_drafts, adaptive_active)`:
-///   - Solo `n_act <= 1` (`C1`) returns threshold 0.0 -> NEVER cancels/bypasses solo MTP chain!
+///   - Solo `n_act <= 1` (`C1`) returns threshold 0.0 -> NEVER cancels/bypasses solo MTP chain.
 ///   - Multi-slot groups (`n_act >= 2`): non-blockingly polls ALL slots `0..GS-1` (so siblings past
 ///     the first lagging slot `t_lag` aren't dropped); if waiting `>= 0.5 * eff_pm_drafts` ms while
 ///     `>= 1` sibling is ready, cleanly drains `pm_drafting[b]` via `poll_fn(b, true)` BEFORE setting
-///     `pick = gi` so `slot_mtp[b]->chain_live_` / `in_flight` NEVER leaks into the next verdict!
+///     `pick = gi` so `slot_mtp[b]->chain_live_` / `in_flight` NEVER leaks into the next verdict.
 // =================================================================================================
-// S75A Dynamic PGroup Re-Partitioner (`STRATA_DYNAMIC_PGROUP=1`, default 0 -> 0 B VRAM, KL = 0.0)
+// Dynamic PGroup Re-Partitioner (`STRATA_DYNAMIC_PGROUP=1`, default 0 -> 0 B VRAM, KL = 0.0)
 // Pulls ready idle active slots into any free PGroup (`target_s = ceil(n_ready_idle / n_free_groups)`)
 // sorted by descending `(ctx_len, draft_rows)`, saturating all PP4 GPUs at C=2..12 and eliminating
 // straggler pipeline bubbles as high-concurrency batches drain.
@@ -1200,9 +1374,9 @@ inline bool piped_grace_pick_group_agx(GroupMtpStageState& grp_mtp,
                                        const std::vector<char>& pm_drafting,
                                        PollFnT&& poll_fn,
                                        int GS, int pm_drafts, int n_pg, int64_t rr,
-                                       int& pick) noexcept {
+                                       int& pick) {
     if (!grp_mtp.active()) return true;
-    if (env().dynamic_pgroup) return true;  // S75A pulls ready slots across all groups without static gi*GS wait.
+    if (env().dynamic_pgroup) return true;  // Dynamic PGroup pulls ready slots across all groups without static gi*GS wait.
     if (pick >= 0) {
         grp_mtp.clear_grace_stall(pick);
         return true;
@@ -1236,7 +1410,7 @@ inline bool piped_grace_pick_group_agx(GroupMtpStageState& grp_mtp,
         if (thresh_ms > 0.0 && grp_mtp.check_grace_stall_elapsed(gi, thresh_ms)) {
             grp_mtp.clear_grace_stall(gi);
             // Drain every still-drafting slot in group gi BEFORE launching onto Stage 0 so
-            // `slot_mtp[b]->chain_live_` and `in_flight` are 100% cleared prior to next verdict!
+            // `slot_mtp[b]->chain_live_` and `in_flight` are 100% cleared prior to next verdict.
             for (int t = 0; t < GS; ++t) {
                 const int b = gi * GS + t;
                 auto& sl = bs[static_cast<size_t>(b)];
@@ -1368,7 +1542,7 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
     const bool use_entropy = (g_active > 0) && env().entropy_draft_budget && pick >= 0 && pick < kEntropyMaxGroups;
     int pack_slot_cap = sched.max_slot_rows;
     int eff_sam_k_pack = sched.sam_k_suf;
-    // Solo c_active==1 wide Shadow-JSON ramp {8 -> 16 -> 32} inside kMaxRaggedGroupRows=32 (0 graph storms!).
+    // Solo c_active==1 wide Shadow-JSON ramp {8 -> 16 -> 32} inside kMaxRaggedGroupRows=32 (0 graph storms).
     // Multi-slot c_active>=2 stays strictly on GKC=2 {2,3,4,6} / indirect_knapsack.
     bool solo_wide_snap = false;
     if (c_active == 1 && g_active == 1 && g_rd_active == 0 && !is_dyn &&
@@ -1399,7 +1573,7 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
     // Under GKC=2 (`canon_mode2`) with multi-slot decode-only groups, clamp per-slot width to the
     // largest canonical ladder step `{2, 3, 4, 6}` that satisfies `g_active * w <= eff_group_cap`.
     // Prevents a single 4..6-row SAM hit from forcing `g_active * 6 > eff_group_cap` -> fail-closed
-    // uncollapsed ragged graphs (which triggered ~140 mid-run captures / 1.72ms gap storm in R2!).
+    // uncollapsed ragged graphs (which triggered ~140 mid-run captures / 1.72ms gap storm in R2).
     if (!use_ind_knapsack && canon_mode2 && g_active >= 2 && g_rd_active == 0 && eff_group_cap >= g_active * 2) {
         const int fair_w = eff_group_cap / g_active;
         const int canon_max_w = (fair_w >= 6) ? 6 : (fair_w >= 4 ? 4 : (fair_w >= 3 ? 3 : 2));
@@ -1432,8 +1606,8 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
                 sl.lk_n, sl.lk_m, room, ps::kDefaultMinSamChainDrafts, ps::kDefaultMinSamLcs);
             in[t].sam_hit = gpu_sam_hit;
         }
-        // SUS24 hybrid fallback: when gpu_sam_trie misses, fall through to per-slot slot_sfx[b]
-        // strictly gated on O(1) `has_active_shadow_cue()` (0 us overhead on prose, 0 cross-tenant leak!).
+        // Multi-slot hybrid fallback: when gpu_sam_trie misses, fall through to per-slot slot_sfx[b]
+        // gated on O(1) `has_active_shadow_cue()` (zero cross-tenant leakage).
         const bool want_slot_sfx =
             !gpu_sam_hit && static_cast<size_t>(b) < slot_sfx.size() &&
             ((env().piped_suffix && !gpu_sam_on) ||
@@ -1624,8 +1798,9 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
 
     // Opt-in Single-Graph Heterogeneous T=16 Knapsack (`STRATA_INDIRECT_KNAPSACK=1`, default=0):
     // Steals draft rows from low-p1 `<think>` slots (`p1 < 0.35 -> d=0`) and awards `d=2..3` to high-p1
-    // or SAM sibling slots strictly within `T_cap <= 16` with ZERO pad rows and ZERO extra graph captures!
+    // or SAM sibling slots strictly within `T_cap <= 16` with ZERO pad rows and ZERO extra graph captures.
     if (use_ind_knapsack) {
+        const bool cost_aware = indirect_knapsack_cost_aware_agx();
         KnapsackSlotInput k_in[kIndirectMaxRuns]{};
         for (int t = 0; t < n_sl && t < kIndirectMaxRuns; ++t) {
             const int b = slot_ids[t];
@@ -1636,6 +1811,16 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
             k_in[t].room    = in[t].room;
             k_in[t].sam_hit = in[t].sam_hit;
             k_in[t].sam_n   = in[t].sam_n;
+            if (cost_aware && grp_mtp != nullptr) {
+                bool mtp_cal = false;
+                k_in[t].alpha_mtp = grp_mtp->slot_alpha_mtp(b, sl.req_gen, mtp_cal);
+                k_in[t].mtp_calibrated = mtp_cal;
+                k_in[t].alpha_sam = grp_mtp->slot_alpha_sam(b, sl.req_gen);
+                if (k_in[t].sam_hit && grp_mtp->slot_sam_gated(b, sl.req_gen, /*advance_retry=*/true)) {
+                    k_in[t].sam_hit = false;
+                    k_in[t].sam_n = 0;
+                }
+            }
             int mtp_avail = sl.draft_ready ? sl.n_drafts : 0;
             if (sl.draft_ready && grp_mtp != nullptr) {
                 const int raw_avail = grp_mtp->slot_last_raw_drafts(b, sl.p);
@@ -1645,13 +1830,22 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
             k_in[t].mtp_avail = (std::min)(mtp_avail, 7);
             for (int j = 0; j < k_in[t].mtp_avail; ++j) {
                 const float raw_p = (static_cast<size_t>(j) < sl.dprob.size()) ? sl.dprob[static_cast<size_t>(j)] : 0.0f;
-                k_in[t].mtp_p[j] = (raw_p > 0.0f && raw_p <= 1.0f) ? raw_p : 0.68f;
+                k_in[t].mtp_p[j] = (raw_p > 0.0f && raw_p <= 1.0f) ? raw_p : (cost_aware ? 0.0f : 0.68f);
             }
         }
         // Pin heterogeneous knapsack row cap to <= 16 by default even when STRATA_SPEC_ROW_BUDGET > 0
         // (keeps MoE decode cliff-free and bounds indirect graph cache to 4 groups x 2 bufs x 16 S = 128).
         const int knap_t_cap = (std::min)(eff_group_cap, 16);
-        const KnapsackGroupPlan k_plan = plan_indirect_knapsack_group(k_in, n_sl, knap_t_cap, pack_slot_cap);
+        KnapsackCostConfig cost_cfg{};
+        cost_cfg.cost_aware = cost_aware;
+        if (cost_aware && grp_mtp != nullptr) {
+            cost_cfg.prev_target_S = grp_mtp->group_knapsack_target_s(pick);
+        }
+        const KnapsackGroupPlan k_plan = plan_indirect_knapsack_group(
+            k_in, n_sl, knap_t_cap, pack_slot_cap, cost_aware ? &cost_cfg : nullptr);
+        if (cost_aware && grp_mtp != nullptr) {
+            grp_mtp->record_group_knapsack_target_s(pick, k_plan.target_S);
+        }
         for (int t = 0; t < n_sl && t < kIndirectMaxRuns; ++t) {
             const int b = slot_ids[t];
             auto& sl = bs[static_cast<size_t>(b)];
@@ -1677,7 +1871,7 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
 
     // Opt-in canonical uniform-width bucketing (`STRATA_GRAPH_KEY_COLLAPSE=2`):
     // Quantize decode-only multi-slot groups onto minimal ladder {2, 3, 4, 6}; pad rows are masked to
-    // zero extra MoE experts in VerifyMoeTruncDesc and clamped strictly to real_rows at verdict!
+    // zero extra MoE experts in VerifyMoeTruncDesc and clamped strictly to real_rows at verdict.
     CanonicalBucketResult canon_res{};
     if (!use_ind_knapsack && canon_mode2 && g_active >= 2 && g_rd_active == 0) {
         int real_rows_arr[ps::RaggedGroupPlan::kMaxGroupSlots]{};
@@ -1715,18 +1909,28 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
             const int64_t ck_cap = (sl.rd_ck > p1) ? (sl.rd_ck - p1) : 0;
             const int reserve_others = (std::max)(0, rd_left_slots - 1);
             const int slot_spare = (std::max)(1, spare_rows - reserve_others);
+            const int room_g = pmtp_group_cap - G.S;
+            if (room_g <= 0) break;
             const int take = sl.stop ? 1 : compute_piggyback_rd_rows_agx(
                 rem_incl_x, ctx_room, ck_cap, sl.pen_n > 0,
                 slot_spare, env().badmit_piggyback_rows, eff_drafter_cap);
-            const int rows_now = (std::max)(1, (std::min)(take, (std::max)(1, pmtp_group_cap - G.S)));
-            for (int j = 0; j < rows_now; ++j) {
+            const int rows_now = (std::max)(1, (std::min)(take, room_g));
+            int emitted = 0;
+            for (int j = 0; j < rows_now && G.S < pmtp_group_cap; ++j) {
                 const int64_t i = static_cast<int64_t>(sl.fly) + static_cast<int64_t>(j);
+                int32_t tok_val = sl.x;
+                if (i > 0) {
+                    const size_t rd_idx = sl.rd_at + static_cast<size_t>(i - 1);
+                    if (rd_idx >= sl.rd.size()) break;
+                    tok_val = sl.rd[rd_idx];
+                }
                 G.rows[G.S] = b;
-                G.tok[G.S] = (i == 0) ? sl.x : sl.rd[sl.rd_at + static_cast<size_t>(i - 1)];
+                G.tok[G.S] = tok_val;
                 G.pos[G.S] = sl.p + i;
                 ++G.S;
+                ++emitted;
             }
-            spare_rows = (std::max)(0, spare_rows - rows_now);
+            spare_rows = (std::max)(0, spare_rows - emitted);
             if (rd_left_slots > 0) --rd_left_slots;
             continue;
         }
@@ -1801,8 +2005,9 @@ inline bool piped_pack_group_ragged_agx(PGroupT& G, int pick, int GS, int pmtp_g
     return true;
 }
 
-/// Reserve bytes on `stage_idx` for EVERY peer pool leader's `bind(...)` (draft_vocab head + logits)
-/// across all active peer pools `1..plan.n_pools-1` so expert cache sizing never starves CUDA0/1/2/3.
+/// Reserve bytes on `stage_idx` for EVERY non-home pool leader's `bind(...)` (draft_vocab head +
+/// logits) across all active pools (multi-pool `p >= 1` OR single-pool all-Stage-0 when Stage 0 !=
+/// `home_stage`) so expert cache sizing never starves any GPU.
 inline int64_t mtp_peer_bind_reserve_bytes_agx(const GroupDistMtpPlan& plan, int stage_idx,
                                                const strata::core::MtpDrafter* peer_template,
                                                uint64_t head_row_bytes, int64_t n_vocab) noexcept {
@@ -1810,12 +2015,13 @@ inline int64_t mtp_peer_bind_reserve_bytes_agx(const GroupDistMtpPlan& plan, int
         return 0;
     }
     const int p_idx = plan.pool_index_for_stage(stage_idx);
-    if (p_idx <= 0) {
-        return 0;  // Home stage (pool 0) is already reserved by stock `mtp.bind_bytes(...)`
+    if (p_idx < 0 || stage_idx == plan.home_stage) {
+        return 0;  // Home stage is already reserved by stock `mtp.bind_bytes(...)`
     }
     const strata::core::MtpDrafter* leader =
-        plan.pool_leaders[p_idx] != nullptr ? plan.pool_leaders[p_idx]
-                                            : (p_idx == 1 ? peer_template : nullptr);
+        plan.pool_leaders[p_idx] != nullptr
+            ? plan.pool_leaders[p_idx]
+            : ((p_idx == 1 || stage_idx != plan.home_stage) ? peer_template : nullptr);
     if (leader == nullptr) {
         return 0;
     }
@@ -1877,6 +2083,37 @@ inline strata::core::MtpDrafter* select_isolated_pool_leader_agx(const GroupDist
     return nullptr;
 }
 
+/// Pure testable helper selecting an isolated per-group wide/full-chain leader on `target_dev`
+/// so sibling groups sharing one pool (e.g. G0 & G1 on Stage 0) NEVER collide on `pool_leaders[0]`
+/// or alias `home_mtp`.
+template <typename DrafterT, typename PredFn>
+inline DrafterT* select_isolated_group_leader_ptr_agx(const GroupDistMtpPlan& plan, int group_idx,
+                                                      int pool_idx,
+                                                      const DrafterT* home_mtp,
+                                                      std::type_identity_t<DrafterT* const*> group_leaders,
+                                                      std::type_identity_t<DrafterT* const*> pool_leaders,
+                                                      std::type_identity_t<DrafterT* const*> slot_ptrs, int n_slots,
+                                                      int target_dev, PredFn&& is_isolated_fn) noexcept {
+    if (plan.active && group_idx >= 0 && group_idx < GroupDistMtpPlan::kMaxGroups && group_leaders != nullptr) {
+        DrafterT* cand = group_leaders[group_idx];
+        if (cand != nullptr && cand != home_mtp && is_isolated_fn(cand, target_dev)) {
+            return cand;
+        }
+    }
+    if (slot_ptrs != nullptr && n_slots > 0 && group_idx >= 0 && plan.group_size > 0) {
+        const int b0 = group_idx * plan.group_size;
+        const int b1 = (std::min)(b0 + plan.group_size, n_slots);
+        for (int b = b0; b < b1; ++b) {
+            DrafterT* sm = slot_ptrs[b];
+            if (sm != nullptr && sm != home_mtp && is_isolated_fn(sm, target_dev)) {
+                return sm;
+            }
+        }
+    }
+    return select_isolated_pool_leader_ptr_agx(
+        plan, pool_idx, home_mtp, pool_leaders, slot_ptrs, n_slots, target_dev, is_isolated_fn);
+}
+
 template <typename SlotMtpVecT>
 inline strata::core::MtpDrafter* select_isolated_group_leader_agx(const GroupDistMtpPlan& plan, int group_idx,
                                                                   int pool_idx,
@@ -1892,6 +2129,17 @@ inline strata::core::MtpDrafter* select_isolated_group_leader_agx(const GroupDis
         strata::core::MtpDrafter* cand = plan.group_leaders[group_idx];
         if (cand != nullptr && cand != &home_mtp && is_iso(cand, target_dev)) {
             return cand;
+        }
+    }
+    if (group_idx >= 0 && plan.group_size > 0) {
+        const int n_slots = static_cast<int>(slot_mtp.size());
+        const int b0 = group_idx * plan.group_size;
+        const int b1 = (std::min)(b0 + plan.group_size, n_slots);
+        for (int b = b0; b < b1; ++b) {
+            strata::core::MtpDrafter* sm = slot_mtp[static_cast<size_t>(b)].get();
+            if (sm != nullptr && sm != &home_mtp && is_iso(sm, target_dev)) {
+                return sm;
+            }
         }
     }
     return select_isolated_pool_leader_agx(plan, pool_idx, slot_mtp, home_mtp);
@@ -1942,8 +2190,9 @@ inline bool mtp_load_slots_2pool_agx(const std::string& mtp_dir,
                                      const GreenPartitionPoolAgx* green_pool = nullptr) {
     plan_out = {};
     peer_template_out = nullptr;
+    const bool all_stage0 = pp2_mtp_all_stage0_enabled_agx();
     const int req_pools = group_dist_mtp_requested_pools_agx();
-    if (req_pools < 2 || !piped_mtp || stages.empty() || kqp_slim_mtp) return false;
+    if ((!all_stage0 && req_pools < 2) || !piped_mtp || stages.empty() || kqp_slim_mtp) return false;
     if (batch_direct_slot_skip_mtp_kv) {
         std::fprintf(stderr, "strata-agx mtp: STRATA_GROUP_DIST_MTP=%d fallback to single-GPU "
                              "(batch_direct_slot_skip_mtp_kv routes active_mtp to peer slots)\n", req_pools);
@@ -2023,7 +2272,7 @@ inline bool mtp_load_slots_2pool_agx(const std::string& mtp_dir,
 
     plan_out = mtp_dist_plan_compute_multi_agx(
         req_pools, num_stages, batch_size, batch_groups,
-        home_st, home_dev, mtp_first_ok, peer_specs, n_peer_cand);
+        home_st, home_dev, mtp_first_ok, peer_specs, n_peer_cand, all_stage0);
     if (!plan_out.active) return false;
 
     // Capture per-pool WeightTable pointers for stages > 0 (`stages` elements are heap-pinned unique_ptrs).
@@ -2062,7 +2311,7 @@ inline bool mtp_load_slots_2pool_agx(const std::string& mtp_dir,
         d->set_force_capture(true);
         d->set_hnorm_per_stream(hnorm_stream);
         d->set_q4(mtp_q4 == "all" || mtp_q4 == "proj", mtp_q4 == "all" || mtp_q4 == "head");
-        // Replicate `--mtp-draft-vocab` cleanly to EVERY peer GPU (`CUDA0..CUDA3`) before load & bind!
+        // Replicate `--mtp-draft-vocab` cleanly to EVERY peer GPU (`CUDA0..CUDA3`) before load & bind.
         if (!mtp_draft_vocab.empty()) d->set_draft_vocab(mtp_draft_vocab);
         const strata::core::MtpDrafter* share_from = nullptr;
         int load_t = pm_drafter_rows;
@@ -2084,7 +2333,7 @@ inline bool mtp_load_slots_2pool_agx(const std::string& mtp_dir,
             share_from = plan_out.pool_leaders[p_idx];
             if (is_group_leader) {
                 // Isolated per-group leader on shared peer pool (e.g. G3 slot 18 on P1 sharing blk.40
-                // weights + dhead_ with G1 slot 6 -> 0 B extra weights, zero cross-group event stalls!).
+                // weights + dhead_ with G1 slot 6 -> 0 B extra weights, zero cross-group event stalls).
                 if (env().mtp_chain_wide || env().mtp_merged_catchup_draft || env().mtp_full_chain_graph) {
                     load_t = (std::max)(load_t, (std::min)(gs, 8));
                 }
@@ -2092,7 +2341,7 @@ inline bool mtp_load_slots_2pool_agx(const std::string& mtp_dir,
             }
         } else {
             // Peer pool leader for GPU `dev_b`: widen max_t & batch-slot workspace cap so packed
-            // WideLaunchBundle runs the whole group in parallel across all active pools (WT=16 & WT=32)!
+            // WideLaunchBundle runs the whole group in parallel across all active pools (WT=16 & WT=32)
             if (env().mtp_chain_wide || env().mtp_merged_catchup_draft || env().mtp_full_chain_graph) {
                 load_t = (std::max)(load_t, (std::min)(gs, 8));
             }
@@ -2105,7 +2354,7 @@ inline bool mtp_load_slots_2pool_agx(const std::string& mtp_dir,
         if (is_pool_leader) {
             plan_out.pool_leaders[p_idx] = d.get();
             plan_out.pool_leader_slots[p_idx] = b;
-            if (p_idx == 1 && dev_b != home_mtp.device()) peer_template_out = d.get();
+            if (peer_template_out == nullptr && dev_b != home_mtp.device()) peer_template_out = d.get();
         }
         if (is_group_leader) {
             plan_out.group_leaders[g_idx] = d.get();
@@ -2147,11 +2396,17 @@ inline bool mtp_bind_slots_2pool_agx(const GroupDistMtpPlan& plan,
         const int alloc_rows = (std::max)(pm_drafter_rows, sm->max_t());
         const size_t bytes = static_cast<size_t>(alloc_rows) * row_bytes;
         float* r = nullptr;
+#if STRATA_AGX_MTP_GROUP_DIST_HAS_CUDA
         if (cudaMalloc(reinterpret_cast<void**>(&r), bytes) != cudaSuccess) {
             err = "batch MTP slot " + std::to_string(b) + " (CUDA" + std::to_string(dev_b) +
                   ") residual buffer does not fit";
             return true;
         }
+#else
+        (void) bytes;
+        err = "batch MTP slot " + std::to_string(b) + ": CUDA runtime unavailable";
+        return true;
+#endif
         slot_mtp_rows.emplace_back(r, free_fn);
         const strata::core::WeightTable& wt_b =
             (dev_b == prim_dev)
@@ -2227,16 +2482,21 @@ inline int piped_poll_wide_draft_agx(GroupMtpStageState& grp_mtp, int b, bool wa
 /// Pipelined verdict MTP dispatch hook:
 /// Copies group `gi` final residuals ONCE (same-dev D2D, per-pair DirectPeerD2D, or X570-safe async bounce),
 /// and routes any cross-pool dynamically pulled slot (`sm->device() != grp_dev`) directly into its local
-/// `slot_mtp_rows[b]` buffer so `grp_R[gi]` never dereferences across GPUs!
+/// `slot_mtp_rows[b]` buffer so `grp_R[gi]` never dereferences across GPUs.
 template <typename BlkVecT, typename PGroupT, typename VerifierT, typename PollFn, typename SlotMtpVecT,
-          typename SlotRowsVecT = std::vector<std::unique_ptr<float, void(*)(float*)>>>
+          typename SlotRowsVecT = std::vector<std::unique_ptr<float, void(*)(float*)>>,
+#if STRATA_AGX_MTP_GROUP_DIST_HAS_CUDA
+          typename EventT = cudaEvent_t>
+#else
+          typename EventT = void*>
+#endif
 inline bool piped_verdict_copy_mtp_agx(GroupMtpStageState& grp_mtp, const GroupDistMtpPlan& plan,
                                        int gi, const PGroupT& G, const BlkVecT& blks,
                                        const strata::core::MtpDrafter& home_mtp,
                                        VerifierT& vk, PollFn&& poll_fn, std::string& err,
                                        SlotMtpVecT* slot_mtp_opt = nullptr,
                                        SlotRowsVecT* slot_mtp_rows_opt = nullptr,
-                                       const std::vector<cudaEvent_t>* pm_copied_opt = nullptr) {
+                                       const std::vector<EventT>* pm_copied_opt = nullptr) {
     if (!grp_mtp.active()) return false;
     // Non-blocking GPU-ordered path: wait ONLY for any CPU PoolWorker thread (0 ns in async-direct),
     // drain any uncollected slot drafts, and let `copy_group_residuals()` order GPU-side via `cudaStreamWaitEvent`!
@@ -2279,7 +2539,7 @@ inline bool piped_verdict_copy_mtp_agx(GroupMtpStageState& grp_mtp, const GroupD
         }
     }
     // Copy per-slot QSA anchor selections BEFORE copy_group_residuals so ev_copied[gi] recorded on
-    // vk.stream() fences BOTH grp_qsa_sel[gi] AND grp_R[gi] in a single event (same-device slots only!).
+    // vk.stream() fences BOTH grp_qsa_sel[gi] AND grp_R[gi] in a single event (same-device slots only).
     if (any_on_grp_dev && slot_mtp_opt != nullptr && env().mtp_reuse_qsa_index &&
         vk.qsa_sel_dev() != nullptr && vk.qsa_sel_cap() > 0) {
         const int cap = static_cast<int>(vk.qsa_sel_cap());
@@ -2316,7 +2576,12 @@ bool mtp_stream_wait_event_agx(int device, void* stream, void* event) noexcept;
 /// `grp_R`-backed `chain_launch`.
 template <typename BlkVecT, typename BSlotT, typename PGroupT, typename SlotMtpVecT, typename SfxVecT,
           typename SlotCapFn,
-          typename SlotRowsVecT = std::vector<std::unique_ptr<float, void(*)(float*)>>>
+          typename SlotRowsVecT = std::vector<std::unique_ptr<float, void(*)(float*)>>,
+#if STRATA_AGX_MTP_GROUP_DIST_HAS_CUDA
+          typename EventT = cudaEvent_t>
+#else
+          typename EventT = void*>
+#endif
 inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const GroupDistMtpPlan& plan,
                                          int gi, const PGroupT& G, const BlkVecT& blks,
                                          std::vector<BSlotT>& bs, SlotMtpVecT& slot_mtp,
@@ -2327,7 +2592,7 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
                                          int pmtp_group_cap, int64_t max_context, bool slot_read,
                                          SlotCapFn&& slot_cap_fn, std::string& err,
                                          SlotRowsVecT* slot_mtp_rows_opt = nullptr,
-                                         const std::vector<cudaEvent_t>* pm_copied_opt = nullptr) {
+                                         const std::vector<EventT>* pm_copied_opt = nullptr) {
     if (!grp_mtp.active()) return false;
     namespace ps = strata::program::piped_spec;
     const float* grp_R = grp_mtp.group_R(gi);
@@ -2368,15 +2633,22 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
             ++g_active;
             if (!blk.rd) {
                 grp_produced += blk.keep;
-                // Per-slot geometric MLE excluding SAM (`sl.w_lk`) and EOS-truncated (`blk.ended` / `sl.stop`)
-                // slots so SAM bursts and sequence termination never bias MTP depth estimation.
-                if (!sl.w_lk && !blk.ended && !sl.stop) {
-                    const int real_n = (env().graph_collapse_mode >= 2)
-                                           ? (std::min)(blk.n, sl.w_n + 1)
-                                           : blk.n;
-                    ps::accumulate_slot_geometric_mle(
-                        real_n - 1, (std::max)(0, blk.keep - 1),
-                        grp_mle_trials, grp_accepted, grp_p2_trials, grp_p2_accepted);
+                const int real_n = (env().graph_collapse_mode >= 2)
+                                       ? (std::min)(blk.n, sl.w_n + 1)
+                                       : blk.n;
+                if (!blk.ended && !sl.stop) {
+                    if (indirect_knapsack_cost_aware_agx()) {
+                        grp_mtp.observe_slot_spec_verdict(
+                            blk.b, sl.req_gen, sl.w_lk,
+                            (std::max)(0, real_n - 1), (std::max)(0, blk.keep - 1));
+                    }
+                    // Per-slot geometric MLE excluding SAM (`sl.w_lk`) and EOS-truncated (`blk.ended` / `sl.stop`)
+                    // slots so SAM bursts and sequence termination never bias MTP depth estimation.
+                    if (!sl.w_lk) {
+                        ps::accumulate_slot_geometric_mle(
+                            real_n - 1, (std::max)(0, blk.keep - 1),
+                            grp_mle_trials, grp_accepted, grp_p2_trials, grp_p2_accepted);
+                    }
                 }
             }
         }
@@ -2557,7 +2829,7 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
         }
         // Live CU_GRAPH_COND_TYPE_IF zero-host-sync SAM -> blk.40 direct handoff (`STRATA_MTP_SAM_DIRECT_HANDOFF=1`)
         // for same-device single-active-slot groups: commits blk.40 KV + runs GPU SAM lookup + conditionally skips
-        // blk.40 MoE/draft head inside ONE cudaGraphExec_t without waiting on CPU!
+        // blk.40 MoE/draft head inside ONE cudaGraphExec_t without waiting on CPU.
         if (n_sam == 1 && nb == 1 && static_cast<int>(blks.size()) == 1 && g_active == 1 &&
             !has_rd_ended && grp_mtp.gpu_sam_direct_handoff_active()) {
             const auto& blk0 = blks[static_cast<size_t>(sam_blk_idx[0])];
@@ -2583,7 +2855,7 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
                                                ps::kDefaultMinSamLcs, ps::kDefaultMinSamChainDrafts)) {
             // Opt-in multi-pool captured full-chain CU_GRAPH_COND_TYPE_IF (`STRATA_MTP_FULL_CHAIN_GRAPH=1`):
             // Launches committed KV catch-up + conditional WideLaunchBundle(d=1..5) directly on Home Pool 0
-            // OR Peer Pools 1/2 reading portable mapped `h_sam_grp[gi].all_matched` with ZERO host sync!
+            // OR Peer Pools 1/2 reading portable mapped `h_sam_grp[gi].all_matched` with ZERO host sync.
             if (grp_mtp.full_chain_cond_active() && !has_rd_ended && !env().entropy_draft_budget &&
                 !any_cross_dev && !leader_slot_busy_elsewhere &&
                 n_sam >= 2 && n_sam == g_active && eff_n_out >= 1 && eff_n_out <= 5) {
@@ -2622,7 +2894,8 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
                 }
                 if (!err.empty()) return false;
             }
-            if (grp_mtp.gpu_sam_try_harvest_group(gi, /*wait=*/true, sam_res, gpu_all_matched) == 1) {
+            const bool sam_wait = !mtp_fast_stage_enabled_agx();
+            if (grp_mtp.gpu_sam_try_harvest_group(gi, /*wait=*/sam_wait, sam_res, gpu_all_matched) == 1) {
                 bool hybrid_all_matched = (n_sam > 0 && n_sam == g_active);
                 for (int k = 0; k < n_sam; ++k) {
                     const auto& blk = blks[static_cast<size_t>(sam_blk_idx[k])];
@@ -2637,7 +2910,7 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
                         sl.lk_tok[static_cast<size_t>(d)] = sam_res[k].draft_toks[d];
                     }
                     // On gpu_sam_trie miss for a slot with an active Shadow-JSON/tool-schema cue,
-                    // probe per-slot slot_sfx[b] immediately so per-slot / full-group blk.40 bypass triggers!
+                    // probe per-slot slot_sfx[b] immediately so per-slot / full-group blk.40 bypass triggers.
                     if (copy_n < ps::kDefaultMinSamChainDrafts &&
                         (env().piped_suffix || tool_shadow_enabled_agx()) &&
                         static_cast<size_t>(blk.b) < slot_sfx.size() &&
@@ -2656,9 +2929,13 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
                             }
                         }
                     }
-                    if (!ps::is_confident_piped_sam_hit(
-                            sl.lk_n, sl.lk_m, sam_room_arr[k],
-                            ps::kDefaultMinSamChainDrafts, ps::kDefaultMinSamLcs)) {
+                    if (indirect_knapsack_cost_aware_agx() &&
+                        grp_mtp.slot_sam_gated(blk.b, sl.req_gen, /*advance_retry=*/false)) {
+                        gpu_all_matched = false;
+                        hybrid_all_matched = false;
+                    } else if (!ps::is_confident_piped_sam_hit(
+                                   sl.lk_n, sl.lk_m, sam_room_arr[k],
+                                   ps::kDefaultMinSamChainDrafts, ps::kDefaultMinSamLcs)) {
                         hybrid_all_matched = false;
                     }
                 }
@@ -2688,7 +2965,7 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
                     if (all_kv_ok) return true;
                     grp_mtp.wait_group_idle(gi);
                     err.clear();
-                } else if (env().gpu_sam_per_slot_skip && !has_rd_ended) {
+                } else if (env().gpu_sam_per_slot_skip && !has_rd_ended && !indirect_knapsack_cost_aware_agx()) {
                     // Partial-group per-slot blk.40 bypass: confident SAM hit slots run
                     // KV-only catch-up immediately; remaining slots fall through to WideLaunchBundle / chain_launch.
                     for (int k = 0; k < n_sam; ++k) {
@@ -2858,7 +3135,7 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
             if (all_kv_ok) return true;
             grp_mtp.wait_group_idle(gi);
             err.clear();
-        } else if (env().gpu_sam_per_slot_skip) {
+        } else if (env().gpu_sam_per_slot_skip && !indirect_knapsack_cost_aware_agx()) {
             for (int i = 0; i < nb; ++i) {
                 if (!s_in[i].sam_hit) continue;
                 const auto& blk = blks[static_cast<size_t>(i)];
@@ -2871,9 +3148,9 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
         }
     }
 
-    // 2) Try Packed WideLaunchBundle (1 batched async `draft_slots` pass per pool, ZERO blocking sync!)
+    // 2) Try Packed WideLaunchBundle (1 batched async `draft_slots` pass per pool, ZERO blocking sync)
     //    when STRATA_MTP_CHAIN_WIDE=1 and >= 2 non-skipped decode slots satisfy `draft_slots` bounds
-    //    (solo n_wide == 1 ALWAYS stays on zero-overhead direct single-slot chain_launch!).
+    //    (solo n_wide == 1 ALWAYS stays on zero-overhead direct single-slot chain_launch).
     MtpWideSlotJob wide_jobs[MtpWideLaunchBundle::kMaxSlots]{};
     int n_wide = 0;
     int wide_n_drafts = entropy_active ? 0 : eff_n_out;
@@ -2921,7 +3198,7 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
     }
 
     // 3) Fallback (solo C1 n_wide == 1, STRATA_MTP_CHAIN_WIDE=0, or ineligible): multi-pool `chain_launch`
-    //    reading directly from `grp_R[gi]` + `grp_ev` (still benefits from 1 contiguous group copy + all-GPU split!).
+    //    reading directly from `grp_R[gi]` + `grp_ev` (still benefits from 1 contiguous group copy + all-GPU split).
     for (const auto& blk : blks) {
         if (blk.b >= 0 && blk.b < kEntropyMaxSlots && (sam_skipped[blk.b] || (entropy_active && entropy_skipped[blk.b]))) continue;
         auto& sl = bs[static_cast<size_t>(blk.b)];
@@ -2953,7 +3230,11 @@ inline bool piped_verdict_launch_mtp_agx(GroupMtpStageState& grp_mtp, const Grou
         sm->set_source_R(nullptr);
         if (!ok) {
             const strata::core::OnDevice on_slot_dev(sm->device());
+#if STRATA_AGX_MTP_GROUP_DIST_HAS_CUDA
             if (wait_ok && strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
+#else
+            if (wait_ok && strata::core::shared_kv_is_pool_oom_error(err)) {
+#endif
                 std::fprintf(stderr, "strata batch (pipelined): MTP slot %d chain skipped under MTP pool pressure (%s)\n",
                              blk.b, err.c_str());
                 err.clear();
@@ -3070,7 +3351,7 @@ inline void solo_stage_moe_trunc_agx(const VerifierExtPtrT& ext, int T,
 
 /// Exact host-side mirror of GPU `VerifyMoeTruncDesc` for solo C1 windows: returns `active_len`
 /// in `[2..T]` using the identical `(raw > 0.0f && raw <= 1.0f) ? raw : 1.0f` normalization so
-/// accept-compare and KV/GDN/PLE commit strictly stop at `a <= active_len - 1` (`0.0-ULP` lossless!).
+/// accept-compare and KV/GDN/PLE commit strictly stop at `a <= active_len - 1` (`0.0-ULP` lossless).
 inline int solo_moe_trunc_active_len_agx(int T, const float* dprob, bool eligible) noexcept {
     const float tau = env().verify_moe_trunc_tau;
     if (!(tau > 0.0f) || !eligible || T <= 2 || dprob == nullptr) return T;

@@ -519,7 +519,7 @@ bool test_suite1_mhc_reorder(bool fast_san) {
         }
     }
 
-    // Negative control: naive single-scalar RMSNorm reorder across all 8192 cols MUST fail catastrophically!
+    // Negative control: naive single-scalar RMSNorm reorder across all 8192 cols MUST fail catastrophically.
     double naive_rel = 0.0;
     {
         double e2 = 0.0, r2 = 0.0;
@@ -567,7 +567,7 @@ bool test_suite1_mhc_reorder(bool fast_san) {
                 worst_lo_near0_abs, worst_lo_ulp,
                 min_exact0_frac * 100.0, naive_rel * 100.0, int(can1a), p1a ? "PASS" : "FAIL");
 
-    // 1b: 40-Layer (80-half) chained exactness: chains pf_hc_write_rs_only + pf_hc_rmsnorm_reorder!
+    // 1b: 40-Layer (80-half) chained exactness: chains pf_hc_write_rs_only + pf_hc_rmsnorm_reorder.
     {
         constexpr int64_t kChainT = 64;
         constexpr int kHalves = 80;
@@ -670,7 +670,7 @@ bool test_suite1_mhc_reorder(bool fast_san) {
 }
 
 // =================================================================================================
-// Suite 2: pf_hc_write_rs_only_direct_agx vs Upstream gr_write_norm_rs (memcmp == 0, ZERO xn16!)
+// Suite 2: pf_hc_write_rs_only_direct_agx vs Upstream gr_write_norm_rs (memcmp == 0, ZERO xn16)
 // =================================================================================================
 
 bool test_suite2_hc_write_rs_only(bool fast_san) {
@@ -736,7 +736,7 @@ bool test_suite2_hc_write_rs_only(bool fast_san) {
                     (long long) T, int(r_eq), int(s_eq), int(can), pass ? "PASS" : "FAIL");
     }
 
-    // Suite 2b: pf_hc_combine_write_rs_only_direct_agx (FP32 Dm & DM16 FP16 Dm) vs upstream moe_combine + gr_write_norm_rs!
+    // Suite 2b: pf_hc_combine_write_rs_only_direct_agx (FP32 Dm & DM16 FP16 Dm) vs upstream moe_combine + gr_write_norm_rs.
     {
         constexpr int kTopK = 8;
         const int64_t combT = fast_san ? 33 : 257;
@@ -804,7 +804,7 @@ bool test_suite2_hc_write_rs_only(bool fast_san) {
         }
     }
 
-    // Suite 2c: try_pf_hc_upmix_q8_direct_agx vs upstream gr_upmix + fused::quantize_act_native (80B Q8_1 Xa)!
+    // Suite 2c: try_pf_hc_upmix_q8_direct_agx vs upstream gr_upmix + fused::quantize_act_native (80B Q8_1 Xa)
     {
         const int64_t upT = fast_san ? 65 : 257;
         std::vector<uint16_t> h_lo16(static_cast<size_t>(upT) * kLR);
@@ -1011,13 +1011,13 @@ bool test_suite3_gdn_norm_i8(bool fast_san) {
                     f16_in ? "FP16_y" : "FP32_y", int(mode_ok), int(can), mode_ok ? "PASS" : "FAIL");
     }
 
-    // 3b: NaN / +-Inf / FP16-overflow sentinel guard test (matches gemm.cu:160 bit-for-bit!).
+    // 3b: NaN / +-Inf / FP16-overflow sentinel guard test (matches gemm.cu:160 bit-for-bit).
     {
         constexpr int64_t kNanT = 17;
         std::vector<float> h_y_nf(h_y32.begin(), h_y32.begin() + kNanT * kZV);
         std::vector<float> h_z_nf(h_z.begin(), h_z.begin() + kNanT * kZV);
         std::vector<float> h_g_nf(h_gam);
-        // Row 1: qNaN in y; Row 3: +Inf in y; Row 7: qNaN in z; Row 11: -Inf in y; Row 15: clean zero row!
+        // Row 1: qNaN in y; Row 3: +Inf in y; Row 7: qNaN in z; Row 11: -Inf in y; Row 15: clean zero row.
         h_y_nf[1 * kZV + 37]   = std::numeric_limits<float>::quiet_NaN();
         h_y_nf[3 * kZV + 513]  = std::numeric_limits<float>::infinity();
         h_z_nf[7 * kZV + 2049] = std::numeric_limits<float>::quiet_NaN();
@@ -1050,7 +1050,7 @@ bool test_suite3_gdn_norm_i8(bool fast_san) {
         bool nf_ok = launched &&
                      (std::memcmp(ir.data(), ig.data(), static_cast<size_t>(kNanT) * kZV) == 0) &&
                      (std::memcmp(sr.data(), sg.data(), static_cast<size_t>(kNanT) * 4u) == 0);
-        // Verify corrupted rows specifically produced 0x7fc00000 qNaN and all-zero i8, while clean rows are finite!
+        // Verify corrupted rows specifically produced 0x7fc00000 qNaN and all-zero i8, while clean rows are finite.
         for (int bad_r : {1, 3, 7, 11}) {
             uint32_t sb = 0;
             std::memcpy(&sb, &sg[bad_r], 4);
@@ -1067,7 +1067,7 @@ bool test_suite3_gdn_norm_i8(bool fast_san) {
     }
 
     // 3c: End-to-end try_pf_gdn_out_norm_i8_agx -> pf_lookup_prequant_i8_agx -> try_pf_gdn_prequant_ssm_out_agx
-    //     on real GGML Q8_0 weights [2048, 4096] + CUDA Graph capture/replay verification!
+    //     on real GGML Q8_0 weights [2048, 4096] + CUDA Graph capture/replay verification.
     {
         constexpr int64_t kOutN = kHcN;  // 2048
         constexpr int64_t kInK  = kZV;   // 4096
@@ -1123,7 +1123,7 @@ bool test_suite3_gdn_norm_i8(bool fast_san) {
         const bool lk_after = pf_lookup_prequant_i8_agx(d_y16_got.ptr, kE2eT, kInK, st, &lk_i8, &lk_sc);
         CK(cudaStreamSynchronize(st));
 
-        // Capture + replay inside a CUDA Graph (verifies zero cudaMalloc inside capture!).
+        // Capture + replay inside a CUDA Graph (verifies zero cudaMalloc inside capture).
         d_bo_graph.zero();
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
@@ -1194,12 +1194,12 @@ bool test_suite3_gdn_norm_i8(bool fast_san) {
 
 // =================================================================================================
 // Suite 3d: W8A8 Tight-Scratch Parity (`STRATA_PF_ALIAS=1` 17M/34 MiB + 6M/12 MiB + 1M/2 MiB vs
-//           Cached 32M/64 MiB & Exact Manual INT8 Reference at Qwen4 N=8192, K=2048!)
+//           Cached 32M/64 MiB & Exact Manual INT8 Reference at Qwen4 N=8192, K=2048)
 // =================================================================================================
-// Regression lock for K-S10B (KL=0.383 / 1.148): when PLE VRAM fills a GPU below W8A8 cache
+// Regression lock for weighted-PLE (KL=0.383 / 1.148): when PLE VRAM fills a GPU below W8A8 cache
 // reserve AND STRATA_PF_ALIAS=1 shrinks GEMM_SCRATCH to 17M FP16 elems (34 MiB), uncached W8A8 at
 // N=8192, K=2048 (f16=32 MiB + wi8=16 MiB = 48 MiB > 34 MiB) MUST stay 0-ULP bit-exact to cached
-// W8A8 instead of silently falling back to FP16 GEMM!
+// W8A8 instead of silently falling back to FP16 GEMM.
 bool test_suite3d_w8a8_alias_scratch_parity(bool fast_san) {
     std::printf("\n[Suite 3d] W8A8 Tight-Scratch Parity (STRATA_PF_ALIAS=1 34 MiB vs Cached 64 MiB @ N=8192, K=2048)\n");
     cudaStream_t st = nullptr;
@@ -1289,7 +1289,7 @@ bool test_suite3d_w8a8_alias_scratch_parity(bool fast_san) {
         set_env_flag("STRATA_PF_W8A8_CACHE", "1");
         gemm_cached_32m.native(d_x16.ptr, kTypeQ8_0, d_wq8.ptr, d_y_cached.ptr, T, kN, kK);
 
-        // Uncached tight-scratch paths: 17M (exact STRATA_PF_ALIAS=1 34 MiB), 6M (N-chunk), 1M (N+T-chunk!)
+        // Uncached tight-scratch paths: 17M (exact STRATA_PF_ALIAS=1 34 MiB), 6M (N-chunk), 1M (N+T-chunk)
         set_env_flag("STRATA_PF_W8A8_CACHE", "0");
         gemm_alias_17m.native(d_x16.ptr, kTypeQ8_0, d_wq8.ptr, d_y_17m.ptr, T, kN, kK);
         gemm_tight_6m.native(d_x16.ptr, kTypeQ8_0, d_wq8.ptr, d_y_6m.ptr, T, kN, kK);

@@ -1,27 +1,8 @@
-// src/agx/cuda/moe_prefill_iq_i8_2cta_agx.cu - Signed-IQ 2-CTA/SM INT8 Tensor Core MoE Prefill Sidecar
-// for NVIDIA sm_86 (Ampere) and sm_89 (Ada).
-//
-// Dedicated self-contained -rdc=false CUDA translation unit covering all 6 signed-IQ block formats:
-//   - Per-32 full-rate IMMA.16832 + 3-stage circular cp.async ring (AST=3, cp_wait<1>):
-//       IQ3_S (21), IQ3_XXS (18), IQ2_XXS (16)
-//   - Per-16 exact IMMA.16816 + 2-stage cp.async ring (AST=2, cp_wait<0>):
-//       IQ2_XS (17), IQ2_S (22), IQ1_M (29)
-//
-// Key Silicon & Precision Properties (sm_86 & sm_89, 0 STACK/LOCAL spills, <= 48 KiB SMEM):
-//   - Canonical 80 B/64-elem Q8_1 activations (64x int8 + float4{d0, d1, s0, s1}): zero extra
-//     requantization launch, zero extra scratch, exact per-32 activation precision, and 100%
-//     interchangeable stage composition with K-scalar / IQ4_XS layers (40/40 layers + MTP).
-//   - PRMT-compressed SMEM codebooks (512..4,096 B) unpacked in 1 single-cycle __byte_perm()
-//     per 4 weights (including SMEM-resident 2-bit packed iq1s_grid_gpu for IQ1_M!).
-//   - Branchless carry-free signed8_nz negation (zero emulated __vcmpne4 sequences) since every
-//     entry in all 5 IQ2/IQ3 codebooks is strictly non-zero (1..62).
-//   - Decoupled register-pipelined weight prefetch with PTX L2::evict_first cache hints so
-//     streaming expert weights never evict hot activations from L2.
-//   - Linearized activation row cache (zero src[] global LDGs inside the K-loop) + hoisted SMEM
-//     float2 activation scales.
-//   - Full support for both gate+up and down projections across all 6 formats, DM16 FP16 down
-//     output (precision-gated via STRATA_PF_DM16_MIN_T), and FWHT-128 Hadamard down_rot.
-//   - Strictly opt-in via STRATA_PF_MOE_IQ_I8_2CTA=1 (default 0).
+// src/agx/cuda/moe_prefill_iq_i8_2cta_agx.cu - Signed-IQ 2-CTA/SM INT8 Tensor Core MoE prefill sidecar
+// (`STRATA_PF_MOE_IQ_I8_2CTA=1`, default 0) for sm_86 and sm_89, 0 B ptxas reg-spills, <=48 KiB SMEM.
+// Covers IQ3_S/IQ3_XXS/IQ2_XXS (IMMA.16832, AST=3) and IQ2_XS/IQ2_S/IQ1_M (IMMA.16816, AST=2)
+// using 80 B/64-elem Q8_1 activations, PRMT SMEM codebooks, L2::evict_first weight prefetch,
+// DM16 FP16 down output, and FWHT-128 down_rot.
 
 #include "strata/agx/cuda/moe_prefill_types.hpp"
 #include "strata/agx/env_prefill.hpp"
@@ -95,7 +76,7 @@ __host__ __device__ constexpr bool iq_is_per16(int t) {
 }
 
 // Per-32 full-rate IMMA.16832 formats (IQ3_S, IQ3_XXS, IQ2_XXS) fit 3-stage circular cp.async (AST=3)
-// strictly within 48.00 KiB (49,152 B) thanks to PRMT-packed SMEM codebooks & register total_pairs!
+// strictly within 48.00 KiB (49,152 B) thanks to PRMT-packed SMEM codebooks & register total_pairs.
 __host__ __device__ constexpr int iq_ast_stages(int t) {
     return iq_is_per16(t) ? 2 : 3;
 }
@@ -117,7 +98,7 @@ __host__ __device__ constexpr size_t iq_tr128_smem_bytes(int t) {
     const size_t grid_b = iq_packed_grid_bytes(t);                                 //    512 .. 4,096 B
     constexpr size_t ps_b = static_cast<size_t>(kBatchCap) * sizeof(int32_t);      //  2,048 B
     // Per-16 formats (AST=2) have 4-6 KiB SMEM headroom below 48 KiB: stash sr[128] (512 B) + tile_meta[4] (16 B)
-    // in SMEM so GU keeps 0 STACK/LOCAL spills at 2 CTAs/SM without holding src row IDs/tile scalars in GPRs.
+    // in SMEM so GU keeps 0 B ptxas reg-spills at 2 CTAs/SM without holding src row IDs/tile scalars in GPRs.
     const size_t extra_b = iq_is_per16(t) ? (128u * sizeof(int32_t) + 16u) : 0u;   //    0 or 528 B
     return wt_b + fsc_b + aq_b + am_b + grid_b + ps_b + extra_b;
 }
@@ -604,7 +585,7 @@ __device__ __forceinline__ void fwht128_warp_agx(float (&v)[4], int lane) {
 
 // =================================================================================================
 // 1. Signed-IQ 2-CTA/SM INT8 TC Kernel (IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M)
-//    NT=256, 2 CTAs/SM, WR=128, TR=128, <= 48.00 KiB SMEM, 0 STACK/LOCAL spills on sm_86 & sm_89.
+//    NT=256, 2 CTAs/SM, WR=128, TR=128, <= 48.00 KiB SMEM, 0 B ptxas reg-spills on sm_86 & sm_89.
 //    Reads canonical 80 B/64-elem Q8_1 activations directly; GU outputs canonical 80 B Q8_1 into
 //    `out` (or FP32 H into `dm` when `dm != nullptr` for FWHT-128 down_rot).
 // =================================================================================================
@@ -658,9 +639,9 @@ iq_signed_i8tc_tr128_kernel(const IqBlobBatch b, const IqGeomParam geo,
 
     // One-time CTA initialization of PRMT-compressed SMEM codebook + heaviest-first 2-bucket expert tile scan.
     // Packs pair_ps_heavy[512] + pair_ps_tiny[512] as uint16_t inside the exact same 2,048 B OFF_PS slot
-    // (+0 B SMEM -> IQ3_S stays exact 49,152 B <= 48 KiB at 2 CTAs/SM, 0 extra GPRs via packed total_pairs!).
-    // Bucket 0 (heavy): nrows > 64 (full 2-half AB=0+1 tiles) FIRST; Bucket 1 (tiny): nrows <= 64 (AB=0 only) LAST!
-    int total_pairs = 0;
+    // (+0 B SMEM -> IQ3_S stays exact 49,152 B <= 48 KiB at 2 CTAs/SM, 0 extra GPRs via packed total_pairs).
+    // Bucket 0 (heavy): nrows > 64 (full 2-half AB=0+1 tiles) FIRST; Bucket 1 (tiny): nrows <= 64 (AB=0 only) LAST.
+    uint32_t total_pairs = 0u;
     {
         const int tid0 = fresh_tid(), lane0 = tid0 & 31, warp0 = __shfl_sync(0xffffffffu, tid0 >> 5, 0);
         iq_init_packed_grid<WT>(smem + OFF_GRID, tid0);
@@ -730,7 +711,7 @@ iq_signed_i8tc_tr128_kernel(const IqBlobBatch b, const IqGeomParam geo,
                 meta[3] = tot_h;
             }
         } else {
-            total_pairs = (tot_h << 16) | (tot_all & 0xFFFF);
+            total_pairs = (static_cast<uint32_t>(tot_h) << 16) | (static_cast<uint32_t>(tot_all) & 0xFFFFu);
         }
         __syncthreads();
     }
@@ -741,7 +722,7 @@ iq_signed_i8tc_tr128_kernel(const IqBlobBatch b, const IqGeomParam geo,
         if constexpr (IS_PER16 && GU) {
             return reinterpret_cast<volatile const int32_t*>(smem + OFF_META)[0];
         } else {
-            return (total_pairs & 0xFFFF) * NFB;
+            return static_cast<int>(total_pairs & 0xFFFFu) * NFB;
         }
     };
 
@@ -756,7 +737,7 @@ iq_signed_i8tc_tr128_kernel(const IqBlobBatch b, const IqGeomParam geo,
             if constexpr (IS_PER16 && GU) {
                 return reinterpret_cast<volatile const int32_t*>(smem + OFF_META)[3];
             } else {
-                return total_pairs >> 16;
+                return static_cast<int>(total_pairs >> 16);
             }
         }();
         const int pair_idx = work / NFB;
@@ -921,7 +902,7 @@ iq_signed_i8tc_tr128_kernel(const IqBlobBatch b, const IqGeomParam geo,
                 if ((s & 3) == 0 && (fresh_tid() & 1) == 0) prefetch_sb((s >> 2) + PF);
             }
 
-            // Decoupled weight prefetch: issue L2::evict_first loads for s+1 BEFORE all IMMAs!
+            // Decoupled weight prefetch: issue L2::evict_first loads for s+1 BEFORE all IMMAs.
             IqRaw<WT> raw_next;
             if (s + 1 < NS) {
                 iq_issue_raw<WT>(wrow, s + 1, fresh_tid() & 1, ef_pol, raw_next);
@@ -1027,7 +1008,7 @@ iq_signed_i8tc_tr128_kernel(const IqBlobBatch b, const IqGeomParam geo,
             mma_half_abuf(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
             if (nrows > 64) mma_half_abuf(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
 
-            // Unpack prefetched s+1 weights (already in registers!) via PRMT codebook -> wt[nxt_buf] + fsc[nxt_buf].
+            // Unpack prefetched s+1 weights (already in registers) via PRMT codebook -> wt[nxt_buf] + fsc[nxt_buf].
             if (s + 1 < NS) {
                 const int t_w = fresh_tid();
                 const int ur = t_w >> 1, uj = t_w & 1;
@@ -1082,7 +1063,7 @@ iq_signed_i8tc_tr128_kernel(const IqBlobBatch b, const IqGeomParam geo,
 
             if (dm != nullptr) {
                 // FWHT-128 down_rot mode: write coalesced FP32 SwiGLU H rows into dm[ep_row0+r, ep_fb*64..+63]
-                // so agx_iq_rot_quant_h_nat80_kernel can apply block-128 Hadamard rotation before Down!
+                // so agx_iq_rot_quant_h_nat80_kernel can apply block-128 Hadamard rotation before Down.
                 const int c4 = ep_lane & 15;
                 const int r_sub = ep_lane >> 4;  // 0 or 1
                 for (int r_base = ep_warp * 2; r_base < nrows; r_base += 16) {
@@ -1141,7 +1122,7 @@ iq_signed_i8tc_tr128_kernel(const IqBlobBatch b, const IqGeomParam geo,
 
 // =================================================================================================
 // 2. FWHT-128 Hadamard Rotation + Canonical 80 B/64-elem Q8_1 Quantization for down_rot=true
-//    1 warp per 128-feature block across rows [off[e0], off[e1]), 0 spills on sm_86 & sm_89.
+//    1 warp per 128-feature block across rows [off[e0], off[e1]), 0 B ptxas reg-spills on sm_86 & sm_89.
 // =================================================================================================
 
 __global__ void __launch_bounds__(256, 4)
@@ -1254,26 +1235,40 @@ bool setup_iq_one(int& min_occ) {
     return true;
 }
 
-const DevIq2CtaState& get_iq_dev_state() {
+bool iq_stream_is_capturing_fail_closed(cudaStream_t s) noexcept {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail closed on capture-status query error
+    }
+    return cap_st != cudaStreamCaptureStatusNone;
+}
+
+const DevIq2CtaState& get_iq_dev_state(cudaStream_t s = nullptr) {
+    static const DevIq2CtaState kEmpty{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         (void) cudaGetLastError();
-        static const DevIq2CtaState kEmpty{};
         return kEmpty;
     }
     std::lock_guard<std::mutex> lk(g_iq2cta_mu);
     DevIq2CtaState& d = g_iq2cta_dev[dev];
     if (d.probed) return d;
-    d.probed = true;
+    // Never call cudaFuncSetAttribute during active CUDA Graph capture (fail closed without caching).
+    if (iq_stream_is_capturing_fail_closed(s)) return kEmpty;
     int maj = 0, minr = 0;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
         (void) cudaGetLastError();
+        d.probed = true;
         return d;
     }
     d.cc = maj * 10 + minr;
-    if (maj < 8) return d;
+    if (maj < 8) {
+        d.probed = true;
+        return d;
+    }
     d.sm80_ok = true;
 
     int o_iq = 1 << 20;
@@ -1285,6 +1280,7 @@ const DevIq2CtaState& get_iq_dev_state() {
         setup_iq_one<T_IQ2_S,   true>(o_iq) && setup_iq_one<T_IQ2_S,   false, false>(o_iq) && setup_iq_one<T_IQ2_S,   false, true>(o_iq) &&
         setup_iq_one<T_IQ1_M,   true>(o_iq) && setup_iq_one<T_IQ1_M,   false, false>(o_iq) && setup_iq_one<T_IQ1_M,   false, true>(o_iq);
     d.occ_iq = ok ? o_iq : 0;
+    d.probed = true;
     return d;
 }
 
@@ -1353,7 +1349,7 @@ bool try_moe_prefill_iq_gu_stage_agx(const AgxMoeNativeArgs& args, bool fp32_h_t
     if (!fp32_h_to_dm && args.ha == nullptr) return false;
     if (fp32_h_to_dm && args.dm == nullptr) return false;
 
-    const DevIq2CtaState& d = get_iq_dev_state();
+    const DevIq2CtaState& d = get_iq_dev_state(static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok || d.occ_iq <= 0) return false;
 
     IqBlobBatch b{};
@@ -1378,7 +1374,7 @@ bool try_moe_prefill_iq_rot_quant_h_agx(const AgxMoeNativeArgs& args) noexcept {
         args.dm == nullptr || args.ha == nullptr) {
         return false;
     }
-    const DevIq2CtaState& d = get_iq_dev_state();
+    const DevIq2CtaState& d = get_iq_dev_state(static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok) return false;
     const int64_t nw = args.n_rows * (kDRowsK / 128);
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>((nw + 7) / 8, static_cast<int64_t>(d.sms) * 8));
@@ -1397,7 +1393,7 @@ bool try_moe_prefill_iq_down_stage_agx(const AgxMoeNativeArgs& args, bool use_dm
         return false;
     }
 
-    const DevIq2CtaState& d = get_iq_dev_state();
+    const DevIq2CtaState& d = get_iq_dev_state(static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok || d.occ_iq <= 0) return false;
 
     IqBlobBatch b{};

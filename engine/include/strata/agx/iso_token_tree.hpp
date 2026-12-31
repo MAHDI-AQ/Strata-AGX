@@ -4,7 +4,7 @@
 // Bit-Exact Sequential Residual Rejection Sampler (`STRATA_TOKEN_TREE_ISO2=1`, default=0).
 //
 // Self-contained header with zero FP64 arithmetic (`DMUL/DADD/DFMA/DSETP = 0`) so host C++20 and
-// CUDA `sm_86`/`sm_89` kernels produce bit-identical (`memcmp == 0`) results with 0 B local spills.
+// CUDA `sm_86`/`sm_89` kernels produce bit-identical (`memcmp == 0`) results with 0 B ptxas local reg-spills.
 
 #include <algorithm>
 #include <cmath>
@@ -256,7 +256,7 @@ inline void iso_fill_plan_arrays(IsoTokenTreePlan& plan, int32_t root_tok,
     if (b_distinct && cur < kIsoTreeMaxNodes) {
         plan.child_b_idx = cur;
         int prev = 0;
-        float surv = 1.0f;  // Independent path survival starting fresh at root (NEVER multiplied by Branch A!)
+        float surv = 1.0f;  // Independent path survival starting fresh at root (NEVER multiplied by Branch A)
         for (int i = 0; i < len_b && cur < kIsoTreeMaxNodes; ++i) {
             const float dp = iso_clamp01_f32(prob_b[i], 0.0f);
             surv *= dp;
@@ -528,7 +528,7 @@ struct alignas(64) IsoTreeMoeTruncDesc {
     uint8_t  branch_id[kIsoTreeMaxNodes]{};       //  32 B
     float    tau = 0.0f;                          //   4 B
     int32_t  n_nodes = 1;                         //   4 B
-    uint32_t dead_branch_mask = 0u;               //   4 B (bit 1 = Branch A, bit 2 = Branch B; bit 0 ignored!)
+    uint32_t dead_branch_mask = 0u;               //   4 B (bit 1 = Branch A, bit 2 = Branch B; bit 0 ignored)
     uint32_t flags = 0u;                          //   4 B
     uint32_t pad[4]{};                            //  16 B -> exact 256 B
 };
@@ -564,7 +564,7 @@ inline IsoTreeMoeTruncDesc iso_tree_build_moe_desc(const IsoTokenTreePlan& plan,
 
 /// Host mirror of the GPU liveness & nearest-live-ancestor computation.
 /// Returns `-1` if node `u` is live (must remain 0-ULP untouched), or the nearest live ancestor
-/// index in `[0..u-1]` (`0` = root, NEVER a sibling branch!) if node `u` is pruned.
+/// index in `[0..u-1]` (`0` = root, NEVER a sibling branch) if node `u` is pruned.
 inline int iso_tree_compute_live_src_row(const IsoTreeMoeTruncDesc& d, int u) noexcept {
     const int n = std::clamp(static_cast<int>(d.n_nodes), 1, kIsoTreeMaxNodes);
     if (u <= 0 || u >= n) return -1;
@@ -830,7 +830,7 @@ STRATA_AGX_ISO_TT_HD bool iso_try_residual_step_f32(const int32_t* tok, float* p
 }
 
 /// Evaluate root (`u == 0`): selects accepted child node (`child_a_idx` or `child_b_idx`) or sets
-/// `out_bonus_tok` and returns `-1` if rejected at root. Bit-identical on host and device!
+/// `out_bonus_tok` and returns `-1` if rejected at root. Bit-identical on host and device.
 STRATA_AGX_ISO_TT_HD int32_t iso_eval_root_node_f32(const int32_t* tok, float* p, float* q, int n,
                                                     bool greedy, uint8_t use_full_q,
                                                     int32_t child_a_idx, int32_t tok_a, float q_a,

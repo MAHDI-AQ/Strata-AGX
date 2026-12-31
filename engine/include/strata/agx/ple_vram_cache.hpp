@@ -2,7 +2,7 @@
 // include/strata/agx/ple_vram_cache.hpp - Distributed Per-GPU BF16 PLE Hot VRAM + Host-UVA Cache.
 //
 // Distributed multi-GPU PleVramCache so each GPU stage owns a
-// balanced local 1.0-1.5 GiB BF16 PLE hot shard (never pinning 4 GiB onto CUDA0 alone!),
+// balanced local 1.0-1.5 GiB BF16 PLE hot shard (never pinning 4 GiB onto CUDA0 alone),
 // strictly respecting upstream `ple_raw_dev` VRAM accounting and PartialP2pMatrix
 // peer-access safety.
 //
@@ -11,9 +11,9 @@
 //   stores `local_n_rows = ceil(n_rows / S)` in a 4-way set-associative table of `N_sets = 2^k`.
 //   Bijection holds iff `((local_n_rows - 1) >> k) < 0xFF` (0xFF strictly reserved as empty tag).
 //   For q4_lite (`PLE_HEAD_DIM=128`, `rb_dev=256 B`, `n_rows=160,003,584`):
-//     - 1 GPU @ 1024 MiB (`k=20`): (160M - 1) >> 20 = 152 < 255 -> exact bijection!
-//     - 2 GPUs @ 1024-1536 MiB/GPU (`2.0-3.0 GiB` total, `k=20` each): (80M - 1) >> 20 = 76 < 255!
-//     - 4 GPUs @ 1024-1536 MiB/GPU (`4.0-6.0 GiB` total, `k=20` each): (40M - 1) >> 20 = 38 < 255!
+//     - 1 GPU @ 1024 MiB (`k=20`): (160M - 1) >> 20 = 152 < 255 -> exact bijection.
+//     - 2 GPUs @ 1024-1536 MiB/GPU (`2.0-3.0 GiB` total, `k=20` each): (80M - 1) >> 20 = 76 < 255.
+//     - 4 GPUs @ 1024-1536 MiB/GPU (`4.0-6.0 GiB` total, `k=20` each): (40M - 1) >> 20 = 38 < 255.
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env_prefill.hpp"
@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -331,7 +332,7 @@ inline uint64_t ple_vram_resolve_reserve_bytes(uint64_t env_reserve_mib) noexcep
 }
 
 /// Live `std::getenv` probe so early `env()` singleton freeze can NEVER hide `STRATA_PLE_VRAM_*`
-/// (including `auto:<reserve>` lists!) when `PleTable::open()` runs before or after env mutation.
+/// (including `auto:<reserve>` lists) when `PleTable::open()` runs before or after env mutation.
 inline bool ple_vram_requested_live() noexcept {
     auto env_pos_u64 = [](const char* name) noexcept -> bool {
         const char* v = std::getenv(name);
@@ -669,6 +670,13 @@ inline uint64_t ple_align_up_u64(uint64_t v, uint64_t align) noexcept {
     return (v + (align - 1)) & ~(align - 1);
 }
 
+struct PleAnonHugeMapping {
+    void* base = nullptr;
+    size_t map_len = 0;
+    bool is_hugetlb = false;
+    const char* tier = "none";
+};
+
 #if !defined(_WIN32)
 
 inline bool ple_pread_full(int fd, uint8_t* dst, size_t len, uint64_t file_off) noexcept {
@@ -717,14 +725,7 @@ inline bool ple_prepare_uva_writable_range(uintptr_t reg_start, size_t reg_bytes
     return ::mprotect(reinterpret_cast<void*>(aligned_start), aligned_len, PROT_READ | PROT_WRITE) == 0;
 }
 
-struct PleAnonHugeMapping {
-    void* base = nullptr;
-    size_t map_len = 0;
-    bool is_hugetlb = false;
-    const char* tier = "none";
-};
-
-inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out, bool allow_hugetlb) noexcept {
+inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out, bool allow_hugetlb = true) noexcept {
     out = PleAnonHugeMapping{};
     if (need == 0) return false;
     constexpr uint64_t k2MiB = uint64_t(2) << 20;
@@ -732,7 +733,7 @@ inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out, 
 
 #if defined(__linux__) && defined(MAP_HUGETLB)
     // Skip explicit hugetlbfs when Stage-0 UVA cudaHostRegister is requested: Linux nvidia.ko
-    // rejects VM_HUGETLB with EINVAL. 2 MiB-aligned anonymous THP works cleanly with UVA!
+    // rejects VM_HUGETLB with EINVAL. 2 MiB-aligned anonymous THP works cleanly with UVA.
     if (allow_hugetlb && need >= (uint64_t(512) << 20)) {
         const uint64_t len1g = ple_align_up_u64(need, k1GiB);
         if (len1g != 0 && len1g <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
@@ -935,6 +936,10 @@ inline bool ple_prepare_table_uva_writable_agx(const uint8_t* data, uint8_t* ano
 
 inline bool ple_vma_is_anon_private(uintptr_t) noexcept { return false; }
 inline bool ple_prepare_uva_writable_range(uintptr_t, size_t) noexcept { return true; }
+inline bool ple_try_alloc_hugepage_anon(uint64_t, PleAnonHugeMapping& out, bool = true) noexcept {
+    out = PleAnonHugeMapping{};
+    return false;
+}
 inline bool ple_prepare_table_uva_writable_agx(const uint8_t* data, uint8_t*, uint64_t table_bytes, std::string& err) {
     if (data == nullptr || table_bytes == 0ull) {
         err = "ple_table: cannot prepare UVA writable on closed or empty table";

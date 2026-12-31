@@ -109,7 +109,7 @@ bool tp4_head_lookup_epilogue_bcast_agx(int master_device, const void* owner_key
     }
     // Wildcard fallback (binding.owner_key == nullptr) ONLY when caller passes non-null owner_key
     // (when caller passes owner_key == nullptr, exact match above already matched any wildcard binding
-    // while keeping non-wildcard bindings strictly isolated!).
+    // while keeping non-wildcard bindings strictly isolated).
     if (owner_key != nullptr) {
         for (const auto& b : reg.bindings) {
             if (b.master_device == master_device && b.owner_key == nullptr) {

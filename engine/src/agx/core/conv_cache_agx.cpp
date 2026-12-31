@@ -151,7 +151,9 @@ size_t conv_floor_evict_agx(size_t target_free_bytes) noexcept {
 
 bool conv_delta_v2_precheck_tbw_agx(bool is_base, uint64_t tokens, uint16_t hits,
                                     uint64_t est_bytes, uint64_t& backoff_ms_out,
-                                    const char** reason_out) noexcept {
+                                    const char** reason_out,
+                                    bool* reserved_as_hard_base_out) noexcept {
+    if (reserved_as_hard_base_out) *reserved_as_hard_base_out = false;
     if (!tbw_governor_enabled()) {
         backoff_ms_out = 0;
         if (reason_out) *reason_out = "disabled";
@@ -160,6 +162,7 @@ bool conv_delta_v2_precheck_tbw_agx(bool is_base, uint64_t tokens, uint16_t hits
     const auto d = global_tbw_governor().pre_check_and_reserve(is_base, tokens, hits, est_bytes);
     backoff_ms_out = d.backoff_ms;
     if (reason_out) *reason_out = d.reason;
+    if (reserved_as_hard_base_out) *reserved_as_hard_base_out = d.reserved_as_hard_base;
     if (!d.allowed && d.ram_only_fallback) {
         std::fprintf(stderr,
                      "strata-agx delta_v2 tbw pre-check RAM-only fallback (%s, rolling_24h=%.2f GB, no stall)\n",
@@ -169,14 +172,15 @@ bool conv_delta_v2_precheck_tbw_agx(bool is_base, uint64_t tokens, uint16_t hits
     return d.allowed;
 }
 
-void conv_delta_v2_commit_tbw_agx(uint64_t reserved_est, uint64_t actual_written, bool is_base) noexcept {
+void conv_delta_v2_commit_tbw_agx(uint64_t reserved_est, uint64_t actual_written, bool is_base,
+                                  bool reserved_as_hard_base) noexcept {
     if (!tbw_governor_enabled()) return;
-    global_tbw_governor().commit_reservation(reserved_est, actual_written, is_base);
+    global_tbw_governor().commit_reservation(reserved_est, actual_written, is_base, 0, reserved_as_hard_base);
 }
 
-void conv_delta_v2_release_tbw_agx(uint64_t reserved_est) noexcept {
+void conv_delta_v2_release_tbw_agx(uint64_t reserved_est, bool reserved_as_hard_base) noexcept {
     if (!tbw_governor_enabled()) return;
-    global_tbw_governor().release_reservation(reserved_est);
+    global_tbw_governor().release_reservation(reserved_est, reserved_as_hard_base);
 }
 
 bool conv_nvme_save_session_agx(const std::string& base_prefix,
@@ -212,8 +216,9 @@ bool conv_nvme_save_session_agx(const std::string& base_prefix,
         uint64_t(strata::core::kDeltaV2SlotHeaderBytes);
     uint64_t backoff_ms = 0;
     const char* why = nullptr;
+    bool reserved_as_hard_base = false;
     if (!conv_delta_v2_precheck_tbw_agx(is_spec_base, static_cast<uint64_t>(n_tokens), 1,
-                                        est_bytes, backoff_ms, &why)) {
+                                        est_bytes, backoff_ms, &why, &reserved_as_hard_base)) {
         (void) backoff_ms;
         // Non-stalling RAM-only fallback when TBW budget is exhausted (zero stalls).
         err = why ? why : "tbw_hard_cap";
@@ -245,12 +250,12 @@ bool conv_nvme_save_session_agx(const std::string& base_prefix,
 
     const auto res = strata::core::nvme_delta_v2_commit(req);
     if (!res.ok) {
-        conv_delta_v2_release_tbw_agx(est_bytes);
+        conv_delta_v2_release_tbw_agx(est_bytes, reserved_as_hard_base);
         err = res.error;
         return false;
     }
     const uint64_t actual = res.bytes_written_qsa + res.bytes_written_gdn;
-    conv_delta_v2_commit_tbw_agx(est_bytes, actual, is_spec_base);
+    conv_delta_v2_commit_tbw_agx(est_bytes, actual, is_spec_base, reserved_as_hard_base);
     if (model_fp != 0 || config_fp != 0) {
         conv_tier0_index_agx().set_compat_key(strata::core::delta_v2_detail::compat_key_hex16(model_fp, config_fp));
     }

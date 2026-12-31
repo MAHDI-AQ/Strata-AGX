@@ -8,10 +8,10 @@ via CLI flags or environment variables (`STRATA_KL_URL`, `STRATA_KL_API_KEY`, et
 Subcommands:
   - `capture`         : Capture Suite A-Extended (`T in {48, 64, 128, 256, 512}`) top-20 logprobs
                         (supports structured `strata_kl_suite_a_v2` FP32 ground-truth provenance envelope).
-  - `compare`         : Compare candidate vs reference snapshots with `L407` `T < 256` precision gate
+  - `compare`         : Compare candidate vs reference snapshots with `T < 256` short-prompt precision gate
                         and `forward_kl` / `reverse_kl` / `sym_kl` reporting.
   - `fp32-split-eval` : Evaluate candidate `--layer-split` snapshots against an FP32 ground-truth reference
-                        with `prompt_set_sha256`, `L407 9/9`, and per-GPU VRAM floor/target gates.
+                        with `prompt_set_sha256`, short-prompt `9/9`, and per-GPU VRAM floor/target gates.
   - `row-invariant`   : Verify logit/logprob invariance between solo (`c=1`) and concurrent/batched (`c=N`).
   - `router-flips`    : Analyze 40-layer cumulative MoE router-flip telemetry (`L00..L39`, `NE=256, K=8`).
   - `cross-node`      : Check `sm_89` (`BF16 PLE + W8A8`) vs `sm_86` (`Q8_0 PLE + K_GRP=32`) agreement
@@ -237,7 +237,7 @@ def extract_first_token_logprobs(resp: dict[str, Any]) -> tuple[str, dict[str, f
 
 
 # ----------------------------------------------------------------------------
-# 1. Suite A Extended KL & `T < 256` Short-Prompt Precision Gate (`L407`)
+# 1. Suite A Extended KL & `T < 256` Short-Prompt Precision Gate
 # ----------------------------------------------------------------------------
 
 def make_suite_a_prompt(domain_prefix: str, target_words: int, sample_idx: int) -> str:
@@ -466,7 +466,7 @@ def compare_suite_a(
     overall_mean_kl: float = 0.005,
     overall_min_top1: float = 0.90,
 ) -> dict[str, Any]:
-    """Compare Suite A-Extended snapshots and evaluate the `L407` `T < 256` short-prompt precision gate."""
+    """Compare Suite A-Extended snapshots and evaluate the `T < 256` short-prompt precision gate."""
     ref_rows, _ = extract_suite_a_snapshot(ref)
     cand_rows, _ = extract_suite_a_snapshot(cand)
     if not cand_rows:
@@ -600,11 +600,11 @@ def compare_suite_a(
     failures: list[str] = []
     if short_n > 0:
         if short_max > short_max_kl:
-            failures.append(f"L407 short-prompt (T<{short_threshold_tokens}) max_kl={short_max:.6f} > {short_max_kl}")
+            failures.append(f"short-prompt (T<{short_threshold_tokens}) max_kl={short_max:.6f} > {short_max_kl}")
         if short_mean > short_mean_kl:
-            failures.append(f"L407 short-prompt (T<{short_threshold_tokens}) mean_kl={short_mean:.6f} > {short_mean_kl}")
+            failures.append(f"short-prompt (T<{short_threshold_tokens}) mean_kl={short_mean:.6f} > {short_mean_kl}")
         if short_top1_rate < short_min_top1:
-            failures.append(f"L407 short-prompt (T<{short_threshold_tokens}) top1={short_top1}/{short_n} < {short_min_top1:.3f}")
+            failures.append(f"short-prompt (T<{short_threshold_tokens}) top1={short_top1}/{short_n} < {short_min_top1:.3f}")
     if overall_max > overall_max_kl:
         failures.append(f"overall max_kl={overall_max:.6f} > {overall_max_kl}")
     if overall_mean > overall_mean_kl:
@@ -627,7 +627,7 @@ def compare_suite_a(
         "overall_mean_reverse_kl": round(overall_mean_rev, 6),
         "overall_max_js": round(max(all_js), 6),
         "overall_max_abs_dlp": round(max(all_dlps), 6) if all_dlps else None,
-        "short_prompt_gate_l407": {
+        "short_prompt_gate": {
             "threshold_tokens": short_threshold_tokens,
             "count": short_n,
             "top1_match": f"{short_top1}/{short_n}",
@@ -725,9 +725,9 @@ def evaluate_fp32_splits(
             if not sha_match:
                 failures.append(f"prompt_set_sha256 mismatch (ref={ref_sha[:12]} != cand={cand_sha[:12]})")
 
-        l407 = cmp_res["short_prompt_gate_l407"]
-        if l407["count"] < 9:
-            failures.append(f"L407 short-prompt coverage {l407['count']}/9 < 9/9")
+        short_gate = cmp_res["short_prompt_gate"]
+        if short_gate["count"] < 9:
+            failures.append(f"short-prompt coverage {short_gate['count']}/9 < 9/9")
 
         raw_vram = vram_override if vram_override is not None else (cand_meta.get("vram_snapshot") if cand_meta else None)
         vram_norm = normalize_vram_snapshot(raw_vram) if raw_vram is not None else None
@@ -757,8 +757,8 @@ def evaluate_fp32_splits(
                 "dec_handoff_bf16": (cand_meta.get("dec_handoff_bf16") if cand_meta else None),
                 "pf_p2p_direct": (cand_meta.get("pf_p2p_direct") if cand_meta else None),
                 "total_top1_match": cmp_res["total_top1_match"],
-                "l407_top1_match": l407["top1_match"],
-                "l407_pass": bool(l407["pass"] and l407["count"] >= 9),
+                "short_prompt_top1_match": short_gate["top1_match"],
+                "short_prompt_pass": bool(short_gate["pass"] and short_gate["count"] >= 9),
                 "overall_max_sym_kl": cmp_res["overall_max_sym_kl"],
                 "overall_mean_sym_kl": cmp_res["overall_mean_sym_kl"],
                 "overall_max_forward_kl": cmp_res["overall_max_forward_kl"],
@@ -813,18 +813,18 @@ def render_fp32_split_leaderboard_md(report: dict[str, Any]) -> str:
         f"- VRAM Hard Floor: `>= {report.get('vram_hard_floor_mib', DEFAULT_VRAM_HARD_FLOOR_MIB):.0f} MiB` |"
         f" Target: `>= {report.get('vram_target_mib', DEFAULT_VRAM_TARGET_MIB):.0f} MiB`",
         "",
-        "| Split | Status | L407 (T<256) | Top-1 | Max Sym KL | Mean Sym KL | Max Fwd KL | Max Rev KL | Min Free VRAM (MiB) | 1200 MiB Target |",
+        "| Split | Status | Short (T<256) | Top-1 | Max Sym KL | Mean Sym KL | Max Fwd KL | Max Rev KL | Min Free VRAM (MiB) | 1200 MiB Target |",
         "|---|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for row in report.get("leaderboard") or []:
         status = "PASS" if row["pass"] else "FAIL"
-        l407_str = f"{row['l407_top1_match']} ({'PASS' if row['l407_pass'] else 'FAIL'})"
+        short_str = f"{row['short_prompt_top1_match']} ({'PASS' if row['short_prompt_pass'] else 'FAIL'})"
         vram_str = f"{row['min_free_mib']:.1f}" if row["min_free_mib"] is not None else "n/a"
         tgt_str = (
             "PASS" if row["vram_target_pass"] else ("MISS" if row["min_free_mib"] is not None else "n/a")
         )
         lines.append(
-            f"| `{row['layer_split']}` | **{status}** | {l407_str} | {row['total_top1_match']}"
+            f"| `{row['layer_split']}` | **{status}** | {short_str} | {row['total_top1_match']}"
             f" | {row['overall_max_sym_kl']:.6f} | {row['overall_mean_sym_kl']:.6f}"
             f" | {row['overall_max_forward_kl']:.6f} | {row['overall_max_reverse_kl']:.6f}"
             f" | {vram_str} | {tgt_str} |"
@@ -1352,7 +1352,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_cap = sub.add_parser("capture", help="Capture Suite A-Extended top-20 logprobs snapshot.")
-    p_cap.add_argument("--url", default=DEFAULT_URL)
+    p_cap.add_argument("--url", "--base-url", dest="url", default=DEFAULT_URL)
     p_cap.add_argument("--model", default=DEFAULT_MODEL)
     p_cap.add_argument("--api-key", default="")
     p_cap.add_argument("--api-key-file", default="")
@@ -1369,7 +1369,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--vram-json", default="")
     p_cap.add_argument("--query-nvidia-smi", action="store_true")
 
-    p_cmp = sub.add_parser("compare", help="Compare Suite A-Extended snapshots with L407 T<256 gate.")
+    p_cmp = sub.add_parser("compare", help="Compare Suite A-Extended snapshots with short-prompt T<256 gate.")
     p_cmp.add_argument("--ref", required=True)
     p_cmp.add_argument("--cand", required=True)
     p_cmp.add_argument("--short-max-kl", type=float, default=0.005)
@@ -1407,7 +1407,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fse.add_argument("--output-md", default="")
 
     p_ri = sub.add_parser("row-invariant", help="Row-invariant reduction check (solo vs concurrent batch).")
-    p_ri.add_argument("--url", default=DEFAULT_URL)
+    p_ri.add_argument("--url", "--base-url", dest="url", default=DEFAULT_URL)
     p_ri.add_argument("--model", default=DEFAULT_MODEL)
     p_ri.add_argument("--api-key", default="")
     p_ri.add_argument("--api-key-file", default="")

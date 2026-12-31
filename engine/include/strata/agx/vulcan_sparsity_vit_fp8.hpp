@@ -1,29 +1,11 @@
 #pragma once
-// include/strata/agx/vulcan_sparsity_vit_fp8.hpp - AD102 (sm_89) Exclusive Native FP8 E4M3
-// Tensor-Core GEMM for Vision Transformer (`STRATA_VIT_FP8_TC=1|2`, default=0).
-//
-// Pure C++17 header: safe to include from standalone `strata_vit_own` (`terminal/tools/vision/own/`)
-// WITHOUT linking `strata_core`. Guard call sites with `#if defined(STRATA_AGX_VULCAN_VIT_FP8) && defined(STRATA_VIT_CUDA)`.
-//
-// Modes:
-//   - 0 (default): Disabled (byte-identical upstream K_HF cublasGemmEx).
-//   - 1 (Iter-1):  cuBLASLt FP8 E4M3 TN per-tensor dynamic activation scaling + FAST_ACCUM=1
-//                  (660.6 TF/s on AD102 sm_89; STRATA_VIT_FP8_FAST_ACCUM=0 tests 330.3 TF/s F32 accum).
-//                  Automatically pads M % 16 != 0 (1080p merger M=120, odd 1337x777 M=1029) in FP8
-//                  scratch so cublasLtMatmul never returns CUBLAS_STATUS_NOT_SUPPORTED.
-//   - 2 (Iter-2):  Custom 0-spill sm_89 `QMMA.16832.F32.E4M3.E4M3` per-row activation x per-channel
-//                  weight GEMM with fused FP32 epilogue (`acc * scale_x[m] * scale_w[n]`) and
-//                  arbitrary odd-M/N bounds masking — shields high-contrast 1px 1440p micro-text
-//                  from per-tensor outlier clipping!
-//
-// Safety & Ownership Invariants:
-//   - Clean sm_86 (RTX 3090) fallback: `#if __CUDA_ARCH__ >= 890` guards all e4m3/QMMA PTX; runtime
-//     `cc < 89` returns false -> byte-identical K_HF cublasGemmEx.
-//   - Non-owning key registry: NEVER calls `cudaFree(key_ptr)` on `VitGpuImpl`'s `m.allocs` pointers
-//     (zero double-free!). All FP8 weight & scratch buffers are owned privately and freed cleanly in
-//     `vulcan_vit_fp8_release_device(device)`.
-//   - ALWAYS protects `v.patch_embd.weight` in FP32 (1px RGB edges). Optional `STRATA_VIT_FP8_PROTECT_ENDS=1`
-//     also keeps `v.blk.0.*` and `v.blk.26.*` in FP16 for 12/12 1440p OCR margin.
+// include/strata/agx/vulcan_sparsity_vit_fp8.hpp - sm_89 FP8 E4M3 Tensor-Core GEMM for ViT
+// (`STRATA_VIT_FP8_TC=1|2|3`, default 0). Safe to include from `strata_vit_own` without `strata_core`.
+//   - Mode 1: cuBLASLt FP8 E4M3 TN per-tensor dynamic scaling (`STRATA_VIT_FP8_FAST_ACCUM`, default 1)
+//     with automatic `ceil16(M)` scratch padding for odd M.
+//   - Mode 2: 0 B ptxas reg-spill sm_89 `QMMA.16832.F32.E4M3.E4M3` per-row x per-channel GEMM.
+// Non-owning key registry (`vulcan_vit_fp8_release_device` frees private buffers only); keeps
+// `v.patch_embd.weight` in FP32 and falls back to upstream FP16 cuBLAS on `cc < 89`.
 
 #include "strata/agx/vit_fp8_kgrp128.hpp"
 

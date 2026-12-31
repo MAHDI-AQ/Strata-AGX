@@ -1,6 +1,7 @@
 # Generated deterministically by tools/agx_wizard.py --render-community-recipes
 # Topology: 3x RTX 4090 (sm_89, 72 GiB VRAM)
 # Builds from tools/docker/Dockerfile.src using the real /data + entrypoint.sh contract.
+# Set STRATA_COMMIT=$(git rev-parse HEAD) before building; set STRATA_MODEL_SUBDIR to the folder under ./models holding your .gguf shards.
 # Host source-checkout launch: python3 terminal/serve/server.py --engine strata --port 8080 --config recipes/community/3x4090/config-64g.json
 services:
   strata-agx:
@@ -10,7 +11,7 @@ services:
       dockerfile: tools/docker/Dockerfile.src
       args:
         CUDA_ARCHITECTURES: "89"
-        STRATA_COMMIT: ${STRATA_COMMIT:-local}
+        STRATA_COMMIT: ${STRATA_COMMIT:?Set STRATA_COMMIT=$(git rev-parse HEAD) before building}
     container_name: strata-agx-3x4090
     restart: unless-stopped
     ipc: host
@@ -24,14 +25,14 @@ services:
       GPUS: "0,1,2"
       FAMILY: qwen4
       MODEL: ${STRATA_MODEL:-IQ3_XXS}
-      MODEL_PATH: /data/models
+      MODEL_PATH: /data/models/${STRATA_MODEL_SUBDIR:-qwen4-35b-a3b-iq3xxs}
       CONTEXT: ${STRATA_CONTEXT:-512k}
       PARALLEL: ${STRATA_PARALLEL:-8}
       KV: q4_0
       PORT: "8080"
       PRESET: 3x4090
       API_KEY: ${STRATA_API_KEY:-}
-      STRATA_SET: "STRATA_Q4_OPT=1 STRATA_QWEN4_PLE_POSTOPS_FAST=1 STRATA_PF_DM16=1"
+      STRATA_SET: "STRATA_Q4_OPT=1 STRATA_PLE_POSTOPS_FAST=1 STRATA_PF_DM16=1 STRATA_L2_HOT_ARENA=1"
     ports:
       - "127.0.0.1:${STRATA_PORT:-8080}:8080"
     volumes:

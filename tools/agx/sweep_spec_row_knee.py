@@ -44,9 +44,9 @@ ARCH_PROFILES: dict[str, dict[str, Any]] = {
             "STRATA_GRAPH_KEY_COLLAPSE": "1",
             "STRATA_PIPED_MTP_ADAPTIVE_DEPTH": "1",
             "STRATA_PIPED_SUFFIX": "1",
-            "STRATA_DEC_SHORT_BATCH_MMA": "1",
+            "STRATA_DEC_SHORT_BATCH_MMA": "0",
             "STRATA_SPLIT_HEAD_BM64_TOPK64": "1",
-            "STRATA_QWEN4_PLE_POSTOPS_FAST": "1",
+            "STRATA_PLE_POSTOPS_FAST": "1",
         },
     },
     "ampere": {
@@ -59,10 +59,10 @@ ARCH_PROFILES: dict[str, dict[str, Any]] = {
             "STRATA_GRAPH_KEY_COLLAPSE": "1",
             "STRATA_PIPED_MTP_ADAPTIVE_DEPTH": "1",
             "STRATA_PIPED_SUFFIX": "1",
-            "STRATA_DEC_SHORT_BATCH_MMA": "1",
+            "STRATA_DEC_SHORT_BATCH_MMA": "0",
             "STRATA_SPLIT_HEAD_BM64_TOPK64": "1",
             "STRATA_QSA_SMEM_CARVEOUT": "1",
-            "STRATA_QWEN4_PLE_POSTOPS_FAST": "0",
+            "STRATA_PLE_POSTOPS_FAST": "0",
         },
     },
 }
@@ -188,7 +188,8 @@ def _stream_one_request(
                 if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
                     completion_tokens = max(completion_tokens, usage["completion_tokens"])
                 choices = obj.get("choices") or []
-                if choices and (choices[0].get("delta") or {}).get("content"):
+                delta = (choices[0].get("delta") or {}) if choices else {}
+                if delta.get("content") or delta.get("reasoning_content"):
                     now = time.perf_counter()
                     if first_tok_t is None:
                         first_tok_t = now
@@ -348,13 +349,15 @@ def main(argv: list[str] | None = None) -> int:
     wt_cap = args.wt or prof["default_wt"]
     rows = [int(x.strip()) for x in args.rows.split(",") if x.strip()]
 
-    if args.dry_run or not args.base_url:
+    if args.dry_run:
         report = build_dry_run_plan(args.arch, rows, slots, groups, wt_cap)
         text = json.dumps(report, indent=2)
         if args.out_json:
             args.out_json.write_text(text + "\n", encoding="utf-8")
         print(text)
         return 0
+    if not args.base_url:
+        ap.error("--base-url is required for live sweeps (or pass --dry-run explicitly).")
 
     budgets = [args.budget] if args.budget > 0 else rows
     points = [

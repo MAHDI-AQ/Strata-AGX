@@ -166,10 +166,12 @@ bool sm86_l2_apply_window_agx(int device, void* stream, const void* base_ptr, si
         std::lock_guard<std::mutex> lk(g_l2_mu);
         Sm86L2DevState& cur_st = g_l2_dev[device];
         if (!cur_st.probed || cur_st.last_req_kib != req_kib) {
-            // Never invoke cudaDeviceSetLimit during active CUDA Graph capture; require pre-init.
+            // Never invoke cudaDeviceSetLimit during active CUDA Graph capture; fail closed on query error.
+            const strata::core::OnDevice on_probe(device);
             cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap_st) == cudaSuccess &&
-                cap_st != cudaStreamCaptureStatusNone) {
+            const cudaError_t cap_e = cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap_st);
+            if (cap_e != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+                (void) cudaGetLastError();
                 return false;
             }
             (void) probe_locked(device, req_kib);
@@ -208,6 +210,10 @@ void sm86_l2_reset_window_agx(int device, void* stream) noexcept {
         was_armed = g_l2_dev[device].limit_set;
     }
     if (!was_armed) return;
+
+    int probe_dev = -1;
+    const cudaError_t probe = cudaGetDevice(&probe_dev);
+    if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) return;
 
     const strata::core::OnDevice on(device);
     if (stream != nullptr) {

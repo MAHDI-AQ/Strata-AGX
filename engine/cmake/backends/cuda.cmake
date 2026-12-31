@@ -20,7 +20,7 @@ macro(strata_cuda_toolchain)
   # a build with no option was an sm_75 build.  -DCMAKE_CUDA_ARCHITECTURES and the CUDAARCHS environment variable win.
   set(_strata_cuda_arch_defaulted OFF)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
-    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures")
+    set(CMAKE_CUDA_ARCHITECTURES "86;89" CACHE STRING "CUDA architectures")  # portable pre-probe default; finalized below
     set(_strata_cuda_arch_defaulted ON)
   endif()
   # Opt-in CUDA build velocity knobs (all default OFF / 0 => identical flags & symbols to release builds).
@@ -56,6 +56,11 @@ macro(strata_cuda_toolchain)
     message(STATUS "Strata: ccache active; recommended env: CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime (plus CCACHE_DIR)")
   endif()
   enable_language(CUDA)
+  if(_strata_cuda_arch_defaulted AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    set(CMAKE_CUDA_ARCHITECTURES "86;89;120;120-virtual" CACHE STRING "CUDA architectures" FORCE)
+  elseif(_strata_cuda_arch_defaulted)
+    set(CMAKE_CUDA_ARCHITECTURES "86;89;89-virtual" CACHE STRING "CUDA architectures" FORCE)
+  endif()
   if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
     if(NOT STRATA_CUDA_NVCC_THREADS MATCHES "^[0-9]+$")
       message(FATAL_ERROR "Strata: STRATA_CUDA_NVCC_THREADS must be a non-negative integer (got '${STRATA_CUDA_NVCC_THREADS}')")
@@ -88,12 +93,12 @@ macro(strata_cuda_toolchain)
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
-  option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
   if(_strata_cuda_arch_defaulted)
     # a recommendation, not a refusal: the release engine is built for 75;86;89;120, a hand build names its card
-    message(WARNING "Strata: CMAKE_CUDA_ARCHITECTURES was not set, so this build is for ${CMAKE_CUDA_ARCHITECTURES} only (sm_120 = RTX 50). For another "
+    message(WARNING "Strata: CMAKE_CUDA_ARCHITECTURES was not set, so this build defaults to ${CMAKE_CUDA_ARCHITECTURES} "
+                    "(86 = RTX 30, 89 = RTX 40, 120 = RTX 50 on CUDA 13+). For another "
                     "card pass it: -DCMAKE_CUDA_ARCHITECTURES=native (the GPUs in this PC), 75 (RTX 20), 86 (RTX 30), "
-                    "89 (RTX 40), or a list like \"86;120\".")
+                    "89 (RTX 40), 120 (RTX 50), or a list like \"86;89\".")
   endif()
   set(_strata_cuda_below75 OFF)   # an architecture below sm_75 in the list (only with STRATA_EXPERIMENTAL_SM60): tests of sm_75+ device code are not built
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)

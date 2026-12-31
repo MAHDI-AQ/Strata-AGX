@@ -87,6 +87,11 @@ bool pb_commit_tracking_enabled() noexcept {
     return cg != nullptr && std::atoi(cg) != 0;
 }
 
+bool badmit_conc_allow_warm_ckpt_enabled() noexcept {
+    const char* v = std::getenv("STRATA_BADMIT_CONC_ALLOW_WARM_CKPT");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
 }  // namespace
 
 void warm_piggyback_record_commit_ev_agx(int slot, int stage_idx, int device, void* stream) noexcept {
@@ -176,10 +181,14 @@ int warm_piggyback_restore_ckpt_async_agx(
     const strata::core::ModelGeometry& g,
     void* vk_stream,
     std::string& err) noexcept {
-    if ((!env().badmit_piggyback_warm && !pp_micro_green_enabled_agx()) || vk_stream == nullptr) return 0;
+    if ((!env().badmit_piggyback_warm && !pp_micro_green_enabled_agx() &&
+         !badmit_conc_allow_warm_ckpt_enabled()) ||
+        vk_stream == nullptr) {
+        return 0;
+    }
 
     // Forbid async H2D checkpoint restore while `vk_stream` is actively capturing a CUDA Graph
-    // (zero cross-context / non-capturable host-buffer capture hazards; zero cudaDeviceSynchronize!).
+    // (zero cross-context / non-capturable host-buffer capture hazards; zero cudaDeviceSynchronize).
     const cudaStream_t cs = static_cast<cudaStream_t>(vk_stream);
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(cs, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
@@ -187,11 +196,13 @@ int warm_piggyback_restore_ckpt_async_agx(
         return 0;
     }
 
-    // INV-6 fail-closed guards: VRAM-slot checkpoints, deferred GDN heads, GDN CoW fork,
-    // or non-DeltaLog ReplaySSM/State16 sidecar rings defer cleanly to stock synchronous restore.
-    // DeltaLog Split-4 & WS-12 v2 Zero-Shadow (144 B INT8 / 256 B FP16) ARE supported asynchronously below!
-    if (ckpt.dev_tag != 0 || ss.gdn_defer != nullptr ||
-        env().gdn_cow_fork ||
+    // Fail-closed guards: non-ring VRAM-slot checkpoints (`ckpt.dev_tag != 0 && !park_per_device_ring`),
+    // compressed GDN blobs, deferred GDN heads, GDN CoW fork, or non-DeltaLog ReplaySSM/State16 sidecar rings
+    // defer cleanly to stock synchronous restore. When `park_per_device_ring` is active, `conversation_checkpoint_join`
+    // below joins the background D2H into `cgdn` before staging async H2D.
+    // DeltaLog Split-4 & In-Place Zero-Shadow (144 B INT8 / 256 B FP16) ARE supported asynchronously below.
+    if ((ckpt.dev_tag != 0 && !env().park_per_device_ring) || ckpt.gdn_l2_compressed ||
+        ss.gdn_defer != nullptr || env().gdn_cow_fork ||
         (gdn_replay_ssm_or_state16_active_agx() && !gdn_deltalog_split4_enabled_agx())) {
         return 0;
     }
@@ -205,6 +216,7 @@ int warm_piggyback_restore_ckpt_async_agx(
     if (!strata::core::conversation_checkpoint_validate(ckpt, ss, g, err)) return -1;
     strata::core::ConversationStateSizes z{};
     if (!strata::core::conversation_session_sizes(g, ss, z, err)) return -1;
+    if (cgdn.size() != z.gdn) return 0;
 
     const size_t n_qsa = static_cast<size_t>(std::max<int64_t>(ss.qsa_alloc, 0));
     for (size_t j = 0; j < n_qsa; ++j) {
@@ -243,22 +255,26 @@ int warm_piggyback_restore_ckpt_async_agx(
     const int64_t idx_blk = std::max<int64_t>(1, strata::kernels::qsa_real_shapes().idx_block);
     for (size_t j = 0; j < n_qsa; ++j) {
         const auto& st = ss.qsa_states[static_cast<size_t>(ss.qsa_ord0) + j];
-        if (!h2d(st.idx_tail,      ctails.data()     + j * z.tail,      z.tail))      return -1;
-        if (!h2d(st.idx_dead,      cdead.data()      + j * z.dead,      z.dead))      return -1;
-        if (!h2d(st.idx_block_pos, cblock_pos.data() + j * z.block_pos, z.block_pos)) return -1;
+        if (z.tail > 0 && !h2d(st.idx_tail, ctails.data() + j * z.tail, z.tail)) return -1;
+        if (z.dead > 0 && !h2d(st.idx_dead, cdead.data() + j * z.dead, z.dead)) return -1;
+        if (z.block_pos > 0 && !h2d(st.idx_block_pos, cblock_pos.data() + j * z.block_pos, z.block_pos)) return -1;
         if (!ckpt.ids.empty() && !st.idx_pooled_shared) {
             const size_t row = ckpt.ids.size() / static_cast<size_t>(idx_blk);
             if (qsa_indexer_tc_snapshot_tag_agx(st.idx_pooled) != 0) {
-                // WS-12 v2 In-Place Zero-Shadow (144 B INT8 / 256 B FP16):
-                // Skip raw 512 B FP32 H2D (which would overwrite ~3.55 rows!) and quantize directly
-                // from `st.idx_dead` (already queued on `vk_stream` above) with 0 mutexes & 0 syncs!
+                // In-Place Zero-Shadow (144 B INT8 / 256 B FP16):
+                // Skip raw 512 B FP32 H2D (which would overwrite ~3.55 rows) and quantize directly
+                // from `st.idx_dead` (already queued on `vk_stream` above) with 0 mutexes & 0 syncs.
                 if (!qsa_indexer_tc_write_inplace_dead_row_agx(
                         st.idx_pooled, static_cast<int64_t>(row), st.idx_dead,
                         /*src_is_host=*/false, vk_stream, /*sync_stream=*/false)) {
-                    err = "warm_piggyback_restore_ckpt_async: WS-12 v2 dead-row quantize failed";
+                    err = "warm_piggyback_restore_ckpt_async: zero-shadow dead-row quantize failed";
                     return -1;
                 }
-            } else {
+            } else if (z.dead > 0) {
+                if (st.idx_pooled == nullptr || cdead.data() == nullptr) {
+                    err = "warm_piggyback_restore_ckpt_async: null pooled indexer buffer";
+                    return -1;
+                }
                 if (!h2d(st.idx_pooled + row * static_cast<size_t>(g.idx_key_dim),
                          cdead.data() + j * z.dead, z.dead)) {
                     return -1;

@@ -1,23 +1,8 @@
-// src/agx/cuda/qsa_prompt_attn_q4_v4_agx.cu - K-S52 Stage 2A: 2-Warp Cooperative Split-D (4 CTAs/SM)
-// Q4_0 Tensor-Core QSA Prompt Attention (`STRATA_PF_QSA_Q4_V3=3` 0-ULP Ozaki / `=4` Asymmetric Ozaki,
-// default 0) on sm_86 & sm_89.
-//
-// Self-contained -rdc=false CUDA sidecar TU compiled into `strata_kernels` WITHOUT `-use_fast_math`
-// (strict IEEE-754, 0 B STACK / 0 B LOCAL spills on sm_86 & sm_89, 0 .L2::cache_hint on cp.async,
-// 0 extra VRAM, CUDA-Graph safe):
-//   - 128 threads/CTA = 2 query pairs x 2 cooperative warps (`sub=0` HD_lo 0..127, `sub=1` HD_hi 128..255):
-//       * Halves per-warp Q/acc register footprint (`qh_reg[16]`, `acc[8][4]`) -> <= 112 GPRs ->
-//         4 CTAs/SM = 16 warps/SM (2.0x occupancy vs V3's 8 warps/SM, crushing 50-60% long_sb stalls!).
-//       * Cooperative 2-warp 144B (9x16B) `cp.async.ca` into shared `ring[pair][3][16][144]` (23.0 KiB
-//         total SMEM -> 4 CTAs/SM = 94.3 KiB <= 102.4 KiB!), synced strictly via named `bar.sync (pair+1), 64`
-//         (NEVER `bar.sync 0`, 100% odd-query tail safe!).
-//       * Cross-warp `sc_lo + sc_hi` exchange (`xchg[pair][128]`) and cross-warp FWHT-256 `hs=128` exchange
-//         via `ep[4][260]` ring reuse (each warp executes 2 full heads of FWHT-256 + exact sigmoid gate in parallel).
-//       * Vectorized 4-byte aligned `LDS.32` + `__shfl_sync` + `__byte_perm` V-unpack (replaces 128 scalar LDS.U8).
-//   - S55 Red-Team Patch #2A.3 Mode Split:
-//       * mode=3 (SHIPS FIRST, 0-ULP): OZAKI_QK=true, OZAKI_PV=true, exact shared qm, exact `exp2f`, exact `sum32`.
-//       * mode=4 (opt-in fast): OZAKI_QK=true, OZAKI_PV=false (50% fewer P*V HMMA), per-head `qm[gid]`,
-//         3-op `xor{4,8,16}` sum, and `ex2.approx.ftz.f32` (`MUFU.EX2`).
+// src/agx/cuda/qsa_prompt_attn_q4_v4_agx.cu - 2-warp cooperative split-D (4 CTAs/SM) Q4_0
+// Tensor-Core QSA prompt attention (`STRATA_PF_QSA_Q4_V3=3` 0-ULP Ozaki / `=4` asymmetric Ozaki,
+// default 0) on sm_86 and sm_89. Compiled without `-use_fast_math` (0 B ptxas reg-spills,
+// CUDA-Graph safe): 2 query pairs x 2 warps/CTA (`HD_lo`/`HD_hi`), 23 KiB SMEM synced via named
+// `bar.sync (pair+1), 64`, vectorized `LDS.32` V-unpack, and fused FWHT-256 + sigmoid gate.
 
 #include "strata/agx/env.hpp"
 #include "strata/agx/ext_prefill.hpp"
@@ -28,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -56,7 +42,7 @@ static_assert(kV4RowB == 144 && (kV4RowB % 16) == 0, "block_q4_0 row must be 144
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-// S55 Patch #2A.1: Pair-scoped named barrier (bar 1 for pair 0, bar 2 for pair 1 — NEVER bar 0!).
+// Pair-scoped named barrier (bar 1 for pair 0, bar 2 for pair 1 — NEVER bar 0).
 __device__ __forceinline__ void q4v4_pair_sync(int pair) {
     if (pair == 0) {
         asm volatile("bar.sync 1, 64;\n" ::: "memory");
@@ -65,7 +51,7 @@ __device__ __forceinline__ void q4v4_pair_sync(int pair) {
     }
 }
 
-// Strict Trap #2 compliance: ZERO .L2::cache_hint or .L1::no_allocate on cp.async!
+// Hardware requirement: ZERO .L2::cache_hint or .L1::no_allocate on cp.async.
 __device__ __forceinline__ void q4v4_cp16_ca(uint32_t sm_addr, const void* src_glob, int src_bytes) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(sm_addr), "l"(src_glob), "r"(src_bytes) : "memory");
@@ -216,7 +202,7 @@ struct Q4V4Smem {
     __align__(16) uint16_t ql[kV4Pairs][8][kV4HD];                      //  8,192 B (Ozaki Q lo-half)
     __align__(16) float    xchg[kV4Pairs][128];                         //  1,024 B (sc_lo+sc_hi & qm exchange)
     __align__(16) uint32_t valid[kV4Pairs];                             //      8 B
-    int32_t                n_kv_lim[kV4Pairs];                          //      8 B (fills 16B tail padding, +0 B SMEM!)
+    int32_t                n_kv_lim[kV4Pairs];                          //      8 B (fills 16B tail padding, +0 B SMEM)
 };
 
 static_assert(sizeof(Q4V4Smem) <= 23600u,
@@ -271,8 +257,8 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
         const int d_base = sub * kV4HalfHD;  // 0 or 128
 
         // Power-of-two Q prescale:
-        //   mode=3 (FAST_SOFTMAX=false): shared qm across all 8 heads (bit-exact vs V3 mode=1 / upstream!).
-        //   mode=4 (FAST_SOFTMAX=true) : per-head qm[gid] (full 11-bit FP16 dynamic range per head!).
+        //   mode=3 (FAST_SOFTMAX=false): shared qm across all 8 heads (bit-exact vs V3 mode=1 / upstream).
+        //   mode=4 (FAST_SOFTMAX=true) : per-head qm[gid] (full 11-bit FP16 dynamic range per head).
         float qup_my = 0.0f;
         float qdown0 = 0.0f;
         float qdown1 = 0.0f;
@@ -314,7 +300,7 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
             qdown1 = __shfl_sync(0xffffffffu, qd_my, (2 * tig + 1) << 2);
         }
 
-        // Register-resident Q hi-half for THIS warp's 128 dims (`16` u32 regs instead of 32!).
+        // Register-resident Q hi-half for THIS warp's 128 dims (`16` u32 regs instead of 32).
         uint32_t qh_reg[kV4HalfHD / 8];
 #pragma unroll
         for (int i = 0; i < kV4HalfHD / 8; ++i) {
@@ -330,7 +316,7 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
         }
         __syncwarp();
 
-        // Only 8 x 4 = 32 FP32 accumulator regs per warp (halved vs V3's 64)!
+        // Only 8 x 4 = 32 FP32 accumulator regs per warp (halved vs V3's 64)
         float acc[kV4HalfHD / 16][4];
 #pragma unroll
         for (int dt = 0; dt < kV4HalfHD / 16; ++dt) {
@@ -397,7 +383,7 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
                 q4v4_cp_commit();
             };
 
-            // Split-D Q*K^T (each warp scores 4 blocks = 128 dims) + cross-warp sc_lo + sc_hi exchange!
+            // Split-D Q*K^T (each warp scores 4 blocks = 128 dims) + cross-warp sc_lo + sc_hi exchange.
             auto score_q4_half_coop = [&](const uint8_t* slot_ptr, float (&sc)[4]) {
                 const uint8_t* const kr0 = slot_ptr + gid * kV4RowB;
                 const uint8_t* const kr1 = slot_ptr + (gid + 8) * kV4RowB;
@@ -540,7 +526,7 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
                 if (valid_h1 != 0u) score_q4_half_coop(ring_base_ptr + off1, sc1);
                 issue_q4_half_coop(p.v_q4, ring_base_sm + off0, kV4Half, valid_h1);
 
-                // ---- Step 3: Exact CH=32 Online Softmax in registers (both warps hold identical sc0/sc1!) ----
+                // ---- Step 3: Exact CH=32 Online Softmax in registers (both warps hold identical sc0/sc1) ----
                 const bool v0_0 = ((valid_h0 >> gid) & 1u) != 0u;
                 const bool v1_0 = ((valid_h0 >> (gid + 8)) & 1u) != 0u;
                 const bool v0_1 = ((valid_h1 >> gid) & 1u) != 0u;
@@ -604,7 +590,7 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
                     q4v4_cp_commit();
                 }
 
-                // ---- Step 5: Wait for V0(s2) & V1(s0) while K0_next streams; each warp updates its 4 V blocks! ----
+                // ---- Step 5: Wait for V0(s2) & V1(s0) while K0_next streams; each warp updates its 4 V blocks. ----
                 q4v4_cp_wait<1>();
                 q4v4_pair_sync(pair);
 
@@ -672,8 +658,8 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
         }
 
         // ---- Epilogue: Cross-warp HD_lo/HD_hi exchange via ep[4][260] (4,160 B ring reuse), then
-        //      each warp runs COMPLETE 8-stage FWHT-256 (including hs=128!) + exact IEEE sigmoid gate
-        //      on 2 heads in parallel (2x faster epilogue than V3, 0-ULP bit-identical!) ----
+        //      each warp runs COMPLETE 8-stage FWHT-256 (including hs=128) + exact IEEE sigmoid gate
+        //      on 2 heads in parallel (2x faster epilogue than V3, 0-ULP bit-identical) ----
         const float inv0 = (l_sum0 > 0.0f) ? (1.0f / l_sum0) : 0.0f;
         const float inv1 = (l_sum1 > 0.0f) ? (1.0f / l_sum1) : 0.0f;
         float (*ep)[260] = reinterpret_cast<float (*)[260]>(&S.ring[pair][0][0][0]);
@@ -704,7 +690,7 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
             }
             q4v4_pair_sync(pair);
 
-            // sub=0 owns heads {0, 1}, sub=1 owns heads {2, 3} -> both warps execute full FWHT-256 in parallel!
+            // sub=0 owns heads {0, 1}, sub=1 owns heads {2, 3} -> both warps execute full FWHT-256 in parallel.
 #pragma unroll 1
             for (int hi_loc = 0; hi_loc < 2; ++hi_loc) {
                 const int hi = sub * 2 + hi_loc;
@@ -759,21 +745,25 @@ qsa_prompt_attn_q4_v4_agx_kernel(const float* __restrict__ q,
 #endif
 }
 
-int cached_q4_v4_cc() noexcept {
+int cached_q4_v4_cc(cudaStream_t st) noexcept {
     static std::mutex mu;
-    static int cc_dev[64]{};
+    static std::atomic<int> cc_dev[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return 0;
     }
-    if (cc_dev[dev] != 0) return cc_dev[dev];
+    int c = cc_dev[dev].load(std::memory_order_acquire);
+    if (c != 0) return c;
     std::lock_guard<std::mutex> lk(mu);
-    if (cc_dev[dev] != 0) return cc_dev[dev];
-    cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+    c = cc_dev[dev].load(std::memory_order_relaxed);
+    if (c != 0) return c;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return 0;  // fail closed without caching during capture so post-capture init succeeds
+    }
     int maj = 0, minr = 0;
-    int c = 0;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
         c = maj * 10 + minr;
@@ -791,8 +781,7 @@ int cached_q4_v4_cc() noexcept {
     } else {
         (void) cudaGetLastError();
     }
-    if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
-    cc_dev[dev] = c;
+    cc_dev[dev].store(c, std::memory_order_release);
     return c;
 }
 
@@ -844,9 +833,9 @@ bool try_qsa_prompt_attn_q4_v4_agx(const float* q,
           reinterpret_cast<uintptr_t>(pools.v_q4)) & 15u) != 0u) {
         return false;
     }
-    if (cached_q4_v4_cc() < 80) return false;
-
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (cached_q4_v4_cc(st) < 80) return false;
+
     const bool fast_mode = (mode >= 4);
     if (rot_out) {
         return fast_mode

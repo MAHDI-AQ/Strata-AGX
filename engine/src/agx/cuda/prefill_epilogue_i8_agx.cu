@@ -81,9 +81,9 @@ __device__ __forceinline__ unsigned ep_f16x2_nonfinite(uint32_t u) {
 }
 
 // =================================================================================================
-// 1. Single-Launch Fused GDN Out-Norm -> (y16_opt, X_i8, X_sc) Kernel (0-ULP memcmp == 0!)
+// 1. Single-Launch Fused GDN Out-Norm -> (y16_opt, X_i8, X_sc) Kernel (0-ULP memcmp == 0)
 //    1 CTA = 1 token, 256 threads = 8 warps.
-//    Fast register-resident path for HV=32, S=128 (4 heads/warp, 16 elems/thread, 64 B SMEM, 0 spills).
+//    Fast register-resident path for HV=32, S=128 (4 heads/warp, 16 elems/thread, 64 B SMEM, 0 B ptxas reg-spills).
 //    Supports BOTH FP32 y_f32 and clamped FP16 y_f16 inputs (`IS_F16_Y`).
 // =================================================================================================
 
@@ -632,7 +632,7 @@ bool acquire_prequant_slot_buf(DeviceEpilogueState& st, void* stream, size_t x_i
     }
     if (sl.buf == nullptr || sl.cap_bytes < need) {
         if (strata::agx::cuda_is_capture_error(cudaSuccess, cs)) {
-            return false;  // Never allocate/free inside CUDA Graph capture!
+            return false;  // Never allocate/free inside CUDA Graph capture.
         }
         // Pre-size >= 16.25 MiB (covers T <= 4096, K = 4096) so later captured graphs never grow.
         const size_t min_prealloc = align64k(align256(4096ull * 4096ull) + align256(4096ull * sizeof(float)));

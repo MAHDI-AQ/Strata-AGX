@@ -1,7 +1,7 @@
 // src/agx/cuda/sm86_pf_handoff_wc_agx.cu - Double-buffered pinned/WC Zero-D2D & Pipelined-DMA
 // streaming prefill handoff kernels and channel implementation (`STRATA_SM86_PF_HANDOFF_WC`, default 0).
 //
-// Design & SASS Invariants (0 spills, 100% occupancy on sm_86 & sm_89):
+// Design & SASS Invariants (0 B ptxas reg-spills, 100% occupancy on sm_86 & sm_89):
 //   - Zero-D2D FP32 (`sm86_pf_handoff_send_fp32_agx` / `sm86_pf_handoff_recv_fp32_agx`):
 //       Exact 0-ULP bit-for-bit transfer (`memcmp == 0`) using 128-bit streaming posted stores
 //       (`STG.E.EF.128`) and coherent `LDG.E.NA.128 desc[UR*]` (`CONSTANT=0`) with exact 32-bit
@@ -131,6 +131,80 @@ sm86_pf_handoff_release_free_all_agx_kernel(uint32_t* slice_free_base,
     bar1_st_release_sys_u32(slice_free_base + p, free_gen);
 }
 
+// Abort/fault-safe multi-CTA local arrival + single system release publish.
+// Every CTA participates in updating/resetting local_counter even if abort/fault flips mid-launch.
+__device__ __forceinline__ void sm86_multi_cta_publish_abort_safe(
+    uint32_t* local_counter,
+    uint32_t* peer_flag_ptr,
+    uint32_t gen,
+    const uint32_t* d_abort,
+    const uint32_t* d_fault,
+    uint32_t s_aborted) {
+    if (gridDim.x == 1u) {
+        if (s_aborted == 0u) {
+            bar1_fence_acq_rel_sys();
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u && s_aborted == 0u) {
+            const uint32_t ab_v = (d_abort != nullptr) ? bar1_ld_acquire_sys_u32(d_abort) : 0u;
+            const uint32_t ft_v = (d_fault != nullptr) ? bar1_ld_acquire_sys_u32(d_fault) : 0u;
+            if (ab_v == 0u && ft_v == 0u) {
+                bar1_st_release_sys_u32(peer_flag_ptr, gen);
+            }
+        }
+        return;
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (s_aborted == 0u) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        if (s_aborted != 0u) {
+            atomicOr(local_counter, 0x80000000u);
+        }
+        uint32_t prev = 0u;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(prev)
+                     : "l"(local_counter)
+                     : "memory");
+        if ((prev & 0x7FFFFFFFu) == gridDim.x - 1u) {
+            atomicExch(local_counter, 0u);
+            if (s_aborted == 0u && (prev & 0x80000000u) == 0u) {
+                const uint32_t ab_v = (d_abort != nullptr) ? bar1_ld_acquire_sys_u32(d_abort) : 0u;
+                const uint32_t ft_v = (d_fault != nullptr) ? bar1_ld_acquire_sys_u32(d_fault) : 0u;
+                if (ab_v == 0u && ft_v == 0u) {
+                    bar1_st_release_sys_u32(peer_flag_ptr, gen);
+                }
+            }
+        }
+    }
+#else
+    if (s_aborted == 0u) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        if (s_aborted != 0u) {
+            atomicOr(local_counter, 0x80000000u);
+        }
+        const uint32_t prev = atomicAdd(local_counter, 1u);
+        if ((prev & 0x7FFFFFFFu) == gridDim.x - 1u) {
+            __threadfence_system();
+            atomicExch(local_counter, 0u);
+            if (s_aborted == 0u && (prev & 0x80000000u) == 0u) {
+                const uint32_t ab_v = (d_abort != nullptr) ? bar1_ld_acquire_sys_u32(d_abort) : 0u;
+                const uint32_t ft_v = (d_fault != nullptr) ? bar1_ld_acquire_sys_u32(d_fault) : 0u;
+                if (ab_v == 0u && ft_v == 0u) {
+                    bar1_st_release_sys_u32(peer_flag_ptr, gen);
+                }
+            }
+        }
+    }
+#endif
+}
+
 // 1. Exact 0-ULP FP32 Send (`STG.E.EF.128` -> mapped host buffer + multi-CTA system release).
 __global__ void __launch_bounds__(256)
 sm86_pf_handoff_send_fp32_agx_kernel(const float* src_fp32,
@@ -147,38 +221,38 @@ sm86_pf_handoff_send_fp32_agx_kernel(const float* src_fp32,
                      (d_fault != nullptr && bar1_ld_acquire_sys_u32(d_fault) != 0u)) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
-
-    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const uint64_t ef_pol = sm86_l2_evict_first_policy();
-    const bool aligned16 =
-        ((reinterpret_cast<uintptr_t>(src_fp32) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(dst_mapped) & 15u) == 0u);
-    if (aligned16) {
-        const int64_t n4 = n_floats >> 2;
-        const uint4* s4 = reinterpret_cast<const uint4*>(src_fp32);
-        uint4* d4 = reinterpret_cast<uint4*>(dst_mapped);
-        for (int64_t i = gid; i < n4; i += stride) {
-            const uint4 v = sm86_ldg_v4_ef_coherent(s4 + i, ef_pol);
-            sm86_stg_v4_cs(d4 + i, v);
-        }
-        const int64_t tail0 = n4 << 2;
-        if (gid < n_floats - tail0) {
-            const uint32_t v = sm86_ldg_u32_ef_coherent(
-                reinterpret_cast<const uint32_t*>(src_fp32) + tail0 + gid, ef_pol);
-            sm86_stg_u32_cs(reinterpret_cast<uint32_t*>(dst_mapped) + tail0 + gid, v);
-        }
-    } else {
-        const uint32_t* s1 = reinterpret_cast<const uint32_t*>(src_fp32);
-        uint32_t* d1 = reinterpret_cast<uint32_t*>(dst_mapped);
-        for (int64_t i = gid; i < n_floats; i += stride) {
-            sm86_stg_u32_cs(d1 + i, sm86_ldg_u32_ef_coherent(s1 + i, ef_pol));
+    if (s_aborted == 0u) {
+        const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const uint64_t ef_pol = sm86_l2_evict_first_policy();
+        const bool aligned16 =
+            ((reinterpret_cast<uintptr_t>(src_fp32) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst_mapped) & 15u) == 0u);
+        if (aligned16) {
+            const int64_t n4 = n_floats >> 2;
+            const uint4* s4 = reinterpret_cast<const uint4*>(src_fp32);
+            uint4* d4 = reinterpret_cast<uint4*>(dst_mapped);
+            for (int64_t i = gid; i < n4; i += stride) {
+                const uint4 v = sm86_ldg_v4_ef_coherent(s4 + i, ef_pol);
+                sm86_stg_v4_cs(d4 + i, v);
+            }
+            const int64_t tail0 = n4 << 2;
+            if (gid < n_floats - tail0) {
+                const uint32_t v = sm86_ldg_u32_ef_coherent(
+                    reinterpret_cast<const uint32_t*>(src_fp32) + tail0 + gid, ef_pol);
+                sm86_stg_u32_cs(reinterpret_cast<uint32_t*>(dst_mapped) + tail0 + gid, v);
+            }
+        } else {
+            const uint32_t* s1 = reinterpret_cast<const uint32_t*>(src_fp32);
+            uint32_t* d1 = reinterpret_cast<uint32_t*>(dst_mapped);
+            for (int64_t i = gid; i < n_floats; i += stride) {
+                sm86_stg_u32_cs(d1 + i, sm86_ldg_u32_ef_coherent(s1 + i, ef_pol));
+            }
         }
     }
 
     if (slice_ready_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, slice_ready_sem, gen, d_abort);
+        sm86_multi_cta_publish_abort_safe(local_cta_ctr, slice_ready_sem, gen, d_abort, d_fault, s_aborted);
     }
 }
 
@@ -198,38 +272,38 @@ sm86_pf_handoff_recv_fp32_agx_kernel(const float* src_mapped,
                      (d_fault != nullptr && bar1_ld_acquire_sys_u32(d_fault) != 0u)) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
-
-    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const uint64_t ef_pol = sm86_l2_evict_first_policy();
-    const bool aligned16 =
-        ((reinterpret_cast<uintptr_t>(src_mapped) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(dst_fp32) & 15u) == 0u);
-    if (aligned16) {
-        const int64_t n4 = n_floats >> 2;
-        const uint4* s4 = reinterpret_cast<const uint4*>(src_mapped);
-        uint4* d4 = reinterpret_cast<uint4*>(dst_fp32);
-        for (int64_t i = gid; i < n4; i += stride) {
-            const uint4 v = sm86_ldg_v4_ef_coherent(s4 + i, ef_pol);
-            sm86_stg_v4_cs(d4 + i, v);
-        }
-        const int64_t tail0 = n4 << 2;
-        if (gid < n_floats - tail0) {
-            const uint32_t v = sm86_ldg_u32_ef_coherent(
-                reinterpret_cast<const uint32_t*>(src_mapped) + tail0 + gid, ef_pol);
-            sm86_stg_u32_cs(reinterpret_cast<uint32_t*>(dst_fp32) + tail0 + gid, v);
-        }
-    } else {
-        const uint32_t* s1 = reinterpret_cast<const uint32_t*>(src_mapped);
-        uint32_t* d1 = reinterpret_cast<uint32_t*>(dst_fp32);
-        for (int64_t i = gid; i < n_floats; i += stride) {
-            sm86_stg_u32_cs(d1 + i, sm86_ldg_u32_ef_coherent(s1 + i, ef_pol));
+    if (s_aborted == 0u) {
+        const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const uint64_t ef_pol = sm86_l2_evict_first_policy();
+        const bool aligned16 =
+            ((reinterpret_cast<uintptr_t>(src_mapped) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst_fp32) & 15u) == 0u);
+        if (aligned16) {
+            const int64_t n4 = n_floats >> 2;
+            const uint4* s4 = reinterpret_cast<const uint4*>(src_mapped);
+            uint4* d4 = reinterpret_cast<uint4*>(dst_fp32);
+            for (int64_t i = gid; i < n4; i += stride) {
+                const uint4 v = sm86_ldg_v4_ef_coherent(s4 + i, ef_pol);
+                sm86_stg_v4_cs(d4 + i, v);
+            }
+            const int64_t tail0 = n4 << 2;
+            if (gid < n_floats - tail0) {
+                const uint32_t v = sm86_ldg_u32_ef_coherent(
+                    reinterpret_cast<const uint32_t*>(src_mapped) + tail0 + gid, ef_pol);
+                sm86_stg_u32_cs(reinterpret_cast<uint32_t*>(dst_fp32) + tail0 + gid, v);
+            }
+        } else {
+            const uint32_t* s1 = reinterpret_cast<const uint32_t*>(src_mapped);
+            uint32_t* d1 = reinterpret_cast<uint32_t*>(dst_fp32);
+            for (int64_t i = gid; i < n_floats; i += stride) {
+                sm86_stg_u32_cs(d1 + i, sm86_ldg_u32_ef_coherent(s1 + i, ef_pol));
+            }
         }
     }
 
     if (slice_free_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, slice_free_sem, free_gen, d_abort);
+        sm86_multi_cta_publish_abort_safe(local_cta_ctr, slice_free_sem, free_gen, d_abort, d_fault, s_aborted);
     }
 }
 
@@ -253,15 +327,14 @@ sm86_pf_handoff_pack_send_pow2_fp16_agx_kernel(const float* src_fp32,
                      (d_fault != nullptr && bar1_ld_acquire_sys_u32(d_fault) != 0u)) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
+    if (s_aborted == 0u) {
+        const uint64_t n_groups = static_cast<uint64_t>(lay.n_groups);
+        const uint64_t total_vecs = static_cast<uint64_t>(T) * n_groups;
+        const uint32_t lane = tid_b & 31u;
+        const uint32_t warp = tid_b >> 5;
+        const uint64_t ef_pol = sm86_l2_evict_first_policy();
 
-    const uint64_t n_groups = static_cast<uint64_t>(lay.n_groups);
-    const uint64_t total_vecs = static_cast<uint64_t>(T) * n_groups;
-    const uint32_t lane = tid_b & 31u;
-    const uint32_t warp = tid_b >> 5;
-    const uint64_t ef_pol = sm86_l2_evict_first_policy();
-
-    for (uint64_t v_idx = static_cast<uint64_t>(blockIdx.x); v_idx < total_vecs; v_idx += static_cast<uint64_t>(gridDim.x)) {
+        for (uint64_t v_idx = static_cast<uint64_t>(blockIdx.x); v_idx < total_vecs; v_idx += static_cast<uint64_t>(gridDim.x)) {
         const uint64_t row = v_idx / n_groups;
         const uint64_t g = v_idx - row * n_groups;
         const int64_t c0 = static_cast<int64_t>(g) * lay.group_dim;
@@ -348,10 +421,11 @@ sm86_pf_handoff_pack_send_pow2_fp16_agx_kernel(const float* src_fp32,
             }
         }
         __syncthreads();
+        }
     }
 
     if (slice_ready_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, slice_ready_sem, gen, d_abort);
+        sm86_multi_cta_publish_abort_safe(local_cta_ctr, slice_ready_sem, gen, d_abort, d_fault, s_aborted);
     }
 }
 
@@ -374,13 +448,12 @@ sm86_pf_handoff_recv_unpack_pow2_fp16_agx_kernel(const uint8_t* src_mapped,
                      (d_fault != nullptr && bar1_ld_acquire_sys_u32(d_fault) != 0u)) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
+    if (s_aborted == 0u) {
+        const uint64_t n_groups = static_cast<uint64_t>(lay.n_groups);
+        const uint64_t total_vecs = static_cast<uint64_t>(T) * n_groups;
+        const uint64_t ef_pol = sm86_l2_evict_first_policy();
 
-    const uint64_t n_groups = static_cast<uint64_t>(lay.n_groups);
-    const uint64_t total_vecs = static_cast<uint64_t>(T) * n_groups;
-    const uint64_t ef_pol = sm86_l2_evict_first_policy();
-
-    for (uint64_t v_idx = static_cast<uint64_t>(blockIdx.x); v_idx < total_vecs; v_idx += static_cast<uint64_t>(gridDim.x)) {
+        for (uint64_t v_idx = static_cast<uint64_t>(blockIdx.x); v_idx < total_vecs; v_idx += static_cast<uint64_t>(gridDim.x)) {
         const uint64_t row = v_idx / n_groups;
         const uint64_t g = v_idx - row * n_groups;
         const int64_t c0 = static_cast<int64_t>(g) * lay.group_dim;
@@ -435,10 +508,11 @@ sm86_pf_handoff_recv_unpack_pow2_fp16_agx_kernel(const uint8_t* src_mapped,
             }
         }
         __syncthreads();
+        }
     }
 
     if (slice_free_sem != nullptr) {
-        bar1_multi_cta_publish_gen(local_cta_ctr, slice_free_sem, free_gen, d_abort);
+        sm86_multi_cta_publish_abort_safe(local_cta_ctr, slice_free_sem, free_gen, d_abort, d_fault, s_aborted);
     }
 }
 
@@ -636,7 +710,7 @@ bool Sm86PfHandoffWcChannel::init(const Sm86PfHandoffConfig& cfg) noexcept {
         }
     }
 
-    // 2. Allocate SEPARATE non-WC coherent pinned control page (NEVER WriteCombined!)
+    // 2. Allocate SEPARATE non-WC coherent pinned control page (NEVER WriteCombined)
     void* ctrl_raw = nullptr;
     if (cudaHostAlloc(&ctrl_raw, sizeof(Sm86PfHandoffCtrlPage),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -888,6 +962,7 @@ bool Sm86PfHandoffWcChannel::enqueue_send(const float* src_fp32, int64_t T, void
     if (!initialized_ || src_fp32 == nullptr || T <= 0 || T > cfg_.max_rows) return false;
     cuda::ScopedCudaDevice sd(prod_dev_);
     const int active_slices = static_cast<int>(std::min<int64_t>(T, static_cast<int64_t>(cfg_.n_slices)));
+    const auto prev_tracker = tracker_;
     const auto ticket = tracker_.acquire_send(active_slices);
     slot_out = ticket.slot;
     gen_out = ticket.gen;
@@ -895,6 +970,7 @@ bool Sm86PfHandoffWcChannel::enqueue_send(const float* src_fp32, int64_t T, void
     const size_t row_b = sm86_pf_handoff_row_bytes(cfg_.mode, cfg_.dim);
     cudaStream_t cs = static_cast<cudaStream_t>(prod_stream);
     bool ok = true;
+    int fail_p = -1;
 
     for (int p = 0; p < active_slices; ++p) {
         int64_t r0 = 0, nr = 0;
@@ -915,7 +991,7 @@ bool Sm86PfHandoffWcChannel::enqueue_send(const float* src_fp32, int64_t T, void
             if (free_sem != nullptr) {
                 cuda::sm86_pf_handoff_sem_wait_agx_kernel<<<1u, 1u, 0, cs>>>(
                     free_sem, wfg, abort_p, fault_p, cfg_.timeout_ns);
-                if (cudaGetLastError() != cudaSuccess) { ok = false; break; }
+                if (cudaGetLastError() != cudaSuccess) { ok = false; fail_p = p; break; }
             }
             if (cfg_.mode == Sm86PfHandoffWcMode::kExactFp32) {
                 const size_t n_bytes = static_cast<size_t>(nr) * static_cast<size_t>(cfg_.dim) * sizeof(float);
@@ -923,6 +999,7 @@ bool Sm86PfHandoffWcChannel::enqueue_send(const float* src_fp32, int64_t T, void
                                     src_p, n_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
                     (void) cudaGetLastError();
                     ok = false;
+                    fail_p = p;
                     break;
                 }
             } else {
@@ -931,6 +1008,7 @@ bool Sm86PfHandoffWcChannel::enqueue_send(const float* src_fp32, int64_t T, void
                         src_p, stage, nr, cfg_.dim, nullptr, nullptr, 0u,
                         nullptr, 0u, abort_p, fault_p, cfg_.timeout_ns, prod_stream)) {
                     ok = false;
+                    fail_p = p;
                     break;
                 }
                 const size_t n_bytes = static_cast<size_t>(nr) * row_b;
@@ -938,13 +1016,14 @@ bool Sm86PfHandoffWcChannel::enqueue_send(const float* src_fp32, int64_t T, void
                                     stage, n_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
                     (void) cudaGetLastError();
                     ok = false;
+                    fail_p = p;
                     break;
                 }
             }
             cuda::sm86_pf_handoff_send_fp32_agx_kernel<<<1u, 1u, 0, cs>>>(
                 src_p, static_cast<float*>(d_payload_prod_[ticket.slot]), 0ll,
                 ctr, ready_sem, ticket.gen, abort_p, fault_p);
-            if (cudaGetLastError() != cudaSuccess) { ok = false; break; }
+            if (cudaGetLastError() != cudaSuccess) { ok = false; fail_p = p; break; }
         } else {
             if (cfg_.mode == Sm86PfHandoffWcMode::kExactFp32) {
                 float* dst_p = reinterpret_cast<float*>(
@@ -953,6 +1032,7 @@ bool Sm86PfHandoffWcChannel::enqueue_send(const float* src_fp32, int64_t T, void
                         src_p, dst_p, nr * cfg_.dim, ctr, ready_sem, ticket.gen,
                         free_sem, wfg, abort_p, fault_p, cfg_.timeout_ns, prod_stream)) {
                     ok = false;
+                    fail_p = p;
                     break;
                 }
             } else {
@@ -961,9 +1041,18 @@ bool Sm86PfHandoffWcChannel::enqueue_send(const float* src_fp32, int64_t T, void
                         src_p, dst_p, nr, cfg_.dim, ctr, ready_sem, ticket.gen,
                         free_sem, wfg, abort_p, fault_p, cfg_.timeout_ns, prod_stream)) {
                     ok = false;
+                    fail_p = p;
                     break;
                 }
             }
+        }
+    }
+
+    if (!ok) {
+        if (fail_p == 0) {
+            tracker_ = prev_tracker;
+        } else {
+            signal_abort();
         }
     }
 

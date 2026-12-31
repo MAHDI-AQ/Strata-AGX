@@ -1,5 +1,5 @@
 // src/agx/cuda/agx_indirect_knapsack_gpu_test.cu - Mandatory Dual-Canary Cross-Slot 0-ULP Parity
-// & Racecheck Test for K-S67 Double-Buffered IndirectSlotMapDesc[kMaxGroups][2] Single-Graph Knapsack
+// & Racecheck Test for indirect-knapsack Double-Buffered IndirectSlotMapDesc[kMaxGroups][2] Single-Graph Knapsack
 // and Rank 5A Shared-Indexer TileB R=2 Packing.
 //
 // Run on dedicated CUDA2 GPU under compute-sanitizer:
@@ -7,12 +7,16 @@
 //   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 compute-sanitizer --tool racecheck ./agx_indirect_knapsack_gpu_test
 
 #include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/env.hpp"
 #include "strata/agx/gdn_decode_prep_fused.hpp"
 #include "strata/agx/gdn_replay_ssm.hpp"
 #include "strata/agx/indirect_slot_map.hpp"
+#include "strata/agx/mrope_decoupled.hpp"
 #include "strata/agx/ple_history_rewind.hpp"
+#include "strata/agx/qsa_indexer_tc.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -136,7 +140,7 @@ void test_host_contracts() {
     const int wA[16] = {0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 5};
     EXPECT(populate_indirect_slot_map_desc(d, wA, 16, 8, 1u), "populate wA");
     EXPECT(d.S == 16 && d.n_runs == 6, "wA S=16 n_runs=6");
-    // Pair count: 4->2, 3->2, 3->2, 2->1, 2->1, 2->1 => 9 pairs (vs 16 per-row!)
+    // Pair count: 4->2, 3->2, 3->2, 2->1, 2->1, 2->1 => 9 pairs (vs 16 per-row)
     EXPECT(d.n_idx_pairs == 9, "wA Rank 5A TileB R=2 pair count == 9");
     EXPECT(d.pair_slot[0] == 0 && d.pair_q0[0] == 0 && d.pair_q1[0] == 1, "pair 0");
     EXPECT(d.pair_slot[1] == 0 && d.pair_q0[1] == 2 && d.pair_q1[1] == 3, "pair 1");
@@ -230,7 +234,7 @@ void test_host_contracts() {
 // Per-slot GPU state mirror (identical clone for Indirect vs Direct Reference + Poisoned Canaries)
 // =================================================================================================
 struct SlotBank {
-    static constexpr int kSlots = 8;      // slots 0..5 active across waves; slots 6..7 poisoned canaries!
+    static constexpr int kSlots = 8;      // slots 0..5 active across waves; slots 6..7 poisoned canaries.
     static constexpr int kS = 16;         // single captured graph width T=16
     static constexpr int kPleN = strata::core::kCompiledGeometry.n_embd;   // 2560
     static constexpr int kPleH = strata::core::kCompiledGeometry.hc;       // 4
@@ -373,7 +377,7 @@ void test_gpu_dual_canary_0ulp() {
 
     SplitMix64 rng(0x5767A6E20261227ull);
 
-    // Initialize slots 0..5 with distinct deterministic data; slots 6..7 with POISON sentinels!
+    // Initialize slots 0..5 with distinct deterministic data; slots 6..7 with POISON sentinels.
     const size_t ple_sz = static_cast<size_t>(kPleD) * kPleHist * sizeof(float);
     const size_t gdn_sz = static_cast<size_t>(SlotBank::kGdnFloats) * sizeof(float);
     const size_t tail_sz = static_cast<size_t>(kTailFloats) * sizeof(float);
@@ -452,7 +456,7 @@ void test_gpu_dual_canary_0ulp() {
     }
 
     // Shared immutable weights + window inputs (allocated once, same inputs fed to ind & ref)
-    float *d_ple_pk = nullptr, *d_ple_val = nullptr, *d_ple_nk = nullptr, *d_ple_nq = nullptr, *d_ple_nc = nullptr;
+    float *d_ple_pk = nullptr, *d_ple_pk_ref = nullptr, *d_ple_val = nullptr, *d_ple_nk = nullptr, *d_ple_nq = nullptr, *d_ple_nc = nullptr;
     uint16_t* d_ple_cw = nullptr;
     float *d_ple_hd_ind = nullptr, *d_ple_hd_ref = nullptr, *d_ple_hd_init = nullptr;
     float *d_ple_snap_ind = nullptr, *d_ple_snap_ref = nullptr, *d_ple_gs = nullptr;
@@ -475,6 +479,7 @@ void test_gpu_dual_canary_0ulp() {
     float *d_attn_ind = nullptr, *d_attn_ref = nullptr;
 
     CUDA_CHECK(cudaMalloc(&d_ple_pk, static_cast<size_t>(S) * kPleD * 4));
+    CUDA_CHECK(cudaMalloc(&d_ple_pk_ref, static_cast<size_t>(S) * kPleD * 4));
     CUDA_CHECK(cudaMalloc(&d_ple_val, static_cast<size_t>(S) * kPleN * 4));
     CUDA_CHECK(cudaMalloc(&d_ple_nk, static_cast<size_t>(kPleD) * 4));
     CUDA_CHECK(cudaMalloc(&d_ple_nq, static_cast<size_t>(kPleD) * 4));
@@ -625,7 +630,7 @@ void test_gpu_dual_canary_0ulp() {
     QsaAttnPools* d_row_pools = nullptr;
     CUDA_CHECK(cudaMalloc(&d_row_pools, S * sizeof(QsaAttnPools)));
 
-    // Build IndirectCommitMegaParamAgx (reused identically for buf 0 and buf 1!)
+    // Build IndirectCommitMegaParamAgx (reused identically for buf 0 and buf 1)
     IndirectCommitMegaParamAgx cm_p{};
     cm_p.qkv_base = d_gdn_qkv;
     cm_p.h_base = d_gdn_h_ind;
@@ -666,7 +671,7 @@ void test_gpu_dual_canary_0ulp() {
     cm_p.mirror_commit = 1;
     cm_p.qsa_wikn[0] = d_idx_gam;
 
-    // Capture ONE single exec_graph + ONE single dcommit_graph bound to collapsed d_desc / d_row_pools!
+    // Capture ONE single exec_graph + ONE single dcommit_graph bound to collapsed d_desc / d_row_pools.
     // (Proves 2x fewer CUDA graphs with buf dropped from both bkey and dkey.)
     cudaGraphExec_t exec_g = nullptr, dcom_g = nullptr;
     {
@@ -710,7 +715,7 @@ void test_gpu_dual_canary_0ulp() {
         CUDA_CHECK(cudaGraphDestroy(g));
     }
 
-    // 3 distinct heterogeneous waves (A -> buf 0, B -> buf 1, C -> buf 0) with permuted slots + odd-tail!
+    // 3 distinct heterogeneous waves (A -> buf 0, B -> buf 1, C -> buf 0) with permuted slots + odd-tail.
     struct Wave {
         const char* name;
         int buf;
@@ -772,7 +777,7 @@ void test_gpu_dual_canary_0ulp() {
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
-        // Snapshot untouched slot 3 on Wave C to prove it isn't touched either!
+        // Snapshot untouched slot 3 on Wave C to prove it isn't touched either.
         std::vector<uint8_t> slot3_gdn_before;
         if (wi == 2) {
             CUDA_CHECK(cudaStreamSynchronize(st));
@@ -780,18 +785,21 @@ void test_gpu_dual_canary_0ulp() {
             CUDA_CHECK(cudaMemcpy(slot3_gdn_before.data(), ind.gdn_state[3], gdn_sz, cudaMemcpyDeviceToHost));
         }
 
-        // Launch the SINGLE collapsed indirect exec + dcommit graph!
+        // Launch the SINGLE collapsed indirect exec + dcommit graph.
         CUDA_CHECK(cudaGraphLaunch(exec_g, st));
         CUDA_CHECK(cudaGraphLaunch(dcom_g, st));
         CUDA_CHECK(cudaStreamSynchronize(st));
 
-        // Run direct baked-pointer reference kernels for this wave's exact slot partition!
+        // Run direct baked-pointer reference kernels for this wave's exact slot partition.
         {
+            // Copy d_ple_pk -> d_ple_pk_ref because native_ple_postops_slot_batch RMS-normalizes key in-place.
+            CUDA_CHECK(cudaMemcpyAsync(d_ple_pk_ref, d_ple_pk, static_cast<size_t>(S) * kPleD * 4,
+                                       cudaMemcpyDeviceToDevice, st));
             float* hists[S]{};
             for (int t = 0; t < S; ++t) hists[t] = ref.ple_hist[w.rows[t]];
             PleWeights pw{};
             pw.norm_key = d_ple_nk; pw.norm_query = d_ple_nq; pw.norm_conv = d_ple_nc; pw.conv1d_f16 = d_ple_cw;
-            native_ple_postops_slot_batch(d_ple_pk, d_ple_hd_ref, d_ple_val, hists, pw,
+            native_ple_postops_slot_batch(d_ple_pk_ref, d_ple_hd_ref, d_ple_val, hists, pw,
                                           d_ple_qn_ref, d_ple_gt_ref, d_ple_pg_ref, S, d_ple_snap_ref, st);
         }
         {
@@ -871,7 +879,7 @@ void test_gpu_dual_canary_0ulp() {
         }
         CUDA_CHECK(cudaStreamSynchronize(st));
 
-        // Assert EXACT 0-ULP (memcmp == 0) across ALL outputs & committed states!
+        // Assert EXACT 0-ULP (memcmp == 0) across ALL outputs & committed states.
         expect_dev_eq(d_ple_hd_ind, d_ple_hd_ref, static_cast<size_t>(S) * kPleD * 4, "PLE hidden");
         expect_dev_eq(d_ple_snap_ind, d_ple_snap_ref, static_cast<size_t>(S) * kPleD * kPleHist * 4, "PLE snap");
         expect_dev_eq(d_gdn_h_ind, d_gdn_h_ref, static_cast<size_t>(S) * kGdnC * 4, "GDN prep h");
@@ -899,7 +907,7 @@ void test_gpu_dual_canary_0ulp() {
         if (wi == 2) {
             expect_canary_untouched(ind.gdn_state[3], slot3_gdn_before, "WaveC idle slot 3 gdn_state");
         }
-        // Assert BOTH poisoned canary slots 6 & 7 have ZERO bytes modified!
+        // Assert BOTH poisoned canary slots 6 & 7 have ZERO bytes modified.
         for (int c = 6; c < 8; ++c) {
             expect_canary_untouched(ind.ple_hist[c], can_ple, "canary ple_hist");
             expect_canary_untouched(ind.ple_prev[c], can_ple, "canary ple_prev");
@@ -917,7 +925,7 @@ void test_gpu_dual_canary_0ulp() {
         std::printf("[PASS] %s: 0-ULP exact across ALL 14 consumer sites + dual canaries untouched\n", w.name);
     }
 
-    // Test 3: DeltaLog Split-4 Indirect Verify + 4B Indirect Ring Commit + PLE Rewind Indirect Commit!
+    // Test 3: DeltaLog Split-4 Indirect Verify + 4B Indirect Ring Commit + PLE Rewind Indirect Commit.
     {
         // Reset active slots 0..5 DeltaLog rings to 0, sync ref == ind, and run WaveA through DeltaLog Split-4 + PLE rewind.
         const Wave& w = waves[0];
@@ -990,7 +998,7 @@ void test_gpu_dual_canary_0ulp() {
         EXPECT(cuda::try_ple_history_rewind_commit_groups_agx(rw_ref, d_ple_snap_ind, kPleD, st), "ple rewind commit ref");
         CUDA_CHECK(cudaStreamSynchronize(st));
 
-        // Verify 0-ULP DeltaLog y/xq, ring head_len == keep_by_slot[b], 0-ULP PLE prev/rewind, and canaries untouched!
+        // Verify 0-ULP DeltaLog y/xq, ring head_len == keep_by_slot[b], 0-ULP PLE prev/rewind, and canaries untouched.
         expect_dev_eq(d_gdn_y_ind, d_gdn_y_ref, static_cast<size_t>(S) * kGdnZv * 4, "Test3 DeltaLog y");
         expect_dev_eq(d_gdn_xq_ind, d_gdn_xq_ref, xq_bytes, "Test3 DeltaLog xq");
         for (int b = 0; b < 6; ++b) {
@@ -1010,7 +1018,7 @@ void test_gpu_dual_canary_0ulp() {
         std::printf("[PASS] Test 3: DeltaLog Split-4 indirect verify + 4B commit + PLE rewind indirect 0-ULP + canaries\n");
     }
 
-    // Test 4: Back-to-back pipelined single-d_desc_active[gid] zero-sync serialization & 0-ULP race proof!
+    // Test 4: Back-to-back pipelined single-d_desc_active[gid] zero-sync serialization & 0-ULP race proof.
     // Queues WaveA (all 6 slots incl. slot 3) -> dcom_g -> IMMEDIATELY overwrites the SAME d_desc & d_row_pools
     // with WaveC (permuted runs, slot 3 IDLE) -> exec_g -> dcom_g on stream `st` with ZERO host sync between
     // waves, then proves exact 0-ULP (memcmp==0) parity vs sequential direct reference across all 6 active slots
@@ -1057,7 +1065,7 @@ void test_gpu_dual_canary_0ulp() {
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
-        // Enqueue BOTH waves back-to-back onto single stream `st` with ZERO host sync!
+        // Enqueue BOTH waves back-to-back onto single stream `st` with ZERO host sync.
         // (Uses D2D d_steps_pipe + pinned h_desc[0..1] so cudaMemcpyAsync NEVER triggers pageable host sync.)
         for (int pi = 0; pi < 2; ++pi) {
             CUDA_CHECK(cudaMemcpyAsync(d_ple_hd_ind, d_ple_hd_init, static_cast<size_t>(S) * kPleD * 4,
@@ -1073,11 +1081,9 @@ void test_gpu_dual_canary_0ulp() {
         CUDA_CHECK(cudaStreamSynchronize(st));
         for (int pi = 0; pi < 2; ++pi) cudaFree(d_steps_pipe[pi]);
 
-        // Run sequential direct baked-pointer reference for WaveA then WaveC to verify exact 0-ULP!
+        // Run sequential direct baked-pointer reference for WaveA then WaveC to verify exact 0-ULP.
         // Copy d_ple_pk -> d_ple_pk_ref before each ref wave because native_ple_postops_slot_batch
         // RMS-normalizes `key` in-place (whereas try_ple_postops_indirect_agx takes const projected_key).
-        float* d_ple_pk_ref = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_ple_pk_ref, static_cast<size_t>(S) * kPleD * 4));
         for (int pi = 0; pi < 2; ++pi) {
             const Wave& w = *pipe_waves[pi];
             CUDA_CHECK(cudaMemcpyAsync(d_ple_pk_ref, d_ple_pk, static_cast<size_t>(S) * kPleD * 4,
@@ -1170,7 +1176,6 @@ void test_gpu_dual_canary_0ulp() {
             EXPECT(cuda::commit_mega_stage_direct_agx(ref_cm, st), "Test4 commit mega ref");
             CUDA_CHECK(cudaStreamSynchronize(st));
         }
-        cudaFree(d_ple_pk_ref);
 
         for (int b = 0; b < 6; ++b) {
             expect_dev_eq(ind.ple_hist[b], ref.ple_hist[b], ple_sz, "Test4 pipelined ple_hist");
@@ -1229,7 +1234,8 @@ void test_gpu_dual_canary_0ulp() {
         cg6.n = gg6.n = 6;
         PleWeights pw{};
         pw.norm_key = d_ple_nk; pw.norm_query = d_ple_nq; pw.norm_conv = d_ple_nc; pw.conv1d_f16 = d_ple_cw;
-        native_ple_postops_slot_batch(d_ple_pk, d_ple_hd_ref, d_ple_val, hists6, pw,
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_pk_ref, d_ple_pk, 6 * kPleD * 4, cudaMemcpyDeviceToDevice, st));
+        native_ple_postops_slot_batch(d_ple_pk_ref, d_ple_hd_ref, d_ple_val, hists6, pw,
                                       d_ple_qn_ref, d_ple_gt_ref, d_ple_pg_ref, 6, nullptr, st);
         EXPECT(cuda::gdn_decode_prep_fused_groups(
                    cg6, d_gdn_qkv, d_gdn_cw, d_gdn_h_ref, kGdnC, 2 * kGdnHk, kEps, true,
@@ -1261,7 +1267,7 @@ void test_gpu_dual_canary_0ulp() {
     cudaFree(d_desc);
     cudaFreeHost(h_desc);
     cudaFreeHost(h_commitd);
-    cudaFree(d_ple_pk); cudaFree(d_ple_val); cudaFree(d_ple_nk); cudaFree(d_ple_nq); cudaFree(d_ple_nc);
+    cudaFree(d_ple_pk); cudaFree(d_ple_pk_ref); cudaFree(d_ple_val); cudaFree(d_ple_nk); cudaFree(d_ple_nq); cudaFree(d_ple_nc);
     cudaFree(d_ple_cw); cudaFree(d_ple_hd_init); cudaFree(d_ple_hd_ind); cudaFree(d_ple_hd_ref);
     cudaFree(d_ple_snap_ind); cudaFree(d_ple_snap_ref); cudaFree(d_ple_gs);
     cudaFree(d_ple_qn_ref); cudaFree(d_ple_gt_ref); cudaFree(d_ple_pg_ref);
@@ -1280,11 +1286,397 @@ void test_gpu_dual_canary_0ulp() {
     cudaStreamDestroy(st);
 }
 
+void set_env_portable(const char* name, const char* val) {
+#if defined(_WIN32)
+    _putenv_s(name, val);
+#else
+    setenv(name, val, 1);
+#endif
+}
+
+// =================================================================================================
+// Test 6: 24-Slot Indirect M-RoPE Decoupled Regression (qsa_zs_mode=1 INT8 & qsa_zs_mode=0 FP32)
+// =================================================================================================
+// Verifies 8-element (`kMropeSlotStride == 8`) slot-record striding across all 24 slots (`b=0..23`)
+// in ONE simultaneous indirect grid launch for:
+//   - Subtest 6A (Pure-Text): all 24 slots have `mdelta=0, bnd_cell=-1`; omitting `<< 3` causes
+//     `b=1, 9, 17` to read neighbor `bnd_cell=-1` as `mdelta=-1`, shifting RoPE angles by -1.
+//   - Subtest 6B (Mixed Vision+Text): distinct Vision `mdelta` + 3D boundary `(bt,bh,bw)` overrides
+//     on multiple slots `b >= 1` interleaved with pure-text slots (`b=8` aliases slot 1 and `b=16`
+//     aliases slot 2 without `<< 3`), proving zero cross-slot leakage and 0-ULP parity vs per-slot
+//     ground-truth M-RoPE tables across both indirect append and indirect commit kernels.
+void test_gpu_mrope_decoupled_indirect_multislot_24() {
+    using namespace strata::agx;
+    using namespace strata::kernels;
+
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    cudaStream_t st = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+    constexpr int kSlots24    = 24;
+    constexpr int kIdxDim     = 128;
+    constexpr int kIdxHeads   = 4;
+    constexpr int kIdxBlock   = 4;
+    constexpr int kMaxCells   = 256;
+    constexpr int kMaxBlocks  = kMaxCells / kIdxBlock + 1;  // 65
+    constexpr int kTailFloats = (kIdxBlock - 1) * kIdxDim;  // 384
+    constexpr int kCB         = 2 + 4;                      // [keep, ple_idx, pos0..pos3]
+    constexpr float kEps      = 1e-6f;
+    const size_t tail_sz      = static_cast<size_t>(kTailFloats) * sizeof(float);
+    const size_t dead_sz      = static_cast<size_t>(kIdxDim) * sizeof(float);
+    const size_t pool_fp32_sz = static_cast<size_t>(kMaxBlocks) * kIdxDim * sizeof(float);
+    const size_t pool_zs_sz   = static_cast<size_t>(kMaxBlocks) * sizeof(QsaZsInt8Row);
+
+    QsaShapes qs{};
+    qs.n_head = static_cast<int>(strata::core::kCompiledGeometry.n_head);
+    qs.n_head_kv = static_cast<int>(strata::core::kCompiledGeometry.n_head_kv);
+    qs.head_dim = static_cast<int>(strata::core::kCompiledGeometry.head_dim);
+    qs.n_rot = 64;
+    qs.idx_n_head = kIdxHeads;
+    qs.idx_dim = kIdxDim;
+    qs.idx_block = kIdxBlock;
+    qs.idx_top_k = 2048;
+    qs.page_size = 64;
+    const RopeScaling rope_sc{};
+    const auto rka = rope_sc.kernel_args(64);
+
+    SplitMix64 rng(0x4D524F50453234ULL);
+
+    // Distinct per-slot initial tail/dead/raw inputs so every slot exercises unique activations.
+    std::vector<std::vector<float>> h_tail0(kSlots24, std::vector<float>(kTailFloats));
+    std::vector<std::vector<float>> h_dead0(kSlots24, std::vector<float>(kIdxDim));
+    std::vector<float> h_raw(static_cast<size_t>(kSlots24) * kIdxDim);
+    std::vector<float> h_gamma(kIdxDim);
+    fill_f32(h_raw, rng, -0.75f, 0.75f);
+    fill_f32(h_gamma, rng, 0.5f, 1.5f);
+    for (int b = 0; b < kSlots24; ++b) {
+        fill_f32(h_tail0[b], rng, -0.6f, 0.6f);
+        fill_f32(h_dead0[b], rng, -0.4f, 0.4f);
+    }
+
+    // Slot b completes block `10 + (b % 4)` (block_cell = 40, 44, 48, 52; pos = block_cell + 3).
+    std::vector<int32_t> h_pos(kSlots24, 0);
+    std::vector<int32_t> h_block_cell(kSlots24, 0);
+    for (int b = 0; b < kSlots24; ++b) {
+        h_block_cell[b] = 40 + 4 * (b % 4);
+        h_pos[b] = h_block_cell[b] + (kIdxBlock - 1);
+    }
+
+    float *d_raw = nullptr, *d_gamma = nullptr;
+    int32_t *d_pos = nullptr;
+    float *d_tail_snap = nullptr;
+    int32_t *h_commit = nullptr, *m_commit = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_raw, h_raw.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_gamma, h_gamma.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_pos, h_pos.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_tail_snap, static_cast<size_t>(kSlots24) * tail_sz));
+    CUDA_CHECK(cudaMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gamma, h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaHostAlloc(&h_commit, static_cast<size_t>(kSlots24) * kCB * sizeof(int32_t), cudaHostAllocMapped));
+    CUDA_CHECK(cudaHostGetDevicePointer(&m_commit, h_commit, 0));
+    std::memset(h_commit, 0, static_cast<size_t>(kSlots24) * kCB * sizeof(int32_t));
+    for (int b = 0; b < kSlots24; ++b) {
+        int32_t* cb = h_commit + static_cast<size_t>(b) * kCB;
+        cb[0] = 1;
+        cb[1] = 0;
+        cb[2] = h_pos[b];
+        cb[3] = -1;
+        cb[4] = -1;
+        cb[5] = -1;
+        CUDA_CHECK(cudaMemcpy(d_tail_snap + static_cast<size_t>(b) * kTailFloats,
+                              h_tail0[b].data(), tail_sz, cudaMemcpyHostToDevice));
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    // Allocate 24-slot indirect bank + 24-slot reference bank + per-slot ground-truth M-RoPE tables.
+    float *ind_tail[kSlots24]{}, *ind_dead[kSlots24]{}, *ind_pool[kSlots24]{};
+    int32_t *ind_bpos[kSlots24]{};
+    float *ref_tail[kSlots24]{}, *ref_dead[kSlots24]{}, *ref_pool[kSlots24]{};
+    int32_t *ref_bpos[kSlots24]{};
+    int32_t *d_mrope_slot[kSlots24]{};
+    for (int b = 0; b < kSlots24; ++b) {
+        CUDA_CHECK(cudaMalloc(&ind_tail[b], tail_sz));
+        CUDA_CHECK(cudaMalloc(&ind_dead[b], dead_sz));
+        CUDA_CHECK(cudaMalloc(&ind_pool[b], pool_fp32_sz));
+        CUDA_CHECK(cudaMalloc(&ind_bpos[b], sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&ref_tail[b], tail_sz));
+        CUDA_CHECK(cudaMalloc(&ref_dead[b], dead_sz));
+        CUDA_CHECK(cudaMalloc(&ref_pool[b], pool_fp32_sz));
+        CUDA_CHECK(cudaMalloc(&ref_bpos[b], sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_mrope_slot[b], static_cast<size_t>(kMaxCells) * 3u * sizeof(int32_t)));
+    }
+
+    // Build single 24-slot IndirectSlotMapDesc (all 24 slots live concurrently: b = 0..23).
+    int rows24[kSlots24]{};
+    for (int b = 0; b < kSlots24; ++b) rows24[b] = b;
+    IndirectSlotMapDesc h_desc{};
+    EXPECT(populate_indirect_slot_map_desc(h_desc, rows24, kSlots24, kSlots24, 601u), "populate 24-slot desc");
+    EXPECT(h_desc.n_runs == kSlots24, "24-slot desc n_runs == 24");
+    IndirectSlotMapDesc* d_desc = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_desc, sizeof(IndirectSlotMapDesc)));
+    CUDA_CHECK(cudaMemcpy(d_desc, &h_desc, sizeof(IndirectSlotMapDesc), cudaMemcpyHostToDevice));
+
+    IndirectSlotTableDev h_tbl{};
+    h_tbl.n_slots = kSlots24;
+    h_tbl.n_qsa_stage = 1;
+    h_tbl.n_gdn_stage = 0;
+    for (int b = 0; b < kSlots24; ++b) {
+        h_tbl.qsa[0].idx_tail[b] = ind_tail[b];
+        h_tbl.qsa[0].idx_dead[b] = ind_dead[b];
+        h_tbl.qsa[0].idx_pooled[b] = ind_pool[b];
+        h_tbl.qsa[0].idx_block_pos[b] = ind_bpos[b];
+        h_tbl.qsa[0].page_table[b] = nullptr;
+        h_tbl.qsa[0].max_cells[b] = kMaxCells;
+        h_tbl.qsa[0].total_pages[b] = 0;
+    }
+    IndirectSlotTableDev* d_tbl = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tbl, sizeof(IndirectSlotTableDev)));
+    CUDA_CHECK(cudaMemcpy(d_tbl, &h_tbl, sizeof(IndirectSlotTableDev), cudaMemcpyHostToDevice));
+
+    auto reset_slot_buffers = [&](bool poison_ind_tail) {
+        const int32_t bp0 = 0;
+        for (int b = 0; b < kSlots24; ++b) {
+            if (poison_ind_tail) {
+                CUDA_CHECK(cudaMemsetAsync(ind_tail[b], 0x5A, tail_sz, st));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(ind_tail[b], h_tail0[b].data(), tail_sz, cudaMemcpyHostToDevice, st));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(ref_tail[b], h_tail0[b].data(), tail_sz, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(ind_dead[b], h_dead0[b].data(), dead_sz, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(ref_dead[b], h_dead0[b].data(), dead_sz, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemsetAsync(ind_pool[b], 0, pool_fp32_sz, st));
+            CUDA_CHECK(cudaMemsetAsync(ref_pool[b], 0, pool_fp32_sz, st));
+            CUDA_CHECK(cudaMemcpyAsync(ind_bpos[b], &bp0, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(ref_bpos[b], &bp0, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(st));
+    };
+
+    struct SlotMropeCfg {
+        int32_t delta = 0;
+        int32_t bnd_cell = -1;
+        int32_t bt = 0;
+        int32_t bh = 0;
+        int32_t bw = 0;
+    };
+
+    // Pure-text (6A) and Mixed Vision+Text (6B) scenarios across all 24 slots.
+    SlotMropeCfg pure_text_cfg[kSlots24]{};
+    SlotMropeCfg mixed_cfg[kSlots24]{};
+    // Distinct Vision deltas & 3D boundary overrides on multiple slots b >= 1;
+    // b=8 (text) aliases slot 1 and b=16 (text) aliases slot 2 if << 3 is omitted.
+    mixed_cfg[1]  = {-24, -1,  0,  0,  0};
+    mixed_cfg[2]  = {-16, 48, 22, 29, 35};
+    mixed_cfg[7]  = {-32, -1,  0,  0,  0};
+    mixed_cfg[11] = {-20, 52, 19, 25, 31};
+    mixed_cfg[17] = {-28, -1,  0,  0,  0};
+    mixed_cfg[23] = {-14, -1,  0,  0,  0};
+
+    // Capture pure-text slot 1 pooled block for negative-control firing proof (Vision != Text).
+    std::vector<uint8_t> text_slot1_zs_pool(pool_zs_sz, 0);
+    std::vector<uint8_t> text_slot1_fp32_pool(pool_fp32_sz, 0);
+
+    // Register all 24 indirect pooled buffers once so mrope_decoupled_delta_base_dev_ptr_agx() is non-null.
+    mrope_decoupled_reset_for_tests_agx();
+    for (int b = 0; b < kSlots24; ++b) {
+        mrope_decoupled_register_pooled_slot_agx(ind_pool[b], b, dev);
+    }
+
+    auto run_scenario = [&](const char* scenario_name, const SlotMropeCfg cfg[kSlots24], bool is_mixed) {
+        // Upload per-slot ground-truth M-RoPE tables for reference verification.
+        std::vector<int32_t> h_mt(static_cast<size_t>(kMaxCells) * 3u, 0);
+        for (int b = 0; b < kSlots24; ++b) {
+            for (int c = 0; c < kMaxCells; ++c) {
+                const int32_t p = (c + cfg[b].delta > 0) ? (c + cfg[b].delta) : 0;
+                h_mt[static_cast<size_t>(c) * 3u + 0u] = p;
+                h_mt[static_cast<size_t>(c) * 3u + 1u] = p;
+                h_mt[static_cast<size_t>(c) * 3u + 2u] = p;
+            }
+            if (cfg[b].bnd_cell >= 0 && cfg[b].bnd_cell < kMaxCells) {
+                h_mt[static_cast<size_t>(cfg[b].bnd_cell) * 3u + 0u] = cfg[b].bt;
+                h_mt[static_cast<size_t>(cfg[b].bnd_cell) * 3u + 1u] = cfg[b].bh;
+                h_mt[static_cast<size_t>(cfg[b].bnd_cell) * 3u + 2u] = cfg[b].bw;
+            }
+            CUDA_CHECK(cudaMemcpy(d_mrope_slot[b], h_mt.data(), h_mt.size() * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice));
+        }
+
+        for (int zs_mode : {kQsaZsInt8KGrp32, kQsaZsOff}) {
+            const size_t cmp_pool_sz = (zs_mode == kQsaZsInt8KGrp32) ? pool_zs_sz : pool_fp32_sz;
+            const char* mode_tag = (zs_mode == kQsaZsInt8KGrp32) ? "qsa_zs_mode=1(INT8)" : "qsa_zs_mode=0(FP32)";
+
+            if (zs_mode == kQsaZsInt8KGrp32) {
+                for (int b = 0; b < kSlots24; ++b) {
+                    cuda::qsa_zs_register_inplace(ref_pool[b], kMaxBlocks, dev, kQsaZsInt8KGrp32);
+                }
+            }
+
+            // Two passes per mode: pass=0 tests indirect APPEND, pass=1 tests indirect COMMIT (with tail restore).
+            for (int pass = 0; pass < 2; ++pass) {
+                const bool is_commit = (pass == 1);
+                reset_slot_buffers(/*poison_ind_tail=*/is_commit);
+
+                // 1) Ground-truth reference per slot using explicit per-slot d_mrope_slot[b] table.
+                set_env_portable("STRATA_MROPE_DECOUPLED_PREFILL", "0");
+                set_env_portable("STRATA_QSA_INDEXER_TC_ZEROSHADOW", zs_mode == kQsaZsInt8KGrp32 ? "1" : "0");
+                reset_env_for_tests();
+                for (int b = 0; b < kSlots24; ++b) {
+                    mrope_table_set(d_mrope_slot[b]);
+                    QsaIndexerBuffers rb{ref_tail[b], ref_dead[b], ref_pool[b], ref_bpos[b]};
+                    native_qsa_indexer_append_steps(
+                        d_raw + static_cast<size_t>(b) * kIdxDim, d_pos + b, 1, 1, 0,
+                        d_gamma, kEps, rb, qs, kMaxCells, rope_sc, st);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(st));
+
+                // 2) Decoupled indirect launch across ALL 24 slots simultaneously (mrope_table == nullptr).
+                mrope_table_set(nullptr);
+                set_env_portable("STRATA_MROPE_DECOUPLED_PREFILL", "1");
+                set_env_portable("STRATA_QSA_INDEXER_TC_ZEROSHADOW", zs_mode == kQsaZsInt8KGrp32 ? "1" : "0");
+                reset_env_for_tests();
+                for (int b = 0; b < kSlots24; ++b) {
+                    mrope_decoupled_set_slot_delta_agx(b, cfg[b].delta);
+                    if (cfg[b].bnd_cell >= 0) {
+                        mrope_decoupled_set_slot_boundary_agx(b, cfg[b].bnd_cell, cfg[b].bt, cfg[b].bh, cfg[b].bw);
+                    } else {
+                        mrope_decoupled_set_slot_boundary_agx(b, -1, 0, 0, 0);
+                    }
+                }
+                EXPECT(mrope_decoupled_delta_base_dev_ptr_agx(dev) != nullptr, "mdelta_base must be non-null");
+
+                if (zs_mode == kQsaZsInt8KGrp32) {
+                    if (!is_commit) {
+                        EXPECT(cuda::try_qsa_zs_append_indirect_agx(
+                                   d_desc, d_tbl, 0, kQsaZsInt8KGrp32, kSlots24,
+                                   d_raw, d_pos, 1, d_gamma, kEps, qs, rope_sc, st),
+                               "24-slot qsa_zs_append_indirect");
+                    } else {
+                        EXPECT(cuda::try_qsa_zs_commit_indirect_agx(
+                                   d_desc, d_tbl, 0, kQsaZsInt8KGrp32, kSlots24, 1, kCB,
+                                   d_raw, d_tail_snap, m_commit, d_gamma, kEps, qs, rope_sc, st),
+                               "24-slot qsa_zs_commit_indirect");
+                    }
+                } else {
+                    if (!is_commit) {
+                        EXPECT(cuda::try_qsa_indexer_append_fp32_indirect_agx(
+                                   d_desc, d_tbl, 0, kSlots24,
+                                   d_raw, d_pos, 1, d_gamma, kEps, qs, rope_sc, st),
+                               "24-slot qsa_fp32_append_indirect");
+                    } else {
+                        IndirectCommitMegaParamAgx cm_q{};
+                        cm_q.idx_raw_base = d_raw;
+                        cm_q.tail_snap_b = d_tail_snap;
+                        cm_q.commit_src_base = m_commit;
+                        cm_q.qsa_layer_rows = kSlots24;
+                        cm_q.commit_stride = kCB;
+                        cm_q.nQ_b = 1;
+                        cm_q.idx_block = kIdxBlock;
+                        cm_q.idx_key_dim = kIdxDim;
+                        cm_q.idx_rot_dim = 64;
+                        cm_q.page_size = qs.page_size;
+                        cm_q.max_runs = kSlots24;
+                        cm_q.eps = kEps;
+                        cm_q.rope_freq_base = static_cast<float>(rope_sc.freq_base);
+                        cm_q.rope_freq_scale = rka.freq_scale;
+                        cm_q.rope_corr_low = rka.corr_low;
+                        cm_q.rope_corr_high = rka.corr_high;
+                        cm_q.rope_ext_factor = rka.ext_factor;
+                        cm_q.rope_attn_factor = rka.attn_factor;
+                        cm_q.n_gdn = 0;
+                        cm_q.n_qsa = 1;
+                        cm_q.has_ple = 0;
+                        cm_q.mirror_commit = 0;
+                        cm_q.qsa_wikn[0] = d_gamma;
+                        EXPECT(cuda::try_commit_mega_indirect_agx(cm_q, d_desc, d_tbl, st),
+                               "24-slot commit_mega_indirect FP32 QSA");
+                    }
+                }
+                CUDA_CHECK(cudaStreamSynchronize(st));
+
+                // 3) Assert exact 0-ULP (memcmp == 0) across ALL 24 slots and exact logical block_pos.
+                for (int b = 0; b < kSlots24; ++b) {
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "%s %s %s slot=%d pooled",
+                                  scenario_name, mode_tag, is_commit ? "commit" : "append", b);
+                    expect_dev_eq(ind_pool[b], ref_pool[b], cmp_pool_sz, lbl);
+                    expect_dev_eq(ind_tail[b], ref_tail[b], tail_sz, "24-slot tail");
+                    expect_dev_eq(ind_dead[b], ref_dead[b], dead_sz, "24-slot dead");
+                    int32_t bp_ind = -1, bp_ref = -1;
+                    CUDA_CHECK(cudaMemcpy(&bp_ind, ind_bpos[b], sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&bp_ref, ref_bpos[b], sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    EXPECT(bp_ind == bp_ref && bp_ind == h_block_cell[b],
+                           "24-slot block_pos must equal logical block_cell (unshifted by mdelta)");
+                }
+
+                // 4) Negative-control firing proof: record pure-text slot 1 output and assert Mixed
+                //    Vision slot 1 (delta=-24) produces strictly distinct rotated pooled keys.
+                if (!is_commit) {
+                    if (!is_mixed) {
+                        if (zs_mode == kQsaZsInt8KGrp32) {
+                            CUDA_CHECK(cudaMemcpy(text_slot1_zs_pool.data(), ind_pool[1], pool_zs_sz,
+                                                  cudaMemcpyDeviceToHost));
+                        } else {
+                            CUDA_CHECK(cudaMemcpy(text_slot1_fp32_pool.data(), ind_pool[1], pool_fp32_sz,
+                                                  cudaMemcpyDeviceToHost));
+                        }
+                    } else {
+                        std::vector<uint8_t> vis_s1(cmp_pool_sz, 0);
+                        CUDA_CHECK(cudaMemcpy(vis_s1.data(), ind_pool[1], cmp_pool_sz, cudaMemcpyDeviceToHost));
+                        const auto& base_s1 =
+                            (zs_mode == kQsaZsInt8KGrp32) ? text_slot1_zs_pool : text_slot1_fp32_pool;
+                        EXPECT(std::memcmp(vis_s1.data(), base_s1.data(), cmp_pool_sz) != 0,
+                               "Vision slot 1 M-RoPE offset must alter rotated pooled key vs pure-text baseline");
+                    }
+                }
+            }
+
+            if (zs_mode == kQsaZsInt8KGrp32) {
+                for (int b = 0; b < kSlots24; ++b) {
+                    cuda::qsa_zs_unregister_inplace(ref_pool[b]);
+                }
+            }
+        }
+    };
+
+    run_scenario("PureText24", pure_text_cfg, /*is_mixed=*/false);
+    run_scenario("MixedVisionText24", mixed_cfg, /*is_mixed=*/true);
+
+    // Clean teardown of global test state & GPU allocations.
+    for (int b = 0; b < kSlots24; ++b) {
+        mrope_decoupled_unregister_pooled_agx(ind_pool[b]);
+    }
+    mrope_decoupled_reset_for_tests_agx();
+    mrope_table_set(nullptr);
+    set_env_portable("STRATA_MROPE_DECOUPLED_PREFILL", "0");
+    set_env_portable("STRATA_QSA_INDEXER_TC_ZEROSHADOW", "0");
+    reset_env_for_tests();
+
+    for (int b = 0; b < kSlots24; ++b) {
+        cudaFree(ind_tail[b]); cudaFree(ind_dead[b]); cudaFree(ind_pool[b]); cudaFree(ind_bpos[b]);
+        cudaFree(ref_tail[b]); cudaFree(ref_dead[b]); cudaFree(ref_pool[b]); cudaFree(ref_bpos[b]);
+        cudaFree(d_mrope_slot[b]);
+    }
+    cudaFree(d_tbl);
+    cudaFree(d_desc);
+    cudaFreeHost(h_commit);
+    cudaFree(d_tail_snap);
+    cudaFree(d_pos);
+    cudaFree(d_gamma);
+    cudaFree(d_raw);
+    cudaStreamDestroy(st);
+
+    std::printf("[PASS] Test 6: 24-slot (b=0..23) M-RoPE decoupled indirect QSA (PureText + MixedVisionText, "
+                "ZS-INT8 + FP32 commit_mega, append+commit) 0-ULP + zero cross-slot leakage\n");
+}
+
 }  // namespace
 
 int main() {
     test_host_contracts();
     test_gpu_dual_canary_0ulp();
+    test_gpu_mrope_decoupled_indirect_multislot_24();
     std::printf("ALL agx_indirect_knapsack_gpu_test CHECKS PASSED (0-ULP + dual canaries clean)\n");
     return 0;
 }

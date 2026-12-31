@@ -55,6 +55,9 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/l2_hot_arena_agx.cpp" AND TARGET strata_core)
   target_sources(strata_core PRIVATE src/agx/core/l2_hot_arena_agx.cpp)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/device_profile_agx.cpp" AND TARGET strata_core)
+  target_sources(strata_core PRIVATE src/agx/core/device_profile_agx.cpp)
+endif()
 
 file(GLOB _strata_agx_core_sources CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/core/*_agx.cpp")
@@ -65,7 +68,7 @@ set(_strata_agx_prefill_cpp_sources)
 set(_strata_agx_kernels_cpp_sources)
 foreach(_src IN LISTS _strata_agx_core_sources)
   get_filename_component(_fname "${_src}" NAME)
-  if(_fname STREQUAL "mrope_decoupled_agx.cpp" OR _fname STREQUAL "tp4_head_epilogue_bcast_agx.cpp" OR _fname STREQUAL "l2_hot_arena_agx.cpp")
+  if(_fname STREQUAL "mrope_decoupled_agx.cpp" OR _fname STREQUAL "tp4_head_epilogue_bcast_agx.cpp" OR _fname STREQUAL "l2_hot_arena_agx.cpp" OR _fname STREQUAL "device_profile_agx.cpp")
     # Already linked into strata_core so strata_kernels & standalone CUDA tests resolve it cleanly.
   elseif(_fname MATCHES "^(prefill|lm_prefill|pf_p2p_pieced_dma_ce).*_agx\\.cpp$")
     list(APPEND _strata_agx_prefill_cpp_sources "${_src}")
@@ -160,6 +163,15 @@ if(TARGET CUDA::cublasLt)
     target_compile_definitions(strata_prefill PUBLIC STRATA_AGX_CUBLASLT=1)
   endif()
 endif()
+
+# Ensure strata_pf_own resolves AGX kernel symbols from strata_kernels in production builds too
+# (must stay outside STRATA_BUILD_TESTS so -DSTRATA_BUILD_TESTS=OFF links cleanly).
+function(_strata_agx_link_pf_own_to_kernels)
+  if(TARGET strata_pf_own AND TARGET strata_kernels)
+    target_link_libraries(strata_pf_own PUBLIC strata_kernels)
+  endif()
+endfunction()
+cmake_language(DEFER CALL _strata_agx_link_pf_own_to_kernels)
 
 # Optional per-lane / kernel test extensions (owned by sidecar-kernels / sidecar-core)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/agx_cuda_tests.cmake OPTIONAL)

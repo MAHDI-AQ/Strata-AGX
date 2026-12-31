@@ -3,7 +3,7 @@
 // (`STRATA_VIT_INT8_TC=1`, default OFF):
 //   1. Strict default=OFF env gate + protect_ends inheritance/override + weight eligibility.
 //   2. Prime-269 K=4304->4352 zero-pad + 50x post-GELU outlier accuracy (relL2 < 1.5%, cos > 0.9998).
-//   3. Compact Q8_0 row-unaligned block repacking (`4304 % 32 == 16`, odd rows start mid-block!).
+//   3. Compact Q8_0 row-unaligned block repacking (`4304 % 32 == 16`, odd rows start mid-block).
 
 #include "strata/agx/vit_int8_imma_sm86.hpp"
 
@@ -106,7 +106,7 @@ void test_env_and_eligibility() {
 }
 
 void test_prime269_and_q8_0_unaligned_repack() {
-    constexpr int M = 29, N = 64, K = 4304;  // 4304 = 16 * 269, 4304 % 32 == 16 (row-unaligned Q8_0!)
+    constexpr int M = 29, N = 64, K = 4304;  // 4304 = 16 * 269, 4304 % 32 == 16 (row-unaligned Q8_0)
     CHECK(vit_fp8_ceil128(K) == 4352, "Prime-269 K=4304 pads to 4352 = 34 * 128");
     std::mt19937 rng(20260861u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -127,7 +127,7 @@ void test_prime269_and_q8_0_unaligned_repack() {
             }
         }
 
-        // Pack W into flat 34-byte Q8_0 blocks (total elems N*K is divisible by 32, even though K is not!).
+        // Pack W into flat 34-byte Q8_0 blocks (total elems N*K is divisible by 32, even though K is not).
         const size_t total_w = static_cast<size_t>(N) * K;
         CHECK((total_w % 32u) == 0u, "N*K is a multiple of 32");
         const size_t n_q8_blocks = total_w / 32u;
@@ -147,7 +147,7 @@ void test_prime269_and_q8_0_unaligned_repack() {
             }
         }
 
-        // Dequantize via exact global index `r * K + k` (matching k_vit_int8_quant_q8_0_kgrp128_kernel!).
+        // Dequantize via exact global index `r * K + k` (matching k_vit_int8_quant_q8_0_kgrp128_kernel).
         std::vector<float> W_deq(total_w, 0.0f);
         for (int r = 0; r < N; ++r) {
             for (int k = 0; k < K; ++k) {

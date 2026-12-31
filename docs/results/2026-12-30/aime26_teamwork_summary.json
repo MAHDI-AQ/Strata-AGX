@@ -1,0 +1,76 @@
+{
+  "schema_version": "strata-agx-aime26-teamwork/v1",
+  "generated_at_utc": "2026-12-30T07:08:00Z",
+  "engine": "Strata-AGX v0.2.43-agx (0c68f9dc7)",
+  "rig": "4x-rtx4090-sm89",
+  "model": "Qwen4-35B-A3B",
+  "quant": "Q4_K_S",
+  "ple_quant": "BF16",
+  "ple_io": "ram",
+  "benchmark": "AIME 2026",
+  "n_cases": 30,
+  "wall_s": 407.1,
+  "single_agent_1x": {
+    "correct": 25,
+    "total": 30,
+    "pct": 83.33,
+    "wilson_ci95_pct": [
+      66.44,
+      92.66
+    ]
+  },
+  "majvote_3x": {
+    "correct": 26,
+    "total": 30,
+    "pct": 86.67,
+    "wilson_ci95_pct": [
+      70.32,
+      94.69
+    ]
+  },
+  "teamwork_3x": {
+    "correct": 29,
+    "total": 30,
+    "pct": 96.67,
+    "wilson_ci95_pct": [
+      83.33,
+      99.41
+    ]
+  },
+  "delta_teamwork_vs_1x_pp": 13.33,
+  "delta_teamwork_vs_majvote_pp": 10.0,
+  "mcnemar_teamwork_vs_1x": {
+    "n10_tw_only": 4,
+    "n01_1x_only": 0,
+    "p_two_sided": 0.125
+  },
+  "mcnemar_teamwork_vs_majvote": {
+    "n10_tw_only": 3,
+    "n01_maj_only": 0,
+    "p_two_sided": 0.25
+  },
+  "completion_tokens_1x_total": 170858,
+  "completion_tokens_3x_total": 808256,
+  "output_token_multiplier_vs_1x": 4.731,
+  "wall_time_multiplier_vs_1x": 1.719,
+  "critique_rounds_run": 9,
+  "notes": [
+    "Equal-teamwork 3-peer protocol on 4x RTX 4090 (single-agent 1x vs maj@3 vs 3-peer critique).",
+    "Sample size n=30 yields exact two-sided McNemar p=0.125 (4 discordant wins, 0 losses) vs 1x and p=0.25 (3 wins, 0 losses) vs maj@3."
+  ],
+  "sampling_config": {
+    "harness": "aime26_3peer_eval.py (3-peer equal-teamwork protocol)",
+    "peer_0_single_1x_temperature": 0.0,
+    "peer_1_temperature": 0.3,
+    "peer_2_temperature": 0.3,
+    "critique_phase_temperature": 0.0,
+    "top_p": "server_default (0.8)",
+    "min_p": "server_default (0.05)",
+    "max_tokens": 16384,
+    "enable_thinking": true,
+    "seed": null,
+    "case_workers": 6,
+    "critique_trigger": "Runs Phase 2/3 peer critique only when Phase 1 is not 3-0 unanimous (9/30 cases required critique)."
+  },
+  "engine_commit_disclosure": "Executed on Strata-AGX commit 0c68f9dc7 (STRATA_WINDOW_MAX_T=32; strata SHA-256 be729c74f23d665bb90f2c68da38af77c086f22f1590e736dc6fad1bf0e300ab), whereas paired serving and Inspect10 runs executed on commit cdd77eb1f."
+}

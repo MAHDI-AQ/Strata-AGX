@@ -3,9 +3,9 @@
 //      `cudaGraphInstantiate` / `cudaGraphLaunch` across C in {512, 1024, 2048}, bit-exact parity,
 //      PrefillChunkDesc + QSA step-record GPU/CPU parity, `cudaGraphMemAttrUsedMemCurrent` bound,
 //      session-only invalidation, and 512->1024->2048 anti-UAF growth invalidation).
-//   2. Single-launch zero-spill `dc_save_rows_fused_agx` bit-exact parity & latency microbench vs
+//   2. Single-launch zero-reg-spill `dc_save_rows_fused_agx` bit-exact parity & latency microbench vs
 //      40x serial `cudaMemcpyAsync` D2D (Stage-2 12L = 9 GDN + 3 QSA + PLE footprint).
-//   3. Zero-spill mapped GPU completion sentinel `dec_done_seq_signal_agx_kernel` parity & host-poll
+//   3. Zero-reg-spill mapped GPU completion sentinel `dec_done_seq_signal_agx_kernel` parity & host-poll
 //      overhead microbench vs `cudaStreamQuery`.
 //
 // Run solo on GPU 2: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 ./agx_prefill_graph_cuda_test
@@ -144,7 +144,7 @@ bool test_1_prefill_graph_live_capture_parity_and_vram(cudaStream_t stream) {
         };
 
         uint32_t fl = 0; bool rep = false; std::string err;
-        // Pass 1: warmup eager; Pass 2: capture + launch; Pass 3: cached graph replay!
+        // Pass 1: warmup eager; Pass 2: capture + launch; Pass 3: cached graph replay.
         CHECK(cache.execute_or_capture(key, false, elig, stream, body, fl, rep, err), "warmup pass");
         CHECK(!rep, "pass 1 is warmup");
         CHECK(cache.execute_or_capture(key, false, elig, stream, body, fl, rep, err), "capture pass");
@@ -164,7 +164,7 @@ bool test_1_prefill_graph_live_capture_parity_and_vram(cudaStream_t stream) {
         CHECK(max_diff == 0.0f, "captured graph replay bit-exact with eager");
     }
 
-    // Because 512 -> 1024 -> 2048 grew monotonically, anti-UAF invalidation purged 512 & 1024!
+    // Because 512 -> 1024 -> 2048 grew monotonically, anti-UAF invalidation purged 512 & 1024.
     CHECK(cache.stats().growth_invalidations == 2, "512->1024->2048 purged 2 smaller-T execs");
     CHECK(cache.stats().hits == 3 && cache.stats().captures == 3, "3 captures + 3 replays across C=512/1024/2048");
 
@@ -320,7 +320,7 @@ bool test_2_dc_save_rows_fused_parity_and_bench(cudaStream_t stream) {
     CHECK(verify_exact(dc_i_ref,   dc_i_f,   sz_idx_dst, "dc_idx"), "dc_idx bitwise identical");
     CHECK(verify_exact(dc_hi_ref,  dc_hi_f,  sz_hist_dst,"dc_hist"),"dc_hist bitwise identical");
 
-    // Capture the 40x serial D2D into a CUDA graph (matching upstream save_bm_) and ABBA-time vs 1 fused kernel!
+    // Capture the 40x serial D2D into a CUDA graph (matching upstream save_bm_) and ABBA-time vs 1 fused kernel.
     cudaGraph_t sg = nullptr;
     cudaGraphExec_t sexec = nullptr;
     CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));

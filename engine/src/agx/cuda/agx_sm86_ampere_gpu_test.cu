@@ -356,7 +356,7 @@ __device__ __forceinline__ uint32_t l2_mix32(uint32_t x) {
     return x;
 }
 
-// Normal cache-allocating position-dependent fill & cold-L2 scrub (NEVER uses STG.E.EF!).
+// Normal cache-allocating position-dependent fill & cold-L2 scrub (NEVER uses STG.E.EF).
 __global__ void __launch_bounds__(256)
 l2_flush_kernel(uint4* __restrict__ flush_buf, size_t n4, uint32_t salt) {
     const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -710,15 +710,15 @@ void test_cp_async_ef_parity(int dev, cudaStream_t stream) {
     // 2. Unaligned case (`kUnaligned`, e.g. Q6_K 210 B rows + odd base offset + edge clamping z=0 & z=16)
     {
         constexpr int kRows = 64;
-        constexpr size_t kRowBytes = 210u;  // Q6_K super-block (non-multiple of 16!)
+        constexpr size_t kRowBytes = 210u;  // Q6_K super-block (non-multiple of 16)
         constexpr int kSegs = 14;           // 224 B staged slab
-        constexpr size_t kOddShift = 6u;    // Force blob_lo unaligned (hits addr < blob_lo -> z=0 on row 0!)
+        constexpr size_t kOddShift = 6u;    // Force blob_lo unaligned (hits addr < blob_lo -> z=0 on row 0)
         const size_t payload_bytes = kRows * kRowBytes;
         const size_t alloc_bytes = payload_bytes + 64u;
         const size_t total_out = kRows * kSegs * 16u;
 
         std::vector<uint8_t> h_in(alloc_bytes);
-        for (uint8_t& b : h_in) b = static_cast<uint8_t>((rng() & 0xfeu) | 1u);  // Non-zero bytes to prove z=0 fills 0x00!
+        for (uint8_t& b : h_in) b = static_cast<uint8_t>((rng() & 0xfeu) | 1u);  // Non-zero bytes to prove z=0 fills 0x00.
         uint8_t *d_alloc = nullptr, *d_out_ref = nullptr, *d_out_ef = nullptr;
         CUDA_CHECK(cudaMalloc(&d_alloc, alloc_bytes));
         CUDA_CHECK(cudaMalloc(&d_out_ref, total_out));
@@ -736,7 +736,7 @@ void test_cp_async_ef_parity(int dev, cudaStream_t stream) {
         CUDA_CHECK(cudaMemcpyAsync(h_ef.data(), d_out_ef, total_out, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        // Verify row 0 seg 0 was actually zero-filled (addr < blob_lo -> z=0) and NOT left at 0xDD canary!
+        // Verify row 0 seg 0 was actually zero-filled (addr < blob_lo -> z=0) and NOT left at 0xDD canary.
         bool seg0_zero = true;
         for (int b = 0; b < 16; ++b) {
             if (h_ef[static_cast<size_t>(b)] != 0u) seg0_zero = false;
@@ -796,7 +796,7 @@ void test_dec_handoff_wc_and_bench(cudaStream_t stream) {
         CUDA_CHECK(cudaHostAlloc(&h_wc, static_cast<size_t>(mapped_floats) * sizeof(float),
                                  cudaHostAllocMapped | cudaHostAllocPortable | cudaHostAllocWriteCombined));
         CUDA_CHECK(cudaHostGetDevicePointer(&m_wc, h_wc, 0));
-        // Sync flags ALWAYS remain in separate non-WC coherent mapped memory!
+        // Sync flags ALWAYS remain in separate non-WC coherent mapped memory.
         CUDA_CHECK(cudaHostAlloc(&h_ctrl, 64u, cudaHostAllocMapped | cudaHostAllocPortable));
         CUDA_CHECK(cudaHostGetDevicePointer(&m_ctrl, h_ctrl, 0));
 
@@ -1182,7 +1182,7 @@ void test_moe_w64_exact_4cta_0ulp_and_abba(int dev, cudaStream_t stream) {
         native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                               kGroups, kEntries, d_xq, d_scratch, d_out_ref, stream);
 
-        // 2. Run 0-spill 4-CTA/SM AGX exact kernel (STRATA_SM86_W64_EXACT_4CTA=1)
+        // 2. Run 0-reg-spill 4-CTA/SM AGX exact kernel (STRATA_SM86_W64_EXACT_4CTA=1)
         set_test_env("STRATA_SM86_W64_EXACT_4CTA", "1");
         reset_prefill_env_for_tests();
         native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
@@ -1561,7 +1561,7 @@ void test_sm86_pf_handoff_wc_channel(int dev) {
             cfg.mode = Sm86PfHandoffWcMode::kExactFp32;
             cfg.transport = Sm86PfHandoffTransport::kZeroD2dKernel;
             cfg.max_rows = 16; cfg.dim = 2048; cfg.n_slices = 1;
-            cfg.timeout_ns = 5000000000ull;  // 5 s watchdog -> proves abort escaped, NOT watchdog!
+            cfg.timeout_ns = 5000000000ull;  // 5 s watchdog -> proves abort escaped, NOT watchdog.
             cfg.prod_dev = dev; cfg.cons_dev = dev;
 
             Sm86PfHandoffWcChannel ch;
@@ -1581,8 +1581,8 @@ void test_sm86_pf_handoff_wc_channel(int dev) {
             ch.destroy();
         }
 
-        // 3. Hostile mid-flight destroy() on 5-second unsignaled wait (NO prior cudaStreamSynchronize!):
-        //    proves destroy() arms abort_flag + cudaEventSynchronize BEFORE cudaFreeHost/cudaFree (0 UAF!).
+        // 3. Hostile mid-flight destroy() on 5-second unsignaled wait (NO prior cudaStreamSynchronize):
+        //    proves destroy() arms abort_flag + cudaEventSynchronize BEFORE cudaFreeHost/cudaFree (0 UAF).
         {
             Sm86PfHandoffConfig cfg{};
             cfg.mode = Sm86PfHandoffWcMode::kExactFp32;
@@ -2209,7 +2209,7 @@ void test_wddm_lockfree_dec_and_pf_recv_slice(int dev) {
             lcfg.n_embd = N;
             lcfg.hc = HC;
             lcfg.use_wc_host = true;
-            lcfg.timeout_ns = 5000000000ull;  // 5s watchdog -> proves abort_flag escaped, NOT timeout!
+            lcfg.timeout_ns = 5000000000ull;  // 5s watchdog -> proves abort_flag escaped, NOT timeout.
             lcfg.prod_dev = dev;
             lcfg.cons_dev = dev;
 
@@ -2330,7 +2330,7 @@ void test_wddm_lockfree_dec_and_pf_recv_slice(int dev) {
         CUDA_CHECK(cudaMalloc(&d_dst_raw, (elems + 2u * static_cast<size_t>(kGuardFloats)) * sizeof(float)));
         float* d_dst = d_dst_raw + kGuardFloats;
 
-        // 4 consecutive ping-pong chunks (slot 0 -> 1 -> 0 -> 1) prove balanced slice_free credit release!
+        // 4 consecutive ping-pong chunks (slot 0 -> 1 -> 0 -> 1) prove balanced slice_free credit release.
         const int64_t sub_bounds[3][2] = {{0, 100}, {100, 157}, {257, 256}};
         for (int chunk = 0; chunk < 4; ++chunk) {
             std::vector<float> h_src(elems);

@@ -21,8 +21,8 @@ namespace strata::agx {
 namespace {
 
 constexpr int64_t kAlignGranularity = 256;
+constexpr int64_t kAlignStrip512 = 512;
 constexpr int64_t kRuntThreshold = 1024;
-constexpr int64_t kKneeTokens = 3072;
 constexpr int64_t kRampStep0 = 1024;
 constexpr int64_t kRampStep1 = 2048;
 constexpr int64_t kRampEndTokens = kRampStep0 + kRampStep1;  // 3072
@@ -31,6 +31,11 @@ constexpr int64_t kRampMinCap = 4096;
 inline int64_t align_up_256(int64_t x) noexcept {
     if (x <= 0) return 0;
     return ((x + kAlignGranularity - 1) / kAlignGranularity) * kAlignGranularity;
+}
+
+inline int64_t align_up_512(int64_t x) noexcept {
+    if (x <= 0) return 0;
+    return ((x + kAlignStrip512 - 1) / kAlignStrip512) * kAlignStrip512;
 }
 
 inline int64_t graph_bucket_snap(int64_t chunk_t) noexcept {
@@ -87,10 +92,12 @@ UnreadL39Registry& unread_registry() noexcept {
 int64_t resolve_tail_balanced_chunk_agx(int64_t n,
                                         int64_t cap,
                                         int64_t min_floor,
-                                        int64_t pf_cuda_graph) noexcept {
+                                        int64_t pf_cuda_graph,
+                                        int64_t pf_hc_strip) noexcept {
     if (n <= 0 || cap <= 0 || n <= cap) return cap;
-    const int64_t eff_floor = std::max<int64_t>(0, min_floor);
-    const int64_t knee = std::max<int64_t>(kKneeTokens, align_up_256(eff_floor));
+    const int64_t eff_floor = prefill_stage_eff_floor_agx(min_floor, pf_hc_strip);
+    const int64_t scaled_knee = align_up_256((cap * 3) / 4);
+    const int64_t knee = std::max<int64_t>(eff_floor, scaled_knee);
     if (cap < knee) return cap;
 
     const int64_t k = (n + cap - 1) / cap;
@@ -100,12 +107,14 @@ int64_t resolve_tail_balanced_chunk_agx(int64_t n,
     if (rem >= kRuntThreshold) return cap;
 
     const int64_t raw = (n + k - 1) / k;
-    const int64_t c_prime = align_up_256(raw);
+    const int64_t c_prime = (pf_hc_strip == 512) ? align_up_512(raw) : align_up_256(raw);
     if (c_prime >= cap || c_prime < knee) return cap;
+    // Under pf_cuda_graph > 0, only {512, 1024, 2048} graph buckets are capturable; reject non-buckets.
     if (pf_cuda_graph > 0 && graph_bucket_snap(c_prime) != c_prime) return cap;
 
+    // Enforce new_tail >= eff_floor so reshaped tails never drop below live stream_all_min().
     const int64_t new_tail = n - (k - 1) * c_prime;
-    if (new_tail < kRuntThreshold) return cap;
+    if (new_tail < eff_floor) return cap;
     return c_prime;
 }
 
@@ -115,7 +124,8 @@ std::vector<int64_t> plan_prefill_chunks_agx(int64_t n,
                                              int64_t min_floor,
                                              bool tail_balance,
                                              int ramp_mode,
-                                             int64_t pf_cuda_graph) {
+                                             int64_t pf_cuda_graph,
+                                             int64_t pf_hc_strip) {
     std::vector<int64_t> out;
     if (n <= 0 || cap <= 0) return out;
 
@@ -124,7 +134,7 @@ std::vector<int64_t> plan_prefill_chunks_agx(int64_t n,
         const int64_t dz_cap = ramp_dead_zone_fallback_cap(n, cap, n_stages, min_floor, ramp_mode, pf_cuda_graph);
         const int64_t eff_c = (dz_cap < cap)
                                   ? dz_cap
-                                  : (tail_balance ? resolve_tail_balanced_chunk_agx(n, cap, min_floor, pf_cuda_graph) : cap);
+                                  : (tail_balance ? resolve_tail_balanced_chunk_agx(n, cap, min_floor, pf_cuda_graph, pf_hc_strip) : cap);
         const int64_t step = std::max<int64_t>(1, eff_c);
         out.reserve(static_cast<size_t>((n + step - 1) / step));
         for (int64_t pos = 0; pos < n; pos += step) {
@@ -138,7 +148,7 @@ std::vector<int64_t> plan_prefill_chunks_agx(int64_t n,
     const int64_t tail_toks = kRampEndTokens;
     const int64_t body_n = n - head_toks - tail_toks;
     const int64_t body_c = tail_balance
-                               ? resolve_tail_balanced_chunk_agx(body_n, cap, min_floor, pf_cuda_graph)
+                               ? resolve_tail_balanced_chunk_agx(body_n, cap, min_floor, pf_cuda_graph, pf_hc_strip)
                                : cap;
 
     const int64_t body_full = body_n / body_c;
@@ -183,7 +193,8 @@ int64_t prefill_chunk_step_t_pure_agx(int64_t c0,
                                       int64_t min_floor,
                                       bool tail_balance,
                                       int ramp_mode,
-                                      int64_t pf_cuda_graph) noexcept {
+                                      int64_t pf_cuda_graph,
+                                      int64_t pf_hc_strip) noexcept {
     const int64_t rem = n - c0;
     if (rem <= 0 || cap <= 0) return 0;
     const int64_t fallback = std::min<int64_t>(cap, rem);
@@ -205,7 +216,7 @@ int64_t prefill_chunk_step_t_pure_agx(int64_t c0,
 
     const int64_t body_n = n - head_toks - kRampEndTokens;
     const int64_t body_c = tail_balance
-                               ? resolve_tail_balanced_chunk_agx(body_n, cap, min_floor, pf_cuda_graph)
+                               ? resolve_tail_balanced_chunk_agx(body_n, cap, min_floor, pf_cuda_graph, pf_hc_strip)
                                : cap;
     const int64_t body_full = body_n / body_c;
     const int64_t body_rem = body_n % body_c;
@@ -274,20 +285,37 @@ int64_t prefill_plan_chunk_cap_agx(int64_t n,
         const int64_t dz_cap = ramp_dead_zone_fallback_cap(n, eff_cap, n_stages, min_floor, pe.pp4_ramp_chunks, pe.pf_cuda_graph);
         if (dz_cap < eff_cap) return dz_cap;
     }
-    if (!pe.prefill_tail_balance) return base_plan;
 
-    const int64_t tb = resolve_tail_balanced_chunk_agx(n, eff_cap, min_floor, pe.pf_cuda_graph);
-    if (tb < eff_cap) {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr,
-                         "[strata-agx] prefill_tail_balance: active (n=%lld, cap=%lld -> C=%lld, stages=%d)\n",
-                         static_cast<long long>(n), static_cast<long long>(eff_cap),
-                         static_cast<long long>(tb), n_stages);
+    int64_t cur = eff_cap;
+    if (pe.prefill_stage_micro_chunk) {
+        const int64_t mc = resolve_stage_micro_chunk_agx(
+            n, cur, n_stages, min_floor, pe.pf_cuda_graph, pe.pf_hc_strip);
+        if (mc < cur) {
+            static std::atomic<bool> logged_mc{false};
+            if (!logged_mc.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[strata-agx] prefill_stage_micro_chunk: active (n=%lld, cap=%lld -> C=%lld, stages=%d, floor=%lld)\n",
+                             static_cast<long long>(n), static_cast<long long>(cur),
+                             static_cast<long long>(mc), n_stages, static_cast<long long>(min_floor));
+            }
+            cur = mc;
         }
-        return tb;
     }
-    return base_plan;
+    if (pe.prefill_tail_balance) {
+        const int64_t tb = resolve_tail_balanced_chunk_agx(
+            n, cur, min_floor, pe.pf_cuda_graph, pe.pf_hc_strip);
+        if (tb < cur) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[strata-agx] prefill_tail_balance: active (n=%lld, cap=%lld -> C=%lld, stages=%d)\n",
+                             static_cast<long long>(n), static_cast<long long>(cur),
+                             static_cast<long long>(tb), n_stages);
+            }
+            cur = tb;
+        }
+    }
+    return (cur < eff_cap) ? cur : base_plan;
 }
 
 int64_t prefill_resolve_run_chunk_agx(int64_t C,
@@ -302,20 +330,37 @@ int64_t prefill_resolve_run_chunk_agx(int64_t C,
         const int64_t dz_cap = ramp_dead_zone_fallback_cap(n, C, n_stages, min_floor, pe.pp4_ramp_chunks, pe.pf_cuda_graph);
         if (dz_cap < C) return dz_cap;
     }
-    if (!pe.prefill_tail_balance) return C;
 
-    const int64_t tb = resolve_tail_balanced_chunk_agx(n, C, min_floor, pe.pf_cuda_graph);
-    if (tb < C) {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr,
-                         "[strata-agx] prefill_tail_balance: active (n=%lld, cap=%lld -> C=%lld, stages=%d)\n",
-                         static_cast<long long>(n), static_cast<long long>(C),
-                         static_cast<long long>(tb), n_stages);
+    int64_t cur = C;
+    if (pe.prefill_stage_micro_chunk) {
+        const int64_t mc = resolve_stage_micro_chunk_agx(
+            n, cur, n_stages, min_floor, pe.pf_cuda_graph, pe.pf_hc_strip);
+        if (mc < cur) {
+            static std::atomic<bool> logged_mc{false};
+            if (!logged_mc.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[strata-agx] prefill_stage_micro_chunk: active (n=%lld, cap=%lld -> C=%lld, stages=%d, floor=%lld)\n",
+                             static_cast<long long>(n), static_cast<long long>(cur),
+                             static_cast<long long>(mc), n_stages, static_cast<long long>(min_floor));
+            }
+            cur = mc;
         }
-        return tb;
     }
-    return C;
+    if (pe.prefill_tail_balance) {
+        const int64_t tb = resolve_tail_balanced_chunk_agx(
+            n, cur, min_floor, pe.pf_cuda_graph, pe.pf_hc_strip);
+        if (tb < cur) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[strata-agx] prefill_tail_balance: active (n=%lld, cap=%lld -> C=%lld, stages=%d)\n",
+                             static_cast<long long>(n), static_cast<long long>(cur),
+                             static_cast<long long>(tb), n_stages);
+            }
+            cur = tb;
+        }
+    }
+    return cur;
 }
 
 int64_t prefill_plan_step_t_agx(int64_t c0,
@@ -327,14 +372,14 @@ int64_t prefill_plan_step_t_agx(int64_t c0,
     const auto& pe = prefill_env();
     const int64_t t = prefill_chunk_step_t_pure_agx(c0, n, cap, n_stages, is_downstream, min_floor,
                                                     pe.prefill_tail_balance, pe.pp4_ramp_chunks,
-                                                    pe.pf_cuda_graph);
+                                                    pe.pf_cuda_graph, pe.pf_hc_strip);
     if (!is_downstream && c0 == 0 && pe.pp4_ramp_chunks > 0 &&
         ramp_preconditions_met(n, cap, n_stages, min_floor, pe.pp4_ramp_chunks)) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true, std::memory_order_relaxed)) {
             const auto seq = plan_prefill_chunks_agx(n, cap, n_stages, min_floor,
                                                      pe.prefill_tail_balance, pe.pp4_ramp_chunks,
-                                                     pe.pf_cuda_graph);
+                                                     pe.pf_cuda_graph, pe.pf_hc_strip);
             std::fprintf(stderr,
                          "[strata-agx] pp4_ramp_chunks: active (mode=%d, n=%lld, cap=%lld, stages=%d, chunks=%zu, first=%lld)\n",
                          pe.pp4_ramp_chunks, static_cast<long long>(n), static_cast<long long>(cap),
@@ -347,7 +392,8 @@ int64_t prefill_plan_step_t_agx(int64_t c0,
 bool prefill_use_persistent_hand_worker_agx() noexcept {
     const auto& pe = prefill_env();
     return pe.pp4_micro_chunk_val > 0 || pe.pp4_dynamic_shrink > 0 ||
-           pe.pp4_ramp_chunks > 0 || pe.prefill_tail_balance;
+           pe.pp4_ramp_chunks > 0 || pe.prefill_tail_balance ||
+           pe.prefill_stage_micro_chunk;
 }
 
 // =================================================================================================

@@ -1,10 +1,12 @@
 // src/agx/core/green_ctx_pp4_agx.cpp - Multi-stage CUDA Green Context pool implementation.
 
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env_prefill.hpp"
 #include "strata/agx/green_ctx_pp4_agx.hpp"
 #include "strata/core/green_ctx.hpp"
 #include "strata/core/on_device.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -48,14 +50,25 @@ bool GreenPartitionPoolAgx::init(
     min_tokens_ = min_tokens > 0 ? min_tokens : 0;
     stages_.reserve(stage_devs.size());
 
+    const int explicit_base_req =
+        strata::core::green_prefill_sms_env(std::getenv("STRATA_GREEN_PREFILL_SMS"));
+
     for (size_t k = 0; k < stage_devs.size(); ++k) {
         const int dev = stage_devs[k];
         StageEntry entry{};
         entry.device = dev;
         entry.part = std::make_unique<strata::core::GreenPartition>();
 
+        // Resolve requested_prefill_sms PER STAGE DEVICE so heterogeneous multi-GPU rigs
+        // (e.g. 4090 + 3090 or 4090 + 4070) partition each GPU using its own SM count & alignment.
+        int stage_req_pf = requested_prefill_sms;
+        if (explicit_base_req <= 0) {
+            const int per_dev_req = green_resolve_prefill_sms_agx(0, dev);
+            if (per_dev_req > 0) stage_req_pf = per_dev_req;
+        }
+
         std::string gerr;
-        if (!entry.part->init(dev, requested_prefill_sms, gerr)) {
+        if (!entry.part->init(dev, stage_req_pf, gerr)) {
             err = "stage " + std::to_string(k) + " (CUDA" + std::to_string(dev) + "): " + gerr;
             destroy();
             return false;
@@ -208,15 +221,18 @@ int green_resolve_prefill_sms_agx(int base_req, int primary_dev) noexcept {
     if ((spec == nullptr || spec[0] == '\0') && !mg_on) return 0;
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
-    int total_sms = 0;
-    int cc_major = 0;
-    int cc_minor = 0;
-    if (primary_dev < 0 ||
-        cudaDeviceGetAttribute(&total_sms, cudaDevAttrMultiProcessorCount, primary_dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, primary_dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, primary_dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0;
+    if (primary_dev < 0) return 0;
+    const DeviceProfile prof = device_profile_agx(primary_dev);
+    int total_sms = prof.is_initialized() ? prof.sm_count : 0;
+    int cc_major  = prof.is_initialized() ? prof.cc_major() : 0;
+    int cc_minor  = prof.is_initialized() ? prof.cc_minor() : 0;
+    if (total_sms <= 0 || cc_major <= 0) {
+        if (cudaDeviceGetAttribute(&total_sms, cudaDevAttrMultiProcessorCount, primary_dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, primary_dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, primary_dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
     }
 
     Sm86GreenCtxInput in{};
@@ -318,8 +334,8 @@ bool green_ctx_test_124_stream_roundtrip_agx(int device, int req_pf_sms, std::st
         return false;
     }
 #if defined(_WIN32)
-    HMODULE h = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!h) h = LoadLibraryA("nvcuda.dll");
+    HMODULE h = GetModuleHandleA("nvcuda.dll");
+    if (!h) h = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!h) { err = "nvcuda.dll unavailable"; return false; }
     auto sym = [&](const char* name) -> void* { return reinterpret_cast<void*>(GetProcAddress(h, name)); };
 #else
@@ -356,9 +372,18 @@ bool green_ctx_test_124_stream_roundtrip_agx(int device, int req_pf_sms, std::st
     CUdevResourceDesc desc_pf = nullptr;
     CUgreenCtx g_pf = nullptr;
     const unsigned int want = static_cast<unsigned int>(std::max(8, ((req_pf_sms + 7) / 8) * 8));
+    const unsigned int split_flags = (device_profile_agx(device).driver_version >= 12050) ? 1u : 0u;
     if (p_dev_get(&cu_dev, device) != CUDA_SUCCESS ||
-        p_dev_res(cu_dev, &full_sm, CU_DEV_RESOURCE_TYPE_SM) != CUDA_SUCCESS ||
-        p_split(&res_pf, &nb, &full_sm, &rem, 0, want) != CUDA_SUCCESS || nb < 1 ||
+        p_dev_res(cu_dev, &full_sm, CU_DEV_RESOURCE_TYPE_SM) != CUDA_SUCCESS) {
+        err = "failed to query device SM resource for 12.4 stream fallback";
+        return false;
+    }
+    CUresult r_sp = p_split(&res_pf, &nb, &full_sm, &rem, split_flags, want);
+    if (r_sp == CUDA_ERROR_INVALID_VALUE && split_flags != 0u) {
+        nb = 1;
+        r_sp = p_split(&res_pf, &nb, &full_sm, &rem, 0u, want);
+    }
+    if (r_sp != CUDA_SUCCESS || nb < 1 ||
         p_desc(&desc_pf, &res_pf, 1) != CUDA_SUCCESS ||
         p_create(&g_pf, desc_pf, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM) != CUDA_SUCCESS || g_pf == nullptr) {
         if (g_pf) (void) p_destroy(g_pf);

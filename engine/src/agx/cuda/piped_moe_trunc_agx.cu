@@ -1,9 +1,9 @@
-// src/agx/cuda/piped_moe_trunc_agx.cu - Opt-in 0-spill CUDA kernels for:
+// src/agx/cuda/piped_moe_trunc_agx.cu - Opt-in 0-reg-spill CUDA kernels for:
 //   1. STRATA_VERIFY_MOE_TRUNC_TAU > 0 : In-graph adaptive verify truncation via MoE routing masking
 //   2. STRATA_MTP_REUSE_QSA_INDEX=1    : Sparse QSA index reuse across MTP draft steps 2..d
 //   3. STRATA_DEFERRED_GPU_EOS=1       : Single-warp mapped-pinned GPU multi-EOS verdict check
 //
-// Compiled standalone (-rdc=false, NO -use_fast_math) into strata_kernels; 0 STACK / 0 LOCAL spills
+// Compiled standalone (-rdc=false, NO -use_fast_math) into strata_kernels; 0 B ptxas reg-spills
 // across sm_86 and sm_89. All mapped host-pinned reads use explicit coherent `ld.global.cv` PTX so
 // NVCC never emits non-coherent `LDG.E.CONSTANT` across replayed CUDA Graphs.
 
@@ -74,8 +74,8 @@ __device__ __forceinline__ uint64_t ld_cv_u64(const uint64_t* p) {
 // 1. In-Graph Adaptive Verify Truncation & Canonical Pad Masking
 //    (`STRATA_VERIFY_MOE_TRUNC_TAU > 0` or `STRATA_GRAPH_KEY_COLLAPSE=2`)
 // =================================================================================================
-// Single-CTA (128 threads, 128 B SMEM, 0 spills):
-//   - Reads mapped host-pinned VerifyMoeTruncDesc strictly via `ld.global.cv` (0 LDG.E.CONSTANT!).
+// Single-CTA (128 threads, 128 B SMEM, 0 B ptxas reg-spills):
+//   - Reads mapped host-pinned VerifyMoeTruncDesc strictly via `ld.global.cv` (0 LDG.E.CONSTANT).
 //   - Computes per-slot probability truncation `prob_len` (when `tau > 0 && len > 2`, >= 2) and
 //     canonical pad clamp `real_len = ld_cv_i16(&desc->slot_real_len[tid])` (down to >= 1 so
 //     `real_len == 1` pad rows copy anchor `f + 0`).
@@ -156,12 +156,12 @@ __global__ void piped_moe_trunc_mask_agx_kernel(
 // =================================================================================================
 // 2. Sparse QSA Indexer Selection Reuse Across MTP Draft Chains (STRATA_MTP_REUSE_QSA_INDEX=1)
 // =================================================================================================
-// Split 4128-int layout in d_qsa_sel[0..4127] (16 KiB, 0 WAR races across multi-CTA init!):
+// Split 4128-int layout in d_qsa_sel[0..4127] (16 KiB, 0 WAR races across multi-CTA init):
 //   - [0..2063]    (immutable staged input): read-only verifier QSA selection (`[0] == -1` = dense)
 //   - [2064..4122] (mutable cache, kMtpQsaReuseCap = 2059): compacted unique sparse KV positions
-//   - [4127]       (kMtpQsaReuseCountIdx): active reused count, OR -1 (dense sentinel untouched!)
+//   - [4127]       (kMtpQsaReuseCountIdx): active reused count, OR -1 (dense sentinel untouched)
 // Dense fallback ALWAYS selects the most recent `dense_n = min(avail, eff_lim)` cells
-// `[n_kv - dense_n .. n_kv - 1]`, matching `window_ids_floor` bit-for-bit!
+// `[n_kv - dense_n .. n_kv - 1]`, matching `window_ids_floor` bit-for-bit.
 
 __launch_bounds__(256, 2)
 __global__ void mtp_qsa_sparse_reuse_init_agx_kernel(
@@ -196,7 +196,7 @@ __global__ void mtp_qsa_sparse_reuse_init_agx_kernel(
     int32_t* const out = ident_out + static_cast<size_t>(q) * static_cast<size_t>(ids_stride);
 
     // Dense sentinel (-1 at immutable d_qsa_sel[0]) or short-context bypass:
-    // select the MOST RECENT `dense_n` cells `[n_kv - dense_n .. n_kv - 1]` and preserve `-1` sentinel!
+    // select the MOST RECENT `dense_n` cells `[n_kv - dense_n .. n_kv - 1]` and preserve `-1` sentinel.
     const bool dense_path =
         (d_qsa_sel == nullptr) || (max_sparse <= 0) || (avail <= local_win + max_sparse) ||
         (d_qsa_sel[0] == kMtpQsaReuseDenseSentinel);
@@ -262,7 +262,7 @@ __global__ void mtp_qsa_sparse_reuse_init_agx_kernel(
     __syncthreads();
 
     // Persist the anchor row's compacted selection into the DISJOINT mutable cache half
-    // d_qsa_sel[kMtpQsaReuseCacheOff .. +total_n) + count at [4127] (0 WAR race with q < n_rows - 1!).
+    // d_qsa_sel[kMtpQsaReuseCacheOff .. +total_n) + count at [4127] (0 WAR race with q < n_rows - 1).
     if (q == n_rows - 1) {
         int32_t* const cache_dst = d_qsa_sel + kMtpQsaReuseCacheOff;
         for (int i = tid; i < total_n; i += 256) {
@@ -322,7 +322,7 @@ __global__ void mtp_qsa_sparse_reuse_append_agx_kernel(
     }
     __syncthreads();
 
-    // Full parallel duplicate check across [0..cur_cnt): guarantees zero double-weighted tokens in softmax!
+    // Full parallel duplicate check across [0..cur_cnt): guarantees zero double-weighted tokens in softmax.
     for (int i = tid; i < cur_cnt; i += 256) {
         if (cache[i] == new_pos) {
             atomicOr(&s_dup, 1);
@@ -535,8 +535,8 @@ __global__ void mtp_qsa_sparse_reuse_append_slots_agx_kernel(
 // =================================================================================================
 // 3. 1-Step-Deferred GPU Multi-EOS Verdict Check (STRATA_DEFERRED_GPU_EOS=1)
 // =================================================================================================
-// Single warp (32 threads, 0 SMEM, 0 spills): reads mapped `d_out_toks` (`m_out_`) and `m_state`
-// strictly via coherent `ld.global.cv` (0 LDG.E.CONSTANT!), checks all configured stop/EOS IDs,
+// Single warp (32 threads, 0 SMEM, 0 B ptxas reg-spills): reads mapped `d_out_toks` (`m_out_`) and `m_state`
+// strictly via coherent `ld.global.cv` (0 LDG.E.CONSTANT), checks all configured stop/EOS IDs,
 // and publishes packed `(armed_seq << 1) | any_eos` to mapped host memory via `__threadfence_system()`.
 
 __launch_bounds__(32, 1)
@@ -599,8 +599,8 @@ __global__ void deferred_gpu_eos_check_agx_kernel(
 // =================================================================================================
 // 4. Multi-Pool Full-Chain Conditional Graph Gate (`STRATA_MTP_FULL_CHAIN_GRAPH=1`)
 // =================================================================================================
-// Single-warp (32 threads, 0 SMEM, 0 spills): reads portable mapped `m_all_matched` via coherent
-// `ld.global.cv.u32` (0 LDG.E.CONSTANT!) and drives `cudaGraphSetConditional(cond_handle, !all_matched)`.
+// Single-warp (32 threads, 0 SMEM, 0 B ptxas reg-spills): reads portable mapped `m_all_matched` via coherent
+// `ld.global.cv.u32` (0 LDG.E.CONSTANT) and drives `cudaGraphSetConditional(cond_handle, !all_matched)`.
 
 #if !defined(__HIPCC__) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
 __launch_bounds__(32, 1)

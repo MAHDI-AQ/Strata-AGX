@@ -39,7 +39,7 @@ REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
 ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src", "engine/sycl/include")
-LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
+LAUNCH_PATHS = ("terminal/strata_control", "terminal/strata_cli", "terminal/setup.py", "app/host/server", "terminal/serve")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")
 SKIP_PARTS = ("node_modules", "/tests/", "/test/", "__pycache__")
@@ -58,11 +58,21 @@ SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A
 RUNTIME_CFG_RE = re.compile(r'\b((?:lookup|flag|number|truthy)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 # the architecture switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp): unset follows STRATA_Q4_ARCH (=1 turns them on)
 ARCH_FNS = {"q4_arch_flag", "q4_arch_int", "sub_on", "sub_exact"}
-WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
+WRITE_FN_RE = re.compile(r"put|set_env|set_test_env|set_default_env|set_rdna23_env|unset|setenv")
 
-FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri", "flag", "truthy"}
-INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env", "number"}
-FLOAT_FNS = {"env_num", "env_f"}
+FLAG_FNS = {
+    "env_on", "env_flag", "env_flag_on", "env_flag_set", "env_flag_set_nonzero", "env_flag_nonempty",
+    "env_default_on", "env_bool", "env_truthy", "env_truthy_arc", "env_truthy_local",
+    "il_env_on", "kva_env_flag", "env_tri", "env_tri_bool", "lsa_env_truthy",
+    "pf_env_bool", "parse_env_bool", "parse_env_bool_km", "parse_env_flag", "parse_env_on",
+    "parse_env_truthy", "flag", "truthy",
+}
+INT_FNS = {
+    "env_int", "env_int_or", "env_i32", "env_u32", "env_i64", "env_u64", "kva_env_i64",
+    "pf_env_i64", "pf_env_u64", "r9700_q4_env_int", "parse_env_int", "parse_env_i64",
+    "parse_env_i64_km", "parse_env_u64", "a_env", "env_count", "lanes_env", "number",
+}
+FLOAT_FNS = {"env_num", "env_f", "env_float", "env_double", "pf_env_f32", "pf_env_f64", "parse_env_float", "parse_env_double"}
 
 HIP_MACROS = {"STRATA_USE_HIP", "__HIPCC__", "STRATA_HIP_GFX906", "FNX_HIP", "__HIP_PLATFORM_AMD__", "STRATA_HIPBLASLT_AVAILABLE",
               "STRATA_ROCBLAS_AVAILABLE", "__HIP_DEVICE_COMPILE__", "STRATA_PREFILL_MMQ_HIP"}
@@ -258,17 +268,26 @@ def _analyze(lines, i, name, fn, col):
         return "flag", "off", "unset follows STRATA_Q4_ARCH"
     if short in FLAG_FNS or short in INT_FNS or short in FLOAT_FNS or short == "pipe_dbg_env":
         arg = argm.group(1).strip() if argm else None
-        if short == "il_env_on":
+        if short in ("il_env_on", "env_default_on"):
             return "flag", "on", "set to 0 turns it off"
-        if short in ("env_on", "env_flag", "truthy"):
+        if short in ("env_on", "truthy"):
             return "flag", "off", "unset is off"
-        if short == "flag":
-            d = "off" if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
-            return "flag", d, arg or "false"
-        if short == "kva_env_flag":
-            d = None if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
-            return "flag", d, arg
-        if short == "env_tri":
+        if short in (
+            "env_flag", "env_flag_on", "env_flag_set", "env_flag_set_nonzero", "env_flag_nonempty",
+            "env_bool", "env_truthy", "env_truthy_arc", "env_truthy_local",
+            "lsa_env_truthy", "pf_env_bool", "parse_env_bool", "parse_env_bool_km",
+            "parse_env_flag", "parse_env_on", "parse_env_truthy",
+            "flag", "kva_env_flag",
+        ):
+            if arg is None:
+                return "flag", "off", "unset is off"
+            tok = arg.split(",", 1)[0].strip()
+            if tok in ("true", "1"):
+                return "flag", "on", "set to 0 turns it off"
+            if tok in ("false", "0"):
+                return "flag", "off", "unset is off"
+            return "flag", None, arg
+        if short in ("env_tri", "env_tri_bool"):
             return "flag", None, "unset / 0 / non-zero"
         if short == "number":
             vo = re.search(r"\.value_or\(\s*(" + _NUM + r")\s*\)", first)
@@ -285,9 +304,14 @@ def _analyze(lines, i, name, fn, col):
         if i + k < len(lines):
             win.append(lines[i + k])
     text = "\n".join(win)
-    cut = re.search(r'(?:getenv|RuntimeConfig::value|lookup)\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
+    tail_start = len(first.split(name, 1)[0]) + len(name)
+    cut = re.search(r'(?:getenv|RuntimeConfig::value|lookup)\(\s*"STRATA_', text[tail_start:])
     if cut:
-        text = text[: len(first.split(name, 1)[0]) + len(name) + cut.start()]
+        # Keep scanning past a fallback getenv assignment (e.g. `if (!v) v = std::getenv("ALT");`)
+        # so both names pick up their shared integer/float parser below it.
+        before_cut = text[max(tail_start, tail_start + cut.start() - 24) : tail_start + cut.start()]
+        if not re.search(r"=\s*(?:std::)?$", before_cut):
+            text = text[: tail_start + cut.start()]
     prev = lines[i - 1] if i > 0 else ""
     kind = None
     if _FLOAT_RE.search(text):
@@ -337,6 +361,8 @@ def scan_engine():
     sets = collections.defaultdict(list)
     for p in _files(ENGINE_DIRS):
         rel = _rel(p)
+        if _is_test(rel):
+            continue
         lines = _read_lines(p)
         if not any("STRATA_" in l for l in lines):
             continue
@@ -385,7 +411,7 @@ _SET_PATTERNS = [
 
 def _is_test(rel: str) -> bool:
     b = os.path.basename(rel)
-    return (b.startswith("test_") or b.endswith(("_test.py", ".test.mjs", ".test.js", ".spec.mjs")) or b == "terminal/conftest.py"
+    return (b.startswith("test_") or b.endswith(("_test.py", "_test.cpp", "_test.cu", "_test.cc", "_test.hpp", "_test.cuh", ".test.mjs", ".test.js", ".spec.mjs")) or b == "terminal/conftest.py"
             or any(s in "/" + rel for s in SKIP_PARTS))
 
 
@@ -406,7 +432,7 @@ def scan_launch(names):
             if "STRATA_" not in l:
                 continue
             stripped = l.strip()
-            is_comment = stripped.startswith(("#", "//", "*", "/*")) or was_doc or (in_doc and not was_doc and '"""' in l and False)
+            is_comment = stripped.startswith(("#", "//", "*", "/*")) or was_doc or (in_doc and not was_doc and '"""' in l)
             for nm in set(re.findall(r"STRATA_[A-Z0-9_]+(?![A-Z0-9_])", l)):
                 if nm not in names:
                     continue
@@ -429,8 +455,7 @@ def scan_launch(names):
 
 # ---------------------------------------------------------------- engine default tables
 
-DEFAULT_TABLE_FILES = ("engine/src/core/arch_defaults.cpp", "engine/src/core/nv_defaults.cpp", "src/core/amd_community.cpp", "src/core/gfx12_extra.cpp",
-                       "src/core/defaults_026.cpp")
+DEFAULT_TABLE_FILES = ("engine/src/core/arch_defaults.cpp", "engine/src/core/nv_defaults.cpp")
 
 
 _ARCH_LABELS = (
@@ -659,7 +684,7 @@ def _merge_parse(sites):
     kind = next((k for k in ("int", "float", "flag", "string", "debug-gated") if k in kinds), "string")
     if len(set(kinds)) > 1:
         kind = collections.Counter(kinds).most_common(1)[0][0]
-    states = [s["default_state"] for s in sites if s["default_state"]]
+    states = [s["default_state"] for s in sites if s["default_state"] and s["parse"] == kind and kind in ("flag", "debug-gated")]
     dstate = collections.Counter(states).most_common(1)[0][0] if states else None
     dflts = [s["code_default"] for s in sites if s["code_default"] and s["parse"] in ("int", "float")]
     dflt = collections.Counter(dflts).most_common(1)[0][0] if dflts else None

@@ -58,7 +58,7 @@ struct L2TemporalPrefetchSpanSet {
 namespace cuda {
 
 /// Launch `k_prefetch_l2_ranges_agx<<<blocks, 128, 0, stream>>>` (implemented in
-/// `src/agx/cuda/l2_temporal_prefetch_agx.cu`, 0 B SMEM, 0 B spills on sm_86/sm_89).
+/// `src/agx/cuda/l2_temporal_prefetch_agx.cu`, 0 B SMEM, 0 B ptxas reg-spills on sm_86/sm_89).
 void launch_l2_temporal_prefetch_agx(const L2TemporalPrefetchSpanSet& spans, int blocks, void* stream) noexcept;
 
 }  // namespace cuda
@@ -113,16 +113,24 @@ inline int l2_temporal_prefetch_blocks_agx() noexcept {
     return v;
 }
 
+inline std::atomic<int>& l2_temporal_prefetch_mib_explicit_cache_agx() noexcept {
+    static std::atomic<int> v{-1};
+    return v;
+}
+
 /// Per-layer prefetch byte cap from `STRATA_L2_PREFETCH_NEXT_MIB` (default `8` MiB; `0` = uncapped).
 inline int64_t l2_temporal_prefetch_cap_bytes_agx() noexcept {
     auto& st = l2_temporal_prefetch_mib_cache_agx();
     int64_t v = st.load(std::memory_order_acquire);
     if (v < 0) {
         const char* e = std::getenv("STRATA_L2_PREFETCH_NEXT_MIB");
-        v = (e != nullptr && e[0] != '\0') ? std::max<int64_t>(0, std::atoll(e)) : 8;
+        const bool is_explicit = (e != nullptr && e[0] != '\0');
+        constexpr int64_t kMaxPrefetchMib = int64_t(1) << 30;  // 1 PiB ceiling prevents signed shift UB
+        v = is_explicit ? std::clamp<int64_t>(std::atoll(e), 0, kMaxPrefetchMib) : 8;
+        l2_temporal_prefetch_mib_explicit_cache_agx().store(is_explicit ? 1 : 0, std::memory_order_release);
         st.store(v, std::memory_order_release);
     }
-    return v << 20;
+    return static_cast<int64_t>(static_cast<uint64_t>(v) << 20);
 }
 
 /// Auto-clamp the default 8 MiB cap to `<= 0.5 * device_l2_bytes` (protects 6 MiB L2 RTX 3090 -> 3 MiB),
@@ -130,8 +138,7 @@ inline int64_t l2_temporal_prefetch_cap_bytes_agx() noexcept {
 inline int64_t l2_temporal_prefetch_effective_cap_bytes_agx(int64_t device_l2_bytes) noexcept {
     const int64_t raw = l2_temporal_prefetch_cap_bytes_agx();
     if (raw <= 0 || device_l2_bytes <= 0) return raw;
-    const char* e = std::getenv("STRATA_L2_PREFETCH_NEXT_MIB");
-    if (e != nullptr && e[0] != '\0') return raw;
+    if (l2_temporal_prefetch_mib_explicit_cache_agx().load(std::memory_order_acquire) != 0) return raw;
     const int64_t half_l2 = device_l2_bytes / 2;
     return (half_l2 > 0) ? std::min<int64_t>(raw, half_l2) : raw;
 }
@@ -154,6 +161,7 @@ inline void l2_temporal_prefetch_reset_for_tests_agx() noexcept {
     l2_temporal_prefetch_mode_cache_agx().store(-1, std::memory_order_release);
     l2_temporal_prefetch_blocks_cache_agx().store(-1, std::memory_order_release);
     l2_temporal_prefetch_mib_cache_agx().store(-1, std::memory_order_release);
+    l2_temporal_prefetch_mib_explicit_cache_agx().store(-1, std::memory_order_release);
     l2_temporal_prefetch_logged_agx().store(false, std::memory_order_release);
 }
 
@@ -258,13 +266,13 @@ struct L2TemporalPrefetchPlan {
             const auto& w = kv.second;
             const void* p = nullptr;
             uint64_t b = 0;
-            if (w.hc_q8 != nullptr) {
+            if (w.hc_q8 != nullptr && w.elements > 0) {
                 p = w.hc_q8;
                 b = static_cast<uint64_t>(w.elements) / 32u * 34u;
-            } else if (w.native_data != nullptr) {
+            } else if (w.native_data != nullptr && w.native_bytes > 0) {
                 p = w.native_data;
                 b = static_cast<uint64_t>(w.native_bytes);
-            } else if (w.data != nullptr && w.resident) {
+            } else if (w.data != nullptr && w.resident && w.bytes > 0) {
                 p = w.data;
                 b = static_cast<uint64_t>(w.bytes);
             }
@@ -286,7 +294,7 @@ public:
                              cudaStream_t primary_stream, cudaEvent_t primary_fork, cudaEvent_t primary_join,
                              cudaStream_t fallback_stream, cudaEvent_t fallback_fork, cudaEvent_t fallback_join) noexcept
         : cs_(cs) {
-        if (!plan.active_for(target_layer, is_entry, mode_want)) return;
+        if (cs_ == nullptr || !plan.active_for(target_layer, is_entry, mode_want)) return;
         const L2TemporalPrefetchSpanSet* spans = plan.spans_for(target_layer);
         if (spans == nullptr) return;
         cudaStream_t pf_s = nullptr;

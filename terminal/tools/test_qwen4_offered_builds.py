@@ -99,14 +99,14 @@ class OfferedBuilds(unittest.TestCase):
 
     def test_the_tiers_run_on_strata_wherever_the_package_has_no_q4_lite(self):
         # one engine (owner 2026-12-14; AMD 2026-12-16): every backend lists the tiers because `strata` is in every package; an old engine folder that still holds strata-q4-lite changes nothing
-        expected = tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g != "UkisAI-GSQ-RCO-Q2_K_XL")
+        expected = tuple(F.BUILDS) + tuple(OFFERED_GGUF)
         with mock.patch.object(F, "installed_engine_version", lambda components=None: None):
             for backend in ("cuda", "hip"):
                 self.assertEqual(tuple(b for b in F.offered_builds(backend) if b in F.BUILDS), tuple(F.BUILDS), backend)
         for holds in (True, False):
             with mock.patch.object(F, "engine_has_program", return_value=holds), mock.patch.object(F, "installed_engine_version", lambda components=None: None):
                 self.assertEqual(F.offered_builds("hip"), expected, holds)
-                self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g != "UkisAI-GSQ-RCO-Q2_K_XL"), holds)
+                self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS), holds)
                 for backend in ("cuda", "hip", "sycl"):
                     self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, backend), (holds, backend))
 
@@ -143,7 +143,7 @@ class OfferedBuilds(unittest.TestCase):
                     self.assertEqual(models, list(OFFERED_GGUF) + list(F.BUILDS), "the B580 lists UD-Q4_K_XL first and the tiers after the other GGUF builds")
                 elif rows:
                     pool = F.GGUF_BUILDS if name == "nvidia" else OFFERED_GGUF
-                    want = list(F.BUILDS) + [g for g in pool if g != "UkisAI-GSQ-RCO-Q2_K_XL" and (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS or g in F.ABIRAY_BUILDS or "metal" in F.GGUF_QUANTS[g]["backends"])]          # (a Mac lists the GSQ-RCO builds Metal runs: kquants + Abiray Q4_K_S + IQ3_XXS + IQ3_S)
+                    want = list(F.BUILDS) + [g for g in pool if (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS or g in F.ABIRAY_BUILDS or "metal" in F.GGUF_QUANTS[g]["backends"])]          # (a Mac lists the GSQ-RCO builds Metal runs: kquants + Abiray Q4_K_S + IQ3_XXS + IQ3_S)
                     self.assertEqual(models, want, name)
 
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
@@ -158,7 +158,7 @@ class OfferedBuilds(unittest.TestCase):
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
                 pool = F.GGUF_BUILDS if app is None else tuple(g for g in OFFERED_GGUF if g not in F.ABIRAY_BUILDS)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in pool if g != "UkisAI-GSQ-RCO-Q2_K_XL" and (q2kxl or g != "GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in pool if (q2kxl or g != "GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
 
 
 if __name__ == "__main__":

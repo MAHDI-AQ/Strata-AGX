@@ -2,7 +2,9 @@
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/agx/core_hooks.hpp"   // AGX-HOOK:mtp-core-hooks-inc
+#ifdef STRATA_AGX_EXT
 #include "strata/agx/mtp_merged_pass.hpp"   // AGX-HOOK:mtp-merged-inc
+#endif
 #include "strata/core/batch_wide_groups.hpp"
 #include "strata/core/mtp_geometry_error.hpp"
 #include "strata/core/mtp_head_rule.hpp"

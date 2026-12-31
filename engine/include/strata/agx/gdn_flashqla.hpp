@@ -1,24 +1,9 @@
 #pragma once
-// include/strata/agx/gdn_flashqla.hpp - FlashQLA Long-Context Stable Chunkwise GDN Prefill & Fused Epilogue.
-//
-// Inspired by FlashQLA (arXiv:2611.32039v1) and hardened against flash-linear-attention (#792 / PR #794)
-// multimodal off-diagonal/unpadded-tail numerical corruption. Opt-in via STRATA_GDN_FLASHQLA=1 (default=0).
-//
-// Core architectural guarantees:
-//   1. Fused Sidecar Prep Epilogue (1 kernel launch per GDN layer, eliminating 90+ elementwise launches/chunk
-//      across 30 GDN layers):
-//        conv4 + SiLU + overflow-safe max-scaled Q/K L2-norm + race-free conv_hist update
-//        + softplus(alpha + dt) * ssm_a + chunk-local FP32 Gamma_[c] cumsum + sigmoid(beta).
-//   2. Decoupled FP32 Cumulative Gate Decay:
-//        Cumulative log-decay Gamma_[c](t) = sum_{m=0}^t gate_{c*32+m} stays strictly chunk-local in FP32
-//        and is factored into FP32 accumulators outside any low-precision scaling (eliminating 2^(ed-es) /
-//        exp(gL)*2^(ed+8) cross-exponent overflow/underflow at 131K-262K contexts).
-//   3. Strict Causal & Tail Boundary Masking (fla #792 guard):
-//        Every intra-chunk Gram matrix A[t,i] (i < t && t < n && i < n) and P[t,i] (i <= t && t < n && i < n)
-//        and triangular inverse W = (I + A)^{-1} strictly masks unpadded tail rows, preventing NaN/"!!!!!"
-//        drift on arbitrary multimodal / variable-length sequences.
-//   4. Optional GDN BF16OUT (`STRATA_PF_GDN_BF16OUT=1`, gated to T >= 256 with NaN-preserving [-65504, 65504]
-//      FP16 clamp when emitting FP16, preserving pad columns [HV*S, ld16) untouched).
+// include/strata/agx/gdn_flashqla.hpp - Long-context chunkwise GDN prefill and fused prep epilogue
+// (`STRATA_GDN_FLASHQLA=1`, default 0; adapted from arXiv:2611.32039v1).
+// Fuses conv4 + SiLU + max-scaled Q/K L2-norm + conv_hist + softplus/cumsum/sigmoid in one launch,
+// keeps cumulative gate decay chunk-local in FP32, masks unpadded causal tails, and supports
+// optional `STRATA_PF_GDN_BF16OUT=1` output.
 
 #include <algorithm>
 #include <cmath>
@@ -111,7 +96,7 @@ inline void flashqla_chunk_scan_fp32_cpu(
 
     for (int t0 = 0; t0 < T; t0 += CH) {
         const int n = std::min(CH, T - t0);
-        // 1. Chunk-local FP32 cumulative gate decay Gamma_[c](i) (resets to 0 every chunk!)
+        // 1. Chunk-local FP32 cumulative gate decay Gamma_[c](i) (resets to 0 every chunk)
         float gam[CH] = {};
         float acc = 0.0f;
         for (int i = 0; i < n; ++i) {
@@ -150,7 +135,7 @@ inline void flashqla_chunk_scan_fp32_cpu(
             }
         }
 
-        // 4. Decoupled FP32 inter + intra chunk recurrence (zero cross-exponent scaling!)
+        // 4. Decoupled FP32 inter + intra chunk recurrence (zero cross-exponent scaling)
         std::vector<float> Y(static_cast<size_t>(n * S), 0.0f);
         std::vector<float> D(static_cast<size_t>(n * S), 0.0f);
         std::vector<float> QS(static_cast<size_t>(n * S), 0.0f);

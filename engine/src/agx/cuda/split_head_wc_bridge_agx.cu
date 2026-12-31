@@ -2,15 +2,15 @@
 // Mandatory 1-Shot Coalesced VRAM Pull for Non-P2P Multi-Shard LM-Head Peers
 // (`STRATA_SPLIT_HEAD_TP2_WC_BRIDGE=1`, default 0).
 //
-// Strict PTX coherency contract (sm_80+, 0 B STACK/LOCAL spills, LDG.*CONSTANT == 0):
+// Strict PTX coherency contract (sm_80+, 0 B ptxas reg-spills, LDG.*CONSTANT == 0):
 //   1. TX (`split_head_wc_push_u4_kernel`): streams 128-bit `st.global.cs.v4.u32` (`STG.E.EF.128`)
-//      into Write-Combined host memory, executes `__syncthreads()`, bumps in-graph device-resident
-//      monotonic `*d_tx_epoch`, executes `__threadfence_system()`, and publishes via
-//      `st.release.sys.global.u32` to separate coherent (NON-WC) 64B-padded flag(s).
+//      into Write-Combined host memory, executes `__threadfence_system()` on all writing lanes
+//      BEFORE `__syncthreads()`, bumps in-graph device-resident monotonic `*d_tx_epoch`, and
+//      publishes via `st.release.sys.global.u32` to separate coherent (NON-WC) 64B-padded flag(s).
 //   2. RX (`split_head_wc_wait_and_pull_u4_kernel`): bumps in-graph `*d_rx_epoch`, runs bounded
 //      relaxed-poll-single-acquire on coherent `m_flag` (with `%globaltimer` watchdog + `m_abort_flag`),
 //      then performs ONE coalesced 128-bit pull via `ld.global.cv.v4.u32` (`LDG.E.128.STRONG.SYS` —
-//      bypassing BOTH L1 & L2 so CUDA Graph replays never read stale lines!) and writes into local
+//      bypassing BOTH L1 & L2 so CUDA Graph replays never read stale lines) and writes into local
 //      VRAM via cache-allocating `st.global.v4.u32` (`STG.E.128`, NOT `.cs`!) so downstream
 //      multi-CTA kernels hit L2-hot local VRAM and never suffer multi-CTA WC read cliffs.
 
@@ -40,12 +40,13 @@ split_head_wc_push_u4_kernel(const void* d_src, void* m_wc_dst, int n_vec4,
                      :: "l"(dst4 + i), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                      : "memory");
     }
+    // All writing lanes must fence their WC payload stores at system scope BEFORE __syncthreads()
+    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
         uint32_t ep = (*d_tx_epoch) + 1u;
         if (ep == 0u) ep = 1u;
         *d_tx_epoch = ep;
-        __threadfence_system();
         if (m_flag0 != nullptr) {
             asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(m_flag0), "r"(ep) : "memory");
         }
@@ -116,7 +117,7 @@ split_head_wc_wait_and_pull_u4_kernel(void* m_wc_src, void* d_dst, int n_vec4,
     if (s_fault != 0u) return;
 
     // Mandatory 1-shot coalesced VRAM pull: ld.global.cv.v4.u32 bypasses L1 & L2 on peer-written WC
-    // host memory; st.global.v4.u32 allocates into local L2 so downstream multi-CTA kernels stay hot!
+    // host memory; st.global.v4.u32 allocates into local L2 so downstream multi-CTA kernels stay hot.
     uint4* src4 = static_cast<uint4*>(m_wc_src);
     uint4* dst4 = static_cast<uint4*>(d_dst);
     for (int i = static_cast<int>(threadIdx.x); i < n_vec4; i += static_cast<int>(blockDim.x)) {
@@ -142,7 +143,7 @@ bool split_head_wc_push_u4_agx(const void* d_src, void* m_wc_dst, size_t bytes,
                                uint32_t* m_flag0, uint32_t* m_flag1, uint32_t* m_flag2,
                                void* stream) noexcept {
     if (d_src == nullptr || m_wc_dst == nullptr || d_tx_epoch == nullptr ||
-        bytes == 0u || (bytes & 15u) != 0u) {
+        bytes == 0u || (bytes & 15u) != 0u || (bytes >> 4) > static_cast<size_t>(INT32_MAX)) {
         return false;
     }
     if ((reinterpret_cast<uintptr_t>(d_src) & 15u) != 0u ||
@@ -160,7 +161,7 @@ bool split_head_wc_wait_and_pull_u4_agx(void* m_wc_src, void* d_dst, size_t byte
                                         const uint32_t* m_abort_flag, uint32_t* m_fault_flag,
                                         uint64_t timeout_ns, void* stream) noexcept {
     if (m_wc_src == nullptr || d_dst == nullptr || d_rx_epoch == nullptr || m_flag == nullptr ||
-        bytes == 0u || (bytes & 15u) != 0u) {
+        bytes == 0u || (bytes & 15u) != 0u || (bytes >> 4) > static_cast<size_t>(INT32_MAX)) {
         return false;
     }
     if ((reinterpret_cast<uintptr_t>(m_wc_src) & 15u) != 0u ||

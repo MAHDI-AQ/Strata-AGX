@@ -4,7 +4,7 @@
 // Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (WITHOUT -use_fast_math).
 // 0-ULP 24-CTA `ple_postops_slot_batch_24cta_sm89_kernel` lives in `ple_postops_fast_agx.cu`
 // compiled with `--use_fast_math` matching upstream `native_ple_postops.cu`.
-// Zero STACK/LOCAL spills across sm_86 and sm_89!
+// Zero ptxas reg-spills across sm_86 and sm_89.
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
@@ -21,7 +21,7 @@ namespace {
 
 constexpr uint32_t kPleMissRingMask = 65535u;  // 65536-entry ring (power of 2)
 
-// Constant-index 64-entry byte lookup (avoids dynamic indexing into kernel-param array -> 0 STACK spills!).
+// Constant-index 64-entry byte lookup (avoids dynamic indexing into kernel-param array -> 0 B ptxas reg-spills).
 __device__ __forceinline__ uint8_t ple_lut64_at(const uint8_t (&t)[kPleVramBuckets], uint32_t idx) {
     const uint32_t hi = (idx >> 2) & 15u;
     const uint32_t sh = (idx & 3u) << 3;
@@ -60,7 +60,7 @@ __device__ __forceinline__ uint32_t ple_weight8_at(const uint8_t (&w)[kPleVramMa
     }
 }
 
-// Constant-index shard selector (avoids dynamic indexing into kernel-param array -> 0 STACK spills!).
+// Constant-index shard selector (avoids dynamic indexing into kernel-param array -> 0 B ptxas reg-spills).
 __device__ __forceinline__ void select_ple_shard(const PleVramDevDesc& c, uint32_t shard,
                                                  const uint32_t*& out_tag4, const uint8_t*& out_pool,
                                                  uint32_t& out_mask, uint32_t& out_log2,
@@ -92,7 +92,7 @@ __device__ __forceinline__ uint4 ple_ld_global_cs_v4(const void* ptr16) {
 }
 
 // Coherent loads for mutable host-mapped `row_ids` and dynamically promoted peer/local `tag4`
-// (NEVER __ldg / LDG.*CONSTANT on mutable buffers!).
+// (NEVER __ldg / LDG.*CONSTANT on mutable buffers).
 __device__ __forceinline__ uint32_t ple_ld_global_cv_u32(const uint32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t v = 0u;
@@ -158,13 +158,13 @@ __device__ __forceinline__ uint8_t ple_ld_global_cg_u8(const uint8_t* ptr) {
 }
 
 // Template Format: 0 = BF16 (2 B/val), 1 = Q8_0 (34 B/32 vals).
-// 2 warps (64T, __launch_bounds__(64, 8)) per CTA -> 4x CTA saturation across SMs/L2 slices!
+// 2 warps (64T, __launch_bounds__(64, 8)) per CTA -> 4x CTA saturation across SMs/L2 slices.
 // 1 warp (32 lanes) per PLE row -> O(1) 4-way SWAR quotient-tag lookup (single-GPU or asymmetric
 // distributed per-GPU sharded VRAM, supporting BOTH power-of-two AND non-power-of-two set counts
 // via Granlund-Montgomery fast divmod) with streaming 128-bit ld.global.cs.v4.u32 loads (zero L2
 // thrash on remote BAR1/UVA reads), coherent ld.global.cv/cg loads on mutable row_ids & tag4
 // (ZERO LDG.*CONSTANT), host-guarded uint32_t dst/Q8_0 inner-loop offsets (strictly keeping
-// size_t for multi-GiB r * rb_host & slot * rb_dev!), and GPU-VRAM atomic miss log.
+// size_t for multi-GiB r * rb_host & slot * rb_dev), and GPU-VRAM atomic miss log.
 template <int FMT>
 __launch_bounds__(64, 8)
 __global__ void ple_gather_hybrid_vram_uva_agx_kernel(
@@ -183,15 +183,23 @@ __global__ void ple_gather_hybrid_vram_uva_agx_kernel(
         ? (out_fp32 + static_cast<uint32_t>(warp_global) * hd)
         : (out_fp32 + static_cast<size_t>(warp_global) * static_cast<size_t>(hd));
     if (static_cast<uint64_t>(r) >= c.n_rows) {
-        const uint32_t hd4 = hd >> 2;
-        for (uint32_t i = lane; i < hd4; i += 32u) {
-            reinterpret_cast<float4*>(dst)[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (((hd & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
+            const uint32_t hd4 = hd >> 2;
+            for (uint32_t i = lane; i < hd4; i += 32u) {
+                reinterpret_cast<float4*>(dst)[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        } else {
+            for (uint32_t i = lane; i < hd; i += 32u) {
+                dst[i] = 0.0f;
+            }
         }
         return;
     }
 
-    uintptr_t src_addr = 0;
-    uint32_t hit_u = 0u;
+    uintptr_t tag4_addr = 0;
+    uintptr_t pool_addr = 0;
+    uint32_t set_val = 0u;
+    uint32_t tag_val = 0u;
     if (lane == 0) {
         const uint32_t* tag4_ptr = c.tag4;
         const uint8_t* pool_ptr = c.vram_pool;
@@ -226,28 +234,44 @@ __global__ void ple_gather_hybrid_vram_uva_agx_kernel(
         }
 
         if (can_vram) {
-            uint32_t set = 0u;
-            uint32_t tag = 0u;
             if (is_pow2 != 0u) {
-                set = local_r & mask;
-                tag = (local_r >> log2s) & 0xFFu;
+                set_val = local_r & mask;
+                tag_val = (local_r >> log2s) & 0xFFu;
             } else if (n_sets > 1u) {
                 const uint32_t t = __umulhi(div_m, local_r);
                 const uint32_t q = (t + ((local_r - t) >> 1u)) >> div_sh;
-                set = local_r - q * n_sets;
-                tag = q & 0xFFu;
+                set_val = local_r - q * n_sets;
+                tag_val = q & 0xFFu;
             } else {
-                set = 0u;
-                tag = local_r & 0xFFu;
+                set_val = 0u;
+                tag_val = local_r & 0xFFu;
             }
-            const uint32_t t4 = ple_ld_acquire_sys_u32(tag4_ptr + set);
-            const uint32_t x = t4 ^ (tag * 0x01010101u);
+            tag4_addr = reinterpret_cast<uintptr_t>(tag4_ptr + set_val);
+            pool_addr = reinterpret_cast<uintptr_t>(pool_ptr);
+        }
+    }
+    // Warp-wide ld.acquire.sys on tag4[set] so all 32 lanes establish a .sys acquire ordering edge
+    // before reading VRAM-pool row payloads (coalesced single 4B transaction across the warp).
+    const uint32_t t4_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(tag4_addr & 0xFFFFFFFFull), 0);
+    const uint32_t t4_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(tag4_addr >> 32), 0);
+    const uintptr_t t4_addr_w = (static_cast<uintptr_t>(t4_hi) << 32) | static_cast<uintptr_t>(t4_lo);
+    uint32_t t4 = 0u;
+    if (t4_addr_w != 0u) {
+        t4 = ple_ld_acquire_sys_u32(reinterpret_cast<const uint32_t*>(t4_addr_w));
+    }
+
+    uintptr_t src_addr = 0;
+    uint32_t hit_u = 0u;
+    if (lane == 0) {
+        if (tag4_addr != 0) {
+            const uint32_t x = t4 ^ (tag_val * 0x01010101u);
             const uint32_t nz = ((x & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x;
             const uint32_t eq = ~nz & 0x80808080u;
             if (eq != 0u) {
                 const uint32_t way = static_cast<uint32_t>(__ffs(static_cast<int>(eq)) - 1) >> 3;
-                const size_t slot = (static_cast<size_t>(set) << 2) | static_cast<size_t>(way);
-                src_addr = reinterpret_cast<uintptr_t>(pool_ptr + slot * static_cast<size_t>(c.rb_dev));
+                const size_t slot = (static_cast<size_t>(set_val) << 2) | static_cast<size_t>(way);
+                src_addr = reinterpret_cast<uintptr_t>(
+                    reinterpret_cast<const uint8_t*>(pool_addr) + slot * static_cast<size_t>(c.rb_dev));
                 hit_u = 1u;
             }
         }
@@ -265,7 +289,8 @@ __global__ void ple_gather_hybrid_vram_uva_agx_kernel(
     const uint8_t* src = reinterpret_cast<const uint8_t*>((static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo));
 
     if constexpr (FMT == 0) {
-        if (((hd & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u)) {
+        if (((hd & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
             const uint32_t hd8 = hd >> 3;
             const uint4* src16 = reinterpret_cast<const uint4*>(src);
             float4* dst4 = reinterpret_cast<float4*>(dst);
@@ -284,7 +309,8 @@ __global__ void ple_gather_hybrid_vram_uva_agx_kernel(
                     __uint_as_float((v.w & 0xFFFFu) << 16),
                     __uint_as_float(v.w & 0xFFFF0000u));
             }
-        } else {
+        } else if (((hd & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u) &&
+                   ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
             const uint32_t hd4 = hd >> 2;
             for (uint32_t i = lane; i < hd4; i += 32u) {
                 const uint2 v = is_vram_hit ? ple_ld_global_cg_v2(reinterpret_cast<const uint2*>(src) + i)
@@ -294,6 +320,13 @@ __global__ void ple_gather_hybrid_vram_uva_agx_kernel(
                 const float f2 = __uint_as_float((v.y & 0xFFFFu) << 16);
                 const float f3 = __uint_as_float(v.y & 0xFFFF0000u);
                 reinterpret_cast<float4*>(dst)[i] = make_float4(f0, f1, f2, f3);
+            }
+        } else {
+            for (uint32_t i = lane; i < hd; i += 32u) {
+                const uint8_t b0 = is_vram_hit ? ple_ld_global_cg_u8(src + i * 2u) : src[i * 2u];
+                const uint8_t b1 = is_vram_hit ? ple_ld_global_cg_u8(src + i * 2u + 1u) : src[i * 2u + 1u];
+                const uint32_t bits = (static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8)) << 16;
+                dst[i] = __uint_as_float(bits);
             }
         }
     } else {
@@ -336,7 +369,7 @@ __global__ void ple_install_promoted_agx_kernel(
     const uint4* s4 = reinterpret_cast<const uint4*>(prom_rows + static_cast<size_t>(idx) * static_cast<size_t>(rb_dev));
     uint4* d4 = reinterpret_cast<uint4*>(vram_pool + slot * static_cast<size_t>(rb_dev));
     for (uint32_t i = lane; i < n_u4; i += 32u) d4[i] = ple_ld_global_cg_v4(s4 + i);
-    // All writing lanes must fence their payload stores to system scope BEFORE __syncwarp() + lane-0 st.release.sys!
+    // All writing lanes must fence their payload stores to system scope BEFORE __syncwarp() + lane-0 st.release.sys.
     __threadfence_system();
     __syncwarp();
     if (lane == 0u) {
@@ -357,11 +390,11 @@ __global__ void ple_postops_24cta_sm89_kernel(
     const float* up_w,
     float* residual_io,
     int n_tokens, int dim) {
-    const int total = n_tokens * dim;
-    const int gid0 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int stride = static_cast<int>(gridDim.x) * blockDim.x;
-    for (int idx = gid0; idx < total; idx += stride) {
-        const int c = idx % dim;
+    const int64_t total = static_cast<int64_t>(n_tokens) * static_cast<int64_t>(dim);
+    const int64_t gid0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = gid0; idx < total; idx += stride) {
+        const int64_t c = idx % dim;
         const float x = ple_in[idx];
         const float gv = x * gate_w[c];
         const float uv = x * up_w[c];
@@ -396,7 +429,8 @@ void ple_install_promoted_agx(const uint8_t* d_prom_rows, const uint32_t* d_prom
                               uint8_t* d_vram_pool, uint32_t* d_tag4,
                               uint32_t rb_dev, uint32_t count, void* stream) noexcept {
     if (count == 0u || d_prom_rows == nullptr || d_prom_set == nullptr || d_prom_way == nullptr ||
-        d_prom_tag4 == nullptr || d_vram_pool == nullptr || d_tag4 == nullptr || (rb_dev & 15u) != 0u) {
+        d_prom_tag4 == nullptr || d_vram_pool == nullptr || d_tag4 == nullptr || (rb_dev & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(d_prom_rows) | reinterpret_cast<uintptr_t>(d_vram_pool)) & 15u) != 0u) {
         return;
     }
     const unsigned blocks = (count + 7u) / 8u;

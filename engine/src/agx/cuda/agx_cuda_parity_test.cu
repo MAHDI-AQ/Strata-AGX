@@ -1,8 +1,8 @@
-// src/agx/cuda/agx_cuda_parity_test.cu - Comprehensive FP32 Numerical Parity & Sanitizer Suite
-// for all Strata-AGX Wave 2 CUDA Sidecar Kernels on sm_86 / sm_89:
-//   1. All 7 Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S MoE INT8 TC 2-CTA pairs (+ DM16 FP16 output + odd tails):
+// src/agx/cuda/agx_cuda_parity_test.cu - FP32 Numerical Parity & Sanitizer Suite
+// for Strata-AGX CUDA Sidecar Kernels on sm_86 / sm_89:
+//   1. All 7 Qwen4-35B-A3B MoE INT8 TC 2-CTA pairs (+ DM16 FP16 output + odd tails):
 //      IQ4_XS/IQ4_XS, IQ4_XS/Q4_K, Q3_K/IQ4_XS, Q4_K/Q4_K, Q2_K/IQ4_XS, Q3_K/Q4_K, Q4_K/IQ4_XS
-//   2. KL-clean W8I8_KGRP=32 (native Q8_0 zero-loss) & W8I8_KGRP=128 with 50x outlier channels (#10804 proof)
+//   2. Grouped W8I8_KGRP=32 (native Q8_0 zero-loss) & W8I8_KGRP=128 with 50x outlier channels
 //   3. Static PEFT LoRA Q8_0 / BF16 merge + exact vision lora_scale=0.0 delta cancellation (delta=-1.0f)
 //   4. Distributed per-GPU BF16 PLE hybrid VRAM/UVA gather (n_shards=1 and n_shards=2) + promoter install
 //   5. Zero-DRAM Top-64 exact match on vocab=248320
@@ -57,6 +57,19 @@ using namespace strata::agx::cuda;
             std::exit(2);                                                                            \
         }                                                                                            \
     } while (0)
+
+void set_env_portable(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+void unset_env_portable(const char* name) {
+    set_env_portable(name, nullptr);
+}
 
 constexpr int kEmbd = static_cast<int>(strata::core::kCompiledGeometry.n_embd);
 constexpr int kFF   = static_cast<int>(strata::core::kCompiledGeometry.n_ff);
@@ -171,9 +184,6 @@ void fill_valid_random_blocks(int t, std::vector<uint8_t>& buf, int n_blocks, st
             std::memcpy(p, &d, 2);
         } else if (t == T_Q2_0) {
             uint16_t d = f32_to_f16_bits(sd(rng) * 0.5f);
-            std::memcpy(p, &d, 2);
-        } else if (t == T_IQ3_S || t == T_IQ3_XXS) {
-            uint16_t d = f32_to_f16_bits(sp(rng) * 0.004f);
             std::memcpy(p, &d, 2);
         } else if (t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S) {
             uint16_t d = f32_to_f16_bits(sp(rng) * 0.008f);
@@ -463,7 +473,7 @@ bool test_moe_pair(int gu_t, int d_t, int n_tokens, int n_experts, int top_k, in
         h_x_f32[i] = bf16_bits_to_f32_h(h_x_bf16[i]);
     }
 
-    // Build routing grouped by expert (including uneven counts to test partial tiles and >64/>128 splits!)
+    // Build routing grouped by expert (including uneven counts to test partial tiles and >64/>128 splits)
     const int n_rows = n_tokens * top_k;
     std::vector<int32_t> h_off(n_experts + 1, 0);
     std::vector<int32_t> h_tok(n_rows);
@@ -543,7 +553,7 @@ bool test_moe_pair(int gu_t, int d_t, int n_tokens, int n_experts, int top_k, in
         }
     }
 
-    // GPU execution via public try_moe_prefill_i8_2cta (with 4 KiB pre/post dual-canary OOB guards!)
+    // GPU execution via public try_moe_prefill_i8_2cta (with 4 KiB pre/post dual-canary OOB guards)
     constexpr size_t kCanaryBytes = 4096u;
     constexpr uint32_t kPreCanary = 0xDEADBEEFu;
     constexpr uint32_t kPostCanary = 0xCAFEBABEu;
@@ -620,9 +630,9 @@ bool test_moe_pair(int gu_t, int d_t, int n_tokens, int n_experts, int top_k, in
     // Optional DM16 native-hook parity verification (verifies FP16 down output directly)
     bool dm16_ok = true;
     if (test_dm16) {
-        setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
-        setenv("STRATA_PF_MOE_IQ_I8_2CTA", "1", 1);
-        setenv("STRATA_PF_DM16_MIN_T", "0", 1);
+        set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
+        set_env_portable("STRATA_PF_MOE_IQ_I8_2CTA", "1");
+        set_env_portable("STRATA_PF_DM16_MIN_T", "0");
         strata::agx::reset_env_for_tests();
         strata::agx::reset_prefill_env_for_tests();
         std::vector<const uint8_t*> ptrs(n_experts);
@@ -630,7 +640,7 @@ bool test_moe_pair(int gu_t, int d_t, int n_tokens, int n_experts, int top_k, in
         auto align256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
         const size_t xa_b = align256(static_cast<size_t>(n_tokens) * (kEmbd / 64) * 80u);
         const size_t ha_b = align256(static_cast<size_t>(n_rows) * (kFF / 64) * 80u);
-        // d_scr already holds canonical Q8_1 xa from try_moe_prefill_i8_2cta!
+        // d_scr already holds canonical Q8_1 xa from try_moe_prefill_i8_2cta.
         uint8_t* d_ha = d_scr + xa_b;
         float* d_dm16 = reinterpret_cast<float*>(d_ha + ha_b);
         bool used = false;
@@ -676,9 +686,9 @@ bool test_moe_pair(int gu_t, int d_t, int n_tokens, int n_experts, int top_k, in
 }
 
 bool test_w8i8_kgrp_outlier_proof() {
-    // Reproduces #10804 failure mode: 50x outlier spike in 4 channels across K=2048!
-    // Proves K_GRP=32 (native Q8_0 zero-loss unpack) & K_GRP=128 stay KL < 1e-4 on sm_86.
-    const int64_t T = 67, N = 130, K = 2048;  // odd T=67, non-tile-aligned N=130!
+    // Reproduces coarse per-row W8A8 outlier failure mode: 50x outlier spike in 4 channels across K=2048.
+    // Verifies K_GRP=32 (native Q8_0 zero-loss unpack) & K_GRP=128 stay KL < 1e-4 on sm_86.
+    const int64_t T = 67, N = 130, K = 2048;  // odd T=67, non-tile-aligned N=130
     std::mt19937 rng(777u);
     std::normal_distribution<float> nd(0.0f, 0.25f);
 
@@ -687,7 +697,7 @@ bool test_w8i8_kgrp_outlier_proof() {
     for (int64_t t = 0; t < T; ++t) {
         for (int64_t k = 0; k < K; ++k) {
             float v = nd(rng);
-            if (k == 7 || k == 513 || k == 1029 || k == 1999) v *= 50.0f;  // 50x channel outliers!
+            if (k == 7 || k == 513 || k == 1029 || k == 1999) v *= 50.0f;  // 50x channel outliers.
             h_x16[t * K + k] = f32_to_f16_bits(v);
             h_xf[t * K + k] = f16_bits_to_f32(h_x16[t * K + k]);
         }
@@ -754,7 +764,7 @@ bool test_w8i8_kgrp_outlier_proof() {
     CK(cudaDeviceSynchronize());
     std::vector<float> got128(T * N);
     CK(cudaMemcpy(got128.data(), d_y, ref_y.size() * 4, cudaMemcpyDeviceToHost));
-    // Verify K_GRP=128 exactness against group-128 quantized CPU reference (from exact h_w16 inputs) even under 50x outliers!
+    // Verify K_GRP=128 exactness against group-128 quantized CPU reference (from exact h_w16 inputs) even under 50x outliers.
     std::vector<float> h_w16f(N * K);
     for (int64_t i = 0; i < N * K; ++i) h_w16f[i] = f16_bits_to_f32(h_w16[i]);
     std::vector<float> h_xq128(T * K), h_wq128(N * K), ref_y_q128(T * N, 0.0f);
@@ -794,7 +804,7 @@ bool test_w8i8_kgrp_outlier_proof() {
 
     // Verify try_gemm_w8i8_kgrp_agx U1 dispatch fixes:
     //   (a) dual-view HC buffer (x_bf16 != nullptr && x_bf16 != x_f16) accepted,
-    //   (b) padded ldx = K + 64 (with NaN sentinel in padding cols!) exact,
+    //   (b) padded ldx = K + 64 (with NaN sentinel in padding cols) exact,
     //   (c) writer-stamped x_epoch X_i8 reuse hits even with CACHE_MIB=0,
     //   (d) BF16-only activation (x_bf16 == x_f16) cleanly rejected.
     bool ok_u1 = true;
@@ -810,9 +820,9 @@ bool test_w8i8_kgrp_outlier_proof() {
 
         int cur_dev = 0;
         CK(cudaGetDevice(&cur_dev));
-        setenv("STRATA_PF_W8I8_KGRP", "32", 1);
-        setenv("STRATA_PF_W8I8_KGRP_FORCE_SM89", "1", 1);
-        setenv("STRATA_PF_W8I8_KGRP_CACHE_MIB", "0", 1);
+        set_env_portable("STRATA_PF_W8I8_KGRP", "32");
+        set_env_portable("STRATA_PF_W8I8_KGRP_FORCE_SM89", "1");
+        set_env_portable("STRATA_PF_W8I8_KGRP_CACHE_MIB", "0");
         strata::agx::reset_env_for_tests();
         strata::agx::reset_prefill_env_for_tests();
         gemm_w8i8_kgrp_cache_clear_agx();
@@ -833,7 +843,7 @@ bool test_w8i8_kgrp_outlier_proof() {
         a.scratch_bytes = scr_b;
         a.dev = cur_dev;
         a.stream = nullptr;
-        a.x_bf16 = d_w16;   // distinct non-null BF16 view -> must NOT reject!
+        a.x_bf16 = d_w16;   // distinct non-null BF16 view -> must NOT reject.
         a.x_epoch = 42u;
 
         CK(cudaMemset(d_y, 0, ref_y.size() * 4u));
@@ -846,7 +856,7 @@ bool test_w8i8_kgrp_outlier_proof() {
         const ParityMetrics mu1 = compute_metrics(got_u1.data(), ref_y.data(), static_cast<int>(T), static_cast<int>(N));
 
         AgxW8I8KgrpArgs a_bf16_only = a;
-        a_bf16_only.x_bf16 = d_xpad;  // BF16-only view -> must fail closed!
+        a_bf16_only.x_bf16 = d_xpad;  // BF16-only view -> must fail closed.
         const bool bf16_only_rejected = !try_gemm_w8i8_kgrp_agx(a_bf16_only);
 
         ok_u1 = call1 && call2 && (st1.x_hits == st0.x_hits + 1u) &&
@@ -856,9 +866,9 @@ bool test_w8i8_kgrp_outlier_proof() {
                     int(bf16_only_rejected), mu1.max_row_kl, mu1.cos_sim, ok_u1 ? "PASS" : "FAIL");
 
         gemm_w8i8_kgrp_cache_clear_agx();
-        unsetenv("STRATA_PF_W8I8_KGRP");
-        unsetenv("STRATA_PF_W8I8_KGRP_FORCE_SM89");
-        unsetenv("STRATA_PF_W8I8_KGRP_CACHE_MIB");
+        unset_env_portable("STRATA_PF_W8I8_KGRP");
+        unset_env_portable("STRATA_PF_W8I8_KGRP_FORCE_SM89");
+        unset_env_portable("STRATA_PF_W8I8_KGRP_CACHE_MIB");
         strata::agx::reset_env_for_tests();
         strata::agx::reset_prefill_env_for_tests();
         CK(cudaFree(d_xpad));
@@ -913,7 +923,7 @@ bool test_lora_static_and_vision_bypass() {
         for (int o = 0; o < out_d; ++o)
             for (int k = 0; k < in_d; ++k) y_merged[t * out_d + o] += h_x[t * in_d + k] * bf16_bits_to_f32_h(h_wm[o * in_d + k]);
 
-    // Vision bypass: delta_scale = -1.0f subtracts (B_eff @ (A @ x)) to recover exact base!
+    // Vision bypass: delta_scale = -1.0f subtracts (B_eff @ (A @ x)) to recover exact base.
     CK(cudaMemcpy(d_y, y_merged.data(), y_merged.size() * 4, cudaMemcpyHostToDevice));
     ok = ok && lora_apply_delta_agx(d_x, d_y, d_a, d_b, d_mid, T, in_d, out_d, rank, 0.0f, nullptr);   // no-op check
     ok = ok && lora_apply_delta_agx(d_x, d_y, d_a, d_b, d_mid, T, in_d, out_d, rank, -1.0f, nullptr);  // vision bypass
@@ -931,7 +941,7 @@ bool test_lora_static_and_vision_bypass() {
 }
 
 bool test_ple_distributed_and_sidecars() {
-    // 1. Distributed 2-shard BF16 PLE hybrid VRAM + Host-UVA gather (0-ULP exact!)
+    // 1. Distributed 2-shard BF16 PLE hybrid VRAM + Host-UVA gather (0-ULP exact)
     const uint32_t n_rows = 256, hd = 128, rb = hd * 2;
     const uint32_t n_sets = 16, set_mask = n_sets - 1, log2_sets = 4;
     std::mt19937 rng(42u);
@@ -947,7 +957,7 @@ bool test_ple_distributed_and_sidecars() {
     CK(cudaHostGetDevicePointer(&d_uva, h_uva, 0));
 
     // Shard 0 resident (p2p_readable=1) with promoted row 10 (local_r = 5 -> set=5, tag=0)
-    // Shard 1 non-P2P (p2p_readable=0) -> cleanly falls back to host_uva_ple!
+    // Shard 1 non-P2P (p2p_readable=0) -> cleanly falls back to host_uva_ple.
     uint32_t* d_tag0 = nullptr;
     uint8_t* d_pool0 = nullptr;
     CK(cudaMalloc(&d_tag0, n_sets * sizeof(uint32_t)));
@@ -1158,9 +1168,9 @@ bool test_ple_distributed_and_sidecars() {
     }
 
     // 2b. 40/40-Layer Short-Batch INT8 TC Decode MoE (Q2_K, Q3_K, Q4_K, IQ4_XS, IQ3_S, IQ3_XXS)
-    //     across T in {2, 4, 8, 12, 16} with odd-tail multiplicities, hot/cold bucketing & 4 KiB dual canaries!
-    setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
-    unsetenv("STRATA_DEC_SHORT_BATCH_MMA_EXT");
+    //     across T in {2, 4, 8, 12, 16} with odd-tail multiplicities, hot/cold bucketing & 4 KiB dual canaries.
+    set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
+    unset_env_portable("STRATA_DEC_SHORT_BATCH_MMA_EXT");
     strata::agx::reset_env_for_tests();
 
     auto test_short_mma_pair = [&](int gu_t, int d_t, int T_tok, int min_cnt) -> bool {
@@ -1271,7 +1281,7 @@ bool test_ple_distributed_and_sidecars() {
         CK(cudaMemcpy(d_out_raw + kCanaryB + out_b, h_post.data(), kCanaryB, cudaMemcpyHostToDevice));
         CK(cudaMemset(d_out_raw + kCanaryB, 0, out_b));
 
-        setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
+        set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
         strata::agx::reset_env_for_tests();
         const int32_t* d_cold_cnt = nullptr;
         const int32_t* d_cold_idx = nullptr;
@@ -1319,7 +1329,7 @@ bool test_ple_distributed_and_sidecars() {
     top_ok = top_ok && test_short_mma_pair(T_IQ3_XXS, T_IQ3_XXS, 4, 2);
     top_ok = top_ok && test_short_mma_pair(T_IQ3_XXS, T_IQ3_S,  12, 2);
     top_ok = top_ok && test_short_mma_pair(T_IQ3_XXS, T_Q4_K,   16, 2);
-    unsetenv("STRATA_DEC_SHORT_BATCH_MMA");
+    unset_env_portable("STRATA_DEC_SHORT_BATCH_MMA");
     strata::agx::reset_env_for_tests();
 
     // 3. BF16 handoff + HC_WIDE_FUSED + GDN K_GRP=128 + QSA select/prompt/decode
@@ -1437,7 +1447,7 @@ bool test_ple_distributed_and_sidecars() {
     // Regression checks for native 2-CTA dispatch & dm16 guard:
     // (a) Signed IQ pairs return true from native_supported(), while unsupported types (e.g., Q8_0) return false;
     // (b) try_moe_prefill_dm16_native() NEVER writes FP16 when caller passed dm16_want == false.
-    setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
+    set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
     qsa_ok = qsa_ok && moe_prefill_i8_2cta_native_supported(static_cast<int>(strata::quant::Type::IQ3_S),
                                                             static_cast<int>(strata::quant::Type::IQ3_S));
     qsa_ok = qsa_ok && !moe_prefill_i8_2cta_native_supported(static_cast<int>(strata::quant::Type::Q8_0),
@@ -1576,7 +1586,7 @@ bool test_track_a5_prefill_kernels() {
         for (auto& v : h_q) v = nd(rng) * 0.4f;
         for (auto& v : h_qf) v = nd(rng) * 0.5f;
         std::vector<int32_t> h_pt(n_pages);
-        for (int i = 0; i < n_pages; ++i) h_pt[i] = n_pages - 1 - i;  // reversed page table!
+        for (int i = 0; i < n_pages; ++i) h_pt[i] = n_pages - 1 - i;  // reversed page table.
         std::vector<int32_t> h_ids(n_q * cap, 0);
         std::vector<int32_t> h_steps(n_q * strata::kernels::kStepCount, 0);
         for (int qi = 0; qi < n_q; ++qi) {
@@ -1864,7 +1874,7 @@ bool test_track_a5_prefill_kernels() {
                         canaries_ok ? "OK" : "CORRUPT", pass ? "PASS" : "FAIL");
 
             // Q4_0 V3 warp-per-query transposed TC + FWHT-256 + gate epilogue:
-            //   mode=1 (Ozaki CH=32 3-slot ring): MUST be 0-ULP bit-identical (memcmp == 0) to upstream!
+            //   mode=1 (Ozaki CH=32 3-slot ring): MUST be 0-ULP bit-identical (memcmp == 0) to upstream.
             //   mode=2 (1-pass FP16 CH=32 3-slot ring): tight FP16 tolerance + exact pad/canary checks.
             for (int v3_mode : {1, 2}) {
                 CK(cudaMemcpy(d_o16_agx_raw, h_pre.data(), kCanaryBytes, cudaMemcpyHostToDevice));
@@ -2017,8 +2027,8 @@ bool test_track_a5_prefill_kernels() {
 }
 
 bool test_signed_iq_down_rot_native(int gu_t, int d_t, int n_tokens, int n_experts, int top_k, bool test_dm16) {
-    setenv("STRATA_PF_MOE_IQ_I8_2CTA", "1", 1);
-    setenv("STRATA_PF_DM16_MIN_T", "0", 1);
+    set_env_portable("STRATA_PF_MOE_IQ_I8_2CTA", "1");
+    set_env_portable("STRATA_PF_DM16_MIN_T", "0");
     strata::agx::reset_prefill_env_for_tests();
 
     std::mt19937 rng(70707u + gu_t * 19u + d_t * 37u + n_tokens);
@@ -2247,7 +2257,7 @@ bool test_s28_prefill_overhaul() {
     std::mt19937 rng(2828u);
     std::normal_distribution<float> nd(0.0f, 0.3f);
 
-    // (a) Part B: try_gemm_w8a8_bf16_out_agx (128x128 & 64x128 tiles + odd T=137/67 tails!)
+    // (a) Part B: try_gemm_w8a8_bf16_out_agx (128x128 & 64x128 tiles + odd T=137/67 tails)
     for (int64_t T : {int64_t(67), int64_t(137)}) {
         const int64_t N = 256, K = 256;
         std::vector<int8_t> h_x(T * K), h_w(N * K);
@@ -2284,7 +2294,7 @@ bool test_s28_prefill_overhaul() {
         size_t diffs = 0;
         for (size_t i = 0; i < ref_bf.size(); ++i) if (got_bf[i] != ref_bf[i]) ++diffs;
         const bool pass = ran && diffs == 0;
-        std::printf("[S28-B W8A8->BF16 STG.128 T=%lld] ran=%d exact_diffs=%zu -> %s\n",
+        std::printf("[W8A8->BF16 STG.128 T=%lld] ran=%d exact_diffs=%zu -> %s\n",
                     (long long) T, int(ran), diffs, pass ? "PASS" : "FAIL");
         ok &= pass;
         CK(cudaFree(d_x)); CK(cudaFree(d_w)); CK(cudaFree(d_sx)); CK(cudaFree(d_sw)); CK(cudaFree(d_y));
@@ -2306,7 +2316,7 @@ bool test_s28_prefill_overhaul() {
         CK(cudaDeviceSynchronize());
         CK(cudaMemcpy(got_f.data(), d_buf, static_cast<size_t>(cnt) * 4, cudaMemcpyDeviceToHost));
         const bool eq = (std::memcmp(got_f.data(), ref_f.data(), static_cast<size_t>(cnt) * 4) == 0);
-        std::printf("[S28-B bf16_inplace_to_f32 n=%lld] memcmp=%d -> %s\n", (long long) cnt, eq ? 0 : 1, eq ? "PASS" : "FAIL");
+        std::printf("[bf16_inplace_to_f32 n=%lld] memcmp=%d -> %s\n", (long long) cnt, eq ? 0 : 1, eq ? "PASS" : "FAIL");
         ok &= eq;
         CK(cudaFree(d_buf));
     }
@@ -2339,13 +2349,13 @@ bool test_s28_prefill_overhaul() {
         CK(cudaMemcpy(o1.data(), d_o1, o1.size() * 2, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(o2.data(), d_o2, o2.size() * 2, cudaMemcpyDeviceToHost));
         const bool eq = r1 && r2 && (std::memcmp(o1.data(), o2.data(), o1.size() * 2) == 0);
-        std::printf("[S28-B gdn_out_norm_zbf16 T=%lld] memcmp=%d -> %s\n", (long long) T, eq ? 0 : 1, eq ? "PASS" : "FAIL");
+        std::printf("[gdn_out_norm_zbf16 T=%lld] memcmp=%d -> %s\n", (long long) T, eq ? 0 : 1, eq ? "PASS" : "FAIL");
         ok &= eq;
         CK(cudaFree(d_y)); CK(cudaFree(d_zf)); CK(cudaFree(d_gam));
         CK(cudaFree(d_zb)); CK(cudaFree(d_o1)); CK(cudaFree(d_o2));
     }
 
-    // (d) Part C: gdn_kgrp128_imma_x_w_prequant_agx (128x128 3-stage 48 KiB 16-warp tile, T=137!)
+    // (d) Part C: gdn_kgrp128_imma_x_w_prequant_agx (128x128 3-stage 48 KiB 16-warp tile, T=137)
     {
         const int64_t T = 137, N = 256, K = 256;
         std::vector<int8_t> h_x(T * K), h_w(N * K);
@@ -2380,13 +2390,13 @@ bool test_s28_prefill_overhaul() {
         CK(cudaMemcpy(got_y.data(), d_y, ref_y.size() * 4, cudaMemcpyDeviceToHost));
         const ParityMetrics m = compute_metrics(got_y.data(), ref_y.data(), static_cast<int>(T), static_cast<int>(N));
         const bool pass = ran && m.rel_rmse < 1e-5 && m.max_row_kl < 1e-6;
-        std::printf("[S28-C KGRP128 128x128 3-stage T=%lld] rel_rmse=%.2e KL=%.2e -> %s\n",
+        std::printf("[KGRP128 128x128 3-stage T=%lld] rel_rmse=%.2e KL=%.2e -> %s\n",
                     (long long) T, m.rel_rmse, m.max_row_kl, pass ? "PASS" : "FAIL");
         ok &= pass;
         CK(cudaFree(d_x)); CK(cudaFree(d_w)); CK(cudaFree(d_sx)); CK(cudaFree(d_sw)); CK(cudaFree(d_y));
     }
 
-    // (e) Part C: Full K_GRP=256 Boot-Prequant HC Half (write_norm_i8 + down_silu + stream-interleaved upmix, T=67!)
+    // (e) Part C: Full K_GRP=256 Boot-Prequant HC Half (write_norm_i8 + down_silu + stream-interleaved upmix, T=67)
     {
         const int64_t T = 67, N = 2048, HC = 4, D = N * HC, LR = 256;
         const float eps = 1e-6f;
@@ -2398,7 +2408,7 @@ bool test_s28_prefill_overhaul() {
         for (auto& v : h_wu) v = f32_to_bf16_bits_h(nd(rng) * 0.05f);
         for (auto& v : h_wi) v = f32_to_bf16_bits_h(nd(rng) * 0.05f);
 
-        // FP64 reference on ALL T=67 tokens (including odd tail t=64..66!) with exact /HC before SiLU
+        // FP64 reference on ALL T=67 tokens (including odd tail t=64..66) with exact /HC before SiLU
         const int64_t T_chk = T;
         std::vector<float> ref_mix(T_chk * N, 0.0f), ref_inj(T_chk * HC, 0.0f);
         std::vector<double> xn(D), lo(LR), gated(D);
@@ -2462,7 +2472,7 @@ bool test_s28_prefill_overhaul() {
         double inj_err = 0.0;
         for (size_t i = 0; i < ref_inj.size(); ++i) inj_err = std::max(inj_err, std::abs(double(got_inj[i]) - double(ref_inj[i])));
         const bool pass = reg_ok && ran_ok && mm.cos_sim > 0.999 && mm.max_row_kl < 1e-4 && inj_err < 5e-3;
-        std::printf("[S28-C HC K_GRP=256 Full Half T=%lld] cos=%.6f KL=%.2e inj_err=%.2e -> %s\n",
+        std::printf("[HC K_GRP=256 Full Half T=%lld] cos=%.6f KL=%.2e inj_err=%.2e -> %s\n",
                     (long long) T, mm.cos_sim, mm.max_row_kl, inj_err, pass ? "PASS" : "FAIL");
         ok &= pass;
 
@@ -2492,7 +2502,7 @@ bool test_s52_prefill_suite(int cc) {
         for (const auto& tc : cases) {
             if (tc.dm16 && cc < 89) continue;
             const int n_experts = 5;
-            const int cnts[5] = {7, 37, 137, 19, 95};  // Hits Bucket 2 (<=32), Bucket 1 (33..64), full+tail Bucket 0 (137), partial Bucket 0 (95)!
+            const int cnts[5] = {7, 37, 137, 19, 95};  // Hits Bucket 2 (<=32), Bucket 1 (33..64), full+tail Bucket 0 (137), partial Bucket 0 (95)
             int n_rows = 0;
             for (int e = 0; e < n_experts; ++e) n_rows += cnts[e];
             const int n_tokens = 137;
@@ -2538,7 +2548,7 @@ bool test_s52_prefill_suite(int cc) {
                             blk[sub * 32 + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
                             sum_q += q;
                         }
-                        // Canonical Strata nat80 Q8_1 metadata layout: [d0, d1, float(sum_q0), float(sum_q1)]!
+                        // Canonical Strata nat80 Q8_1 metadata layout: [d0, d1, float(sum_q0), float(sum_q1)]
                         const float sum_f = static_cast<float>(sum_q);
                         std::memcpy(blk + 64 + sub * 4, &d, 4);
                         std::memcpy(blk + 72 + sub * 4, &sum_f, 4);
@@ -2658,7 +2668,7 @@ bool test_s52_prefill_suite(int cc) {
             const ParityMetrics pm = compute_metrics(got_dm.data(), ref_dm.data(), n_rows, kEmbd);
             const bool pass = ran && (used_dm16 == tc.dm16) && canary_ok && graph_ok &&
                               pm.max_row_kl < 1e-4 && pm.cos_sim > 0.998;
-            std::printf("[S52-S1 kscalar_v4] %-7s/%-7s rows=%d dm16=%d | KL=%.2e cos=%.6f canary=%s graph3x=%s -> %s\n",
+            std::printf("[kscalar_v4] %-7s/%-7s rows=%d dm16=%d | KL=%.2e cos=%.6f canary=%s graph3x=%s -> %s\n",
                         type_name(tc.gu_t), type_name(tc.d_t), n_rows, int(tc.dm16),
                         pm.max_row_kl, pm.cos_sim, canary_ok ? "OK" : "FAIL", graph_ok ? "OK" : "FAIL",
                         pass ? "PASS" : "FAIL");
@@ -2760,7 +2770,7 @@ bool test_s52_prefill_suite(int cc) {
                 const ParityMetrics pm = compute_metrics(f_got.data(), f_ref.data(), n_q, n_head * hd);
                 const bool pass = ref_ok && v4_ok && pad_ok && pm.max_row_kl < 1e-4 &&
                                   (mode == 3 ? (pm.cos_sim > 0.99999 && pm.max_abs < 2e-3) : (pm.cos_sim > 0.999));
-                std::printf("[S52-S2A QSA V4 mode=%d rot=%d] max_abs=%.3e cos=%.6f KL=%.2e pad=%s -> %s\n",
+                std::printf("[QSA V4 mode=%d rot=%d] max_abs=%.3e cos=%.6f KL=%.2e pad=%s -> %s\n",
                             mode, int(rot), pm.max_abs, pm.cos_sim, pm.max_row_kl,
                             pad_ok ? "OK" : "FAIL", pass ? "PASS" : "FAIL");
                 ok &= pass;
@@ -2779,7 +2789,7 @@ bool test_s52_prefill_suite(int cc) {
         std::vector<float> h_q(static_cast<size_t>(nq) * kH * kD);
         for (float& v : h_pooled) v = nd(rng);
         for (float& v : h_q) v = nd(rng);
-        // Inject intentional near-tie blocks (same BF16 upper 16 bits, distinct FP32 lower bits) at high block indices!
+        // Inject intentional near-tie blocks (same BF16 upper 16 bits, distinct FP32 lower bits) at high block indices.
         for (int b = 1000; b < 1100; ++b) {
             for (int d = 0; d < kD; ++d) {
                 h_pooled[static_cast<size_t>(b) * kD + d] = h_pooled[static_cast<size_t>(100) * kD + d] * (1.0f + 1e-4f * float(b - 1000));
@@ -2812,7 +2822,7 @@ bool test_s52_prefill_suite(int cc) {
         for (int zmode : {static_cast<int>(strata::agx::kQsaZsInt8KGrp32),
                           static_cast<int>(strata::agx::kQsaZsFp16)}) {
             const bool q_ok = qsa_zs_quantize_fp32_to_inplace(d_pooled_f, d_inplace, max_blocks, zmode, nullptr);
-            // Pre-poison ids with raw float 1.0f (0x3F800000) to catch any unwritten cell -> Xid 31 regression!
+            // Pre-poison ids with raw float 1.0f (0x3F800000) to catch any unwritten cell -> Xid 31 regression.
             CK(cudaMemset(d_ids_ref, 0x3F, static_cast<size_t>(nq) * cap * 4));
             CK(cudaMemset(d_ids_u16, 0x3F, static_cast<size_t>(nq) * cap * 4));
             const bool r1 = qsa_zs_pf_fused_select_direct_agx(
@@ -2835,7 +2845,7 @@ bool test_s52_prefill_suite(int cc) {
                 }
             }
             const bool pass = q_ok && r1 && r2 && (mismatches == 0u) && (oob_ids == 0u);
-            std::printf("[S52-S2B QSA Select u16 zmode=%d nq=%lld] exact_cell_mismatches=%zu oob=%zu -> %s\n",
+            std::printf("[QSA Select u16 zmode=%d nq=%lld] exact_cell_mismatches=%zu oob=%zu -> %s\n",
                         zmode, (long long) nq, mismatches, oob_ids, pass ? "PASS" : "FAIL");
             ok &= pass;
         }
@@ -2908,24 +2918,24 @@ bool test_s52_prefill_suite(int cc) {
                 }
             }
             const bool pass = q_ok && r1 && r2 && (mismatches == 0u) && (oob_ids == 0u) && (high_gt65k > 0u);
-            std::printf("[S52-S2C PF_131K U16 zmode=%d n_kv=%lld] mismatches=%zu oob=%zu gt65k=%zu -> %s\n",
+            std::printf("[PF_131K QSA Select U16 zmode=%d n_kv=%lld] mismatches=%zu oob=%zu gt65k=%zu -> %s\n",
                         zmode, (long long) n_kv_131k, mismatches, oob_ids, high_gt65k, pass ? "PASS" : "FAIL");
             ok &= pass;
         }
 
         // Feed the >65,535-cell selected `d_ids_u16` straight into QSA V4 mode=3 vs production gated_agx
         // over 2,048 UNALIASED physical pages (`page_size=64` -> 131,072 distinct KV rows, ~75 MiB VRAM),
-        // PLUS verify `resolve_rows32` `cell < n_kv` OOB guard rejects poisoned `0x3F3F3F3F` without Xid 31!
+        // PLUS verify `resolve_rows32` `cell < n_kv` OOB guard rejects poisoned `0x3F3F3F3F` without Xid 31.
         {
             auto s = strata::kernels::qsa_real_shapes();
-            s.page_size = 64;  // 131,072 / 64 = 2,048 distinct unaliased physical pages!
+            s.page_size = 64;  // 131,072 / 64 = 2,048 distinct unaliased physical pages.
             const int n_head = static_cast<int>(s.n_head);
             const int n_kv_h = static_cast<int>(s.n_head_kv);
             const int hd = static_cast<int>(s.head_dim);
             const int pg_sz = static_cast<int>(s.page_size);
             const int q4_row_b = (hd / 32) * 18;
             const int n_pages_131k = static_cast<int>((n_kv_131k + pg_sz - 1) / pg_sz);
-            const int phys_pages = n_pages_131k;  // 100% unaliased (2,048 unique physical pages)!
+            const int phys_pages = n_pages_131k;  // 100% unaliased (2,048 unique physical pages)
             const int ld16 = n_head * hd + 64;
             std::vector<int32_t> h_pt(static_cast<size_t>(n_pages_131k));
             for (int i = 0; i < n_pages_131k; ++i) h_pt[static_cast<size_t>(i)] = phys_pages - 1 - i;
@@ -2989,7 +2999,7 @@ bool test_s52_prefill_suite(int cc) {
             const ParityMetrics pm = compute_metrics(f_got.data(), f_ref.data(), static_cast<int>(nq), n_head * hd);
 
             // Inject a poisoned OOB cell `0x3F3F3F3F` into d_ids_u16[0] and verify V4's `cell < n_kv` guard
-            // skips it cleanly without illegal memory access (zero Xid 31!).
+            // skips it cleanly without illegal memory access (zero Xid 31).
             const int32_t poison_cell = 0x3F3F3F3F;
             CK(cudaMemcpy(d_ids_u16, &poison_cell, sizeof(int32_t), cudaMemcpyHostToDevice));
             const bool oob_ok = try_qsa_prompt_attn_q4_v4_agx(
@@ -2997,11 +3007,11 @@ bool test_s52_prefill_suite(int cc) {
             CK(cudaDeviceSynchronize());
 
             const bool pass = r_ok && v4_ok && oob_ok && pm.max_row_kl < 1e-4 && pm.cos_sim > 0.99999 && pm.max_abs < 2e-3;
-            std::printf("[S52-S2C PF_131K QSA V4 m3 unaliased=%dpg] max_abs=%.3e cos=%.6f KL=%.2e oob_guard=%s -> %s\n",
+            std::printf("[PF_131K QSA V4 m3 unaliased=%dpg] max_abs=%.3e cos=%.6f KL=%.2e oob_guard=%s -> %s\n",
                         phys_pages, pm.max_abs, pm.cos_sim, pm.max_row_kl, oob_ok ? "OK" : "FAIL", pass ? "PASS" : "FAIL");
             ok &= pass;
 
-            // Causal prefill parity (`n_q=80`, `w=1..80`, `cap=2051`, outlier Q/K/V): V4 mode=3 vs gated_agx!
+            // Causal prefill parity (`n_q=80`, `w=1..80`, `cap=2051`, outlier Q/K/V): V4 mode=3 vs gated_agx.
             {
                 const int cq = 80;
                 std::vector<int32_t> h_cst(static_cast<size_t>(cq) * strata::kernels::kStepCount, 0);
@@ -3044,7 +3054,7 @@ bool test_s52_prefill_suite(int cc) {
                     }
                 const ParityMetrics cpm = compute_metrics(fc_got.data(), fc_ref.data(), cq, n_head * hd);
                 const bool cpass = cg_ok && cv_ok && cpm.max_row_kl < 1e-4 && cpm.cos_sim > 0.99999 && cpm.max_abs < 2e-3;
-                std::printf("[S52-S2C Causal nq=%d V4 m3 vs gated] max_abs=%.3e cos=%.6f KL=%.2e -> %s\n",
+                std::printf("[Causal QSA nq=%d V4 m3 vs gated] max_abs=%.3e cos=%.6f KL=%.2e -> %s\n",
                             cq, cpm.max_abs, cpm.cos_sim, cpm.max_row_kl, cpass ? "PASS" : "FAIL");
                 ok &= cpass;
                 CK(cudaFree(d_cq)); CK(cudaFree(d_cqf)); CK(cudaFree(d_cst)); CK(cudaFree(d_cid));
@@ -3146,7 +3156,7 @@ bool test_s52_prefill_suite(int cc) {
         const bool w_ok = try_pf_hc_k256_write_norm_i8_agx(
             d_R, d_bo, d_inj, HC, d_wn, nullptr, nullptr, eps, d_grs, T, N, HC, nullptr);
         const bool stamped_after_w = pf_hc_k256_has_xn_stamp_agx(d_R, d_wn, T, nullptr);
-        // Consume stamp via down_silu (compute_rs=false -> skips m.R re-read, computes inj from L2-hot xn_i8!)
+        // Consume stamp via down_silu (compute_rs=false -> skips m.R re-read, computes inj from L2-hot xn_i8)
         const bool down_ok = try_pf_hc_k256_down_silu_agx(
             d_R, d_grs, d_wn, d_wd, d_wu, d_wi, d_inj_alt, T, N, HC, LR, eps, /*compute_rs=*/false, nullptr);
         const bool cleared_after_down = !pf_hc_k256_has_xn_stamp_agx(d_R, d_wn, T, nullptr);
@@ -3162,7 +3172,7 @@ bool test_s52_prefill_suite(int cc) {
         for (size_t i = 0; i < ref_R.size(); ++i) max_r_err = std::max(max_r_err, std::abs(double(got_R[i]) - double(ref_R[i])));
         for (size_t i = 0; i < ref_grs.size(); ++i) max_grs_err = std::max(max_grs_err, std::abs(double(got_grs[i]) - double(ref_grs[i])));
 
-        // FP64 reference for the chained down_silu + exact FP32 inj + upmix (with /HC before SiLU!)
+        // FP64 reference for the chained down_silu + exact FP32 inj + upmix (with /HC before SiLU)
         std::vector<float> ref_mix(T * N, 0.0f), ref_inj(T * HC, 0.0f);
         std::vector<double> xn_s(D), lo_s(LR), gated_s(D);
         for (int64_t t = 0; t < T; ++t) {
@@ -3218,7 +3228,7 @@ bool test_s52_prefill_suite(int cc) {
                           max_r_err < 1e-5 && max_grs_err < 1e-5 &&
                           mm_s52.cos_sim > 0.999 && mm_s52.max_row_kl < 1e-4 && max_inj_err < 1e-4 &&
                           max_r_cw < 1e-5 && max_grs_cw < 1e-5;
-        std::printf("[S52-S3 hc_write K256 T=%lld] max_R=%.2e max_grs=%.2e mix_cos=%.6f mix_KL=%.2e inj=%.2e cw_R=%.2e cw_grs=%.2e stamp=%d/%d inv=%d -> %s\n",
+        std::printf("[hc_write K256 T=%lld] max_R=%.2e max_grs=%.2e mix_cos=%.6f mix_KL=%.2e inj=%.2e cw_R=%.2e cw_grs=%.2e stamp=%d/%d inv=%d -> %s\n",
                     (long long) T, max_r_err, max_grs_err, mm_s52.cos_sim, mm_s52.max_row_kl, max_inj_err,
                     max_r_cw, max_grs_cw,
                     int(stamped_after_w), int(cleared_after_down), int(cleared_after_inv), pass ? "PASS" : "FAIL");
@@ -3255,7 +3265,7 @@ bool test_deltalog_split4_parity() {
     CK(cudaStreamCreate(&stream));
 
     // ---- Subtest A: Full Qwen4 GQA shape (HK=16, HV=32), CUDA-Graph capture + multi-step replay +
-    //      exact h + T > 8 flush cadence + single-head -80.0f synchronized flush + commit_mega Range C! ----
+    //      exact h + T > 8 flush cadence + single-head -80.0f synchronized flush + commit_mega Range C. ----
     {
         constexpr int HK = 16, HV = 32, C = 2 * HK * kS + HV * kS, ZV = HV * kS;
         constexpr int kConvFloats = C * 3;
@@ -3314,7 +3324,7 @@ bool test_deltalog_split4_parity() {
         }
         CK(cudaMemcpy(d_gamma, h_gamma.data(), kS * sizeof(float), cudaMemcpyHostToDevice));
 
-        // Capture a static CUDA Graph: DeltaLog Split-4 verify (T=4) + commit_mega Range C 4-byte ring commit!
+        // Capture a static CUDA Graph: DeltaLog Split-4 verify (T=4) + commit_mega Range C 4-byte ring commit.
         CommitMegaParamAgx cmp{};
         cmp.n_runs = 1;
         cmp.n_gdn = 1;
@@ -3352,11 +3362,11 @@ bool test_deltalog_split4_parity() {
         CK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
         // Step 0: keep=4 -> h=4 (no flush)
-        // Step 1: keep=4 -> h=4+4=8 <= 8 -> MUST NOT FLUSH (proves exact h+T>8 predicate!)
+        // Step 1: keep=4 -> h=4+4=8 <= 8 -> MUST NOT FLUSH (proves exact h+T>8 predicate)
         // Step 2: keep=3 -> h=8+4>8 -> FLUSHES [0..7], stages [0..3], commit -> h=3
-        // Step 3: keep=0 -> full draft reject (h stays 3!)
+        // Step 3: keep=0 -> full draft reject (h stays 3)
         // Step 4: head 19 triggers -80.0f underflow guard (gate=-22.0f * 4 = -88.0f), keep=2 -> sets flush_flag=1
-        // Step 5: keep=4 -> h=5, h+4=9>8 + flush_flag=1 -> synchronized flush across ALL 32 heads!
+        // Step 5: keep=4 -> h=5, h+4=9>8 + flush_flag=1 -> synchronized flush across ALL 32 heads.
         const int keeps[6] = {4, 4, 3, 0, 2, 4};
         double max_y_err = 0.0;
         double sum_y_sq_err = 0.0, sum_y_sq_ref = 0.0;
@@ -3445,7 +3455,7 @@ bool test_deltalog_split4_parity() {
             max_kl = std::max(max_kl, pm.max_row_kl);
         }
 
-        // Flush ring & verify final [128, 32, 128] FP32 state vs FP64 oracle + guard canaries!
+        // Flush ring & verify final [128, 32, 128] FP32 state vs FP64 oracle + guard canaries.
         cap_ok = cap_ok && gdn_deltalog_split4_flush_layer(d_state, d_ring, HK, HV, stream);
         CK(cudaStreamSynchronize(stream));
         std::vector<float> got_S(kStateFloats);
@@ -3542,7 +3552,7 @@ bool test_deltalog_split4_parity() {
         double max_y_err = 0.0, max_s_err = 0.0;
         double sum_y_sq_err = 0.0, sum_y_sq_ref = 0.0;
         bool g_ok = true;
-        // Run 3 back-to-back grouped rounds so every odd width exercises both ring staging & early flush!
+        // Run 3 back-to-back grouped rounds so every odd width exercises both ring staging & early flush.
         for (int round = 0; round < 3; ++round) {
             std::vector<float> hh(static_cast<size_t>(total_toks) * C, 0.0f);
             std::vector<float> hg(static_cast<size_t>(total_toks) * HV);
@@ -3645,8 +3655,8 @@ bool test_deltalog_split4_parity() {
     }
 
     // ---- Subtest C: Multi-step solo T={1,2,4,8} x self_commit={true,false} x Q8_OUT={false,true} +
-    //      direct 0-ULP host check of ring.k[qh][slot][0..127] (catches col=32..127 cross-warp race!)
-    //      + flush_flag 0->1 transition while raw_h>0 & raw_h+T<=8 + mid-stream flush/reset/reuse! ----
+    //      direct 0-ULP host check of ring.k[qh][slot][0..127] (catches col=32..127 cross-warp race)
+    //      + flush_flag 0->1 transition while raw_h>0 & raw_h+T<=8 + mid-stream flush/reset/reuse. ----
     {
         constexpr int HK = 16, HV = 32, C = 2 * HK * kS + HV * kS, ZV = HV * kS;
         constexpr uint64_t kStateFloats = static_cast<uint64_t>(kS) * HV * kS;
@@ -3702,7 +3712,7 @@ bool test_deltalog_split4_parity() {
             {4, 4, 1, 0},                                            // T=4 self_commit -> h=8 (no flush)
             {8, 8, 1, 0},                                            // T=8 self_commit -> flush 8 + h=8
             {2, 2, 0, 0},                                            // T=2 commit -> flush 8 + h=2
-            {4, 3, 0, 1},                                            // raw_h=2, 2+4<=8, flush_flag 0->1 while self_commit=false!
+            {4, 3, 0, 1},                                            // raw_h=2, 2+4<=8, flush_flag 0->1 while self_commit=false.
             {2, 2, 0, 0},                                            // raw_h=5, flush_flag==1 -> synchronized flush + h=2
             {4, 0, 0, 0},                                            // full reject -> h stays 2
             {8, 5, 0, 2},                                            // T=8 -> flush 2 + commit h=5, then explicit flush+reset
@@ -3894,7 +3904,7 @@ bool test_deltalog_split4_parity() {
         ok &= sub_c;
     }
 
-    // ---- Subtest D: Batched G=6 self_commit=true (ntok=1 x 11 rounds, wraps M=8!) + Q8_OUT +
+    // ---- Subtest D: Batched G=6 self_commit=true (ntok=1 x 11 rounds, wraps M=8) + Q8_OUT +
     //      multi-layer n_layers=2 flush_layers/reset/reuse + direct ring.k[col=0..127] check ----
     {
         constexpr int G = 6, NL = 2, HK = 8, HV = 16, C = 2 * HK * kS + HV * kS, ZV = HV * kS;
@@ -4094,7 +4104,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, dev));
     const int cc = prop.major * 10 + prop.minor;
-    std::printf("=== Strata-AGX Wave 2 CUDA Sidecar Parity Suite (GPU %d: %s, sm_%d, n_embd=%d, n_ff=%d%s) ===\n",
+    std::printf("=== Strata-AGX CUDA Sidecar Parity Suite (GPU %d: %s, sm_%d, n_embd=%d, n_ff=%d%s) ===\n",
                 dev, prop.name, cc, kEmbd, kFF, only_deltalog ? ", --only-deltalog" : "");
 
     if (only_deltalog) {
@@ -4105,9 +4115,9 @@ int main(int argc, char** argv) {
 
     bool all_ok = true;
 
-    // 1. ALL 7 Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S MoE pairs (40/40 layers + L40 MTP) + odd/partial tiles + DM16!
+    // 1. ALL 7 Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S MoE pairs (40/40 layers + L40 MTP) + odd/partial tiles + DM16.
     all_ok &= test_moe_pair(T_IQ4_XS, T_IQ4_XS, 19, 4, 2, cc, true);    // 22 layers (odd T=19 + DM16)
-    all_ok &= test_moe_pair(T_IQ4_XS, T_IQ4_XS, 137, 2, 2, cc, false);  // >128 tile boundary + tail!
+    all_ok &= test_moe_pair(T_IQ4_XS, T_IQ4_XS, 137, 2, 2, cc, false);  // >128 tile boundary + tail.
     all_ok &= test_moe_pair(T_IQ4_XS, T_Q4_K,   19, 4, 2, cc, true);    // 10 layers (+ DM16)
     all_ok &= test_moe_pair(T_Q3_K,   T_IQ4_XS, 19, 4, 2, cc, false);   //  3 layers (L01,02,12)
     all_ok &= test_moe_pair(T_Q4_K,   T_Q4_K,   19, 4, 2, cc, true);    //  2+1 layers (L10,20,40)
@@ -4115,7 +4125,7 @@ int main(int argc, char** argv) {
     all_ok &= test_moe_pair(T_Q3_K,   T_Q4_K,   19, 4, 2, cc, false);   //  1 layer  (L13)
     all_ok &= test_moe_pair(T_Q4_K,   T_IQ4_XS, 19, 4, 2, cc, false);   //  1 layer  (L39)
 
-    // 2. KL-clean W8I8_KGRP=32 & 128 outlier proof (#10804)
+    // 2. Grouped W8I8_KGRP=32 & 128 outlier channel test
     all_ok &= test_w8i8_kgrp_outlier_proof();
 
     // 3. Static PEFT LoRA merge + Vision lora_scale=0.0 delta cancellation
@@ -4127,7 +4137,7 @@ int main(int argc, char** argv) {
     // 5. Producer-fused gr_mix_r->Q8_1 + QSA Q4_0 FWHT-256 Gate Epilogue parity
     all_ok &= test_track_a5_prefill_kernels();
 
-    // 6. Signed-IQ 2-CTA INT8 TC Prefill (IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M) + odd tails + mixed + down_rot FWHT-128!
+    // 6. Signed-IQ 2-CTA INT8 TC Prefill (IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M) + odd tails + mixed + down_rot FWHT-128.
     for (int T : {1, 17, 65, 257}) {
         all_ok &= test_moe_pair(T_IQ3_S,   T_IQ3_S,   T, 4, 2, cc, T == 65);
         all_ok &= test_moe_pair(T_IQ3_XXS, T_IQ3_XXS, T, 4, 2, cc, false);
@@ -4145,10 +4155,10 @@ int main(int argc, char** argv) {
     // 7. Fused Decode Epilogue (Top-8 + Shared + HC Residual + Next-Layer RMSNorm -> Q8_1)
     all_ok &= test_ws05_decode_epilogue_fused();
 
-    // 8. K-S28 Prefill Overhaul (W8A8->BF16 STG.128, O(log N) upcast, z_bf16 norm, K128 128x128, HC K_GRP=256)
+    // 8. prefill-opt Prefill Overhaul (W8A8->BF16 STG.128, O(log N) upcast, z_bf16 norm, K128 128x128, HC K_GRP=256)
     all_ok &= test_s28_prefill_overhaul();
 
-    // 9. K-S52 True-70K Prefill Suite (Stage 1 kscalar_v4 + Stage 2A QSA V4 + Stage 2B Select u16 + Stage 3 hc_write K256)
+    // 9. prefill-v4 True-70K Prefill Suite (Stage 1 kscalar_v4 + Stage 2A QSA V4 + Stage 2B Select u16 + Stage 3 hc_write K256)
     all_ok &= test_s52_prefill_suite(cc);
 
     // 10. DeltaLog Split-4 FP32 GDN Deferred State Writes (2-Pass, Shared HK=16, Odd-Tail, Graph + CommitMega)

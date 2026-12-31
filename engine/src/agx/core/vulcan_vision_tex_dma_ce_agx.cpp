@@ -163,12 +163,14 @@ bool VulcanDmaCeRouter::ensure_device_locked(int device, DevState& ds, std::stri
     cudaStream_t s_d2h = nullptr;
     cudaStream_t s_p2p = nullptr;
     cudaStream_t s_d2d = nullptr;
-    cudaEvent_t ev_r = nullptr;
-    cudaEvent_t ev_d = nullptr;
+    cudaEvent_t ev_r[4] = {nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t ev_d[4] = {nullptr, nullptr, nullptr, nullptr};
 
     cudaError_t ce = cudaStreamCreateWithFlags(&s_h2d, cudaStreamNonBlocking);
-    if (ce == cudaSuccess) ce = cudaEventCreateWithFlags(&ev_r, cudaEventDisableTiming);
-    if (ce == cudaSuccess) ce = cudaEventCreateWithFlags(&ev_d, cudaEventDisableTiming);
+    for (int i = 0; ce == cudaSuccess && i < 4; ++i) {
+        ce = cudaEventCreateWithFlags(&ev_r[i], cudaEventDisableTiming);
+        if (ce == cudaSuccess) ce = cudaEventCreateWithFlags(&ev_d[i], cudaEventDisableTiming);
+    }
 
     if (ce == cudaSuccess && ds.async_engine_count >= 2) {
         ce = cudaStreamCreateWithFlags(&s_d2h, cudaStreamNonBlocking);
@@ -187,8 +189,10 @@ bool VulcanDmaCeRouter::ensure_device_locked(int device, DevState& ds, std::stri
         if (s_p2p != nullptr && s_p2p != s_h2d) (void) cudaStreamDestroy(s_p2p);
         if (s_d2h != nullptr && s_d2h != s_h2d) (void) cudaStreamDestroy(s_d2h);
         if (s_h2d != nullptr) (void) cudaStreamDestroy(s_h2d);
-        if (ev_r != nullptr) (void) cudaEventDestroy(ev_r);
-        if (ev_d != nullptr) (void) cudaEventDestroy(ev_d);
+        for (int i = 0; i < 4; ++i) {
+            if (ev_r[i] != nullptr) (void) cudaEventDestroy(ev_r[i]);
+            if (ev_d[i] != nullptr) (void) cudaEventDestroy(ev_d[i]);
+        }
         err = std::string("vulcan_dma_ce: stream/event init failed: ") + cudaGetErrorString(ce);
         (void) cudaGetLastError();
         return false;
@@ -198,8 +202,11 @@ bool VulcanDmaCeRouter::ensure_device_locked(int device, DevState& ds, std::stri
     ds.ce_d2h = static_cast<void*>(s_d2h);
     ds.ce_p2p = static_cast<void*>(s_p2p);
     ds.ce_d2d = static_cast<void*>(s_d2d);
-    ds.ev_src_ready = static_cast<void*>(ev_r);
-    ds.ev_ce_done = static_cast<void*>(ev_d);
+    for (int i = 0; i < 4; ++i) {
+        ds.ev_src_ready[static_cast<size_t>(i)] = static_cast<void*>(ev_r[i]);
+        ds.ev_ce_done[static_cast<size_t>(i)] = static_cast<void*>(ev_d[i]);
+        ds.ev_ce_recorded[static_cast<size_t>(i)] = false;
+    }
     ds.initialized = true;
     std::fprintf(stderr, "[strata-agx] dma_ce: active (dev=%d, min_kib=%d)\n",
                  device, env().vulcan_dma_ce_min_kib);
@@ -313,13 +320,16 @@ bool VulcanDmaCeRouter::try_copy_d2d_async(
     }
 
     const cudaStream_t ce_st = static_cast<cudaStream_t>(ds.ce_d2d);
-    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready);
-    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done);
+    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready[3]);
+    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done[3]);
 
     cudaError_t ce = cudaEventRecord(ev_ready, caller_st);
     if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ce_st, ev_ready, 0u);
     if (ce == cudaSuccess) ce = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, ce_st);
-    if (ce == cudaSuccess) ce = cudaEventRecord(ev_done, ce_st);
+    if (ce == cudaSuccess) {
+        ce = cudaEventRecord(ev_done, ce_st);
+        if (ce == cudaSuccess) ds.ev_ce_recorded[3] = true;
+    }
     if (ce == cudaSuccess && fence_back_to_caller) {
         ce = cudaStreamWaitEvent(caller_st, ev_done, 0u);
     }
@@ -380,8 +390,8 @@ bool VulcanDmaCeRouter::try_copy_d2d_and_signal_async(
     }
 
     const cudaStream_t ce_st = static_cast<cudaStream_t>(ds.ce_d2d);
-    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready);
-    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done);
+    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready[3]);
+    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done[3]);
 
     cudaError_t ce = cudaEventRecord(ev_ready, caller_st);
     if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ce_st, ev_ready, 0u);
@@ -398,6 +408,7 @@ bool VulcanDmaCeRouter::try_copy_d2d_and_signal_async(
         }
     }
     ce = cudaEventRecord(ev_done, ce_st);
+    if (ce == cudaSuccess) ds.ev_ce_recorded[3] = true;
     if (ce == cudaSuccess) ce = cudaStreamWaitEvent(caller_st, ev_done, 0u);
     if (ce != cudaSuccess) {
         err = std::string("vulcan_dma_ce: d2d_and_signal event fence failed: ") + cudaGetErrorString(ce);
@@ -468,8 +479,8 @@ bool VulcanDmaCeRouter::try_copy_batch_d2d_async(
     }
 
     const cudaStream_t ce_st = static_cast<cudaStream_t>(ds.ce_d2d);
-    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready);
-    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done);
+    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready[3]);
+    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done[3]);
 
     cudaError_t ce = cudaEventRecord(ev_ready, caller_st);
     if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ce_st, ev_ready, 0u);
@@ -478,7 +489,10 @@ bool VulcanDmaCeRouter::try_copy_batch_d2d_async(
         ce = cudaMemcpyAsync(dsts[i], srcs[i], static_cast<size_t>(bytes_arr[i]),
                              cudaMemcpyDeviceToDevice, ce_st);
     }
-    if (ce == cudaSuccess) ce = cudaEventRecord(ev_done, ce_st);
+    if (ce == cudaSuccess) {
+        ce = cudaEventRecord(ev_done, ce_st);
+        if (ce == cudaSuccess) ds.ev_ce_recorded[3] = true;
+    }
     if (ce == cudaSuccess && fence_back_to_caller) {
         ce = cudaStreamWaitEvent(caller_st, ev_done, 0u);
     }
@@ -541,8 +555,8 @@ bool VulcanDmaCeRouter::try_copy_p2p_async(
             return false;
         }
         const cudaStream_t ce_st = static_cast<cudaStream_t>(ds.ce_p2p);
-        const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready);
-        ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done);
+        const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready[2]);
+        ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done[2]);
 
         cudaError_t ce = cudaEventRecord(ev_ready, src_st);
         if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ce_st, ev_ready, 0u);
@@ -557,7 +571,7 @@ bool VulcanDmaCeRouter::try_copy_p2p_async(
             return false;
         }
         // Stream order on ce_st strictly guarantees cudaMemcpyPeerAsync completes before the
-        // 1-thread release semaphore signal fires (zero WAW/WAR race with consumer!).
+        // 1-thread release semaphore signal fires (zero WAW/WAR race with consumer).
         if (peer_ready_sem != nullptr) {
             if (!cuda::vulcan_dma_ce_signal_sem_agx(peer_ready_sem, sem_gen, static_cast<void*>(ce_st))) {
                 err = "vulcan_dma_ce: P2P 1-thread sem release failed";
@@ -565,6 +579,7 @@ bool VulcanDmaCeRouter::try_copy_p2p_async(
             }
         }
         ce = cudaEventRecord(ev_done, ce_st);
+        if (ce == cudaSuccess) ds.ev_ce_recorded[2] = true;
         if (ce != cudaSuccess) {
             err = std::string("vulcan_dma_ce: P2P event record failed: ") + cudaGetErrorString(ce);
             (void) cudaGetLastError();
@@ -638,8 +653,8 @@ bool VulcanDmaCeRouter::try_copy_h2d_async(
     }
 
     const cudaStream_t ce_st = static_cast<cudaStream_t>(ds.ce_h2d);
-    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready);
-    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done);
+    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready[0]);
+    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done[0]);
 
     cudaError_t ce = cudaEventRecord(ev_ready, caller_st);
     if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ce_st, ev_ready, 0u);
@@ -675,10 +690,17 @@ bool VulcanDmaCeRouter::try_copy_h2d_async(
         for (size_t u = 0u; ce == cudaSuccess && u < used; ++u) {
             ce = cudaEventSynchronize(static_cast<cudaEvent_t>(ds.slab_done_ev[u]));
         }
+        if (ce != cudaSuccess && idx > 0u) {
+            // Drain any in-flight slab DMAs before releasing ds.mu so pinned_slabs cannot race reuse.
+            (void) cudaStreamSynchronize(ce_st);
+        }
         stat_bounce_.fetch_add(1u, std::memory_order_relaxed);
     }
 
-    if (ce == cudaSuccess) ce = cudaEventRecord(ev_done, ce_st);
+    if (ce == cudaSuccess) {
+        ce = cudaEventRecord(ev_done, ce_st);
+        if (ce == cudaSuccess) ds.ev_ce_recorded[0] = true;
+    }
     if (ce == cudaSuccess && fence_back_to_caller) {
         ce = cudaStreamWaitEvent(caller_st, ev_done, 0u);
     }
@@ -739,8 +761,8 @@ bool VulcanDmaCeRouter::try_copy_d2h_async(
     }
 
     const cudaStream_t ce_st = static_cast<cudaStream_t>(ds.ce_d2h);
-    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready);
-    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done);
+    const cudaEvent_t ev_ready = static_cast<cudaEvent_t>(ds.ev_src_ready[1]);
+    const cudaEvent_t ev_done = static_cast<cudaEvent_t>(ds.ev_ce_done[1]);
 
     cudaError_t ce = cudaEventRecord(ev_ready, caller_st);
     if (ce == cudaSuccess) ce = cudaStreamWaitEvent(ce_st, ev_ready, 0u);
@@ -749,7 +771,10 @@ bool VulcanDmaCeRouter::try_copy_d2h_async(
         if (ce == cudaSuccess) {
             ce = cudaMemcpyAsync(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost, ce_st);
         }
-        if (ce == cudaSuccess) ce = cudaEventRecord(ev_done, ce_st);
+        if (ce == cudaSuccess) {
+            ce = cudaEventRecord(ev_done, ce_st);
+            if (ce == cudaSuccess) ds.ev_ce_recorded[1] = true;
+        }
         if (ce == cudaSuccess && sync_before_return) {
             ce = cudaEventSynchronize(ev_done);
         }
@@ -788,7 +813,14 @@ bool VulcanDmaCeRouter::try_copy_d2h_async(
                 std::memcpy(dp + prev_off, ds.pinned_slabs[last_idx], prev_len);
             }
         }
-        if (ce == cudaSuccess) ce = cudaEventRecord(ev_done, ce_st);
+        if (ce != cudaSuccess && idx > 0u) {
+            // Drain any in-flight slab DMAs before releasing ds.mu so pinned_slabs cannot race reuse.
+            (void) cudaStreamSynchronize(ce_st);
+        }
+        if (ce == cudaSuccess) {
+            ce = cudaEventRecord(ev_done, ce_st);
+            if (ce == cudaSuccess) ds.ev_ce_recorded[1] = true;
+        }
         stat_bounce_.fetch_add(1u, std::memory_order_relaxed);
     }
 
@@ -813,18 +845,21 @@ bool VulcanDmaCeRouter::wait_last_done_on_stream(int device, void* target_stream
     if (device < 0 || static_cast<size_t>(device) >= kVulcanDmaCeMaxGpus) return true;
     DevState& ds = devs_[static_cast<size_t>(device)];
     std::lock_guard<std::mutex> lk(ds.mu);
-    if (!ds.initialized || ds.ev_ce_done == nullptr) return true;
+    if (!ds.initialized) return true;
     ScopedDevGuard dg(device);
     if (!dg.ok) {
         err = "vulcan_dma_ce: wait_last_done_on_stream cudaSetDevice failed";
         return false;
     }
-    const cudaError_t ce = cudaStreamWaitEvent(static_cast<cudaStream_t>(target_stream),
-                                               static_cast<cudaEvent_t>(ds.ev_ce_done), 0u);
-    if (ce != cudaSuccess) {
-        err = std::string("vulcan_dma_ce: wait_last_done_on_stream failed: ") + cudaGetErrorString(ce);
-        (void) cudaGetLastError();
-        return false;
+    for (size_t i = 0; i < 4u; ++i) {
+        if (!ds.ev_ce_recorded[i] || ds.ev_ce_done[i] == nullptr) continue;
+        const cudaError_t ce = cudaStreamWaitEvent(static_cast<cudaStream_t>(target_stream),
+                                                   static_cast<cudaEvent_t>(ds.ev_ce_done[i]), 0u);
+        if (ce != cudaSuccess) {
+            err = std::string("vulcan_dma_ce: wait_last_done_on_stream failed: ") + cudaGetErrorString(ce);
+            (void) cudaGetLastError();
+            return false;
+        }
     }
     return true;
 #else
@@ -861,6 +896,11 @@ bool VulcanDmaCeRouter::sync_device(int device) noexcept {
 
 void VulcanDmaCeRouter::shutdown() noexcept {
 #if STRATA_VULCAN_DMA_CE_HAS_CUDA
+    int probe_dev = -1;
+    const cudaError_t probe = cudaGetDevice(&probe_dev);
+    if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+        return;
+    }
     for (size_t d = 0u; d < kVulcanDmaCeMaxGpus; ++d) {
         DevState& ds = devs_[d];
         std::lock_guard<std::mutex> lk(ds.mu);
@@ -884,13 +924,16 @@ void VulcanDmaCeRouter::shutdown() noexcept {
             (void) cudaStreamDestroy(static_cast<cudaStream_t>(ds.ce_h2d));
             ds.ce_h2d = nullptr;
         }
-        if (ds.ev_src_ready != nullptr) {
-            (void) cudaEventDestroy(static_cast<cudaEvent_t>(ds.ev_src_ready));
-            ds.ev_src_ready = nullptr;
-        }
-        if (ds.ev_ce_done != nullptr) {
-            (void) cudaEventDestroy(static_cast<cudaEvent_t>(ds.ev_ce_done));
-            ds.ev_ce_done = nullptr;
+        for (size_t i = 0u; i < 4u; ++i) {
+            if (ds.ev_src_ready[i] != nullptr) {
+                (void) cudaEventDestroy(static_cast<cudaEvent_t>(ds.ev_src_ready[i]));
+                ds.ev_src_ready[i] = nullptr;
+            }
+            if (ds.ev_ce_done[i] != nullptr) {
+                (void) cudaEventDestroy(static_cast<cudaEvent_t>(ds.ev_ce_done[i]));
+                ds.ev_ce_done[i] = nullptr;
+            }
+            ds.ev_ce_recorded[i] = false;
         }
         for (size_t i = 0u; i < 2u; ++i) {
             if (ds.slab_done_ev[i] != nullptr) {

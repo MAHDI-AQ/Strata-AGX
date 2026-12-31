@@ -97,8 +97,18 @@ def main(argv=None) -> int:
     (vdir / "s").mkdir(parents=True)
     (vdir / "u").mkdir(parents=True)
     with zipfile.ZipFile(a.zip) as z:
+        _base = (vdir / "s").resolve()
+        for _m in z.infolist():
+            _p = _m.filename.replace("\\", "/")
+            if _p.startswith("/") or ".." in _p.split("/") or ":" in _p.split("/")[0] or ((_m.external_attr >> 16) & 0o170000) == 0o120000 or not ((_base / _p).resolve() == _base or _base in (_base / _p).resolve().parents):
+                raise ValueError(f"Unsafe zip member path: {_m.filename}")
         z.extractall(vdir / "s")
     with zipfile.ZipFile(a.kit_zip) as z:
+        _base = (vdir / "u").resolve()
+        for _m in z.infolist():
+            _p = _m.filename.replace("\\", "/")
+            if _p.startswith("/") or ".." in _p.split("/") or ":" in _p.split("/")[0] or ((_m.external_attr >> 16) & 0o170000) == 0o120000 or not ((_base / _p).resolve() == _base or _base in (_base / _p).resolve().parents):
+                raise ValueError(f"Unsafe zip member path: {_m.filename}")
         z.extractall(vdir / "u")
     S, U = vdir / "s" / "signed", vdir / "u"
     say("signed zip members: " + ", ".join(sorted(x.name for x in S.iterdir())))

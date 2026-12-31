@@ -1,17 +1,17 @@
-// src/agx/cuda/hc_kgrp256_prequant_agx.cu - K-S28 Part C Load-Time Pre-Quantized K_GRP=256 HC
+// src/agx/cuda/hc_kgrp256_prequant_agx.cu - prefill-opt Part C Load-Time Pre-Quantized K_GRP=256 HC
 // (hc_down/up/inject) + K_GRP=128 ssm_out/attn_output Device Table & Fused IMMA.16832 Kernels,
 // plus O(log N) Race-Free In-Place BF16 -> FP32 Fail-Closed Upcast Helper.
 //
 // Self-contained -rdc=false CUDA TU compiled into strata_kernels (WITHOUT -use_fast_math: exact
-// IEEE FP32 rsqrtf/expf/fmaf, 0 STACK/LOCAL spills on sm_86 & sm_89, 0 .L2::cache_hint on cp.async).
+// IEEE FP32 rsqrtf/expf/fmaf, 0 B ptxas reg-spills on sm_86 & sm_89, 0 .L2::cache_hint on cp.async).
 //
 // Memory & Safety Invariants:
 //   - m.R remains strictly FP32 (STRATA_PF_R16=0).
 //   - Boot-time table strictly capped < 250 MiB/GPU (actual ~164-197 MiB for 10-12 layers) and
 //     enforces >= 1,200 MiB free-VRAM floor on every cudaMalloc (3F >= 2,000 MiB free).
-//   - Zero dynamic local arrays inside unroll-1 loops -> 0 B STACK/LOCAL spills.
+//   - Zero dynamic local arrays inside unroll-1 loops -> 0 B ptxas reg-spills.
 //   - Stream-interleaved wu_i8 ([64 d_tiles][4 streams][32 d_in_tile][256]) lets upmix fuse
-//     K=256 (0 inner rescales!) + sigm(g) * R * rs * w_norm / 4 -> mixed with ZERO m.gated DRAM.
+//     K=256 (0 inner rescales) + sigm(g) * R * rs * w_norm / 4 -> mixed with ZERO m.gated DRAM.
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env_prefill.hpp"
@@ -99,7 +99,7 @@ __device__ __forceinline__ uint2 k256_pack8_f32_to_i8(float v0, float v1, float 
 }
 
 // =================================================================================================
-// 1. Boot-Time K_GRP=256 BF16 Weight Quantizer (1 Warp = 1 Exact 256-Elem Group, 0 SMEM, 0 Spills)
+// 1. Boot-Time K_GRP=256 BF16 Weight Quantizer (1 Warp = 1 Exact 256-Elem Group, 0 SMEM, 0 B ptxas reg-spills)
 //    INTERLEAVE_4STREAM == false: wd[LR=256, D=8192] -> w_i8[256, 8192], sw[32, 256]
 //    INTERLEAVE_4STREAM == true : wu[D=8192, LR=256] -> stream-interleaved [64 d_tiles][4][32][256]
 // =================================================================================================
@@ -161,7 +161,7 @@ bf16_quant_kgrp256_agx_kernel(const uint16_t* __restrict__ src_bf16,
 
 // =================================================================================================
 // 2. Fused HC RMSNorm + Per-K_GRP=256 Activation Quantizer (+ Optional Fused Inject GEMV)
-//    1 CTA = 1 Token (256 threads = 8 warps = 8 exact 256-elem groups per stream), 160 B SMEM, 0 Spills.
+//    1 CTA = 1 Token (256 threads = 8 warps = 8 exact 256-elem groups per stream), 160 B SMEM, 0 B ptxas reg-spills.
 // =================================================================================================
 template <bool COMPUTE_RS, bool COMPUTE_INJ>
 __global__ void __launch_bounds__(256, 4)
@@ -276,9 +276,9 @@ pf_hc_write_norm_i8_k256_agx_kernel(const float* __restrict__ R,
 }
 
 // =================================================================================================
-// 2b. K-S52 Stage 3: Single-Pass Fused hc_write (+ Deferred MoE Combine) -> Strictly FP32 R + grs
-//     + L2-Hot K_GRP=256 xn_i8/xn_sc (+ Optional FUSE_INJ, default false per L446 guard).
-//     4 CTAs/SM, <= 416 B SMEM, <= 48 GPRs, 0 B spills, 4 barriers (non-combine) / 5 (combine)!
+// 2b. prefill-v4 Stage 3: Single-Pass Fused hc_write (+ Deferred MoE Combine) -> Strictly FP32 R + grs
+//     + L2-Hot K_GRP=256 xn_i8/xn_sc (+ Optional FUSE_INJ, default false to preserve exact FP32 inject parity).
+//     4 CTAs/SM, <= 416 B SMEM, <= 48 GPRs, 0 B ptxas reg-spills, 4 barriers (non-combine) / 5 (combine)
 // =================================================================================================
 constexpr int kMaxMoeK = 16;
 
@@ -306,7 +306,7 @@ pf_hc_write_combine_norm_i8_k256_agx_kernel(float* __restrict__ R,
                                             int64_t T,
                                             int K,
                                             float eps) {
-    __shared__ float   s_ss[2][8];      // 64 B: double-buffered warp sums -> 1 barrier per stream!
+    __shared__ float   s_ss[2][8];      // 64 B: double-buffered warp sums -> 1 barrier per stream.
     __shared__ int64_t s_row[kMaxMoeK]; // 128 B (used only when COMBINE)
     __shared__ float   s_w[kMaxMoeK];   //  64 B (used only when COMBINE)
     __shared__ float   s_sg;            //   4 B (used only when COMBINE)
@@ -383,7 +383,7 @@ pf_hc_write_combine_norm_i8_k256_agx_kernel(float* __restrict__ R,
         const float4 rv0 = r4[0];
         const float4 rv1 = r4[1];
 
-        // Strictly FP32 residual update (0-ULP bit-exact vs standalone moe_combine + gr_write!).
+        // Strictly FP32 residual update (0-ULP bit-exact vs standalone moe_combine + gr_write).
         const float4 xv0 = make_float4(fmaf(b0.x, sc, rv0.x), fmaf(b0.y, sc, rv0.y),
                                        fmaf(b0.z, sc, rv0.z), fmaf(b0.w, sc, rv0.w));
         const float4 xv1 = make_float4(fmaf(b1.x, sc, rv1.x), fmaf(b1.y, sc, rv1.y),
@@ -396,7 +396,7 @@ pf_hc_write_combine_norm_i8_k256_agx_kernel(float* __restrict__ R,
         ss = k256_warp_sum(ss);
         const int sb = c & 1;
         if (lane == 0) s_ss[sb][warp] = ss;
-        __syncthreads();  // ONLY 1 barrier per stream (4 barriers total across all 4 streams!)
+        __syncthreads();  // ONLY 1 barrier per stream (4 barriers total across all 4 streams)
 
         const float tot = ((s_ss[sb][0] + s_ss[sb][1]) + (s_ss[sb][2] + s_ss[sb][3])) +
                           ((s_ss[sb][4] + s_ss[sb][5]) + (s_ss[sb][6] + s_ss[sb][7]));
@@ -471,7 +471,7 @@ pf_hc_write_combine_norm_i8_k256_agx_kernel(float* __restrict__ R,
 
 // Exact FP32 inject GEMV reading L2-hot FP32 `R` + `grs` + `w_norm` (used when `FUSE_INJ=false`
 // default after fused `hc_write K256`: avoids INT8 quantization error on the residual gate `inj`
-// across all 80 HC halves while keeping 0 spills and L2-resident reads).
+// across all 80 HC halves while keeping 0 B ptxas reg-spills and L2-resident reads).
 __global__ void __launch_bounds__(256, 4)
 pf_hc_inj_from_R_fp32_k256_agx_kernel(const float* __restrict__ R,
                                       const float* __restrict__ grs,
@@ -550,7 +550,7 @@ pf_hc_inj_from_R_fp32_k256_agx_kernel(const float* __restrict__ R,
 // =================================================================================================
 // 3. Fused K_GRP=256 HC Down + SiLU -> lo_i8[T, 256] + lo_sc[T] IMMA.16832 Kernel
 //    BM=32, BN=256, BK=64, WM=1, WN=8 (256 threads = 8 warps), STAGES=2 -> 36,864 B (36 KiB, 2 CTAs/SM).
-//    8x IMMA per rescale ((kb & 3) == 3), ~92 GPRs (0 spills), 1.0 wave @ T=4096 on 128 SMs!
+//    8x IMMA per rescale ((kb & 3) == 3), ~92 GPRs (0 B ptxas reg-spills), 1.0 wave @ T=4096 on 128 SMs.
 // =================================================================================================
 __global__ void __launch_bounds__(256, 2)
 pf_hc_down_silu_k256_imma_agx_kernel(const int8_t* __restrict__ xn_i8,
@@ -679,7 +679,7 @@ pf_hc_down_silu_k256_imma_agx_kernel(const int8_t* __restrict__ xn_i8,
             }
         }
 
-        // Rescale once every 256 K-elements ((kb & 3) == 3): 8x fewer rescales than K_GRP=32!
+        // Rescale once every 256 K-elements ((kb & 3) == 3): 8x fewer rescales than K_GRP=32.
         if ((kb & 3) == 3) {
             const int g = kb >> 2;
             const float* g_sx = xn_sc + static_cast<int64_t>(g) * T;
@@ -727,7 +727,7 @@ pf_hc_down_silu_k256_imma_agx_kernel(const int8_t* __restrict__ xn_i8,
     }
     __syncthreads();
 
-    // Match upstream gr_silu_kernel (`lo[i] / (float) HC` before SiLU)!
+    // Match upstream gr_silu_kernel (`lo[i] / (float) HC` before SiLU)
     auto silu = [](float x) -> float {
         const float xs = x * (1.0f / static_cast<float>(kHC));
         return xs / (1.0f + expf(-xs));
@@ -757,11 +757,11 @@ pf_hc_down_silu_k256_imma_agx_kernel(const int8_t* __restrict__ xn_i8,
 }
 
 // =================================================================================================
-// 4. Fused K_GRP=256 HC UpMix IMMA.16832 Kernel (K=256 = 1 Group = ZERO Inner Rescales!)
-//    BM=64, BN=128 (= 4 streams x 32 dims), BK=64, WM=2, WN=4 (256 threads), STAGES=2 -> 32 KiB SMEM!
+// 4. Fused K_GRP=256 HC UpMix IMMA.16832 Kernel (K=256 = 1 Group = ZERO Inner Rescales)
+//    BM=64, BN=128 (= 4 streams x 32 dims), BK=64, WM=2, WN=4 (256 threads), STAGES=2 -> 32 KiB SMEM.
 //    Reads stream-interleaved wu_i8 -> computes all 4 streams for d0..d0+31 -> fuses
 //    sum_{c=0..3} (R[t,c,d]*rs[t,c]*w_norm[c,d] * sigm(gated[t,c,d])) / 4 -> mixed_{f32,bf,h}!
-//    ZERO m.gated DRAM, ~64 GPRs, 2-3 CTAs/SM, 0 spills!
+//    ZERO m.gated DRAM, ~64 GPRs, 2-3 CTAs/SM, 0 B ptxas reg-spills.
 // =================================================================================================
 __global__ void __launch_bounds__(256, 2)
 pf_hc_upmix_k256_imma_agx_kernel(const int8_t* __restrict__ lo_i8,
@@ -812,7 +812,7 @@ pf_hc_upmix_k256_imma_agx_kernel(const int8_t* __restrict__ lo_i8,
         }
     }
 
-    constexpr int kbt = kLR / BK;  // 256 / 64 = 4 stages (ZERO inner rescales!)
+    constexpr int kbt = kLR / BK;  // 256 / 64 = 4 stages (ZERO inner rescales)
     auto issue_stage = [&](int kb, int stage) {
         const uint32_t stage_a = smem_base + static_cast<uint32_t>(stage) * STAGE_BYTES;
         const uint32_t stage_b = stage_a + STAGE_A_BYTES;
@@ -901,7 +901,7 @@ pf_hc_upmix_k256_imma_agx_kernel(const int8_t* __restrict__ lo_i8,
         __syncthreads();
     }
 
-    // Store single-rescaled gated[64][4*32] into SMEM (32,768 B) then fuse 4-stream mix directly!
+    // Store single-rescaled gated[64][4*32] into SMEM (32,768 B) then fuse 4-stream mix directly.
     float* s_g = reinterpret_cast<float*>(smem_raw);
     float lsc0[WM_TILES], lsc1[WM_TILES];
 #pragma unroll
@@ -928,7 +928,7 @@ pf_hc_upmix_k256_imma_agx_kernel(const int8_t* __restrict__ lo_i8,
     }
     __syncthreads();
 
-    const int d = d0 + lane;  // 0..2047 (100% coalesced across warp!)
+    const int d = d0 + lane;  // 0..2047 (100% coalesced across warp)
     const float wn0 = __ldg(&w_norm[0 * kN + d]);
     const float wn1 = __ldg(&w_norm[1 * kN + d]);
     const float wn2 = __ldg(&w_norm[2 * kN + d]);
@@ -1031,7 +1031,7 @@ struct DevS28Table {
     void* lo_stream = nullptr;
     bool lo_valid = false;
 
-    // S55 Patch #3.2: Writer-stamp for L2-hot xn_i8 produced by fused hc_write K256.
+    // Writer-stamp for L2-hot xn_i8 produced by fused hc_write K256.
     // Invalidated on kva_subst, kva_moe_only, clear, scratch realloc, or consumption.
     const float* xn_R_ptr = nullptr;
     const float* xn_wn_ptr = nullptr;
@@ -1045,6 +1045,28 @@ DevS28Table& dev_s28_for(int dev) noexcept {
     return tables[dev];
 }
 
+bool k256_sm80_ok(int dev) noexcept {
+    if (dev < 0 || dev >= kMaxDevs) return false;
+    static std::atomic<int> sm80_cache[kMaxDevs]{};
+    int v = sm80_cache[dev].load(std::memory_order_acquire);
+    if (v != 0) return v > 0;
+    int maj = 0;
+    const bool ok = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (maj >= 8);
+    (void) cudaGetLastError();
+    v = ok ? 1 : -1;
+    sm80_cache[dev].store(v, std::memory_order_release);
+    return ok;
+}
+
+bool k256_stream_is_capturing_fail_closed(cudaStream_t s) noexcept {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail closed on capture-status query error
+    }
+    return cap_st != cudaStreamCaptureStatusNone;
+}
+
 bool ensure_s28_act_scratch(DevS28Table& dt, int64_t T, cudaStream_t s) noexcept {
     const size_t xn_i8_b = align256(static_cast<size_t>(T) * kD);
     const size_t xn_sc_b = align256(static_cast<size_t>(kD >> 8) * static_cast<size_t>(T) * sizeof(float));
@@ -1052,8 +1074,7 @@ bool ensure_s28_act_scratch(DevS28Table& dt, int64_t T, cudaStream_t s) noexcept
     const size_t lo_sc_b = align256(static_cast<size_t>(T) * sizeof(float));
     const size_t need = xn_i8_b + xn_sc_b + lo_i8_b + lo_sc_b;
     if (need > dt.act_cap) {
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+        if (k256_stream_is_capturing_fail_closed(s)) {
             return false;
         }
         size_t fb = 0, tb = 0;
@@ -1063,7 +1084,10 @@ bool ensure_s28_act_scratch(DevS28Table& dt, int64_t T, cudaStream_t s) noexcept
             return false;
         }
         if (dt.act_buf != nullptr) {
-            (void) cudaStreamSynchronize(s);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
             (void) cudaFree(dt.act_buf);
             dt.act_buf = nullptr;
             dt.act_cap = 0;
@@ -1091,7 +1115,7 @@ void bf16_inplace_to_f32_agx(float* buf, int64_t count, void* stream) noexcept {
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     int64_t hi = count;
     while (hi > 256) {
-        const int64_t lo = (hi + 1) >> 1;  // ceil(hi / 2) guarantees 4*lo >= 2*hi -> 100% disjoint!
+        const int64_t lo = (hi + 1) >> 1;  // ceil(hi / 2) guarantees 4*lo >= 2*hi -> 100% disjoint.
         const int64_t n = hi - lo;
         bf16_inplace_to_f32_range_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(buf, lo, hi);
         hi = lo;
@@ -1212,7 +1236,7 @@ bool pf_hc_k256_register_hc_pair_bf16_agx(const void* wd_key, const uint16_t* wd
 bool pf_hc_k256_register_hc_pair_q8_agx(const void*, const void*, const void*, const void*,
                                         int64_t, int64_t, int64_t, void*) noexcept {
     // Q8_0 / SoA128 HC weights are decoded once at boot via NativeDense::hc_bf16_view in
-    // prefill_agx.cpp and passed directly into pf_hc_k256_register_hc_pair_bf16_agx!
+    // prefill_agx.cpp and passed directly into pf_hc_k256_register_hc_pair_bf16_agx.
     return false;
 }
 
@@ -1228,6 +1252,33 @@ bool pf_hc_k256_register_k128_out_agx(int dev, const void* w_blocks, int ggml_ty
         if (e.w_blocks == w_blocks && e.ggml_type == ggml_type && e.N == N && e.K == K && e.epoch == cur_ep) {
             return true;
         }
+    }
+    if (k256_stream_is_capturing_fail_closed(static_cast<cudaStream_t>(stream))) {
+        return false;
+    }
+    bool has_stale = false;
+    for (const auto& e : dt.k128) {
+        if (e.epoch != cur_ep) {
+            has_stale = true;
+            break;
+        }
+    }
+    if (has_stale) {
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        for (auto it = dt.k128.begin(); it != dt.k128.end();) {
+            if (it->epoch != cur_ep) {
+                if (it->dev_buf) (void) cudaFree(it->dev_buf);
+                if (dt.boot_bytes >= it->total_bytes) dt.boot_bytes -= it->total_bytes;
+                else dt.boot_bytes = 0;
+                it = dt.k128.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        (void) cudaGetLastError();
     }
 
     const size_t wi8_b = align256(static_cast<size_t>(N) * static_cast<size_t>(K));
@@ -1317,11 +1368,15 @@ bool try_pf_hc_k256_down_silu_agx(const float* R, float* grs, const float* w_nor
                                   float eps, bool compute_rs, void* stream) noexcept {
     if (!R || !grs || !w_norm || !wd_key || !wu_key) return false;
     if (T <= 0 || N != kN || HC != kHC || LR != kLR) return false;
+    if (((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm)) & 15u) != 0u) return false;
+    const bool do_inj = (wi_bf16 != nullptr && inj_out != nullptr);
+    if (do_inj && ((reinterpret_cast<uintptr_t>(wi_bf16) & 15u) != 0u)) return false;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
         (void) cudaGetLastError();
         return false;
     }
+    if (!k256_sm80_ok(dev)) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     auto& dt = dev_s28_for(dev);
@@ -1349,9 +1404,8 @@ bool try_pf_hc_k256_down_silu_agx(const float* R, float* grs, const float* w_nor
     int8_t* lo_i8 = reinterpret_cast<int8_t*>(dt.act_buf + dt.off_lo_i8);
     float* lo_sc  = reinterpret_cast<float*>(dt.act_buf + dt.off_lo_sc);
 
-    const bool do_inj = (wi_bf16 != nullptr && inj_out != nullptr);
     if (xn_hit) {
-        // S52 Stage 3 hit: xn_i8 + xn_sc are ALREADY L2-hot from fused hc_write K256!
+        // Fused writer-stamp hit: xn_i8 + xn_sc are ALREADY L2-hot from fused hc_write K256.
         // Compute exact FP32 inj from L2-hot FP32 R * grs * w_norm (avoids INT8 inj drift when FUSE_INJ=0).
         if (do_inj) {
             pf_hc_inj_from_R_fp32_k256_agx_kernel<<<static_cast<unsigned>(T), 256, 0, s>>>(
@@ -1371,18 +1425,17 @@ bool try_pf_hc_k256_down_silu_agx(const float* R, float* grs, const float* w_nor
             R, grs, w_norm, nullptr, nullptr, xn_i8, xn_sc, T, eps);
     }
 
-    constexpr size_t kDownSmem = 2u * (32u + 256u) * 64u;  // 36,864 B (36 KiB -> 2 CTAs/SM!)
+    constexpr size_t kDownSmem = 2u * (32u + 256u) * 64u;  // 36,864 B (36 KiB -> 2 CTAs/SM)
     static std::atomic<uint64_t> down_carve_mask{0u};
     const uint64_t bit = uint64_t(1) << dev;
     if ((down_carve_mask.load(std::memory_order_acquire) & bit) == 0u) {
-        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
-        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
-        (void) cudaFuncSetAttribute(pf_hc_down_silu_k256_imma_agx_kernel,
-                                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-        (void) cudaGetLastError();
-        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
-        down_carve_mask.fetch_or(bit, std::memory_order_release);
+        if (!k256_stream_is_capturing_fail_closed(s)) {
+            (void) cudaFuncSetAttribute(pf_hc_down_silu_k256_imma_agx_kernel,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared);
+            (void) cudaGetLastError();
+            down_carve_mask.fetch_or(bit, std::memory_order_release);
+        }
     }
 
     const int8_t* wd_i8 = reinterpret_cast<const int8_t*>(ent->dev_buf);
@@ -1405,11 +1458,13 @@ bool try_pf_hc_k256_upmix_agx(const void* wu_key, const float* R, const float* g
                               int64_t T, int64_t N, int64_t HC, int64_t LR, void* stream) noexcept {
     if (!wu_key || !R || !grs || !w_norm) return false;
     if (T <= 0 || N != kN || HC != kHC || LR != kLR) return false;
+    if (((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm)) & 15u) != 0u) return false;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
         (void) cudaGetLastError();
         return false;
     }
+    if (!k256_sm80_ok(dev)) return false;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     auto& dt = dev_s28_for(dev);
@@ -1430,7 +1485,7 @@ bool try_pf_hc_k256_upmix_agx(const void* wu_key, const float* R, const float* g
     const int8_t* wu_i8 = reinterpret_cast<const int8_t*>(ent->dev_buf + ent->wu_i8_off);
     const float* wu_sc  = reinterpret_cast<const float*>(ent->dev_buf + ent->wu_sc_off);
 
-    constexpr size_t kUpSmem = 64u * 128u * sizeof(float);  // 32,768 B (32 KiB -> 2-3 CTAs/SM!)
+    constexpr size_t kUpSmem = 64u * 128u * sizeof(float);  // 32,768 B (32 KiB -> 2-3 CTAs/SM)
     const dim3 grid(static_cast<unsigned>(kN / 32), static_cast<unsigned>((T + 63) / 64), 1u);
     pf_hc_upmix_k256_imma_agx_kernel<<<grid, 256, kUpSmem, s>>>(
         lo_i8, lo_sc, wu_i8, wu_sc, R, grs, w_norm, mixed_f32, mixed_bf, mixed_h, T);

@@ -199,13 +199,13 @@ inline VulcanTexPatchPlan vulcan_tex_compute_plan(
         p.resized_h = sh;
         p.left = (tw - sw) / 2;
         p.top = (th - sh) / 2;
-        p.use_linear_filter = false;  // MANDATORY point mode on zero-downscale!
+        p.use_linear_filter = false;  // MANDATORY point mode on zero-downscale.
     } else if (tw == sw && th == sh) {
         p.resized_w = sw;
         p.resized_h = sh;
         p.left = 0;
         p.top = 0;
-        p.use_linear_filter = false;  // MANDATORY point mode on 1:1 exact resolution!
+        p.use_linear_filter = false;  // MANDATORY point mode on 1:1 exact resolution.
     } else if (request_linear) {
         // Aspect-preserving ceil fit matching image_resize.cpp resize_pad_ceil geometry.
         const double sx = static_cast<double>(tw) / static_cast<double>(sw);

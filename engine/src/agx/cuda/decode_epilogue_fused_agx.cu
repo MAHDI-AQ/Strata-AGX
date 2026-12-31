@@ -1,30 +1,8 @@
-// src/agx/cuda/decode_epilogue_fused_agx.cu - 0-ULP Fused Decode Epilogue & Pre-Normalized FP32-xs HC Sidecar.
-//
-// Self-contained -rdc=false CUDA TU compiled into strata_kernels WITHOUT -use_fast_math
-// (defines STRATA_Q81_FASTMATH_DIV=1 before q8_1_finite.hpp ONLY for final `mixed_out -> q8_mixed_36`
-// parity with native_quantize_q8_1 / gr_wide_exact_quant_mixed_kernel; all HC norm/down/mid/up-mix
-// paths match upstream `fused_gr_q8_wide_exact_cuda` (`fused_gr.cu:8115-8660`) to 0-ULP (`memcmp == 0`)!).
-//
-// Kernels (all 0 B STACK / 0 B LOCAL spills on both sm_86 and sm_89, strictly CUDA-Graph-capturable):
-//   1. decode_epilogue_combine_hc_norm_exact_kernel<HAS_HITS, ZADD, GATED, EMIT_NORM>:
-//        Grid (2, n_tok) x 256 threads (Q8_CPS=2, 8 warps per 1024-elem chunk). Fuses Top-8 routed MoE
-//        combine + shared-expert accumulation + HC 4-stream residual update `R' = R + bo * 2*sigmoid(inj2/4)`
-//        + next-layer unscaled `xs = R' * w_norm` and exact `ssg[tk][8]` (`gr_ssp4_locked` on CUDA 13.2+ /
-//        `gr_ssp4_released` on CUDA <= 13.1, matching `fused_gr.cu:2350-2376,8119-8162` bit-for-bit!).
-//   2. decode_hc_apply_norm_exact_kernel:
-//        Grid (2, n_tok) x 256 threads. Single-pass HC residual apply (1x bo read instead of 4x/8x) +
-//        unscaled `xs = R' * w_norm` + exact `ssg[tk][8]`.
-//   3. decode_hc_down_exact_ks8_kernel<TOK_PER_WARP, HAS_Q8_INJ, HAS_BF16_INJ>:
-//        Grid (64 + want_inj, 8, 1) x 256 threads (KS=8 == Q8_NKC=8, 1.0x HBM weight read across T=1..32!).
-//        Double-buffered `cp.async.cg` (with `: "memory"` clobbers) processing exact `Q8_SPB=8` `s=0..7`
-//        order on unscaled `xs` + exact XOR-butterfly `tsum<TOK_PER_WARP>` -> `part[tk][8][260]`.
-//   3b. decode_hc_mid_exact_kernel:
-//        Grid (n_tok,) x 256 threads. Exact `rs = rsqrtf(fmaf(ss0 + ss1, 1/2048, eps))`, `fmaf(rs[c], p0+p1, sum)`,
-//        `lo` via `x / (1 + __expf(-x))`, `inject_out`, and single-pass `(mid_loq, mid_lod)`.
-//   4. decode_hc_up_mix_exact_q8_kernel<EMIT_NAT80>:
-//        Grid (ceil(n_tok / 8), 64) x 256 threads (schedules same-col token tiles together for L2 reuse!).
-//        Reads `(mid_loq, mid_lod, rs_out)` + 2-slot double-buffered `cp.async.cg` INT8 TC `mma.m16n8k32` +
-//        unscaled `xs * rs` + `__expf` + non-FMA sum -> `mixed` + direct warp `Q8_1` (`q8_mixed_36` / `nat80`).
+// src/agx/cuda/decode_epilogue_fused_agx.cu - 0-ULP fused decode epilogue and pre-normalized FP32-xs HC sidecar.
+// Compiled without `-use_fast_math` (defines `STRATA_Q81_FASTMATH_DIV=1` only for `mixed_out -> q8_mixed_36`
+// parity with `native_quantize_q8_1`), matching `fused_gr_q8_wide_exact_cuda` bitwise with 0 B ptxas
+// local-memory register spills on sm_86/sm_89 and CUDA Graph capture safety across combine+norm,
+// hc_apply_norm, hc_down_ks8, hc_mid, and hc_up_mix_q8 kernels.
 
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/agx/bar1_p2p_sem.hpp"
@@ -87,7 +65,7 @@ __device__ __forceinline__ int warp_sum_i32(int v) {
     return v;
 }
 
-// Self-contained XOR-butterfly multi-value warp sum (matches s26_tsum.cuh bit-for-bit!).
+// Self-contained XOR-butterfly multi-value warp sum (matches s26_tsum.cuh bit-for-bit).
 __host__ __device__ constexpr int tsum_log2c(int p) {
     return p <= 1 ? 0 : p == 2 ? 1 : p == 4 ? 2 : p == 8 ? 3 : p == 16 ? 4 : 5;
 }
@@ -215,7 +193,7 @@ __device__ __forceinline__ float4 ep_ld_ca_f4(const float4* ptr) {
 }
 
 // Fastmath-matched 36-byte Q8_1 block emission for final `mixed_out -> xq_` / `nat_xq_`
-// (matches `native_quantize_q8_1` and `gr_wide_exact_quant_mixed_kernel` bit-for-bit!).
+// (matches `native_quantize_q8_1` and `gr_wide_exact_quant_mixed_kernel` bit-for-bit).
 __device__ __forceinline__ void emit_q81_block36_warp(const float xi, const int lane, Q81Block36Dev* dst) {
     const float amax = warp_max_f32(fabsf(xi));
     const float sum  = warp_sum_f32(xi);
@@ -228,7 +206,7 @@ __device__ __forceinline__ void emit_q81_block36_warp(const float xi, const int 
 }
 
 // Exact 0-ULP 36-byte Q8_1 emission + 9-lane warp-packed aligned 4B `st.global.cs.u32` BAR1-P2P
-// multicast (`+0` regs, `+0 B` SMEM, 1 contiguous 36B TLP per token/peer, 0 misaligned 16B traps!).
+// multicast (`+0` regs, `+0 B` SMEM, 1 contiguous 36B TLP per token/peer, 0 misaligned 16B traps).
 __device__ __forceinline__ void emit_q81_block36_warp_bcast(
     const float xi, const int lane, Q81Block36Dev* local_dst,
     const DecodeHcPeerBcastDesc& bcast, size_t bcast_blk_idx) {
@@ -357,7 +335,7 @@ __device__ __forceinline__ void mma_s8_m16n8k32_ep(int32_t (&d)[4], uint32_t a0,
 // =================================================================================================
 // Kernel 1 (0-ULP Production): Fused Top-8 Routed Combine + Shared Expert + HC Residual Update
 //                              + Next-Layer Unscaled `xs = R' * w_norm` + Exact `ssg[tk][8]`
-// Grid: (2, n_tok) [Q8_CPS=2 1024-elem chunks/stream], Block: (256,) = 8 warps, SMEM = 132 B, 0 spills!
+// Grid: (2, n_tok) [Q8_CPS=2 1024-elem chunks/stream], Block: (256,) = 8 warps, SMEM = 132 B, 0 B ptxas reg-spills.
 // =================================================================================================
 template <bool HAS_HITS, bool ZADD, bool GATED, bool EMIT_NORM>
 __global__ void __launch_bounds__(256, 4)
@@ -664,7 +642,7 @@ decode_epilogue_combine_hc_norm_optq8_kernel(
 
 // =================================================================================================
 // Kernel 2 (0-ULP): Single-Pass HC Apply (1x bo read) + Unscaled `xs = R' * w_norm` + Exact `ssg[tk][8]`
-// Grid: (2, n_tok) [Q8_CPS=2], Block: (256,) = 8 warps, SMEM = 128 B, 0 spills on sm_86 & sm_89!
+// Grid: (2, n_tok) [Q8_CPS=2], Block: (256,) = 8 warps, SMEM = 128 B, 0 B ptxas reg-spills on sm_86 & sm_89.
 // =================================================================================================
 __global__ void __launch_bounds__(256, 4)
 decode_hc_apply_norm_exact_kernel(
@@ -720,7 +698,7 @@ decode_hc_apply_norm_exact_kernel(
 // Kernel 3 (0-ULP): Exact `KS=8` (`Q8_NKC=8`, `Q8_SPB=8`, `s=0..7`) Unscaled-`xs` Double-Buffered
 //                   `cp.async.cg` HC Down + Inject (`1.0x` HBM weight read across ALL `T=1..32`!)
 // Grid: (64 + want_inj, 8, 1) = 512..520 CTAs, Block: (256,) = 8 warps (4 rows x 2 token-halves),
-// SMEM = 8,192 B (union Q8 4,352 B / BF16 8,192 B), 0 B STACK / 0 B LOCAL spills!
+// SMEM = 8,192 B (union Q8 4,352 B / BF16 8,192 B), 0 B ptxas reg-spills.
 // =================================================================================================
 template <int TOK_PER_WARP, bool HAS_Q8_INJ, bool HAS_BF16_INJ>
 __global__ void __launch_bounds__(256, 4)
@@ -740,7 +718,7 @@ decode_hc_down_exact_ks8_kernel(
         constexpr int    kTileB     = 16;           // 16 Q8_0 blocks = 512 cols / tile
         constexpr int    kTileBytes = kTileB * 34;  // 544 B = 34 x 16 B
         constexpr int    kTileCols  = kTileB * 32;  // 512 cols
-        constexpr int    kNTiles    = 2;            // 32 Q8_0 blocks / kc chunk = 2 tiles -> exact s=0..7!
+        constexpr int    kNTiles    = 2;            // 32 Q8_0 blocks / kc chunk = 2 tiles -> exact s=0..7.
         constexpr int    kPartStride = kDecodeEpilogueDownPartStride;  // 260
         constexpr bool   kMayBf16   = (!HAS_Q8_INJ && HAS_BF16_INJ);
 
@@ -752,7 +730,7 @@ decode_hc_down_exact_ks8_kernel(
         const int bl     = lane >> 3;               // 0..3
         const int sub    = lane & 7;                // 0..7
 
-        // Grid: (t_tiles, 64 + want_inj, 8) -> blockIdx.x is token tile so sibling CTAs share q8_down in L2!
+        // Grid: (t_tiles, 64 + want_inj, 8) -> blockIdx.x is token tile so sibling CTAs share q8_down in L2.
         const int t_blk    = static_cast<int>(blockIdx.x);
         const int row_blk  = static_cast<int>(blockIdx.y);
         const int kc       = static_cast<int>(blockIdx.z);  // 0..7 (Q8_NKC = 8)
@@ -795,7 +773,7 @@ decode_hc_down_exact_ks8_kernel(
 #pragma unroll
         for (int k = 0; k < TOK_PER_WARP; ++k) acc[k] = 0.0f;
 
-        // Prefetch tile 0 into slot 0, then overlap tile 1 DMA behind tile 0 compute!
+        // Prefetch tile 0 into slot 0, then overlap tile 1 DMA behind tile 0 compute.
         stage_tile(0, kb_start);
 
 #pragma unroll 1
@@ -814,7 +792,7 @@ decode_hc_down_exact_ks8_kernel(
 
 #pragma unroll 1
             for (int s = 0; s < 4; ++s) {
-                const int b_local = s * 4 + bl;  // Exact Q8_SPB=8 order: ti=0 -> s=0..3, ti=1 -> s=4..7!
+                const int b_local = s * 4 + bl;  // Exact Q8_SPB=8 order: ti=0 -> s=0..3, ti=1 -> s=4..7.
                 const int col4 = col4_base + b_local * 8 + sub;
 
                 float4 w;
@@ -888,8 +866,8 @@ decode_hc_down_exact_ks8_kernel(
 
 // =================================================================================================
 // Kernel 3b (0-ULP): Exact Mid (`rs`, `lo`, `inject_out`, single-pass `mid_loq` / `mid_lod`)
-// Matches `gr_wide_exact_mid_kernel` (`fused_gr.cu:8340-8395`) instruction-for-instruction!
-// Grid: (n_tok,), Block: (256,) = 8 warps, SMEM = 16 B, 0 spills!
+// Matches `gr_wide_exact_mid_kernel` (`fused_gr.cu:8340-8395`) instruction-for-instruction.
+// Grid: (n_tok,), Block: (256,) = 8 warps, SMEM = 16 B, 0 B ptxas reg-spills.
 // =================================================================================================
 __global__ void __launch_bounds__(256, 4)
 decode_hc_mid_exact_kernel(
@@ -967,8 +945,8 @@ decode_hc_mid_exact_kernel(
 // =================================================================================================
 // Kernel 4 (0-ULP): Single-Pass `(mid_loq, mid_lod, rs_out)` + 2-Slot Double-Buffered `cp.async.cg`
 //                   INT8 TC `q8_up` + Unscaled-`xs * rs` Non-FMA HC Mix -> `mixed` + Direct `Q8_1`!
-// Grid: (ceil(n_tok / 8), 64) [t_blk fastest so same-col CTAs share q8_up in L2!],
-// Block: (256,) = 8 warps, SMEM = 19,840 B (19.375 KiB -> 5 CTAs/SM), 0 spills!
+// Grid: (ceil(n_tok / 8), 64) [t_blk fastest so same-col CTAs share q8_up in L2],
+// Block: (256,) = 8 warps, SMEM = 19,840 B (19.375 KiB -> 5 CTAs/SM), 0 B ptxas reg-spills.
 // =================================================================================================
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 __device__ __forceinline__ void hc_up_mma_k64_pair(
@@ -1064,7 +1042,7 @@ decode_hc_up_mix_exact_q8_kernel(
 
         __shared__ union {
             alignas(16) uint8_t sw[2][32 * 272];       // 17,408 B
-            float s_red[4][4][kBN_T][33];              // 16,896 B <= 17,408 B (33-padded -> 0 bank conflicts!)
+            float s_red[4][4][kBN_T][33];              // 16,896 B <= 17,408 B (33-padded -> 0 bank conflicts)
         } u;
         __shared__ alignas(16) int8_t sx_q[kBN_T * 256];  // 2,048 B
         __shared__ float sx_d[kBN_T * 8];                 //   256 B
@@ -1104,7 +1082,7 @@ decode_hc_up_mix_exact_q8_kernel(
                     : 0u;
         }
 
-        // 2. Overlap stream 1..3 DMA behind stream 0..2 INT8 TC MMA compute!
+        // 2. Overlap stream 1..3 DMA behind stream 0..2 INT8 TC MMA compute.
         const int w_h = warp >> 2;
         const int bp  = warp & 3;
         const int row_off0 = (w_h * 16 + g) * 272;
@@ -1152,9 +1130,9 @@ decode_hc_up_mix_exact_q8_kernel(
         u.s_red[bp][3][t0][col1] = c3_10; u.s_red[bp][3][t1][col1] = c3_11;
         __syncthreads();
 
-        // 4. Exact 0-ULP HC mix matching `fused_gr.cu:8496-8505` (unscaled `xs * rs`, `__expf`, non-FMA sum!)
+        // 4. Exact 0-ULP HC mix matching `fused_gr.cu:8496-8505` (unscaled `xs * rs`, `__expf`, non-FMA sum)
         //    + direct warp `Q8_1` (+ optional 9-lane aligned 36B BAR1-P2P broadcast in epilogue).
-        //    Wrapped in `if (tk < n_tok)` (NO early return before `__syncthreads()`) for odd-T `synccheck` safety!
+        //    Wrapped in `if (tk < n_tok)` (NO early return before `__syncthreads()`) for odd-T `synccheck` safety.
         const int tk = t_base + warp;
         if (tk < n_tok) {
             const float u0 = (u.s_red[0][0][warp][lane] + u.s_red[1][0][warp][lane]) +
@@ -1197,12 +1175,12 @@ decode_hc_up_mix_exact_q8_kernel(
         }
 
         // Mandatory `.sys` drain for posted BAR1/WC `st.global.cs.u32` stores (for BOTH kGraphEvents
-        // `n_sem == 0` AND kBar1LocalSem `n_sem > 0`) so peer MWr TLPs are visible before `ev_xq_ready`!
+        // `n_sem == 0` AND kBar1LocalSem `n_sem > 0`) so all writing lanes fence before `__syncthreads()`.
         if constexpr (HAS_BCAST) {
             if (bcast.n_dst > 0) {
+                bar1_fence_acq_rel_sys();
                 __syncthreads();
                 if (tid == 0) {
-                    bar1_fence_acq_rel_sys();
                     if (bcast.n_sem > 0 && bcast.d_done_cnt != nullptr && bcast.d_epoch != nullptr) {
                         const uint32_t total_ctas = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(gridDim.y);
                         bool is_last = (total_ctas == 1u);
@@ -1216,7 +1194,7 @@ decode_hc_up_mix_exact_q8_kernel(
                             }
                         }
                         if (is_last) {
-                            // Single system-scope drain + relaxed.sys peer doorbell stores (avoids 3x redundant MEMBAR.SYS!).
+                            // Single system-scope drain + relaxed.sys peer doorbell stores (avoids 3x redundant MEMBAR.SYS).
                             bar1_fence_acq_rel_sys();
                             const uint32_t ep = bar1_device_epoch_next_u32(bcast.d_epoch);
                             if (bcast.n_sem >= 1 && bcast.peer_sem[0] != nullptr) st_relaxed_sys_u32(bcast.peer_sem[0], ep);

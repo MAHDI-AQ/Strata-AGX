@@ -57,7 +57,7 @@ bool cuda_is_stream_capturing_op(void* /*ctx*/, void* stream) noexcept {
     const cudaError_t e = cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &st);
     if (e != cudaSuccess) {
         (void) cudaGetLastError();
-        return false;
+        return true;  // fail closed on query error so capture/destroy guards never fire unsafely
     }
     return st != cudaStreamCaptureStatusNone;
 }
@@ -85,9 +85,13 @@ bool cuda_begin_capture_op(void* /*ctx*/, int device, void* stream, std::string&
 
 void cuda_abort_capture_op(void* /*ctx*/, int device, void* stream) noexcept {
     if (stream == nullptr) return;
+    int probe_dev = -1;
+    const cudaError_t probe = cudaGetDevice(&probe_dev);
+    if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) return;
     const strata::core::OnDevice on(device);
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (cuda_is_stream_capturing_op(nullptr, stream)) {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
         cudaGraph_t junk = nullptr;
         (void) cudaStreamEndCapture(cs, &junk);
         if (junk != nullptr) (void) cudaGraphDestroy(junk);
@@ -175,6 +179,9 @@ bool cuda_launch_exec_op(void* /*ctx*/, int device, void* exec, void* stream, st
 
 void cuda_sync_and_destroy_exec_op(void* /*ctx*/, int device, void* stream, void* exec) noexcept {
     if (exec == nullptr) return;
+    int probe_dev = -1;
+    const cudaError_t probe = cudaGetDevice(&probe_dev);
+    if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) return;
     const strata::core::OnDevice on(device);
     // Anti-Xid invariant: NEVER call cudaGraphExecDestroy while stream capture is active or
     // while prior launches referencing `exec` may still be executing on GPU.
@@ -679,7 +686,7 @@ bool PrefillGraphCache::execute_or_capture(
         return body();
     }
 
-    // Evict LRU tail strictly outside capture (capture already ended above!).
+    // Evict LRU tail strictly outside capture (capture already ended above).
     while (lru_.size() >= cfg_.max_entries) {
         evict_lru_one(stream);
     }

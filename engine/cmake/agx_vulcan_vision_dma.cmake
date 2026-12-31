@@ -8,8 +8,10 @@
 
 set(_agx_vulcan_vd_root "${CMAKE_CURRENT_LIST_DIR}/..")
 
+option(STRATA_AGX_EXT "Enable Strata-AGX sidecar extensions" ON)
+
 # 1. Attach vision-only TEX + dlopen nvJPEG sidecar (`*_vit.cu`) ONLY to `strata_vit_own`.
-if(TARGET strata_vit_own AND NOT DEFINED _AGX_VULCAN_VISION_TEX_VIT_ADDED)
+if(STRATA_AGX_EXT AND TARGET strata_vit_own AND NOT DEFINED _AGX_VULCAN_VISION_TEX_VIT_ADDED)
   set(_AGX_VULCAN_VISION_TEX_VIT_ADDED ON)
   set(_agx_vulcan_vit_src "${_agx_vulcan_vd_root}/src/agx/cuda/vulcan_vision_tex_dma_vit.cu")
   if(EXISTS "${_agx_vulcan_vit_src}")
@@ -24,7 +26,7 @@ if(TARGET strata_vit_own AND NOT DEFINED _AGX_VULCAN_VISION_TEX_VIT_ADDED)
 endif()
 
 # 2. Register standalone CPU & CUDA parity/overlap tests inside engine builds.
-if(STRATA_AGX_EXT_ACTIVE AND TARGET strata_kernels AND TARGET strata_core AND NOT DEFINED _AGX_VULCAN_VISION_DMA_TESTS_ADDED)
+if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE AND TARGET strata_kernels AND TARGET strata_core AND NOT DEFINED _AGX_VULCAN_VISION_DMA_TESTS_ADDED)
   set(_AGX_VULCAN_VISION_DMA_TESTS_ADDED ON)
 
   if(STRATA_BUILD_TESTS AND EXISTS "${_agx_vulcan_vd_root}/src/agx/tests/agx_vulcan_vision_tex_dma_cpu_test.cpp")

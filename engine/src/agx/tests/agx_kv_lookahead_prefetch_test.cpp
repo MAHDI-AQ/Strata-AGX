@@ -93,7 +93,7 @@ public:
     uint64_t h2d_calls = 0;
     uint64_t h2d_bytes = 0;
     uint64_t d2h_calls = 0;
-    uint64_t host_register_calls = 0;  // Never called by prefetcher (strictly 0!)
+    uint64_t host_register_calls = 0;  // Never called by prefetcher (strictly 0)
 
     size_t live_device_bytes = 0;
     size_t peak_device_bytes = 0;
@@ -325,7 +325,7 @@ bool test_suite1_qwen4_40layer_schedule() {
     constexpr int64_t kLayers = 40;
     constexpr int64_t kInterval = 4;
 
-    // 1A. Single-GPU [0, 40): QSA at L3,7,11,15,19,23,27,31,35,39 -> triggers strictly at L-3!
+    // 1A. Single-GPU [0, 40): QSA at L3,7,11,15,19,23,27,31,35,39 -> triggers strictly at L-3.
     std::vector<std::pair<int64_t, int64_t>> fired;
     std::vector<int64_t> qsa_layers;
     for (int64_t l = 0; l < kLayers; ++l) {
@@ -346,7 +346,7 @@ bool test_suite1_qwen4_40layer_schedule() {
         CHECK(fired[i].second == expected_qsa[i], "trigger target must match QSA layer");
     }
 
-    // 1B. Dual-GPU 2x RTX 3090 20/20 split ([0,20) + [20,40)): 5 triggers per GPU, 10/10 exact L-3!
+    // 1B. Dual-GPU 2x RTX 3090 20/20 split ([0,20) + [20,40)): 5 triggers per GPU, 10/10 exact L-3.
     int stage0_hits = 0, stage1_hits = 0;
     for (int64_t l = 0; l < 20; ++l) {
         const auto tr = kv_lookahead_trigger_for_layer(l, 0, 20, kLayers, kInterval);
@@ -389,7 +389,7 @@ bool test_suite2_pcie_gen4_roofline() {
     CHECK(kv_prefetch_block_bytes(2, 256, 4, kKvPrefetchKvInt8) == 4224ull, "INT8 block bytes must be 4224");
     CHECK(kv_prefetch_block_bytes(2, 256, 4, kKvPrefetchKvF16) == 8192ull, "FP16 block bytes must be 8192");
 
-    // 1.5 ms x 12 GB/s = 18.0 MB hidden per QSA layer!
+    // 1.5 ms x 12 GB/s = 18.0 MB hidden per QSA layer.
     const auto r_q4 = compute_kv_prefetch_roofline(2, 256, 4, kKvPrefetchKvQ4, 512, 16, 3, 0.5, 12.0);
     const auto r_hy = compute_kv_prefetch_roofline(2, 256, 4, kKvPrefetchKvHybrid, 512, 16, 3, 0.5, 12.0);
     const auto r_i8 = compute_kv_prefetch_roofline(2, 256, 4, kKvPrefetchKvInt8, 512, 16, 3, 0.5, 12.0);
@@ -429,7 +429,7 @@ bool test_suite3_temporal_overlap_and_dedup() {
 
     // Simulate 131K -> 262K regime: 65,536 total logical blocks; first 32,768 resident in VRAM,
     // blocks [32768 .. 36863] mapped in synthetic host slab slice (using compact indices 0..4095 for RAM speed,
-    // with 0..2047 marked VRAM-resident and 2048..4095 host-tier!).
+    // with 0..2047 marked VRAM-resident and 2048..4095 host-tier).
     constexpr int64_t kBlocks = 4096;
     constexpr int32_t kResidentBoundary = 2048;
     SyntheticHostKv host_kv;
@@ -450,7 +450,7 @@ bool test_suite3_temporal_overlap_and_dedup() {
     for (int round = 0; round < 40; ++round) {
         const int64_t pos_cell = (kBlocks - 64 + round) * 4 + 3;
 
-        // Build cell-level selection with 4 cells per block (tests exact 4->1 deduplication!).
+        // Build cell-level selection with 4 cells per block (tests exact 4->1 deduplication).
         std::vector<int32_t> cell_ids;
         cell_ids.reserve(active_blocks.size() * 4u);
         for (int32_t b : active_blocks) {
@@ -464,7 +464,7 @@ bool test_suite3_temporal_overlap_and_dedup() {
             if (round == 1) {
                 CHECK(kicked > 200u, "first lookahead round must prefetch cold host-tier sparse blocks");
             }
-            // Verify every newly staged block matches host KV bytes bit-for-bit!
+            // Verify every newly staged block matches host KV bytes bit-for-bit.
             for (int32_t b : active_blocks) {
                 if (b >= kResidentBoundary) {
                     const auto view = pf.lookup_staged_block(state_id, 0, b);
@@ -513,8 +513,8 @@ bool test_suite4_double_buffer_and_bounded_lru() {
     using namespace strata::agx;
     auto mock = std::make_shared<MockCpuKvPrefetchBackend>();
 
-    // Use tight 4 MiB total staging budget -> 2 x 2 MiB ping-pong banks!
-    // Each K8V4 block is 3,264 B -> align256 = 3,328 B -> 2,097,152 / 3,328 = 630 slots per bank!
+    // Use tight 4 MiB total staging budget -> 2 x 2 MiB ping-pong banks.
+    // Each K8V4 block is 3,264 B -> align256 = 3,328 B -> 2,097,152 / 3,328 = 630 slots per bank.
     KvPrefetchConfig cfg{};
     cfg.enabled = true;
     cfg.staging_mib = 4;
@@ -544,12 +544,12 @@ bool test_suite4_double_buffer_and_bounded_lru() {
     const size_t k0 = pf.on_gdn_layer(0, 0, 40, 40, 4, kv_l3.make_source(state_id, 1600, true), &compute_stream);
     CHECK(k0 == 400u, "Bank 0 should prefetch 400 K8V4 blocks for QSA L3");
 
-    // Concurrently populate Bank 1 (QSA ord 1 = L7) at L4 with blocks [500..899] — zero conflict with Bank 0!
+    // Concurrently populate Bank 1 (QSA ord 1 = L7) at L4 with blocks [500..899] — zero conflict with Bank 0.
     pf.observe_qsa_selected_blocks(state_id, 1, batch_b.data(), batch_b.size(), 1600);
     const size_t k1 = pf.on_gdn_layer(4, 0, 40, 40, 4, kv_l7.make_source(state_id, 1600, true), &compute_stream);
     CHECK(k1 == 400u, "Bank 1 should prefetch 400 K8V4 blocks for QSA L7");
 
-    // Verify Bank 0 (L3) and Bank 1 (L7) are both simultaneously resident and bit-exact!
+    // Verify Bank 0 (L3) and Bank 1 (L7) are both simultaneously resident and bit-exact.
     const auto v0 = pf.lookup_staged_block(state_id, 0, 123);
     const auto v1 = pf.lookup_staged_block(state_id, 1, 623);
     CHECK(v0.found && v0.bank_idx == 0 && kv_l3.verify_staged_bytes(123, v0.device_ptr),
@@ -557,10 +557,10 @@ bool test_suite4_double_buffer_and_bounded_lru() {
     CHECK(v1.found && v1.bank_idx == 1 && kv_l7.verify_staged_bytes(623, v1.device_ptr),
           "Bank 1 block 623 must be staged bit-exactly for L7");
 
-    // Verify VRAM allocation strictly obeys 4 MiB ceiling!
+    // Verify VRAM allocation strictly obeys 4 MiB ceiling.
     CHECK(mock->peak_device_bytes == (4ull << 20), "VRAM staging cache must strictly obey 4 MiB ceiling");
 
-    // Now push 400 NEW blocks [1000..1399] into Bank 0 (capacity = 630 slots -> 400 + 400 = 800 > 630 -> >=170 LRU evictions!)
+    // Now push 400 NEW blocks [1000..1399] into Bank 0 (capacity = 630 slots -> 400 + 400 = 800 > 630 -> >=170 LRU evictions)
     pf.observe_qsa_selected_blocks(state_id, 0, batch_c.data(), batch_c.size(), 5600);
     const size_t k2 = pf.on_gdn_layer(0, 0, 40, 40, 4, kv_l3.make_source(state_id, 5600, true), &compute_stream);
     CHECK(k2 == 400u, "second Bank 0 round must prefetch 400 new blocks via bounded LRU eviction");
@@ -568,7 +568,7 @@ bool test_suite4_double_buffer_and_bounded_lru() {
     const auto st = pf.stats();
     CHECK(st.staging_lru_evictions >= 170u, "bounded LRU cache must evict oldest entries when exceeding bank capacity");
     CHECK(pf.cached_block_count() <= pf.bank_slot_capacity() * 2u, "cached blocks must never exceed 2x bank capacity");
-    // Block 123 was touched recently via lookup_staged_block (MRU!), whereas block 0 was oldest (LRU!)
+    // Block 123 was touched recently via lookup_staged_block (MRU), whereas block 0 was oldest (LRU)
     CHECK(!pf.lookup_staged_block(state_id, 0, 0).found, "oldest LRU block 0 should have been evicted");
     CHECK(pf.lookup_staged_block(state_id, 0, 123).found, "recently touched MRU block 123 must survive LRU eviction");
 
@@ -594,9 +594,9 @@ bool test_suite5_wsl2_dxg_small_pinned_ring() {
     using namespace strata::agx;
     auto mock = std::make_shared<MockCpuKvPrefetchBackend>();
     mock->simulated_dxg = true;
-    mock->delay_event_ready_once = true;  // Force ring-slab wraparound sync test!
+    mock->delay_event_ready_once = true;  // Force ring-slab wraparound sync test.
 
-    // Request oversized 128 MiB ring -> MUST clamp strictly to <= 32 MiB under WSL2 /dev/dxg!
+    // Request oversized 128 MiB ring -> MUST clamp strictly to <= 32 MiB under WSL2 /dev/dxg.
     KvPrefetchConfig cfg_clamp{};
     cfg_clamp.enabled = true;
     cfg_clamp.staging_mib = 64;
@@ -606,7 +606,7 @@ bool test_suite5_wsl2_dxg_small_pinned_ring() {
     CHECK(pf_clamp.dxg_mode(), "must auto-detect WSL2 /dev/dxg mode");
     CHECK(pf_clamp.config().pinned_ring_mib == 32ull, "pinned ring must hard-clamp to <= 32 MiB");
 
-    // Default 16 MiB ring (or tight 4 MiB ring to exercise multi-slab rotation + wraparound fence!)
+    // Default 16 MiB ring (or tight 4 MiB ring to exercise multi-slab rotation + wraparound fence)
     KvPrefetchConfig cfg{};
     cfg.enabled = true;
     cfg.staging_mib = 64;
@@ -619,15 +619,15 @@ bool test_suite5_wsl2_dxg_small_pinned_ring() {
     MockCpuKvPrefetchBackend::StreamObj compute_stream{};
 
     SyntheticHostKv host_kv;
-    host_kv.init(kKvPrefetchKvInt8, /*qsa_ord=*/2, 2048);  // 4,224 B/block -> 512 blocks = 2.0625 MiB -> spans 5 slabs!
+    host_kv.init(kKvPrefetchKvInt8, /*qsa_ord=*/2, 2048);  // 4,224 B/block -> 512 blocks = 2.0625 MiB -> spans 5 slabs.
 
     const uint64_t state_id = 0x30003ull;
-    // Run 3 kicks of 512 distinct blocks (~6.2 MiB total > 4 MiB ring -> triggers full ring wraparound!)
+    // Run 3 kicks of 512 distinct blocks (~6.2 MiB total > 4 MiB ring -> triggers full ring wraparound)
     for (int k = 0; k < 3; ++k) {
         std::vector<int32_t> blks(512);
         for (int i = 0; i < 512; ++i) blks[static_cast<size_t>(i)] = k * 512 + i;
         pf.observe_qsa_selected_blocks(state_id, 2, blks.data(), blks.size(), (k * 512 + 511) * 4);
-        // Even if host_is_pinned=true, WSL2 /dev/dxg mode MUST still route through the small pinned staging ring!
+        // Even if host_is_pinned=true, WSL2 /dev/dxg mode MUST still route through the small pinned staging ring.
         const size_t n = pf.kick_prefetch(host_kv.make_source(state_id, -1, /*pinned=*/true), &compute_stream);
         CHECK(n == 512u, "WSL2 /dev/dxg ring must transfer all 512 INT8 blocks");
         for (int i = 0; i < 512; i += 37) {
@@ -672,27 +672,27 @@ bool test_suite6_capture_guard_async_readback_and_antixid() {
     host_kv.init(kKvPrefetchKvQ4, /*qsa_ord=*/3, 512);
     const uint64_t state_id = 0x40004ull;
 
-    // 6A. Async Top-K D2H readback feeding next round's prediction without host blocking!
+    // 6A. Async Top-K D2H readback feeding next round's prediction without host blocking.
     CHECK(pf.ensure_initialized(host_kv.layout.total_bytes), "ensure_initialized must succeed");
     std::vector<int32_t> fake_dev_sel = {40, 41, 42, 43, 80, 81, 120, 121};  // blocks {10, 20, 30}
     pf.schedule_async_sel_readback(state_id, 3, fake_dev_sel.data(), fake_dev_sel.size(), 4, 400, &compute_stream);
     CHECK(mock->d2h_calls == 1u, "async Top-K readback must issue non-blocking D2H copy");
 
-    // Next round at GDN L12 (for QSA L15, qsa_ord=3): polls readback & prefetches blocks {10,20,30} + recency!
+    // Next round at GDN L12 (for QSA L15, qsa_ord=3): polls readback & prefetches blocks {10,20,30} + recency.
     const size_t kicked = pf.on_gdn_layer(12, 0, 40, 40, 4, host_kv.make_source(state_id, 400, true), &compute_stream);
     CHECK(kicked >= 3u, "polled async Top-K readback must drive next round lookahead prefetch");
     CHECK(pf.lookup_staged_block(state_id, 3, 10).found, "async-harvested block 10 must be prefetched");
     CHECK(pf.lookup_staged_block(state_id, 3, 20).found, "async-harvested block 20 must be prefetched");
     CHECK(pf.lookup_staged_block(state_id, 3, 30).found, "async-harvested block 30 must be prefetched");
 
-    // 6B. Per-block & per-bank GPU event wait (zero host blocking!)
+    // 6B. Per-block & per-bank GPU event wait (zero host blocking)
     const uint64_t syncs_before = mock->sync_stream_calls + mock->sync_event_calls;
     CHECK(pf.await_block_ready(state_id, 3, 10, &compute_stream), "per-block await must wait on GPU event");
     CHECK(pf.await_qsa_ready(3, &compute_stream), "QSA arrival must wait on bank GPU event");
     CHECK(mock->sync_stream_calls + mock->sync_event_calls == syncs_before,
           "await_qsa_ready & await_block_ready must perform ZERO host blocking syncs");
 
-    // 6C. CUDA Graph Capture Guard immunity: no cross-stream wait or kick injected during capture!
+    // 6C. CUDA Graph Capture Guard immunity: no cross-stream wait or kick injected during capture.
     compute_stream.capturing = true;
     const uint64_t waits_before = mock->stream_wait_event_calls;
     const uint64_t h2d_before = mock->h2d_calls;
@@ -739,7 +739,7 @@ bool test_suite6_capture_guard_async_readback_and_antixid() {
 bool test_suite7_default_off_and_env_flags() {
     using namespace strata::agx;
 
-    // Unset -> default=0 untouched!
+    // Unset -> default=0 untouched.
     set_env_var("STRATA_KV_GDN_LOOKAHEAD_PREFETCH", nullptr);
     set_env_var("STRATA_KV_PREFETCH_STAGING_MIB", nullptr);
     set_env_var("STRATA_KV_PREFETCH_PINNED_RING_MIB", nullptr);
@@ -752,7 +752,7 @@ bool test_suite7_default_off_and_env_flags() {
     CHECK(env().kv_prefetch_pinned_ring_mib == 16ull, "default WSL2 pinned ring MiB must be 16");
     CHECK(env().kv_prefetch_recency_blocks == 16, "default recency blocks must be 16");
 
-    // Disabled prefetcher allocates ZERO memory, ZERO streams, ZERO events!
+    // Disabled prefetcher allocates ZERO memory, ZERO streams, ZERO events.
     auto mock = std::make_shared<MockCpuKvPrefetchBackend>();
     KvPrefetchConfig off_cfg{};
     off_cfg.enabled = false;
@@ -771,7 +771,7 @@ bool test_suite7_default_off_and_env_flags() {
     // Explicit opt-in (=1) + clamping test
     set_env_var("STRATA_KV_GDN_LOOKAHEAD_PREFETCH", "1");
     set_env_var("STRATA_KV_PREFETCH_STAGING_MIB", "96");
-    set_env_var("STRATA_KV_PREFETCH_PINNED_RING_MIB", "256");  // Must clamp to 32 MiB!
+    set_env_var("STRATA_KV_PREFETCH_PINNED_RING_MIB", "256");  // Must clamp to 32 MiB.
     set_env_var("STRATA_KV_PREFETCH_RECENCY_BLOCKS", "24");
     reset_env_for_tests();
 

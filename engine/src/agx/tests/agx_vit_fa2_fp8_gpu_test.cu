@@ -1,10 +1,10 @@
 // engine/src/agx/tests/agx_vit_fa2_fp8_gpu_test.cu
 // Real-Silicon GPU Verification, Odd-Tail Dual-Canary Guard, Ragged Isolation, Direct-16-bit
 // 0-ULP Parity, CUDA-Graph Capture Safety, and Cold-L2 ABBA Benchmark for:
-//   A) Direct-FP16/HF/BF16 ViT FA2 (`sm_80+`: sm_86 & sm_89) — 0-ULP vs FP32 + k_cast!
-//   B) K_GRP=128 INT8 IMMA ViT Linear (`sm_80+`: 284 TOPS sm_86 fast path, FP16 + unaligned Q8_0)!
-//   C) Ada 660 TF FP8 E4M3 ViT FA2 (`sm_89+`, clean false fallback verified on sm_86) —
-//      Smooth-K + Smooth-V + per-channel [72] V scaling + perm16 V_T + OutHF + Graph capture!
+//   A) Direct-FP16/HF/BF16 ViT FA2 (`sm_80+`: sm_86 & sm_89) — 0-ULP vs FP32 + k_cast.
+//   B) K_GRP=128 INT8 IMMA ViT Linear (`sm_80+`: 284 TOPS sm_86 fast path, FP16 + unaligned Q8_0)
+//   C) Ada sm_89 FP8 E4M3 ViT FA2 (`sm_89+`, clean false fallback verified on sm_86) —
+//      Smooth-K + Smooth-V + per-channel [72] V scaling + perm16 V_T + OutHF + Graph capture.
 
 #ifndef STRATA_AGX_VIT_FA2_HD72
 #define STRATA_AGX_VIT_FA2_HD72 1
@@ -350,7 +350,7 @@ bool test_int8_imma_sm86_gpu(cudaStream_t st, cublasHandle_t blas, uint4* d_scru
             CK(cudaEventDestroy(ev1));
         }
 
-        // Verify CUDA Graph capture + 3x bitwise-identical replay on Q8_0 Prime-269!
+        // Verify CUDA Graph capture + 3x bitwise-identical replay on Q8_0 Prime-269.
         if (s.use_q8_0 && s.M == 29) {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
@@ -455,7 +455,7 @@ bool test_fp8_fa2_sm89_gpu(int cc, cudaStream_t st, uint4* d_scrub, size_t scrub
             }
         }
         if (N == 257) {
-            // CUDA Graph capture + 3x bitwise-identical replay!
+            // CUDA Graph capture + 3x bitwise-identical replay.
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -482,7 +482,7 @@ bool test_fp8_fa2_sm89_gpu(int cc, cudaStream_t st, uint4* d_scrub, size_t scrub
         }
     }
 
-    // 2. Ragged cu_seqlens + zero cross-window leakage canary!
+    // 2. Ragged cu_seqlens + zero cross-window leakage canary.
     {
         const std::vector<int> hCu = {0, 17, 17, 81, 146, 300};
         const int N = hCu.back(), H = 4, D = H * HD;
@@ -537,7 +537,7 @@ bool test_fp8_fa2_sm89_gpu(int cc, cudaStream_t st, uint4* d_scrub, size_t scrub
         std::printf("  [PASS] Ragged cu_seqlens FP8 FA2 (min_cos=%.6f, cross_window_leak=0)\n", m.min_cos);
     }
 
-    // 3. Cold-L2 ABBA benchmark at 1080p (N=8160) & 1440p (N=14400), H=16, HD=72!
+    // 3. Cold-L2 ABBA benchmark at 1080p (N=8160) & 1440p (N=14400), H=16, HD=72.
     if (!qsan) {
         cudaEvent_t ev0, ev1;
         CK(cudaEventCreate(&ev0));
@@ -598,6 +598,12 @@ bool test_fp8_fa2_sm89_gpu(int cc, cudaStream_t st, uint4* d_scrub, size_t scrub
 }  // namespace
 
 int main() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "agx_vit_fa2_fp8_gpu_test: SKIP (no CUDA device available)\n");
+        return 77;
+    }
     CK(cudaSetDevice(0));
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));

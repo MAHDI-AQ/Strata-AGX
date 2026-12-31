@@ -1,4 +1,4 @@
-// src/agx/cuda/prefill_graph_desc_agx.cu - Zero-spill (<5 us) device descriptor & QSA step update kernels.
+// src/agx/cuda/prefill_graph_desc_agx.cu - Zero-reg-spill (<5 us) device descriptor & QSA step update kernels.
 //
 // Strictly standalone -rdc=false CUDA sidecar TU compiled for sm_86;sm_89.
 // All kernel arguments are passed as scalars (never dynamically indexed local arrays or by-value

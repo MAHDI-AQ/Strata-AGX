@@ -6,7 +6,7 @@
 //   2. 35-subagent fanout fork across 30 GDN layers (< 0.01 ms/fork, 0 bytes copied, refcount == 36).
 //   3. COW isolation on child mutation: single-launch batched clone (30 layers in 1 launch), zero corruption
 //      of parent or 34 siblings, O(1) zero-copy fast path on repeated writes after decoupling.
-//   4. Parent mutation while 32 children share: single snapshot promotion (1 batched launch, NOT 32!), plus
+//   4. Parent mutation while 32 children share: single snapshot promotion (1 batched launch, NOT 32), plus
 //      zero-snapshot-VRAM direct evacuation when refcount == 2, and fallback when snapshot cap == 0.
 //   5. Per-layer COW (`ensure_writable(slot, layer, stream)`) + transitive nested fork (parent -> A -> B -> C).
 //   6. CUDA Graph capture safety gate: exclusive slot succeeds with 0 copies inside capture; shared slot
@@ -214,7 +214,7 @@ bool test_suite_2_and_3_fanout_and_child_isolation() {
         }
     }
 
-    // Time 35-subagent O(1) fanout fork (target: < 0.01 ms per fork, 0 bytes copied!).
+    // Time 35-subagent O(1) fanout fork (target: < 0.01 ms per fork, 0 bytes copied).
     const auto t0 = std::chrono::steady_clock::now();
     for (int32_t sub = 1; sub <= kNumSubagents; ++sub) {
         if (!pool.fork_session(0, sub, nullptr)) {
@@ -253,7 +253,7 @@ bool test_suite_2_and_3_fanout_and_child_isolation() {
 
     // Suite 3: Mutate 3 children (sub 1, sub 17, sub 35) -> each must trigger EXACTLY ONE batched launch (30 layers),
     // write into its own fixed home buffer, decrement parent refcount (36 -> 35 -> 34 -> 33), and leave parent +
-    // all 32 untouched siblings bit-for-bit identical!
+    // all 32 untouched siblings bit-for-bit identical.
     const int32_t mutators[3] = {1, 17, 35};
     for (int idx = 0; idx < 3; ++idx) {
         const int32_t sub = mutators[idx];
@@ -267,7 +267,7 @@ bool test_suite_2_and_3_fanout_and_child_isolation() {
                          static_cast<unsigned long long>(rt.clone_launches.load() - launches_before));
             return false;
         }
-        // Verify cloned bytes arrived bit-exact inside child's fixed home buffer before mutation!
+        // Verify cloned bytes arrived bit-exact inside child's fixed home buffer before mutation.
         if (!check_all_layers_pattern(pool, sub, kNumLayers, 42u)) {
             std::fprintf(stderr, "FAIL Suite 3: cloned bytes mismatch on sub %d\n", sub);
             return false;
@@ -279,7 +279,7 @@ bool test_suite_2_and_3_fanout_and_child_isolation() {
         // Mutate child's private home buffer with unique pattern.
         fill_pattern(homes[static_cast<size_t>(sub)].data(), kNumLayers, static_cast<uint32_t>(100 + sub));
 
-        // Second ensure_all_writable on already-exclusive child MUST be 0-copy fast path!
+        // Second ensure_all_writable on already-exclusive child MUST be 0-copy fast path.
         const uint64_t l2 = rt.clone_launches.load();
         if (!pool.ensure_all_writable(sub, nullptr) || rt.clone_launches.load() != l2) {
             std::fprintf(stderr, "FAIL Suite 3: second ensure_all_writable(%d) was not 0-copy!\n", sub);
@@ -331,8 +331,8 @@ bool test_suite_4_parent_mutation_and_snapshot_promotion() {
         if (!pool.fork_session(0, sub, nullptr)) return false;
     }
 
-    // Mutate PARENT (slot 0) while ALL 35 children share parent's home blocks!
-    // Must promote ONCE to pooled snapshot blocks (1 batched launch, 30 layers copied, NOT 35x30=1050!).
+    // Mutate PARENT (slot 0) while ALL 35 children share parent's home blocks.
+    // Must promote ONCE to pooled snapshot blocks (1 batched launch, 30 layers copied, NOT 35x30=1050).
     if (!pool.ensure_all_writable(0, nullptr)) {
         std::fprintf(stderr, "FAIL Suite 4: parent ensure_all_writable(0) failed\n");
         return false;
@@ -354,7 +354,7 @@ bool test_suite_4_parent_mutation_and_snapshot_promotion() {
                      pool.refcount_of(0, 0), pool.refcount_of(1, 0));
         return false;
     }
-    // Verify ALL 35 children still read exact original pattern 77!
+    // Verify ALL 35 children still read exact original pattern 77.
     for (int32_t sub = 1; sub <= kNumSubagents; ++sub) {
         if (!check_all_layers_pattern(pool, sub, kNumLayers, 77u)) {
             std::fprintf(stderr, "FAIL Suite 4: child %d corrupted after parent overwrite!\n", sub);
@@ -362,9 +362,9 @@ bool test_suite_4_parent_mutation_and_snapshot_promotion() {
         }
     }
 
-    // Test refcount==2 direct-evacuation fast path (0 snapshot VRAM allocated!).
+    // Test refcount==2 direct-evacuation fast path (0 snapshot VRAM allocated).
     MockRuntime rt2;
-    GdnCowForkPool pool2(rt2.make_backend(), 0ull);  // snapshot cap = 0 bytes!
+    GdnCowForkPool pool2(rt2.make_backend(), 0ull);  // snapshot cap = 0 bytes.
     std::vector<float> h_a(static_cast<size_t>(kNumLayers) * kTestLayerFloats, 0.0f);
     std::vector<float> h_b(static_cast<size_t>(kNumLayers) * kTestLayerFloats, 0.0f);
     fill_pattern(h_a.data(), kNumLayers, 55u);
@@ -406,7 +406,7 @@ bool test_suite_5_per_layer_cow_and_nested_fork() {
     if (!pool.fork_session(0, 1) || !pool.fork_session(1, 2) || !pool.fork_session(2, 3)) return false;
     if (pool.refcount_of(0, 7) != 4u || pool.refcount_of(3, 7) != 4u) return false;
 
-    // Mutate ONLY layer 7 of child(1): ONLY layer 7 clones, layers 0..6 & 8..29 remain shared (refcount == 4)!
+    // Mutate ONLY layer 7 of child(1): ONLY layer 7 clones, layers 0..6 & 8..29 remain shared (refcount == 4)
     if (!pool.ensure_writable(1, 7, nullptr)) return false;
     if (pool.stats().cow_layers_cloned != 1ull || pool.refcount_of(1, 7) != 1u ||
         pool.refcount_of(0, 7) != 3u || pool.refcount_of(2, 7) != 3u ||
@@ -417,14 +417,14 @@ bool test_suite_5_per_layer_cow_and_nested_fork() {
     float* l7 = static_cast<float*>(pool.resolve_layer_ptr(1, 7));
     for (uint64_t i = 0; i < kTestLayerFloats; ++i) l7[i] = -123.456f;
 
-    // Parent(0), grandchild(2), great-grandchild(3) MUST keep original layer 7 data untouched!
+    // Parent(0), grandchild(2), great-grandchild(3) MUST keep original layer 7 data untouched.
     for (int32_t s : {0, 2, 3}) {
         if (!check_layer_pattern(pool.resolve_layer_ptr(s, 7), 7, 7u)) {
             std::fprintf(stderr, "FAIL Suite 5: transitive fork peer %d corrupted on layer 7\n", s);
             return false;
         }
     }
-    // Release all 4 pool slots and verify zero live refs & all blocks returned to free list!
+    // Release all 4 pool slots and verify zero live refs & all blocks returned to free list.
     for (int32_t s = 0; s < 4; ++s) {
         if (!pool.release_slot(s)) return false;
     }
@@ -466,12 +466,12 @@ bool test_suite_6_cuda_graph_capture_safety() {
     // Enter CUDA Graph capture:
     rt.capturing.store(true, std::memory_order_release);
 
-    // 1. Slot 2 is already exclusive & in home -> ensure_all_writable MUST succeed with 0 copies!
+    // 1. Slot 2 is already exclusive & in home -> ensure_all_writable MUST succeed with 0 copies.
     if (!pool.ensure_all_writable(2, nullptr) || rt.clone_launches.load() != 0u) {
         std::fprintf(stderr, "FAIL Suite 6: exclusive slot blocked or copied during capture\n");
         return false;
     }
-    // 2. Slot 1 is shared -> ensure_all_writable & ensure_writable & fork_session MUST FAIL CLOSED!
+    // 2. Slot 1 is shared -> ensure_all_writable & ensure_writable & fork_session MUST FAIL CLOSED.
     if (pool.ensure_all_writable(1, nullptr) || pool.ensure_writable(1, 0, nullptr) ||
         pool.fork_session(0, 2, nullptr)) {
         std::fprintf(stderr, "FAIL Suite 6: COW mutation allowed during active CUDA Graph capture!\n");
@@ -483,7 +483,7 @@ bool test_suite_6_cuda_graph_capture_safety() {
         return false;
     }
 
-    // Exit capture, pre-materialize slot 1, then re-enter capture -> MUST succeed deterministically!
+    // Exit capture, pre-materialize slot 1, then re-enter capture -> MUST succeed deterministically.
     rt.capturing.store(false, std::memory_order_release);
     if (!pool.ensure_all_writable(1, nullptr) || rt.clone_launches.load() != 1u) return false;
     rt.capturing.store(true, std::memory_order_release);
@@ -500,7 +500,7 @@ bool test_suite_6_cuda_graph_capture_safety() {
         std::fprintf(stderr, "FAIL Suite 6: simulated launch failure did not return false\n");
         return false;
     }
-    // Slot 2 MUST still point cleanly to slot 0's block with refcount == 2 (zero corruption)!
+    // Slot 2 MUST still point cleanly to slot 0's block with refcount == 2 (zero corruption)
     if (pool.refcount_of(0, 0) != 2u || pool.block_id_of(2, 0) != pool.block_id_of(0, 0)) {
         std::fprintf(stderr, "FAIL Suite 6: refcount corrupted after failed clone launch\n");
         return false;
@@ -523,7 +523,7 @@ bool test_suite_7_detach_abort_evict_and_unregister() {
         if (!pool.fork_session(0, sub, nullptr)) return false;
     }
 
-    // 1. session_zero on forked child sub_1..sub_10 via detach_for_overwrite: MUST copy 0 bytes!
+    // 1. session_zero on forked child sub_1..sub_10 via detach_for_overwrite: MUST copy 0 bytes.
     for (int32_t sub = 1; sub <= 10; ++sub) {
         if (!pool.detach_for_overwrite(sub, nullptr)) return false;
         std::fill(homes[static_cast<size_t>(sub)].begin(), homes[static_cast<size_t>(sub)].end(), 0.0f);
@@ -534,7 +534,7 @@ bool test_suite_7_detach_abort_evict_and_unregister() {
         return false;
     }
 
-    // 2. Abort / evict sub_11..sub_20 via release_slot: 0 copies, refcount drops 26 -> 16!
+    // 2. Abort / evict sub_11..sub_20 via release_slot: 0 copies, refcount drops 26 -> 16.
     for (int32_t sub = 11; sub <= 20; ++sub) {
         if (!pool.release_slot(sub, nullptr)) return false;
     }
@@ -543,10 +543,10 @@ bool test_suite_7_detach_abort_evict_and_unregister() {
         return false;
     }
 
-    // 3. Unregister parent (slot 0) BEFORE remaining 15 children finish (simulates session_release freeing parent VRAM!):
-    // MUST evacuate remaining 15 children to 1 snapshot block + sync_stream BEFORE returning!
+    // 3. Unregister parent (slot 0) BEFORE remaining 15 children finish (simulates session_release freeing parent VRAM):
+    // MUST evacuate remaining 15 children to 1 snapshot block + sync_stream BEFORE returning.
     if (!pool.unregister_slot(0, nullptr)) return false;
-    // Poison parent's freed buffer to prove ZERO dangling reads from sub_21..sub_35!
+    // Poison parent's freed buffer to prove ZERO dangling reads from sub_21..sub_35.
     std::fill(homes[0].begin(), homes[0].end(), -99999.0f);
     if (rt.clone_launches.load() != 1u || rt.stream_syncs.load() < 1u) {
         std::fprintf(stderr, "FAIL Suite 7: unregister_slot did not safely evacuate & sync!\n");
@@ -559,7 +559,7 @@ bool test_suite_7_detach_abort_evict_and_unregister() {
         }
     }
 
-    // 4. Release & unregister all remaining slots -> verify 0 live refs, 0 live snapshots, exact alloc==free after trim!
+    // 4. Release & unregister all remaining slots -> verify 0 live refs, 0 live snapshots, exact alloc==free after trim.
     for (int32_t sub = 1; sub <= kNumSubagents; ++sub) {
         if (!pool.unregister_slot(sub, nullptr)) return false;
     }
@@ -595,7 +595,7 @@ bool test_suite_8_roofline_physics_q4_lite() {
                           (kLayerBytes % 256ull == 0ull);
 
     // Single-GPU RTX 4090 sustained uint4 streaming D2D BW ~ 880 GB/s (peak 1008 GB/s):
-    // Read + Write = 2 * 65.86368 MB = 131.72736 MB -> 0.1497 ms <= 0.15 ms!
+    // Read + Write = 2 * 65.86368 MB = 131.72736 MB -> 0.1497 ms <= 0.15 ms.
     const double traffic_1gpu_gb = (2.0 * static_cast<double>(kSlotBytes)) / 1e9;
     const double clone_ms_4090_1gpu = (traffic_1gpu_gb / 880.0) * 1000.0;
 
@@ -671,7 +671,7 @@ bool test_suite_10_64mib_cap_and_headroom_failclosed() {
     }
 
     // Simulate live VRAM headroom exhaustion (alloc_block refuses allocation returning nullptr):
-    // parent mutation with 12 children MUST fail closed to direct home evacuation with 0 snapshot allocs!
+    // parent mutation with 12 children MUST fail closed to direct home evacuation with 0 snapshot allocs.
     MockRuntime rt;
     GdnCowBackend bk = rt.make_backend();
     bk.alloc_block = [](int32_t, uint64_t) -> void* { return nullptr; };  // simulate < 700 MiB free VRAM
@@ -789,8 +789,8 @@ bool test_suite_11_hybrid_coordinator_stress() {
         return false;
     }
 
-    // 1. Joint attach & fork to slots 1..11 aligned to GDN checkpoint at 48 tokens (12 pages < 16 committed!):
-    //    MUST cap KV attach strictly at 48 tokens (never attach past GDN checkpoint!).
+    // 1. Joint attach & fork to slots 1..11 aligned to GDN checkpoint at 48 tokens (12 pages < 16 committed):
+    //    MUST cap KV attach strictly at 48 tokens (never attach past GDN checkpoint).
     for (int32_t s = 1; s < 12; ++s) {
         HybridForkResult fr{};
         if (!coord.joint_attach_and_fork(0, s, prefix.data(), kPrefixTokens, /*gdn_ckpt=*/48, ns, nullptr, fr, err)) {
@@ -815,7 +815,7 @@ bool test_suite_11_hybrid_coordinator_stress() {
         }
     }
 
-    // 3. Diverge slot 15 at pos=66 (partial page 16 > 0) -> MUST preserve KV [64,65], idx_pooled[16], AND GDN!
+    // 3. Diverge slot 15 at pos=66 (partial page 16 > 0) -> MUST preserve KV [64,65], idx_pooled[16], AND GDN.
     HybridWriteResult wr15{};
     if (!coord.joint_prepare_write(15, 66, 2, nullptr, wr15, err) ||
         !wr15.gdn_materialized || !wr15.kv_mutated || wr15.kv_cow_copies.size() != 1u ||
@@ -831,7 +831,7 @@ bool test_suite_11_hybrid_coordinator_stress() {
         return false;
     }
 
-    // 4. Atomic rollback on forced capture block during joint_attach_and_fork & joint_prepare_write!
+    // 4. Atomic rollback on forced capture block during joint_attach_and_fork & joint_prepare_write.
     rt.capturing.store(true, std::memory_order_release);
     HybridWriteResult wr_blk{};
     if (coord.joint_prepare_write(16, 66, 2, nullptr, wr_blk, err)) {
@@ -845,10 +845,10 @@ bool test_suite_11_hybrid_coordinator_stress() {
     }
     rt.capturing.store(false, std::memory_order_release);
 
-    // 5. Force GDN fork failure AFTER KV attach succeeds -> coordinator MUST atomically roll back KV (0 dangling refs!).
+    // 5. Force GDN fork failure AFTER KV attach succeeds -> coordinator MUST atomically roll back KV (0 dangling refs).
     {
         const int64_t kv_used_before = kv_core.used_pages;
-        // Temporarily unregister slot 22 in gdn_pool only so gdn_pool.fork_session(0, 22) fails after KV attach!
+        // Temporarily unregister slot 22 in gdn_pool only so gdn_pool.fork_session(0, 22) fails after KV attach.
         if (!gdn_pool.unregister_slot(22, nullptr)) return false;
         HybridForkResult fr_rb{};
         std::string rb_err;
@@ -865,7 +865,7 @@ bool test_suite_11_hybrid_coordinator_stress() {
         }
     }
 
-    // 6. Unregister parent slot 0 while slots 1..23 remain alive -> children keep exact GDN & KV!
+    // 6. Unregister parent slot 0 while slots 1..23 remain alive -> children keep exact GDN & KV.
     if (!coord.joint_unregister_slot(0, nullptr)) {
         std::fprintf(stderr, "FAIL Suite 11: parent joint_unregister_slot(0) failed\n");
         return false;
@@ -878,7 +878,7 @@ bool test_suite_11_hybrid_coordinator_stress() {
         }
     }
 
-    // 6. Release & unregister all remaining slots, invalidate LoRA epoch, verify 0 dangling refs!
+    // 6. Release & unregister all remaining slots, invalidate LoRA epoch, verify 0 dangling refs.
     for (int32_t s = 1; s < 12; ++s) {
         if (!coord.joint_release_slot(s, nullptr)) return false;
     }

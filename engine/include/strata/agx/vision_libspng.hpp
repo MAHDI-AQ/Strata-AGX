@@ -1,6 +1,6 @@
 #pragma once
 // engine/include/strata/agx/vision_libspng.hpp
-// K-S35 #2: Runtime opt-in (`STRATA_VISION_LIBSPNG=1`, default OFF) fast 8-bit PNG -> RGB8
+// libspng-fast-decode: Runtime opt-in (`STRATA_VISION_LIBSPNG=1`, default OFF) fast 8-bit PNG -> RGB8
 // decoder using libspng (+ libdeflate), guaranteed 0-LSB memcmp==0 parity vs stb_image.
 // Fails closed cleanly to stb_image when disabled, unavailable, or for unsupported PNGs.
 

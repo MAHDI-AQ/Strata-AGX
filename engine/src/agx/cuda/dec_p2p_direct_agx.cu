@@ -6,10 +6,10 @@
 // `native_moe_combine_multi`, `native_moe_combine_multi_hits_gated`, and `native_moe_combine_multi_hits_added`
 // across all normal, subnormal, and negative-zero inputs.
 //
-// Zero STACK/LOCAL spills across sm_86 and sm_89!
+// Zero ptxas reg-spills across sm_86 and sm_89.
 //   1. `dec_p2p_push_r_inj_agx_kernel`: <=8 CTAs x 256 thr side-stream 128-bit `st.global.cs.v4.u32` push
-//      of `R_` (80%) + `inj2_` (0.04%) overlapped with layer `le_-1` MoE GEMV (keeps 120+ SMs free for GEMV!),
-//      ending with `__syncthreads(); if (threadIdx.x == 0) fence.acq_rel.sys;`.
+//      of `R_` (80%) + `inj2_` (0.04%) overlapped with layer `le_-1` MoE GEMV (keeps 120+ SMs free for GEMV),
+//      ending with `fence.acq_rel.sys; __syncthreads();` so all writing lanes fence BAR1 stores at system scope.
 //   2. `dec_p2p_combine_epilogue_*_kernel`: 1D-grid exact `combine_k_vec4` / `combine_k10_vec4_hits` writing
 //      `bo_` (20%) directly into peer BAR1 VRAM via 128-bit `st.global.cs.v4.u32` (+ optional local `bo_`
 //      mirror for VRAM integrity canary), followed by `bar1_multi_cta_publish_gen` (overlapped split) or
@@ -48,7 +48,7 @@ __device__ __forceinline__ uint4 dec_p2p_pack_f4(float4 v) {
                       __float_as_uint(v.z), __float_as_uint(v.w));
 }
 
-// Coherent L2 / L1::no_allocate loads on mutable graph & peer-written BAR1 buffers (ZERO LDG.*CONSTANT!).
+// Coherent L2 / L1::no_allocate loads on mutable graph & peer-written BAR1 buffers (ZERO LDG.*CONSTANT).
 __device__ __forceinline__ uint4 dec_p2p_ld_na_u4(const uint4* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 v;
@@ -125,15 +125,13 @@ __global__ void __launch_bounds__(256, 4) dec_p2p_push_r_inj_agx_kernel(
             peer_inj_dst[i] = dec_p2p_ld_cg_f32(src_inj + i);
         }
     }
-    // Trap B: order every CTA's posted BAR1 MWr stores at system scope BEFORE p2p_done_ev_ fires.
+    // All writing lanes must fence their posted BAR1 MWr stores at system scope BEFORE __syncthreads().
+    dec_p2p_fence_sys();
     __syncthreads();
-    if (threadIdx.x == 0u) {
-        dec_p2p_fence_sys();
-    }
 }
 
 // 2a. Fused 0-ULP FP32 combine_k_vec4<ZADD, GATED> + direct 128-bit BAR1-P2P bo_ store + publish.
-// Uses a 1D grid (`gridDim.x = n_tok * n_x_blocks`) so `bar1_multi_cta_publish_gen` counts EVERY CTA!
+// Uses a 1D grid (`gridDim.x = n_tok * n_x_blocks`) so `bar1_multi_cta_publish_gen` counts EVERY CTA.
 template <bool ZADD, bool GATED>
 __global__ void __launch_bounds__(256, 4) dec_p2p_combine_epilogue_vec4_kernel(
     const float4* parts4_,
@@ -204,10 +202,8 @@ __global__ void __launch_bounds__(256, 4) dec_p2p_combine_epilogue_vec4_kernel(
     if (peer_flag_out != nullptr && local_cta_ctr != nullptr) {
         bar1_multi_cta_publish_gen(local_cta_ctr, peer_flag_out, publish_gen, drop);
     } else {
+        dec_p2p_fence_sys();
         __syncthreads();
-        if (threadIdx.x == 0u) {
-            dec_p2p_fence_sys();
-        }
     }
 }
 
@@ -235,7 +231,7 @@ __global__ void __launch_bounds__(256, 4) dec_p2p_combine_epilogue_hits_kernel(
     const int nh = dec_p2p_ld_cg_i32(count_);
     for (int h = static_cast<int>(threadIdx.x); h < nh; h += static_cast<int>(blockDim.x)) {
         const int r = dec_p2p_ld_cg_i32(dst_ + h);
-        if (r / kDecP2pKU == static_cast<int>(tk)) atomicOr(&hit_mask, 1 << (r % kDecP2pKU));
+        if (r >= 0 && r / kDecP2pKU == static_cast<int>(tk)) atomicOr(&hit_mask, 1 << (r % kDecP2pKU));
     }
     __syncthreads();
     const int mask = hit_mask;
@@ -287,14 +283,12 @@ __global__ void __launch_bounds__(256, 4) dec_p2p_combine_epilogue_hits_kernel(
     if (peer_flag_out != nullptr && local_cta_ctr != nullptr) {
         bar1_multi_cta_publish_gen(local_cta_ctr, peer_flag_out, publish_gen, drop);
     } else {
+        dec_p2p_fence_sys();
         __syncthreads();
-        if (threadIdx.x == 0u) {
-            dec_p2p_fence_sys();
-        }
     }
 }
 
-// 3a. Shared coherent unpack body (ZERO LDG.*CONSTANT on peer-written RX landing buffer!).
+// 3a. Shared coherent unpack body (ZERO LDG.*CONSTANT on peer-written RX landing buffer).
 __device__ __forceinline__ void dec_p2p_unpack_body(
     const float* local_hin,
     float* __restrict__ R_dst,
@@ -336,7 +330,7 @@ __device__ __forceinline__ void dec_p2p_unpack_body(
 }
 
 // 3b. Fused 1-kernel doorbell wait + unpack + optional post-wake reset (eliminates -2.2..-2.5 us
-//     inter-kernel grid drain!).
+//     inter-kernel grid drain).
 //     - Single-CTA (`gridDim.x == 1`): tid 0 polls `ld.relaxed.sys` + single `fence.acq_rel.sys`,
 //       resets `local_sem = 0` immediately on wake, then all 512 threads unpack via `LDG.E.NA.128`.
 //     - Multi-CTA (`gridDim.x > 1`): every CTA polls `bar1_sem_wait_local_u32` (zero premature reset),
@@ -389,11 +383,16 @@ __global__ void __launch_bounds__(256, 4) dec_p2p_wait_unpack_multi_agx_kernel(
         s_ok = ok ? 1 : 0;
     }
     __syncthreads();
-    if (s_ok == 0) return;
-    dec_p2p_unpack_body(local_hin, R_dst, bo_dst, inj2_dst, r_n4, bo_n4, inj_floats);
+    if (s_ok != 0) {
+        dec_p2p_unpack_body(local_hin, R_dst, bo_dst, inj2_dst, r_n4, bo_n4, inj_floats);
+    }
     if (reset_after && unpack_sem_ctr != nullptr) {
         __syncthreads();
         if (threadIdx.x == 0u) {
+            constexpr uint32_t kTimeoutBit = 0x80000000u;
+            if (s_ok == 0) {
+                atomicOr(unpack_sem_ctr, kTimeoutBit);
+            }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
             uint32_t prev = 0u;
             asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
@@ -401,9 +400,11 @@ __global__ void __launch_bounds__(256, 4) dec_p2p_wait_unpack_multi_agx_kernel(
 #else
             const uint32_t prev = atomicAdd(unpack_sem_ctr, 1u);
 #endif
-            if (prev == gridDim.x - 1u) {
+            if ((prev & ~kTimeoutBit) == gridDim.x - 1u) {
                 atomicExch(unpack_sem_ctr, 0u);
-                bar1_st_release_sys_u32(local_sem, 0u);
+                if ((prev & kTimeoutBit) == 0u) {
+                    bar1_st_release_sys_u32(local_sem, 0u);
+                }
             }
         }
     }
@@ -454,7 +455,7 @@ bool try_dec_p2p_push_r_inj_agx(float* peer_hout_base, int T_win, int tb, int n_
 
     const int64_t r_n4 = (static_cast<int64_t>(n_tok) * HC * N) >> 2;
     const int64_t inj_floats = static_cast<int64_t>(n_tok) * HC;
-    // Trap A: strictly cap side-stream push to <= 8 CTAs so 120+ SMs remain free for concurrent MoE GEMV!
+    // Cap side-stream push to <= 8 CTAs so remaining SMs stay free for concurrent MoE GEMV.
     const int64_t need_blocks = (r_n4 + 255ll) / 256ll;
     const unsigned blocks = static_cast<unsigned>(std::max<int64_t>(1ll, std::min<int64_t>(need_blocks, 8ll)));
     dec_p2p_push_r_inj_agx_kernel<<<blocks, 256u, 0, static_cast<cudaStream_t>(p2p_stream)>>>(
@@ -563,7 +564,7 @@ bool try_dec_p2p_unpack_fp32_agx(const float* local_hin_base, int T_win, int64_t
         std::max<int64_t>(1ll, std::min<int64_t>((total_n4 + 255ll) / 256ll, 64ll)));
 
     if (local_sem_wait_opt != nullptr) {
-        // Local-VRAM multi-CTA guard: NEVER spin 64 CTAs against host-mapped memory (avoids 64x PCIe read storm!).
+        // Local-VRAM multi-CTA guard: NEVER spin 64 CTAs against host-mapped memory (avoids 64x PCIe read storm).
         bool sem_is_local_vram = false;
         {
             ScopedCaptureRelaxed relax;

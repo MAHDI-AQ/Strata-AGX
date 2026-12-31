@@ -7,7 +7,7 @@
 //   - Device-resident monotonic `uint32_t* d_epoch` bumped IN-GRAPH for `Tp4SyncMode::kBar1LocalSem`
 //     (NEVER frozen host scalar `uint32_t gen`!) + relaxed-poll-single-acquire `bar1_sem_wait_local_u32`.
 //   - Fail-closed WC host-bounce fallback (`!p2p_direct`) with mandatory one-shot VRAM pull on peer.
-//   - Zero STACK/LOCAL spills across sm_86 & sm_89!
+//   - Zero ptxas reg-spills across sm_86 & sm_89.
 
 #include "strata/agx/tp4_head_p2p.hpp"
 #include "strata/agx/entropy_draft_budget.hpp"
@@ -69,7 +69,7 @@ __device__ __forceinline__ uint2 tp4_ld_volatile_v2_u32(const uint2* src) {
 #endif
 }
 
-// Coherent L2 load helpers for mutable / peer-written BAR1 RX buffers (NEVER __ldg / LDG.*CONSTANT!).
+// Coherent L2 load helpers for mutable / peer-written BAR1 RX buffers (NEVER __ldg / LDG.*CONSTANT).
 __device__ __forceinline__ uint4 tp4_ld_cg_u4(const uint4* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 v;
@@ -129,9 +129,10 @@ __global__ void __launch_bounds__(256, 4) tp4_bcast_q8_bar1_agx_kernel(
         if (dsts.n_dst >= 3) bar1_st_global_cs_v4_u32(dsts.dst[2] + i, v);
     }
 
+    // All writing lanes must fence their BAR1 payload stores at system scope BEFORE __syncthreads()
+    bar1_fence_acq_rel_sys();
     __syncthreads();
     if (threadIdx.x == 0u) {
-        bar1_fence_acq_rel_sys();
         if (publish_sem && d_bcast_epoch != nullptr) {
             bool is_last = (gridDim.x == 1u);
             if (!is_last && local_cta_ctr != nullptr) {
@@ -219,9 +220,10 @@ __global__ void __launch_bounds__(256) tp4_push_topk64_576b_bar1_agx_kernel(
             bar1_st_global_cs_v4_u32(dst_nf_u4 + i, tp4_ld_cg_u4(src_nf_u4 + i));
         }
     }
+    // All writing lanes must fence their BAR1 payload stores at system scope BEFORE __syncthreads()
+    bar1_fence_acq_rel_sys();
     __syncthreads();
     if (tid == 0u) {
-        bar1_fence_acq_rel_sys();
         if (publish_sem && d_peer_gather_epoch != nullptr && d_master_gather_sem != nullptr) {
             const uint32_t ep = bar1_device_epoch_next_u32(d_peer_gather_epoch);
             bar1_st_release_sys_u32(d_master_gather_sem, ep);
@@ -230,7 +232,7 @@ __global__ void __launch_bounds__(256) tp4_push_topk64_576b_bar1_agx_kernel(
 }
 
 // 3c. Zero-fence LL uint2 {data_u32, seq_u32} flag-in-data gather strictly for 16 B/row FlashSampling:
-//     - 4 x 8B PCIe atomic `st.volatile.global.v2.u32` per row (preserves -0.0f & all 32 raw bits!).
+//     - 4 x 8B PCIe atomic `st.volatile.global.v2.u32` per row (preserves -0.0f & all 32 raw bits).
 //     - ZERO fence.acq_rel.sys, ZERO doorbell semaphore, ZERO multi-CTA atomic counter.
 __global__ void __launch_bounds__(256) tp4_push_flash16b_ll_uint2_agx_kernel(
     const uint32_t* src_flash_words,
@@ -317,9 +319,10 @@ __global__ void __launch_bounds__(64) tp4_push_flash16b_bar1_agx_kernel(
     for (uint32_t i = tid; i < n_rows; i += bd) {
         bar1_st_global_cs_v4_u32(dst_flash_u4 + i, tp4_ld_cg_u4(src_flash_u4 + i));
     }
+    // All writing lanes must fence their BAR1 payload stores at system scope BEFORE __syncthreads()
+    bar1_fence_acq_rel_sys();
     __syncthreads();
     if (tid == 0u) {
-        bar1_fence_acq_rel_sys();
         if (publish_sem && d_peer_gather_epoch != nullptr && d_master_gather_sem != nullptr) {
             const uint32_t ep = bar1_device_epoch_next_u32(d_peer_gather_epoch);
             bar1_st_release_sys_u32(d_master_gather_sem, ep);
@@ -362,7 +365,7 @@ __device__ __forceinline__ Tp4FlashSampleRow tp4_ld_cg_flash(const Tp4FlashSampl
 #endif
 }
 
-// Coherent load from peer-written RX landing buffer (NEVER __ldg / ld.global.nc!).
+// Coherent load from peer-written RX landing buffer (NEVER __ldg / ld.global.nc).
 __device__ __forceinline__ void tp4_load_cand_coherent(
     const int2* base, uint32_t idx, int32_t sentinel_id, float& v, int32_t& id) {
     const int2 e = tp4_ld_cg_int2(base + idx);
@@ -398,8 +401,8 @@ __device__ __forceinline__ void tp4_bitonic_clean64_desc(
 
 // Merge two register-resident sorted descending 64-element Top-64 sequences A and B into top-64 descending A:
 //   Step 1: reverse B in registers via 2 __shfl_sync(31 - lane) -> B_rev[lane] = B[63 - lane], B_rev[lane+32] = B[31 - lane].
-//   Step 2: C[i] = better(A[i], B_rev[i]) -> guaranteed 64-element bitonic sequence containing all true Top-64!
-//   Step 3: 6-stage bitonic clean -> exact sorted descending Top-64!
+//   Step 2: C[i] = better(A[i], B_rev[i]) -> guaranteed 64-element bitonic sequence containing all true Top-64.
+//   Step 3: 6-stage bitonic clean -> exact sorted descending Top-64.
 __device__ __forceinline__ void tp4_bitonic_merge_two64_regs(
     float& a0, int32_t& ai0, float& a1, int32_t& ai1,
     float b0, int32_t bi0, float b1, int32_t bi1, int lane) {
@@ -430,7 +433,7 @@ __global__ void __launch_bounds__(32) tp4_head_merge4_0ulp_agx_kernel(
 
     const uint32_t row_off = static_cast<uint32_t>(t) * static_cast<uint32_t>(kTp4TopkK);
 
-    // Load shard 0 & shard 1 directly (shard 1 loaded in reversed order to save 2 shuffles!)
+    // Load shard 0 & shard 1 directly (shard 1 loaded in reversed order to save 2 shuffles)
     float a0 = 0.0f, a1 = 0.0f;
     int32_t ai0 = sentinel_id, ai1 = sentinel_id;
     tp4_load_cand_coherent(ptrs.cand[0] + row_off, static_cast<uint32_t>(lane), sentinel_id, a0, ai0);
@@ -468,7 +471,7 @@ __global__ void __launch_bounds__(32) tp4_head_merge4_0ulp_agx_kernel(
         if (tp4_better(dr1, dri1, b1, bi1)) { b1 = dr1; bi1 = dri1; }
         tp4_bitonic_clean64_desc(b0, bi0, b1, bi1, lane);
 
-        // Final 2->1 merge in registers: M01 (a) + M23 (b) -> sorted Top-64!
+        // Final 2->1 merge in registers: M01 (a) + M23 (b) -> sorted Top-64.
         tp4_bitonic_merge_two64_regs(a0, ai0, a1, ai1, b0, bi0, b1, bi1, lane);
     }
 
@@ -487,7 +490,7 @@ __global__ void __launch_bounds__(32) tp4_head_merge4_0ulp_agx_kernel(
         if (all_masked_out != nullptr) all_masked_out[t] = all_masked ? 1u : 0u;
     }
 
-    // Coherent OR-reduce of non-finite bitmasks across all active shards (16 words / row; ZERO LDG.E.CONSTANT!)
+    // Coherent OR-reduce of non-finite bitmasks across all active shards (16 words / row; ZERO LDG.E.CONSTANT)
     if (m_nf_out != nullptr && lane < kTp4NfWordsPerRow) {
         const uint32_t nf_off = static_cast<uint32_t>(t) * static_cast<uint32_t>(kTp4NfWordsPerRow) +
                                 static_cast<uint32_t>(lane);
@@ -536,7 +539,7 @@ __global__ void __launch_bounds__(64) tp4_head_merge4_flashsample_0ulp_agx_kerne
 
     auto fold_shard = [&](const Tp4FlashSampleRow* p) {
         if (p == nullptr) return;
-        const Tp4FlashSampleRow r = tp4_ld_cg_flash(p + t);  // Coherent ld.global.cg (NEVER .nc!)
+        const Tp4FlashSampleRow r = tp4_ld_cg_flash(p + t);  // Coherent ld.global.cg (NEVER .nc)
         nf_or |= r.nf_flag;
         float v = r.max_val;
         int32_t id = r.global_id;
@@ -574,6 +577,7 @@ bool tp4_head_bcast_q8_bar1_agx(const Tp4HeadTransportPlan& plan,
     if (T <= 0 || h0 < 0 || h0 + T > plan.max_t || plan.q8_row_bytes <= 0 || (plan.q8_row_bytes & 15) != 0) {
         return false;
     }
+    if ((reinterpret_cast<uintptr_t>(master_xq) & 15u) != 0u) return false;
 
     const cudaStream_t cs = static_cast<cudaStream_t>(master_stream);
     const size_t row_off_b = static_cast<size_t>(h0) * static_cast<size_t>(plan.q8_row_bytes);
@@ -589,10 +593,11 @@ bool tp4_head_bcast_q8_bar1_agx(const Tp4HeadTransportPlan& plan,
     for (int s = 0; s < plan.n_shards; ++s) {
         if (s == plan.master_shard_idx) continue;
         const auto& sd = plan.shards[s];
-        if (use_relay && sd.use_relay_hop && s != plan.relay_shard_idx) {
+        if (use_relay && sd.use_relay_hop && sd.p2p_direct && sd.d_xq != nullptr && s != plan.relay_shard_idx) {
             continue;  // Forwarded by relay_shard_idx in tp4_head_relay_bcast_bar1_agx
         }
         if (sd.p2p_direct && sd.d_xq != nullptr) {
+            if ((reinterpret_cast<uintptr_t>(sd.d_xq) & 15u) != 0u) return false;
             dsts.dst[dsts.n_dst] = reinterpret_cast<uint4*>(static_cast<uint8_t*>(sd.d_xq) + row_off_b);
             dsts.sem[dsts.n_dst] = sd.d_peer_bcast_sem;
             ++dsts.n_dst;
@@ -609,18 +614,21 @@ bool tp4_head_bcast_q8_bar1_agx(const Tp4HeadTransportPlan& plan,
 
     const bool use_sem = (plan.sync_mode == Tp4SyncMode::kBar1LocalSem);
     if (dsts.n_dst > 0) {
-        const unsigned blocks = (n_u4 <= 1024u) ? 1u : ((n_u4 <= 4096u) ? 2u : 4u);
+        unsigned blocks = (n_u4 <= 1024u) ? 1u : ((n_u4 <= 4096u) ? 2u : 4u);
+        if (use_sem && plan.d_master_cta_ctr == nullptr) {
+            blocks = 1u;  // Prevent multi-CTA deadlock when caller omits local_cta_ctr.
+        }
         tp4_bcast_q8_bar1_agx_kernel<<<blocks, 256u, 0, cs>>>(
             reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(master_xq) + row_off_b),
             n_u4, dsts, plan.d_master_cta_ctr, plan.d_master_bcast_epoch, use_sem, /*bump_epoch=*/true);
         if (cudaGetLastError() != cudaSuccess) return false;
     }
 
-    // Record narrow ev_bcast_ready on master_stream for kGraphEvents (and for any non-P2P host-bounce peer!)
+    // Record narrow ev_bcast_ready on master_stream for kGraphEvents (and for any non-P2P host-bounce peer)
     for (int s = 0; s < plan.n_shards; ++s) {
         if (s == plan.master_shard_idx) continue;
         const auto& sd = plan.shards[s];
-        if (use_relay && sd.use_relay_hop && s != plan.relay_shard_idx) continue;
+        if (use_relay && sd.use_relay_hop && sd.p2p_direct && sd.d_xq != nullptr && s != plan.relay_shard_idx) continue;
         if ((!use_sem || !sd.p2p_direct) && sd.ev_bcast_ready != nullptr) {
             if (cudaEventRecord(static_cast<cudaEvent_t>(sd.ev_bcast_ready), cs) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -640,7 +648,7 @@ bool tp4_head_relay_bcast_bar1_agx(const Tp4HeadTransportPlan& plan,
         return true;
     }
     const auto& rsd = plan.shards[plan.relay_shard_idx];
-    if (!rsd.p2p_direct || rsd.d_xq == nullptr) return false;
+    if (!rsd.p2p_direct || rsd.d_xq == nullptr || (reinterpret_cast<uintptr_t>(rsd.d_xq) & 15u) != 0u) return false;
 
     const cudaStream_t rs = static_cast<cudaStream_t>(relay_stream);
     const size_t row_off_b = static_cast<size_t>(h0) * static_cast<size_t>(plan.q8_row_bytes);
@@ -652,8 +660,9 @@ bool tp4_head_relay_bcast_bar1_agx(const Tp4HeadTransportPlan& plan,
     for (int s = 0; s < plan.n_shards; ++s) {
         if (s == plan.master_shard_idx || s == plan.relay_shard_idx) continue;
         const auto& sd = plan.shards[s];
-        if (!sd.use_relay_hop) continue;
-        if (sd.p2p_direct && sd.d_xq != nullptr) {
+        if (!sd.use_relay_hop || !sd.p2p_direct) continue;
+        if (sd.d_xq != nullptr) {
+            if ((reinterpret_cast<uintptr_t>(sd.d_xq) & 15u) != 0u) return false;
             dsts.dst[dsts.n_dst] = reinterpret_cast<uint4*>(static_cast<uint8_t*>(sd.d_xq) + row_off_b);
             dsts.sem[dsts.n_dst] = sd.d_peer_bcast_sem;
             ++dsts.n_dst;
@@ -661,9 +670,12 @@ bool tp4_head_relay_bcast_bar1_agx(const Tp4HeadTransportPlan& plan,
     }
     const bool use_sem = (plan.sync_mode == Tp4SyncMode::kBar1LocalSem);
     if (dsts.n_dst > 0) {
-        const unsigned blocks = (n_u4 <= 1024u) ? 1u : ((n_u4 <= 4096u) ? 2u : 4u);
+        unsigned blocks = (n_u4 <= 1024u) ? 1u : ((n_u4 <= 4096u) ? 2u : 4u);
+        if (use_sem && plan.d_relay_cta_ctr == nullptr) {
+            blocks = 1u;  // Prevent multi-CTA deadlock when caller omits local_cta_ctr.
+        }
         // Forward relay shard's exact current epoch (`*rsd.d_peer_bcast_epoch`, bump_epoch=false) so mixed
-        // T=16 (relay) -> T=8 (direct) -> T=16 (relay) sequences stay 100% epoch-synchronized with zero drift!
+        // T=16 (relay) -> T=8 (direct) -> T=16 (relay) sequences stay 100% epoch-synchronized with zero drift.
         uint32_t* relay_ep_src = (rsd.d_peer_bcast_epoch != nullptr) ? rsd.d_peer_bcast_epoch : plan.d_relay_epoch;
         tp4_bcast_q8_bar1_agx_kernel<<<blocks, 256u, 0, rs>>>(
             reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(rsd.d_xq) + row_off_b),
@@ -674,7 +686,7 @@ bool tp4_head_relay_bcast_bar1_agx(const Tp4HeadTransportPlan& plan,
         for (int s = 0; s < plan.n_shards; ++s) {
             if (s == plan.master_shard_idx || s == plan.relay_shard_idx) continue;
             const auto& sd = plan.shards[s];
-            if (sd.use_relay_hop && sd.ev_bcast_ready != nullptr) {
+            if (sd.use_relay_hop && sd.p2p_direct && sd.d_xq != nullptr && sd.ev_bcast_ready != nullptr) {
                 if (cudaEventRecord(static_cast<cudaEvent_t>(sd.ev_bcast_ready), rs) != cudaSuccess) {
                     (void) cudaGetLastError();
                     return false;
@@ -708,7 +720,7 @@ bool tp4_head_peer_wait_bcast_agx(const Tp4HeadTransportPlan& plan,
             return false;
         }
     }
-    // Fail-closed non-P2P host-bounce: ONE-SHOT pull from WC host memory into peer VRAM (never multi-CTA WC read!)
+    // Fail-closed non-P2P host-bounce: ONE-SHOT pull from WC host memory into peer VRAM (never multi-CTA WC read)
     if (!sd.p2p_direct && sd.h_xq_wc_bounce != nullptr && sd.d_xq != nullptr) {
         const size_t row_off_b = static_cast<size_t>(h0) * static_cast<size_t>(plan.q8_row_bytes);
         const size_t xfer_b    = static_cast<size_t>(T) * static_cast<size_t>(plan.q8_row_bytes);
@@ -980,6 +992,8 @@ bool tp4_head_wait_unpack_flash16_ll_uint2_agx(const void* const src_ll_h0[kTp4M
         return false;
     }
     if (n_peers <= 0 || n_peers > kTp4MaxShards || T <= 0 || T > kTp4MaxT) return false;
+    if ((reinterpret_cast<uintptr_t>(d_master_gather_epoch) & 3u) != 0u) return false;
+    if (m_ctrl != nullptr && (reinterpret_cast<uintptr_t>(m_ctrl) & 3u) != 0u) return false;
     Tp4LlFlashWaitList ll_list{};
     ll_list.n_peers = n_peers;
     for (int p = 0; p < n_peers; ++p) {

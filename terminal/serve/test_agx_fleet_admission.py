@@ -18,9 +18,13 @@ import struct
 import sys
 import threading
 import time
+import unittest
 from typing import Any
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures and raises)")
 
 _SERVE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SERVE_ROOT not in sys.path:
@@ -174,7 +178,7 @@ def test_all_16_flags_defaults_and_cfg_env_refresh(monkeypatch, capsys):
     # Verify strict default=0 / documented numeric defaults.
     agx_pkg.refresh_all_env_settings({})
     assert badmit_mod._badmit_subcohort_stream_on() is False
-    assert badmit_mod._badmit_subcohort_size() == 8
+    assert badmit_mod._SERVER_NS["BADMIT_SUBCOHORT_SIZE"] == 8
     assert badmit_mod._admit_cohort_auto_width_on() is False
     assert badmit_mod._bgeni_binary_ipc_on() is False
     assert badmit_mod._badmit_vision_pack_on() is False
@@ -197,7 +201,7 @@ def test_all_16_flags_defaults_and_cfg_env_refresh(monkeypatch, capsys):
             assert os.environ[k] == all_16[k]
 
     assert badmit_mod._badmit_subcohort_stream_on() is True
-    assert badmit_mod._badmit_subcohort_size() == 10
+    assert badmit_mod._SERVER_NS["BADMIT_SUBCOHORT_SIZE"] == 10
     assert badmit_mod._admit_cohort_auto_width_on() is True
     assert badmit_mod._bgeni_binary_ipc_on() is True
     assert badmit_mod._badmit_vision_pack_on() is True

@@ -89,7 +89,7 @@ __device__ __forceinline__ float vulcan_lg2_ftz(float x) noexcept {
 //   softplus(x) = max(x, 0) + log1p(exp(-|x|))
 //   |x| > 16  -> max(x, 0)                     (error <= 1.13e-7)
 //   e < 1e-3  -> max(x, 0) + e*(1 - 0.5*e)     (error <= 3.3e-10)
-//   otherwise -> max(x, 0) + lg2(1 + e) * ln2  (error <= 1.65e-7, 100% SFU!)
+//   otherwise -> max(x, 0) + lg2(1 + e) * ln2  (error <= 1.65e-7, 100% SFU)
 __device__ __forceinline__ float vulcan_softplus_sfu(float x) noexcept {
     const float ax = fabsf(x);
     const float base = fmaxf(x, 0.0f);

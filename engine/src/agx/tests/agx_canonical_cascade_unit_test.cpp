@@ -1,7 +1,7 @@
 // src/agx/tests/agx_canonical_cascade_unit_test.cpp - CPU unit tests for:
 //   Suite 1: Default-0 & env parsing (STRATA_GRAPH_KEY_COLLAPSE={0,1,2}, STRATA_GROUP_DIST_MTP_EXCLUDE_DEVS,
 //            STRATA_MTP_FULL_CHAIN_GRAPH, STRATA_TOKEN_TREE_ISO2, STRATA_TOKEN_TREE_ISO2_FORK_THRESH).
-//   Suite 2: 10,000-round SUS24 (4x6 slots) simulation for WT=32 (pm_drafts=2) & WT=16 (pm_drafts=1)
+//   Suite 2: 10,000-round 24-slot (4x6) simulation for WT=32 (pm_drafts=2) & WT=16 (pm_drafts=1)
 //            proving STRATA_GRAPH_KEY_COLLAPSE=2 collapses >= 200 ragged (hbase, rows[]) keys to <= 12
 //            with 0 LRU evictions inside cap=128.
 //   Suite 3: CanonicalPadRegistry (slot_id, anchor_pos) clamping, SharedKV shrink safety, stale-pos
@@ -173,7 +173,7 @@ void test_env_defaults_and_parsing() {
 }
 
 // =================================================================================================
-// Suite 2: 10,000-Round SUS24 (4x6 Slots) Graph Cardinality Collapse Simulation (WT=32 & WT=16)
+// Suite 2: 10,000-Round 24-Slot (4x6) Graph Cardinality Collapse Simulation (WT=32 & WT=16)
 // =================================================================================================
 void run_sus24_sim(int group_cap, int pm_drafts, const char* tag,
                    size_t& out_ragged_keys, size_t& out_canon_keys, size_t& out_canon_evictions) {
@@ -288,11 +288,11 @@ void run_sus24_sim(int group_cap, int pm_drafts, const char* tag,
     out_canon_keys  = simulate_mode(2, 128u, out_canon_evictions);
     const auto telem = canonical_telemetry_snapshot_agx();
 
-    std::printf("[INFO] SUS24 10K-round (%s): ragged_keys=%zu (evict@64=%zu) -> mode2_keys=%zu (evict@128=%zu, padded_grps=%llu, pad_rows=%llu)\n",
+    std::printf("[INFO] 24-slot 10K-round (%s): ragged_keys=%zu (evict@64=%zu) -> mode2_keys=%zu (evict@128=%zu, padded_grps=%llu, pad_rows=%llu)\n",
                 tag, out_ragged_keys, ragged_evictions, out_canon_keys, out_canon_evictions,
                 static_cast<unsigned long long>(telem.canonical_groups_padded),
                 static_cast<unsigned long long>(telem.canonical_pad_rows_total));
-    CHECK(out_ragged_keys >= 200u, "baseline ragged SUS24 explodes >= 200 unique (hbase, rows[]) keys");
+    CHECK(out_ragged_keys >= 200u, "baseline ragged 24-slot workload produces >= 200 unique (hbase, rows[]) keys");
     CHECK(out_canon_keys <= 12u, "STRATA_GRAPH_KEY_COLLAPSE=2 collapses keys to <= 12");
     CHECK(out_canon_evictions == 0u, "STRATA_GRAPH_KEY_COLLAPSE=2 has 0 LRU evictions inside cap=128");
     CHECK(telem.canonical_groups_padded > 0u && telem.canonical_pad_rows_total > 0u,
@@ -308,7 +308,7 @@ void test_sus24_10k_round_graph_collapse() {
     run_sus24_sim(32, 2, "WT=32 pm_drafts=2", r32, c32, e32);
     size_t r16 = 0, c16 = 0, e16 = 0;
     run_sus24_sim(16, 1, "WT=16 pm_drafts=1", r16, c16, e16);
-    std::printf("[PASS] Suite 2: 10K-round SUS24 collapse verified (WT=32: %zu->%zu, WT=16: %zu->%zu, 0 evictions)\n",
+    std::printf("[PASS] Suite 2: 10K-round 24-slot collapse verified (WT=32: %zu->%zu, WT=16: %zu->%zu, 0 evictions)\n",
                 r32, c32, r16, c16);
 }
 
@@ -322,19 +322,19 @@ void test_canonical_pad_registry_and_fail_closed() {
     set_env_var("STRATA_VERIFY_MOE_TRUNC_TAU", "0.0");
     reset_env_for_tests();
 
-    // 3a. real_rows=1 padded to 3 -> query returns 1, consume returns 1 & clears!
+    // 3a. real_rows=1 padded to 3 -> query returns 1, consume returns 1 & clears.
     canonical_pad_record_slot_agx(5, 1024, 1, 3);
     CHECK(canonical_pad_query_real_rows_agx(5, 1024, 3) == 1, "query returns real_rows=1 on exact (slot, pos)");
-    // Stale pos mismatch -> NEVER falsely clamps!
+    // Stale pos mismatch -> NEVER falsely clamps.
     CHECK(canonical_pad_query_real_rows_agx(5, 1025, 3) == 3, "query ignores mismatched anchor_pos");
     CHECK(canonical_pad_consume_real_rows_agx(5, 1025, 3) == 3, "consume ignores mismatched anchor_pos");
-    // Exact match through piped_moe_trunc_active_len_agx (simulating verdict match on pad row!)
+    // Exact match through piped_moe_trunc_active_len_agx (simulating verdict match on pad row)
     MockBSlot sl5{};
     sl5.p = 1024;
     sl5.n_drafts = 0;
     const int keep1 = piped_moe_trunc_active_len_agx(3, sl5, 5);
     CHECK(keep1 == 1, "real_rows=1 padded to 3 clamps verdict keep to 1 (0 pad KV writes / 0 fake tokens)");
-    // Second consume after already consumed -> cleared (slot reuse safe!)
+    // Second consume after already consumed -> cleared (slot reuse safe)
     CHECK(canonical_pad_query_real_rows_agx(5, 1024, 3) == 3, "consume atomically cleared slot entry");
 
     // 3b. real_rows=2 padded to 3 -> clamps keep <= 2 (both tau=0 and tau=0.12)
@@ -360,7 +360,7 @@ void test_canonical_pad_registry_and_fail_closed() {
     MockBSlot sl9{};
     sl9.p = 4000;
     sl9.n_drafts = 1;
-    sl9.dprob[0] = 0.95f;  // prob_len would be 4, real_rows = 2 -> clamp to 2!
+    sl9.dprob[0] = 0.95f;  // prob_len would be 4, real_rows = 2 -> clamp to 2.
     CHECK(piped_moe_trunc_active_len_agx(4, sl9, 9) == 2,
           "combined tau=0.12 + pad clamps min(prob_len=4, real_rows=2) == 2");
 
@@ -500,7 +500,7 @@ void test_protected_dev_mask_multi_pool() {
         return in;
     };
 
-    // 4a. 3-Pool with device 1 excluded -> strictly {3, 0, 2} (0 on device 1!)
+    // 4a. 3-Pool with device 1 excluded -> strictly {3, 0, 2} (0 on device 1)
     {
         const auto in = make_4gpu_inputs(3, (1u << 1));
         const auto plan = plan_group_distributed_mtp_multi(in);
@@ -517,7 +517,7 @@ void test_protected_dev_mask_multi_pool() {
         CHECK(plan.pool_index_for_device(1) == -1, "excluded device 1 owns 0 pools");
     }
 
-    // 4b. 4-Pool with device 1 excluded -> degrades cleanly to 3-Pool {3, 0, 2} (0 on device 1!)
+    // 4b. 4-Pool with device 1 excluded -> degrades cleanly to 3-Pool {3, 0, 2} (0 on device 1)
     {
         const auto in = make_4gpu_inputs(4, (1u << 1));
         const auto plan = plan_group_distributed_mtp_multi(in);
@@ -541,19 +541,27 @@ void test_protected_dev_mask_multi_pool() {
 }
 
 // =================================================================================================
-// Suite 5: Cycle-1 D2 `t32_dense_exact_on` + `EMA=2` `d=2 T=18` Unlock & Anti-T24 Cliff Cap
+// Suite 5: `t32_dense_exact_on` + `EMA=2` `d=2 T=18` Unlock & High-Concurrency Cap
 // =================================================================================================
 void test_d2_t18_ema2_unlock_and_caps() {
     using namespace strata::agx;
     namespace ps = strata::program::piped_spec;
 
-    // 5a. Env parsing: T32_DENSE_2CTA=1 and DENSE_Q6K_NOSPILL=1 unlock t32_dense_exact_on; EMA=2 sets mode==2
+    // 5a. Env parsing: T32_DENSE_2CTA=1 unlocks t32_dense_exact_on; DENSE_Q6K_NOSPILL=1 is decoupled
+    //     from t32_dense_exact_on and STRATA_PIPED_MTP_WIDE cap (WIDE=1 stays 16, explicit WIDE=32 stays 32);
+    //     EMA=2 sets mode==2.
     set_env_var("STRATA_T32_DENSE_EXACT", nullptr);
     set_env_var("STRATA_T32_DENSE_2CTA", nullptr);
     set_env_var("STRATA_DENSE_Q6K_NOSPILL", nullptr);
+    set_env_var("STRATA_PIPED_MTP_WIDE", nullptr);
+    set_env_var("STRATA_PIPED_MTP", nullptr);
+    set_env_var("STRATA_JETSPEC_BUDGET", nullptr);
+    set_env_var("STRATA_SPEC_ROW_BUDGET", nullptr);
     set_env_var("STRATA_PIPED_MTP_ADAPTIVE_EMA", nullptr);
     reset_env_for_tests();
     CHECK(!env().t32_dense_exact_on, "t32_dense_exact_on defaults OFF");
+    CHECK(!env().piped_mtp_wide && env().piped_mtp_wide_cap == 0,
+          "STRATA_PIPED_MTP_WIDE defaults OFF (cap=0)");
     CHECK(!env().piped_mtp_adaptive_ema && env().piped_mtp_adaptive_ema_mode == 0,
           "STRATA_PIPED_MTP_ADAPTIVE_EMA defaults OFF (mode=0)");
 
@@ -566,13 +574,31 @@ void test_d2_t18_ema2_unlock_and_caps() {
 
     set_env_var("STRATA_T32_DENSE_2CTA", nullptr);
     set_env_var("STRATA_DENSE_Q6K_NOSPILL", "1");
+    set_env_var("STRATA_PIPED_MTP_WIDE", "1");
     set_env_var("STRATA_PIPED_MTP_ADAPTIVE_EMA", "2");
     reset_env_for_tests();
-    CHECK(env().t32_dense_exact_on, "STRATA_DENSE_Q6K_NOSPILL=1 activates t32_dense_exact_on");
+    CHECK(!env().t32_dense_exact_on,
+          "STRATA_DENSE_Q6K_NOSPILL=1 alone does NOT force t32_dense_exact_on");
+    CHECK(env().piped_mtp_wide && env().piped_mtp_wide_cap == 16,
+          "STRATA_DENSE_Q6K_NOSPILL=1 + STRATA_PIPED_MTP_WIDE=1 stays capped at 16");
     CHECK(env().piped_mtp_adaptive_ema && env().piped_mtp_adaptive_ema_mode == 2,
           "STRATA_PIPED_MTP_ADAPTIVE_EMA=2 parses mode==2");
 
+    set_env_var("STRATA_PIPED_MTP_WIDE", "32");
+    reset_env_for_tests();
+    CHECK(!env().t32_dense_exact_on,
+          "STRATA_DENSE_Q6K_NOSPILL=1 + STRATA_PIPED_MTP_WIDE=32 keeps t32_dense_exact_on OFF");
+    CHECK(env().piped_mtp_wide && env().piped_mtp_wide_cap == 32,
+          "Explicit STRATA_PIPED_MTP_WIDE=32 stays 32 with STRATA_DENSE_Q6K_NOSPILL=1");
+
     set_env_var("STRATA_DENSE_Q6K_NOSPILL", nullptr);
+    reset_env_for_tests();
+    CHECK(!env().t32_dense_exact_on,
+          "Explicit STRATA_PIPED_MTP_WIDE=32 alone keeps t32_dense_exact_on OFF");
+    CHECK(env().piped_mtp_wide && env().piped_mtp_wide_cap == 32,
+          "Explicit STRATA_PIPED_MTP_WIDE=32 stays 32 independently");
+
+    set_env_var("STRATA_PIPED_MTP_WIDE", nullptr);
     set_env_var("STRATA_PIPED_MTP_ADAPTIVE_EMA", nullptr);
     reset_env_for_tests();
 
@@ -596,16 +622,16 @@ void test_d2_t18_ema2_unlock_and_caps() {
         const auto s_hi = ps::compute_adaptive_piped_schedule_ema(
             24, 6, 4, 1, 4, 5, 18, true, true, &st_hi, true, true, true, true);
         CHECK(s_hi.pm_drafts == 2 && s_hi.max_slot_rows >= 3,
-              "EMA=2 unlock promotes SUS24 alpha=0.667 to d=2 (T=18)");
+              "EMA=2 unlock promotes 24-slot alpha=0.667 to d=2 (T=18)");
 
         ps::AdaptiveDepthEmaState st_lo{};
         st_lo.ema_accept_rate = 0.55;
         const auto s_lo = ps::compute_adaptive_piped_schedule_ema(
             24, 6, 4, 1, 4, 5, 18, true, true, &st_lo, true, true, true, true);
         CHECK(s_lo.pm_drafts == 1,
-              "EMA=2 unlock holds SUS24 alpha=0.55 at d=1 (T=12, below break-even)");
+              "EMA=2 unlock holds 24-slot alpha=0.55 at d=1 (T=12, below break-even)");
 
-        // Even at group_cap=24 + alpha=0.95, hc_draft_cap prevents T=24 (d=3) cliff/capture storm!
+        // Even at group_cap=24 + alpha=0.95, hc_draft_cap prevents T=24 (d=3) cliff/capture storm.
         ps::AdaptiveDepthEmaState st_cap{};
         st_cap.ema_accept_rate = 0.95;
         const auto s_cap = ps::compute_adaptive_piped_schedule_ema(
@@ -629,13 +655,13 @@ void test_d2_t18_ema2_unlock_and_caps() {
 }
 
 // =================================================================================================
-// Suite 6: Cycle-2 Zero-Gap `min_bucket_width` Locking & Pad-to-Draft CanonicalPadRegistry Clamping
+// Suite 6: `min_bucket_width` Locking & Pad-to-Draft CanonicalPadRegistry Clamping
 // =================================================================================================
 void test_cycle2_min_bucket_width_and_pad_to_draft() {
     using namespace strata::agx;
 
     // 6a. `min_bucket_width=3` locks low-draft warmup rounds (all real_rows=2) straight to T=18 (width=3)
-    //     so GKC=2 never captures a separate T=12 steady-state graph alongside T=18!
+    //     so GKC=2 never captures a separate T=12 steady-state graph alongside T=18.
     {
         const int r_low[6] = {2, 2, 2, 2, 2, 2};
         const int r_mix[6] = {2, 3, 2, 3, 2, 3};
@@ -644,29 +670,29 @@ void test_cycle2_min_bucket_width_and_pad_to_draft() {
         const auto b_locked_low = plan_canonical_uniform_group_bucket(r_low, safe_ok, 6, 18, 3, /*min_bucket_width=*/3);
         const auto b_locked_mix = plan_canonical_uniform_group_bucket(r_mix, safe_ok, 6, 18, 3, /*min_bucket_width=*/3);
         CHECK(b_unlifted.bucket_width == 2 && b_unlifted.total_rows == 12,
-              "Without min_bucket_width, low-draft SUS24 round creates separate width=2 (T=12) shape");
+              "Without min_bucket_width, low-draft 24-slot round creates separate width=2 (T=12) shape");
         CHECK(b_locked_low.bucket_width == 3 && b_locked_low.total_rows == 18 &&
                   b_locked_low.padded && b_locked_low.pad_rows == 6,
-              "min_bucket_width=3 locks low-draft SUS24 round straight to width=3 (T=18)");
+              "min_bucket_width=3 locks low-draft 24-slot round straight to width=3 (T=18)");
         CHECK(b_locked_mix.bucket_width == 3 && b_locked_mix.total_rows == 18 &&
                   b_locked_mix.pad_rows == 3,
               "min_bucket_width=3 merges mixed {2,3} round into the exact same width=3 (T=18) shape");
 
-        // Context-limit fallback: slot 2 near max_context (max_safe=2) falls back cleanly to width=2!
+        // Context-limit fallback: slot 2 near max_context (max_safe=2) falls back cleanly to width=2.
         const int safe_near_ctx[6] = {6, 6, 2, 6, 6, 6};
         const auto b_ctx = plan_canonical_uniform_group_bucket(r_low, safe_near_ctx, 6, 18, 3, /*min_bucket_width=*/3);
         CHECK(b_ctx.bucket_width == 2 && b_ctx.total_rows == 12 && !b_ctx.padded,
               "min_bucket_width safely falls back to width=2 when any slot is near max_context");
 
-        // Group-cap fallback: eff_group_cap=16 blocks 6*3=18 -> falls back cleanly to width=2 (T=12)!
+        // Group-cap fallback: eff_group_cap=16 blocks 6*3=18 -> falls back cleanly to width=2 (T=12)
         const auto b_cap = plan_canonical_uniform_group_bucket(r_low, safe_ok, 6, 16, 3, /*min_bucket_width=*/3);
         CHECK(b_cap.bucket_width == 2 && b_cap.total_rows == 12,
               "min_bucket_width safely falls back to width=2 when g_active*target > eff_group_cap");
     }
 
     // 6b. Pad-to-Draft CanonicalPadRegistry invariants:
-    //     - Partial promotion (real_rows=2 -> promoted 2, still 1 dead pad row in width=3) clamps keep <= 2!
-    //     - Full promotion (real_rows=2 -> promoted 3, zero dead pad rows in width=3) clears registry entry!
+    //     - Partial promotion (real_rows=2 -> promoted 2, still 1 dead pad row in width=3) clamps keep <= 2.
+    //     - Full promotion (real_rows=2 -> promoted 3, zero dead pad rows in width=3) clears registry entry.
     {
         canonical_pad_reset_all_for_tests_agx();
         canonical_pad_record_slot_agx(/*slot_id=*/4, /*anchor_pos=*/100, /*real_rows=*/2, /*padded_rows=*/3);
@@ -677,14 +703,14 @@ void test_cycle2_min_bucket_width_and_pad_to_draft() {
         CHECK(canonical_pad_query_real_rows_agx(4, 100, 3) == 3,
               "Cleared entry returns full observed rows=3");
 
-        // Full promotion clears any prior pad entry so all 3 real tokens can be verified/kept!
+        // Full promotion clears any prior pad entry so all 3 real tokens can be verified/kept.
         canonical_pad_record_slot_agx(5, 200, 2, 3);
         canonical_pad_clear_slot_agx(5);
         CHECK(canonical_pad_consume_real_rows_agx(5, 200, 3) == 3,
               "Full Pad-to-Draft promotion clears pad entry -> all 3 real tokens eligible at verdict");
     }
 
-    std::printf("[PASS] Suite 6: Cycle-2 min_bucket_width locking (T=12->T=18, ctx/cap fallback) & Pad-to-Draft clamp\n");
+    std::printf("[PASS] Suite 6: min_bucket_width locking (T=12->T=18, ctx/cap fallback) & Pad-to-Draft clamp\n");
 }
 
 // =================================================================================================
@@ -693,7 +719,7 @@ void test_cycle2_min_bucket_width_and_pad_to_draft() {
 void test_geometric_mle_and_floor_p_gate() {
     namespace ps = strata::program::piped_spec;
 
-    // 7a. Depth-invariant geometric MLE: at true p=0.686, expected E[acc]/E[trials] == p for d=1 AND d=2!
+    // 7a. Depth-invariant geometric MLE: at true p=0.686, expected E[acc]/E[trials] == p for d=1 AND d=2.
     {
         int trials_d1 = 0, acc_d1 = 0, p2_t1 = 0, p2_a1 = 0;
         for (int i = 0; i < 686; ++i) ps::accumulate_slot_geometric_mle(1, 1, trials_d1, acc_d1, p2_t1, p2_a1);
@@ -713,7 +739,7 @@ void test_geometric_mle_and_floor_p_gate() {
               "Geometric MLE at d=2 stays depth-invariant at 0.686 (no 0.686->0.578 collapse!)");
     }
 
-    // 7b. Limit-cycle immunity: steady prose p1=0.686, p2=0.50 (p1*p2=0.343 <= 0.42) settles at k=1 permanently!
+    // 7b. Limit-cycle immunity: steady prose p1=0.686, p2=0.50 (p1*p2=0.343 <= 0.42) settles at k=1 permanently.
     {
         ps::AdaptiveDepthEmaState st{};
         int switches = 0;
@@ -736,7 +762,7 @@ void test_geometric_mle_and_floor_p_gate() {
               "Weak p2 (p1*p2=0.343<=0.42) converges cleanly to k=1 with ZERO 12<->18 limit-cycle thrashing");
     }
 
-    // 7c. Strong p1=0.75, p2=0.67 (p1*p2=0.50 > 0.42) stays stably at k=2!
+    // 7c. Strong p1=0.75, p2=0.67 (p1*p2=0.50 > 0.42) stays stably at k=2.
     {
         ps::AdaptiveDepthEmaState st{};
         for (int r = 0; r < 20; ++r) {
@@ -771,7 +797,7 @@ void test_dynamic_pgroup_repartitioner() {
     CHECK(!env().indirect_knapsack, "STRATA_INDIRECT_KNAPSACK default=0");
 
     // 8b) C=4 active slots all on Pool 0 (dev 0), 4 free PGroups (devs 0,1,2,3), GS=6:
-    //     Must split (1, 1, 1, 1) across all 4 GPUs sorted by descending ctx_len!
+    //     Must split (1, 1, 1, 1) across all 4 GPUs sorted by descending ctx_len.
     std::vector<DynamicPGroupSlotCand> c4 = {
         {0, 1000, 2, 0, true},
         {1, 8000, 3, 0, true},
@@ -783,7 +809,7 @@ void test_dynamic_pgroup_repartitioner() {
     CHECK(k0 == 1 && out[0] == 1, "C=4 step 1 picks 1 slot (longest ctx=8000 -> slot 1)");
 
     // Remove slot 1, next free group G1 is on dev=1 (3 ready slots left, 3 free groups):
-    // Must cross-pull slot 3 (ctx=4000, draft_rows=4 > slot 2's draft_rows=2) onto G1!
+    // Must cross-pull slot 3 (ctx=4000, draft_rows=4 > slot 2's draft_rows=2) onto G1.
     std::vector<DynamicPGroupSlotCand> c3 = {c4[0], c4[2], c4[3]};
     int k1 = plan_dynamic_pgroup_slots_agx(c3.data(), 3, 3, 6, /*grp_dev=*/1, /*prefer_same=*/true, out);
     CHECK(k1 == 1 && out[0] == 3, "C=4 step 2 cross-pulls slot 3 (ctx=4000, draft_rows=4) to dev 1");
@@ -800,7 +826,7 @@ void test_dynamic_pgroup_repartitioner() {
     int g3 = plan_dynamic_pgroup_slots_agx(c6.data(), 1, 1, 6, 3, false, out);
     CHECK(g3 == 1, "C=6 step 4 picks 1 slot");
 
-    // 8d) C=24 on 4-pool MTP (6 slots per dev 0..3): prefer_same_dev keeps 100% same-device local pools!
+    // 8d) C=24 on 4-pool MTP (6 slots per dev 0..3): prefer_same_dev keeps 100% same-device local pools.
     std::vector<DynamicPGroupSlotCand> c24(24);
     for (int b = 0; b < 24; ++b) {
         c24[b] = {b, 500 + (b % 6) * 100, 2, b / 6, (b / 6) == 2};

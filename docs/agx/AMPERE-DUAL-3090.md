@@ -1,144 +1,80 @@
 # Strata-AGX on Dual NVIDIA RTX 3090 (`48 GiB`, Ampere `sm_86`)
 
-Dedicated guide and standalone benchmark report for running `Qwen4-35B-A3B` on consumer `2× RTX 3090` (`sm_86`, `48 GiB` total VRAM) with full `512K` context, desktop display headroom on GPU 0, and strict power/thermal safety.
+Dedicated guide and official **`NVIDIA aiperf==0.14.0` + `evalscope[bfcl,sandbox]`** benchmark reference for serving `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S` + RAM-locked `BF16` PLE) on consumer `2× RTX 3090` (`sm_86`, `48 GiB` total VRAM) under Windows + WSL2 (`WDDM`) with desktop display headroom on GPU 0 and strict `285 W`/GPU PSU caps.
 
-> **Hardware Power Disclosure:** Both RTX 3090 GPUs are **power-capped at `300 W`/GPU** (`600 W` total GPU budget) on a **`1000 W` PSU** with uniform clocks across Upstream Vanilla and Strata-AGX. Do not raise the power cap above `300 W`/GPU on a `1000 W` consumer PSU under dual-GPU full-load spikes.
+> **Archival 3-Bit Study Moved:** Earlier `2026-12-21` / `2026-12-22` `3-bit` (`IQ3_XXS` / `Q3_K_XXS`, `300 W`/GPU) tables are archived cleanly in [archive/ARCHIVAL-3BIT-STUDY-2026-12.md](archive/ARCHIVAL-3BIT-STUDY-2026-12.md).
 
 ---
 
-## 1. Hardware & Configuration Disclosure
+## 1. Hardware, Power & Topology (`v0.2.43-agx` `Q4_K_S`)
 
-| Component | Configuration |
+| Component | Production Configuration (`2× RTX 3090`) |
 | --- | --- |
-| **GPUs** | `2× NVIDIA RTX 3090` (`24 GiB` GDDR6X each, `48 GiB` total, Ampere `sm_86`, `6 MiB` L2 cache/GPU, **locked `300 W`/GPU**) |
-| **Power Supply** | `1000 W` ATX PSU (consumer workstation) |
-| **Host CPU & Memory** | Consumer desktop CPU, `64 GiB` DDR5 system RAM (`CUDA_DEVICE_ORDER=PCI_BUS_ID`) |
-| **Storage** | PCIe Gen4 NVMe (read-only `mmap` for hybrid PLE testing; `0` write wear) |
-| **Topology** | Asymmetric 2-stage pipeline: `--vram-reserve-mib 2500 --vram-reserve-later-mib 250` (`2.5 GiB` GPU 0 display reserve); `--layer-split 14` (`IQ3_XXS`) / `--layer-split 12` (`Q3_K_XXS`) |
-| **Concurrent Slots & Context** | `4` slots × `524,288` tokens (`512K`) on Strata-AGX; `327,680` (`320K`) safe ceiling on Upstream Vanilla |
+| **GPUs & Power Cap** | `2× NVIDIA RTX 3090` (`24 GiB` GDDR6X each, `48 GiB` total, Ampere `sm_86`, `6 MiB` L2/GPU, stock `10,001 MHz` P2 memory clocks), **`285 W`/GPU undervolted V/F curve** (`570 W` combined on a `1000 W` PSU) |
+| **OS & Host RAM** | Windows + WSL2 (`WDDM`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`), `>= 64 GiB` host RAM min (`96 GiB+` recommended for RAM-locked `BF16` PLE with `2 MiB` THP) |
+| **Stack Provenance** | `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`, `47b07532...`) + RAM-locked `Qwen4-35B-A3B-ngram-BF16.gguf` (`7acac59c...`, `--ple-io ram`) + `mmproj-Qwen4-35B-A3B-BF16.gguf` (`93d26db1...`) |
+| **Topology & Optional LoRA** | Starter config `configs/qwen4-35b-a3b-q4ks-2x3090.json`: `--layer-split 20 --split-device 1`, `--vram-reserve-mib 2500 --vram-reserve-later-mib 250`, `--max-context 262144 --kv-resident 262144` (`12 × 262K`). **Benchmarked `2026-12-30` prod runs** (`agx_2x3090_daily_prod.json`): `--layer-split 21`, `--vram-reserve-mib 900 --vram-reserve-later-mib 900`, `--max-context 262144 --kv-resident 163840` (`160K` resident KV); optional `jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA` v5.0 (`c1c600c2...`, `:0.5`, `+0 MiB` static merge; omit `--lora` for 0-LoRA) |
+
+**Ampere (`sm_86`) Kernel Profile:** Enables `STRATA_RTX30_Q4=1`, `STRATA_RTX30_Q4_PF_DENSE_MODE=i8`, `STRATA_SELECT_F16=1`, `STRATA_MOE_W64_TC=10`, `STRATA_SM86_W64_EXACT_4CTA=2` (paired with `STRATA_MOE_W64_TRIPLE_PIPE=1`), `STRATA_VHEAD_BITPLANE=1` (`+277.6 MiB` VRAM, exact Q6_K bit-plane LM head on `2×3090` `Q4_K_S`; keep `0` on `1×3090` / tight-VRAM `IQ3_XXS` display profiles), `STRATA_BATCH_FIXED_GRAPH=1`, `STRATA_BGEN_INPLACE_STREAMED=1`, `STRATA_PF_ASYNC_CKPT=2` (with WSL2/WDDM stream-sync fix), and `-DSTRATA_WINDOW_MAX_T=32`. Disables `STRATA_Q8_PACKED=0`, `STRATA_L2_HOT_ARENA=0`, `STRATA_PF_DM16=0`, `STRATA_DEC_HANDOFF_BF16=0` in `configs/qwen4-35b-a3b-q4ks-2x3090.json` (uses `STRATA_DEC_HANDOFF_FP32_FUSED=1`; historical `IQ3_XXS` presets in `configs/agx-profiles.json` keep `STRATA_DEC_HANDOFF_BF16=1`), `STRATA_GROUP_DIST_MTP=0` (`=1` in archived `agx_2x3090_daily_prod.json`), and `STRATA_MOE_DEC_MLP_V2=0`.
 
 ---
 
-## 2. Why Ampere (`sm_86`) Uses a Dedicated Kernel Stack
+## 2. Official `NVIDIA aiperf==0.14.0` Serving Benchmarks (`2× RTX 3090`)
 
-Ampere GPUs lack Ada Lovelace's hardware FP8 E4M3 Tensor Cores and carry a `6 MiB` L2 cache (vs. `72 MiB` on RTX 4090). Enabling Ada FP8 paths on `sm_86` would either fail or fall back slowly. Strata-AGX instead routes `sm_86` through:
-
-- **INT8 Tensor Core Prefill:** `STRATA_RTX30_Q4=1`, `STRATA_RTX30_Q4_PF_DENSE_MODE=i8`, `STRATA_QWEN4_PF_MOE_KSCALAR_I8TC=1` (for `Q3_K_XXS`), with `STRATA_PF_W8_CACHE=0` and `STRATA_QWEN4_QSA_IDX_Q32=0`.
-- **Staged Decode (`cp.async`):** `STRATA_AMPERE_SM86_STAGE=8` shared-memory pipelined MMVQ, `STRATA_Q8_BM64_DEC=1` (or `STRATA_Q6K_BM64_DEC=1` for `Q6_K` heads), `STRATA_RMSNORM_HOIST=1`, `STRATA_GDN_GROUPS_QFUSE_COMMIT=1`, and `STRATA_BATCH_FIXED_GRAPH_BUCKETS=1`.
-- **FP8 Indexer Fallback:** `STRATA_QSA_IDX_FP8=1` uses a constant-memory lookup table on `sm_80`/`sm_86` (preserving low VRAM footprint with zero FP8 hardware required).
+Source: [`docs/results/2026-12-30/official_oss_eval_summary.json`](../results/2026-12-30/official_oss_eval_summary.json) (`--streaming`, `ignore_eos:true`, `seed=42`) & [`dual_rig_showcase_summary.json`](../results/2026-12-30/dual_rig_showcase_summary.json) (`0%`-cache cold prefill + live NVML `tok/J`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/fig3_ampere_workstation_dark.png">
-  <img src="../assets/fig3_ampere_workstation_light.png" alt="Standalone 2x RTX 3090 Ampere Workstation Benchmarks">
+  <img src="../assets/fig3_ampere_workstation_light.png" alt="2x RTX 3090 Official aiperf and evalscope Ampere Workstation Benchmarks">
 </picture>
 
----
-
-## 3. Standalone Serving Benchmarks (`2× RTX 3090`, `300 W`/GPU Cap)
-
-### 3A. Cold Prompt Processing (`4K–480K`, Single User, `0` Cached Tokens)
-
-| Arm (`2× RTX 3090`, `48 GiB`) | Context | `4K` | `8K` | `16K` | `32K` | `64K` | `131K` | `256K` | `320K` | `480K` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Upstream Vanilla (`Q3_K_XXS`)** | `320K` | 3,061 | 4,212 | 4,827 | 5,096 | 5,597 | 5,617 | 5,456 | Fail | Fail |
-| **Upstream Vanilla (`IQ3_XXS`)** | `320K` | 3,093 | 4,185 | 4,822 | 5,139 | 5,668 | 5,728 | 5,547 | Fail | Fail |
-| **Strata-AGX (`IQ3_XXS`, `Q8_0 PLE`)** | `512K` | 5,887 | 7,509 | 7,732 | 7,577 | 9,240 | 9,346 | 8,431 | 8,226 | 6,640 |
-| **Strata-AGX (`IQ3_XXS`, `Q8_0 PLE` + LoRA)** | `512K` | 4,854 | 6,664 | 7,460 | 7,679 | 8,178 | 8,024 | 7,370 | 7,142 | 6,516 |
-| **Strata-AGX (`IQ3_XXS`, `BF16 PLE`)** | `512K` | **6,026** | **7,585** | **8,695** | **9,213** | **9,766** | **9,623** | **8,853** | **8,497** | **7,684** |
-| **Strata-AGX (`IQ3_XXS`, `BF16 PLE` + LoRA)** | `512K` | 5,299 | 6,684 | 7,486 | 7,890 | 8,275 | 8,219 | 7,679 | 7,391 | 6,761 |
-| **Strata-AGX (`Q3_K_XXS`, `Q8_0 PLE`)** | `512K` | 4,936 | 6,405 | 6,374 | 7,630 | 8,876 | 8,502 | 7,911 | 7,491 | 6,630 |
-| **Strata-AGX (`Q3_K_XXS`, `Q8_0 PLE` + LoRA)** | `512K` | 4,652 | 6,709 | 7,345 | 8,242 | 8,528 | 8,342 | 7,776 | 7,459 | 6,372 |
-| **Strata-AGX (`Q3_K_XXS`, `BF16 PLE`)** | `512K` | 5,061 | 7,244 | 8,166 | 8,618 | 9,060 | 8,940 | 8,304 | 7,977 | 7,240 |
-| **Strata-AGX (`Q3_K_XXS`, `BF16 PLE` + LoRA)** | `512K` | 5,021 | 7,010 | 7,956 | 8,409 | 8,780 | 8,664 | 8,048 | 7,741 | 7,047 |
-
-<sub>Units: `tok/s` (HTTP gateway). Every Strata-AGX arm passes the full `480K` cold prefill rung; both Upstream Vanilla arms fail at `320K` and `480K`.</sub>
-
-### 3B. Multi-User Decode (`512`-tok Steady & `128`-tok Short), Energy & Latency
-
-| Arm (`2× RTX 3090`, `300 W`/GPU cap) | `512`-tok `c=1 / c=2 / c=4` (tok/s) | `128`-tok `c=1 / c=2 / c=4` (tok/s) | `c=4` `TTFT p50` / `ITL p95` (ms) | `c=4` `tok/J` (`Wh/1M`) |
+| Workload (`2× RTX 3090`, `Q4_K_S` + `BF16` PLE) | Vanilla `v0.2.42` (`0L`) | AGX `0L` (`bmtp=1`) | AGX `+LoRA :0.5` | `+LoRA` vs. Vanilla |
 | --- | ---: | ---: | ---: | ---: |
-| **Upstream Vanilla (`Q3_K_XXS`, `320K`)** | 120.0 / 172.3 / 293.3 | 99.2 / 144.1 / 224.7 | 575.3 / 19.60 | 0.489 (568.0) |
-| **Upstream Vanilla (`IQ3_XXS`, `320K`)** | 132.5 / 205.9 / 306.0 | 100.2 / 138.2 / 222.6 | 640.8 / 20.93 | 0.460 (603.4) |
-| **Strata-AGX (`IQ3_XXS`, `Q8_0 PLE`)** | **184.6 / 288.2 / 392.5** | 153.5 / 240.0 / 346.4 | **219.8 / 19.46** | **0.626 (444.0)** |
-| **Strata-AGX (`IQ3_XXS`, `Q8_0 PLE` + LoRA)** | 170.0 / 278.8 / 360.3 | 124.3 / 232.8 / 291.1 | 375.9 / 21.59 | 0.553 (502.3) |
-| **Strata-AGX (`IQ3_XXS`, `BF16 PLE`)** | 168.7 / 233.1 / **398.0** | **157.8 / 261.2 / 356.3** | **216.2 / 19.81** | **0.642 (432.7)** |
-| **Strata-AGX (`IQ3_XXS`, `BF16 PLE` + LoRA)** | 164.2 / 215.3 / 356.1 | 130.9 / 235.8 / 305.7 | 386.4 / 21.73 | 0.548 (507.0) |
-| **Strata-AGX (`Q3_K_XXS`, `Q8_0 PLE`)** | 138.7 / 239.6 / 309.1 | 111.4 / 155.0 / 207.1 | 911.5 / 21.94 | 0.512 (542.4) |
-| **Strata-AGX (`Q3_K_XXS`, `Q8_0 PLE` + LoRA)** | 135.8 / 230.5 / 294.0 | 113.3 / 164.8 / 207.9 | 1,100.4 / 23.37 | 0.491 (565.7) |
-| **Strata-AGX (`Q3_K_XXS`, `BF16 PLE`)** | 145.2 / 202.6 / 313.8 | 130.1 / 166.2 / 213.0 | 895.0 / 22.05 | 0.520 (533.9) |
-| **Strata-AGX (`Q3_K_XXS`, `BF16 PLE` + LoRA)** | 143.1 / 222.6 / 287.7 | 120.4 / 157.9 / 200.6 | 1,160.0 / 23.32 | 0.483 (574.9) |
+| `aiperf` `pf_8k` (`0%` cache · TTFT p50) | `4,537` (`1,890 ms`) | `5,231` (`1,755 ms`) | **`5,466`** (`1,646 ms`) | **`+20.5%`** |
+| `aiperf` `pf_32k` (`0%` cache · TTFT p50) | `6,232` (`5,268 ms`) | **`8,164`** (`4,016 ms`) | `8,124` (`4,035 ms`) | **`+30.4%`** (`0L +31.0%`) |
+| `aiperf` `pf_64k` (`41%` AGX / `25%` Van cache†) | `9,612` (`7,049 ms`) | `13,776` (`4,759 ms`) | `13,949` (`4,699 ms`) | *see 0% cold below†* |
+| Cold `0%`-cache `64K` / `128K` (NVML `tok/J`) | `7,858` (`17.88`) / `8,005` (`16.84`) | — | **`10,341`** (`23.55`) / **`11,551`** (`24.01`) | **`1.32×`** / **`1.44×`** (`+42.6% tok/J`) |
+| `aiperf` `128→512` `c=1` (`tok/s` · `tok/s/u`) | **`212.4`** (`246.0`) | `186.1` (`212.2`) | `192.5` (`219.5`) | `-9.4%` (`1×3090 0L +10.5%`) |
+| `aiperf` `128→512` `c=4` (`tok/s` · ITL p95) | `359.6` (`10.40 ms`) | `476.7` (`7.83 ms`) | **`510.4`** (**`7.39 ms`**) | **`+42.0%`** (`-28.9%` ITL) |
+| `aiperf` `128→512` `c=8` (`tok/s` · ITL p95) | `531.9` (`14.31 ms`) | **`684.1`** (**`11.69 ms`**) | `657.0` (`11.80 ms`) | **`+23.5%`** (`0L +28.6%`) |
+| `aiperf` `128→512` `c=12` (`tok/s` · TTFT · ITL p95) | `584.5` (`1,325 ms` · `19.49 ms`) | `766.0` (**`680 ms`** · **`14.89 ms`**) | **`771.7`** (`697 ms` · `15.53 ms`) | **`+32.0%`** (`-47.4%` TTFT · **`-20.3%` ITL**) |
+| `aiperf` `2K→256` `c=4` / `c=8` (`tok/s`) | `229.0` / `290.4` | `282.1` / `335.5` | **`284.7`** / **`336.7`** | `+24.3%` / `+15.9%` |
+| `aiperf` `2K→256` `c=12` (`tok/s` · TTFT p50) | `317.3` (`3,243 ms`) | **`376.8`** (`1,976 ms`) | `373.8` (**`1,697 ms`**) | **`+17.8%`** (**`-47.7%` TTFT**) |
+| `aiperf` `poisson_05rps` (`tok/s/u` · ITL p50) | `126.7` (`8.97 ms`) | `178.0` (`5.32 ms`) | **`178.0`** (**`5.21 ms`**) | **`1.40×`**/u (`-41.9%` ITL) |
+| `aiperf` `poisson_10rps` (`tok/s/u` · ITL p50) | `83.3` (`13.14 ms`) | `137.9` (**`7.30 ms`**) | **`139.8`** (`7.40 ms`) | **`1.68×`**/u (`-43.7%` ITL) |
+| `aiperf` `vis_1080p` `c=1` / `c=4` (TTFT p50) | *N/A (no `strata-vision`)†* | **`847 ms`** / **`2,963 ms`** | `1,155 ms` / `6,070 ms` | *AGX-only (`strata-vision`)* |
 
-### 3C. Multi-Agent Chaos, Memory Footprint & Teacher-Forced Parity
-
-| Arm (`2× RTX 3090`) | Realistic Async Chaos (`turns/min` / wall) | Boot Free VRAM (MiB) | Boot / End `VmSwap` (MiB) | Teacher-Forced Parity (`30` prompts) |
-| --- | ---: | ---: | ---: | ---: |
-| **Upstream Vanilla (`Q3_K_XXS`)** | 26.3 tpm / 54.7 s (PASS) | 4,128 | 0.0 / 2,466.0 | Reference |
-| **Upstream Vanilla (`IQ3_XXS`)** | 22.4 tpm / 64.3 s (PASS) | 3,856 | 0.0 / 2,881.5 | Reference |
-| **Strata-AGX (`IQ3_XXS`, `Q8_0 PLE`)** | 47.5 tpm / 30.4 s (PASS) | 2,242 | 41.9 / 8,314.2 | `mean KL 0.062`, `30/30` top-1, `3/6` gen |
-| **Strata-AGX (`IQ3_XXS`, `Q8_0 PLE` + LoRA)** | 4.5 tpm / 320.1 s (FAIL) | 2,244 | 266.0 / 0.0 | Interrupted (0/0) |
-| **Strata-AGX (`IQ3_XXS`, `BF16 PLE`)** | 38.3 tpm / 37.7 s (PASS) | 2,856 | 0.0 / 1,631.3 | `mean KL 0.079`, `30/30` top-1, `3/6` gen |
-| **Strata-AGX (`IQ3_XXS`, `BF16 PLE` + LoRA)** | 37.0 tpm / 39.0 s (PASS) | 2,856 | 0.0 / 1,922.5 | `mean KL 0.218`, `30/30` top-1, `3/6` gen |
-| **Strata-AGX (`Q3_K_XXS`, `Q8_0 PLE`)** | **79.8 tpm / 18.1 s (PASS)** | 2,746 | 77.4 / 8,953.1 | **`mean KL 0.011`, `30/30` top-1, `6/6` gen** |
-| **Strata-AGX (`Q3_K_XXS`, `Q8_0 PLE` + LoRA)** | 26.1 tpm / 55.2 s (PASS) | 2,758 | 158.0 / 11,179.7 | `mean KL 0.031`, `30/30` top-1, `6/6` gen |
-| **Strata-AGX (`Q3_K_XXS`, `BF16 PLE`)** | 49.0 tpm / 29.4 s (PASS) | 3,370 | 0.0 / 1,920.9 | **`mean KL 0.010`, `30/30` top-1, `5/6` gen** |
-| **Strata-AGX (`Q3_K_XXS`, `BF16 PLE` + LoRA)** | 4.2 tpm / 342.0 s (FAIL) | 3,370 | 0.0 / 0.0 | `mean KL 0.027`, `30/30` top-1, `5/6` gen |
-
-<sub>All Strata-AGX arms passed the `>= 600 MiB` VRAM floor with `0` NVMe write bytes (`io_write_end_bytes = 0`). The `pyramid` chaos test hit `FAIL` on Strata-AGX arms (`2.9–5.2 tpm` vs. `5.4 tpm` Vanilla), disclosed openly while realistic async multi-agent throughput jumped up to `3.03×` (`79.8` vs. `26.3 tpm`). Post-stress host `VmSwap` increased on the `64 GiB` workstation under concurrent long-context stress.</sub>
+<sub>†Disclosures: `aiperf pf_64k` reused sequential prefixes unevenly (`41.0%` AGX vs. `25.0%` Vanilla), so rely on `aiperf pf_32k` (`0%` cache, `+31.0%`) and the `0%`-cache `64K`/`128K` ladder (`1.32×`/`1.44×`) for strict cold prefill. **Disclosed TTFT & vision regressions:** `poisson_05rps` TTFT p50 rose `305.8 -> 671.7 ms` (`0L`) / `764.7 ms` (`+LoRA`), `poisson_10rps` TTFT p50 rose `316.9 -> 862.6 ms` (`0L`) / `715.8 ms` (`+LoRA`), and `vis_1080p_c4` `+LoRA` TTFT p50 rose `2,962.8 -> 6,070.4 ms` (`114.5 -> 74.5 tok/s`, `-35.0%` vs. `0L`). Note archived `agx_2x3090_daily_prod.json` carried upstream fault-injection `STRATA_TEST_PAGEABLE=1` (removed from `configs/qwen4-35b-a3b-q4ks-2x3090.json`). Live NVML burst/sustained `c=12` efficiency: `2.180` vs. `1.263 tok/J` (`+72.6%`) and `1.926` vs. `1.449 tok/J` (`+32.9%`); `0` Xids, max core `44.0 °C`, `VRAM Tj: N/A` under WSL2 (monitor via Windows NVAPI).</sub>
 
 ---
 
-## 4. Hybrid RAM + Read-Only NVMe `BF16 PLE` Study
+## 3. Official `evalscope[bfcl,sandbox]` & KL Parity (`2× RTX 3090`)
 
-On a `64 GiB` workstation, locking the full `BF16` PLE table (`38.8 GiB` locked `VmLck`, `47.4 GiB` boot RSS) leaves tight RAM headroom for OS and agent containers. We tested un-locked read-only NVMe `mmap` under `20 GiB` and `30 GiB` RAM caps (`0` write wear, `VmSwap = 0.0 MiB` verified):
+- **KL Parity (`2×3090`):** Internal `batch_mtp=1 vs 0` (`42/42`, `6/6` greedy32) and all-slot `>2K` M-RoPE (`36/36` across `12` slots) are bit-exact **`KL = 0.0`**. Against clean upstream `v0.2.42` (`64056e7d7`), 0-LoRA AGX records `38/42` top-1 (`max_kl = 1.4891`, `mean_kl = 0.3134`, `4/6` greedy32).
 
-| `Q3_K_XXS + BF16 PLE` Mode | `512`-tok `c=1 / c=2 / c=4` (tok/s) | `128`-tok `c=1 / c=2 / c=4` (tok/s) | Boot / Peak RSS (GiB) | `VmSwap` (MiB) | `c=4` vs. Full-RAM |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Full-RAM (`BF16 PLE` locked)** | **145.2 / 202.6 / 313.8** | **130.1 / 166.2 / 213.0** | 47.4 / 52.9 | 0.0 / 1,920.9 | Baseline |
-| **Hybrid `30 GiB` RAM Cap + Read-Only NVMe** | 100.9 / 187.7 / 236.6 | 90.6 / 137.4 / 177.1 | 8.2 / 10.6 | **0.0 / 0.0** | **-24.6%** |
-| **Hybrid `20 GiB` RAM Cap + Read-Only NVMe** | 87.0 / 181.7 / 204.5 | 73.3 / 112.6 / 184.1 | 7.7 / 10.1 | **0.0 / 0.0** | **-34.8%** |
-
-**Takeaway:** Because layer-major token lookup scatters reads across the `BF16` table, capping RAM causes a `24.6%–34.8%` decode penalty — **use Full-RAM `BF16 PLE` or `Q8_0 PLE` when memory allows**, and reserve Hybrid NVMe strictly for RAM-constrained systems.
-
----
-
-## 5. Full Accuracy Certification (`2× RTX 3090`, Same-Rig Paired)
-
-Harbor Docker runtime was unavailable on this workstation, so `Terminal-Bench 2.0` was **not run** on Ampere. All other 13 suites ran identically across arms (with committed `EVAL-1` BFCL irrelevance and `EVAL-2` GPQA heading scorer fixes):
-
-| Suite | Upstream Vanilla (`IQ3_XXS`, `320K`) | Strata-AGX (`IQ3_XXS`, `Q8_0 PLE` + LoRA) | Strata-AGX (`IQ3_XXS`, `BF16 PLE`) | Significant Delta vs. Vanilla (`BH-FDR q < 0.05`) |
-| --- | ---: | ---: | ---: | --- |
-| **GPQA-Diamond (`avg@3`, `n=594`)** | 80.64% (`479/594`) | 79.63% (`473/594`) | **80.81% (`480/594`)** | None (`q = 0.90–1.00`) |
-| **MMLU-Pro (`n=1,000`)** | 72.30% (`723/1,000`) | **74.10% (`741/1,000`)** | 71.40% (`714/1,000`) | None (`q = 0.41–1.00`) |
-| **LiveBench Reasoning (`avg@3`, `n=600`)** | **85.50% (`513/600`)** | 84.67% (`508/600`) | 85.33% (`512/600`) | None (`q = 0.90–1.00`) |
-| **AIME 2025 (`avg@3`, `n=90`)** | 78.89% (`71/90`) | 78.89% (`71/90`) | 77.78% (`70/90`) | None (`q = 1.00`) |
-| **HMMT Feb 2025 (`avg@3`, `n=90`)** | **53.33% (`48/90`)** | 50.00% (`45/90`) | 51.11% (`46/90`) | None (`q = 0.90–1.00`) |
-| **HumanEval+ (`avg@3`, `n=492`)** | 80.08% (`394/492`) | 79.88% (`393/492`) | 80.08% (`394/492`) | None (`q = 1.00`) |
-| **LiveCodeBench (`16K`, `n=400`)** | **65.50% (`262/400`)** | 62.25% (`249/400`) | 65.25% (`261/400`) | None (`q = 0.44–1.00`) |
-| **Aider Polyglot (`n=60`)** | 36.67% (`22/60`) | **41.67% (`25/60`)** | 36.67% (`22/60`) | None (`q = 0.70–1.00`) |
-| **LoCoDiff (`n=60`, `4K` cap†)** | 25.00% (`15/60`) | **26.67% (`16/60`)** | 25.00% (`15/60`) | None (`q = 1.00`) |
-| **BFCL Schema (`n=5,051`, corrected)** | 76.50% (`3,864/5,051`) | **79.57% (`4,019/5,051`)** | 76.64% (`3,871/5,051`) | **LoRA `+3.07 pp` (`q = 8.5e-12`)** |
-| — *Valid Tool Calls (`n=3,929`)* | 95.04% (`3,734/3,929`) | 94.43% (`3,710/3,929`) | **95.09% (`3,736/3,929`)** | None (`q = 0.20–1.00`) |
-| — *Irrelevance Refusal (`n=1,122`)* | 11.59% (`130/1,122`) | **27.54% (`309/1,122`)** | 12.03% (`135/1,122`) | **LoRA `+15.95 pp` (`q = 1.7e-23`)** |
-| **BFCL Multi-Turn (`n=150`)** | 97.33% (`146/150`) | 97.33% (`146/150`) | **98.00% (`147/150`)** | None (`q = 1.00`) |
-| **MRCR (`avg@3`, `n=288`)** | 69.44% (`200/288`) | **84.38% (`243/288`)** | **84.38% (`243/288`)** | **`+14.93 / +14.93 pp` (`q < 1e-6`)** |
-| **RULER (Within-Ceiling / Raw `54`)** | 100.0% (`30/30`) / 55.6% (`30/54`) | **100.0% (`48/48`) / 88.9% (`48/54`)** | **100.0% (`48/48`) / 88.9% (`48/54`)** | **`+33.33 pp` raw (`q < 6e-5`)** |
-
-<sub>†`LoCoDiff` `4,096`-token completion cap hit on `66.7%–68.3%` of prompts across all Ampere arms. All 13 Ampere suites completed `100%` across all 3 certified arms (including full `288/288` `MRCR` on both `Strata-AGX` arms).</sub>
+| Official `evalscope` Benchmark (`n`) | Vanilla `0L` | AGX `0L` (`bmtp=1`) | AGX `+LoRA :0.5` |
+| --- | ---: | ---: | ---: |
+| `aime25` (`30`) / `math_500` (`60`) | **`83.33%`** / `98.33%` | `80.00%` / `98.33%` | `73.33%` / `98.33%` |
+| `gpqa_diamond` (`50`) / `mmlu_pro` (`98`) | `88.00%` / **`85.71%`** | `88.00%` / `82.65%` | **`92.00%`** / `84.69%` |
+| `ifeval` (`99` strict) / `openai_mrcr` (`16`) | `77.78%` / `100.00%` | **`83.84%`** / `100.00%` | `79.80%` / `100.00%` |
+| `humaneval_plus` (`164`, Docker) / `live_code_bench` (`40`) | **`92.07%`** / `92.50%` | `91.46%` / `87.50%` | `91.46%` / `92.50%` |
+| `bfcl_v4` (`141`, real multi-turn + AST) | *TIMEOUT (`1,690.5 s`)†* | **`55.32%`** (`401.9 s`) | `54.61%` (`377.9 s`) |
+| `ocr_bench` (`100`) / `docvqa` (`50`) / `real_world_qa` (`50`) | *N/A (no `strata-vision`)†* | `81.00%` / `97.21%` / **`92.00%`** | `80.00%` / `97.21%` / `90.00%` |
+| **8-Common Macro** / **12-Bench Macro** | **`89.72%`** / *N/A* | `88.97%` / **`86.44%`** | `89.01%` / `86.16%` |
 
 ---
 
-## 6. Build & Launch on `2× RTX 3090`
+## 4. Build & Launch on `2× RTX 3090`
 
 ```sh
-# Build sm_86 binary
+# Build sm_86 engine with q4_lite geometry and REQUIRED -DSTRATA_WINDOW_MAX_T=32
 cmake -S engine -B build-q4lite-sm86 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86" \
   -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON \
   -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON \
-  -DSTRATA_GEOMETRY=q4_lite
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=32
 cmake --build build-q4lite-sm86 -j
 
-# Recommended desktop-safe configs (2.5 GiB GPU 0 reserve, 300 W/GPU PSU-safe)
-python3 terminal/serve/server.py --config configs/qwen4-35b-q3kxxs-2x3090-asym.json
-# Or higher-throughput IQ3_XXS:
-python3 terminal/serve/server.py --config configs/qwen4-35b-iq3xxs-2x3090-asym.json
+# Prepare pack-trunk40 (and optional strata-vision) per docs/agx/OPERATOR-GUIDE.md, then launch:
+CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py \
+  --engine strata --port 8080 --config configs/qwen4-35b-a3b-q4ks-2x3090.json
 ```

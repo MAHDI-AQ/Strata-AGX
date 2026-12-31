@@ -3,7 +3,7 @@
 // mutable buffers) + Exact Stage-2 FP32 Rescore (`STRATA_QSA_COARSE_S4=1|2`, default=0).
 //
 // Self-contained `-rdc=false` CUDA TU compiled into `strata_kernels` (NO `-use_fast_math`):
-//   - 0 B STACK / 0 B LOCAL spills on both Ampere sm_86 and Ada sm_89.
+//   - 0 B ptxas reg-spills on both Ampere sm_86 and Ada sm_89.
 //   - Split-Plane 72 B/blk (`64 B` [tid][grp] pre-transposed s4 codes + `8 B` 4x FP16 scales).
 //   - Streaming loads use `ld.global.L1::evict_first.L2::cache_hint` (NO `.nc` / NO `LDG.E.CONSTANT`).
 //   - 100% CUDA-Graph-capture safe (self-zeroing 10-bit histogram, pre-allocated scratch).
@@ -38,7 +38,7 @@ constexpr float kMagicF   = 12582912.0f;
 constexpr int   kMaxDevs  = 32;
 
 // =================================================================================================
-// Device Primitives (Zero `.nc`, Real IMMA.8832.S4.S4, 0 Spills)
+// Device Primitives (Zero `.nc`, Real IMMA.8832.S4.S4, 0 B ptxas reg-spills)
 // =================================================================================================
 
 __device__ __forceinline__ uint32_t s4_order_key(float s) {
@@ -49,7 +49,7 @@ __device__ __forceinline__ uint32_t s4_order_key(float s) {
 }
 
 /// Monotonic 10-bit (0..1023) non-negative score bin: 6-bit exponent [104..167] (1.2e-7..1e12)
-/// + 4-bit mantissa (6.25% relative resolution -> 16x finer than raw IEEE top-10 bits!).
+/// + 4-bit mantissa (6.25% relative resolution -> 16x finer than raw IEEE top-10 bits).
 __device__ __forceinline__ uint16_t s4_score_bin(float s) {
     if (!(s > 0.0f)) return 0u;
     const uint32_t u = __float_as_uint(s);
@@ -66,7 +66,7 @@ struct alignas(16) S4QueryMeta {
     int32_t cut_pos;
     int32_t active;
     int32_t k_coarse;
-    int32_t admit_all_cut;  // 1 if above_cnt + hist[cut_bin] <= kMaxCand (100% order-independent!)
+    int32_t admit_all_cut;  // 1 if above_cnt + hist[cut_bin] <= kMaxCand (100% order-independent)
     int32_t pad1;
 };
 
@@ -86,7 +86,7 @@ __device__ __forceinline__ uint64_t s4_evict_first_policy() {
 #endif
 }
 
-// STRICTLY NO `.nc` / `__ldg` on mutable KV/pooled buffers (coherency law)!
+// STRICTLY NO `.nc` / `__ldg` on mutable KV/pooled buffers (coherency law)
 __device__ __forceinline__ uint4 s4_ld_ef_u4(const uint4* ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 r;
@@ -136,7 +136,7 @@ __device__ __forceinline__ uint32_t pack8_s4_sym(float4 v0, float4 v1, float inv
 }
 
 /// Quantize a single FP32 [128] row into split-plane 72 B/blk `[tid][grp]` layout using 16 lanes
-/// (4 groups x 4 tids = 16 lanes; 2 rows per warp!). Zero SMEM, zero barriers, 0 spills.
+/// (4 groups x 4 tids = 16 lanes; 2 rows per warp). Zero SMEM, zero barriers, 0 B ptxas reg-spills.
 __device__ __forceinline__ void quantize_row_s4_16lanes(const float* src_row,
                                                         VulcanQsaS4CodesRow* dst_codes,
                                                         VulcanQsaS4ScaleRow* dst_scales,
@@ -149,7 +149,7 @@ __device__ __forceinline__ void quantize_row_s4_16lanes(const float* src_row,
                        fmaxf(isfinite(v0.z) ? fabsf(v0.z) : 0.f, isfinite(v0.w) ? fabsf(v0.w) : 0.f));
     amax = fmaxf(amax, fmaxf(fmaxf(isfinite(v1.x) ? fabsf(v1.x) : 0.f, isfinite(v1.y) ? fabsf(v1.y) : 0.f),
                              fmaxf(isfinite(v1.z) ? fabsf(v1.z) : 0.f, isfinite(v1.w) ? fabsf(v1.w) : 0.f)));
-    // Quad-scoped 4-lane shuffle mask (100% synccheck-clean even when half-warp lane<16 is active!)
+    // Quad-scoped 4-lane shuffle mask (100% synccheck-clean even when half-warp lane<16 is active)
     const uint32_t qmask = 0xFu << ((threadIdx.x & 31) & ~3);
     amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(qmask, amax, 2));
@@ -289,7 +289,7 @@ vulcan_qsa_s4_score_hist_kernel(VulcanQsaS4PairDesc desc,
         if (active1) s_hist[1][i] = 0;
     }
 
-    // Quantize 2 queries x 4 heads = 8 columns ONCE into persistent registers b_q[0..3]!
+    // Quantize 2 queries x 4 heads = 8 columns ONCE into persistent registers b_q[0..3]
     const int my_q = (gid < 4) ? (active0 ? q0 : -1) : (active1 ? q1 : -1);
     const int my_h = gid & 3;
     const float* q_row = (my_q >= 0) ? (q_idx + (static_cast<size_t>(my_q) * kH + my_h) * kD) : nullptr;
@@ -335,7 +335,7 @@ vulcan_qsa_s4_score_hist_kernel(VulcanQsaS4PairDesc desc,
         if (b_tile >= top_nbid) break;
         const int gb = b_tile + gid;
 
-        // ONE 100%-coalesced uint4 load per lane -> 8 blocks x 64B = 512B (4 contiguous 128B sectors), 0 SMEM!
+        // ONE 100%-coalesced uint4 load per lane -> 8 blocks x 64B = 512B (4 contiguous 128B sectors), 0 SMEM.
         uint4 kv = make_uint4(0u, 0u, 0u, 0u);
         uint2 sv = make_uint2(0u, 0u);
         if (gb < top_nbid) {
@@ -399,11 +399,11 @@ vulcan_qsa_s4_score_hist_kernel(VulcanQsaS4PairDesc desc,
 }
 
 // =================================================================================================
-// 3. Stage-2 Parallel 128-CTA Fused Gather + Exact FP32 Rescore & Top-K Emit (0 Spills, 0 .nc)
+// 3. Stage-2 Parallel 128-CTA Fused Gather + Exact FP32 Rescore & Top-K Emit (0 B ptxas reg-spills, 0 .nc)
 // =================================================================================================
 
 __device__ __forceinline__ void s4_bitonic_sort_asc_smem(int32_t* arr, int n_pow2, int tid, int n_threads) {
-    // Fast warp-local bitonic sort for k <= 32 (zero __syncthreads() across the first 15 stages!)
+    // Fast warp-local bitonic sort for k <= 32 (zero __syncthreads() across the first 15 stages)
     const int lane = tid & 31;
     for (int base = (tid & ~31); base < n_pow2; base += n_threads) {
         int32_t val = arr[base + lane];
@@ -439,7 +439,7 @@ __device__ __forceinline__ void s4_bitonic_sort_asc_smem(int32_t* arr, int n_pow
             }
             __syncthreads();
         }
-        // Final 5 stages (j = 16, 8, 4, 2, 1) stay 100% inside a single warp -> zero __syncthreads()!
+        // Final 5 stages (j = 16, 8, 4, 2, 1) stay 100% inside a single warp -> zero __syncthreads()
         for (int base = (tid & ~31); base < n_pow2; base += n_threads) {
             int32_t val = arr[base + lane];
             const bool asc = ((base & k) == 0);
@@ -495,7 +495,7 @@ __device__ __forceinline__ void s4_find_desc_cut_256(const int32_t* s_hist, int 
     }
 }
 
-/// Stage-2a: Parallel self-zeroing 10-bit histogram cutoff (`grid = nq`, 256 threads, ~2 us!).
+/// Stage-2a: Parallel self-zeroing 10-bit histogram cutoff (`grid = nq`, 256 threads, ~2 us).
 __global__ void __launch_bounds__(256, 4)
 vulcan_qsa_s4_find_cut_kernel(const int32_t* steps, int32_t* g_hist, int k_coarse_cap,
                               S4QueryMeta* qmeta) {
@@ -575,7 +575,7 @@ vulcan_qsa_s4_find_cut_kernel(const int32_t* steps, int32_t* g_hist, int k_coars
         else                                { cum += h0 + h1 + h2; cut_bin = b0 - 3; cut_cnt = h3; }
         // Determinism law: if the entire cut_bin fits inside kMaxCand (4096), admit ALL of it so
         // the candidate set is 100% CTA-schedule-independent. Otherwise (degenerate >4096 tie),
-        // admit only lowest block indices deterministically on CTA 0 warp 0!
+        // admit only lowest block indices deterministically on CTA 0 warp 0.
         const bool all_fit = (cum + cut_cnt <= kMaxCand);
         S4QueryMeta m{};
         m.k_coarse      = all_fit ? (cum + cut_cnt) : kMaxCand;
@@ -601,7 +601,7 @@ vulcan_qsa_s4_find_cut_kernel(const int32_t* steps, int32_t* g_hist, int k_coars
     }
 }
 
-/// Stage-2b: Parallel 128-CTA Fused Candidate Gather + Exact FP32 4-Head ReLU Rescore!
+/// Stage-2b: Parallel 128-CTA Fused Candidate Gather + Exact FP32 4-Head ReLU Rescore.
 /// All SMs scan uint16 bins + warp-ballot + full-warp coalesced float4 FP32 rescore in parallel (0 B SMEM).
 __global__ void __launch_bounds__(256, 4)
 vulcan_qsa_s4_gather_rescore_kernel(VulcanQsaS4PairDesc desc,
@@ -635,7 +635,7 @@ vulcan_qsa_s4_gather_rescore_kernel(VulcanQsaS4PairDesc desc,
     const int warp = tid_cta >> 5;
     const int lane = tid_cta & 31;
 
-    // Load 4-head FP32 query vector once into registers for warp-level exact FP32 dot products!
+    // Load 4-head FP32 query vector once into registers for warp-level exact FP32 dot products.
     const float* q_base = q_idx + static_cast<size_t>(qi) * kH * kD + lane * 4;
     const float4 q0 = *reinterpret_cast<const float4*>(q_base + 0 * kD);
     const float4 q1 = *reinterpret_cast<const float4*>(q_base + 1 * kD);
@@ -709,7 +709,7 @@ vulcan_qsa_s4_gather_rescore_kernel(VulcanQsaS4PairDesc desc,
     }
 
     // Degenerate tie fallback (>4096 blocks inside cut_bin): CTA 0 warp 0 deterministically selects
-    // the lowest block indices in strictly ascending order (0 race, 100% 8/8 Cold-Drop SHA safe!).
+    // the lowest block indices in strictly ascending order (0 race, 100% 8/8 Cold-Drop SHA safe).
     if (!admit_all_cut && blockIdx.x == 0 && warp == 0) {
         int pos = m.above_cnt;
         for (int base_b = 0; base_b < n_bid && pos < k_coarse; base_b += 32) {
@@ -764,7 +764,7 @@ vulcan_qsa_s4_topk_emit_kernel(VulcanQsaS4PairDesc desc,
     const int32_t*  cand_ib = cand_ib_all + static_cast<size_t>(qi) * kMaxCand;
     const uint32_t* cand_ok = cand_ok_all + static_cast<size_t>(qi) * kMaxCand;
 
-    // Compact SMEM: 9,280 B (< 10 KiB -> 4+ CTAs/SM!)
+    // Compact SMEM: 9,280 B (< 10 KiB -> 4+ CTAs/SM)
     __shared__ int32_t  s_hist[256];      // 1,024 B
     __shared__ int32_t  s_warp_tot[8];    //    32 B
     __shared__ int32_t  s_sel[1024];      // 4,096 B
@@ -797,7 +797,7 @@ vulcan_qsa_s4_topk_emit_kernel(VulcanQsaS4PairDesc desc,
 
     const uint32_t tail_ok = (w_tail > 0) ? s_tail_ok : 0u;
 
-    // 4-pass 8-bit Radix Select with warp-aggregated __match_any_sync + parallel prefix scan!
+    // 4-pass 8-bit Radix Select with warp-aggregated __match_any_sync + parallel prefix scan.
     const int lane_t = t & 31;
     uint32_t prefix = 0u;
     int above = 0;
@@ -903,7 +903,7 @@ vulcan_qsa_s4_topk_emit_kernel(VulcanQsaS4PairDesc desc,
             n_sel = s_meta[4];
         } else {
             // Degenerate >1024-way tie at `thr`: exact ascending 4-pass 8-bit radix select on
-            // inverted block ID `~b` (guaranteed exact lowest block IDs with ZERO arrival-order truncation!).
+            // inverted block ID `~b` (guaranteed exact lowest block IDs with ZERO arrival-order truncation).
             const int need_cells = width - cells_sel;
             uint32_t inv_pfx = 0u;
             int inv_above = 0;
@@ -1015,7 +1015,7 @@ struct S4ShadowEntry {
 };
 
 struct S4DevScratch {
-    uint16_t*    scratch_bin = nullptr;  // [nq_cap * blocks_cap] (2 B/blk -> half DRAM!)
+    uint16_t*    scratch_bin = nullptr;  // [nq_cap * blocks_cap] (2 B/blk -> half DRAM)
     int32_t*     g_hist      = nullptr;  // [nq_cap * 1024] self-zeroing
     S4QueryMeta* qmeta       = nullptr;  // [nq_cap]
     int32_t*     cand_ib     = nullptr;  // [nq_cap * kMaxCand]

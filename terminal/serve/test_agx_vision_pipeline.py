@@ -50,7 +50,8 @@ def test_pipeline_defaults_strictly_off() -> None:
         assert vision_lazy.vit_fp8_fa2_enabled() is False
         assert vision_lazy.vit_int8_tc_enabled() is False
         assert vision_lazy.vision_low_prio_stream_enabled() is False
-        assert vision_lazy.vit_fp8_fast_accum_enabled() is False
+        assert vision_lazy.vit_fp8_fast_accum_enabled() is True
+        assert vision_lazy.vit_fp8_fast_accum_enabled(cfg_env={"STRATA_VIT_FP8_FAST_ACCUM": "0"}) is False
         assert vision_lazy.vit_fp8_f16_out_enabled() is False
         assert vision_lazy.vit_fp8_out_f16_enabled() is False
         assert vision_lazy.vision_tex_hw_mode_env() == 0
@@ -185,6 +186,30 @@ def test_pipeline_propagates_fa2_fp8_int8_rows_and_fast_accum_non_clobbering() -
         assert v_env["STRATA_VIT_INT8_PROTECT_ENDS"] == "2"
         assert v_env["STRATA_VISION_LOW_PRIO_STREAM"] == "1"
         assert v_env["STRATA_VIT_FP8_FAST_ACCUM"] == "1"
-        assert v_env["STRATA_VIT_FP8_F16_OUT"] == "1"
         assert v_env["STRATA_VIT_FP8_OUT_F16"] == "1"
         assert v_env["STRATA_VISION_TEX_HW"] == "2"
+
+
+def test_pipeline_propagates_explicit_fast_accum_zero_and_legacy_f16_out_alias() -> None:
+    with mock.patch.dict(os.environ, _clean_env(), clear=True):
+        nv: dict[str, object] = {"gpu": True}
+        changed = vision_lazy.propagate_vision_pipeline_env(
+            nv,
+            cfg_env={
+                "STRATA_VIT_FP8_FAST_ACCUM": "0",
+                "STRATA_VIT_FP8_F16_OUT": "1",
+            },
+        )
+        assert changed is True
+        v_env = nv["env"]
+        assert isinstance(v_env, dict)
+        assert v_env["STRATA_VIT_FP8_FAST_ACCUM"] == "0"
+        assert v_env["STRATA_VIT_FP8_OUT_F16"] == "1"
+        assert "STRATA_VIT_FP8_F16_OUT" not in v_env
+
+
+def test_apply_vision_lazy_env_propagates_agx_backend_for_hip() -> None:
+    with mock.patch.dict(os.environ, _clean_env(), clear=True):
+        cfg = {"backend": "hip", "vision": {"gpu": True, "cuda_devices": [0, 1]}, "env": {}}
+        out = vision_lazy.apply_vision_lazy_env(cfg)
+        assert out["vision"]["_agx_backend"] == "hip"

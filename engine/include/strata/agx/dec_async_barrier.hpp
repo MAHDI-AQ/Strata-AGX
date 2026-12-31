@@ -2,7 +2,7 @@
 // include/strata/agx/dec_async_barrier.hpp - Opt-in Decode Step Dead-Air & Deferred-Graph Collapse.
 //
 // Activated strictly via `STRATA_DEC_ASYNC_BARRIER_OPT=1` (default=0, upstream-identical when off):
-//   1. Single-launch zero-spill vectorized `float4` deferred-save kernel (`dc_save_rows_fused_agx`)
+//   1. Single-launch zero-reg-spill vectorized `float4` deferred-save kernel (`dc_save_rows_fused_agx`)
 //      replacing 33-45 separate `cudaMemcpyAsync` D2D nodes + 2nd `cudaGraphLaunch(save_bm_)`,
 //      eliminating 100% of `save_bm_` `cudaGraphExec_t` VRAM.
 //   2. Grouped deferred commit capture (`gdn_conv_commit_groups` + `gdn_step_norm_groups` +
@@ -66,12 +66,12 @@ struct DcSaveFusedArgs {
 
 namespace cuda {
 
-/// Single-launch, 0-spill vectorized float4 deferred-commit row snapshot kernel.
+/// Single-launch, 0-reg-spill vectorized float4 deferred-commit row snapshot kernel.
 /// Copies all stage-local GDN `(qkv, h, gate, beta)`, QSA `idx_raw`, and optional PLE `hist_snap`
 /// rows `[0, S)` into `dc_*` at offset `hbase` with exact bitwise parity to the serial D2D loop.
 bool try_dc_save_rows_fused_agx(const DcSaveFusedArgs& args) noexcept;
 
-/// 0-spill `<<<1, 1>>>` GPU completion sentinel (`__threadfence_system(); *m_done_seq = target_seq`).
+/// 0-reg-spill `<<<1, 1>>>` GPU completion sentinel (`__threadfence_system(); *m_done_seq = target_seq`).
 bool try_dec_done_seq_signal_agx(uint32_t* m_done_seq, uint32_t target_seq, void* stream) noexcept;
 
 }  // namespace cuda
@@ -157,7 +157,7 @@ int verifier_try_record_grouped_dcommit_agx(
     int32_t* commitd, const int32_t* m_commitd,
     void* stream, std::string& err, bool force_eager = false) noexcept;
 
-/// Arm the 0-spill mapped GPU completion sentinel at the tail of `batch_launch_rows` / `batch_launch`.
+/// Arm the 0-reg-spill mapped GPU completion sentinel at the tail of `batch_launch_rows` / `batch_launch`.
 void verifier_arm_done_seq_agx(ExtPtr<VerifierExt>& ext, bool ar_on, void* stream) noexcept;
 
 /// Fast ~5 ns host-RAM poll check at entry of `batch_poll()` BEFORE `OnDevice` / `cudaStreamQuery`.

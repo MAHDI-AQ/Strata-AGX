@@ -1,28 +1,9 @@
 #pragma once
-// include/strata/agx/qsa_indexer_tc.hpp - QSA Sparse Indexer Tensor-Core Block Scoring
-// (sm_86/sm_89 INT8 K_GRP=32 mma.m16n8k32 & sm_89 FP8 E4M3 mma.m16n8k32) + Fused
-// In-Register Warp Bitonic Top-K Selection Sidecar (opt-in STRATA_QSA_INDEXER_TC, default 0).
-//
-// Eliminates intermediate [nq, max_blocks] FP32 score DRAM materialization and 6-pass
-// single-CTA radix Top-K scans at 131K-262K contexts (B=12..24, T=1..32):
-//   1. Quantized shadow key plane maintained incrementally on append:
-//        - INT8 K_GRP=32: 128 B int8 codes + 16 B float4 scales = 144 B/block (3.56x vs 512 B FP32).
-//        - FP8 E4M3 (sm_89): 128 B e4m3 codes + 4 B float scale = 132 B/block (3.88x vs 512 B FP32).
-//   2. Streaming Tensor-Core scoring (Orientation B: M=16 blocks x N=8 = 2 queries x 4 heads, K=32):
-//        - Streams keys with PTX createpolicy.fractional.L2::evict_first + ld.global.nc.L2::cache_hint
-//          so 131K-262K indexer scans never evict hot MoE/KV weights from L2 cache.
-//        - Queries live permanently in 8 registers/thread (zero SMEM traffic for Q in the inner loop).
-//        - Single-shuffle (__shfl_xor_sync(..., 1)) 4-head ReLU reduction; 2x M=16 tiles map 32 blocks
-//          1-per-lane directly into registers across all 32 warp lanes.
-//   3. Fused In-Register Warp Bitonic Top-K + 1024-Element Bitonic Merge (K_keep = 640 >= 513):
-//        - Fast register threshold pruning (__ballot_sync) rejects >95% of tiles in 2 instructions.
-//        - Surviving lanes sort in-register via 15-stage Warp Bitonic Sort and merge into CTA Top-640.
-//        - Because every CTA keeps up to 640 blocks (> max 513 completed blocks for width=2051),
-//          ZERO winners can be dropped even under adversarial single-CTA cluster distributions.
-//   4. Compact L2-resident Merge + Optional Exact FP32 Top-640 Rescore + Ascending Cell Emit:
-//        - Modes 1 & 2 rescore ONLY the <= 640 surviving candidate blocks in exact FP32 (320 KiB =
-//          0.98% of 32 MiB at 262K) for 100.00% exact FP32 Top-K & exact ascending tie-breaking.
-//        - Modes 3 & 4 emit pure quantized Top-K directly (>= 99.9% recall@K, 5/5 needle recall).
+// include/strata/agx/qsa_indexer_tc.hpp - QSA sparse indexer Tensor-Core block scoring
+// (`STRATA_QSA_INDEXER_TC`, default 0) for sm_86/sm_89 INT8 K_GRP=32 and sm_89 FP8 E4M3.
+// Streams quantized key planes with L2::evict_first into M=16xN=8 mma.m16n8k32 tiles, fuses
+// warp-bitonic Top-640 selection (K_keep = 640 > 513 completed blocks), and optionally rescores
+// the <= 640 candidates in FP32 (modes 1/2) or emits quantized Top-K directly (modes 3/4).
 
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -58,12 +39,10 @@ enum QsaIndexerTcMode : int {
     kQsaTcFp8Fast         = 4,  // sm_89 FP8 E4M3 TC + Bitonic Top-640 (no FP32 rescore; sm_86 -> INT8)
 };
 
-/// Zero-Shadow Negative-VRAM In-Place QSA TC Indexer mode (STRATA_QSA_INDEXER_TC_ZEROSHADOW, default 0).
-/// Replaces 512 B/block FP32 `st.idx_pooled` IN-PLACE inside the QSA arena (ZERO shadow cudaMallocs!):
-///   - Mode 1 (INT8 K_GRP=32): 144 B/block = -71.9% pooled VRAM (-1.7 GiB/stage, -5.6 GiB 4-GPU),
-///     3.56x less DRAM, full-rate 660.6 TOPS IMMA.16832.S8 on sm_89 & full-rate on sm_86.
-///   - Mode 2 (FP16):          256 B/block = -50.0% pooled VRAM (-1.2 GiB/stage, -3.8 GiB 4-GPU),
-///     2.00x less DRAM, HMMA.16816.F16 on sm_86/sm_89, ~65 dB SQNR, 0 B host RAM.
+/// In-place Zero-Shadow QSA TC indexer mode (`STRATA_QSA_INDEXER_TC_ZEROSHADOW`, default 0).
+/// Replaces 512 B/block FP32 `st.idx_pooled` in-place inside the QSA arena (no shadow cudaMalloc):
+///   - Mode 1 (INT8 K_GRP=32): 144 B/block (-71.9% pooled VRAM, 3.56x less DRAM, IMMA.16832.S8).
+///   - Mode 2 (FP16):          256 B/block (-50.0% pooled VRAM, 2.00x less DRAM, HMMA.16816.F16).
 enum QsaIndexerZsMode : int {
     kQsaZsOff        = 0,
     kQsaZsInt8KGrp32 = 1,
@@ -231,7 +210,7 @@ bool qsa_zs_pf_fused_select_direct_agx(const void* pooled_inplace, int zs_mode, 
                                        void* scratch, size_t scratch_bytes,
                                        int64_t active_blocks, void* stream) noexcept;
 
-/// Direct standalone GPU entry for K-S52 Stage 2B `STRATA_QSA_ZS_PF_U16=1` (QM=64 NB=32 uint16_t
+/// Direct standalone GPU entry for prefill-v4 Stage 2B `STRATA_QSA_ZS_PF_U16=1` (QM=64 NB=32 uint16_t
 /// BF16 order-key scorer + LDG.128 2-level radix + exact FP32 cut-bin tie-rescore, 100% exact recall).
 bool qsa_zs_pf_u16_select_direct_agx(const void* pooled_inplace, int zs_mode, const float* dead,
                                      const float* q_idx, const int32_t* steps, int64_t nq,
@@ -651,7 +630,7 @@ inline std::vector<int32_t> bitonic_tc_pipeline_cpu(
     for (int gx = 1; gx < G_x; ++gx) {
         for (int i = 0; i < kQsaTcKeepK; ++i) {
             const uint64_t k = cta_out[static_cast<size_t>(gx)][static_cast<size_t>(i)];
-            if (k == 0ull || k <= gtop[kQsaTcKeepK - 1]) break;  // CTA list is sorted desc!
+            if (k == 0ull || k <= gtop[kQsaTcKeepK - 1]) break;  // CTA list is sorted desc.
             mbuf[mcnt++] = k;
             if (mcnt == 256) {
                 merge_into_top576(gtop, mbuf, mcnt);

@@ -6,16 +6,16 @@
 //   1. Single warp-cooperative kernel fusing:
 //        (a) Routed Top-8 MoE reduction (all-resident `parts` OR partial-residency `parts`+`hits`)
 //        (b) Shared-expert (`ffn_*_shexp`) accumulation (ungated OR fused `sigmoid(sh_g)` gated)
-//        (c) Hyper-Connections (`hc_*`) residual update `R' = R + bo * 2*sigmoid(inj2/4)` (zero `bo` DRAM!)
+//        (c) Hyper-Connections (`hc_*`) residual update `R' = R + bo * 2*sigmoid(inj2/4)` (zero `bo` DRAM)
 //        (d) Next-layer per-stream RMSNorm `rs = rsqrtf(fmaf(tot, 1/2048, eps))`, `xn = (R' * w_norm) * rs`
 //            stored directly in exact FP32 to upstream `xn_` (preserves outlier channels with 0 quantization loss;
 //            optional diagnostic Q8_1 `36B`/`nat80` paths run only if callers pass non-null pointers).
 //   2. Pre-normalized FP32-`xn` K-Split HC Down+Inject+SiLU (`lo` + `inject_out`, double-buffered `cp.async.cg`,
 //      SM-saturating K-split at low T, single-launch fused SiLU at KS=1) + double-buffered 2-slot `cp.async.cg`
 //      INT8 TC Up+Mix (exact FP32 `lo` scale `sx_d`, IEEE `1/d` + `__float2int_rn`) -> `mixed` + direct warp
-//      `Q8_1` (`xq_` / `nat_xq_`, zero `lo_q8` DRAM, zero separate `native_quantize_q8_1` launch!).
+//      `Q8_1` (`xq_` / `nat_xq_`, zero `lo_q8` DRAM, zero separate `native_quantize_q8_1` launch).
 //
-// Strictly CUDA-Graph-capturable (zero host syncs/allocs inside capture) and 0 STACK/LOCAL spills on sm_86 & sm_89.
+// Strictly CUDA-Graph-capturable (zero host syncs/allocs inside capture) and 0 B ptxas reg-spills on sm_86 & sm_89.
 
 #include <algorithm>
 #include <cmath>
@@ -91,12 +91,12 @@ struct DecodeEpilogueCombineArgs {
     const float*   R_in = nullptr;         ///< [n_tok, HC=4, N=2048] FP32 residual streams
     float*         R_out = nullptr;        ///< [n_tok, HC=4, N=2048] FP32 updated residual (may alias R_in in-place)
     const float*   inj_prev = nullptr;     ///< [n_tok, HC=4] FP32 FFN HC injection logits (inj2_)
-    float*         bo_out = nullptr;       ///< Optional [n_tok, N=2048] FP32 combined output (nullptr = zero DRAM bo!)
+    float*         bo_out = nullptr;       ///< Optional [n_tok, N=2048] FP32 combined output (nullptr = zero DRAM bo)
     const float*   w_norm_next = nullptr;  ///< Optional [HC=4, N=2048] FP32 next-layer hc_attn_norm (nullptr = update R only)
     float*         rs_out = nullptr;       ///< Optional [n_tok, HC=4] FP32 next-layer per-stream rsqrt (legacy opt-Q8 path)
     float*         ssg_out = nullptr;      ///< Optional [n_tok, Q8_NKC=8] FP32 per-chunk sum-of-squares (0-ULP exact path)
-    void*          xn_q8_36 = nullptr;     ///< Optional diagnostic [n_tok, HC*N/32] 36B Q81Block (nullptr in prod!)
-    void*          xn_q8_nat80 = nullptr;  ///< Optional diagnostic [n_tok, HC*N/64] 80B nat80 (nullptr in prod!)
+    void*          xn_q8_36 = nullptr;     ///< Optional diagnostic [n_tok, HC*N/32] 36B Q81Block (nullptr in prod)
+    void*          xn_q8_nat80 = nullptr;  ///< Optional diagnostic [n_tok, HC*N/64] 80B nat80 (nullptr in prod)
     float*         xn_fp32_out = nullptr;  ///< [n_tok, HC=4, N=2048] FP32 unscaled xs = R'*w_norm (0-ULP path) or scaled xn (legacy)
     float          eps = 1e-6f;
     int            n_tok = 0;              ///< Active tokens in [1, 32]
@@ -108,7 +108,7 @@ struct DecodeEpilogueCombineArgs {
 };
 
 /// Fixed-size peer BAR1-P2P Q8_1 broadcast descriptor for `decode_hc_up_mix_exact_q8_kernel`
-/// epilogue (9-lane warp-packed 36B aligned `st.global.cs.u32`, +0 regs, +0 SMEM, 0 spills).
+/// epilogue (9-lane warp-packed 36B aligned `st.global.cs.u32`, +0 regs, +0 SMEM, 0 B ptxas reg-spills).
 /// Default `n_dst = 0, n_sem = 0` emits zero extra stores/barriers/fences.
 struct DecodeHcPeerBcastDesc {
     void*     dst[4]      = {nullptr, nullptr, nullptr, nullptr};  ///< Q81Block36Dev* targets (saved_xq + up to 3 P2P peers)
@@ -140,7 +140,7 @@ struct DecodeHcFusedArgs {
     float*          ssg_buf = nullptr;      ///< [n_tok, Q8_NKC=8] FP32 per-chunk sum-of-squares (0-ULP exact path)
     float*          mid_lod = nullptr;      ///< [n_tok, LR/32=8] FP32 single-pass lo Q8 scales (0-ULP exact path)
     int8_t*         mid_loq = nullptr;      ///< [n_tok, LR=256] INT8 single-pass quantized lo (0-ULP exact path)
-    void*           xn_q8_36 = nullptr;     ///< Optional diagnostic [n_tok, D/32=256] 36B Q81Block (nullptr in prod!)
+    void*           xn_q8_36 = nullptr;     ///< Optional diagnostic [n_tok, D/32=256] 36B Q81Block (nullptr in prod)
     void*           q8_mixed_36 = nullptr;  ///< Optional [n_tok, N/32=64] 36B Q81Block quantized mixed output (xq_/nat_xq_)
     void*           q8_mixed_nat80 = nullptr; ///< Optional [n_tok, N/64=32] 80B nat80 quantized mixed output
     float           eps = 1e-6f;
@@ -149,7 +149,7 @@ struct DecodeHcFusedArgs {
     int             hc = kDecodeEpilogueHC;
     int             hc_lr = kDecodeEpilogueLR;
     int             down_ks_override = 0;   ///< 0 = auto K-split schedule; 1, 2, 4, or 8 = explicit KS (for testing/bench)
-    bool            apply = false;          ///< Fold pending bo_prev/inj_prev into R_out (false if pre-normalized!)
+    bool            apply = false;          ///< Fold pending bo_prev/inj_prev into R_out (false if pre-normalized)
     bool            pre_normed = false;     ///< True when R_out, rs_out, and xn_fp32 were already produced by Kernel 1
     DecodeHcPeerBcastDesc peer_bcast{};     ///< Optional 9-lane BAR1-P2P Q8_1 broadcast in Up+Mix epilogue (n_dst=0 = off)
     void*           stream = nullptr;       ///< cudaStream_t
@@ -282,10 +282,11 @@ inline DecodeQ81Block36 quantize_q8_1_block36_f32(const float x32[32]) noexcept 
     blk.d_f16 = f32_to_f16_rn(q8_1_finite_host(d));
     blk.s_f16 = f32_to_f16_rn(q8_1_finite_host(sum));
     for (int i = 0; i < 32; ++i) {
-        if (amax == 0.0f) {
+        if (!(d > 0.0f) || !std::isfinite(d)) {
             blk.qs[i] = 0;
         } else {
-            const float q = std::round(x32[i] / d);
+            const float ratio = x32[i] / d;
+            const float q = std::isfinite(ratio) ? std::round(ratio) : std::copysign(127.0f, x32[i]);
             blk.qs[i] = static_cast<int8_t>(q > 127.0f ? 127.0f : (q < -127.0f ? -127.0f : q));
         }
     }
@@ -303,8 +304,10 @@ inline DecodeQ81BlockNat80 quantize_q8_1_nat80_f32(const float x64[64]) noexcept
         a0 = std::fmax(a0, std::fabs(v0[i]));
         a1 = std::fmax(a1, std::fabs(v1[i]));
     }
-    const float inv0 = (a0 > 0.0f && std::isfinite(a0)) ? (127.0f / a0) : 0.0f;
-    const float inv1 = (a1 > 0.0f && std::isfinite(a1)) ? (127.0f / a1) : 0.0f;
+    const float raw_inv0 = (a0 > 0.0f && std::isfinite(a0)) ? (127.0f / a0) : 0.0f;
+    const float raw_inv1 = (a1 > 0.0f && std::isfinite(a1)) ? (127.0f / a1) : 0.0f;
+    const float inv0 = std::isfinite(raw_inv0) ? raw_inv0 : 0.0f;
+    const float inv1 = std::isfinite(raw_inv1) ? raw_inv1 : 0.0f;
     int cs0 = 0, cs1 = 0;
     for (int i = 0; i < 32; ++i) {
         const int c0 = (inv0 != 0.0f) ? std::max(-127, std::min(127, static_cast<int>(std::lrintf(v0[i] * inv0)))) : 0;
@@ -476,7 +479,7 @@ inline void decode_epilogue_combine_hc_norm_fp32_sim(
     }
 }
 
-/// Exact Q8_0 weights (34 B/32 weights) dot exact FP32 activations (matches upstream fused_gr.cu!).
+/// Exact Q8_0 weights (34 B/32 weights) dot exact FP32 activations (matches upstream fused_gr.cu).
 inline void q8_0_x_fp32_matvec_cpu(const uint8_t* w_q8_0, const float* x_fp32,
                                    float* out, int n_rows, int n_cols, int n_tok) noexcept {
     const int nb = n_cols / 32;
@@ -517,7 +520,7 @@ inline void bf16_x_fp32_matvec_cpu(const uint16_t* w_bf16, const float* x_fp32,
     }
 }
 
-/// Exact Q8_0 weights dot int8 quantized activations with exact FP32 per-block scales (matches fused_gr.cu up_mix!).
+/// Exact Q8_0 weights dot int8 quantized activations with exact FP32 per-block scales (matches fused_gr.cu up_mix).
 inline void q8_0_x_i8_fp32scale_matvec_cpu(const uint8_t* w_q8_0, const int8_t* x_q, const float* x_d,
                                            float* out, int n_rows, int n_cols, int n_tok) noexcept {
     const int nb = n_cols / 32;
@@ -582,7 +585,7 @@ inline void decode_hc_prenorm_down_up_mix_fp32xn_cpu(
     q8_36_out.resize(static_cast<size_t>(n_tok) * (n_embd / 32));
     q8_nat80_out.resize(static_cast<size_t>(n_tok) * (n_embd / 64));
 
-    // Down + SiLU(acc / HC) using exact FP32 xn (zero xn quantization!).
+    // Down + SiLU(acc / HC) using exact FP32 xn (zero xn quantization).
     q8_0_x_fp32_matvec_cpu(q8_down, xn_fp32, lo_out.data(), hc_lr, D, n_tok);
     for (float& v : lo_out) {
         const float x = v / static_cast<float>(hc);
@@ -604,10 +607,22 @@ inline void decode_hc_prenorm_down_up_mix_fp32xn_cpu(
             float amax = 0.0f;
             for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(src[i]));
             const float d = amax * (1.0f / 127.0f);
-            const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            const float raw_inv = (d > 0.0f && std::isfinite(d)) ? (1.0f / d) : 0.0f;
+            const float inv = std::isfinite(raw_inv) ? raw_inv : 0.0f;
             lo_d[static_cast<size_t>(t) * nb_lr + b] = d;
             for (int i = 0; i < 32; ++i) {
-                const int qv = (d > 0.0f) ? std::max(-127, std::min(127, static_cast<int>(std::lrintf(src[i] * inv)))) : 0;
+                int qv = 0;
+                if (inv > 0.0f) {
+                    const float scaled = src[i] * inv;
+                    qv = std::isfinite(scaled)
+                             ? std::max(-127, std::min(127, static_cast<int>(std::lrintf(scaled))))
+                             : (src[i] < 0.0f ? -127 : 127);
+                } else if (d > 0.0f && std::isfinite(d)) {
+                    const float scaled = src[i] / d;
+                    qv = std::isfinite(scaled)
+                             ? std::max(-127, std::min(127, static_cast<int>(std::lrintf(scaled))))
+                             : (src[i] < 0.0f ? -127 : 127);
+                }
                 lo_q[static_cast<size_t>(t) * hc_lr + b * 32 + i] = static_cast<int8_t>(qv);
             }
         }
@@ -672,7 +687,7 @@ inline DecodeWindowLaunchAudit audit_qwen4_decode_window(int T, int n_layers = k
     //   Baseline T=1..8:       40 combine + 2 gr_write + 40*((T>=3?3:2) + 1) + 40*((T>=3?3:2) + 2) = 322 (T<=2) / 402 (T=3..8)
     //   Fused epilogue FP32-xn:
     //     40 epilogue_combine_hc_norm_fp32 + 40*((KS>1?3:2) attn HC w/ fused xq_) + 40*((KS>1?4:3) ffn HC w/ fused nat_xq_)
-    //     = 240 launches when KS==1 (T>16), 320 launches when KS>1 (T<=16; still saves 162 vs wide_f1 and 82 vs t1_8!).
+    //     = 240 launches when KS==1 (T>16), 320 launches when KS>1 (T<=16; still saves 162 vs wide_f1 and 82 vs t1_8).
     const int ksplit_extra = (a.ks > 1) ? 1 : 0;
     a.baseline_wide_fused1_launches = n_layers + 2 + n_layers * (4 + 1) + n_layers * (4 + 2);
     a.baseline_wide_fused0_launches = n_layers + 2 + n_layers * (6 + 1) + n_layers * (6 + 2);

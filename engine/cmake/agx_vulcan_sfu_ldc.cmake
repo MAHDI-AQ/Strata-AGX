@@ -16,7 +16,7 @@ if(STRATA_AGX_EXT_ACTIVE)
   endif()
 
   # 2. Live CUDA GPU parity, odd-tail dual-canary, 128K GDN drift, & Cold-L2 ABBA benchmark test
-  if(TARGET strata_kernels AND TARGET strata_core AND
+  if(STRATA_BUILD_TESTS AND TARGET strata_kernels AND TARGET strata_core AND
      EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_vulcan_sfu_ldc_gpu_test.cu")
     add_executable(agx_vulcan_sfu_ldc_gpu_test
       src/agx/tests/agx_vulcan_sfu_ldc_gpu_test.cu

@@ -509,7 +509,7 @@ struct CommitMegaFixture {
     void fill_commit_pattern(int pattern_id) {
         std::memset(h_mcommit, 0, static_cast<size_t>(kRuns * kCB) * sizeof(int32_t));
         // Covers keep=0, keep=1, keep=2, keep=3, keep=4, pos=0 spare creation, pos=3 block flush,
-        // pos=7/11/15 completions, negative rejected steps, and negative ple_idx!
+        // pos=7/11/15 completions, negative rejected steps, and negative ple_idx.
         const int keeps_a[kRuns] = {0, 1, 2, 4, 3, 1};
         const int keeps_b[kRuns] = {3, 0, 1, 2, 1, 2};
         const int base_pos_a[kRuns] = {0, 2, 6, 0, 9, 15};
@@ -581,7 +581,7 @@ struct CommitMegaFixture {
             p.qsa_wikn[ql] = d_qsa_wikn[ql].ptr;
             for (int r = 0; r < kRuns; ++r) {
                 const int idx = ql * kRuns + r;
-                const bool paged = ((ql + r) & 1) != 0;  // mix paged and unpaged!
+                const bool paged = ((ql + r) & 1) != 0;  // mix paged and unpaged.
                 auto& e = p.qsa[ei++];
                 e.tail        = d_tail_got[idx].ptr;
                 e.dead        = d_dead_got[idx].ptr;

@@ -3,9 +3,9 @@
 //
 // Header-only sidecar helper for Ampere sm_86 (6 MiB L2) and Ada sm_89 streaming loads/stores:
 //   - `sm86_l2_evict_first_policy()`: creates an L2::evict_first cache policy handle on sm_80+.
-//   - `sm86_cp_async_cg_16_ef` / `sm86_cp_async_cg_16_z_ef`: 128-bit L2-evict-first async copies
-//     into shared memory (emits LDGSTS.E.BYPASS.128.EF so streamed expert weights never thrash
-//     the persisting activation/Q8_1 working set inside the 6 MiB GA102 L2).
+//   - `sm86_cp_async_cg_16_ef` / `sm86_cp_async_cg_16_z_ef`: 128-bit `cp.async.cg.shared.global.L2::128B`
+//     async copies into shared memory (L2 128B prefetch hint; intentionally omits `.L2::cache_hint`
+//     / `evict_first` on `cp.async` to avoid sm_86/sm_89 illegal-instruction faults).
 //   - `sm86_ldg_v4_ef` (read-only weights, `.nc`), `sm86_ldg_v4_ef_coherent` /
 //     `sm86_ldg_u32_ef_coherent` (coherent mutable mapped memory, NO `.nc`), and `sm86_stg_v4_cs`.
 //   - `sm86_l2_ef_sync_sym`: host-side per-device __constant__ flag sync (strictly no-op during
@@ -111,11 +111,11 @@ __device__ __forceinline__ void sm86_cp_async_cg_16_z_ef(unsigned sm, uintptr_t 
 #endif
 }
 
-/// Runtime-gated cp.async.cg wrapper (upstream-identical when ef_on == 0; L2::evict_first when ef_on != 0).
+/// Runtime-gated cp.async.cg wrapper (upstream-identical when ef_on == 0; `cp.async.cg.L2::128B` prefetch when ef_on != 0).
 __device__ __forceinline__ void sm86_cp_async_cg_16_maybe_ef(unsigned sm, uintptr_t src, int ef_on) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     if (ef_on != 0) {
-        sm86_cp_async_cg_16_ef(sm, src, sm86_l2_evict_first_policy());
+        sm86_cp_async_cg_16_ef(sm, src, 0ull);
     } else {
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sm), "l"(src) : "memory");
     }
@@ -124,11 +124,11 @@ __device__ __forceinline__ void sm86_cp_async_cg_16_maybe_ef(unsigned sm, uintpt
 #endif
 }
 
-/// Runtime-gated predicated cp.async.cg wrapper (upstream-identical when ef_on == 0; L2::evict_first when ef_on != 0).
+/// Runtime-gated predicated cp.async.cg wrapper (upstream-identical when ef_on == 0; `cp.async.cg.L2::128B` prefetch when ef_on != 0).
 __device__ __forceinline__ void sm86_cp_async_cg_16_z_maybe_ef(unsigned sm, uintptr_t src, int z, int ef_on) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     if (ef_on != 0) {
-        sm86_cp_async_cg_16_z_ef(sm, src, z, sm86_l2_evict_first_policy());
+        sm86_cp_async_cg_16_z_ef(sm, src, z, 0ull);
     } else {
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(sm), "l"(src), "r"(z) : "memory");
     }
@@ -137,16 +137,15 @@ __device__ __forceinline__ void sm86_cp_async_cg_16_z_maybe_ef(unsigned sm, uint
 #endif
 }
 
-/// Single-branch hoisted L2::evict_first cp.async.cg unrolled stager for W64_TC 64-row super-blocks.
+/// Single-branch hoisted `cp.async.cg.L2::128B` unrolled stager for W64_TC 64-row super-blocks.
 /// Mirrors upstream straight-line `#pragma unroll` stateless addressing (zero nested loop back-edge,
-/// zero extra GPRs — `createpolicy` lowers to `UMOV UR*, 0x12f00000`) so register-tight exact kernels
-/// (`REG=128`) incur zero stack spill growth while emitting `LDGSTS.E.BYPASS.LTC128B.128 desc[UR]`.
+/// zero extra GPRs) so register-tight exact kernels (`REG=128`) incur zero stack spill growth while
+/// emitting `cp.async.cg.shared.global.L2::128B` (NO `.L2::cache_hint` / `evict_first` descriptor).
 template <int SB_S, bool kUnaligned>
 __device__ __forceinline__ void sm86_w64_cpasync_ef_loop(
     uint8_t* s_w, const uint8_t* base, int r0, size_t row_bytes, size_t k_off,
     int hw, int hl, uintptr_t blob_lo, uintptr_t blob_hi) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const uint64_t ef_pol = sm86_l2_evict_first_policy();
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int sr = hw * 8 + i;
@@ -160,12 +159,12 @@ __device__ __forceinline__ void sm86_w64_cpasync_ef_loop(
             const int z = full16 ? 16 : 0;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * SB_S + static_cast<size_t>(hl) * 16u));
-            sm86_cp_async_cg_16_z_ef(sm, src, z, ef_pol);
+            sm86_cp_async_cg_16_z_ef(sm, src, z, 0ull);
         } else {
             const uintptr_t addr = raw + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * SB_S + static_cast<size_t>(hl) * 16u));
-            sm86_cp_async_cg_16_ef(sm, addr, ef_pol);
+            sm86_cp_async_cg_16_ef(sm, addr, 0ull);
         }
     }
 #else

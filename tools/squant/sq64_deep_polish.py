@@ -667,7 +667,7 @@ def run_polish(
         model_dir, engram_q8, splits_dir, work_dir, n_cal_seqs=36, seq_len=512, device=device
     )
 
-    teacher_recs = torch.load(teacher_p, map_location="cpu", weights_only=False)
+    teacher_recs = torch.load(teacher_p, map_location="cpu", weights_only=True)
     dev_refs = torch.load(dev_ref_p, map_location="cpu", weights_only=True)
     dev_data = json.loads((splits_dir / "development.json").read_text(encoding="utf-8"))
     dev_seqs = [np.array(s[:512], dtype=np.int64) for s in dev_data["seqs"][:8]]

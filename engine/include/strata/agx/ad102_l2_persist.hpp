@@ -76,7 +76,7 @@ size_t ad102_l2_persisting_max_agx(int dev) noexcept;
 bool ad102_l2_reset_device_for_tests_agx(int dev) noexcept;
 
 /// CUDA-Graph-safe RAII access-policy window guard:
-///   - Applies `cudaAccessPropertyPersisting` (`missProp = cudaAccessPropertyNormal`, NEVER Streaming!)
+///   - Applies `cudaAccessPropertyPersisting` (`missProp = cudaAccessPropertyNormal`, NEVER Streaming)
 ///     with `num_bytes <= accessPolicyMaxWindowSize` and `hitRatio = min(1.0f, set_aside / num_bytes)`.
 ///   - Clears `num_bytes = 0` on scope exit so subsequent captures/launches never inherit a sticky window.
 class Ad102L2AccessWindowGuard {

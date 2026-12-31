@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -61,13 +62,16 @@ inline constexpr uint32_t kDeltaV2AlignBytes      = 4096u;
 inline constexpr uint64_t kDeltaV2SlabBytes       = 64ULL << 20;     // 64 MiB per streaming slab (2x64 MiB = 128 MiB)
 inline constexpr uint32_t kDeltaV2QsaChunkTokens  = 64u;
 inline constexpr uint32_t kDeltaV2QsaChunkBytesQ4 = 64u * 6400u;     // 409,600 B = 400 KiB = 100 x 4 KiB blocks
+inline constexpr uint64_t kDeltaV2Slot68Mib             = 68ULL << 20;  // 68 MiB lossless FP32 GDN+tail stride
+inline constexpr uint64_t kDeltaV2Slot48Mib             = 48ULL << 20;  // legacy 48 MiB on-disk stride compat
 #ifdef STRATA_Q4_OPT
-inline constexpr uint64_t kDeltaV2PingPongSlotDef = 68ULL << 20;     // 68 MiB per slot (fits 63.95 MiB lossless FP32 GDN+conv4+tail + margin)
-inline constexpr uint64_t kDeltaV3PingPongSlotDef = 128ULL << 20;    // 128 MiB per slot (Delta V3 default; avoids resize on 512K ctx)
-inline constexpr uint64_t kDeltaV2LegacyPingPongSlotDef = 48ULL << 20; // legacy on-disk 48 MiB stride compat
+inline constexpr uint64_t kDeltaV2PingPongSlotDef = kDeltaV2Slot68Mib;  // 68 MiB per slot (fits 63.95 MiB lossless FP32 GDN+conv4+tail + margin)
+inline constexpr uint64_t kDeltaV3PingPongSlotDef = 128ULL << 20;       // 128 MiB per slot (Delta V3 default; avoids resize on 512K ctx)
+inline constexpr uint64_t kDeltaV2LegacyPingPongSlotDef = kDeltaV2Slot48Mib;
 #else
-inline constexpr uint64_t kDeltaV2PingPongSlotDef = 48ULL << 20;     // 48 MiB per slot (96 MiB total: Slot 0 + Slot 1)
+inline constexpr uint64_t kDeltaV2PingPongSlotDef = kDeltaV2Slot48Mib;  // 48 MiB per slot (96 MiB total: Slot 0 + Slot 1)
 inline constexpr uint64_t kDeltaV3PingPongSlotDef = 128ULL << 20;
+inline constexpr uint64_t kDeltaV2LegacyPingPongSlotDef = kDeltaV2Slot48Mib;
 #endif
 inline constexpr uint32_t kDeltaV2SlotHeaderBytes = 4096u;           // 4 KiB-aligned slot header
 inline constexpr uint32_t kQsaDeltaFlagIncludesPooled = 1u;
@@ -467,7 +471,7 @@ struct DeltaV2CommitRequest {
     std::string shard_lock_path;         // optional .shard.lock serialized with nvme_reaper.py
     uint64_t commit_seq = 1;             // monotonic sequence (Slot = commit_seq & 1)
     uint64_t t_leaf = 0;                 // total token count
-    uint64_t already_committed_chunks = 0; // prior committed 64-tok QSA chunk count (append only delta!)
+    uint64_t already_committed_chunks = 0; // prior committed 64-tok QSA chunk count (append only delta)
     uint64_t qsa_chunk_bytes = kDeltaV2QsaChunkBytesQ4; // 400 KiB (multiple of 4 KiB)
     uint64_t slot_bytes = kDeltaV2PingPongSlotDef;      // stride (multiple of 4 KiB)
     uint64_t model_fp = 0;
@@ -636,8 +640,10 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
         res.error = "nvme_delta_v2_commit: invalid prefix or commit_seq";
         return res;
     }
-    if (req.qsa_chunk_bytes == 0 || (req.qsa_chunk_bytes % kDeltaV2AlignBytes) != 0) {
-        res.error = "nvme_delta_v2_commit: qsa_chunk_bytes must be 4 KiB aligned";
+    constexpr uint64_t kMaxCommitQsaChunkBytes = uint64_t(64) << 20;
+    if (req.qsa_chunk_bytes == 0 || (req.qsa_chunk_bytes % kDeltaV2AlignBytes) != 0 ||
+        req.qsa_chunk_bytes > kMaxCommitQsaChunkBytes) {
+        res.error = "nvme_delta_v2_commit: qsa_chunk_bytes must be 4 KiB aligned and <= 64 MiB";
         return res;
     }
     if (req.slot_bytes < kDeltaV2SlotHeaderBytes * 2 || (req.slot_bytes % kDeltaV2AlignBytes) != 0) {
@@ -668,9 +674,11 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
     std::vector<uint8_t> compressed_slot_payload;
     uint64_t total_payload = total_uncompressed;
     if (lz4_active && total_uncompressed >= kNvmeLz4MinCompressBytes) {
-        const bool gdn_already_gdn1 = (req.gdn_payload_bytes >= 4u && req.gdn_payload != nullptr &&
-                                       nvme_lz4_detail::load_u32_le(req.gdn_payload) == GdnCompressedBlob::kMagic);
-        const NvmeLz4Filter gdn_filter = gdn_already_gdn1 ? NvmeLz4Filter::None : NvmeLz4Filter::Fp32ByteShuffle;
+        const uint32_t gdn_magic = (req.gdn_payload_bytes >= 4u && req.gdn_payload != nullptr)
+            ? nvme_lz4_detail::load_u32_le(req.gdn_payload)
+            : 0u;
+        const bool gdn_already_compressed = gdn_is_lossless_blob_magic(gdn_magic);
+        const NvmeLz4Filter gdn_filter = gdn_already_compressed ? NvmeLz4Filter::None : NvmeLz4Filter::Fp32ByteShuffle;
         const NvmeLz4SectionRef secs[4] = {
             {req.gdn_payload, req.gdn_payload_bytes, gdn_filter},
             {req.idx_tail, req.idx_tail_bytes, NvmeLz4Filter::None},
@@ -692,11 +700,17 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
     res.gdn_uncompressed_bytes = total_uncompressed;
     res.gdn_compressed_bytes = total_payload;
 
-    const uint64_t slot_write_bytes = kDeltaV2SlotHeaderBytes + delta_v2_detail::align_up_4k(static_cast<size_t>(total_payload));
-    if (slot_write_bytes > req.slot_bytes) {
+    if (total_payload > req.slot_bytes - kDeltaV2SlotHeaderBytes ||
+        total_payload > static_cast<uint64_t>(SIZE_MAX - kDeltaV2AlignBytes)) {
         res.error = "nvme_delta_v2_commit: GDN+tail payload exceeds ping-pong slot size";
         return res;
     }
+    const uint64_t aligned_payload = delta_v2_detail::align_up_4k(static_cast<size_t>(total_payload));
+    if (aligned_payload > req.slot_bytes - kDeltaV2SlotHeaderBytes) {
+        res.error = "nvme_delta_v2_commit: GDN+tail payload exceeds ping-pong slot size";
+        return res;
+    }
+    const uint64_t slot_write_bytes = kDeltaV2SlotHeaderBytes + aligned_payload;
 
     delta_v2_detail::ScopedShardLock shard_lk(req.shard_lock_path);
 
@@ -1063,7 +1077,7 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
             res.qsa_chunks_appended += cur_batch;
             total_chunks += cur_batch;
             written_chunks += cur_batch;
-            strata::core::progress_beat();  // #9000: write-progress beat on every <= 4 MiB batch!
+            strata::core::progress_beat();  // #9000: write-progress beat on every <= 4 MiB batch.
         }
         if (req.already_committed_chunks == 0) {
             const uint64_t qsa_exact = qsa_use_lz4_framed
@@ -1407,11 +1421,12 @@ inline bool nvme_delta_v2_probe(const std::string& base_path_prefix,
         if (!s1 && kDeltaV3PingPongSlotDef != half && kDeltaV3PingPongSlotDef != slot_bytes_hint) {
             s1 = probe_at(kDeltaV3PingPongSlotDef);
         }
-#ifdef STRATA_Q4_OPT
-        if (!s1 && kDeltaV2LegacyPingPongSlotDef != half && kDeltaV2LegacyPingPongSlotDef != slot_bytes_hint) {
-            (void) probe_at(kDeltaV2LegacyPingPongSlotDef);
+        if (!s1 && kDeltaV2Slot68Mib != half && kDeltaV2Slot68Mib != slot_bytes_hint) {
+            s1 = probe_at(kDeltaV2Slot68Mib);
         }
-#endif
+        if (!s1 && kDeltaV2Slot48Mib != half && kDeltaV2Slot48Mib != slot_bytes_hint) {
+            (void) probe_at(kDeltaV2Slot48Mib);
+        }
     }
     if (!found) {
         ::close(gfd);
@@ -1430,7 +1445,7 @@ inline bool nvme_delta_v2_probe(const std::string& base_path_prefix,
 
 /// Restore the latest CRC-valid Ping-Pong GDN+tail slot (atomically rolling back to Slot ((n-1) & 1)
 /// if the newest slot was torn/corrupted by a crash or cancel-on-resume) plus its committed 64-tok QSA chunks.
-/// When `on_qsa_chunk` is provided, `.qsa.delta` is streamed in 4 MiB batches with O(1) RAM overhead!
+/// When `on_qsa_chunk` is provided, `.qsa.delta` is streamed in 4 MiB batches with O(1) RAM overhead.
 inline DeltaV2RestoreResult nvme_delta_v2_restore(
     const std::string& base_path_prefix,
     uint64_t expected_model_fp,
@@ -1524,17 +1539,17 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(
         if (!cands[1].hdr_valid && kDeltaV3PingPongSlotDef != half && kDeltaV3PingPongSlotDef != slot_bytes_hint) {
             probe_slot(1, kDeltaV3PingPongSlotDef);
         }
-#ifdef STRATA_Q4_OPT
-        if (!cands[1].hdr_valid && kDeltaV2LegacyPingPongSlotDef != half &&
-            kDeltaV2LegacyPingPongSlotDef != slot_bytes_hint) {
-            probe_slot(1, kDeltaV2LegacyPingPongSlotDef);
+        if (!cands[1].hdr_valid && kDeltaV2Slot68Mib != half && kDeltaV2Slot68Mib != slot_bytes_hint) {
+            probe_slot(1, kDeltaV2Slot68Mib);
         }
-#endif
+        if (!cands[1].hdr_valid && kDeltaV2Slot48Mib != half && kDeltaV2Slot48Mib != slot_bytes_hint) {
+            probe_slot(1, kDeltaV2Slot48Mib);
+        }
     }
 
     // Order candidates highest commit_seq first; verify BOTH GDN slot payload CRC AND QSA delta
     // chunks/CRC inside the candidate loop so any QSA truncation or CRC mismatch cleanly rolls back
-    // to the previous valid Ping-Pong slot!
+    // to the previous valid Ping-Pong slot.
     int order[2] = {0, 1};
     if (cands[1].hdr_valid && (!cands[0].hdr_valid || cands[1].hdr.commit_seq > cands[0].hdr.commit_seq)) {
         order[0] = 1;
@@ -2005,11 +2020,18 @@ inline uint64_t v2_disk_bytes_on_disk(const std::filesystem::path& spill_dir, ui
 }
 
 inline void v2_remove_files_for_serial(const std::filesystem::path& spill_dir, uint64_t serial) noexcept {
-    std::error_code ec;
-    const std::string pfx = v2_prefix_path(spill_dir, serial).string();
-    std::filesystem::remove(pfx + ".gdn.slots", ec);
-    ec.clear();
-    std::filesystem::remove(pfx + ".qsa.delta", ec);
+    try {
+#if !defined(_WIN32)
+        const std::string lock_path = (spill_dir / "agx_v2" / ".shard.lock").string();
+        strata::core::delta_v2_detail::ScopedShardLock shard_lk(lock_path);
+#endif
+        std::error_code ec;
+        const std::string pfx = v2_prefix_path(spill_dir, serial).string();
+        std::filesystem::remove(pfx + ".gdn.slots", ec);
+        ec.clear();
+        std::filesystem::remove(pfx + ".qsa.delta", ec);
+    } catch (...) {
+    }
 }
 
 inline bool write_stub_atomic(const std::filesystem::path& session_path, const DeltaV2SessionStub& stub,
@@ -2319,7 +2341,7 @@ inline bool serialize_stage_meta_body(const SavedConvT& sc, std::vector<uint8_t>
         meta_put_pod<uint8_t>(out, c.pinned ? 1u : 0u);
     }
 
-    // KV layer metadata table (data itself is stored as real QSA chunks in .qsa.delta + qsa_tail!)
+    // KV layer metadata table (data itself is stored as real QSA chunks in .qsa.delta + qsa_tail)
     meta_put_pod<uint64_t>(out, static_cast<uint64_t>(sc.kv.size()));
     for (const auto& k : sc.kv) {
         meta_put_pod<int64_t>(out, static_cast<int64_t>(k.format));
@@ -2453,7 +2475,10 @@ inline bool deserialize_stage_meta_body(MetaReader& rd,
     }
 
     uint64_t n_kv = 0;
-    const uint64_t max_kv_layers = limits ? limits->max_kv_layers : UINT64_MAX;
+    constexpr uint64_t kHardMaxKvLayers = 256ULL;
+    constexpr uint64_t kHardMaxKvPartBytes = uint64_t(4) << 30;    // 4 GiB per part cap when limits==nullptr
+    constexpr uint64_t kHardMaxTotalKvBytes = uint64_t(64) << 30;  // 64 GiB total cap when limits==nullptr
+    const uint64_t max_kv_layers = limits ? limits->max_kv_layers : kHardMaxKvLayers;
     if (!rd.pod(n_kv) || n_kv > max_kv_layers) {
         error = "delta_v2 restore: KV layer count exceeds limit";
         return false;
@@ -2471,8 +2496,18 @@ inline bool deserialize_stage_meta_body(MetaReader& rd,
         for (int p = 0; p < 5; ++p) {
             uint64_t psz = 0;
             if (!rd.pod(psz)) { error = "delta_v2 restore: KV part size truncated"; return false; }
-            if (limits && l < limits->max_kv_bytes.size() && psz > limits->max_kv_bytes[l][static_cast<size_t>(p)]) {
-                error = "delta_v2 restore: KV part size exceeds runtime limit";
+            if (limits && l < limits->max_kv_bytes.size()) {
+                if (psz > limits->max_kv_bytes[l][static_cast<size_t>(p)]) {
+                    error = "delta_v2 restore: KV part size exceeds runtime limit";
+                    return false;
+                }
+            } else if (psz > kHardMaxKvPartBytes) {
+                error = "delta_v2 restore: KV part size exceeds hard safety cap";
+                return false;
+            }
+            if (psz > UINT64_MAX - computed_total ||
+                (!limits && computed_total + psz > kHardMaxTotalKvBytes)) {
+                error = "delta_v2 restore: total KV allocation exceeds safety cap";
                 return false;
             }
             if (psz > 0) {
@@ -2635,7 +2670,7 @@ inline size_t conv_bgend_merkle_lookup_i64_agx(const int64_t* req_ids, size_t re
 }
 
 /// Full zero-copy Delta V2 save of a `SavedConversation` with REAL QSA chunks streamed into
-/// `<spill_dir>/agx_v2/s_<serial>.qsa.delta` + Ping-Pong `.gdn.slots` (NO V1 double-write!).
+/// `<spill_dir>/agx_v2/s_<serial>.qsa.delta` + Ping-Pong `.gdn.slots` (NO V1 double-write).
 template <typename PathT, typename IdentityT, typename SavedConvT>
 inline bool conv_nvme_save_saved_conv_v2_agx(const PathT& spill_dir,
                                              uint64_t serial,
@@ -2700,39 +2735,58 @@ inline bool conv_nvme_save_saved_conv_v2_agx(const PathT& spill_dir,
     std::vector<uint64_t> stage_gdn_bytes;
     const uint8_t* gdn_ptr = nullptr;
     size_t gdn_len = 0;
-    bool live_gdn_is_gdn1 = false;
+    bool live_gdn_is_compressed = false;
     if (!multi_stage) {
         const auto& live_gdn_ref = img.live.shared_payload ? img.live.shared_payload->gdn : img.live.gdn;
-        live_gdn_is_gdn1 = img.live.gdn_l2_compressed &&
-            strata::core::gdn_l2_validate_blob(live_gdn_ref.data(), live_gdn_ref.size(), img.live.gdn_uncompressed_bytes);
+        if (img.live.gdn_l2_compressed) {
+            if (!strata::core::gdn_l2_validate_blob(
+                    live_gdn_ref.data(), live_gdn_ref.size(), img.live.gdn_uncompressed_bytes)) {
+                error = "delta_v2 save: invalid L2 compressed GDN blob (expected NLV1/GDN1/GDNA)";
+                return false;
+            }
+            live_gdn_is_compressed = true;
+        }
         gdn_ptr = live_gdn_ref.empty() ? nullptr : live_gdn_ref.data();
         gdn_len = live_gdn_ref.size();
     } else {
         const size_t total_stages = 1u + img.stage_images.size();
         stage_gdn_bytes.reserve(total_stages);
-        std::vector<uint8_t> scratch;
         size_t sum_gdn = 0;
         for (size_t s = 0; s < total_stages; ++s) {
             const auto& sc = nvme_bridge_detail::stage_conv_const(img, s);
-            bool gok = true;
-            const auto& sg = nvme_bridge_detail::resolve_ckpt_gdn_raw(sc.live, scratch, gok);
-            if (!gok) {
-                error = "delta_v2 save: failed to materialize multi-stage L2 compressed GDN";
-                return false;
+            const auto& raw_ref = sc.live.shared_payload ? sc.live.shared_payload->gdn : sc.live.gdn;
+            size_t stage_raw_sz = raw_ref.size();
+            if (sc.live.gdn_l2_compressed) {
+                if (!strata::core::gdn_l2_validate_blob(
+                        raw_ref.data(), raw_ref.size(), sc.live.gdn_uncompressed_bytes)) {
+                    error = "delta_v2 save: invalid multi-stage L2 compressed GDN blob";
+                    return false;
+                }
+                stage_raw_sz = sc.live.gdn_uncompressed_bytes;
             }
-            stage_gdn_bytes.push_back(static_cast<uint64_t>(sg.size()));
-            sum_gdn += sg.size();
+            stage_gdn_bytes.push_back(static_cast<uint64_t>(stage_raw_sz));
+            sum_gdn += stage_raw_sz;
         }
-        combined_gdn.reserve(sum_gdn);
+        combined_gdn.resize(sum_gdn);
+        size_t write_off = 0;
         for (size_t s = 0; s < total_stages; ++s) {
             const auto& sc = nvme_bridge_detail::stage_conv_const(img, s);
-            bool gok = true;
-            const auto& sg = nvme_bridge_detail::resolve_ckpt_gdn_raw(sc.live, scratch, gok);
-            if (!gok) {
-                error = "delta_v2 save: failed to pack multi-stage GDN";
-                return false;
+            const auto& raw_ref = sc.live.shared_payload ? sc.live.shared_payload->gdn : sc.live.gdn;
+            const size_t stage_raw_sz = static_cast<size_t>(stage_gdn_bytes[s]);
+            if (stage_raw_sz > 0u) {
+                if (sc.live.gdn_l2_compressed) {
+                    std::string derr;
+                    if (!strata::core::gdn_l2_decompress_into_bytes(
+                            raw_ref.data(), raw_ref.size(), combined_gdn.data() + write_off,
+                            stage_raw_sz, derr, /*max_threads=*/0u)) {
+                        error = "delta_v2 save: failed to unpack multi-stage L2 compressed GDN: " + derr;
+                        return false;
+                    }
+                } else {
+                    std::memcpy(combined_gdn.data() + write_off, raw_ref.data(), stage_raw_sz);
+                }
+                write_off += stage_raw_sz;
             }
-            combined_gdn.insert(combined_gdn.end(), sg.begin(), sg.end());
         }
         gdn_ptr = combined_gdn.empty() ? nullptr : combined_gdn.data();
         gdn_len = combined_gdn.size();
@@ -2756,8 +2810,9 @@ inline bool conv_nvme_save_saved_conv_v2_agx(const PathT& spill_dir,
 
     uint64_t backoff_ms = 0;
     const char* why = nullptr;
+    bool reserved_as_hard_base = false;
     if (!conv_delta_v2_precheck_tbw_agx(/*is_base=*/true, static_cast<uint64_t>(img.live.ids.size()),
-                                        /*hits=*/1, est_bytes, backoff_ms, &why)) {
+                                        /*hits=*/1, est_bytes, backoff_ms, &why, &reserved_as_hard_base)) {
         (void) backoff_ms;
         error = why ? why : "tbw_hard_cap";
         return false;
@@ -2775,8 +2830,8 @@ inline bool conv_nvme_save_saved_conv_v2_agx(const PathT& spill_dir,
     req.config_fp = id.config;
     req.session_key = key_bytes;
     req.use_v3 = env().nvme_delta_v3;
-    req.gdn_mode = live_gdn_is_gdn1 ? strata::core::GdnCompressMode::Fp32ExpSplitLz4
-                                    : strata::core::GdnCompressMode::None;
+    req.gdn_mode = live_gdn_is_compressed ? strata::core::GdnCompressMode::Fp32ExpSplitLz4
+                                          : strata::core::GdnCompressMode::None;
     req.delta_chunk_count = n_full_chunks;
     if (n_full_chunks > 0) {
         req.pack_delta_chunk = [&](uint64_t chunk_idx, uint8_t* dst_aligned, size_t cbytes) -> bool {
@@ -2795,18 +2850,18 @@ inline bool conv_nvme_save_saved_conv_v2_agx(const PathT& spill_dir,
 
     const auto res = strata::core::nvme_delta_v2_commit(req);
     if (!res.ok) {
-        conv_delta_v2_release_tbw_agx(est_bytes);
+        conv_delta_v2_release_tbw_agx(est_bytes, reserved_as_hard_base);
         error = res.error;
         return false;
     }
 
     const uint64_t actual = res.bytes_written_qsa + res.bytes_written_gdn;
-    conv_delta_v2_commit_tbw_agx(est_bytes, actual, /*is_base=*/true);
+    conv_delta_v2_commit_tbw_agx(est_bytes, actual, /*is_base=*/true, reserved_as_hard_base);
     if (id.model != 0 || id.config != 0) {
         conv_tier0_index_agx().set_compat_key(
             strata::core::delta_v2_detail::compat_key_hex16(id.model, id.config));
     }
-    // Always register into live Bloom index (zero byte-cap rejection on 500 MiB+ multi-stage snapshots!).
+    // Always register into live Bloom index (zero byte-cap rejection on 500 MiB+ multi-stage snapshots).
     conv_tier0_index_agx().register_cache_key(key_hex);
     const std::string tok_key = strata::core::SharedKvTier0Index::token_prefix_key_hex(
         img.live.ids.data(), img.live.ids.size());
@@ -2822,7 +2877,7 @@ inline bool conv_nvme_save_saved_conv_v2_agx(const PathT& spill_dir,
     return true;
 }
 
-/// Full zero-copy Delta V2 restore into `SavedConversation& img` (NO `(void)img` discard!).
+/// Full zero-copy Delta V2 restore into `SavedConversation& img` (NO `(void)img` discard).
 /// Supports both single-stage (v1 meta) and multi-stage PP2/PP4 `stage_images` (v2 meta).
 template <typename PathT, typename IdentityT, typename SavedConvT, typename LimitsT = void>
 inline bool conv_nvme_restore_saved_conv_v2_agx(const PathT& spill_dir,
@@ -2921,19 +2976,30 @@ inline bool conv_nvme_restore_saved_conv_v2_agx(const PathT& spill_dir,
     // Apply live token_ids and GDN payload (single-stage or multi-stage PP2/PP4 slice).
     parsed.live.ids = rr.token_ids;
     if (parsed.stage_images.empty()) {
-        if (rr.gdn_mode == strata::core::GdnCompressMode::Fp32ExpSplitLz4 &&
-            rr.gdn_payload.size() >= 26u &&
-            strata::core::gdn_detail::load_u32_le(rr.gdn_payload.data()) == strata::core::GdnCompressedBlob::kMagic) {
-            std::vector<float> fp32_gdn;
-            strata::core::GdnCompressMode dm = strata::core::GdnCompressMode::None;
-            std::string derr;
-            if (!strata::core::gdn_decompress_state(rr.gdn_payload.data(), rr.gdn_payload.size(), fp32_gdn, &dm, derr) ||
-                dm != strata::core::GdnCompressMode::Fp32ExpSplitLz4) {
-                error = "delta_v2 restore: lossless GDN1 decompress failed: " + derr;
+        if (rr.gdn_mode == strata::core::GdnCompressMode::Fp32ExpSplitLz4) {
+            const uint32_t gdn_magic = (rr.gdn_payload.size() >= 4u)
+                ? strata::core::gdn_detail::load_u32_le(rr.gdn_payload.data())
+                : 0u;
+            size_t expected_gdn_raw = 0u;
+            if (!strata::core::gdn_is_lossless_blob_magic(gdn_magic) ||
+                !strata::core::gdn_l2_inspect_uncompressed_bytes(
+                    rr.gdn_payload.data(), rr.gdn_payload.size(), expected_gdn_raw)) {
+                error = "delta_v2 restore: invalid lossless GDN header (expected NLV1/GDN1/GDNA)";
                 return false;
             }
-            parsed.live.gdn.resize(fp32_gdn.size() * sizeof(float));
-            if (!parsed.live.gdn.empty()) std::memcpy(parsed.live.gdn.data(), fp32_gdn.data(), parsed.live.gdn.size());
+            if constexpr (!std::is_void_v<LimitsT>) {
+                if (limits && expected_gdn_raw > limits->max_state_bytes[0]) {
+                    error = "delta_v2 restore: decompressed live GDN bytes exceed runtime limit";
+                    return false;
+                }
+            }
+            std::string derr;
+            if (!strata::core::gdn_l2_decompress_raw_bytes(
+                    rr.gdn_payload.data(), rr.gdn_payload.size(), expected_gdn_raw,
+                    parsed.live.gdn, derr, /*max_threads=*/0u)) {
+                error = "delta_v2 restore: lossless GDN decompress failed: " + derr;
+                return false;
+            }
         } else {
             parsed.live.gdn = rr.gdn_payload;
         }
@@ -2950,7 +3016,13 @@ inline bool conv_nvme_restore_saved_conv_v2_agx(const PathT& spill_dir,
             return false;
         }
         uint64_t expected_sum = 0;
-        for (uint64_t b : stage_gdn_bytes) expected_sum += b;
+        for (uint64_t b : stage_gdn_bytes) {
+            if (b > std::numeric_limits<uint64_t>::max() - expected_sum) {
+                error = "delta_v2 restore: multi-stage GDN byte sum overflow";
+                return false;
+            }
+            expected_sum += b;
+        }
         if (expected_sum != static_cast<uint64_t>(rr.gdn_payload.size())) {
             error = "delta_v2 restore: multi-stage GDN payload size mismatch";
             return false;
@@ -2958,7 +3030,12 @@ inline bool conv_nvme_restore_saved_conv_v2_agx(const PathT& spill_dir,
         size_t off = 0;
         for (size_t s = 0; s < total_stages; ++s) {
             auto& sc = nvme_bridge_detail::stage_conv_mut(parsed, s);
-            const size_t sb = static_cast<size_t>(stage_gdn_bytes[s]);
+            const uint64_t sb64 = stage_gdn_bytes[s];
+            if (sb64 > static_cast<uint64_t>(rr.gdn_payload.size() - off)) {
+                error = "delta_v2 restore: multi-stage GDN slice out of bounds";
+                return false;
+            }
+            const size_t sb = static_cast<size_t>(sb64);
             if constexpr (!std::is_void_v<LimitsT>) {
                 const LimitsT* slim = (s == 0u)
                     ? limits
@@ -2980,9 +3057,9 @@ inline bool conv_nvme_restore_saved_conv_v2_agx(const PathT& spill_dir,
     return true;
 }
 
-/// Primary single-write Delta V2 spill writer called directly by `ConversationSpill::put`:
+/// Primary single-write Delta V2 NVMe offload writer called directly by `ConversationSpill::put`:
 /// writes Delta V2 `.gdn.slots` + `.qsa.delta` ONCE + a 128 B `STRSESS\x02` stub at `session_path`,
-/// bypassing the multi-hundred-MiB uncompressed V1 (`STRSESS\x01`) write completely!
+/// bypassing the multi-hundred-MiB uncompressed V1 (`STRSESS\x01`) write completely.
 template <typename PathT, typename IdentityT, typename SavedConvT>
 inline bool conv_nvme_spill_write_v2_agx(const PathT& spill_dir,
                                          uint64_t serial,
@@ -3031,7 +3108,7 @@ inline bool conv_nvme_spill_write_v2_agx(const PathT& spill_dir,
     return true;
 }
 
-/// Primary Delta V2 spill reader called by `ConversationSpill::take_serial`:
+/// Primary Delta V2 NVMe offload reader called by `ConversationSpill::take_serial`:
 /// checks `session_path` magic; returns `is_v2_out=false` for V1 (`STRSESS\x01`) files so V1 read fallback
 /// executes untouched. For V2 (`STRSESS\x02`), restores the full `SavedConversation` (single or multi-stage).
 template <typename PathT, typename IdentityT, typename LimitsT, typename SavedConvT>
@@ -3098,7 +3175,7 @@ inline void conv_nvme_on_l2_parked_agx(uint64_t serial, const std::vector<int32_
 }
 
 /// Spill-save bridge hook called after `spill.put()` succeeds in `generate.cpp`.
-/// When `spill.put()` already wrote a single V2 (`STRSESS\x02`) entry, skips any redundant write (zero double-write!).
+/// When `spill.put()` already wrote a single V2 (`STRSESS\x02`) entry, skips any redundant write (zero double-write).
 /// When called directly (or on V1-only persist), records TBW/Tier0/Merkle and writes real QSA chunks if V2 enabled.
 template <typename PathT, typename IdentityT, typename SavedConvT>
 inline bool conv_nvme_on_spill_saved_agx(const PathT& spill_dir, uint64_t serial, const IdentityT& id,
@@ -3110,7 +3187,7 @@ inline bool conv_nvme_on_spill_saved_agx(const PathT& spill_dir, uint64_t serial
     const std::filesystem::path sdir(spill_dir);
     const std::filesystem::path sess_file = sdir / ("conv-" + std::to_string(serial) + ".session");
     if (conv_nvme_delta_v2_enabled_agx() && nvme_bridge_detail::is_v2_stub_file(sess_file)) {
-        // Already committed ONCE inside ConversationSpill::put via conv_nvme_spill_write_v2_agx (no V1 double-write!).
+        // Already committed ONCE inside ConversationSpill::put via conv_nvme_spill_write_v2_agx (no V1 double-write).
         return true;
     }
     if (conv_nvme_delta_v2_enabled_agx() && !sdir.empty() && !img.live.ids.empty()) {
@@ -3134,7 +3211,7 @@ inline bool conv_nvme_on_spill_saved_agx(const PathT& spill_dir, uint64_t serial
 }
 
 /// Spill-restore bridge hook: restores the full V2 image (GDN + metadata + checkpoints + real QSA chunks)
-/// directly into `img` when needed (removing the legacy `(void)img` discard bug!).
+/// directly into `img` when needed (removing the legacy `(void)img` discard bug).
 template <typename PathT, typename IdentityT, typename SavedConvT>
 inline bool conv_nvme_on_spill_restored_agx(const PathT& spill_dir, uint64_t serial, const IdentityT& id,
                                             SavedConvT& img, bool force_apply = false) {

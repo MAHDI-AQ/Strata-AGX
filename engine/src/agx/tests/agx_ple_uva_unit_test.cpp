@@ -83,7 +83,7 @@ int main() {
         strata::agx::reset_ple_vram_compact_for_tests();
         check_cond(!strata::agx::ple_vram_requested_live(), "unset env -> ple_vram_requested_live() == false");
 
-        // Mutate env WITHOUT resetting cached env() singleton!
+        // Mutate env WITHOUT resetting cached env() singleton.
         set_env_var("STRATA_PLE_VRAM_PER_GPU_MIB_LIST", "2560,0,1028,2580");
         check_cond(strata::agx::ple_vram_requested_live(),
                    "live probe detects STRATA_PLE_VRAM_PER_GPU_MIB_LIST despite frozen env()");
@@ -168,7 +168,7 @@ int main() {
     // ---- 3. Non-power-of-two PleVramShardDir exact bijection check ----
     {
         strata::agx::PleVramShardDir dir;
-        constexpr uint32_t kNonPow2Sets = 17389u;  // prime non-power-of-two!
+        constexpr uint32_t kNonPow2Sets = 17389u;  // prime non-power-of-two.
         constexpr uint64_t kLocalRows = 2000000ull;
         check_cond(dir.init_sets(kNonPow2Sets, kLocalRows, 1024ull), "PleVramShardDir non-pow2 init_sets");
         check_cond(!dir.is_pow2() && dir.n_sets() == kNonPow2Sets, "is_pow2 == false");
@@ -272,7 +272,7 @@ int main() {
             }
             check_cond(bij_ok, "100,003-row exhaustive 64-bucket weighted bijection + bigram_end exact");
         }
-        // (e) Exact K-S10B 1-shard (3584 MiB) & 4-shard ([2560,1856,1792,256] / [2048,1408,1024,256])
+        // (e) Exact weighted-PLE 1-shard (3584 MiB) & 4-shard ([2560,1856,1792,256] / [2048,1408,1024,256])
         //     bijection + PleFastDiv32 boundary proof at full Qwen4-35B-A3B n_rows=160,003,584
         {
             const std::vector<std::vector<uint64_t>> plans = {
@@ -283,7 +283,7 @@ int main() {
             for (const auto& avail : plans) {
                 strata::agx::PleVramWeightedPlan plan{};
                 check_cond(strata::agx::ple_vram_build_weighted_plan(avail, kQ4Rows, kQ4BigramEnd, plan),
-                           "K-S10B plan build");
+                           "weighted-PLE plan build");
                 const uint32_t ns_cnt = static_cast<uint32_t>(avail.size());
                 uint64_t rsum = 0ull, bsum = 0ull;
                 std::vector<uint32_t> shard_n_sets(ns_cnt, 0u);
@@ -294,12 +294,12 @@ int main() {
                     const uint32_t ns = strata::agx::ple_vram_select_n_sets(
                         avail[s], strata::agx::PleVramFormat::BF16, 128u, plan.local_n_rows[s]);
                     check_cond(ns > 0u && ((plan.local_n_rows[s] - 1ull) / ns) < 255ull,
-                               "K-S10B shard satisfies 8-bit quotient bijection (<255)");
+                               "weighted-PLE shard satisfies 8-bit quotient bijection (<255)");
                     shard_n_sets[s] = ns;
                     shard_div[s] = strata::agx::ple_make_fast_div32(ns);
                 }
                 check_cond(rsum == kQ4Rows && bsum == kQ4BigramEnd,
-                           "K-S10B weighted partition sums exactly to n_rows & bigram_end");
+                           "weighted-PLE weighted partition sums exactly to n_rows & bigram_end");
                 std::vector<uint32_t> probe_rows;
                 for (uint32_t r = 0u; r < 512u; ++r) probe_rows.push_back(r);
                 for (uint32_t d = 0u; d < 512u; ++d) probe_rows.push_back(static_cast<uint32_t>(kQ4BigramEnd - 256ull + d));
@@ -324,10 +324,10 @@ int main() {
                         break;
                     }
                 }
-                check_cond(boundary_ok, "K-S10B 1-shard & 4-shard PleFastDiv32 + weighted boundary bijection exact");
+                check_cond(boundary_ok, "weighted-PLE 1-shard & 4-shard PleFastDiv32 + weighted boundary bijection exact");
             }
         }
-        std::printf("[PASS] 64-bucket capacity-proportional weighted sharding bijection (incl. 512 & 128 MiB + K-S10B plans!)\n");
+        std::printf("[PASS] 64-bucket capacity-proportional weighted sharding bijection (incl. 512 & 128 MiB + weighted-PLE plans!)\n");
     }
 
     // ---- 4. Linux --ple-io mmap & ram THP RW anon upgrade + prepare_uva_writable + GPU gather & promotion ----
@@ -351,7 +351,7 @@ int main() {
 
 #if !defined(_WIN32)
     {
-        // Create temp file with 192-byte fake GGUF header + 8 MiB BF16 table (reproduces subpage=192!).
+        // Create temp file with 192-byte fake GGUF header + 8 MiB BF16 table (reproduces subpage=192).
         char tmpl[] = "/tmp/strata_agx_ple_XXXXXX";
         const int fd = ::mkstemp(tmpl);
         check_cond(fd >= 0, "mkstemp for ple mmap/ram upgrade test");
@@ -364,7 +364,7 @@ int main() {
             check_cond(w0 == static_cast<ssize_t>(kHeaderOff) && w1 == static_cast<ssize_t>(kTableBytes),
                        "write temp PLE file");
 
-            // (a) Default unset -> ple_try_upgrade_mmap_to_anon_agx returns false (upstream-identical!)
+            // (a) Default unset -> ple_try_upgrade_mmap_to_anon_agx returns false (upstream-identical)
             set_env_var("STRATA_PLE_VRAM_PER_GPU_MIB_LIST", nullptr);
             set_env_var("STRATA_PLE_VRAM_PER_GPU_MIB", nullptr);
             set_env_var("STRATA_PLE_VRAM_CACHE_MIB", nullptr);
@@ -374,8 +374,8 @@ int main() {
             check_cond(!strata::agx::ple_try_upgrade_mmap_to_anon_agx(tmpl, kHeaderOff, kTableBytes, anon_ptr, anon_len),
                        "mmap upgrade stays OFF by default when STRATA_PLE_VRAM_* unset");
 
-            // (b) Enabled via STRATA_PLE_VRAM_PER_GPU_MIB_LIST -> upgrades to 2 MiB-aligned RW anon THP, subpage=0!
-            set_env_var("STRATA_PLE_VRAM_PER_GPU_MIB_LIST", "17");  // 17 MiB -> non-pow2 n_sets!
+            // (b) Enabled via STRATA_PLE_VRAM_PER_GPU_MIB_LIST -> upgrades to 2 MiB-aligned RW anon THP, subpage=0.
+            set_env_var("STRATA_PLE_VRAM_PER_GPU_MIB_LIST", "17");  // 17 MiB -> non-pow2 n_sets.
             check_cond(strata::agx::ple_try_upgrade_mmap_to_anon_agx(tmpl, kHeaderOff, kTableBytes, anon_ptr, anon_len),
                        "ple_try_upgrade_mmap_to_anon_agx succeeds with live env");
             check_cond(anon_ptr != nullptr && (reinterpret_cast<uintptr_t>(anon_ptr) & 4095u) == 0u,
@@ -385,21 +385,21 @@ int main() {
             check_cond(std::memcmp(anon_ptr, ref_bf16.data(), static_cast<size_t>(kTableBytes)) == 0,
                        "upgraded anon payload byte-exact match");
 
-            // (c) Verify ple_prepare_table_uva_writable_agx succeeds after mprotect(PROT_READ)!
+            // (c) Verify ple_prepare_table_uva_writable_agx succeeds after mprotect(PROT_READ)
             check_cond(::mprotect(anon_ptr, anon_len, PROT_READ) == 0, "mprotect PROT_READ");
             std::string perr;
             check_cond(strata::agx::ple_prepare_table_uva_writable_agx(anon_ptr, anon_ptr, kTableBytes, perr),
                        ("ple_prepare_table_uva_writable_agx failed: " + perr).c_str());
 
             // (d) Verify non-pow2 GPU cache init (17 MiB -> is_pow2 == 0) + UVA registration (0 EINVAL) +
-            //     16B streaming gather parity + live promotion install (promoted > 0)!
+            //     16B streaming gather parity + live promotion install (promoted > 0)
             strata::agx::reset_env_for_tests();
             strata::agx::DistributedPleVramCache cache;
             strata::agx::DistributedPleVramCache::InitOptions opts{};
             opts.stage_devices = {0};
             opts.primary_ple_device = 0;
-            opts.per_gpu_budgets_mib = {17};  // Non-power-of-two!
-            opts.min_free_headroom_bytes = 1200ull << 20;  // Hard >=1,200 MiB floor!
+            opts.per_gpu_budgets_mib = {17};  // Non-power-of-two.
+            opts.min_free_headroom_bytes = 1200ull << 20;  // Hard >=1,200 MiB floor.
             opts.ple_raw_dev_bytes = 16ull << 20;
             opts.head_dim = kDim;
             opts.bigram_end = 1024;
@@ -416,7 +416,7 @@ int main() {
                 check_cond(cache.dev_desc().is_pow2 == 0u && cache.dev_desc().n_sets > 0u,
                            "17 MiB shard uses non-pow2 PleFastDiv32 descriptor");
 
-                // Test cold gather -> trigger promoter -> maybe_install_promoted -> assert promoted > 0 -> hot gather!
+                // Test cold gather -> trigger promoter -> maybe_install_promoted -> assert promoted > 0 -> hot gather.
                 std::vector<uint32_t> q_ids;
                 for (uint32_t r = 0; r < 64u; ++r) q_ids.push_back(r * 17u + 3u);  // mix of hot bigram (<1024) + cold
                 uint32_t* d_ids = nullptr;
@@ -427,7 +427,7 @@ int main() {
                 check_cond(cudaMalloc(&d_out, q_ids.size() * kDim * 4) == cudaSuccess, "malloc d_out");
                 check_cond(cudaMemcpyAsync(d_ids, q_ids.data(), q_ids.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess, "h2d ids");
 
-                // Pass 1 & Pass 2: gather (populates miss ring; Bloom admits on 2nd miss + bigrams admit on 1st!)
+                // Pass 1 & Pass 2: gather (populates miss ring; Bloom admits on 2nd miss + bigrams admit on 1st)
                 for (int pass = 0; pass < 3; ++pass) {
                     strata::agx::cuda::ple_gather_hybrid_vram_uva_agx(
                         d_ids, static_cast<int64_t>(q_ids.size()), cache.dev_desc(), d_out, st);
@@ -443,7 +443,7 @@ int main() {
                 check_cond(summ.find("promoted=0") == std::string::npos,
                            "maybe_install_promoted must advance promoted > 0");
 
-                // Verify final hot+miss gather output is 0-ULP memcmp == 0 vs host BF16 reference!
+                // Verify final hot+miss gather output is 0-ULP memcmp == 0 vs host BF16 reference.
                 strata::agx::cuda::ple_gather_hybrid_vram_uva_agx(
                     d_ids, static_cast<int64_t>(q_ids.size()), cache.dev_desc(), d_out, st);
                 check_cond(cudaStreamSynchronize(st) == cudaSuccess, "sync final gather");
@@ -475,7 +475,7 @@ int main() {
                     std::vector<uint32_t> step_ids(q_ids.size());
                     for (int rep = 0; rep < 16; ++rep) {
                         // Mutate d_ids in-place with overlapping & novel rows to drive continuous background
-                        // promotion + tag4 release-store updates while replaying the captured CUDA Graph!
+                        // promotion + tag4 release-store updates while replaying the captured CUDA Graph.
                         for (size_t i = 0; i < step_ids.size(); ++i) {
                             const uint32_t base = static_cast<uint32_t>((rep / 2) * 37u + i * 29u + 5u);
                             step_ids[i] = base % static_cast<uint32_t>(kRows);
@@ -520,7 +520,7 @@ int main() {
             }
 
             // (d3) Synthetic 4-shard 64-bucket weighted PleVramDevDesc GPU gather 0-ULP parity
-            //      (directly tests verify_kernels_agx.cu weighted routing + ple_lut64_at + ple_weight8_at!)
+            //      (directly tests verify_kernels_agx.cu weighted routing + ple_lut64_at + ple_weight8_at)
             {
                 const std::vector<uint64_t> w_avail = {
                     3584ull << 20, 2560ull << 20, 512ull << 20, 3072ull << 20
@@ -535,14 +535,27 @@ int main() {
                 uint8_t* d_wpool = nullptr;
                 uint8_t* h_wuva = nullptr;
                 uint8_t* d_wuva = nullptr;
-                check_cond(cudaHostAlloc(&h_wuva, static_cast<size_t>(kTableBytes),
-                                         cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess,
-                           "weighted host alloc");
-                check_cond(cudaHostGetDevicePointer(&d_wuva, h_wuva, 0) == cudaSuccess, "weighted dev ptr");
-                std::memcpy(h_wuva, ref_bf16.data(), static_cast<size_t>(kTableBytes));
-                check_cond(cudaMalloc(&d_wtag, kWSets * 4u) == cudaSuccess, "malloc d_wtag");
-                check_cond(cudaMalloc(&d_wpool, static_cast<size_t>(kWSets) * 4u * rb) == cudaSuccess, "malloc d_wpool");
-                check_cond(cudaMemset(d_wtag, 0xFF, kWSets * 4u) == cudaSuccess, "memset d_wtag");
+                const bool h_wuva_ok =
+                    cudaHostAlloc(&h_wuva, static_cast<size_t>(kTableBytes),
+                                  cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    h_wuva != nullptr;
+                check_cond(h_wuva_ok, "weighted host alloc");
+                const bool d_wuva_ok =
+                    h_wuva_ok && cudaHostGetDevicePointer(&d_wuva, h_wuva, 0) == cudaSuccess && d_wuva != nullptr;
+                check_cond(d_wuva_ok, "weighted dev ptr");
+                if (h_wuva_ok) std::memcpy(h_wuva, ref_bf16.data(), static_cast<size_t>(kTableBytes));
+                const bool d_wtag_ok = cudaMalloc(&d_wtag, kWSets * 4u) == cudaSuccess && d_wtag != nullptr;
+                check_cond(d_wtag_ok, "malloc d_wtag");
+                const bool d_wpool_ok =
+                    cudaMalloc(&d_wpool, static_cast<size_t>(kWSets) * 4u * rb) == cudaSuccess && d_wpool != nullptr;
+                check_cond(d_wpool_ok, "malloc d_wpool");
+                if (d_wtag_ok) check_cond(cudaMemset(d_wtag, 0xFF, kWSets * 4u) == cudaSuccess, "memset d_wtag");
+                if (!h_wuva_ok || !d_wuva_ok || !d_wtag_ok || !d_wpool_ok) {
+                    if (d_wtag) (void) cudaFree(d_wtag);
+                    if (d_wpool) (void) cudaFree(d_wpool);
+                    if (h_wuva) (void) cudaFreeHost(h_wuva);
+                    return 1;
+                }
 
                 // Install 16 rows that route to shard 0 into d_wpool/d_wtag via ple_install_promoted_agx
                 std::vector<uint32_t> q_wids;
@@ -573,20 +586,40 @@ int main() {
                 uint32_t *d_ps = nullptr, *d_pt = nullptr, *d_wids = nullptr, *d_wmiss_head = nullptr;
                 float* d_wout = nullptr;
                 check_cond(!h_ps.empty(), "weighted test selected shard-0 rows");
-                check_cond(cudaMalloc(&d_pr, h_pr.size()) == cudaSuccess &&
-                           cudaMalloc(&d_ps, h_ps.size() * 4u) == cudaSuccess &&
-                           cudaMalloc(&d_pt, h_pt.size() * 4u) == cudaSuccess &&
-                           cudaMalloc(&d_pw, h_pw.size()) == cudaSuccess &&
-                           cudaMalloc(&d_wids, q_wids.size() * 4u) == cudaSuccess &&
-                           cudaMalloc(&d_wout, q_wids.size() * kDim * 4u) == cudaSuccess &&
-                           cudaMalloc(&d_wmiss_head, sizeof(uint32_t)) == cudaSuccess &&
-                           cudaMemset(d_wmiss_head, 0, sizeof(uint32_t)) == cudaSuccess,
-                           "weighted test allocs");
+                const bool w_alloc_ok =
+                    !h_ps.empty() &&
+                    cudaMalloc(&d_pr, h_pr.size()) == cudaSuccess &&
+                    cudaMalloc(&d_ps, h_ps.size() * 4u) == cudaSuccess &&
+                    cudaMalloc(&d_pt, h_pt.size() * 4u) == cudaSuccess &&
+                    cudaMalloc(&d_pw, h_pw.size()) == cudaSuccess &&
+                    cudaMalloc(&d_wids, q_wids.size() * 4u) == cudaSuccess &&
+                    cudaMalloc(&d_wout, q_wids.size() * kDim * 4u) == cudaSuccess &&
+                    cudaMalloc(&d_wmiss_head, sizeof(uint32_t)) == cudaSuccess &&
+                    cudaMemset(d_wmiss_head, 0, sizeof(uint32_t)) == cudaSuccess;
+                check_cond(w_alloc_ok, "weighted test allocs");
                 uint32_t *h_wring = nullptr, *m_wring = nullptr;
-                check_cond(cudaHostAlloc(&h_wring, strata::agx::kPleVramMissRingCap * sizeof(uint32_t),
-                                         cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-                           cudaHostGetDevicePointer(&m_wring, h_wring, 0) == cudaSuccess,
-                           "weighted test miss ring");
+                const bool w_ring_ok =
+                    w_alloc_ok &&
+                    cudaHostAlloc(&h_wring, strata::agx::kPleVramMissRingCap * sizeof(uint32_t),
+                                  cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    h_wring != nullptr &&
+                    cudaHostGetDevicePointer(&m_wring, h_wring, 0) == cudaSuccess &&
+                    m_wring != nullptr;
+                check_cond(w_ring_ok, "weighted test miss ring");
+                if (!w_alloc_ok || !w_ring_ok) {
+                    if (d_wtag) (void) cudaFree(d_wtag);
+                    if (d_wpool) (void) cudaFree(d_wpool);
+                    if (d_pr) (void) cudaFree(d_pr);
+                    if (d_ps) (void) cudaFree(d_ps);
+                    if (d_pt) (void) cudaFree(d_pt);
+                    if (d_pw) (void) cudaFree(d_pw);
+                    if (d_wids) (void) cudaFree(d_wids);
+                    if (d_wout) (void) cudaFree(d_wout);
+                    if (d_wmiss_head) (void) cudaFree(d_wmiss_head);
+                    if (h_wring) (void) cudaFreeHost(h_wring);
+                    if (h_wuva) (void) cudaFreeHost(h_wuva);
+                    return 1;
+                }
                 check_cond(cudaMemcpy(d_pr, h_pr.data(), h_pr.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
                            cudaMemcpy(d_ps, h_ps.data(), h_ps.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess &&
                            cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess &&
@@ -726,26 +759,29 @@ int main() {
 
                     uint32_t* d_ids = nullptr;
                     float* d_out = nullptr;
-                    check_cond(cudaMalloc(&d_ids, pw_ids.size() * 4u) == cudaSuccess &&
-                               cudaMalloc(&d_out, pw_ids.size() * kDim * 4u) == cudaSuccess &&
-                               cudaMemcpy(d_ids, pw_ids.data(), pw_ids.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess,
-                               "stream-0 gather alloc");
-                    strata::agx::cuda::ple_gather_hybrid_vram_uva_agx(
-                        d_ids, static_cast<int64_t>(pw_ids.size()), s0_cache.dev_desc(), d_out, nullptr);
-                    s0_cache.maybe_install_promoted(nullptr);
-                    check_cond(cudaDeviceSynchronize() == cudaSuccess, "stream-0 gather sync");
-                    std::vector<float> got(pw_ids.size() * kDim), ref(pw_ids.size() * kDim);
-                    check_cond(cudaMemcpy(got.data(), d_out, got.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess,
-                               "stream-0 gather d2h");
-                    for (size_t i = 0; i < pw_ids.size(); ++i) {
-                        for (uint32_t j = 0; j < kDim; ++j) {
-                            ref[i * kDim + j] = bf16_to_f32(ref_bf16[static_cast<size_t>(pw_ids[i]) * kDim + j]);
+                    const bool s0_alloc_ok =
+                        cudaMalloc(&d_ids, pw_ids.size() * 4u) == cudaSuccess && d_ids != nullptr &&
+                        cudaMalloc(&d_out, pw_ids.size() * kDim * 4u) == cudaSuccess && d_out != nullptr &&
+                        cudaMemcpy(d_ids, pw_ids.data(), pw_ids.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess;
+                    check_cond(s0_alloc_ok, "stream-0 gather alloc");
+                    if (s0_alloc_ok) {
+                        strata::agx::cuda::ple_gather_hybrid_vram_uva_agx(
+                            d_ids, static_cast<int64_t>(pw_ids.size()), s0_cache.dev_desc(), d_out, nullptr);
+                        s0_cache.maybe_install_promoted(nullptr);
+                        check_cond(cudaDeviceSynchronize() == cudaSuccess, "stream-0 gather sync");
+                        std::vector<float> got(pw_ids.size() * kDim), ref(pw_ids.size() * kDim);
+                        check_cond(cudaMemcpy(got.data(), d_out, got.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess,
+                                   "stream-0 gather d2h");
+                        for (size_t i = 0; i < pw_ids.size(); ++i) {
+                            for (uint32_t j = 0; j < kDim; ++j) {
+                                ref[i * kDim + j] = bf16_to_f32(ref_bf16[static_cast<size_t>(pw_ids[i]) * kDim + j]);
+                            }
                         }
+                        check_cond(std::memcmp(got.data(), ref.data(), got.size() * 4u) == 0,
+                                   "stream-0 prewarm + gather must be 0-ULP (memcmp == 0)");
                     }
-                    check_cond(std::memcmp(got.data(), ref.data(), got.size() * 4u) == 0,
-                               "stream-0 prewarm + gather must be 0-ULP (memcmp == 0)");
-                    cudaFree(d_ids);
-                    cudaFree(d_out);
+                    if (d_ids) (void) cudaFree(d_ids);
+                    if (d_out) (void) cudaFree(d_out);
                 }
                 s0_cache.shutdown();
                 set_env_var("STRATA_PLE_VRAM_DISTRIBUTED", nullptr);
@@ -779,22 +815,29 @@ int main() {
 
     // ---- 5. Mutable tag4/vram_pool cross-iteration eviction coherence (ld.acquire.sys + ld.global.cg)
     //         for 1-shard non-pow2 (direct + CUDA Graph), full 4-shard weighted [2560,1856,1792,256],
-    //         and compact sharded Q8_0 / Int4-LUT (no stale __ldg or L1 tag/payload hits!) ----
+    //         and compact sharded Q8_0 / Int4-LUT (no stale __ldg or L1 tag/payload hits) ----
     {
         const uint32_t rb = kDim * 2u;
         uint8_t* h_uva = nullptr;
         uint8_t* d_uva = nullptr;
-        check_cond(cudaHostAlloc(&h_uva, static_cast<size_t>(kTableBytes),
-                                 cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-                   cudaHostGetDevicePointer(&d_uva, h_uva, 0) == cudaSuccess,
-                   "coherence suite host uva alloc");
+        const bool coh_uva_ok =
+            cudaHostAlloc(&h_uva, static_cast<size_t>(kTableBytes),
+                          cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            h_uva != nullptr &&
+            cudaHostGetDevicePointer(&d_uva, h_uva, 0) == cudaSuccess &&
+            d_uva != nullptr;
+        check_cond(coh_uva_ok, "coherence suite host uva alloc");
+        if (!coh_uva_ok) {
+            if (h_uva) (void) cudaFreeHost(h_uva);
+            return 1;
+        }
         std::memcpy(h_uva, ref_bf16.data(), static_cast<size_t>(kTableBytes));
 
         cudaStream_t st = nullptr;
         check_cond(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "coherence stream");
 
         // (5a) 1-shard non-pow2 (n_sets=13) repeated in-place forced eviction across 5 rounds
-        //      (tests BOTH direct gather AND replayed CUDA Graph reading mutated tag4 & overwritten vram_pool!)
+        //      (tests BOTH direct gather AND replayed CUDA Graph reading mutated tag4 & overwritten vram_pool)
         {
             constexpr uint32_t kSets = 13u;
             constexpr uint32_t kSlots = kSets * 4u;  // 52 slots total
@@ -805,31 +848,50 @@ int main() {
             uint32_t *h_ring = nullptr, *m_ring = nullptr;
             uint8_t *d_pr = nullptr, *d_pw = nullptr;
             uint32_t *d_ps = nullptr, *d_pt = nullptr;
-            check_cond(cudaMalloc(&d_tag, kSets * 4u) == cudaSuccess &&
-                       cudaMalloc(&d_pool, static_cast<size_t>(kSlots) * rb) == cudaSuccess &&
-                       cudaMemset(d_tag, 0xFF, kSets * 4u) == cudaSuccess &&
-                       cudaMalloc(&d_miss_head, 4u) == cudaSuccess &&
-                       cudaHostAlloc(&h_ring, strata::agx::kPleVramMissRingCap * 4u,
-                                     cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-                       cudaHostGetDevicePointer(&m_ring, h_ring, 0) == cudaSuccess &&
-                       cudaMalloc(&d_pr, static_cast<size_t>(kSets) * rb) == cudaSuccess &&
-                       cudaMalloc(&d_ps, kSets * 4u) == cudaSuccess &&
-                       cudaMalloc(&d_pt, kSets * 4u) == cudaSuccess &&
-                       cudaMalloc(&d_pw, kSets) == cudaSuccess,
-                       "5a allocs");
+            const bool a5_alloc_ok =
+                cudaMalloc(&d_tag, kSets * 4u) == cudaSuccess &&
+                cudaMalloc(&d_pool, static_cast<size_t>(kSlots) * rb) == cudaSuccess &&
+                cudaMemset(d_tag, 0xFF, kSets * 4u) == cudaSuccess &&
+                cudaMalloc(&d_miss_head, 4u) == cudaSuccess &&
+                cudaHostAlloc(&h_ring, strata::agx::kPleVramMissRingCap * 4u,
+                              cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer(&m_ring, h_ring, 0) == cudaSuccess &&
+                cudaMalloc(&d_pr, static_cast<size_t>(kSets) * rb) == cudaSuccess &&
+                cudaMalloc(&d_ps, kSets * 4u) == cudaSuccess &&
+                cudaMalloc(&d_pt, kSets * 4u) == cudaSuccess &&
+                cudaMalloc(&d_pw, kSets) == cudaSuccess;
+            check_cond(a5_alloc_ok, "5a allocs");
 
-            // Query window covers 260 rows (5 full evicting generations of all 52 slots!).
+            // Query window covers 260 rows (5 full evicting generations of all 52 slots).
             constexpr uint32_t kQ = kSlots * 5u;
             std::vector<uint32_t> q_ids(kQ);
             for (uint32_t i = 0u; i < kQ; ++i) q_ids[i] = i;
             uint32_t* d_qids = nullptr;
             float* d_out_dir = nullptr;
             float* d_out_grp = nullptr;
-            check_cond(cudaMalloc(&d_qids, kQ * 4u) == cudaSuccess &&
-                       cudaMalloc(&d_out_dir, static_cast<size_t>(kQ) * kDim * 4u) == cudaSuccess &&
-                       cudaMalloc(&d_out_grp, static_cast<size_t>(kQ) * kDim * 4u) == cudaSuccess &&
-                       cudaMemcpy(d_qids, q_ids.data(), kQ * 4u, cudaMemcpyHostToDevice) == cudaSuccess,
-                       "5a qbufs");
+            const bool a5_qbuf_ok =
+                a5_alloc_ok &&
+                cudaMalloc(&d_qids, kQ * 4u) == cudaSuccess &&
+                cudaMalloc(&d_out_dir, static_cast<size_t>(kQ) * kDim * 4u) == cudaSuccess &&
+                cudaMalloc(&d_out_grp, static_cast<size_t>(kQ) * kDim * 4u) == cudaSuccess &&
+                cudaMemcpy(d_qids, q_ids.data(), kQ * 4u, cudaMemcpyHostToDevice) == cudaSuccess;
+            check_cond(a5_qbuf_ok, "5a qbufs");
+            if (!a5_alloc_ok || !a5_qbuf_ok) {
+                if (d_tag) (void) cudaFree(d_tag);
+                if (d_pool) (void) cudaFree(d_pool);
+                if (d_miss_head) (void) cudaFree(d_miss_head);
+                if (h_ring) (void) cudaFreeHost(h_ring);
+                if (d_pr) (void) cudaFree(d_pr);
+                if (d_ps) (void) cudaFree(d_ps);
+                if (d_pt) (void) cudaFree(d_pt);
+                if (d_pw) (void) cudaFree(d_pw);
+                if (d_qids) (void) cudaFree(d_qids);
+                if (d_out_dir) (void) cudaFree(d_out_dir);
+                if (d_out_grp) (void) cudaFree(d_out_grp);
+                if (st) (void) cudaStreamDestroy(st);
+                if (h_uva) (void) cudaFreeHost(h_uva);
+                return 1;
+            }
 
             strata::agx::cuda::PleVramDevDesc desc{};
             desc.tag4 = d_tag;
@@ -848,7 +910,7 @@ int main() {
             desc.fmt = 0u;
             desc.n_shards = 1u;
 
-            // Capture gather once; replay across 5 generations of in-place tag4 + vram_pool mutation!
+            // Capture gather once; replay across 5 generations of in-place tag4 + vram_pool mutation.
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             check_cond(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "5a begin cap");
@@ -889,7 +951,7 @@ int main() {
                                "5a h2d");
                     strata::agx::cuda::ple_install_promoted_agx(d_pr, d_ps, d_pw, d_pt, d_pool, d_tag, rb, kSets, st);
                 }
-                // Immediately launch BOTH captured graph and direct gather with zero host sync in between!
+                // Immediately launch BOTH captured graph and direct gather with zero host sync in between.
                 check_cond(cudaMemsetAsync(d_miss_head, 0, 4u, st) == cudaSuccess, "5a reset miss");
                 check_cond(cudaGraphLaunch(exec, st) == cudaSuccess, "5a graph launch");
                 strata::agx::cuda::ple_gather_hybrid_vram_uva_agx(d_qids, kQ, desc, d_out_dir, st);
@@ -899,7 +961,7 @@ int main() {
                            cudaMemcpy(got_grp.data(), d_out_grp, got_grp.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess &&
                            cudaMemcpy(got_dir.data(), d_out_dir, got_dir.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess,
                            "5a d2h");
-                // Both graph + direct gather ran once each -> exactly 2 * (kQ - kSlots) misses!
+                // Both graph + direct gather ran once each -> exactly 2 * (kQ - kSlots) misses.
                 check_cond(h_miss == 2u * (kQ - kSlots),
                            "5a exact miss count proves newly promoted generation hits and evicted generations miss");
                 check_cond(std::memcmp(got_grp.data(), ref_q.data(), ref_q.size() * 4u) == 0,
@@ -915,7 +977,7 @@ int main() {
         }
 
         // (5b) Full 4-shard weighted [2560,1856,1792,256] with ALL 4 shards populated (distinct non-pow2
-        //      n_sets={13,17,19,7}) + 2-round forced eviction overwrite across ALL 4 shards!
+        //      n_sets={13,17,19,7}) + 2-round forced eviction overwrite across ALL 4 shards.
         {
             const std::vector<uint64_t> avail = {
                 2560ull << 20, 1856ull << 20, 1792ull << 20, 256ull << 20
@@ -1000,7 +1062,7 @@ int main() {
                        "5b prom bufs");
 
             // 2 rounds: round 0 installs low local rows (0..4*n_sets-1) on ALL 4 shards;
-            //           round 1 force-evicts ALL 4 shards with next generation of local rows!
+            //           round 1 force-evicts ALL 4 shards with next generation of local rows.
             for (uint32_t round = 0u; round < 2u; ++round) {
                 for (uint32_t s = 0u; s < 4u; ++s) {
                     const uint32_t ns = kShSets[s];
@@ -1060,7 +1122,7 @@ int main() {
             std::printf("[PASS] 5b: Full 4-shard weighted [2560,1856,1792,256] (all 4 shards populated, 2-round eviction) 0-ULP\n");
         }
 
-        // (5c) Compact sharded Q8_0 & Int4-LUT forced-eviction coherence (proves __ldg removal + st.release.sys!)
+        // (5c) Compact sharded Q8_0 & Int4-LUT forced-eviction coherence (proves __ldg removal + st.release.sys)
         for (int cmode = 1; cmode <= 2; ++cmode) {
             const auto mode = (cmode == 1) ? strata::agx::PleCompactMode::Q8_0 : strata::agx::PleCompactMode::Int4Lut;
             const uint32_t rb_cmp = strata::agx::ple_compact_row_stride_dev(mode, kDim);

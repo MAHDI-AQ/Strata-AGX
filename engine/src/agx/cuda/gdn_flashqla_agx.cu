@@ -1,15 +1,15 @@
 // src/agx/cuda/gdn_flashqla_agx.cu - FlashQLA Long-Context Stable Chunkwise GDN Prefill & Fused Epilogue.
 //
-// Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (strict IEEE FP32, 0 spills on sm_86/sm_89).
+// Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (strict IEEE FP32, 0 B ptxas reg-spills on sm_86/sm_89).
 // Implements:
 //   1. gdn_flashqla_fused_prep_epilogue_kernel: ONE launch per GDN layer fusing:
 //        conv4 + SiLU + overflow-safe max-scaled Q/K L2-norm + race-free conv_hist update
 //        + softplus(alpha + dt) * ssm_a + chunk-local FP32 Gamma_[c] cumsum + sigmoid(beta)
-//      (eliminating 90+ elementwise launches/chunk across 30 GDN layers!).
+//      (eliminating 90+ elementwise launches/chunk across 30 GDN layers).
 //   2. gdn_flashqla_kkt_solve_kernel: strict fla-#792 causal & tail-boundary masked Gram matrices
 //      and exact FP32 unit lower-triangular inverse W = (I + A)^{-1}.
 //   3. gdn_flashqla_scan_kernel: decoupled FP32 cumulative gate decay Gamma_[c] factored strictly
-//      into FP32 accumulators outside any low-precision scaling (131K-262K stable, 0 spills).
+//      into FP32 accumulators outside any low-precision scaling (131K-262K stable, 0 B ptxas reg-spills).
 
 #include "strata/agx/gdn_flashqla.hpp"
 #include "strata/agx/gdn_flashqla_v2.hpp"
@@ -24,7 +24,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <mutex>
+#include <utility>
 
 namespace strata::agx {
 namespace {
@@ -61,7 +63,7 @@ __device__ __forceinline__ float fqla_softplus(float x) {
 }
 
 // =================================================================================================
-// 1. Unified Single-Launch Fused Prep Epilogue Kernel (0 SMEM on main path, 0 Spills)
+// 1. Unified Single-Launch Fused Prep Epilogue Kernel (0 SMEM on main path, 0 B ptxas reg-spills)
 //    Grid: dim3((C / 128) + hv, ceil(T / 128)), Block: 128 threads (4 warps x 32 tokens = 128 tokens/tile)
 //    - bx < C/128: 4-tap causal conv + SiLU + overflow-safe max-scaled Q/K L2-norm + race-free hist update
 //    - bx >= C/128: gate = softplus(alpha + dt) * ssm_a + chunk-local FP32 Gamma_[c] cumsum + beta = sigmoid(b)
@@ -86,7 +88,7 @@ gdn_flashqla_fused_prep_epilogue_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;  // 0..31
 
     if (bx >= n_chan_heads) {
-        // Gate + chunk-local FP32 cumsum Gamma_[c] + sigmoid(beta) fused in the same launch!
+        // Gate + chunk-local FP32 cumsum Gamma_[c] + sigmoid(beta) fused in the same launch.
         const int vh = bx - n_chan_heads;
         if (vh >= hv) return;
         const int64_t t = tile_t0 + static_cast<int64_t>(warp) * kCH + lane;
@@ -101,7 +103,7 @@ gdn_flashqla_fused_prep_epilogue_kernel(
             gate[t * hv + vh] = g_val;
             beta[t * hv + vh] = b_val;
         }
-        // Chunk-local FP32 inclusive prefix sum Gamma_[c](lane) over 32-token chunk (0 SMEM!).
+        // Chunk-local FP32 inclusive prefix sum Gamma_[c](lane) over 32-token chunk (0 SMEM).
         float gam = active ? g_val : 0.0f;
 #pragma unroll
         for (int o = 1; o < kCH; o <<= 1) {
@@ -122,7 +124,7 @@ gdn_flashqla_fused_prep_epilogue_kernel(
     const int64_t tb = tile_t0 + static_cast<int64_t>(warp) * kCH;
     const int64_t te = (tb + kCH < T) ? (tb + kCH) : T;
 
-    // Load 4 channels x 4 conv taps into registers (static indexing -> 0 spills).
+    // Load 4 channels x 4 conv taps into registers (static indexing -> 0 B ptxas reg-spills).
     const float w00 = conv_w[(c0 + 0) * 4 + 0], w01 = conv_w[(c0 + 0) * 4 + 1], w02 = conv_w[(c0 + 0) * 4 + 2], w03 = conv_w[(c0 + 0) * 4 + 3];
     const float w10 = conv_w[(c0 + 1) * 4 + 0], w11 = conv_w[(c0 + 1) * 4 + 1], w12 = conv_w[(c0 + 1) * 4 + 2], w13 = conv_w[(c0 + 1) * 4 + 3];
     const float w20 = conv_w[(c0 + 2) * 4 + 0], w21 = conv_w[(c0 + 2) * 4 + 1], w22 = conv_w[(c0 + 2) * 4 + 2], w23 = conv_w[(c0 + 2) * 4 + 3];
@@ -135,7 +137,7 @@ gdn_flashqla_fused_prep_epilogue_kernel(
                            history[(c0 + 2) * 3 + h_idx], history[(c0 + 3) * 3 + h_idx]);
     };
 
-    // Save old history on blockIdx.y == 0 before any update (100% race-free across all tiles!).
+    // Save old history on blockIdx.y == 0 before any update (100% race-free across all tiles).
     const int c_tid = head * kS + static_cast<int>(threadIdx.x);
     float hist_new0 = 0.0f, hist_new1 = 0.0f, hist_new2 = 0.0f;
     if (blockIdx.y == 0) {
@@ -164,18 +166,20 @@ gdn_flashqla_fused_prep_epilogue_kernel(
 
             if (do_l2) {
                 // Overflow-safe max-scaled FP32 L2-norm (0-ULP on normal inputs, finite up to FLT_MAX).
+                constexpr float kL2Pow2Down = 8.271806125530277e-25f;  // 2^-80 exact IEEE-754 power of 2
                 const float lmax = fqla_warp_max(fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))));
-                float rn = 0.0f;
                 if (lmax > 1e10f) {
-                    const float inv_m = 1.0f / lmax;
+                    const float inv_m = (lmax > 1e30f) ? kL2Pow2Down : (1.0f / lmax);
                     const float u0 = o0 * inv_m, u1 = o1 * inv_m, u2 = o2 * inv_m, u3 = o3 * inv_m;
                     const float sq = fqla_warp_sum(fmaf(u0, u0, fmaf(u1, u1, fmaf(u2, u2, u3 * u3))));
-                    rn = inv_m * rsqrtf(sq + l2eps * inv_m * inv_m);
+                    const float eps_s = (lmax > 1e30f) ? 0.0f : ((l2eps * inv_m) * inv_m);
+                    const float rn = rsqrtf(sq + eps_s);
+                    o0 = u0 * rn; o1 = u1 * rn; o2 = u2 * rn; o3 = u3 * rn;
                 } else {
                     const float sq = fqla_warp_sum(fmaf(o0, o0, fmaf(o1, o1, fmaf(o2, o2, o3 * o3))));
-                    rn = rsqrtf(sq + l2eps);
+                    const float rn = rsqrtf(sq + l2eps);
+                    o0 *= rn; o1 *= rn; o2 *= rn; o3 *= rn;
                 }
-                o0 *= rn; o1 *= rn; o2 *= rn; o3 *= rn;
             }
             *reinterpret_cast<float4*>(hbuf + t * C + c0) = make_float4(o0, o1, o2, o3);
             p0 = p1; p1 = p2; p2 = x;
@@ -191,12 +195,12 @@ gdn_flashqla_fused_prep_epilogue_kernel(
 }
 
 // =================================================================================================
-// 2. Masked Exact-FP32 KKT + W = (I + A)^{-1} Solve + P Prep Kernel (fla #792 Hardened, 0 Spills)
+// 2. Masked Exact-FP32 KKT + W = (I + A)^{-1} Solve + P Prep Kernel (fla #792 Hardened, 0 B ptxas reg-spills)
 //    Grid: dim3(nch, hk), Block: 256 threads (8 warps)
 //    Static SMEM: s_k[32][128] (16 KiB) + s_q[32][128] (16 KiB) + s_kk[32][32] (4 KiB) + s_qk[32][32] (4 KiB)
 //                 + s_A[32][32] (4 KiB) + s_W[32][32] (4 KiB) = 48 KiB exactly -> keep s_kk/s_qk compact via
-//                 reusing s_k/s_q after Gram! Wait: s_k/s_q = 32 KiB, s_kk/s_qk = 8 KiB -> Total = 40 KiB <= 48 KiB!
-//                 After Gram, s_k/s_q are DEAD, so reuse s_k as s_A (4 KiB) + s_W (4 KiB) = 40 KiB total!
+//                 reusing s_k/s_q after Gram. Wait: s_k/s_q = 32 KiB, s_kk/s_qk = 8 KiB -> Total = 40 KiB <= 48 KiB.
+//                 After Gram, s_k/s_q are DEAD, so reuse s_k as s_A (4 KiB) + s_W (4 KiB) = 40 KiB total.
 // =================================================================================================
 __global__ void __launch_bounds__(256, 2)
 gdn_flashqla_kkt_solve_kernel(
@@ -206,10 +210,10 @@ gdn_flashqla_kkt_solve_kernel(
     float* __restrict__ W_out,
     float* __restrict__ P_out,
     int64_t t0, int64_t T, int hk, int hv, int C) {
-    __shared__ float s_kq[2][kCH][kS];    // 32 KiB: [0]=k, [1]=q; reused as s_A / s_W after Gram!
+    __shared__ float s_kq[2][kCH][kS];    // 32 KiB: [0]=k, [1]=q; reused as s_A / s_W after Gram.
     __shared__ float s_kk[kCH][kCH];      // 4 KiB
     __shared__ float s_qk[kCH][kCH];      // 4 KiB
-    // Total static SMEM = 40 KiB <= 48 KiB (2 CTAs/SM on sm_86/sm_89, 0 opt-in SMEM needed!).
+    // Total static SMEM = 40 KiB <= 48 KiB (2 CTAs/SM on sm_86/sm_89, 0 opt-in SMEM needed).
 
     const int ch = static_cast<int>(blockIdx.x);
     const int qh = static_cast<int>(blockIdx.y);
@@ -293,7 +297,7 @@ gdn_flashqla_kkt_solve_kernel(
         }
         __syncwarp();
 
-        // Exact FP32 forward substitution for column i of W = (I + A)^{-1} (0 STACK spills!).
+        // Exact FP32 forward substitution for column i of W = (I + A)^{-1} (0 B ptxas reg-spills).
         for (int t = 0; t < i; ++t) sW[t * kCH + i] = 0.0f;
         sW[i * kCH + i] = 1.0f;
         for (int t = i + 1; t < kCH; ++t) {
@@ -328,7 +332,7 @@ gdn_flashqla_kkt_solve_kernel(
 }
 
 // =================================================================================================
-// 3. Decoupled FP32 FlashQLA Chunkwise Scan Kernel (128 CTAs on q4_lite, 0 Spills, <= 46 KiB SMEM)
+// 3. Decoupled FP32 FlashQLA Chunkwise Scan Kernel (128 CTAs on q4_lite, 0 B ptxas reg-spills, <= 46 KiB SMEM)
 //    Grid: dim3(hv * 4), Block: dim3(32, 4) = 128 threads (4 tiles of 32 value cols per head).
 //    Cumulative gate decay Gamma_[c] stays strictly in FP32 accumulators (zero exponent coupling).
 // =================================================================================================
@@ -347,13 +351,13 @@ gdn_flashqla_scan_kernel(
     __shared__ float s_q[kCH][kS];         // 16 KiB
     __shared__ float s_W[kCH][kCH];        // 4 KiB
     __shared__ float s_P[kCH][kCH];        // 4 KiB
-    __shared__ float s_D[kCH][kTileCols];  // 4 KiB (holds Y, then solved D in-place!)
+    __shared__ float s_D[kCH][kTileCols];  // 4 KiB (holds Y, then solved D in-place)
     __shared__ float s_red_k[kRG][kTileCols];  // 512 B
     __shared__ float s_red_q[kRG][kTileCols];  // 512 B
     __shared__ float s_gam[kCH];           // 128 B
     __shared__ float s_beta[kCH];          // 128 B
     __shared__ float s_fdec[kCH];          // 128 B
-    // Total static SMEM = 45,440 B <= 49,152 B (2 CTAs/SM on sm_86/sm_89, 0 opt-in SMEM needed!).
+    // Total static SMEM = 45,440 B <= 49,152 B (2 CTAs/SM on sm_86/sm_89, 0 opt-in SMEM needed).
 
     const int vh = static_cast<int>(blockIdx.x) >> 2;
     const int tile = static_cast<int>(blockIdx.x) & 3;
@@ -365,7 +369,7 @@ gdn_flashqla_scan_kernel(
     const int qk = hk * kS;
     const size_t rs = static_cast<size_t>(hv) * kS;
 
-    // Load 32 rows of this column's recurrent state into registers (0 spills!).
+    // Load 32 rows of this column's recurrent state into registers (0 B ptxas reg-spills).
     float s[kRPG];
     float* const base = state + (static_cast<size_t>(rg * kRPG) * hv + vh) * kS + col;
 #pragma unroll
@@ -412,7 +416,7 @@ gdn_flashqla_scan_kernel(
         __syncthreads();
 
         // Phase A: X[t] = S_0^T k_t, QS[t] = S_0^T q_t -> Y[t] = beta[t]*(V[t] - exp(Gamma[t])*X[t]).
-        // Store Y[t] into s_D[t][col_local] and temporarily stash exp(Gamma[t])*QS[t] into y_out[tb+t]!
+        // Store Y[t] into s_D[t][col_local] and temporarily stash exp(Gamma[t])*QS[t] into y_out[tb+t]
         for (int t = 0; t < n; ++t) {
             float x0 = 0.0f, q0 = 0.0f;
 #pragma unroll
@@ -437,7 +441,7 @@ gdn_flashqla_scan_kernel(
             __syncthreads();
         }
 
-        // Phase B: Exact FP32 D = W * Y in-place (t = n-1 down to 0, 0 extra SMEM!) + decoupled output o = (QS + P*D)/sqrt(S).
+        // Phase B: Exact FP32 D = W * Y in-place (t = n-1 down to 0, 0 extra SMEM) + decoupled output o = (QS + P*D)/sqrt(S).
         if (rg == 0) {
             for (int t = n - 1; t >= 0; --t) {
                 float d_val = s_D[t][col_local];
@@ -482,42 +486,186 @@ struct FlashQlaScratch {
     size_t gamma_cap_elems = 0;
 };
 
-FlashQlaScratch get_flashqla_scratch(int hv, int64_t T) noexcept {
-    static std::mutex mu;
-    static FlashQlaScratch by_dev[64]{};
-    static int by_dev_hv[64]{};
+bool fqla_stream_is_capturing(void* stream) noexcept {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail-closed: never cudaMalloc/cudaFree on capture query error
+    }
+    return st != cudaStreamCaptureStatusNone;
+}
 
-    FlashQlaScratch empty{};
+struct FlashQlaScratchPool {
+    std::mutex mu;
+    FlashQlaScratch s;
+    int hv = 0;
+    cudaEvent_t last_done_ev = nullptr;
+    bool last_done_recorded = false;
+};
+
+FlashQlaScratchPool& flashqla_scratch_pool(int dev) noexcept {
+    static FlashQlaScratchPool pools[64];
+    return pools[dev];
+}
+
+struct FlashQlaScratchGuard {
+    std::unique_lock<std::mutex> lock;
+    FlashQlaScratch scratch{};
+    FlashQlaScratchPool* pool = nullptr;
+    cudaStream_t stream = nullptr;
+    bool capturing = false;
+    bool launched = false;
+
+    FlashQlaScratchGuard() = default;
+    FlashQlaScratchGuard(const FlashQlaScratchGuard&) = delete;
+    FlashQlaScratchGuard& operator=(const FlashQlaScratchGuard&) = delete;
+    FlashQlaScratchGuard(FlashQlaScratchGuard&& o) noexcept
+        : lock(std::move(o.lock)), scratch(o.scratch),
+          pool(o.pool), stream(o.stream),
+          capturing(o.capturing), launched(o.launched) {
+        o.pool = nullptr;
+        o.stream = nullptr;
+        o.capturing = false;
+        o.launched = false;
+    }
+    FlashQlaScratchGuard& operator=(FlashQlaScratchGuard&&) = delete;
+
+    ~FlashQlaScratchGuard() noexcept {
+        if (lock.owns_lock() && pool != nullptr && launched && !capturing &&
+            pool->last_done_ev != nullptr) {
+            if (cudaEventRecord(pool->last_done_ev, stream) == cudaSuccess) {
+                pool->last_done_recorded = true;
+            } else {
+                (void) cudaGetLastError();
+                (void) cudaDeviceSynchronize();
+                (void) cudaGetLastError();
+                pool->last_done_recorded = false;
+            }
+        }
+    }
+};
+
+FlashQlaScratchGuard acquire_flashqla_scratch(int hv, int64_t T, void* stream) noexcept {
+    FlashQlaScratchGuard out{};
+    if (hv <= 0 || T <= 0) return out;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
-        return empty;
+        return out;
     }
-    std::lock_guard<std::mutex> lk(mu);
-    FlashQlaScratch& s = by_dev[dev];
-    const size_t wp_bytes = static_cast<size_t>(kMaxChunksSB) * static_cast<size_t>(hv) * kCH * kCH * sizeof(float);
-    if (s.W == nullptr || by_dev_hv[dev] < hv) {
-        if (s.W) { (void) cudaFree(s.W); s.W = nullptr; }
-        if (s.P) { (void) cudaFree(s.P); s.P = nullptr; }
+    auto& pool = flashqla_scratch_pool(dev);
+    std::unique_lock<std::mutex> lk(pool.mu);
+    FlashQlaScratch& s = pool.s;
+    const size_t elem_wp = static_cast<size_t>(kMaxChunksSB) * static_cast<size_t>(kCH) * kCH * sizeof(float);
+    if (static_cast<size_t>(hv) > std::numeric_limits<size_t>::max() / elem_wp) return out;
+    if (static_cast<uint64_t>(T) > std::numeric_limits<size_t>::max() / (static_cast<size_t>(hv) * sizeof(float))) {
+        return out;
+    }
+    const size_t wp_bytes = static_cast<size_t>(hv) * elem_wp;
+    const size_t need_g = static_cast<size_t>(T) * static_cast<size_t>(hv);
+    const bool need_wp = (s.W == nullptr || s.P == nullptr || pool.hv < hv);
+    const bool need_gamma = (s.gamma_cum == nullptr || s.gamma_cap_elems < need_g);
+    const bool capturing = fqla_stream_is_capturing(stream);
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+
+    if ((need_wp || need_gamma) && capturing) {
+        return out;
+    }
+    if (capturing && pool.last_done_recorded && pool.last_done_ev != nullptr) {
+        const cudaError_t qe = cudaEventQuery(pool.last_done_ev);
+        if (qe == cudaSuccess) {
+            pool.last_done_recorded = false;
+        } else {
+            (void) cudaGetLastError();
+            return out;
+        }
+    }
+
+    const bool freeing_old = (need_wp && (s.W || s.P)) || (need_gamma && s.gamma_cum != nullptr);
+    if (freeing_old) {
+        // Quiesce all device streams safely without dereferencing potentially destroyed stream handles.
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            return out;
+        }
+        pool.last_done_recorded = false;
+    }
+
+    if (need_wp) {
+        if (s.W || s.P) {
+            if (s.W) { (void) cudaFree(s.W); s.W = nullptr; }
+            if (s.P) { (void) cudaFree(s.P); s.P = nullptr; }
+            pool.hv = 0;
+        }
         if (cudaMalloc(&s.W, wp_bytes) != cudaSuccess || cudaMalloc(&s.P, wp_bytes) != cudaSuccess) {
             if (s.W) { (void) cudaFree(s.W); s.W = nullptr; }
             if (s.P) { (void) cudaFree(s.P); s.P = nullptr; }
             (void) cudaGetLastError();
-            return empty;
+            return out;
         }
-        by_dev_hv[dev] = hv;
+        pool.hv = hv;
     }
-    const size_t need_g = static_cast<size_t>(T) * static_cast<size_t>(hv);
-    if (s.gamma_cum == nullptr || s.gamma_cap_elems < need_g) {
+    if (need_gamma) {
         const size_t alloc_g = std::max<size_t>(need_g, static_cast<size_t>(4096) * static_cast<size_t>(hv));
-        if (s.gamma_cum) { (void) cudaFree(s.gamma_cum); s.gamma_cum = nullptr; s.gamma_cap_elems = 0; }
+        if (s.gamma_cum) {
+            (void) cudaFree(s.gamma_cum);
+            s.gamma_cum = nullptr;
+            s.gamma_cap_elems = 0;
+        }
         if (cudaMalloc(&s.gamma_cum, alloc_g * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
-            return empty;
+            return out;
         }
         s.gamma_cap_elems = alloc_g;
     }
-    return s;
+    if (!capturing) {
+        if (pool.last_done_ev == nullptr) {
+            if (cudaEventCreateWithFlags(&pool.last_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return out;
+            }
+        }
+        if (pool.last_done_recorded) {
+            if (cudaStreamWaitEvent(cs, pool.last_done_ev, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return out;
+            }
+        }
+    }
+    out.lock = std::move(lk);
+    out.scratch = s;
+    out.pool = &pool;
+    out.stream = cs;
+    out.capturing = capturing;
+    out.launched = false;
+    return out;
+}
+
+bool launch_chunk_scan_and_norm_locked(
+    const FlashQlaScratch& sc,
+    float* state, const float* hbuf, const float* beta, const float* gamma_cum,
+    const float* z, const float* norm_gamma, float eps,
+    float* y_f32, uint16_t* y16, int64_t T, int hk, int hv, int head_dim,
+    int64_t ld16, bool out_bf16, void* stream) noexcept {
+    if (!sc.W || !sc.P) return false;
+    const int C = 2 * hk * kS + hv * kS;
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    for (int64_t t0 = 0; t0 < T; t0 += kSB) {
+        const int64_t seg = (T - t0 < kSB) ? (T - t0) : kSB;
+        const int nch = static_cast<int>((seg + kCH - 1) / kCH);
+        gdn_flashqla_kkt_solve_kernel<<<dim3(static_cast<unsigned>(nch), static_cast<unsigned>(hk), 1u),
+                                        256u, 0, cs>>>(
+            hbuf, beta, gamma_cum, sc.W, sc.P, t0, T, hk, hv, C);
+        gdn_flashqla_scan_kernel<<<static_cast<unsigned>(hv * 4), dim3(kTileCols, kRG, 1u), 0, cs>>>(
+            state, hbuf, beta, gamma_cum, sc.W, sc.P, y_f32, t0, nch, T, hk, hv, C);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    if (y16 != nullptr && z != nullptr && norm_gamma != nullptr) {
+        const int64_t eff_ld = (ld16 > 0) ? ld16 : static_cast<int64_t>(hv) * kS;
+        return cuda::gdn_out_norm_bf16out_agx(y_f32, z, norm_gamma, eps, y16, T, hv, kS, eff_ld, out_bf16, stream);
+    }
+    return true;
 }
 
 }  // namespace
@@ -548,27 +696,12 @@ bool gdn_flashqla_chunk_scan_and_norm(
     int64_t ld16, bool out_bf16, void* stream) noexcept {
     if (!state || !hbuf || !beta || !gamma_cum || !y_f32) return false;
     if (T <= 0 || head_dim != kS || hk <= 0 || hv <= 0 || (hv % hk) != 0 || (hv / hk) > 4) return false;
-    const int C = 2 * hk * kS + hv * kS;
-    const FlashQlaScratch sc = get_flashqla_scratch(hv, T);
-    if (!sc.W || !sc.P) return false;
-
-    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    for (int64_t t0 = 0; t0 < T; t0 += kSB) {
-        const int64_t seg = (T - t0 < kSB) ? (T - t0) : kSB;
-        const int nch = static_cast<int>((seg + kCH - 1) / kCH);
-        gdn_flashqla_kkt_solve_kernel<<<dim3(static_cast<unsigned>(nch), static_cast<unsigned>(hk), 1u),
-                                        256u, 0, cs>>>(
-            hbuf, beta, gamma_cum, sc.W, sc.P, t0, T, hk, hv, C);
-        gdn_flashqla_scan_kernel<<<static_cast<unsigned>(hv * 4), dim3(kTileCols, kRG, 1u), 0, cs>>>(
-            state, hbuf, beta, gamma_cum, sc.W, sc.P, y_f32, t0, nch, T, hk, hv, C);
-    }
-    if (cudaGetLastError() != cudaSuccess) return false;
-
-    if (y16 != nullptr && z != nullptr && norm_gamma != nullptr) {
-        const int64_t eff_ld = (ld16 > 0) ? ld16 : static_cast<int64_t>(hv) * kS;
-        return gdn_out_norm_bf16out_agx(y_f32, z, norm_gamma, eps, y16, T, hv, kS, eff_ld, out_bf16, stream);
-    }
-    return true;
+    FlashQlaScratchGuard sg = acquire_flashqla_scratch(hv, T, stream);
+    if (!sg.scratch.W || !sg.scratch.P) return false;
+    sg.launched = true;
+    return launch_chunk_scan_and_norm_locked(
+        sg.scratch, state, hbuf, beta, gamma_cum, z, norm_gamma, eps,
+        y_f32, y16, T, hk, hv, head_dim, ld16, out_bf16, stream);
 }
 
 }  // namespace cuda
@@ -596,21 +729,22 @@ bool prefill_try_gdn_flashqla_agx(
     constexpr int hv = static_cast<int>(strata::core::kCompiledGeometry.ssm_v_heads);
     constexpr int sd = static_cast<int>(strata::core::kCompiledGeometry.ssm_state_size);
 
-    const FlashQlaScratch sc = get_flashqla_scratch(hv, T);
-    if (!sc.W || !sc.P || !sc.gamma_cum) return false;
+    FlashQlaScratchGuard sg = acquire_flashqla_scratch(hv, T, stream);
+    if (!sg.scratch.W || !sg.scratch.P || !sg.scratch.gamma_cum) return false;
 
     // Emit BF16 into y16 ONLY when BF16OUT is enabled, T >= 256,
-    // ld16 == 0, caller accepts BF16, AND K_GRP=128 consumer is active so upstream FP16 GEMM never sees BF16 bits!
+    // ld16 == 0, caller accepts BF16, AND K_GRP=128 consumer is active so upstream FP16 GEMM never sees BF16 bits.
     const bool kgrp128_on = env().gdn_kgrp128 || env().pf_w8i8_kgrp == 2 || env().pf_w8i8_kgrp == 128;
     const bool emit_bf16 = env().pf_gdn_bf16out && kgrp128_on && T >= 256 && ld16 == 0 && out_bf16_used != nullptr;
 
+    sg.launched = true;
     if (!cuda::gdn_flashqla_fused_prep_epilogue(
-            history, qkv, conv_w, hbuf, ab, dt, ssm_a, gate, beta, sc.gamma_cum,
+            history, qkv, conv_w, hbuf, ab, dt, ssm_a, gate, beta, sg.scratch.gamma_cum,
             T, hk, hv, sd, eps, stream)) {
         return false;
     }
-    if (!cuda::gdn_flashqla_chunk_scan_and_norm(
-            state, hbuf, beta, sc.gamma_cum, z, norm_gamma, eps,
+    if (!launch_chunk_scan_and_norm_locked(
+            sg.scratch, state, hbuf, beta, sg.scratch.gamma_cum, z, norm_gamma, eps,
             y_f32, y16, T, hk, hv, sd, ld16, emit_bf16, stream)) {
         return false;
     }

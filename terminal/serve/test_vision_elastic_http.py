@@ -113,12 +113,15 @@ class EncoderFailureHTTP(unittest.TestCase):
                              'elastic': True}, lazy=True)
             self.addCleanup(vision.unload)
             self.svc.vision = vision
+            png_b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+            png_url = f'data:image/png;base64,{png_b64}'
             cases = [
-                ('/v1/chat/completions', self.chat_picture()),
+                ('/v1/chat/completions', {'model': 'm', 'max_tokens': 8, 'messages': [{'role': 'user', 'content': [
+                    {'type': 'image_url', 'image_url': {'url': png_url}}]}]}),
                 ('/v1/messages', {'model': 'm', 'max_tokens': 8, 'messages': [{'role': 'user', 'content': [
-                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'eA=='}}]}]}),
+                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': png_b64}}]}]}),
                 ('/v1/responses', {'model': 'm', 'max_output_tokens': 8, 'input': [{'role': 'user', 'content': [
-                    {'type': 'input_image', 'image_url': 'data:image/png;base64,eA=='}]}]}),
+                    {'type': 'input_image', 'image_url': png_url}]}]}),
             ]
             for path, body in cases:
                 for stream in (False, True):

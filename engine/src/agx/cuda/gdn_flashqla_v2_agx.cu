@@ -1,6 +1,6 @@
 // src/agx/cuda/gdn_flashqla_v2_agx.cu - Warp-Specialized FlashQLA v2 64x128 Ping-Pong Tensor-Core Prefill.
 //
-// Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (strict IEEE FP32, 0 spills on sm_86/sm_89).
+// Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (strict IEEE FP32, 0 B ptxas reg-spills on sm_86/sm_89).
 // Opt-in via STRATA_GDN_FLASHQLA_V2=1 (FP16-split, default=0) or STRATA_GDN_FLASHQLA_V2=2 (BF16-split).
 //
 // Implements:
@@ -9,14 +9,15 @@
 //      + 64-token chunk-local FP32 Gamma_[c] inclusive cumsum + sigmoid(beta).
 //   2. gdn_flashqla_v2_kkt_solve_kernel<UseBF16>: 64x128 Tensor-Core (mma.sync.aligned.m16n8k16) KK^T & QK^T
 //      with strict fla-#792 causal/tail masking, STRATA_GDN_PAIR_GROUPED head-pairing guard, and exact FP32
-//      2x2 Block-Schur triangular inverse W = (I + A)^{-1} (<= 46 KiB SMEM, 0 spills).
+//      2x2 Block-Schur triangular inverse W = (I + A)^{-1} (<= 46 KiB SMEM, 0 B ptxas reg-spills).
 //   3. gdn_flashqla_v2_scan_kernel<NTL, UseBF16>: Producer/Consumer warp-specialized 64x128 ping-pong scan
 //      (warp 0 Producer streaming 16B cp.async.cg into 2x16 KiB XOR-swizzled SMEM arenas via bar.arrive/bar.sync;
 //      Consumer warps executing ldmatrix + movmatrix + mma.sync.aligned.m16n8k16 with fully decoupled FP32
-//      chunk-local Gamma_[c] decay; 41,024 B <= 48 KiB SMEM -> 2 CTAs/SM on sm_86/sm_89, 0 spills).
+//      chunk-local Gamma_[c] decay; 41,024 B <= 48 KiB SMEM -> 2 CTAs/SM on sm_86/sm_89, 0 B ptxas reg-spills).
 
 #include "strata/agx/gdn_flashqla_v2.hpp"
 #include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/vulcan_sfu_ldc_math.cuh"
 #include "strata/core/geometry.hpp"
@@ -27,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -146,7 +148,7 @@ __device__ __forceinline__ void fqla2_bar_arrive_retire(unsigned dep_mask) {
     // `dep_mask` is warp-uniform (__ballot_sync), so all 32 lanes take the same branch and
     // execute ONE `bar.arrive`, while the real PTX predicate data dependency makes it impossible
     // for ptxas to dead-code-eliminate the XOR+VOTE retirement chain or hoist BAR.ARV above any
-    // LDS / LDSM / FFMA / HMMA feeding the consumer tile!
+    // LDS / LDSM / FFMA / HMMA feeding the consumer tile.
     asm volatile(
         "{\n\t"
         ".reg .pred %%p_ret;\n\t"
@@ -269,17 +271,17 @@ __device__ __forceinline__ void fqla2_split_store4(uint16_t* hi, uint16_t* lo, f
     *reinterpret_cast<uint2*>(lo) = make_uint2(l0, l1);
 }
 
-// Zero-bank-conflict 16B-chunk XOR swizzle helpers (0 padding bytes!).
+// Zero-bank-conflict 16B-chunk XOR swizzle helpers (0 padding bytes).
 // - 64x64 16-bit tile (8 chunks of 16B per row): offset in uint16_t = (row << 6) | ((c16 ^ (row & 7)) << 3)
 // - 64x128 16-bit tile (16 chunks of 16B per row): offset in uint16_t = (row << 7) | ((c16 ^ (row & 7)) << 3)
 __device__ __forceinline__ int fqla2_sw64(int row, int col) {
     const int c16 = col >> 3;
-    return (row << 6) | ((c16 ^ (row & 7)) << 3) | (col & 7);
+    return (row << 6) + ((c16 ^ (row & 7)) << 3) + (col & 7);
 }
 
 __device__ __forceinline__ int fqla2_sw128(int row, int col) {
     const int c16 = col >> 3;
-    return (row << 7) | ((c16 ^ (row & 7)) << 3) | (col & 7);
+    return (row << 7) + ((c16 ^ (row & 7)) << 3) + (col & 7);
 }
 
 __device__ __forceinline__ float4 fqla2_lds128(const float4* p) {
@@ -336,7 +338,7 @@ __device__ __forceinline__ unsigned fqla2_retire_tile8_mask(const float (&reg)[8
 }
 
 // =================================================================================================
-// 1. Unified Single-Launch Fused Prep Epilogue (CH=64 Chunk-Local FP32 Gamma_[c], 8 B SMEM, 0 Spills)
+// 1. Unified Single-Launch Fused Prep Epilogue (CH=64 Chunk-Local FP32 Gamma_[c], 8 B SMEM, 0 B ptxas reg-spills)
 //    Grid: dim3((C / 128) + hv, ceil(T / 128)), Block: 128 threads (4 warps = 2 chunks of 64 tokens)
 // =================================================================================================
 __global__ void __launch_bounds__(128, 4)
@@ -473,7 +475,7 @@ gdn_flashqla_v2_fused_prep_epilogue_kernel(
 }
 
 // =================================================================================================
-// 2. 64x128 Tensor-Core KK^T / QK^T Gram + Block-Schur W = (I + A)^{-1} Prep Kernel (<= 46 KiB SMEM, 0 Spills)
+// 2. 64x128 Tensor-Core KK^T / QK^T Gram + Block-Schur W = (I + A)^{-1} Prep Kernel (<= 46 KiB SMEM, 0 B ptxas reg-spills)
 //    Grid: dim3(nch, hk), Block: 256 threads (8 warps, 2 CTAs/SM)
 //    Outputs:
 //      - kq_out[ch][qh][4: Kh, Kl, Qh, Ql][64][128] (scaled by 2^10, strict tail zeroed)
@@ -494,7 +496,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
     float4* __restrict__ sc_out,
     float4* __restrict__ scales_out,
     int64_t t0, int64_t T, int hk, int hv, int C) {
-    // Static SMEM union (46,112 B = 45.03 KiB <= 48 KiB -> 2 CTAs/SM on sm_86/sm_89, 0 opt-in SMEM needed!).
+    // Static SMEM union (46,112 B = 45.03 KiB <= 48 KiB -> 2 CTAs/SM on sm_86/sm_89, 0 opt-in SMEM needed).
     // Phase 1 (Tensor-Core Gram): s_im[4][64*64] (32 KiB: Kh, Kl, Qh, Ql for 64-col D-half)
     // Phase 2 (P emission):       s_gram[0] = s_kk[64][64] (16 KiB), s_gram[1] = s_qk[64][64] (16 KiB)
     // Phase 3 (Block-Schur W):    s_gram[0] = s_kk[64][64] (16 KiB), s_gram[1] = s_W[64][64] (16 KiB),
@@ -510,7 +512,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
     __shared__ float s_gam_lo[kCH];                 // 256 B (Knuth TwoSum low part -> 48-bit precision, 0 cancellation)
     __shared__ float s_bet[kCH];                    // 256 B
     __shared__ float s_wmax[8];                     // 32 B
-    // Total static SMEM = 32,768 + 4,224 + 4,224 + 4,096 + 256 + 256 + 256 + 32 = 46,112 B = 45.03 KiB <= 48 KiB!
+    // Total static SMEM = 32,768 + 4,224 + 4,224 + 4,096 + 256 + 256 + 256 + 32 = 46,112 B = 45.03 KiB <= 48 KiB.
 
     const int ch = static_cast<int>(blockIdx.x);
     const int qh = static_cast<int>(blockIdx.y);
@@ -543,7 +545,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
     for (int dh = 0; dh < 2; ++dh) {
         const int r_base = dh * 64;
         // Load 64x64 slice of K and Q (1024 float4 elements / 256 threads = 4 float4/thread),
-        // split to (hi, lo) x 2^10, write to global kq_out AND XOR-swizzled SMEM u_main.im!
+        // split to (hi, lo) x 2^10, write to global kq_out AND XOR-swizzled SMEM u_main.im.
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
             const int p = tid + 256 * m;
@@ -657,7 +659,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
     };
 
     // -------------------------------------------------------------------------
-    // Phase 2: Emit P (split 16-bit hi/lo) & token scalars for all VPK value heads while s_qk is alive!
+    // Phase 2: Emit P (split 16-bit hi/lo) & token scalars for all VPK value heads while s_qk is alive.
     // -------------------------------------------------------------------------
     for (int vj = 0; vj < vpk; ++vj) {
 #ifdef STRATA_GDN_PAIR_GROUPED
@@ -731,7 +733,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
 
     // -------------------------------------------------------------------------
     // Phase 3: Exact 64x64 Block-Schur FP32 Triangular Solve W = (I + A)^{-1} for all VPK value heads.
-    // s_qk (u_main.gram[1]) is now dead -> reuse it as s_W[64][64]!
+    // s_qk (u_main.gram[1]) is now dead -> reuse it as s_W[64][64]
     // -------------------------------------------------------------------------
     float* const s_W = &u_main.gram[1][0];
     for (int vj = 0; vj < vpk; ++vj) {
@@ -765,8 +767,8 @@ gdn_flashqla_v2_kkt_solve_kernel(
         }
         __syncthreads();
 
-        // Warp 0 solves W00 = (I + A00)^{-1} and Warp 1 solves W11 = (I + A11)^{-1} IN PARALLEL in exact FP32!
-        // Each lane i owns column i in SMEM (zero cross-lane reads, zero bank conflicts, 0 STACK spills!).
+        // Warp 0 solves W00 = (I + A00)^{-1} and Warp 1 solves W11 = (I + A11)^{-1} IN PARALLEL in exact FP32.
+        // Each lane i owns column i in SMEM (zero cross-lane reads, zero bank conflicts, 0 B ptxas reg-spills).
         if (warp == 0) {
             const int i = lane;
             for (int t = 0; t < i; ++t) s_W[t * kCH + i] = 0.0f;
@@ -863,7 +865,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
 }
 
 // =================================================================================================
-// 3. Warp-Specialized 64x128 Ping-Pong Tensor-Core Scan Kernel (41,024 B <= 48 KiB SMEM -> 2 CTAs/SM, 0 Spills)
+// 3. Warp-Specialized 64x128 Ping-Pong Tensor-Core Scan Kernel (41,024 B <= 48 KiB SMEM -> 2 CTAs/SM, 0 B ptxas reg-spills)
 //    NTL = 8 -> 256 CTAs on q4_lite (HV=32), 3 warps/CTA = 96 threads:
 //      - Warp 0 (Producer): 16B cp.async.cg streaming XOR-swizzled 64x128 (16 KiB) & packed 64x64 (hi,lo)
 //        into 2x16 KiB ping-pong arenas synchronized via hardware named barriers (bar.arrive / bar.sync 1..4).
@@ -888,7 +890,7 @@ gdn_flashqla_v2_scan_kernel(
     constexpr int kTotalWarps = 1 + kConsWarps;     // 3 warps = 96 threads (NTL=8), 5 warps = 160 threads (NTL=4)
     constexpr int kThreads = kTotalWarps * 32;      // 96 (NTL=8)
     constexpr int kDV = kS / NTL;                   // 16 (NTL=8)
-    constexpr int kVP = kDV + 8;                    // 24 floats -> 0-conflict LDS.64 + 16B cp.async.cg aligned!
+    constexpr int kVP = kDV + 8;                    // 24 floats -> 0-conflict LDS.64 + 16B cp.async.cg aligned.
 
     // Named barrier IDs (disjoint from barrier 0 used by __syncthreads):
     constexpr int kBarEmpty0 = 1;
@@ -898,10 +900,10 @@ gdn_flashqla_v2_scan_kernel(
 
     // Static SMEM layout (NTL=8):
     //   s_buf[2][64*128] uint16_t = 32,768 B (2x 16 KiB XOR-swizzled ping-pong arenas)
-    //   s_V[64][24]      float    =  6,144 B (0-conflict V tile; prefetched 5 stages ahead during ph=3!)
+    //   s_V[64][24]      float    =  6,144 B (0-conflict V tile; prefetched 5 stages ahead during ph=3)
     //   s_sc[2][64]      float4   =  2,048 B (double-buffered token scalars)
     //   s_scales[2]      float4   =     32 B (double-buffered [w_scale, p_scale, 0, exp(gL)])
-    // Total = 40,992 B (40.03 KiB <= 48 KiB -> 2 CTAs/SM on sm_86 & sm_89, 0 opt-in SMEM needed!).
+    // Total = 40,992 B (40.03 KiB <= 48 KiB -> 2 CTAs/SM on sm_86 & sm_89, 0 opt-in SMEM needed).
     __shared__ __align__(16) uint16_t s_buf[2][kCH * kS];
     __shared__ __align__(16) float    s_V[kCH][kVP];
     __shared__ __align__(16) float4   s_sc[2][kCH];
@@ -953,7 +955,7 @@ gdn_flashqla_v2_scan_kernel(
             }
         };
 
-        // Load V[64][kDV] (hardware zero-fill past n via cp.async src_size=0, pointer clamped to valid row 0!).
+        // Load V[64][kDV] (hardware zero-fill past n via cp.async src_size=0, pointer clamped to valid row 0).
         auto cp_v_chunk = [&](int ch) {
             const int64_t tb = t0 + static_cast<int64_t>(ch) * kCH;
             const int n = static_cast<int>((T - tb < kCH) ? (T - tb) : kCH);
@@ -987,7 +989,7 @@ gdn_flashqla_v2_scan_kernel(
             const int ph = step & 7;
             const int slot = ph & 1;
 
-            // Wait for Consumers to release `slot` (steps 0 and 1 start empty with zero wait!).
+            // Wait for Consumers to release `slot` (steps 0 and 1 start empty with zero wait).
             if (step >= 2) {
                 if (slot == 0) fqla2_bar_sync<kBarEmpty0, kThreads>();
                 else           fqla2_bar_sync<kBarEmpty1, kThreads>();
@@ -1006,13 +1008,13 @@ gdn_flashqla_v2_scan_kernel(
                 cp_64x128_sw(0, kq_ch + 2 * kCH * kS);  // Q_hi[ch]
             } else if (ph == 3) {
                 cp_64x128_sw(1, kq_ch + 3 * kCH * kS);  // Q_lo[ch]
-                // Consumers finished reading s_V in ph=1 (before releasing slot 1!) -> race-free 5-stage prefetch!
+                // Consumers finished reading s_V in ph=1 (before releasing slot 1) -> race-free 5-stage prefetch.
                 if (ch + 1 < nch) cp_v_chunk(ch + 1);
             } else if (ph == 4) {
                 cp_64x64_pair_sw(0, W_in + (static_cast<size_t>(ch) * hv + vh) * 2 * kCH * kCH);  // (W_hi, W_lo)
             } else if (ph == 5) {
                 cp_64x64_pair_sw(1, P_in + (static_cast<size_t>(ch) * hv + vh) * 2 * kCH * kCH);  // (P_hi, P_lo)
-                // Prefetch next chunk's scalars & scale metadata into opposite sc_slot (race-free!).
+                // Prefetch next chunk's scalars & scale metadata into opposite sc_slot (race-free).
                 if (ch + 1 < nch) cp_sc_chunk(ch + 1);
             } else if (ph == 6) {
                 cp_64x128_sw(0, kq_ch + 0 * kCH * kS);  // K_hi[ch] (L2-hot for S update)
@@ -1023,7 +1025,7 @@ gdn_flashqla_v2_scan_kernel(
             fqla2_cp_commit();
             fqla2_cp_wait_all();
 
-            // Publish `slot` to Consumers (non-blocking arrive!).
+            // Publish `slot` to Consumers (non-blocking arrive).
             if (slot == 0) fqla2_bar_arrive<kBarFull0, kThreads>();
             else           fqla2_bar_arrive<kBarFull1, kThreads>();
         }
@@ -1039,7 +1041,7 @@ gdn_flashqla_v2_scan_kernel(
     const int gid = lane >> 2;     // 0..7
     const int tig = lane & 3;      // 0..3
 
-    // Load recurrent state slice S[128][8] into 8 m16n8 FP32 tiles (32 registers/lane, stays in regs!).
+    // Load recurrent state slice S[128][8] into 8 m16n8 FP32 tiles (32 registers/lane, stays in regs).
     float s_reg[8][4];
 #pragma unroll
     for (int kk = 0; kk < 8; ++kk) {
@@ -1076,7 +1078,7 @@ gdn_flashqla_v2_scan_kernel(
         const int64_t tb = t0 + static_cast<int64_t>(ch) * kCH;
         const int n = static_cast<int>((T - tb < kCH) ? (T - tb) : kCH);
 
-        // Compute dynamic power-of-2 scale for S_reg (pure per-warp REDUX.MAX -> 0 SMEM barriers!).
+        // Compute dynamic power-of-2 scale for S_reg (pure per-warp REDUX.MAX -> 0 SMEM barriers).
         float ms0 = 0.0f, ms1 = 0.0f, ms2 = 0.0f, ms3 = 0.0f;
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
@@ -1126,7 +1128,7 @@ gdn_flashqla_v2_scan_kernel(
                 fqla2_mma_m16n8k16<UseBF16>(x_reg[mt], al, bh0, bh1);
             }
         }
-        // Compute Y in-place inside x_reg[4][4] (reads s_V and s_sc BEFORE releasing slot 1 -> s_V safe to overwrite in ph=3!).
+        // Compute Y in-place inside x_reg[4][4] (reads s_V and s_sc BEFORE releasing slot 1 -> s_V safe to overwrite in ph=3).
         const float4* const bsc = &s_sc[sc_slot][0];
 #pragma unroll
         for (int mt = 0; mt < 4; ++mt) {
@@ -1193,7 +1195,7 @@ gdn_flashqla_v2_scan_kernel(
             }
         }
 
-        // ---- Phase 4 (slot 0 = packed (W_hi, W_lo)): D = W @ Y (lower-triangular 10-block skip!) ----
+        // ---- Phase 4 (slot 0 = packed (W_hi, W_lo)): D = W @ Y (lower-triangular 10-block skip) ----
         float my0 = 0.0f, my1 = 0.0f, my2 = 0.0f, my3 = 0.0f;
 #pragma unroll
         for (int mt = 0; mt < 4; ++mt) {
@@ -1241,7 +1243,7 @@ gdn_flashqla_v2_scan_kernel(
         }
 
         // ---- Phase 5 (slot 1 = packed (P_hi, P_lo)): PD = P @ D -> O = (exp(Gamma)*QS + PD)/sqrt(S) ----
-        // x_reg is DEAD -> reuse x_reg[4][4] to accumulate PD = P @ D!
+        // x_reg is DEAD -> reuse x_reg[4][4] to accumulate PD = P @ D.
         float md0 = 0.0f, md1 = 0.0f, md2 = 0.0f, md3 = 0.0f;
 #pragma unroll
         for (int mt = 0; mt < 4; ++mt) {
@@ -1307,7 +1309,7 @@ gdn_flashqla_v2_scan_kernel(
                                 fmaf(sc1.y, qs_reg[mt][3], pd3) * inv_sqrt_s);
             }
 
-            // Form Dd in-place inside d_reg (sc0.z == 0 for t >= n -> strict tail zeroing!).
+            // Form Dd in-place inside d_reg (sc0.z == 0 for t >= n -> strict tail zeroing).
             d_reg[mt][0] *= sc0.z;
             d_reg[mt][1] *= sc0.z;
             d_reg[mt][2] *= sc1.z;
@@ -1319,7 +1321,7 @@ gdn_flashqla_v2_scan_kernel(
         }
 
         // ---- Phase 6 & 7 (slot 0 = K_hi, slot 1 = K_lo): dS = K^T @ Dd -> S = fmaf(eL, S, dS) ----
-        // Both x_reg and qs_reg are DEAD now! Allocate ds_reg[8][4] (reuses their exact 32 registers!).
+        // Both x_reg and qs_reg are DEAD now. Allocate ds_reg[8][4] (reuses their exact 32 registers).
         const int edd = fqla2_scale_exp(fqla2_warp_max_nonneg(fmaxf(fmaxf(mdd0, mdd1), fmaxf(mdd2, mdd3))));
         const float sDd = fqla2_pow2(edd);
         const float inv_sDd = fqla2_pow2(-edd);
@@ -1361,7 +1363,7 @@ gdn_flashqla_v2_scan_kernel(
         }
         release_empty(base_step + 7, 1, fqla2_retire_tile8_mask(ds_reg));
 
-        // Decoupled pure FP32 inter-chunk state update: zero cross-exponent folding!
+        // Decoupled pure FP32 inter-chunk state update: zero cross-exponent folding.
         const float eL = sc_meta.w;
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt) {
@@ -1373,9 +1375,16 @@ gdn_flashqla_v2_scan_kernel(
     }
 
     // Write final updated state slice back to DRAM once per super-block.
+    // Re-anchor `state` after the chunk loop so ptxas does not keep prologue 64-bit
+    // row pointers live across all 8 phases (eliminates ptxas stack reg-spills at NTL=4 while
+    // preserving 2 CTAs/SM occupancy and bit-identical 0-ULP arithmetic).
+    float* st_out = state;
+#if STRATA_FQLA2_SM80
+    asm("" : "+l"(st_out));
+#endif
 #pragma unroll
     for (int kk = 0; kk < 8; ++kk) {
-        float* const p0 = state + static_cast<size_t>(16 * kk + gid) * rs + static_cast<size_t>(vh) * kS + ca + 2 * tig;
+        float* const p0 = st_out + static_cast<size_t>(16 * kk + gid) * rs + static_cast<size_t>(vh) * kS + ca + 2 * tig;
         float* const p1 = p0 + static_cast<size_t>(8) * rs;
         p0[0] = s_reg[kk][0]; p0[1] = s_reg[kk][1];
         p1[0] = s_reg[kk][2]; p1[1] = s_reg[kk][3];
@@ -1431,8 +1440,15 @@ FlashQlaV2Scratch get_flashqla_v2_scratch(int hk, int hv, void* stream) noexcept
             return empty;
         }
         if (by_dev_arena[dev] != nullptr) {
+            // Quiesce all device streams safely without dereferencing potentially destroyed stream handles.
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void) cudaGetLastError();
+                return empty;
+            }
             (void) cudaFree(by_dev_arena[dev]);
             by_dev_arena[dev] = nullptr;
+            by_dev_hk[dev] = 0;
+            by_dev_hv[dev] = 0;
             s.kq = nullptr; s.W = nullptr; s.P = nullptr; s.sc = nullptr; s.scales = nullptr;
         }
         if (cudaMalloc(reinterpret_cast<void**>(&by_dev_arena[dev]), total_bytes) != cudaSuccess) {
@@ -1453,25 +1469,54 @@ FlashQlaV2Scratch get_flashqla_v2_scratch(int hk, int hv, void* stream) noexcept
     return s;
 }
 
+template <int NTL>
+constexpr unsigned flashqla_v2_scan_threads() noexcept {
+    static_assert(NTL == 4 || NTL == 8, "gdn_flashqla_v2_scan_kernel supports NTL in {4, 8} only");
+    return static_cast<unsigned>((1 + (kS / 8) / NTL) * 32);
+}
+
+template <int NTL, bool UseBF16>
+void launch_flashqla_v2_scan(
+    float* state, const float* hbuf, const uint16_t* kq,
+    const uint16_t* W, const uint16_t* P, const float4* sc,
+    const float4* scales, float* y_f32, int64_t t0, int nch,
+    int64_t T, int hk, int hv, int C, cudaStream_t cs) noexcept {
+    constexpr unsigned kScanThreads = flashqla_v2_scan_threads<NTL>();
+    gdn_flashqla_v2_scan_kernel<NTL, UseBF16>
+        <<<static_cast<unsigned>(hv * NTL), kScanThreads, 0, cs>>>(
+            state, hbuf, kq, W, P, sc, scales, y_f32, t0, nch, T, hk, hv, C);
+}
+
 bool device_supports_sm80_flashqla_v2() noexcept {
-    static int cached[64]{};  // 0=unchecked, 1=ok, -1=unsupported
+    static std::atomic<int> cached[kDeviceProfileMaxDevices]{};  // 0=unchecked, 1=ok, -1=unsupported
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kDeviceProfileMaxDevices) {
         (void) cudaGetLastError();
         return false;
     }
-    if (cached[dev] == 0) {
-        int major = 0;
-        cudaFuncAttributes fa{};
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        const DeviceProfile prof = device_profile_agx(dev);
+        int major = prof.is_initialized() ? prof.cc_major() : 0;
+        if (major == 0) {
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                major = 0;
+            }
+        }
+        cudaFuncAttributes fa8{};
+        cudaFuncAttributes fa4{};
         const bool ok =
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             major >= 8 &&
-            cudaFuncGetAttributes(&fa, gdn_flashqla_v2_scan_kernel<8, false>) == cudaSuccess &&
-            fa.binaryVersion >= 80;
+            cudaFuncGetAttributes(&fa8, gdn_flashqla_v2_scan_kernel<8, false>) == cudaSuccess &&
+            fa8.binaryVersion >= 80 &&
+            cudaFuncGetAttributes(&fa4, gdn_flashqla_v2_scan_kernel<4, false>) == cudaSuccess &&
+            fa4.binaryVersion >= 80;
         if (!ok) (void) cudaGetLastError();
-        cached[dev] = ok ? 1 : -1;
+        v = ok ? 1 : -1;
+        cached[dev].store(v, std::memory_order_release);
     }
-    return cached[dev] > 0;
+    return v > 0;
 }
 
 }  // namespace
@@ -1512,6 +1557,13 @@ bool gdn_flashqla_v2_chunk_scan_and_norm(
 
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool base2_sfu = env().vulcan_base2_ex2_sfu;
+    int scan_ntl = 8;
+    {
+        const DevicePolicyOverrides ov = read_device_policy_overrides_from_env_agx();
+        if (ov.gdn_tc_tiles_per_head_override == 4) {
+            scan_ntl = 4;
+        }
+    }
     for (int64_t t0 = 0; t0 < T; t0 += kSB) {
         const int64_t seg = (T - t0 < kSB) ? (T - t0) : kSB;
         const int nch = static_cast<int>((seg + kCH - 1) / kCH);
@@ -1525,8 +1577,11 @@ bool gdn_flashqla_v2_chunk_scan_and_norm(
                                                                 256u, 0, cs>>>(
                     hbuf, gate, beta, sc.kq, sc.W, sc.P, sc.sc, sc.scales, t0, T, hk, hv, C);
             }
-            gdn_flashqla_v2_scan_kernel<8, true><<<static_cast<unsigned>(hv * 8), 96u, 0, cs>>>(
-                state, hbuf, sc.kq, sc.W, sc.P, sc.sc, sc.scales, y_f32, t0, nch, T, hk, hv, C);
+            if (scan_ntl == 4) {
+                launch_flashqla_v2_scan<4, true>(state, hbuf, sc.kq, sc.W, sc.P, sc.sc, sc.scales, y_f32, t0, nch, T, hk, hv, C, cs);
+            } else {
+                launch_flashqla_v2_scan<8, true>(state, hbuf, sc.kq, sc.W, sc.P, sc.sc, sc.scales, y_f32, t0, nch, T, hk, hv, C, cs);
+            }
         } else {
             if (base2_sfu) {
                 gdn_flashqla_v2_kkt_solve_kernel<false, true><<<dim3(static_cast<unsigned>(nch), static_cast<unsigned>(hk), 1u),
@@ -1537,8 +1592,11 @@ bool gdn_flashqla_v2_chunk_scan_and_norm(
                                                                  256u, 0, cs>>>(
                     hbuf, gate, beta, sc.kq, sc.W, sc.P, sc.sc, sc.scales, t0, T, hk, hv, C);
             }
-            gdn_flashqla_v2_scan_kernel<8, false><<<static_cast<unsigned>(hv * 8), 96u, 0, cs>>>(
-                state, hbuf, sc.kq, sc.W, sc.P, sc.sc, sc.scales, y_f32, t0, nch, T, hk, hv, C);
+            if (scan_ntl == 4) {
+                launch_flashqla_v2_scan<4, false>(state, hbuf, sc.kq, sc.W, sc.P, sc.sc, sc.scales, y_f32, t0, nch, T, hk, hv, C, cs);
+            } else {
+                launch_flashqla_v2_scan<8, false>(state, hbuf, sc.kq, sc.W, sc.P, sc.sc, sc.scales, y_f32, t0, nch, T, hk, hv, C, cs);
+            }
         }
     }
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -1581,7 +1639,7 @@ bool prefill_try_gdn_flashqla_v2_agx(
     if (!sc.kq || !sc.W || !sc.P || !sc.sc || !sc.scales) return false;
 
     // Emit BF16 into y16 ONLY when BF16OUT is enabled, T >= 256, ld16 == 0, caller accepts BF16,
-    // AND K_GRP=128 consumer is active so upstream FP16 GEMM never sees BF16 bits!
+    // AND K_GRP=128 consumer is active so upstream FP16 GEMM never sees BF16 bits.
     const bool kgrp128_on = env().gdn_kgrp128 || env().pf_w8i8_kgrp == 2 || env().pf_w8i8_kgrp == 128;
     const bool emit_bf16 = env().pf_gdn_bf16out && kgrp128_on && T >= 256 && ld16 == 0 && out_bf16_used != nullptr;
     const bool use_bf16_mma = (mode == 2);

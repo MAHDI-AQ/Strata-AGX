@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strata-AGX `8/8` Cold-Drop Bitwise Determinism Gate (`L328`).
+"""Strata-AGX `8/8` Cold-Drop Bitwise Determinism Gate.
 
 Fires `N` independent greedy (`temperature=0, seed=42, repetition_penalty=1.0`) requests
 and asserts `N/N` (`8/8`) identical SHA-256 outputs, detecting silent zero-Xid non-ECC
@@ -229,7 +229,7 @@ def evaluate_runs(
         for r in records
     ]
     return {
-        "gate": "cold_drop_determinism_l328",
+        "gate": "cold_drop_determinism_gate",
         "pass": len(failures) == 0,
         "node_label": node_label,
         "mem_offset_mhz": mem_offset_mhz,
@@ -331,7 +331,7 @@ def run_cold_drop_gate(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Strata-AGX 8/8 Cold-Drop Bitwise Determinism Gate (L328).")
+    ap = argparse.ArgumentParser(description="Strata-AGX 8/8 Cold-Drop Bitwise Determinism Gate.")
     ap.add_argument("--url", default=DEFAULT_URL)
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--api-key", default="")

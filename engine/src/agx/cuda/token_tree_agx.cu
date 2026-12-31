@@ -1,9 +1,9 @@
-// src/agx/cuda/token_tree_agx.cu - Zero-Spill Exact KL = 0.000000 Multi-Branch & Dual-Source
+// src/agx/cuda/token_tree_agx.cu - Zero-Reg-Spill Exact KL = 0.000000 Multi-Branch & Dual-Source
 // Token-Tree Rejection Sampler Kernels (`STRATA_TOKEN_TREE=1`, default=0).
 //
 // Compiled as standalone `-rdc=false` TU inside `strata_kernels` (WITHOUT `-use_fast_math`,
-// keeping IEEE double precision for softmax/residual normalization and 0 STACK / 0 LOCAL spills
-// across both sm_86 and sm_89!).
+// keeping IEEE double precision for softmax/residual normalization and 0 B ptxas reg-spills
+// across both sm_86 and sm_89).
 //
 // All dynamic per-node support arrays (`s_ids`, `s_logits`, `s_p`, `s_r`, `s_child_*`) live
 // strictly in `__shared__` memory so PTXAS allocates 0 stack frame bytes and 0 local spills.
@@ -33,7 +33,7 @@ __device__ __forceinline__ float tt_apply_penalties(float logit, int count,
 }
 
 // =================================================================================================
-// Stage 1: Exact Block Top-K Extraction With Penalties & Logit Bias (0 local arrays -> 0 spills)
+// Stage 1: Exact Block Top-K Extraction With Penalties & Logit Bias (0 local arrays -> 0 B ptxas reg-spills)
 // =================================================================================================
 // Grid:  (n_blocks, T)
 // Block: 256 threads (8 warps)
@@ -146,7 +146,7 @@ __global__ void token_tree_topk_part_agx_kernel(const float* __restrict__ logits
 }
 
 // =================================================================================================
-// Shared Single-Warp Exact KL = 0.000000 Rejection Engine (Strictly __shared__ Scratch -> 0 Spills)
+// Shared Single-Warp Exact KL = 0.000000 Rejection Engine (Strictly __shared__ Scratch -> 0 B ptxas reg-spills)
 // =================================================================================================
 
 struct TokenTreeWarpSmem {
@@ -519,7 +519,7 @@ __global__ void token_tree_reject_merge_agx_kernel(const int2* __restrict__ cand
 }
 
 // =================================================================================================
-// Direct Normalized-Support Rejection Kernel (Parity & Microbench Entry Point, 0 Spills)
+// Direct Normalized-Support Rejection Kernel (Parity & Microbench Entry Point, 0 B ptxas reg-spills)
 // =================================================================================================
 
 __launch_bounds__(32, 4)

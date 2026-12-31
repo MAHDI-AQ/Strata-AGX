@@ -35,13 +35,24 @@ struct Layout {
 
 bool sync_e12_shadow_quantize(const QsaState& st, int64_t rows, bool queued, std::string& error) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-    STRATA_AGX_HOOK(if (rows > 0) { cudaStream_t acs = nullptr; if (conversation_detail::private_stream(acs) == cudaSuccess) strata::agx::qsa_indexer_tc_resync_pooled_agx(st.idx_pooled, 0, rows, acs, !queued); });   // AGX-HOOK:qsa-idx-tc-snap-q
+    cudaStream_t restore_cs = nullptr;
+    bool use_restore_stream = false;
+#ifdef STRATA_AGX_EXT
+    if (parallel_restore_stage_active_agx()) {
+        restore_cs = static_cast<cudaStream_t>(parallel_restore_stage_stream_agx());
+        use_restore_stream = (restore_cs != nullptr);
+    }
+#endif
+    const bool eff_queued = queued || use_restore_stream;
+    STRATA_AGX_HOOK(if (rows > 0) { cudaStream_t acs = restore_cs; if (acs != nullptr || conversation_detail::private_stream(acs) == cudaSuccess) strata::agx::qsa_indexer_tc_resync_pooled_agx(st.idx_pooled, 0, rows, acs, !eff_queued); });   // AGX-HOOK:qsa-idx-tc-snap-q
     if (st.idx_pooled_q8 == nullptr || st.idx_pooled_q8_meta == nullptr || rows <= 0) return true;
-    cudaStream_t cs = nullptr;
-    const cudaError_t se = conversation_detail::private_stream(cs);
-    if (se != cudaSuccess) {
-        error = std::string("conversation snapshot e12 shadow stream: ") + cudaGetErrorString(se);
-        return false;
+    cudaStream_t cs = restore_cs;
+    if (cs == nullptr) {
+        const cudaError_t se = conversation_detail::private_stream(cs);
+        if (se != cudaSuccess) {
+            error = std::string("conversation snapshot e12 shadow stream: ") + cudaGetErrorString(se);
+            return false;
+        }
     }
     try {
         strata::kernels::e12_decode_quantize_pooled_rows(st.idx_pooled, st.idx_pooled_q8,
@@ -50,7 +61,7 @@ bool sync_e12_shadow_quantize(const QsaState& st, int64_t rows, bool queued, std
         error = std::string("conversation snapshot e12 shadow quantize: ") + ex.what();
         return false;
     }
-    if (!queued) {
+    if (!eff_queued) {
         const cudaError_t sy = cudaStreamSynchronize(cs);
         if (sy != cudaSuccess) {
             error = std::string("conversation snapshot e12 shadow sync: ") + cudaGetErrorString(sy);
@@ -321,6 +332,40 @@ bool on_device(const void* p) {
     return at.type == cudaMemoryTypeDevice;
 #endif
 }
+
+#ifdef STRATA_AGX_EXT
+bool kv_dst_cpu_writable_agx(const QsaState& st, const void* p) noexcept {
+    if (p == nullptr) return false;
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    (void) st;
+    return false;
+#else
+    const bool distinct_alias =
+        (st.host_cpu_base != nullptr && st.host_device_base != nullptr && st.host_cpu_base != st.host_device_base);
+    cudaPointerAttributes at{};
+    const cudaError_t e = cudaPointerGetAttributes(&at, p);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        return parallel_restore_dst_is_cpu_writable_agx(
+            ParallelRestorePtrKindAgx::QueryError, false, distinct_alias);
+    }
+    ParallelRestorePtrKindAgx kind = ParallelRestorePtrKindAgx::QueryError;
+    bool host_alias_matches = false;
+    if (at.type == cudaMemoryTypeUnregistered) {
+        kind = ParallelRestorePtrKindAgx::UnregisteredHost;
+        host_alias_matches = true;
+    } else if (at.type == cudaMemoryTypeHost) {
+        kind = ParallelRestorePtrKindAgx::PinnedHost;
+        host_alias_matches = (at.hostPointer == nullptr || at.hostPointer == p);
+    } else if (at.type == cudaMemoryTypeDevice) {
+        kind = ParallelRestorePtrKindAgx::Device;
+    } else if (at.type == cudaMemoryTypeManaged) {
+        kind = ParallelRestorePtrKindAgx::Managed;
+    }
+    return parallel_restore_dst_is_cpu_writable_agx(kind, host_alias_matches, distinct_alias);
+#endif
+}
+#endif
 // STRATA_PARK_TRACE: where conversation_kv_save's time goes since the park's begin (ms): the pointer-attribute
 // queries, the host buffer resizes and the copies (into the stage, or the synchronous ones).  Read by the park trace.
 struct KvSaveTrace { double attrs = 0, resize = 0, copy = 0; long resize_faults = 0; };
@@ -664,7 +709,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     if (!host_spans.empty()) {
         const bool trace = park_trace_on();
         const auto tc0 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        parallel_host_memcpy(host_spans);
+        if (STRATA_AGX_IF(strata::agx::env().park_async_pipeline)) { STRATA_AGX_HOOK(strata::agx::park_async_host_copy_submit_kv_agx(image, host_spans)); } else { parallel_host_memcpy(host_spans); }   // AGX-HOOK:async-park-host-copy
         if (trace)
             kv_save_trace().copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
     }
@@ -705,13 +750,23 @@ void sync_ring_positions(const QsaState& st, int64_t captured, int64_t upto) {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
+    cudaStream_t cs = nullptr;
+#ifdef STRATA_AGX_EXT
+    if (parallel_restore_stage_active_agx()) {
+        cs = static_cast<cudaStream_t>(parallel_restore_stage_stream_agx());
+        if (st.kv_mode == 2 && upto > 0) {
+            // Draft ring restore reads st.host on GPU: flush queued host copies before launching.
+            parallel_restore_flush_host_memcpy_agx();
+        }
+    }
+#endif
+    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, cs);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
-                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, cs);
     }
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) return true;
@@ -836,17 +891,28 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
+    // Full host-copy join before overwriting live `st`: any in-flight AsyncHostCopyPool job from a
+    // prior park may still be reading live `st` host KV buffers even when `image` itself is settled.
+    STRATA_AGX_HOOK(if (strata::agx::env().park_async_pipeline) strata::agx::park_async_host_copy_join_all_agx());   // AGX-HOOK:async-park-host-join-restore
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr && !STRATA_AGX_IF(strata::agx::park_ring_kv_has_tag_cur_dev_agx(image.dev_tag))) conversation_park_join();   // AGX-HOOK:park-ring-kv-nojoin
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    const bool par_restore = STRATA_AGX_IF(parallel_restore_stage_active_agx());
+    auto restore_h2d_part = [&](void* dev_dst, const void* host_src, size_t n) -> bool {
+#ifdef STRATA_AGX_EXT
+        if (par_restore) return parallel_restore_h2d_agx(dev_dst, host_src, n, error);
+#endif
+        return transfer(dev_dst, host_src, n, error);
+    };
     if (st.shared_kv) {
         conversation_park_join();
+        void* skv_stream = STRATA_AGX_OR(par_restore ? parallel_restore_stage_stream_agx() : nullptr, nullptr);
         if (st.shared_kv_layer_idx == 0) {
-            shared_kv_release_from(*st.shared_kv, 0, nullptr);
-            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+            shared_kv_release_from(*st.shared_kv, 0, skv_stream);
+            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, skv_stream, error)) return false;
         }
         const int64_t n_pages = (upto + image.page_size - 1) / image.page_size;
         for (size_t i = 0; i < 4; ++i) {
@@ -854,7 +920,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
                     [&](size_t logical_off, void* dev_dst, size_t bytes) {
                         return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                            return restore_h2d_part(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n);
                         });
                     }, error)) return false;
         }
@@ -864,14 +930,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
                 if (n_completed > 0 && !shared_kv_restore_idx_pooled(*st.shared_kv, st.shared_kv_layer_idx, n_completed,
                         [&](size_t logical_off, void* dev_dst, size_t bytes) {
                             return src[4]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                                return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                                return restore_h2d_part(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n);
                             });
                         }, error)) return false;
             } else {
                 if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                        return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+                        return restore_h2d_part(static_cast<uint8_t*>(dst[4]) + at, p, n);
                     })) return false;
-                if (!sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
+                if (!sync_e12_shadow_quantize(st, image.pooled_rows, par_restore, error)) return false;
             }
         }
         return true;
@@ -881,16 +947,46 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring) && image.dev_tag != 0) {   // AGX-HOOK:park-ring-kv-restore
         const int rr = STRATA_AGX_OR(strata::agx::park_ring_kv_restore_cur_dev_agx(image.dev_tag, dst, sizes, error), 0);
         if (rr < 0) return false;
-        if (rr > 0) { if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false; sync_ring_positions(st, upto, upto); return refresh_residency(st, g, upto, error); } else conversation_park_join();
+        if (rr > 0) { if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, par_restore, error)) return false; sync_ring_positions(st, upto, upto); return refresh_residency(st, g, upto, error); } else conversation_park_join();
     }
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
-        for (size_t i = 0; i < src.size(); ++i)
+        for (size_t i = 0; i < src.size(); ++i) {
+#ifdef STRATA_AGX_EXT
+            if (par_restore) {
+                if (!parallel_restore_d2d_agx(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error))
+                    return false;
+                continue;
+            }
+#endif
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
-        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
+        }
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, par_restore, error)) return false;
         sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
+#ifdef STRATA_AGX_EXT
+    if (par_restore && st.kv_mode != 0) {
+        // Guard per-buffer CPU-writability via cudaPointerGetAttributes: ONLY queue host memcpy when
+        // dst[i] is confirmed CPU-writable host memory (cudaMemoryTypeHost/Unregistered without a
+        // distinct device-mapped alias). Device VAs (e.g., WDDM cudaHostGetDevicePointer 0x274000000)
+        // MUST route through parallel_restore_h2d_agx to avoid 8-thread SIGSEGV write faults.
+        if (!parallel_restore_dispatch_kv_parts_agx(
+                dst, sizes,
+                [&](size_t part, size_t nbytes, auto&& fn) { return src[part]->visit(0, nbytes, fn); },
+                [&](const void* ptr) { return kv_dst_cpu_writable_agx(st, ptr); },
+                [&](void* out, const void* in, size_t n) { parallel_restore_queue_host_memcpy_agx(out, in, n); },
+                [&](void* out, const void* in, size_t n, std::string& e) {
+                    return parallel_restore_h2d_agx(out, in, n, e);
+                },
+                error)) {
+            return false;
+        }
+        if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, true, error)) return false;
+        sync_ring_positions(st, upto, upto);
+        return refresh_residency(st, g, upto, error);
+    }
+#endif
     if (park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
@@ -902,23 +998,25 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         }
         parallel_host_memcpy(host_spans);
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+                return restore_h2d_part(static_cast<uint8_t*>(dst[4]) + at, p, n);
             })) return false;
-        if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
+        if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, par_restore, error)) return false;
         sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                return restore_h2d_part(static_cast<uint8_t*>(dst[i]) + at, p, n);
             })) return false;
-    if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
+    if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, par_restore, error)) return false;
     sync_ring_positions(st, upto, upto);
     return refresh_residency(st, g, upto, error);
 }
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
+    // Full host-copy join before overwriting live `st` on prefix restore.
+    STRATA_AGX_HOOK(if (strata::agx::env().park_async_pipeline) strata::agx::park_async_host_copy_join_all_agx());   // AGX-HOOK:async-park-host-join-restore-p
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
     if (slot == nullptr && !STRATA_AGX_IF(strata::agx::park_ring_kv_has_tag_cur_dev_agx(image.dev_tag))) conversation_park_join();   // AGX-HOOK:park-ring-kv-nojoin-p
     if (upto < 0 || upto > captured) {
@@ -936,11 +1034,19 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
+    const bool par_restore = STRATA_AGX_IF(parallel_restore_stage_active_agx());
+    auto restore_h2d_part = [&](void* dev_dst, const void* host_src, size_t n) -> bool {
+#ifdef STRATA_AGX_EXT
+        if (par_restore) return parallel_restore_h2d_agx(dev_dst, host_src, n, error);
+#endif
+        return transfer(dev_dst, host_src, n, error);
+    };
     if (st.shared_kv) {
         conversation_park_join();
+        void* skv_stream = STRATA_AGX_OR(par_restore ? parallel_restore_stage_stream_agx() : nullptr, nullptr);
         if (st.shared_kv_layer_idx == 0) {
-            shared_kv_release_from(*st.shared_kv, 0, nullptr);
-            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+            shared_kv_release_from(*st.shared_kv, 0, skv_stream);
+            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, skv_stream, error)) return false;
         }
         const int64_t n_pages = l.cells / l.page_size;
         for (size_t i = 0; i < 4; ++i) {
@@ -948,7 +1054,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
                     [&](size_t logical_off, void* dev_dst, size_t bytes) {
                         return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                            return restore_h2d_part(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n);
                         });
                     }, error)) return false;
         }
@@ -958,14 +1064,14 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
                 if (n_completed > 0 && !shared_kv_restore_idx_pooled(*st.shared_kv, st.shared_kv_layer_idx, n_completed,
                         [&](size_t logical_off, void* dev_dst, size_t bytes) {
                             return src[4]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                                return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                                return restore_h2d_part(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n);
                             });
                         }, error)) return false;
             } else {
                 if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
-                        return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+                        return restore_h2d_part(static_cast<uint8_t*>(dst[4]) + at, p, n);
                     })) return false;
-                if (!sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
+                if (!sync_e12_shadow_quantize(st, l.pooled_rows, par_restore, error)) return false;
             }
         }
         return true;
@@ -975,16 +1081,42 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring) && image.dev_tag != 0) {   // AGX-HOOK:park-ring-kv-restore-p
         const int rr = STRATA_AGX_OR(strata::agx::park_ring_kv_restore_cur_dev_agx(image.dev_tag, dst, sizes, error), 0);
         if (rr < 0) return false;
-        if (rr > 0) { if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false; sync_ring_positions(st, captured, upto); return refresh_residency(st, g, upto, error); } else conversation_park_join();
+        if (rr > 0) { if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, par_restore, error)) return false; sync_ring_positions(st, captured, upto); return refresh_residency(st, g, upto, error); } else conversation_park_join();
     }
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
-        for (size_t i = 0; i < src.size(); ++i)
+        for (size_t i = 0; i < src.size(); ++i) {
+#ifdef STRATA_AGX_EXT
+            if (par_restore) {
+                if (!parallel_restore_d2d_agx(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error))
+                    return false;
+                continue;
+            }
+#endif
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
-        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
+        }
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, par_restore, error)) return false;
         sync_ring_positions(st, captured, upto);
         return refresh_residency(st, g, upto, error);
     }
+#ifdef STRATA_AGX_EXT
+    if (par_restore && st.kv_mode != 0) {
+        if (!parallel_restore_dispatch_kv_parts_agx(
+                dst, sizes,
+                [&](size_t part, size_t nbytes, auto&& fn) { return src[part]->visit(0, nbytes, fn); },
+                [&](const void* ptr) { return kv_dst_cpu_writable_agx(st, ptr); },
+                [&](void* out, const void* in, size_t n) { parallel_restore_queue_host_memcpy_agx(out, in, n); },
+                [&](void* out, const void* in, size_t n, std::string& e) {
+                    return parallel_restore_h2d_agx(out, in, n, e);
+                },
+                error)) {
+            return false;
+        }
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, true, error)) return false;
+        sync_ring_positions(st, captured, upto);
+        return refresh_residency(st, g, upto, error);
+    }
+#endif
     if (park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
@@ -996,17 +1128,17 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         }
         parallel_host_memcpy(host_spans);
         if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+                return restore_h2d_part(static_cast<uint8_t*>(dst[4]) + at, p, n);
             })) return false;
-        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
+        if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, par_restore, error)) return false;
         sync_ring_positions(st, captured, upto);
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                return restore_h2d_part(static_cast<uint8_t*>(dst[i]) + at, p, n);
             })) return false;
-    if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, false, error)) return false;
+    if (sizes[4] > 0 && !sync_e12_shadow_quantize(st, l.pooled_rows, par_restore, error)) return false;
     sync_ring_positions(st, captured, upto);
     return refresh_residency(st, g, upto, error);
 }
@@ -1332,6 +1464,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
 }
 
 bool conversation_park_join() {
+    STRATA_AGX_HOOK(if (strata::agx::env().park_async_pipeline) strata::agx::park_async_host_copy_join_all_agx());   // AGX-HOOK:async-park-host-join
     if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) return STRATA_AGX_OR(strata::agx::park_ring_kv_join_agx(-1), true);   // AGX-HOOK:park-ring-kv-join
     ParkAsync& a = park_async();
     std::lock_guard<std::mutex> lk(a.mu);
@@ -1433,7 +1566,14 @@ void conversation_park_async_abandon() {
 }
 
 bool conversation_park_async_launch(std::string& error) {
-    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) return STRATA_AGX_OR(strata::agx::park_ring_kv_launch_cur_dev_agx(error), true);   // AGX-HOOK:park-ring-kv-launch
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) {
+        cudaStream_t src_s = nullptr;
+        if (conversation_detail::private_stream(src_s) != cudaSuccess) {
+            (void) cudaGetLastError();
+            src_s = nullptr;
+        }
+        return STRATA_AGX_OR(strata::agx::park_ring_kv_launch_cur_dev_agx(error, static_cast<void*>(src_s)), true);   // AGX-HOOK:park-ring-kv-launch
+    }
     ParkAsync& a = park_async();
     if (!a.active) return true;
     a.active = false;
@@ -1528,12 +1668,360 @@ size_t conversation_park_vram_release_all() {
 }
 
 void conversation_park_join_for(const SavedConversation& image) {
-    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) { size_t rh = 0; for (const auto& k : image.kv) rh += STRATA_AGX_IF(strata::agx::park_ring_kv_has_tag_cur_dev_agx(k.dev_tag)) ? 1 : 0; if (rh < image.kv.size()) STRATA_AGX_HOOK((void) strata::agx::park_ring_kv_join_cur_dev_agx()); return; }   // AGX-HOOK:park-ring-join-for
+    // Full host-copy join before overwriting live `st` on restore: an in-flight AsyncHostCopyPool
+    // job from a prior park may still be reading live `st` host buffers even if `image` is settled.
+    STRATA_AGX_HOOK(if (strata::agx::env().park_async_pipeline) strata::agx::park_async_host_copy_join_all_agx());   // AGX-HOOK:async-park-host-join-for
+    if (STRATA_AGX_IF(strata::agx::env().park_per_device_ring)) { size_t rh = 0; for ([[maybe_unused]] const auto& k : image.kv) rh += STRATA_AGX_IF(strata::agx::park_ring_kv_has_tag_cur_dev_agx(k.dev_tag)) ? 1 : 0; if (rh < image.kv.size()) STRATA_AGX_HOOK((void) strata::agx::park_ring_kv_join_cur_dev_agx()); return; }   // AGX-HOOK:park-ring-join-for
     size_t hits = 0;
     for (const auto& k : image.kv) hits += vram_kv_find(k.dev_tag) != nullptr ? 1 : 0;
     if (park_trace() && park_vram_budget() != 0)
         std::fprintf(stderr, "strata parktrace: kv restore: %zu of %zu layers from the slot\n", hits, image.kv.size());
     if (hits < image.kv.size()) conversation_park_join();
 }
+
+#ifdef STRATA_AGX_EXT
+namespace {
+constexpr int kParallelRestoreMaxDevs = 16;
+constexpr size_t kParallelRestoreBounceBytes = size_t{4} << 20;  // 4 MiB double-buffered pinned H2D slab
+
+struct ParallelRestoreDevState {
+    std::mutex mu;
+    bool initialized = false;
+    int dev = -1;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    cudaStream_t stream = nullptr;
+    void* bounce[2] = {nullptr, nullptr};
+    cudaEvent_t piece_ev[2] = {nullptr, nullptr};
+    cudaEvent_t fence_ev = nullptr;
+#endif
+    int cur_slot = 0;
+    size_t cur_cursor = 0;
+    bool slot_in_flight[2] = {false, false};
+    std::vector<HostCopySpan> host_spans;
+
+    // Anti-Xid invariant: NEVER call CUDA teardown APIs from static destructors!
+    ~ParallelRestoreDevState() noexcept = default;
+};
+
+ParallelRestoreDevState& parallel_restore_dev_state(int dev) {
+    static std::array<ParallelRestoreDevState, kParallelRestoreMaxDevs>* states =
+        new std::array<ParallelRestoreDevState, kParallelRestoreMaxDevs>();
+    const int idx = (dev >= 0 && dev < kParallelRestoreMaxDevs) ? dev : 0;
+    return (*states)[static_cast<size_t>(idx)];
+}
+
+thread_local ParallelRestoreDevState* g_tl_parallel_restore_state = nullptr;
+}  // namespace
+
+ScopedParallelRestoreStageAgx::ScopedParallelRestoreStageAgx(int dev, void* fence_stream, std::string& error,
+                                                             void* fence_stream2, void* fence_stream3)
+    : dev_(dev) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    (void) fence_stream;
+    (void) fence_stream2;
+    (void) fence_stream3;
+    (void) error;
+    ok_ = true;
+    finalized_ = true;
+#else
+    if (dev < 0 || dev >= kParallelRestoreMaxDevs) {
+        error = "parallel restore: invalid CUDA device ordinal";
+        return;
+    }
+    ParallelRestoreDevState& st = parallel_restore_dev_state(dev);
+    st.mu.lock();
+    st.dev = dev;
+    st.cur_slot = 0;
+    st.cur_cursor = 0;
+    st.slot_in_flight[0] = false;
+    st.slot_in_flight[1] = false;
+    st.host_spans.clear();
+
+    if (!st.initialized) {
+        cudaError_t e = cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking);
+        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&st.piece_ev[0], cudaEventDisableTiming);
+        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&st.piece_ev[1], cudaEventDisableTiming);
+        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&st.fence_ev, cudaEventDisableTiming);
+        if (e != cudaSuccess) {
+            if (e != cudaErrorCudartUnloading && e != cudaErrorContextIsDestroyed) {
+                if (st.fence_ev)    (void) cudaEventDestroy(st.fence_ev);
+                if (st.piece_ev[1]) (void) cudaEventDestroy(st.piece_ev[1]);
+                if (st.piece_ev[0]) (void) cudaEventDestroy(st.piece_ev[0]);
+                if (st.stream)      (void) cudaStreamDestroy(st.stream);
+            }
+            st.fence_ev = nullptr;
+            st.piece_ev[1] = nullptr;
+            st.piece_ev[0] = nullptr;
+            st.stream = nullptr;
+            error = std::string("parallel restore stream/event init: ") + cudaGetErrorString(e);
+            (void) cudaGetLastError();
+            st.mu.unlock();
+            return;
+        }
+        // Allocate dedicated double-buffered 4 MiB pinned H2D slabs (isolated from park_per_device_ring).
+        // If pinned allocation fails under tight host RAM, fall back safely to per-copy sync H2D.
+        if (cudaHostAlloc(&st.bounce[0], kParallelRestoreBounceBytes, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&st.bounce[1], kParallelRestoreBounceBytes, cudaHostAllocDefault) != cudaSuccess) {
+            if (st.bounce[0]) { (void) cudaFreeHost(st.bounce[0]); st.bounce[0] = nullptr; }
+            if (st.bounce[1]) { (void) cudaFreeHost(st.bounce[1]); st.bounce[1] = nullptr; }
+            (void) cudaGetLastError();
+        }
+        st.initialized = true;
+    }
+
+    // GPU-only non-blocking ordering fence before overwriting session state:
+    // 1) Fence after any in-flight park_per_device_ring D2D pack on this GPU (zero d2h_stream stall).
+    // 2) Fence after the stage's compute stream (`fence_stream`) and legacy stream (`nullptr`).
+    if (strata::agx::env().park_per_device_ring) {
+        (void) strata::agx::park_ring_kv_fence_stream_agx(dev, static_cast<void*>(st.stream));
+    }
+    auto fence_after = [&](cudaStream_t src_s) -> bool {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const cudaError_t cap_err = cudaStreamIsCapturing(src_s, &cap);
+        if (cap_err != cudaSuccess) {
+            error = std::string("parallel restore capture status: ") + cudaGetErrorString(cap_err);
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (cap != cudaStreamCaptureStatusNone) return true;
+        cudaError_t fe = cudaEventRecord(st.fence_ev, src_s);
+        if (fe == cudaSuccess) fe = cudaStreamWaitEvent(st.stream, st.fence_ev, 0);
+        if (fe != cudaSuccess) {
+            error = std::string("parallel restore pre-fence: ") + cudaGetErrorString(fe);
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    };
+    if (fence_stream != nullptr && !fence_after(static_cast<cudaStream_t>(fence_stream))) {
+        st.mu.unlock();
+        return;
+    }
+    if (fence_stream2 != nullptr && fence_stream2 != fence_stream &&
+        !fence_after(static_cast<cudaStream_t>(fence_stream2))) {
+        st.mu.unlock();
+        return;
+    }
+    if (fence_stream3 != nullptr && fence_stream3 != fence_stream && fence_stream3 != fence_stream2 &&
+        !fence_after(static_cast<cudaStream_t>(fence_stream3))) {
+        st.mu.unlock();
+        return;
+    }
+    if (!fence_after(nullptr)) {
+        st.mu.unlock();
+        return;
+    }
+
+    g_tl_parallel_restore_state = &st;
+    ok_ = true;
+#endif
+}
+
+bool ScopedParallelRestoreStageAgx::finalize(std::string& error) {
+    if (!ok_) return false;
+    if (finalized_) return true;
+    finalized_ = true;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    (void) error;
+    return true;
+#else
+    ParallelRestoreDevState* st = g_tl_parallel_restore_state;
+    if (st == nullptr) return true;
+    // Overlap remaining CPU host->host KV copies with tail GPU H2D DMAs & residency kernels!
+    if (!st->host_spans.empty()) {
+        std::vector<HostCopySpan> spans;
+        spans.swap(st->host_spans);
+        parallel_host_memcpy(spans);
+    }
+    const cudaError_t se = cudaStreamSynchronize(st->stream);
+    st->cur_slot = 0;
+    st->cur_cursor = 0;
+    st->slot_in_flight[0] = false;
+    st->slot_in_flight[1] = false;
+    g_tl_parallel_restore_state = nullptr;
+    st->mu.unlock();
+    if (se != cudaSuccess) {
+        error = std::string("parallel restore stream sync: ") + cudaGetErrorString(se);
+        return false;
+    }
+    return true;
+#endif
+}
+
+ScopedParallelRestoreStageAgx::~ScopedParallelRestoreStageAgx() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (ok_ && !finalized_) {
+        ParallelRestoreDevState* st = g_tl_parallel_restore_state;
+        if (st != nullptr) {
+            if (st->stream != nullptr) (void) cudaStreamSynchronize(st->stream);
+            (void) cudaGetLastError();
+            st->host_spans.clear();
+            st->cur_slot = 0;
+            st->cur_cursor = 0;
+            st->slot_in_flight[0] = false;
+            st->slot_in_flight[1] = false;
+            g_tl_parallel_restore_state = nullptr;
+            st->mu.unlock();
+        }
+        finalized_ = true;
+    }
+#endif
+}
+
+bool parallel_restore_stage_active_agx() noexcept {
+    return g_tl_parallel_restore_state != nullptr;
+}
+
+void* parallel_restore_stage_stream_agx() noexcept {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    return nullptr;
+#else
+    return (g_tl_parallel_restore_state != nullptr)
+        ? static_cast<void*>(g_tl_parallel_restore_state->stream)
+        : nullptr;
+#endif
+}
+
+bool parallel_restore_h2d_agx(void* dev_dst, const void* host_src, size_t bytes, std::string& error) {
+    if (bytes == 0u) return true;
+    if (dev_dst == nullptr || host_src == nullptr) {
+        error = "parallel restore: missing state buffer";
+        return false;
+    }
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    return transfer(dev_dst, host_src, bytes, error);
+#else
+    ParallelRestoreDevState* st = g_tl_parallel_restore_state;
+    if (st == nullptr || st->stream == nullptr) {
+        return transfer(dev_dst, host_src, bytes, error);
+    }
+    if (st->bounce[0] == nullptr || st->bounce[1] == nullptr) {
+        cudaError_t e = core::copy_split_async(dev_dst, host_src, bytes, st->stream);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(st->stream);
+        if (e != cudaSuccess) {
+            error = std::string("parallel restore fallback h2d: ") + cudaGetErrorString(e);
+            return false;
+        }
+        core::progress_beat();
+        return true;
+    }
+
+    auto rotate_slot = [&]() -> bool {
+        const int s = st->cur_slot;
+        if (st->cur_cursor > 0u) {
+            const cudaError_t re = cudaEventRecord(st->piece_ev[s], st->stream);
+            if (re != cudaSuccess) {
+                error = std::string("parallel restore event record: ") + cudaGetErrorString(re);
+                return false;
+            }
+            st->slot_in_flight[s] = true;
+        }
+        const int next = s ^ 1;
+        if (st->slot_in_flight[next]) {
+            const cudaError_t we = cudaEventSynchronize(st->piece_ev[next]);
+            if (we != cudaSuccess) {
+                error = std::string("parallel restore bounce sync: ") + cudaGetErrorString(we);
+                return false;
+            }
+            st->slot_in_flight[next] = false;
+        }
+        st->cur_slot = next;
+        st->cur_cursor = 0u;
+        return true;
+    };
+
+    const auto* sp = static_cast<const uint8_t*>(host_src);
+    auto* dp = static_cast<uint8_t*>(dev_dst);
+    size_t rem = bytes;
+    while (rem > 0u) {
+        const size_t aligned_cursor = (st->cur_cursor + 63u) & ~size_t{63u};
+        if (aligned_cursor >= kParallelRestoreBounceBytes) {
+            if (!rotate_slot()) return false;
+            continue;
+        }
+        const size_t room = kParallelRestoreBounceBytes - aligned_cursor;
+        const size_t take = std::min(rem, room);
+        uint8_t* bp = static_cast<uint8_t*>(st->bounce[st->cur_slot]) + aligned_cursor;
+        std::memcpy(bp, sp, take);
+        // Use copy_split_async (cudaMemcpyDefault) so VRAM, WDDM device-mapped host aliases
+        // (e.g. 0x274000000), managed pointers, and STRATA_KV_HOST_LAZY split ranges all copy cleanly.
+        const cudaError_t ce = core::copy_split_async(dp, bp, take, st->stream);
+        if (ce != cudaSuccess) {
+            error = std::string("parallel restore h2d: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        st->cur_cursor = aligned_cursor + take;
+        dp += take;
+        sp += take;
+        rem -= take;
+        core::progress_beat();
+        if (rem > 0u || st->cur_cursor >= kParallelRestoreBounceBytes) {
+            if (!rotate_slot()) return false;
+        }
+    }
+    return true;
+#endif
+}
+
+bool parallel_restore_d2d_agx(void* dev_dst, const void* dev_src, size_t bytes, std::string& error) {
+    if (bytes == 0u) return true;
+    if (dev_dst == nullptr || dev_src == nullptr) {
+        error = "parallel restore d2d: missing state buffer";
+        return false;
+    }
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    return transfer(dev_dst, dev_src, bytes, error);
+#else
+    ParallelRestoreDevState* st = g_tl_parallel_restore_state;
+    if (st == nullptr || st->stream == nullptr) {
+        return transfer(dev_dst, dev_src, bytes, error);
+    }
+    const cudaError_t ce = cudaMemcpyAsync(dev_dst, dev_src, bytes, cudaMemcpyDeviceToDevice, st->stream);
+    if (ce != cudaSuccess) {
+        error = std::string("parallel restore d2d: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+#endif
+}
+
+void parallel_restore_queue_host_memcpy_agx(void* host_dst, const void* host_src, size_t bytes) {
+    if (bytes == 0u || host_dst == nullptr || host_src == nullptr) return;
+    ParallelRestoreDevState* st = g_tl_parallel_restore_state;
+    if (st == nullptr) {
+        std::memcpy(host_dst, host_src, bytes);
+        return;
+    }
+    st->host_spans.push_back({static_cast<uint8_t*>(host_dst), static_cast<const uint8_t*>(host_src), bytes});
+}
+
+void parallel_restore_flush_host_memcpy_agx() {
+    ParallelRestoreDevState* st = g_tl_parallel_restore_state;
+    if (st == nullptr || st->host_spans.empty()) return;
+    std::vector<HostCopySpan> spans;
+    spans.swap(st->host_spans);
+    parallel_host_memcpy(spans);
+}
+
+bool parallel_restore_sync_stream_agx(std::string& error) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    (void) error;
+    return true;
+#else
+    ParallelRestoreDevState* st = g_tl_parallel_restore_state;
+    if (st == nullptr || st->stream == nullptr) return true;
+    const cudaError_t se = cudaStreamSynchronize(st->stream);
+    if (se != cudaSuccess) {
+        error = std::string("parallel restore stream sync: ") + cudaGetErrorString(se);
+        return false;
+    }
+    st->cur_slot = 0;
+    st->cur_cursor = 0;
+    st->slot_in_flight[0] = false;
+    st->slot_in_flight[1] = false;
+    return true;
+#endif
+}
+#endif
 
 } // namespace strata::core

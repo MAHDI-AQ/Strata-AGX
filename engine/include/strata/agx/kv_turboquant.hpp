@@ -1,25 +1,9 @@
 #pragma once
-// include/strata/agx/kv_turboquant.hpp - Online Randomized-Hadamard (RHT-256) TurboQuant KV Cache
-// Compression Sidecar (Lloyd-Max Beta(256) Optimal Codebooks + Orthogonal SRHT-QJL Residual Correction).
-//
-// Self-contained Strata-AGX sidecar header (opt-in via STRATA_KV_TURBOQUANT=1..6, default=0).
-// Compiles cleanly in both pure C++20 host translation units and CUDA (sm_86 / sm_89) device TUs.
-//
-// Mathematical foundation (ICLR 2026 TurboQuant / arXiv:2504.19874 + Orthogonal SRHT-QJL):
-//   1. Randomized Walsh-Hadamard Rotation: R = H_256 * D_rot (D_rot in {-1,+1}^256, H_256 orthonormal).
-//      Eliminates deterministic FWHT Walsh/DC coherence spikes (e.g. attention-sink keys, kurtosis ~242 -> ~0)
-//      and maps unit-normalized head vectors onto the hypersphere S^255 with exact Beta(256) marginal density
-//      p_256(z) ~ (1 - z^2 / 256)^(253/2), z = 16 * (R x) / ||x||_2.
-//   2. Exact Finite-d=256 Beta Lloyd-Max Optimal Scalar Codebooks (2-bit, 3-bit, 4-bit):
-//      Minimizes E[(z - c(z))^2] with odd symmetry c_{M-1-k} = -c_k, zero per-32 scale overhead (single FP16
-//      L2 head norm = 0.0625 bpp vs 0.50 bpp in ggml q4_0).
-//   3. Orthogonal SRHT-QJL 1-Bit Residual Correction (S_orth = sqrt(256) * H_256 * D_qjl):
-//      Compresses residual r = k_r - k_hat_mse to 1 bit/dim via s = sign(H_256 * D_qjl * r) plus FP16 ||r||_2.
-//      Strictly unbiased inner-product estimator:
-//          <q, k>_hat = <q_r, k_hat_mse> + (kappa_256 / 16) * ||r||_2 * <H_256 * D_qjl * q_r, s>
-//      where kappa_256 = 1 / (16 * E_{u~S^255}[|u_1|]) = 1.252090798.
-//      Orthogonal S_orth cuts QJL inner-product variance by ~2.75x-3.0x vs i.i.d. Gaussian QJL
-//      ((pi/2 - 1)/d vs (pi/2)/d) while reducing projection cost from O(d^2) to O(d log d) (1 warp FWHT-256).
+// include/strata/agx/kv_turboquant.hpp - Randomized Walsh-Hadamard (RHT-256) TurboQuant KV cache
+// compression (`STRATA_KV_TURBOQUANT=1..6`, default 0; host C++20 and CUDA sm_86/sm_89 compatible).
+// Implements RHT-256 rotation, finite-d=256 Beta Lloyd-Max 2/3/4-bit scalar codebooks with single
+// FP16 head-norm scaling, and optional orthogonal SRHT-QJL 1-bit residual inner-product correction
+// (kappa_256 = 1.252090798).
 
 #include <cmath>
 #include <cstddef>
@@ -74,7 +58,7 @@ STRATA_TQ_HD const char* tq_mode_name(TqMode m) noexcept {
 // Symmetric centroids: full M=2^b table is {-pos[M/2-1], ..., -pos[0], +pos[0], ..., +pos[M/2-1]}.
 // Code mapping for b bits: sign bit = bit (b-1) (0 = negative, 1 = positive), magnitude idx = bits [0..b-2]
 // so code c in [0..2^(b-1)-1] maps to -pos[(2^(b-1)-1) - c], and code c in [2^(b-1)..2^b-1] maps to +pos[c - 2^(b-1)]
-// (strictly monotonic with c!).
+// (strictly monotonic with c).
 
 // 2-bit (M = 4): D_MSE = 0.11674004, E[c^2] = 0.88325996
 inline constexpr float kBeta256C2_0 = 0.452644345f;
@@ -246,8 +230,8 @@ STRATA_TQ_HD float tq_apply_sign_bit(float x, uint32_t mask_word, int lane) noex
 // 3. Warp-Coalesced, 4-Byte-Aligned Packed Head Structs (head_dim = 256)
 // =================================================================================================
 // Every lane l in [0..31] owns its 8 strided elements idx = i * 32 + l (i = 0..7), matching the
-// native register mapping of warp FWHT-256! Result: 100% coalesced 32B/64B/128B transactions,
-// 0 bit-straddling, 0 shared memory, 0 local spills on sm_86 and sm_89.
+// native register mapping of warp FWHT-256. Result: 100% coalesced 32B/64B/128B transactions,
+// 0 bit-straddling, 0 shared memory, 0 B ptxas reg-spills on sm_86 and sm_89.
 
 /// 3-bit Lloyd-Max MSE packed head (100 B = 3.125 bpp, 4B-aligned).
 struct alignas(4) TqHead3Mse {
@@ -399,13 +383,17 @@ inline uint16_t f32_to_f16(float f) noexcept {
         uint32_t h_mant = mant >> 13;
         if ((mant & round_bit) != 0u && (sticky != 0u || (h_mant & 1u) != 0u)) {
             ++h_mant;
-            if (h_mant == 0x400u) return static_cast<uint16_t>(sign | (h_exp + 0x400u));
+            if (h_mant == 0x400u) {
+                const uint32_t next_exp = h_exp + 0x400u;
+                // Consistent finite saturation: values rounding past 65504 clamp to 0x7BFF rather than Inf.
+                return static_cast<uint16_t>(sign | (next_exp >= 0x7C00u ? 0x7BFFu : next_exp));
+            }
         }
         return static_cast<uint16_t>(sign | h_exp | h_mant);
     }
-    if (exp >= -24) {
+    if (exp >= -25) {
         mant |= 0x00800000u;
-        const int shift = -exp - 1;
+        const int shift = -exp - 1;  // in [14, 24]
         const uint32_t half_lsb = 1u << (shift - 1);
         const uint32_t mask = (1u << shift) - 1u;
         uint32_t h_mant = mant >> shift;
@@ -819,7 +807,7 @@ inline void quantize_dequantize_q8_grp64_cpu(const float* x, float* out) noexcep
 }  // namespace tq_cpu_ref
 
 // =================================================================================================
-// 6. CUDA Sidecar Dispatch Contract (`engine/src/agx/cuda/kv_turboquant_agx.cu`, 0 spills sm_86/89)
+// 6. CUDA Sidecar Dispatch Contract (`engine/src/agx/cuda/kv_turboquant_agx.cu`, 0 B ptxas reg-spills sm_86/89)
 // =================================================================================================
 
 namespace cuda {

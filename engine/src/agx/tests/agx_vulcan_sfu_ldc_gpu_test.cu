@@ -293,7 +293,7 @@ void test_target2_sfu_ex2_and_tanh(cudaStream_t stream) {
     // --- 1B: GDN Base-2 MUFU.EX2 + ULDC ssm_a_log2e + 128K (2,048 chunks x 64) zero-drift check ---
     {
         const int layer = 7;
-        const int n_chunks = 2048;  // 2048 * 64 = 131,072 tokens (full 128K!)
+        const int n_chunks = 2048;  // 2048 * 64 = 131,072 tokens (full 128K)
         const int chunk_len = 64;
         const int hv = 8;
         int dev = 0;
@@ -311,8 +311,8 @@ void test_target2_sfu_ex2_and_tanh(cudaStream_t stream) {
         std::vector<float> h_ad(static_cast<size_t>(n_chunks) * 64u * hv);
         for (float& v : h_ad) v = -3.0f + 2.5f * (udist(rng) * 0.5f + 0.5f);  // realistic GDN alpha+dt in [-3, -0.5]
 
-        // Only allocate 64x64 P_out for 16 chunks at a time? Wait: 2048 * 8 * 4096 * 4 B = 256 MiB!
-        // Run in 4 batches of 512 chunks (= 64 MiB P_out, well within <= 350 MiB VRAM cap!) across all 131,072 tokens!
+        // Only allocate 64x64 P_out for 16 chunks at a time? Wait: 2048 * 8 * 4096 * 4 B = 256 MiB.
+        // Run in 4 batches of 512 chunks (= 64 MiB P_out, well within <= 350 MiB VRAM cap) across all 131,072 tokens.
         const int batch_chunks = 512;
         float* d_ad = nullptr;
         CanaryBuf d_p, d_end;
@@ -389,7 +389,7 @@ void test_target2_sfu_ex2_and_tanh(cudaStream_t stream) {
 
     // --- 1C: SwiGLU Epilogue (EX2+RCP vs MUFU.TANH) exact bounds + Q8_1 parity ---
     {
-        const int64_t N = 16387;  // odd tail!
+        const int64_t N = 16387;  // odd tail.
         std::vector<float> h_g(N), h_u(N);
         for (int64_t i = 0; i < N; ++i) {
             h_g[i] = -14.0f + 28.0f * (static_cast<float>(i) / static_cast<float>(N - 1));
@@ -442,7 +442,7 @@ void test_target3_const_ldc_luts(cudaStream_t stream) {
     using namespace strata::agx;
     using namespace strata::agx::cuda;
 
-    // --- 2A: Exhaustive 65,536-word ULDC+PRMT kvalues_iq4nl verification (0-ULP bit-exact!) ---
+    // --- 2A: Exhaustive 65,536-word ULDC+PRMT kvalues_iq4nl verification (0-ULP bit-exact) ---
     {
         const int n_words = 65536;
         std::vector<uint32_t> h_in(n_words);
@@ -583,7 +583,7 @@ void test_target3_const_ldc_luts(cudaStream_t stream) {
         CUDA_OK(cudaMemcpy(d_cx, h_cx.data(), h_cx.size() * 4u, cudaMemcpyHostToDevice));
         CUDA_OK(cudaMemcpy(d_cp, h_cp.data(), h_cp.size() * 4u, cudaMemcpyHostToDevice));
 
-        // 1) Uninitialized device MUST fail closed inside CUDA Graph capture (no cudaMemcpyToSymbol!)
+        // 1) Uninitialized device MUST fail closed inside CUDA Graph capture (no cudaMemcpyToSymbol)
         vulcan_const_reset_state_for_tests_agx();
         cudaGraph_t fail_graph = nullptr;
         CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
@@ -593,7 +593,7 @@ void test_target3_const_ldc_luts(cudaStream_t stream) {
         if (fail_graph != nullptr) cudaGraphDestroy(fail_graph);
         CHECK(blocked_ok, "Unuploaded __constant__ fails closed during CUDA Graph capture");
 
-        // 2) Pre-upload OUTSIDE capture -> capture -> replay -> bit-exact match!
+        // 2) Pre-upload OUTSIDE capture -> capture -> replay -> bit-exact match.
         CHECK(vulcan_const_upload_rope_agx(dev, cfg_none, stream), "pre-upload RoPE outside capture");
         CHECK(vulcan_rope_batched_ldc_agx(d_cx, d_cy_direct, cap_rows, cap_hd, 64, d_cp, nullptr, cfg_none, stream),
               "direct RoPE launch");
@@ -608,8 +608,8 @@ void test_target3_const_ldc_luts(cudaStream_t stream) {
         CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         CUDA_OK(cudaGraphLaunch(exec, stream));
         CUDA_OK(cudaStreamSynchronize(stream));
-        cudaGraphExecDestroy(exec);
-        cudaGraphDestroy(graph);
+        CUDA_OK(cudaGraphExecDestroy(exec));
+        CUDA_OK(cudaGraphDestroy(graph));
 
         std::vector<float> h_dir(h_cx.size()), h_gr(h_cx.size());
         CUDA_OK(cudaMemcpy(h_dir.data(), d_cy_direct, h_dir.size() * 4u, cudaMemcpyDeviceToHost));
@@ -719,12 +719,12 @@ void test_target1_triple_pipe(cudaStream_t stream, const std::string& mode) {
 
     std::mt19937 rng(99911u);
 
-    // --- 3A: Odd-tail, misaligned IQ4_XS (+8 B base offset!), odd nb256 & odd n_ff 0-ULP parity ---
+    // --- 3A: Odd-tail, misaligned IQ4_XS (+8 B base offset), odd nb256 & odd n_ff 0-ULP parity ---
     if (mode == "all") {
         struct TCase { int gtype; int r_cnt; int n_embd; int n_ff; size_t base_shift; };
         const TCase cases[] = {
-            {kVulcanTypeIQ4XS, 1,  768,  37, 8u},   // odd r_cnt, odd nb256=3, odd n_ff, +8B unaligned blob!
-            {kVulcanTypeIQ4XS, 5, 1280,  96, 8u},   // odd nb256=5, +8B unaligned blob!
+            {kVulcanTypeIQ4XS, 1,  768,  37, 8u},   // odd r_cnt, odd nb256=3, odd n_ff, +8B unaligned blob.
+            {kVulcanTypeIQ4XS, 5, 1280,  96, 8u},   // odd nb256=5, +8B unaligned blob.
             {kVulcanTypeIQ4XS, 8, 2048, 128, 0u},   // full BN=8, Qwen4 K=2048
             {kVulcanTypeQ4K,   3,  768,  37, 0u},   // odd r_cnt, odd nb256=3, odd n_ff
             {kVulcanTypeQ4K,   8, 2048, 128, 0u},   // full BN=8, Qwen4 K=2048
@@ -800,7 +800,7 @@ void test_target1_triple_pipe(cudaStream_t stream, const std::string& mode) {
             CUDA_OK(cudaMemcpy(hg_3.data(), dg_3.ptr<float>(), out_n * 4u, cudaMemcpyDeviceToHost));
             CUDA_OK(cudaMemcpy(hu_3.data(), du_3.ptr<float>(), out_n * 4u, cudaMemcpyDeviceToHost));
 
-            // 0-ULP bit-exact GPU-vs-GPU oracle!
+            // 0-ULP bit-exact GPU-vs-GPU oracle.
             CHECK(std::memcmp(hg_b.data(), hg_a.data(), out_n * 4u) == 0, "Design A gate 0-ULP == Baseline");
             CHECK(std::memcmp(hu_b.data(), hu_a.data(), out_n * 4u) == 0, "Design A up   0-ULP == Baseline");
             CHECK(std::memcmp(hg_b.data(), hg_3.data(), out_n * 4u) == 0, "Design B gate 0-ULP == Baseline");
@@ -883,20 +883,20 @@ void test_target1_triple_pipe(cudaStream_t stream, const std::string& mode) {
                     vulcan_triple_pipe_gu_agx(gtype, var, d_blob, blob_bytes, row_bytes, up_off,
                                               d_x, d_tok, r_cnt, n_embd, n_ff, d_g, d_u, stream);
                 }
-                cudaEvent_t ev0, ev1;
-                cudaEventCreate(&ev0);
-                cudaEventCreate(&ev1);
-                cudaEventRecord(ev0, stream);
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                CUDA_OK(cudaEventCreate(&ev0));
+                CUDA_OK(cudaEventCreate(&ev1));
+                CUDA_OK(cudaEventRecord(ev0, stream));
                 for (int i = 0; i < reps; ++i) {
                     vulcan_triple_pipe_gu_agx(gtype, var, d_blob, blob_bytes, row_bytes, up_off,
                                               d_x, d_tok, r_cnt, n_embd, n_ff, d_g, d_u, stream);
                 }
-                cudaEventRecord(ev1, stream);
-                cudaEventSynchronize(ev1);
+                CUDA_OK(cudaEventRecord(ev1, stream));
+                CUDA_OK(cudaEventSynchronize(ev1));
                 float ms = 0.0f;
-                cudaEventElapsedTime(&ms, ev0, ev1);
-                cudaEventDestroy(ev0);
-                cudaEventDestroy(ev1);
+                CUDA_OK(cudaEventElapsedTime(&ms, ev0, ev1));
+                CUDA_OK(cudaEventDestroy(ev0));
+                CUDA_OK(cudaEventDestroy(ev1));
                 return (ms * 1000.0f) / static_cast<float>(reps);
             };
 
@@ -957,7 +957,7 @@ void test_target4_l2_persistence_abba(cudaStream_t stream, const std::string& mo
     const bool is_small_l2 = (maj == 8 && minr == 6) || (static_cast<size_t>(l2) <= kVulcanSmallL2ThresholdBytes);
     // Peak VRAM strictly <= 286 MiB (< 400 MiB cap on live CUDA2):
     //   AD102 (72 MiB L2): hot = 30 MiB (100% fits 48 MiB set-aside), flood = 96 MiB (> 72 MiB L2), scrub = 160 MiB (> 2x L2)
-    //   GA102 ( 6 MiB L2): hot = 2.4 MiB (<= 2.8 MiB split cap!), flood = 10 MiB (> 6 MiB L2), scrub = 16 MiB (> 2x L2)
+    //   GA102 ( 6 MiB L2): hot = 2.4 MiB (<= 2.8 MiB split cap), flood = 10 MiB (> 6 MiB L2), scrub = 16 MiB (> 2x L2)
     const size_t hot_bytes   = is_small_l2 ? (size_t(2457600u)) : (size_t(30) << 20);
     const size_t flood_bytes = is_small_l2 ? (size_t(10) << 20) : (size_t(96) << 20);
     const size_t scrub_bytes = is_small_l2 ? (size_t(16) << 20) : (size_t(160) << 20);
@@ -977,7 +977,7 @@ void test_target4_l2_persistence_abba(cudaStream_t stream, const std::string& mo
     CUDA_OK(cudaStreamSynchronize(stream));
 
     auto run_arm = [&](bool persist_on, float& out_us, uint64_t& out_chk) {
-        // Strict Cold-L2 reset + >2x L2 scrub before EVERY arm!
+        // Strict Cold-L2 reset + >2x L2 scrub before EVERY arm.
         vulcan_l2_teardown_device_agx(dev);
         CUDA_OK(cudaCtxResetPersistingL2Cache());
         CUDA_OK(cudaMemsetAsync(d_sink, 0, sizeof(uint64_t), stream));
@@ -1012,8 +1012,8 @@ void test_target4_l2_persistence_abba(cudaStream_t stream, const std::string& mo
         CUDA_OK(cudaEventElapsedTime(&ms, ev0, ev1));
         CUDA_OK(cudaMemcpy(&out_chk, d_chk, sizeof(uint64_t), cudaMemcpyDeviceToHost));
         out_us = ms * 1000.0f;
-        cudaEventDestroy(ev0);
-        cudaEventDestroy(ev1);
+        CUDA_OK(cudaEventDestroy(ev0));
+        CUDA_OK(cudaEventDestroy(ev1));
         vulcan_l2_teardown_device_agx(dev);
     };
 
@@ -1086,7 +1086,7 @@ int main(int argc, char** argv) {
     }
 
     CUDA_OK(cudaStreamSynchronize(stream));
-    cudaStreamDestroy(stream);
+    CUDA_OK(cudaStreamDestroy(stream));
 
     if (g_failures > 0) {
         std::fprintf(stderr, "agx_vulcan_sfu_ldc_gpu_test: %d FAILURES\n", g_failures);

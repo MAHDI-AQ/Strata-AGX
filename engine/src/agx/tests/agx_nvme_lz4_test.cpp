@@ -95,7 +95,7 @@ std::vector<uint8_t> make_realistic_gdn_fp32(size_t n_bytes, uint32_t seed) {
 }
 
 // Generate 100% dense non-zero FP32 GDN state (0% zeros, full 23-bit random mantissas, narrow exponent band).
-// Raw LZ4 cannot compress this at all (1.00x bypass), whereas AVX2 exponent-aligned byte-shuffle compresses Plane 0!
+// Raw LZ4 cannot compress this at all (1.00x bypass), whereas AVX2 exponent-aligned byte-shuffle compresses Plane 0.
 std::vector<uint8_t> make_dense_nonzero_gdn_fp32(size_t n_bytes, uint32_t seed) {
     const size_t n_floats = n_bytes / sizeof(float);
     std::vector<uint8_t> buf(n_bytes, 0u);
@@ -222,7 +222,7 @@ void test_avx2_byte_shuffle_parity() {
         CHECK(sc0 == av0 && sc1 == av1 && sc2 == av2 && sc3 == av3,
               "AVX2 byte-shuffle planes bit-identical to scalar reference");
 
-        // Verify sign-invariant exponent grouping: +1.0f (0x3F800000) and -1.0f (0xBF800000) BOTH map to Plane 0 == 127!
+        // Verify sign-invariant exponent grouping: +1.0f (0x3F800000) and -1.0f (0xBF800000) BOTH map to Plane 0 == 127.
         if (n >= 10) {
             CHECK(av0[8] == 127u && av0[9] == 127u, "sign-invariant exponent grouping (+1.0f and -1.0f -> Plane 0 == 127)");
         }
@@ -272,14 +272,14 @@ void test_lz4_rfc_interop_and_hostile_bounds() {
               "lz4_block_decompress_safe roundtrips periodic pattern");
         CHECK(dec1 == src, "periodic pattern bit-exact");
 
-        // Cross-check RFC wire compatibility with existing gdn_detail::lz4_decompress_block!
+        // Cross-check RFC wire compatibility with existing gdn_detail::lz4_decompress_block.
         std::vector<uint8_t> dec2(src.size(), 0xBBu);
         CHECK(strata::core::gdn_detail::lz4_decompress_block(comp.data(), csz, dec2.data(), dec2.size()),
               "RFC LZ4 block interop with gdn_detail::lz4_decompress_block");
         CHECK(dec2 == src, "RFC LZ4 cross-decompressor bit-exact");
     }
 
-    // 3b. Every single truncation prefix [0 .. csz - 1] and trailing garbage byte MUST fail cleanly!
+    // 3b. Every single truncation prefix [0 .. csz - 1] and trailing garbage byte MUST fail cleanly.
     {
         auto src = make_realistic_gdn_fp32(16384, 777u);
         std::vector<uint8_t> comp(strata::core::lz4_block_compress_bound(src.size()));
@@ -294,7 +294,7 @@ void test_lz4_rfc_interop_and_hostile_bounds() {
         with_trailing.push_back(0x00u);
         CHECK(!strata::core::lz4_block_decompress_safe(with_trailing.data(), with_trailing.size(), dec.data(), dec.size()),
               "LZ4 block with trailing garbage byte rejected");
-        // Wrong output length (+/- 1 byte) MUST fail!
+        // Wrong output length (+/- 1 byte) MUST fail.
         CHECK(!strata::core::lz4_block_decompress_safe(comp.data(), csz, dec.data(), src.size() - 1),
               "LZ4 block rejects dst_size - 1");
         std::vector<uint8_t> bigger(src.size() + 1);
@@ -310,7 +310,7 @@ void test_lz4_rfc_interop_and_hostile_bounds() {
         CHECK(!strata::core::lz4_block_decompress_safe(bad_off0, sizeof(bad_off0), out.data(), out.size()),
               "rejects offset == 0");
 
-        // offset > op - dst attack: 4 literals, offset = 5 (> 4 bytes written!)
+        // offset > op - dst attack: 4 literals, offset = 5 (> 4 bytes written)
         const uint8_t bad_oob_off[] = {0x40u, 'A', 'B', 'C', 'D', 0x05u, 0x00u};
         CHECK(!strata::core::lz4_block_decompress_safe(bad_oob_off, sizeof(bad_oob_off), out.data(), out.size()),
               "rejects offset > written bytes (underflow guard)");
@@ -352,11 +352,11 @@ void test_lz4_rfc_interop_and_hostile_bounds() {
             CHECK(!strata::core::nvme_lz4_decompress(stream.data(), cut, out.data(), out.size(), 1, &err),
                   "truncated NLV1 stream rejected");
         }
-        // Wrong expected uncompressed size rejected!
+        // Wrong expected uncompressed size rejected.
         CHECK(!strata::core::nvme_lz4_decompress(stream.data(), stream.size(), out.data(), out.size() - 4, 1, &err),
               "NLV1 stream rejects mismatched expected uncompressed length");
 
-        // Corrupted block descriptor (even with re-signed header CRC and body_crc=0!)
+        // Corrupted block descriptor (even with re-signed header CRC and body_crc=0)
         {
             std::vector<uint8_t> evil = stream;
             strata::core::NvmeLz4StreamHeader h{};
@@ -421,7 +421,7 @@ void test_60mib_gdn_ratio_and_throughput() {
     CHECK(ratio_shuf_lz4 >= 1.80, "60 MiB realistic GDN AVX2 shuffle+LZ4 compression ratio >= 1.8x");
     CHECK(ratio_shuf_lz4 > ratio_raw_lz4, "AVX2 FP32 byte-shuffle improves ratio over raw LZ4");
 
-    // Verify 100% bit-exact roundtrip!
+    // Verify 100% bit-exact roundtrip.
     std::vector<uint8_t> dec_buf(k60MiB, 0u);
     std::string derr;
     CHECK(strata::core::nvme_lz4_decompress(comp_shuf_lz4.data(), comp_shuf_lz4.size(),
@@ -531,7 +531,7 @@ void test_q4_0_and_incompressible_bypass() {
                 q4_batch.size(), comp_q4.size(), q4_ratio);
     CHECK(q4_ratio >= 1.35, "Q4_0 sparse KV batch ratio >= 1.35x");
 
-    // 5b. Pure incompressible random data -> MUST auto-bypass (>= 92%) with 0% expansion!
+    // 5b. Pure incompressible random data -> MUST auto-bypass (>= 92%) with 0% expansion.
     const auto rnd = make_incompressible_random(size_t(4) << 20, 0xCAFEBABE12345678ULL);
     for (auto filt : {strata::core::NvmeLz4Filter::None, strata::core::NvmeLz4Filter::Fp32ByteShuffle}) {
         std::vector<uint8_t> out;
@@ -577,7 +577,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
         for (size_t i = 0; i < toks1.size(); ++i) toks1[i] = static_cast<int32_t>(100 + (i % 50000));
         for (size_t i = 0; i < toks2.size(); ++i) toks2[i] = static_cast<int32_t>(100 + (i % 50000));
 
-        // Turn 1 (commit_seq=1 -> Slot 1): STRATA_NVME_LZ4 UNSET -> legacy uncompressed!
+        // Turn 1 (commit_seq=1 -> Slot 1): STRATA_NVME_LZ4 UNSET -> legacy uncompressed.
         strata::core::DeltaV2CommitRequest r1{};
         r1.base_path_prefix = pfx;
         r1.shard_lock_path = lock_path;
@@ -603,7 +603,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
               c1.bytes_written_gdn == strata::core::kDeltaV2SlotHeaderBytes + strata::core::delta_v2_detail::align_up_4k(raw1_total),
               "default=0 Turn 1 writes exact legacy uncompressed slot");
 
-        // Probe Turn 1 header: confirm slot_flags == 0!
+        // Probe Turn 1 header: confirm slot_flags == 0.
         strata::core::PingPongGdnSlotHeader ph1{};
         std::string perr;
         CHECK(strata::core::nvme_delta_v2_probe(pfx, kModelFp, kConfigFp, &skey, ph1, perr, r1.slot_bytes, lock_path),
@@ -611,7 +611,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
         CHECK(ph1.slot_flags == 0u && ph1.total_payload_bytes == raw1_total,
               "default=0 Turn 1 header has slot_flags == 0");
 
-        // Turn 2 (commit_seq=2 -> Slot 0): Enable STRATA_NVME_LZ4=1 on 60 MiB GDN + 262K tokens!
+        // Turn 2 (commit_seq=2 -> Slot 0): Enable STRATA_NVME_LZ4=1 on 60 MiB GDN + 262K tokens.
         setenv("STRATA_NVME_LZ4", "1", 1);
         CHECK(strata::core::nvme_lz4_enabled(), "STRATA_NVME_LZ4=1 enabled");
 
@@ -630,7 +630,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
         const double slot_ratio = double(raw2_total) / double(c2.bytes_written_gdn);
         CHECK(slot_ratio >= 1.80, "60 MiB GDN + 262K tokens on-disk slot compression ratio >= 1.8x");
 
-        // Probe Turn 2 header: confirm kFlagLz4Compressed set!
+        // Probe Turn 2 header: confirm kFlagLz4Compressed set.
         strata::core::PingPongGdnSlotHeader ph2{};
         CHECK(strata::core::nvme_delta_v2_probe(pfx, kModelFp, kConfigFp, &skey, ph2, perr, r2.slot_bytes, lock_path),
               "probe compressed Turn 2 ok");
@@ -640,7 +640,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
               ph2.total_payload_bytes == c2.gdn_compressed_bytes,
               "compressed slot header carries kFlagLz4Compressed + exact uncompressed & compressed lengths");
 
-        // Restore Turn 2 (60 MiB GDN + 262K tokens) and verify bit-exactness + full end-to-end resume latency!
+        // Restore Turn 2 (60 MiB GDN + 262K tokens) and verify bit-exactness + full end-to-end resume latency.
         const auto tr0 = Clock::now();
         const auto rr2 = strata::core::nvme_delta_v2_restore(pfx, kModelFp, kConfigFp, &skey, r2.slot_bytes, nullptr, lock_path);
         const auto tr1 = Clock::now();
@@ -656,7 +656,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
                     static_cast<unsigned long long>(c2.bytes_written_gdn),
                     slot_ratio, resume_ms);
 
-        // Corrupt Slot 0 (compressed commit_seq=2) payload byte -> MUST catch CRC32C and roll back to Slot 1 (uncompressed commit_seq=1)!
+        // Corrupt Slot 0 (compressed commit_seq=2) payload byte -> MUST catch CRC32C and roll back to Slot 1 (uncompressed commit_seq=1)
         const std::string gdn_path = pfx + ".gdn.slots";
         {
             int fd = ::open(gdn_path.c_str(), O_RDWR);
@@ -674,7 +674,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
               rb_crc.commit_seq == 1 && rb_crc.gdn_payload == gdn_turn1 && rb_crc.token_ids == toks1,
               "torn/corrupted compressed Slot 0 cleanly rolls back to legacy uncompressed Slot 1");
 
-        // Defense-in-depth: forge a valid CRC32C over a CORRUPT LZ4 stream inside Slot 0 -> MUST STILL reject & roll back to Slot 1!
+        // Defense-in-depth: forge a valid CRC32C over a CORRUPT LZ4 stream inside Slot 0 -> MUST STILL reject & roll back to Slot 1.
         {
             int fd = ::open(gdn_path.c_str(), O_RDWR);
             CHECK(fd >= 0, "open gdn.slots to inject forged-CRC corrupt LZ4 stream");
@@ -697,7 +697,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
               rb_stream.gdn_payload == gdn_turn1,
               "corrupted LZ4 stream even with valid outer CRC32C cleanly rolls back to Slot 1");
 
-        // Reverse mixed check: Turn 3 (Slot 1) compressed, Turn 4 (Slot 0) uncompressed, corrupt Slot 0 -> rolls back to compressed Slot 1!
+        // Reverse mixed check: Turn 3 (Slot 1) compressed, Turn 4 (Slot 0) uncompressed, corrupt Slot 0 -> rolls back to compressed Slot 1.
         r2.commit_seq = 3;
         r2.gdn_payload = gdn_turn1.data();
         r2.gdn_payload_bytes = gdn_turn1.size();
@@ -724,7 +724,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
               "corrupted uncompressed Slot 0 cleanly rolls back to compressed Slot 1");
     }
 
-    // ---- 6b. Incompressible Random Slot & QSA Auto-Bypass (0% Expansion on Disk!) ----
+    // ---- 6b. Incompressible Random Slot & QSA Auto-Bypass (0% Expansion on Disk) ----
     {
         setenv("STRATA_NVME_LZ4", "1", 1);
         const std::string pfx = (root / "incompressible_bypass").string();
@@ -776,7 +776,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
         constexpr size_t kQ = strata::core::kDeltaV2QsaChunkBytesQ4;
         std::vector<std::vector<uint8_t>> chunks;
         for (uint32_t i = 0; i < 6; ++i) chunks.push_back(make_realistic_q4_0_chunk(kQ, 8000u + i));
-        // Chunks 6, 7: incompressible random chunks appended into an already LZ4-framed .qsa.delta!
+        // Chunks 6, 7: incompressible random chunks appended into an already LZ4-framed .qsa.delta.
         chunks.push_back(make_incompressible_random(kQ, 0xDEAD0001ULL));
         chunks.push_back(make_incompressible_random(kQ, 0xDEAD0002ULL));
 
@@ -824,7 +824,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
         const std::string qsa_path = pfx + ".qsa.delta";
         CHECK(::stat(qsa_path.c_str(), &st_t2) == 0, "stat qsa.delta after Turn 2");
 
-        // Turn 3: append incompressible chunks [6..7] (mixed raw batch inside LZ4-framed .qsa.delta!)
+        // Turn 3: append incompressible chunks [6..7] (mixed raw batch inside LZ4-framed .qsa.delta)
         const std::vector<const uint8_t*> b3 = {chunks[6].data(), chunks[7].data()};
         req.commit_seq = 3;
         req.t_leaf = 512;
@@ -835,7 +835,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
         const auto c3 = strata::core::nvme_delta_v2_commit(req);
         CHECK(c3.ok, ("QSA LZ4 Turn 3 mixed incompressible append ok: " + c3.error).c_str());
 
-        // Restore Turn 3 via BOTH flat restore and streaming callback!
+        // Restore Turn 3 via BOTH flat restore and streaming callback.
         const auto rr3 = strata::core::nvme_delta_v2_restore(pfx, kModelFp, kConfigFp, &skey, req.slot_bytes, nullptr, lock_path);
         CHECK(rr3.ok && rr3.qsa_lz4_compressed && rr3.commit_seq == 3 && rr3.committed_qsa_chunks == 8 &&
               rr3.gdn_payload == gdn3 && rr3.qsa_chunks_flat.size() == 8 * kQ,
@@ -857,7 +857,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
         CHECK(rr3_stream.ok && streamed_cnt == 8 && streamed_exact,
               "QSA LZ4 streaming callback restore bit-exact across compressed + bypassed batches");
 
-        // Corrupt Turn 3 QSA batch payload -> MUST roll back cleanly to Turn 2!
+        // Corrupt Turn 3 QSA batch payload -> MUST roll back cleanly to Turn 2.
         {
             int qfd = ::open(qsa_path.c_str(), O_RDWR);
             CHECK(qfd >= 0, "open qsa.delta to corrupt Turn 3 batch");
@@ -875,7 +875,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
               rb_qsa.committed_qsa_chunks == 6 && rb_qsa.gdn_payload == gdn2,
               "corrupted LZ4 QSA Turn 3 batch rolls back cleanly to Turn 2");
 
-        // Truncate .qsa.delta back to Turn 2 boundary -> MUST ALSO roll back cleanly to Turn 2!
+        // Truncate .qsa.delta back to Turn 2 boundary -> MUST ALSO roll back cleanly to Turn 2.
         CHECK(::truncate(qsa_path.c_str(), st_t2.st_size) == 0, "truncate LZ4 qsa.delta to Turn 2");
         const auto rb_trunc = strata::core::nvme_delta_v2_restore(pfx, kModelFp, kConfigFp, &skey, req.slot_bytes, nullptr, lock_path);
         CHECK(rb_trunc.ok && rb_trunc.rolled_back_to_prev_slot && rb_trunc.commit_seq == 2 &&
@@ -945,7 +945,7 @@ void test_nvme_delta_v2_e2e_and_tbw() {
                     tbw_reduction, 100.0 * (1.0 - double(tbw_lz4) / double(tbw_raw)));
         CHECK(tbw_reduction >= 1.80, "TbwWriteGovernor charges actual compressed bytes (>= 1.8x reduction)");
 
-        // Verify 93 GB/day hard cap still triggers non-stalling RAM-only fallback cleanly!
+        // Verify 93 GB/day hard cap still triggers non-stalling RAM-only fallback cleanly.
         gov.commit_reservation(0, 93000000000ULL, false);
         const bool allowed_over_cap = strata::agx::conv_nvme_save_session_agx(
             (root / "tbw_over_cap").string(), "s_cap", "hex_cap", skey.data(), 1, kModelFp, kConfigFp,

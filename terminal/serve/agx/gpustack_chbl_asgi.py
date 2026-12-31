@@ -9,12 +9,16 @@ using only the Python standard library.
 from __future__ import annotations
 
 import hashlib
+import hmac
+import inspect
 import json
 import logging
 import math
 import os
+import posixpath
 import re
 import threading
+import urllib.parse
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from serve.agx.chbl_router import (
@@ -667,6 +671,74 @@ async def _send_json_response(
     await send({"type": "http.response.body", "body": raw, "more_body": False})
 
 
+_INTERNAL_ROUTING_HEADERS = frozenset(
+    (
+        b"x-strata-target-url",
+        b"x-strata-routed-node",
+        b"x-strata-route-reason",
+        b"x-strata-sticky-source",
+        b"x-strata-pin-version",
+        b"x-strata-topology-epoch",
+        b"x-strata-failover-from",
+    )
+)
+
+
+def _header_key_lower_bytes(k: Any) -> bytes:
+    if isinstance(k, bytes):
+        return k.strip().lower()
+    if isinstance(k, (bytearray, memoryview)):
+        return bytes(k).strip().lower()
+    return str(k).encode("latin-1").strip().lower()
+
+
+def _strip_internal_headers(
+    raw_headers: Sequence[tuple[Any, Any]],
+    extra_keys: frozenset[bytes] | set[bytes] = frozenset(),
+) -> list[tuple[Any, Any]]:
+    strip_keys = _INTERNAL_ROUTING_HEADERS | extra_keys if extra_keys else _INTERNAL_ROUTING_HEADERS
+    return [(k, v) for k, v in raw_headers if _header_key_lower_bytes(k) not in strip_keys]
+
+
+def _normalize_api_keys(api_key: str | Sequence[str] | None) -> tuple[str, ...]:
+    if api_key is None:
+        return ()
+    if isinstance(api_key, str):
+        return tuple(k.strip() for k in api_key.split(",") if k.strip())
+    out: list[str] = []
+    for item in api_key:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return tuple(out)
+
+
+def _const_time_str_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(
+        a.encode("utf-8", errors="surrogatepass"),
+        b.encode("utf-8", errors="surrogatepass"),
+    )
+
+
+def _canonicalize_asgi_path(raw_path: str) -> str:
+    if not raw_path:
+        return ""
+    unquoted = urllib.parse.unquote(str(raw_path))
+    collapsed = re.sub(r"/{2,}", "/", unquoted)
+    normed = posixpath.normpath(collapsed)
+    if normed.startswith("//"):
+        normed = "/" + normed.lstrip("/")
+    elif not normed.startswith("/"):
+        normed = "/" + normed
+    return "" if normed == "/" else normed.rstrip("/")
+
+
+def _extract_request_api_key(headers: Mapping[str, str]) -> str:
+    auth = headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return (headers.get("x-api-key") or "").strip()
+
+
 class CHBLASGIMiddleware:
     """ASGI 3.0 middleware adding CHBL 24:12 sticky routing, `/v1/cache/warm`, and zero-502 CAS failover.
 
@@ -696,21 +768,79 @@ class CHBLASGIMiddleware:
         warm_paths: frozenset[str] = DEFAULT_WARM_PATHS,
         status_paths: frozenset[str] = DEFAULT_STATUS_PATHS,
         max_body_bytes: int | None = None,
+        api_key: str | Sequence[str] | None = None,
+        auth_fn: Callable[[dict[str, Any], Mapping[str, str]], bool | Awaitable[bool]] | None = None,
+        allow_unauthenticated_control: bool = False,
     ) -> None:
         self.app = app
         self.router = router
         self.forward_fn = forward_fn
         self.warm_fn = warm_fn
-        self.routed_paths = routed_paths
-        self.warm_paths = warm_paths
-        self.status_paths = status_paths
+        self.routed_paths = frozenset(_canonicalize_asgi_path(p) for p in routed_paths)
+        self.warm_paths = frozenset(_canonicalize_asgi_path(p) for p in warm_paths)
+        self.status_paths = frozenset(_canonicalize_asgi_path(p) for p in status_paths)
         self._explicit_max_body_bytes = max(65536, int(max_body_bytes)) if max_body_bytes is not None else None
+        self._explicit_api_keys = _normalize_api_keys(api_key)
+        self.auth_fn = auth_fn
+        self.allow_unauthenticated_control = bool(allow_unauthenticated_control)
         if asgi_zero_parse_route_enabled():
             try:
                 from serve.agx import _emit_flag_banner_once
                 _emit_flag_banner_once("STRATA_ASGI_ZERO_PARSE_ROUTE")
             except Exception:
                 pass
+
+    def _effective_api_keys(self) -> tuple[str, ...]:
+        if self._explicit_api_keys:
+            return self._explicit_api_keys
+        env_raw = (os.environ.get("STRATA_ROUTER_API_KEY") or os.environ.get("STRATA_API_KEY") or "").strip()
+        return _normalize_api_keys(env_raw) if env_raw else ()
+
+    async def _authorize_control(
+        self,
+        scope: dict[str, Any],
+        headers: Mapping[str, str],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> bool:
+        if self.auth_fn is not None:
+            res = self.auth_fn(scope, headers)
+            if inspect.isawaitable(res):
+                res = await res
+            if bool(res):
+                return True
+            await _send_json_response(
+                send,
+                401,
+                {"error": {"type": "authentication_error", "message": "missing or wrong API key"}},
+            )
+            return False
+
+        keys = self._effective_api_keys()
+        if keys:
+            given = _extract_request_api_key(headers)
+            if given and any(_const_time_str_eq(given, k) for k in keys):
+                return True
+            await _send_json_response(
+                send,
+                401,
+                {"error": {"type": "authentication_error", "message": "missing or wrong API key"}},
+            )
+            return False
+
+        if self.allow_unauthenticated_control:
+            return True
+
+        await _send_json_response(
+            send,
+            401,
+            {
+                "error": {
+                    "type": "authentication_error",
+                    "message": "control endpoint requires authentication (configure api_key, STRATA_ROUTER_API_KEY, or auth_fn)",
+                }
+            },
+        )
+        return False
 
     @property
     def max_body_bytes(self) -> int:
@@ -722,14 +852,20 @@ class CHBLASGIMiddleware:
                 await self.app(scope, receive, send)
             return
 
-        path = (scope.get("path") or "").rstrip("/")
+        path = _canonicalize_asgi_path(scope.get("path") or "")
         method = str(scope.get("method") or "GET").upper()
 
         if method == "GET" and path in self.status_paths:
+            headers = _decode_asgi_headers(scope.get("headers") or ())
+            if not await self._authorize_control(scope, headers, send):
+                return
             await _send_json_response(send, 200, self.router.stats_snapshot())
             return
 
         if method == "POST" and path in self.warm_paths:
+            headers = _decode_asgi_headers(scope.get("headers") or ())
+            if not await self._authorize_control(scope, headers, send):
+                return
             await self._handle_warm(scope, receive, send)
             return
 
@@ -738,6 +874,10 @@ class CHBLASGIMiddleware:
             return
 
         if self.app is not None:
+            raw_headers = scope.get("headers") or ()
+            clean_headers = _strip_internal_headers(raw_headers)
+            if len(clean_headers) != len(raw_headers):
+                scope = {**scope, "headers": clean_headers}
             await self.app(scope, receive, send)
             return
         await _send_json_response(send, 404, {"error": {"type": "not_found_error", "message": "not found"}})
@@ -828,11 +968,15 @@ class CHBLASGIMiddleware:
                 await send(message)
 
             try:
+                dec_hdrs = decision.response_headers()
+                extra_strip = {hk.lower().encode("latin-1") for hk in dec_hdrs}
+                clean_raw_headers = _strip_internal_headers(raw_headers, extra_strip)
                 if self.forward_fn is not None:
-                    await self.forward_fn(backend, decision, scope, raw_body, _guarded_send)
+                    fwd_scope = {**scope, "headers": clean_raw_headers}
+                    await self.forward_fn(backend, decision, fwd_scope, raw_body, _guarded_send)
                 elif self.app is not None:
-                    attempt_headers = list(raw_headers)
-                    for hk, hv in decision.response_headers().items():
+                    attempt_headers = list(clean_raw_headers)
+                    for hk, hv in dec_hdrs.items():
                         attempt_headers.append((hk.lower().encode("latin-1"), hv.encode("latin-1")))
                     attempt_headers.append((b"x-strata-target-url", backend.url.encode("latin-1")))
                     attempt_state = dict(scope.get("state") or {})

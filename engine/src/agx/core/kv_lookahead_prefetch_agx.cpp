@@ -75,7 +75,7 @@ public:
         if (bytes == 0) return nullptr;
         const strata::core::OnDevice on(device);
         void* p = nullptr;
-        // Small bounded portable pinned host staging slabs ONLY — NEVER calls cudaHostRegister!
+        // Small bounded portable pinned host staging slabs ONLY — NEVER calls cudaHostRegister.
         if (cudaHostAlloc(&p, bytes, cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
             return nullptr;
@@ -263,7 +263,7 @@ KvHostBlockSource build_host_source_from_qsa_state(const strata::core::QsaState&
     src.page_size = g.idx_block > 0 ? g.idx_block : 4;
     src.last_pos_cell = pos_cell;
     // If host_cpu_base is set and equals host_device_base (bare-metal UVA), host slab is pinned.
-    // Under WSL2 /dev/dxg, KvLookaheadPrefetcher forces the small pinned staging ring regardless!
+    // Under WSL2 /dev/dxg, KvLookaheadPrefetcher forces the small pinned staging ring regardless.
     src.host_is_pinned = (st.host_cpu_base != nullptr && st.host_device_base == st.host_cpu_base);
     src.layout = kv_prefetch_run_layout(g.n_head_kv, g.head_dim, src.page_size, src.kv_format);
 
@@ -520,9 +520,9 @@ bool KvLookaheadPrefetcher::ensure_initialized_locked(uint32_t block_bytes) {
         }
     }
 
-    // Small bounded pre-allocated pinned host staging ring (<= 16-32 MiB, WSL2 /dev/dxg safe!).
+    // Small bounded pre-allocated pinned host staging ring (<= 16-32 MiB, WSL2 /dev/dxg safe).
     // Allocated in both dxg and native modes so pageable/unpinned host slabs always have a fast safe path
-    // without ever calling cudaHostRegister!
+    // without ever calling cudaHostRegister.
     const uint64_t ring_total = cfg_.pinned_ring_mib << 20;
     const uint64_t slab_bytes = std::max<uint64_t>(kv_prefetch_align_up(aligned_stride, 4096ull),
                                                    ring_total / kKvPrefetchPinnedRingSlabs);
@@ -950,7 +950,7 @@ bool KvLookaheadPrefetcher::transfer_block_h2d_locked(const KvHostBlockSource& s
     }
 
     // Under WSL2 `/dev/dxg` OR whenever the host KV slab is not pre-pinned, ALWAYS route through the
-    // small pre-allocated pinned host staging ring (<= 16-32 MiB) — NEVER call cudaHostRegister!
+    // small pre-allocated pinned host staging ring (<= 16-32 MiB) — NEVER call cudaHostRegister.
     const bool use_pinned_ring = dxg_mode_ || !src.host_is_pinned;
     if (use_pinned_ring) {
         if (total_block_bytes > ring_slab_bytes_) return false;
@@ -975,7 +975,7 @@ bool KvLookaheadPrefetcher::transfer_block_h2d_locked(const KvHostBlockSource& s
         return true;
     }
 
-    // Bare-metal Linux with pre-pinned host KV copy: zero-copy direct async H2D DMA per run!
+    // Bare-metal Linux with pre-pinned host KV copy: zero-copy direct async H2D DMA per run.
     size_t dst_off = 0;
     for (int a = 0; a < src.layout.n_runs; ++a) {
         const uint32_t rlen = src.layout.run_bytes[static_cast<size_t>(a)];
@@ -1092,7 +1092,7 @@ bool KvLookaheadPrefetcher::await_qsa_ready(int32_t qsa_ordinal, void* compute_s
     const int bank_idx = static_cast<int>(qsa_ordinal & 1);
     StagingBank& bank = banks_[static_cast<size_t>(bank_idx)];
     if (!bank.bank_has_pending_dma || bank.bank_ready_event == nullptr) return false;
-    // Non-blocking GPU-side stream wait (ZERO host blocking!).
+    // Non-blocking GPU-side stream wait (ZERO host blocking).
     const bool ok = backend_->stream_wait_event(cfg_.device, compute_stream, bank.bank_ready_event);
     if (ok) {
         ++stats_.qsa_event_waits;

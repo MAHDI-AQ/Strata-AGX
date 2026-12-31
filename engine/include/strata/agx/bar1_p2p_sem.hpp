@@ -4,7 +4,7 @@
 // Provides:
 //   1. Pure host-testable monotonic generation counter, reverse `in_buf_free` credit state machine,
 //      fail-closed P2P direct-mode policy resolver, and Anti-Xid abort/fault control block layout.
-//   2. sm_80+ PTX primitives (compiled when __CUDA_ARCH__ >= 800, 0 spills on sm_86 & sm_89):
+//   2. sm_80+ PTX primitives (compiled when __CUDA_ARCH__ >= 800, 0 B ptxas reg-spills on sm_86 & sm_89):
 //        - Posted 128-bit BAR1-P2P store (`st.global.cs.v4.u32` -> 512 B/warp max-payload PCIe MWr TLPs)
 //        - Multi-CTA local-VRAM arrival + single system release publish (`st.release.sys.global.u32`,
 //          zero remote BAR1 atomics, 1x STG.E.STRONG.SYS instead of 3x MEMBAR.SC.SYS)
@@ -127,7 +127,7 @@ __device__ __forceinline__ void bar1_st_global_cs_v4_u32(void* dst_16b, uint4 v)
 #endif
 }
 
-/// Single system-scope release store (`STG.E.STRONG.SYS` on sm_80+; replaces 3x MEMBAR.SC.SYS!).
+/// Single system-scope release store (`STG.E.STRONG.SYS` on sm_80+; replaces 3x MEMBAR.SC.SYS).
 __device__ __forceinline__ void bar1_st_release_sys_u32(uint32_t* peer_flag_ptr, uint32_t val) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("st.release.sys.global.u32 [%0], %1;"
@@ -150,7 +150,7 @@ __device__ __forceinline__ void bar1_st_relaxed_sys_u32(uint32_t* ptr, uint32_t 
 #endif
 }
 
-/// System-scope acquire load from consumer's OWN local VRAM (zero PCIe read traffic while spinning!).
+/// System-scope acquire load from consumer's OWN local VRAM (zero PCIe read traffic while spinning).
 __device__ __forceinline__ uint32_t bar1_ld_acquire_sys_u32(const uint32_t* local_flag_ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t v = 0u;
@@ -166,7 +166,7 @@ __device__ __forceinline__ uint32_t bar1_ld_acquire_sys_u32(const uint32_t* loca
 #endif
 }
 
-/// Relaxed system-scope load for low-overhead spin polling (avoids per-spin CCTL.IVALL / system fence!).
+/// Relaxed system-scope load for low-overhead spin polling (avoids per-spin CCTL.IVALL / system fence).
 /// Pair with ONE `bar1_fence_acq_rel_sys()` / `bar1_ld_acquire_sys_u32()` ONLY after the target is reached.
 __device__ __forceinline__ uint32_t bar1_ld_relaxed_sys_u32(const uint32_t* local_flag_ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -219,19 +219,25 @@ __device__ __forceinline__ void bar1_nanosleep(uint32_t ns) {
 #endif
 }
 
-/// Multi-CTA local-VRAM arrival + single system release publish (ZERO remote BAR1 atomics!).
-///   - Single-CTA (`gridDim.x == 1`): zero fences/atomics; directly emits 1x `st.release.sys.global.u32`.
+/// Multi-CTA local-VRAM arrival + single system release publish (ZERO remote BAR1 atomics).
+///   - Single-CTA (`gridDim.x == 1`): zero atomics; orders all writing threads via `fence.acq_rel.sys`
+///     before `__syncthreads()` and thread 0's 1x `st.release.sys.global.u32`.
 ///   - Multi-CTA (`gridDim.x > 1`): each CTA orders its BAR1 posted stores at system scope (`fence.acq_rel.sys`),
 ///     increments producer's LOCAL VRAM arrival counter (`atom.acq_rel.gpu.global.add.u32`), and only the final
 ///     arriving CTA resets `local_counter = 0` and publishes `gen` via 1x `st.release.sys.global.u32`.
-__device__ __forceinline__ void bar1_multi_cta_publish_gen(
+__device__ __forceinline__ void bar1_multi_cta_publish_gen_abort_safe(
     uint32_t* local_counter,
     uint32_t* peer_flag_ptr,
     uint32_t gen,
-    const uint32_t* d_abort_or_drop = nullptr) {
+    const uint32_t* d_abort_or_drop,
+    uint32_t s_aborted) {
+    constexpr uint32_t kAbortPoisonBit = 0x80000000u;
     if (gridDim.x == 1u) {
+        if (s_aborted == 0u) {
+            bar1_fence_acq_rel_sys();
+        }
         __syncthreads();
-        if (threadIdx.x == 0u) {
+        if (threadIdx.x == 0u && s_aborted == 0u) {
             if (d_abort_or_drop == nullptr || bar1_ld_acquire_sys_u32(d_abort_or_drop) == 0u) {
                 bar1_st_release_sys_u32(peer_flag_ptr, gen);
             }
@@ -240,30 +246,44 @@ __device__ __forceinline__ void bar1_multi_cta_publish_gen(
     }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    // Order all posted BAR1 payload stores from threads in this CTA before local arrival signal.
+    if (s_aborted == 0u) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+    }
     __syncthreads();
     if (threadIdx.x == 0u) {
-        asm volatile("fence.acq_rel.sys;" ::: "memory");
+        if (s_aborted != 0u) {
+            atomicOr(local_counter, kAbortPoisonBit);
+        }
         uint32_t prev = 0u;
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                      : "=r"(prev)
                      : "l"(local_counter)
                      : "memory");
-        if (prev == gridDim.x - 1u) {
+        const uint32_t arrived = (prev & 0x7fffffffu);
+        if (arrived == gridDim.x - 1u) {
             atomicExch(local_counter, 0u);
-            if (d_abort_or_drop == nullptr || bar1_ld_acquire_sys_u32(d_abort_or_drop) == 0u) {
+            if (s_aborted == 0u && (prev & kAbortPoisonBit) == 0u &&
+                (d_abort_or_drop == nullptr || bar1_ld_acquire_sys_u32(d_abort_or_drop) == 0u)) {
                 bar1_st_release_sys_u32(peer_flag_ptr, gen);
             }
         }
     }
 #else
-    __threadfence_system();
+    if (s_aborted == 0u) {
+        __threadfence_system();
+    }
     __syncthreads();
     if (threadIdx.x == 0u) {
+        if (s_aborted != 0u) {
+            atomicOr(local_counter, kAbortPoisonBit);
+        }
         const uint32_t prev = atomicAdd(local_counter, 1u);
-        if (prev == gridDim.x - 1u) {
+        const uint32_t arrived = (prev & 0x7fffffffu);
+        if (arrived == gridDim.x - 1u) {
+            __threadfence_system();
             atomicExch(local_counter, 0u);
-            if (d_abort_or_drop == nullptr || *reinterpret_cast<const volatile uint32_t*>(d_abort_or_drop) == 0u) {
+            if (s_aborted == 0u && (prev & kAbortPoisonBit) == 0u &&
+                (d_abort_or_drop == nullptr || bar1_ld_acquire_sys_u32(d_abort_or_drop) == 0u)) {
                 bar1_st_release_sys_u32(peer_flag_ptr, gen);
             }
         }
@@ -271,9 +291,17 @@ __device__ __forceinline__ void bar1_multi_cta_publish_gen(
 #endif
 }
 
+__device__ __forceinline__ void bar1_multi_cta_publish_gen(
+    uint32_t* local_counter,
+    uint32_t* peer_flag_ptr,
+    uint32_t gen,
+    const uint32_t* d_abort_or_drop = nullptr) {
+    bar1_multi_cta_publish_gen_abort_safe(local_counter, peer_flag_ptr, gen, d_abort_or_drop, 0u);
+}
+
 /// 4-Part Anti-Xid Local-VRAM Relaxed-Poll-Single-Acquire Wait:
 ///   1. Polls receiver's OWN local VRAM `local_flag_ptr` via `ld.relaxed.sys.global.u32` (0 PCIe traffic,
-///      zero per-spin system fence / CCTL.IVALL overhead!), emitting ONE `fence.acq_rel.sys` ONLY on wake.
+///      zero per-spin system fence / CCTL.IVALL overhead), emitting ONE `fence.acq_rel.sys` ONLY on wake.
 ///   2. Polls host-mapped `d_abort` ONLY every 128 tight-spin iterations (zero hot-path PCIe tax).
 ///   3. Tight-polls first ~2 us, then exponential `__nanosleep` (64 -> 256 -> 1024 -> 4096 ns),
 ///      breaking cleanly and setting `*d_fault = 1` if `%globaltimer` exceeds `timeout_ns`.

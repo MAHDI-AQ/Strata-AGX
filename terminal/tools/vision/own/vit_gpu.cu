@@ -1245,8 +1245,19 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     }
     if (!sync_err("the projector")) return false;
     stage(6);
-    rows.resize((size_t) M * g.out_dim);
-    if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+#ifdef STRATA_VIT_CUDA
+    if (m.vision_skip_host_d2h) {
+        if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            err = std::string("GPU sync failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        rows.clear();
+    } else
+#endif
+    {
+        rows.resize((size_t) M * g.out_dim);
+        if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    }
     stage(7);
     if (prof)
         std::fprintf(stderr, "vit-prof N=%d: patch-matrix %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n", N, pt[0], pt[1], pt[2],

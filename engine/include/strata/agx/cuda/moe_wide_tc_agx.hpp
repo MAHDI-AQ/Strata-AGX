@@ -1,7 +1,7 @@
 #pragma once
 // include/strata/agx/cuda/moe_wide_tc_agx.hpp - Unified dispatch declarations for
 // Strata-AGX high-occupancy INT8 Tensor Core MoE prefill (4W x 2T BM=64 BN=64 BK=256),
-// wide T<=32 fused shared-expert TC, wide 256-expert fused router+plan, 0-spill exact
+// wide T<=32 fused shared-expert TC, wide 256-expert fused router+plan, 0-reg-spill exact
 // Q6_K/Q8_0 dense MMVQ, and 2-CTA/SM T=17..32 exact dense kernels.
 //
 // All entry points are opt-in (default=0 -> returns false -> upstream-identical).
@@ -16,7 +16,7 @@ namespace cuda {
 struct VerifyMoeTruncDesc;
 }  // namespace cuda
 
-/// Launches 0-spill 0-ULP exact Q6_K (K=2048, T=9..32, RPW=2) and Q8_0 swizzled
+/// Launches 0-reg-spill 0-ULP exact Q6_K (K=2048, T=9..32, RPW=2) and Q8_0 swizzled
 /// (T=17..32 / KMODE=0) dense MMVQ kernels (STRATA_DENSE_Q6K_NOSPILL=1).
 bool try_dense_exact_nospill_cuda_agx(int ggml_type,
                                       const void* weights,
@@ -61,7 +61,7 @@ bool try_moe_prefill_kscalar_v3_gu_stage_agx(const AgxMoeNativeArgs& args) noexc
 bool try_moe_prefill_kscalar_v3_down_stage_agx(const AgxMoeNativeArgs& args, bool use_dm16) noexcept;
 bool try_moe_prefill_kscalar_v3_native_agx(const AgxMoeNativeArgs& args, bool force_enable = false) noexcept;
 
-/// K-S25 Slice 3: 2P/8C (320T, 2 CTAs/SM fail-closed, <= 42.5 KiB SMEM) Warp-Specialized INT8 TC
+/// L2-hot-arena Slice 3: 2P/8C (320T, 2 CTAs/SM fail-closed, <= 42.5 KiB SMEM) Warp-Specialized INT8 TC
 /// MoE prefill forked strictly from kscalar_v3 across all 4 quant types (IQ4_XS, Q4_K, Q3_K, Q2_K).
 /// Enabled strictly via dedicated STRATA_PF_MOE_WS=1 (default 0; never collides with kscalar_v3 mode 2/3).
 bool moe_prefill_ws_supported_agx(int gu_type, int d_type, bool force_enable = false) noexcept;
@@ -77,9 +77,9 @@ bool try_moe_prefill_kscalar_v3_bn128_native_agx(const AgxMoeNativeArgs& args, b
 int moe_prefill_kscalar_v3_bn128_occ_agx(int wt) noexcept;
 size_t moe_prefill_kscalar_v3_bn128_smem_agx(int wt) noexcept;
 
-/// K-S52 Stage 1A: 3-bucket dynamic work-stealing INT8 TC MoE prefill (Bucket 0 BN=128,
+/// prefill-v4 Stage 1A: 3-bucket dynamic work-stealing INT8 TC MoE prefill (Bucket 0 BN=128,
 /// Bucket 1 BN=64, Bucket 2 BM=64 BN=32 split-K over K=128; IQ4_XS-only double-buffered a_nxt[4],
-/// 2x64 streamed Down epilogue, cudaMemsetAsync atomic work-stealer, 0 B spills on sm_86/sm_89).
+/// 2x64 streamed Down epilogue, cudaMemsetAsync atomic work-stealer, 0 B ptxas reg-spills on sm_86/sm_89).
 /// Enabled via STRATA_PF_MOE_KSCALAR_V3=3 (or STRATA_PF_MOE_KSCALAR_V4=1; default 0).
 bool moe_prefill_kscalar_v4_supported_agx(int gu_type, int d_type, bool force_enable = false) noexcept;
 bool try_moe_prefill_kscalar_v4_gu_stage_agx(const AgxMoeNativeArgs& args) noexcept;
@@ -100,7 +100,11 @@ bool try_moe_sh9_w32_agx(int n_tok,
                          int n_ff,
                          void* stream) noexcept;
 
-/// Launches 2-CTA/SM (__launch_bounds__(512, 2), <=64 regs, 0 spills) 0-ULP Q8_0 multi-matrix
+/// Pre-warms PreferredSharedMemoryCarveout=100 for T=17..32 2-CTA/SM dense kernels strictly
+/// outside CUDA Graph capture (once per device, guarded by STRATA_T32_DENSE_2CTA=1).
+void prewarm_t32_dense_2cta_carveout(int dev) noexcept;
+
+/// Launches 2-CTA/SM (__launch_bounds__(512, 2), <=64 regs, 0 B ptxas reg-spills) 0-ULP Q8_0 multi-matrix
 /// T=17..32 exact dense kernel (STRATA_T32_DENSE_2CTA=1).
 bool try_t32_dense_2cta_q8_multi_agx(bool eligible_gate,
                                      const void* x_q8_1, int n_in, int ncols,
@@ -109,7 +113,7 @@ bool try_t32_dense_2cta_q8_multi_agx(bool eligible_gate,
                                      const void* w2, float* y2, int n2,
                                      void* stream) noexcept;
 
-/// Launches 2-CTA/SM (__launch_bounds__(512, 2), <=64 regs, 0 spills) 0-ULP Q6_K single-matrix
+/// Launches 2-CTA/SM (__launch_bounds__(512, 2), <=64 regs, 0 B ptxas reg-spills) 0-ULP Q6_K single-matrix
 /// T=17..32 exact dense kernel (STRATA_T32_DENSE_2CTA=1).
 bool try_t32_dense_2cta_q6_single_agx(bool eligible_gate,
                                       const void* weights,

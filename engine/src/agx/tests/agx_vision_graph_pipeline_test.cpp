@@ -135,12 +135,12 @@ void test_lru4_graph_lifecycle_and_eviction() {
     CHECK(s1 == 0 && act == VisionGraphSlotAction::kCaptureAndRun && !evicted, "2nd sighting captures");
     lru.mark_captured(s1);
 
-    // 3rd sighting: replay cached!
+    // 3rd sighting: replay cached.
     const int s2 = lru.lookup_or_allocate(k1440, true, act, evicted);
     CHECK(s2 == 0 && act == VisionGraphSlotAction::kReplayCached && !evicted && lru.hits == 1u,
           "3rd sighting replays cached graph");
 
-    // Pointer reallocation (new d_patch_in) MUST miss so stale device pointers never replay!
+    // Pointer reallocation (new d_patch_in) MUST miss so stale device pointers never replay.
     const auto k1440_realloc = make_key(160, 90, 0, 0xB000u);
     const int sr = lru.lookup_or_allocate(k1440_realloc, true, act, evicted);
     CHECK(sr == 1 && act == VisionGraphSlotAction::kWarmupDirect && !evicted, "pointer change misses safely");
@@ -181,13 +181,13 @@ void test_lru4_graph_lifecycle_and_eviction() {
     sig_b.cap_patches = 32768;
     CHECK(sig_a != sig_b, "changed cap_patches triggers full graph-cache invalidation");
 
-    // Fill slots 2 and 3, touch slot 0 (1440p) so slot 1 becomes LRU victim, then insert 5th key -> evicts slot 1!
+    // Fill slots 2 and 3, touch slot 0 (1440p) so slot 1 becomes LRU victim, then insert 5th key -> evicts slot 1.
     const auto k1080 = make_key(120, 68, 0, 0xA000u);
     const auto k720  = make_key(80, 46, 0, 0xA000u);
     const auto k_odd = make_key(84, 50, 0, 0xA000u);
     (void) lru.lookup_or_allocate(k1080, true, act, evicted);
     (void) lru.lookup_or_allocate(k720, true, act, evicted);
-    (void) lru.lookup_or_allocate(k1440, true, act, evicted);  // refresh slot 0!
+    (void) lru.lookup_or_allocate(k1440, true, act, evicted);  // refresh slot 0.
     const int sv = lru.lookup_or_allocate(k_odd, true, act, evicted);
     CHECK(sv == 1 && evicted && lru.evictions == 1u, "5th distinct key evicts LRU slot 1");
 
@@ -215,7 +215,7 @@ void test_zero_copy_shm_skip_gate() {
     set_env_str("STRATA_VISION_ZERO_COPY_OUT", "1");
     CHECK(!vision_shm_can_skip_host_d2h("/tmp/out.sve", ""), "regular file path never skips host D2H");
     // Fail-closed: if STRATA_VISION_SHM_IPC is unset and default_out_shm is empty, vision_shm_try_write_out
-    // declines and falls back to fopen -> must NOT skip host D2H!
+    // declines and falls back to fopen -> must NOT skip host D2H.
     CHECK(!vision_shm_can_skip_host_d2h("shm://sv_1_2:0:1", ""),
           "fails closed when STRATA_VISION_SHM_IPC=0 and default_out_shm empty");
 

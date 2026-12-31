@@ -905,7 +905,7 @@ class TestX5Marker(CleanEnv):
 
 
 class TestNvClasses(CleanEnv):
-    """X5: the NVIDIA default per card class (NV_KQP_DEFAULT_ON) and its smallest card (NV_KQP_MIN_MIB); shipped all on, floors 0.  A class off: no KQP, the lookup 12 stays."""
+    """X5: the NVIDIA default per card class (NV_KQP_DEFAULT_ON) and its smallest card (NV_KQP_MIN_MIB); shipped all on, 11264 MiB floor (skips 8 GB).  A class off: no KQP, the lookup 12 stays for >=12 GB cards."""
     KQP = {"STRATA_KQP_PARALLEL": "1", "STRATA_KQP_CUDA": "1"}
     ON = ["--lookup-max-t", "12"]
 
@@ -915,7 +915,8 @@ class TestNvClasses(CleanEnv):
 
     def test_shipped_all_on(self):
         self.assertEqual(kd.NV_KQP_DEFAULT_ON, {"sm_120": True, "sm_89": True, "sm_86": True})
-        self.assertEqual(kd.NV_KQP_MIN_MIB, {"sm_120": 0, "sm_89": 0, "sm_86": 0})
+        self.assertEqual(kd.NV_KQP_HARD_MIN_MIB, 11264)
+        self.assertEqual(kd.NV_KQP_MIN_MIB, {"sm_120": 11264, "sm_89": 11264, "sm_86": 11264})
         self.assertEqual(set(kd.NV_KQP_DEFAULT_ON), set(kd.CUDA_ARCHS))
         self.assertEqual(set(kd.NV_KQP_MIN_MIB), set(kd.CUDA_ARCHS))
         self.assertIs(kd.NV_OFF_CLASS_LOOKUP12, True)
@@ -966,6 +967,18 @@ class TestNvClasses(CleanEnv):
             self.assertEqual(child.get("STRATA_KQP_PARALLEL"), "1")                               # the person's own switch passes through on a class that is off
         with mock.patch.object(kd, "NV_OFF_CLASS_LOOKUP12", False), mock.patch.object(kd, "NV_KQP_DEFAULT_ON", {**kd.NV_KQP_DEFAULT_ON, "sm_89": False}):
             self.assertEqual(self.look(cfg_cuda(), [RTX4090]), [])
+
+    def test_8gb_card_is_skipped_for_kqp_and_lookup12(self):
+        for arch in kd.CUDA_ARCHS:
+            for mib in (8192, 11263):
+                card = {"arch": arch, "mib": mib, "name": f"Test {arch} {mib} MiB"}
+                self.assertFalse(kd.nv_class_on(arch, mib), (arch, mib))
+                self.assertIsNone(decide(cfg_cuda(), cards=[card]), (arch, mib))
+                self.assertEqual(self.look(cfg_cuda(), [card]), [], (arch, mib))
+            card_min = {"arch": arch, "mib": 11264, "name": f"Test {arch} 11264 MiB"}
+            self.assertTrue(kd.nv_class_on(arch, 11264), arch)
+            self.assertEqual(decide(cfg_cuda(), cards=[card_min]).env, self.KQP, arch)
+            self.assertEqual(self.look(cfg_cuda(), [card_min]), self.ON, arch)
 
     def test_the_class_helper(self):
         self.assertTrue(kd.nv_class_on("sm_86", 24576))

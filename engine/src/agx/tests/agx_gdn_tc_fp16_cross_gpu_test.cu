@@ -63,10 +63,14 @@ struct GuardedBuf {
             std::memcpy(&head_pad[i], &ch, std::min(sizeof(T), sizeof(ch)));
             std::memcpy(&tail_pad[i], &ct, std::min(sizeof(T), sizeof(ct)));
         }
-        cudaMemcpy(raw, head_pad.data(), kCanaryPad * sizeof(T), cudaMemcpyHostToDevice);
-        cudaMemcpy(raw + kCanaryPad + n, tail_pad.data(), kCanaryPad * sizeof(T), cudaMemcpyHostToDevice);
-        cudaMemset(raw + kCanaryPad, 0, n * sizeof(T));
-        cudaStreamSynchronize(nullptr);
+        if (cudaMemcpy(raw, head_pad.data(), kCanaryPad * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(raw + kCanaryPad + n, tail_pad.data(), kCanaryPad * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemset(raw + kCanaryPad, 0, n * sizeof(T)) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            (void) cudaFree(raw);
+            raw = nullptr;
+            return false;
+        }
         return true;
     }
 
@@ -75,8 +79,11 @@ struct GuardedBuf {
     bool verify_canaries(const char* name) const {
         if (!raw) return false;
         std::vector<T> head_pad(kCanaryPad), tail_pad(kCanaryPad);
-        cudaMemcpy(head_pad.data(), raw, kCanaryPad * sizeof(T), cudaMemcpyDeviceToHost);
-        cudaMemcpy(tail_pad.data(), raw + kCanaryPad + count, kCanaryPad * sizeof(T), cudaMemcpyDeviceToHost);
+        if (cudaMemcpy(head_pad.data(), raw, kCanaryPad * sizeof(T), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(tail_pad.data(), raw + kCanaryPad + count, kCanaryPad * sizeof(T), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::fprintf(stderr, "[FAIL] Canary D2H failed on %s\n", name);
+            return false;
+        }
         for (size_t i = 0; i < kCanaryPad; ++i) {
             uint32_t exp_h = kCanaryHead, exp_t = kCanaryTail;
             uint32_t got_h = 0u, got_t = 0u;
@@ -176,10 +183,11 @@ void test_gdn_gates_gpu(cudaStream_t cs) {
           d_g_sfu.alloc(static_cast<size_t>(T) * kHV) && d_b_sfu.alloc(static_cast<size_t>(T) * kHV) &&
           d_g_log2.alloc(static_cast<size_t>(T) * kHV) && d_b_log2.alloc(static_cast<size_t>(T) * kHV),
           "Alloc gates buffers");
-    cudaMemcpy(d_ab.ptr(), h_ab.data(), h_ab.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_dt.ptr(), h_dt.data(), h_dt.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_sa.ptr(), h_sa.data(), h_sa.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaStreamSynchronize(nullptr);
+    check(cudaMemcpy(d_ab.ptr(), h_ab.data(), h_ab.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_dt.ptr(), h_dt.data(), h_dt.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_sa.ptr(), h_sa.data(), h_sa.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaStreamSynchronize(nullptr) == cudaSuccess,
+          "Gates H2D copy");
 
     check(strata::agx::cuda::run_gdn_gates4_agx_for_test(d_ab.ptr(), d_dt.ptr(), d_sa.ptr(), d_g_ref.ptr(), d_b_ref.ptr(), T, false, false, cs),
           "Run gdn_gates4 ref");
@@ -187,7 +195,7 @@ void test_gdn_gates_gpu(cudaStream_t cs) {
           "Run gdn_gates4 SFU base-e");
     check(strata::agx::cuda::run_gdn_gates4_agx_for_test(d_ab.ptr(), d_dt.ptr(), d_sa.ptr(), d_g_log2.ptr(), d_b_log2.ptr(), T, true, true, cs),
           "Run gdn_gates4 SFU pre-scaled log2");
-    cudaStreamSynchronize(cs);
+    check(cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(cs) == cudaSuccess, "Gates sync");
 
     check(d_ab.verify_canaries("ab") && d_dt.verify_canaries("dt") && d_sa.verify_canaries("ssm_a") &&
           d_g_sfu.verify_canaries("gate_sfu") && d_b_sfu.verify_canaries("beta_sfu") &&
@@ -195,11 +203,12 @@ void test_gdn_gates_gpu(cudaStream_t cs) {
 
     std::vector<float> g_ref(static_cast<size_t>(T) * kHV), g_sfu(g_ref.size()), g_log2(g_ref.size());
     std::vector<float> b_ref(g_ref.size()), b_sfu(g_ref.size());
-    cudaMemcpy(g_ref.data(), d_g_ref.ptr(), g_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(g_sfu.data(), d_g_sfu.ptr(), g_sfu.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(g_log2.data(), d_g_log2.ptr(), g_log2.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(b_ref.data(), d_b_ref.ptr(), b_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(b_sfu.data(), d_b_sfu.ptr(), b_sfu.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    check(cudaMemcpy(g_ref.data(), d_g_ref.ptr(), g_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(g_sfu.data(), d_g_sfu.ptr(), g_sfu.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(g_log2.data(), d_g_log2.ptr(), g_log2.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(b_ref.data(), d_b_ref.ptr(), b_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(b_sfu.data(), d_b_sfu.ptr(), b_sfu.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+          "Gates D2H copy");
 
     double max_g_err = 0.0, max_b_err = 0.0, max_l2_err = 0.0;
     for (size_t i = 0; i < g_ref.size(); ++i) {
@@ -289,12 +298,13 @@ void run_gpu_stress_case(const char* label,
           d_y_ref.alloc(static_cast<size_t>(T) * rs) && d_y_opt.alloc(static_cast<size_t>(T) * rs),
           "Alloc GDN TC GPU stress buffers");
 
-    cudaMemcpy(d_h.ptr(), h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_gate.ptr(), gate_in.data(), gate_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_beta.ptr(), beta_in.data(), beta_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_s_ref.ptr(), s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_s_opt.ptr(), s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaStreamSynchronize(nullptr);
+    check(cudaMemcpy(d_h.ptr(), h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_gate.ptr(), gate_in.data(), gate_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_beta.ptr(), beta_in.data(), beta_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_s_ref.ptr(), s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_s_opt.ptr(), s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaStreamSynchronize(nullptr) == cudaSuccess,
+          "Stress H2D copy");
 
     // Reference: FP32-acc split-FP16 + libm expf.
     check(strata::agx::cuda::run_gdn_tc_prep_agx_for_test(
@@ -315,7 +325,7 @@ void run_gpu_stress_case(const char* label,
               d_s_opt.ptr(), d_h.ptr(), d_ti.ptr(), d_te.ptr(), d_sc.ptr(), d_kq.ptr(), d_pi.ptr(), d_y_opt.ptr(),
               0, nch, T, np, /*fp16_cross=*/true, cs),
           "Scan fp16_cross");
-    cudaStreamSynchronize(cs);
+    check(cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(cs) == cudaSuccess, "Stress sync");
 
     check(d_h.verify_canaries("h") && d_gate.verify_canaries("gate") && d_beta.verify_canaries("beta") &&
           d_ti.verify_canaries("ti") && d_te.verify_canaries("te") && d_sc.verify_canaries("sc") &&
@@ -326,10 +336,11 @@ void run_gpu_stress_case(const char* label,
 
     std::vector<float> y_ref(static_cast<size_t>(T) * rs), y_opt(y_ref.size());
     std::vector<float> s_ref(s0.size()), s_opt(s0.size());
-    cudaMemcpy(y_ref.data(), d_y_ref.ptr(), y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(y_opt.data(), d_y_opt.ptr(), y_opt.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(s_ref.data(), d_s_ref.ptr(), s_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(s_opt.data(), d_s_opt.ptr(), s_opt.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    check(cudaMemcpy(y_ref.data(), d_y_ref.ptr(), y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(y_opt.data(), d_y_opt.ptr(), y_opt.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(s_ref.data(), d_s_ref.ptr(), s_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(s_opt.data(), d_s_opt.ptr(), s_opt.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+          "Stress D2H copy");
 
     double y_num = 0.0, y_den = 0.0, s_num = 0.0, s_den = 0.0;
     bool all_finite = true;
@@ -388,8 +399,7 @@ void run_gpu_stress_case(const char* label,
     }
 }
 
-void test_fused_norm_ld16_gpu(int64_t req_ld16, bool out_bf16, cudaStream_t cs) {
-    const int T = 65;  // odd multi-chunk (3 chunks, exercises partial tail chunk)
+void test_fused_norm_ld16_gpu(int64_t req_ld16, bool out_bf16, cudaStream_t cs, int T = 65) {
     const int nch = (T + kGCH - 1) / kGCH;
     const size_t rs = static_cast<size_t>(kHV) * kS;
     const int64_t eff_ld16 = (req_ld16 > 0) ? req_ld16 : static_cast<int64_t>(rs);
@@ -450,15 +460,16 @@ void test_fused_norm_ld16_gpu(int64_t req_ld16, bool out_bf16, cudaStream_t cs) 
 
     // Pre-fill y16 with sentinel 0xBEEF to verify pad columns beyond rs stay untouched.
     std::vector<uint16_t> y16_init(static_cast<size_t>(T) * static_cast<size_t>(eff_ld16), 0xBEEFu);
-    cudaMemcpy(d_h.ptr(), h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_gate.ptr(), gate_in.data(), gate_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_beta.ptr(), beta_in.data(), beta_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_s_ref.ptr(), s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_s_fn.ptr(), s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_z.ptr(), z_in.data(), z_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_gamma.ptr(), gamma_in.data(), gamma_in.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_y16.ptr(), y16_init.data(), y16_init.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-    cudaStreamSynchronize(nullptr);
+    check(cudaMemcpy(d_h.ptr(), h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_gate.ptr(), gate_in.data(), gate_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_beta.ptr(), beta_in.data(), beta_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_s_ref.ptr(), s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_s_fn.ptr(), s0.data(), s0.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_z.ptr(), z_in.data(), z_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_gamma.ptr(), gamma_in.data(), gamma_in.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(d_y16.ptr(), y16_init.data(), y16_init.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaStreamSynchronize(nullptr) == cudaSuccess,
+          "Fused-norm H2D copy");
 
     check(strata::agx::cuda::run_gdn_tc_prep_agx_for_test(
               d_h.ptr(), d_gate.ptr(), d_beta.ptr(), d_ti.ptr(), d_te.ptr(), d_sc.ptr(), d_kq.ptr(), d_pi.ptr(),
@@ -472,15 +483,16 @@ void test_fused_norm_ld16_gpu(int64_t req_ld16, bool out_bf16, cudaStream_t cs) 
               d_s_fn.ptr(), d_h.ptr(), d_ti.ptr(), d_te.ptr(), d_sc.ptr(), d_kq.ptr(), d_pi.ptr(), d_y_scr.ptr(),
               d_z.ptr(), d_gamma.ptr(), eps, d_y16.ptr(), req_ld16, out_bf16, true, 0, nch, T, 3, cs),
           "Fused-norm FP16-cross scan");
-    cudaStreamSynchronize(cs);
+    check(cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(cs) == cudaSuccess, "Fused-norm sync");
 
     check(d_y16.verify_canaries("y16") && d_y_scr.verify_canaries("y_scr") && d_s_fn.verify_canaries("state_fn"),
           "Fused-norm dual canaries intact");
 
     std::vector<float> y_ref(static_cast<size_t>(T) * rs);
     std::vector<uint16_t> y16_got(y16_init.size());
-    cudaMemcpy(y_ref.data(), d_y_ref.ptr(), y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(y16_got.data(), d_y16.ptr(), y16_got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    check(cudaMemcpy(y_ref.data(), d_y_ref.ptr(), y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(y16_got.data(), d_y16.ptr(), y16_got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess,
+          "Fused-norm D2H copy");
 
     double num = 0.0, den = 0.0;
     bool pad_ok = true;
@@ -562,30 +574,32 @@ void run_cold_l2_abba_bench(cudaStream_t cs) {
         for (float& x : h_g) x = gd(rng);
         for (float& x : h_b) x = bd(rng);
         for (float& x : h_s) x = nd(rng);
-        cudaMemcpy(d_h.ptr(), h_h.data(), h_h.size() * sizeof(float), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_gate.ptr(), h_g.data(), h_g.size() * sizeof(float), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_beta.ptr(), h_b.data(), h_b.size() * sizeof(float), cudaMemcpyHostToDevice);
-        cudaMemcpy(d_s.ptr(), h_s.data(), h_s.size() * sizeof(float), cudaMemcpyHostToDevice);
-        cudaStreamSynchronize(nullptr);
+        check(cudaMemcpy(d_h.ptr(), h_h.data(), h_h.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_gate.ptr(), h_g.data(), h_g.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_beta.ptr(), h_b.data(), h_b.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(d_s.ptr(), h_s.data(), h_s.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaStreamSynchronize(nullptr) == cudaSuccess,
+              "Bench H2D copy");
     }
 
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
+    check(cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess, "Bench event create");
 
     auto measure = [&](bool opt) -> float {
-        cudaMemsetAsync(l2_flush, 0xA5, kFlushBytes, cs);
-        cudaEventRecord(ev0, cs);
-        strata::agx::cuda::run_gdn_tc_prep_agx_for_test(
-            d_h.ptr(), d_gate.ptr(), d_beta.ptr(), d_ti.ptr(), d_te.ptr(), d_sc.ptr(), d_kq.ptr(), d_pi.ptr(),
-            0, nch, T, 3, opt, opt, cs);
-        strata::agx::cuda::run_gdn_tc_scan_8c_agx_for_test(
-            d_s.ptr(), d_h.ptr(), d_ti.ptr(), d_te.ptr(), d_sc.ptr(), d_kq.ptr(), d_pi.ptr(), d_y.ptr(),
-            0, nch, T, 3, opt, cs);
-        cudaEventRecord(ev1, cs);
-        cudaEventSynchronize(ev1);
+        check(cudaMemsetAsync(l2_flush, 0xA5, kFlushBytes, cs) == cudaSuccess, "Bench L2 flush");
+        check(cudaEventRecord(ev0, cs) == cudaSuccess, "Bench ev0 record");
+        check(strata::agx::cuda::run_gdn_tc_prep_agx_for_test(
+                  d_h.ptr(), d_gate.ptr(), d_beta.ptr(), d_ti.ptr(), d_te.ptr(), d_sc.ptr(), d_kq.ptr(), d_pi.ptr(),
+                  0, nch, T, 3, opt, opt, cs),
+              "Bench prep");
+        check(strata::agx::cuda::run_gdn_tc_scan_8c_agx_for_test(
+                  d_s.ptr(), d_h.ptr(), d_ti.ptr(), d_te.ptr(), d_sc.ptr(), d_kq.ptr(), d_pi.ptr(), d_y.ptr(),
+                  0, nch, T, 3, opt, cs),
+              "Bench scan");
+        check(cudaEventRecord(ev1, cs) == cudaSuccess, "Bench ev1 record");
+        check(cudaEventSynchronize(ev1) == cudaSuccess, "Bench ev1 sync");
         float ms = 0.0f;
-        cudaEventElapsedTime(&ms, ev0, ev1);
+        check(cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess, "Bench elapsed time");
         return ms;
     };
 
@@ -609,8 +623,7 @@ void run_cold_l2_abba_bench(cudaStream_t cs) {
     std::fprintf(stderr, "  [cold-L2 ABBA T=%d np=3] ref_fp32=%.3f ms  opt_fp16cross+b2=%.3f ms  delta=%+.2f%%\n",
                  T, med_a, med_b, pct);
 
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    check(cudaEventDestroy(ev0) == cudaSuccess && cudaEventDestroy(ev1) == cudaSuccess, "Bench event destroy");
     (void) cudaFree(l2_flush);
 }
 
@@ -619,19 +632,20 @@ void run_cold_l2_abba_bench(cudaStream_t cs) {
 int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        (void) cudaGetLastError();
         std::fprintf(stderr, "agx_gdn_tc_fp16_cross_gpu_test: SKIP (no CUDA device visible)\n");
-        return 0;
+        return 77;
     }
     int maj = 0, minr = 0;
     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
     cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, 0);
     if (maj < 8) {
         std::fprintf(stderr, "agx_gdn_tc_fp16_cross_gpu_test: SKIP (sm_%d%d < sm_80)\n", maj, minr);
-        return 0;
+        return 77;
     }
 
     cudaStream_t cs = nullptr;
-    cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking);
+    check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) == cudaSuccess, "Create stream");
 
     test_gdn_gates_gpu(cs);
 
@@ -652,10 +666,11 @@ int main() {
         run_gpu_stress_case("odd-tail-129", 129, 3,    2.0f,  3.0f, false, 50u, cs);
         test_fused_norm_ld16_gpu(0, false, cs);
         test_fused_norm_ld16_gpu(static_cast<int64_t>(kHV) * kS + 64, true, cs);
+        test_fused_norm_ld16_gpu(0, false, cs, 1001);  // nch=32 lockstep + odd tail
         run_cold_l2_abba_bench(cs);
     }
 
-    cudaStreamDestroy(cs);
+    check(cudaStreamDestroy(cs) == cudaSuccess, "Destroy stream");
 
     if (g_fail != 0) {
         std::fprintf(stderr, "agx_gdn_tc_fp16_cross_gpu_test: FAILED (%d failures)\n", g_fail);

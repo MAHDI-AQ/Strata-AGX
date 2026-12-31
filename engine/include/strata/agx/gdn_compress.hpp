@@ -13,6 +13,8 @@
 //     * Automatic KL=0.0 fallback if drift is detected, if STRATA_GDN_PARK_BF16_LZ4=2, or if requested.
 // - Hard-bans Block-FP8 (STRATA_GDN_PARK_FP8=0 permanently).
 // - Tracks mutation_gen so unmutated cold leaves are NEVER re-quantized.
+#include "strata/agx/nvme_lz4_stream.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -296,7 +298,7 @@ inline uint16_t fp32_to_bf16_sr(float f, uint16_t rand16) noexcept {
     // Preserve exact zero (+0 / -0) without injecting spurious subnormal noise
     if ((u & 0x7FFFFFFFu) == 0u) return static_cast<uint16_t>(u >> 16);
     // Add 16-bit uniform random bits to lower 16 bits of FP32 mantissa; carry into bit 16
-    // produces exact unbiased stochastic rounding: E[bf16_sr(x)] == x!
+    // produces exact unbiased stochastic rounding: E[bf16_sr(x)] == x.
     const uint32_t sum = u + uint32_t(rand16);
     // Guard against overflow from max finite normal into Inf
     if ((sum & 0x7F800000u) == 0x7F800000u) {
@@ -593,8 +595,24 @@ inline bool gdn_decompress_state(const uint8_t* src, size_t src_bytes, std::vect
     const auto mode = static_cast<GdnCompressMode>(mode_u8);
     if (out_mode) *out_mode = mode;
 
-    const size_t row_floats = static_cast<size_t>(s_per + c_per);
-    const size_t total_floats = static_cast<size_t>(n_layers) * row_floats;
+    constexpr uint32_t kMaxGdnLayers = 4096u;
+    constexpr uint64_t kMaxGdnTotalFloats = uint64_t(1) << 30;  // 4 GiB ceiling against corrupt headers
+    if (n_layers > kMaxGdnLayers || s_per > kMaxGdnTotalFloats || c_per > kMaxGdnTotalFloats - s_per) {
+        error = "gdn_decompress_state: header dimensions exceed bounds";
+        return false;
+    }
+    const uint64_t row_floats_u64 = s_per + c_per;
+    if (n_layers > 0u && row_floats_u64 > kMaxGdnTotalFloats / static_cast<uint64_t>(n_layers)) {
+        error = "gdn_decompress_state: total float count overflows limit";
+        return false;
+    }
+    const uint64_t total_floats_u64 = static_cast<uint64_t>(n_layers) * row_floats_u64;
+    if (total_floats_u64 > static_cast<uint64_t>(SIZE_MAX / sizeof(float))) {
+        error = "gdn_decompress_state: byte size overflows size_t";
+        return false;
+    }
+    const size_t row_floats = static_cast<size_t>(row_floats_u64);
+    const size_t total_floats = static_cast<size_t>(total_floats_u64);
     const size_t total_s = static_cast<size_t>(n_layers) * static_cast<size_t>(s_per);
     const size_t total_c = static_cast<size_t>(n_layers) * static_cast<size_t>(c_per);
     out_fp32.resize(total_floats);
@@ -724,7 +742,7 @@ inline size_t l2_gdn_compress_min_tokens_env() noexcept {
     return size_t(4096);
 }
 
-/// Minimum live token count for ConversationCache parking when K-S89 L2/L3 cache levers are active
+/// Minimum live token count for ConversationCache parking when 3tier-cache L2/L3 cache levers are active
 /// (`STRATA_L2_PARK_MIN_TOKENS`, default 4096 when any of `STRATA_L2_GDN_COMPRESS`, `STRATA_NVME_PERSIST`,
 /// `STRATA_NVME_DELTA_V2`, or `STRATA_L2_ASYNC_PARK` is enabled; 0 when all are off to preserve upstream defaults).
 inline int64_t l2_park_min_tokens_env() noexcept {
@@ -750,11 +768,23 @@ inline bool l2_gdn_compress_async_env() noexcept {
     return !(v != nullptr && v[0] == '1' && v[1] == '\0');
 }
 
-/// Lossless 0-ULP `Fp32ExpSplitLz4` compression of an arbitrary raw FP32 byte buffer for L2 RAM caching.
-/// Zero redundant full-buffer float copy: extracts 4 FP32 byte-planes directly from `raw` into GDN1 format.
-/// Returns true iff `out_blob` is strictly smaller than `n_bytes` (0% expansion auto-bypass otherwise).
-inline bool gdn_l2_compress_raw_bytes(const uint8_t* raw, size_t n_bytes,
-                                      std::vector<uint8_t>& out_blob, std::string& error) {
+inline constexpr uint32_t kGdnAnchorBlobMagic = 0x414E4447u;  // "GDNA" (multi-stripe lossless anchor)
+
+inline bool gdn_is_lossless_blob_magic(uint32_t magic) noexcept {
+    return magic == GdnCompressedBlob::kMagic ||
+           magic == kGdnAnchorBlobMagic ||
+           magic == kNvmeLz4StreamMagic;
+}
+
+inline bool gdn_l2_force_legacy_gdn1_env() noexcept {
+    const char* v = std::getenv("STRATA_L2_GDN_CODEC");
+    return v != nullptr && std::strcmp(v, "gdn1") == 0;
+}
+
+/// Legacy scalar 4-plane GDN1 lossless compressor (retained for explicit `STRATA_L2_GDN_CODEC=gdn1`
+/// diagnostics and backward-compatibility unit tests).
+inline bool gdn_l2_compress_raw_bytes_gdn1(const uint8_t* raw, size_t n_bytes,
+                                           std::vector<uint8_t>& out_blob, std::string& error) {
     out_blob.clear();
     if (raw == nullptr || n_bytes < 4096u || (n_bytes % sizeof(float)) != 0u) return false;
     const size_t n_floats = n_bytes / sizeof(float);
@@ -783,31 +813,55 @@ inline bool gdn_l2_compress_raw_bytes(const uint8_t* raw, size_t n_bytes,
     gdn_detail::compress_plane_append(p1, data, scratch);
     gdn_detail::compress_plane_append(p2, data, scratch);
     gdn_detail::compress_plane_append(p3, data, scratch);
-    // Empty conv4 planes (0 bytes each -> 4x 1-byte raw headers) to stay 100% GDN1 format-exact.
     static const std::vector<uint8_t> kEmptyPlane;
     for (int c = 0; c < 4; ++c) gdn_detail::compress_plane_append(kEmptyPlane, data, scratch);
 
     if (data.empty() || data.size() >= n_bytes) {
-        error = "gdn_l2_compress_raw_bytes: incompressible bypass";
+        error = "gdn_l2_compress_raw_bytes_gdn1: incompressible bypass";
         return false;
     }
-    out_blob.assign(data.begin(), data.end());  // exact-fit capacity for real RSS savings
+    out_blob.assign(data.begin(), data.end());
     return true;
 }
 
-/// Fast O(1) header check for a `Fp32ExpSplitLz4` L2-compressed GDN buffer.
-inline bool gdn_l2_validate_blob(const uint8_t* blob, size_t blob_bytes, size_t expected_raw_bytes) noexcept {
-    if (blob == nullptr || blob_bytes < 26u || (expected_raw_bytes % sizeof(float)) != 0u) return false;
-    size_t off = 0;
-    uint32_t magic = 0, n_layers = 0;
-    uint8_t mode_u8 = 0, sr_u8 = 0;
-    uint64_t s_per = 0, c_per = 0;
-    if (!gdn_detail::read_u32(blob, blob_bytes, off, magic) || magic != GdnCompressedBlob::kMagic ||
-        !gdn_detail::read_u8(blob, blob_bytes, off, mode_u8) ||
-        !gdn_detail::read_u8(blob, blob_bytes, off, sr_u8) ||
-        !gdn_detail::read_u32(blob, blob_bytes, off, n_layers) ||
-        !gdn_detail::read_u64(blob, blob_bytes, off, s_per) ||
-        !gdn_detail::read_u64(blob, blob_bytes, off, c_per)) {
+/// Lossless 0-ULP FP32 byte-plane shuffle + 256 KiB parallel AVX2 RFC-LZ4 (`NLV1`) compression for
+/// L2 RAM caching (zero redundant float copy, exact-fit output buffer, strict `< n_bytes` bypass).
+inline bool gdn_l2_compress_raw_bytes(const uint8_t* raw, size_t n_bytes,
+                                      std::vector<uint8_t>& out_blob, std::string& error,
+                                      uint32_t max_threads = 0u) {
+    out_blob.clear();
+    if (raw == nullptr || n_bytes < 4096u || (n_bytes % sizeof(float)) != 0u) return false;
+    if (gdn_l2_force_legacy_gdn1_env()) {
+        return gdn_l2_compress_raw_bytes_gdn1(raw, n_bytes, out_blob, error);
+    }
+
+    std::vector<uint8_t> data;
+    const auto cres = nvme_lz4_compress(
+        raw, n_bytes, data, NvmeLz4Filter::Fp32ByteShuffle,
+        kNvmeLz4DefaultBlockBytes, max_threads, /*bypass_pct=*/100u, /*compute_body_crc=*/false);
+    if (!cres.ok || cres.bypassed || data.empty() || data.size() >= n_bytes) {
+        error = "gdn_l2_compress_raw_bytes: incompressible bypass";
+        return false;
+    }
+    out_blob = std::move(data);  // nvme_lz4_compress resizes once to exact total_stream_bytes
+    return true;
+}
+
+namespace gdn_detail {
+
+inline bool validate_single_gdn1_header(const uint8_t* blob, size_t blob_bytes,
+                                        size_t& out_raw_bytes) noexcept {
+    if (blob == nullptr || blob_bytes < 26u) return false;
+    size_t off = 0u;
+    uint32_t magic = 0u, n_layers = 0u;
+    uint8_t mode_u8 = 0u, sr_u8 = 0u;
+    uint64_t s_per = 0ULL, c_per = 0ULL;
+    if (!read_u32(blob, blob_bytes, off, magic) || magic != GdnCompressedBlob::kMagic ||
+        !read_u8(blob, blob_bytes, off, mode_u8) ||
+        !read_u8(blob, blob_bytes, off, sr_u8) ||
+        !read_u32(blob, blob_bytes, off, n_layers) ||
+        !read_u64(blob, blob_bytes, off, s_per) ||
+        !read_u64(blob, blob_bytes, off, c_per)) {
         return false;
     }
     (void) sr_u8;
@@ -815,26 +869,202 @@ inline bool gdn_l2_validate_blob(const uint8_t* blob, size_t blob_bytes, size_t 
     if (n_layers == 0u || s_per > (SIZE_MAX / sizeof(float)) || c_per > (SIZE_MAX / sizeof(float))) return false;
     const uint64_t row_f = s_per + c_per;
     if (row_f < s_per || n_layers > (SIZE_MAX / sizeof(float)) / std::max<uint64_t>(1u, row_f)) return false;
-    return static_cast<size_t>(n_layers) * static_cast<size_t>(row_f) * sizeof(float) == expected_raw_bytes;
+    out_raw_bytes = static_cast<size_t>(n_layers) * static_cast<size_t>(row_f) * sizeof(float);
+    return true;
 }
 
-/// Lossless 0-ULP `Fp32ExpSplitLz4` decompression back into exact raw FP32 bytes.
-inline bool gdn_l2_decompress_raw_bytes(const uint8_t* blob, size_t blob_bytes,
-                                        size_t expected_raw_bytes,
-                                        std::vector<uint8_t>& out_raw, std::string& error) {
-    if (!gdn_l2_validate_blob(blob, blob_bytes, expected_raw_bytes)) {
-        error = "gdn_l2_decompress_raw_bytes: invalid GDN1 lossless header or size mismatch";
+inline bool validate_single_nlv1_header(const uint8_t* blob, size_t blob_bytes,
+                                        size_t& out_raw_bytes) noexcept {
+    NvmeLz4StreamHeader hdr{};
+    if (!nvme_lz4_inspect_header(blob, blob_bytes, hdr)) return false;
+    if (hdr.uncompressed_bytes > SIZE_MAX || (hdr.uncompressed_bytes % sizeof(float)) != 0ULL) return false;
+    out_raw_bytes = static_cast<size_t>(hdr.uncompressed_bytes);
+    return true;
+}
+
+struct GdnaStripeDesc {
+    uint64_t raw_offset = 0ULL;
+    uint64_t raw_bytes = 0ULL;
+    uint64_t stored_offset = 0ULL;
+    uint64_t stored_bytes = 0ULL;
+    uint8_t compressed = 0u;
+};
+
+inline bool parse_gdna_stripes(const uint8_t* blob, size_t blob_bytes,
+                               size_t& out_raw_bytes,
+                               std::vector<GdnaStripeDesc>* stripes_out = nullptr) noexcept {
+    if (stripes_out) stripes_out->clear();
+    if (blob == nullptr || blob_bytes < 18u) return false;
+    size_t off = 0u;
+    uint32_t magic = 0u, stripe_count = 0u;
+    uint8_t ver = 0u, mode = 0u;
+    uint64_t total_raw = 0ULL;
+    if (!read_u32(blob, blob_bytes, off, magic) || magic != kGdnAnchorBlobMagic ||
+        !read_u8(blob, blob_bytes, off, ver) || ver != 1u ||
+        !read_u8(blob, blob_bytes, off, mode) ||
+        static_cast<GdnCompressMode>(mode) != GdnCompressMode::Fp32ExpSplitLz4 ||
+        !read_u32(blob, blob_bytes, off, stripe_count) ||
+        stripe_count == 0u || stripe_count > 64u ||
+        !read_u64(blob, blob_bytes, off, total_raw) ||
+        total_raw > SIZE_MAX || (total_raw % sizeof(float)) != 0ULL) {
         return false;
     }
+    constexpr size_t kEntryBytes = 33u;
+    if (off + static_cast<size_t>(stripe_count) * kEntryBytes > blob_bytes) return false;
+    if (stripes_out) stripes_out->reserve(stripe_count);
+    uint64_t raw_cursor = 0ULL;
+    for (uint32_t s = 0u; s < stripe_count; ++s) {
+        GdnaStripeDesc d{};
+        if (!read_u64(blob, blob_bytes, off, d.raw_offset) ||
+            !read_u64(blob, blob_bytes, off, d.raw_bytes) ||
+            !read_u64(blob, blob_bytes, off, d.stored_offset) ||
+            !read_u64(blob, blob_bytes, off, d.stored_bytes) ||
+            !read_u8(blob, blob_bytes, off, d.compressed)) {
+            return false;
+        }
+        if (d.raw_offset != raw_cursor || d.raw_bytes == 0ULL || (d.raw_bytes % sizeof(float)) != 0ULL) {
+            return false;
+        }
+        if (d.raw_bytes > total_raw - raw_cursor) {
+            return false;
+        }
+        if (d.stored_offset > blob_bytes || d.stored_bytes > (blob_bytes - d.stored_offset)) {
+            return false;
+        }
+        if (d.compressed == 0u) {
+            if (d.stored_bytes != d.raw_bytes) return false;
+        } else if (d.compressed == 1u) {
+            const uint8_t* sp = blob + d.stored_offset;
+            const size_t sn = static_cast<size_t>(d.stored_bytes);
+            size_t sub_raw = 0u;
+            const uint32_t smagic = (sn >= 4u) ? load_u32_le(sp) : 0u;
+            bool sub_ok = false;
+            if (smagic == kNvmeLz4StreamMagic) {
+                sub_ok = validate_single_nlv1_header(sp, sn, sub_raw);
+            } else if (smagic == GdnCompressedBlob::kMagic) {
+                sub_ok = validate_single_gdn1_header(sp, sn, sub_raw);
+            }
+            if (!sub_ok || sub_raw != static_cast<size_t>(d.raw_bytes)) return false;
+        } else {
+            return false;
+        }
+        if (stripes_out) stripes_out->push_back(d);
+        raw_cursor += d.raw_bytes;
+    }
+    if (raw_cursor != total_raw) return false;
+    out_raw_bytes = static_cast<size_t>(total_raw);
+    return true;
+}
+
+}  // namespace gdn_detail
+
+/// Fast O(1) header inspection for all lossless GDN container formats (`NLV1`, `GDN1`, `GDNA`).
+inline bool gdn_l2_inspect_uncompressed_bytes(const uint8_t* blob, size_t blob_bytes,
+                                              size_t& out_raw_bytes) noexcept {
+    out_raw_bytes = 0u;
+    if (blob == nullptr || blob_bytes < 4u) return false;
+    const uint32_t magic = gdn_detail::load_u32_le(blob);
+    if (magic == kNvmeLz4StreamMagic) {
+        return gdn_detail::validate_single_nlv1_header(blob, blob_bytes, out_raw_bytes);
+    }
+    if (magic == GdnCompressedBlob::kMagic) {
+        return gdn_detail::validate_single_gdn1_header(blob, blob_bytes, out_raw_bytes);
+    }
+    if (magic == kGdnAnchorBlobMagic) {
+        return gdn_detail::parse_gdna_stripes(blob, blob_bytes, out_raw_bytes, nullptr);
+    }
+    return false;
+}
+
+/// Fast header check for any lossless L2-compressed GDN buffer (`NLV1`, `GDN1`, or `GDNA`).
+inline bool gdn_l2_validate_blob(const uint8_t* blob, size_t blob_bytes, size_t expected_raw_bytes) noexcept {
+    if (blob == nullptr || (expected_raw_bytes % sizeof(float)) != 0u) return false;
+    size_t raw_bytes = 0u;
+    return gdn_l2_inspect_uncompressed_bytes(blob, blob_bytes, raw_bytes) && raw_bytes == expected_raw_bytes;
+}
+
+/// Lossless 0-ULP decompression directly into caller-owned `dst[0..expected_raw_bytes)` for
+/// `NLV1`, `GDNA`, and legacy `GDN1` blobs (zero `tmp_f` double-alloc for `NLV1` and `GDNA`).
+inline bool gdn_l2_decompress_into_bytes(const uint8_t* blob, size_t blob_bytes,
+                                         uint8_t* dst, size_t expected_raw_bytes,
+                                         std::string& error, uint32_t max_threads = 0u) {
+    if (expected_raw_bytes == 0u) return true;
+    if (dst == nullptr || !gdn_l2_validate_blob(blob, blob_bytes, expected_raw_bytes)) {
+        error = "gdn_l2_decompress_into_bytes: invalid NLV1/GDN1/GDNA lossless header or size mismatch";
+        return false;
+    }
+    const uint32_t magic = gdn_detail::load_u32_le(blob);
+    if (magic == kNvmeLz4StreamMagic) {
+        return nvme_lz4_decompress(blob, blob_bytes, dst, expected_raw_bytes, max_threads, &error);
+    }
+    if (magic == kGdnAnchorBlobMagic) {
+        size_t parsed_raw = 0u;
+        std::vector<gdn_detail::GdnaStripeDesc> stripes;
+        if (!gdn_detail::parse_gdna_stripes(blob, blob_bytes, parsed_raw, &stripes) ||
+            parsed_raw != expected_raw_bytes) {
+            error = "gdn_l2_decompress_into_bytes: invalid GDNA stripe table";
+            return false;
+        }
+        std::atomic<bool> failed{false};
+        std::mutex err_mu;
+        std::string first_err;
+        nvme_lz4_detail::NvmeLz4WorkerPool::instance().parallel_for(
+            static_cast<uint32_t>(stripes.size()), max_threads, [&](uint32_t s) {
+                if (failed.load(std::memory_order_acquire)) return;
+                const auto& d = stripes[s];
+                const uint8_t* sp = blob + d.stored_offset;
+                uint8_t* dp = dst + d.raw_offset;
+                if (d.compressed == 0u) {
+                    std::memcpy(dp, sp, static_cast<size_t>(d.raw_bytes));
+                    return;
+                }
+                std::string serr;
+                if (!gdn_l2_decompress_into_bytes(
+                        sp, static_cast<size_t>(d.stored_bytes), dp,
+                        static_cast<size_t>(d.raw_bytes), serr, 1u)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = serr.empty() ? "GDNA stripe decompress failed" : serr;
+                    }
+                }
+            });
+        if (failed.load(std::memory_order_acquire)) {
+            error = first_err.empty() ? "gdn_l2_decompress_into_bytes: GDNA decode failed" : first_err;
+            return false;
+        }
+        return true;
+    }
+    // Legacy GDN1 reader compatibility path.
     std::vector<float> tmp_f;
     GdnCompressMode mode = GdnCompressMode::None;
     if (!gdn_decompress_state(blob, blob_bytes, tmp_f, &mode, error)) return false;
     if (mode != GdnCompressMode::Fp32ExpSplitLz4 || tmp_f.size() * sizeof(float) != expected_raw_bytes) {
-        error = "gdn_l2_decompress_raw_bytes: mode or decoded byte length mismatch";
+        error = "gdn_l2_decompress_into_bytes: mode or decoded byte length mismatch";
+        return false;
+    }
+    std::memcpy(dst, tmp_f.data(), expected_raw_bytes);
+    return true;
+}
+
+/// Lossless 0-ULP decompression (`NLV1`, `GDNA`, or legacy `GDN1`) back into exact raw FP32 bytes
+/// with zero `tmp_f` double-allocation for `NLV1`/`GDNA`.
+inline bool gdn_l2_decompress_raw_bytes(const uint8_t* blob, size_t blob_bytes,
+                                        size_t expected_raw_bytes,
+                                        std::vector<uint8_t>& out_raw, std::string& error,
+                                        uint32_t max_threads = 0u) {
+    if (expected_raw_bytes == 0u) {
+        out_raw.clear();
+        return true;
+    }
+    if (!gdn_l2_validate_blob(blob, blob_bytes, expected_raw_bytes)) {
+        error = "gdn_l2_decompress_raw_bytes: invalid NLV1/GDN1/GDNA lossless header or size mismatch";
         return false;
     }
     out_raw.resize(expected_raw_bytes);
-    if (expected_raw_bytes > 0u) std::memcpy(out_raw.data(), tmp_f.data(), expected_raw_bytes);
+    if (!gdn_l2_decompress_into_bytes(blob, blob_bytes, out_raw.data(), expected_raw_bytes, error, max_threads)) {
+        out_raw.clear();
+        return false;
+    }
     return true;
 }
 
@@ -925,6 +1155,15 @@ private:
     }
 
     void worker_loop() {
+#if defined(_WIN32)
+        (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+        const long tid = ::syscall(SYS_gettid);
+        (void) ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
+        constexpr int kWhoProcess = 1, kClassBestEffort = 2, kLowest = 7, kClassShift = 13;
+        (void) ::syscall(SYS_ioprio_set, kWhoProcess, static_cast<int>(tid),
+                         (kClassBestEffort << kClassShift) | kLowest);
+#endif
         for (;;) {
             std::shared_ptr<L2GdnAsyncJob> job;
             {
@@ -936,12 +1175,13 @@ private:
             }
             if (!job) continue;
             if (!job->cancelled.load(std::memory_order_acquire)) {
+                NvmeLz4BackgroundThrottleScope bg_scope{};
                 for (auto& st : job->stages) {
                     if (job->cancelled.load(std::memory_order_acquire)) break;
                     if (!st.eligible || st.raw.size() < 4096u || (st.raw.size() % sizeof(float)) != 0u) continue;
                     std::vector<uint8_t> comp;
                     std::string cerr;
-                    if (gdn_l2_compress_raw_bytes(st.raw.data(), st.raw.size(), comp, cerr)) {
+                    if (gdn_l2_compress_raw_bytes(st.raw.data(), st.raw.size(), comp, cerr, /*max_threads=*/0u)) {
                         st.comp = std::move(comp);
                         st.compressed = true;
                     }
@@ -957,7 +1197,7 @@ private:
                         st.compressed = false;
                     }
                 } else {
-                    // Compression won: release raw vectors immediately so RSS drops before serve thread reaps!
+                    // Compression won: release raw vectors immediately so RSS drops before serve thread reaps.
                     for (auto& st : job->stages) {
                         if (st.compressed) {
                             std::vector<uint8_t>().swap(st.raw);

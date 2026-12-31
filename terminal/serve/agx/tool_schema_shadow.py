@@ -195,7 +195,7 @@ def _fast_cache_key(
 ) -> tuple[Any, ...]:
     """Low-GIL O(1)/lightweight cache key (raw-byte crc32+adler32 when provided, else tiny schema tuple).
 
-    Avoids `json.dumps(..., sort_keys=True)` and `sha256` over large tool descriptions on every SUS24 request.
+    Avoids `json.dumps(..., sort_keys=True)` and `sha256` over large tool descriptions on every request.
     """
     tok_id = id(tok)
     if raw_tools_bytes is not None:

@@ -1,23 +1,10 @@
-// engine/src/agx/tests/agx_vulcan_vision_tex_dma_test.cu
-// Live single-GPU parity, odd-tail dual-canary, dlopen nvJPEG,
-// TEX.B.P verification, and Compute + DMA CE vs Compute + SM-Copy overlap benchmark.
-//
-// Suites:
-//   1. Exhaustive 256-value (0..255) TEX `cudaReadModeNormalizedFloat` parity vs CPU FP32
-//      reference across Qwen4 (mean=0.5, std=0.5) & ImageNet (mean/std) for FP32, FP16, BF16.
-//   2. Odd-tail dual-canary (2560x1440, 1920x1080, odd 1337x777, plus P=14 generic) with
-//      256 B before/after canaries, 1-pixel micro-text HUD preservation (zero blur), exact border
-//      zero-pad parity (<= 1e-6), 4-slot TEX LRU reuse, vis_stream -> stream 0 fence, pinned D2H,
-//      and 1440p TEX vs CPU patch-prep wall-time speedup benchmark.
-//   3. Real baseline SOF0 4:4:4 JPEG in memory -> dlopen `libnvjpeg.so.<CUDART_MAJOR>`
-//      (`HARDWARE -> GPU_HYBRID -> HYBRID`) direct VRAM decode -> GPU RGB24->uchar4 -> TEX.B.P
-//      patches vs `stb_image` CPU reference (reporting exact max_pixel_diff & max_patch_diff),
-//      plus progressive SOF2 & corrupt-bytes fail-closed checks.
-//   4. `STRATA_VULCAN_DMA_CE=1` `VulcanDmaCeRouter` functional + dual-canary + 1-thread release
-//      semaphore + 30-layer GDN COW batch clone + live ABBA `Compute + DMA CE` vs
-//      `Compute + 128-CTA SM-Copy` SM-concurrency overlap proof!
-//   5. CUDA Graph capture fail-closed guard (both TEX allocator & DMA CE router cleanly refuse
-//      allocations / bypass inside `cudaStreamBeginCapture` with 0 CUDA errors).
+// engine/src/agx/tests/agx_vulcan_vision_tex_dma_test.cu - Single-GPU parity, dual-canary,
+// dlopen nvJPEG, TEX.B.P, and DMA CE overlap test suite:
+//   1. 256-value TEX normalized-float parity (FP32/FP16/BF16).
+//   2. Odd-tail dual-canary (1440p/1080p/1337x777) + 4-slot TEX LRU reuse.
+//   3. Baseline SOF0 JPEG via dlopen libnvjpeg vs stb_image + corrupt-input fail-closed checks.
+//   4. `STRATA_VULCAN_DMA_CE=1` router, semaphore, GDN COW batch clone, and compute+DMA CE overlap.
+//   5. CUDA Graph capture fail-closed guards.
 
 #include "strata/agx/vision_zero_downscale.hpp"
 #include "strata/agx/vulcan_vision_tex_dma_ce.hpp"
@@ -80,7 +67,7 @@ struct GuardedDevBuf {
         CK(cudaMemcpy(raw, pat.data(), pad_bytes, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(raw + pad_bytes + data_bytes, pat.data(), pad_bytes, cudaMemcpyHostToDevice));
         CK(cudaMemset(ptr, 0xA5, data_bytes));
-        // Finish legacy stream-0 memset strictly before non-blocking streams write to ptr!
+        // Finish legacy stream-0 memset strictly before non-blocking streams write to ptr.
         CK(cudaStreamSynchronize(nullptr));
     }
 
@@ -470,7 +457,7 @@ void run_suite_2_odd_tail_and_1440p_bench(VulcanVisionTexCtx* ctx) {
         for (int y = 0; y < sc.sh; ++y) {
             for (int x = 0; x < sc.sw; ++x) {
                 const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(sc.sw) + static_cast<size_t>(x)) * 3u;
-                // 1-pixel alternating high-contrast HUD micro-text canary in top-left 256x128!
+                // 1-pixel alternating high-contrast HUD micro-text canary in top-left 256x128.
                 if (x < 256 && y < 128) {
                     const uint8_t v = ((x & 1) == 0) ? 255u : 0u;
                     rgb[idx + 0] = v;
@@ -494,7 +481,7 @@ void run_suite_2_odd_tail_and_1440p_bench(VulcanVisionTexCtx* ctx) {
 
         std::string err;
         CHECK(vulcan_vision_tex_prepare_rgb8(ctx, rgb.data(), plan, d_out.ptr, nullptr, err), err.c_str());
-        // Verify vis_stream -> stream 0 fence + stream 0 -> vis_stream wait + pinned D2H round-trip!
+        // Verify vis_stream -> stream 0 fence + stream 0 -> vis_stream wait + pinned D2H round-trip.
         CHECK(vulcan_vision_tex_fence_to_stream(ctx, nullptr, err), err.c_str());
         CHECK(vulcan_vision_tex_wait_from_stream(ctx, nullptr, err), err.c_str());
 
@@ -513,7 +500,7 @@ void run_suite_2_odd_tail_and_1440p_bench(VulcanVisionTexCtx* ctx) {
                     sc.name, tw, th, plan.n_patches, max_err, mismatch_1e6, ref.size());
         CHECK(max_err <= 1e-6 && mismatch_1e6 == 0u, "odd-tail dual-canary TEX parity <= 1e-6");
 
-        // Verify 1440p TEX LRU cache hit + real wall-time speedup vs CPU pad+norm+patch-pack+H2D!
+        // Verify 1440p TEX LRU cache hit + real wall-time speedup vs CPU pad+norm+patch-pack+H2D.
         if (sc.sw == 2560 && sc.sh == 1440) {
             const auto st_before = vulcan_vision_tex_ctx_stats(ctx);
             constexpr int kIters = 10;
@@ -587,14 +574,14 @@ void run_suite_3_nvjpeg_to_tex(VulcanVisionTexCtx* ctx) {
     const float stdv[3] = {0.5f, 0.5f, 0.5f};
     const auto jpeg = make_baseline_444_jpeg(W, H);
 
-    // 1. Decode exact same JPEG bytes with stock stb_image for ground-truth comparison!
+    // 1. Decode exact same JPEG bytes with stock stb_image for ground-truth comparison.
     strata_vit::ImageU8 stbi_img;
     std::string err;
     CHECK(strata_vit::image_decode(jpeg.data(), jpeg.size(), stbi_img, err), err.c_str());
     CHECK(stbi_img.w == W && stbi_img.h == H, "stb_image decoded synthetic baseline JPEG");
     const auto stbi_ref = build_cpu_ref_patches(stbi_img.rgb.data(), W, H, W, H, 16, 2, mean, stdv);
 
-    // 2. Decode via dlopen'd nvJPEG -> GPU RGB24->uchar4 -> cudaArray -> TEX.B.P -> d_out!
+    // 2. Decode via dlopen'd nvJPEG -> GPU RGB24->uchar4 -> cudaArray -> TEX.B.P -> d_out.
     GuardedDevBuf<float> d_out;
     struct EnsureCtx {
         GuardedDevBuf<float>* buf = nullptr;
@@ -642,7 +629,7 @@ void run_suite_3_nvjpeg_to_tex(VulcanVisionTexCtx* ctx) {
         CHECK(max_u8_diff <= 2.5, "nvJPEG vs stb_image within ITU-T T.81 IDCT tolerance");
     }
 
-    // 3. Progressive SOF2 & corrupt bytes MUST fail closed cleanly with 0 CUDA errors!
+    // 3. Progressive SOF2 & corrupt bytes MUST fail closed cleanly with 0 CUDA errors.
     std::vector<uint8_t> prog = jpeg;
     for (size_t i = 0u; i + 1u < prog.size(); ++i) {
         if (prog[i] == 0xFFu && prog[i + 1u] == 0xC0u) {
@@ -679,7 +666,7 @@ void run_suite_4_dma_ce_and_overlap_bench(int dev) {
 
     // 4A. Functional + odd-tail + pinned/pageable + 1-thread sem + 30-layer GDN COW batch clone
     {
-        constexpr size_t kOddBytes = 131077u;  // > 64 KiB, prime odd byte count!
+        constexpr size_t kOddBytes = 131077u;  // > 64 KiB, prime odd byte count.
         std::vector<uint8_t> h_pageable_src(kOddBytes);
         for (size_t i = 0u; i < kOddBytes; ++i) {
             h_pageable_src[i] = static_cast<uint8_t>(murmur3_word(static_cast<uint32_t>(i)) & 0xFFu);
@@ -695,12 +682,12 @@ void run_suite_4_dma_ce_and_overlap_bench(int dev) {
         CHECK(!router.try_copy_h2d_async(dev, d_a.ptr, h_pageable_src.data(), 32u * 1024u, compute_st, true, err) && err.empty(),
               "32 KiB < 64 KiB crossover stays SM");
 
-        // Pageable H2D -> staged via bounded pinned bounce on CE stream!
+        // Pageable H2D -> staged via bounded pinned bounce on CE stream.
         CHECK(router.try_copy_h2d_async(dev, d_a.ptr, h_pageable_src.data(), kOddBytes, compute_st, true, err),
               err.c_str());
 
         // D2D + 1-thread release semaphore on CE stream: default keeps same-dev D2D on SM;
-        // explicit allow_same_dev_d2d=true routes on >=2 async engines and cleanly declines on 1-engine!
+        // explicit allow_same_dev_d2d=true routes on >=2 async engines and cleanly declines on 1-engine.
         GuardedDevBuf<uint32_t> d_sem;
         d_sem.alloc(1u);
         CK(cudaMemsetAsync(d_sem.ptr, 0, sizeof(uint32_t), compute_st));
@@ -712,12 +699,12 @@ void run_suite_4_dma_ce_and_overlap_bench(int dev) {
         } else {
             CHECK(!router.try_copy_d2d_and_signal_async(dev, d_b.ptr, d_a.ptr, kOddBytes, compute_st, d_sem.ptr, 77u, err, /*allow_same_dev_d2d=*/true) && err.empty(),
                   "single-engine GPU cleanly declines same-device D2D CE");
-            // Still verify same-device P2P CE + 1-thread release semaphore path!
+            // Still verify same-device P2P CE + 1-thread release semaphore path.
             CHECK(router.try_copy_p2p_async(dev, d_b.ptr, dev, d_a.ptr, kOddBytes, compute_st, compute_st, d_sem.ptr, 77u, err),
                   err.c_str());
         }
 
-        // Pageable D2H -> staged via bounded pinned bounce on CE stream!
+        // Pageable D2H -> staged via bounded pinned bounce on CE stream.
         CHECK(router.try_copy_d2h_async(dev, h_pageable_dst.data(), d_b.ptr, kOddBytes, compute_st, true, err),
               err.c_str());
         CK(cudaStreamSynchronize(compute_st));
@@ -823,7 +810,7 @@ void run_suite_4_dma_ce_and_overlap_bench(int dev) {
             cudaStream_t ce_h2d = static_cast<cudaStream_t>(router.get_ce_stream(dev, VulcanDmaTransferKind::kH2D));
             cudaStream_t ce_d2h = static_cast<cudaStream_t>(router.get_ce_stream(dev, VulcanDmaTransferKind::kD2H));
             CHECK(ce_h2d != nullptr && ce_d2h != nullptr, "DMA CE streams initialized");
-            // Synchronize start via t_start so compute and DMA CE launch concurrently across all 16 waves!
+            // Synchronize start via t_start so compute and DMA CE launch concurrently across all 16 waves.
             CK(cudaEventRecord(t_start, compute_st));
             CK(cudaStreamWaitEvent(ce_h2d, t_start, 0u));
             CK(cudaStreamWaitEvent(ce_d2h, t_start, 0u));

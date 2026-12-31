@@ -1246,6 +1246,7 @@ def evaluate_candidate(
     api_key: str = "",
     insecure: bool = False,
     timeout_s: float = 180.0,
+    allow_unsafe_exec: bool = False,
 ) -> dict[str, Any]:
     """Run all 4 evaluation pillars for one `(checkpoint, kv_mode, lora, lora_scale)` candidate."""
     cand_id = str(spec["candidate_id"])
@@ -1301,6 +1302,7 @@ def evaluate_candidate(
         api_key=api_key,
         insecure=insecure,
         timeout_s=timeout_s,
+        allow_unsafe_exec=allow_unsafe_exec,
         transport=lora_transport,
     )
     lora_row = lora_report["summary"][0]
@@ -1361,7 +1363,7 @@ def evaluate_candidate(
         "profile": profile.name,
         "repeat_penalty_enforced_1_0": bool(lora_row["repeat_penalty_enforced_1_0"]),
         "suite_a_max_kl": float(kl_cmp["overall_max_kl"]),
-        "suite_a_short_max_kl": float(kl_cmp["short_prompt_gate_l407"]["max_kl"]),
+        "suite_a_short_max_kl": float(kl_cmp["short_prompt_gate"]["max_kl"]),
         "kl_gate_pass": bool(kl_cmp["pass"]),
         "behavioral_composite": float(lora_row["composite_score"]),
         "tool_call_score": float(lora_row["tool_call_score"]),
@@ -1688,6 +1690,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--timeout", type=float, default=180.0)
     p_run.add_argument("--min-headroom-mib", type=float, default=DEFAULT_MIN_HEADROOM_MIB)
     p_run.add_argument("--dry-run", action="store_true", help="Validate config & run offline asset/VRAM audit only.")
+    p_run.add_argument("--allow-unsafe-exec", action="store_true", help="Explicitly opt in to executing model-generated coding probes locally.")
     p_run.add_argument("--output-json", default="")
     p_run.add_argument("--output-md", default="")
     return ap
@@ -1771,6 +1774,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 api_key=key,
                 insecure=args.insecure,
                 timeout_s=args.timeout,
+                allow_unsafe_exec=args.allow_unsafe_exec,
             )
             for arm in arms
         ]

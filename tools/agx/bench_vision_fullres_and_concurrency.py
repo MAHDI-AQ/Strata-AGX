@@ -262,7 +262,7 @@ def _stream_chat_metrics(base_url: str, api_key: str | None, payload: dict, *, t
 
 
 def _topk_kl(ref_top: list[dict], cmp_top: list[dict]) -> float:
-    """Compute symmetric-support KL(P_ref || P_cmp) over overlapping/floor-smoothed top-k logprobs."""
+    """Compute forward top-k KL(P_ref || P_cmp) over ref support with floor-smoothed missing tokens."""
     if not ref_top or not cmp_top:
         return 0.0
     p_map = {item["token"]: math.exp(float(item["logprob"])) for item in ref_top if "token" in item and "logprob" in item}
@@ -451,7 +451,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     report: dict = {"mode": args.mode, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    if args.mode in ("all", "canary") and args.vision_bin and args.mmproj:
+    if args.mode in ("all", "canary"):
+        if not args.vision_bin or not args.mmproj:
+            ap.error("--vision-bin and --mmproj are required when --mode is 'canary' or 'all'")
         report["canary_zero_downscale"] = run_vision_binary_canary(args.vision_bin, args.mmproj, args.gpu_dev, True)
         report["canary_legacy"] = run_vision_binary_canary(args.vision_bin, args.mmproj, args.gpu_dev, False)
     if args.mode in ("all", "lora-kl"):

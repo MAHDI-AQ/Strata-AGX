@@ -314,7 +314,7 @@ inline PpMicroGreenSplitPlan pp_micro_green_plan_sms_agx(int total_sms, int cc_m
 
 /// Idle-aware Green Context stream binder predicate (`STRATA_PP_MICRO_GREEN=1`):
 /// When `pp_micro_green_on` is true, binds `prefill_cs(k)` ONLY while `batch_on || pipe_inflight`
-/// (`0` active decode slots -> stays on primary full `128`/`82` SMs for `0%` solo TTFT loss!).
+/// (`0` active decode slots -> stays on primary full `128`/`82` SMs for `0%` solo TTFT loss).
 inline bool green_idle_aware_bind_prefill_agx(
     bool pp_micro_green_on,
     bool green_pool_active,
@@ -359,7 +359,7 @@ int green_resolve_prefill_sms_agx(int base_req, int primary_dev) noexcept;
 /// `cuStreamCreateWithPriority` / `cuCtxPopCurrent_v2` fallback path directly on `device`.
 bool green_ctx_test_124_stream_roundtrip_agx(int device, int req_pf_sms, std::string& err) noexcept;
 
-/// Status returned by cross-Green-Context non-blocking stream event fences (`K-S75B`, `#385732`).
+/// Status returned by cross-Green-Context non-blocking stream event fences (`conc-green-ctx`, `#385732`).
 enum class GreenCrossCtxFenceStatus : int {
     kOk = 0,
     kInvalidArgs = 1,

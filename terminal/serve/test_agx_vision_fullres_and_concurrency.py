@@ -527,7 +527,7 @@ class TestZeroDrainTrunkConditioningModes(unittest.TestCase):
             eng.slot_q[slot].put(f"BT {slot} 99")
             eng.slot_q[slot].put(f"BDONE {slot} 1 stop")
 
-        def _control(cancel, arrived, want_lp=False, lines_q=None):
+        def _control(cancel, arrived, want_lp=False, lines_q=None, on_quiet=None, on_progress=None):
             eng._ctl_result = (last_slot["slot"], True)
             eng.last = {"finish": "stop", "reused": 0, "generated": 1}
             yield None
@@ -615,7 +615,7 @@ class TestZeroDrainTrunkConditioningModes(unittest.TestCase):
             self.assertNotIn("lora_scale", wire_txt)
 
 
-class TestKS68VisionBatchCoalesceAndHygiene(unittest.TestCase):
+class TestVisionBatchCoalesceAndHygiene(unittest.TestCase):
     def test_skip_py_crc_and_prewarm_fhd_env_propagation_and_default_off(self):
         from serve.agx import vision_batch_delta as vbd
         from serve.agx import vision_lazy as vl
@@ -689,21 +689,21 @@ class TestKS68VisionBatchCoalesceAndHygiene(unittest.TestCase):
 
         self.assertEqual(seen_verify_flags, [True, False])
 
-    def test_vision_gpu_devs_0_2_and_3f_exclusion_intact(self):
+    def test_vision_gpu_devs_0_2_and_pci_exclusion_intact(self):
         from serve import vision as vis_mod
 
         fake_smi = lambda *_a, **_kw: (
             "0, 00000000:01:00.0\n"
-            "1, 00000000:3F:00.0\n"
-            "2, 00000000:40:00.0\n"
-            "3, 00000000:81:00.0\n"
+            "1, 00000000:02:00.0\n"
+            "2, 00000000:03:00.0\n"
+            "3, 00000000:04:00.0\n"
         )
         devs = vis_mod.parse_vision_gpu_devs(
             "0,1,2",
-            exclude_pci_raw="0000:3f:00.0",
+            exclude_pci_raw="0000:02:00.0",
             smi_runner=fake_smi,
         )
-        self.assertEqual(devs, [0, 2], "0000:3f:00.0 (CUDA1) must remain strictly excluded from VisionPool")
+        self.assertEqual(devs, [0, 2], "0000:02:00.0 (excluded GPU) must remain strictly excluded from VisionPool")
 
         # Thread-safe in-flight counter cleans up on exception.
         before = vis_mod.vision_inflight_count()

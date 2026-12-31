@@ -1,26 +1,9 @@
 #pragma once
-// include/strata/agx/x570_asymmetric_hop.hpp - Asymmetric CPU-Direct + Chipset-Uplink Hop Scheduler.
-//
-// Opt-in sidecar optimizer (`STRATA_X570_ASYNC_HOP_OVERLAP=1`, default OFF) for multi-GPU
-// topologies where N-1 GPUs attach directly to CPU root ports while 1+ GPU sits behind a
-// chipset/PCH uplink (e.g., 3x CPU-direct root-port GPUs + 1x X570 PCH x4 GPU):
-//
-//   1. Zero-hardcoded PCIe auto-topology detector (`detect_asymmetric_chipset_hops()`):
-//      Reads Linux `/sys/bus/pci/devices/<bdf>` realpath bridge depth, link speed/width,
-//      chipset root-port sharing, and strict-IOMMU status. Distinguishes shared PCIe switches
-//      (`common_bridges >= 2`, PIX) from asymmetric chipset-uplink endpoints (`bridge_depth >
-//      min_depth` with `common_bridges == 0` against CPU-direct peers).
-//   2. Asymmetric hop transfer planner (`plan_asymmetric_hop_transfer()`):
-//      - CPU-direct hops (e.g., stages 0->1, 1->2): single-shot zero-bounce DirectPeerD2D /
-//        Pow2-FP16 direct P2P (~12-14 us decode, full Gen4 wire speed prefill, lock-free).
-//      - Chipset-uplink hops (e.g., stage 2->3 prefill & GroupMtp 3<->0 return): row-aligned
-//        pipelined micro-slicing (`STRATA_X570_HOP_SLICE_MIB`, default 4 MiB) overlapped with
-//        Stage 2's final layer + Stage 3's first layer.
-//   3. Bidirectional chipset uplink priority arbiter (`X570UplinkArbiter`):
-//      Mutual-exclusion per shared chipset root port with strict priority preemption
-//      (`HighDecodeMtp > NormalDecodeHandoff > LowPrefillSlice`) plus bounded anti-starvation
-//      fairness so latency-critical GroupMtp 3->0 returns preempt 2->3 prefill between 4 MiB
-//      micro-slices instead of colliding head-on for 10-22 ms.
+// include/strata/agx/x570_asymmetric_hop.hpp - Asymmetric CPU-direct + chipset-uplink hop scheduler
+// (`STRATA_X570_ASYNC_HOP_OVERLAP=1`, default 0).
+// Auto-detects PCIe bridge depth from `/sys/bus/pci/devices/<bdf>`, keeps CPU-direct hops on
+// single-shot P2P, micro-slices chipset-uplink transfers (`STRATA_X570_HOP_SLICE_MIB`, default 4 MiB),
+// and arbitrates shared uplink contention with priority (`HighDecodeMtp > NormalDecodeHandoff > LowPrefillSlice`).
 
 #include "strata/agx/env.hpp"
 #include "strata/agx/partial_p2p.hpp"
@@ -214,7 +197,7 @@ inline std::string to_lower_ascii(std::string s) {
 
 /// Pure parser (host-testable): extract PCI domain (`pci0000:00`) and ordered ancestor bridge
 /// BDFs (root port first -> immediate parent bridge last) from a resolved sysfs device path like
-/// `/sys/devices/pci0000:00/0000:00:01.2/0000:02:00.0/0000:03:01.0/0000:04:00.0`.
+/// `/sys/devices/pci0000:00/0000:00:0b.1/0000:0c:00.0/0000:0d:01.0/0000:42:00.0`.
 inline std::vector<std::string> parse_pci_bridge_ancestors(const std::string& resolved_sysfs_path,
                                                            const std::string& device_bdf_lower = {},
                                                            std::string* out_domain = nullptr) {
@@ -366,7 +349,7 @@ inline int count_common_pci_bridges(const PciDeviceTopoInfo& a, const PciDeviceT
 ///   - A GPU `i` is marked `is_chipset_routed = true` iff:
 ///       (a) `bridge_depth > min_depth` (deeper multi-bridge path than CPU-direct peers), AND
 ///       (b) it shares `0` common PCIe bridges with all `min_depth` peers (rules out a shared
-///           PCIe switch where multiple GPUs sit symmetrically behind one upstream port!), OR
+///           PCIe switch where multiple GPUs sit symmetrically behind one upstream port), OR
 ///       (c) all GPUs have `bridge_depth >= 3` with `0` common bridges between every pair
 ///           (separate multi-hop chipset chains).
 ///   - Two GPUs with `common_bridges >= 2` are classified as `SwitchDirectP2p` (PIX).
@@ -374,7 +357,7 @@ inline int count_common_pci_bridges(const PciDeviceTopoInfo& a, const PciDeviceT
 ///     as `CpuDirectFabric` (CPU Data Fabric BAR1-P2P eligible when `!strict_iommu`).
 ///   - Any hop touching a chipset-routed GPU with `common_bridges < 2` is classified as
 ///     `ChipsetUplinkHop` and bound to the chipset endpoint's `root_port_bdf` arbiter key so
-///     Stage 2->3 and GroupMtp 3<->0 automatically share mutual-exclusion arbitration!
+///     Stage 2->3 and GroupMtp 3<->0 automatically share mutual-exclusion arbitration.
 inline AsymmetricTopologyReport detect_asymmetric_chipset_hops(std::vector<PciDeviceTopoInfo> stage_devs) {
     AsymmetricTopologyReport rep{};
     const size_t n = stage_devs.size();
@@ -393,10 +376,31 @@ inline AsymmetricTopologyReport detect_asymmetric_chipset_hops(std::vector<PciDe
     }
     if (min_depth == INT_MAX) min_depth = 1;
 
+    // Rule (c): all GPUs have bridge_depth >= 3 with 0 common bridges between every pair.
+    bool all_deep_isolated = (n >= 2u && min_depth >= 3);
+    if (all_deep_isolated) {
+        for (size_t i = 0; i < n && all_deep_isolated; ++i) {
+            if (stage_devs[i].bridge_depth < 3) { all_deep_isolated = false; break; }
+            for (size_t j = i + 1; j < n; ++j) {
+                if (count_common_pci_bridges(stage_devs[i], stage_devs[j]) > 0) {
+                    all_deep_isolated = false;
+                    break;
+                }
+            }
+        }
+    }
+
     // Identify chipset-routed endpoints purely from topology asymmetry & shared-switch check.
     for (size_t i = 0; i < n; ++i) {
         auto& d = stage_devs[i];
         d.is_chipset_routed = false;
+        if (all_deep_isolated) {
+            d.is_chipset_routed = true;
+            if (d.cuda_dev >= 0 && d.cuda_dev < 32) {
+                rep.chipset_gpu_mask |= (uint32_t(1u) << static_cast<uint32_t>(d.cuda_dev));
+            }
+            continue;
+        }
         if (d.bridge_depth <= min_depth) continue;
 
         bool shares_switch_with_any_gpu = false;
@@ -608,7 +612,7 @@ inline AsymmetricTransferSchedule plan_asymmetric_hop_transfer(
                              : 1;
 
     // Host-bounce un-overlapped reference = D2H (CPU x4) + H2D (X570 x4) serially.
-    // With double-buffered micro-slicing, D2H(slice s+1) || H2D(slice s) runs across disjoint root ports!
+    // With double-buffered micro-slicing, D2H(slice s+1) || H2D(slice s) runs across disjoint root ports.
     const double unoverlapped_us = p2p_enabled_on_hop
                                        ? (hop.base_latency_us + one_way_wire_us)
                                        : (hop.base_latency_us * 2.0 + one_way_wire_us * 2.0);
@@ -628,7 +632,7 @@ inline AsymmetricTransferSchedule plan_asymmetric_hop_transfer(
         w.byte_offset = boff;
         w.byte_len = blen;
         w.estimated_wire_us = s_wire_us;
-        // Slice 0..N-2 overlap with Stage 2's final layer stream; slices 1..N-1 overlap with Stage 3's first layer!
+        // Slice 0..N-2 overlap with Stage 2's final layer stream; slices 1..N-1 overlap with Stage 3's first layer.
         w.overlap_with_stage_prev_last_layer = (n_slices >= 2) && (s + 1 < n_slices);
         w.overlap_with_stage_next_first_layer = (n_slices >= 2) && (s > 0);
         sched.slices.push_back(w);
@@ -728,16 +732,17 @@ public:
     Lease acquire(X570TrafficPriority prio, size_t bytes = 0) {
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
-        const int p_idx = static_cast<int>(prio);
+        const int raw_p = static_cast<int>(prio);
+        const int p_idx = (raw_p >= 0 && raw_p < 3) ? raw_p : 2;
 
-        const bool is_high_prio = (prio != X570TrafficPriority::LowPrefillSlice);
-        if (is_high_prio) high_waiters_.fetch_add(1u, std::memory_order_acq_rel);
+        const bool is_high_prio = (p_idx != 2);
 
         std::unique_lock<std::mutex> lk(mu_);
         const uint64_t my_ticket = next_ticket_++;
+        wait_tickets_[static_cast<size_t>(p_idx)].push_back(my_ticket);
         if (held_) ++stats_.collisions_prevented;
         ++waiting_[static_cast<size_t>(p_idx)];
-        wait_tickets_[static_cast<size_t>(p_idx)].push_back(my_ticket);
+        if (is_high_prio) high_waiters_.fetch_add(1u, std::memory_order_acq_rel);
 
         cv_.wait(lk, [&] {
             if (held_) return false;
@@ -784,7 +789,8 @@ public:
     /// Non-blocking try_acquire (succeeds only when uplink is immediately idle with no higher waiters).
     Lease try_acquire(X570TrafficPriority prio, size_t bytes = 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        const int p_idx = static_cast<int>(prio);
+        const int raw_p = static_cast<int>(prio);
+        const int p_idx = (raw_p >= 0 && raw_p < 3) ? raw_p : 2;
         if (held_) return Lease();
         for (int h = 0; h < p_idx; ++h) {
             if (waiting_[static_cast<size_t>(h)] > 0) return Lease();
@@ -866,7 +872,7 @@ private:
     X570ArbiterStats stats_{};
 };
 
-/// Registry mapping each shared chipset root-port BDF (e.g., `0000:00:01.2`) to its dedicated
+/// Registry mapping each shared chipset root-port BDF (e.g., `0000:00:0b.1`) to its dedicated
 /// bidirectional `X570UplinkArbiter`. Independent root ports never contend with one another.
 class X570UplinkArbiterRegistry {
 public:
@@ -971,7 +977,7 @@ inline int x570_resolve_prefill_pieces_agx(int src_dev, int dst_dev, int64_t T, 
 
 /// Opt-in sidecar RAII lease helper for `prefill_agx.cpp` (`LowPrefillSlice`) & `mtp_agx.cpp`
 /// (`HighDecodeMtp`). Returns an inactive (no-op) lease when `STRATA_X570_ASYNC_HOP_OVERLAP=0`,
-/// on CPU-direct hops, or while `stream` is actively recording a CUDA Graph!
+/// on CPU-direct hops, or while `stream` is actively recording a CUDA Graph.
 inline X570UplinkArbiter::Lease x570_maybe_acquire_uplink_lease_agx(
     int src_dev, int dst_dev, X570TrafficPriority prio, size_t bytes, void* stream = nullptr) {
     if (!x570_async_hop_overlap_enabled() || src_dev < 0 || dst_dev < 0 || src_dev == dst_dev) {

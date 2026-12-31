@@ -3,7 +3,7 @@
 //   2. qsa_idx_snap_indirect_agx          (Site #6 -> per-run QSA indexer tail snapshot)
 //   3. qsa_block_scores_indirect_tileb_agx (Site #9 + Rank 5A TileB R=2 0-ULP FP32 scorer)
 //
-// Self-contained -rdc=false CUDA TU compiled into `strata_kernels` (0 spills on sm_86 & sm_89).
+// Self-contained -rdc=false CUDA TU compiled into `strata_kernels` (0 B ptxas reg-spills on sm_86 & sm_89).
 
 #include "strata/agx/indirect_slot_map.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -60,9 +60,9 @@ qsa_idx_snap_indirect_kernel(const IndirectSlotMapDesc* __restrict__ d_desc,
                              float* __restrict__ tail_snap_b) {
     const int r = static_cast<int>(blockIdx.x);
     const int n_runs = ind_ld_i32(&d_desc->n_runs);
-    if (r >= n_runs) return;
+    if (r >= n_runs || qi_l < 0 || qi_l >= d_tbl->n_qsa_stage || qi_l >= kIndirectMaxQsaStage) return;
     const int b = ind_ld_i8(d_desc->run_slot, r);
-    if (b < 0 || b >= d_tbl->n_slots) return;
+    if (b < 0 || b >= d_tbl->n_slots || b >= kIndirectMaxSlots) return;
     const float* src = d_tbl->qsa[qi_l].idx_tail[b];
     if (src == nullptr) return;
     float* dst = tail_snap_b + (static_cast<size_t>(b) * static_cast<size_t>(nQall) +
@@ -112,10 +112,12 @@ qsa_block_scores_indirect_tileb_kernel(const IndirectSlotMapDesc* __restrict__ d
             const int q1 = ind_ld_i8(d_desc->pair_q1, pair_idx);
             s_qrow[0] = q0;
             s_qrow[1] = q1;
-            s_pooled = (b >= 0 && b < d_tbl->n_slots) ? d_tbl->qsa[qi_l].idx_pooled[b] : nullptr;
-            s_dead   = (b >= 0 && b < d_tbl->n_slots) ? d_tbl->qsa[qi_l].idx_dead[b] : nullptr;
-            s_pt     = (b >= 0 && b < d_tbl->n_slots) ? d_tbl->qsa[qi_l].page_table[b] : nullptr;
-            s_total_pages = (b >= 0 && b < d_tbl->n_slots) ? d_tbl->qsa[qi_l].total_pages[b] : 0;
+            const bool slot_ok = (qi_l >= 0 && qi_l < d_tbl->n_qsa_stage && qi_l < kIndirectMaxQsaStage &&
+                                  b >= 0 && b < d_tbl->n_slots && b < kIndirectMaxSlots);
+            s_pooled = slot_ok ? d_tbl->qsa[qi_l].idx_pooled[b] : nullptr;
+            s_dead   = slot_ok ? d_tbl->qsa[qi_l].idx_dead[b] : nullptr;
+            s_pt     = slot_ok ? d_tbl->qsa[qi_l].page_table[b] : nullptr;
+            s_total_pages = slot_ok ? d_tbl->qsa[qi_l].total_pages[b] : 0;
             s_nkv[0]  = (q0 >= 0) ? steps[static_cast<size_t>(q0) * strata::kernels::kStepCount + strata::kernels::kStepNKv] : 0;
             s_nbid[0] = (q0 >= 0) ? steps[static_cast<size_t>(q0) * strata::kernels::kStepCount + strata::kernels::kStepNBid] : -1;
             s_nkv[1]  = (q1 >= 0) ? steps[static_cast<size_t>(q1) * strata::kernels::kStepCount + strata::kernels::kStepNKv] : 0;
@@ -158,7 +160,7 @@ qsa_block_scores_indirect_tileb_kernel(const IndirectSlotMapDesc* __restrict__ d
         float4 kp{0.0f, 0.0f, 0.0f, 0.0f};
         if (pt != nullptr) {
             const int32_t pb = pt[blk];
-            if (pb >= 0 && (total_pages <= 0 || pb < total_pages)) {
+            if (pb >= 0 && pb < total_pages) {
                 kp = *reinterpret_cast<const float4*>(pooled + static_cast<size_t>(pb) * kIdxDim + lane * 4);
             }
         } else {

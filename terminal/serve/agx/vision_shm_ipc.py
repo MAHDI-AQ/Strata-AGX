@@ -51,6 +51,8 @@ SAMPLE_STRIDE = 1 << 20          # 1 MiB
 SAMPLE_CHUNK = 4096              # 4 KiB
 STALE_WRITE_NS = 30 * 1_000_000_000
 STALE_READ_NS = 60 * 1_000_000_000
+STALE_READY_GRACE_NS = 5 * 1_000_000_000
+EVICT_IDLE_GRACE_NS = 2_000_000_000
 
 RING_FLAG_MEMFD = 1 << 0
 RING_FLAG_CUDA_IPC = 1 << 1
@@ -359,13 +361,22 @@ def gc_orphan_shm_rings(shm_dir: str = "/dev/shm") -> int:
 
 
 class AllocatedSlot:
-    __slots__ = ("ring", "slot_idx", "generation", "uri")
+    __slots__ = ("ring", "slot_idx", "generation", "uri", "write_lease_held")
 
-    def __init__(self, ring: "VisionShmRing", slot_idx: int, generation: int, uri: str):
+    def __init__(
+        self,
+        ring: "VisionShmRing",
+        slot_idx: int,
+        generation: int,
+        uri: str,
+        *,
+        write_lease_held: bool = False,
+    ):
         self.ring = ring
         self.slot_idx = slot_idx
         self.generation = generation
         self.uri = uri
+        self.write_lease_held = bool(write_lease_held)
 
 
 class VisionShmRing:
@@ -399,6 +410,8 @@ class VisionShmRing:
         self._is_owner = True
         self._alloc_cursor = 0
         self._cache_pin_counts: dict[tuple[int, int], int] = {}
+        self._write_leases: set[tuple[int, int]] = set()
+        self._slot_touch_ns: dict[tuple[int, int], int] = {}
 
         fd = -1
         rflags = 0
@@ -503,6 +516,8 @@ class VisionShmRing:
         obj._mm = None
         obj._alloc_cursor = 0
         obj._cache_pin_counts = {}
+        obj._write_leases = set()
+        obj._slot_touch_ns = {}
         obj.ring_spec = ring_spec
 
         if ring_spec.startswith("memfd/"):
@@ -601,6 +616,7 @@ class VisionShmRing:
         *,
         stale_write_ns: int = STALE_WRITE_NS,
         stale_read_ns: int = STALE_READ_NS,
+        ready_grace_ns: int = STALE_READY_GRACE_NS,
     ) -> int:
         """Reclaim slots stuck by dead writers/readers or expired TTLs."""
         with self._lock:
@@ -619,6 +635,8 @@ class VisionShmRing:
                             self._write_u32(soff + 20, oflags | OWNER_STREAM_ABORTED)
                             continue
                         self._cache_pin_counts.pop((idx, gen), None)
+                        self._slot_touch_ns.pop((idx, gen), None)
+                        self._write_leases.discard((idx, gen))
                         self._write_u32(soff + 0, SLOT_RECLAIMING)
                         self._write_u32(soff + 4, 0)
                         self._write_u32(soff + 16, 0)
@@ -629,16 +647,25 @@ class VisionShmRing:
                         self._write_u32(soff + 0, SLOT_FREE)
                         reclaimed += 1
                 elif st == SLOT_READY:
+                    cleared_stale_reader = False
                     if ract > 0:
                         dead_reader = lrpid > 0 and not _pid_alive(lrpid)
                         expired = now > upd and (now - upd) > stale_read_ns
                         if dead_reader or expired:
                             self._write_u32(soff + 4, 0)
                             ract = 0
+                            cleared_stale_reader = True
                     if ract == 0 and (oflags & OWNER_CACHE_PINNED) == 0 and oleases == 0:
+                        ready_old_enough = cleared_stale_reader or ready_grace_ns <= 0 or (
+                            upd > 0 and now >= upd and (now - upd) >= ready_grace_ns
+                        )
+                        if not ready_old_enough:
+                            continue
                         self._write_u32(soff + 0, SLOT_RECLAIMING)
                         if self._read_u32(soff + 4) == 0:
                             self._cache_pin_counts.pop((idx, gen), None)
+                            self._slot_touch_ns.pop((idx, gen), None)
+                            self._write_leases.discard((idx, gen))
                             self._write_u64(soff + 8, (gen + 1) or 1)
                             self._write_u64(soff + 24, now)
                             self._write_u32(soff + 0, SLOT_FREE)
@@ -647,7 +674,12 @@ class VisionShmRing:
                             self._write_u32(soff + 0, SLOT_READY)
             return reclaimed
 
-    def allocate_slot(self, *, run_gc_on_full: bool = True) -> AllocatedSlot | None:
+    def allocate_slot(
+        self,
+        *,
+        run_gc_on_full: bool = True,
+        hold_write_lease: bool = False,
+    ) -> AllocatedSlot | None:
         with self._lock:
             if self._closed or self._mm is None:
                 return None
@@ -674,9 +706,13 @@ class VisionShmRing:
                     self._write_u32(soff + 16, me)
                     self._write_u32(soff + 20, 0)
                     self._write_u64(soff + 24, now)
-                    self._write_u32(soff + 40, 0)
+                    self._write_u32(soff + 40, 1 if hold_write_lease else 0)
+                    if hold_write_lease:
+                        self._write_leases.add((idx, gen))
+                    else:
+                        self._write_leases.discard((idx, gen))
                     uri = format_slot_uri(self.ring_spec, idx, gen)
-                    return AllocatedSlot(self, idx, gen, uri)
+                    return AllocatedSlot(self, idx, gen, uri, write_lease_held=hold_write_lease)
                 return None
 
             alloc = _try_claim()
@@ -874,7 +910,7 @@ class VisionShmRing:
         *,
         image_key_hex: str = "",
     ) -> int:
-        """Populate preview geometry and mark `OWNER_STREAMING` on a `WRITING` slot for GENI_S overlap."""
+        """Populate preview geometry and mark `OWNER_STREAMING` on a `WRITING` slot for streaming overlap."""
         with self._lock:
             if self._closed or self._mm is None:
                 raise RuntimeError("vision shm ring is closed")
@@ -933,7 +969,17 @@ class VisionShmRing:
         with self._lock:
             return int(self._cache_pin_counts.get((int(slot_idx), int(generation)), 0))
 
-    def pin_cache(self, slot_idx: int, generation: int) -> bool:
+    def slot_last_touch_ns(self, slot_idx: int, generation: int) -> int:
+        with self._lock:
+            return int(self._slot_touch_ns.get((int(slot_idx), int(generation)), 0))
+
+    def pin_cache(
+        self,
+        slot_idx: int,
+        generation: int,
+        *,
+        release_write_lease: bool = False,
+    ) -> bool:
         with self._lock:
             if not self.is_slot_valid(slot_idx, generation):
                 return False
@@ -942,6 +988,12 @@ class VisionShmRing:
             soff = self._slot_desc_off(slot_idx)
             oflags = self._read_u32(soff + 20)
             self._write_u32(soff + 20, oflags | OWNER_CACHE_PINNED)
+            self._slot_touch_ns[k] = time.monotonic_ns()
+            if release_write_lease and k in self._write_leases:
+                self._write_leases.discard(k)
+                cur = self._read_u32(soff + 40)
+                if cur > 0:
+                    self._write_u32(soff + 40, cur - 1)
             return True
 
     def unpin_cache(self, slot_idx: int, generation: int) -> bool:
@@ -952,6 +1004,8 @@ class VisionShmRing:
             k = (int(slot_idx), int(generation))
             if self._read_u64(soff + 8) != generation:
                 self._cache_pin_counts.pop(k, None)
+                self._slot_touch_ns.pop(k, None)
+                self._write_leases.discard(k)
                 return False
             cur = self._cache_pin_counts.get(k, 0)
             if cur > 1:
@@ -981,7 +1035,13 @@ class VisionShmRing:
             self._write_u32(soff + 40, max(0, cur - 1))
             return self._maybe_reclaim_locked(slot_idx, generation)
 
-    def release_aborted_write(self, slot_idx: int, generation: int) -> bool:
+    def release_aborted_write(
+        self,
+        slot_idx: int,
+        generation: int,
+        *,
+        release_write_lease: bool = False,
+    ) -> bool:
         with self._lock:
             if self._closed or self._mm is None or slot_idx < 0 or slot_idx >= self.num_slots:
                 return False
@@ -991,14 +1051,24 @@ class VisionShmRing:
             st = self._read_u32(soff + 0)
             if st not in (SLOT_WRITING, SLOT_READY):
                 return False
-            if self._read_u32(soff + 4) != 0 or self._read_u32(soff + 40) != 0:
+            k = (int(slot_idx), int(generation))
+            oleases = self._read_u32(soff + 40)
+            had_write_lease = k in self._write_leases
+            if had_write_lease:
+                self._write_leases.discard(k)
+                if oleases > 0:
+                    oleases -= 1
+                    self._write_u32(soff + 40, oleases)
+            if self._read_u32(soff + 4) != 0 or oleases != 0:
                 if st == SLOT_WRITING:
                     self._write_u32(soff + 20, self._read_u32(soff + 20) | OWNER_STREAM_ABORTED)
                 return False
-            self._cache_pin_counts.pop((int(slot_idx), int(generation)), None)
+            self._cache_pin_counts.pop(k, None)
+            self._slot_touch_ns.pop(k, None)
             self._write_u32(soff + 0, SLOT_RECLAIMING)
             self._write_u32(soff + 20, 0)
             self._write_u32(soff + 16, 0)
+            self._write_u32(soff + 40, 0)
             self._write_u64(soff + 8, ((generation + 1) & 0xFFFFFFFFFFFFFFFF) or 1)
             self._write_u64(soff + 24, time.monotonic_ns())
             self._write_u32(soff + 0, SLOT_FREE)
@@ -1018,6 +1088,9 @@ class VisionShmRing:
         if self._read_u32(soff + 4) != 0:
             self._write_u32(soff + 0, SLOT_READY)
             return False
+        k = (int(slot_idx), int(generation))
+        self._slot_touch_ns.pop(k, None)
+        self._write_leases.discard(k)
         self._write_u64(soff + 8, ((generation + 1) & 0xFFFFFFFFFFFFFFFF) or 1)
         self._write_u32(soff + 16, 0)
         self._write_u64(soff + 24, time.monotonic_ns())
@@ -1100,8 +1173,16 @@ class ShmSlotRef(os.PathLike):
         self.streaming_pending = bool(streaming_pending)
         self.stream_handle = stream_handle
         self.uri = format_slot_uri(ring.ring_spec, self.slot_idx, self.generation)
+        self.last_touch_ns = time.monotonic_ns()
         self._ref_lock = threading.Lock()
         self._unpinned = False
+
+    def touch(self) -> None:
+        now = time.monotonic_ns()
+        self.last_touch_ns = now
+        if isinstance(self.ring, VisionShmRing):
+            with self.ring._lock:
+                self.ring._slot_touch_ns[(self.slot_idx, self.generation)] = now
 
     def clone_for_key(self, new_key: str) -> "ShmSlotRef | None":
         """Acquire an independent cache-pin reference to the same valid SHM slot for another cache key."""
@@ -1289,7 +1370,26 @@ def create_ring_for_vision(
     return ring
 
 
-def _evict_one_idle_shm_locked(cache: dict[str, tuple[Any, int]], keep_strs: set[str]) -> bool:
+def _allocate_slot_for_write(ring: Any, *, run_gc_on_full: bool = True) -> Any:
+    if isinstance(ring, VisionShmRing):
+        return ring.allocate_slot(run_gc_on_full=run_gc_on_full, hold_write_lease=True)
+    return ring.allocate_slot(run_gc_on_full=run_gc_on_full)
+
+
+def _pin_cache_from_write(ring: Any, slot_idx: int, generation: int) -> bool:
+    if isinstance(ring, VisionShmRing):
+        return ring.pin_cache(slot_idx, generation, release_write_lease=True)
+    res = ring.pin_cache(slot_idx, generation)
+    return True if res is None else bool(res)
+
+
+def _evict_one_idle_shm_locked(
+    cache: dict[str, tuple[Any, int]],
+    keep_strs: set[str],
+    *,
+    min_idle_ns: int = EVICT_IDLE_GRACE_NS,
+) -> bool:
+    now_ns = time.monotonic_ns() if min_idle_ns > 0 else 0
     for k in list(cache):
         ref = cache[k][0]
         if not isinstance(ref, ShmSlotRef):
@@ -1297,8 +1397,17 @@ def _evict_one_idle_shm_locked(cache: dict[str, tuple[Any, int]], keep_strs: set
         if str(ref) in keep_strs:
             continue
         st = ref.ring.slot_state(ref.slot_idx)
+        if st["generation"] != ref.generation:
+            cache.pop(k, None)
+            continue
         if st["owner_leases"] == 0 and st["readers_active"] == 0:
-            cache.pop(k)
+            if min_idle_ns > 0:
+                touch_getter = getattr(ref.ring, "slot_last_touch_ns", None)
+                ring_touch_ns = int(touch_getter(ref.slot_idx, ref.generation)) if callable(touch_getter) else 0
+                touch_ns = max(int(getattr(ref, "last_touch_ns", 0) or 0), ring_touch_ns)
+                if touch_ns > 0 and (now_ns - touch_ns) < min_idle_ns:
+                    continue
+            cache.pop(k, None)
             ref.unlink(missing_ok=True)
             if ref.ring.slot_state(ref.slot_idx)["state"] == SLOT_FREE:
                 return True
@@ -1319,11 +1428,11 @@ def pool_encode_to_shm(
         return None
 
     keep_strs = {str(p) for p in (keep or ())}
-    alloc = ring.allocate_slot(run_gc_on_full=True)
+    alloc = _allocate_slot_for_write(ring, run_gc_on_full=True)
     if alloc is None:
         with pool.cache_lock:
             if _evict_one_idle_shm_locked(pool.cache, keep_strs):
-                alloc = ring.allocate_slot(run_gc_on_full=True)
+                alloc = _allocate_slot_for_write(ring, run_gc_on_full=True)
     if alloc is None:
         return None
 
@@ -1334,7 +1443,8 @@ def pool_encode_to_shm(
             env=getattr(pool, "_base_env", None),
         ) or _truthy_env("STRATA_VISION_SHM_SKIP_PY_CRC")
         meta = ring.verify_slot_ready(alloc.slot_idx, alloc.generation, verify_payload_crc=(not skip_py_crc))
-        ring.pin_cache(alloc.slot_idx, alloc.generation)
+        if not _pin_cache_from_write(ring, alloc.slot_idx, alloc.generation):
+            raise RuntimeError("vision shm slot lost before cache pin")
         ref = ShmSlotRef(
             ring,
             alloc.slot_idx,
@@ -1414,6 +1524,7 @@ def install(server_ns: dict[str, Any]) -> None:
 
         def _agx_v_init(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False, **kwargs):
             orig_v_init(self, cfg, log=log, env=env, lazy=lazy, **kwargs)
+            self._agx_shm_env = dict(env) if env is not None else None
             # Only standalone Vision (owns its dir) allocates its own ring; VisionPool shares one ring.
             if getattr(self, "_owns_dir", True) and vision_shm_ipc_enabled(env=env):
                 self._shm_ring = create_ring_for_vision(self.dir, env=env)
@@ -1424,7 +1535,8 @@ def install(server_ns: dict[str, Any]) -> None:
             from serve import vision as _vis_mod
             with _vis_mod.vision_inflight_scope():
                 ring: VisionShmRing | None = getattr(self, "_shm_ring", None)
-                if ring is None or not vision_shm_ipc_enabled():
+                inst_env = getattr(self, "_agx_shm_env", None)
+                if ring is None or not vision_shm_ipc_enabled(env=inst_env):
                     return orig_v_encode(self, source, keep=keep)
                 import hashlib
                 data = self.normalize(source if isinstance(source, bytes) else self.load(source))
@@ -1434,22 +1546,26 @@ def install(server_ns: dict[str, Any]) -> None:
                         self.restart()
                     if key in self.cache:
                         self.cache[key] = self.cache.pop(key)
+                        hit_ref = self.cache[key][0]
+                        if isinstance(hit_ref, ShmSlotRef):
+                            hit_ref.touch()
                         return self.cache[key]
                     if self.proc is None or self.proc.stdin is None:
                         raise ValueError("the picture reader is not running")
                     keep_strs = {str(p) for p in keep}
-                    alloc = ring.allocate_slot(run_gc_on_full=True)
+                    alloc = _allocate_slot_for_write(ring, run_gc_on_full=True)
                     if alloc is None and _evict_one_idle_shm_locked(self.cache, keep_strs):
-                        alloc = ring.allocate_slot(run_gc_on_full=True)
+                        alloc = _allocate_slot_for_write(ring, run_gc_on_full=True)
                     if alloc is None:
                         return orig_v_encode(self, data, keep=keep)
                     try:
                         n_tokens = int(self.encode_bytes_to(data, f"{key}.img", alloc.uri))
-                        skip_py_crc = _truthy_env("STRATA_VISION_SHM_SKIP_PY_CRC")
+                        skip_py_crc = _truthy_env("STRATA_VISION_SHM_SKIP_PY_CRC", env=inst_env)
                         meta = ring.verify_slot_ready(
                             alloc.slot_idx, alloc.generation, verify_payload_crc=(not skip_py_crc)
                         )
-                        ring.pin_cache(alloc.slot_idx, alloc.generation)
+                        if not _pin_cache_from_write(ring, alloc.slot_idx, alloc.generation):
+                            raise RuntimeError("vision shm slot lost before cache pin")
                         ref = ShmSlotRef(ring, alloc.slot_idx, alloc.generation, key, int(meta["payload_bytes"]), n_tokens)
                     except Exception as exc:
                         ring.release_aborted_write(alloc.slot_idx, alloc.generation)
@@ -1459,8 +1575,9 @@ def install(server_ns: dict[str, Any]) -> None:
                     self.cache[key] = (ref, n_tokens)
                     if not self.cache_batches:
                         held = keep_strs | {str(ref)}
+                        limit = int(getattr(self, "cache_max", 64) or 64)
                         for old in list(self.cache):
-                            if len(self.cache) <= 64:
+                            if len(self.cache) <= limit:
                                 break
                             if str(self.cache[old][0]) not in held:
                                 self.cache.pop(old)[0].unlink(missing_ok=True)

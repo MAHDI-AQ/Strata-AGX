@@ -217,7 +217,7 @@ void test_tp4_epilogue_bcast_registry() {
     info_hybrid.saved_xq_done        = true;
     info_hybrid.peer_written_mask    = (1u << 0) | (1u << 2);  // peers 0 and 2 written; peer 1 skipped
     info_hybrid.all_peers_done       = false;
-    info_hybrid.ev_xq_ready_recorded = false;  // hybrid !all_p2p_direct MUST leave event unrecorded!
+    info_hybrid.ev_xq_ready_recorded = false;  // hybrid !all_p2p_direct MUST leave event unrecorded.
     info_hybrid.sync_mode            = Tp4SyncMode::kGraphEvents;
 
     Tp4HeadEpilogueBcastConsumed info_s2{};
@@ -231,7 +231,7 @@ void test_tp4_epilogue_bcast_registry() {
     tp4_head_note_epilogue_bcast_done_agx(3, &dummy_owner_b, &dummy_s2, &dummy_xq, 0, 8, info_s2);
 
     Tp4HeadEpilogueBcastConsumed got{};
-    // Wrong stream / wrong h0 / wrong T / wrong xq must fail closed without consuming!
+    // Wrong stream / wrong h0 / wrong T / wrong xq must fail closed without consuming.
     CHECK(!tp4_head_consume_epilogue_bcast_done_agx(3, &dummy_s2, &dummy_xq, 16, 16, &got, &dummy_owner_a),
           "cross-stream isolation rejects mismatched stream");
     CHECK(!tp4_head_consume_epilogue_bcast_done_agx(3, &dummy_s1, &dummy_xq, 0, 16, &got, &dummy_owner_a),
@@ -253,7 +253,7 @@ void test_tp4_epilogue_bcast_registry() {
           "second consume fails closed (one-shot)");
     CHECK(!got.saved_xq_done && got.peer_written_mask == 0u, "failed consume clears out struct");
 
-    // Stream 2 receipt still intact!
+    // Stream 2 receipt still intact.
     CHECK(tp4_head_consume_epilogue_bcast_done_agx(3, &dummy_s2, &dummy_xq, 0, 8, &got, &dummy_owner_b),
           "stream2 receipt survived stream1 consume");
     CHECK(!got.saved_xq_done && got.peer_written_mask == 0x1u && got.all_peers_done && got.ev_xq_ready_recorded,

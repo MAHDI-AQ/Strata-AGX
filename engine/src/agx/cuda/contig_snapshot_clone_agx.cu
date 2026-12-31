@@ -1,12 +1,12 @@
 // src/agx/cuda/contig_snapshot_clone_agx.cu - Single-Launch 1D uint4 Multi-Region 1-to-N Multicast D2D Kernel.
 //
-// Strictly 0 spills (STACK:0 LOCAL:0) on BOTH sm_86 (RTX 3090) and sm_89 (RTX 4090),
+// Strictly 0 B ptxas reg-spills (STACK:0 LOCAL:0) on BOTH sm_86 (RTX 3090) and sm_89 (RTX 4090),
 // strictly < 4 KB kernel parameter footprint on sm_86, and 100% safe for 4 B `idx_block_pos`,
 // arbitrary odd-tail sizes (1..15 B), and unaligned pointers.
 //
 // Uses PTX `ld.global.ca.v4.u32` on immutable shared source (L2-cached across multicast waves)
 // and `st.global.cs.v4.u32` (streaming/evict-first) on destinations when `STREAM_ST=true` so
-// bulk clone writes never pollute hot decode weights in L2 (vital for 6 MiB sm_86 & 72 MiB sm_89 L2!).
+// bulk clone writes never pollute hot decode weights in L2 (vital for 6 MiB sm_86 & 72 MiB sm_89 L2).
 
 #include "strata/agx/contig_snapshot_clone.hpp"
 
@@ -25,7 +25,7 @@ constexpr int kMaxDevs = 64;
 constexpr int kThreads = 256;
 constexpr int kChunkF  = kContigMulticastChunk;  // 12
 
-// Compact by-value descriptor for 1-to-1 single-launch clone (0 H2D copy, 2064 B < 4096 B sm_86 limit!).
+// Compact by-value descriptor for 1-to-1 single-launch clone (0 H2D copy, 2064 B < 4096 B sm_86 limit).
 struct Clone1to1Params {
     const uint8_t* src[kContigMaxRegions];
     uint8_t*       dst[kContigMaxRegions];
@@ -36,7 +36,7 @@ struct Clone1to1Params {
 static_assert(sizeof(Clone1to1Params) <= 3072, "Clone1to1Params must fit comfortably inside sm_86 4 KB param limit");
 
 // Device-resident descriptor for 1-to-N multicast (up to 64 regions x 12 destinations per wave = ~7.8 KiB,
-// L2-resident across all CTAs; kernel parameter footprint is only 24 bytes!).
+// L2-resident across all CTAs; kernel parameter footprint is only 24 bytes).
 struct MulticastWaveDesc {
     const uint8_t* src[kContigMaxRegions];
     uint8_t*       dst[kContigMaxRegions][kChunkF];
@@ -147,7 +147,7 @@ void contig_clone_1to1_kernel(const Clone1to1Params p, uint64_t total_v4) {
 }
 
 // =================================================================================================
-// 2. Single-Launch 1-to-N Multicast Kernel (Read src ONCE, fanout F writes w/ st.global.cs!)
+// 2. Single-Launch 1-to-N Multicast Kernel (Read src ONCE, fanout F writes w/ st.global.cs)
 // =================================================================================================
 template <int FIXED_F, bool STREAM_ST>
 __global__ __launch_bounds__(kThreads, 4)
@@ -241,17 +241,22 @@ AllDevRings& dev_rings() noexcept {
     return g;
 }
 
-bool acquire_wave_desc_slot(int dev,
-                            MulticastWaveDesc*& h_out,
-                            MulticastWaveDesc*& d_out,
-                            cudaEvent_t& ev_out,
-                            int& slot_idx_out) noexcept {
-    if (dev < 0 || dev >= kMaxDevs) return false;
-    auto& ring = dev_rings().devs[static_cast<size_t>(dev)];
-    std::lock_guard<std::mutex> lk(ring.mu);
+bool stream_is_capturing_fail_closed(cudaStream_t cs) noexcept {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail closed on capture-status query error
+    }
+    return st != cudaStreamCaptureStatusNone;
+}
+
+bool acquire_wave_desc_slot_locked(DevDescRing& ring,
+                                   MulticastWaveDesc*& h_out,
+                                   MulticastWaveDesc*& d_out,
+                                   cudaEvent_t& ev_out,
+                                   int& slot_idx_out) noexcept {
     const int idx = ring.next;
-    ring.next = (ring.next + 1) % DevDescRing::kRing;
-    // Wait ONLY if the oldest wave in this ring slot is still executing on GPU (0 async overwrite race!).
+    // Wait ONLY if the oldest wave in this ring slot is still executing on GPU (0 async overwrite race).
     if (ring.has_ev[idx] && ring.done_ev[idx] != nullptr) {
         const cudaError_t q = cudaEventQuery(ring.done_ev[idx]);
         if (q == cudaErrorNotReady) {
@@ -261,6 +266,7 @@ bool acquire_wave_desc_slot(int dev,
             }
         } else if (q != cudaSuccess) {
             (void) cudaGetLastError();
+            return false;
         }
         ring.has_ev[idx] = false;
     }
@@ -285,18 +291,12 @@ bool acquire_wave_desc_slot(int dev,
             return false;
         }
     }
+    ring.next = (idx + 1) % DevDescRing::kRing;
     h_out = ring.h_slots[idx];
     d_out = ring.d_slots[idx];
     ev_out = ring.done_ev[idx];
     slot_idx_out = idx;
     return true;
-}
-
-void mark_wave_desc_slot_armed(int dev, int slot_idx) noexcept {
-    if (dev < 0 || dev >= kMaxDevs || slot_idx < 0 || slot_idx >= DevDescRing::kRing) return;
-    auto& ring = dev_rings().devs[static_cast<size_t>(dev)];
-    std::lock_guard<std::mutex> lk(ring.mu);
-    ring.has_ev[slot_idx] = true;
 }
 
 unsigned choose_grid_blocks(uint64_t total_v4, int fanout) noexcept {
@@ -390,7 +390,7 @@ bool contig_snapshot_multicast_copy_cuda(const ContigCopyRegion* regions,
     }
     if (n_act == 0 || (total_v4 == 0ULL && !any_tail)) return true;
 
-    // Fast path: 1-to-1 single-launch kernel with by-value descriptor (ZERO H2D upload!).
+    // Fast path: 1-to-1 single-launch kernel with by-value descriptor (ZERO H2D upload).
     if (fanout == 1) {
         Clone1to1Params p{};
         p.n_regions = n_act;
@@ -417,7 +417,7 @@ bool contig_snapshot_multicast_copy_cuda(const ContigCopyRegion* regions,
     for (int f0 = 0; f0 < fanout; f0 += kChunkF) {
         const int wf = std::min(kChunkF, fanout - f0);
         if (wf == 1) {
-            // Trailing single target: use zero-H2D 1-to-1 kernel!
+            // Trailing single target: use zero-H2D 1-to-1 kernel.
             Clone1to1Params p{};
             p.n_regions = n_act;
             uint64_t acc = 0;
@@ -439,11 +439,16 @@ bool contig_snapshot_multicast_copy_cuda(const ContigCopyRegion* regions,
             continue;
         }
 
+        // Fail closed during CUDA Graph capture (staging ring uses pinned host desc + cudaEventSync).
+        if (device < 0 || device >= kMaxDevs || stream_is_capturing_fail_closed(cs)) return false;
+
+        auto& ring = dev_rings().devs[static_cast<size_t>(device)];
+        std::lock_guard<std::mutex> lk(ring.mu);
         MulticastWaveDesc* h_desc = nullptr;
         MulticastWaveDesc* d_desc = nullptr;
         cudaEvent_t done_ev = nullptr;
         int slot_idx = -1;
-        if (!acquire_wave_desc_slot(device, h_desc, d_desc, done_ev, slot_idx)) return false;
+        if (!acquire_wave_desc_slot_locked(ring, h_desc, d_desc, done_ev, slot_idx)) return false;
 
         h_desc->n_regions = n_act;
         h_desc->fanout = wf;
@@ -469,11 +474,17 @@ bool contig_snapshot_multicast_copy_cuda(const ContigCopyRegion* regions,
         }
         const unsigned blocks = choose_grid_blocks(total_v4, wf);
         launch_multicast_wave(d_desc, total_v4, wf, stream_st, blocks, cs);
-        if (cudaGetLastError() != cudaSuccess) return false;
-        if (done_ev != nullptr && cudaEventRecord(done_ev, cs) == cudaSuccess) {
-            mark_wave_desc_slot_armed(device, slot_idx);
-        } else {
+        if (cudaGetLastError() != cudaSuccess) {
+            (void) cudaStreamSynchronize(cs);
             (void) cudaGetLastError();
+            return false;
+        }
+        if (done_ev != nullptr && cudaEventRecord(done_ev, cs) == cudaSuccess) {
+            ring.has_ev[slot_idx] = true;
+        } else {
+            (void) cudaStreamSynchronize(cs);
+            (void) cudaGetLastError();
+            return false;
         }
     }
 
@@ -482,7 +493,22 @@ bool contig_snapshot_multicast_copy_cuda(const ContigCopyRegion* regions,
 
 void contig_snapshot_release_cuda_staging() noexcept {
     int prev_dev = 0;
-    const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    const cudaError_t gd = cudaGetDevice(&prev_dev);
+    if (gd == cudaErrorCudartUnloading || gd == cudaErrorContextIsDestroyed) {
+        auto& all = dev_rings();
+        for (int d = 0; d < kMaxDevs; ++d) {
+            auto& ring = all.devs[static_cast<size_t>(d)];
+            std::lock_guard<std::mutex> lk(ring.mu);
+            for (int i = 0; i < DevDescRing::kRing; ++i) {
+                ring.d_slots[i] = nullptr;
+                ring.h_slots[i] = nullptr;
+                ring.done_ev[i] = nullptr;
+                ring.has_ev[i] = false;
+            }
+        }
+        return;
+    }
+    const bool had_dev = (gd == cudaSuccess);
     auto& all = dev_rings();
     for (int d = 0; d < kMaxDevs; ++d) {
         auto& ring = all.devs[static_cast<size_t>(d)];

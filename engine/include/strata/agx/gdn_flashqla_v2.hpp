@@ -1,28 +1,9 @@
 #pragma once
-// include/strata/agx/gdn_flashqla_v2.hpp - Warp-Specialized FlashQLA v2 64x128 Ping-Pong Tensor-Core Prefill.
-//
-// Self-contained Strata-AGX sidecar contract for 64x128 chunkwise Gated DeltaNet (GDN) prefill on sm_80+
-// (Ampere sm_86 / Ada sm_89). Opt-in via STRATA_GDN_FLASHQLA_V2=1 (FP16-split, default=0) or =2 (BF16-split).
-//
-// Key architectural properties:
-//   1. 64x128 Chunk Algebra (2x chunk width vs v1/upstream GCH=32):
-//        - Halves sequential inter-chunk state transitions and synchronization barriers across 30 GDN layers.
-//        - Doubles Tensor-Core arithmetic intensity on state reads/updates (K@S, Q@S, K^T@Dd) and intra-chunk
-//          Gram/solve/output GEMMs (KK^T, QK^T, W@Y, P@D).
-//   2. Warp-Specialized Producer/Consumer Ping-Pong Scan (<= 48 KiB SMEM -> 2 CTAs/SM on sm_86/sm_89):
-//        - Dedicated Producer warp streams XOR-swizzled 64x128 (16 KiB) tiles and packed 64x64 (hi,lo) tiles
-//          via 16B cp.async.cg into 2 ping-pong SMEM arenas (32 KiB) synchronized via hardware named barriers
-//          (bar.arrive / bar.sync), overlapping DRAM/L2 transfers with Consumer mma.sync.m16n8k16 execution.
-//   3. Exact 64x64 Block-Schur Triangular Inverse W = (I + A)^{-1}:
-//        - Partitions (I + A) into two 32x32 diagonal blocks solved in parallel + exact FP32 Schur complement
-//          W10 = -(W11 * A10) * W00, eliminating 64-step serial register chains and stack spills.
-//   4. Decoupled FP32 Chunk-Local Gate Decay Gamma_[c] & Strict fla-#792 Masking:
-//        - Every mma.sync.m16n8k16 product uses independent power-of-2 dynamic scaling unscaled directly into
-//          FP32 accumulators; Gamma_[c] decay factors are applied strictly in FP32 (immune to 262K decay
-//          overflow/underflow and 1e20 multimodal spikes).
-//   5. Head-Pairing Guard:
-//        - Honors STRATA_GDN_PAIR_GROUPED via STRATA_GDN_QH(vh, hk, hv) for grouped (repeat_interleave) vs
-//          tiled head ordering.
+// include/strata/agx/gdn_flashqla_v2.hpp - Warp-specialized 64x128 ping-pong Tensor-Core GDN prefill
+// (`STRATA_GDN_FLASHQLA_V2=1` FP16-split / `=2` BF16-split, default 0) on sm_80+.
+// Uses 64x128 chunks with producer/consumer `cp.async.cg` + named barriers (<=48 KiB SMEM, 2 CTAs/SM),
+// 64x64 block-Schur triangular inverse, decoupled FP32 chunk-local gate decay, unpadded tail masking,
+// and `STRATA_GDN_PAIR_GROUPED` head-pairing support.
 
 #include "strata/kernels/gdn_pairing.hpp"
 
@@ -94,11 +75,11 @@ inline uint16_t f32_to_f16_rne(float x) noexcept {
     }
     const int unbiased = static_cast<int>(exp) - 127;
     if (unbiased > 15) return static_cast<uint16_t>(sign | 0x7C00u);  // overflow -> Inf
-    if (unbiased < -24) return static_cast<uint16_t>(sign);           // underflow -> 0
+    if (unbiased < -25) return static_cast<uint16_t>(sign);           // underflow -> 0 (unbiased == -25 can round to 2^-24)
     if (unbiased < -14) {
         // Subnormal binary16
         const uint32_t sig = 0x800000u | frac;
-        const int shift = -14 - unbiased + 13;  // in [14, 23]
+        const int shift = -14 - unbiased + 13;  // in [14, 24]
         const uint32_t half_bit = 1u << (shift - 1);
         const uint32_t mask = (1u << shift) - 1u;
         uint32_t mant = sig >> shift;
@@ -172,7 +153,7 @@ inline float pow2_f32(int e) noexcept {
     return out;
 }
 
-/// Dynamic power-of-2 scale placing max |x| into [2^13, 2^14) for FP16 split (clamped to [-110, 110] = 67 decades!).
+/// Dynamic power-of-2 scale placing max |x| into [2^13, 2^14) for FP16 split (clamped to [-110, 110] = 67 decades).
 inline int dynamic_scale_exp(float max_abs) noexcept {
     if (!(max_abs > 0.0f) || !std::isfinite(max_abs)) return 0;
     uint32_t u = 0u;

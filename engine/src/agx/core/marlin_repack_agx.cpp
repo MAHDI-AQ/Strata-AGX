@@ -845,7 +845,7 @@ bool marlin_raw_quant_gemm_q8_1_cpu_ref(int quant_type, const MarlinActQ81Block6
                         const float ma0 = -(dmin * static_cast<float>(mn0));
                         const float sa1 = d * static_cast<float>(sc1);
                         const float ma1 = -(dmin * static_cast<float>(mn1));
-                        // L431-safe contraction order matching CUDA kernels identically.
+                        // Non-contracted FMA order matching CUDA kernels identically.
                         acc = std::fma(ab.d0, std::fma(sa0, static_cast<float>(dot0), ma0 * ab.s0), acc);
                         acc = std::fma(ab.d1, std::fma(sa1, static_cast<float>(dot1), ma1 * ab.s1), acc);
                     }
@@ -977,7 +977,7 @@ bool marlin_v2_gemm_q8_1_cpu_sim(int quant_type, const MarlinActQ81Block64* act_
                             for (int ni = 0; ni < 2; ++ni) {
                                 uint32_t b_warp[32][2];
                                 for (int l = 0; l < 32; ++l) {
-                                    // Exact lop3.b32-only unpack (ZERO shifts, ZERO PRMT!).
+                                    // Exact lop3.b32-only unpack (ZERO shifts, ZERO PRMT).
                                     b_warp[l][0] = tile.qs[j64][l][2 * ni + 0] & mask;
                                     b_warp[l][1] = tile.qs[j64][l][2 * ni + 1] & mask;
                                 }

@@ -7,6 +7,7 @@
 #ifndef STRATA_CONTIG_SNAPSHOT_CPU_STANDALONE
 #include "strata/agx/core_hooks.hpp"
 #include "strata/agx/gdn_replay_ssm.hpp"
+#include "strata/agx/park_per_device_ring.hpp"
 #include "strata/agx/qsa_indexer_tc.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/geometry.hpp"
@@ -59,7 +60,7 @@ struct DevAsyncMemPool {
     bool         supported = false;
     cudaMemPool_t pool     = nullptr;
     cudaStream_t  stream   = nullptr;
-    // Anti-Xid teardown invariant: NEVER invoke CUDA runtime APIs in static destructors!
+    // Anti-Xid teardown invariant: NEVER invoke CUDA runtime APIs in static destructors.
     ~DevAsyncMemPool() noexcept = default;
 };
 
@@ -81,10 +82,20 @@ bool ensure_dev_async_pool(int dev, cudaMemPool_t& out_pool, cudaStream_t& out_s
     auto& d = async_pool_bank().devs[static_cast<size_t>(dev)];
     std::lock_guard<std::mutex> lk(d.mu);
     if (!d.checked) {
-        d.checked = true;
+        int probe_dev = -1;
+        const cudaError_t probe = cudaGetDevice(&probe_dev);
+        if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+            return false;
+        }
         int mem_pools_ok = 0;
-        if (cudaDeviceGetAttribute(&mem_pools_ok, cudaDevAttrMemoryPoolsSupported, dev) == cudaSuccess &&
-            mem_pools_ok != 0) {
+        const cudaError_t attr_e = cudaDeviceGetAttribute(&mem_pools_ok, cudaDevAttrMemoryPoolsSupported, dev);
+        if (attr_e == cudaErrorStreamCaptureUnsupported || attr_e == cudaErrorStreamCaptureInvalidated ||
+            attr_e == cudaErrorStreamCaptureImplicit) {
+            (void) cudaGetLastError();
+            return false;  // Transient capture state: retry outside capture without poisoning `d.checked`
+        }
+        d.checked = true;
+        if (attr_e == cudaSuccess && mem_pools_ok != 0) {
             const strata::core::OnDevice on(dev);
             cudaMemPoolProps props{};
             props.allocType = cudaMemAllocationTypePinned;
@@ -96,7 +107,7 @@ bool ensure_dev_async_pool(int dev, cudaMemPool_t& out_pool, cudaStream_t& out_s
             if (cudaMemPoolCreate(&mp, &props) == cudaSuccess &&
                 cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess) {
                 // Release threshold = 0 so `cudaMemPoolTrimTo(mp, 0)` immediately releases evicted
-                // slabs back to `cudaMemGetInfo` without starving `park_per_device_ring` or slot KV!
+                // slabs back to `cudaMemGetInfo` without starving `park_per_device_ring` or slot KV.
                 uint64_t zero_thresh = 0ULL;
                 (void) cudaMemPoolSetAttribute(mp, cudaMemPoolAttrReleaseThreshold, &zero_thresh);
                 d.pool = mp;
@@ -124,7 +135,7 @@ void invalidate_kv_lookahead_for_session(const strata::core::SessionState& ss) n
     }
 }
 
-ContigPoolOps make_default_cuda_ops() {
+ContigPoolOps make_default_cuda_ops(bool subtract_park_budget = true) {
     ContigPoolOps ops{};
     ops.mem_info = [](int dev, size_t& free_b, size_t& total_b) -> bool {
         const strata::core::OnDevice on(dev);
@@ -144,7 +155,7 @@ ContigPoolOps make_default_cuda_ops() {
                 (void) cudaGetLastError();
                 return nullptr;
             }
-            // Synchronize ONLY our private non-blocking alloc stream (never the whole device!)
+            // Synchronize ONLY our private non-blocking alloc stream (never the whole device)
             // so `p` is immediately usable on any stage/MTP stream without cross-stream hazards.
             if (cudaStreamSynchronize(st) != cudaSuccess) {
                 (void) cudaFreeAsync(p, st);
@@ -165,7 +176,7 @@ ContigPoolOps make_default_cuda_ops() {
         cudaMemPool_t mp = nullptr;
         cudaStream_t  st = nullptr;
         if (ensure_dev_async_pool(dev, mp, st)) {
-            // Stream-ordered async free: ZERO device-wide sync, zero AB-BA stall with park-ring D2H!
+            // Stream-ordered async free: ZERO device-wide sync, zero AB-BA stall with park-ring D2H.
             (void) cudaFreeAsync(ptr, st);
             (void) cudaGetLastError();
             return;
@@ -211,16 +222,34 @@ ContigPoolOps make_default_cuda_ops() {
         (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev));
         (void) cudaGetLastError();
     };
+    ops.dev_alloc_mutex = [](int dev) -> std::mutex& {
+        return park_ring_dev_vram_alloc_mu_agx(dev);
+    };
+    if (subtract_park_budget) {
+        ops.park_live_bytes = [](int dev) -> uint64_t {
+            return env().park_per_device_ring ? park_ring_stats_for_dev_agx(dev).used_bytes : 0ULL;
+        };
+    }
     return ops;
 }
 #endif
 
-uint64_t parse_park_ring_floor_mib_for_dev(const std::string& spec, int dev) noexcept {
-    static constexpr uint64_t kDefaultParkFloor[4] = {600ULL, 600ULL, 600ULL, 600ULL};
+constexpr int kMaxStages = 8;
+
+std::mutex& fallback_dev_alloc_mu(int dev) noexcept {
+    static std::array<std::mutex, kMaxStages> g_fallback_mu{};
+    const int d = std::clamp(dev, 0, kMaxStages - 1);
+    return g_fallback_mu[static_cast<size_t>(d)];
+}
+
+inline uint64_t protected_cap_bytes_for_budget(uint64_t budget_bytes) noexcept {
+    // Overflow-safe 3/4 (75%) SLRU protected cap.
+    return (budget_bytes / 4u) * 3u + ((budget_bytes % 4u) * 3u) / 4u;
+}
+
+uint64_t parse_dev_mib_with_fallback(const std::string& spec, int dev, uint64_t fallback_mib) noexcept {
     const int d = std::max(0, dev);
-    if (spec.empty()) {
-        return kDefaultParkFloor[std::min<size_t>(static_cast<size_t>(d), 3u)];
-    }
+    if (spec.empty()) return fallback_mib;
     std::vector<uint64_t> vals;
     const char* p = spec.c_str();
     while (*p != '\0') {
@@ -236,17 +265,26 @@ uint64_t parse_park_ring_floor_mib_for_dev(const std::string& spec, int dev) noe
         }
         if (*p == ',') ++p;
     }
-    if (vals.empty()) {
-        return kDefaultParkFloor[std::min<size_t>(static_cast<size_t>(d), 3u)];
-    }
+    if (vals.empty()) return fallback_mib;
     const size_t idx = std::min<size_t>(static_cast<size_t>(d), vals.size() - 1u);
     return vals[idx];
+}
+
+uint64_t parse_park_ring_floor_mib_for_dev(const std::string& spec, int dev) noexcept {
+    static constexpr uint64_t kDefaultParkFloor[4] = {600ULL, 600ULL, 600ULL, 600ULL};
+    const int d = std::max(0, dev);
+    const uint64_t fallback = kDefaultParkFloor[std::min<size_t>(static_cast<size_t>(d), 3u)];
+    return parse_dev_mib_with_fallback(spec, d, fallback);
 }
 
 }  // namespace
 
 uint64_t contig_parse_park_floor_mib_agx(const std::string& spec, int dev) noexcept {
     return parse_park_ring_floor_mib_for_dev(spec, dev);
+}
+
+uint64_t contig_parse_dev_mib_agx(const std::string& spec, int dev, uint64_t fallback_mib) noexcept {
+    return parse_dev_mib_with_fallback(spec, dev, fallback_mib);
 }
 
 void contig_prefix_hash128_i32(const int32_t* ids, int64_t n, uint64_t& lo, uint64_t& hi) noexcept {
@@ -268,7 +306,7 @@ bool contig_compute_image_prefix_key_agx(const std::vector<ContigImageSpan>& spa
         if (sp.start < 0 || sp.count <= 0) return false;
         const int64_t end = sp.start + sp.count;
         if (sp.start >= prefix_len) continue;
-        // Reject mid-image-span partial matches fail-closed!
+        // Reject mid-image-span partial matches fail-closed.
         if (end > prefix_len) return false;
         if (!any) {
             h = 0x243F6A8885A308D3ULL;
@@ -419,6 +457,7 @@ void ContigSnapshotPool::configure(uint64_t budget_bytes, uint64_t min_free_byte
     std::lock_guard<std::mutex> lk(mu_);
     budget_bytes_ = budget_bytes;
     min_free_bytes_ = min_free_bytes;
+    enforce_protected_cap_locked();
 }
 
 void ContigSnapshotPool::destroy_entry_locked(ContigSnapshotEntry* e, bool skip_cuda_free) noexcept {
@@ -478,7 +517,7 @@ void ContigSnapshotPool::poll_completed_locked() noexcept {
 }
 
 void ContigSnapshotPool::enforce_protected_cap_locked() noexcept {
-    const uint64_t prot_cap = budget_bytes_ / 2u;
+    const uint64_t prot_cap = protected_cap_bytes_for_budget(budget_bytes_);
     while (protected_bytes_ > prot_cap) {
         ContigSnapshotEntry* oldest = nullptr;
         for (auto& kv : map_) {
@@ -499,8 +538,8 @@ void ContigSnapshotPool::enforce_protected_cap_locked() noexcept {
 
 void ContigSnapshotPool::promote_to_protected_locked(ContigSnapshotEntry* e) noexcept {
     if (e == nullptr || e->is_protected) return;
-    const uint64_t prot_cap = budget_bytes_ / 2u;
-    // Never let a single oversized entry monopolize > 50% of the pool budget.
+    const uint64_t prot_cap = protected_cap_bytes_for_budget(budget_bytes_);
+    // Never let a single oversized entry monopolize > 75% of the pool budget.
     if (e->layout.total_bytes > prot_cap) return;
     e->is_protected = true;
     protected_bytes_ += e->layout.total_bytes;
@@ -509,9 +548,9 @@ void ContigSnapshotPool::promote_to_protected_locked(ContigSnapshotEntry* e) noe
 }
 
 bool ContigSnapshotPool::evict_lru_one_locked(int dev) noexcept {
-    // 2-segment Protected 50% SLRU eviction:
+    // 2-segment Protected 75% SLRU eviction:
     //   Pass 0: ALWAYS evict oldest unreferenced Probationary (`!is_protected`) entry first
-    //           so 1-off prompt endings never evict hot multi-hit shared-cohort prefixes!
+    //           so 1-off prompt endings never evict hot multi-hit shared-cohort prefixes.
     //   Pass 1: Only if no Probationary victim exists, fall back to oldest unreferenced Protected.
     for (int pass = 0; pass < 2; ++pass) {
         const bool want_protected = (pass == 1);
@@ -550,7 +589,7 @@ ContigSnapshotEntry* ContigSnapshotPool::acquire(const ContigSnapshotKey& key) n
     ++e->hit_count;
     ++e->refcount;
     ++hits_;
-    // Promote multi-hit shared prefix into Protected 50% SLRU segment!
+    // Promote multi-hit shared prefix into Protected 75% SLRU segment.
     promote_to_protected_locked(e);
     return e;
 }
@@ -561,11 +600,24 @@ ContigSnapshotEntry* ContigSnapshotPool::create_pinned(const ContigSnapshotKey& 
                                                        bool& already_existed,
                                                        int32_t mrope_delta) noexcept {
     already_existed = false;
-    if (layout.total_bytes == 0 || budget_bytes_ == 0 || layout.total_bytes > budget_bytes_) {
+    if (layout.total_bytes == 0) {
         return nullptr;
     }
+
+    // Serialize VRAM floor queries, trims, and allocations per device with the shared park-ring
+    // allocation mutex strictly OUTSIDE `mu_` (lock order DAG: `dev_alloc_mu[dev]` -> `mu_`,
+    // never nesting `r.mu` inside `mu_`).
+    std::mutex& alloc_mu = ops_.dev_alloc_mutex
+        ? ops_.dev_alloc_mutex(key.device)
+        : fallback_dev_alloc_mu(key.device);
+    std::lock_guard<std::mutex> alk(alloc_mu);
+    const uint64_t live_park_b = ops_.park_live_bytes ? ops_.park_live_bytes(key.device) : 0ULL;
+
     std::lock_guard<std::mutex> lk(mu_);
     poll_completed_locked();
+    if (budget_bytes_ == 0 || layout.total_bytes > budget_bytes_) {
+        return nullptr;
+    }
     auto existing = map_.find(key);
     if (existing != map_.end()) {
         already_existed = true;
@@ -577,21 +629,35 @@ ContigSnapshotEntry* ContigSnapshotPool::create_pinned(const ContigSnapshotKey& 
         return e;
     }
 
-    // Evict unreferenced LRU entries until pool budget can hold `layout.total_bytes`.
-    while (used_bytes_ + layout.total_bytes > budget_bytes_) {
+    // Subtract live park-ring VRAM slabs on `key.device` before growing this pool so combined
+    // snapshot + park-ring allocations respect the device budget without thrashing the floor.
+    const uint64_t eff_budget_b = (budget_bytes_ > live_park_b) ? (budget_bytes_ - live_park_b) : 0ULL;
+    if (layout.total_bytes > eff_budget_b) {
+        ++vram_floor_skips_;
+        return nullptr;
+    }
+
+    // Evict unreferenced LRU entries until effective budget can hold `layout.total_bytes`.
+    bool evicted_budget = false;
+    while (used_bytes_ > eff_budget_b - layout.total_bytes) {
         if (!evict_lru_one_locked(key.device)) {
             if (!evict_lru_one_locked(-1)) return nullptr;
         }
+        evicted_budget = true;
+    }
+    if (evicted_budget && ops_.trim_pool) {
+        ops_.trim_pool(key.device);
     }
 
-    // Hard >= 1,200 MiB free VRAM floor guard (protects protected GPUs & active slot KV!).
+    // Hard per-device free VRAM floor guard (protects peer stages & active slot KV).
     if (ops_.mem_info) {
         size_t free_b = 0, total_b = 0;
         if (!ops_.mem_info(key.device, free_b, total_b)) {
             ++vram_floor_skips_;
             return nullptr;
         }
-        while (static_cast<uint64_t>(free_b) < layout.total_bytes + min_free_bytes_) {
+        while (static_cast<uint64_t>(free_b) < min_free_bytes_ ||
+               (static_cast<uint64_t>(free_b) - min_free_bytes_) < layout.total_bytes) {
             if (!evict_lru_one_locked(key.device)) {
                 ++vram_floor_skips_;
                 return nullptr;
@@ -792,16 +858,29 @@ ContigPoolStats ContigSnapshotPool::stats() const noexcept {
 // Bounded MTP Pool Cap, Park-Ring VRAM Floor Harmony, Natural-Boundary Prefix Trie & Clustering
 // =================================================================================================
 
-uint64_t contig_snapshot_mtp_pool_budget_bytes_agx() noexcept {
-    constexpr uint64_t kMaxMtpPoolBytes = 128ULL << 20;
-    const uint64_t base_bytes = env().contig_snapshot_pool_mib << 20;
+uint64_t contig_snapshot_pool_budget_bytes_for_dev_agx(int device) noexcept {
+    constexpr uint64_t kMaxPoolMib = 65536ULL;
+    const uint64_t fallback_mib = env().contig_snapshot_pool_mib;
+    uint64_t mib = fallback_mib;
+    if (const char* raw = std::getenv("STRATA_CONTIG_SNAPSHOT_POOL_MIB_BY_DEV")) {
+        if (raw[0] != '\0') {
+            mib = parse_dev_mib_with_fallback(raw, device, fallback_mib);
+        }
+    }
+    return std::min<uint64_t>(mib, kMaxPoolMib) << 20;
+}
+
+uint64_t contig_snapshot_mtp_pool_budget_bytes_agx(int device) noexcept {
+    constexpr uint64_t kMaxMtpPoolMib = 128ULL;
+    constexpr uint64_t kMaxMtpPoolBytes = kMaxMtpPoolMib << 20;
+    const uint64_t base_bytes = contig_snapshot_pool_budget_bytes_for_dev_agx(device);
     if (base_bytes == 0ULL) return 0ULL;
     if (const char* raw = std::getenv("STRATA_CONTIG_SNAPSHOT_MTP_POOL_MIB")) {
         if (raw[0] != '\0') {
             char* ep = nullptr;
             const unsigned long long v = std::strtoull(raw, &ep, 10);
             if (ep != raw && *ep == '\0') {
-                return std::min<uint64_t>(static_cast<uint64_t>(v) << 20, kMaxMtpPoolBytes);
+                return std::min<uint64_t>(static_cast<uint64_t>(v), kMaxMtpPoolMib) << 20;
             }
         }
     }
@@ -809,10 +888,26 @@ uint64_t contig_snapshot_mtp_pool_budget_bytes_agx() noexcept {
 }
 
 uint64_t contig_snapshot_effective_min_free_bytes_agx(int device) noexcept {
-    uint64_t floor_b = env().contig_snapshot_min_free_mib << 20;
+    constexpr uint64_t kMaxFloorMib = 65536ULL;
+    const uint64_t fallback_mib = env().contig_snapshot_min_free_mib;
+    uint64_t mib = fallback_mib;
+    if (const char* raw = std::getenv("STRATA_CONTIG_SNAPSHOT_MIN_FREE_MIB_BY_DEV")) {
+        if (raw[0] != '\0') {
+            mib = parse_dev_mib_with_fallback(raw, device, fallback_mib);
+        }
+    }
+    uint64_t floor_b = std::min<uint64_t>(mib, kMaxFloorMib) << 20;
     if (env().park_per_device_ring) {
-        const uint64_t park_mib = parse_park_ring_floor_mib_for_dev(env().park_ring_floor_mib_by_dev, device);
-        floor_b = std::max<uint64_t>(floor_b, park_mib << 20);
+#ifndef STRATA_CONTIG_SNAPSHOT_CPU_STANDALONE
+        const uint64_t park_b = park_ring_floor_bytes_for_dev_agx(device);
+#else
+        static constexpr uint64_t kParkRingDefaultFloorMib[4] = {600ULL, 512ULL, 600ULL, 600ULL};
+        const int d = std::max(0, device);
+        const uint64_t park_fallback = kParkRingDefaultFloorMib[std::min<size_t>(static_cast<size_t>(d), 3u)];
+        const uint64_t park_mib = parse_dev_mib_with_fallback(env().park_ring_floor_mib_by_dev, d, park_fallback);
+        const uint64_t park_b = std::min<uint64_t>(park_mib, 16384ULL) << 20;
+#endif
+        floor_b = std::max<uint64_t>(floor_b, park_b);
     }
     return floor_b;
 }
@@ -887,12 +982,15 @@ void ContigPrefixTrie::insert_vec_locked(const std::vector<int32_t>& seq,
             return;
         }
     }
-    while (n_entries_ >= max_entries_) {
-        evict_oldest_locked();
-        if (n_entries_ >= max_entries_) break;
-    }
     cur->terms.push_back(TermMeta{tk, plen, h_lo, h_hi, ++lru_clock_});
     ++n_entries_;
+    // Evict only after inserting cur's terminal so prune_empty_locked() cannot free or compress cur.
+    // The new entry carries the strictly largest lru_tick and max_entries_ >= 1, so it is never the victim.
+    while (n_entries_ > max_entries_) {
+        const size_t before = n_entries_;
+        evict_oldest_locked();
+        if (n_entries_ >= before) break;
+    }
 }
 
 bool ContigPrefixTrie::prune_empty_locked(Node* n) noexcept {
@@ -1112,7 +1210,7 @@ std::vector<ContigPrefixCluster> contig_cluster_prefixes_agx(const int64_t* cons
     const int64_t min_root = align_up_blk(min_prefix);
     // Incremental extensions on top of an existing `base_pfx > 0` (e.g. `from_ckpt` at 24,576 ->
     // shared_len 27,008, delta = 2,432) use a clean `idx_block`-aligned delta floor capped at 256
-    // tokens (NOT `min_prefix` if configured large like 4096!) so checkpointed cohorts cluster immediately!
+    // tokens (NOT `min_prefix` if configured large like 4096) so checkpointed cohorts cluster immediately.
     const int64_t min_inc_delta = align_up_blk(std::min<int64_t>(min_prefix, int64_t{256}));
 
     struct BucketKey {
@@ -1142,7 +1240,7 @@ std::vector<ContigPrefixCluster> contig_cluster_prefixes_agx(const int64_t* cons
         const int64_t req_total = std::max<int64_t>(min_root, bp + req_delta);
         if (seqs[i] == nullptr || lens[i] - 1 < req_total) continue;
         // Hash full prefix [0 .. req_total) so tickets from unrelated branches at the same `bp`
-        // never collide into one bucket!
+        // never collide into one bucket.
         uint64_t lo = 0, hi = 0;
         contig_prefix_hash128_i64(seqs[i], req_total, lo, hi);
         const BucketKey bk{bp, lo, hi};
@@ -1189,9 +1287,191 @@ std::vector<ContigPrefixCluster> contig_cluster_prefixes_agx(const int64_t* cons
         clusters.push_back(std::move(cl));
     }
     // Process higher `base_pfx` clusters FIRST so mixed checkpointed + cold cohorts pay only
-    // the cheap incremental delta once and let lower-base/cold sibling clusters hit VRAM pool fast path!
+    // the cheap incremental delta once and let lower-base/cold sibling clusters hit VRAM pool fast path.
     std::stable_sort(clusters.begin(), clusters.end(),
                      [](const ContigPrefixCluster& a, const ContigPrefixCluster& b) {
+                         if (a.base_pfx != b.base_pfx) return a.base_pfx > b.base_pfx;
+                         return a.member_indices.size() > b.member_indices.size();
+                     });
+    return clusters;
+}
+
+std::vector<ContigVisionPrefixCluster> contig_cluster_vision_prefixes_agx(
+    const int64_t* const* seqs,
+    const int64_t* lens,
+    const int64_t* base_pfxs,
+    const std::vector<ContigImageSpan>* const* spans,
+    const uint8_t* delta_clean,
+    int count,
+    int64_t idx_block,
+    int64_t min_prefix) noexcept {
+    std::vector<ContigVisionPrefixCluster> clusters;
+    if (seqs == nullptr || lens == nullptr || spans == nullptr || delta_clean == nullptr || count < 2) {
+        return clusters;
+    }
+    const int64_t blk = std::max<int64_t>(1, idx_block);
+    auto align_up_blk = [&](int64_t v) noexcept -> int64_t {
+        const int64_t cl = std::max<int64_t>(blk, v);
+        return ((cl + blk - 1) / blk) * blk;
+    };
+    const int64_t min_root = align_up_blk(min_prefix);
+    const int64_t min_inc_delta = align_up_blk(std::min<int64_t>(min_prefix, int64_t{256}));
+
+    auto span_eq = [](const ContigImageSpan& a, const ContigImageSpan& b) noexcept -> bool {
+        return a.start == b.start && a.count == b.count &&
+               a.image_digest == b.image_digest &&
+               a.preprocess_hash == b.preprocess_hash &&
+               a.encoder_rev == b.encoder_rev;
+    };
+
+    struct VisBucketKey {
+        int64_t  base_pfx  = 0;
+        int64_t  req_total = 0;
+        uint64_t h_lo      = 0;
+        uint64_t h_hi      = 0;
+        uint64_t img_hash  = 0;
+        bool operator==(const VisBucketKey& o) const noexcept {
+            return base_pfx == o.base_pfx && req_total == o.req_total &&
+                   h_lo == o.h_lo && h_hi == o.h_hi && img_hash == o.img_hash;
+        }
+    };
+    struct VisBucketKeyHash {
+        size_t operator()(const VisBucketKey& k) const noexcept {
+            uint64_t h = k.h_lo ^ (k.h_hi * 0x9E3779B97F4A7C15ULL);
+            h ^= static_cast<uint64_t>(k.base_pfx) * 0xBF58476D1CE4E5B9ULL;
+            h ^= static_cast<uint64_t>(k.req_total) * 0x94D049BB133111EBULL;
+            h ^= k.img_hash * 0xD6E8FEB86659FD93ULL;
+            return static_cast<size_t>(splitmix64(h));
+        }
+    };
+
+    std::unordered_map<VisBucketKey, size_t, VisBucketKeyHash> bmap;
+    std::vector<std::vector<int>> buckets;
+    std::vector<int64_t> bucket_bases;
+    std::vector<int64_t> bucket_req_totals;
+
+    for (int i = 0; i < count; ++i) {
+        if (seqs[i] == nullptr || spans[i] == nullptr || spans[i]->empty() || delta_clean[i] == 0) {
+            continue;
+        }
+        const auto& sp_vec = *spans[i];
+        if (sp_vec[0].start < 0 || sp_vec[0].count <= 0) continue;
+        const int64_t first_img_end = sp_vec[0].start + sp_vec[0].count;
+        const int64_t bp = (base_pfxs != nullptr) ? std::max<int64_t>(0, base_pfxs[i]) : 0;
+        const int64_t req_delta = (bp > 0) ? min_inc_delta : min_root;
+        int64_t req_total = std::max<int64_t>(min_root, std::max<int64_t>(bp + req_delta, align_up_blk(first_img_end)));
+        // Advance past any image span that `req_total` would cut mid-image.
+        for (const auto& sp : sp_vec) {
+            if (sp.start < 0 || sp.count <= 0) {
+                req_total = -1;
+                break;
+            }
+            const int64_t sp_end = sp.start + sp.count;
+            if (sp.start < req_total && req_total < sp_end) {
+                req_total = align_up_blk(sp_end);
+            }
+        }
+        if (req_total <= 0 || lens[i] - 1 < req_total) continue;
+        uint64_t req_img_hash = 0;
+        if (!contig_compute_image_prefix_key_agx(sp_vec, req_total, req_img_hash) || req_img_hash == 0) {
+            continue;
+        }
+        uint64_t lo = 0, hi = 0;
+        contig_prefix_hash128_i64(seqs[i], req_total, lo, hi);
+        const VisBucketKey bk{bp, req_total, lo, hi, req_img_hash};
+        auto it = bmap.find(bk);
+        if (it == bmap.end()) {
+            const size_t bi = buckets.size();
+            bmap.emplace(bk, bi);
+            buckets.push_back({i});
+            bucket_bases.push_back(bp);
+            bucket_req_totals.push_back(req_total);
+        } else {
+            buckets[it->second].push_back(i);
+        }
+    }
+
+    for (size_t bi = 0; bi < buckets.size(); ++bi) {
+        auto& members = buckets[bi];
+        if (members.size() < 2u) continue;
+        const int64_t bp = bucket_bases[bi];
+        const int64_t req_total = bucket_req_totals[bi];
+        int64_t min_len = lens[members[0]];
+        for (int idx : members) min_len = std::min(min_len, lens[idx]);
+        const int64_t max_pfx = min_len - 1;
+        if (max_pfx < req_total) continue;
+
+        int64_t lcp = 0;
+        while (lcp < max_pfx) {
+            const int64_t tok = seqs[members[0]][lcp];
+            bool same = true;
+            for (size_t m = 1; m < members.size(); ++m) {
+                if (seqs[members[m]][lcp] != tok) {
+                    same = false;
+                    break;
+                }
+            }
+            if (!same) break;
+            ++lcp;
+        }
+        int64_t cand_L = (lcp / blk) * blk;
+        if (cand_L < req_total) continue;
+
+        // Clamp `cand_L` strictly before any mid-image cut or diverging image span across all members
+        // (protects multi-image prompts where `<|image_pad|>` token IDs match across differing frames).
+        const auto& sp0 = *spans[members[0]];
+        size_t matched_spans = 0;
+        for (size_t si = 0; si < sp0.size(); ++si) {
+            if (sp0[si].start >= cand_L) break;
+            const int64_t sp_end = sp0[si].start + sp0[si].count;
+            bool span_ok = (sp_end <= cand_L);
+            for (size_t m = 1; span_ok && m < members.size(); ++m) {
+                const auto& spm = *spans[members[m]];
+                if (si >= spm.size() || !span_eq(sp0[si], spm[si])) {
+                    span_ok = false;
+                }
+            }
+            if (!span_ok) {
+                cand_L = (sp0[si].start / blk) * blk;
+                break;
+            }
+            matched_spans = si + 1u;
+        }
+        // Also ensure no peer has an extra image span starting before `cand_L`.
+        for (size_t m = 1; m < members.size(); ++m) {
+            const auto& spm = *spans[members[m]];
+            if (matched_spans < spm.size() && spm[matched_spans].start < cand_L) {
+                cand_L = (spm[matched_spans].start / blk) * blk;
+            }
+        }
+        if (cand_L < req_total) continue;
+
+        // Final fail-closed verification: every member produces the EXACT same non-zero `image_key_hash`.
+        uint64_t shared_img_hash = 0;
+        if (!contig_compute_image_prefix_key_agx(sp0, cand_L, shared_img_hash) || shared_img_hash == 0) {
+            continue;
+        }
+        bool all_img_match = true;
+        for (size_t m = 1; m < members.size(); ++m) {
+            uint64_t mh = 0;
+            if (!contig_compute_image_prefix_key_agx(*spans[members[m]], cand_L, mh) ||
+                mh != shared_img_hash) {
+                all_img_match = false;
+                break;
+            }
+        }
+        if (!all_img_match) continue;
+
+        ContigVisionPrefixCluster cl{};
+        cl.member_indices = std::move(members);
+        cl.base_pfx = bp;
+        cl.shared_len = cand_L;
+        cl.image_key_hash = shared_img_hash;
+        clusters.push_back(std::move(cl));
+    }
+
+    std::stable_sort(clusters.begin(), clusters.end(),
+                     [](const ContigVisionPrefixCluster& a, const ContigVisionPrefixCluster& b) {
                          if (a.base_pfx != b.base_pfx) return a.base_pfx > b.base_pfx;
                          return a.member_indices.size() > b.member_indices.size();
                      });
@@ -1209,16 +1489,14 @@ int contig_pick_cluster_leader_index_agx(const int* member_mtp_devs,
 }
 
 // =================================================================================================
-// Global Stage Pools & SessionState Integration (disabled in CPU standalone test builds)
+// Global Stage & MTP Pool Registries (CPU-testable for non-identity stage->device mappings)
 // =================================================================================================
-#ifndef STRATA_CONTIG_SNAPSHOT_CPU_STANDALONE
 
 namespace {
 
-constexpr int kMaxStages = 8;
-
 struct StagePoolBank {
     std::array<std::unique_ptr<ContigSnapshotPool>, kMaxStages> pools;
+    std::array<int, kMaxStages> bound_dev = {-1, -1, -1, -1, -1, -1, -1, -1};
     std::mutex mu;
     ~StagePoolBank() noexcept = default;
 };
@@ -1233,6 +1511,88 @@ StagePoolBank& mtp_bank() noexcept {
     return g;
 }
 
+}  // namespace
+
+ContigSnapshotPool& contig_snapshot_stage_pool_agx(int stage_idx, int device) noexcept {
+    const int idx = std::clamp(stage_idx, 0, kMaxStages - 1);
+    auto& bank = stage_bank();
+    std::lock_guard<std::mutex> lk(bank.mu);
+    const size_t slot = static_cast<size_t>(idx);
+    if (device >= 0) {
+        const uint64_t budget_b = contig_snapshot_pool_budget_bytes_for_dev_agx(device);
+        const uint64_t min_free_b = contig_snapshot_effective_min_free_bytes_agx(device);
+        if (!bank.pools[slot]) {
+            bank.pools[slot] = std::make_unique<ContigSnapshotPool>(budget_b, min_free_b);
+            bank.bound_dev[slot] = device;
+        } else if (bank.bound_dev[slot] != device) {
+            bank.pools[slot]->configure(budget_b, min_free_b);
+            bank.bound_dev[slot] = device;
+        }
+    } else if (!bank.pools[slot]) {
+        int init_dev = idx;
+#ifndef STRATA_CONTIG_SNAPSHOT_CPU_STANDALONE
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0) {
+            init_dev = cur_dev;
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+        const uint64_t budget_b = contig_snapshot_pool_budget_bytes_for_dev_agx(init_dev);
+        const uint64_t min_free_b = contig_snapshot_effective_min_free_bytes_agx(init_dev);
+        bank.pools[slot] = std::make_unique<ContigSnapshotPool>(budget_b, min_free_b);
+        bank.bound_dev[slot] = -1;  // Re-binds on first call supplying explicit owning CUDA device.
+    }
+    return *bank.pools[slot];
+}
+
+ContigSnapshotPool& contig_snapshot_mtp_pool_agx(int device) noexcept {
+    const int real_dev = std::max(0, device);
+    const int idx = std::clamp(real_dev, 0, kMaxStages - 1);
+    auto& bank = mtp_bank();
+    std::lock_guard<std::mutex> lk(bank.mu);
+    const size_t slot = static_cast<size_t>(idx);
+    if (!bank.pools[slot]) {
+        // Strictly cap per-device MTP pool at <= 128 MiB (avoid oversizing single-layer draft KV pool).
+        const uint64_t budget_b = contig_snapshot_mtp_pool_budget_bytes_agx(real_dev);
+        const uint64_t min_free_b = contig_snapshot_effective_min_free_bytes_agx(real_dev);
+#ifndef STRATA_CONTIG_SNAPSHOT_CPU_STANDALONE
+        bank.pools[slot] = std::make_unique<ContigSnapshotPool>(
+            budget_b, min_free_b, make_default_cuda_ops(/*subtract_park_budget=*/false));
+#else
+        bank.pools[slot] = std::make_unique<ContigSnapshotPool>(budget_b, min_free_b);
+#endif
+        bank.bound_dev[slot] = real_dev;
+    }
+    return *bank.pools[slot];
+}
+
+void contig_snapshot_reset_stage_pools_for_tests_agx() noexcept {
+    {
+        auto& sb = stage_bank();
+        std::lock_guard<std::mutex> lk(sb.mu);
+        for (size_t i = 0; i < sb.pools.size(); ++i) {
+            sb.pools[i].reset();
+            sb.bound_dev[i] = -1;
+        }
+    }
+    {
+        auto& mb = mtp_bank();
+        std::lock_guard<std::mutex> lk(mb.mu);
+        for (size_t i = 0; i < mb.pools.size(); ++i) {
+            mb.pools[i].reset();
+            mb.bound_dev[i] = -1;
+        }
+    }
+}
+
+// =================================================================================================
+// SessionState Integration (disabled in CPU standalone test builds)
+// =================================================================================================
+#ifndef STRATA_CONTIG_SNAPSHOT_CPU_STANDALONE
+
+namespace {
+
 bool peer_access_available(int src_dev, int dst_dev) noexcept {
     if (src_dev == dst_dev) return true;
     int can = 0;
@@ -1244,31 +1604,6 @@ bool peer_access_available(int src_dev, int dst_dev) noexcept {
 }
 
 }  // namespace
-
-ContigSnapshotPool& contig_snapshot_stage_pool_agx(int stage_idx) noexcept {
-    const int idx = std::clamp(stage_idx, 0, kMaxStages - 1);
-    auto& bank = stage_bank();
-    std::lock_guard<std::mutex> lk(bank.mu);
-    if (!bank.pools[static_cast<size_t>(idx)]) {
-        const uint64_t budget_b = env().contig_snapshot_pool_mib << 20;
-        const uint64_t min_free_b = contig_snapshot_effective_min_free_bytes_agx(idx);
-        bank.pools[static_cast<size_t>(idx)] = std::make_unique<ContigSnapshotPool>(budget_b, min_free_b);
-    }
-    return *bank.pools[static_cast<size_t>(idx)];
-}
-
-ContigSnapshotPool& contig_snapshot_mtp_pool_agx(int device) noexcept {
-    const int idx = std::clamp(device, 0, kMaxStages - 1);
-    auto& bank = mtp_bank();
-    std::lock_guard<std::mutex> lk(bank.mu);
-    if (!bank.pools[static_cast<size_t>(idx)]) {
-        // Strictly cap per-device MTP pool at <= 128 MiB (avoid oversizing single-layer draft KV pool).
-        const uint64_t budget_b = contig_snapshot_mtp_pool_budget_bytes_agx();
-        const uint64_t min_free_b = contig_snapshot_effective_min_free_bytes_agx(idx);
-        bank.pools[static_cast<size_t>(idx)] = std::make_unique<ContigSnapshotPool>(budget_b, min_free_b);
-    }
-    return *bank.pools[static_cast<size_t>(idx)];
-}
 
 bool contig_extract_mtp_qsa_regions_agx(const strata::core::QsaState& st,
                                         const strata::core::ModelGeometry& draft_g,
@@ -1525,7 +1860,7 @@ bool contig_snapshot_capture_and_multicast_mtp_agx(int device,
         return true;
     }
 
-    // Pool allocation declined (VRAM floor active): still multicast directly from src -> peers!
+    // Pool allocation declined (VRAM floor active): still multicast directly from src -> peers.
     if (peers != nullptr && n_peers > 0 && n_peers <= kContigMaxFanout) {
         ContigCopyRegion regs[kContigMtpMaxRegions]{};
         for (int r = 0; r < src_info.n_regions; ++r) {
@@ -1660,7 +1995,7 @@ bool contig_snapshot_try_restore_mtp_from_peer_pool_agx(int src_dev,
         (void) cudaGetLastError();
         p2p_ok = false;
     }
-    // Release `entry` strictly AFTER `dst_stream` completed reading `src_dev`'s immutable slab!
+    // Release `entry` strictly AFTER `dst_stream` completed reading `src_dev`'s immutable slab.
     src_pool.release_sync(entry);
     if (!p2p_ok) {
         err = "contig_snapshot_mtp: peer pool cudaMemcpyPeerAsync failed";
@@ -1733,7 +2068,7 @@ bool contig_extract_session_regions_agx(const strata::core::SessionState& ss,
         cur_dev = 0;
     }
     const uint64_t eff_min_free_mib = contig_snapshot_effective_min_free_bytes_agx(cur_dev) >> 20;
-    const uint64_t eff_pool_mib = env().contig_snapshot_pool_mib;
+    const uint64_t eff_pool_mib = contig_snapshot_pool_budget_bytes_for_dev_agx(cur_dev) >> 20;
 
     bool set_meta = false;
     for (size_t j = 0; j < n_qsa; ++j) {
@@ -1788,7 +2123,7 @@ bool contig_extract_session_regions_agx(const strata::core::SessionState& ss,
             if (!push(vs_ptr, parts[3])) return false;
         } else {
             // `kv_mode==1`: authoritative KV lives in `st.host.*` (explicit host mirror sync +
-            // `kv_stream_reset` on restore/clone; 0 B extra GPU VRAM for KV pool!).
+            // `kv_stream_reset` on restore/clone; 0 B extra GPU VRAM for KV pool).
             void* hk_ptr = st.kv_hybrid ? static_cast<void*>(st.host.k_q)
                          : (st.kv_q4    ? static_cast<void*>(st.host.k_q4)
                          : (st.kv_int8  ? static_cast<void*>(st.host.k_q)
@@ -2078,7 +2413,7 @@ bool contig_snapshot_multicast_from_session_agx(const strata::core::SessionState
             return false;
         }
     } else {
-        // Non-P2P cross-device fallback: cudaMemcpyPeerAsync for each region to dst 0, then local 1->(N-1) multicast!
+        // Non-P2P cross-device fallback: cudaMemcpyPeerAsync for each region to dst 0, then local 1->(N-1) multicast.
         const cudaStream_t cs = static_cast<cudaStream_t>(stream);
         for (int r = 0; r < src_info.n_regions; ++r) {
             if (regs[r].bytes == 0) continue;
@@ -2122,7 +2457,9 @@ bool contig_snapshot_try_restore_multicast_agx(int stage_idx,
                                                int n_dst,
                                                const strata::core::ModelGeometry& g,
                                                void* stream,
-                                               std::string& err) noexcept {
+                                               std::string& err,
+                                               uint64_t image_key_hash,
+                                               int32_t* out_mrope_delta) noexcept {
     if (!env().contig_snapshot_clone || ids == nullptr || prefix_len < env().contig_snapshot_min_prefix ||
         dsts == nullptr || n_dst <= 0 || n_dst > kContigMaxFanout) {
         return false;
@@ -2135,6 +2472,7 @@ bool contig_snapshot_try_restore_multicast_agx(int stage_idx,
     contig_prefix_hash128_i64(ids, prefix_len, key.prefix_hash_lo, key.prefix_hash_hi);
     key.prefix_len = prefix_len;
     key.lora_epoch = lora_epoch;
+    key.image_key_hash = image_key_hash;
     key.kv_format = d0.kv_format;
     key.kv_rot = d0.kv_rot;
     key.zs_mode = d0.zs_mode;
@@ -2142,7 +2480,7 @@ bool contig_snapshot_try_restore_multicast_agx(int stage_idx,
     key.stage_idx = static_cast<uint32_t>(std::max(0, stage_idx));
     key.device = device;
 
-    auto& pool = contig_snapshot_stage_pool_agx(stage_idx);
+    auto& pool = contig_snapshot_stage_pool_agx(stage_idx, device);
     ContigSnapshotEntry* entry = pool.acquire(key);
     if (entry == nullptr) return false;
 
@@ -2201,6 +2539,7 @@ bool contig_snapshot_try_restore_multicast_agx(int stage_idx,
         dsts[d]->ple_prev[1] = entry->ple_prev[1];
         invalidate_kv_lookahead_for_session(*dsts[d]);
     }
+    if (out_mrope_delta != nullptr) *out_mrope_delta = entry->mrope_delta;
     pool.note_clone(n_dst);
     pool.release_async(entry, stream);
     return true;
@@ -2233,7 +2572,7 @@ bool contig_snapshot_try_restore_single_i32_agx(int stage_idx,
     key.stage_idx = static_cast<uint32_t>(std::max(0, stage_idx));
     key.device = device;
 
-    auto& pool = contig_snapshot_stage_pool_agx(stage_idx);
+    auto& pool = contig_snapshot_stage_pool_agx(stage_idx, device);
     ContigSnapshotEntry* entry = pool.acquire(key);
     if (entry == nullptr) return false;
 
@@ -2291,6 +2630,7 @@ bool contig_snapshot_capture_and_multicast_agx(int stage_idx,
                                                uint64_t image_key_hash,
                                                int32_t mrope_delta) noexcept {
     if (!env().contig_snapshot_clone || ids == nullptr || prefix_len < env().contig_snapshot_min_prefix) return false;
+    if (n_peers < 0 || n_peers > kContigMaxFanout) return false;
     ContigSessionLayoutInfo src_info{};
     if (!contig_extract_session_regions_agx(src, g, prefix_len, src_info, err)) return false;
 
@@ -2314,7 +2654,7 @@ bool contig_snapshot_capture_and_multicast_agx(int stage_idx,
     key.stage_idx = static_cast<uint32_t>(std::max(0, stage_idx));
     key.device = device;
 
-    auto& pool = contig_snapshot_stage_pool_agx(stage_idx);
+    auto& pool = contig_snapshot_stage_pool_agx(stage_idx, device);
     if (src_info.kv_mode == 1) {
         // Enforce WDDM DXGI wall (>= 1350 MiB free & <= 512 MiB pool) on the live pool instance.
         const auto pst = pool.stats();
@@ -2334,6 +2674,9 @@ bool contig_snapshot_capture_and_multicast_agx(int stage_idx,
             if (peers[p] == nullptr ||
                 !contig_extract_session_regions_agx(*peers[p], g, prefix_len, peer_infos[static_cast<size_t>(p)], err) ||
                 peer_infos[static_cast<size_t>(p)].n_regions != src_info.n_regions ||
+                peer_infos[static_cast<size_t>(p)].kv_format != src_info.kv_format ||
+                peer_infos[static_cast<size_t>(p)].kv_rot != src_info.kv_rot ||
+                peer_infos[static_cast<size_t>(p)].zs_mode != src_info.zs_mode ||
                 peer_infos[static_cast<size_t>(p)].kv_mode != src_info.kv_mode ||
                 peer_infos[static_cast<size_t>(p)].n_host_regions != src_info.n_host_regions) {
                 return false;
@@ -2362,7 +2705,7 @@ bool contig_snapshot_capture_and_multicast_agx(int stage_idx,
             }
             // Single-launch 1-to-(1 + n_peers) multicast directly from `src` into BOTH the immutable pool
             // slab AND all peer slots simultaneously when `1 + n_peers <= kContigMaxFanout`, or into the
-            // slab first then 1-to-n_peers from the immutable slab!
+            // slab first then 1-to-n_peers from the immutable slab.
             ContigCopyRegion regs[kContigMaxRegions]{};
             for (int r = 0; r < src_info.n_regions; ++r) {
                 regs[r].src = src_info.ptrs[r];
@@ -2409,7 +2752,7 @@ bool contig_snapshot_capture_and_multicast_agx(int stage_idx,
                 return true;
             }
         }
-        // Snapshot already existed (or n_peers exceeded fused fanout): multicast from immutable pool slab!
+        // Snapshot already existed (or n_peers exceeded fused fanout): multicast from immutable pool slab.
         if (peers != nullptr && n_peers > 0) {
             if (existed && src_info.kv_mode == 1 &&
                 !contig_sync_host_mirror_from_entry_agx(*entry, peer_infos.data(), n_peers, err)) {
@@ -2449,7 +2792,7 @@ bool contig_snapshot_capture_and_multicast_agx(int stage_idx,
     }
 
     // Pool allocation declined (e.g. free VRAM floor active):
-    // still multicast directly from `src` to `peers` (zero VRAM overhead!) so shared-prefix prefill is still saved!
+    // still multicast directly from `src` to `peers` (zero VRAM overhead) so shared-prefix prefill is still saved.
     if (peers != nullptr && n_peers > 0) {
         return contig_snapshot_multicast_from_session_agx(
             src, device, peers, n_peers, device, g, prefix_len, ple_prev, stream, err);

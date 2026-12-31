@@ -53,7 +53,7 @@
         "accuracy_pct": 85.42
       }
     },
-    "wave2b": {
+    "batch_2b": {
       "inspect_aa_gpqa_diamond": {
         "status": "success",
         "completed": 198,
@@ -215,7 +215,7 @@
         "accuracy_pct": 81.33
       }
     },
-    "wave3a": {
+    "batch_3a": {
       "inspect_agentdojo": {
         "status": "success",
         "completed": 200,
@@ -336,7 +336,7 @@
         "accuracy_pct": 77.5
       }
     },
-    "wave3b": {
+    "batch_3b": {
       "inspect_aider_polyglot": {
         "status": "success",
         "completed": 60,
@@ -739,7 +739,7 @@
     }
   },
   "harbor_terminal_bench_2": {
-    "job_id": "109ef652-837f-4fcd-b0de-2a12bd1c7661",
+    "job_id": "redacted-harbor-job-id",
     "n_total_trials": 30,
     "n_completed_trials": 30,
     "n_errored_trials": 6,

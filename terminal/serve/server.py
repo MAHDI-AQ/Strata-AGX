@@ -37,6 +37,7 @@ import collections
 import base64
 import hashlib
 import hmac
+import ipaddress
 import codecs
 import json
 import math
@@ -66,6 +67,48 @@ from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit, unquote
 
 from jinja2 import TemplateSyntaxError
+
+DEFAULT_THERMAL_DRAIN_FILE = "/run/strata-thermal-drain"
+DEFAULT_EMERGENCY_LATCH_FILE = "/run/strata-emergency-latched.json"
+THERMAL_DRAIN_CACHE_TTL_S = 1.0
+
+
+def drain_before_shutdown(svc: "Service", shutdown_timeout: float | None, notify_lifecycle=None) -> tuple[bool, int]:
+    """Drain owned inference calls on shutdown, with 0s instant bypass when emergency latch exists."""
+    cancelled = 0
+    drained = True
+    if shutdown_timeout is not None:
+        if svc.is_emergency_latched():
+            pending = svc.begin_drain()
+            cancelled = svc.cancel_owned_requests()
+            if notify_lifecycle is not None:
+                notify_lifecycle("emergency_stop", {"instance_id": svc.instance_id,
+                                                    "pending_requests": pending,
+                                                    "cancelled_requests": cancelled,
+                                                    "bypassed_shutdown_timeout_s": shutdown_timeout})
+            print(f"[strata] emergency latch present; bypassing {shutdown_timeout:g} s drain timeout "
+                  f"(cancelled {cancelled} owned request(s)) ...", flush=True)
+            return (pending == 0), cancelled
+        pending = svc.begin_drain()
+        if notify_lifecycle is not None:
+            notify_lifecycle("draining", {"instance_id": svc.instance_id,
+                                          "pending_requests": pending,
+                                          "deadline_s": shutdown_timeout})
+        if pending:
+            print(f"[strata] draining {pending} inference call(s) for up to {shutdown_timeout:g} s ...",
+                  flush=True)
+        pending = svc.wait_for_drain(shutdown_timeout)
+        if pending:
+            cancelled = svc.cancel_owned_requests()
+            print(f"[strata] drain deadline expired; cancelling {cancelled} owned request(s) ...", flush=True)
+            svc.wait_for_drain(5)
+            drained = False
+    else:
+        # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
+        # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
+        svc.begin_drain()
+    return drained, cancelled
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -1640,6 +1683,12 @@ class StrataEngine:
             self.last.update(offloaded=int(f[15]))
         if getattr(self, "nemochonk_engine", False) and len(f) >= 13:     # strata-nemochonk (nc/fastmtp): `... reused hits lookups pred_drafted pred_accepted`
             self.last.update(pred_drafted=int(f[11]), pred_accepted=int(f[12]))
+        _pc_keys = (
+            "packed_conv_hits", "packed_conv_attempts", "packed_conv_dm16",
+            "packed_conv_alias", "packed_conv_taps", "packed_conv_other",
+            "sarathi_yields",
+        )
+        _pc_update = None
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
             if eq and key in ("chunk", "experts_streamed"):
@@ -1647,6 +1696,18 @@ class StrataEngine:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+            elif eq and key in _pc_keys:
+                try:
+                    iv = int(value)
+                    self.last[key] = iv
+                    if _pc_update is None:
+                        _pc_update = {}
+                    _pc_update[key] = iv
+                except ValueError:
+                    pass
+        if _pc_update:
+            stats = self.__dict__.setdefault("_agx_packed_conveyor_stats", {})
+            stats.update(_pc_update)
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -5606,6 +5667,13 @@ class Service:
         self.queue_timeouts = 0
         self.client_disconnect_cancels = 0
         self.draining = False
+        self.thermal_drain_path = os.environ.get("STRATA_THERMAL_DRAIN_FILE", DEFAULT_THERMAL_DRAIN_FILE)
+        self.emergency_latch_path = os.environ.get("STRATA_EMERGENCY_LATCH_FILE", DEFAULT_EMERGENCY_LATCH_FILE)
+        self.thermal_drain_cache_ttl_s = THERMAL_DRAIN_CACHE_TTL_S
+        self._thermal_drain_lock = threading.Lock()
+        self._thermal_drain_checked_at = -1e9
+        self._thermal_drain_cached_path = ""
+        self._thermal_drain_cached = False
         self.active_cancels: set[threading.Event] = set()
         # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
@@ -5816,10 +5884,49 @@ class Service:
             row["outcome"] = outcome
         self.terminal_events.append(row)
 
+    def is_thermal_draining(self, *, force: bool = False) -> bool:
+        """Return True when the thermal drain sentinel file exists (1s monotonic cache)."""
+        path = os.environ.get("STRATA_THERMAL_DRAIN_FILE", self.thermal_drain_path)
+        if not path:
+            return False
+        now = time.monotonic()
+        with self._thermal_drain_lock:
+            if (
+                not force
+                and path == self._thermal_drain_cached_path
+                and (now - self._thermal_drain_checked_at) < self.thermal_drain_cache_ttl_s
+            ):
+                return self._thermal_drain_cached
+            try:
+                active = os.path.exists(path)
+            except OSError:
+                active = False
+            self._thermal_drain_cached = active
+            self._thermal_drain_cached_path = path
+            self._thermal_drain_checked_at = now
+            return active
+
+    def is_draining(self, *, force: bool = False) -> bool:
+        """Return True when operator/shutdown drain or thermal drain sentinel is active."""
+        thermal = self.is_thermal_draining(force=force)
+        with self.status_lock:
+            return bool(self.draining or thermal)
+
+    def is_emergency_latched(self) -> bool:
+        """Return True when a Stage-3 hardware emergency latch file is present (0s stop bypass)."""
+        path = os.environ.get("STRATA_EMERGENCY_LATCH_FILE", self.emergency_latch_path)
+        if not path:
+            return False
+        try:
+            return os.path.exists(path)
+        except OSError:
+            return False
+
     def reserve_inference(self) -> bool | None:
         """Reserve one bounded HTTP inference call before response headers are written."""
+        thermal = self.is_thermal_draining()
         with self.status_lock:
-            if self.draining:
+            if self.draining or thermal:
                 return None
             limit = self.admission_limit()
             if limit is not None and self.admission_reserved >= limit:
@@ -5874,6 +5981,13 @@ class Service:
         """Stop new inference admission and return the number of owned calls to drain."""
         with self.admission_changed:
             self.draining = True
+            self.admission_changed.notify_all()
+            return self.admission_reserved
+
+    def end_drain(self) -> int:
+        """Resume inference admission after an operator drain; return current inflight count."""
+        with self.admission_changed:
+            self.draining = False
             self.admission_changed.notify_all()
             return self.admission_reserved
 
@@ -7975,6 +8089,9 @@ class Service:
         rate = collections.deque(maxlen=32) if par else self.rate
         request_id = uuid.uuid4().hex[:12]
         setattr(cancel, "_strata_request_id", request_id)
+        setattr(cancel, "_strata_req_start_monotonic", time.monotonic())
+        setattr(cancel, "_strata_is_continuation", False)
+        setattr(cancel, "_strata_pass_n", 0)
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
@@ -8105,7 +8222,14 @@ class Service:
                             for tid in ban_ids:
                                 merged_bias[tid] = -100.0
                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
+                        if pass_n > 0:
+                            setattr(cancel, "_strata_is_continuation", True)
+                            setattr(cancel, "_strata_continuation_ts",
+                                    getattr(cancel, "_strata_req_start_monotonic", time.monotonic()))
+                        else:
+                            setattr(cancel, "_strata_is_continuation", False)
                         pass_n += 1
+                        setattr(cancel, "_strata_pass_n", pass_n)
                         pass_max = 1 if was_banned_step else (max_new - n)
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
@@ -9528,6 +9652,22 @@ def make_handler(svc: Service):
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong telemetry key"}})
             return False
 
+        def _is_loopback_client(self) -> bool:
+            """Allow only direct loopback peers; reject proxied requests carrying forwarding headers."""
+            for hdr in ("X-Forwarded-For", "Forwarded", "X-Real-IP"):
+                if self.headers.get(hdr):
+                    return False
+            peer = self.client_address[0] if getattr(self, "client_address", None) else ""
+            if not peer:
+                return False
+            try:
+                addr = ipaddress.ip_address(peer.split("%", 1)[0])
+                if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                    addr = addr.ipv4_mapped
+                return addr.is_loopback
+            except ValueError:
+                return peer in ("localhost", "127.0.0.1", "::1")
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page(body=False):
@@ -9843,11 +9983,25 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                thermal_drain = svc.is_thermal_draining()
+                with svc.status_lock:
+                    manual_draining = bool(svc.draining)
+                    inflight = int(svc.admission_reserved)
+                health_payload = {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                                  "family": svc.family,
+                                  "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                                  "image_generation": svc.images is not None,
+                                  "loaded": svc.loaded(), "service": "strata",
+                                  "draining": bool(manual_draining or thermal_drain),
+                                  "thermal_drain": bool(thermal_drain),
+                                  "inflight": inflight}
+                eng_obj = getattr(svc, "engine", None)
+                pc_stats_fn = getattr(eng_obj, "get_packed_conveyor_stats", None) if eng_obj is not None else None
+                if callable(pc_stats_fn):
+                    pc_snap = pc_stats_fn()
+                    if pc_snap is not None:
+                        health_payload["packed_conveyor"] = pc_snap
+                self._json(200, health_payload)
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -9958,6 +10112,38 @@ def make_handler(svc: Service):
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
+                return
+            if path in ("/admin/drain", "/admin/undrain"):
+                if not self._is_loopback_client():
+                    self._json(403, {"error": {"type": "forbidden",
+                                               "message": "admin drain endpoints require a direct loopback connection"}})
+                    return
+                if self._foreign_origin():
+                    self._json(403, {"error": {"type": "forbidden",
+                                               "message": "admin drain endpoints reject cross-origin requests"}})
+                    return
+                self._body()
+                if path == "/admin/drain":
+                    inflight = svc.begin_drain()
+                    thermal = svc.is_thermal_draining(force=True)
+                    self._json(200, {
+                        "status": "draining",
+                        "draining": True,
+                        "manual_draining": True,
+                        "thermal_drain": thermal,
+                        "inflight": inflight,
+                    })
+                else:
+                    inflight = svc.end_drain()
+                    thermal = svc.is_thermal_draining(force=True)
+                    effective = bool(thermal)
+                    self._json(200, {
+                        "status": "draining" if effective else "ok",
+                        "draining": effective,
+                        "manual_draining": False,
+                        "thermal_drain": thermal,
+                        "inflight": inflight,
+                    })
                 return
             if path == "/settings":
                 self._settings()
@@ -12141,8 +12327,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
+        cfg = vision_policy(apply_vision_defaults(with_component_engine(qwen4_kind.amd_main_cpu_reader(cfg))))
         # AGX-HOOK:vision_lazy
-        cfg = vision_policy(apply_vision_lazy_env(apply_vision_defaults(with_component_engine(qwen4_kind.amd_main_cpu_reader(cfg)))))
+        cfg = apply_vision_lazy_env(cfg)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
@@ -12634,25 +12821,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         notify_lifecycle("stopping", {"reason": termination, "instance_id": svc.instance_id})
         print("\n[strata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
     finally:
-        cancelled = 0
-        if a.shutdown_timeout is not None:
-            pending = svc.begin_drain()
-            notify_lifecycle("draining", {"instance_id": svc.instance_id,
-                                          "pending_requests": pending,
-                                          "deadline_s": a.shutdown_timeout})
-            if pending:
-                print(f"[strata] draining {pending} inference call(s) for up to {a.shutdown_timeout:g} s ...",
-                      flush=True)
-            pending = svc.wait_for_drain(a.shutdown_timeout)
-            if pending:
-                cancelled = svc.cancel_owned_requests()
-                print(f"[strata] drain deadline expired; cancelling {cancelled} owned request(s) ...", flush=True)
-                svc.wait_for_drain(5)
-                drained = False
-        else:
-            # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
-            # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
-            svc.begin_drain()
+        drained, cancelled = drain_before_shutdown(svc, a.shutdown_timeout, notify_lifecycle=notify_lifecycle)
         # AGX-HOOK:anti_xid_shutdown
         closers = [httpd.shutdown, vision.shutdown if vision else None, getattr(engine, "close", None),
                    hub.close if hub is not None else None]

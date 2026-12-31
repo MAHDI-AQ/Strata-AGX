@@ -1,5 +1,5 @@
 // src/agx/tests/agx_3tier_cache_ple_pool_test.cpp
-// Offline CPU verification for K-S89:
+// Offline CPU verification for 3tier-cache:
 //   1. STRSESS\x02 single-write (zero V1 double-write) + real QSA chunks + full V2 restore + V1 cold-boot fallback
 //   2. 16T lock-free concurrent NvmeLz4WorkerPool (zero busy_ single-caller lock)
 //   3. Lossless 0-ULP Fp32ExpSplitLz4 wired into L2 ConversationCache
@@ -117,7 +117,7 @@ strata::core::SavedConversation make_sample_conv(
     ck.pinned = false;
     img.checkpoints.push_back(std::move(ck));
 
-    // Add 4 QSA KV layers totaling > 2 full 400 KiB chunks + non-zero tail remainder!
+    // Add 4 QSA KV layers totaling > 2 full 400 KiB chunks + non-zero tail remainder.
     img.kv.resize(4);
     for (size_t l = 0; l < 4; ++l) {
         auto& k = img.kv[l];
@@ -196,7 +196,7 @@ strata::core::SavedConversation make_multistage_conv(
 void test_v2_magic_real_qsa_restore_and_v1_fallback() {
 #if !defined(_WIN32)
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / "strata_agx_s89_spill_test";
+    const fs::path root = fs::temp_directory_path() / "strata_agx_spill_test";
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);
@@ -228,7 +228,7 @@ void test_v2_magic_real_qsa_restore_and_v1_fallback() {
         setenv("STRATA_NVME_DELTA_SLOT_MIB", "8", 1);
         strata::agx::reset_env_for_tests();
         strata::agx::global_tbw_governor().reset_for_tests();
-        strata::agx::global_tbw_governor().set_force_ram_only_path("/nonexistent/s89_ram_only");
+        strata::agx::global_tbw_governor().set_force_ram_only_path("/nonexistent/agx_ram_only");
 
         const bool put_v2_ok = spill.put(img_v2, id, err, &ser_v2);
         CHECK(put_v2_ok, ("V2 spill.put: " + err).c_str());
@@ -238,7 +238,7 @@ void test_v2_magic_real_qsa_restore_and_v1_fallback() {
         CHECK(fs::file_size(f_v2) == sizeof(strata::agx::DeltaV2SessionStub),
               "V2 stub is exact 128 B (ZERO V1 double-write!)");
 
-        // Verify real QSA chunks were written to agx_v2/s_<serial>.qsa.delta!
+        // Verify real QSA chunks were written to agx_v2/s_<serial>.qsa.delta.
         strata::agx::DeltaV2SessionStub stub{};
         bool is_v2 = false;
         std::string serr;
@@ -250,7 +250,7 @@ void test_v2_magic_real_qsa_restore_and_v1_fallback() {
         CHECK(fs::exists(qsa_path) && fs::file_size(qsa_path) > 4096u,
               "real .qsa.delta file written with non-zero QSA chunks");
 
-        // Verify conv_nvme_on_spill_saved_agx detects STRSESS\x02 and does NOT double-write TBW!
+        // Verify conv_nvme_on_spill_saved_agx detects STRSESS\x02 and does NOT double-write TBW.
         const uint64_t tbw_before = strata::agx::global_tbw_governor().rolling_24h_bytes();
         CHECK(tbw_before > 0u, "TBW governor charged single V2 write");
         CHECK(strata::agx::conv_nvme_on_spill_saved_agx(spill.dir(), ser_v2, id, img_v2, true),
@@ -258,14 +258,14 @@ void test_v2_magic_real_qsa_restore_and_v1_fallback() {
         CHECK(strata::agx::global_tbw_governor().rolling_24h_bytes() == tbw_before,
               "ZERO double-write TBW added by post-put bridge hook");
 
-        // Verify direct conv_nvme_on_spill_restored_agx actually populates img (NO (void)img discard!).
+        // Verify direct conv_nvme_on_spill_restored_agx actually populates img (NO (void)img discard).
         strata::core::SavedConversation direct_restored;
         CHECK(strata::agx::conv_nvme_on_spill_restored_agx(spill.dir(), ser_v2, id, direct_restored, /*force_apply=*/true),
               "conv_nvme_on_spill_restored_agx populates SavedConversation");
         CHECK(conv_equal(direct_restored, img_v2),
               "direct V2 restore bit-identical across live GDN, checkpoints, and all 4 KV layers (QSA chunks + tail)");
 
-        // Step B2: Sub-threshold prompt (<2048 tok) must fail closed on TBW governor with ZERO V1 double-write!
+        // Step B2: Sub-threshold prompt (<2048 tok) must fail closed on TBW governor with ZERO V1 double-write.
         const auto img_tiny = make_sample_conv(900u, 65536u, 16384u, /*n_tokens=*/512u);
         uint64_t ser_tiny = 0;
         std::string tiny_err;
@@ -278,7 +278,7 @@ void test_v2_magic_real_qsa_restore_and_v1_fallback() {
         spill.close();
     }
 
-    // Step C: Cold-boot adoption! Re-open persistent spill folder and restore BOTH V1 (fallback) and V2!
+    // Step C: Cold-boot adoption. Re-open persistent NVMe offload folder and restore BOTH V1 (fallback) and V2.
     {
         strata::core::ConversationSpill cold_spill;
         std::string err;
@@ -368,7 +368,7 @@ void test_l2_conversation_cache_gdn_compress_0ulp() {
 
     strata::core::ConversationCache cache(/*budget=*/size_t(64) << 20, /*slots=*/4u);
     cache.set_l2_gdn_compress(true);
-    cache.set_l2_gdn_compress_async(false);  // deterministic sync mode verified here; async pool verified in Suite 8!
+    cache.set_l2_gdn_compress_async(false);  // deterministic sync mode verified here; async pool verified in Suite 8.
     CHECK(cache.l2_gdn_compress_enabled(), "L2 GDN compression enabled");
 
     CHECK(cache.put(std::move(img)), "ConversationCache::put with L2 Fp32ExpSplitLz4 succeeds");
@@ -383,13 +383,13 @@ void test_l2_conversation_cache_gdn_compress_0ulp() {
           "Fp32ExpSplitLz4 shrinks realistic GDN state by >25% in L2 RAM");
     CHECK(cache.bytes() < raw_total, "ConversationCache::bytes() reflects compressed L2 footprint");
 
-    // Take back -> MUST auto-decompress to exact 0-ULP original FP32 bytes!
+    // Take back -> MUST auto-decompress to exact 0-ULP original FP32 bytes.
     auto restored = cache.take(0);
     CHECK(!restored.live.gdn_l2_compressed && restored.live.gdn_uncompressed_bytes == 0,
           "take() clears compression flags");
     CHECK(restored.live.gdn == orig_gdn, "Fp32ExpSplitLz4 L2 roundtrip is 0-ULP bit-identical (KL=0.0)");
 
-    // Eviction sink test: evicted entry must also arrive decompressed & bit-exact!
+    // Eviction sink test: evicted entry must also arrive decompressed & bit-exact.
     std::vector<uint8_t> evicted_gdn;
     bool evicted_was_compressed = true;
     strata::core::ConversationCache tiny_cache(/*budget=*/size_t(16) << 20, /*slots=*/1u);
@@ -435,7 +435,7 @@ void test_ple_copy_pool_nt_avx2() {
     auto& pool = strata::agx::PleCopyPool::instance();
     CHECK(strata::agx::PleCopyPool::kMaxThreads == 8u, "PleCopyPool::kMaxThreads == 8");
 
-    // Test BOTH BF16 (512 B aligned) AND Q8_0 (272 B odd-row unaligned) AND odd rb=300 B!
+    // Test BOTH BF16 (512 B aligned) AND Q8_0 (272 B odd-row unaligned) AND odd rb=300 B.
     const size_t rbs[3] = {512u, 272u, 300u};
     constexpr uint64_t kTableRows = 4096u;
     constexpr size_t kQueryRows = 8192u;
@@ -451,7 +451,7 @@ void test_ple_copy_pool_nt_avx2() {
         std::vector<uint8_t> table(static_cast<size_t>(kTableRows) * rb);
         for (size_t i = 0; i < table.size(); ++i) table[i] = static_cast<uint8_t>((i * 131u + rb) & 0xFFu);
 
-        // Intentionally offset destination by +7 bytes on odd rb to stress unaligned peel + 32B NT store!
+        // Intentionally offset destination by +7 bytes on odd rb to stress unaligned peel + 32B NT store.
         const size_t align_skew = (rb == 300u) ? 7u : 0u;
         std::vector<uint8_t> got_buf(kQueryRows * rb + align_skew + 32u, 0xCCu);
         std::vector<uint8_t> ref_buf(kQueryRows * rb, 0xCCu);
@@ -545,7 +545,7 @@ void test_256b_bloom_cache_digest_and_status() {
 void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
 #if !defined(_WIN32)
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / "strata_agx_s89_r2_pp2_pp4_test";
+    const fs::path root = fs::temp_directory_path() / "strata_agx_pp2_pp4_test";
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);
@@ -556,7 +556,7 @@ void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
     setenv("STRATA_NVME_DELTA_SLOT_MIB", "16", 1);
     strata::agx::reset_env_for_tests();
     strata::agx::global_tbw_governor().reset_for_tests();
-    strata::agx::global_tbw_governor().set_force_ram_only_path("/nonexistent/s89_r2_ram_only");
+    strata::agx::global_tbw_governor().set_force_ram_only_path("/nonexistent/agx_pp_ram_only");
 
     auto extract_kv = [](const std::string& s, const std::string& key) -> std::string {
         const std::string pat = key + "=";
@@ -598,7 +598,7 @@ void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
             CHECK(is_v2 && (stub.flags & 4u) != 0u && stub.reserved == orig.stage_images.size() && stub.qsa_chunks >= 4u,
                   "multi-stage stub records flags|=4, exact stage count, and real QSA chunks across all stages");
 
-            // Live /health cache_digest & cache_epoch MUST be non-zero right after PP2/PP4 put!
+            // Live /health cache_digest & cache_epoch MUST be non-zero right after PP2/PP4 put.
             const std::string st = strata::agx::conv_nvme_cache_status_agx();
             const std::string hex = extract_kv(st, "cache_digest");
             const std::string ep = extract_kv(st, "cache_epoch");
@@ -609,7 +609,7 @@ void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
             spill.close();
         }
 
-        // Simulate cold-boot restart: wipe in-memory Tier-0 index, re-open spill, verify adoption + restore!
+        // Simulate cold-boot restart: wipe in-memory Tier-0 index, re-open spill, verify adoption + restore.
         strata::agx::conv_tier0_index_agx().clear();
         {
             strata::core::ConversationSpill cold;
@@ -619,7 +619,7 @@ void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
                   (std::string(label) + " cold-boot open: " + err).c_str());
             CHECK(adopted == 1u, "cold-boot adopted multi-stage STRSESS\\x02 entry");
 
-            // Cold-boot adoption MUST repopulate non-zero cache_digest + epoch > 0 BEFORE any request arrives!
+            // Cold-boot adoption MUST repopulate non-zero cache_digest + epoch > 0 BEFORE any request arrives.
             const std::string st_boot = strata::agx::conv_nvme_cache_status_agx();
             const std::string hex_boot = extract_kv(st_boot, "cache_digest");
             const std::string ep_boot = extract_kv(st_boot, "cache_epoch");
@@ -627,7 +627,7 @@ void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
                   "cold-boot adoption populates non-zero 256 B Bloom cache_digest");
             CHECK(!ep_boot.empty() && std::stoull(ep_boot) > 0u, "cold-boot adoption sets cache_epoch > 0");
 
-            // Build exact per-stage limits (root + each stage_image) and restore bit-identically!
+            // Build exact per-stage limits (root + each stage_image) and restore bit-identically.
             strata::core::SessionReadLimits lim0{};
             lim0.geometry = orig.geometry;
             lim0.layer_range = std::make_pair(orig.layer_lo, orig.layer_hi);
@@ -637,12 +637,12 @@ void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
                 slims[k].layer_range = std::make_pair(orig.stage_images[k].layer_lo, orig.stage_images[k].layer_hi);
             }
 
-            // Fail-closed check: mismatched stage layer_range MUST refuse restore!
+            // Fail-closed check: mismatched stage layer_range MUST refuse restore.
             auto bad_slims = slims;
             bad_slims[0].layer_range = std::make_pair(int64_t(99), int64_t(100));
             strata::core::SavedConversation bad_out;
             std::string bad_err;
-            // Use persistent open -> note failed non-RAM read drops entry, so test fail-closed via direct read first!
+            // Use persistent open -> note failed non-RAM read drops entry, so test fail-closed via direct read first.
             size_t br = 0;
             bool is_v2_chk = false;
             const fs::path sess_f = cold.dir() / ("conv-" + std::to_string(ser) + ".session");
@@ -650,14 +650,14 @@ void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
                       cold.dir(), sess_f, id, lim0, bad_out, br, is_v2_chk, bad_err, &bad_slims),
                   "fail-closed: wrong stage layer_range rejected");
 
-            // Real restore through ConversationSpill::take_serial(..., &slims)!
+            // Real restore through ConversationSpill::take_serial(..., &slims)
             strata::core::SavedConversation restored;
             const bool take_ok = cold.take_serial(ser, id, lim0, restored, err, nullptr, &slims);
             CHECK(take_ok, (std::string(label) + " cold-boot restore: " + err).c_str());
             CHECK(conv_equal(restored, orig),
                   "PP2/PP4 multi-stage V2 restore is bit-identical across ALL stages (GDN + ckpts + QSA KV)");
 
-            // Drop entry -> evicted_keys MUST report the dropped serial/token key!
+            // Drop entry -> evicted_keys MUST report the dropped serial/token key.
             CHECK(cold.drop_serial(ser), "drop_serial removes multi-stage entry");
             const std::string st_ev = strata::agx::conv_nvme_cache_status_agx();
             const std::string evk = extract_kv(st_ev, "evicted_keys");
@@ -685,20 +685,20 @@ void test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest() {
 // =========================================================================
 void test_async_l2_gdn_compress_pool_and_min_tokens_4096() {
 #if !defined(_WIN32)
-    // Verify l2_park_min_tokens_env() is 0 when levers are off, and 4096 when STRATA_L2_GDN_COMPRESS=1!
+    // Verify l2_park_min_tokens_env() is 0 when levers are off, and 4096 when STRATA_L2_GDN_COMPRESS=1.
     unsetenv("STRATA_L2_PARK_MIN_TOKENS");
     unsetenv("STRATA_L2_GDN_COMPRESS");
     unsetenv("STRATA_GDN_PARK_BF16_LZ4");
     unsetenv("STRATA_NVME_PERSIST");
     unsetenv("STRATA_NVME_DELTA_V2");
     unsetenv("STRATA_L2_ASYNC_PARK");
-    CHECK(strata::core::l2_park_min_tokens_env() == 0, "l2_park_min_tokens_env == 0 when K-S89 levers off");
+    CHECK(strata::core::l2_park_min_tokens_env() == 0, "l2_park_min_tokens_env == 0 when 3tier-cache levers off");
     setenv("STRATA_L2_GDN_COMPRESS", "1", 1);
     CHECK(strata::core::l2_park_min_tokens_env() == 4096, "l2_park_min_tokens_env == 4096 when STRATA_L2_GDN_COMPRESS=1");
     unsetenv("STRATA_L2_GDN_COMPRESS");
 #endif
 
-    // 1. Short s12 prompt (568 tok < 4096): MUST skip L2 GDN compression completely (zero overhead)!
+    // 1. Short s12 prompt (568 tok < 4096): MUST skip L2 GDN compression completely (zero overhead)
     constexpr size_t kGdnBytes = size_t(4) << 20;
     strata::core::ConversationCache cache(/*budget=*/size_t(128) << 20, /*slots=*/8u);
     cache.set_l2_gdn_compress(true);
@@ -715,7 +715,7 @@ void test_async_l2_gdn_compress_pool_and_min_tokens_4096() {
     CHECK(out_short.live.gdn == orig_short, "568-tok prompt untouched 0-ULP");
 
     // 2. Large multi-stage PP2 snapshot (4096 tok, 2 x 4 MiB = 8 MiB GDN):
-    //    put() MUST dispatch asynchronously off the serve thread (non-blocking) and shrink bytes() after reap!
+    //    put() MUST dispatch asynchronously off the serve thread (non-blocking) and shrink bytes() after reap.
     auto pp2_a = make_multistage_conv(4096u, /*n_extra_stages=*/1u, kGdnBytes, 16384u, /*n_tokens=*/4096u);
     const auto orig_pp2_a = pp2_a;
     const size_t raw_pp2_bytes = pp2_a.bytes();
@@ -724,7 +724,7 @@ void test_async_l2_gdn_compress_pool_and_min_tokens_4096() {
     const double put_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     CHECK(put_ms < 25.0, "serve-thread put() returns immediately without blocking on LZ4 compression");
 
-    // Wait for background pool to complete & reap -> BOTH stages compressed, cache.bytes() shrunk > 25%!
+    // Wait for background pool to complete & reap -> BOTH stages compressed, cache.bytes() shrunk > 25%.
     cache.wait_all_async();
     const auto* p_pp2 = cache.find(cache.serial_at(0));
     CHECK(p_pp2 != nullptr && !p_pp2->l2_async_job, "reaped entry cleared l2_async_job");
@@ -733,20 +733,20 @@ void test_async_l2_gdn_compress_pool_and_min_tokens_4096() {
     const size_t comp_bytes = cache.bytes();
     CHECK(comp_bytes < (raw_pp2_bytes * 75u) / 100u, "reaped cache.bytes() shrunk by >25%");
 
-    // Take back -> BOTH stages auto-decompress to exact 0-ULP!
+    // Take back -> BOTH stages auto-decompress to exact 0-ULP.
     auto rest_pp2_a = cache.take(0);
     CHECK(!rest_pp2_a.live.gdn_l2_compressed && !rest_pp2_a.stage_images[0].live.gdn_l2_compressed,
           "take() decompressed all stages");
     CHECK(conv_equal(rest_pp2_a, orig_pp2_a), "async PP2 roundtrip is 0-ULP bit-identical across all stages");
 
-    // 3. Immediate mid-flight cancel/reuse & eviction sink race test (zero race under concurrent worker)!
+    // 3. Immediate mid-flight cancel/reuse & eviction sink race test (zero race under concurrent worker)
     auto pp2_b = make_multistage_conv(5001u, 1u, kGdnBytes, 8192u, 4096u);
     const auto orig_pp2_b = pp2_b;
     CHECK(cache.put(std::move(pp2_b)), "put pp2_b for immediate mid-flight take");
-    auto rest_pp2_b = cache.take(0);  // cancels/waits safely while worker may be mid-flight!
+    auto rest_pp2_b = cache.take(0);  // cancels/waits safely while worker may be mid-flight.
     CHECK(conv_equal(rest_pp2_b, orig_pp2_b), "mid-flight async cancel + take is 0-ULP exact with zero race");
 
-    // 4. Eviction sink while async job in flight -> sink MUST receive clean decompressed 0-ULP snapshot!
+    // 4. Eviction sink while async job in flight -> sink MUST receive clean decompressed 0-ULP snapshot.
     strata::core::SavedConversation sink_got;
     bool sink_called = false;
     strata::core::ConversationCache ev_cache(/*budget=*/size_t(64) << 20, /*slots=*/1u);
@@ -769,6 +769,117 @@ void test_async_l2_gdn_compress_pool_and_min_tokens_4096() {
                 put_ms, double(raw_pp2_bytes) / double(1 << 20), double(comp_bytes) / double(1 << 20));
 }
 
+// =========================================================================
+// Test 9: ring-streaming Deferred L2->L3 NVMe KV Offload Decompress & Fail-Closed Corruption Guard
+// =========================================================================
+void test_deferred_l2_l3_spill_decompress_and_fail_closed() {
+    constexpr size_t kGdnBytes = 256u * 1024u;
+    strata::core::SavedConversation sunk;
+    bool sink_called = false;
+    strata::core::ConversationCache cache(/*budget=*/size_t(64) << 20, /*slots=*/1u);
+    cache.set_l2_gdn_compress(true);
+    cache.set_l2_gdn_compress_async(false);
+    cache.set_evict_sink_defer_l2_decompress(true);
+    cache.set_evict_sink([&](strata::core::SavedConversation&& v) {
+        sink_called = true;
+        sunk = std::move(v);
+    });
+
+    auto img_a = make_multistage_conv(9101u, 1u, kGdnBytes, 8192u, 4096u);
+    const auto orig_a = img_a;
+    auto img_b = make_multistage_conv(9102u, 1u, kGdnBytes, 8192u, 4096u);
+    CHECK(cache.put(std::move(img_a)), "put compressed img_a into 1-slot deferred-decompress cache");
+    CHECK(cache.put(std::move(img_b)), "evict img_a to sink without foreground decompression");
+
+    // 1. Evict sink MUST receive L2-compressed snapshot (zero foreground decompress stall),
+    //    with `l2_async_job` already materialized (`cancel_and_materialize_l2_async` preserved).
+    CHECK(sink_called && !sunk.l2_async_job, "deferred evict sink invoked with materialized async job");
+    CHECK(sunk.live.gdn_l2_compressed && sunk.stage_images[0].live.gdn_l2_compressed,
+          "deferred evict sink keeps L2 compression off serve thread");
+    const size_t bytes_before = sunk.bytes();
+
+    // 2. Local-buffer validation inside background `spill_write` succeeds WITHOUT mutating `sunk`
+    //    (preserves `for_each_held`/`s.bytes()` concurrency safety).
+    std::string err;
+    CHECK(strata::core::validate_l2_gdn_for_spill_local(sunk, err),
+          "validate_l2_gdn_for_spill_local succeeds on valid multi-stage compressed image");
+    CHECK(sunk.live.gdn_l2_compressed && sunk.bytes() == bytes_before,
+          "validate_l2_gdn_for_spill_local does NOT mutate held image or s.bytes()");
+
+    // 3. Corrupt LZ4 payload MUST FAIL CLOSED (never write raw LZ4 to L3 NVMe).
+    auto corrupt = sunk;
+    corrupt.live.gdn[0] ^= 0xFFu;
+    corrupt.live.gdn[corrupt.live.gdn.size() / 2u] ^= 0xAAu;
+    std::string cerr;
+    CHECK(!strata::core::validate_l2_gdn_for_spill_local(corrupt, cerr) && !cerr.empty(),
+          "corrupted stage0 L2 LZ4 payload fails closed");
+    auto corrupt_st = sunk;
+    corrupt_st.stage_images[0].live.gdn.resize(4u);
+    std::string cerr2;
+    CHECK(!strata::core::validate_l2_gdn_for_spill_local(corrupt_st, cerr2) && !cerr2.empty(),
+          "truncated stageN L2 LZ4 payload fails closed");
+
+    // 4. Reclaim from `spill_writer->take_done()` decompresses 0-ULP bit-exact and fails closed on corruption.
+    std::string derr;
+    CHECK(strata::core::decompress_l2_gdn_fail_closed(sunk, derr), "decompress_l2_gdn_fail_closed succeeds");
+    CHECK(!sunk.live.gdn_l2_compressed && !sunk.stage_images[0].live.gdn_l2_compressed && conv_equal(sunk, orig_a),
+          "reclaimed deferred image restores 0-ULP bit-identically across all stages");
+    std::string derr_bad;
+    CHECK(!strata::core::decompress_l2_gdn_fail_closed(corrupt, derr_bad),
+          "decompress_l2_gdn_fail_closed rejects corrupted payload");
+
+    // 5. V1 session_file_write MUST fail closed (never write compressed bytes as raw FP32) when L2 decompress fails.
+    {
+        namespace fs = std::filesystem;
+        const fs::path bad_dir = fs::temp_directory_path() / "strata_agx_corrupt_l2_v1_dir";
+        std::error_code ec;
+        fs::remove_all(bad_dir, ec);
+        fs::create_directories(bad_dir, ec);
+        const fs::path bad_path = bad_dir / "corrupt_live.session";
+        strata::core::SavedConversation v1_bad = corrupt;
+        v1_bad.stage_images.clear();
+        // Attach a valid checkpoint after the corrupt live checkpoint to ensure the first error is preserved.
+        v1_bad.checkpoints.push_back(orig_a.live);
+        const strata::core::SessionFileIdentity v1_id{0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL};
+        size_t written_bytes = 0;
+        std::string werr;
+        strata::core::SessionStatus wst{};
+        const bool wok = strata::core::session_file_write(
+            bad_path.string(), v1_bad, v1_id, written_bytes, werr, {}, &wst);
+        size_t leftover_files = 0;
+        for (const auto& entry : fs::directory_iterator(bad_dir, ec)) {
+            (void) entry;
+            ++leftover_files;
+        }
+        CHECK(!wok && !werr.empty() && wst.error == strata::core::SessionError::invalid &&
+                  written_bytes == 0u && !fs::exists(bad_path) && leftover_files == 0u,
+              "V1 session_file_write fails closed on corrupt live L2 GDN with SessionError::invalid and 0 orphan files");
+
+        // Also verify a corrupt L2-compressed checkpoint (with valid live) fails closed without leaving files.
+        const fs::path bad_ckpt_path = bad_dir / "corrupt_ckpt.session";
+        strata::core::SavedConversation v1_bad_ckpt = orig_a;
+        v1_bad_ckpt.stage_images.clear();
+        v1_bad_ckpt.checkpoints.clear();
+        v1_bad_ckpt.checkpoints.push_back(corrupt.live);
+        written_bytes = 0;
+        werr.clear();
+        wst = {};
+        const bool wok_ckpt = strata::core::session_file_write(
+            bad_ckpt_path.string(), v1_bad_ckpt, v1_id, written_bytes, werr, {}, &wst);
+        leftover_files = 0;
+        for (const auto& entry : fs::directory_iterator(bad_dir, ec)) {
+            (void) entry;
+            ++leftover_files;
+        }
+        CHECK(!wok_ckpt && !werr.empty() && wst.error == strata::core::SessionError::invalid &&
+                  written_bytes == 0u && !fs::exists(bad_ckpt_path) && leftover_files == 0u,
+              "V1 session_file_write fails closed on corrupt checkpoint L2 GDN with SessionError::invalid and 0 orphan files");
+        fs::remove_all(bad_dir, ec);
+    }
+
+    std::printf("[PASS] Suite 9: ring-streaming deferred L2->L3 NVMe KV offload decompress & fail-closed guard (0-ULP)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -780,9 +891,10 @@ int main() {
     test_256b_bloom_cache_digest_and_status();
     test_multistage_pp2_pp4_v2_spill_restore_and_bloom_digest();
     test_async_l2_gdn_compress_pool_and_min_tokens_4096();
+    test_deferred_l2_l3_spill_decompress_and_fail_closed();
 
     if (g_failures == 0) {
-        std::printf("\n[ALL PASS] agx_3tier_cache_ple_pool_test: 8/8 suites passed (failures=0)\n");
+        std::printf("\n[ALL PASS] agx_3tier_cache_ple_pool_test: 9/9 suites passed (failures=0)\n");
         return 0;
     }
     std::fprintf(stderr, "\n[FAIL] agx_3tier_cache_ple_pool_test: %d failure(s)\n", g_failures);

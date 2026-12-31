@@ -1,17 +1,14 @@
-// src/agx/cuda/dense_q6k_exact_agx.cu - 0-spill, 0.000000-ULP Q6_K (K=2048, T=9..32) and Q8_0
+// src/agx/cuda/dense_q6k_exact_agx.cu - 0 B ptxas reg-spill, 0-ULP Q6_K (K=2048, T=9..32) and Q8_0
 // exact dense MMVQ sidecar kernels for sm_86 & sm_89 (STRATA_DENSE_Q6K_NOSPILL=1, default 0).
 //
-// Compiled WITHOUT --use_fast_math to guarantee bitwise identical (memcmp == 0) output vs upstream
-// dense_i8_tc_q6k_exact_k2048_kernel and dense_i8_tc_q8_exact_swiz_kernel while eliminating every
-// 32B/48B/80B local-stack spill:
-//   - Q6_K T=9..16:  RW=4, TW=2, NT=8 (256 thr, 2+ CTAs/SM, 8 rows/CTA, 0 spills, L2::evict_first).
-//   - Q6_K T=17..18: RW=4, TW=3, NT=6 (384 thr, 2 CTAs/SM, 8 rows/CTA, 100% balanced 6/6/6 tok/warp, 0 spills).
-//   - Q6_K T=19..24: RW=4, TW=3, NT=8 (384 thr, 2 CTAs/SM, 8 rows/CTA, 0 idle token warps, 0 spills).
-//   - Q6_K T=25..32: RW=2, TW=4, NT=8 (256 thr, 2+ CTAs/SM, 4 rows/CTA, single weight pass, 0 spills).
-//     Replaces 64-bit row_p[RPW] with uint32_t SMEM offsets + packs 4 signed int8 scales into 1 uint32_t
-//     unpacked via 1-cycle PTX prmt.b32 sign-replicate (0x8880/0x9991/0xAAA2/0xBBB3).
-//   - Q8_0 T=9..128 (KMODE=1,2): TW=1, NTILES=2 (grid_t=(T+15)/16, 256 thr, 2 CTAs/SM, 0 spills).
-//   - Q8_0 KMODE=0 (chunks > 4 && chunks != 8): TW=1, NTILES=1 (grid_t=(T+7)/8, 32 floats total, 0 spills).
+// Compiled without --use_fast_math to match upstream dense_i8_tc_q6k_exact_k2048_kernel and
+// dense_i8_tc_q8_exact_swiz_kernel bitwise (memcmp == 0) with 0 B local-memory register spills:
+//   - Q6_K T=9..16:  RW=4, TW=2, NT=8 (256 thr, 2+ CTAs/SM, 8 rows/CTA, cp.async.cg).
+//   - Q6_K T=17..18: RW=4, TW=3, NT=6 (384 thr, 2 CTAs/SM, 8 rows/CTA, 6/6/6 tok/warp).
+//   - Q6_K T=19..24: RW=4, TW=3, NT=8 (384 thr, 2 CTAs/SM, 8 rows/CTA).
+//   - Q6_K T=25..32: RW=2, TW=4, NT=8 (256 thr, 2+ CTAs/SM, 4 rows/CTA, uint32 SMEM offsets + prmt.b32).
+//   - Q8_0 T=9..128 (KMODE=1,2): TW=1, NTILES=2 (grid_t=(T+15)/16, 256 thr, 2 CTAs/SM).
+//   - Q8_0 KMODE=0 (chunks > 4 && chunks != 8): TW=1, NTILES=1 (grid_t=(T+7)/8, 32 floats).
 
 #include "strata/agx/cuda/moe_wide_tc_agx.hpp"
 #include "strata/agx/moe_kqp_marlin_env.hpp"
@@ -37,15 +34,9 @@ static_assert(sizeof(ExactQ81Block) == 36, "ExactQ81Block must match 36B block_q
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 
-__device__ __forceinline__ uint64_t dq_l2_w_pol(bool use_ef) {
-    (void) use_ef;
-    return 0ull;
-}
-
-__device__ __forceinline__ void dq_cp16_ef(void* dst_smem, const void* src_glob, int z_bytes, uint64_t pol) {
-    (void) pol;
+__device__ __forceinline__ void dq_cp16(void* dst_smem, const void* src_glob, int z_bytes) {
     const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(dst_smem));
-    // Dossier Trap #2: NEVER emit .L2::cache_hint on cp.async.cg (triggers CUDA 715 illegal instruction on sm_89).
+    // Plain cp.async.cg without .L2::cache_hint (avoids illegal instruction on sm_86/sm_89).
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(sm), "l"(src_glob), "r"(z_bytes) : "memory");
 }
@@ -87,17 +78,17 @@ __device__ __forceinline__ void dq_mma_s8_m16n8k16(int32_t (&d)[4], uint32_t a0,
 
 #endif  // __CUDA_ARCH__ >= 800
 
-// 0-spill, 0.000000-ULP Q6_K K=2048 2-CTA/SM kernel for T=9..32:
+// 0 B ptxas reg-spill, 0-ULP Q6_K K=2048 2-CTA/SM kernel for T=9..32:
 //   - T=9..16:  <4, 2, 8, 2> (256t, 8 rows/CTA, 2+ CTAs/SM)
-//   - T=17..18: <4, 3, 6, 2> (384t, 8 rows/CTA, 2 CTAs/SM, exact 3x6=18 token balance)
-//   - T=19..24: <4, 3, 8, 2> (384t, 8 rows/CTA, 2 CTAs/SM, 0 idle token warps)
+//   - T=17..18: <4, 3, 6, 2> (384t, 8 rows/CTA, 2 CTAs/SM, 3x6=18 token balance)
+//   - T=19..24: <4, 3, 8, 2> (384t, 8 rows/CTA, 2 CTAs/SM)
 //   - T=25..32: <2, 4, 8, 2> (256t, 4 rows/CTA, 2+ CTAs/SM, single weight pass)
 template <int RW, int TW, int NT, int MIN_CTA>
 __global__ void __launch_bounds__(RW * TW * 32, MIN_CTA)
 dense_q6k_exact_k2048_nospill_kernel(const uint8_t* __restrict__ weights,
                                      const ExactQ81Block* __restrict__ xq,
                                      float* __restrict__ y,
-                                     int n_out, int T, bool use_ef) {
+                                     int n_out, int T) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int kThreads = RW * TW * 32;
     constexpr int RPW = 2;
@@ -116,7 +107,6 @@ dense_q6k_exact_k2048_nospill_kernel(const uint8_t* __restrict__ weights,
     const uintptr_t w_lo   = reinterpret_cast<uintptr_t>(weights);
     const uintptr_t w_hi   = w_lo + static_cast<size_t>(n_out) * kRowBytes;
     const uintptr_t safe16 = (w_lo + 15u) & ~uintptr_t(15);
-    const uint64_t ef_pol  = dq_l2_w_pol(use_ef);
 
     __shared__ alignas(16) uint8_t sw[ROWS][kSlabBytes];  // 13,568 B
 
@@ -130,8 +120,8 @@ dense_q6k_exact_k2048_nospill_kernel(const uint8_t* __restrict__ weights,
         const uintptr_t base16 = raw & ~uintptr_t(15);
         const uintptr_t addr   = base16 + static_cast<size_t>(seg) * 16u;
         const bool full16      = ok && (addr >= w_lo) && (addr + 16u <= w_hi);
-        dq_cp16_ef(&sw[sr][seg * 16], reinterpret_cast<const void*>(full16 ? addr : safe16),
-                   full16 ? 16 : 0, ef_pol);
+        dq_cp16(&sw[sr][seg * 16], reinterpret_cast<const void*>(full16 ? addr : safe16),
+                full16 ? 16 : 0);
     }
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     if (__builtin_expect(tile_has_edge, 0)) {
@@ -195,7 +185,7 @@ dense_q6k_exact_k2048_nospill_kernel(const uint8_t* __restrict__ weights,
         const int kb1 = w + 4;
         int w0a[RPW], w1a[RPW], w0b[RPW], w1b[RPW];
         float d0[RPW], d1[RPW];
-        uint32_t sc_pk[RPW];  // 4 signed int8 scales packed into 1 uint32_t (saves 6 GPRs!)
+        uint32_t sc_pk[RPW];  // 4 signed int8 scales packed into 1 uint32_t (saves 6 GPRs)
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
             if ((row_ok_mask & (1u << r)) != 0u) {
@@ -283,20 +273,20 @@ dense_q6k_exact_k2048_nospill_kernel(const uint8_t* __restrict__ weights,
         }
     }
 #else
-    (void) weights; (void) xq; (void) y; (void) n_out; (void) T; (void) use_ef;
+    (void) weights; (void) xq; (void) y; (void) n_out; (void) T;
 #endif
 }
 
-// 0-spill, 0.000000-ULP Q8_0 exact swiz kernel (TW=1, 256t, 2 CTAs/SM):
+// 0 B ptxas reg-spill, 0-ULP Q8_0 exact swiz kernel (TW=1, 256t, 2 CTAs/SM):
 //   - KMODE=1 (chunks <= 4, NTILES=2 -> 16 tok/CTA)
 //   - KMODE=2 (chunks == 8, NTILES=2 -> 16 tok/CTA)
-//   - KMODE=0 (chunks > 4 && chunks != 8, NTILES=1 -> 8 tok/CTA: acc[4][1][4] + sw_w[4][1][4] = 32 floats -> 0 spills!)
+//   - KMODE=0 (chunks > 4 && chunks != 8, NTILES=1 -> 8 tok/CTA: 32 floats total, 0 B reg-spill)
 template <int NTILES, int KMODE>
 __global__ void __launch_bounds__(256, 2)
 dense_q8_exact_nospill_kernel(const uint8_t* __restrict__ weights,
                               const ExactQ81Block* __restrict__ xq,
                               float* __restrict__ y,
-                              int n_in, int n_out, int T, bool use_ef) {
+                              int n_in, int n_out, int T) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int kThreads = 256;
     constexpr int BN = NTILES * 8;
@@ -318,7 +308,6 @@ dense_q8_exact_nospill_kernel(const uint8_t* __restrict__ weights,
     const int nb32   = n_in >> 5;
     const size_t rbytes = static_cast<size_t>(chunks) * 272u;
     const int nw_act = (chunks < 4) ? chunks : 4;
-    const uint64_t ef_pol = dq_l2_w_pol(use_ef);
 
     __shared__ union {
         struct {
@@ -338,11 +327,11 @@ dense_q8_exact_nospill_kernel(const uint8_t* __restrict__ weights,
         const int w_seg = tid & 15;
         const bool ok0 = (m0 + w_row) < n_out;
         const uint8_t* src0 = weights + static_cast<size_t>(ok0 ? (m0 + w_row) : 0) * rbytes + coff + static_cast<size_t>(w_seg) * 16u;
-        dq_cp16_ef(&u.k.sw[slot][w_row][w_seg * 16], src0, ok0 ? 16 : 0, ef_pol);
+        dq_cp16(&u.k.sw[slot][w_row][w_seg * 16], src0, ok0 ? 16 : 0);
         if (tid < 16) {
             const bool ok1 = (m0 + tid) < n_out;
             const uint8_t* src1 = weights + static_cast<size_t>(ok1 ? (m0 + tid) : 0) * rbytes + coff + 256u;
-            dq_cp16_ef(&u.k.sw[slot][tid][256], src1, ok1 ? 16 : 0, ef_pol);
+            dq_cp16(&u.k.sw[slot][tid][256], src1, ok1 ? 16 : 0);
         }
     };
 
@@ -498,7 +487,7 @@ dense_q8_exact_nospill_kernel(const uint8_t* __restrict__ weights,
             __syncthreads();
         }
     } else {
-        // KMODE=0 (NTILES=1 -> 16 acc floats + 16 sw_w floats = 32 floats total -> 0 spills!)
+        // KMODE=0 (NTILES=1 -> 16 acc floats + 16 sw_w floats = 32 floats total -> 0 B ptxas reg-spills)
         stage_w(0, 0);
         asm volatile("cp.async.commit_group;" ::: "memory");
         int slot = 0;
@@ -558,7 +547,7 @@ dense_q8_exact_nospill_kernel(const uint8_t* __restrict__ weights,
         }
     }
 
-    // Exact xor-16,8,4 (b8=0..7) then xor-2,1 (q4=0..3) non-FMA reduction (0.000000-ULP!).
+    // Exact xor-16,8,4 (b8=0..7) then xor-2,1 (q4=0..3) non-FMA reduction (0-ULP FP parity).
     const int g_tcnt = (T - blk_t0 < BN) ? (T - blk_t0) : BN;
 #pragma unroll
     for (int q4 = 0; q4 < 4; ++q4) {
@@ -594,7 +583,7 @@ dense_q8_exact_nospill_kernel(const uint8_t* __restrict__ weights,
         }
     }
 #else
-    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) use_ef;
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
 #endif
 }
 
@@ -624,7 +613,7 @@ void log_dense_nospill_once() noexcept {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
-                     "strata-agx: dense_q6k_exact_nospill: active (0-spill 0-ULP Q6_K T=9..32 & Q8_0 T=9..128 2-CTA/SM)\n");
+                     "strata-agx: dense_q6k_exact_nospill: active (Q6_K T=9..32 & Q8_0 T=9..128 2-CTA/SM)\n");
     }
 }
 
@@ -637,27 +626,30 @@ bool try_dense_exact_nospill_cuda_agx(int ggml_type, const void* weights, const 
     if (!weights || !x_q8_1 || !y || T < 1 || T > 128 || n_out <= 0 || n_in <= 0 || (n_in % 256) != 0) {
         return false;
     }
+    if (((reinterpret_cast<uintptr_t>(x_q8_1) | reinterpret_cast<uintptr_t>(y)) & 3u) != 0u) {
+        return false;
+    }
     if (!dense_exact_nospill_hw_ok()) return false;
 
     const auto* w  = static_cast<const uint8_t*>(weights);
     const auto* xq = static_cast<const ExactQ81Block*>(x_q8_1);
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    const bool use_ef = (n_out >= 16384) || moe_ro_evict_first_enabled();
 
-    if (ggml_type == kTypeQ6_K && n_in == 2048 && T >= 9 && T <= 32) {
+    if (ggml_type == kTypeQ6_K && n_in == 2048 && T >= 9 && T <= 32 &&
+        ((reinterpret_cast<uintptr_t>(w) & 1u) == 0u)) {
         log_dense_nospill_once();
         if (T <= 16) {
             const unsigned grid_m = static_cast<unsigned>((n_out + 7) / 8);
-            dense_q6k_exact_k2048_nospill_kernel<4, 2, 8, 2><<<dim3(grid_m, 1u), 256u, 0, s>>>(w, xq, y, n_out, T, use_ef);
+            dense_q6k_exact_k2048_nospill_kernel<4, 2, 8, 2><<<dim3(grid_m, 1u), 256u, 0, s>>>(w, xq, y, n_out, T);
         } else if (T <= 18) {
             const unsigned grid_m = static_cast<unsigned>((n_out + 7) / 8);
-            dense_q6k_exact_k2048_nospill_kernel<4, 3, 6, 2><<<dim3(grid_m, 1u), 384u, 0, s>>>(w, xq, y, n_out, T, use_ef);
+            dense_q6k_exact_k2048_nospill_kernel<4, 3, 6, 2><<<dim3(grid_m, 1u), 384u, 0, s>>>(w, xq, y, n_out, T);
         } else if (T <= 24) {
             const unsigned grid_m = static_cast<unsigned>((n_out + 7) / 8);
-            dense_q6k_exact_k2048_nospill_kernel<4, 3, 8, 2><<<dim3(grid_m, 1u), 384u, 0, s>>>(w, xq, y, n_out, T, use_ef);
+            dense_q6k_exact_k2048_nospill_kernel<4, 3, 8, 2><<<dim3(grid_m, 1u), 384u, 0, s>>>(w, xq, y, n_out, T);
         } else {
             const unsigned grid_m = static_cast<unsigned>((n_out + 3) / 4);
-            dense_q6k_exact_k2048_nospill_kernel<2, 4, 8, 2><<<dim3(grid_m, 1u), 256u, 0, s>>>(w, xq, y, n_out, T, use_ef);
+            dense_q6k_exact_k2048_nospill_kernel<2, 4, 8, 2><<<dim3(grid_m, 1u), 256u, 0, s>>>(w, xq, y, n_out, T);
         }
         return cudaGetLastError() == cudaSuccess;
     }
@@ -670,14 +662,14 @@ bool try_dense_exact_nospill_cuda_agx(int ggml_type, const void* weights, const 
         const unsigned grid_m = static_cast<unsigned>((n_out + 15) / 16);
         if (chunks <= 4) {
             dense_q8_exact_nospill_kernel<2, 1><<<dim3(grid_m, static_cast<unsigned>((T + 15) / 16)), 256u, 0, s>>>(
-                w, xq, y, n_in, n_out, T, use_ef);
+                w, xq, y, n_in, n_out, T);
         } else if (chunks == 8) {
             dense_q8_exact_nospill_kernel<2, 2><<<dim3(grid_m, static_cast<unsigned>((T + 15) / 16)), 256u, 0, s>>>(
-                w, xq, y, n_in, n_out, T, use_ef);
+                w, xq, y, n_in, n_out, T);
         } else {
             if (T > 8 && T <= 16) return false;
             dense_q8_exact_nospill_kernel<1, 0><<<dim3(grid_m, static_cast<unsigned>((T + 7) / 8)), 256u, 0, s>>>(
-                w, xq, y, n_in, n_out, T, use_ef);
+                w, xq, y, n_in, n_out, T);
         }
         return cudaGetLastError() == cudaSuccess;
     }

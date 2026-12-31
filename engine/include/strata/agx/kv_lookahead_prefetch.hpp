@@ -48,7 +48,7 @@ inline constexpr uint64_t kKvPrefetchMaxStagingMib        = 512ull;
 
 inline constexpr uint64_t kKvPrefetchDefaultPinnedRingMib = 16ull;
 inline constexpr uint64_t kKvPrefetchMinPinnedRingMib     = 4ull;
-inline constexpr uint64_t kKvPrefetchMaxPinnedRingMib     = 32ull;   // Strict WSL2 /dev/dxg WDDM ceiling!
+inline constexpr uint64_t kKvPrefetchMaxPinnedRingMib     = 32ull;   // Strict WSL2 /dev/dxg WDDM ceiling.
 inline constexpr size_t   kKvPrefetchPinnedRingSlabs      = 8u;      // 8 x 2 MiB slabs at 16 MiB default
 
 inline constexpr int      kKvPrefetchDefaultRecencyBlocks = 16;
@@ -308,13 +308,13 @@ struct KvPrefetchStats {
     uint64_t dxg_ring_wrap_waits = 0;
     uint64_t staging_lru_evictions = 0;
     uint64_t qsa_event_waits = 0;
-    uint64_t qsa_host_blocking_syncs = 0;   // Must remain 0 during steady-state QSA arrival!
+    uint64_t qsa_host_blocking_syncs = 0;   // Must remain 0 during steady-state QSA arrival.
     uint64_t capture_guarded_skips = 0;
     uint64_t state_invalidations = 0;
     uint64_t partial_invalidations = 0;
     uint64_t temporal_eval_blocks = 0;
     uint64_t temporal_overlap_hits = 0;
-    uint64_t host_register_calls = 0;       // Must remain 0 under WSL2 /dev/dxg!
+    uint64_t host_register_calls = 0;       // Must remain 0 under WSL2 /dev/dxg.
 
     double temporal_overlap_rate() const noexcept {
         return temporal_eval_blocks > 0
@@ -371,12 +371,12 @@ public:
 
     const KvPrefetchConfig& config() const noexcept { return cfg_; }
     bool enabled() const noexcept { return cfg_.enabled; }
-    bool initialized() const noexcept { return initialized_; }
-    bool dxg_mode() const noexcept { return dxg_mode_; }
-    uint64_t staging_total_bytes() const noexcept { return bank_bytes_ * 2ull; }
-    uint64_t staging_bank_bytes() const noexcept { return bank_bytes_; }
-    uint64_t pinned_ring_total_bytes() const noexcept { return ring_slab_bytes_ * ring_slabs_.size(); }
-    size_t   bank_slot_capacity() const noexcept { return bank_slot_cap_; }
+    bool initialized() const noexcept { std::lock_guard<std::mutex> lk(mu_); return initialized_; }
+    bool dxg_mode() const noexcept { std::lock_guard<std::mutex> lk(mu_); return dxg_mode_; }
+    uint64_t staging_total_bytes() const noexcept { std::lock_guard<std::mutex> lk(mu_); return bank_bytes_ * 2ull; }
+    uint64_t staging_bank_bytes() const noexcept { std::lock_guard<std::mutex> lk(mu_); return bank_bytes_; }
+    uint64_t pinned_ring_total_bytes() const noexcept { std::lock_guard<std::mutex> lk(mu_); return ring_slab_bytes_ * ring_slabs_.size(); }
+    size_t   bank_slot_capacity() const noexcept { std::lock_guard<std::mutex> lk(mu_); return bank_slot_cap_; }
     size_t   cached_block_count() const noexcept;
     KvPrefetchStats stats() const noexcept;
     void reset_stats() noexcept;
@@ -418,7 +418,7 @@ public:
     size_t kick_prefetch(const KvHostBlockSource& src, void* compute_stream = nullptr);
 
     /// Called right before QSA attention/resolve at `qsa_ordinal`: issues non-blocking
-    /// `cudaStreamWaitEvent(compute_stream, ev_ready, 0)` (zero host blocking!) unless `compute_stream`
+    /// `cudaStreamWaitEvent(compute_stream, ev_ready, 0)` (zero host blocking) unless `compute_stream`
     /// is currently capturing a CUDA Graph. Returns true if an event wait was issued.
     bool await_qsa_ready(int32_t qsa_ordinal, void* compute_stream);
 

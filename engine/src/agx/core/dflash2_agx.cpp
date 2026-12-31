@@ -189,31 +189,49 @@ void Dflash2Drafter::init_split_shortlist_agx(const NativeHead* head, const std:
 #endif
 }
 
-void Dflash2Drafter::observe_split_shortlist_agx(const int32_t* add, int n_add, int dst_off) {
+bool Dflash2Drafter::observe_split_shortlist_agx(const int32_t* add, int n_add, int dst_off) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
     !defined(STRATA_DF2_NO_BIND)
-    if (split_head_agx_ == nullptr || add == nullptr || n_add <= 0 || short_i8_ == nullptr || short_sc_ == nullptr) return;
+    if (split_head_agx_ == nullptr || add == nullptr || n_add <= 0 || short_i8_ == nullptr || short_sc_ == nullptr) return false;
+    const int cap_rows = short_base_ + kShortlistLiveMax;
+    if (dst_off < 0 || dst_off > cap_rows || n_add > cap_rows - dst_off) return false;
     const size_t rb = split_head_agx_->row_bytes();
-    if (rb == 0) return;
+    if (rb == 0) return false;
     const OnDevice on_device(device_);
+    if (cs_ != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs_, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
     uint8_t* tmp_raw = nullptr;
     const size_t gather_bytes = static_cast<size_t>(n_add) * rb;
     if (cudaMalloc(reinterpret_cast<void**>(&tmp_raw), gather_bytes) != cudaSuccess || tmp_raw == nullptr) {
         (void) cudaGetLastError();
-        return;
+        return false;
     }
+    bool ok = false;
     std::string gerr;
     if (split_head_agx_->gather_rows(add, static_cast<int64_t>(n_add), device_, tmp_raw, gerr)) {
-        (void) kernels::df2_head_repack_i8(full_head_type_, tmp_raw, nullptr, n_add, N_,
-                                           short_i8_ + static_cast<size_t>(dst_off) * static_cast<size_t>(N_),
-                                           short_sc_ + dst_off, cs_);
-        (void) cudaStreamSynchronize(cs_);
+        const bool repacked = kernels::df2_head_repack_i8(
+            full_head_type_, tmp_raw, nullptr, n_add, N_,
+            short_i8_ + static_cast<size_t>(dst_off) * static_cast<size_t>(N_),
+            short_sc_ + dst_off, cs_);
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (repacked && se == cudaSuccess) {
+            ok = true;
+        } else {
+            (void) cudaGetLastError();
+        }
     } else {
         (void) cudaGetLastError();
     }
     (void) cudaFree(tmp_raw);
+    return ok;
 #else
     (void) add; (void) n_add; (void) dst_off;
+    return false;
 #endif
 }
 

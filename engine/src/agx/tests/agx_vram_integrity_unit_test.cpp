@@ -1,6 +1,6 @@
 // src/agx/tests/agx_vram_integrity_unit_test.cpp - Offline CPU unit tests for 3-Layer VRAM Integrity Guard.
 //
-// Zero GPU required! Exercises:
+// Zero GPU required. Exercises:
 //   1. IEEE 802.3 CRC-32 standard test vectors + exact GF(2) GPU uint4 warp-reduced algorithm parity
 //      across aligned, unaligned, sub-tile, multi-tile, and odd-tail buffers (0..262151 B).
 //   2. 1-bit flip detection across byte 0, middle, tail, and all 8 bit positions in dense slabs
@@ -215,7 +215,7 @@ void test_lora_epoch_swaps_and_1bit_slab_flip() {
     canary.set_offline_providers_for_tests(
         [&](int /*dev*/, const std::string& /*name*/, const void* ptr, uint64_t nbytes, uint32_t& out) -> bool {
             if (trigger_mid_sweep_swap) {
-                // Simulate concurrent LoRA swap during sweep: must abort cleanly with 0 false positive!
+                // Simulate concurrent LoRA swap during sweep: must abort cleanly with 0 false positive.
                 live_vram = slab_base;
                 canary.on_lora_scale_swapped(0.0f, 0.5f);
                 trigger_mid_sweep_swap = false;
@@ -229,7 +229,7 @@ void test_lora_epoch_swaps_and_1bit_slab_flip() {
     canary.register_lora_slab_crcs(0, live_vram.data(), live_vram.size(), "blk.0.attn_q.weight",
                                    crc_base, crc_merged, 0.5f);
     CHECK(canary.register_slab(0, "blk.0.attn_q.weight", live_vram.data(), live_vram.size(),
-                               true, false, 0u, "0000:3f:00.0"),
+                               true, false, 0u, "0000:10:00.0"),
           "register LoRA-mutable slab");
 
     // 1. Clean sweep at default scale 0.5
@@ -237,7 +237,7 @@ void test_lora_epoch_swaps_and_1bit_slab_flip() {
     CHECK(s1.ran && s1.clean && s1.slabs_checked == 1 && !std::filesystem::exists(rep_path),
           "boot merged 0.5 sweep clean");
 
-    // 2. Legal swap 0.5 -> 0.0 (vision turn exact-base bypass): epoch advances, ZERO false positive!
+    // 2. Legal swap 0.5 -> 0.0 (vision turn exact-base bypass): epoch advances, ZERO false positive.
     const uint64_t ep0 = canary.lora_epoch();
     live_vram = slab_base;
     canary.on_lora_scale_swapped(0.0f, 0.5f);
@@ -246,34 +246,34 @@ void test_lora_epoch_swaps_and_1bit_slab_flip() {
     CHECK(s2.ran && s2.clean && !std::filesystem::exists(rep_path),
           "swap 0.5 -> 0.0 updates expected CRC cleanly with zero false positive");
 
-    // 3. Legal swap 0.0 -> 0.5 (text turn): ZERO false positive!
+    // 3. Legal swap 0.0 -> 0.5 (text turn): ZERO false positive.
     live_vram = slab_merged;
     canary.on_lora_scale_swapped(0.5f, 0.5f);
     auto s3 = canary.run_quiescent_sweep();
     CHECK(s3.ran && s3.clean && !std::filesystem::exists(rep_path),
           "swap 0.0 -> 0.5 restores merged expected CRC cleanly");
 
-    // 4. Legal swap to arbitrary custom scale 0.25 -> re-baselines cleanly and catches subsequent flips!
+    // 4. Legal swap to arbitrary custom scale 0.25 -> re-baselines cleanly and catches subsequent flips.
     live_vram = slab_custom;
     canary.on_lora_scale_swapped(0.25f, 0.5f);
     auto s4 = canary.run_quiescent_sweep();
     CHECK(s4.ran && s4.clean && !std::filesystem::exists(rep_path),
           "custom scale 0.25 re-baselines cleanly");
 
-    // 5. Concurrent epoch race during sweep -> aborts cleanly without false positive!
+    // 5. Concurrent epoch race during sweep -> aborts cleanly without false positive.
     trigger_mid_sweep_swap = true;
     auto s5 = canary.run_quiescent_sweep();
     CHECK(s5.aborted_epoch_race && s5.clean && !std::filesystem::exists(rep_path),
           "concurrent epoch bump during sweep aborts cleanly with zero false alarm");
 
-    // 6. Now in exact-base 0.0 state: inject a SINGLE 1-bit flip -> MUST be caught immediately!
+    // 6. Now in exact-base 0.0 state: inject a SINGLE 1-bit flip -> MUST be caught immediately.
     live_vram[4099] ^= 0x04u;
     const uint32_t flipped_crc = strata::agx::vram_crc32_ieee_cpu(live_vram.data(), live_vram.size());
     auto s6 = canary.run_quiescent_sweep();
     CHECK(s6.ran && !s6.clean && s6.report_written && std::filesystem::exists(rep_path),
           "1-bit flip after LoRA swap immediately caught and reported");
     CHECK(s6.first_fault.slab_name == "blk.0.attn_q.weight", "exact slab name reported");
-    CHECK(s6.first_fault.pci_bdf == "0000:3f:00.0", "exact PCI BDF reported");
+    CHECK(s6.first_fault.pci_bdf == "0000:10:00.0", "exact PCI BDF reported");
     CHECK(s6.first_fault.expected_crc32 == crc_base && s6.first_fault.actual_crc32 == flipped_crc,
           "expected vs actual CRC32 exact");
     CHECK(s6.first_fault.xor_diff_mask == (crc_base ^ flipped_crc), "exact XOR diff bitmask");
@@ -301,10 +301,10 @@ void test_layer2_nonfinite_stage_pinpointer_and_golden_check() {
         },
         nullptr);
     CHECK(canary.register_slab(1, "blk.12.ffn_gate.weight", slab0.data(), slab0.size(), false, true, crc0,
-                               "0000:41:00.0"),
+                               "0000:20:00.0"),
           "register GPU1 slab");
 
-    // 4 pipeline stages (ranks 0..3) registered OUT OF ORDER to verify lb-sorted rank pinpointing!
+    // 4 pipeline stages (ranks 0..3) registered OUT OF ORDER to verify lb-sorted rank pinpointing.
     std::vector<strata::agx::VramStageNfBlockOut> nf0(strata::agx::kVramStageNfBlocks);
     std::vector<strata::agx::VramStageNfBlockOut> nf1(strata::agx::kVramStageNfBlocks);
     std::vector<strata::agx::VramStageNfBlockOut> nf2(strata::agx::kVramStageNfBlocks);
@@ -315,7 +315,7 @@ void test_layer2_nonfinite_stage_pinpointer_and_golden_check() {
     clear_nf(nf0); clear_nf(nf1); clear_nf(nf2); clear_nf(nf3);
 
     canary.register_stage_nf_buffer(3, 3, 30, 40, "0000:c1:00.0", nf3.data());
-    canary.register_stage_nf_buffer(1, 1, 10, 20, "0000:41:00.0", nf1.data());
+    canary.register_stage_nf_buffer(1, 1, 10, 20, "0000:20:00.0", nf1.data());
     canary.register_stage_nf_buffer(2, 2, 20, 30, "0000:81:00.0", nf2.data());
     canary.register_stage_nf_buffer(0, 0, 0,  10, "0000:01:00.0", nf0.data());
 
@@ -340,9 +340,9 @@ void test_layer2_nonfinite_stage_pinpointer_and_golden_check() {
     nf3[0].counts_and_flags = 3u | (200u << 2) | (4u << 17);
     nf3[0].first_bad_idx = 0u;
 
-    // Case A: Prompt pathology — golden 1-tok check PASSES (4242, finite) & Layer-1 CRC is clean -> NO report written!
+    // Case A: Prompt pathology — golden 1-tok check PASSES (4242, finite) & Layer-1 CRC is clean -> NO report written.
     const auto ev_a = canary.pinpoint_nonfinite_stage(3, 3, 30, 40, 0, 512);
-    CHECK(ev_a.valid && ev_a.stage_idx == 1 && ev_a.device == 1 && ev_a.pci_bdf == "0000:41:00.0" &&
+    CHECK(ev_a.valid && ev_a.stage_idx == 1 && ev_a.device == 1 && ev_a.pci_bdf == "0000:20:00.0" &&
           ev_a.layer_begin == 10 && ev_a.layer_end == 20 && ev_a.nan_count == 5 && ev_a.first_bad_idx == 1024u,
           "earliest originating stage (Stage 1 / GPU1 / layers [10,20)) pinpointed ahead of downstream Stages 2 & 3");
     CHECK(canary.has_pending_nonfinite(), "pending nonfinite recorded");
@@ -354,7 +354,7 @@ void test_layer2_nonfinite_stage_pinpointer_and_golden_check() {
     CHECK(canary.prompt_pathologies_filtered() == 1, "prompt pathology counter incremented");
 
     // Case D: Golden runner returns ran_ok=false, nf=false (e.g. KV-pool OOM) with clean Layer-1 CRC
-    // -> treated as inconclusive (executed=false), MUST NOT false-alarm EMERGENCY_STOP!
+    // -> treated as inconclusive (executed=false), MUST NOT false-alarm EMERGENCY_STOP.
     golden_ran_ok = false;
     golden_nf = false;
     (void) canary.pinpoint_nonfinite_stage(3, 3, 30, 40, 0, 512);
@@ -364,7 +364,7 @@ void test_layer2_nonfinite_stage_pinpointer_and_golden_check() {
           "KV-pool OOM in golden runner must be inconclusive (executed=false) with zero false alarm");
     golden_ran_ok = true;
 
-    // Case B: Confirmed corruption via 1-token golden mismatch (golden outputs wrong token 9999!)
+    // Case B: Confirmed corruption via 1-token golden mismatch (golden outputs wrong token 9999)
     golden_tok = 9999;
     (void) canary.pinpoint_nonfinite_stage(3, 3, 30, 40, 0, 513);
     const auto conf_b = canary.confirm_pending_nonfinite();
@@ -372,7 +372,7 @@ void test_layer2_nonfinite_stage_pinpointer_and_golden_check() {
           std::filesystem::exists(rep_path),
           "golden 1-token divergence confirms VRAM corruption and writes atomic report");
     const std::string body_b = read_file_text(rep_path);
-    CHECK(body_b.find("\"pci_bdf\": \"0000:41:00.0\"") != std::string::npos, "Layer-2 report names Stage 1 BDF");
+    CHECK(body_b.find("\"pci_bdf\": \"0000:20:00.0\"") != std::string::npos, "Layer-2 report names Stage 1 BDF");
     CHECK(body_b.find("\"layer_begin\": 10") != std::string::npos &&
           body_b.find("\"layer_end\": 20") != std::string::npos, "Layer-2 report names exact layers [10,20)");
     CHECK(body_b.find("\"golden_check_passed\": false") != std::string::npos &&
@@ -380,7 +380,7 @@ void test_layer2_nonfinite_stage_pinpointer_and_golden_check() {
           body_b.find("\"golden_actual_token\": 9999") != std::string::npos,
           "Layer-2 report records golden expected vs actual token");
 
-    // Case C: Golden passes, but Layer-1 CRC detects 1-bit flip -> STILL confirmed!
+    // Case C: Golden passes, but Layer-1 CRC detects 1-bit flip -> STILL confirmed.
     std::filesystem::remove(rep_path);
     golden_tok = 4242;
     corrupt_slab0 = true;
@@ -424,7 +424,7 @@ void test_atomic_json_writer_and_default_off_invariant() {
     strata::agx::VramCorruptionReport r{};
     r.detection_layer = "layer1_crc32_slab";
     r.gpu_device = 0;
-    r.pci_bdf = "0000:3F:00.0";
+    r.pci_bdf = "0000:1A:00.0";
     r.slab_name = "blk.0.attn_k.weight";
     r.slab_bytes = 4194304;
     r.expected_crc32 = 0x11223344u;
@@ -468,7 +468,7 @@ void test_atomic_json_writer_and_default_off_invariant() {
 
     // Verify BDF normalized lowercase
     const std::string final_json = read_file_text(rep_path);
-    CHECK(final_json.find("\"pci_bdf\": \"0000:3f:00.0\"") != std::string::npos, "PCI BDF normalized lowercase");
+    CHECK(final_json.find("\"pci_bdf\": \"0000:1a:00.0\"") != std::string::npos, "PCI BDF normalized lowercase");
 
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);

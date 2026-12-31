@@ -2,7 +2,7 @@
 // include/strata/agx/prefill_graph_capture.hpp - Opt-in CUDA-Graph-Captured Fixed Micro-Chunk Prefill.
 //
 // SGLang #50684-style fixed micro-chunk graph capture (C in {512, 1024, 2048}) for Strata-AGX prefill:
-//   1. 64-byte cacheline-aligned device-resident `PrefillChunkDesc` updated by a <5 us, 0-spill CUDA
+//   1. 64-byte cacheline-aligned device-resident `PrefillChunkDesc` updated by a <5 us, 0-reg-spill CUDA
 //      kernel (`prefill_graph_desc_agx.cu`) strictly before graph replay.
 //   2. Segment-split architecture separating capture-eligible fixed-shape dense/GDN/QSA-proj/
 //      VRAM-resident fused-MoE segments from host-baked position-dependent QSA core ops, PLE host
@@ -89,7 +89,7 @@ inline constexpr PrefillSegmentKind prefill_segment_kind_of(uint32_t segment_id)
 /// Returns true iff the segment bakes session-bound pointers (`gdn_state` / `kv_block_table`) and
 /// must be invalidated on `set_session()`. Fixed dense/projection/MoE segments (`kQsaProjections`,
 /// `kMoeDensePreamble`, `kMoeFusedFull`, `kQsaPostOutput`, `kMoePostCombine`) depend only on the
-/// stage's static scratch arena (`m.R`, `d_desc`) and survive slot switches intact!
+/// stage's static scratch arena (`m.R`, `d_desc`) and survive slot switches intact.
 inline constexpr bool is_prefill_segment_session_dependent(uint32_t segment_id) noexcept {
     const PrefillSegmentKind k = prefill_segment_kind_of(segment_id);
     return k == PrefillSegmentKind::kGdnAttention || k == PrefillSegmentKind::kWholeChunkFixed;
@@ -459,13 +459,13 @@ namespace cuda {
 bool prefill_graph_desc_alloc_agx(int device, PrefillChunkDesc** d_desc_out, void* stream = nullptr) noexcept;
 void prefill_graph_desc_free_agx(int device, PrefillChunkDesc*& d_desc) noexcept;
 
-/// Launch the <5 us, 0-spill device descriptor update kernel (`<<<1, 1>>>`).
+/// Launch the <5 us, 0-reg-spill device descriptor update kernel (`<<<1, 1>>>`).
 bool prefill_graph_desc_update_agx(
     PrefillChunkDesc* d_desc,
     const PrefillChunkDesc& host_desc,
     void* stream) noexcept;
 
-/// Launch the fused <5 us, 0-spill device descriptor + QSA `steps_dev` update kernel.
+/// Launch the fused <5 us, 0-reg-spill device descriptor + QSA `steps_dev` update kernel.
 /// When `d_steps == nullptr`, updates only `*d_desc`.
 bool prefill_graph_desc_and_steps_update_agx(
     PrefillChunkDesc* d_desc,

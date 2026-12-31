@@ -1,9 +1,9 @@
 // src/agx/cuda/vulcan_sparsity_mtp24_agx.cu - Real-Silicon 2:4 Structured Sparsity Tensor-Core
 // Kernels (`IMMA.SP.16832.S8.S8`, `IMMA.SP.16864.S8.S8`, `HMMA.SP.16832.F32.BF16`) + On-GPU Wanda
-// 2:4 Compressor & Lock-Free O(1) blk.40 MTP Registry (`STRATA_MTP_24_SPARSE=1|2`, default=0).
+// 2:4 Compressor & Atomic Fast-Miss blk.40 MTP Registry (`STRATA_MTP_24_SPARSE=1..5`, default=0).
 //
 // Self-contained `-rdc=false` CUDA TU compiled into `strata_kernels` (NO `-use_fast_math`):
-//   - 0 B STACK / 0 B LOCAL spills on both Ampere sm_86 and Ada sm_89.
+//   - 0 B ptxas reg-spills on both Ampere sm_86 and Ada sm_89.
 //   - ZERO shared memory required in the INT8/W4A8/BF16 2:4 GEMV/GEMM mainloops: tile-major
 //     MMA-lane-aligned weights stream via 100%-coalesced 128B sectors directly into registers,
 //     and Q8_1 block scales broadcast across warp lanes via 2 `__shfl_sync` ops.
@@ -99,7 +99,7 @@ __device__ __forceinline__ void mma_sp_bf16_m16n8k32(float& d0, float& d1, float
 }
 
 /// 3-op branchless sign-extension of 4 signed 4-bit nibbles sitting in even nibbles (bits 3:0 of each byte)
-/// into 4 signed int8 bytes (0 borrow, 0 overflow, 0 spills).
+/// into 4 signed int8 bytes (0 borrow, 0 overflow, 0 B ptxas reg-spills).
 __device__ __forceinline__ uint32_t unpack4_s4_even_to_s8(uint32_t x) {
     const uint32_t lo = x & 0x0F0F0F0Fu;
     const uint32_t sign_mask = ((lo & 0x08080808u) >> 3) * 0xF0u;
@@ -130,9 +130,9 @@ __device__ __forceinline__ void load_q8_1_k32(const uint8_t* __restrict__ blk_pt
 }
 
 // =================================================================================================
-// Kernel 1A: INT8 2:4 K_GRP=32 (5.50 bpw) via IMMA.SP.16832.S8.S8 (Exact 1:1 Q8_1 Scale Match!)
-// 128 threads/CTA (4 split-K warps per 16-row tile -> 100% SM saturation even on 2048x4096 o_proj!),
-// 1,536 B SMEM epilogue reduction, 0 spills on sm_86 & sm_89.
+// Kernel 1A: INT8 2:4 K_GRP=32 (5.50 bpw) via IMMA.SP.16832.S8.S8 (Exact 1:1 Q8_1 Scale Match)
+// 128 threads/CTA (4 split-K warps per 16-row tile -> 100% SM saturation even on 2048x4096 o_proj),
+// 1,536 B SMEM epilogue reduction, 0 B ptxas reg-spills on sm_86 & sm_89.
 // =================================================================================================
 
 __global__ void __launch_bounds__(128, 6)
@@ -230,7 +230,7 @@ vulcan_int8_24_k32_kernel(const VulcanSpInt8K32Tile* __restrict__ tiles,
 }
 
 // =================================================================================================
-// Kernel 1B: INT8 2:4 K_GRP=64 (5.25 bpw) via IMMA.SP.16864.S8.S8 (Double-K + dx_64 Rescale!)
+// Kernel 1B: INT8 2:4 K_GRP=64 (5.25 bpw) via IMMA.SP.16864.S8.S8 (Double-K + dx_64 Rescale)
 // =================================================================================================
 
 __global__ void __launch_bounds__(128, 6)
@@ -327,7 +327,7 @@ vulcan_int8_24_k64_kernel(const VulcanSpInt8K64Tile* __restrict__ tiles,
 }
 
 // =================================================================================================
-// Kernel 1C: Sparse-Marlin W4A8 2:4 K_GRP=32 (3.50 bpw, -22.2% vs Q4_0!) via IMMA.SP.16832.S8.S8
+// Kernel 1C: Sparse-Marlin W4A8 2:4 K_GRP=32 (3.50 bpw, -22.2% vs Q4_0) via IMMA.SP.16832.S8.S8
 // =================================================================================================
 
 __global__ void __launch_bounds__(128, 6)
@@ -368,7 +368,7 @@ vulcan_w4a8_24_k32_kernel(const VulcanSpW4A8K32Tile* __restrict__ tiles,
         const float2 sw_lo = __half22float2(*reinterpret_cast<const __half2*>(&sh2_lo));
         const float2 sw_hi = __half22float2(*reinterpret_cast<const __half2*>(&sh2_hi));
 
-        // 3-op branchless s4 -> s8 sign extension in registers (0 SMEM, 0 spills!)
+        // 3-op branchless s4 -> s8 sign extension in registers (0 SMEM, 0 B ptxas reg-spills)
         const uint32_t a0 = unpack4_s4_even_to_s8(p8.x);
         const uint32_t a1 = unpack4_s4_even_to_s8(p8.x >> 4);
         const uint32_t a2 = unpack4_s4_even_to_s8(p8.y);
@@ -498,7 +498,7 @@ vulcan_bf16_24_k32_kernel(const VulcanSpBf16K32TileCompact* __restrict__ tiles,
 }
 
 // =================================================================================================
-// On-GPU Wanda Activation-Norm Accumulator & Fast Q8_0 -> 2:4 Compressor (0 Spills)
+// On-GPU Wanda Activation-Norm Accumulator & Fast Q8_0 -> 2:4 Compressor (0 B ptxas reg-spills)
 // =================================================================================================
 
 __global__ void __launch_bounds__(256, 4)
@@ -541,7 +541,7 @@ __device__ __forceinline__ void dev_select_24(float w0, float w1, float w2, floa
     k1 = (b1 == 0) ? w0 : ((b1 == 1) ? w1 : ((b1 == 2) ? w2 : w3));
 }
 
-// 16 threads per tile (1 thread per output row in the 16x64 tile) -> coalesced, 0 SMEM, 0 spills!
+// 16 threads per tile (1 thread per output row in the 16x64 tile) -> coalesced, 0 SMEM, 0 B ptxas reg-spills.
 template <bool IS_W4A8>
 __global__ void __launch_bounds__(128, 4)
 vulcan_compress_q8_0_to_24_kernel(const uint8_t* __restrict__ q8_0,
@@ -640,10 +640,10 @@ vulcan_compress_q8_0_to_24_kernel(const uint8_t* __restrict__ q8_0,
 }
 
 // =================================================================================================
-// Kernel 6: Capture-Safe Zero-Spill Q8_1 Activation-RMS Collector (`STRATA_MTP_24_SPARSE=5` W24C!)
+// Kernel 6: Capture-Safe Zero-Reg-Spill Q8_1 Activation-RMS Collector (`STRATA_MTP_24_SPARSE=5` W24C)
 // =================================================================================================
 // Dequantizes `x_q8_1` (`36 B/blk`: half d, half s, int8[32]) in registers and accumulates
-// `d_sum_sq[j] += sum_c (dx * qs)^2` + `d_tok_cnt += ncols` with 0 SMEM, 0 spills, 0 LDG.CONSTANT.
+// `d_sum_sq[j] += sum_c (dx * qs)^2` + `d_tok_cnt += ncols` with 0 SMEM, 0 B ptxas reg-spills, 0 LDG.CONSTANT.
 __global__ void __launch_bounds__(32, 8)
 vulcan_wanda_accum_q8_1_kernel(const uint8_t* x_q8_1, float* d_sum_sq, uint64_t* d_tok_cnt,
                                int n_in, int ncols) {
@@ -668,7 +668,7 @@ vulcan_wanda_accum_q8_1_kernel(const uint8_t* x_q8_1, float* d_sum_sq, uint64_t*
 }
 
 // =================================================================================================
-// Lock-Free O(1) blk.40 MTP Weight Registry (Zero Trunk Overhead -> 0.000000 Target KL!)
+// blk.40 MTP Weight Registry (atomic fast-miss bounds check; mutex-guarded hit lookup & lifecycle)
 // =================================================================================================
 
 struct Mtp24RegEntry {
@@ -799,7 +799,13 @@ void mtp24_refresh_bounds_locked(const Mtp24Registry& r) noexcept {
 bool launch_vulcan_int8_24_k32_mmvq(const void* d_tiles, const void* x_q8_1, float* y_f32,
                                     int n_out, int n_in, int ncols, void* stream) noexcept {
     if (d_tiles == nullptr || x_q8_1 == nullptr || y_f32 == nullptr ||
-        n_out <= 0 || n_in <= 0 || ncols <= 0 || (n_out % 16) != 0 || (n_in % 64) != 0) {
+        n_out <= 0 || n_in <= 0 || ncols <= 0 || (n_out % 16) != 0 || (n_in % 64) != 0 ||
+        ((ncols + 7) / 8) > 65535) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(d_tiles) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(y_f32) & 3u) != 0u) {
         return false;
     }
     const dim3 grid(static_cast<unsigned>(n_out / 16),
@@ -813,7 +819,13 @@ bool launch_vulcan_int8_24_k32_mmvq(const void* d_tiles, const void* x_q8_1, flo
 bool launch_vulcan_int8_24_k64_mmvq(const void* d_tiles, const void* x_q8_1, float* y_f32,
                                     int n_out, int n_in, int ncols, void* stream) noexcept {
     if (d_tiles == nullptr || x_q8_1 == nullptr || y_f32 == nullptr ||
-        n_out <= 0 || n_in <= 0 || ncols <= 0 || (n_out % 16) != 0 || (n_in % 64) != 0) {
+        n_out <= 0 || n_in <= 0 || ncols <= 0 || (n_out % 16) != 0 || (n_in % 64) != 0 ||
+        ((ncols + 7) / 8) > 65535) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(d_tiles) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(y_f32) & 3u) != 0u) {
         return false;
     }
     const dim3 grid(static_cast<unsigned>(n_out / 16),
@@ -827,7 +839,13 @@ bool launch_vulcan_int8_24_k64_mmvq(const void* d_tiles, const void* x_q8_1, flo
 bool launch_vulcan_w4a8_24_k32_mmvq(const void* d_tiles, const void* x_q8_1, float* y_f32,
                                     int n_out, int n_in, int ncols, void* stream) noexcept {
     if (d_tiles == nullptr || x_q8_1 == nullptr || y_f32 == nullptr ||
-        n_out <= 0 || n_in <= 0 || ncols <= 0 || (n_out % 16) != 0 || (n_in % 64) != 0) {
+        n_out <= 0 || n_in <= 0 || ncols <= 0 || (n_out % 16) != 0 || (n_in % 64) != 0 ||
+        ((ncols + 7) / 8) > 65535) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(d_tiles) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(y_f32) & 3u) != 0u) {
         return false;
     }
     const dim3 grid(static_cast<unsigned>(n_out / 16),
@@ -841,7 +859,13 @@ bool launch_vulcan_w4a8_24_k32_mmvq(const void* d_tiles, const void* x_q8_1, flo
 bool launch_vulcan_bf16_24_k32_gemm(const void* d_tiles, const uint16_t* x_bf16, float* y_f32,
                                     int n_out, int n_in, int ncols, void* stream) noexcept {
     if (d_tiles == nullptr || x_bf16 == nullptr || y_f32 == nullptr ||
-        n_out <= 0 || n_in <= 0 || ncols <= 0 || (n_out % 16) != 0 || (n_in % 32) != 0) {
+        n_out <= 0 || n_in <= 0 || ncols <= 0 || (n_out % 16) != 0 || (n_in % 32) != 0 ||
+        ((ncols + 7) / 8) > 65535) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(d_tiles) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(x_bf16) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(y_f32) & 3u) != 0u) {
         return false;
     }
     const dim3 grid(static_cast<unsigned>(n_out / 16),
@@ -976,7 +1000,7 @@ bool vulcan_mtp24_register_device_weight_impl(const void* key_ptr, const void* d
         return false;
     }
 
-    // Explicit load-time registration telemetry so Wanda vs Magnitude & W4A8 vs INT8 NEVER masquerade silently!
+    // Explicit load-time registration telemetry so Wanda vs Magnitude & W4A8 vs INT8 NEVER masquerade silently.
     static std::atomic<uint32_t> s_cnt_w4a8{0};
     static std::atomic<uint32_t> s_cnt_int8{0};
     static std::atomic<uint32_t> s_cnt_wanda{0};
@@ -1082,16 +1106,28 @@ bool vulcan_mtp24_register_device_weight_with_key(const void* key_ptr, const voi
 bool vulcan_mtp24_register_prebuilt(const void* key_ptr, const void* d_tiles,
                                     VulcanSparseFmt fmt, int n_out, int n_in,
                                     int device, bool take_ownership) noexcept {
-    if (key_ptr == nullptr || d_tiles == nullptr || fmt == VulcanSparseFmt::kNone) return false;
+    if (key_ptr == nullptr || d_tiles == nullptr || fmt == VulcanSparseFmt::kNone ||
+        n_out <= 0 || n_in <= 0 || device < 0) {
+        return false;
+    }
+    const size_t align_mask = (fmt == VulcanSparseFmt::kW4A8_24_K32) ? 7u : 15u;
+    if ((reinterpret_cast<uintptr_t>(d_tiles) & align_mask) != 0u) return false;
     auto& r = mtp24_reg();
     std::lock_guard<std::mutex> lk(r.mu);
     for (auto& e : r.entries) {
         if (e.key_ptr == key_ptr) {
-            if (e.owned && e.d_tiles != nullptr && e.d_tiles != d_tiles) {
+            if (e.owned && (e.d_tiles != nullptr || e.d_sum_sq != nullptr || e.d_tok_cnt != nullptr)) {
                 const strata::core::OnDevice on(e.device);
-                (void) cudaFree(e.d_tiles);
+                if (e.d_tiles != nullptr && e.d_tiles != d_tiles) (void) cudaFree(e.d_tiles);
+                if (e.d_sum_sq != nullptr) (void) cudaFree(e.d_sum_sq);
+                if (e.d_tok_cnt != nullptr) (void) cudaFree(e.d_tok_cnt);
+                (void) cudaGetLastError();
             }
             e.d_tiles = const_cast<void*>(d_tiles);
+            e.d_sum_sq = nullptr;
+            e.d_tok_cnt = nullptr;
+            e.name_hash = 0;
+            e.calib_path.clear();
             e.fmt = fmt;
             e.n_out = n_out;
             e.n_in = n_in;
@@ -1117,7 +1153,7 @@ bool vulcan_mtp24_register_calib_collector(const void* key_ptr, const char* name
                                            int n_out, int n_in, int device,
                                            const char* calib_path) noexcept {
     if (key_ptr == nullptr || name == nullptr || calib_path == nullptr || calib_path[0] == '\0' ||
-        n_out <= 0 || n_in <= 0 || (n_in % 32) != 0) {
+        n_out <= 0 || n_in <= 0 || (n_in % 32) != 0 || device < 0) {
         return false;
     }
     const strata::core::OnDevice on(device);
@@ -1209,8 +1245,11 @@ bool vulcan_mtp24_any_registered() noexcept {
 
 bool try_vulcan_mtp24_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                            int n_in, int n_out, int ncols, void* stream) noexcept {
-    // O(1) lock-free fast-return for trunk layers 0..39 & when STRATA_MTP_24_SPARSE==0 (~1 ns).
-    if (g_mtp24_reg_count.load(std::memory_order_relaxed) == 0 || weights == nullptr) return false;
+    // Lock-free atomic fast-miss for trunk layers 0..39 and when STRATA_MTP_24_SPARSE==0 (hits acquire r.mu).
+    if (g_mtp24_reg_count.load(std::memory_order_relaxed) == 0 || weights == nullptr ||
+        x_q8_1 == nullptr || y == nullptr || n_in <= 0 || n_out <= 0 || ncols <= 0) {
+        return false;
+    }
     const uintptr_t addr = reinterpret_cast<uintptr_t>(weights);
     if (addr < g_mtp24_min_ptr.load(std::memory_order_relaxed) ||
         addr > g_mtp24_max_ptr.load(std::memory_order_relaxed)) {
@@ -1240,13 +1279,14 @@ bool try_vulcan_mtp24_mmvq(int ggml_type, const void* weights, const void* x_q8_
             return launch_vulcan_int8_24_k64_mmvq(match.d_tiles, x_q8_1, y, n_out, n_in, ncols, stream);
         case VulcanSparseFmt::kCollectCalib:
             if (match.d_sum_sq != nullptr && match.d_tok_cnt != nullptr &&
-                x_q8_1 != nullptr && ncols > 0 && (n_in % 32) == 0) {
+                x_q8_1 != nullptr && ncols > 0 && (n_in % 32) == 0 &&
+                (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) == 0u) {
                 vulcan_wanda_accum_q8_1_kernel<<<static_cast<unsigned>(n_in / 32), 32, 0,
                                                  static_cast<cudaStream_t>(stream)>>>(
                     static_cast<const uint8_t*>(x_q8_1), match.d_sum_sq, match.d_tok_cnt, n_in, ncols);
                 (void) cudaGetLastError();
             }
-            return false;  // ALWAYS pass through to bit-exact upstream dense native_mmvq!
+            return false;  // Pass through to upstream dense native_mmvq.
         default:
             return false;
     }

@@ -227,7 +227,7 @@ inline TokenTreeBuildResult build_iso_budget_token_tree(const TokenTreePlannerIn
         (in.sam_toks != nullptr && in.sam_n >= kTokenTreeSamConfMinDrafts &&
          in.sam_lcs >= kTokenTreeSamConfLcs && in.sam_toks[0] >= 0);
 
-    // 1) High-batch MoE safety gate: batch_size > 4 strictly forces single-path linear!
+    // 1) High-batch MoE safety gate: batch_size > 4 strictly forces single-path linear.
     if (in.batch_size > kTokenTreeHighBatchGate) {
         if (confident_sam) append_linear_sam();
         else append_linear_mtp();
@@ -778,7 +778,7 @@ inline TokenTreeNodeSampleResult sample_token_tree_node_host(
 
 /// Walk verified tree outputs `ver_out[0..T-1]` along the unique deduplicated accepted path.
 /// Because every rejected node's residual has `0` mass on all rejected siblings, `ver_out[u]`
-/// equals a child token `tok[v]` IFF child `v` was accepted! Returns accepted draft count `a`
+/// equals a child token `tok[v]` IFF child `v` was accepted. Returns accepted draft count `a`
 /// (`a + 1` total emitted tokens).
 inline int walk_token_tree_exact(const strata::spec::TreePlan16& plan, int active_T,
                                  const int32_t* ver_out,
@@ -988,7 +988,7 @@ namespace cuda {
 /// Compute scratch bytes needed by `token_tree_sample_logits_agx` for `(T, n_vocab)`.
 size_t token_tree_sample_scratch_bytes_agx(int T, int n_vocab) noexcept;
 
-/// Full-vocab exact `KL = 0.000000` tree rejection sampler on GPU (2-stage zero-spill kernels):
+/// Full-vocab exact `KL = 0.000000` tree rejection sampler on GPU (2-stage zero-reg-spill kernels):
 ///   Stage 1: penalties + logit_bias + exact top-k per 4096-vocab chunk.
 ///   Stage 2: warp merge + top_p/min_p/temperature/double softmax + exact rejection chain.
 bool token_tree_sample_logits_agx(const float* d_logits, int T, int n_vocab,

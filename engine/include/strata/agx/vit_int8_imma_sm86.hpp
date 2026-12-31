@@ -5,9 +5,9 @@
 //
 // Designed specifically to accelerate dual-Ampere (`2x RTX 3090 sm_86`) Vision Transformer inference:
 //   - On Ampere `sm_86`, `IMMA.16832.S8.S8` delivers 284 TOPS (4.0x faster than `71 TF` FP16->FP32
-//     cuBLAS!) and supports BOTH compact `Q8_0` mmproj weights AND `FP16`/`BF16` weights uniformly.
+//     cuBLAS) and supports BOTH compact `Q8_0` mmproj weights AND `FP16`/`BF16` weights uniformly.
 //   - Exact Prime-269 zero-padding (`K=4304 -> K_pad=4352 = 34 * 128`) in both weight packing
-//     (including arbitrary `K % 32 != 0` row-unaligned `Q8_0` blocks!) and runtime activation quant.
+//     (including arbitrary `K % 32 != 0` row-unaligned `Q8_0` blocks) and runtime activation quant.
 //   - Respects multi-level endpoint protection (`STRATA_VIT_INT8_PROTECT_ENDS` / `STRATA_VIT_FP8_PROTECT_ENDS`).
 //   - Pure C++17 header: safe for host-only unit tests without CUDA headers.
 

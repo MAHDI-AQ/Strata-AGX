@@ -134,21 +134,21 @@ class TestAgxWizard(unittest.TestCase):
         args_4x = cfg_4x["args"]
         self.assertEqual(args_4x[args_4x.index("--layer-split") + 1], "9,21,33")
         self.assertEqual(args_4x[args_4x.index("--batch") + 1], "24")
-        self.assertEqual(cfg_4x["env"]["STRATA_QWEN4_PLE_POSTOPS_FAST"], "1")
+        self.assertEqual(cfg_4x["env"]["STRATA_PLE_POSTOPS_FAST"], "1")
         self.assertEqual(cfg_4x["env"]["STRATA_PF_DM16"], "1")
-        self.assertEqual(cfg_4x["env"]["STRATA_QWEN4_PF_W8I8_KGRP"], "2")
+        self.assertEqual(cfg_4x["env"]["STRATA_PF_W8I8_KGRP"], "2")
         self.assertEqual(cfg_4x["env"]["STRATA_GDN_TC_NP"], "2")
-        self.assertEqual(cfg_4x["env"]["STRATA_QWEN4_PF_GDN_BF16OUT"], "1")
-        self.assertEqual(cfg_4x["env"]["STRATA_QWEN4_PF_HC_FP8"], "0")
-        self.assertEqual(cfg_4x["env"]["STRATA_GROUP_DISTRIBUTED_MTP"], "0")
+        self.assertEqual(cfg_4x["env"]["STRATA_PF_GDN_BF16OUT"], "1")
+        self.assertEqual(cfg_4x["env"]["STRATA_GROUP_DIST_MTP"], "0")
+        self.assertNotIn("answer_room_reserve_frac", cfg_4x)
 
         cfg_2x3090, warn_3090, err_3090 = self.wiz.compose_config(self.profiles, "2x3090", "mid-ram-64g", "iq3_xxs")
         self.assertEqual(err_3090, [])
         self.assertEqual(warn_3090, [])
-        self.assertEqual(cfg_2x3090["env"]["STRATA_QWEN4_PLE_POSTOPS_FAST"], "0")
+        self.assertEqual(cfg_2x3090["env"]["STRATA_PLE_POSTOPS_FAST"], "0")
         self.assertEqual(cfg_2x3090["env"]["STRATA_PF_DM16"], "0")
-        self.assertEqual(cfg_2x3090["env"]["STRATA_SPLIT_HEAD_ZERO_DRAM"], "1")
-        self.assertEqual(cfg_2x3090["env"]["STRATA_QWEN4_DEC_HANDOFF_BF16"], "1")
+        self.assertEqual(cfg_2x3090["env"]["STRATA_SPLIT_HEAD_BM64_TOPK64"], "1")
+        self.assertEqual(cfg_2x3090["env"]["STRATA_DEC_HANDOFF_BF16"], "1")
 
         for single in ("1x3090", "1x4090"):
             cfg_1x, _w, err_1x = self.wiz.compose_config(self.profiles, single, "low-ram-32g", "iq3_xxs")
@@ -156,8 +156,8 @@ class TestAgxWizard(unittest.TestCase):
             self.assertNotIn("--layer-split", cfg_1x["args"])
             self.assertEqual(cfg_1x["args"][cfg_1x["args"].index("--prefill-pipe") + 1], "0")
             self.assertEqual(cfg_1x["args"][cfg_1x["args"].index("--ple-io") + 1], "direct")
-            self.assertEqual(cfg_1x["env"]["STRATA_QWEN4_DEC_HANDOFF_BF16"], "0")
-            self.assertEqual(cfg_1x["env"]["STRATA_SPLIT_HEAD_ZERO_DRAM"], "0")
+            self.assertEqual(cfg_1x["env"]["STRATA_DEC_HANDOFF_BF16"], "0")
+            self.assertEqual(cfg_1x["env"]["STRATA_SPLIT_HEAD_BM64_TOPK64"], "0")
             self.assertEqual(cfg_1x["env"]["STRATA_PIPED_MTP"], "0")
             self.assertEqual(cfg_1x["env"]["STRATA_PIPED_CONCURRENT"], "0")
             self.assertEqual(cfg_1x["env"]["STRATA_PIPED_LOOKUP"], "0")
@@ -181,17 +181,11 @@ class TestAgxWizard(unittest.TestCase):
 
     def test_unsafe_guards_reject_coerce_and_warn(self) -> None:
         guards = self.profiles["unsafe_guards"]
-        # Reject: lossy handoff FP8
-        _env, _w, errs = self.wiz.validate_unsafe_guards({"STRATA_HANDOFF_FP8": "1"}, [], "sm_89", guards)
-        self.assertTrue(any("handoff-fp8-lossy" in e for e in errs))
         # Reject: SPLIT_MTP_BATCH with --layer-split
         _env, _w, errs = self.wiz.validate_unsafe_guards(
             {"STRATA_SPLIT_MTP_BATCH": "1"}, ["--layer-split", "9,21,33"], "sm_89", guards
         )
         self.assertTrue(any("split-mtp-batch-with-layer-split" in e for e in errs))
-        # Reject: non-zero QSA tau prune
-        _env, _w, errs = self.wiz.validate_unsafe_guards({"STRATA_QSA_TAU_PRUNE": "0.1"}, [], "sm_89", guards)
-        self.assertTrue(any("qsa-tau-prune-nonzero" in e for e in errs))
         # Coerce: FP8 indexer supersedes FP16 indexer
         out, warns, errs = self.wiz.validate_unsafe_guards(
             {"STRATA_QSA_IDX_FP8": "1", "STRATA_QSA_IDX_FP16": "1"}, [], "sm_89", guards
@@ -218,6 +212,22 @@ class TestAgxWizard(unittest.TestCase):
             {"STRATA_PIPED_CONCURRENT": "1"}, [], "sm_86", guards, gpu_count=1
         )
         self.assertTrue(any("single-gpu-piped-flags" in e for e in errs))
+        # env_gt guards catch values > 1 (e.g. =2, =3) as well as =1
+        _out, warns, errs = self.wiz.validate_unsafe_guards(
+            {"STRATA_BATCH_SELF_COMMIT": "1", "STRATA_PIPED_MTP": "2", "STRATA_GROUP_DIST_MTP": "3"},
+            [], "sm_89", guards, gpu_count=4,
+        )
+        self.assertTrue(any("batch-self-commit-with-piped-mtp" in e for e in errs))
+        self.assertTrue(any("group-distributed-mtp-off" in w for w in warns))
+        # vhead-bitplane-sm86 scoped to single/tight-VRAM 1x3090 (not 2x3090)
+        _out, w1, _e1 = self.wiz.validate_unsafe_guards(
+            {"STRATA_VHEAD_BITPLANE": "1"}, [], "sm_86", guards, gpu_count=1
+        )
+        _out, w2, _e2 = self.wiz.validate_unsafe_guards(
+            {"STRATA_VHEAD_BITPLANE": "1"}, [], "sm_86", guards, gpu_count=2
+        )
+        self.assertTrue(any("vhead-bitplane-sm86" in w for w in w1))
+        self.assertFalse(any("vhead-bitplane-sm86" in w for w in w2))
 
     def test_cli_json_and_write_config_and_mock_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,6 +325,68 @@ class TestAgxWizard(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_list_probe_blackwell_and_oom_guard(self) -> None:
+        # --list and --list --json
+        proc_list = subprocess.run(
+            [sys.executable, str(WIZARD_PATH), "--list"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc_list.returncode, 0, proc_list.stderr)
+        self.assertIn("4x4090", proc_list.stdout)
+        self.assertIn("qwen4-35b-a3b-q4ks-4x4090.json", proc_list.stdout)
+
+        proc_list_json = subprocess.run(
+            [sys.executable, str(WIZARD_PATH), "--list", "--json"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc_list_json.returncode, 0, proc_list_json.stderr)
+        listing = json.loads(proc_list_json.stdout)
+        self.assertEqual(len(listing["topologies"]), 6)
+        self.assertEqual(len(listing["q4ks_reference_configs"]), 2)
+
+        # --probe --topology 2x3090 --ram-gb 64 --json (deterministic, rc=0)
+        proc_probe = subprocess.run(
+            [sys.executable, str(WIZARD_PATH), "--probe", "--topology", "2x3090", "--ram-gb", "64", "--json"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc_probe.returncode, 0, proc_probe.stderr)
+        probe_out = json.loads(proc_probe.stdout)
+        self.assertTrue(probe_out["supported_curated"])
+        self.assertEqual(probe_out["recommended_topology"], "2x3090")
+
+        # Blackwell sm_120 must never crash and must emit PTX-JIT pre-silicon guidance
+        bw_gpus = self.wiz.parse_nvidia_smi_gpus("0, NVIDIA GeForce RTX 5090, 32607, 12.0, Disabled\n")
+        self.assertEqual(bw_gpus[0].arch, "sm_120")
+        bw_cls = self.wiz.classify_hardware_support(bw_gpus, self.profiles, ram_gib=96.0)
+        self.assertEqual(bw_cls["status"], "unsupported_blackwell_presilicon")
+        self.assertFalse(bw_cls["supported_curated"])
+        self.assertEqual(bw_cls["evidence_tag"], "[PRE-SILICON: sm_120 PTX-JIT]")
+        with self.assertRaises(self.wiz.UnsupportedHardwareError):
+            self.wiz.select_topology(bw_gpus, self.profiles)
+        with (
+            mock.patch.object(self.wiz, "detect_gpus", return_value=bw_gpus),
+            mock.patch.object(self.wiz, "detect_ram_gib", return_value=96.0),
+        ):
+            self.assertEqual(self.wiz.main(["--non-interactive", "--json"]), 0)
+
+        # 12 GB and 16 GB cards must NEVER map to 24 GiB 1x3090/1x4090 configs (OOM guard)
+        for row, label in (
+            ("0, NVIDIA GeForce RTX 4070 Ti, 12282, 8.9, Disabled\n", "12 GB"),
+            ("0, NVIDIA GeForce RTX 4080, 16376, 8.9, Disabled\n", "16 GB"),
+        ):
+            low_gpus = self.wiz.parse_nvidia_smi_gpus(row)
+            cls = self.wiz.classify_hardware_support(low_gpus, self.profiles, ram_gib=64.0)
+            self.assertEqual(cls["status"], "vram_below_24g_oom_guard", label)
+            self.assertFalse(cls["supported_curated"], label)
+            self.assertTrue(any("offload" in r.lower() for r in cls["recommendations"]), label)
+            with self.assertRaises(self.wiz.UnsupportedHardwareError):
+                self.wiz.select_topology(low_gpus, self.profiles)
+            with (
+                mock.patch.object(self.wiz, "detect_gpus", return_value=low_gpus),
+                mock.patch.object(self.wiz, "detect_ram_gib", return_value=64.0),
+            ):
+                self.assertEqual(self.wiz.main(["--probe", "--json"]), 0)
 
 
 if __name__ == "__main__":

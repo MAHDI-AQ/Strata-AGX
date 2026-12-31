@@ -1,23 +1,8 @@
-// src/agx/cuda/moe_prefill_i8_2cta_agx.cu - 40/40-layer Q4_K_S + IQ3_S 2-CTA/SM INT8 Tensor Core
-// MoE Prefill Sidecar for NVIDIA sm_86 (Ampere 284 TOPS) and sm_89 (Ada 660.6 TOPS).
-//
-// Self-contained -rdc=false CUDA translation unit (zero inline kernels in upstream files).
-// Covers 100% of Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S (all 7 MoE layer pairs across L00..L39 + L40 MTP:
-//   IQ4_XS/IQ4_XS [22], IQ4_XS/Q4_K [10], Q3_K/IQ4_XS [3], Q4_K/Q4_K [2+1], Q2_K/IQ4_XS [1],
-//   Q3_K/Q4_K [1], Q4_K/IQ4_XS [1])
-// plus Q5_K, Q2_0, and all 6 signed IQ formats (IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M)
-// at NT=256, 2 CTAs/SM, WR=128 x TR=128 tiles, <= 48 KiB SMEM, 0 STACK/LOCAL spills on sm_86 & sm_89.
-//
-// Silicon Roofline Optimizations (sm_89 & sm_86, 0 spills, KL=0.0):
-//   - 3-stage circular cp.async SMEM activation ring (AST=3, cp_wait<1>, 48,144 B <= 48 KiB, 2 CTAs/SM)
-//     for IQ4_XS / Q3_K / Q2_0 (27/40 layers) and decoupled register-pipelined weight prefetch for all formats.
-//   - PTX L2::evict_first cache policy (createpolicy.fractional.L2::evict_first.b64) on streaming expert
-//     weights so 115 MiB/layer of expert weights never evict hot activations from Ada's 72 MiB L2.
-//   - Register-level lop3.b32 nibble & 6-bit scale unpacking + single-fetch dual-half decode (2x fewer
-//     global weight loads on IQ4_XS, Q4_K, and Q5_K) + exact Q3_K packed-fold IMMA.16832 (2x TC rate).
-//   - Linearized expert activation row caching (0 src[] LDGs in inner K-loop) + hoisted SMEM metadata
-//     loads (-48 LDS & -48 FMUL per K-step) + L431-safe FP32 contraction order.
-//   - Producer-fused HC-Mix / RMSNorm -> canonical 80 B/64-elem Q8_1 (STRATA_PF_FUSE_RMS_Q8=1).
+// src/agx/cuda/moe_prefill_i8_2cta_agx.cu - 2-CTA/SM INT8 Tensor Core MoE prefill sidecar
+// for NVIDIA sm_86 (Ampere) and sm_89 (Ada), covering Q4_K, Q5_K, Q3_K, Q2_K, Q2_0, and signed IQ formats
+// at NT=256, 2 CTAs/SM, WR=128 x TR=128 tiles, <= 48 KiB SMEM, 0 B ptxas local-memory register spills.
+// Uses 3-stage cp.async activation staging, L2::evict_first weight streaming, lop3.b32 nibble/scale unpack,
+// linearized activation caching, and optional producer-fused RMSNorm -> Q8_1 (`STRATA_PF_FUSE_RMS_Q8=1`).
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/cuda/moe_prefill_types.hpp"
@@ -100,7 +85,7 @@ __host__ __device__ constexpr int fmt_block_bytes(int t) {
 }
 
 // Formats with zero minimum term (IQ4_XS, Q3_K packed-fold, Q2_0) need only 2 floats/row in ws
-// and 8 B/row (float2{d0,d1}) in am -> unlocks 3-stage circular cp.async ring (AST=3, 48,144 B <= 48 KiB -> 2 CTAs/SM!).
+// and 8 B/row (float2{d0,d1}) in am -> unlocks 3-stage circular cp.async ring (AST=3, 48,144 B <= 48 KiB -> 2 CTAs/SM).
 __host__ __device__ constexpr bool kscalar_uses_ast3(int t) {
     return t == T_IQ4_XS || t == T_Q3_K || t == T_Q2_0;
 }
@@ -110,15 +95,15 @@ __host__ __device__ constexpr size_t kscalar_tr128_smem_bytes_for(int t) {
     constexpr size_t ps_b = (((kBatchCap + 1u) * sizeof(int32_t)) + 15u) & ~size_t(15u);  // 2,064 B
     if (kscalar_uses_ast3(t)) {
         constexpr size_t ws_b = 2u * 128u * 8u;    //  2,048 B (float2 per row)
-        constexpr size_t aq_b = 3u * 128u * 64u;   // 24,576 B (3-stage circular cp.async ring!)
+        constexpr size_t aq_b = 3u * 128u * 64u;   // 24,576 B (3-stage circular cp.async ring)
         constexpr size_t am_b = 3u * 128u * 8u;    //  3,072 B (3-stage float2{d0, d1})
-        const size_t sb_b = (t == T_IQ4_XS) ? (128u * 8u) : 0u;  // 1,024 B once-per-K=256 IQ4_XS header cache (49,168 B <= 50,176 B -> 2 CTAs/SM!)
+        const size_t sb_b = (t == T_IQ4_XS) ? (128u * 8u) : 0u;  // 1,024 B once-per-K=256 IQ4_XS header cache (49,168 B <= 50,176 B -> 2 CTAs/SM)
         return wt_b + ws_b + aq_b + am_b + ps_b + sb_b;
     } else {
         constexpr size_t ws_b = 2u * 128u * 16u;   //  4,096 B (float4 per row)
         constexpr size_t aq_b = 2u * 128u * 64u;   // 16,384 B (2-stage cp.async)
         constexpr size_t am_b = 2u * 128u * 16u;   //  4,096 B (2-stage float4{d0, d1, s0, s1})
-        const size_t sb_b = (t == T_Q4_K) ? (128u * 16u) : 0u;  // 2,048 B once-per-K=256 Q4_K header cache (45,072 B <= 48 KiB!)
+        const size_t sb_b = (t == T_Q4_K) ? (128u * 16u) : 0u;  // 2,048 B once-per-K=256 Q4_K header cache (45,072 B <= 48 KiB)
         return wt_b + ws_b + aq_b + am_b + ps_b + sb_b;
     }
 }
@@ -285,8 +270,8 @@ __device__ __forceinline__ uint32_t q2_byte_to_prmt_sel(uint32_t b) {
     return (t0 & 0x0303u) | ((t0 & 0x0C0Cu) << 2);
 }
 
-// Exact 4-lane signed int8 fold for Q3_K: computes -s * (r4 - 4) in [-128, +124] (zero int8 overflow!),
-// allowing Q3_K to run at full-rate IMMA.16832 with a single super-block scale -d (2x TC rate vs IMMA.16816!).
+// Exact 4-lane signed int8 fold for Q3_K: computes -s * (r4 - 4) in [-128, +124] (zero int8 overflow),
+// allowing Q3_K to run at full-rate IMMA.16832 with a single super-block scale -d (2x TC rate vs IMMA.16816).
 __device__ __forceinline__ uint32_t fold3_u32(uint32_t r4, int s) {
     const uint32_t a = static_cast<uint32_t>(s < 0 ? -s : s);
     const uint32_t flip = s < 0 ? 0u : 0x07070707u;
@@ -406,7 +391,7 @@ __device__ __forceinline__ void ks_store_from_raw(const KsRaw<WT>& raw, const ui
         const uint32_t b2 = (hdr.w >> sh8) & 0xFFu;
         const uint32_t sc = (ib < 4) ? (b0 & 63u) : lop3_or_and(b2 & 0xFu, b0 >> 2, 0x30u);
         const uint32_t mn = (ib < 4) ? (b1 & 63u) : lop3_or_and(b2 >> 4, b1 >> 2, 0x30u);
-        // Zero-shift Q4_K: low nibbles (H=0, uj=0) use 1.0f; high nibbles (H=1, uj=1) keep bits[7:4] and fold 1/16 into FP32 scale!
+        // Zero-shift Q4_K: low nibbles (H=0, uj=0) use 1.0f; high nibbles (H=1, uj=1) keep bits[7:4] and fold 1/16 into FP32 scale.
         const float d_eff = (uj == 0) ? half_at(hdr.x) : (half_at(hdr.x) * 0.0625f);
         *reinterpret_cast<float2*>(ws_buf + ur * 4 + 2 * uj) = make_float2(
             d_eff * static_cast<float>(sc),
@@ -499,9 +484,9 @@ __device__ __forceinline__ void ks_load_and_store_direct(const uint8_t* __restri
             lop3_or_and((qw.z >> sh_b) & 0x0F0F0F0Fu, u2 << ush_b, 0x10101010u),
             lop3_or_and((qw.w >> sh_b) & 0x0F0F0F0Fu, u3 << ush_b, 0x10101010u));
     } else if constexpr (WT == T_Q3_K) {
-        // Exact packed-fold Q3_K: fold3_u32(r4, sc) = -sc * (r4 - 4) in [-128, +124] -> full-rate IMMA.16832!
+        // Exact packed-fold Q3_K: fold3_u32(r4, sc) = -sc * (r4 - 4) in [-128, +124] -> full-rate IMMA.16832.
         // Adjacent lanes uj=0,1 share the same row & 32B hmask/qs slice -> split loads 16B each + __shfl_xor_sync(..., 1)
-        // to cut global LDGs by 2.8x (53 -> 19 L2::evict_first U16 loads, 0 branches, 0 spills!).
+        // to cut global LDGs by 2.8x (53 -> 19 L2::evict_first U16 loads, 0 branches, 0 B ptxas reg-spills).
         const int n = ib >> 2;
         const int shift = 2 * (ib & 3);
         if (uj == 0) ws_buf[ur * 2 + 0] = -half_at(ld_ef_u16(bp + 108, pol));
@@ -646,7 +631,7 @@ __device__ __forceinline__ uint16_t f32_to_f16_rn_bits(float v) {
 }
 
 // Producer-fused HC-Mix (`gr_mix_r`) -> optional FP32/BF16/FP16 + canonical 80 B/64-elem Q8_1 (`xa`).
-// Eliminates the redundant 32 MiB/layer FP32 m.mixed DRAM round-trip before MoE INT8 TC prefill!
+// Eliminates the redundant 32 MiB/layer FP32 m.mixed DRAM round-trip before MoE INT8 TC prefill.
 // 1 warp (32 lanes) = 1 canonical 64-element block (lane l owns col d0=blk*64+l and d1=d0+32).
 __global__ void __launch_bounds__(256, 4)
 gr_mix_r_to_q8_nat80_kernel(const float* __restrict__ R,
@@ -740,7 +725,7 @@ gr_mix_r_to_q8_nat80_kernel(const float* __restrict__ R,
 }
 
 // Standalone producer-fused RMSNorm(x, w_norm, eps) -> optional FP32/BF16 + canonical 80 B/64-elem Q8_1.
-// 1 CTA (256 threads = 8 warps) per token row; works for any N multiple of 64 (0 spills).
+// 1 CTA (256 threads = 8 warps) per token row; works for any N multiple of 64 (0 B ptxas reg-spills).
 __global__ void __launch_bounds__(256, 4)
 rmsnorm_to_q8_nat80_kernel(const float* __restrict__ x,
                            const float* __restrict__ w_norm,
@@ -885,12 +870,12 @@ moe_weighted_scatter_add_kernel(const float* __restrict__ dm, const int32_t* __r
 
 // =================================================================================================
 // 1. Unified 40/40 Q4_K_S + K-scalar + IQ4_XS 2-CTA/SM Full-Rate INT8 TC Kernel (sm_86 & sm_89)
-//    NT=256, 2 CTAs/SM, WR=128, TR=128, SMEM <= 48 KiB (48,144 B AST=3 / 43,024 B AST=2), 0 spills.
+//    NT=256, 2 CTAs/SM, WR=128, TR=128, SMEM <= 48 KiB (48,144 B AST=3 / 43,024 B AST=2), 0 B ptxas reg-spills.
 //    - IQ4_XS / Q3_K / Q2_0: 3-stage circular cp.async ring (AST=3, cp_wait<1>), 8 B metadata,
 //      single-fetch dual-half lop3.b32 unpack, Q3_K exact packed-fold IMMA.16832 (2x TC rate).
 //    - Q4_K / Q5_K / Q2_K: 2-stage cp.async + single-fetch dual-nibble L2::evict_first loads,
 //      branchless lop3.b32 6-bit scale decode, hoisted SMEM metadata (-48 LDS & -48 FMUL/step),
-//      L431-safe contraction order fmaf(dx, fmaf(sa0, dotf(d), sa1 * sm), acc).
+//      exact FP32 contraction order fmaf(dx, fmaf(sa0, dotf(d), sa1 * sm), acc).
 //    - Linearized activation row index cache (0 src[] LDGs inside K-loop).
 // =================================================================================================
 
@@ -1090,7 +1075,7 @@ kscalar_iq4xs_i8tc_tr128_kernel(const AgxBlobBatch b, const AgxGeomParam geo,
             if (p < NS) load_act_slot(p, p);
             cp_commit();
         }
-        // Prime stage 0 weights into wt[0] + ws[0], caching superblock 0 header ONCE in SMEM (0 extra regs, 8x fewer header LDGs!).
+        // Prime stage 0 weights into wt[0] + ws[0], caching superblock 0 header ONCE in SMEM (0 extra regs, 8x fewer header LDGs).
         uint2* const iq4_hdr_smem = reinterpret_cast<uint2*>(smem + OFF_Q4K_HDR);
         uint4* const q4k_hdr_smem = reinterpret_cast<uint4*>(smem + OFF_Q4K_HDR);
         {
@@ -1131,7 +1116,7 @@ kscalar_iq4xs_i8tc_tr128_kernel(const AgxBlobBatch b, const AgxGeomParam geo,
             const int nxt_buf = cur_buf ^ 1;
 
             // For Q2_K only (1/40 layers), compute exact 16-elem signed code sums right from SMEM aq_base
-            // into am_base[r].{z, w} so canonical upstream 80B Q8_1 blocks work with zero format mismatch!
+            // into am_base[r].{z, w} so canonical upstream 80B Q8_1 blocks work with zero format mismatch.
             if constexpr (WT == T_Q2_K) {
                 const int t_q2 = fresh_tid();
                 const int r_q2 = t_q2 >> 1;
@@ -1171,7 +1156,7 @@ kscalar_iq4xs_i8tc_tr128_kernel(const AgxBlobBatch b, const AgxGeomParam geo,
                 if (do_pf_l2 && (s & 3) == 0 && (fresh_tid() & 1) == 0) prefetch_sb((s >> 2) + PF);
             }
 
-            // Decoupled weight prefetch: issue L2::evict_first global weight loads for s+1 BEFORE all 32 IMMAs!
+            // Decoupled weight prefetch: issue L2::evict_first global weight loads for s+1 BEFORE all 32 IMMAs.
             // Superblock headers (IQ4_XS / Q4_K) are fetched ONLY on ((s + 1) & 3) == 0 by uj == 0 (8x fewer LDGs).
             KsRaw<WT> raw_next;
             if constexpr (has_reg_prefetch<WT, GU>()) {
@@ -1190,8 +1175,8 @@ kscalar_iq4xs_i8tc_tr128_kernel(const AgxBlobBatch b, const AgxGeomParam geo,
                 }
             }
 
-            // Flip W reuse across AB=0 and AB=1 with strict 0-spill register reuse (single d[4], on-demand SMEM dx,
-            // exact 0-ULP FP32 contraction on USE_AST3: 20 -> 12 LDSM.x4, -50% scale LDS, 0 spills, KL=0.0!).
+            // Flip W reuse across AB=0 and AB=1 with strict 0-reg-spill register reuse (single d[4], on-demand SMEM dx,
+            // exact 0-ULP FP32 contraction on USE_AST3: 20 -> 12 LDSM.x4, -50% scale LDS, 0 B ptxas reg-spills, KL=0.0).
             auto mma_half_both_abuf = [&](auto tag_h) {
                 constexpr int H = decltype(tag_h)::value;
                 const int t_m = fresh_tid(), lane_m = t_m & 31, warp_m = t_m >> 5;
@@ -1220,7 +1205,7 @@ kscalar_iq4xs_i8tc_tr128_kernel(const AgxBlobBatch b, const AgxGeomParam geo,
 
                 if constexpr (USE_AST3) {
                     // IQ4_XS, Q3_K (packed-fold), Q2_0: exact 0-ULP FP32 contraction fmaf(sa * dx, dotf(d), acc)
-                    // with single reused d[4] + on-demand SMEM dx -> 0 spills and bit-exact router parity!
+                    // with single reused d[4] + on-demand SMEM dx -> 0 B ptxas reg-spills and bit-exact router parity.
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         uint32_t a[4];
@@ -1296,7 +1281,7 @@ kscalar_iq4xs_i8tc_tr128_kernel(const AgxBlobBatch b, const AgxGeomParam geo,
                         }
                     }
                 } else {
-                    // T_Q4_K (zero-shift mma32_u8_s8!) & T_Q5_K (mma32): single W load across AB=0,1 + single d[4] (0 spills) + L431-safe contraction!
+                    // T_Q4_K (zero-shift mma32_u8_s8) & T_Q5_K (mma32): single W load across AB=0,1 + single d[4] (0 B ptxas reg-spills) + exact FP32 contraction.
                     auto do_mma = [&](int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
                         if constexpr (WT == T_Q4_K) mma32_u8_s8(d, a, b0, b1);
                         else mma32(d, a, b0, b1);
@@ -1339,7 +1324,7 @@ kscalar_iq4xs_i8tc_tr128_kernel(const AgxBlobBatch b, const AgxGeomParam geo,
             mma_half_both_abuf(std::integral_constant<int, 0>{});
             mma_half_both_abuf(std::integral_constant<int, 1>{});
 
-            // Unpack prefetched s+1 weights (already landed in registers!) into wt[nxt_buf] + ws[nxt_buf].
+            // Unpack prefetched s+1 weights (already landed in registers) into wt[nxt_buf] + ws[nxt_buf].
             if (s + 1 < NS) {
                 const int t_w = fresh_tid();
                 const int ur = t_w >> 1, uj = t_w & 1;
@@ -1476,26 +1461,40 @@ bool setup_ks_one(int& min_occ) {
     return true;
 }
 
-const Dev2CtaState& get_dev_state() {
+bool i8_2cta_stream_is_capturing_fail_closed(cudaStream_t s) noexcept {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail closed on capture-status query error
+    }
+    return cap_st != cudaStreamCaptureStatusNone;
+}
+
+const Dev2CtaState& get_dev_state(cudaStream_t s = nullptr) {
+    static const Dev2CtaState kEmpty{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         (void) cudaGetLastError();
-        static const Dev2CtaState kEmpty{};
         return kEmpty;
     }
     std::lock_guard<std::mutex> lk(g_2cta_mu);
     Dev2CtaState& d = g_2cta_dev[dev];
     if (d.probed) return d;
-    d.probed = true;
+    // Never call cudaFuncSetAttribute during active CUDA Graph capture (fail closed without caching).
+    if (i8_2cta_stream_is_capturing_fail_closed(s)) return kEmpty;
     int maj = 0, minr = 0;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
         (void) cudaGetLastError();
+        d.probed = true;
         return d;
     }
     d.cc = maj * 10 + minr;
-    if (maj < 8) return d;
+    if (maj < 8) {
+        d.probed = true;
+        return d;
+    }
     d.sm80_ok = true;
 
     int o_ks = 1 << 20;
@@ -1517,6 +1516,7 @@ const Dev2CtaState& get_dev_state() {
         setup_ks_one<T_Q5_K,   true, false, 64>(o_tr64) && setup_ks_one<T_Q5_K,   false, false, 64>(o_tr64) && setup_ks_one<T_Q5_K,   false, true, 64>(o_tr64) &&
         setup_ks_one<T_Q2_0,   true, false, 64>(o_tr64) && setup_ks_one<T_Q2_0,   false, false, 64>(o_tr64) && setup_ks_one<T_Q2_0,   false, true, 64>(o_tr64);
     d.occ_ks_tr64 = tr64_ok ? o_tr64 : 0;
+    d.probed = true;
     return d;
 }
 
@@ -1638,7 +1638,7 @@ bool try_moe_prefill_kscalar_gu_stage_agx(const AgxMoeNativeArgs& args) noexcept
     if (args.e1 <= args.e0 || (args.e1 - args.e0) > kBatchCap || args.n_rows <= 0) return false;
     if (args.blobs == nullptr || args.off == nullptr || args.xa == nullptr ||
         args.src == nullptr || args.ha == nullptr) return false;
-    const Dev2CtaState& d = get_dev_state();
+    const Dev2CtaState& d = get_dev_state(static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok || d.occ_ks <= 0) return false;
     AgxBlobBatch b{};
     b.e0 = args.e0;
@@ -1661,7 +1661,7 @@ bool try_moe_prefill_kscalar_down_stage_agx(const AgxMoeNativeArgs& args, bool u
     if (args.e1 <= args.e0 || (args.e1 - args.e0) > kBatchCap || args.n_rows <= 0) return false;
     if (args.blobs == nullptr || args.off == nullptr || args.ha == nullptr ||
         args.src == nullptr || args.dm == nullptr) return false;
-    const Dev2CtaState& d = get_dev_state();
+    const Dev2CtaState& d = get_dev_state(static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok || d.occ_ks <= 0) return false;
     AgxBlobBatch b{};
     b.e0 = args.e0;
@@ -1685,9 +1685,12 @@ bool try_gr_mix_r_to_q8_nat80_agx(const float* R, const float* rs, const float* 
     if (R == nullptr || rs == nullptr || w_norm == nullptr || gated == nullptr || xa_q8 == nullptr || T <= 0) {
         return false;
     }
+    if ((reinterpret_cast<uintptr_t>(xa_q8) & 15u) != 0u) return false;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!get_dev_state(s).sm80_ok) return false;
     const int64_t nblk64 = T * (kEmbd / 64);
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>((nblk64 + 7) / 8, 65535));
-    gr_mix_r_to_q8_nat80_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    gr_mix_r_to_q8_nat80_kernel<<<grid, 256, 0, s>>>(
         R, rs, w_norm, gated, mixed, mixed_bf, mixed_h, xa_q8, T);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1698,7 +1701,10 @@ bool try_rmsnorm_to_q8_nat80_agx(const float* x, const float* w_norm, float eps,
     if (x == nullptr || w_norm == nullptr || xa_q8 == nullptr || T <= 0 || N <= 0 || (N & 63) != 0) {
         return false;
     }
-    rmsnorm_to_q8_nat80_kernel<<<static_cast<unsigned>(T), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    if ((reinterpret_cast<uintptr_t>(xa_q8) & 15u) != 0u) return false;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!get_dev_state(s).sm80_ok) return false;
+    rmsnorm_to_q8_nat80_kernel<<<static_cast<unsigned>(T), 256, 0, s>>>(
         x, w_norm, eps, out_fp32, out_bf16, xa_q8, T, N);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1734,7 +1740,7 @@ bool try_moe_prefill_i8_2cta_native(const AgxMoeNativeArgs& args) noexcept {
     const bool hybrid_on = km.pf_moe_hybrid_dispatch;
     bool hybrid_tr64 = false;
     if (hybrid_on) {
-        // Hybrid dispatch explicitly suppresses the pf_dm16_e4m3 hijack for KQP-delegated calls!
+        // Hybrid dispatch explicitly suppresses the pf_dm16_e4m3 hijack for KQP-delegated calls.
         if (hybrid_should_delegate_kqp(args.gu_type, args.d_type, args.n_rows, hybrid_tr64)) {
             return false;
         }
@@ -1756,7 +1762,7 @@ bool try_moe_prefill_i8_2cta_native(const AgxMoeNativeArgs& args) noexcept {
     if (args.blobs == nullptr || args.off == nullptr || args.xa == nullptr || args.src == nullptr ||
         args.ha == nullptr || args.dm == nullptr) return false;
 
-    const Dev2CtaState& d = get_dev_state();
+    const Dev2CtaState& d = get_dev_state(static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok || d.occ_ks <= 0) return false;
     const bool ks_pair = is_kscalar_iq4xs_type(args.gu_type) && is_kscalar_iq4xs_type(args.d_type);
     if (!ks_pair) return false;
@@ -1831,7 +1837,7 @@ bool try_moe_prefill_i8_2cta(const MoePrefillI8Args& args) noexcept {
     if (args.x_bf16 == nullptr || args.gate_up_blobs == nullptr || args.row_offsets == nullptr ||
         args.token_idx == nullptr || args.out_fp32 == nullptr || args.scratch == nullptr) return false;
 
-    const Dev2CtaState& d = get_dev_state();
+    const Dev2CtaState& d = get_dev_state(static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok) return false;
 
     const bool gu_iq = is_signed_iq_2cta_type(args.gate_up_type);

@@ -1,18 +1,12 @@
-// src/agx/cuda/vulcan_sfu_ldc_agx.cu - SM Datapath CUDA Sidecar Kernels:
-//   1. STRATA_VULCAN_TRIPLE_PIPE=1: Intra-quadrant Triple-Pipe SASS Overlap
-//      (INT32 ALU [LOP3+PRMT] || Tensor Core [IMMA.16832] || LD/ST+LDGSTS [cp.async.cg])
-//      for IQ4_XS (136 B misalignment-safe!) and Q4_K (144 B), Design A (4 CTAs/SM, sw[2])
-//      & Design B (3 CTAs/SM, sw[3], wait_group 1), 0-ULP bit-exact vs baseline, 0 spills.
-//   2. STRATA_BASE2_EX2_SFU=1: Base-2 MUFU.EX2 (`ex2.approx.ftz.f32`) hoisted QSA decode &
-//      GDN chunk decay + audited MUFU.TANH (`tanh.approx.f32`) SwiGLU epilogue, 0 FP64.
-//   3. STRATA_CONST_LDC_LUT=1: Warp-uniform 64 KB __constant__ ULDC/LDC 1-cycle broadcasts
-//      (RoPE compensated inv_freq, GDN pre-folded a_log2e/dt_bias, IQ4_NL pack, Q4_K masks),
-//      ZERO lane-divergent LDC[R*], strictly outside CUDA Graph capture on every device.
-//   4. STRATA_VULCAN_L2_PERSIST=1: Cold-L2 ABBA benchmark kernels (Murmur3 fill, >2x L2 scrub,
-//      interleaved hot-read + streaming eviction flood, non-cancelling atomicAdd checksum).
-//
-// Compiled into `strata_kernels` WITHOUT `-use_fast_math` (explicit inline PTX only).
-// ZERO STACK / ZERO LOCAL spills across sm_86 & sm_89; ZERO DMUL/DADD/DFMA FP64 instructions.
+// src/agx/cuda/vulcan_sfu_ldc_agx.cu - SM datapath CUDA sidecar kernels (sm_86/sm_89):
+//   1. STRATA_VULCAN_TRIPLE_PIPE=1: Intra-quadrant triple-pipe overlap (LOP3+PRMT || IMMA.16832 || cp.async.cg)
+//      for IQ4_XS (136 B, unaligned-safe) and Q4_K (144 B), Design A (4 CTAs/SM, 2-stage sw[2])
+//      and Design B (3 CTAs/SM, 3-stage sw[3], wait_group 1). 0-ULP FP parity applies strictly to this GEMM path.
+//   2. STRATA_BASE2_EX2_SFU=1: Base-2 MUFU.EX2 (`ex2.approx.ftz.f32`) hoisted QSA decode / GDN chunk decay
+//      and MUFU.TANH (`tanh.approx.f32`) SwiGLU epilogue (bounded-ULP SFU approx, not 0-ULP; zero FP64).
+//   3. STRATA_CONST_LDC_LUT=1: Warp-uniform __constant__ ULDC/LDC LUT broadcasts uploaded outside graph capture.
+//   4. STRATA_VULCAN_L2_PERSIST=1: Cold-L2 ABBA microbenchmark helpers.
+// Compiled into `strata_kernels` without `-use_fast_math` (explicit inline PTX); 0 B ptxas reg-spills.
 
 #include "strata/agx/env.hpp"
 #include "strata/agx/vulcan_sfu_ldc_const_lut.cuh"
@@ -46,7 +40,7 @@ __constant__ uint32_t c_vulcan_q4k_nib_masks[8] = {
     0x0F0F0F0Fu, 0xF0F0F0F0u, 0x0F0F0F0Fu, 0xF0F0F0F0u
 };
 
-// Runtime-uploaded warp-uniform RoPE tables (compensated FP32 turns = eff / (2*pi) -> ZERO FP64!).
+// Runtime-uploaded warp-uniform RoPE tables (compensated FP32 turns = eff / (2*pi) -> ZERO FP64).
 __constant__ float   c_vulcan_rope_turns_hi[kVulcanConstMaxRopePairs];
 __constant__ float   c_vulcan_rope_turns_lo[kVulcanConstMaxRopePairs];
 __constant__ int32_t c_vulcan_mrope_sector[kVulcanConstMaxRopePairs];
@@ -140,7 +134,7 @@ __device__ __forceinline__ float v_read_q8_0_elem(const uint8_t* row_ptr, int d)
 
 // kv_fmt: 0=FP32, 1=FP16, 2=Q4_0, 3=K8V4.
 // `scale_log2 = kVulcanLog2E / sqrtf(head_dim)` pre-multiplied ONCE on host -> ZERO inner FMUL log2(e),
-// ZERO libm expf CALL, raw 1-instruction MUFU.EX2 (`ex2.approx.ftz.f32`), ZERO FP64!
+// ZERO libm expf CALL, raw 1-instruction MUFU.EX2 (`ex2.approx.ftz.f32`), ZERO FP64.
 template <int KV_FMT>
 __global__ void __launch_bounds__(256, 2)
 vulcan_qsa_decode_ex2_kernel(const float* __restrict__ q,
@@ -236,7 +230,7 @@ vulcan_qsa_decode_ex2_kernel(const float* __restrict__ q,
 }
 
 // Base-2 MUFU.EX2 GDN 64x64 chunk decay + warp-uniform ULDC c_vulcan_gdn_a_log2e[layer*H + vh]
-// + pure-SFU softplus (`MUFU.EX2` + `MUFU.LG2`, ZERO libm `log1pf`/`expf` CALL!)
+// + pure-SFU softplus (`MUFU.EX2` + `MUFU.LG2`, ZERO libm `log1pf`/`expf` CALL)
 // + pure-FP32 compensated TwoSum prefix scan + optional EX2+RCP output gate.
 // Each CTA owns one chunk and iterates warp-uniformly over `vh = 0..hv-1` with a dedicated
 // uniform index `c_idx` so ptxas emits 100% 1-cycle `ULDC UR*, c[0x3][UR*]` (`0` divergent `LDC[R*]`).
@@ -280,7 +274,7 @@ vulcan_gdn_chunk_decay_ex2_kernel(int layer,
         }
         __syncthreads();
 
-        // Pure-FP32 compensated TwoSum inclusive prefix sum in base-2 units (zero FP64 DMUL/DADD!).
+        // Pure-FP32 compensated TwoSum inclusive prefix sum in base-2 units (zero FP64 DMUL/DADD).
         if (tid == 0) {
             float hi = 0.0f;
             float lo = 0.0f;
@@ -303,7 +297,7 @@ vulcan_gdn_chunk_decay_ex2_kernel(int layer,
         }
         __syncthreads();
 
-        // 64x64 lower-triangular chunk decay matrix: 16 elements/thread, 1 raw MUFU.EX2 per element!
+        // 64x64 lower-triangular chunk decay matrix: 16 elements/thread, 1 raw MUFU.EX2 per element.
         const size_t mat_base = (static_cast<size_t>(ch) * static_cast<size_t>(hv) + static_cast<size_t>(vh)) *
                                 static_cast<size_t>(kCH * kCH);
 #pragma unroll 1
@@ -359,7 +353,7 @@ vulcan_swiglu_epilogue_kernel(const float* __restrict__ gate,
 // over warp-uniform `pair = 0..half-1`. Every active lane in a warp reads the EXACT SAME
 // `pair` from `__constant__` -> 1-cycle `ULDC` broadcast, ZERO divergent `LDC[R*]`, ZERO
 // device `powf`, ZERO FP64 `DMUL`/`DADD`, and < 1e-6 accuracy up to pos = 262,144 via exact
-// pure-FP32 TwoProd turn-space range reduction!
+// pure-FP32 TwoProd turn-space range reduction.
 __global__ void __launch_bounds__(128, 4)
 vulcan_rope_batched_ldc_kernel(const float* __restrict__ x,
                                float* __restrict__ out,
@@ -385,14 +379,14 @@ vulcan_rope_batched_ldc_kernel(const float* __restrict__ x,
 
 #pragma unroll 1
     for (int pair = 0; pair < half; ++pair) {
-        // 100% WARP-UNIFORM reads from __constant__ (all 32 lanes have identical `pair` -> ULDC!).
+        // 100% WARP-UNIFORM reads from __constant__ (all 32 lanes have identical `pair` -> ULDC).
         const float t_hi = c_vulcan_rope_turns_hi[pair];
         const float t_lo = c_vulcan_rope_turns_lo[pair];
         const int32_t p_val = (mtab != nullptr)
             ? mtab[static_cast<size_t>(base_pos) * 3u + static_cast<size_t>(c_vulcan_mrope_sector[pair])]
             : base_pos;
 
-        // Exact pure-FP32 TwoProd range reduction mod 1 turn (zero FP64 DMUL/DADD!).
+        // Exact pure-FP32 TwoProd range reduction mod 1 turn (zero FP64 DMUL/DADD).
         const float pos_f = static_cast<float>(p_val);
         const float p_hi  = __fmul_rn(pos_f, t_hi);
         const float p_err = __fmaf_rn(pos_f, t_hi, -p_hi);
@@ -419,7 +413,7 @@ vulcan_iq4nl_uldc_prmt_verify_kernel(const uint32_t* __restrict__ in_q4,
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (idx >= n_words) return;
-    // Warp-uniform broadcast of the 4 packed IQ4_NL codebook words via ULDC (0 divergent LDC!).
+    // Warp-uniform broadcast of the 4 packed IQ4_NL codebook words via ULDC (0 divergent LDC).
     const uint32_t kv0 = c_vulcan_iq4nl_pack[0];
     const uint32_t kv1 = c_vulcan_iq4nl_pack[1];
     const uint32_t kv2 = c_vulcan_iq4nl_pack[2];
@@ -436,7 +430,7 @@ vulcan_iq4nl_uldc_prmt_verify_kernel(const uint32_t* __restrict__ in_q4,
 // Target 1 Kernels: Intra-Quadrant Triple-Pipe SASS Overlap (`LOP3+PRMT || IMMA || LDGSTS`)
 //   - Design A: 4 CTAs/SM, 2-stage `sw[2]`, fine-grained 1/8-slice `LDGSTS` inside `IMMA` shadow.
 //   - Design B: 3 CTAs/SM, 3-stage circular ring `sw[3]`, `cp.async.wait_group 1` + 1/8-slice `LDGSTS`.
-//   - Baseline: Unpipelined reference matching `moe_decode_short_mma_agx.cu:eval_sb_m16n8k32` (0-ULP!).
+//   - Baseline: Unpipelined reference matching `moe_decode_short_mma_agx.cu:eval_sb_m16n8k32` (0-ULP).
 // =================================================================================================
 
 template <int GTYPE>
@@ -485,7 +479,7 @@ __device__ __forceinline__ void v_decode_q4k_sc_mn(const uint8_t* sc, int b, flo
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 
 // Issue half-slab (HALF=0 -> gate rows 0..31, HALF=1 -> up rows 32..63) of 16B-aligned
-// `cp.async.cg` with ZERO runtime `row_in_cta < 32` branching and full compile-time unrolling!
+// `cp.async.cg` with ZERO runtime `row_in_cta < 32` branching and full compile-time unrolling.
 template <int GTYPE, int HALF>
 __device__ __forceinline__ void vulcan_cpasync_w64_half(uint8_t* sw,
                                                         const uint8_t* w_half,
@@ -566,11 +560,11 @@ __device__ __forceinline__ void vulcan_edge_fixup_w64(uint8_t* sw,
 
 // Triple-Pipe Inner Sub-Block Evaluator (`b = 0..7`) — Iter-2 Zero-Branch / Max-Latency-Hide Schedule:
 //   [1] Pipe 2 (LDGSTS): Half-0 (gate) fires BEFORE b=0; Half-1 (up) + commit_group fires inside IMMA(0)
-//       shadow -> ZERO runtime row/slice branches AND ~180+ cycles of DRAM hide across IMMA(1..7)!
+//       shadow -> ZERO runtime row/slice branches AND ~180+ cycles of DRAM hide across IMMA(1..7)
 //   [2] Pipe 1 (TC) || Pipe 3 (INT32 ALU + FP32 scale pre-mul): while IMMA(b) runs in TC (~24 cyc),
 //       INT32 ALU unpacks k+1 nibbles (`LOP3+PRMT` via uniform `c[0x3][0x0..0xc]` / `c[0x3][0x10..0x14]`)
-//       + scales AND FP32 pipe pre-multiplies `ws_cur * dx01` so FMA drain clears scoreboard with 0 stall!
-//   [3] ZERO divergent `LDC[R*]`, ZERO `:: "memory"` fence clobber, 0-ULP bit-exact vs baseline!
+//       + scales AND FP32 pipe pre-multiplies `ws_cur * dx01` so FMA drain clears scoreboard with 0 stall.
+//   [3] ZERO divergent `LDC[R*]`, ZERO `:: "memory"` fence clobber, 0-ULP bit-exact vs baseline.
 template <int GTYPE>
 __device__ __forceinline__ void vulcan_eval_sb_triple_pipe(
     const uint8_t* blk0, const uint8_t* blk1,
@@ -617,7 +611,7 @@ __device__ __forceinline__ void vulcan_eval_sb_triple_pipe(
         uint32_t b0_cur = s_xq32[(g * 16 + g) * 4 + tig];
         uint32_t b1_cur = s_xq32[(g * 16 + 8 + g) * 4 + tig];
 
-        // Step b = 0: overlap Half-1 (up) LDGSTS + commit_group + b=1 LOP3+PRMT strictly inside IMMA(0) shadow!
+        // Step b = 0: overlap Half-1 (up) LDGSTS + commit_group + b=1 LOP3+PRMT strictly inside IMMA(0) shadow.
         {
             int32_t d0[4];
             vulcan_mma_s8_s8_m16n8k32(d0, a0_cur, a1_cur, a2_cur, a3_cur, b0_cur, b1_cur);
@@ -652,7 +646,7 @@ __device__ __forceinline__ void vulcan_eval_sb_triple_pipe(
             ws0_cur = ws0_nxt; ws1_cur = ws1_nxt;
         }
 
-        // Mainloop b = 1..6: pure zero-branch TC || INT32 ALU (LOP3+PRMT) || background LDGSTS overlap!
+        // Mainloop b = 1..6: pure zero-branch TC || INT32 ALU (LOP3+PRMT) || background LDGSTS overlap.
 #pragma unroll 1
         for (int b = 1; b < 7; ++b) {
             int32_t d_cur[4];
@@ -1128,7 +1122,7 @@ vulcan_l2_scrub_kernel(uint32_t* __restrict__ scrub_buf, size_t n_u32, uint64_t*
 }
 
 // Vectorized 128-bit streaming read of a single buffer accumulating a non-cancelling weighted
-// uint64_t atomicAdd checksum (NO XOR cancellation!).
+// uint64_t atomicAdd checksum (NO XOR cancellation).
 __global__ void __launch_bounds__(256, 4)
 vulcan_l2_read_vec4_kernel(const uint4* __restrict__ buf, size_t n_u4,
                            uint32_t pass_salt, uint64_t* __restrict__ checksum_out) {
@@ -1169,7 +1163,7 @@ bool vulcan_const_upload_rope_agx(int device, const VulcanRopeConstConfig& cfg, 
             return true;
         }
         if (stream_capturing_check(stream)) {
-            return false;  // STRICT: never call cudaMemcpyToSymbol inside CUDA Graph capture!
+            return false;  // STRICT: never call cudaMemcpyToSymbol inside CUDA Graph capture.
         }
 
         const strata::core::OnDevice on(device);
@@ -1179,7 +1173,7 @@ bool vulcan_const_upload_rope_agx(int device, const VulcanRopeConstConfig& cfg, 
         int32_t sector[kVulcanConstMaxRopePairs];
         vulcan_compute_rope_const_tables(cfg, inv_hi, inv_lo, yarn_ramp, sector);
 
-        // Compute compensated turn-space multipliers: eff / (2*pi) in host FP64 -> split (hi, lo) FP32!
+        // Compute compensated turn-space multipliers: eff / (2*pi) in host FP64 -> split (hi, lo) FP32.
         constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
         float turns_hi[kVulcanConstMaxRopePairs] = {};
         float turns_lo[kVulcanConstMaxRopePairs] = {};
@@ -1242,7 +1236,7 @@ bool vulcan_const_upload_gdn_layer_agx(int device, int layer, const float* ssm_a
         return true;
     }
     if (stream_capturing_check(stream)) {
-        return false;  // STRICT: never call cudaMemcpyToSymbol inside CUDA Graph capture!
+        return false;  // STRICT: never call cudaMemcpyToSymbol inside CUDA Graph capture.
     }
 
     const strata::core::OnDevice on(device);
@@ -1297,7 +1291,7 @@ bool vulcan_rope_batched_ldc_agx(const float* x, float* out, int64_t rows, int h
         return false;
     }
     if (!vulcan_const_upload_rope_agx(dev, cfg, stream)) {
-        return false;  // Fails closed cleanly if uninitialized during CUDA Graph capture!
+        return false;  // Fails closed cleanly if uninitialized during CUDA Graph capture.
     }
 
     const unsigned grid = static_cast<unsigned>((rows + 127ll) / 128ll);
@@ -1340,8 +1334,20 @@ bool vulcan_qsa_decode_ex2_agx(const float* q, const void* k_cache, const void* 
                                float* out, int batch, int n_heads, int n_kv_heads,
                                int head_dim, int topk, int kv_fmt, void* stream) noexcept {
     if (q == nullptr || k_cache == nullptr || v_cache == nullptr || topk_idx == nullptr || out == nullptr) return false;
-    if (batch <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || head_dim > 256 || topk <= 0) return false;
+    if (batch <= 0 || batch > 65535 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || head_dim > 256 || topk <= 0) return false;
     if ((kv_fmt == 2 || kv_fmt == 3) && (head_dim & 31) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(q) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(topk_idx) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(out) & 3u) != 0u ||
+        (slot_table != nullptr && (reinterpret_cast<uintptr_t>(slot_table) & 3u) != 0u)) {
+        return false;
+    }
+    if (kv_fmt == 0 && (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 3u) != 0u)) {
+        return false;
+    }
+    if (kv_fmt == 1 && (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 1u) != 0u)) {
+        return false;
+    }
 
     const float scale_log2 = kVulcanLog2E / std::sqrt(static_cast<float>(head_dim));
     const dim3 grid(static_cast<unsigned>(n_heads), static_cast<unsigned>(batch));
@@ -1374,12 +1380,22 @@ bool vulcan_gdn_chunk_decay_ex2_agx(int layer, const float* alpha_plus_dt, const
                                     const float* o_in, const float* z_in, float* y_out,
                                     int n_chunks, int chunk_len, int hv, int head_dim,
                                     bool use_const_ldc_a, void* stream) noexcept {
-    if (alpha_plus_dt == nullptr || p_out == nullptr || n_chunks <= 0 || chunk_len <= 0 || chunk_len > 64 || hv <= 0) {
+    if (alpha_plus_dt == nullptr || p_out == nullptr || n_chunks <= 0 ||
+        chunk_len <= 0 || chunk_len > 64 || hv <= 0 || head_dim < 0) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(alpha_plus_dt) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(p_out) & 3u) != 0u ||
+        (qk_gram != nullptr && (reinterpret_cast<uintptr_t>(qk_gram) & 3u) != 0u) ||
+        (end_decay_out != nullptr && (reinterpret_cast<uintptr_t>(end_decay_out) & 3u) != 0u) ||
+        (o_in != nullptr && (reinterpret_cast<uintptr_t>(o_in) & 3u) != 0u) ||
+        (z_in != nullptr && (reinterpret_cast<uintptr_t>(z_in) & 3u) != 0u) ||
+        (y_out != nullptr && (reinterpret_cast<uintptr_t>(y_out) & 3u) != 0u)) {
         return false;
     }
     if (use_const_ldc_a) {
         if (layer < 0 || layer >= kVulcanConstMaxGdnLayers || hv > kVulcanConstMaxGdnHeads) return false;
-    } else if (ssm_a_fallback == nullptr) {
+    } else if (ssm_a_fallback == nullptr || (reinterpret_cast<uintptr_t>(ssm_a_fallback) & 3u) != 0u) {
         return false;
     }
 
@@ -1421,6 +1437,17 @@ bool vulcan_triple_pipe_gu_agx(int ggml_type, VulcanTriplePipeVariant variant,
         return false;
     }
     if (r_cnt <= 0 || r_cnt > kVulcanTripleBN || n_embd <= 0 || (n_embd & 255) != 0 || n_ff <= 0) {
+        return false;
+    }
+    if (blob_bytes == 0u || gu_row_bytes == 0u || up_off >= blob_bytes ||
+        blob_bytes - up_off < static_cast<size_t>(n_ff) * gu_row_bytes ||
+        up_off < static_cast<size_t>(n_ff) * gu_row_bytes) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(x_q8) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(ent_tok) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(out_gate) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(out_up) & 3u) != 0u) {
         return false;
     }
     if (ggml_type != kVulcanTypeIQ4XS && ggml_type != kVulcanTypeQ4K) return false;
@@ -1485,6 +1512,10 @@ bool vulcan_l2_hot_read_interleaved_agx(const uint32_t* hot_buf, size_t hot_u32,
     if (hot_buf == nullptr || flood_buf == nullptr || hot_u32 < 4u || flood_u32 < 4u || hot_passes <= 0) {
         return false;
     }
+    if ((reinterpret_cast<uintptr_t>(hot_buf) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(flood_buf) & 15u) != 0u) {
+        return false;
+    }
     const size_t hot_u4   = hot_u32 >> 2;
     const size_t flood_u4 = flood_u32 >> 2;
     const unsigned g_hot   = static_cast<unsigned>(std::min<size_t>((hot_u4 + 255u) / 256u, 1024u));
@@ -1493,7 +1524,7 @@ bool vulcan_l2_hot_read_interleaved_agx(const uint32_t* hot_buf, size_t hot_u32,
 
     // Warm hot_buf once, then interleave streaming flood_buf (> L2) with hot_buf reads.
     // Without L2 persistence, flood_buf evicts hot_buf from L2 before every pass;
-    // with Vulcan L2 persistence armed on hot_buf, hot_buf stays resident in the persisting partition!
+    // with Vulcan L2 persistence armed on hot_buf, hot_buf stays resident in the persisting partition.
     vulcan_l2_read_vec4_kernel<<<g_hot, 256u, 0, s>>>(
         reinterpret_cast<const uint4*>(hot_buf), hot_u4, 1u, checksum_out);
     for (int p = 0; p < hot_passes; ++p) {

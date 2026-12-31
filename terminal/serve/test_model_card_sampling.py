@@ -94,7 +94,7 @@ class ModelCardSampling(unittest.TestCase):
     def test_request_wins_and_zero_is_greedy(self):
         k = self.keys(temperature=0)
         self.assertNotIn("temperature", k)
-        self.assertIn("top_k=20", k)
+        self.assertNotIn("top_k=", k)  # AGX greedy_sampling strips inherited stochastic keys at T<=0.0
         k = self.keys(temperature=0.3, top_p=0.5)
         self.assertIn("temperature=0.3", k)
         self.assertIn("top_p=0.5", k)
@@ -120,7 +120,7 @@ class ModelCardSampling(unittest.TestCase):
         self.svc.model_arch = "qwen35moe"                                # Qwen3.6: 1.5 in both thinking states
         self.assertNotIn("penalty_present", self.keys(temperature=0))
         self.assertNotIn("penalty_present", self.keys(temperature=0, reasoning_effort="none"))
-        self.assertIn("penalty_present=1.2", self.keys(temperature=0, presence_penalty=1.2))
+        self.assertNotIn("penalty_present", self.keys(temperature=0, presence_penalty=1.2))  # AGX greedy_sampling strips penalties at T<=0.0
         self.assertIn("penalty_present=1.5", self.keys(temperature=0.3))   # not greedy: the card as before
         self.svc.sampling_defaults = {"temperature": 0}                 # a config that asks for greedy
         self.assertNotIn("penalty_present", self.keys())

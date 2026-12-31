@@ -513,10 +513,10 @@ def test_pareto_dominance_ranking_and_rejected_exclusion():
 
 
 # ---------------------------------------------------------------------------
-# (d) Deterministic Markdown / Obsidian YAML Frontmatter & JSON Rendering
+# (d) Deterministic Markdown Evidence YAML Frontmatter & JSON Rendering
 # ---------------------------------------------------------------------------
 
-def test_deterministic_markdown_and_valid_obsidian_yaml_frontmatter():
+def test_deterministic_markdown_and_valid_evidence_yaml_frontmatter():
     policy = pl.GatePolicy()
     arms_a = [
         _make_clean_arm("arm_alpha", sweeps_payload=_make_clean_sweeps_ada()),
@@ -530,11 +530,11 @@ def test_deterministic_markdown_and_valid_obsidian_yaml_frontmatter():
     rec2 = pl.build_leaderboard_receipt(arms_b, policy, title="Synthetic Leaderboard Receipt", date_str="2026-12-25")
 
     assert rec1["receipt_sha256"] == rec2["receipt_sha256"]
-    md1 = pl.render_obsidian_markdown(rec1)
-    md2 = pl.render_obsidian_markdown(rec2)
+    md1 = pl.render_evidence_markdown(rec1)
+    md2 = pl.render_evidence_markdown(rec2)
     assert md1 == md2
 
-    # Validate Obsidian brain-lint YAML frontmatter invariants
+    # Validate Evidence YAML frontmatter invariants
     assert md1.startswith("---\n")
     fm_end = md1.find("\n---", 3)
     assert fm_end > 0

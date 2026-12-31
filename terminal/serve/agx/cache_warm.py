@@ -17,12 +17,11 @@ from dataclasses import dataclass
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
 from typing import Any, Callable, Mapping
-
-from serve.agx.chbl_router import canonical_prefix_sha256, extract_sticky_routing_key
 
 logger = logging.getLogger("strata.agx.cache_warm")
 
@@ -36,7 +35,8 @@ def _env_float(name: str, default: float) -> float:
     if not raw:
         return default
     try:
-        return float(raw)
+        v = float(raw)
+        return v if math.isfinite(v) else default
     except ValueError:
         return default
 
@@ -66,17 +66,35 @@ class WarmPrefixRecord:
     engine_epoch: int
 
 
+class _WarmWaiter:
+    """Unique per-caller waiter ticket so cancelled or timed-out waiters are never promoted."""
+
+    __slots__ = ("tid", "cancel", "aborted", "promoted_flight", "current_flight")
+
+    def __init__(
+        self,
+        tid: int,
+        cancel: threading.Event | None,
+        current_flight: "_WarmFlightState",
+    ) -> None:
+        self.tid = tid
+        self.cancel = cancel
+        self.aborted = False
+        self.promoted_flight: _WarmFlightState | None = None
+        self.current_flight = current_flight
+
+
 class _WarmFlightState:
     """In-flight single-flight state with leader-abort promotion support."""
 
-    __slots__ = ("event", "result", "error", "waiters", "promoted_tid", "next_flight")
+    __slots__ = ("event", "result", "error", "waiters", "promoted_waiter", "next_flight")
 
     def __init__(self) -> None:
         self.event = threading.Event()
         self.result: dict[str, Any] | None = None
         self.error: Exception | None = None
-        self.waiters: collections.deque[int] = collections.deque()
-        self.promoted_tid: int | None = None
+        self.waiters: collections.deque[_WarmWaiter] = collections.deque()
+        self.promoted_waiter: _WarmWaiter | None = None
         self.next_flight: _WarmFlightState | None = None
 
 
@@ -142,6 +160,57 @@ class WaveWarmCoordinator:
                 "ttl_s": self._ttl_s,
             }
 
+    def _remove_waiter_locked(self, flight: _WarmFlightState, waiter: _WarmWaiter) -> None:
+        cur: _WarmFlightState | None = flight
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            try:
+                cur.waiters.remove(waiter)
+            except ValueError:
+                pass
+            cur = cur.next_flight
+
+    def _fail_or_handoff_flight_locked(
+        self,
+        prefix_key: str,
+        flight: _WarmFlightState,
+        exc: BaseException,
+    ) -> None:
+        if flight.event.is_set():
+            return
+        promoted: _WarmWaiter | None = None
+        live_waiters: collections.deque[_WarmWaiter] = collections.deque()
+        while flight.waiters:
+            cand = flight.waiters.popleft()
+            if cand.aborted or (cand.cancel is not None and cand.cancel.is_set()):
+                cand.aborted = True
+                continue
+            if promoted is None:
+                promoted = cand
+            else:
+                live_waiters.append(cand)
+        if promoted is not None:
+            nxt = _WarmFlightState()
+            for lw in live_waiters:
+                lw.current_flight = nxt
+                nxt.waiters.append(lw)
+            promoted.promoted_flight = nxt
+            self._inflight[prefix_key] = nxt
+            flight.promoted_waiter = promoted
+            flight.error = None
+            flight.next_flight = nxt
+            flight.event.set()
+        else:
+            if self._inflight.get(prefix_key) is flight:
+                self._inflight.pop(prefix_key, None)
+            flight.error = (
+                exc
+                if isinstance(exc, Exception)
+                else RuntimeError(f"warm leader aborted: {type(exc).__name__}")
+            )
+            flight.event.set()
+
     def warm_prefix(
         self,
         prefix_key: str,
@@ -159,6 +228,7 @@ class WaveWarmCoordinator:
 
         pending_flight: _WarmFlightState | None = None
         pending_is_leader = False
+        waiter_ticket: _WarmWaiter | None = None
         while True:
             is_leader = pending_is_leader
             flight: _WarmFlightState
@@ -188,13 +258,15 @@ class WaveWarmCoordinator:
                     existing = self._inflight.get(prefix_key)
                     if existing is not None:
                         flight = existing
-                        flight.waiters.append(tid)
+                        waiter_ticket = _WarmWaiter(tid, cancel, flight)
+                        flight.waiters.append(waiter_ticket)
                     else:
                         flight = _WarmFlightState()
                         self._inflight[prefix_key] = flight
                         is_leader = True
 
             if not is_leader:
+                assert waiter_ticket is not None
                 # Wait for leader completion (or promotion/coalesce handoff if leader aborts).
                 deadline = self._clock() + self._wait_timeout_s
                 try:
@@ -205,38 +277,47 @@ class WaveWarmCoordinator:
                         if rem <= 0.0:
                             raise TimeoutError("timed out waiting for in-flight /v1/cache/warm leader")
                         flight.event.wait(timeout=min(0.05, rem))
-                except BaseException:
+                except BaseException as wait_exc:
                     with self._lock:
-                        try:
-                            flight.waiters.remove(tid)
-                        except ValueError:
-                            pass
-                        nxt_on_abort = flight.next_flight
-                        if flight.promoted_tid == tid and nxt_on_abort is not None:
-                            if nxt_on_abort.waiters:
-                                flight.promoted_tid = nxt_on_abort.waiters.popleft()
-                            else:
-                                flight.promoted_tid = None
-                                if self._inflight.get(prefix_key) is nxt_on_abort:
-                                    self._inflight.pop(prefix_key, None)
-                                nxt_on_abort.error = RuntimeError("promoted warm leader cancelled before starting")
-                                nxt_on_abort.event.set()
+                        waiter_ticket.aborted = True
+                        self._remove_waiter_locked(flight, waiter_ticket)
+                        promoted_target = waiter_ticket.promoted_flight
+                        if promoted_target is not None:
+                            waiter_ticket.promoted_flight = None
+                            self._fail_or_handoff_flight_locked(
+                                prefix_key,
+                                promoted_target,
+                                wait_exc if isinstance(wait_exc, Exception) else RuntimeError("promoted warm leader cancelled before starting"),
+                            )
                     raise
 
                 with self._lock:
-                    promoted_tid = flight.promoted_tid
+                    promoted_target = waiter_ticket.promoted_flight
+                    if promoted_target is not None:
+                        if cancel is not None and cancel.is_set():
+                            waiter_ticket.aborted = True
+                            waiter_ticket.promoted_flight = None
+                            self._fail_or_handoff_flight_locked(
+                                prefix_key,
+                                promoted_target,
+                                RuntimeError("promoted warm leader cancelled before starting"),
+                            )
+                            raise RuntimeError("warm request cancelled while waiting for leader")
+                        waiter_ticket.promoted_flight = None
+                        self.aborted_promotions += 1
+                        pending_flight = promoted_target
+                        pending_is_leader = True
+                        continue
                     nxt = flight.next_flight
                     err = flight.error
                     res = flight.result
-                    if promoted_tid == tid and nxt is not None:
-                        self.aborted_promotions += 1
-                        pending_flight = nxt
-                        pending_is_leader = True
-                        continue
-                    if nxt is not None and err is None:
-                        # Sibling waiter F2..FN coalesces directly onto promoted leader F1's flight.
-                        if tid not in nxt.waiters:
-                            nxt.waiters.append(tid)
+                    if nxt is not None and err is None and not waiter_ticket.aborted:
+                        # Sibling waiter F2..FN follows promoted flight chain directly.
+                        if not nxt.event.is_set() and waiter_ticket not in nxt.waiters:
+                            waiter_ticket.current_flight = nxt
+                            nxt.waiters.append(waiter_ticket)
+                        else:
+                            waiter_ticket.current_flight = nxt
                         pending_flight = nxt
                         pending_is_leader = False
                         continue
@@ -288,27 +369,7 @@ class WaveWarmCoordinator:
                 return result
             except BaseException as exc:
                 with self._lock:
-                    if flight.waiters:
-                        # Promote exactly one live sibling (F1) to a chained flight; clear flight.error
-                        # so remaining siblings (F2..FN) coalesce cleanly onto F1 instead of failing 503.
-                        promoted = flight.waiters.popleft()
-                        nxt = _WarmFlightState()
-                        nxt.waiters = collections.deque(flight.waiters)
-                        flight.waiters.clear()
-                        self._inflight[prefix_key] = nxt
-                        flight.promoted_tid = promoted
-                        flight.error = None
-                        flight.next_flight = nxt
-                        flight.event.set()
-                    else:
-                        if self._inflight.get(prefix_key) is flight:
-                            self._inflight.pop(prefix_key, None)
-                        flight.error = (
-                            exc
-                            if isinstance(exc, Exception)
-                            else RuntimeError(f"warm leader aborted: {type(exc).__name__}")
-                        )
-                        flight.event.set()
+                    self._fail_or_handoff_flight_locked(prefix_key, flight, exc)
                 raise
 
 
@@ -322,6 +383,7 @@ def _compute_warm_prefix_key(svc: Any, req: Mapping[str, Any], headers: Any = No
         if isinstance(pck, str) and pck.strip():
             base = f"pck:{pck.strip()}"
         else:
+            from serve.agx.chbl_router import canonical_prefix_sha256, extract_sticky_routing_key
             pfx = canonical_prefix_sha256(req)
             if pfx:
                 base = f"pfx:{pfx}"
@@ -381,14 +443,26 @@ def execute_service_warm(
     if not isinstance(req, Mapping):
         raise ValueError("send a JSON object")
     ttl_raw = req.get("ttl_s")
-    ttl_s = float(ttl_raw) if isinstance(ttl_raw, (int, float)) and not isinstance(ttl_raw, bool) else None
+    ttl_s: float | None = None
+    if isinstance(ttl_raw, (int, float)) and not isinstance(ttl_raw, bool):
+        cand_ttl = float(ttl_raw)
+        if not math.isfinite(cand_ttl) or cand_ttl < 0.0:
+            raise ValueError("ttl_s must be a finite non-negative number")
+        ttl_s = cand_ttl
     force = bool(req.get("force", False))
 
     messages, tools, kw = _normalize_warm_messages(req, openai_to_messages_fn=openai_to_messages_fn)
     prefix_key = _compute_warm_prefix_key(svc, req, headers=headers)
     coord = get_warm_coordinator(svc)
     engine = getattr(svc, "engine", None)
-    engine_epoch = int(getattr(engine, "load_epoch", 0) or getattr(svc, "started_at", 0) or 0)
+    eng_gen = getattr(engine, "gen", None) if engine is not None else None
+    eng_epoch = getattr(engine, "load_epoch", None) if engine is not None else None
+    if eng_gen is not None:
+        engine_epoch = int(eng_gen)
+    elif eng_epoch is not None:
+        engine_epoch = int(eng_epoch)
+    else:
+        engine_epoch = int(getattr(svc, "started_at", 0) or 0)
 
     def _run_prefill_once() -> dict[str, Any]:
         # Allow a dedicated hook on Service (or unit-test double) if provided.
@@ -433,7 +507,12 @@ _SERVER_NS: dict[str, Any] = {}
 
 def _refresh_env_settings(cfg: dict[str, Any] | None = None) -> None:
     if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict):
-        for k in ("STRATA_CACHE_WARM_ENABLED", "STRATA_CACHE_WARM_TTL_S", "STRATA_CACHE_WARM_MAX_ENTRIES"):
+        for k in (
+            "STRATA_CACHE_WARM_ENABLED",
+            "STRATA_CACHE_WARM_TTL_S",
+            "STRATA_CACHE_WARM_MAX_ENTRIES",
+            "STRATA_CACHE_WARM_WAIT_TIMEOUT_S",
+        ):
             if k in cfg["env"] and cfg["env"][k] is not None:
                 os.environ.setdefault(k, str(cfg["env"][k]))
     _SERVER_NS["CACHE_WARM_ENABLED"] = _cache_warm_enabled()

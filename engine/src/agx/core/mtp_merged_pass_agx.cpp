@@ -7,7 +7,7 @@
 //      (`N_front = sum keep_i <= 32`), writes committed KV strictly for `[pos0_i .. pos0_i + keep_i - 1]`,
 //      compacts only the `B` final-accepted rows via `mtp_compact_accepted_rows_agx`, runs `record_rest_slots`
 //      for first draft `d_1`, and runs chained drafts `d_2, d_3` in ephemeral zero-pollution draft-KV scratch
-//      merged via FlashDecoding LSE (`mtp_draft_kv_lse_merge_agx`) — ALL inside ONE static CUDA Graph!
+//      merged via FlashDecoding LSE (`mtp_draft_kv_lse_merge_agx`) — ALL inside ONE static CUDA Graph.
 //   2. Single-slot merged single-pass (`draft`, `draft_long`, `prepare_chain`, `chain_launch`, `chain_extend`):
 //      Strictly trims `T_acc = a + 1` (fixing rejected-row KV pollution in `chain_launch` and fusing
 //      `draft_long` up to `T_acc <= 32` into one pass), prepares `SharedKvPool` strictly for committed
@@ -259,8 +259,12 @@ bool finish_merged_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, cons
     }
     exec = got;
     (void) cudaGraphDestroy(graph);
-    if (cudaGraphUpload(exec, cs) != cudaSuccess || cudaStreamSynchronize(cs) != cudaSuccess) {
+    if (cudaGraphUpload(exec, cs) != cudaSuccess) {
         (void) cudaGetLastError();
+    } else if (!mtp_fast_stage_enabled_agx()) {
+        if (cudaStreamSynchronize(cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
     }
     return true;
 }
@@ -330,66 +334,88 @@ struct MtpMergedPassState {
     int32_t* d_f_pos_kv = nullptr;    // [cap_front * NKV]
     const float** d_f_R_src = nullptr; // [cap_front]
     strata::kernels::QsaAttnPools* d_f_pools = nullptr;   // [cap_front]
+    MtpIndirectHostQ4* d_f_host_q4 = nullptr;             // [cap_front]
 
     int32_t* d_acc_idx = nullptr;     // [cap_slots]
     int32_t* d_acc_floor = nullptr;   // [cap_slots]
     strata::kernels::QsaAttnPools* d_acc_pools = nullptr; // [cap_slots]
 
     int32_t* d_d_tok = nullptr;       // [cap_slots]
-    int32_t* d_d_step = nullptr;      // [kMergedStepMaxJ * cap_slots * 4] (true draft step for Philox/draft-0)
-    int32_t* d_c_step = nullptr;      // [kMergedStepMaxJ * cap_slots * 4] (committed KV window step)
-    int32_t* d_d_pos = nullptr;       // [kMergedStepMaxJ * cap_slots * NH]
-    int32_t* d_d_pos_kv = nullptr;    // [kMergedStepMaxJ * cap_slots * NKV]
+    struct DraftStepMeta {
+        int32_t* d_step = nullptr;    // [cap_slots * 4] (true draft step for Philox/draft-0)
+        int32_t* c_step = nullptr;    // [cap_slots * 4] (committed KV window step)
+        int32_t* d_pos = nullptr;     // [cap_slots * NH]
+        int32_t* d_pos_kv = nullptr;  // [cap_slots * NKV]
+    };
+    std::array<DraftStepMeta, kMergedStepMaxJ> d_steps{};
     int32_t* d_out_ids = nullptr;     // [kMergedStepMaxJ * cap_slots] device output ring for async D2H
-    float*   d_out_probs = nullptr;   // [kMergedStepMaxJ * cap_slots] device output probs for async D2H
+    float*   d_out_probs = nullptr;   // [kMergedStepMaxJ * cap_slots] device output probs for async D2H (contiguous after d_out_ids)
     int32_t* d_qsa_sel_slots = nullptr;  // [cap_slots, 4128] per-slot QSA sparse reuse (only if STRATA_MTP_REUSE_QSA_INDEX=1)
 
-    // Contiguous pinned host staging ring (`kBatchStageRings = 8`, 0 B extra GPU VRAM) for
-    // multi-slot async wide & full-chain-cond launches: eliminates CPU-GPU overwrite races on
-    // shared `pool_leader` streams so `submit_wide_group` / `submit_full_chain_cond_group` NEVER
-    // need blocking `cudaEventSynchronize(prev_ev)` across consecutive launches!
+    // Contiguous pinned host staging ring (`kBatchStageRings = 8`, +0 B extra GPU VRAM) for
+    // multi-slot async wide & full-chain-cond launches: packs `DraftStepMeta[0..D-1]` contiguously
+    // right after the front/acc prefix so `STRATA_MTP_FAST_STAGE=1` uploads only `[0..active_bytes)`.
     static constexpr int kBatchStageRings = 8;
     struct BatchStagePtrs {
         int32_t* f_tok = nullptr;
         int32_t* f_step = nullptr;
-        int32_t* f_pos = nullptr;
         int32_t* f_pos_kv = nullptr;
         const float** f_R_src = nullptr;
         strata::kernels::QsaAttnPools* f_pools = nullptr;
+        MtpIndirectHostQ4* f_host_q4 = nullptr;
         int32_t* acc_idx = nullptr;
         int32_t* acc_floor = nullptr;
         strata::kernels::QsaAttnPools* acc_pools = nullptr;
-        int32_t* d_step = nullptr;
-        int32_t* c_step = nullptr;
-        int32_t* d_pos = nullptr;
-        int32_t* d_pos_kv = nullptr;
+        std::array<DraftStepMeta, kMergedStepMaxJ> steps{};
+        int32_t* f_pos = nullptr;  // legacy tail (only populated/uploaded when !native_rope_enabled())
     };
     uint8_t* d_stage_begin = nullptr;
     uint64_t batch_stage_bytes = 0;
+    MtpBatchStageLayout batch_stage_layout{};
     uint8_t* h_batch_stage_ring = nullptr;
     std::array<BatchStagePtrs, kBatchStageRings> h_batch_stage{};
     std::array<cudaEvent_t, kBatchStageRings> batch_stage_ev{};
     std::array<uint8_t, kBatchStageRings> batch_stage_ev_rec{};
     int batch_stage_cursor = 0;
 
-    static uint64_t carve_batch_stage(uint8_t* base, uint64_t F, uint64_t S,
-                                      uint64_t NH, uint64_t NKV, uint64_t D,
-                                      BatchStagePtrs& p) noexcept {
-        MergedBump b{base, 0ull};
+    struct StageBump16 {
+        uint8_t* base = nullptr;
+        uint64_t used = 0;
+        template <typename T>
+        T* take(uint64_t n) noexcept {
+            T* p = base ? reinterpret_cast<T*>(base + used) : nullptr;
+            used += (n * sizeof(T) + 15ull) & ~15ull;
+            return p;
+        }
+    };
+
+    static MtpBatchStageLayout carve_batch_stage(uint8_t* base, uint64_t F, uint64_t S,
+                                                 uint64_t NH, uint64_t NKV, uint64_t D,
+                                                 BatchStagePtrs& p) noexcept {
+        StageBump16 b{base, 0ull};
         p.f_tok     = b.take<int32_t>(F);
         p.f_step    = b.take<int32_t>(F * 4u);
-        p.f_pos     = b.take<int32_t>(F * NH);
         p.f_pos_kv  = b.take<int32_t>(F * NKV);
         p.f_R_src   = b.take<const float*>(F);
         p.f_pools   = b.take<strata::kernels::QsaAttnPools>(F);
+        p.f_host_q4 = b.take<MtpIndirectHostQ4>(F);
         p.acc_idx   = b.take<int32_t>(S);
         p.acc_floor = b.take<int32_t>(S);
         p.acc_pools = b.take<strata::kernels::QsaAttnPools>(S);
-        p.d_step    = b.take<int32_t>(D * S * 4u);
-        p.c_step    = b.take<int32_t>(D * S * 4u);
-        p.d_pos     = b.take<int32_t>(D * S * NH);
-        p.d_pos_kv  = b.take<int32_t>(D * S * NKV);
-        return b.used;
+        const uint64_t prefix = b.used;
+        uint64_t step_sz = 0ull;
+        for (uint64_t ds = 0; ds < D && ds < static_cast<uint64_t>(kMergedStepMaxJ); ++ds) {
+            const uint64_t s0 = b.used;
+            auto& dm = p.steps[static_cast<size_t>(ds)];
+            dm.d_step   = b.take<int32_t>(S * 4u);
+            dm.c_step   = b.take<int32_t>(S * 4u);
+            dm.d_pos    = b.take<int32_t>(S * NH);
+            dm.d_pos_kv = b.take<int32_t>(S * NKV);
+            if (ds == 0) step_sz = b.used - s0;
+        }
+        p.f_pos = b.take<int32_t>(F * NH);
+        const uint64_t total = (b.used + 255ull) & ~255ull;
+        return {prefix, step_sz, total};
     }
 
     int acquire_batch_stage_slot() noexcept {
@@ -446,15 +472,27 @@ struct MtpMergedPassState {
     //   Single-slot: [coupled (0/1)][tier (0/1)][T_acc (1..32)] and [coupled][tier][j (1..7)]
     cudaGraphExec_t single_round_exec[2][2][kMergedFrontArr]{};
     cudaGraphExec_t single_step_exec[2][2][kMergedStepMaxJ]{};
-    //   Multi-slot LRU cache (both indirect pointer-free and direct/FP8 slot-pointer keys)
-    std::map<std::vector<uintptr_t>, cudaGraphExec_t> batch_graphs;
-    std::map<std::vector<uintptr_t>, uint64_t> batch_used;
+    //   Multi-slot zero-alloc flat LRU cache (indirect pointer-free, indirect coupled, and direct keys)
+    struct BatchGraphEntry {
+        MtpBatchGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+        uint64_t used = 0;
+    };
+    std::array<BatchGraphEntry, kMtpMergedGraphLimit> batch_cache{};
+    int batch_cache_n = 0;
+    int batch_last_hit = -1;
     uint64_t batch_tick = 0;
     //   CU_GRAPH_COND_TYPE_IF SAM->blk.40 direct handoff graphs (`STRATA_MTP_SAM_DIRECT_HANDOFF=1`)
     std::map<std::vector<uintptr_t>, cuda::GpuSamCondMtpGraph> cond_sam_graphs;
-    //   Multi-pool full-chain CU_GRAPH_COND_TYPE_IF WideLaunchBundle graphs (`STRATA_MTP_FULL_CHAIN_GRAPH=1`)
-    std::map<std::vector<uintptr_t>, MtpFullChainCondGraph> full_chain_cond_graphs;
-    std::map<std::vector<uintptr_t>, uint64_t> full_chain_cond_used;
+    //   Multi-pool full-chain CU_GRAPH_COND_TYPE_IF WideLaunchBundle flat LRU cache (`STRATA_MTP_FULL_CHAIN_GRAPH=1`)
+    struct FullChainCondEntry {
+        MtpBatchGraphKey key{};
+        MtpFullChainCondGraph graph{};
+        uint64_t used = 0;
+    };
+    std::array<FullChainCondEntry, kMtpMergedGraphLimit> full_chain_cond_cache{};
+    int full_chain_cond_cache_n = 0;
+    int full_chain_cond_last_hit = -1;
     uint64_t full_chain_cond_tick = 0;
 
     void destroy_graphs_only() noexcept {
@@ -468,20 +506,23 @@ struct MtpMergedPassState {
                 }
             }
         }
-        for (auto& kv : batch_graphs) {
-            if (kv.second != nullptr) (void) cudaGraphExecDestroy(kv.second);
+        for (int i = 0; i < batch_cache_n; ++i) {
+            if (batch_cache[static_cast<size_t>(i)].exec != nullptr) {
+                (void) cudaGraphExecDestroy(batch_cache[static_cast<size_t>(i)].exec);
+                batch_cache[static_cast<size_t>(i)].exec = nullptr;
+            }
         }
+        batch_cache_n = 0;
+        batch_last_hit = -1;
         for (auto& kv : cond_sam_graphs) {
             cuda::gpu_sam_destroy_cond_mtp_graph_agx(kv.second);
         }
-        for (auto& kv : full_chain_cond_graphs) {
-            destroy_full_chain_cond_graph(kv.second);
+        for (int i = 0; i < full_chain_cond_cache_n; ++i) {
+            destroy_full_chain_cond_graph(full_chain_cond_cache[static_cast<size_t>(i)].graph);
         }
+        full_chain_cond_cache_n = 0;
+        full_chain_cond_last_hit = -1;
         cond_sam_graphs.clear();
-        full_chain_cond_graphs.clear();
-        full_chain_cond_used.clear();
-        batch_graphs.clear();
-        batch_used.clear();
     }
 
     void cleanup(cudaStream_t cs = nullptr) noexcept {
@@ -504,8 +545,10 @@ struct MtpMergedPassState {
                 if (h != nullptr) (void) cudaFreeHost(h);
             }
         }
+        device = -1;
         d_stage_begin = nullptr;
         batch_stage_bytes = 0;
+        batch_stage_layout = {};
         h_batch_stage.fill(BatchStagePtrs{});
         batch_stage_cursor = 0;
         h_f_tok = m_f_tok = nullptr;
@@ -527,9 +570,11 @@ struct MtpMergedPassState {
         d_f_tok = d_f_step = d_f_pos = d_f_pos_kv = nullptr;
         d_f_R_src = nullptr;
         d_f_pools = nullptr;
+        d_f_host_q4 = nullptr;
         d_acc_idx = d_acc_floor = nullptr;
         d_acc_pools = nullptr;
-        d_d_tok = d_d_step = d_c_step = d_d_pos = d_d_pos_kv = nullptr;
+        d_d_tok = nullptr;
+        d_steps.fill(DraftStepMeta{});
         d_out_ids = nullptr;
         d_out_probs = nullptr;
         d_qsa_sel_slots = nullptr;
@@ -634,26 +679,26 @@ struct MtpMergedPassFriend {
             // Contiguous 256B-aligned staging block matching `h_batch_stage_ring[r]` layout byte-for-byte.
             const uint64_t stage_off = b.used;
             MtpMergedPassState::BatchStagePtrs dp{};
-            const uint64_t stage_sz = MtpMergedPassState::carve_batch_stage(
+            const MtpBatchStageLayout stage_layout = MtpMergedPassState::carve_batch_stage(
                 b.base ? (b.base + stage_off) : nullptr, F, S, NH, NKV, D, dp);
             st.d_stage_begin = b.base ? (b.base + stage_off) : nullptr;
-            st.batch_stage_bytes = stage_sz;
-            b.used += stage_sz;
+            st.batch_stage_layout = stage_layout;
+            st.batch_stage_bytes = stage_layout.total_bytes;
+            b.used += stage_layout.total_bytes;
             st.d_f_tok = dp.f_tok;
             st.d_f_step = dp.f_step;
             st.d_f_pos = dp.f_pos;
             st.d_f_pos_kv = dp.f_pos_kv;
             st.d_f_R_src = dp.f_R_src;
             st.d_f_pools = dp.f_pools;
+            st.d_f_host_q4 = dp.f_host_q4;
             st.d_acc_idx = dp.acc_idx;
             st.d_acc_floor = dp.acc_floor;
             st.d_acc_pools = dp.acc_pools;
-            st.d_d_step = dp.d_step;
-            st.d_c_step = dp.c_step;
-            st.d_d_pos = dp.d_pos;
-            st.d_d_pos_kv = dp.d_pos_kv;
-            st.d_out_ids = b.take<int32_t>(D * S);
-            st.d_out_probs = b.take<float>(D * S);
+            st.d_steps = dp.steps;
+            uint8_t* out_blk = b.take<uint8_t>(2u * D * S * sizeof(int32_t));
+            st.d_out_ids = out_blk ? reinterpret_cast<int32_t*>(out_blk) : nullptr;
+            st.d_out_probs = out_blk ? reinterpret_cast<float*>(out_blk + D * S * sizeof(int32_t)) : nullptr;
             if (env().mtp_reuse_qsa_index) {
                 st.d_qsa_sel_slots = b.take<int32_t>(S * static_cast<uint64_t>(cuda::kMtpQsaReuseTotalInts));
             } else {
@@ -668,10 +713,14 @@ struct MtpMergedPassFriend {
             err = "mtp merged: sidecar arena does not fit in VRAM";
             return nullptr;
         }
-        if (d.cs_ != nullptr) {
-            (void) cudaMemsetAsync(st.arena, 0, count.used, d.cs_);
-        } else {
-            (void) cudaMemset(st.arena, 0, count.used);
+        const cudaError_t zero_err = (d.cs_ != nullptr)
+            ? cudaMemsetAsync(st.arena, 0, count.used, d.cs_)
+            : cudaMemset(st.arena, 0, count.used);
+        if (zero_err != cudaSuccess) {
+            (void) cudaGetLastError();
+            st.cleanup(d.cs_);
+            err = std::string("mtp merged: arena zero-init failed: ") + cudaGetErrorString(zero_err);
+            return nullptr;
         }
         MergedBump real;
         real.base = reinterpret_cast<uint8_t*>(st.arena);
@@ -711,7 +760,7 @@ struct MtpMergedPassFriend {
             st.logged_once = true;
             std::fprintf(stderr,
                          "strata-agx mtp: STRATA_MTP_MERGED_CATCHUP_DRAFT=1 active on CUDA%d "
-                         "(front_cap=%d, slot_cap=%d, arena=%.2f MiB, zero-pollution draft KV overlay=on)\n",
+                         "(front_cap=%d, slot_cap=%d, arena=%.2f MiB, draft KV overlay=on)\n",
                          d.device_, st.cap_front, st.cap_slots,
                          static_cast<double>(st.vram_bytes) / (1024.0 * 1024.0));
         }
@@ -734,7 +783,7 @@ struct MtpMergedPassFriend {
 
     // =============================================================================================
     // Unified Front Pass on MtpMergedPassState::* (Supports T = 1..32, Single-Slot & Multi-Slot,
-    // Committed KV Append OR Zero-Pollution Ephemeral Draft-KV Store!)
+    // Committed KV Append OR Zero-Pollution Ephemeral Draft-KV Store)
     // =============================================================================================
     static bool record_front_merged(strata::core::MtpDrafter& d, MtpMergedPassState& st,
                                     int T, const int32_t* tok_d, const int32_t* step_d,
@@ -748,7 +797,8 @@ struct MtpMergedPassFriend {
                                     strata::core::QsaState* const* states_slots,
                                     const strata::kernels::QsaAttnPools* pools_d,
                                     bool use_q8_hc_bm,
-                                    cudaStream_t cs, std::string& err) {
+                                    cudaStream_t cs, std::string& err,
+                                    const MtpIndirectHostQ4* host_q4_d = nullptr) {
         using namespace strata::kernels;
         const strata::core::ModelGeometry& g = *d.g_;
         const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
@@ -831,7 +881,7 @@ struct MtpMergedPassFriend {
             }
             if (!q8_attn) merged_quantize_q8_1(st.mixed, st.xq, static_cast<int>(N), T, cs);
 
-            // K & V projections (1x weight read across all T accepted rows!)
+            // K & V projections (1x weight read across all T accepted rows)
             if (!(T >= 2 && T <= 8 && wt_k_proj == wt_v_proj &&
                   native_mmvq_pair(wt_k_proj, wp_k_proj, wp_v_proj, st.xq, st.kcur, st.vcur,
                                    static_cast<int>(N), static_cast<int>(NKV * HD), T, cs))) {
@@ -878,12 +928,17 @@ struct MtpMergedPassFriend {
                 // Strictly committed accepted-prefix KV write `[pos0 .. pos0 + T_acc - 1]`!
                 const int cur_stride = static_cast<int>(NKV * HD);
                 if (pools_d != nullptr) {
-                    if (d.st_.kv_q4)
-                        kv_append_q4_indirect(pools_d, step_d, 4, st.kcur, st.vcur, cur_stride, T, s, cs);
-                    else if (d.st_.kv_int8)
+                    if (d.st_.kv_q4) {
+                        if (host_q4_d != nullptr)
+                            cuda::kv_append_q4_indirect_host_agx(pools_d, host_q4_d, step_d, 4,
+                                                                 st.kcur, st.vcur, cur_stride, T, s, cs);
+                        else
+                            kv_append_q4_indirect(pools_d, step_d, 4, st.kcur, st.vcur, cur_stride, T, s, cs);
+                    } else if (d.st_.kv_int8) {
                         kv_append_q8_indirect(pools_d, step_d, 4, st.kcur, st.vcur, cur_stride, T, s, cs);
-                    else
+                    } else {
                         kv_append_fp16_indirect(pools_d, step_d, 4, st.kcur, st.vcur, cur_stride, T, s, cs);
+                    }
                 } else if (n_slots_for_direct_kv == 1) {
                     strata::core::QsaState& qst = (states_slots != nullptr && states_slots[0] != nullptr)
                                                       ? *states_slots[0]
@@ -916,9 +971,9 @@ struct MtpMergedPassFriend {
                         }
                     }
                 } else {
-                    // Direct multi-slot append (e.g. --kv fp8 or host-spilled KV):
+                    // Direct multi-slot append (e.g. --kv fp8 or host-offloaded KV):
                     // Each slot's `slot_t_acc[i]` rows are contiguous at `slot_front_off[i]`, so
-                    // `kv_append_q8_groups` handles up to 16 slots x 4 rows in ONE single launch!
+                    // `kv_append_q8_groups` handles up to 16 slots x 4 rows in ONE single launch.
                     bool used_q8_groups = false;
                     if (n_slots_for_direct_kv <= kKvAppendMaxGroups && !d.st_.kv_q4 && d.st_.kv_int8 && !d.st_.kv_hybrid) {
                         KvAppendQ8Groups groups{};
@@ -1035,9 +1090,9 @@ struct MtpMergedPassFriend {
             }
             if (d.st_.kv_rot) fwht256_inplace_cuda(d.qcur_, static_cast<int64_t>(T) * NH, cs);
 
-            // Committed read-only KV window shrunk by n_draft_kv so total window width matches 2-pass exactly!
+            // Committed read-only KV window shrunk by n_draft_kv so total window width matches 2-pass exactly.
             // Opt-in STRATA_MTP_REUSE_QSA_INDEX=1: compact QSA sparse selection on step 0 and reuse on steps 2..d
-            // without setting AMD R9700's mtp_sparse_kv_on_ (keeps merged pass active!).
+            // without setting AMD R9700's mtp_sparse_kv_on_ (keeps merged pass active).
             const int eff_win = compute_committed_window_for_draft_step(use_win, n_draft_kv);
             const bool is_reuse_append = (out_step > 0 || n_draft_kv > 0);
             bool qsa_reused = false;
@@ -1481,41 +1536,59 @@ struct MtpMergedPassFriend {
     // Drafts d_2..d_3 via Zero-Pollution Ephemeral Draft-KV Overlay)
     // =============================================================================================
     static bool capture_merged_batch_slots(strata::core::MtpDrafter& d, MtpMergedPassState& st,
-                                           const std::vector<uintptr_t>& key,
+                                           const MtpBatchGraphKey& key,
                                            int n_front, int n_slots, int n_drafts,
                                            const int* slot_front_off, const int* slot_t_acc,
                                            strata::core::QsaState* const* states_acc,
                                            strata::core::MtpDrafter* const* slot_ptrs,
                                            bool any_coupled, bool write_mapped_out,
                                            int64_t sl_win, int64_t sl_cap,
-                                           bool has_floor, bool indirect, int kv_mode, bool kv_fp8,
+                                           bool has_floor, bool indirect, bool use_host_q4_mirror,
+                                           int kv_mode, bool kv_fp8,
                                            cudaGraphExec_t& out_exec, std::string& err,
                                            bool* out_cap_err = nullptr) {
         if (out_cap_err) *out_cap_err = false;
-        auto it = st.batch_graphs.find(key);
-        if (it != st.batch_graphs.end()) {
-            st.batch_used[key] = ++st.batch_tick;
-            out_exec = it->second;
-            return true;
+        if (st.batch_last_hit >= 0 && st.batch_last_hit < st.batch_cache_n) {
+            auto& ce = st.batch_cache[static_cast<size_t>(st.batch_last_hit)];
+            if (ce.key == key && ce.exec != nullptr) {
+                ce.used = ++st.batch_tick;
+                out_exec = ce.exec;
+                return true;
+            }
         }
-        if (st.batch_graphs.size() >= kMtpMergedGraphLimit) {
-            auto victim = st.batch_used.begin();
-            for (auto u = st.batch_used.begin(); u != st.batch_used.end(); ++u) {
-                if (u->second < victim->second) victim = u;
+        for (int i = 0; i < st.batch_cache_n; ++i) {
+            auto& ce = st.batch_cache[static_cast<size_t>(i)];
+            if (ce.key == key && ce.exec != nullptr) {
+                ce.used = ++st.batch_tick;
+                st.batch_last_hit = i;
+                out_exec = ce.exec;
+                return true;
+            }
+        }
+        if (st.batch_cache_n >= static_cast<int>(kMtpMergedGraphLimit)) {
+            int victim = 0;
+            for (int i = 1; i < st.batch_cache_n; ++i) {
+                if (st.batch_cache[static_cast<size_t>(i)].used <
+                    st.batch_cache[static_cast<size_t>(victim)].used) {
+                    victim = i;
+                }
             }
             if (d.cs_) (void) cudaStreamSynchronize(d.cs_);
-            auto gi = st.batch_graphs.find(victim->first);
-            if (gi != st.batch_graphs.end()) {
-                if (gi->second) (void) cudaGraphExecDestroy(gi->second);
-                st.batch_graphs.erase(gi);
+            if (st.batch_cache[static_cast<size_t>(victim)].exec != nullptr) {
+                (void) cudaGraphExecDestroy(st.batch_cache[static_cast<size_t>(victim)].exec);
             }
-            st.batch_used.erase(victim);
+            --st.batch_cache_n;
+            if (victim != st.batch_cache_n) {
+                st.batch_cache[static_cast<size_t>(victim)] =
+                    st.batch_cache[static_cast<size_t>(st.batch_cache_n)];
+            }
+            st.batch_cache[static_cast<size_t>(st.batch_cache_n)] = {};
+            st.batch_last_hit = -1;
         }
 
         using namespace strata::kernels;
         const strata::core::ModelGeometry& g = *d.g_;
-        const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, NKV = g.n_head_kv, HCN = HC * N;
-        const int S = st.cap_slots;
+        const int64_t N = g.n_embd, HC = g.hc, HCN = HC * N;
         const int q8_row_bytes = static_cast<int>(N / 32) * 36;
         uint8_t* const rest_xq = d.bm_xq_ ? d.bm_xq_ : d.xq_;
 
@@ -1544,9 +1617,9 @@ struct MtpMergedPassFriend {
         bool ok = false;
         {
         const ScopedCaptureRelaxed relax_guard;
-        // Batch staging (`st.d_f_*`, `st.d_acc_*`, `st.d_d_*`, `st.d_c_*`) is uploaded on `d.cs_`
+        // Batch staging (`st.d_f_*`, `st.d_acc_*`, `st.d_steps[*]`) is uploaded on `d.cs_`
         // from the 8-slot pinned `h_batch_stage_ring` right before `cudaGraphLaunch` (0 CPU-GPU
-        // staging race -> zero `cudaEventSynchronize(prev_ev)` on overlapping pool launches!).
+        // staging race -> zero `cudaEventSynchronize(prev_ev)` on overlapping pool launches).
         if (any_coupled && slot_ptrs != nullptr) {
             for (int i = 0; i < n_slots; ++i) {
                 strata::core::MtpDrafter* sl = slot_ptrs[i];
@@ -1557,16 +1630,17 @@ struct MtpMergedPassFriend {
             }
         }
 
-        // 1. Gather all `n_front` accepted residual rows in 1 launch (ZERO serial cudaMemcpyAsync loops!)
+        // 1. Gather all `n_front` accepted residual rows in 1 launch (ZERO serial cudaMemcpyAsync loops)
         gather_rows_indirect_f32(st.d_f_R_src, st.Rin, n_front, HCN, d.cs_);
 
         // 2. ONE MERGED FRONT PASS for ALL accepted catch-up + final accepted rows `[0 .. keep_i - 1]`!
         ok = record_front_merged(d, st, n_front, st.d_f_tok, st.d_f_step, st.d_f_pos, st.d_f_pos_kv,
                                  st.Rin, /*write_committed_kv=*/true, /*ephemeral_draft_step=*/-1,
                                  n_slots, slot_front_off, slot_t_acc, states_acc,
-                                 indirect ? st.d_f_pools : nullptr, /*use_q8_hc_bm=*/true, d.cs_, err);
+                                 indirect ? st.d_f_pools : nullptr, /*use_q8_hc_bm=*/true, d.cs_, err,
+                                 (indirect && use_host_q4_mirror) ? st.d_f_host_q4 : nullptr);
 
-        // 3. Compact ONLY the `n_slots` final-accepted rows `(h_{T_acc-1}, t_{T_acc})` into rest buffers!
+        // 3. Compact ONLY the `n_slots` final-accepted rows `(h_{T_acc-1}, t_{T_acc})` into rest buffers.
         if (ok) {
             cuda::mtp_compact_accepted_rows_agx(st.d_acc_idx, n_slots,
                                                 st.R, st.inj, st.mixed, st.xq,
@@ -1575,9 +1649,10 @@ struct MtpMergedPassFriend {
                                                 static_cast<int>(N), q8_row_bytes, d.cs_);
         }
 
-        // 4. First draft step (d = 0 -> d_1) via unified overlay rest pass (handles greedy, coupled, AND device out!)
+        // 4. First draft step (d = 0 -> d_1) via unified overlay rest pass (handles greedy, coupled, AND device out)
         if (ok) {
-            ok = record_rest_slots_overlay(d, st, n_slots, st.d_d_step, st.d_d_step, st.d_d_pos,
+            ok = record_rest_slots_overlay(d, st, n_slots, st.d_steps[0].d_step, st.d_steps[0].d_step,
+                                           st.d_steps[0].d_pos,
                                            states_acc, slot_ptrs, any_coupled, d.cs_, err,
                                            sl_win, sl_cap, /*out_step=*/0, /*n_draft_kv=*/0,
                                            has_floor ? st.d_acc_floor : nullptr,
@@ -1585,7 +1660,7 @@ struct MtpMergedPassFriend {
                                            write_mapped_out);
         }
 
-        // 5. Chained draft steps (d = 1 .. n_drafts - 1 -> d_2 .. d_5) with ZERO committed KV writes!
+        // 5. Chained draft steps (d = 1 .. n_drafts - 1 -> d_2 .. d_5) with ZERO committed KV writes.
         for (int ds = 1; ok && ds < n_drafts; ++ds) {
             if (cudaMemcpyAsync(st.d_d_tok, d.out_ids_, static_cast<size_t>(n_slots) * sizeof(int32_t),
                                 cudaMemcpyDeviceToDevice, d.cs_) != cudaSuccess ||
@@ -1595,10 +1670,11 @@ struct MtpMergedPassFriend {
                 ok = false;
                 break;
             }
-            const int32_t* ps_d = st.d_d_pos + static_cast<size_t>(ds) * S * NH;
-            const int32_t* pskv_d = st.d_d_pos_kv + static_cast<size_t>(ds) * S * NKV;
-            int32_t* st_c_d = st.d_c_step + static_cast<size_t>(ds) * S * 4;
-            const int32_t* st_d_d = st.d_d_step + static_cast<size_t>(ds) * S * 4;
+            const auto& dm = st.d_steps[static_cast<size_t>(ds)];
+            const int32_t* ps_d = dm.d_pos;
+            const int32_t* pskv_d = dm.d_pos_kv;
+            int32_t* st_c_d = dm.c_step;
+            const int32_t* st_d_d = dm.d_step;
             ok = record_front_merged(d, st, n_slots, st.d_d_tok, nullptr, ps_d, pskv_d, st.Rin,
                                      /*write_committed_kv=*/false, /*ephemeral_draft_step=*/ds - 1,
                                      n_slots, nullptr, nullptr, states_acc, nullptr,
@@ -1629,8 +1705,9 @@ struct MtpMergedPassFriend {
 
         cudaGraphExec_t exec = nullptr;
         if (!finish_merged_capture(d.cs_, ok, exec, "merged batch slots", err, out_cap_err)) return false;
-        st.batch_graphs[key] = exec;
-        st.batch_used[key] = ++st.batch_tick;
+        const int slot = st.batch_cache_n++;
+        st.batch_cache[static_cast<size_t>(slot)] = {key, exec, ++st.batch_tick};
+        st.batch_last_hit = slot;
         out_exec = exec;
         return true;
     }
@@ -1652,12 +1729,13 @@ struct MtpMergedPassFriend {
                                     bool async_mode,
                                     void* wait_ev, void* done_ev,
                                     int32_t* pinned_out_drafts, float* pinned_out_probs,
-                                    int* out_rank_for_item, int* out_stride_ptr) {
-        // Strict C1 guard: solo n_items < 2 ALWAYS declines so C1 stays on zero-overhead direct chain_launch!
+                                    int* out_rank_for_item, int* out_stride_ptr,
+                                    bool skip_can_draft_check = false) {
+        // Strict C1 guard: solo n_items < 2 ALWAYS declines so C1 stays on zero-overhead direct chain_launch.
         if (items == nullptr || n_items < 2 || n_drafts < 1 || n_drafts > 5) return -1;
         if (catchup_all_env() || strata::core::MtpDrafter::top2_env()) return -1;
         // Coupled/spec-prob buffer bounds guard: fail closed if any coupled slot lacks staging
-        // or its `cring_`/`m_q_` allocation (`max_t_`) cannot hold all `n_drafts` outputs safely!
+        // or its `cring_`/`m_q_` allocation (`max_t_`) cannot hold all `n_drafts` outputs safely.
         for (int i = 0; i < n_items; ++i) {
             const strata::core::MtpDrafter* sl = items[i].slot;
             if (sl == nullptr) return -1;
@@ -1675,7 +1753,7 @@ struct MtpMergedPassFriend {
         const strata::core::OnDevice on_d(d.device_);
         if (async_mode) {
             if (!d.decode_ready(err)) return 0;
-            if (!d.can_draft_slots(items, n_items, n_drafts)) return -1;
+            if (!skip_can_draft_check && !d.can_draft_slots(items, n_items, n_drafts)) return -1;
             if (!d.drain_pending(err)) return 0;
             if (!d.ensure_batch_mtp_buffers(err, items[0].slot->cap_)) return 0;
         }
@@ -1692,18 +1770,37 @@ struct MtpMergedPassFriend {
         MtpMergedPassState* st = ensure_state(d, kMtpMergedMaxFrontT, std::max(max_rest, kMtpMergedMaxSlots), err);
         if (st == nullptr) return 0;
 
-        // Canonicalize slot order so round-robin rotation hits the exact same captured CUDA Graphs.
-        std::vector<int> order(static_cast<size_t>(n_items));
-        for (int i = 0; i < n_items; ++i) order[static_cast<size_t>(i)] = i;
-        std::sort(order.begin(), order.end(), [&](int a, int b) { return items[a].slot < items[b].slot; });
+        // Canonicalize slot order with ZERO heap allocation for n_items <= 64.
+        constexpr int kStackItems = 64;
+        int order_stack[kStackItems];
+        int keeps_stack[kStackItems];
+        MtpMergedChunkSlice slices_stack[kStackItems];
+        std::vector<int> order_heap;
+        std::vector<int> keeps_heap;
+        std::vector<MtpMergedChunkSlice> slices_heap;
+        int* order_ptr = order_stack;
+        int* keeps_ptr = keeps_stack;
+        MtpMergedChunkSlice* slices_ptr = slices_stack;
+        if (n_items > kStackItems) {
+            order_heap.resize(static_cast<size_t>(n_items));
+            keeps_heap.resize(static_cast<size_t>(n_items));
+            slices_heap.resize(static_cast<size_t>(n_items));
+            order_ptr = order_heap.data();
+            keeps_ptr = keeps_heap.data();
+            slices_ptr = slices_heap.data();
+        }
+        for (int i = 0; i < n_items; ++i) order_ptr[i] = i;
+        std::sort(order_ptr, order_ptr + n_items, [&](int a, int b) { return items[a].slot < items[b].slot; });
 
-        std::vector<int> keeps_sorted(static_cast<size_t>(n_items));
-        for (int i = 0; i < n_items; ++i) keeps_sorted[static_cast<size_t>(i)] = items[order[static_cast<size_t>(i)]].keep;
-        const auto slices = partition_merged_chunks(keeps_sorted.data(), n_items, max_rest, st->cap_front);
-        if (slices.empty()) return -1;
+        for (int i = 0; i < n_items; ++i) keeps_ptr[i] = items[order_ptr[i]].keep;
+        const int n_slices = partition_merged_chunks_into(
+            keeps_ptr, n_items, max_rest, slices_ptr, n_items, st->cap_front);
+        if (n_slices <= 0) return -1;
         // Async single-launch mode requires a single slice (covers all real groups <= 6 slots x keep <= 5 = 30 <= 32).
-        if (async_mode && slices.size() > 1u) return -1;
+        if (async_mode && n_slices > 1) return -1;
 
+        const bool fast_stage = mtp_fast_stage_enabled_agx();
+        const bool native_rope_on = strata::kernels::native_rope_enabled();
         const int64_t sl_win = items[0].slot->window_;
         const int64_t sl_cap = items[0].slot->cap_;
         static const bool split_attn_on = [] {
@@ -1713,14 +1810,18 @@ struct MtpMergedPassFriend {
         const int S = st->cap_slots;
         const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
 
-        for (const auto& slc : slices) {
+        for (int si = 0; si < n_slices; ++si) {
+            const MtpMergedChunkSlice& slc = slices_ptr[si];
             const int base = slc.base;
             const int chunk = slc.count;
             strata::core::QsaState* states_acc[kMtpMergedMaxSlots]{};
             strata::core::MtpDrafter* slot_ptrs[kMtpMergedMaxSlots]{};
+            uintptr_t state_ptrs_u[kMtpMergedMaxSlots]{};
+            uintptr_t slot_tagged_u[kMtpMergedMaxSlots]{};
             int slot_front_off[kMtpMergedMaxSlots]{};
             int slot_t_acc[kMtpMergedMaxSlots]{};
             bool any_host_spill = false;
+            bool all_q4_host_indirect_ok = true;
             bool any_kv_hybrid = false;
             bool all_same_kv = true;
             bool kv_fp8 = false;
@@ -1730,10 +1831,14 @@ struct MtpMergedPassFriend {
 
             int front_cursor = 0;
             for (int i = 0; i < chunk; ++i) {
-                const auto& it = items[order[static_cast<size_t>(base + i)]];
+                const auto& it = items[order_ptr[base + i]];
                 strata::core::QsaState* st_i = &it.slot->kv_state_rw();
                 states_acc[i] = st_i;
                 slot_ptrs[i] = it.slot;
+                state_ptrs_u[i] = reinterpret_cast<uintptr_t>(st_i);
+                const uint64_t cp_tag = (it.slot->coupled_active_ ? 1ull : 0ull) |
+                                        (it.slot->m_q_ != nullptr ? 2ull : 0ull);
+                slot_tagged_u[i] = reinterpret_cast<uintptr_t>(it.slot) ^ static_cast<uintptr_t>(cp_tag);
                 slot_front_off[i] = front_cursor;
                 slot_t_acc[i] = it.keep;
                 front_cursor += it.keep;
@@ -1743,6 +1848,12 @@ struct MtpMergedPassFriend {
                 if (st_i->kv_hybrid) any_kv_hybrid = true;
                 const bool fp8_i = strata::kernels::qsa_pools_fp8(strata::core::qsa_attn_pools(*st_i));
                 any_kv_fp8 |= fp8_i;
+                if (!mtp_slot_q4_indirect_host_ok_agx(
+                        st_i->kv_mode, st_i->host.k_q4, st_i->host.v_q4,
+                        st_i->host_device_base, st_i->host_cpu_base,
+                        st_i->kv_q4, st_i->kv_int8, fp8_i, st_i->kv_hybrid)) {
+                    all_q4_host_indirect_ok = false;
+                }
                 if (i == 0) {
                     kv_fp8 = fp8_i;
                 } else if (st_i->kv_q4 != states_acc[0]->kv_q4 || st_i->kv_int8 != states_acc[0]->kv_int8 ||
@@ -1756,17 +1867,23 @@ struct MtpMergedPassFriend {
             const uint32_t kv_tag = strata::core::mtp_indirect::kv_mode_tag(
                 states_acc[0]->kv_q4, states_acc[0]->kv_int8, kv_fp8, states_acc[0]->kv_rot);
 
-            // Coupled slots bind per-slot cparams/cring/cscratch -> use direct slot-keyed graph!
-            const bool use_indirect = !any_coupled && strata::core::mtp_indirect::can_use_indirect_pools(
-                /*mode=*/1, /*buffers_ready=*/true, any_host_spill, any_kv_hybrid, all_same_kv,
-                strata::kernels::native_rope_enabled(), split_attn_on, d.bm_indirect_disabled_, any_kv_fp8);
+            // Under STRATA_MTP_FAST_STAGE=1, decouple `front_kv_indirect` from `any_coupled` AND
+            // eagerly-pinned MTP `kv_mode==2` host mirrors via the per-slot Xid-31-proof guard
+            // (NEVER process-global `!qsa_kv_host_lazy()`!).
+            const bool eff_host_spill = any_host_spill && !(fast_stage && all_q4_host_indirect_ok);
+            const bool front_kv_indirect =
+                (fast_stage || !any_coupled) &&
+                strata::core::mtp_indirect::can_use_indirect_pools(
+                    /*mode=*/1, /*buffers_ready=*/true, eff_host_spill, any_kv_hybrid, all_same_kv,
+                    native_rope_on, split_attn_on, d.bm_indirect_disabled_, any_kv_fp8);
+            const bool use_host_q4_mirror = front_kv_indirect && fast_stage && d.st_.kv_q4;
 
-            // Strictly committed prefix SharedKvPool write preparation (ZERO speculative draft pages!)
+            // Strictly committed prefix SharedKvPool write preparation (ZERO speculative draft pages)
             const Clock::time_point t0 = Clock::now();
             int64_t chunk_need = 0;
             strata::core::SharedKvArena* chunk_arena = nullptr;
             for (int i = 0; i < chunk; ++i) {
-                const auto& it = items[order[static_cast<size_t>(base + i)]];
+                const auto& it = items[order_ptr[base + i]];
                 const strata::core::QsaState& st_i = *states_acc[i];
                 if (st_i.shared_kv && st_i.shared_kv->arena) {
                     chunk_arena = st_i.shared_kv->arena.get();
@@ -1781,7 +1898,7 @@ struct MtpMergedPassFriend {
                 return 0;
             }
             for (int i = 0; i < chunk; ++i) {
-                const auto& it = items[order[static_cast<size_t>(base + i)]];
+                const auto& it = items[order_ptr[base + i]];
                 strata::core::QsaState& st_i = *states_acc[i];
                 if (st_i.shared_kv &&
                     !strata::core::shared_kv_prepare_write(*st_i.shared_kv, it.pos0, it.keep, d.cs_, err)) {
@@ -1790,43 +1907,20 @@ struct MtpMergedPassFriend {
                 }
             }
 
-            // Build graph key & capture/lookup ONE static CUDA Graph for the entire round!
+            // Build zero-alloc graph key & capture/lookup ONE static CUDA Graph for the entire round.
             const bool write_mapped_out = !async_mode;
-            std::vector<uintptr_t> gkey;
-            if (use_indirect) {
-                auto karr = make_merged_indirect_graph_key(n_front, chunk, n_drafts, kv_tag, has_floor, sl_win, sl_cap);
-                karr[5] = static_cast<uintptr_t>(write_mapped_out ? 0u : 1u);
-                gkey.assign(karr.begin(), karr.end());
-            } else {
-                gkey.reserve(static_cast<size_t>(7 + chunk * 3));
-                gkey.push_back(kMtpMergedDirectMagic);
-                gkey.push_back(static_cast<uintptr_t>(n_front));
-                gkey.push_back(static_cast<uintptr_t>(chunk));
-                gkey.push_back(static_cast<uintptr_t>((static_cast<uint64_t>(kv_tag) << 16) |
-                                                      (static_cast<uint64_t>(n_drafts) << 4) |
-                                                      (has_floor ? 1ull : 0ull) |
-                                                      (any_coupled ? 2ull : 0ull) |
-                                                      (write_mapped_out ? 0ull : 4ull)));
-                gkey.push_back(static_cast<uintptr_t>(sl_win));
-                gkey.push_back(static_cast<uintptr_t>(sl_cap));
-                for (int i = 0; i < chunk; ++i) {
-                    gkey.push_back(reinterpret_cast<uintptr_t>(states_acc[i]));
-                    gkey.push_back(static_cast<uintptr_t>(slot_t_acc[i]));
-                    if (any_coupled) {
-                        const uint64_t cp_tag = (slot_ptrs[i]->coupled_active_ ? 1ull : 0ull) |
-                                                (slot_ptrs[i]->m_q_ != nullptr ? 2ull : 0ull);
-                        gkey.push_back(reinterpret_cast<uintptr_t>(slot_ptrs[i]) ^ static_cast<uintptr_t>(cp_tag));
-                    }
-                }
-            }
+            const MtpBatchGraphKey gkey = mtp_make_batch_graph_key_agx(
+                front_kv_indirect, any_coupled, n_front, chunk, n_drafts,
+                kv_tag, has_floor, write_mapped_out, sl_win, sl_cap,
+                state_ptrs_u, slot_t_acc, slot_tagged_u);
 
             cudaGraphExec_t exec = nullptr;
             bool cap_err = false;
             if (!capture_merged_batch_slots(d, *st, gkey, n_front, chunk, n_drafts,
                                             slot_front_off, slot_t_acc, states_acc, slot_ptrs,
                                             any_coupled, write_mapped_out,
-                                            sl_win, sl_cap, has_floor, use_indirect, kv_mode, kv_fp8,
-                                            exec, err, &cap_err)) {
+                                            sl_win, sl_cap, has_floor, front_kv_indirect, use_host_q4_mirror,
+                                            kv_mode, kv_fp8, exec, err, &cap_err)) {
                 const bool cap_fb = !is_mtp_fatal_hw_or_oom_error_agx(err) &&
                                     (cap_err || is_mtp_capture_fallback_error_agx(err));
                 if (cap_fb) {
@@ -1844,36 +1938,47 @@ struct MtpMergedPassFriend {
             }
 
             // Populate an idle pinned ring slot (strictly accepted rows [0 .. keep - 1], 0 rejected rows)
-            // and upload via one stream-ordered H2D copy BEFORE `wait_ev` / `cudaGraphLaunch` so
-            // overlapping launches on `d.cs_` never race on host staging or block on `prev_ev`.
+            // and upload via one stream-ordered contiguous `[0 .. active_stage_bytes)` H2D copy BEFORE
+            // `wait_ev` / `cudaGraphLaunch` so overlapping launches never race or block on `prev_ev`.
             const int stage_slot = st->acquire_batch_stage_slot();
             const MtpMergedPassState::BatchStagePtrs& sp = st->h_batch_stage[static_cast<size_t>(stage_slot)];
+            int32_t* const f_pos_dst = (fast_stage && native_rope_on) ? nullptr : sp.f_pos;
             for (int i = 0; i < chunk; ++i) {
-                const auto& it = items[order[static_cast<size_t>(base + i)]];
+                const auto& it = items[order_ptr[base + i]];
                 const int off = slot_front_off[i];
                 const strata::kernels::QsaAttnPools pool_i = strata::core::qsa_attn_pools(*states_acc[i]);
+                const MtpIndirectHostQ4 host_q4_i =
+                    (states_acc[i]->host.k_q4 != nullptr)
+                        ? MtpIndirectHostQ4{states_acc[i]->host.k_q4, states_acc[i]->host.v_q4}
+                        : MtpIndirectHostQ4{nullptr, nullptr};
                 for (int k = 0; k < it.keep; ++k) {
                     const int r = off + k;
                     sp.f_tok[r] = it.tokens[k];
-                    put_step_row(sp.f_step, sp.f_pos, sp.f_pos_kv, r, it.pos0 + k, NH, NKV);
+                    put_step_row(sp.f_step, f_pos_dst, sp.f_pos_kv, r, it.pos0 + k, NH, NKV);
                     sp.f_R_src[r] = it.R_rows + static_cast<size_t>(k) * HCN;
-                    if (use_indirect) sp.f_pools[r] = pool_i;
+                    if (front_kv_indirect) {
+                        sp.f_pools[r] = pool_i;
+                        if (use_host_q4_mirror) sp.f_host_q4[r] = host_q4_i;
+                    }
                 }
                 const int a = it.keep - 1;
                 sp.acc_idx[i] = off + a;
                 sp.acc_floor[i] = static_cast<int32_t>(std::min<int64_t>(it.slot->cell_floor(), 0x7fffffff));
-                if (use_indirect) sp.acc_pools[i] = pool_i;
+                if (front_kv_indirect) sp.acc_pools[i] = pool_i;
                 // Draft step 0 (committed cell pos0 + a) & chained steps 1..n_drafts-1 (pos0 + a + ds)
                 for (int ds = 0; ds < n_drafts; ++ds) {
-                    put_step_row(sp.d_step, sp.d_pos, sp.d_pos_kv, ds * S + i,
+                    const auto& dm = sp.steps[static_cast<size_t>(ds)];
+                    put_step_row(dm.d_step, dm.d_pos, dm.d_pos_kv, i,
                                  strata::core::coupled_draft_cell(it.pos0, a, ds), NH, NKV);
-                    // Committed read-only KV step for overlay attention (ALWAYS cell pos0 + a, n_kv = pos0 + keep!)
-                    put_step_row(sp.c_step, nullptr, nullptr, ds * S + i, it.pos0 + a, NH, NKV);
+                    // Committed read-only KV step for overlay attention (ALWAYS cell pos0 + a, n_kv = pos0 + keep)
+                    put_step_row(dm.c_step, nullptr, nullptr, i, it.pos0 + a, NH, NKV);
                 }
             }
             const uint8_t* const h_stage_src =
                 st->h_batch_stage_ring + static_cast<size_t>(stage_slot) * static_cast<size_t>(st->batch_stage_bytes);
-            if (cudaMemcpyAsync(st->d_stage_begin, h_stage_src, static_cast<size_t>(st->batch_stage_bytes),
+            const size_t active_stage_bytes = static_cast<size_t>(
+                st->batch_stage_layout.active_bytes(n_drafts, fast_stage, native_rope_on, kMergedStepMaxJ));
+            if (cudaMemcpyAsync(st->d_stage_begin, h_stage_src, active_stage_bytes,
                                 cudaMemcpyHostToDevice, d.cs_) != cudaSuccess ||
                 cudaEventRecord(st->batch_stage_ev[static_cast<size_t>(stage_slot)], d.cs_) != cudaSuccess) {
                 err = std::string("mtp merged batch stage H2D: ") + cudaGetErrorString(cudaGetLastError());
@@ -1890,22 +1995,30 @@ struct MtpMergedPassFriend {
 
             if (env().mtp_reuse_qsa_index && st->d_qsa_sel_slots != nullptr) {
                 for (int i = 0; i < chunk; ++i) {
-                    const auto& it = items[order[static_cast<size_t>(base + i)]];
+                    const auto& it = items[order_ptr[base + i]];
                     int32_t* dst_sel = st->d_qsa_sel_slots + static_cast<size_t>(i) * cuda::kMtpQsaReuseTotalInts;
+                    cudaError_t qce = cudaSuccess;
                     if (it.slot->qsa_sel_row_ != nullptr && it.slot->qsa_sel_cap_ > 0) {
                         const int cp_n = std::min(it.slot->qsa_sel_cap_, 2051);
-                        (void) cudaMemcpyAsync(dst_sel, it.slot->qsa_sel_row_, static_cast<size_t>(cp_n) * sizeof(int32_t),
-                                               cudaMemcpyDeviceToDevice, d.cs_);
-                        if (cp_n < cuda::kMtpQsaReuseHalfInts) {
-                            (void) cudaMemsetAsync(dst_sel + cp_n, 0xff,
-                                                   static_cast<size_t>(cuda::kMtpQsaReuseHalfInts - cp_n) * sizeof(int32_t),
-                                                   d.cs_);
+                        qce = cudaMemcpyAsync(dst_sel, it.slot->qsa_sel_row_, static_cast<size_t>(cp_n) * sizeof(int32_t),
+                                              cudaMemcpyDeviceToDevice, d.cs_);
+                        if (qce == cudaSuccess && cp_n < cuda::kMtpQsaReuseHalfInts) {
+                            qce = cudaMemsetAsync(dst_sel + cp_n, 0xff,
+                                                  static_cast<size_t>(cuda::kMtpQsaReuseHalfInts - cp_n) * sizeof(int32_t),
+                                                  d.cs_);
                         }
-                        (void) cudaMemsetAsync(dst_sel + cuda::kMtpQsaReuseCountIdx, 0xff, sizeof(int32_t), d.cs_);
+                        if (qce == cudaSuccess) {
+                            qce = cudaMemsetAsync(dst_sel + cuda::kMtpQsaReuseCountIdx, 0xff, sizeof(int32_t), d.cs_);
+                        }
                     } else {
-                        (void) cudaMemsetAsync(dst_sel, 0xff,
-                                               static_cast<size_t>(cuda::kMtpQsaReuseTotalInts) * sizeof(int32_t),
-                                               d.cs_);
+                        qce = cudaMemsetAsync(dst_sel, 0xff,
+                                              static_cast<size_t>(cuda::kMtpQsaReuseTotalInts) * sizeof(int32_t),
+                                              d.cs_);
+                    }
+                    if (qce != cudaSuccess) {
+                        err = std::string("mtp merged qsa_sel stage failed: ") + cudaGetErrorString(qce);
+                        (void) cudaGetLastError();
+                        return 0;
                     }
                 }
             }
@@ -1917,20 +2030,33 @@ struct MtpMergedPassFriend {
             }
 
             if (async_mode) {
-                // ZERO blocking cudaStreamSynchronize! Copy device outputs asynchronously into caller's
-                // per-group pinned host buffer and record `done_ev` for non-blocking `cudaEventQuery` polling!
-                const size_t n_out_elems = static_cast<size_t>(n_drafts) * static_cast<size_t>(S);
-                if (cudaMemcpyAsync(pinned_out_drafts, st->d_out_ids, n_out_elems * sizeof(int32_t),
-                                    cudaMemcpyDeviceToHost, d.cs_) != cudaSuccess ||
-                    cudaMemcpyAsync(pinned_out_probs, st->d_out_probs, n_out_elems * sizeof(float),
-                                    cudaMemcpyDeviceToHost, d.cs_) != cudaSuccess ||
+                // ZERO blocking cudaStreamSynchronize. Copy device outputs asynchronously into caller's
+                // per-group pinned host buffer (1 contiguous D2H when packed) and record `done_ev`.
+                const size_t n_out_bytes = static_cast<size_t>(n_drafts) * static_cast<size_t>(S) * sizeof(int32_t);
+                const size_t out_block_bytes =
+                    static_cast<size_t>(kMergedStepMaxJ) * static_cast<size_t>(S) * sizeof(int32_t);
+                const bool packed_d2h =
+                    fast_stage &&
+                    (reinterpret_cast<const uint8_t*>(st->d_out_probs) ==
+                     reinterpret_cast<const uint8_t*>(st->d_out_ids) + out_block_bytes) &&
+                    (reinterpret_cast<const uint8_t*>(pinned_out_probs) ==
+                     reinterpret_cast<const uint8_t*>(pinned_out_drafts) + out_block_bytes);
+                const bool d2h_ok = packed_d2h
+                    ? (cudaMemcpyAsync(pinned_out_drafts, st->d_out_ids,
+                                       out_block_bytes + n_out_bytes,
+                                       cudaMemcpyDeviceToHost, d.cs_) == cudaSuccess)
+                    : (cudaMemcpyAsync(pinned_out_drafts, st->d_out_ids, n_out_bytes,
+                                       cudaMemcpyDeviceToHost, d.cs_) == cudaSuccess &&
+                       cudaMemcpyAsync(pinned_out_probs, st->d_out_probs, n_out_bytes,
+                                       cudaMemcpyDeviceToHost, d.cs_) == cudaSuccess);
+                if (!d2h_ok ||
                     cudaEventRecord(static_cast<cudaEvent_t>(done_ev), d.cs_) != cudaSuccess) {
                     err = std::string("mtp wide async D2H/event: ") + cudaGetErrorString(cudaGetLastError());
                     return 0;
                 }
                 (void) cudaStreamQuery(d.cs_);
                 for (int i = 0; i < chunk; ++i) {
-                    const int orig_idx = order[static_cast<size_t>(base + i)];
+                    const int orig_idx = order_ptr[base + i];
                     out_rank_for_item[orig_idx] = i;
                     ++items[orig_idx].slot->rounds;
                 }
@@ -1953,7 +2079,7 @@ struct MtpMergedPassFriend {
                 pss->ple.table->prefetch_rows(rows16);
             };
             for (int i = 0; i < chunk; ++i) {
-                const auto& it = items[order[static_cast<size_t>(base + i)]];
+                const auto& it = items[order_ptr[base + i]];
                 strata::core::SessionState* pss = it.slot->ple_session();
                 if (pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr) {
                     ple_ss_arr[i] = pss;
@@ -1971,7 +2097,7 @@ struct MtpMergedPassFriend {
             strata_load_fence();
             const double chunk_ms = ms_since(t0);
             for (int i = 0; i < chunk; ++i) {
-                const auto& it = items[order[static_cast<size_t>(base + i)]];
+                const auto& it = items[order_ptr[base + i]];
                 for (int ds = 0; ds < n_drafts; ++ds) {
                     const int32_t dd = reinterpret_cast<const volatile int32_t*>(d.h_bm_out_)[ds * M + i];
                     const float pp = reinterpret_cast<const volatile float*>(d.h_bm_prob_)[ds * M + i];
@@ -1995,7 +2121,7 @@ struct MtpMergedPassFriend {
     }
 
     // =============================================================================================
-    // Single-Slot Rest Pass With Ephemeral Draft-KV LSE Overlay (j >= 1, Greedy & Coupled/Prob!)
+    // Single-Slot Rest Pass With Ephemeral Draft-KV LSE Overlay (j >= 1, Greedy & Coupled/Prob)
     // =============================================================================================
     static bool record_rest_single_overlay(strata::core::MtpDrafter& d, MtpMergedPassState& st,
                                            int j, bool coupled, int tier,
@@ -2215,7 +2341,7 @@ struct MtpMergedPassFriend {
 
             const int64_t HCN = HC * N;
             if (coupled) {
-                // Pass `step_d_d` (TRUE draft cell `p + a + j`) so Philox counter = `p + a + j + 1` is exact!
+                // Pass `step_d_d` (TRUE draft cell `p + a + j`) so Philox counter = `p + a + j + 1` is exact.
                 if (d.m_q_ != nullptr) {
                     if (fast_prob_sample_env() &&
                         spec_draft_sample_select(d.head_logits_, static_cast<int>(nv),
@@ -2399,10 +2525,11 @@ struct MtpMergedPassFriend {
         bool ok = false;
         {
         const ScopedCaptureRelaxed relax_guard;
-        int32_t* st_c = st.d_c_step + static_cast<size_t>(j) * S * 4;
-        int32_t* st_d = st.d_d_step + static_cast<size_t>(j) * S * 4;
-        int32_t* ps_d = st.d_d_pos + static_cast<size_t>(j) * S * NH;
-        int32_t* pskv_d = st.d_d_pos_kv + static_cast<size_t>(j) * S * NKV;
+        const auto& dm = st.d_steps[static_cast<size_t>(j)];
+        int32_t* st_c = dm.c_step;
+        int32_t* st_d = dm.d_step;
+        int32_t* ps_d = dm.d_pos;
+        int32_t* pskv_d = dm.d_pos_kv;
         const MappedCopy in[4] = {
             {st_c, st.m_c_step + static_cast<size_t>(j) * S * 4, 4},
             {st_d, st.m_d_step + static_cast<size_t>(j) * S * 4, 4},
@@ -2460,7 +2587,7 @@ struct MtpMergedPassFriend {
         if (st == nullptr) return 0;
         st->merged_chain_active = false;
 
-        // Strictly committed prefix pages ONLY (`[p .. p + T_acc)`) — ZERO pages for speculative draft steps!
+        // Strictly committed prefix pages ONLY (`[p .. p + T_acc)`) — ZERO pages for speculative draft steps.
         if (d.st_.shared_kv) {
             const int64_t end_c = std::min<int64_t>(d.st_.max_cells, p + T_acc);
             if (end_c > p && !strata::core::shared_kv_prepare_write(*d.st_.shared_kv, p, end_c - p, d.cs_, err)) {
@@ -2676,7 +2803,7 @@ struct MtpMergedPassFriend {
         (void) T;
         if (catchup_all_env() || d.mtp_sparse_kv_on_ || n_out > kMtpMergedMaxDraftKv + 1) return -1;
         // Strictly trim T_acc = a + 1 (upstream chain_launch passed untrimmed T = blk.n,
-        // wasting front compute and writing rejected rows [a+1..T-1] into committed MTP KV!).
+        // wasting front compute and writing rejected rows [a+1..T-1] into committed MTP KV).
         const int T_acc = a + 1;
         if (T_acc < 1 || T_acc > d.max_t_ || T_acc > kMtpMergedMaxFrontT) return -1;
         MtpMergedPassState* st = mtp_ext_merged_state_peek_agx(d.agx_);
@@ -2690,7 +2817,7 @@ struct MtpMergedPassFriend {
         if (rows == nullptr) { err = "mtp merged chain: no source rows"; return 0; }
 
         const Clock::time_point t0 = Clock::now();
-        // Strictly committed prefix SharedKvPool pages `[p .. p + T_acc)` ONLY (0 pages for draft steps!)
+        // Strictly committed prefix SharedKvPool pages `[p .. p + T_acc)` ONLY (0 pages for draft steps)
         if (d.st_.shared_kv) {
             const int64_t end_c = std::min<int64_t>(d.st_.max_cells, p + T_acc);
             if (end_c > p && !strata::core::shared_kv_prepare_write(*d.st_.shared_kv, p, end_c - p, d.cs_, err)) {
@@ -2838,7 +2965,7 @@ struct MtpMergedPassFriend {
             constexpr int64_t kPtrWords = static_cast<int64_t>(sizeof(const float*) / sizeof(int32_t));
 
             // Prefix (unconditional inside root_g): committed blk.40 KV catch-up so KV stays 100% coherent
-            // even when SAM hits and the CU_GRAPH_COND_TYPE_IF body skips blk.40 MoE + draft head!
+            // even when SAM hits and the CU_GRAPH_COND_TYPE_IF body skips blk.40 MoE + draft head.
             auto capture_prefix = [&](void* p_stream) -> bool {
                 const ScopedCaptureRelaxed relax_guard;
                 cudaStream_t pcs = static_cast<cudaStream_t>(p_stream);
@@ -2874,7 +3001,7 @@ struct MtpMergedPassFriend {
                                            /*use_q8_hc_bm=*/false, pcs, err);
             };
 
-            // Conditional IF body (runs ONLY when GPU SAM reports all_matched == 0 -> ZERO host sync!):
+            // Conditional IF body (runs ONLY when GPU SAM reports all_matched == 0 -> ZERO host sync):
             // Executes blk.40 MoE + draft head for steps 0 .. n_out - 1.
             auto capture_body = [&](void* b_stream) -> bool {
                 const ScopedCaptureRelaxed relax_guard;
@@ -2897,10 +3024,11 @@ struct MtpMergedPassFriend {
                 if (ok && d.force_on_) force_token(d.tok_, d.m_force_, 0, bcs);
 
                 for (int j = 1; ok && j < n_out; ++j) {
-                    int32_t* st_c = st->d_c_step + static_cast<size_t>(j) * S * 4;
-                    int32_t* st_d = st->d_d_step + static_cast<size_t>(j) * S * 4;
-                    int32_t* ps_d = st->d_d_pos + static_cast<size_t>(j) * S * NH;
-                    int32_t* pskv_d = st->d_d_pos_kv + static_cast<size_t>(j) * S * NKV;
+                    const auto& dm = st->d_steps[static_cast<size_t>(j)];
+                    int32_t* st_c = dm.c_step;
+                    int32_t* st_d = dm.d_step;
+                    int32_t* ps_d = dm.d_pos;
+                    int32_t* pskv_d = dm.d_pos_kv;
                     const MappedCopy step_in[4] = {
                         {st_c, st->m_c_step + static_cast<size_t>(j) * S * 4, 4},
                         {st_d, st->m_d_step + static_cast<size_t>(j) * S * 4, 4},
@@ -2948,7 +3076,7 @@ struct MtpMergedPassFriend {
             git = st->cond_sam_graphs.emplace(gkey, built).first;
         }
 
-        // Strictly committed prefix SharedKvPool pages `[p .. p + T_acc)` ONLY!
+        // Strictly committed prefix SharedKvPool pages `[p .. p + T_acc)` ONLY.
         if (d.st_.shared_kv) {
             const int64_t end_c = std::min<int64_t>(d.st_.max_cells, p + T_acc);
             if (end_c > p && !strata::core::shared_kv_prepare_write(*d.st_.shared_kv, p, end_c - p, d.cs_, err)) {
@@ -3021,14 +3149,15 @@ struct MtpMergedPassFriend {
     // =============================================================================================
     static bool capture_full_chain_cond_batch_slots(
         strata::core::MtpDrafter& d, MtpMergedPassState& st,
-        const std::vector<uintptr_t>& key,
+        const MtpBatchGraphKey& key,
         int n_front, int n_slots, int n_drafts,
         const int* slot_front_off, const int* slot_t_acc,
         strata::core::QsaState* const* states_acc,
         strata::core::MtpDrafter* const* slot_ptrs,
         bool any_coupled,
         int64_t sl_win, int64_t sl_cap,
-        bool has_floor, bool indirect, int kv_mode, bool kv_fp8,
+        bool has_floor, bool indirect, bool use_host_q4_mirror,
+        int kv_mode, bool kv_fp8,
         const uint32_t* m_all_matched_dev,
         cudaGraphExec_t& out_exec, std::string& err,
         bool* out_cap_err = nullptr) {
@@ -3036,11 +3165,23 @@ struct MtpMergedPassFriend {
 #if !defined(__HIPCC__) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         static_assert(sizeof(cudaGraphConditionalHandle) == sizeof(unsigned long long),
                       "cudaGraphConditionalHandle must fit in unsigned long long");
-        auto it = st.full_chain_cond_graphs.find(key);
-        if (it != st.full_chain_cond_graphs.end() && it->second.valid()) {
-            st.full_chain_cond_used[key] = ++st.full_chain_cond_tick;
-            out_exec = static_cast<cudaGraphExec_t>(it->second.exec);
-            return true;
+        if (st.full_chain_cond_last_hit >= 0 &&
+            st.full_chain_cond_last_hit < st.full_chain_cond_cache_n) {
+            auto& ce = st.full_chain_cond_cache[static_cast<size_t>(st.full_chain_cond_last_hit)];
+            if (ce.key == key && ce.graph.valid()) {
+                ce.used = ++st.full_chain_cond_tick;
+                out_exec = static_cast<cudaGraphExec_t>(ce.graph.exec);
+                return true;
+            }
+        }
+        for (int i = 0; i < st.full_chain_cond_cache_n; ++i) {
+            auto& ce = st.full_chain_cond_cache[static_cast<size_t>(i)];
+            if (ce.key == key && ce.graph.valid()) {
+                ce.used = ++st.full_chain_cond_tick;
+                st.full_chain_cond_last_hit = i;
+                out_exec = static_cast<cudaGraphExec_t>(ce.graph.exec);
+                return true;
+            }
         }
         if (m_all_matched_dev == nullptr || d.cs_ == nullptr) {
             err = "mtp full-chain cond: invalid gate pointer or stream";
@@ -3053,24 +3194,28 @@ struct MtpMergedPassFriend {
             err = "mtp full-chain cond: stream already capturing";
             return false;
         }
-        if (st.full_chain_cond_graphs.size() >= kMtpMergedGraphLimit) {
-            auto victim = st.full_chain_cond_used.begin();
-            for (auto u = st.full_chain_cond_used.begin(); u != st.full_chain_cond_used.end(); ++u) {
-                if (u->second < victim->second) victim = u;
+        if (st.full_chain_cond_cache_n >= static_cast<int>(kMtpMergedGraphLimit)) {
+            int victim = 0;
+            for (int i = 1; i < st.full_chain_cond_cache_n; ++i) {
+                if (st.full_chain_cond_cache[static_cast<size_t>(i)].used <
+                    st.full_chain_cond_cache[static_cast<size_t>(victim)].used) {
+                    victim = i;
+                }
             }
             (void) cudaStreamSynchronize(d.cs_);
-            auto gi = st.full_chain_cond_graphs.find(victim->first);
-            if (gi != st.full_chain_cond_graphs.end()) {
-                destroy_full_chain_cond_graph(gi->second);
-                st.full_chain_cond_graphs.erase(gi);
+            destroy_full_chain_cond_graph(st.full_chain_cond_cache[static_cast<size_t>(victim)].graph);
+            --st.full_chain_cond_cache_n;
+            if (victim != st.full_chain_cond_cache_n) {
+                st.full_chain_cond_cache[static_cast<size_t>(victim)] =
+                    st.full_chain_cond_cache[static_cast<size_t>(st.full_chain_cond_cache_n)];
             }
-            st.full_chain_cond_used.erase(victim);
+            st.full_chain_cond_cache[static_cast<size_t>(st.full_chain_cond_cache_n)] = {};
+            st.full_chain_cond_last_hit = -1;
         }
 
         using namespace strata::kernels;
         const strata::core::ModelGeometry& g = *d.g_;
-        const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, NKV = g.n_head_kv, HCN = HC * N;
-        const int S = st.cap_slots;
+        const int64_t N = g.n_embd, HC = g.hc, HCN = HC * N;
         const int q8_row_bytes = static_cast<int>(N / 32) * 36;
         uint8_t* const rest_xq = d.bm_xq_ ? d.bm_xq_ : d.xq_;
 
@@ -3108,7 +3253,7 @@ struct MtpMergedPassFriend {
 
         // 1. Unconditional prefix captured into root_g:
         //    staging + indirect gather + committed multi-slot blk.40 KV catch-up + conditional gate node
-        //    reading portable mapped `m_all_matched_dev` via coherent `ld.global.cv.u32` (0 host sync!).
+        //    reading portable mapped `m_all_matched_dev` via coherent `ld.global.cv.u32` (0 host sync).
         if (cudaStreamSynchronize(d.cs_) != cudaSuccess) {
             return fail("pre-capture sync", cudaGetLastError());
         }
@@ -3133,7 +3278,8 @@ struct MtpMergedPassFriend {
         prefix_ok = record_front_merged(d, st, n_front, st.d_f_tok, st.d_f_step, st.d_f_pos, st.d_f_pos_kv,
                                         st.Rin, /*write_committed_kv=*/true, /*ephemeral_draft_step=*/-1,
                                         n_slots, slot_front_off, slot_t_acc, states_acc,
-                                        indirect ? st.d_f_pools : nullptr, /*use_q8_hc_bm=*/true, d.cs_, err);
+                                        indirect ? st.d_f_pools : nullptr, /*use_q8_hc_bm=*/true, d.cs_, err,
+                                        (indirect && use_host_q4_mirror) ? st.d_f_host_q4 : nullptr);
         if (prefix_ok) {
             prefix_ok = cuda::try_mtp_full_chain_cond_gate_agx(
                 m_all_matched_dev, static_cast<unsigned long long>(cond_h), static_cast<void*>(d.cs_));
@@ -3169,7 +3315,7 @@ struct MtpMergedPassFriend {
 #endif
         if (ce != cudaSuccess) return fail("cudaGraphAddNode(IF)", ce);
 
-        // 3. Capture WideLaunchBundle (d=1..n_drafts) into conditional IF body (runs ONLY when all_matched == 0!).
+        // 3. Capture WideLaunchBundle (d=1..n_drafts) into conditional IF body (runs ONLY when all_matched == 0).
         cudaGraph_t body_g = cparams.conditional.phGraph_out[0];
         ce = cudaStreamBeginCaptureToGraph(d.cs_, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal);
         if (ce != cudaSuccess) return fail("BeginCaptureToGraph(body)", ce);
@@ -3182,7 +3328,8 @@ struct MtpMergedPassFriend {
                                             d.R_, d.inj_, d.mixed_, rest_xq,
                                             static_cast<int>(HCN), static_cast<int>(HC),
                                             static_cast<int>(N), q8_row_bytes, d.cs_);
-        body_ok = record_rest_slots_overlay(d, st, n_slots, st.d_d_step, st.d_d_step, st.d_d_pos,
+        body_ok = record_rest_slots_overlay(d, st, n_slots, st.d_steps[0].d_step, st.d_steps[0].d_step,
+                                            st.d_steps[0].d_pos,
                                             states_acc, slot_ptrs, any_coupled, d.cs_, err,
                                             sl_win, sl_cap, /*out_step=*/0, /*n_draft_kv=*/0,
                                             has_floor ? st.d_acc_floor : nullptr,
@@ -3197,10 +3344,11 @@ struct MtpMergedPassFriend {
                 body_ok = false;
                 break;
             }
-            const int32_t* ps_d = st.d_d_pos + static_cast<size_t>(ds) * S * NH;
-            const int32_t* pskv_d = st.d_d_pos_kv + static_cast<size_t>(ds) * S * NKV;
-            int32_t* st_c_d = st.d_c_step + static_cast<size_t>(ds) * S * 4;
-            const int32_t* st_d_d = st.d_d_step + static_cast<size_t>(ds) * S * 4;
+            const auto& dm = st.d_steps[static_cast<size_t>(ds)];
+            const int32_t* ps_d = dm.d_pos;
+            const int32_t* pskv_d = dm.d_pos_kv;
+            int32_t* st_c_d = dm.c_step;
+            const int32_t* st_d_d = dm.d_step;
             body_ok = record_front_merged(d, st, n_slots, st.d_d_tok, nullptr, ps_d, pskv_d, st.Rin,
                                           /*write_committed_kv=*/false, /*ephemeral_draft_step=*/ds - 1,
                                           n_slots, nullptr, nullptr, states_acc, nullptr,
@@ -3238,23 +3386,29 @@ struct MtpMergedPassFriend {
         if (ce != cudaSuccess) return fail("cudaGraphInstantiate", ce);
 
         (void) cudaGraphDestroy(root_g);
-        if (cudaGraphUpload(exec, d.cs_) != cudaSuccess || cudaStreamSynchronize(d.cs_) != cudaSuccess) {
+        if (cudaGraphUpload(exec, d.cs_) != cudaSuccess) {
             (void) cudaGetLastError();
+        } else if (!mtp_fast_stage_enabled_agx()) {
+            if (cudaStreamSynchronize(d.cs_) != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
         }
 
         MtpFullChainCondGraph entry{};
         entry.exec = static_cast<void*>(exec);
         entry.cond_handle = static_cast<unsigned long long>(cond_h);
         entry.device = d.device_;
-        st.full_chain_cond_graphs[key] = entry;
-        st.full_chain_cond_used[key] = ++st.full_chain_cond_tick;
+        const int slot = st.full_chain_cond_cache_n++;
+        st.full_chain_cond_cache[static_cast<size_t>(slot)] = {key, entry, ++st.full_chain_cond_tick};
+        st.full_chain_cond_last_hit = slot;
         out_exec = exec;
         return true;
 #else
         (void) d; (void) st; (void) key; (void) n_front; (void) n_slots; (void) n_drafts;
         (void) slot_front_off; (void) slot_t_acc; (void) states_acc; (void) slot_ptrs;
         (void) any_coupled; (void) sl_win; (void) sl_cap; (void) has_floor; (void) indirect;
-        (void) kv_mode; (void) kv_fp8; (void) m_all_matched_dev; (void) out_exec; (void) out_cap_err;
+        (void) use_host_q4_mirror; (void) kv_mode; (void) kv_fp8; (void) m_all_matched_dev;
+        (void) out_exec; (void) out_cap_err;
         err = "mtp full-chain cond: requires CUDA >= 12.4";
         return false;
 #endif
@@ -3268,9 +3422,11 @@ struct MtpMergedPassFriend {
         void* wait_res_ev, void* wait_sam_ev, void* done_ev,
         int32_t* pinned_out_drafts, float* pinned_out_probs,
         int* out_rank_for_item, int& out_stride,
-        std::string& err) {
+        std::string& err,
+        bool skip_can_draft_check = false) {
         if (!cuda::mtp_full_chain_cond_graph_supported_agx() ||
-            items == nullptr || n_items < 2 || n_drafts < 1 || n_drafts > 5 ||
+            items == nullptr || n_items < 2 || n_items > kMtpMergedMaxSlots ||
+            n_drafts < 1 || n_drafts > 5 ||
             m_all_matched_dev == nullptr || wait_sam_ev == nullptr || done_ev == nullptr ||
             pinned_out_drafts == nullptr || pinned_out_probs == nullptr || out_rank_for_item == nullptr) {
             return -1;
@@ -3288,7 +3444,7 @@ struct MtpMergedPassFriend {
 
         const strata::core::OnDevice on_d(d.device_);
         if (!d.decode_ready(err)) return 0;
-        if (!d.can_draft_slots(items, n_items, n_drafts)) return -1;
+        if (!skip_can_draft_check && !d.can_draft_slots(items, n_items, n_drafts)) return -1;
         if (!d.drain_pending(err)) return 0;
         if (!d.ensure_batch_mtp_buffers(err, items[0].slot->cap_)) return 0;
 
@@ -3304,15 +3460,19 @@ struct MtpMergedPassFriend {
         MtpMergedPassState* st = ensure_state(d, kMtpMergedMaxFrontT, std::max(max_rest, kMtpMergedMaxSlots), err);
         if (st == nullptr) return 0;
 
-        std::vector<int> order(static_cast<size_t>(n_items));
-        for (int i = 0; i < n_items; ++i) order[static_cast<size_t>(i)] = i;
-        std::sort(order.begin(), order.end(), [&](int a, int b) { return items[a].slot < items[b].slot; });
+        int order[kMtpMergedMaxSlots]{};
+        for (int i = 0; i < n_items; ++i) order[i] = i;
+        std::sort(order, order + n_items, [&](int a, int b) { return items[a].slot < items[b].slot; });
 
-        std::vector<int> keeps_sorted(static_cast<size_t>(n_items));
-        for (int i = 0; i < n_items; ++i) keeps_sorted[static_cast<size_t>(i)] = items[order[static_cast<size_t>(i)]].keep;
-        const auto slices = partition_merged_chunks(keeps_sorted.data(), n_items, max_rest, st->cap_front);
-        if (slices.size() != 1u) return -1;
+        int keeps_sorted[kMtpMergedMaxSlots]{};
+        for (int i = 0; i < n_items; ++i) keeps_sorted[i] = items[order[i]].keep;
+        MtpMergedChunkSlice slices[kMtpMergedMaxSlots]{};
+        const int n_slices = partition_merged_chunks_into(
+            keeps_sorted, n_items, max_rest, slices, kMtpMergedMaxSlots, st->cap_front);
+        if (n_slices != 1) return -1;
 
+        const bool fast_stage = mtp_fast_stage_enabled_agx();
+        const bool native_rope_on = strata::kernels::native_rope_enabled();
         const int chunk = slices[0].count;
         const int64_t sl_win = items[0].slot->window_;
         const int64_t sl_cap = items[0].slot->cap_;
@@ -3325,9 +3485,12 @@ struct MtpMergedPassFriend {
 
         strata::core::QsaState* states_acc[kMtpMergedMaxSlots]{};
         strata::core::MtpDrafter* slot_ptrs[kMtpMergedMaxSlots]{};
+        uintptr_t state_ptrs_u[kMtpMergedMaxSlots]{};
+        uintptr_t slot_tagged_u[kMtpMergedMaxSlots]{};
         int slot_front_off[kMtpMergedMaxSlots]{};
         int slot_t_acc[kMtpMergedMaxSlots]{};
         bool any_host_spill = false;
+        bool all_q4_host_indirect_ok = true;
         bool any_kv_hybrid = false;
         bool all_same_kv = true;
         bool kv_fp8 = false;
@@ -3337,10 +3500,14 @@ struct MtpMergedPassFriend {
 
         int front_cursor = 0;
         for (int i = 0; i < chunk; ++i) {
-            const auto& it = items[order[static_cast<size_t>(i)]];
+            const auto& it = items[order[i]];
             strata::core::QsaState* st_i = &it.slot->kv_state_rw();
             states_acc[i] = st_i;
             slot_ptrs[i] = it.slot;
+            state_ptrs_u[i] = reinterpret_cast<uintptr_t>(st_i);
+            const uint64_t cp_tag = (it.slot->coupled_active_ ? 1ull : 0ull) |
+                                    (it.slot->m_q_ != nullptr ? 2ull : 0ull);
+            slot_tagged_u[i] = reinterpret_cast<uintptr_t>(it.slot) ^ static_cast<uintptr_t>(cp_tag);
             slot_front_off[i] = front_cursor;
             slot_t_acc[i] = it.keep;
             front_cursor += it.keep;
@@ -3350,6 +3517,12 @@ struct MtpMergedPassFriend {
             if (st_i->kv_hybrid) any_kv_hybrid = true;
             const bool fp8_i = strata::kernels::qsa_pools_fp8(strata::core::qsa_attn_pools(*st_i));
             any_kv_fp8 |= fp8_i;
+            if (!mtp_slot_q4_indirect_host_ok_agx(
+                    st_i->kv_mode, st_i->host.k_q4, st_i->host.v_q4,
+                    st_i->host_device_base, st_i->host_cpu_base,
+                    st_i->kv_q4, st_i->kv_int8, fp8_i, st_i->kv_hybrid)) {
+                all_q4_host_indirect_ok = false;
+            }
             if (i == 0) {
                 kv_fp8 = fp8_i;
             } else if (st_i->kv_q4 != states_acc[0]->kv_q4 || st_i->kv_int8 != states_acc[0]->kv_int8 ||
@@ -3362,15 +3535,19 @@ struct MtpMergedPassFriend {
         const int kv_mode = strata::core::mtp_indirect::attn_kv_mode_of(states_acc[0]->kv_q4, states_acc[0]->kv_int8);
         const uint32_t kv_tag = strata::core::mtp_indirect::kv_mode_tag(
             states_acc[0]->kv_q4, states_acc[0]->kv_int8, kv_fp8, states_acc[0]->kv_rot);
-        const bool use_indirect = !any_coupled && strata::core::mtp_indirect::can_use_indirect_pools(
-            /*mode=*/1, /*buffers_ready=*/true, any_host_spill, any_kv_hybrid, all_same_kv,
-            strata::kernels::native_rope_enabled(), split_attn_on, d.bm_indirect_disabled_, any_kv_fp8);
+        const bool eff_host_spill = any_host_spill && !(fast_stage && all_q4_host_indirect_ok);
+        const bool front_kv_indirect =
+            (fast_stage || !any_coupled) &&
+            strata::core::mtp_indirect::can_use_indirect_pools(
+                /*mode=*/1, /*buffers_ready=*/true, eff_host_spill, any_kv_hybrid, all_same_kv,
+                native_rope_on, split_attn_on, d.bm_indirect_disabled_, any_kv_fp8);
+        const bool use_host_q4_mirror = front_kv_indirect && fast_stage && d.st_.kv_q4;
 
-        // Strictly committed prefix SharedKvPool write preparation (ZERO speculative draft pages!)
+        // Strictly committed prefix SharedKvPool write preparation (ZERO speculative draft pages)
         int64_t chunk_need = 0;
         strata::core::SharedKvArena* chunk_arena = nullptr;
         for (int i = 0; i < chunk; ++i) {
-            const auto& it = items[order[static_cast<size_t>(i)]];
+            const auto& it = items[order[i]];
             const strata::core::QsaState& st_i = *states_acc[i];
             if (st_i.shared_kv && st_i.shared_kv->arena) {
                 chunk_arena = st_i.shared_kv->arena.get();
@@ -3385,7 +3562,7 @@ struct MtpMergedPassFriend {
             return 0;
         }
         for (int i = 0; i < chunk; ++i) {
-            const auto& it = items[order[static_cast<size_t>(i)]];
+            const auto& it = items[order[i]];
             strata::core::QsaState& st_i = *states_acc[i];
             if (st_i.shared_kv &&
                 !strata::core::shared_kv_prepare_write(*st_i.shared_kv, it.pos0, it.keep, d.cs_, err)) {
@@ -3395,39 +3572,19 @@ struct MtpMergedPassFriend {
         }
 
         const int tier_tag = d.vocab_tier_.enabled() ? d.vocab_tier_.active_tier : 0;
-        std::vector<uintptr_t> gkey;
-        gkey.reserve(static_cast<size_t>(8 + (use_indirect ? 0 : chunk * 3)));
-        gkey.push_back(kMtpFullChainCondMagic);
-        gkey.push_back(static_cast<uintptr_t>(n_front));
-        gkey.push_back(static_cast<uintptr_t>(chunk));
-        gkey.push_back(static_cast<uintptr_t>(
-            (static_cast<uint64_t>(kv_tag & 0xffffu) << 16) |
-            (static_cast<uint64_t>(n_drafts & 0xff) << 8) |
-            (static_cast<uint64_t>(tier_tag & 0xf) << 4) |
-            (has_floor ? 1ull : 0ull) |
-            (any_coupled ? 2ull : 0ull) |
-            (use_indirect ? 4ull : 0ull)));
-        gkey.push_back(static_cast<uintptr_t>(sl_win));
-        gkey.push_back(static_cast<uintptr_t>(sl_cap));
-        gkey.push_back(reinterpret_cast<uintptr_t>(m_all_matched_dev));
-        if (!use_indirect) {
-            for (int i = 0; i < chunk; ++i) {
-                gkey.push_back(reinterpret_cast<uintptr_t>(states_acc[i]));
-                gkey.push_back(static_cast<uintptr_t>(slot_t_acc[i]));
-                if (any_coupled) {
-                    const uint64_t cp_tag = (slot_ptrs[i]->coupled_active_ ? 1ull : 0ull) |
-                                            (slot_ptrs[i]->m_q_ != nullptr ? 2ull : 0ull);
-                    gkey.push_back(reinterpret_cast<uintptr_t>(slot_ptrs[i]) ^ static_cast<uintptr_t>(cp_tag));
-                }
-            }
-        }
+        const MtpBatchGraphKey gkey = mtp_make_full_chain_cond_graph_key_agx(
+            front_kv_indirect, any_coupled, n_front, chunk, n_drafts,
+            kv_tag, tier_tag, has_floor, sl_win, sl_cap,
+            reinterpret_cast<uintptr_t>(m_all_matched_dev),
+            state_ptrs_u, slot_t_acc, slot_tagged_u);
 
         cudaGraphExec_t exec = nullptr;
         bool cap_err = false;
         if (!capture_full_chain_cond_batch_slots(d, *st, gkey, n_front, chunk, n_drafts,
                                                  slot_front_off, slot_t_acc, states_acc, slot_ptrs,
-                                                 any_coupled, sl_win, sl_cap, has_floor, use_indirect,
-                                                 kv_mode, kv_fp8, m_all_matched_dev, exec, err, &cap_err)) {
+                                                 any_coupled, sl_win, sl_cap, has_floor, front_kv_indirect,
+                                                 use_host_q4_mirror, kv_mode, kv_fp8, m_all_matched_dev,
+                                                 exec, err, &cap_err)) {
             if (is_mtp_fatal_hw_or_oom_error_agx(err)) return 0;
             const bool can_fb = cap_err || is_mtp_capture_fallback_error_agx(err) ||
                                 err.find("requires CUDA") != std::string::npos ||
@@ -3445,30 +3602,41 @@ struct MtpMergedPassFriend {
         // BEFORE waiting on `wait_res_ev`/`wait_sam_ev` and launching `exec` (0 CPU sync on `prev_ev`!).
         const int stage_slot = st->acquire_batch_stage_slot();
         const MtpMergedPassState::BatchStagePtrs& sp = st->h_batch_stage[static_cast<size_t>(stage_slot)];
+        int32_t* const f_pos_dst = (fast_stage && native_rope_on) ? nullptr : sp.f_pos;
         for (int i = 0; i < chunk; ++i) {
-            const auto& it = items[order[static_cast<size_t>(i)]];
+            const auto& it = items[order[i]];
             const int off = slot_front_off[i];
             const strata::kernels::QsaAttnPools pool_i = strata::core::qsa_attn_pools(*states_acc[i]);
+            const MtpIndirectHostQ4 host_q4_i =
+                (states_acc[i]->host.k_q4 != nullptr)
+                    ? MtpIndirectHostQ4{states_acc[i]->host.k_q4, states_acc[i]->host.v_q4}
+                    : MtpIndirectHostQ4{nullptr, nullptr};
             for (int k = 0; k < it.keep; ++k) {
                 const int r = off + k;
                 sp.f_tok[r] = it.tokens[k];
-                put_step_row(sp.f_step, sp.f_pos, sp.f_pos_kv, r, it.pos0 + k, NH, NKV);
+                put_step_row(sp.f_step, f_pos_dst, sp.f_pos_kv, r, it.pos0 + k, NH, NKV);
                 sp.f_R_src[r] = it.R_rows + static_cast<size_t>(k) * HCN;
-                if (use_indirect) sp.f_pools[r] = pool_i;
+                if (front_kv_indirect) {
+                    sp.f_pools[r] = pool_i;
+                    if (use_host_q4_mirror) sp.f_host_q4[r] = host_q4_i;
+                }
             }
             const int a = it.keep - 1;
             sp.acc_idx[i] = off + a;
             sp.acc_floor[i] = static_cast<int32_t>(std::min<int64_t>(it.slot->cell_floor(), 0x7fffffff));
-            if (use_indirect) sp.acc_pools[i] = pool_i;
+            if (front_kv_indirect) sp.acc_pools[i] = pool_i;
             for (int ds = 0; ds < n_drafts; ++ds) {
-                put_step_row(sp.d_step, sp.d_pos, sp.d_pos_kv, ds * S + i,
+                const auto& dm = sp.steps[static_cast<size_t>(ds)];
+                put_step_row(dm.d_step, dm.d_pos, dm.d_pos_kv, i,
                              strata::core::coupled_draft_cell(it.pos0, a, ds), NH, NKV);
-                put_step_row(sp.c_step, nullptr, nullptr, ds * S + i, it.pos0 + a, NH, NKV);
+                put_step_row(dm.c_step, nullptr, nullptr, i, it.pos0 + a, NH, NKV);
             }
         }
         const uint8_t* const h_stage_src =
             st->h_batch_stage_ring + static_cast<size_t>(stage_slot) * static_cast<size_t>(st->batch_stage_bytes);
-        if (cudaMemcpyAsync(st->d_stage_begin, h_stage_src, static_cast<size_t>(st->batch_stage_bytes),
+        const size_t active_stage_bytes = static_cast<size_t>(
+            st->batch_stage_layout.active_bytes(n_drafts, fast_stage, native_rope_on, kMergedStepMaxJ));
+        if (cudaMemcpyAsync(st->d_stage_begin, h_stage_src, active_stage_bytes,
                             cudaMemcpyHostToDevice, d.cs_) != cudaSuccess ||
             cudaEventRecord(st->batch_stage_ev[static_cast<size_t>(stage_slot)], d.cs_) != cudaSuccess) {
             err = std::string("mtp full-chain cond stage H2D: ") + cudaGetErrorString(cudaGetLastError());
@@ -3477,7 +3645,7 @@ struct MtpMergedPassFriend {
         st->batch_stage_ev_rec[static_cast<size_t>(stage_slot)] = 1;
 
         // Order `d.cs_` behind BOTH group residual arrival (`wait_res_ev`) AND GPU SAM lookup completion
-        // (`wait_sam_ev`, cross-device safe without P2P so `h_sam_grp[gi].all_matched` is visible via ld.global.cv!).
+        // (`wait_sam_ev`, cross-device safe without P2P so `h_sam_grp[gi].all_matched` is visible via ld.global.cv).
         if (wait_res_ev != nullptr &&
             cudaStreamWaitEvent(d.cs_, static_cast<cudaEvent_t>(wait_res_ev), 0) != cudaSuccess) {
             err = std::string("mtp full-chain cond wait_res_ev: ") + cudaGetErrorString(cudaGetLastError());
@@ -3490,22 +3658,30 @@ struct MtpMergedPassFriend {
 
         if (env().mtp_reuse_qsa_index && st->d_qsa_sel_slots != nullptr) {
             for (int i = 0; i < chunk; ++i) {
-                const auto& it = items[order[static_cast<size_t>(i)]];
+                const auto& it = items[order[i]];
                 int32_t* dst_sel = st->d_qsa_sel_slots + static_cast<size_t>(i) * cuda::kMtpQsaReuseTotalInts;
+                cudaError_t qce = cudaSuccess;
                 if (it.slot->qsa_sel_row_ != nullptr && it.slot->qsa_sel_cap_ > 0) {
                     const int cp_n = std::min(it.slot->qsa_sel_cap_, 2051);
-                    (void) cudaMemcpyAsync(dst_sel, it.slot->qsa_sel_row_, static_cast<size_t>(cp_n) * sizeof(int32_t),
-                                           cudaMemcpyDeviceToDevice, d.cs_);
-                    if (cp_n < cuda::kMtpQsaReuseHalfInts) {
-                        (void) cudaMemsetAsync(dst_sel + cp_n, 0xff,
-                                               static_cast<size_t>(cuda::kMtpQsaReuseHalfInts - cp_n) * sizeof(int32_t),
-                                               d.cs_);
+                    qce = cudaMemcpyAsync(dst_sel, it.slot->qsa_sel_row_, static_cast<size_t>(cp_n) * sizeof(int32_t),
+                                          cudaMemcpyDeviceToDevice, d.cs_);
+                    if (qce == cudaSuccess && cp_n < cuda::kMtpQsaReuseHalfInts) {
+                        qce = cudaMemsetAsync(dst_sel + cp_n, 0xff,
+                                              static_cast<size_t>(cuda::kMtpQsaReuseHalfInts - cp_n) * sizeof(int32_t),
+                                              d.cs_);
                     }
-                    (void) cudaMemsetAsync(dst_sel + cuda::kMtpQsaReuseCountIdx, 0xff, sizeof(int32_t), d.cs_);
+                    if (qce == cudaSuccess) {
+                        qce = cudaMemsetAsync(dst_sel + cuda::kMtpQsaReuseCountIdx, 0xff, sizeof(int32_t), d.cs_);
+                    }
                 } else {
-                    (void) cudaMemsetAsync(dst_sel, 0xff,
-                                           static_cast<size_t>(cuda::kMtpQsaReuseTotalInts) * sizeof(int32_t),
-                                           d.cs_);
+                    qce = cudaMemsetAsync(dst_sel, 0xff,
+                                          static_cast<size_t>(cuda::kMtpQsaReuseTotalInts) * sizeof(int32_t),
+                                          d.cs_);
+                }
+                if (qce != cudaSuccess) {
+                    err = std::string("mtp full-chain qsa_sel stage failed: ") + cudaGetErrorString(qce);
+                    (void) cudaGetLastError();
+                    return 0;
                 }
             }
         }
@@ -3515,11 +3691,24 @@ struct MtpMergedPassFriend {
             err = std::string("mtp full-chain cond launch: ") + cudaGetErrorString(cudaGetLastError());
             return 0;
         }
-        const size_t n_out_elems = static_cast<size_t>(n_drafts) * static_cast<size_t>(S);
-        if (cudaMemcpyAsync(pinned_out_drafts, st->d_out_ids, n_out_elems * sizeof(int32_t),
-                            cudaMemcpyDeviceToHost, d.cs_) != cudaSuccess ||
-            cudaMemcpyAsync(pinned_out_probs, st->d_out_probs, n_out_elems * sizeof(float),
-                            cudaMemcpyDeviceToHost, d.cs_) != cudaSuccess ||
+        const size_t n_out_bytes = static_cast<size_t>(n_drafts) * static_cast<size_t>(S) * sizeof(int32_t);
+        const size_t out_block_bytes =
+            static_cast<size_t>(kMergedStepMaxJ) * static_cast<size_t>(S) * sizeof(int32_t);
+        const bool packed_d2h =
+            fast_stage &&
+            (reinterpret_cast<const uint8_t*>(st->d_out_probs) ==
+             reinterpret_cast<const uint8_t*>(st->d_out_ids) + out_block_bytes) &&
+            (reinterpret_cast<const uint8_t*>(pinned_out_probs) ==
+             reinterpret_cast<const uint8_t*>(pinned_out_drafts) + out_block_bytes);
+        const bool d2h_ok = packed_d2h
+            ? (cudaMemcpyAsync(pinned_out_drafts, st->d_out_ids,
+                               out_block_bytes + n_out_bytes,
+                               cudaMemcpyDeviceToHost, d.cs_) == cudaSuccess)
+            : (cudaMemcpyAsync(pinned_out_drafts, st->d_out_ids, n_out_bytes,
+                               cudaMemcpyDeviceToHost, d.cs_) == cudaSuccess &&
+               cudaMemcpyAsync(pinned_out_probs, st->d_out_probs, n_out_bytes,
+                               cudaMemcpyDeviceToHost, d.cs_) == cudaSuccess);
+        if (!d2h_ok ||
             cudaEventRecord(static_cast<cudaEvent_t>(done_ev), d.cs_) != cudaSuccess) {
             err = std::string("mtp full-chain cond D2H/event: ") + cudaGetErrorString(cudaGetLastError());
             return 0;
@@ -3533,7 +3722,7 @@ struct MtpMergedPassFriend {
             }
         }
         for (int i = 0; i < chunk; ++i) {
-            const int orig_idx = order[static_cast<size_t>(i)];
+            const int orig_idx = order[i];
             out_rank_for_item[orig_idx] = i;
             ++items[orig_idx].slot->rounds;
         }
@@ -3570,7 +3759,7 @@ int mtp_try_draft_single_merged_agx(strata::core::MtpDrafter& d, int T, const in
                                     int64_t p, int a, int32_t* drafts, std::string& err,
                                     float* probs, float min_p, int* n_drafts,
                                     strata::core::MtpDrafter::DraftResult* result) {
-    // Guard against WS-17 solo C1 hijack (+20-35% C1 regression): solo single-slot drafting stays on
+    // Guard against solo C1 hijack (+20-35% C1 regression): solo single-slot drafting stays on
     // zero-overhead upstream MtpDrafter::draft; merged pass is strictly multi-slot (n_items >= 2).
     (void) d; (void) T; (void) tokens; (void) p; (void) a; (void) drafts; (void) err;
     (void) probs; (void) min_p; (void) n_drafts; (void) result;
@@ -3618,11 +3807,13 @@ int mtp_launch_wide_slots_async_agx(strata::core::MtpDrafter& d,
                                     void* wait_ev, void* done_ev,
                                     int32_t* pinned_out_drafts, float* pinned_out_probs,
                                     int* out_rank_for_item, int& out_stride,
-                                    std::string& err) {
+                                    std::string& err,
+                                    bool skip_can_draft_check) {
     if (n_items < 2) return -1;
     return MtpMergedPassFriend::try_draft_slots_core(
         d, items, n_items, err, n_drafts, /*async_mode=*/true,
-        wait_ev, done_ev, pinned_out_drafts, pinned_out_probs, out_rank_for_item, &out_stride);
+        wait_ev, done_ev, pinned_out_drafts, pinned_out_probs, out_rank_for_item, &out_stride,
+        skip_can_draft_check);
 }
 
 int mtp_try_launch_cond_sam_handoff_agx(strata::core::MtpDrafter& d,
@@ -3652,11 +3843,13 @@ int mtp_try_launch_full_chain_cond_wide_agx(strata::core::MtpDrafter& d,
                                             void* wait_res_ev, void* wait_sam_ev, void* done_ev,
                                             int32_t* pinned_out_drafts, float* pinned_out_probs,
                                             int* out_rank_for_item, int& out_stride,
-                                            std::string& err) noexcept {
+                                            std::string& err,
+                                            bool skip_can_draft_check) noexcept {
     try {
         return MtpMergedPassFriend::try_launch_full_chain_cond_wide(
             d, items, n_items, n_drafts, m_all_matched_dev, wait_res_ev, wait_sam_ev, done_ev,
-            pinned_out_drafts, pinned_out_probs, out_rank_for_item, out_stride, err);
+            pinned_out_drafts, pinned_out_probs, out_rank_for_item, out_stride, err,
+            skip_can_draft_check);
     } catch (const std::exception& e) {
         err = std::string("mtp full-chain cond: ") + e.what();
         return 0;

@@ -55,16 +55,16 @@ void write_text_file(const std::filesystem::path& p, const std::string& body) {
 void test_sysfs_parsers_and_bw_physics() {
     std::string dom;
     const auto cpu_anc = strata::agx::parse_pci_bridge_ancestors(
-        "/sys/devices/pci0000:00/0000:00:03.2/0000:40:00.0", "0000:40:00.0", &dom);
+        "/sys/devices/pci0000:00/0000:00:0a.2/0000:10:00.0", "0000:10:00.0", &dom);
     CHECK(dom == "pci0000:00", "CPU-direct domain parsed");
-    CHECK(cpu_anc.size() == 1u && cpu_anc[0] == "0000:00:03.2", "CPU-direct depth == 1");
+    CHECK(cpu_anc.size() == 1u && cpu_anc[0] == "0000:00:0a.2", "CPU-direct depth == 1");
 
     const auto pch_anc = strata::agx::parse_pci_bridge_ancestors(
-        "/sys/devices/pci0000:00/0000:00:01.2/0000:02:00.0/0000:03:01.0/0000:04:00.0",
-        "0000:04:00.0", &dom);
+        "/sys/devices/pci0000:00/0000:00:0b.1/0000:0c:00.0/0000:0d:01.0/0000:42:00.0",
+        "0000:42:00.0", &dom);
     CHECK(dom == "pci0000:00", "chipset domain parsed");
-    CHECK(pch_anc.size() == 3u && pch_anc[0] == "0000:00:01.2" && pch_anc[2] == "0000:03:01.0",
-          "chipset depth == 3 with exact root port 0000:00:01.2");
+    CHECK(pch_anc.size() == 3u && pch_anc[0] == "0000:00:0b.1" && pch_anc[2] == "0000:0d:01.0",
+          "chipset depth == 3 with exact root port 0000:00:0b.1");
 
     CHECK(strata::agx::parse_pcie_link_gen("16.0 GT/s PCIe") == 4, "16 GT/s -> Gen4");
     CHECK(strata::agx::parse_pcie_link_gen("8.0 GT/s PCIe") == 3, "8 GT/s -> Gen3");
@@ -111,31 +111,31 @@ void test_synthetic_sysfs_auto_topology() {
         fs::create_symlink(full, bus / bdf);
     };
 
-    // 3x CPU-direct GPUs (depth=1) + 1x chipset-routed GPU (depth=3 behind 0000:00:01.2)
-    make_node("0000:00:03.2", "0000:00:03.2", "16.0 GT/s PCIe", "4", "");
-    make_node("0000:00:03.2/0000:40:00.0", "0000:40:00.0", "16.0 GT/s PCIe", "4", "identity");
+    // 3x CPU-direct GPUs (depth=1) + 1x chipset-routed GPU (depth=3 behind 0000:00:0b.1)
+    make_node("0000:00:0a.2", "0000:00:0a.2", "16.0 GT/s PCIe", "4", "");
+    make_node("0000:00:0a.2/0000:10:00.0", "0000:10:00.0", "16.0 GT/s PCIe", "4", "identity");
 
-    make_node("0000:00:03.1", "0000:00:03.1", "16.0 GT/s PCIe", "8", "");
-    make_node("0000:00:03.1/0000:3f:00.0", "0000:3f:00.0", "16.0 GT/s PCIe", "8", "identity");
+    make_node("0000:00:0a.1", "0000:00:0a.1", "16.0 GT/s PCIe", "8", "");
+    make_node("0000:00:0a.1/0000:20:00.0", "0000:20:00.0", "16.0 GT/s PCIe", "8", "identity");
 
-    make_node("0000:00:03.3", "0000:00:03.3", "16.0 GT/s PCIe", "4", "");
-    make_node("0000:00:03.3/0000:41:00.0", "0000:41:00.0", "16.0 GT/s PCIe", "4", "identity");
+    make_node("0000:00:0a.3", "0000:00:0a.3", "16.0 GT/s PCIe", "4", "");
+    make_node("0000:00:0a.3/0000:30:00.0", "0000:30:00.0", "16.0 GT/s PCIe", "4", "identity");
 
-    make_node("0000:00:01.2", "0000:00:01.2", "16.0 GT/s PCIe", "4", "");
-    make_node("0000:00:01.2/0000:02:00.0", "0000:02:00.0", "16.0 GT/s PCIe", "4", "");
-    make_node("0000:00:01.2/0000:02:00.0/0000:03:01.0", "0000:03:01.0", "16.0 GT/s PCIe", "4", "");
-    make_node("0000:00:01.2/0000:02:00.0/0000:03:01.0/0000:04:00.0", "0000:04:00.0", "16.0 GT/s PCIe", "4", "identity");
+    make_node("0000:00:0b.1", "0000:00:0b.1", "16.0 GT/s PCIe", "4", "");
+    make_node("0000:00:0b.1/0000:0c:00.0", "0000:0c:00.0", "16.0 GT/s PCIe", "4", "");
+    make_node("0000:00:0b.1/0000:0c:00.0/0000:0d:01.0", "0000:0d:01.0", "16.0 GT/s PCIe", "4", "");
+    make_node("0000:00:0b.1/0000:0c:00.0/0000:0d:01.0/0000:42:00.0", "0000:42:00.0", "16.0 GT/s PCIe", "4", "identity");
 
-    // Also add an all-CPU-direct 4th GPU on dedicated CPU M.2_1 (0000:00:01.1 -> 0000:01:00.0)
-    make_node("0000:00:01.1", "0000:00:01.1", "16.0 GT/s PCIe", "4", "");
-    make_node("0000:00:01.1/0000:01:00.0", "0000:01:00.0", "16.0 GT/s PCIe", "4", "identity");
+    // Also add an all-CPU-direct 4th GPU on dedicated synthetic root port (0000:00:0e.1 -> 0000:50:00.0)
+    make_node("0000:00:0e.1", "0000:00:0e.1", "16.0 GT/s PCIe", "4", "");
+    make_node("0000:00:0e.1/0000:50:00.0", "0000:50:00.0", "16.0 GT/s PCIe", "4", "identity");
 
     const fs::path cmdline = root / "cmdline";
     write_text_file(cmdline, "BOOT_IMAGE=/vmlinuz root=/dev/sda2 iommu=pt quiet\n");
 
-    // Case A: Standard asymmetric 3+1 ordering (CUDA0=40:00, CUDA1=3f:00, CUDA2=41:00, CUDA3=04:00)
+    // Case A: Standard asymmetric 3+1 ordering (synthetic BDFs)
     std::vector<strata::agx::PciDeviceTopoInfo> stock_devs;
-    const std::vector<std::string> stock_bdfs = {"0000:40:00.0", "0000:3f:00.0", "0000:41:00.0", "0000:04:00.0"};
+    const std::vector<std::string> stock_bdfs = {"0000:10:00.0", "0000:20:00.0", "0000:30:00.0", "0000:42:00.0"};
     for (int i = 0; i < 4; ++i) {
         stock_devs.push_back(strata::agx::probe_linux_pci_device_sysfs(
             i, i, stock_bdfs[static_cast<size_t>(i)], bus.string(), cmdline.string()));
@@ -157,16 +157,16 @@ void test_synthetic_sysfs_auto_topology() {
     CHECK(h12 && h12->fabric_class == strata::agx::HopFabricClass::CpuDirectFabric && !h12->requires_uplink_arbiter,
           "Hop 1->2 CPU-direct, no arbiter");
     CHECK(h23 && h23->fabric_class == strata::agx::HopFabricClass::ChipsetUplinkHop && h23->requires_uplink_arbiter &&
-              h23->shares_chipset_uplink && h23->arbiter_key == "0000:00:01.2",
-          "Hop 2->3 classified chipset-uplink bound to 0000:00:01.2");
+              h23->shares_chipset_uplink && h23->arbiter_key == "0000:00:0b.1",
+          "Hop 2->3 classified chipset-uplink bound to 0000:00:0b.1");
     CHECK(hmtp && hmtp->fabric_class == strata::agx::HopFabricClass::ChipsetUplinkHop &&
               hmtp->requires_uplink_arbiter && hmtp->shares_chipset_uplink &&
               hmtp->arbiter_key == h23->arbiter_key,
           "GroupMtp 3<->0 shares EXACT same chipset arbiter key as Stage 2->3");
 
-    // Case B: Permuted device order (chipset GPU placed at Stage 0 -> zero hardcoded BDF assumption!)
+    // Case B: Permuted device order (chipset GPU placed at Stage 0 -> zero hardcoded BDF assumption)
     std::vector<strata::agx::PciDeviceTopoInfo> perm_devs;
-    const std::vector<std::string> perm_bdfs = {"0000:04:00.0", "0000:40:00.0", "0000:3f:00.0", "0000:41:00.0"};
+    const std::vector<std::string> perm_bdfs = {"0000:42:00.0", "0000:10:00.0", "0000:20:00.0", "0000:30:00.0"};
     for (int i = 0; i < 4; ++i) {
         perm_devs.push_back(strata::agx::probe_linux_pci_device_sysfs(
             i, i, perm_bdfs[static_cast<size_t>(i)], bus.string(), cmdline.string()));
@@ -177,9 +177,9 @@ void test_synthetic_sysfs_auto_topology() {
     CHECK(perm_rep.cpu_direct_hop_mask == 0x6u, "Hops 1->2 (0x2) and 2->3 (0x4) are now CPU-direct (0x6)");
     CHECK(perm_rep.chipset_hop_mask == 0x9u, "Hop 0->1 (0x1) and GroupMtp 3<->0 (0x8) are now chipset hops (0x9)");
 
-    // Case C: All-4 CPU-direct (hypothetical M.2_1 relocation) -> zero chipset hops!
+    // Case C: All-4 CPU-direct (hypothetical dedicated slot relocation) -> zero chipset hops.
     std::vector<strata::agx::PciDeviceTopoInfo> all_cpu_devs;
-    const std::vector<std::string> cpu_bdfs = {"0000:40:00.0", "0000:3f:00.0", "0000:41:00.0", "0000:01:00.0"};
+    const std::vector<std::string> cpu_bdfs = {"0000:10:00.0", "0000:20:00.0", "0000:30:00.0", "0000:50:00.0"};
     for (int i = 0; i < 4; ++i) {
         all_cpu_devs.push_back(strata::agx::probe_linux_pci_device_sysfs(
             i, i, cpu_bdfs[static_cast<size_t>(i)], bus.string(), cmdline.string()));
@@ -218,8 +218,8 @@ void test_shared_pcie_switch_disambiguation() {
 
     // GPU0 & GPU1 on CPU root ports (depth=1); GPU2 & GPU3 behind a shared Broadcom/PLX switch (depth=3, common=2)
     std::vector<strata::agx::PciDeviceTopoInfo> devs = {
-        make_info(0, "0000:10:00.0", "/sys/devices/pci0000:00/0000:00:03.1/0000:10:00.0"),
-        make_info(1, "0000:20:00.0", "/sys/devices/pci0000:00/0000:00:03.2/0000:20:00.0"),
+        make_info(0, "0000:10:00.0", "/sys/devices/pci0000:00/0000:00:0a.1/0000:10:00.0"),
+        make_info(1, "0000:20:00.0", "/sys/devices/pci0000:00/0000:00:0a.2/0000:20:00.0"),
         make_info(2, "0000:32:00.0", "/sys/devices/pci0000:00/0000:00:05.1/0000:30:00.0/0000:31:01.0/0000:32:00.0"),
         make_info(3, "0000:33:00.0", "/sys/devices/pci0000:00/0000:00:05.1/0000:30:00.0/0000:31:02.0/0000:33:00.0"),
     };
@@ -254,10 +254,10 @@ void test_asymmetric_transfer_planner() {
     };
 
     const auto rep = strata::agx::detect_asymmetric_chipset_hops({
-        make_info(0, "0000:40:00.0", "/sys/devices/pci0000:00/0000:00:03.2/0000:40:00.0", 4),
-        make_info(1, "0000:3f:00.0", "/sys/devices/pci0000:00/0000:00:03.1/0000:3f:00.0", 8),
-        make_info(2, "0000:41:00.0", "/sys/devices/pci0000:00/0000:00:03.3/0000:41:00.0", 4),
-        make_info(3, "0000:04:00.0", "/sys/devices/pci0000:00/0000:00:01.2/0000:02:00.0/0000:03:01.0/0000:04:00.0", 4),
+        make_info(0, "0000:10:00.0", "/sys/devices/pci0000:00/0000:00:0a.2/0000:10:00.0", 4),
+        make_info(1, "0000:20:00.0", "/sys/devices/pci0000:00/0000:00:0a.1/0000:20:00.0", 8),
+        make_info(2, "0000:30:00.0", "/sys/devices/pci0000:00/0000:00:0a.3/0000:30:00.0", 4),
+        make_info(3, "0000:42:00.0", "/sys/devices/pci0000:00/0000:00:0b.1/0000:0c:00.0/0000:0d:01.0/0000:42:00.0", 4),
     });
 
     const auto* h01 = rep.find_hop_by_bit(0);
@@ -275,21 +275,21 @@ void test_asymmetric_transfer_planner() {
     CHECK(dec01.overlapped_exposed_us > 10.0 && dec01.overlapped_exposed_us < 40.0,
           "CPU-direct decode latency in expected ~15-30 us range");
 
-    // 2) Chipset 2->3 prefill 64 MiB BF16 (T=4096, D=8192, sizeof(bf16)=2) -> 16 x 4 MiB micro-slices!
+    // 2) Chipset 2->3 prefill 64 MiB BF16 (T=4096, D=8192, sizeof(bf16)=2) -> 16 x 4 MiB micro-slices.
     const auto pf23_64 = strata::agx::plan_asymmetric_hop_transfer(
         *h23, strata::agx::HopTransferWorkload::PrefillChunk, 4096, 8192, 2, /*p2p=*/false,
         /*slice_mib=*/4, /*prev_last_layer_us=*/9500.0, /*next_first_layer_us=*/10100.0);
     CHECK(pf23_64.strategy == strata::agx::HopTransferStrategy::ChipsetOverlappedMicroSlice,
           "Chipset 2->3 prefill uses ChipsetOverlappedMicroSlice");
-    CHECK(pf23_64.requires_uplink_arbiter && pf23_64.arbiter_key == "0000:00:01.2",
-          "Chipset 2->3 prefill bound to 0000:00:01.2 arbiter");
+    CHECK(pf23_64.requires_uplink_arbiter && pf23_64.arbiter_key == "0000:00:0b.1",
+          "Chipset 2->3 prefill bound to 0000:00:0b.1 arbiter");
     CHECK(pf23_64.priority == strata::agx::X570TrafficPriority::LowPrefillSlice,
           "Prefill gets LowPrefillSlice priority");
     CHECK(pf23_64.slices.size() == 16u, "64 MiB / 4 MiB == exactly 16 micro-slices");
     CHECK(pf23_64.first_slice_latency_us < 1600.0, "Slice 0 arrives in < 1.6 ms (vs ~22.7 ms unoverlapped)");
     CHECK(pf23_64.overlap_efficiency > 0.85, "Stage 2 last-layer + Stage 3 first-layer hides >85% of hop");
 
-    // Verify exact contiguous row & byte coverage across all 16 slices + odd-tail T=1337!
+    // Verify exact contiguous row & byte coverage across all 16 slices + odd-tail T=1337.
     auto verify_contiguous = [&](const strata::agx::AsymmetricTransferSchedule& s, int64_t T, size_t row_bytes) {
         int64_t expected_r = 0;
         size_t expected_b = 0;
@@ -311,7 +311,7 @@ void test_asymmetric_transfer_planner() {
     CHECK(pf23_odd.slices.size() == 6u, "Odd-tail 1337 tokens (20.89 MiB) -> 6 micro-slices");
     verify_contiguous(pf23_odd, 1337, 8192u * 2u);
 
-    // 3) GroupMtp 3->0 return (6 slots x 32 KiB = 192 KiB) -> HighDecodeMtp on SAME arbiter key!
+    // 3) GroupMtp 3->0 return (6 slots x 32 KiB = 192 KiB) -> HighDecodeMtp on SAME arbiter key.
     const auto mtp30 = strata::agx::plan_asymmetric_hop_transfer(
         *hmtp, strata::agx::HopTransferWorkload::GroupMtpReturn, 6, 8192, 4, /*p2p=*/false, 4);
     CHECK(mtp30.priority == strata::agx::X570TrafficPriority::HighDecodeMtp,
@@ -328,7 +328,7 @@ void test_asymmetric_transfer_planner() {
 // Suite 5: Multi-Threaded X570UplinkArbiter Mutual-Exclusion, Preemption & Anti-Starvation Stress
 // =================================================================================================
 void test_uplink_arbiter_mutex_preemption_and_fairness() {
-    // 5a) Concurrent prefill micro-slices (2->3) vs bursty GroupMtp (3->0): prove ZERO overlap & preemption!
+    // 5a) Concurrent prefill micro-slices (2->3) vs bursty GroupMtp (3->0): prove ZERO overlap & preemption.
     strata::agx::X570UplinkArbiter arb(/*max_consecutive_high=*/4);
     std::atomic<int> active_holders{0};
     std::atomic<int> overlap_violations{0};
@@ -401,7 +401,7 @@ void test_uplink_arbiter_mutex_preemption_and_fairness() {
 
     const auto dst = det_arb.stats();
     CHECK(grant_order.size() == 4u, "All 4 queued waiters granted");
-    // First 2 grants must preempt LOW (max_consecutive_high=2), 3rd grant MUST escape starvation for LOW!
+    // First 2 grants must preempt LOW (max_consecutive_high=2), 3rd grant MUST escape starvation for LOW.
     CHECK(grant_order[0].rfind("HIGH-", 0) == 0 && grant_order[1].rfind("HIGH-", 0) == 0,
           "HighDecodeMtp strictly preempts queued LowPrefillSlice");
     CHECK(grant_order[2] == "LOW", "Anti-starvation cap grants LOW after 2 consecutive HIGH grants");
@@ -440,9 +440,9 @@ void test_opt_in_env_flags_and_registry() {
     strata::agx::reset_env_for_tests();
 
     // Registry maps same root port to same arbiter and distinct root ports to independent arbiters
-    auto& a1 = strata::agx::global_x570_uplink_registry().for_key("0000:00:01.2");
-    auto& a2 = strata::agx::global_x570_uplink_registry().for_key("0000:00:01.2");
-    auto& b1 = strata::agx::global_x570_uplink_registry().for_key("0000:00:01.3");
+    auto& a1 = strata::agx::global_x570_uplink_registry().for_key("0000:00:0b.1");
+    auto& a2 = strata::agx::global_x570_uplink_registry().for_key("0000:00:0b.1");
+    auto& b1 = strata::agx::global_x570_uplink_registry().for_key("0000:00:0b.2");
     CHECK(&a1 == &a2 && &a1 != &b1, "Per-root-port arbiter registry isolation exact");
 
     std::printf("[PASS] Suite 6: opt-in env flags (default=0, clamped 1..16 MiB) & arbiter registry\n");
@@ -465,10 +465,10 @@ void test_strict_iommu_fail_closed() {
     };
 
     const auto strict_rep = strata::agx::detect_asymmetric_chipset_hops({
-        make_info(0, "0000:40:00.0", "/sys/devices/pci0000:00/0000:00:03.2/0000:40:00.0", true),
-        make_info(1, "0000:3f:00.0", "/sys/devices/pci0000:00/0000:00:03.1/0000:3f:00.0", true),
-        make_info(2, "0000:41:00.0", "/sys/devices/pci0000:00/0000:00:03.3/0000:41:00.0", true),
-        make_info(3, "0000:04:00.0", "/sys/devices/pci0000:00/0000:00:01.2/0000:02:00.0/0000:03:01.0/0000:04:00.0", true),
+        make_info(0, "0000:10:00.0", "/sys/devices/pci0000:00/0000:00:0a.2/0000:10:00.0", true),
+        make_info(1, "0000:20:00.0", "/sys/devices/pci0000:00/0000:00:0a.1/0000:20:00.0", true),
+        make_info(2, "0000:30:00.0", "/sys/devices/pci0000:00/0000:00:0a.3/0000:30:00.0", true),
+        make_info(3, "0000:42:00.0", "/sys/devices/pci0000:00/0000:00:0b.1/0000:0c:00.0/0000:0d:01.0/0000:42:00.0", true),
     });
     CHECK(strict_rep.recommended_p2p_hop_mask == 0x0u,
           "Strict Linux IOMMU forces recommended_p2p_hop_mask == 0x0 (fail-closed)");
@@ -489,7 +489,7 @@ void test_partial_p2p_integration() {
     reg.register_stage(20, 2);
     reg.register_stage(32, 3);
 
-    // CPU-only mask 0x3 permits {0,1,2} interior pairs and excludes chipset GPU3!
+    // CPU-only mask 0x3 permits {0,1,2} interior pairs and excludes chipset GPU3.
     CHECK(reg.pair_allowed_by_mask(0, 1, 0x3u), "0<->1 allowed under 0x3");
     CHECK(reg.pair_allowed_by_mask(1, 2, 0x3u), "1<->2 allowed under 0x3");
     CHECK(reg.pair_allowed_by_mask(0, 2, 0x3u), "0<->2 CPU-direct pair allowed under 0x3");

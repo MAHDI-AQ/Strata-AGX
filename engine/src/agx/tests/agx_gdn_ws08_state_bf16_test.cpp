@@ -378,7 +378,7 @@ bool test_suite1_262k_decay_kl_table() {
             if (m == SimMode::Sfp16Replay32) kl_sfp16_rep = st.kl_30l;
             if (m == SimMode::Sfp16Replay32KahanI8) kl_sfp16_kahan = st.kl_30l;
         }
-        // Assert: plain BF16 per-step violates 1e-4, whereas Scaled-FP16 + Replay32 (+ Kahan) stays << 1e-5!
+        // Assert: plain BF16 per-step violates 1e-4, whereas Scaled-FP16 + Replay32 (+ Kahan) stays << 1e-5.
         if (!(kl_bf16_step > 1e-4)) ok = false;
         if (!(kl_sfp16_rep < 1e-5 && kl_sfp16_kahan < 1e-5)) ok = false;
         if (!(kl_sfp16_kahan * 100.0 < kl_bf16_step)) ok = false;
@@ -472,7 +472,7 @@ bool test_suite2_rne_decay_stall_and_d128_needle() {
         const double e_kah  = rel(v_kahan, true);
         std::printf("  [2A g=%.5f N=%6d] FP32=%.2e | BF16(F=1)=%.2e | BF16+Rep32=%.2e | SFP16+Rep32=%.2e | SFP16+Rep32+KahanI8=%.2e\n",
                     g, N, e_fp32, e_bf16, e_bf24, e_sf24, e_kah);
-        // BF16(F=1) completely stalls (> 1000% error), while KahanI8 stays within 1.5x of pure FP32!
+        // BF16(F=1) completely stalls (> 1000% error), while KahanI8 stays within 1.5x of pure FP32.
         if (!(e_bf16 > 10.0 && e_kah < std::max(5e-4, e_fp32 * 1.5))) ok = false;
     }
 
@@ -626,7 +626,7 @@ bool test_suite3_replay_ssm_v2_l32_parity() {
     for (auto& w : proj_W) w = static_cast<float>(nd(rng) * 0.15);
 
     const int plan[][2] = {
-        {4, 3}, {4, 4}, {4, 2}, {4, 3}, {4, 4}, {4, 3}, {4, 4}, {4, 2}, {4, 0},  // crosses L=32 flush (h+8>32) + full reject!
+        {4, 3}, {4, 4}, {4, 2}, {4, 3}, {4, 4}, {4, 3}, {4, 4}, {4, 2}, {4, 0},  // crosses L=32 flush (h+8>32) + full reject.
         {6, 5}, {8, 6}, {4, 3}, {12, 9}, {16, 11}, {4, 0}, {4, 4}, {3, 3}, {5, 4},
         {4, 3}, {4, 3}, {4, 3}, {4, 3}, {4, 3}, {4, 3}, {4, 3}, {4, 3}, {4, 3},
         {1, 1}, {2, 1}, {7, 5}, {8, 0}, {8, 7}, {16, 16}, {4, 2}, {4, 4}, {3, 2},
@@ -725,14 +725,14 @@ bool test_suite3_replay_ssm_v2_l32_parity() {
 
             if (!abort_no_commit) replay_ssm_v2_commit_cpu(hd, n_keep, kGdnReplayV2RingL);
 
-            // Mid-stream explicit flush back to canonical FP32 + lazy re-ingest on next step!
+            // Mid-stream explicit flush back to canonical FP32 + lazy re-ingest on next step.
             if (step == 22) {
                 replay_ssm_v2_flush_cpu(S_can.data(), hd, fmt, true);
                 if (hd.head_len != 0 || hd.state16_ready != 0) return false;
             }
         }
 
-        // Final flush back to canonical FP32 and verify double-flush idempotence!
+        // Final flush back to canonical FP32 and verify double-flush idempotence.
         replay_ssm_v2_flush_cpu(S_can.data(), hd, fmt, true);
         const std::vector<float> S_after_flush1 = S_can;
         replay_ssm_v2_flush_cpu(S_can.data(), hd, fmt, true);
@@ -757,7 +757,7 @@ bool test_suite3_replay_ssm_v2_l32_parity() {
     ok = run_fmt(GdnStateFormat::ScaledFp16, "ScaledFP16", 1e-6,  1e-3) && ok;
     ok = run_fmt(GdnStateFormat::Bf16,       "BF16",       5e-5,  1e-2) && ok;
 
-    // T=1 self-commit 70-step stress (verifies h=31 early flush triggers twice!)
+    // T=1 self-commit 70-step stress (verifies h=31 early flush triggers twice)
     {
         std::vector<double> S1_ref(kS * kS, 0.0);
         std::vector<float> S1_can(kS * kS, 0.0f);
@@ -814,7 +814,7 @@ bool test_suite4_standalone_state16_and_local_ulp_bounds() {
     std::printf("\n=== Suite 4: Standalone State16 (REPLAY_SSM=0) & Local-ULP INT8 [1e-18, 1e18] Bounds ===\n");
     bool ok = true;
 
-    // 4A: Local-ULP INT8 round-trip accuracy across 36 orders of magnitude + NaN preservation!
+    // 4A: Local-ULP INT8 round-trip accuracy across 36 orders of magnitude + NaN preservation.
     const float scales[] = {1e-18f, 1e-8f, 1e-3f, 1.0f, 1e4f, 1e12f, 1e18f};
     std::mt19937 rng(440011u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -823,7 +823,7 @@ bool test_suite4_standalone_state16_and_local_ulp_bounds() {
         std::vector<float> vals(1024);
         float amax = 0.0f;
         for (int i = 0; i < 1024; ++i) {
-            // Mix full-scale entries and 100x smaller entries inside the same head!
+            // Mix full-scale entries and 100x smaller entries inside the same head.
             vals[i] = nd(rng) * mag * ((i & 1) ? 1.0f : 0.01f);
             amax = std::max(amax, std::fabs(vals[i]));
         }
@@ -845,12 +845,12 @@ bool test_suite4_standalone_state16_and_local_ulp_bounds() {
     const uint16_t nan_h = f32_to_f16_rn(std::numeric_limits<float>::quiet_NaN());
     if (!std::isnan(f16_to_f32(nan_h))) ok = false;
     if (encode_local_ulp_i8(nan_h, 0.0f, 0) != 0) ok = false;
-    const bool ulp_ok = (worst_rel_ulp < 1e-5);  // < 2^-17 = 7.6e-6!
+    const bool ulp_ok = (worst_rel_ulp < 1e-5);  // < 2^-17 = 7.6e-6.
     std::printf("  [4A Local-ULP INT8 1e-18..1e18] worst_rel_err=%.3e (< 1e-5, 17-bit eff) -> %s\n",
                 worst_rel_ulp, ulp_ok ? "PASS" : "FAIL");
     ok = ok && ulp_ok;
 
-    // 4B: Standalone STRATA_GDN_STATE_BF16=1 (Bf16) vs 2 (ScaledFp16) verify + staged commit + flush!
+    // 4B: Standalone STRATA_GDN_STATE_BF16=1 (Bf16) vs 2 (ScaledFp16) verify + staged commit + flush.
     std::vector<double> S_ref(kS * kS, 0.0);
     std::vector<float> S_b(kS * kS, 0.0f), S_s(kS * kS, 0.0f);
     for (int i = 0; i < kS * kS; ++i) {
@@ -936,7 +936,7 @@ bool test_suite5_env_contract_and_roofline() {
     ok = ok && strata::agx::env().gdn_replay_ssm;
     ok = ok && (strata::agx::env().gdn_replay_ssm_l == 32);
 
-    // Explicit STRATA_GDN_REPLAY_SSM=0 overrides STRATA_GDN_REPLAY_SSM_L=32!
+    // Explicit STRATA_GDN_REPLAY_SSM=0 overrides STRATA_GDN_REPLAY_SSM_L=32.
     set_env_var("STRATA_GDN_REPLAY_SSM", "0");
     strata::agx::reset_env_for_tests();
     ok = ok && (!strata::agx::env().gdn_replay_ssm);
@@ -955,9 +955,9 @@ bool test_suite5_env_contract_and_roofline() {
 
     // Speculative T=4, avg_acc=3 -> upstream FP32 = 3 * 60 = 180 MiB/step/slot
     const double up_spec_mib = 3.0 * kFp32LayerMiB * kLayers;                      // 180.00 MiB
-    // Standalone STRATA_GDN_STATE_BF16=1|2 = 3 * 30 = 90 MiB/step/slot (2.00x exact!)
+    // Standalone STRATA_GDN_STATE_BF16=1|2 = 3 * 30 = 90 MiB/step/slot (2.00x exact)
     const double s16_standalone_mib = 3.0 * kS16LayerMiB * kLayers;                // 90.00 MiB
-    // ReplaySSM v2 (L=32, T=4, a=3): flush triggers at h + 8 > 32 -> h >= 25 (every 9 steps!)
+    // ReplaySSM v2 (L=32, T=4, a=3): flush triggers at h + 8 > 32 -> h >= 25 (every 9 steps)
     constexpr double kFlushPeriodSteps = 9.0;
     const double ring_write_t4_mib = (32.0 * 4.0 * 2.0 * 128.0 * 4.0) / (1024.0 * 1024.0) * kLayers;  // 3.75 MiB
     const double ring_read_avg12_mib = (32.0 * 12.0 * 2.0 * 128.0 * 4.0) / (1024.0 * 1024.0) * kLayers;  // 11.25 MiB (cold DRAM)
@@ -965,8 +965,8 @@ bool test_suite5_env_contract_and_roofline() {
     const double s16_rep32_l2warm_mib = (kS16LayerMiB * kLayers) +
                                         (kS16LayerMiB * kLayers) / kFlushPeriodSteps +
                                         (2.0 * kI8LayerMiB * kLayers) / kFlushPeriodSteps +
-                                        ring_write_t4_mib;                         // 40.42 MiB/step/slot!
-    const double s16_rep32_cold_mib   = s16_rep32_l2warm_mib + ring_read_avg12_mib; // 51.67 MiB/step/slot!
+                                        ring_write_t4_mib;                         // 40.42 MiB/step/slot.
+    const double s16_rep32_cold_mib   = s16_rep32_l2warm_mib + ring_read_avg12_mib; // 51.67 MiB/step/slot.
 
     const bool roof_ok = (std::fabs(up_spec_mib - 180.0) < 1e-9) &&
                          (std::fabs(s16_standalone_mib - 90.0) < 1e-9) &&

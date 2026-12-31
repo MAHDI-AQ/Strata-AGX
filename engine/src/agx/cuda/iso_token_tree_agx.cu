@@ -1,9 +1,9 @@
-// src/agx/cuda/iso_token_tree_agx.cu - Zero-Spill, Zero-FP64, Coherent-Load CUDA Kernels for
+// src/agx/cuda/iso_token_tree_agx.cu - Zero-Reg-Spill, Zero-FP64, Coherent-Load CUDA Kernels for
 // WT=32 Iso-Budget 2-Branch Verification Trees (`STRATA_TOKEN_TREE_ISO2=1`, default=0):
 //   1. `iso_tree_moe_trunc_mask_agx_kernel`: Dead-branch & path-survival MoE expert pruning via
 //      coherent `ld.global.cv` reads (`LDG.*CONSTANT = 0`), leaving all live nodes 0-ULP untouched.
 //   2. `iso_tree_reject_sample_agx_kernel`: Single-warp-per-tree exact KL=0.0 two-branch sequential
-//      residual rejection sampler (pure FP32 + `__shared__` working arrays -> 0 B stack, 0 spills,
+//      residual rejection sampler (pure FP32 + `__shared__` working arrays -> 0 B stack, 0 B ptxas reg-spills,
 //      0 FP64, bit-exact `memcmp == 0` parity with `iso_tree_reject_sample_host`).
 //
 // Compiled standalone (-rdc=false, strict IEEE FP32 rounding) into `strata_kernels`.
@@ -89,7 +89,7 @@ __device__ __forceinline__ float ld_cv_f32(const float* p) noexcept {
 }
 
 // =================================================================================================
-// 1. Dead-Branch & Path-Survival MoE Expert Pruning Kernel (Single CTA, 128 threads, 0 spills)
+// 1. Dead-Branch & Path-Survival MoE Expert Pruning Kernel (Single CTA, 128 threads, 0 B ptxas reg-spills)
 // =================================================================================================
 
 __launch_bounds__(128, 4)
@@ -179,7 +179,7 @@ __global__ void iso_tree_moe_trunc_mask_agx_kernel(
 }
 
 // =================================================================================================
-// 2. Exact KL=0.0 Two-Branch Sequential Residual Rejection Kernel (1 warp / tree, 0 spills, 0 FP64)
+// 2. Exact KL=0.0 Two-Branch Sequential Residual Rejection Kernel (1 warp / tree, 0 B ptxas reg-spills, 0 FP64)
 // =================================================================================================
 
 __launch_bounds__(32, 4)

@@ -782,17 +782,28 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
     sys_text = messages[0].get("content")
     if not isinstance(sys_text, str):
         return messages
-    env_pos = sys_text.find("<env>\n")
-    if env_pos < 0:
-        return messages
-    # Strictly O(N) anchor: inspect only the optional header line immediately before <env>\n
-    # (bounded to <=512 chars so single-line prompts never trigger O(N^2) ReDoS on _ENV_BLOCK).
-    nl1 = sys_text.rfind("\n", 0, env_pos)
-    nl0 = sys_text.rfind("\n", 0, nl1) if nl1 > 0 else -1
-    hdr_start = max(nl0 + 1 if nl0 >= 0 else 0, env_pos - 512)
-    m = _ENV_BLOCK.search(sys_text, hdr_start)
-    if m is None:
-        return messages
+    # Strictly O(N) bounded search: pair each <env>\n with its next \n</env> and bound
+    # _ENV_BLOCK.search with endpos (plus <=512 chars for optional header line) so single-line
+    # or unclosed-<env> prompts never trigger O(N^2) ReDoS or skip a later valid block.
+    search_from = 0
+    m = None
+    while True:
+        env_pos = sys_text.find("<env>\n", search_from)
+        if env_pos < 0:
+            return messages
+        close_pos = sys_text.find("\n</env>", env_pos + len("<env>\n"))
+        if close_pos < 0:
+            return messages
+        end_pos = close_pos + len("\n</env>")
+        if end_pos < len(sys_text) and sys_text[end_pos] == "\n":
+            end_pos += 1
+        nl1 = sys_text.rfind("\n", 0, env_pos)
+        nl0 = sys_text.rfind("\n", 0, nl1) if nl1 > 0 else -1
+        hdr_start = max(nl0 + 1 if nl0 >= 0 else 0, env_pos - 512)
+        m = _ENV_BLOCK.search(sys_text, hdr_start, end_pos)
+        if m is not None:
+            break
+        search_from = env_pos + len("<env>\n")
     for i in range(1, len(messages)):
         if messages[i].get("role") != "user":
             continue
@@ -3806,7 +3817,7 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = False if self._force_think_end else self._quoted_think_end(i)
+                quoted = False if self._force_think_end else self._quoted_think_end(i)  # intentional override of upstream _special_think_tail check
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -162,6 +163,19 @@ class TestLocalCiMirror(unittest.TestCase):
             root = Path(td)
             _init_mini_repo(root)
             c1, t1 = lcm.resolve_commit_and_tree(root, "HEAD")
+            all_push_results = [{"step": s, "ok": True} for s in lcm.steps_for_profile("push")]
+            lcm.write_receipt(
+                root,
+                commit_sha=c1,
+                tree_sha=t1,
+                backend="wsl",
+                profile="push",
+                payload={"os_platform": "linux", "python_version": "3.12.13", "node_version": 22, "results": all_push_results},
+            )
+            ok1, msg1 = lcm.verify_receipt(root, c1, require_linux=True)
+            self.assertTrue(ok1, msg1)
+
+            # Partial steps_passed receipt MUST be rejected!
             lcm.write_receipt(
                 root,
                 commit_sha=c1,
@@ -170,10 +184,19 @@ class TestLocalCiMirror(unittest.TestCase):
                 profile="push",
                 payload={"os_platform": "linux", "python_version": "3.12.13", "node_version": 22, "results": [{"step": "docs", "ok": True}]},
             )
-            ok1, msg1 = lcm.verify_receipt(root, c1, require_linux=True)
-            self.assertTrue(ok1, msg1)
+            ok_partial, msg_partial = lcm.verify_receipt(root, c1, require_linux=True)
+            self.assertFalse(ok_partial)
+            self.assertIn("missing required push steps", msg_partial)
 
-            # New commit must immediately invalidate cached receipt!
+            # Restore full receipt then verify new commit invalidates it!
+            lcm.write_receipt(
+                root,
+                commit_sha=c1,
+                tree_sha=t1,
+                backend="wsl",
+                profile="push",
+                payload={"os_platform": "linux", "python_version": "3.12.13", "node_version": 22, "results": all_push_results},
+            )
             (root / "README.md").write_text("# Strata-AGX\nUpdated.\n", encoding="utf-8")
             _git(root, "add", "README.md")
             _git(root, "commit", "-m", "[Docs] update readme")
@@ -189,6 +212,45 @@ class TestLocalCiMirror(unittest.TestCase):
             bad_reg.write_text(json.dumps({"version": 1, "settings": []}), encoding="utf-8")
             errs = ssr.validate_on_disk_register(bad_reg)
             self.assertTrue(any("MISSING_SETTINGS" in e for e in errs), errs)
+
+    def test_fast_live_profile_defaults_boundary_to_repo_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_mini_repo(root)
+            # Copy real check_public_boundary.py so --live --profile fast --only boundary executes it end-to-end
+            src_cpb = (REPO_ROOT / "tools" / "agx" / "check_public_boundary.py").read_text(encoding="utf-8")
+            (root / "tools" / "agx" / "check_public_boundary.py").write_text(src_cpb, encoding="utf-8")
+            rc = lcm.main(["--repo", str(root), "--live", "--profile", "fast", "--only", "boundary", "--json"])
+            self.assertEqual(rc, 0)
+
+    def test_only_list_gates_boundary_history_in_linux_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_mini_repo(root)
+            calls: list[str] = []
+
+            def _fake_step(name, *args, **kwargs):
+                calls.append(name)
+                return {"step": name, "ok": True, "rc": 0, "seconds": 0.0, "output": "ok"}
+
+            with (
+                mock.patch.object(lcm, "detect_backend", return_value=("docker", "docker")),
+                mock.patch.object(lcm, "_run_clean_snapshot_linux", return_value=(True, {"ok": True, "results": []})),
+                mock.patch.object(lcm, "check_blob_hygiene", return_value=(True, "ok")),
+                mock.patch.object(lcm, "_run_step", side_effect=_fake_step),
+            ):
+                rc1 = lcm.main([
+                    "--repo", str(root), "--profile", "fast", "--only", "docs",
+                    "--base", "HEAD", "--head", "HEAD", "--json",
+                ])
+                self.assertEqual(rc1, 0)
+                self.assertNotIn("boundary-history", calls)
+                rc2 = lcm.main([
+                    "--repo", str(root), "--profile", "fast", "--only", "boundary-history",
+                    "--base", "HEAD", "--head", "HEAD", "--json",
+                ])
+                self.assertEqual(rc2, 0)
+                self.assertIn("boundary-history", calls)
 
 
 if __name__ == "__main__":

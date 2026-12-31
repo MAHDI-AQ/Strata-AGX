@@ -155,7 +155,7 @@ bool test_1_repack_and_gather_roundtrip(cudaStream_t st) {
             return false;
         }
 
-        // Gather ALL rows in shuffled order and verify memcmp == 0 vs original AoS!
+        // Gather ALL rows in shuffled order and verify memcmp == 0 vs original AoS.
         std::vector<int32_t> ids(static_cast<size_t>(rows));
         for (int i = 0; i < rows; ++i) ids[static_cast<size_t>(i)] = rows - 1 - i;
         int32_t* d_ids = nullptr;
@@ -274,7 +274,7 @@ bool test_3_screen_topk64_and_flash16_parity_and_graph(int dev, cudaStream_t st)
             fill_random_q6k(h_aos, kNIn, rows, rng, /*zero_weights=*/(adv == 1));
             if (adv == 1) {
                 // Inject -0.0f FP16 scales across rows 0..127 (locking -0.0f -> +0.0f canonicalization in Top-64 & Flash16)
-                // plus a NaN scale into masked row 17 to prove masked raw-nf survival!
+                // plus a NaN scale into masked row 17 to prove masked raw-nf survival.
                 const uint16_t kNegZero = 0x8000u;
                 for (int r = 0; r < std::min(rows, 128); ++r) {
                     for (int sb = 0; sb < (kNIn / 256); ++sb) {
@@ -305,11 +305,11 @@ bool test_3_screen_topk64_and_flash16_parity_and_graph(int dev, cudaStream_t st)
             const uint32_t mask_words = static_cast<uint32_t>((rows + 31) / 32);
             const uint32_t stride_w   = bm64_bitmask_stride_words(rows);
             std::vector<uint32_t> h_slab(static_cast<size_t>(kMaxT) * stride_w, 0u);
-            // Row 0: allow scattered tokens (explicitly EXCLUDE row 17 so NaN row is masked!)
+            // Row 0: allow scattered tokens (explicitly EXCLUDE row 17 so NaN row is masked)
             for (int tok = 32; tok < rows; tok += 19) {
                 h_slab[static_cast<size_t>(tok >> 5)] |= (1u << (static_cast<uint32_t>(tok) & 31u));
             }
-            // Row 1: all-zero mask -> all-masked fallback!
+            // Row 1: all-zero mask -> all-masked fallback.
 
             uint32_t* d_slab = nullptr;
             Topk64GrammarMaskTable* d_gm = nullptr;
@@ -414,7 +414,7 @@ bool test_3_screen_topk64_and_flash16_parity_and_graph(int dev, cudaStream_t st)
                     return false;
                 }
                 if (adv == 1) {
-                    // Verify masked NaN row 17 STILL triggered nf_flag == 1 on row 0!
+                    // Verify masked NaN row 17 STILL triggered nf_flag == 1 on row 0.
                     if (h_g16[0].nf_flag == 0u) {
                         std::fprintf(stderr, "FAIL masked NaN row lost nf_flag in flash16!\n");
                         return false;
@@ -497,7 +497,7 @@ bool test_4_wc_bridge_graph_replay_and_watchdog(int dev, cudaStream_t st) {
     CK(cudaMemsetAsync(d_rx_ep, 0, sizeof(uint32_t), st));
     CK(cudaStreamSynchronize(st));
 
-    // Capture push -> wait_and_pull into CUDA Graph and execute 8x mutating replays!
+    // Capture push -> wait_and_pull into CUDA Graph and execute 8x mutating replays.
     cudaGraph_t gr = nullptr;
     cudaGraphExec_t ge = nullptr;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -525,7 +525,7 @@ bool test_4_wc_bridge_graph_replay_and_watchdog(int dev, cudaStream_t st) {
     CK(cudaGraphExecDestroy(ge));
     CK(cudaGraphDestroy(gr));
 
-    // Verify bounded %globaltimer watchdog timeout sets fault_flag == 1 cleanly with zero hang!
+    // Verify bounded %globaltimer watchdog timeout sets fault_flag == 1 cleanly with zero hang.
     h_fl->fault_flag = 0u;
     h_fl->abort_flag = 0u;
     if (!split_head_wc_wait_and_pull_u4_agx(d_wc, d_dst, kBytes, d_rx_ep, &d_fl->dir.seq,
@@ -538,7 +538,7 @@ bool test_4_wc_bridge_graph_replay_and_watchdog(int dev, cudaStream_t st) {
         return false;
     }
 
-    // Verify abort_flag == 1 exits immediately without setting fault_flag!
+    // Verify abort_flag == 1 exits immediately without setting fault_flag.
     h_fl->fault_flag = 0u;
     h_fl->abort_flag = 1u;
     if (!split_head_wc_wait_and_pull_u4_agx(d_wc, d_dst, kBytes, d_rx_ep, &d_fl->dir.seq,

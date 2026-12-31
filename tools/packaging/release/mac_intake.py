@@ -63,11 +63,15 @@ def pack_mac_control_from_term(term_tgz: Path, out_dir: Path, version: str) -> P
             if len(parts) < 2 or not parts[1] or m.isdir():
                 continue
             rel = parts[1]
+            rel_norm = posixpath.normpath(rel)
+            if posixpath.isabs(rel) or rel_norm == ".." or rel_norm.startswith("../"):
+                raise SystemExit("escaping tar member %s" % rel)
             if m.issym():
                 tgt = m.linkname
                 if posixpath.isabs(tgt):
                     raise SystemExit("abs symlink %s -> %s" % (rel, tgt))
-                if posixpath.normpath(posixpath.join(posixpath.dirname(rel), tgt)).startswith(".."):
+                norm = posixpath.normpath(posixpath.join(posixpath.dirname(rel), tgt))
+                if norm == ".." or norm.startswith("../"):
                     raise SystemExit("escaping symlink %s -> %s" % (rel, tgt))
                 members.append((rel, m, None))
             elif m.isfile():
@@ -105,6 +109,8 @@ def extract_engine_from_app(app_tgz: Path, out: Path, name: str) -> Path:
             if not (m.name == pre or m.name.startswith(pre + "/")):
                 continue
             dest = out / name / m.name[len(pre):].lstrip("/")
+            if not dest.resolve().is_relative_to((out / name).resolve()):
+                raise SystemExit("escaping tar member %s" % m.name)
             if m.isdir():
                 dest.mkdir(parents=True, exist_ok=True)
             elif m.isfile():
@@ -174,6 +180,11 @@ def main(argv=None) -> int:
     for dd in (uz, w, out, sigs):
         dd.mkdir(parents=True)
     with zipfile.ZipFile(a.zip) as z:
+        _base = uz.resolve()
+        for _m in z.infolist():
+            _p = _m.filename.replace("\\", "/")
+            if _p.startswith("/") or ".." in _p.split("/") or ":" in _p.split("/")[0] or ((_m.external_attr >> 16) & 0o170000) == 0o120000 or not ((_base / _p).resolve() == _base or _base in (_base / _p).resolve().parents):
+                raise ValueError(f"Unsafe zip member path: {_m.filename}")
         z.extractall(uz)
     found = list(uz.rglob("Strata.app.tar.gz"))
     if not found:

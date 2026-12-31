@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
     float *d_hd_ref = nullptr, *d_hd_agx = nullptr;
     float *d_val = nullptr;
     float *d_nk = nullptr, *d_nq = nullptr, *d_nc = nullptr;
-    uint16_t *d_conv_raw = nullptr;  // +1 uint16_t extra to test +2B unaligned offset!
+    uint16_t *d_conv_raw = nullptr;  // +1 uint16_t extra to test +2B unaligned offset.
     float *d_qn = nullptr, *d_gated = nullptr, *d_gate = nullptr;
     float *d_snap_ref = nullptr, *d_snap_agx = nullptr;
     float *d_gate_scale = nullptr;
@@ -250,9 +250,9 @@ int main(int argc, char** argv) {
         int T;
         int G;
         bool with_snap;
-        bool solo_api;      // true -> compare against REAL upstream native_ple_postops_batch_snap!
+        bool solo_api;      // true -> compare against REAL upstream native_ple_postops_batch_snap.
         bool adversarial;
-        bool unaligned_conv; // +2B offset on conv1d_f16!
+        bool unaligned_conv; // +2B offset on conv1d_f16.
         bool interleaved;    // non-contiguous group order
         const char* name;
     };
@@ -349,7 +349,7 @@ int main(int argc, char** argv) {
             hs_agx[t] = d_hist_agx[g];
         }
 
-        // Run REAL upstream reference!
+        // Run REAL upstream reference.
         if (tc.solo_api) {
             strata::kernels::native_ple_postops_batch_snap(
                 d_pk_ref, d_hd_ref, d_val, d_hist_ref[0], pw, d_qn, d_gated, d_gate,
@@ -360,7 +360,7 @@ int main(int argc, char** argv) {
                 tc.T, tc.with_snap ? d_snap_ref : nullptr, stream);
         }
 
-        // Run AGX fast-math kernel: test BOTH 2-stage saturated (d_gate_scale) AND 24-CTA fallback (nullptr)!
+        // Run AGX fast-math kernel: test BOTH 2-stage saturated (d_gate_scale) AND 24-CTA fallback (nullptr)
         for (int mode = 0; mode < 2; ++mode) {
             float* gs_arg = (mode == 0) ? d_gate_scale : nullptr;
             if (mode == 1) {
@@ -411,7 +411,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Also verify 2-stage REWIND=true (exact hidden, final hist, and pre-window prev_hist!) on batch/solo cases.
+        // Also verify 2-stage REWIND=true (exact hidden, final hist, and pre-window prev_hist) on batch/solo cases.
         if (!tc.solo_api) {
             check_cuda(cudaMemcpyAsync(d_pk_agx, h_pk.data(), cur_pk_bytes, cudaMemcpyHostToDevice, stream), "h2d pk_rw");
             check_cuda(cudaMemcpyAsync(d_hd_agx, h_hd.data(), cur_pk_bytes, cudaMemcpyHostToDevice, stream), "h2d hd_rw");
@@ -449,7 +449,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Verify all 4 KiB dual guard canaries stayed 100% intact across every odd-tail & batch case!
+    // Verify all 4 KiB dual guard canaries stayed 100% intact across every odd-tail & batch case.
     check_guarded(b_hd_agx, pk_bytes, "d_hd_agx");
     check_guarded(b_snap_agx, snap_bytes, "d_snap_agx");
     check_guarded(b_gs_agx, gs_bytes, "d_gate_scale");
@@ -474,9 +474,9 @@ int main(int argc, char** argv) {
             {1,  1, "C1_T1_G1"},
             {4,  1, "C1_T4_G1"},
             {8,  1, "C1_T8_G1"},
-            {12, 6, "SUS24_T12_G6"},
-            {18, 6, "SUS24_T18_G6"},
-            {24, 6, "SUS24_T24_G6"},
+            {12, 6, "24SLOT_T12_G6"},
+            {18, 6, "24SLOT_T18_G6"},
+            {24, 6, "24SLOT_T24_G6"},
         };
         std::printf("\n[BENCH] Cold-L2 ABBA PLE Postops (us, median of 21 cold iters):\n");
         std::printf("  %-14s | %9s | %9s | %9s | %8s\n", "Case", "Upstr6K", "Old24CTA", "New2Stg", "Speedup");

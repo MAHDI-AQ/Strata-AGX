@@ -14,6 +14,7 @@
 #include "strata/agx/core_hooks.hpp"
 #include "strata/agx/cuda_capture_guard.hpp"
 #include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/entropy_draft_budget.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/partial_p2p.hpp"
@@ -26,6 +27,7 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -86,7 +88,7 @@ struct SplitHeadTpShardRuntime {
     cudaEvent_t     ev_done = nullptr;          // Created on peer device (peers only)
     cudaEvent_t     ev_stage_done = nullptr;    // Created on peer device (peers only)
 
-    void*           d_xq = nullptr;             // [kTpMaxT, q8_row_bytes] on peer device (one-shot VRAM pull!)
+    void*           d_xq = nullptr;             // [kTpMaxT, q8_row_bytes] on peer device (one-shot VRAM pull)
     void*           d_cand = nullptr;           // [kTpMaxT, nb_blocks, 64] int2 on shard device
     uint32_t*       d_nf = nullptr;             // [kTpMaxT, 16] uint32_t on shard device
     cuda::TpHeadTopk64Packet576B* d_pkt576 = nullptr; // Local shard TX (peers) or master slot
@@ -94,7 +96,7 @@ struct SplitHeadTpShardRuntime {
 
     cuda::Topk64PenaltyTable*     d_pen_table = nullptr;
     cuda::Topk64GrammarMaskTable* d_gmask_table = nullptr;
-    uint32_t*                     d_gmask_slab = nullptr;   // [kTpMaxT, vocab_stride_words] (uploads shard slice only!)
+    uint32_t*                     d_gmask_slab = nullptr;   // [kTpMaxT, vocab_stride_words] (uploads shard slice only)
     cuda::Topk64FlashRowParams*   d_flash_params = nullptr; // [kTpMaxT] on shard device
 
     // Non-P2P coherent portable pinned host bounce buffers (cudaHostAllocPortable, NEVER WriteCombined).
@@ -479,51 +481,76 @@ bool clear_tp_staged_tables(SplitHeadTpState* st, cudaStream_t cs0) noexcept {
     bool diamond_started = false;
     const bool any_clear = st->last_pen_active || (st->last_gmask_active && st->use_gmask_alloc) || st->last_flash_active;
     if (any_clear && !begin_peer_stage_diamond(st, cs0, diamond_started)) return false;
+    bool all_ok = true;
     if (st->last_pen_active) {
+        bool ok = true;
         {
             const strata::core::OnDevice onm(st->plan.master_device);
-            (void) cudaMemsetAsync(st->shards[m_idx].d_pen_table, 0, 16, cs0);
+            if (cudaMemsetAsync(st->shards[m_idx].d_pen_table, 0, 16, cs0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
         }
         for (int s = 0; s < m_idx; ++s) {
             const strata::core::OnDevice onp(st->shards[s].spec.device);
-            (void) cudaMemsetAsync(st->shards[s].d_pen_table, 0, 16, st->shards[s].stream);
+            if (cudaMemsetAsync(st->shards[s].d_pen_table, 0, 16, st->shards[s].stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
             peer_touched = true;
         }
-        st->last_pen_active = false;
+        if (ok) st->last_pen_active = false;
+        else all_ok = false;
     }
     if (st->last_gmask_active && st->use_gmask_alloc) {
+        bool ok = true;
         {
             const strata::core::OnDevice onm(st->plan.master_device);
-            (void) cudaMemsetAsync(st->shards[m_idx].d_gmask_table, 0, 16, cs0);
+            if (cudaMemsetAsync(st->shards[m_idx].d_gmask_table, 0, 16, cs0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
         }
         for (int s = 0; s < m_idx; ++s) {
             const strata::core::OnDevice onp(st->shards[s].spec.device);
-            (void) cudaMemsetAsync(st->shards[s].d_gmask_table, 0, 16, st->shards[s].stream);
+            if (cudaMemsetAsync(st->shards[s].d_gmask_table, 0, 16, st->shards[s].stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
             peer_touched = true;
         }
-        st->last_gmask_active = false;
+        if (ok) st->last_gmask_active = false;
+        else all_ok = false;
     }
     if (st->last_flash_active) {
+        bool ok = true;
         const size_t fbytes = static_cast<size_t>(kTpMaxT) * sizeof(cuda::Topk64FlashRowParams);
         {
             const strata::core::OnDevice onm(st->plan.master_device);
-            (void) cudaMemsetAsync(st->shards[m_idx].d_flash_params, 0, fbytes, cs0);
+            if (cudaMemsetAsync(st->shards[m_idx].d_flash_params, 0, fbytes, cs0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
         }
         for (int s = 0; s < m_idx; ++s) {
             const strata::core::OnDevice onp(st->shards[s].spec.device);
-            (void) cudaMemsetAsync(st->shards[s].d_flash_params, 0, fbytes, st->shards[s].stream);
+            if (cudaMemsetAsync(st->shards[s].d_flash_params, 0, fbytes, st->shards[s].stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
             peer_touched = true;
         }
-        st->last_flash_active = false;
+        if (ok) st->last_flash_active = false;
+        else all_ok = false;
     }
     if (peer_touched) {
-        (void) sync_all_peers_stage_to_master(st, cs0);
+        if (!sync_all_peers_stage_to_master(st, cs0)) all_ok = false;
     }
-    return true;
+    return all_ok;
 }
 
 // Upload strictly each shard's `[vocab_offset >> 5 .. (vocab_offset + vocab_rows) >> 5)` active rows
-// of XGrammar-2 bitmasks into each shard's 128B-padded slab (1/M PCIe H2D traffic per peer!).
+// of XGrammar-2 bitmasks into each shard's 128B-padded slab (1/M PCIe H2D traffic per peer).
 bool stage_tp_gmask_rows(SplitHeadTpState* st, int n_rows,
                          const uint32_t* const* row_srcs, uint32_t copy_words,
                          cudaStream_t cs0, bool& peer_touched, bool& diamond_started) noexcept {
@@ -785,6 +812,13 @@ bool native_head_try_load_tp_agx(const void* head_key, int dev0, bool ask_host, 
     auto st = std::make_unique<SplitHeadTpState>();
     st->head_key = head_key;
     st->plan = plan;
+    {
+        const DevicePolicy pol = device_policy_agx(plan.master_device);
+        if (pol.spin_wait_timeout_ms > 0) {
+            const uint64_t cap_ns = static_cast<uint64_t>(pol.spin_wait_timeout_ms) * 1000000ull;
+            if (st->watchdog_timeout_ns > cap_ns) st->watchdog_timeout_ns = cap_ns;
+        }
+    }
     st->ggml_type = ggml_type;
     st->n_in = static_cast<int>(n_in);
     st->n_out = static_cast<int>(n_out);
@@ -1124,7 +1158,7 @@ bool native_head_try_load_tp_agx(const void* head_key, int dev0, bool ask_host, 
     }
 
     // Hand master shard weight + scratch ownership to NativeHead; set peer_weights_ to non-owning alias
-    // of shard[0] and peer_device_ = -1 so is_split() == true and NativeHead::unload() never double-frees!
+    // of shard[0] and peer_device_ = -1 so is_split() == true and NativeHead::unload() never double-frees.
     weights_out = st->shards[m_idx].weights;
     scratch_out = master_scratch;
     peer_weights_out = st->shards[0].weights;
@@ -1455,7 +1489,7 @@ bool native_head_tp_try_split_agx(const void* head_key, int ggml_type, int n_in,
     if (use_sem_transport) {
         // Device-resident monotonic semaphore / zero-fence LL BAR1-P2P path (`STRATA_SPLIT_HEAD_TP4_SYNC_MODE=sem|ll`).
         // Respect the producer's actual epilogue sync_mode: if epilogue fell back to kGraphEvents (`n_sem == 0`),
-        // wait via ev_xq_ready instead of deadlocking on d_peer_bcast_sem while still running gplan on sem|ll!
+        // wait via ev_xq_ready instead of deadlocking on d_peer_bcast_sem while still running gplan on sem|ll.
         const bool epi_bcast_ok = epi_all_peers_done &&
                                   (epi_sync_mode == Tp4SyncMode::kBar1LocalSem || epi_ev_recorded);
         const bool epi_bcast_via_events = epi_bcast_ok && (epi_sync_mode == Tp4SyncMode::kGraphEvents);
@@ -1480,7 +1514,7 @@ bool native_head_tp_try_split_agx(const void* head_key, int ggml_type, int n_in,
         tplan.d_master_bcast_epoch  = st->d_master_bcast_epoch;
         tplan.d_master_gather_epoch = st->d_master_gather_epoch;
         tplan.d_master_cta_ctr      = st->d_master_cta_ctr;
-        // Relay counter & epoch MUST live in relay GPU (`shards[0]`) local VRAM (zero remote BAR1 atomics!).
+        // Relay counter & epoch MUST live in relay GPU (`shards[0]`) local VRAM (zero remote BAR1 atomics).
         tplan.d_relay_cta_ctr       = st->shards[0].d_peer_cta_ctr;
         tplan.d_relay_epoch         = st->shards[0].d_peer_bcast_epoch;
         tplan.m_ctrl                = st->d_p2p_ctrl;
@@ -1583,6 +1617,16 @@ bool native_head_tp_try_split_agx(const void* head_key, int ggml_type, int n_in,
                 st->d_topk_ids + static_cast<size_t>(h0) * static_cast<size_t>(cuda::kTopk64MaxK),
                 st->d_topk_vals + static_cast<size_t>(h0) * static_cast<size_t>(cuda::kTopk64MaxK),
                 m_out_row, m_nf_row, cs0, ent_dst, d_allm);
+            if (merged && bm64_should_fuse_graph_sample(bm64_graph_sample_enabled_agx(), /*use_flash=*/false,
+                                                        st->d_sample_params != nullptr &&
+                                                        st->d_topk_ids != nullptr && st->d_topk_vals != nullptr)) {
+                // Mirror the kGraphEvents/WC path so graph-fused stochastic sampling runs under
+                // sem|ll transport instead of silently leaving m_out_row at greedy argmax.
+                merged = cuda::split_head_topk64_sample_gpu(
+                    st->d_topk_ids + static_cast<size_t>(h0) * static_cast<size_t>(cuda::kTopk64MaxK),
+                    st->d_topk_vals + static_cast<size_t>(h0) * static_cast<size_t>(cuda::kTopk64MaxK),
+                    d_allm, HT, cuda::kTopk64MaxK, n_out, st->d_sample_params + h0, m_out_row, cs0, /*fallback_token=*/0);
+            }
         }
         if (merged) {
             if (cudaMemcpyAsync(st->h_all_masked + h0, d_allm, static_cast<size_t>(HT) * sizeof(uint32_t),
@@ -1649,7 +1693,7 @@ bool native_head_tp_try_split_agx(const void* head_key, int ggml_type, int n_in,
                                    ? (static_cast<uint8_t*>(st->d_xq_wc) + static_cast<size_t>(h0) * st->q8_row_bytes)
                                    : nullptr;
 
-    // 1. Narrow post-copy fence + launch ALL peer shards FIRST (guaranteed concurrent overlap!).
+    // 1. Narrow post-copy fence + launch ALL peer shards FIRST (guaranteed concurrent overlap).
     for (int s = 0; s < m_idx; ++s) {
         auto& sh = st->shards[s];
         const strata::core::OnDevice onp(sh.spec.device);
@@ -1658,7 +1702,7 @@ bool native_head_tp_try_split_agx(const void* head_key, int ggml_type, int n_in,
             st->last_zero_dram = false;
             return false;
         }
-        // One-shot VRAM pull into local peer_xq (never let multi-CTA kernel read mapped host memory!).
+        // One-shot VRAM pull into local peer_xq (never let multi-CTA kernel read mapped host memory).
         uint8_t* const peer_xq_off = static_cast<uint8_t*>(sh.d_xq) + static_cast<size_t>(h0) * st->q8_row_bytes;
         const bool peer_already_pushed = sh.p2p_direct && (epi_all_peers_done || ((epi_peer_mask & (1u << s)) != 0u));
         bool xq_ok = true;
@@ -1720,7 +1764,7 @@ bool native_head_tp_try_split_agx(const void* head_key, int ggml_type, int n_in,
         }
     }
 
-    // 2. Launch master's local shard concurrently on cs0!
+    // 2. Launch master's local shard concurrently on cs0.
     if (!run_shard_head(st->shards[m_idx], xq, cs0)) {
         st->last_zero_dram = false;
         return false;
@@ -1940,7 +1984,7 @@ bool native_head_tp_try_materialize_agx(const void* head_key, int ggml_type, int
             }
         }
     }
-    return true;   // Handled completely -> NativeHead::materialize_logits returns immediately!
+    return true;   // Handled completely -> NativeHead::materialize_logits returns immediately.
 }
 
 bool native_head_tp_stage_mask_agx(const void* head_key, int T, int n_vocab,
@@ -2062,11 +2106,23 @@ bool native_head_tp_stage_mask_agx(const void* head_key, int T, int n_vocab,
             st->mask_pen_armed = false;
             return false;
         }
-        (void) cudaMemsetAsync(st->shards[m_idx].d_pen_table, 0, 16, cs0);
+        bool ok = true;
+        if (cudaMemsetAsync(st->shards[m_idx].d_pen_table, 0, 16, cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
         for (int s = 0; s < m_idx; ++s) {
             const strata::core::OnDevice onp(st->shards[s].spec.device);
-            (void) cudaMemsetAsync(st->shards[s].d_pen_table, 0, 16, st->shards[s].stream);
+            if (cudaMemsetAsync(st->shards[s].d_pen_table, 0, 16, st->shards[s].stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
             peer_touched = true;
+        }
+        if (!ok) {
+            if (peer_touched) (void) sync_all_peers_stage_to_master(st, cs0);
+            st->mask_pen_armed = false;
+            return false;
         }
         st->last_pen_active = false;
     }
@@ -2088,11 +2144,23 @@ bool native_head_tp_stage_mask_agx(const void* head_key, int T, int n_vocab,
             st->mask_pen_armed = false;
             return false;
         }
-        (void) cudaMemsetAsync(st->shards[m_idx].d_gmask_table, 0, 16, cs0);
+        bool ok = true;
+        if (cudaMemsetAsync(st->shards[m_idx].d_gmask_table, 0, 16, cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
         for (int s = 0; s < m_idx; ++s) {
             const strata::core::OnDevice onp(st->shards[s].spec.device);
-            (void) cudaMemsetAsync(st->shards[s].d_gmask_table, 0, 16, st->shards[s].stream);
+            if (cudaMemsetAsync(st->shards[s].d_gmask_table, 0, 16, st->shards[s].stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
             peer_touched = true;
+        }
+        if (!ok) {
+            if (peer_touched) (void) sync_all_peers_stage_to_master(st, cs0);
+            st->mask_pen_armed = false;
+            return false;
         }
         st->last_gmask_active = false;
     }
@@ -2152,7 +2220,7 @@ bool native_head_tp_try_finish_mask_agx(const void* head_key, int T, int n_vocab
         }
     }
 
-    // In FlashSampling 16 B/row mode, the exact greedy or Gumbel-Max token is ALREADY written into m_out/h_out!
+    // In FlashSampling 16 B/row mode, the exact greedy or Gumbel-Max token is ALREADY written into m_out/h_out.
     if (st->active_gather_mode == TpHeadGatherMode::kFlashSample_16B) {
         if (!head_sampling && !tmask_on) return true;
         return split_head_flash_sampling_eligible(sp, st->flash_sampling_enabled);
@@ -2324,11 +2392,23 @@ bool native_head_tp_stage_batch_agx(const void* head_key, const int* rows, int S
             st->mask_pen_armed = false;
             return false;
         }
-        (void) cudaMemsetAsync(st->shards[m_idx].d_gmask_table, 0, 16, cs0);
+        bool ok = true;
+        if (cudaMemsetAsync(st->shards[m_idx].d_gmask_table, 0, 16, cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
         for (int s = 0; s < m_idx; ++s) {
             const strata::core::OnDevice onp(st->shards[s].spec.device);
-            (void) cudaMemsetAsync(st->shards[s].d_gmask_table, 0, 16, st->shards[s].stream);
+            if (cudaMemsetAsync(st->shards[s].d_gmask_table, 0, 16, st->shards[s].stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
             peer_touched = true;
+        }
+        if (!ok) {
+            if (peer_touched) (void) sync_all_peers_stage_to_master(st, cs0);
+            st->mask_pen_armed = false;
+            return false;
         }
         st->last_gmask_active = false;
     }
@@ -2365,11 +2445,23 @@ bool native_head_tp_stage_batch_agx(const void* head_key, const int* rows, int S
             st->mask_pen_armed = false;
             return false;
         }
-        (void) cudaMemsetAsync(st->shards[m_idx].d_pen_table, 0, 16, cs0);
+        bool ok = true;
+        if (cudaMemsetAsync(st->shards[m_idx].d_pen_table, 0, 16, cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
         for (int s = 0; s < m_idx; ++s) {
             const strata::core::OnDevice onp(st->shards[s].spec.device);
-            (void) cudaMemsetAsync(st->shards[s].d_pen_table, 0, 16, st->shards[s].stream);
+            if (cudaMemsetAsync(st->shards[s].d_pen_table, 0, 16, st->shards[s].stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
             peer_touched = true;
+        }
+        if (!ok) {
+            if (peer_touched) (void) sync_all_peers_stage_to_master(st, cs0);
+            st->mask_pen_armed = false;
+            return false;
         }
         st->last_pen_active = false;
     }
@@ -2425,10 +2517,10 @@ bool native_head_tp_try_finish_batch_agx(const void* head_key, const int* rows, 
                 return false;
             }
         }
-        return true;   // Exact greedy/Gumbel-Max tokens already in m_out/h_out!
+        return true;   // Exact greedy/Gumbel-Max tokens already in m_out/h_out.
     }
 
-    // Zero-Sync In-Graph BM64 Sampler: exact per-row Top-64 sampling already ran inside Stage-3 CUDA Graph!
+    // Zero-Sync In-Graph BM64 Sampler: exact per-row Top-64 sampling already ran inside Stage-3 CUDA Graph.
     if (st->graph_sample_armed && bm64_graph_sample_enabled_agx()) {
         for (int t = 0; t < S; ++t) {
             const int s = rows[t];

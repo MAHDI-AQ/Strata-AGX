@@ -20,6 +20,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -257,6 +258,8 @@ struct SavedConversation {
 #ifdef STRATA_AGX_EXT
     // Bounded off-serve-thread L2 Fp32ExpSplitLz4 compression handle (non-null only while in flight).
     std::shared_ptr<L2GdnAsyncJob> l2_async_job;
+    // Latest AsyncHostCopyPool job ID writing this snapshot's host KV buffers (0 = none/joined).
+    uint64_t host_copy_job_id = 0;
 #endif
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
@@ -514,6 +517,23 @@ public:
     /// instead of being destroyed (its RAM is freed when the sink returns).  Not for the copies drop_superseded() drops (the
     /// outgoing chain holds them) or for clear() (#879: after non-finite logits nothing is kept).  Empty: as before.
     void set_evict_sink(std::function<void(SavedConversation&&)> sink) { sink_ = std::move(sink); }
+    /// Opt-in (default=false): defer L2->L3 GDN decompression out of `drop_oldest()` on the
+    /// foreground serve thread so `spill_writer` decompresses into a local buffer on its background
+    /// worker thread (while still running `cancel_and_materialize_l2_async(victim)` before `sink_`).
+    void set_evict_sink_defer_l2_decompress(bool on) noexcept {
+#ifdef STRATA_AGX_EXT
+        evict_sink_defer_l2_decompress_ = on;
+#else
+        (void) on;
+#endif
+    }
+    bool evict_sink_defer_l2_decompress() const noexcept {
+#ifdef STRATA_AGX_EXT
+        return evict_sink_defer_l2_decompress_;
+#else
+        return false;
+#endif
+    }
     size_t pool_idle_bytes() const { return pool_ != nullptr ? pool_->idle_bytes() : 0; }
     /// What the cache holds in RAM: its images, the retained K/V and the pool's idle bytes
     size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
@@ -792,14 +812,14 @@ public:
         }
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
-        trim_pool(held + incoming);
+        trim_pool(held, incoming);
         if (bytes() > budget_ - held - incoming) reuse_ = {};
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves, then the oldest pinned one but the
             // newest (#2255); with only the newest pinned one and the guarded donor left the new image does not fit
             if (!drop_oldest(entries_.size() < slots_)) return false;
         }
-        trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
+        trim_pool(held, incoming);   // (an evicted image that lived in the pool left its bytes idle)
         return true;
     }
 
@@ -1039,6 +1059,7 @@ public:
             bytes_ = (bytes_ >= before_async ? bytes_ - before_async : 0) + after_async;
         }
 #endif
+        trim_pool(held, 0);
         return true;
     }
 
@@ -1064,7 +1085,7 @@ public:
         // remaining elements. An entry without checkpoints cannot supersede itself.
         SavedConversation staged = std::move(entries_.back());
         entries_.back().checkpoints.clear();
-        try { trim_pool(held + n); }
+        try { trim_pool(held + n, 0); }
         catch (...) {
             entries_.pop_back(); serials_.pop_back();
             image = std::move(staged);
@@ -1299,12 +1320,12 @@ private:
         return dropped;
     }
 
-    // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
-    // need more than the loop in make_room leaves them)
-    void trim_pool(size_t incoming_and_held) {
+    // gives the pool's idle bytes back as far as images + held + max(idle, incoming) would pass the budget
+    // (incoming allocates out of the pool's idle bytes first, so never double-count idle + incoming)
+    void trim_pool(size_t held, size_t incoming = 0) {
         if (pool_ == nullptr) return;
-        const size_t total = bytes() + pool_->idle_bytes();
-        if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
+        const size_t base = bytes() + std::min(held, SIZE_MAX - bytes()), extra = std::max(pool_->idle_bytes(), incoming);
+        if (base > budget_ || extra > budget_ - base) pool_->shrink(base <= SIZE_MAX - extra ? (base + extra) - budget_ : SIZE_MAX - budget_);
     }
     // evict_oldest() without handing the memory back (make_room's loop)
     bool drop_oldest(bool by_bytes = false) {
@@ -1324,7 +1345,11 @@ private:
         ++evictions_;
         if (sink_) {
             cancel_and_materialize_l2_async(victim);
+#ifdef STRATA_AGX_EXT
+            if (!evict_sink_defer_l2_decompress_) decompress_l2_gdn_if_needed(victim);
+#else
             decompress_l2_gdn_if_needed(victim);
+#endif
             sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
         }
         return true;
@@ -1402,39 +1427,74 @@ private:
     void compress_l2_gdn_if_enabled(SavedConversation& image) const {
 #ifdef STRATA_AGX_EXT
         if (!l2_gdn_compress_ || image.live.ids.size() < l2_gdn_compress_min_tokens_) return;
-        auto compress_one = [](SavedConversation& s) {
+        const size_t total_stages = 1u + image.stage_images.size();
+        auto compress_one = [](SavedConversation& s, uint32_t max_threads) {
             if (s.live_pending || s.live.shared_payload || s.live.gdn_l2_compressed) return;
             const size_t orig = s.live.gdn.size();
             if (orig < 4096u || (orig % sizeof(float)) != 0u) return;
             std::vector<uint8_t> comp;
             std::string cerr;
-            if (gdn_l2_compress_raw_bytes(s.live.gdn.data(), orig, comp, cerr)) {
+            if (gdn_l2_compress_raw_bytes(s.live.gdn.data(), orig, comp, cerr, max_threads)) {
                 s.live.gdn = std::move(comp);
                 s.live.gdn_l2_compressed = true;
                 s.live.gdn_uncompressed_bytes = orig;
             }
         };
-        compress_one(image);
-        for (auto& st : image.stage_images) compress_one(st);
+        if (total_stages <= 1u || !gdn_l2_force_legacy_gdn1_env()) {
+            // AVX2 NLV1 already parallelizes 256 KiB blocks across the full worker pool.
+            compress_one(image, /*max_threads=*/0u);
+            for (auto& st : image.stage_images) compress_one(st, /*max_threads=*/0u);
+        } else {
+            // Legacy single-threaded GDN1 fallback: parallelize across stages.
+            nvme_lz4_detail::NvmeLz4WorkerPool::instance().parallel_for(
+                static_cast<uint32_t>(total_stages), static_cast<uint32_t>(total_stages), [&](uint32_t idx) {
+                    SavedConversation& target = (idx == 0u) ? image : image.stage_images[idx - 1u];
+                    compress_one(target, /*max_threads=*/1u);
+                });
+        }
 #else
         (void) image;
 #endif
     }
     static void decompress_l2_gdn_if_needed(SavedConversation& image) {
 #ifdef STRATA_AGX_EXT
-        auto decompress_one = [](SavedConversation& s) {
+        const size_t total_stages = 1u + image.stage_images.size();
+        size_t n_compressed = 0u;
+        bool any_legacy_gdn1 = false;
+        auto inspect = [&](const SavedConversation& s) {
+            if (!s.live.gdn_l2_compressed) return;
+            ++n_compressed;
+            if (s.live.gdn.size() >= 4u &&
+                gdn_detail::load_u32_le(s.live.gdn.data()) == GdnCompressedBlob::kMagic) {
+                any_legacy_gdn1 = true;
+            }
+        };
+        inspect(image);
+        for (const auto& st : image.stage_images) inspect(st);
+        if (n_compressed == 0u) return;
+        auto decompress_one = [](SavedConversation& s, uint32_t max_threads) {
             if (!s.live.gdn_l2_compressed) return;
             std::vector<uint8_t> raw;
             std::string derr;
             if (gdn_l2_decompress_raw_bytes(s.live.gdn.data(), s.live.gdn.size(),
-                                            s.live.gdn_uncompressed_bytes, raw, derr)) {
+                                            s.live.gdn_uncompressed_bytes, raw, derr, max_threads)) {
                 s.live.gdn = std::move(raw);
                 s.live.gdn_l2_compressed = false;
                 s.live.gdn_uncompressed_bytes = 0;
             }
         };
-        decompress_one(image);
-        for (auto& st : image.stage_images) decompress_one(st);
+        if (!any_legacy_gdn1 || n_compressed == 1u || total_stages <= 1u) {
+            // NLV1 and GDNA already fan out across all 16T per stage with zero stage-tail imbalance.
+            decompress_one(image, /*max_threads=*/0u);
+            for (auto& st : image.stage_images) decompress_one(st, /*max_threads=*/0u);
+        } else {
+            // Legacy GDN1 blobs are single-threaded per stage: fan out across stages in parallel.
+            nvme_lz4_detail::NvmeLz4WorkerPool::instance().parallel_for(
+                static_cast<uint32_t>(total_stages), static_cast<uint32_t>(total_stages), [&](uint32_t idx) {
+                    SavedConversation& target = (idx == 0u) ? image : image.stage_images[idx - 1u];
+                    decompress_one(target, /*max_threads=*/1u);
+                });
+        }
 #else
         (void) image;
 #endif
@@ -1465,6 +1525,7 @@ private:
     bool l2_gdn_compress_ = false;          // STRATA_L2_GDN_COMPRESS=1 / STRATA_GDN_PARK_BF16_LZ4=2 (lossless Fp32ExpSplitLz4)
     size_t l2_gdn_compress_min_tokens_ = 4096u;
     bool l2_gdn_compress_async_ = true;
+    bool evict_sink_defer_l2_decompress_ = false;
 #endif
     uint64_t tick_ = 0;
     size_t taken_head_ = 0;
@@ -1473,5 +1534,199 @@ private:
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
 };
+
+/// Ring-streaming: Verify & decompress every L2-compressed GDN checkpoint inside `img` into a local scratch
+/// buffer WITHOUT mutating `img` (preserving `for_each_held`/`s.bytes()` concurrency safety on the
+/// background `spill_writer` thread!). Fails closed (`return false`, `err` populated) on ANY corrupt
+/// or truncated LZ4 payload so raw LZ4 bytes can NEVER be written to L3 NVMe!
+inline bool validate_l2_gdn_for_spill_local(const SavedConversation& img, std::string& err) {
+#ifdef STRATA_AGX_EXT
+    std::vector<uint8_t> local_raw;
+    auto check_ckpt = [&](const ConversationCheckpoint& c, const char* label) -> bool {
+        if (!c.gdn_l2_compressed) return true;
+        const auto& src = c.shared_payload ? c.shared_payload->gdn : c.gdn;
+        if (src.empty() || c.gdn_uncompressed_bytes == 0u) {
+            err = std::string("L2->L3 GDN decompress fail-closed (") + label +
+                  "): empty compressed payload or zero uncompressed size";
+            return false;
+        }
+        std::string derr;
+        local_raw.clear();
+        if (!gdn_l2_decompress_raw_bytes(src.data(), src.size(), c.gdn_uncompressed_bytes, local_raw, derr) ||
+            local_raw.size() != c.gdn_uncompressed_bytes) {
+            err = std::string("L2->L3 GDN decompress fail-closed (") + label + "): " +
+                  (derr.empty() ? "uncompressed size mismatch" : derr);
+            return false;
+        }
+        return true;
+    };
+    if (!check_ckpt(img.live, "stage0.live")) return false;
+    for (size_t i = 0; i < img.checkpoints.size(); ++i) {
+        if (!check_ckpt(img.checkpoints[i], "stage0.ckpt")) return false;
+    }
+    for (size_t k = 0; k < img.stage_images.size(); ++k) {
+        if (!check_ckpt(img.stage_images[k].live, "stageN.live")) return false;
+        for (size_t i = 0; i < img.stage_images[k].checkpoints.size(); ++i) {
+            if (!check_ckpt(img.stage_images[k].checkpoints[i], "stageN.ckpt")) return false;
+        }
+    }
+#else
+    (void) img;
+    (void) err;
+#endif
+    return true;
+}
+
+/// Ring-streaming: Fail-closed in-place L2 GDN decompression for an exclusively owned `SavedConversation`
+/// (e.g., reclaimed from `spill_writer->take_done()` back onto the serve thread).
+inline bool decompress_l2_gdn_fail_closed(SavedConversation& img, std::string& err) {
+#ifdef STRATA_AGX_EXT
+    auto decomp_ckpt = [&](ConversationCheckpoint& c, const char* label) -> bool {
+        if (!c.gdn_l2_compressed) return true;
+        const auto& src = c.shared_payload ? c.shared_payload->gdn : c.gdn;
+        std::vector<uint8_t> raw;
+        std::string derr;
+        if (src.empty() || c.gdn_uncompressed_bytes == 0u ||
+            !gdn_l2_decompress_raw_bytes(src.data(), src.size(), c.gdn_uncompressed_bytes, raw, derr) ||
+            raw.size() != c.gdn_uncompressed_bytes) {
+            err = std::string("L2 GDN decompress fail-closed (") + label + "): " +
+                  (derr.empty() ? "uncompressed size mismatch" : derr);
+            return false;
+        }
+        if (c.shared_payload) {
+            c.ple = c.shared_payload->ple;
+            c.tails = c.shared_payload->tails;
+            c.dead = c.shared_payload->dead;
+            c.block_pos = c.shared_payload->block_pos;
+        }
+        c.shared_payload.reset();
+        c.gdn = std::move(raw);
+        c.gdn_l2_compressed = false;
+        c.gdn_uncompressed_bytes = 0u;
+        return true;
+    };
+    if (!decomp_ckpt(img.live, "stage0.live")) return false;
+    for (auto& c : img.checkpoints) {
+        if (!decomp_ckpt(c, "stage0.ckpt")) return false;
+    }
+    for (auto& st : img.stage_images) {
+        if (!decomp_ckpt(st.live, "stageN.live")) return false;
+        for (auto& c : st.checkpoints) {
+            if (!decomp_ckpt(c, "stageN.ckpt")) return false;
+        }
+    }
+#else
+    (void) img;
+    (void) err;
+#endif
+    return true;
+}
+
+#ifdef STRATA_AGX_EXT
+/// Opt-in parallel per-GPU double-buffered 4 MiB pinned H2D L2/L3 restore (`STRATA_PARALLEL_RESTORE=1`,
+/// default OFF under STRATA_Q4_OPT). Zero env.hpp edits; strictly isolated from park_per_device_ring.
+inline bool parallel_restore_enabled_env() noexcept {
+#ifdef STRATA_Q4_OPT
+    const char* v = std::getenv("STRATA_PARALLEL_RESTORE");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+#else
+    return false;
+#endif
+}
+
+/// Pointer memory classification for parallel restore KV destination routing (mirrors cudaMemoryType).
+enum class ParallelRestorePtrKindAgx : uint8_t {
+    UnregisteredHost = 0,  // cudaMemoryTypeUnregistered (CPU-writable)
+    PinnedHost       = 1,  // cudaMemoryTypeHost (CPU-writable iff host_alias_matches)
+    Device           = 2,  // cudaMemoryTypeDevice (NOT CPU-writable -> MUST route to H2D)
+    Managed          = 3,  // cudaMemoryTypeManaged (route to H2D to avoid concurrent CPU/GPU faults)
+    QueryError       = 4,  // cudaPointerGetAttributes failed -> sticky error cleared, fail-closed to H2D
+};
+
+/// Pure routing predicate shared by `conversation_kv_restore` and `conversation_kv_restore_prefix`:
+/// returns true ONLY when `dst` is provably CPU-writable host memory (never a device VA or
+/// non-UVA device-mapped alias such as WDDM `cudaHostGetDevicePointer` addresses).
+inline constexpr bool parallel_restore_dst_is_cpu_writable_agx(
+    ParallelRestorePtrKindAgx kind,
+    bool host_alias_matches = true,
+    bool state_has_distinct_device_alias = false) noexcept {
+    if (state_has_distinct_device_alias) return false;
+    if (kind == ParallelRestorePtrKindAgx::UnregisteredHost) return true;
+    if (kind == ParallelRestorePtrKindAgx::PinnedHost) return host_alias_matches;
+    return false;
+}
+
+/// Pure KV part dispatch helper shared by `conversation_kv_restore` and `conversation_kv_restore_prefix`:
+/// queues host `memcpy` ONLY for parts `i in [0..3]` whose destination buffer is confirmed CPU-writable;
+/// routes all device / device-mapped / managed / error-classified destinations (and part 4 `idx_pooled`)
+/// through `h2d_fn` (`parallel_restore_h2d_agx`).
+template <typename VisitPartFn, typename IsCpuWritableFn, typename QueueHostFn, typename H2dFn>
+inline bool parallel_restore_dispatch_kv_parts_agx(
+    const std::array<void*, 5>& dst,
+    const std::array<size_t, 5>& sizes,
+    VisitPartFn&& visit_part_fn,
+    IsCpuWritableFn&& is_cpu_writable_fn,
+    QueueHostFn&& queue_host_fn,
+    H2dFn&& h2d_fn,
+    std::string& error) {
+    for (size_t i = 0; i < 4; ++i) {
+        if (sizes[i] == 0u) continue;
+        if (dst[i] == nullptr) {
+            error = "conversation snapshot: missing state buffer";
+            return false;
+        }
+        const bool host_writable = is_cpu_writable_fn(dst[i]);
+        if (!visit_part_fn(i, sizes[i], [&](const uint8_t* p, size_t n, size_t at) -> bool {
+                uint8_t* out = static_cast<uint8_t*>(dst[i]) + at;
+                if (host_writable) {
+                    queue_host_fn(out, p, n);
+                    return true;
+                }
+                return h2d_fn(out, p, n, error);
+            })) {
+            return false;
+        }
+    }
+    if (sizes[4] > 0u) {
+        if (dst[4] == nullptr) {
+            error = "conversation snapshot: missing state buffer";
+            return false;
+        }
+        if (!visit_part_fn(4u, sizes[4], [&](const uint8_t* p, size_t n, size_t at) -> bool {
+                return h2d_fn(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// RAII scope owning a device's dedicated restore stream + double-buffered 4 MiB pinned H2D slabs
+/// (strictly isolated from `park_per_device_ring_agx.cpp` `host_bounce[0..1]` and `copy_stream`/`d2h_stream`).
+/// Implemented in `conversation_snapshot.cpp`; invoked by `conversation_state.cpp` and `generate.cpp`.
+class ScopedParallelRestoreStageAgx {
+public:
+    ScopedParallelRestoreStageAgx(int dev, void* fence_stream, std::string& error,
+                                  void* fence_stream2 = nullptr, void* fence_stream3 = nullptr);
+    ~ScopedParallelRestoreStageAgx();
+    bool ok() const noexcept { return ok_; }
+    bool finalize(std::string& error);
+    ScopedParallelRestoreStageAgx(const ScopedParallelRestoreStageAgx&) = delete;
+    ScopedParallelRestoreStageAgx& operator=(const ScopedParallelRestoreStageAgx&) = delete;
+
+private:
+    int dev_ = -1;
+    bool ok_ = false;
+    bool finalized_ = false;
+};
+
+bool parallel_restore_stage_active_agx() noexcept;
+void* parallel_restore_stage_stream_agx() noexcept;
+bool parallel_restore_h2d_agx(void* dev_dst, const void* host_src, size_t bytes, std::string& error);
+bool parallel_restore_d2d_agx(void* dev_dst, const void* dev_src, size_t bytes, std::string& error);
+void parallel_restore_queue_host_memcpy_agx(void* host_dst, const void* host_src, size_t bytes);
+void parallel_restore_flush_host_memcpy_agx();
+bool parallel_restore_sync_stream_agx(std::string& error);
+#endif
 
 } // namespace strata::core

@@ -477,7 +477,7 @@ int main() {
         std::snprintf(tag, sizeof(tag), "S3-EpilogueBF16-T%d", T);
         if (!fx.verify_all(tag, true, true)) return 1;
     }
-    // Also verify G=2 split (`tb=0, n=12` and `tb=12, n=12`, matching SUS24 batch=24).
+    // Also verify G=2 split (`tb=0, n=12` and `tb=12, n=12`, matching batch=24).
     {
         fx.reset_outputs();
         for (int grp = 0; grp < 2; ++grp) {

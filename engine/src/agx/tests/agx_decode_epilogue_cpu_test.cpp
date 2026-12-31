@@ -270,7 +270,7 @@ bool test_suite2_end_to_end_fp32xn_hc_down_up_mix_and_kl() {
     for (float& v : inj_prev) v = nd(rng);
     for (float& v : sh_g) v = nd(rng);
     for (float& v : w_norm) v = 0.9f + 0.15f * nd(rng);
-    // Inject realistic Qwen4 HC outlier channels up to 2000.0f!
+    // Inject realistic Qwen4 HC outlier channels up to 2000.0f.
     for (int t = 0; t < T; ++t) {
         R_in[static_cast<size_t>(t) * D + 0] = 1500.0f;
         R_in[static_cast<size_t>(t) * D + 2048 + 17] = -2000.0f;
@@ -305,7 +305,7 @@ bool test_suite2_end_to_end_fp32xn_hc_down_up_mix_and_kl() {
         R_in.data(), inj_prev.data(), w_norm.data(), 1e-6f, T, N, HC, K, true,
         R_sim, rs_sim, xn_sim, xn_q36_sim, xn_nat80_sim);
 
-    // Run both Q8_0 inject and BF16 inject through exact FP32-xn reference!
+    // Run both Q8_0 inject and BF16 inject through exact FP32-xn reference.
     bool ok = true;
     double max_kl_all = 0.0;
     double max_mix_all = 0.0;
@@ -384,7 +384,7 @@ bool test_suite3_numerical_canaries_ksplit_and_env_default_off() {
         return false;
     }
 
-    // 2. All-zero block canary (no 0/0 NaN!).
+    // 2. All-zero block canary (no 0/0 NaN).
     float zeros[64] = {};
     const DecodeQ81Block36 blk_z36 = quantize_q8_1_block36_f32(zeros);
     const DecodeQ81BlockNat80 blk_z80 = quantize_q8_1_nat80_f32(zeros);

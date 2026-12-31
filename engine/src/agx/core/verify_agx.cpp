@@ -4,8 +4,10 @@
 #include "strata/agx/ad102_l2_persist.hpp"
 #include "strata/agx/canonical_graph_collapse.hpp"
 #include "strata/agx/core_hooks.hpp"
+#include "strata/agx/cuda/moe_wide_tc_agx.hpp"
 #include "strata/agx/cuda_capture_guard.hpp"
 #include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env_prefill.hpp"
 #include "strata/agx/gdn_replay_ssm.hpp"
 #include "strata/agx/indirect_slot_map.hpp"
@@ -18,6 +20,7 @@
 #include "strata/agx/qsa_indexer_tc.hpp"
 #include "strata/agx/qsa_flashdec_worksteal.hpp"
 #include "strata/agx/sm86_l2_policy.hpp"
+#include "strata/agx/split_head_tp_agx.hpp"
 #include "strata/agx/vulcan_sfu_ldc_l2_policy.hpp"
 #include "strata/agx/vulcan_sparsity_qsa_s4.hpp"
 #include "strata/core/geometry.hpp"
@@ -37,6 +40,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -147,6 +151,49 @@ struct VerifierExt {
 
     // Lazy deferred batch graph capture (`STRATA_GRAPH_LAZY_CAPTURE_HITS=N`, default 0):
     std::map<std::vector<int>, uint32_t> lazy_shape_hits;
+
+    // Separate Flash16 solo/pipeline graph bank (`[2]` flash-step dimension alongside stock TopK64 solo arrays).
+    struct SoloFlashGraphBank {
+        cudaGraphExec_t exec[2][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec_tree[2][strata::spec::TreePlan16::kMaxT + 1] = {};
+        cudaGraphExec_t exec_tree_nr[2][strata::spec::TreePlan16::kMaxT + 1] = {};
+        bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched_tree[2][strata::spec::TreePlan16::kMaxT + 1] = {};
+        bool launched_tree_nr[2][strata::spec::TreePlan16::kMaxT + 1] = {};
+    };
+    SoloFlashGraphBank solo_flash{};
+    SoloFlashGraphBank bypass_solo_flash{};
+    std::vector<SoloFlashGraphBank> cyc_solo_flash;
+    int cyc_solo_flash_loaded = 0;
+
+    static size_t destroy_solo_flash_bank(SoloFlashGraphBank& b, bool include_trees,
+                                          int only_sel = -1, int max_t = 0) noexcept {
+        size_t n = 0;
+        const int s0 = (only_sel >= 0 && only_sel < 2) ? only_sel : 0;
+        const int s1 = (only_sel >= 0 && only_sel < 2) ? (only_sel + 1) : 2;
+        const int t_lim = (max_t > 0 && max_t <= strata::kernels::kVerifyLongT)
+                              ? max_t
+                              : strata::kernels::kVerifyLongT;
+        for (int s = s0; s < s1; ++s) {
+            for (int t = 0; t <= t_lim; ++t) {
+                if (b.exec[s][t] != nullptr) { (void) cudaGraphExecDestroy(b.exec[s][t]); b.exec[s][t] = nullptr; ++n; }
+                if (b.exec_nr[s][t] != nullptr) { (void) cudaGraphExecDestroy(b.exec_nr[s][t]); b.exec_nr[s][t] = nullptr; ++n; }
+                b.launched[s][t] = false;
+                b.launched_nr[s][t] = false;
+            }
+            if (include_trees) {
+                for (int t = 0; t <= strata::spec::TreePlan16::kMaxT; ++t) {
+                    if (b.exec_tree[s][t] != nullptr) { (void) cudaGraphExecDestroy(b.exec_tree[s][t]); b.exec_tree[s][t] = nullptr; ++n; }
+                    if (b.exec_tree_nr[s][t] != nullptr) { (void) cudaGraphExecDestroy(b.exec_tree_nr[s][t]); b.exec_tree_nr[s][t] = nullptr; ++n; }
+                    b.launched_tree[s][t] = false;
+                    b.launched_tree_nr[s][t] = false;
+                }
+            }
+        }
+        return n;
+    }
     std::map<std::vector<int>, uint32_t> lazy_eager_dkeys;
     bool lazy_last_staged_eager = false;
 
@@ -198,6 +245,20 @@ struct VerifierExt {
     int                            indirect_commit_buf = 0;
 
     void free_all() noexcept {
+        int probe_dev = -1;
+        const cudaError_t probe = cudaGetDevice(&probe_dev);
+        if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+            stage_nf_active = false;
+            h_stage_nf = nullptr;
+            m_stage_nf = nullptr;
+            p2p_stream = nullptr;
+            p2p_fork_ev[0] = p2p_fork_ev[1] = nullptr;
+            p2p_done_ev[0] = p2p_done_ev[1] = nullptr;
+            d_unpack_sem_ctr = nullptr;
+            d_ple_prev_b = nullptr;
+            d_ple_gate_scale = nullptr;
+            return;
+        }
         if (stage_nf_active || h_stage_nf != nullptr) {
             VramIntegrityCanary::instance().unregister_stage_device(device);
             if (h_stage_nf != nullptr) {
@@ -329,6 +390,16 @@ struct VerifierExt {
         lazy_shape_hits.clear();
         lazy_eager_dkeys.clear();
         lazy_last_staged_eager = false;
+        {
+            const strata::core::OnDevice on(device);
+            (void) destroy_solo_flash_bank(solo_flash, /*include_trees=*/true);
+            (void) destroy_solo_flash_bank(bypass_solo_flash, /*include_trees=*/true);
+            for (size_t v = 0; v < cyc_solo_flash.size(); ++v) {
+                (void) destroy_solo_flash_bank(cyc_solo_flash[v], /*include_trees=*/true);
+            }
+            cyc_solo_flash.clear();
+            cyc_solo_flash_loaded = 0;
+        }
         ple_ids_cap = 0;
     }
 };
@@ -492,6 +563,10 @@ void verifier_on_init_agx(ExtPtr<VerifierExt>& ext, int device, int64_t lb, int6
             ext->cc = 0;
         }
     }
+    if (ext->cc >= 80) {
+        const strata::core::OnDevice on(device);
+        strata::agx::cuda::prewarm_t32_dense_2cta_carveout(device);
+    }
 
     // Idempotent per-stage 310/310 LoRA preparation (covers all stages [lb, le) even if Prefill did not init this stage).
     if (LoraRuntime::instance().loaded()) {
@@ -616,23 +691,32 @@ void verifier_on_init_agx(ExtPtr<VerifierExt>& ext, int device, int64_t lb, int6
     const void* hot_base = nullptr;
     size_t hot_bytes = 0u;
     size_t hot_count = 0u;
+    const DeviceProfile dev_prof = device_profile_agx(device);
+    const bool hot_arch_ok =
+        dev_prof.is_initialized()
+            ? (dev_prof.is_cuda() && dev_prof.cc >= 89 && !dev_prof.is_wddm())
+            : (ext->cc >= 89);
     const bool hot_arena_ok =
-        (ext->cc == 89) &&
+        hot_arch_ok &&
         l2_hot_arena_query_device_agx(device, hot_base, hot_bytes, &hot_count) &&
         hot_base != nullptr && hot_bytes > 0u && hot_bytes <= kL2HotArenaHardCapBytes;
     const bool split_l2_on = env().vulcan_l2_persist || hot_arena_ok;
+    const int64_t hot_ceil_mib =
+        static_cast<int64_t>((hot_bytes + (size_t(1) << 20) - 1u) >> 20);
     const int64_t split_l2_mib =
-        hot_arena_ok ? static_cast<int64_t>(kL2HotArenaReqPersistMib) : env().vulcan_l2_persist_mib;
+        hot_arena_ok ? hot_ceil_mib : env().vulcan_l2_persist_mib;
     const size_t armed_set_aside = l2_arbiter_init_device_agx(device, split_l2_on, split_l2_mib);
     if (hot_arena_ok && armed_set_aside > 0u) {
         ext->l2_hot_base  = hot_base;
         ext->l2_hot_bytes = hot_bytes;
         std::fprintf(stderr,
-                     "[strata-agx] l2_hot_arena: verifier bound dev=%d (sm_89, slab=%.3f MiB <= 48.000 MiB, "
-                     "tensors=%zu, set_aside=%.2f MiB, hitRatio=%.4f, missProp=Normal)\n",
+                     "[strata-agx] l2_hot_arena: verifier bound dev=%d (sm_%d, slab=%.3f MiB <= 48.000 MiB, "
+                     "tensors=%zu, req=%lld MiB, set_aside=%.2f MiB, hitRatio=%.4f, missProp=Normal)\n",
                      device,
+                     dev_prof.cc > 0 ? dev_prof.cc : ext->cc,
                      static_cast<double>(hot_bytes) / 1048576.0,
                      hot_count,
+                     static_cast<long long>(hot_ceil_mib),
                      static_cast<double>(armed_set_aside) / 1048576.0,
                      (hot_bytes <= armed_set_aside) ? 1.0 : (static_cast<double>(armed_set_aside) / static_cast<double>(hot_bytes)));
     } else {
@@ -693,9 +777,11 @@ bool verifier_sm86_l2_begin_window_agx(ExtPtr<VerifierExt>& ext, const void* bas
                                        size_t hot_bytes, void* stream) noexcept {
     if (!ext || stream == nullptr) return false;
     if (ext->l2_hot_base != nullptr && ext->l2_hot_bytes >= kL2ArbiterLineBytes) {
+        const int64_t hot_ceil_mib =
+            static_cast<int64_t>((ext->l2_hot_bytes + (size_t(1) << 20) - 1u) >> 20);
         return l2_arbiter_apply_window_agx(
             ext->device, stream, ext->l2_hot_base, ext->l2_hot_bytes,
-            /*split_l2_enable=*/true, static_cast<int64_t>(kL2HotArenaReqPersistMib));
+            /*split_l2_enable=*/true, hot_ceil_mib);
     }
     if (base_ptr == nullptr || hot_bytes < kL2ArbiterLineBytes) {
         return false;
@@ -918,7 +1004,7 @@ bool verifier_try_ple_rewind_commit_solo_agx(const ExtPtr<VerifierExt>& ext, flo
     const int dim = static_cast<int>(strata::kernels::NG_HC_DIM);
     const size_t hs = static_cast<size_t>(strata::kernels::NG_HIST) * static_cast<size_t>(dim);
     const float* prev_hist = hist_snap + static_cast<size_t>(max_t) * hs;
-    // Pass `commit_buf + 0` (`accepted` count), NEVER `commit_buf + 1` (`accepted - 1`)!
+    // Pass `commit_buf + 0` (`accepted` count), NEVER `commit_buf + 1` (`accepted - 1`)
     const bool ok = cuda::try_ple_history_rewind_commit_solo_agx(
         dst_hist, prev_hist, hist_snap, commit_buf, max_t, dim, stream);
     if (ok) {
@@ -1311,7 +1397,7 @@ void verifier_try_dec_p2p_push_r_inj_agx(const ExtPtr<VerifierExt>& ext, float* 
     }
     if (!cuda::try_dec_p2p_push_r_inj_agx(hout, T_win, tb, n, N, HC, R_tb, inj2_tb, ext->p2p_stream)) {
         (void) cudaGetLastError();
-        // Join empty fork cleanly so CUDA Graph capture never observes an unjoined fork stream!
+        // Join empty fork cleanly so CUDA Graph capture never observes an unjoined fork stream.
         if (cudaEventRecord(ext->p2p_done_ev[grp], ext->p2p_stream) == cudaSuccess) {
             (void) cudaStreamWaitEvent(main_s, ext->p2p_done_ev[grp], 0);
         }
@@ -1371,7 +1457,8 @@ size_t verifier_batch_graph_cap_agx(size_t upstream_limit) noexcept {
 }
 
 void verifier_collapse_bkey_agx(const ExtPtr<VerifierExt>& ext, std::vector<int>& key, int S,
-                                bool has_handoff, bool deferred, bool ar_off) noexcept {
+                                bool has_handoff, bool deferred, bool ar_off,
+                                bool flash_step) noexcept {
     if (key.empty()) return;
     // Stream-Ordered IndirectSlotMapDesc[gid] Single-Graph Collapse (`STRATA_INDIRECT_KNAPSACK=1`):
     // Collapses arbitrary heterogeneous slot partitions `(r0..r_{k-1})` into `(hbase, S, keep_rows)`
@@ -1385,7 +1472,7 @@ void verifier_collapse_bkey_agx(const ExtPtr<VerifierExt>& ext, std::vector<int>
             tail.assign(key.begin() + static_cast<ptrdiff_t>(base_len), key.end());
         }
         key.clear();
-        key.reserve(5u + tail.size() + 2u);
+        key.reserve(5u + tail.size() + 3u);
         key.push_back(hbase_v);
         key.push_back(S);
         key.push_back(ext->indirect_active_keep_rows ? 1 : 0);
@@ -1401,6 +1488,7 @@ void verifier_collapse_bkey_agx(const ExtPtr<VerifierExt>& ext, std::vector<int>
             key.back() != kMoeTruncBkeyTag) {
             key.push_back(kMoeTruncBkeyTag);
         }
+        append_split_head_flash16_bkey_tag(key, flash_step);
         return;
     }
     // Isolate STRATA_DC_DIRECT_WRITE=1 deferred exec graphs from non-deferred exec graphs even
@@ -1423,6 +1511,8 @@ void verifier_collapse_bkey_agx(const ExtPtr<VerifierExt>& ext, std::vector<int>
         key.back() != kMoeTruncBkeyTag) {
         key.push_back(kMoeTruncBkeyTag);
     }
+    // Isolate dynamic Flash16 vs TopK64 Stage-3 batch graphs even when STRATA_GRAPH_KEY_COLLAPSE=0.
+    append_split_head_flash16_bkey_tag(key, flash_step);
     if (!env().graph_collapse) return;
     if (env().graph_collapse_mode >= 2) {
         canonical_log_mode2_once_agx(verifier_batch_graph_cap_agx(64u));
@@ -1448,6 +1538,109 @@ std::vector<int> verifier_save_bkey_agx(const std::vector<int>& dkey, int hbase,
     // save_bm_ only copies scratch [0..S) into dc_*[hbase..hbase+S), independent of slot IDs in rows[].
     // Tagged with 'SAVE' (0x53415645) so save_bm_ and dcommit_bm_ key spaces never collide.
     return std::vector<int>{hbase, S, 0x53415645};
+}
+
+void* verifier_solo_flash_exec_get_agx(const ExtPtr<VerifierExt>& ext, bool is_tree, bool ar_off,
+                                       int sel_long, int T) noexcept {
+    if (!ext || sel_long < 0 || sel_long >= 2 || T < 0) return nullptr;
+    if (is_tree) {
+        if (T > strata::spec::TreePlan16::kMaxT) return nullptr;
+        return static_cast<void*>(ar_off ? ext->solo_flash.exec_tree_nr[sel_long][T]
+                                         : ext->solo_flash.exec_tree[sel_long][T]);
+    }
+    if (T > strata::kernels::kVerifyLongT) return nullptr;
+    return static_cast<void*>(ar_off ? ext->solo_flash.exec_nr[sel_long][T]
+                                     : ext->solo_flash.exec[sel_long][T]);
+}
+
+void verifier_solo_flash_exec_set_agx(ExtPtr<VerifierExt>& ext, bool is_tree, bool ar_off,
+                                      int sel_long, int T, void* exec) noexcept {
+    if (!ext || sel_long < 0 || sel_long >= 2 || T < 0) return;
+    auto* ge = static_cast<cudaGraphExec_t>(exec);
+    if (is_tree) {
+        if (T > strata::spec::TreePlan16::kMaxT) return;
+        (ar_off ? ext->solo_flash.exec_tree_nr : ext->solo_flash.exec_tree)[sel_long][T] = ge;
+        return;
+    }
+    if (T > strata::kernels::kVerifyLongT) return;
+    (ar_off ? ext->solo_flash.exec_nr : ext->solo_flash.exec)[sel_long][T] = ge;
+}
+
+bool* verifier_solo_flash_launched_ptr_agx(ExtPtr<VerifierExt>& ext, bool is_tree, bool ar_off,
+                                           int sel_long, int T) noexcept {
+    if (!ext || sel_long < 0 || sel_long >= 2 || T < 0) return nullptr;
+    if (is_tree) {
+        if (T > strata::spec::TreePlan16::kMaxT) return nullptr;
+        return &(ar_off ? ext->solo_flash.launched_tree_nr : ext->solo_flash.launched_tree)[sel_long][T];
+    }
+    if (T > strata::kernels::kVerifyLongT) return nullptr;
+    return &(ar_off ? ext->solo_flash.launched_nr : ext->solo_flash.launched)[sel_long][T];
+}
+
+size_t verifier_destroy_solo_flash_graphs_agx(ExtPtr<VerifierExt>& ext, bool include_trees,
+                                              int only_sel, int max_t) noexcept {
+    if (!ext) return 0u;
+    const strata::core::OnDevice on(ext->device);
+    size_t dropped = VerifierExt::destroy_solo_flash_bank(ext->solo_flash, include_trees, only_sel, max_t);
+    if (only_sel < 0) {
+        dropped += VerifierExt::destroy_solo_flash_bank(ext->bypass_solo_flash, include_trees, only_sel, max_t);
+        for (size_t v = 0; v < ext->cyc_solo_flash.size(); ++v) {
+            dropped += VerifierExt::destroy_solo_flash_bank(ext->cyc_solo_flash[v], include_trees, only_sel, max_t);
+        }
+    }
+    return dropped;
+}
+
+void verifier_solo_flash_cyc_select_agx(ExtPtr<VerifierExt>& ext, int cur_visit, int next_visit,
+                                        size_t n_visits) noexcept {
+    if (!ext || n_visits == 0u || next_visit < 0 || static_cast<size_t>(next_visit) >= n_visits) return;
+    if (cur_visit == next_visit) {
+        ext->cyc_solo_flash_loaded = next_visit;
+        return;
+    }
+    try {
+        if (ext->cyc_solo_flash.size() < n_visits) ext->cyc_solo_flash.resize(n_visits);
+    } catch (...) {
+        return;
+    }
+    if (cur_visit >= 0 && static_cast<size_t>(cur_visit) < ext->cyc_solo_flash.size()) {
+        ext->cyc_solo_flash[static_cast<size_t>(cur_visit)] = ext->solo_flash;
+    }
+    ext->solo_flash = ext->cyc_solo_flash[static_cast<size_t>(next_visit)];
+    ext->cyc_solo_flash[static_cast<size_t>(next_visit)] = VerifierExt::SoloFlashGraphBank{};
+    ext->cyc_solo_flash_loaded = next_visit;
+}
+
+void verifier_solo_flash_loop_bypass_agx(ExtPtr<VerifierExt>& ext, bool bypass, bool cyclic,
+                                         int cyc_loaded, size_t n_visits) noexcept {
+    if (!ext) return;
+    if (!cyclic) {
+        std::swap(ext->solo_flash, ext->bypass_solo_flash);
+        return;
+    }
+    try {
+        if (n_visits > 0u && ext->cyc_solo_flash.size() < n_visits) {
+            ext->cyc_solo_flash.resize(n_visits);
+        }
+    } catch (...) {
+        return;
+    }
+    if (bypass) {
+        if (cyc_loaded >= 0 && static_cast<size_t>(cyc_loaded) < ext->cyc_solo_flash.size()) {
+            ext->cyc_solo_flash[static_cast<size_t>(cyc_loaded)] = ext->solo_flash;
+        }
+        ext->solo_flash = ext->bypass_solo_flash;
+        ext->bypass_solo_flash = VerifierExt::SoloFlashGraphBank{};
+    } else {
+        ext->bypass_solo_flash = ext->solo_flash;
+        if (cyc_loaded >= 0 && static_cast<size_t>(cyc_loaded) < ext->cyc_solo_flash.size()) {
+            ext->solo_flash = ext->cyc_solo_flash[static_cast<size_t>(cyc_loaded)];
+            ext->cyc_solo_flash[static_cast<size_t>(cyc_loaded)] = VerifierExt::SoloFlashGraphBank{};
+        } else {
+            ext->solo_flash = VerifierExt::SoloFlashGraphBank{};
+        }
+    }
+    ext->cyc_solo_flash_loaded = cyc_loaded;
 }
 
 int verifier_lazy_derive_full_gs_agx(size_t n_slots, int dc_rows, int max_t,
@@ -1716,14 +1909,14 @@ bool verifier_try_decode_epilogue_agx(
     if (!ext || grp < 0 || grp > 1) return false;
 
     // Stage boundary on PP split (le < n_layers): handle STRATA_DEC_P2P_DIRECT=1 0-ULP FP32 direct BAR1-P2P
-    // epilogue store (with mandatory join of side-stream R_+inj2_ push BEFORE publish or any fallback!).
+    // epilogue store (with mandatory join of side-stream R_+inj2_ push BEFORE publish or any fallback).
     if (l + 1 == le && le < g.n_layers) {
         ext->dec_p2p_window_g = (G == 2) ? 2 : 1;
         const bool had_r_push = ext->dec_p2p_r_pushed[grp];
         ext->dec_p2p_r_pushed[grp] = false;
         ext->dec_p2p_bo_done[grp] = false;
         if (had_r_push && ext->p2p_done_ev[grp] != nullptr && stream != nullptr) {
-            // Trap B + Graph Safety: ALWAYS join p2p_stream_ into cs_ before publish OR early-return fallback!
+            // Graph safety: join p2p_stream_ into cs_ before publish or early-return fallback.
             if (cudaStreamWaitEvent(static_cast<cudaStream_t>(stream), ext->p2p_done_ev[grp], 0) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
@@ -1838,7 +2031,7 @@ bool verifier_try_decode_epilogue_agx(
             // BF16-only epilogue mode (`STRATA_HC_BF16TC=1`, `STRATA_DEC_FUSE_EPILOGUE_Q8=0`): require
             // native BF16 next-layer HC weights (`wd->hc_q8 == nullptr && wu->hc_q8 == nullptr`) so Kernel 1
             // updates `R_out` in-place with 0 B scratch (`EMIT_NORM=false`, `bo_out=nullptr`) and `l+1`
-            // `half 0` runs `hc_bf16tc_wide(apply=false)` at literal 0.0-ULP!
+            // `half 0` runs `hc_bf16tc_wide(apply=false)` at literal 0.0-ULP.
             if (!wd || !wu || wd->hc_q8 != nullptr || wu->hc_q8 != nullptr ||
                 wd->data == nullptr || wu->data == nullptr) {
                 return false;
@@ -1857,9 +2050,9 @@ bool verifier_try_decode_epilogue_agx(
     ca.R_in        = R_tb;
     ca.R_out       = R_tb;
     ca.inj_prev    = inj2_tb;
-    ca.bo_out      = nullptr;  // Eliminates bo_ DRAM write/read completely!
+    ca.bo_out      = nullptr;  // Eliminates bo_ DRAM write/read completely.
     ca.w_norm_next = w_norm_next;
-    ca.rs_out      = nullptr;  // Exact rs computed in K3b from ssg_out!
+    ca.rs_out      = nullptr;  // Exact rs computed in K3b from ssg_out.
     ca.ssg_out     = (w_norm_next != nullptr) ? (ext->epilogue_ssg() + static_cast<size_t>(tb) * kDecodeEpilogueQ8Nkc) : nullptr;
     ca.xn_q8_36    = nullptr;
     ca.xn_q8_nat80 = nullptr;
@@ -1960,7 +2153,7 @@ bool verifier_try_fused_head_hc_read_agx(
     if (!ext || !env().dec_fuse_epilogue_q8 || xn_base == nullptr || ext->d_epilogue_down_part == nullptr) return false;
     if (ext->cc < 80) return false;
     if (q8_down == nullptr || q8_up == nullptr) return false;
-    // output_hc stays AoS Q8_0 even when blk.* layers are repacked to SoA128; check per-pointer layout!
+    // output_hc stays AoS Q8_0 even when blk.* layers are repacked to SoA128; check per-pointer layout.
     if (strata::kernels::fused_gr_hc_soa128_layout(q8_down) != 0 ||
         strata::kernels::fused_gr_hc_soa128_layout(q8_up) != 0) {
         return false;
@@ -2208,7 +2401,7 @@ size_t verifier_evict_deferred_bm_agx(
                 if (ut != used_map->end()) ts = ut->second;
             }
             if (guard_inflight && ts > 0 && ts + kInFlightRecencyWindow >= cur_clock) {
-                continue;  // Never evict an in-flight pipelined group before its verdict commits!
+                continue;  // Never evict an in-flight pipelined group before its verdict commits.
             }
             if (!found || ts < oldest) {
                 oldest = ts;
@@ -2414,7 +2607,7 @@ int verifier_try_record_grouped_dcommit_agx(
                     gdn_floats, gdn_conv_off,
                     dc_qkv + static_cast<size_t>(gdn_row0) * static_cast<size_t>(C),
                     static_cast<int64_t>(dc_rows) * C,
-                    static_cast<int>(C), static_cast<int>(HV), stream);
+                    static_cast<int>(C), static_cast<int>(HV), stream, max_t);
             }
         }
 
@@ -3163,7 +3356,7 @@ bool verifier_try_commit_mega_batch_agx(
 
     // Validate all QSA layer weights & decide whether QSA commits run inside commit_mega or split right after
     // (unpaged pools with zero-shadow/indexer_tc/mrope_decoupled, coarse_s4, e12, rope_table, or >cap split cleanly
-    // so commit_mega STILL fuses all GDN + mapped-copy + PLE commits into 1 launch in live production!).
+    // so commit_mega STILL fuses all GDN + mapped-copy + PLE commits into 1 launch in live production).
     bool split_qsa_fallback = false;
     if (n_qsa_stage > 0) {
         if (n_qsa_stage > cuda::kCommitMegaMaxQsaLayers ||
@@ -3198,9 +3391,9 @@ bool verifier_try_commit_mega_batch_agx(
                     if (st.idx_tail == nullptr || st.idx_dead == nullptr || st.idx_block_pos == nullptr) return false;
                     if (!st.idx_pooled_shared && st.idx_pooled == nullptr) return false;
                     if (st.idx_pooled_shared && (pt == nullptr || pp <= 0 || st.idx_pooled == nullptr)) return false;
-                    if (pt == nullptr &&
-                        (env().qsa_indexer_tc > 0 || env().qsa_indexer_tc_zeroshadow > 0 ||
-                         env().mrope_decoupled_prefill)) {
+                    if (env().mrope_decoupled_prefill ||
+                        (pt == nullptr &&
+                         (env().qsa_indexer_tc > 0 || env().qsa_indexer_tc_zeroshadow > 0))) {
                         split_qsa_fallback = true;
                         break;
                     }
@@ -3246,7 +3439,7 @@ bool verifier_try_commit_mega_batch_agx(
 
     if (n_gdn_stage > 0) {
         bool deltalog_ok = gdn_deltalog_split4_enabled_agx() &&
-                           gdn_batch_gdn_groups_allowed_agx(S, p.n_runs);
+                           gdn_batch_gdn_groups_allowed_agx(S, p.n_runs, max_t);
         if (deltalog_ok) {
             for (int r = 0; r < p.n_runs; ++r) {
                 if (p.runs[r].ntok <= 0 || p.runs[r].ntok > kGdnDeltaLogM) {
@@ -3724,6 +3917,13 @@ bool verifier_indirect_prepare_launch_agx(
     if (!populate_indirect_slot_map_desc(*h_dst, rows, S, ext->h_indirect_slot_tbl_shadow.n_slots, gseq)) {
         return false;
     }
+    if (ext->h_indirect_slot_tbl_shadow.gdn_deltalog_active != 0) {
+        for (int r = 0; r < h_dst->n_runs; ++r) {
+            if (h_dst->run_ntok[r] <= 0 || h_dst->run_ntok[r] > kGdnDeltaLogM) {
+                return false;
+            }
+        }
+    }
     {
         const strata::core::OnDevice on(ext->device);
         if (cudaMemcpyAsync(d_dst, h_dst, sizeof(IndirectSlotMapDesc),
@@ -3855,6 +4055,7 @@ bool verifier_try_indirect_gdn_prep_agx(
     const float* dt, const float* ssm_a, float* gate_out, float* beta_out,
     void* stream) noexcept {
     if (!ext || !ext->indirect_active_now || tb != 0) return false;
+    if (run_ab && !env().gdn_dec_fuse_prep) return false;
     const IndirectSlotMapDesc* dd = indirect_cur_d_desc(*ext);
     if (dd == nullptr) return false;
     return cuda::try_gdn_decode_prep_fused_indirect_agx(

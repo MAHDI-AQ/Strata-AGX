@@ -1,23 +1,8 @@
-// src/agx/cuda/hc_strip_lt_agx.cu - 0-ULP cuBLASLt strip-matched BF16->FP32 GEMM for STRATA_PF_HC_STRIP.
-//
-// Why this exists:
-//   Default cublasGemmEx(CUBLAS_GEMM_DEFAULT) with a 32 MiB workspace chooses an M-dependent split-K count
-//   and K-reduction tree. Splitting a monolithic T-token HC projection (wd [T, 256] or wi [T, 4], K=8192)
-//   into strips of height Ts = min(strip_t, T - s0) changes split-K (e.g. T=544 sk=7 vs Ts=512 / Ts=32),
-//   creating 1e-5..2e-4 FP32 rounding drift that amplifies across 40 top-8/256 MoE layers into KL ~ 0.26..0.80.
-//
-// How this guarantees strict 0-ULP parity with monolithic BASE cublasGemmEx(T) at full L2-hot speed:
-//   1. Query cublasLtMatmulAlgoGetHeuristic for the monolithic shape (M = T_ref) -> extracts exact ref_algo
-//      (ref_sk, ref_red) used by BASE cublasGemmEx(T_ref).
-//   2. Once per (dev, T_ref, strip_t, N, K, ldy, ldx, ws_bytes), search cublasLt candidates with matching
-//      SPLITK_NUM = ref_sk (Phase 1: strip heuristic top-32; Phase 2 only if Phase 1 yields no alternate
-//      0-ULP hit: 1-tile-per-ID gate + tile/stage sweep on verified 0-ULP IDs), accepting ONLY candidates
-//      that prove exact bitwise 0-ULP equality (0 u32 diffs) against ref_algo on BOTH M = strip_t AND
-//      M = tail_t = T_ref % strip_t on the GPU, then picking the fastest timed 0-ULP algorithm.
-//   3. Cache the winning cublasLtMatmulAlgo_t + pre-built descriptors/layouts per Gemm instance so steady-state
-//      strip dispatch has zero host alloc/sync overhead and zero extra VRAM.
-//
-// Compiled into strata_kernels WITHOUT -use_fast_math (`0 B` local spills on sm_86 & sm_89).
+// src/agx/cuda/hc_strip_lt_agx.cu - 0-ULP cuBLASLt strip-matched BF16->FP32 GEMM for `STRATA_PF_HC_STRIP`.
+// Queries the monolithic heuristic split-K/reduction tree, searches matching `SPLITK_NUM` strip
+// candidates, verifies 0-ULP equality against monolithic `cublasGemmEx` on both strip and tail
+// heights, and caches the winning `cublasLtMatmulAlgo_t` per Gemm instance. Compiled without
+// `-use_fast_math` (0 B ptxas local-memory register spills on sm_86 and sm_89).
 
 #include "strata/agx/cuda_dispatch.hpp"
 
@@ -28,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -143,15 +129,15 @@ bool is_stream_capturing_local(cudaStream_t cs) noexcept {
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(cs, &st) != cudaSuccess) {
         (void) cudaGetLastError();
-        return false;
+        return true;  // fail closed on capture-status query error
     }
     return st != cudaStreamCaptureStatusNone;
 }
 
 bool device_supports_bf16_tc(int dev) noexcept {
     if (dev < 0 || dev >= 64) return false;
-    static int cc_cache[64] = {};
-    int cached = cc_cache[dev];
+    static std::atomic<int> cc_cache[64]{};
+    int cached = cc_cache[dev].load(std::memory_order_acquire);
     if (cached == 0) {
         int maj = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
@@ -159,7 +145,7 @@ bool device_supports_bf16_tc(int dev) noexcept {
             return false;
         }
         cached = (maj >= 8) ? 1 : -1;
-        cc_cache[dev] = cached;
+        cc_cache[dev].store(cached, std::memory_order_release);
     }
     return cached > 0;
 }

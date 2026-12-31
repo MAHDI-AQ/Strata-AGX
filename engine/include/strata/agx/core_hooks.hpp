@@ -21,12 +21,14 @@
 #include "strata/agx/gdn_decode_prep_fused.hpp"
 #include "strata/agx/indirect_slot_map.hpp"
 #include "strata/agx/lora_runtime.hpp"
+#include "strata/agx/lora_static_merge_policy.hpp"
 #include "strata/agx/marlin_runtime_agx.hpp"
 #include "strata/agx/mrope_decoupled.hpp"
 #include "strata/agx/park_per_device_ring.hpp"
 #include "strata/agx/vision_serve_accel.hpp"
 #include "strata/agx/ple_history_rewind.hpp"
 #include "strata/agx/prefill_chunk_plan_agx.hpp"
+#include "strata/agx/qsa_flashdec_worksteal.hpp"
 #include "strata/agx/ratio_of_sums_gov.hpp"
 #include "strata/agx/shm_grammar_mask.hpp"
 #include "strata/agx/shm_token_ring.hpp"
@@ -35,6 +37,7 @@
 #include "strata/agx/vram_integrity_canary.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -228,7 +231,7 @@ VerifierStageArenaPlan verifier_compute_stage_arena_agx(
 /// Wide QSA batch-attention row cap helper for WT=32 (`T=17..32` when opt-in `STRATA_PIPED_MTP_WIDE=1`
 /// or `STRATA_SPEC_ROW_BUDGET>0` or `STRATA_QSA_WORKSTEAL_T32=1` is enabled; upstream `verify.cpp` loops
 /// `qsa_decode_attn_batch_rows` in `kAttnRowsMax=16` chunks while keeping `qsa_block_scores_window` +
-/// `qsa_block_topk` single-pass!).
+/// `qsa_block_topk` single-pass).
 int verifier_wide_attn_rows_limit_agx(int upstream_lim, int max_t) noexcept;
 
 /// Single-launch fused QSA decode post-QKV hooks (`STRATA_QSA_FUSE_POST_QKV=1`, default 0 -> false).
@@ -270,15 +273,95 @@ bool verifier_try_qsa_worksteal_slots_agx(const float* q, const strata::kernels:
 #define STRATA_AGX_QSA_HAS_LORA(x) false
 #endif
 
+/// Opt-in vectorized 4xU16 Q4_0 worksteal + VC=4 V-prefetch + fused lse_merge gate/FWHT256/Q8_1 epilogue
+/// (`STRATA_WS_Q4_VEC_EPILOGUE=1`, default 0 -> untouched baseline; zero env.hpp edits).
+bool qsa_ws_q4_vec_epilogue_enabled_agx() noexcept;
+void qsa_ws_q4_vec_epilogue_reset_for_tests_agx() noexcept;
+
+/// Thread-local RAII hook entry points for `qsa_flashdec_worksteal_agx.cu:launch_worksteal_pipeline`
+/// (armed inside `VerifierQsaGateEpilogueScope` when `STRATA_WS_Q4_VEC_EPILOGUE=1` and all LoRA/QIL guards pass).
+cuda::QsaDecGateEpiloguePrev qsa_ws_gate_epilogue_push_agx(
+    const float* attn_base, const float* q_full, void* xq, void* stream,
+    int n_rows, int n_head, int head_dim, bool rot,
+    bool write_fp32_attn = false, bool allow_partial_chunks = true) noexcept;
+int qsa_ws_gate_epilogue_pop_agx(const cuda::QsaDecGateEpiloguePrev& prev) noexcept;
+
+/// 1-bit bkey tag isolating long-context (`max_pos >= STRATA_QSA_SPLITKV_WORKSTEAL_MIN_CTX`)
+/// worksteal batch graphs from short-context captures ('WSLG').
+inline constexpr int kQsaWorkstealLongBkeyTag = 0x57534C47;
+
+/// Computes the 1-bit `ws_long` graph-key state for a batch window `pos[0..S)`.
+/// Always returns `false` when `ws_enabled == false` or `min_ctx <= 0` so zero extra
+/// graphs are captured when min-context gating is off.
+inline bool qsa_worksteal_window_is_long_agx(const int64_t* pos, int S,
+                                             bool ws_enabled, int min_ctx) noexcept {
+    if (!ws_enabled || min_ctx <= 0 || pos == nullptr || S <= 0) return false;
+    int64_t max_pos = pos[0];
+    for (int t = 1; t < S; ++t) {
+        if (pos[t] > max_pos) max_pos = pos[t];
+    }
+    return max_pos >= static_cast<int64_t>(min_ctx);
+}
+
+inline bool qsa_worksteal_window_is_long_agx(const int64_t* pos, int S) noexcept {
+    const auto& e = env();
+    return qsa_worksteal_window_is_long_agx(pos, S, e.qsa_splitkv_worksteal, e.qsa_splitkv_worksteal_min_ctx);
+}
+
+/// Pure gate decision determining whether QSA Split-KV worksteal is armed for the current
+/// `record_window()` QSA layer dispatch (`stream_opt_ok` vs resident `rows_ok`).
+/// `ws_long` MUST come from the 1-bit graph-key-encoded state (never an unkeyed host `pos` read).
+inline bool qsa_worksteal_path_armed_agx(bool batch_rec, bool indirect_active,
+                                         bool stream_opt_ok, int resolve_groups,
+                                         bool rows_ok, bool ws_enabled,
+                                         bool streamed_only, int min_ctx,
+                                         bool ws_long) noexcept {
+    if (!batch_rec || indirect_active) return false;
+    if (ws_enabled) {
+        if (min_ctx > 0 && !ws_long) return false;
+        if (stream_opt_ok) return !streamed_only || resolve_groups > 0;
+        if (rows_ok) return !streamed_only;
+        return false;
+    }
+    return stream_opt_ok || rows_ok;
+}
+
+inline bool qsa_worksteal_path_armed_agx(bool batch_rec, bool indirect_active,
+                                         bool stream_opt_ok, int resolve_groups,
+                                         bool rows_ok, bool ws_long) noexcept {
+    const auto& e = env();
+    return qsa_worksteal_path_armed_agx(batch_rec, indirect_active, stream_opt_ok, resolve_groups,
+                                        rows_ok, e.qsa_splitkv_worksteal,
+                                        e.qsa_splitkv_worksteal_streamed_only,
+                                        e.qsa_splitkv_worksteal_min_ctx, ws_long);
+}
+
+/// Pure epilogue arming decision used by `VerifierQsaGateEpilogueScope`.
+/// Returns `{arm_dec, arm_ws}`: when `ws_armed == false` (resident slots under streamed-only mode,
+/// short-context windows under min-ctx gating, or solo/indirect paths), `arm_dec` stays enabled
+/// so stock attention keeps the fused gate/FWHT256/Q8_1 epilogue.
+inline std::pair<bool, bool> qsa_gate_epilogue_arm_decision_agx(
+    bool dec_qsa_gate_epilogue, bool ws_enabled, bool ws_t32_enabled,
+    bool ws_vec_ep, bool ws_armed, int n_rows) noexcept {
+    const bool ws_master = ws_armed && ws_enabled;
+    const bool ws_t32 = ws_armed && ws_t32_enabled && n_rows > 16;
+    const bool arm_dec = dec_qsa_gate_epilogue && (!ws_master || ws_vec_ep);
+    const bool arm_ws = ws_vec_ep && (ws_master || ws_t32);
+    return {arm_dec, arm_ws};
+}
+
 /// Exception-safe RAII scope activating 0-ULP fused QSA decode merge + FWHT256(ROT) + gate + warp-32 Q8_1
-/// inside `qsa_decode_attn.cu:launch_merge` (`STRATA_DEC_QSA_GATE_EPILOGUE=1`, default 0 -> zero-cost no-op).
+/// inside `qsa_decode_attn.cu:launch_merge` (`STRATA_DEC_QSA_GATE_EPILOGUE=1`) and/or inside
+/// `qsa_flashdec_worksteal_agx.cu:launch_worksteal_pipeline` (`STRATA_WS_Q4_VEC_EPILOGUE=1`).
+/// Default 0 -> zero-cost no-op. Bypasses fused epilogue whenever LoRA or STRATA_QIL is active.
 class VerifierQsaGateEpilogueScope {
 public:
     VerifierQsaGateEpilogueScope(bool native_qsa_on, bool has_qsa_lora,
                                  const float* attn_base, const float* q_full, void* xq,
-                                 int n_rows, int n_head, int head_dim, bool rot, void* stream) noexcept {
-        if (!env().dec_qsa_gate_epilogue || !native_qsa_on || has_qsa_lora) return;
-        if (env().qsa_splitkv_worksteal) return;
+                                 int n_rows, int n_head, int head_dim, bool rot, void* stream,
+                                 bool ws_armed = true) noexcept
+        : ws_bypass_(!ws_armed) {
+        if (!native_qsa_on || has_qsa_lora) return;
         if (LoraRuntime::instance().needs_runtime_delta()) return;
         static const bool explicit_qil = (std::getenv("STRATA_QIL") != nullptr);
         if (explicit_qil) return;
@@ -291,15 +374,34 @@ public:
             n_rows <= 0 || n_head <= 0 || head_dim != 256) {
             return;
         }
-        prev_ = cuda::qsa_dec_gate_epilogue_push_agx(attn_base, q_full, xq, stream, n_rows, n_head, head_dim, rot);
+        const bool ws_vec_ep = qsa_ws_q4_vec_epilogue_enabled_agx();
+        const auto [arm_dec, arm_ws] = qsa_gate_epilogue_arm_decision_agx(
+            env().dec_qsa_gate_epilogue, env().qsa_splitkv_worksteal, env().qsa_worksteal_t32,
+            ws_vec_ep, ws_armed, n_rows);
+        if (!arm_dec && !arm_ws) return;
+        if (arm_dec) {
+            prev_ = cuda::qsa_dec_gate_epilogue_push_agx(attn_base, q_full, xq, stream, n_rows, n_head, head_dim, rot);
+            armed_ = true;
+        }
+        if (arm_ws) {
+            prev_ws_ = qsa_ws_gate_epilogue_push_agx(attn_base, q_full, xq, stream, n_rows, n_head, head_dim, rot,
+                                                     /*write_fp32_attn=*/false, /*allow_partial_chunks=*/arm_dec);
+            armed_ws_ = true;
+        }
         n_rows_ = n_rows;
-        armed_ = true;
     }
 
     bool finish() noexcept {
-        if (!armed_) return false;
-        armed_ = false;
-        const int consumed = cuda::qsa_dec_gate_epilogue_pop_agx(prev_);
+        if (!armed_ && !armed_ws_) return false;
+        int consumed = 0;
+        if (armed_) {
+            armed_ = false;
+            consumed += cuda::qsa_dec_gate_epilogue_pop_agx(prev_);
+        }
+        if (armed_ws_) {
+            armed_ws_ = false;
+            consumed += qsa_ws_gate_epilogue_pop_agx(prev_ws_);
+        }
         return consumed == n_rows_;
     }
 
@@ -308,15 +410,22 @@ public:
             (void) cuda::qsa_dec_gate_epilogue_pop_agx(prev_);
             armed_ = false;
         }
+        if (armed_ws_) {
+            (void) qsa_ws_gate_epilogue_pop_agx(prev_ws_);
+            armed_ws_ = false;
+        }
     }
 
     VerifierQsaGateEpilogueScope(const VerifierQsaGateEpilogueScope&) = delete;
     VerifierQsaGateEpilogueScope& operator=(const VerifierQsaGateEpilogueScope&) = delete;
 
 private:
+    ScopedDisableQsaWorkstealIfAgx ws_bypass_;
     cuda::QsaDecGateEpiloguePrev prev_{};
+    cuda::QsaDecGateEpiloguePrev prev_ws_{};
     int  n_rows_ = 0;
     bool armed_ = false;
+    bool armed_ws_ = false;
 };
 
 template <typename SlotPoolsT, typename PoolFn, typename ShapesT>
@@ -324,7 +433,9 @@ inline bool verifier_try_qsa_worksteal_rows_agx(PoolFn&& get_pool, const float* 
                                                 const int32_t* steps, int64_t cap, const ShapesT& s,
                                                 float* scratch, int64_t scratch_floats, float* attn,
                                                 int tb, int te, void* stream) noexcept {
-    if (!env().qsa_splitkv_worksteal && !(env().qsa_worksteal_t32 && (te - tb) > 16 && !env().dec_qsa_gate_epilogue)) return false;
+    const bool ws_vec_ep = qsa_ws_q4_vec_epilogue_enabled_agx();
+    if (!env().qsa_splitkv_worksteal &&
+        !(env().qsa_worksteal_t32 && (te - tb) > 16 && (!env().dec_qsa_gate_epilogue || ws_vec_ep))) return false;
     const int n_rows = te - tb;
     if (n_rows <= 0 || n_rows > 64) return false;
     SlotPoolsT px{};
@@ -358,8 +469,22 @@ bool native_head_try_materialize_bm64_agx(const void* head_key, int device, int 
                                           const void* weights, const void* peer_weights,
                                           int n_in, int n_out, int split_rows0, int split_rows1,
                                           void* peer_xq, float* peer_logits, float* head_logits_dev0, int T,
-                                          void* stream0, void* peer_stream, void* ev_in, void* ev_done) noexcept;
+                                          void* stream0, void* peer_stream, void* ev_in, void* ev_done);
 void native_head_on_unload_agx(const void* head_key) noexcept;
+
+/// Per-window dynamic Flash16 <-> TopK64 mode selection & query helpers (evaluated BEFORE graph lookup/capture).
+bool native_head_bm64_flash_step_active_agx(const void* head_key) noexcept;
+bool native_head_bm64_flash_capable_agx(const void* head_key) noexcept;
+bool native_head_bm64_flash_t_allowed_agx(const void* head_key, int T) noexcept;
+void native_head_set_bm64_flash_step_agx(const void* head_key, bool on) noexcept;
+void native_head_force_bm64_topk64_step_agx(const void* head_key) noexcept;
+bool native_head_select_bm64_solo_flash_agx(const void* head_key, int T,
+                                            const uint32_t* host_tmask, int64_t tmask_words, int tmask_rows,
+                                            const strata::kernels::SamplerParams& sp,
+                                            bool need_spec_proposal, int64_t pos0, bool head_sampling) noexcept;
+bool native_head_select_bm64_batch_flash_agx(const void* head_key, const int* rows, int S,
+                                             const std::vector<strata::kernels::SamplerParams>& slot_sp,
+                                             const int64_t* pos_b) noexcept;
 
 /// Stage per-row post-</think> grammar bitmasks & device penalty histories into fixed pre-allocated
 /// device tables before CUDA Graph launch (zero recapture; active whenever `STRATA_SPLIT_HEAD_BM64_TOPK64=1`).
@@ -479,8 +604,23 @@ bool partial_p2p_try_enable_hop_agx(int hop_bit, int dev_from, int dev_to,
 int verifier_collapse_graph_t_agx(const ExtPtr<VerifierExt>& ext, int T, bool has_doorbell) noexcept;
 size_t verifier_batch_graph_cap_agx(size_t upstream_limit) noexcept;
 void verifier_collapse_bkey_agx(const ExtPtr<VerifierExt>& ext, std::vector<int>& key, int S,
-                                bool has_handoff, bool deferred, bool ar_off) noexcept;
+                                bool has_handoff, bool deferred, bool ar_off,
+                                bool flash_step = false) noexcept;
 std::vector<int> verifier_save_bkey_agx(const std::vector<int>& dkey, int hbase, int S) noexcept;
+
+/// Separate Flash16 solo/pipeline graph bank (`[2]` dimension alongside stock TopK64 solo arrays).
+void* verifier_solo_flash_exec_get_agx(const ExtPtr<VerifierExt>& ext, bool is_tree, bool ar_off,
+                                       int sel_long, int T) noexcept;
+void verifier_solo_flash_exec_set_agx(ExtPtr<VerifierExt>& ext, bool is_tree, bool ar_off,
+                                      int sel_long, int T, void* exec) noexcept;
+bool* verifier_solo_flash_launched_ptr_agx(ExtPtr<VerifierExt>& ext, bool is_tree, bool ar_off,
+                                           int sel_long, int T) noexcept;
+size_t verifier_destroy_solo_flash_graphs_agx(ExtPtr<VerifierExt>& ext, bool include_trees,
+                                              int only_sel = -1, int max_t = 0) noexcept;
+void verifier_solo_flash_cyc_select_agx(ExtPtr<VerifierExt>& ext, int cur_visit, int next_visit,
+                                        size_t n_visits) noexcept;
+void verifier_solo_flash_loop_bypass_agx(ExtPtr<VerifierExt>& ext, bool bypass, bool cyclic,
+                                         int cyc_loaded, size_t n_visits) noexcept;
 
 /// Lazy deferred batch graph capture policy (`STRATA_GRAPH_LAZY_CAPTURE_HITS=N`, default 0, rec 12):
 /// runs unseen partial-group deferred shapes eagerly on `cs_` until hit threshold `N` (`min(N,4)` for solo),
@@ -770,10 +910,15 @@ bool prefill_ensure_disjoint_draft_scratch_agx(ExtPtr<PrefillExt>& ext, size_t b
 // 4. NativeDense LoRA Q8_0 Boot Promotion Hook (src/agx/core/layer_agx.cpp)
 // =================================================================================================
 
+bool native_dense_will_lora_promote_q8_agx(const std::string& tensor_name, int ggml_type,
+                                           int in_dim, int out_dim) noexcept;
+
 bool native_dense_try_lora_promote_q8_agx(const std::string& tensor_name, int ggml_type,
                                           const void* src_host, int in_dim, int out_dim,
                                           int device, std::vector<uint8_t>& out_q8_0,
                                           int64_t& layer_out, strata::kernels::LoopTarget& tgt_out);
+
+bool lora_q8_packed_vram_ok_agx(uint64_t need_bytes) noexcept;
 
 // =================================================================================================
 // 5. Distributed Per-GPU BF16 PLE Boot & Runtime Hooks (src/agx/core/native_head_ple_agx.cpp)
@@ -792,9 +937,12 @@ bool ple_vram_active_agx() noexcept;
 
 bool conv_delta_v2_precheck_tbw_agx(bool is_base, uint64_t tokens, uint16_t hits,
                                     uint64_t est_bytes, uint64_t& backoff_ms_out,
-                                    const char** reason_out) noexcept;
-void conv_delta_v2_commit_tbw_agx(uint64_t reserved_est, uint64_t actual_written, bool is_base) noexcept;
-void conv_delta_v2_release_tbw_agx(uint64_t reserved_est) noexcept;
+                                    const char** reason_out,
+                                    bool* reserved_as_hard_base_out = nullptr) noexcept;
+void conv_delta_v2_commit_tbw_agx(uint64_t reserved_est, uint64_t actual_written, bool is_base,
+                                  bool reserved_as_hard_base = false) noexcept;
+void conv_delta_v2_release_tbw_agx(uint64_t reserved_est,
+                                   bool reserved_as_hard_base = false) noexcept;
 
 // Subsystem-4 3-tier persistence wiring (opt-in STRATA_NVME_PERSIST=1 + STRATA_NVME_DELTA_V2=1).
 class SessionLeaseRegistry;
@@ -954,9 +1102,10 @@ bool serve_try_parse_req_key_agx(const std::string& key, const std::string& val_
 void serve_apply_req_lora_scale_agx(bool has_override, float req_lora_scale, bool is_vision_req) noexcept;
 
 /// RAII scope guard that applies per-request `lora_scale` after validation and unconditionally
-/// restores `default_scale` on scope exit (normal return, error, cancel, or exception) when overridden.
+/// restores the previously active scale on scope exit (normal return, error, cancel, or exception).
 struct ScopedLoraScaleGuard {
     bool needs_restore = false;
+    float saved_scale = 1.0f;
     ScopedLoraScaleGuard(bool has_override, float req_lora_scale, bool is_vision_req) noexcept;
     ~ScopedLoraScaleGuard() noexcept;
     ScopedLoraScaleGuard(const ScopedLoraScaleGuard&) = delete;
@@ -1258,7 +1407,7 @@ inline void serve_mrope_decoupled_register_all_agx(
     int primary_dev) noexcept {
     if (!env().mrope_decoupled_prefill) return;
     // Detect paged KV (`shared_kv != nullptr`) BEFORE any decode CUDA graph is captured:
-    // fall back to exact upstream global `d_mrope` table semantics cleanly (zero corruption!).
+    // fall back to exact upstream global `d_mrope` table semantics cleanly (zero corruption).
     bool has_shared_kv = (solo_ss.shared_kv != nullptr);
     for (size_t i = 0; !has_shared_kv && i < stages.size(); ++i) {
         if (stages[i] && stages[i]->ss.shared_kv != nullptr) has_shared_kv = true;
@@ -1309,7 +1458,7 @@ inline void serve_mrope_decoupled_bind_slot_agx(
     bool from_vision = false,
     bool force_register = false) noexcept {
     if (!env().mrope_decoupled_prefill || slot < 0) return;
-    // Lock-free ~1 ns fast path for steady-state pure-text slot reuse (0 mutexes, 0 H2D copies!).
+    // Lock-free ~1 ns fast path for steady-state pure-text slot reuse (0 mutexes, 0 H2D copies).
     if (!from_vision && !force_register && delta == 0 && mrope_decoupled_slot_is_fast_text_agx(slot)) return;
     bool saw_any = false;
     bool all_nonnull = true;
@@ -1361,7 +1510,7 @@ inline bool serve_mrope_decoupled_finish_upload_agx(
     out_delta = 0;
     if (!env().mrope_decoupled_prefill || mrope_decoupled_force_global_agx()) return false;
     if (any_shared_kv) {
-        // Paged KV mode: restore exact upstream global-table `upload_mrope` path!
+        // Paged KV mode: restore exact upstream global-table `upload_mrope` path.
         mrope_decoupled_set_force_global_agx(true);
         return false;
     }
@@ -1376,7 +1525,7 @@ inline bool serve_mrope_decoupled_finish_upload_agx(
         // Boundary QSA block overlaps `<|image_pad|>`: keep concurrent vision prefill fail-closed
         // (`out_decoupled_ok = false`), upload full table on dedicated stream, compute exact post-prompt
         // scalar `out_delta = p_end - n`, AND publish the exact 3D `(t, h, w)` of `boundary_cell` in
-        // slot memory so pre-captured decode graphs apply 0-ULP 3D M-RoPE on that block!
+        // slot memory so pre-captured decode graphs apply 0-ULP 3D M-RoPE on that block.
         const bool post_ok = mrope_decoupled_compute_post_prompt_delta_agx(mrope_host, n, out_delta);
         const int64_t cells = static_cast<int64_t>(mrope_host.size() / 3u);
         const int64_t blk = std::max<int64_t>(1, idx_block);
@@ -1485,7 +1634,7 @@ inline bool serve_try_slot_to_slot_contig_agx(
 /// Check immutable per-stage snapshot pool on cold `resume == 0` `BGEN` prompts (`STRATA_CONTIG_SNAPSHOT_CLONE=1`).
 /// When `STRATA_CONTIG_SNAPSHOT_IMAGE_KEYS=1`, also supports multimodal vision prompts by hashing
 /// expanded image spans (`start`, `count`, `image_digest`, `preprocess_hash`, `encoder_rev`) with
-/// fail-closed mid-image rejection and exact `mrope_delta` restoration (`default=0` text-only!).
+/// fail-closed mid-image rejection and exact `mrope_delta` restoration (`default=0` text-only).
 template <typename StagesVec, typename ActiveSsFn, typename StreamFn, typename ImgKeyVec>
 inline bool serve_try_cold_bgen_snapshot_restore_agx(
     const StagesVec& stages,
@@ -1513,7 +1662,7 @@ inline bool serve_try_cold_bgen_snapshot_restore_agx(
     const int64_t aligned_len = ((n - 1) / blk) * blk;
     const int64_t exact_len = n - 1;
     // Probe exact/aligned prompt length first, then natural-boundary Prefix Trie ancestors
-    // longest-first so staggered solo BGEN arrivals hit cluster `shared_L` snapshots in ~2 ms!
+    // longest-first so staggered solo BGEN arrivals hit cluster `shared_L` snapshots in ~2 ms.
     std::vector<int64_t> cands;
     cands.reserve(8);
     auto push_cand = [&](int64_t clen) {
@@ -1560,7 +1709,7 @@ inline bool serve_try_cold_bgen_snapshot_restore_agx(
         if (has_images && !contig_compute_image_prefix_key_agx(spans, cand_len, cand_img_hash)) continue;
         i32.resize(static_cast<size_t>(cand_len));
         for (int64_t i = 0; i < cand_len; ++i) i32[static_cast<size_t>(i)] = static_cast<int32_t>(ids[static_cast<size_t>(i)]);
-        // Probe ALL stages first before mutating any destination session (atomic all-or-nothing hit!).
+        // Probe ALL stages first before mutating any destination session (atomic all-or-nothing hit).
         bool all_hit = true;
         for (size_t k = 0; k < n_stages; ++k) {
             const int dev = (k == 0) ? primary_dev : stages[k - 1]->dev;
@@ -1610,7 +1759,7 @@ inline bool serve_try_cold_bgen_snapshot_restore_agx(
         }
         if (k == 0 && has_images) restored_delta = stage_delta;
         // Synchronize each stage restore stream BEFORE returning so downstream short-read verify
-        // windows on `ver.stream()` never race against in-flight multicast D2D writes!
+        // windows on `ver.stream()` never race against in-flight multicast D2D writes.
         if (!contig_snapshot_sync_stream_agx(dev, stream_fn(k))) {
             err = "contig snapshot cold restore stream sync failed";
             return false;
@@ -1648,7 +1797,7 @@ inline bool serve_capture_cold_bgen_image_snapshot_agx(
     }
     const int64_t min_pfx = std::max<int64_t>(idx_block, env().contig_snapshot_min_prefix);
     // Capture strictly at exact prefill end `at == n - 1` so GDN recurrent state, QSA `idx_tail`,
-    // `idx_dead`, `idx_block_pos`, and `ple_prev` ALL match `cand_len` with 0-ULP bit identity!
+    // `idx_dead`, `idx_block_pos`, and `ple_prev` ALL match `cand_len` with 0-ULP bit identity.
     const int64_t cand_len = at;
     if (cand_len < min_pfx || cand_len != n - 1) return false;
 
@@ -1730,7 +1879,7 @@ inline bool serve_capture_cold_bgen_text_snapshot_agx(
 }
 
 /// Reset/floor `active_mtp()` after a cold `BGEN` contiguous snapshot restore so `blk.40` never
-/// attends to unrelated stale KV cells `[0..resume)` from a previous conversation!
+/// attends to unrelated stale KV cells `[0..resume)` from a previous conversation.
 template <typename ActiveMtpFn, typename KvaFloorsT, typename SharedKvPtr, typename QsaZeroFn, typename SharedRelFn>
 inline void serve_cold_bgen_reset_mtp_agx(bool use_mtp,
                                           ActiveMtpFn&& active_mtp_fn,
@@ -1840,7 +1989,7 @@ inline bool serve_park_all_stages_parallel_agx(size_t n_st,
 
 /// Parallel multi-stage `conversation_snapshot_save` for `STRATA_PARK_PER_DEVICE_RING=1`.
 /// Safe ONLY when `env().park_per_device_ring` is active (independent per-device mutexes,
-/// non-blocking streams, bounce buffers, and VRAM slots eliminate cross-GPU singleton thrash!).
+/// non-blocking streams, bounce buffers, and VRAM slots eliminate cross-GPU singleton thrash).
 template <typename ImageT, typename StageSaveFn>
 inline bool serve_park_stages_parallel_agx(size_t n_st,
                                            ImageT& image,
@@ -1881,7 +2030,7 @@ inline bool serve_park_stages_parallel_agx(size_t n_st,
 int green_resolve_prefill_sms_agx(int base_req, int primary_dev) noexcept;
 
 /// Per-thread RAII guard suppressing device-wide `cudaDeviceSynchronize()` inside
-/// `conversation_snapshot_save` when `K-S75B` concurrent Green-Context `BADMIT` parks an idle
+/// `conversation_snapshot_save` when `conc-green-ctx` concurrent Green-Context `BADMIT` parks an idle
 /// slot whose producer stream (`dec_stream[k]`) was already fenced onto and synced via
 /// `green_pool->prefill_cs(k)`.
 inline bool& park_skip_dev_sync_tls_agx() noexcept {
@@ -1995,6 +2144,10 @@ int verifier_try_indirect_dcommit_agx(
     void* stream, std::string& err) noexcept;
 
 }  // namespace strata::agx
+
+// Included after namespace strata::agx declarations (conv_nvme_persist_enabled_agx, etc.)
+// to avoid a circular include via conversation_spill.hpp -> nvme_delta_v2.hpp.
+#include "strata/agx/async_park_pipeline.hpp"
 
 #else  // !STRATA_AGX_EXT
 

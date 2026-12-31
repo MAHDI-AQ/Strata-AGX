@@ -129,7 +129,7 @@ void test_bit_exact_hash_pack_ring_wrap_and_collisions() {
         CHECK(load_tok24(mini_ring.data(), 100u + i) == -1, "Out-of-range/negative token decodes cleanly to -1");
     }
 
-    // 2c. Full 262,144-token ring wrap-around: stale overwritten tokens [0..7855] must NEVER match!
+    // 2c. Full 262,144-token ring wrap-around: stale overwritten tokens [0..7855] must NEVER match.
     GpuSamTrieHostRef sim;
     std::vector<int32_t> long_stream(270000);
     // Unique signature at [10..25] that will be evicted after total_len reaches 270,000 (ring_min = 7,856)
@@ -137,7 +137,7 @@ void test_bit_exact_hash_pack_ring_wrap_and_collisions() {
     const std::array<int32_t, 12> old_sig = {220001, 220002, 220003, 220004, 220005, 220006,
                                              220007, 220008, 220009, 220010, 220011, 220012};
     for (size_t i = 0; i < old_sig.size(); ++i) long_stream[10 + i] = old_sig[i];
-    // Recent signature straddling the 262,144 wrap seam at [262140..262155] (MUST match!)
+    // Recent signature straddling the 262,144 wrap seam at [262140..262155] (MUST match)
     const std::array<int32_t, 14> seam_sig = {230001, 230002, 230003, 230004, 230005, 230006, 230007,
                                               230008, 230009, 230010, 230011, 230012, 230013, 230014};
     for (size_t i = 0; i < seam_sig.size(); ++i) long_stream[262140 + i] = seam_sig[i];
@@ -147,8 +147,8 @@ void test_bit_exact_hash_pack_ring_wrap_and_collisions() {
     sim.ingest_prompt(0u, long_stream.data() + 100000, 170000u);
     CHECK(sim.meta(0u).total_len == 270000u, "total_len tracks 270,000 across 262K ring wrap");
 
-    // Append first 8 tokens of `old_sig`: its stale bucket exists in table_ at pos=17 < ring_min=7856!
-    // Must be cleanly REJECTED (zero stale wrapped match!).
+    // Append first 8 tokens of `old_sig`: its stale bucket exists in table_ at pos=17 < ring_min=7856.
+    // Must be cleanly REJECTED (zero stale wrapped match).
     {
         int32_t n_acc = 8;
         GpuSamIngestBatch ib{};
@@ -168,8 +168,8 @@ void test_bit_exact_hash_pack_ring_wrap_and_collisions() {
               "Overwritten pre-wrap ring positions must NEVER produce stale matches");
     }
 
-    // Now append first 8 tokens of `seam_sig` (which straddles ring indices 262140..262143 -> 0..3!):
-    // Must match with exact lcs >= 8 and emit seam_sig[8..12]!
+    // Now append first 8 tokens of `seam_sig` (which straddles ring indices 262140..262143 -> 0..3):
+    // Must match with exact lcs >= 8 and emit seam_sig[8..12]
     {
         int32_t n_acc = 8;
         GpuSamIngestBatch ib{};
@@ -195,7 +195,7 @@ void test_bit_exact_hash_pack_ring_wrap_and_collisions() {
     }
 
     // 2d. Adversarial hash-collision injection: fill ALL 4 ways of a query's set with fake entries
-    // carrying the exact matching (tag32, slot_id, order_idx) pointing to non-matching ring positions!
+    // carrying the exact matching (tag32, slot_id, order_idx) pointing to non-matching ring positions.
     {
         GpuSamTrieHostRef col_sim;
         std::vector<int32_t> base(64);
@@ -235,24 +235,24 @@ void test_longest_match_first_and_verify_buffer_write() {
     //   - 3-gram match -> continuation [301, 302, 303, 304, 305]
     //   - 4-gram match -> continuation [401, 402, 403, 404, 405]
     //   - 6-gram match -> continuation [601, 602, 603, 604, 605]
-    //   - 8-gram match (10-token exact LCS!) -> continuation [801, 802, 803, 804, 805]
+    //   - 8-gram match (10-token exact LCS) -> continuation [801, 802, 803, 804, 805]
     // Place longest match OLDEST and shorter matches MORE RECENTLY so every probe proves BOTH:
     //   (a) longest-match-first (8 -> 6 -> 4 -> 3) strictly overrides more recent shorter matches, and
-    //   (b) equal-LCS matches tie-break by recency!
+    //   (b) equal-LCS matches tie-break by recency.
     std::vector<int32_t> h;
     auto push = [&](std::initializer_list<int32_t> xs) { h.insert(h.end(), xs.begin(), xs.end()); };
-    // 10-gram (oldest, contains 8-gram!) -> continuation [801..805]
+    // 10-gram (oldest, contains 8-gram) -> continuation [801..805]
     push({1000, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 801, 802, 803, 804, 805, 9994});
-    // 6-gram (more recent than 10-gram!) -> continuation [601..605]
+    // 6-gram (more recent than 10-gram) -> continuation [601..605]
     push({9021, 9022, 1003, 1004, 1005, 1006, 1007, 1008, 601, 602, 603, 604, 605, 9993});
-    // 4-gram (more recent than 6-gram!) -> continuation [401..405]
+    // 4-gram (more recent than 6-gram) -> continuation [401..405]
     push({9011, 9012, 9013, 9014, 1005, 1006, 1007, 1008, 401, 402, 403, 404, 405, 9992});
-    // 3-gram (most recent!) -> continuation [391..395]
+    // 3-gram (most recent) -> continuation [391..395]
     push({9031, 9032, 9033, 9034, 9035, 1006, 1007, 1008, 391, 392, 393, 394, 395, 9995});
 
     sim.ingest_prompt(1u, h.data(), static_cast<uint32_t>(h.size()));
 
-    // Query with 10-token match -> MUST pick 10-token match (801..805), NOT newer 3-gram (391..395)!
+    // Query with 10-token match -> MUST pick 10-token match (801..805), NOT newer 3-gram (391..395)
     auto run_probe = [&](const std::vector<int32_t>& query_suffix, int expected_lcs, int expected_d0,
                          uint32_t expected_conf) {
         // Fresh copy of slot 1 history on slot 3 to avoid cursor carryover between sub-cases
@@ -309,7 +309,7 @@ void test_longest_match_first_and_verify_buffer_write() {
     run_probe({8888, 8889, 8890, 8891, 1005, 1006, 1007, 1008}, 4, 401, 0u);
     run_probe({8888, 8889, 8890, 8891, 8892, 1006, 1007, 1008}, 3, 391, 0u);
 
-    // Multi-slot group blk.40 skip aggregation: 4 slots confident -> group_all == 1; 1 miss -> group_all == 0!
+    // Multi-slot group blk.40 skip aggregation: 4 slots confident -> group_all == 1; 1 miss -> group_all == 0.
     {
         for (uint32_t s = 4; s < 8; ++s) {
             sim.reset_slot(s);
@@ -329,7 +329,7 @@ void test_longest_match_first_and_verify_buffer_write() {
         CHECK(grp_all == 1u && sim.group_flag().all_matched == 1u && sim.group_flag().matched_count == 4u,
               "4/4 confident group sets group_all_matched == 1 (blk.40 skip eligible)");
 
-        // Make slot 6 diverge to unseen tokens -> group_all MUST drop to 0!
+        // Make slot 6 diverge to unseen tokens -> group_all MUST drop to 0.
         std::vector<int32_t> novel = {77001, 77002, 77003, 77004, 77005, 77006, 77007, 77008};
         sim.ingest_prompt(6u, novel.data(), static_cast<uint32_t>(novel.size()));
         sim.lookup_drafts(lb);
@@ -351,7 +351,7 @@ void test_24_concurrent_slots_zero_contamination() {
 
     // Every slot s in [0..23] uses a strictly disjoint vocab band [s*10000 + 100 .. s*10000 + 9000],
     // EXCEPT for deliberate identical shared-trigger suffixes [990001..990008] ingested ONLY in even slots
-    // and queried in odd slots to verify zero cross-slot leakage!
+    // and queried in odd slots to verify zero cross-slot leakage.
     std::array<std::vector<int32_t>, kGpuSamMaxSlots> prompts;
     const std::array<int32_t, 8> shared_trigger = {240001, 240002, 240003, 240004,
                                                    240005, 240006, 240007, 240008};
@@ -374,7 +374,7 @@ void test_24_concurrent_slots_zero_contamination() {
         sim.ingest_prompt(s, p.data(), static_cast<uint32_t>(p.size()));
     }
 
-    // Odd slots now ingest `shared_trigger` (never seen in odd slots before!): MUST NOT match even slots!
+    // Odd slots now ingest `shared_trigger` (never seen in odd slots before): MUST NOT match even slots.
     {
         int32_t n_acc = 8;
         GpuSamIngestBatch ib{};
@@ -400,7 +400,7 @@ void test_24_concurrent_slots_zero_contamination() {
     }
 
     // Now run 120 interleaved multi-slot steps across ALL 24 concurrent slots, checking every single
-    // emitted draft token belongs STRICTLY to slot s's private band [s*10000+100 .. s*10000+9000]!
+    // emitted draft token belongs STRICTLY to slot s's private band [s*10000+100 .. s*10000+9000]
     int total_drafts_checked = 0;
     int contamination_hits = 0;
     for (int step = 0; step < 120; ++step) {
@@ -478,7 +478,7 @@ void test_24_slot_code_json_repetition_hit_rate() {
 
         // Prompt: 32 structured code functions or JSON records (132 tokens each = 4,224 tokens/slot;
         // total across 24 slots = 101,376 prompt tokens x 4 orders = ~405,500 active N-gram insertions
-        // into the shared 1,048,576-bucket table!).
+        // into the shared 1,048,576-bucket table).
         std::vector<std::vector<int32_t>> blocks;
         blocks.reserve(32);
         for (int b = 0; b < 32; ++b) {
@@ -522,7 +522,7 @@ void test_24_slot_code_json_repetition_hit_rate() {
         sim.ingest_prompt(s, wl.prompt.data(), static_cast<uint32_t>(wl.prompt.size()));
     }
 
-    // Run lock-step speculative decode verification + GPU SAM ingest/lookup across ALL 24 slots!
+    // Run lock-step speculative decode verification + GPU SAM ingest/lookup across ALL 24 slots.
     std::array<size_t, kGpuSamMaxSlots> cursor{};
     std::array<std::array<int32_t, 8>, kGpuSamMaxSlots> verify_buf{};
 
@@ -566,7 +566,7 @@ void test_24_slot_code_json_repetition_hit_rate() {
         lb.only_write_on_confident = 0u;  // Write all lookup drafts into verify buffer for acceptance audit
         sim.lookup_drafts(lb);
 
-        // Check 4 groups of 6 slots for full-group blk.40 MTP skip eligibility!
+        // Check 4 groups of 6 slots for full-group blk.40 MTP skip eligibility.
         for (int g = 0; g < 4; ++g) {
             int g_act = 0, g_conf = 0;
             for (int t = 0; t < 6; ++t) {
@@ -583,7 +583,7 @@ void test_24_slot_code_json_repetition_hit_rate() {
         }
 
         // Simulate speculative verification on each active slot -> produce GPU verdict [0..n_acc-1] ->
-        // call `ingest_accepted` directly with zero CPU sync!
+        // call `ingest_accepted` directly with zero CPU sync.
         GpuSamIngestBatch ib{};
         std::array<std::array<int32_t, 8>, kGpuSamMaxSlots> accepted_buf{};
         std::array<int32_t, kGpuSamMaxSlots> accepted_n{};
@@ -613,7 +613,7 @@ void test_24_slot_code_json_repetition_hit_rate() {
                 }
             }
             if (acc == n_prop && cursor[s] + static_cast<size_t>(acc) < rep.size()) {
-                // All drafts accepted -> verifier also emits 1 bonus token!
+                // All drafts accepted -> verifier also emits 1 bonus token.
                 accepted_buf[s][static_cast<size_t>(acc)] = rep[cursor[s] + static_cast<size_t>(acc)];
                 ++acc;
             }
@@ -682,7 +682,7 @@ void test_abort_reset_o1_epoch_isolation_and_reuse() {
     CHECK(sim.group_flag().all_matched == 1u && sim.group_flag().matched_count == 24u,
           "All 24 slots must hit before abort/reset");
 
-    // Abort / reset 8 slots via O(1) epoch bump (NO table clear!)
+    // Abort / reset 8 slots via O(1) epoch bump (NO table clear)
     const std::array<uint8_t, 8> abort_ids = {0, 3, 7, 11, 14, 17, 20, 23};
     GpuSamResetBatch rb{};
     rb.n_slots = static_cast<int32_t>(abort_ids.size());
@@ -690,7 +690,7 @@ void test_abort_reset_o1_epoch_isolation_and_reuse() {
     sim.reset_slots(rb);
 
     // 6a. Immediately after reset: all 8 reset slots have total_len==0, epoch==2, 0 drafts;
-    //     all 16 surviving slots still hit cleanly!
+    //     all 16 surviving slots still hit cleanly.
     sim.lookup_drafts(all_lb);
     auto is_aborted = [&](uint32_t s) {
         return std::find(abort_ids.begin(), abort_ids.end(), static_cast<uint8_t>(s)) != abort_ids.end();
@@ -707,9 +707,9 @@ void test_abort_reset_o1_epoch_isolation_and_reuse() {
         }
     }
 
-    // 6b. Feed ONLY the old 8-token prefix into aborted slots in new epoch=2 (WITHOUT repeating it!):
+    // 6b. Feed ONLY the old 8-token prefix into aborted slots in new epoch=2 (WITHOUT repeating it):
     //     Old epoch=1 entries still sit physically in the 8 MiB table, so this directly proves epoch
-    //     gating prevents 100% of stale ghost hits after abort/reuse!
+    //     gating prevents 100% of stale ghost hits after abort/reuse.
     for (uint8_t s : abort_ids) {
         const int32_t base = 30000 + static_cast<int32_t>(s) * 200;
         std::vector<int32_t> prefix(8);
@@ -750,7 +750,7 @@ void test_eviction_anti_flood_and_edge_guards() {
     using namespace strata::agx;
     using namespace strata::agx::gpu_sam;
 
-    // 7a. Hot repeated key in a full 4-way set must NEVER evict the 3 other distinct keys!
+    // 7a. Hot repeated key in a full 4-way set must NEVER evict the 3 other distinct keys.
     uint64_t set4[4] = {
         pack_entry64(0x11111111u, 0u, 0u, 100u),
         pack_entry64(0x22222222u, 1u, 0u, 200u),
@@ -767,7 +767,7 @@ void test_eviction_anti_flood_and_edge_guards() {
               entry_tag32(set4[3]) == 0x44444444u && entry_pos24(set4[1]) == 299u,
           "All 3 neighbor keys preserved while hot key tracked newest pos24");
 
-    // 7b. Sparse set retains 2 recent occurrences of same key, then evicts the OLDER of the two!
+    // 7b. Sparse set retains 2 recent occurrences of same key, then evicts the OLDER of the two.
     uint64_t sp4[4] = {pack_entry64(0xAAAAAAAAu, 0u, 0u, 50u), 0ull, 0ull, 0ull};
     const uint64_t k_a = entry_key_bits(sp4[0]);
     const uint32_t w_second = select_insert_way(sp4[0], sp4[1], sp4[2], sp4[3], k_a, 1u);
@@ -798,7 +798,7 @@ void test_eviction_anti_flood_and_edge_guards() {
               "Zero/negative n_acc and OOB slot_id do not mutate valid slot");
     }
 
-    // Lookup after [10..17]: continuation is [18, 19, -1, ...] -> MUST truncate cleanly to n_drafts == 2!
+    // Lookup after [10..17]: continuation is [18, 19, -1, ...] -> MUST truncate cleanly to n_drafts == 2.
     {
         GpuSamLookupBatch lb{};
         lb.n_slots = 2;
@@ -853,7 +853,7 @@ void test_per_slot_skip_and_host_l1_prefilter() {
     // 8b. HostSam4GramPrefilter: 100% zero false negatives against GpuSamTrieHostRef + high cold-miss skip rate
     ps::HostSam4GramPrefilter pf{};
     GpuSamTrieHostRef sim;
-    // Cold unique prose stream (1000 distinct tokens): MUST return 100% misses (0 GPU syncs on C1!)
+    // Cold unique prose stream (1000 distinct tokens): MUST return 100% misses (0 GPU syncs on C1)
     int cold_fp = 0;
     for (int i = 0; i < 1000; ++i) {
         const int32_t tok = 50000 + i;
@@ -862,7 +862,7 @@ void test_per_slot_skip_and_host_l1_prefilter() {
     }
     CHECK(cold_fp < 80, "Cold unique <think>/prose stream skips >92% of GPU lookups via 512-B L1 filter");
 
-    // Repeated structured code stream: EVERY real GpuSamTrieHostRef hit MUST return maybe_has_prior_match() == true!
+    // Repeated structured code stream: EVERY real GpuSamTrieHostRef hit MUST return maybe_has_prior_match() == true.
     pf.reset();
     sim.reset_slot(0u);
     std::mt19937 rng(20260601u);
@@ -897,16 +897,16 @@ void test_per_slot_skip_and_host_l1_prefilter() {
     pf.reset();
     CHECK(!pf.maybe_has_prior_match(), "Reset clears HostSam4GramPrefilter cleanly");
 
-    // 8c. Cycle-1 D3a Multi-Slot (6-slot SUS24 group & 16-slot max group) HostSam4GramPrefilter batching:
-    //     - 0/6 cold hits -> filtered lb.n_slots == 0 (0 GPU lookup launch & 0 host sync!)
-    //     - 1/6 hot hit  -> filtered lb.n_slots == 1 (only hot slot dispatched, exact continuation, 0 FN!)
+    // 8c. Multi-slot (6-slot group & 16-slot max group) HostSam4GramPrefilter batching:
+    //     - 0/6 cold hits -> filtered lb.n_slots == 0 (0 GPU lookup launch & 0 host sync)
+    //     - 1/6 hot hit  -> filtered lb.n_slots == 1 (only hot slot dispatched, exact continuation, 0 FN)
     {
         constexpr int kGrpSlots = 6;
         ps::HostSam4GramPrefilter grp_pf[kGrpSlots]{};
         GpuSamTrieHostRef grp_sim;
         for (int s = 0; s < kGrpSlots; ++s) grp_sim.reset_slot(static_cast<uint32_t>(s));
 
-        // Phase 1: 6 cold slots ingest distinct non-repeating prose tokens -> 0/6 prefilter hits -> lb.n_slots == 0!
+        // Phase 1: 6 cold slots ingest distinct non-repeating prose tokens -> 0/6 prefilter hits -> lb.n_slots == 0.
         for (int s = 0; s < kGrpSlots; ++s) {
             std::vector<int32_t> cold(12);
             for (int i = 0; i < 12; ++i) {
@@ -925,7 +925,7 @@ void test_per_slot_skip_and_host_l1_prefilter() {
         }
         CHECK(lb_cold.n_slots == 0, "D3a 6-slot all-cold group produces lb.n_slots == 0 (0 GPU lookup launches)");
 
-        // Phase 2: Slot 3 repeats a prior 6-token JSON motif while slots {0,1,2,4,5} stay cold -> lb.n_slots == 1!
+        // Phase 2: Slot 3 repeats a prior 6-token JSON motif while slots {0,1,2,4,5} stay cold -> lb.n_slots == 1.
         const int32_t motif[9] = {9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009};
         for (int i = 0; i < 9; ++i) grp_pf[3].push_token(motif[i]);
         grp_sim.ingest_prompt(3u, motif, 9u);
@@ -1012,7 +1012,7 @@ void test_arctic_dual_tree_shared_corpus_and_isolation() {
     CHECK(kGpuSamSharedSlotId == 31u, "Shared corpus uses reserved slot_id=31");
 
     // 9b. Cross-agent hit: Agent A (slot 0, epoch=100) ingests a shared schema; Agent B (slot 7, epoch=100)
-    //     has never seen that schema locally, ingests the 8-token prefix, and hits the shared tree!
+    //     has never seen that schema locally, ingests the 8-token prefix, and hits the shared tree.
     GpuSamTrieHostRef sim(true);
     std::vector<int32_t> agent_a_prompt = {
         7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008,
@@ -1048,15 +1048,15 @@ void test_arctic_dual_tree_shared_corpus_and_isolation() {
               "Agent B receives exact shared continuation tokens [7101..7105]");
     }
 
-    // 9c. Local-first precedence: shared fallback wins ONLY if shared_lcs >= max(6, local_lcs + 1)!
+    // 9c. Local-first precedence: shared fallback wins ONLY if shared_lcs >= max(6, local_lcs + 1)
     {
         // Slot 3 has local 4-gram [8001, 8002, 8003, 8004] -> [8101..8105]
         std::vector<int32_t> local_p = {8001, 8002, 8003, 8004, 8101, 8102, 8103, 8104, 8105};
         sim.ingest_prompt(3u, local_p.data(), static_cast<uint32_t>(local_p.size()), false, 100u);
-        // Slot 4 ingests 5-gram [8000, 8001, 8002, 8003, 8004] -> [8201..8205] into shared (shared_lcs=5 < 6!)
+        // Slot 4 ingests 5-gram [8000, 8001, 8002, 8003, 8004] -> [8201..8205] into shared (shared_lcs=5 < 6)
         std::vector<int32_t> sh5 = {8000, 8001, 8002, 8003, 8004, 8201, 8202, 8203, 8204, 8205};
         sim.ingest_prompt(4u, sh5.data(), static_cast<uint32_t>(sh5.size()), true, 100u);
-        // Slot 3 now sees [8000..8004]: local_lcs=4, shared_lcs=5 (< 6) -> MUST stay LOCAL ([8101..])!
+        // Slot 3 now sees [8000..8004]: local_lcs=4, shared_lcs=5 (< 6) -> MUST stay LOCAL ([8101..])
         std::vector<int32_t> q5 = {8000, 8001, 8002, 8003, 8004};
         GpuSamIngestBatch ib{};
         ib.n_slots = 1; ib.slot_ids[0] = 3u; ib.verdict_toks[0] = q5.data();
@@ -1069,7 +1069,7 @@ void test_arctic_dual_tree_shared_corpus_and_isolation() {
               "shared_lcs=5 (< 6) MUST NOT override local_lcs=4 match");
 
         // Now Slot 5 puts a 6-gram [8888, 8000, 8001, 8002, 8003, 8004] -> [8301..8305] into shared
-        // and Slot 3 queries [8888, 8000, 8001, 8002, 8003, 8004] (local_lcs=5, shared_lcs=6 >= max(6, 5+1))!
+        // and Slot 3 queries [8888, 8000, 8001, 8002, 8003, 8004] (local_lcs=5, shared_lcs=6 >= max(6, 5+1))
         std::vector<int32_t> sh6 = {8888, 8000, 8001, 8002, 8003, 8004, 8301, 8302, 8303, 8304, 8305};
         sim.ingest_prompt(5u, sh6.data(), static_cast<uint32_t>(sh6.size()), true, 100u);
         std::vector<int32_t> q6 = {8888, 8000, 8001, 8002, 8003, 8004};
@@ -1080,10 +1080,10 @@ void test_arctic_dual_tree_shared_corpus_and_isolation() {
               "shared_lcs=6 >= max(6, local_lcs+1) cleanly upgrades to shared continuation [8301..]");
 
         // Regression: an UNCONFIDENT longer shared match (lcs=7, n_drafts=1, matched_flag=0) MUST NOT
-        // clobber a CONFIDENT local match (lcs=6, n_drafts=5, matched_flag=1)!
+        // clobber a CONFIDENT local match (lcs=6, n_drafts=5, matched_flag=1)
         std::vector<int32_t> loc6 = {9101, 9102, 9103, 9104, 9105, 9106, 9201, 9202, 9203, 9204, 9205};
         sim.ingest_prompt(6u, loc6.data(), static_cast<uint32_t>(loc6.size()), false, 100u);
-        std::vector<int32_t> sh7_short = {9100, 9101, 9102, 9103, 9104, 9105, 9106, 9301};  // only 1 continuation token!
+        std::vector<int32_t> sh7_short = {9100, 9101, 9102, 9103, 9104, 9105, 9106, 9301};  // only 1 continuation token.
         sim.ingest_prompt(8u, sh7_short.data(), static_cast<uint32_t>(sh7_short.size()), true, 100u);
         std::vector<int32_t> q7 = {9100, 9101, 9102, 9103, 9104, 9105, 9106};
         GpuSamIngestBatch ib_c{};
@@ -1100,7 +1100,7 @@ void test_arctic_dual_tree_shared_corpus_and_isolation() {
               "unconfident 1-token shared match (lcs=7) MUST NOT clobber confident 5-token local match (lcs=6)");
     }
 
-    // 9d. Strict Tenant / Adapter-Epoch Isolation (epoch=101 MUST NEVER read epoch=100 shared entries!)
+    // 9d. Strict Tenant / Adapter-Epoch Isolation (epoch=101 MUST NEVER read epoch=100 shared entries)
     {
         GpuSamIngestBatch ib{};
         ib.n_slots = 1; ib.slot_ids[0] = 12u; ib.verdict_toks[0] = agent_b_prefix.data();
@@ -1184,24 +1184,24 @@ void test_shared_swarm_sam_tenant_scoping_and_zero_bleed() {
         43001, 43002, 43003, 43004, 43005, 43006, 43007, 43008,
         43101, 43102, 43103, 43104, 43105, 43106, 43107, 43108
     };
-    // Prompt ingest: slot 0 (Tenant A), slot 1 (Tenant B), slot 4 (Unscoped strict -> NOT shared!)
+    // Prompt ingest: slot 0 (Tenant A), slot 1 (Tenant B), slot 4 (Unscoped strict -> NOT shared)
     sim.ingest_prompt(0u, secret_a.data(), static_cast<uint32_t>(secret_a.size()), true, key_a, /*strict_tenant=*/true);
     sim.ingest_prompt(1u, secret_b.data(), static_cast<uint32_t>(secret_b.size()), true, key_b, /*strict_tenant=*/true);
     sim.ingest_prompt(4u, secret_unscoped.data(), static_cast<uint32_t>(secret_unscoped.size()), true, kGpuSamNoTenantKey, /*strict_tenant=*/true);
 
     // Concurrent multi-tenant accepted-token batch:
-    //   - Slot 2 (Tenant A) ingests secret_a[0..7] -> MUST hit Tenant A's shared D=6 continuation [41101..41106]!
-    //   - Slot 3 (Tenant B) ingests secret_a[0..7] -> MUST get 0 drafts (0 cross-tenant bleed from A to B)!
-    //   - Slot 5 (Unscoped) ingests secret_a[0..7] -> MUST get 0 drafts (fail-closed unscoped)!
-    //   - Slot 6 (Tenant B) ingests secret_b[0..7] -> MUST hit Tenant B's shared D=6 continuation [42101..42106]!
-    //   - Slot 7 (Tenant A) ingests secret_b[0..7] -> MUST get 0 drafts (0 cross-tenant bleed from B to A)!
-    //   - Slot 8 (Unscoped) ingests secret_unscoped[0..7] -> MUST get 0 drafts (slot 4 never shared)!
+    //   - Slot 2 (Tenant A) ingests secret_a[0..7] -> MUST hit Tenant A's shared D=6 continuation [41101..41106]
+    //   - Slot 3 (Tenant B) ingests secret_a[0..7] -> MUST get 0 drafts (0 cross-tenant bleed from A to B)
+    //   - Slot 5 (Unscoped) ingests secret_a[0..7] -> MUST get 0 drafts (fail-closed unscoped)
+    //   - Slot 6 (Tenant B) ingests secret_b[0..7] -> MUST hit Tenant B's shared D=6 continuation [42101..42106]
+    //   - Slot 7 (Tenant A) ingests secret_b[0..7] -> MUST get 0 drafts (0 cross-tenant bleed from B to A)
+    //   - Slot 8 (Unscoped) ingests secret_unscoped[0..7] -> MUST get 0 drafts (slot 4 never shared)
     {
         GpuSamIngestBatch ib{};
         ib.n_slots = 6;
         ib.arctic_shared = 1u;
         ib.strict_tenant_isolation = 1u;
-        ib.adapter_epoch = 1u;  // Deliberately non-zero fallback to prove strict_tenant ignores it for key=0!
+        ib.adapter_epoch = 1u;  // Deliberately non-zero fallback to prove strict_tenant ignores it for key=0.
         const uint8_t sids[6] = {2u, 3u, 5u, 6u, 7u, 8u};
         const uint32_t tks[6] = {key_a, key_b, kGpuSamNoTenantKey, key_b, key_a, kGpuSamNoTenantKey};
         const int32_t* ptrs[6] = {secret_a.data(), secret_a.data(), secret_a.data(),
@@ -1244,12 +1244,12 @@ void test_shared_swarm_sam_tenant_scoping_and_zero_bleed() {
               verify_buf[0][0] == 77700 && verify_buf[0][1] == 41101 && verify_buf[0][6] == 41106,
               "Tenant A receives exact D=6 continuation while preserving anchor token (KL=0.0)");
 
-        // Tenant B (slot 3) querying Tenant A's prefix -> STRICTLY 0 BLEED!
+        // Tenant B (slot 3) querying Tenant A's prefix -> STRICTLY 0 BLEED.
         const auto& r3 = sim.result(3u);
         CHECK(r3.n_drafts == 0 && r3.matched_flag == 0u && verify_buf[1][1] == -999,
               "Tenant B querying Tenant A prefix gets strictly 0 cross-tenant bleed");
 
-        // Unscoped (slot 5) querying Tenant A's prefix -> STRICTLY 0 BLEED!
+        // Unscoped (slot 5) querying Tenant A's prefix -> STRICTLY 0 BLEED.
         const auto& r5 = sim.result(5u);
         CHECK(r5.n_drafts == 0 && r5.matched_flag == 0u && verify_buf[2][1] == -999,
               "Unscoped slot (tenant_key=0) fails closed with 0 bleed from Tenant A");
@@ -1260,12 +1260,12 @@ void test_shared_swarm_sam_tenant_scoping_and_zero_bleed() {
               r6.draft_toks[0] == 42101 && r6.draft_toks[5] == 42106,
               "Tenant B sibling slot 6 achieves confident D=6 shared swarm SAM hit inside same batch");
 
-        // Tenant A (slot 7) querying Tenant B's prefix -> STRICTLY 0 BLEED!
+        // Tenant A (slot 7) querying Tenant B's prefix -> STRICTLY 0 BLEED.
         const auto& r7 = sim.result(7u);
         CHECK(r7.n_drafts == 0 && r7.matched_flag == 0u && verify_buf[4][1] == -999,
               "Tenant A querying Tenant B prefix gets strictly 0 cross-tenant bleed");
 
-        // Unscoped (slot 8) querying unscoped slot 4's prefix -> STRICTLY 0 BLEED (slot 4 never entered slot_id=31)!
+        // Unscoped (slot 8) querying unscoped slot 4's prefix -> STRICTLY 0 BLEED (slot 4 never entered slot_id=31)
         const auto& r8 = sim.result(8u);
         CHECK(r8.n_drafts == 0 && r8.matched_flag == 0u,
               "Unscoped slot 4 never writes into shared slot_id=31 under strict_tenant_isolation=1");
@@ -1274,7 +1274,7 @@ void test_shared_swarm_sam_tenant_scoping_and_zero_bleed() {
     // 10d. Adversarial low-16-bit collision resilience (upper-16-bit tenant domain mixing)
     {
         const uint32_t tk_x = 0xAAAA1234u;
-        const uint32_t tk_y = 0xBBBB1234u;  // Identical low 16 bits!
+        const uint32_t tk_y = 0xBBBB1234u;  // Identical low 16 bits.
         const uint64_t hx = gpu_sam::hash_finalize(0x123456789ABCDEF0ull, kGpuSamSharedSlotId, tk_x, 0u);
         const uint64_t hy = gpu_sam::hash_finalize(0x123456789ABCDEF0ull, kGpuSamSharedSlotId, tk_y, 0u);
         CHECK(hx != hy, "32-bit tenant keys sharing identical low 16 bits hash to distinct buckets");

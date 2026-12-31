@@ -1,6 +1,6 @@
 // src/agx/cuda/qsa_select_agx.cu - QSA Pooled Indexer Selection Sidecar (FP8 E4M3 + FP32).
 //
-// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 STACK/LOCAL spills on sm_86 & sm_89).
+// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 B ptxas reg-spills on sm_86 & sm_89).
 // Implements try_qsa_select_agx (cuda_dispatch.hpp) with exact FP8 E4M3 pooled indexer key decode
 // (STRATA_QSA_IDX_FP8=1) and streaming SMEM top-K selection (zero intermediate score DRAM).
 

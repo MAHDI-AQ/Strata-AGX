@@ -1,5 +1,9 @@
-"""Zero-copy int32 token array helpers, binary IPC (`GENB`/`BGENB`/`BGEND`), and
-Zero-GIL Lock-Free SPSC Shared-Memory Token Ring (`STRATA_SHM_TOKEN_RING=1`).
+"""Compact int32 token array helpers (`memoryview` slices), binary IPC (`GENB`/`BGENB`/`BGEND`), and
+lock-free SPSC shared-memory token ring (`STRATA_SHM_TOKEN_RING=1`).
+
+The C++ producer writes lock-free to POSIX `mmap` shared memory outside the Python GIL, and
+`wait_for_data()` releases the GIL while blocked in kernel `eventfd`/`futex` wait; Python
+`memoryview` + `struct.Struct.iter_unpack` batch draining and `slot_q` dispatch execute under the GIL.
 """
 from __future__ import annotations
 
@@ -185,7 +189,7 @@ def prefix_crc32_zero_copy(seq: Any, length: int, *, mv: memoryview | None = Non
 
 
 # =================================================================================================
-# Zero-GIL Lock-Free SPSC Shared-Memory Token Ring (`STRATA_SHM_TOKEN_RING=1`, default=0)
+# Lock-Free SPSC Shared-Memory Token Ring (`STRATA_SHM_TOKEN_RING=1`, default=0)
 # Matches `engine/include/strata/agx/shm_token_ring.hpp` wire ABI bit-for-bit.
 # =================================================================================================
 
@@ -406,7 +410,7 @@ def _finalize_shm_ring(name_box: list[str]) -> None:
 
 
 def shm_token_ring_enabled() -> bool:
-    """Opt-in Zero-GIL SPSC shared-memory token IPC ring (`STRATA_SHM_TOKEN_RING=1`, default=0)."""
+    """Opt-in lock-free SPSC shared-memory token IPC ring (`STRATA_SHM_TOKEN_RING=1`, default=0)."""
     return os.environ.get("STRATA_SHM_TOKEN_RING", "0").strip() == "1"
 
 
@@ -484,10 +488,11 @@ def _create_eventfd(inheritable: bool = False) -> int:
 class ShmTokenRing:
     """Lock-free SPSC shared-memory token ring matching `strata::agx::ShmTokenRing` ABI.
 
-    Provides zero-copy `memoryview` + `struct.Struct('<iiIfQ').iter_unpack` batch draining
+    Provides direct `mmap` `memoryview` + `struct.Struct('<iiIfQ').iter_unpack` batch draining
     with cacheline-isolated 64 B head/tail cursors, `eventfd` / `SYS_futex` adaptive wake
-    (releasing the GIL during kernel wait), `memfd_create` fallback, and guaranteed `/dev/shm`
-    cleanup via `unlink()`, `close()`, `weakref.finalize`, and `atexit`.
+    (releasing the GIL during kernel wait; Python batch unpack executes under the GIL),
+    `memfd_create` fallback, and guaranteed `/dev/shm` cleanup via `unlink()`, `close()`,
+    `weakref.finalize`, and `atexit`.
     """
 
     def __init__(
@@ -528,6 +533,9 @@ class ShmTokenRing:
 
         # Full hardware memory barrier primitive (used ONLY on idle sleep transition, never hot path).
         self._barrier_lock = threading.Lock()
+        self._wait_lock = threading.Lock()
+        self._wait_cv = threading.Condition(self._wait_lock)
+        self._active_waiters = 0
         self._futex_addr: int | None = None
         if _SYS_FUTEX is not None and _LIBC_SYSCALL is not None:
             try:
@@ -834,18 +842,39 @@ class ShmTokenRing:
         self._barrier_lock.acquire()
         self._barrier_lock.release()
 
-    def _wake_consumer(self) -> None:
-        if self._closed or self._mv_u32 is None:
+    _CLOSE_WAIT_TIMEOUT_S: float = 2.0
+
+    def _wake_consumer_locked(self, *, force: bool = False, wake_all: bool = False) -> None:
+        mv_u32 = self._mv_u32
+        if (not force and self._closed) or mv_u32 is None:
             return
-        self._mv_u32[_U32_PROD_WAKES] = (int(self._mv_u32[_U32_PROD_WAKES]) + 1) & 0xFFFFFFFF
-        if self._event_fd >= 0:
-            try:
-                os.write(self._event_fd, b"\x01\x00\x00\x00\x00\x00\x00\x00")
-            except OSError:
-                pass
-        if self._futex_addr is not None and _SYS_FUTEX is not None and _LIBC_SYSCALL is not None:
-            self._mv_u32[_U32_FUTEX_WORD] = (int(self._mv_u32[_U32_FUTEX_WORD]) + 1) & 0xFFFFFFFF
-            _LIBC_SYSCALL(_SYS_FUTEX, ctypes.c_void_p(self._futex_addr), ctypes.c_int(_FUTEX_WAKE), ctypes.c_int(1), None, None, 0)
+        event_fd = self._event_fd
+        futex_addr = self._futex_addr
+        try:
+            mv_u32[_U32_PROD_WAKES] = (int(mv_u32[_U32_PROD_WAKES]) + 1) & 0xFFFFFFFF
+            if event_fd >= 0:
+                try:
+                    os.write(event_fd, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+                except OSError:
+                    pass
+            if futex_addr is not None and _SYS_FUTEX is not None and _LIBC_SYSCALL is not None:
+                mv_u32[_U32_FUTEX_WORD] = (int(mv_u32[_U32_FUTEX_WORD]) + 1) & 0xFFFFFFFF
+                wake_n = 0x7FFFFFFF if wake_all else 1
+                _LIBC_SYSCALL(
+                    _SYS_FUTEX,
+                    ctypes.c_void_p(futex_addr),
+                    ctypes.c_int(_FUTEX_WAKE),
+                    ctypes.c_int(wake_n),
+                    None,
+                    None,
+                    0,
+                )
+        except (TypeError, ValueError, OSError):
+            pass
+
+    def _wake_consumer(self, *, force: bool = False, wake_all: bool = False) -> None:
+        with self._wait_lock:
+            self._wake_consumer_locked(force=force, wake_all=wake_all)
 
     def push(
         self,
@@ -912,6 +941,7 @@ class ShmTokenRing:
             written += chunk
             mv_u64[_U64_PROD_SEQ] = self._next_seq
             mv_u64[_U64_PROD_WRITTEN] = int(mv_u64[_U64_PROD_WRITTEN]) + chunk
+            self._memory_barrier()
             mv_u64[_U64_HEAD] = head
             self._memory_barrier()
             if int(mv_u32[_U32_CONS_SLEEP]) != 0:
@@ -962,67 +992,79 @@ class ShmTokenRing:
         NEVER advances `tail` or mutates `_cached_head`, so a background pump thread can
         wait without holding `_drain_lock` and without racing with synchronous `drain_now()`.
         """
-        if self._closed or self._mv_u64 is None or self._mv_u32 is None:
-            return False
-
-        mv_u64 = self._mv_u64
-        mv_u32 = self._mv_u32
-
-        if int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL]):
-            return True
-
-        # Phase 1: short user-space spin to absorb active decode bursts with zero syscalls.
-        for _ in range(max(0, int(spin_iters))):
-            if int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL]):
-                return True
-            if int(mv_u32[_U32_PROD_CLOSED]) != 0 or int(mv_u32[_U32_CONS_CLOSED]) != 0:
-                return int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL])
-
-        # Phase 2: Dekker sleep protocol (releases GIL during kernel wait).
-        futex_epoch = int(mv_u32[_U32_FUTEX_WORD])
-        mv_u32[_U32_CONS_SLEEP] = 1
-        self._memory_barrier()
-
-        if (
-            int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL])
-            or int(mv_u32[_U32_PROD_CLOSED]) != 0
-            or int(mv_u32[_U32_CONS_CLOSED]) != 0
-        ):
-            mv_u32[_U32_CONS_SLEEP] = 0
-            return int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL])
+        with self._wait_lock:
+            if self._closed or self._mv_u64 is None or self._mv_u32 is None:
+                return False
+            self._active_waiters += 1
+            mv_u64 = self._mv_u64
+            mv_u32 = self._mv_u32
+            poll_obj = self._poll
+            event_fd = self._event_fd
+            futex_addr = self._futex_addr
 
         try:
-            t_ms = max(0.0, float(timeout_ms))
-            if self._poll is not None and self._event_fd >= 0:
-                events = self._poll.poll(t_ms)
-                if events:
-                    try:
-                        os.read(self._event_fd, 8)
-                    except OSError:
-                        pass
-            elif self._futex_addr is not None and _SYS_FUTEX is not None and _LIBC_SYSCALL is not None:
-                sec = int(t_ms // 1000.0)
-                nsec = int((t_ms - sec * 1000.0) * 1_000_000.0)
-                ts = _Timespec(sec, nsec)
-                # ctypes releases the Python GIL for the entire FUTEX_WAIT kernel sleep!
-                _LIBC_SYSCALL(
-                    _SYS_FUTEX,
-                    ctypes.c_void_p(self._futex_addr),
-                    ctypes.c_int(_FUTEX_WAIT),
-                    ctypes.c_uint32(futex_epoch),
-                    ctypes.byref(ts),
-                    None,
-                    0,
-                )
-            elif t_ms > 0.0:
-                time.sleep(min(t_ms / 1000.0, 0.002))
-        finally:
-            if not self._closed and self._mv_u32 is not None:
-                self._mv_u32[_U32_CONS_SLEEP] = 0
+            if int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL]):
+                return True
 
-        if self._closed or self._mv_u64 is None:
-            return False
-        return int(self._mv_u64[_U64_HEAD]) != int(self._mv_u64[_U64_TAIL])
+            # Phase 1: short user-space spin to absorb active decode bursts with zero syscalls.
+            for _ in range(max(0, int(spin_iters))):
+                if int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL]):
+                    return True
+                if self._closed or int(mv_u32[_U32_PROD_CLOSED]) != 0 or int(mv_u32[_U32_CONS_CLOSED]) != 0:
+                    return int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL])
+
+            # Phase 2: Dekker sleep protocol (releases GIL during kernel wait).
+            futex_epoch = int(mv_u32[_U32_FUTEX_WORD])
+            mv_u32[_U32_CONS_SLEEP] = 1
+            self._memory_barrier()
+
+            if (
+                self._closed
+                or int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL])
+                or int(mv_u32[_U32_PROD_CLOSED]) != 0
+                or int(mv_u32[_U32_CONS_CLOSED]) != 0
+            ):
+                mv_u32[_U32_CONS_SLEEP] = 0
+                return int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL])
+
+            try:
+                t_ms = max(0.0, float(timeout_ms))
+                if poll_obj is not None and event_fd >= 0:
+                    events = poll_obj.poll(t_ms)
+                    if events:
+                        try:
+                            os.read(event_fd, 8)
+                        except OSError:
+                            pass
+                elif futex_addr is not None and _SYS_FUTEX is not None and _LIBC_SYSCALL is not None:
+                    sec = int(t_ms // 1000.0)
+                    nsec = int((t_ms - sec * 1000.0) * 1_000_000.0)
+                    ts = _Timespec(sec, nsec)
+                    # ctypes releases the Python GIL for the entire FUTEX_WAIT kernel sleep!
+                    _LIBC_SYSCALL(
+                        _SYS_FUTEX,
+                        ctypes.c_void_p(futex_addr),
+                        ctypes.c_int(_FUTEX_WAIT),
+                        ctypes.c_uint32(futex_epoch),
+                        ctypes.byref(ts),
+                        None,
+                        0,
+                    )
+                elif t_ms > 0.0:
+                    time.sleep(min(t_ms / 1000.0, 0.002))
+            finally:
+                mv_u32[_U32_CONS_SLEEP] = 0
+
+            if self._closed:
+                return False
+            return int(mv_u64[_U64_HEAD]) != int(mv_u64[_U64_TAIL])
+        finally:
+            with self._wait_lock:
+                self._active_waiters = max(0, self._active_waiters - 1)
+                if self._active_waiters == 0:
+                    self._wait_cv.notify_all()
+                    if self._closed:
+                        self._release_resources_locked()
 
     def drain_batch_wait(
         self,
@@ -1061,17 +1103,10 @@ class ShmTokenRing:
             _ACTIVE_SHM_NAMES.discard(nm)
         return _posix_shm_unlink(nm)
 
-    def close(self) -> None:
-        if self._closed:
+    def _release_resources_locked(self) -> None:
+        """Release memoryviews, mmap, and owned FDs while `_wait_lock` is held and `_active_waiters == 0`."""
+        if self._active_waiters > 0:
             return
-        try:
-            if self._as_producer:
-                self.mark_producer_closed()
-            else:
-                self.mark_consumer_closed()
-        except Exception:
-            pass
-        self._closed = True
         self._futex_addr = None
         self._futex_ref = None
         self._poll = None
@@ -1105,6 +1140,36 @@ class ShmTokenRing:
             except OSError:
                 pass
             self._event_fd = -1
+
+    def close(self) -> None:
+        with self._wait_lock:
+            if self._closed:
+                if self._active_waiters == 0:
+                    self._release_resources_locked()
+                return
+            self._closed = True
+            try:
+                mv_u32 = self._mv_u32
+                if mv_u32 is not None:
+                    if self._as_producer:
+                        mv_u32[_U32_PROD_CLOSED] = 1
+                    else:
+                        mv_u32[_U32_CONS_CLOSED] = 1
+                    self._memory_barrier()
+                self._wake_consumer_locked(force=True, wake_all=True)
+            except Exception:
+                pass
+
+            # Wait for any in-flight `wait_for_data()` futex/eventfd sleep to exit BEFORE unmapping `mm`.
+            deadline = time.monotonic() + float(getattr(self, "_CLOSE_WAIT_TIMEOUT_S", 2.0))
+            while self._active_waiters > 0 and time.monotonic() < deadline:
+                self._wake_consumer_locked(force=True, wake_all=True)
+                self._wait_cv.wait(timeout=0.05)
+
+            # Never release `_mv_u32`/`_mm` (or close owned fds) while `_active_waiters > 0`;
+            # if a waiter is still blocked past `deadline`, the last exiting waiter runs teardown.
+            if self._active_waiters == 0:
+                self._release_resources_locked()
 
         self.unlink()
 
@@ -1197,11 +1262,13 @@ class _BarrierSlotQueueProxy:
 
 
 class ShmTokenPumpBridge:
-    """Zero-GIL background drainer routing SHM ring batches into `StrataEngine.slot_q`.
+    """Background Python drainer routing SHM ring batches into `StrataEngine.slot_q`.
 
-    Guarantees strict causal ordering with stdout `BDONE` lines via `drain_now()`.
-    When `binary_dispatch=True`, pushes compact `int` / `tuple[int, ...]` batches per slot
-    directly (eliminating per-token `f"BT {slot} {tok}\\n"` re-stringification & queue lock churn).
+    Releases the GIL only while blocked in `wait_for_data()` (kernel `eventfd`/`futex` wait);
+    ring batch unpacking and `slot_q` dispatch run in Python under the GIL. Guarantees strict
+    causal ordering with stdout `BDONE` lines via `drain_now()`. When `binary_dispatch=True`,
+    pushes compact `int` / `tuple[int, ...]` batches per slot directly (eliminating per-token
+    `f"BT {slot} {tok}\\n"` re-stringification and reducing queue lock acquisitions).
     """
 
     def __init__(
@@ -1316,6 +1383,9 @@ class ShmTokenPumpBridge:
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=1.0)
+            if t.is_alive():
+                self.ring._wake_consumer(force=True, wake_all=True)
+                t.join(timeout=1.0)
         self.drain_now()
         if close_ring:
             self.ring.close()
@@ -1373,7 +1443,7 @@ def install(server_ns: dict[str, Any]) -> None:
     orig_engine_init = StrataEngine.__init__
 
     def _agx_shm_engine_init(self, *args, **kwargs):
-        # Default OFF (STRATA_SHM_TOKEN_RING=0): pure zero-overhead passthrough.
+        # Default OFF (STRATA_SHM_TOKEN_RING=0): direct passthrough (single env lookup at init).
         if not shm_token_ring_enabled():
             return orig_engine_init(self, *args, **kwargs)
         lazy = kwargs.get("lazy", args[5] if len(args) > 5 else False)
@@ -1399,31 +1469,37 @@ def install(server_ns: dict[str, Any]) -> None:
         else:
             args_list[4] = child_env
 
+        ready_ev = threading.Event()
+
         def _shm_pump_wrapper():
             bridge = None
             try:
-                if getattr(self, "info", {}).get("shm_token_ring") == 1 and getattr(self, "slot_q", None):
-                    # Both parent and child already mapped the shm object: unlink immediately (zero /dev/shm leak).
-                    ring.unlink()
-                    bridge = ShmTokenPumpBridge(
-                        ring,
-                        self.slot_q,
-                        self.slot_busy,
-                        on_stale=lambda b, tok: (
-                            setattr(self, "stale_frames", getattr(self, "stale_frames", 0) + 1),
-                            btrace("stale shm token dropped", f"slot={b} tok={tok}"),
-                        ),
-                        binary_dispatch=True,
-                    )
-                    for idx in range(len(self.slot_q)):
-                        self.slot_q[idx] = _BarrierSlotQueueProxy(_FastSlotQueue(), bridge)
-                    self._shm_token_bridge = bridge
-                    bridge.start()
-                else:
-                    # Child engine did not activate SHM ring -> fail closed cleanly to pipe.
-                    ring.close()
+                try:
+                    if getattr(self, "info", {}).get("shm_token_ring") == 1 and getattr(self, "slot_q", None):
+                        # Both parent and child already mapped the shm object: unlink immediately (zero /dev/shm leak).
+                        ring.unlink()
+                        bridge = ShmTokenPumpBridge(
+                            ring,
+                            self.slot_q,
+                            self.slot_busy,
+                            on_stale=lambda b, tok: (
+                                setattr(self, "stale_frames", getattr(self, "stale_frames", 0) + 1),
+                                btrace("stale shm token dropped", f"slot={b} tok={tok}"),
+                            ),
+                            binary_dispatch=True,
+                        )
+                        for idx in range(len(self.slot_q)):
+                            self.slot_q[idx] = _BarrierSlotQueueProxy(_FastSlotQueue(), bridge)
+                        self._shm_token_bridge = bridge
+                        bridge.start()
+                    else:
+                        # Child engine did not activate SHM ring -> fail closed cleanly to pipe.
+                        ring.close()
+                finally:
+                    ready_ev.set()
                 return type(self)._pump(self)
             finally:
+                ready_ev.set()
                 if bridge is not None:
                     bridge.stop(close_ring=True)
                     self._shm_token_bridge = None
@@ -1433,8 +1509,11 @@ def install(server_ns: dict[str, Any]) -> None:
         self._shm_token_ring = ring
         self._pump = _shm_pump_wrapper
         try:
-            return orig_engine_init(self, *args_list, **kwargs)
+            res = orig_engine_init(self, *args_list, **kwargs)
+            ready_ev.wait(timeout=10.0)
+            return res
         except Exception:
+            ready_ev.set()
             ring.close()
             self._shm_token_ring = None
             if "_pump" in self.__dict__:
@@ -1591,8 +1670,8 @@ def install(server_ns: dict[str, Any]) -> None:
         if turn_k is None:
             turn_id = getattr(self, "TURN_ID", -1)
             turn_k = _scan_last_turn_idx(tokens, turn_id) if turn_id >= 0 else 0
-        crc_cache[slot] = (n, h)
-        meta_cache[slot] = (n, p64, h, int(turn_k))
+        crc_cache[slot] = (n, h, tokens)
+        meta_cache[slot] = (n, p64, h, int(turn_k), tokens)
 
     def _get_slot_held_meta(self, slot: int, held_snap: list[int]) -> tuple[int, int, int, int]:
         n = len(held_snap)
@@ -1600,8 +1679,8 @@ def install(server_ns: dict[str, Any]) -> None:
             return (0, 0, 0, 0)
         cache = self._ensure_slot_held_meta(slot)
         cached = cache[slot]
-        if cached is not None and cached[0] == n:
-            return cached
+        if isinstance(cached, tuple) and len(cached) >= 5 and cached[0] == n and cached[4] is held_snap:
+            return (cached[0], cached[1], cached[2], cached[3])
         mv_tok = self._get_slot_held_mv(slot, held_snap)
         p64 = 0
         if n >= 64:
@@ -1614,8 +1693,8 @@ def install(server_ns: dict[str, Any]) -> None:
         turn_id = getattr(self, "TURN_ID", -1)
         tk = _scan_last_turn_idx(held_snap, turn_id) if turn_id >= 0 else 0
         meta = (n, p64, h, tk)
-        cache[slot] = meta
-        self._ensure_slot_held_crc(slot)[slot] = (n, h)
+        cache[slot] = (n, p64, h, tk, held_snap)
+        self._ensure_slot_held_crc(slot)[slot] = (n, h, held_snap)
         return meta
 
     def _get_slot_held_crc(self, slot: int, held_snap: list[int]) -> int:
@@ -1626,11 +1705,11 @@ def install(server_ns: dict[str, Any]) -> None:
             return self._get_slot_held_meta(slot, held_snap)[2]
         cache = self._ensure_slot_held_crc(slot)
         cached = cache[slot]
-        if cached is not None and cached[0] == n:
+        if isinstance(cached, tuple) and len(cached) >= 3 and cached[0] == n and cached[2] is held_snap:
             return cached[1]
         mv_tok = self._get_slot_held_mv(slot, held_snap)
         h = prefix_crc32_zero_copy(held_snap, n, mv=mv_tok)
-        cache[slot] = (n, h)
+        cache[slot] = (n, h, held_snap)
         return h
 
     def _agx_bdone_after_eos(self, slot: int, wait_s: float = 2.0, q=None):
@@ -1703,9 +1782,17 @@ def install(server_ns: dict[str, Any]) -> None:
             if not confirmed:
                 tail = []
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
-            held[slot] = tail[:-1] if stream and tail else []
+            new_held = tail[:-1] if stream and tail else []
             with self.slot_cv:
-                busy[slot] = False
+                if self.gen == born and self.slot_held is held:
+                    if hasattr(self, "_set_slot_held"):
+                        self._set_slot_held(slot, new_held)
+                    else:
+                        held[slot] = new_held
+                elif slot < len(held):
+                    held[slot] = new_held
+                if slot < len(busy):
+                    busy[slot] = False
                 releasing.discard(slot)
                 self.slot_cv.notify_all()
 

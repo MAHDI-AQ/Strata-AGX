@@ -1534,7 +1534,7 @@ def rank_pareto_frontier(arms: Sequence[ArmEvaluation]) -> list[ArmEvaluation]:
 
 
 # ---------------------------------------------------------------------------
-# Structured JSON & Obsidian Markdown Receipt Rendering
+# Structured JSON & Evidence Markdown Receipt Rendering
 # ---------------------------------------------------------------------------
 
 def build_leaderboard_receipt(
@@ -1638,8 +1638,8 @@ def _fmt_opt(val: float | int | None, fmt: str = ".2f", suffix: str = "") -> str
     return f"{val:{fmt}}{suffix}"
 
 
-def render_obsidian_markdown(receipt: Mapping[str, Any]) -> str:
-    """Render deterministic, config-bound Obsidian Evidence Markdown with valid YAML frontmatter."""
+def render_evidence_markdown(receipt: Mapping[str, Any]) -> str:
+    """Render deterministic, config-bound Evidence Markdown with valid YAML frontmatter."""
     title = str(receipt["title"])
     date_str = str(receipt["date"])
     project = str(receipt.get("project") or "strata-agx")
@@ -2050,7 +2050,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--title", default="", help="Leaderboard receipt title.")
     ap.add_argument("--date", default="", help="Deterministic YYYY-MM-DD date for YAML frontmatter.")
     ap.add_argument("--project", default="strata-agx", help="YAML frontmatter project field.")
-    ap.add_argument("--out-md", default="", help="Write Markdown Obsidian Evidence receipt to this path.")
+    ap.add_argument("--out-md", default="", help="Write Markdown Evidence receipt to this path.")
     ap.add_argument("--out-json", default="", help="Write structured JSON receipt to this path.")
     ap.add_argument("--check-gates", action="store_true", help="Exit 0 if gated arms PASS, 1 if any REJECTED.")
     ap.add_argument("--candidate", default="", help="With --check-gates, check only this specific arm_id.")
@@ -2123,7 +2123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     project = args.project if args.project != "strata-agx" else str(manifest_meta.get("project") or args.project)
 
     receipt = build_leaderboard_receipt(arms, policy, title=title, date_str=date_str, project=project)
-    markdown = render_obsidian_markdown(receipt)
+    markdown = render_evidence_markdown(receipt)
 
     if args.out_json:
         p_json = Path(args.out_json)

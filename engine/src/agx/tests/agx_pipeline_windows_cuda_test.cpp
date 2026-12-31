@@ -68,7 +68,7 @@ void test_hazard1_gdn_sidecar_guard() {
     const double s_pre_a = 1.25;
     const std::array<int, 4> a_tok = {10, 20, 30, 40};
     const std::array<int, 3> b_tok = {99, 88, 77};
-    const int real_keep = 2;  // A accepted 2 of 4 tokens (off-path -> B doomed!)
+    const int real_keep = 2;  // A accepted 2 of 4 tokens (off-path -> B doomed)
 
     // Oracle serial result after keeping 2 tokens of A:
     double s_oracle = s_pre_a;
@@ -166,7 +166,7 @@ void test_hazard2_stop_handoff_drop_window() {
         auto st = init_stages();
         const auto pre_a = st;
         const int a_par = 1;
-        const int b_par = 0;  // opposite parity!
+        const int b_par = 0;  // opposite parity.
         int32_t undo_ple[2] = {-1, -1};
 
         // A snapshots GDN and runs verify on all 4 stages.
@@ -283,7 +283,7 @@ void test_hazard3_war_event_ordering() {
                 }
             }
             if (b_depth > 0) {
-                // Doomed D rollback: wait sn.ev[D.seq & 1] BEFORE overwriting sn.state!
+                // Doomed D rollback: wait sn.ev[D.seq & 1] BEFORE overwriting sn.state.
                 for (int st = 0; st < kPlNf; ++st) {
                     if ((a_com & (1u << st)) == 0u) continue;
                     wait_ev(st, b_seq);

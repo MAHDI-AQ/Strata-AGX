@@ -1,26 +1,8 @@
 #pragma once
-// include/strata/agx/tp4_head_p2p.hpp - Vocab-Sharded TP2/TP3/TP4 (248,320-vocab) LM-Head
-// BAR1-P2P Transport & Exact 0.0-ULP Register-Only Batcher Bitonic Merge Primitive.
-//
-// Self-contained AGX sidecar transport contract for sharded LM-head dispatch:
-//   - Supports n_shards in {2, 3, 4} with arbitrary asymmetric vocab_offset / vocab_rows per shard
-//     (e.g., 2-GPU TP2 {124160, 124160} or asymmetric 3-GPU TP3 {96000, 96000, 56320}).
-//   - Two sync modes:
-//       * Tp4SyncMode::kGraphEvents (default): narrow `ev_bcast_ready` recorded under
-//         `OnDevice(recorder_gpu)` so peer shards launch FIRST while master launches concurrently.
-//       * Tp4SyncMode::kBar1LocalSem: device-resident monotonic `uint32_t* d_epoch` bumped IN-GRAPH
-//         (NEVER frozen host scalar `uint32_t gen`!) + relaxed-poll-single-acquire `bar1_p2p_sem`.
-//   - Two gather packet modes:
-//       * Tp4HeadGatherMode::kTopk64_576B: 512 B int2 Top-64 + 64 B nf[16] = 576 B/row.
-//       * Tp4HeadGatherMode::kFlashSample_16B: 16 B/row {max_val, global_id, nf_flag, _pad}
-//         transferred in ONE 128-bit `st.global.cs.v4.u32` store per row.
-//   - Optional 2-hop relay (`relay_shard_idx >= 0` for T >= 16) to cut master x4 uplink pressure.
-//   - Fail-closed host-bounce fallback (`!p2p_direct`): WC payloads + coherent non-WC 64B-padded
-//     flags + mandatory one-shot VRAM pull (never direct multi-CTA WC reads, never `ld.global.nc`
-//     on peer-written RX buffers!).
-//   - 0.0-ULP register-only Batcher warp bitonic 4->2->1 merge (18 warp shuffles, < 0.2 us) with
-//     canonical -0.0f -> +0.0f, exact `(av > bv) || (av == bv && ai < bi)` tie-breaking, `nf`
-//     OR-reduce across all shards, and zero-NaN `all_masked_out` handling.
+// include/strata/agx/tp4_head_p2p.hpp - Vocab-sharded TP2/TP3/TP4 LM-head BAR1-P2P transport
+// and register-only Batcher warp bitonic merge (0-ULP FP parity, canonical -0.0f -> +0.0f).
+// Supports 2..4 asymmetric vocab shards, graph-event or device-epoch BAR1 semaphore sync,
+// 576 B Top-64 or 16 B flash-sample packets, optional 2-hop relay, and coherent host-bounce fallback.
 
 #include "strata/agx/bar1_p2p_sem.hpp"
 
@@ -37,7 +19,7 @@ inline constexpr int kTp4NfWordsPerRow   = 16;   // 64 B / row
 inline constexpr int kTp4MaxT            = 64;
 
 enum class Tp4SyncMode : uint8_t {
-    kGraphEvents  = 0,  ///< Default: narrow CUDA event fork/join (events created on recorder GPU!)
+    kGraphEvents  = 0,  ///< Default: narrow CUDA event fork/join (events created on recorder GPU)
     kBar1LocalSem = 1,  ///< Device-resident in-graph monotonic epoch + relaxed-poll local VRAM sem
     kLlUint2Flash = 2,  ///< Zero-fence LL uint2 {data_u32, seq_u32} flag-in-data strictly for 16B FlashSampling gather
 };
@@ -77,7 +59,7 @@ struct Tp4HeadShardDesc {
     void*              d_master_flash_ll = nullptr; ///< [max_t * 4] uint2 (32 B/row) LL flag-in-data slot (kLlUint2Flash)
     uint32_t*          d_master_nf       = nullptr; ///< [max_t, 16] uint32_t non-finite landing slot in master VRAM
 
-    // Device-resident semaphores & monotonic in-graph epoch counters (NEVER frozen host scalar gen!)
+    // Device-resident semaphores & monotonic in-graph epoch counters (NEVER frozen host scalar gen)
     uint32_t* d_peer_bcast_sem      = nullptr;   ///< Peer local VRAM sem (master st.release.sys -> peer polls)
     uint32_t* d_peer_bcast_epoch    = nullptr;   ///< Peer local VRAM monotonic expected epoch (bumped in-graph)
     uint32_t* d_peer_gather_epoch   = nullptr;   ///< Peer local VRAM monotonic gather epoch (bumped in-graph)
@@ -89,7 +71,7 @@ struct Tp4HeadShardDesc {
     void*     h_gather_wc_bounce    = nullptr;   ///< cudaHostAllocWriteCombined [max_t, 576 B]
     uint32_t* h_flag_coherent       = nullptr;   ///< Non-WC coherent 64B-padded flag (PORTABLE|DEVICEMAP)
 
-    // Narrow CUDA events for kGraphEvents (MUST be created under OnDevice(recorder_gpu)!)
+    // Narrow CUDA events for kGraphEvents (MUST be created under OnDevice(recorder_gpu))
     void*     ev_bcast_ready        = nullptr;   ///< cudaEvent_t created on master_device (or relay device)
     void*     ev_gather_ready       = nullptr;   ///< cudaEvent_t created on shard.device
 };
@@ -105,7 +87,7 @@ struct Tp4HeadTransportPlan {
     Tp4SyncMode       sync_mode          = Tp4SyncMode::kGraphEvents;
     Tp4HeadGatherMode gather_mode        = Tp4HeadGatherMode::kTopk64_576B;
 
-    // Master-local device-resident monotonic epochs & arrival counters (bumped in-graph; zero host scalar gen!)
+    // Master-local device-resident monotonic epochs & arrival counters (bumped in-graph; zero host scalar gen)
     uint32_t*        d_master_bcast_epoch  = nullptr; ///< Master local VRAM monotonic bcast epoch
     uint32_t*        d_master_gather_epoch = nullptr; ///< Master local VRAM monotonic gather expected epoch
     uint32_t*        d_master_cta_ctr      = nullptr; ///< Master local VRAM arrival counter (zero-initialized)
@@ -208,7 +190,7 @@ bool tp4_head_master_wait_peers_agx(const Tp4HeadTransportPlan& plan,
 
 /// 5. Exact 0.0-ULP register-only Batcher warp bitonic 4->2->1 Top-64 merge (18 warp shuffles, < 0.2 us):
 ///    - Merges `n_shards` in {2, 3, 4} sorted descending `[T, 64]` int2 candidate tables (coherent loads,
-///      ZERO `ld.global.nc` on peer-written RX buffers!).
+///      ZERO `ld.global.nc` on peer-written RX buffers).
 ///    - Canonicalizes `-0.0f -> +0.0f`, enforces `(av > bv) || (av == bv && ai < bi)`, OR-reduces `nf[16]`
 ///      across all shards into `m_nf_out`, computes optional `out_entropy_p1`, and sets `all_masked_out`
 ///      without ever producing NaN.
@@ -230,7 +212,7 @@ bool tp4_head_merge4_flashsample_0ulp_agx(const Tp4FlashSampleRow* const master_
                                           void* master_stream) noexcept;
 
 /// 7. Standalone direct zero-fence `kLlUint2Flash` push helper for 16 B/row FlashSampling gather
-///    (zero `Tp4HeadTransportPlan` boilerplate; 0 spills, `MEMBAR == 0`, verbatim 32-bit raw transfer).
+///    (zero `Tp4HeadTransportPlan` boilerplate; 0 B ptxas reg-spills, `MEMBAR == 0`, verbatim 32-bit raw transfer).
 bool tp4_head_push_flash16_ll_uint2_agx(const void* src_flash16_h0,
                                         void* dst_master_ll_h0,
                                         int T,
@@ -238,7 +220,7 @@ bool tp4_head_push_flash16_ll_uint2_agx(const void* src_flash16_h0,
                                         void* peer_stream) noexcept;
 
 /// 8. Standalone direct zero-fence `kLlUint2Flash` master wait + verbatim 32-bit unpack helper
-///    (0 spills, `MEMBAR == 0`, Anti-Xid abort & `%globaltimer` watchdog).
+///    (0 B ptxas reg-spills, `MEMBAR == 0`, Anti-Xid abort & `%globaltimer` watchdog).
 bool tp4_head_wait_unpack_flash16_ll_uint2_agx(const void* const src_ll_h0[kTp4MaxShards],
                                                void* const dst_flash16_h0[kTp4MaxShards],
                                                int n_peers,

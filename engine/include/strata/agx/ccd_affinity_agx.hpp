@@ -107,6 +107,8 @@ inline bool apply_serve_host_ccd0_pin_agx() noexcept {
         if (target.empty() && allowed.size() >= 4u) {
             target.assign(allowed.begin(), allowed.begin() + static_cast<std::ptrdiff_t>(allowed.size() / 2u));
         }
+        // Guard auto CCD0 path against degenerate masks (e.g. {0} from narrow taskset/host-core).
+        if (target.size() < 4u) return false;
     }
     if (target.empty()) return false;
 

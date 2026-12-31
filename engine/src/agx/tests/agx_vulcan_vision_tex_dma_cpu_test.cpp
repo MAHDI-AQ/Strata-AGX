@@ -81,7 +81,7 @@ void test_tex_patch_plans_and_zero_downscale_invariants() {
     const float mean[3] = {0.5f, 0.5f, 0.5f};
     const float stdv[3] = {0.5f, 0.5f, 0.5f};
 
-    // 1. Exact 1440p (2560x1440): 32-aligned, 0 padding, strictly point mode even if linear requested!
+    // 1. Exact 1440p (2560x1440): 32-aligned, 0 padding, strictly point mode even if linear requested.
     const auto p1440 = vulcan_tex_compute_plan(
         2560, 1440, 2560, 1440, 16, 2, mean, stdv, VulcanTexOutDtype::kFp32,
         /*zero_downscale=*/true, /*request_linear=*/true);
@@ -92,7 +92,7 @@ void test_tex_patch_plans_and_zero_downscale_invariants() {
     CHECK(p1440.n_patches == 14400, "1440p has 14,400 patches (3,600 merged tokens)");
     CHECK(vulcan_tex_out_total_bytes(p1440) == 14400ull * 768ull * 4ull, "1440p FP32 bytes");
 
-    // 2. 1080p (1920x1080 -> ceil32 1920x1088): centered top pad = 4px, strictly point mode!
+    // 2. 1080p (1920x1080 -> ceil32 1920x1088): centered top pad = 4px, strictly point mode.
     const auto p1080 = vulcan_tex_compute_plan(
         1920, 1080, 1920, 1088, 16, 2, mean, stdv, VulcanTexOutDtype::kBf16,
         /*zero_downscale=*/true, /*request_linear=*/true);
@@ -102,7 +102,7 @@ void test_tex_patch_plans_and_zero_downscale_invariants() {
     CHECK(p1080.n_patches == 8160, "1080p has 8,160 patches (2,040 merged tokens)");
     CHECK(vulcan_tex_out_total_bytes(p1080) == 8160ull * 768ull * 2ull, "1080p BF16 bytes");
 
-    // 3. Odd 1337x777 -> ceil32 1344x800: left=(1344-1337)/2=3, top=(800-777)/2=11, point mode!
+    // 3. Odd 1337x777 -> ceil32 1344x800: left=(1344-1337)/2=3, top=(800-777)/2=11, point mode.
     const auto podd = vulcan_tex_compute_plan(
         1337, 777, 1344, 800, 16, 2, mean, stdv, VulcanTexOutDtype::kFp16,
         /*zero_downscale=*/true, /*request_linear=*/false);
@@ -111,7 +111,7 @@ void test_tex_patch_plans_and_zero_downscale_invariants() {
     CHECK(podd.left == 3 && podd.top == 11, "odd 1337x777 exact pad offsets (3, 11)");
     CHECK(podd.pw == 84 && podd.ph == 50 && podd.n_patches == 4200, "odd 1337x777 patch grid");
 
-    // 4. Reject downscale when zero_downscale=true!
+    // 4. Reject downscale when zero_downscale=true.
     const auto pbad_ds = vulcan_tex_compute_plan(
         2560, 1440, 1280, 736, 16, 2, mean, stdv, VulcanTexOutDtype::kFp32,
         /*zero_downscale=*/true, /*request_linear=*/false);
@@ -226,7 +226,7 @@ void test_dma_ce_routing_matrix() {
     CHECK(!vulcan_dma_ce_decide(r).use_ce, "scattered/indirect copy MUST keep SM");
     r.contiguous = true;
 
-    // 6. H2D/D2H pinned vs pageable (NEVER raw cudaMemcpyAsync on pageable!).
+    // 6. H2D/D2H pinned vs pageable (NEVER raw cudaMemcpyAsync on pageable).
     r.kind = VulcanDmaTransferKind::kH2D;
     r.bytes = 4u * 1024u * 1024u;
     r.host_mem = VulcanHostMemClass::kPinnedHost;

@@ -1,26 +1,11 @@
 // src/agx/cuda/wddm_lockfree_handoff_agx.cu - Single-CTA lock-free WDDM decode handoff kernels
 // and double-buffered ping-pong channel (`STRATA_SM86_WDDM_LOCKFREE_DEC=1`, default 0).
-//
-// Design & SASS Invariants (0 spills on sm_86 & sm_89, LDG.*CONSTANT == 0, CUDA-Graph safe):
-//   - `wddm_lockfree_wait_unpack_fp32_agx_kernel<<<1, 512>>>`:
-//       Single-CTA kernel node so ONLY `threadIdx.x == 0` polls `flag` via PTX
-//       `ld.acquire.sys.global.u32` + `%globaltimer` watchdog + bounded `nanosleep` (`64->256` ns)
-//       + optional `abort_flag` escape (zero multi-CTA PCIe poll storm, zero cooperative grid sync).
-//       Broadcasts skip flag via `__shared__` before `__syncthreads()` so timeout/abort returns
-//       cleanly without overwriting `R`/`bo`/`inj2`, then unpacks section-planar
-//       `[R (T*HC*N)][bo (T*N)][inj2 (T*HC)]` via 4x-unrolled ILP `sm86_ldg_v4_ef_coherent`
-//       (`LDG.E.NA.128`, non-restrict coherent mapped loads -> `CONSTANT == 0`),
-//       keeping 32 KiB in flight across 16 warps to saturate PCIe Gen4 x4/x16 BDP from 1 SM.
-//   - `wddm_lockfree_pack_publish_fp32_agx_kernel<<<blocks, 256>>>`:
-//       Coalesced `sm86_ldg_v4_ef_coherent` + `sm86_stg_v4_cs` (128-bit streaming writes into
-//       WC/pinned payload) -> `__syncthreads()` -> `fence.acq_rel.sys` -> local-VRAM
-//       `atom.acq_rel.gpu.global.add.u32` CTA arrival -> last CTA resets counter, checks optional
-//       `drop` via `ld.acquire.sys.global.u32`, and publishes `publish_val` via
-//       `st.release.sys.global.u32`.
-//
-// Compiled into strata_kernels WITHOUT -use_fast_math (exact bit-for-bit FP32 `memcmp == 0`).
+// Compiled without `-use_fast_math` (0-ULP FP32 parity, 0 B ptxas reg-spills on sm_86/sm_89,
+// `LDG.*CONSTANT == 0`, CUDA-Graph safe): single-CTA `ld.acquire.sys` wait+unpack with `%globaltimer`
+// watchdog and multi-CTA streaming WC pack+`st.release.sys` publish.
 
 #include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/sm86_l2_evict.cuh"
 #include "strata/agx/wddm_lockfree_handoff.hpp"
 
@@ -227,7 +212,7 @@ wddm_lockfree_sem_wait_agx_kernel(
     }
 }
 
-// Single-CTA (`<<<1, 512>>>`) fused wait + 4x-ILP coherent unpack (`LDG.*CONSTANT == 0`, 0 spills).
+// Single-CTA (`<<<1, 512>>>`) fused wait + 4x-ILP coherent unpack (`LDG.*CONSTANT == 0`, 0 B ptxas reg-spills).
 // 100% standard CUDA-Graph node (no cooperative grid sync, no multi-CTA PCIe poll storm).
 __global__ void __launch_bounds__(512)
 wddm_lockfree_wait_unpack_fp32_agx_kernel(
@@ -260,6 +245,11 @@ wddm_lockfree_wait_unpack_fp32_agx_kernel(
     wddm_unpack_slice_ilp4(inj2, hin + na + nb, nc, tid, ef_pol);
 
     if (free_flag != nullptr && free_val != 0u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+#else
+        __threadfence_system();
+#endif
         __syncthreads();
         if (tid == 0u) {
             if (abort_ptr == nullptr || wddm_ld_acquire_sys_u32(abort_ptr) == 0u) {
@@ -269,7 +259,7 @@ wddm_lockfree_wait_unpack_fp32_agx_kernel(
     }
 }
 
-// Multi-CTA coalesced pack + system-scope release publish (`LDG.*CONSTANT == 0`, 0 spills).
+// Multi-CTA coalesced pack + system-scope release publish (`LDG.*CONSTANT == 0`, 0 B ptxas reg-spills).
 __global__ void __launch_bounds__(256)
 wddm_lockfree_pack_publish_fp32_agx_kernel(
     uint32_t* hout,
@@ -288,70 +278,93 @@ wddm_lockfree_pack_publish_fp32_agx_kernel(
                      (fault_ptr != nullptr && wddm_ld_acquire_sys_u32(fault_ptr) != 0u)) ? 1u : 0u;
     }
     __syncthreads();
-    if (s_aborted != 0u) return;
+    if (s_aborted == 0u) {
+        const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+        const uint64_t ef_pol = strata::agx::sm86_l2_evict_first_policy();
+        wddm_pack_slice_stg_cs(hout, R, na, gid, stride, ef_pol);
+        wddm_pack_slice_stg_cs(hout + na, bo, nb, gid, stride, ef_pol);
+        wddm_pack_slice_stg_cs(hout + na + nb, inj2, nc, gid, stride, ef_pol);
 
-    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const uint64_t ef_pol = strata::agx::sm86_l2_evict_first_policy();
-    wddm_pack_slice_stg_cs(hout, R, na, gid, stride, ef_pol);
-    wddm_pack_slice_stg_cs(hout + na, bo, nb, gid, stride, ef_pol);
-    wddm_pack_slice_stg_cs(hout + na + nb, inj2, nc, gid, stride, ef_pol);
-
+        // All writing lanes must fence their streaming payload stores at system scope BEFORE __syncthreads()
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+#else
+        __threadfence_system();
+#endif
+    }
     __syncthreads();
     if (threadIdx.x == 0u) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-        asm volatile("fence.acq_rel.sys;" ::: "memory");
         if (gridDim.x == 1u) {
-            const uint32_t drop_v = (drop != nullptr) ? wddm_ld_acquire_sys_u32(drop) : 0u;
-            const uint32_t ab_v = (abort_ptr != nullptr) ? wddm_ld_acquire_sys_u32(abort_ptr) : 0u;
-            if (drop_v == 0u && ab_v == 0u) {
-                wddm_st_release_sys_u32(flag, publish_val);
+            if (s_aborted == 0u) {
+                const uint32_t drop_v = (drop != nullptr) ? wddm_ld_acquire_sys_u32(drop) : 0u;
+                const uint32_t ab_v = (abort_ptr != nullptr) ? wddm_ld_acquire_sys_u32(abort_ptr) : 0u;
+                const uint32_t ft_v = (fault_ptr != nullptr) ? wddm_ld_acquire_sys_u32(fault_ptr) : 0u;
+                if (drop_v == 0u && ab_v == 0u && ft_v == 0u) {
+                    wddm_st_release_sys_u32(flag, publish_val);
+                }
             }
         } else {
+            if (s_aborted != 0u) {
+                atomicOr(counter, 0x80000000u);
+            }
             uint32_t prev = 0u;
             asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                          : "=r"(prev)
                          : "l"(counter)
                          : "memory");
-            if (prev == gridDim.x - 1u) {
+            if ((prev & 0x7FFFFFFFu) == gridDim.x - 1u) {
                 atomicExch(counter, 0u);
-                const uint32_t drop_v = (drop != nullptr) ? wddm_ld_acquire_sys_u32(drop) : 0u;
-                const uint32_t ab_v = (abort_ptr != nullptr) ? wddm_ld_acquire_sys_u32(abort_ptr) : 0u;
-                if (drop_v == 0u && ab_v == 0u) {
-                    wddm_st_release_sys_u32(flag, publish_val);
+                if (s_aborted == 0u && (prev & 0x80000000u) == 0u) {
+                    const uint32_t drop_v = (drop != nullptr) ? wddm_ld_acquire_sys_u32(drop) : 0u;
+                    const uint32_t ab_v = (abort_ptr != nullptr) ? wddm_ld_acquire_sys_u32(abort_ptr) : 0u;
+                    const uint32_t ft_v = (fault_ptr != nullptr) ? wddm_ld_acquire_sys_u32(fault_ptr) : 0u;
+                    if (drop_v == 0u && ab_v == 0u && ft_v == 0u) {
+                        wddm_st_release_sys_u32(flag, publish_val);
+                    }
                 }
             }
         }
 #else
-        __threadfence_system();
+        if (gridDim.x > 1u && s_aborted != 0u) {
+            atomicOr(counter, 0x80000000u);
+        }
         const uint32_t prev = (gridDim.x == 1u) ? 0u : atomicAdd(counter, 1u);
-        if (prev == gridDim.x - 1u) {
+        if ((prev & 0x7FFFFFFFu) == gridDim.x - 1u) {
             if (gridDim.x > 1u) {
                 atomicExch(counter, 0u);
             }
-            const uint32_t drop_v = (drop != nullptr) ? wddm_ld_acquire_sys_u32(drop) : 0u;
-            const uint32_t ab_v = (abort_ptr != nullptr) ? wddm_ld_acquire_sys_u32(abort_ptr) : 0u;
-            if (drop_v == 0u && ab_v == 0u) {
-                wddm_st_release_sys_u32(flag, publish_val);
+            if (s_aborted == 0u && (prev & 0x80000000u) == 0u) {
+                const uint32_t drop_v = (drop != nullptr) ? wddm_ld_acquire_sys_u32(drop) : 0u;
+                const uint32_t ab_v = (abort_ptr != nullptr) ? wddm_ld_acquire_sys_u32(abort_ptr) : 0u;
+                const uint32_t ft_v = (fault_ptr != nullptr) ? wddm_ld_acquire_sys_u32(fault_ptr) : 0u;
+                if (drop_v == 0u && ab_v == 0u && ft_v == 0u) {
+                    wddm_st_release_sys_u32(flag, publish_val);
+                }
             }
         }
 #endif
     }
 }
 
+// Note: `hb_floats` is the per-row handoff stride `Verifier::handoff_floats(g) >= (HC + 1) * N + HC`.
 inline bool wddm_fp32_args_valid(
     const void* hand, int64_t hb_floats, int n_rows, int64_t N, int64_t HC,
     const void* R, const void* bo, const void* inj2,
     int64_t& na, int64_t& nb, int64_t& nc) noexcept {
     if (hand == nullptr || R == nullptr || bo == nullptr || inj2 == nullptr ||
-        n_rows <= 0 || N <= 0 || HC <= 0) {
+        n_rows <= 0 || N <= 0 || HC <= 0 || hb_floats <= 0) {
         return false;
     }
+    if (HC > (INT64_MAX - 1ll) || (HC + 1ll) > (INT64_MAX - HC) / N) return false;
     const int64_t min_hb = (HC + 1ll) * N + HC;
     if (hb_floats < min_hb) return false;
-    na = static_cast<int64_t>(n_rows) * HC * N;
-    nb = static_cast<int64_t>(n_rows) * N;
-    nc = static_cast<int64_t>(n_rows) * HC;
+    const int64_t rows64 = static_cast<int64_t>(n_rows);
+    if (rows64 > INT64_MAX / min_hb) return false;
+    na = rows64 * HC * N;
+    nb = rows64 * N;
+    nc = rows64 * HC;
     return true;
 }
 
@@ -450,6 +463,16 @@ bool WddmLockfreeDecodeChannel::init(const WddmLockfreeConfig& cfg) noexcept {
     prod_dev_ = (cfg_.prod_dev >= 0) ? cfg_.prod_dev : cur_dev;
     cons_dev_ = (cfg_.cons_dev >= 0) ? cfg_.cons_dev : prod_dev_;
 
+    // Clamp default 5000 ms watchdog to 1200 ms on WDDM/TDR devices (<= 0.60 * 2000 ms TdrDelay;
+    // NEVER 250 ms) while preserving explicit caller overrides.
+    if (cfg_.timeout_ns == kWddmLockfreeDefTimeoutNs) {
+        const DevicePolicy pol = device_policy_agx(cons_dev_);
+        if (pol.spin_wait_timeout_ms > 0) {
+            const uint64_t cap_ns = static_cast<uint64_t>(pol.spin_wait_timeout_ms) * 1000000ull;
+            if (cfg_.timeout_ns > cap_ns) cfg_.timeout_ns = cap_ns;
+        }
+    }
+
     hb_floats_ = (cfg_.hc + 1ll) * cfg_.n_embd + cfg_.hc;
     const size_t raw_bytes = static_cast<size_t>(cfg_.max_rows) * static_cast<size_t>(hb_floats_) * sizeof(float);
     slot_bytes_ = (raw_bytes + 4095u) & ~size_t(4095u);
@@ -467,7 +490,7 @@ bool WddmLockfreeDecodeChannel::init(const WddmLockfreeConfig& cfg) noexcept {
         }
     }
 
-    // 2. Allocate SEPARATE non-WC coherent pinned control page (NEVER WriteCombined!).
+    // 2. Allocate SEPARATE non-WC coherent pinned control page (NEVER WriteCombined).
     void* ctrl_raw = nullptr;
     if (cudaHostAlloc(&ctrl_raw, sizeof(WddmLockfreeCtrlPage),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {

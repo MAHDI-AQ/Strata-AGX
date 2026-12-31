@@ -1,4 +1,4 @@
-// src/agx/core/shm_token_ring_agx.cpp - Lock-free SPSC shared-memory token IPC ring implementation.
+// src/agx/core/shm_token_ring_agx.cpp - SPSC shared-memory token IPC ring (lock-free atomic data path, mutex-guarded lifecycle).
 
 #include "strata/agx/shm_token_ring.hpp"
 #include "strata/agx/env.hpp"
@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #if !defined(_WIN32)
@@ -125,9 +126,33 @@ void futex_wait_shared(std::atomic<uint32_t>* word, uint32_t expected, uint32_t 
 
 // Process-lifetime singleton for `strata --serve` hooks (strictly opt-in via STRATA_SHM_TOKEN_RING=1).
 struct ServeShmState {
+    std::mutex lifecycle_mu;
+    std::mutex push_mu;
     std::atomic<bool> active{false};
     std::atomic<bool> atexit_registered{false};
+    std::atomic<uint32_t> active_callers{0};
     ShmTokenRing ring;
+
+    struct CallerGuard {
+        ServeShmState& st;
+        bool acquired = false;
+        explicit CallerGuard(ServeShmState& s) noexcept : st(s) {
+            if (!st.active.load(std::memory_order_acquire)) return;
+            // Full Dekker seq_cst pair against shm_token_ring_serve_shutdown_agx():
+            // prevents x86-TSO / ARM64 StoreLoad reordering from letting munmap() race an active emitter.
+            st.active_callers.fetch_add(1u, std::memory_order_seq_cst);
+            if (!st.active.load(std::memory_order_seq_cst)) {
+                st.active_callers.fetch_sub(1u, std::memory_order_acq_rel);
+                return;
+            }
+            acquired = true;
+        }
+        ~CallerGuard() noexcept {
+            if (acquired) {
+                st.active_callers.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        }
+    };
 };
 
 ServeShmState& serve_shm_state() noexcept {
@@ -875,28 +900,34 @@ bool ShmTokenRing::consumer_closed() const noexcept {
 // =================================================================================================
 
 bool shm_token_ring_serve_init_agx() noexcept {
-    auto& st = serve_shm_state();
-    if (!env().shm_token_ring) {
-        st.active.store(false, std::memory_order_release);
-        return false;
-    }
-    if (st.active.load(std::memory_order_acquire)) {
+    try {
+        auto& st = serve_shm_state();
+        std::lock_guard<std::mutex> lk(st.lifecycle_mu);
+        if (!env().shm_token_ring) {
+            st.active.store(false, std::memory_order_release);
+            return false;
+        }
+        if (st.active.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::string err;
+        if (!st.ring.open_from_env(err)) {
+            std::fprintf(stderr, "strata-agx shm_token_ring: disabled/fallback (%s)\n", err.c_str());
+            st.active.store(false, std::memory_order_release);
+            return false;
+        }
+        if (!st.atexit_registered.exchange(true, std::memory_order_acq_rel)) {
+            std::atexit(serve_shm_atexit_handler);
+        }
+        st.active.store(true, std::memory_order_seq_cst);
+        std::printf("INFO shm_token_ring=1 capacity=%u backend=%s\n",
+                    st.ring.capacity(),
+                    st.ring.backend() == ShmRingBackend::Memfd ? "memfd" : "posix_shm");
         return true;
-    }
-    std::string err;
-    if (!st.ring.open_from_env(err)) {
-        std::fprintf(stderr, "strata-agx shm_token_ring: disabled/fallback (%s)\n", err.c_str());
-        st.active.store(false, std::memory_order_release);
+    } catch (...) {
+        serve_shm_state().active.store(false, std::memory_order_release);
         return false;
     }
-    if (!st.atexit_registered.exchange(true, std::memory_order_acq_rel)) {
-        std::atexit(serve_shm_atexit_handler);
-    }
-    st.active.store(true, std::memory_order_release);
-    std::printf("INFO shm_token_ring=1 capacity=%u backend=%s\n",
-                st.ring.capacity(),
-                st.ring.backend() == ShmRingBackend::Memfd ? "memfd" : "posix_shm");
-    return true;
 }
 
 bool shm_token_ring_emit_bt_agx(int32_t slot_id,
@@ -904,9 +935,11 @@ bool shm_token_ring_emit_bt_agx(int32_t slot_id,
                                 uint32_t flags,
                                 float logprob_f32) noexcept {
     auto& st = serve_shm_state();
-    if (!st.active.load(std::memory_order_relaxed)) {
+    ServeShmState::CallerGuard cg(st);
+    if (!cg.acquired) {
         return false;
     }
+    std::lock_guard<std::mutex> lk(st.push_mu);
     if (st.ring.push(slot_id, tok_id, flags, logprob_f32)) {
         return true;
     }
@@ -915,11 +948,32 @@ bool shm_token_ring_emit_bt_agx(int32_t slot_id,
     return false;
 }
 
+size_t shm_token_ring_emit_bt_batch_agx(const ShmTokenRecord* records,
+                                        size_t count) noexcept {
+    if (records == nullptr || count == 0u) return 0u;
+    auto& st = serve_shm_state();
+    ServeShmState::CallerGuard cg(st);
+    if (!cg.acquired) {
+        return 0u;
+    }
+    std::lock_guard<std::mutex> lk(st.push_mu);
+    const size_t written = st.ring.push_batch(records, count);
+    if (written < count) {
+        // Fail-closed: disable ring so caller falls back [written..count) to stdout text.
+        st.active.store(false, std::memory_order_release);
+    }
+    return written;
+}
+
 void shm_token_ring_serve_shutdown_agx() noexcept {
     auto& st = serve_shm_state();
-    if (st.active.exchange(false, std::memory_order_acq_rel)) {
-        st.ring.close();
+    std::lock_guard<std::mutex> lk(st.lifecycle_mu);
+    st.active.store(false, std::memory_order_seq_cst);
+    // Drain all in-flight emitters BEFORE munmap() so concurrent threads never UAF/SIGSEGV on exit.
+    while (st.active_callers.load(std::memory_order_seq_cst) != 0u) {
+        std::this_thread::yield();
     }
+    st.ring.close();
 }
 
 bool shm_token_ring_serve_active_agx() noexcept {

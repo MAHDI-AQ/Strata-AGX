@@ -10,9 +10,35 @@
 #endif
 #include "strata/prefill/prefill.hpp"
 #include "strata/agx/core_hooks.hpp"   // AGX-HOOK:prefill-cpp-inc
+#ifdef STRATA_AGX_EXT
 #include "strata/agx/ext_prefill.hpp"
 #include "strata/agx/gdn_flashqla.hpp"
 #include "strata/agx/prefill_s28_agx.hpp"
+namespace strata::agx { void prefill_note_tail_force_mask_agx(uint32_t mask) noexcept; }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+namespace strata::agx::cuda {
+bool try_gdn_varlen_packed_agx(int n_slices,
+                               const int32_t* cu_seqlens_host,
+                               float* const* state_ptrs_host,
+                               float* const* conv_ptrs_host,
+                               const float* qkv,
+                               const float* conv_w,
+                               float* hbuf,
+                               const float* gate,
+                               const float* beta,
+                               const float* z,
+                               const float* gamma,
+                               float eps,
+                               float* y_l2_scratch,
+                               uint16_t* y16,
+                               int64_t ld16,
+                               bool out_bf16,
+                               void* tc_scratch,
+                               size_t tc_scratch_bytes,
+                               void* stream) noexcept;
+}  // namespace strata::agx::cuda
+#endif
+#endif
 #include "strata/prefill/hc_pad_policy.hpp"
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
@@ -382,9 +408,60 @@ bool ple_copy_stream_on() {
     }();
     return on;
 }
+// STRATA_PLE_PRE_L0_OVERLAP=1 (opt-in, default 0, +0 MiB VRAM with STRATA_PLE_COMPACT=1): start the next chunk's raw
+// PLE H2D copy into m.ple_raw_dev on m.ple_copy BEFORE Layer 0 runs on m.cs (never aliasing m.bo under STRATA_PF_ALIAS=1),
+// then wait and dequantize m.ple_raw_dev -> m.ple_emb at Layer 1 inside ple_land().
+bool ple_pre_l0_overlap_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_PRE_L0_OVERLAP");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 }  // namespace
 namespace strata::prefill {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+bool gdn_conv_recurrence_fused_inline_gates(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state,
+                                            const float* ab, const float* dt, const float* ssm_a, const float* z,
+                                            const float* gamma, float eps, float l2eps, float* y, uint16_t* y16, int64_t T,
+                                            void* stream, int64_t ld16 = 0, bool* out_bf16 = nullptr, int64_t qkv_ld = 0,
+                                            int64_t z_ld = 0, bool qkv_bf16 = false, bool z_bf16 = false);
+#endif
 namespace {
+
+inline bool pf_gdn_prep_inline_gates_enabled() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    const char* v = std::getenv("STRATA_GDN_PREP_INLINE_GATES");
+    if (v == nullptr || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    return std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0;
+#else
+    return false;
+#endif
+}
+
+inline bool pf_gdn_varlen_packed_enabled() noexcept {
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    static std::atomic<int> cached{-1};
+    int val = cached.load(std::memory_order_acquire);
+    if (val < 0) {
+        const char* v = std::getenv("STRATA_GDN_VARLEN_PACKED");
+        int parsed = 0;
+        if (v != nullptr && v[0] != '\0') {
+            if ((v[0] == '1' && v[1] == '\0') ||
+                std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0) {
+                parsed = 1;
+            }
+        }
+        cached.store(parsed, std::memory_order_release);
+        val = parsed;
+    }
+    return val != 0;
+#else
+    return false;
+#endif
+}
 
 inline bool tilecert_qsa_on() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
@@ -888,6 +965,15 @@ inline int64_t cpu_share_max() {
 std::atomic<bool> g_cpu_pool_busy{false};
 // STRATA_PREFILL_CPU_SHARE_BATCH: a slot is decoding beside this read (Prefill::set_share_blocked): the pool is its windows'
 std::atomic<bool> g_share_blocked{false};
+inline int64_t conc_prio_slice_tokens() noexcept {
+    static const int64_t cached = []() noexcept -> int64_t {
+        const char* e = std::getenv("STRATA_CONC_PRIO_SLICE");
+        if (e == nullptr || e[0] == '\0') return 0;
+        const int64_t v = std::atoll(e);
+        return (v > 0) ? v : 0;
+    }();
+    return cached;
+}
 double g_pinned_share = 1.0;
 // The streamed ring: 384 slots when (nearly) every streamed expert is DMA'd from pinned RAM - measured on Q2_0,
 // 8192-token chunks: 96 slots 1153 tok/s, 384 1294 (the next layer's experts arrive during its attention half) -
@@ -1169,6 +1255,22 @@ inline bool pf_dm16() {
 #else  // not STRATA_RTX30_CUDA: the base text
     return on;
 #endif  // STRATA_RTX30_CUDA
+#else
+    return false;
+#endif
+}
+// STRATA_PF_SHEXP_CAT2 (CUDA opt-in =1, default 0): fuse shared-expert gate+up [wsg;wsu] via
+// Gemm::native_cat2_split_agx (W8A8 on sm_89, W8I8 K_GRP=32 on sm_86; 0 extra VRAM, 0-ULP).
+[[maybe_unused]] inline bool pf_shexp_cat2() {
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_PF_SHEXP_CAT2");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
 #else
     return false;
 #endif
@@ -1757,38 +1859,49 @@ struct PeerPrefill {
 // step records that way.  The event holds the next upload back until the last one has left the buffer.  No pinned RAM:
 // the copy is made from the caller's memory, as before.
 struct PinnedUpload {
-    int32_t* p = nullptr;
+    int32_t* p[2] = {nullptr, nullptr};
     size_t n = 0;
-    cudaEvent_t ev = nullptr;
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    int slot = 0;
     void init(size_t count) {
-        if (p || force_pageable()) return;
-        if (cudaHostAlloc((void**) &p, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
-            cudaGetLastError();
-            p = nullptr;
-            return;
+        if (p[0] || force_pageable()) return;
+        for (int b = 0; b < 2; ++b) {
+            if (cudaHostAlloc((void**) &p[b], count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                p[b] = nullptr;
+                release();
+                return;
+            }
+            if (cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                ev[b] = nullptr;
+                release();
+                return;
+            }
         }
         n = count;
-        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            cudaFreeHost(p);
-            p = nullptr;
-            n = 0;
-            ev = nullptr;
-        }
+        slot = 0;
     }
     bool upload(void* dst, const int32_t* src, size_t count, cudaStream_t s) {
         const size_t bytes = count * sizeof(int32_t);
-        if (!p || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
-        if (cudaEventSynchronize(ev) != cudaSuccess) return false;   // the previous upload is out of the buffer
-        std::memcpy(p, src, bytes);
-        return cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaEventRecord(ev, s) == cudaSuccess;
+        const int b = slot & 1;
+        if (!p[b] || !ev[b] || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+        if (cudaEventSynchronize(ev[b]) != cudaSuccess) return false;   // the upload two chunks ago is out of this slot
+        std::memcpy(p[b], src, bytes);
+        const bool ok = cudaMemcpyAsync(dst, p[b], bytes, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                        cudaEventRecord(ev[b], s) == cudaSuccess;
+        if (ok) slot ^= 1;
+        return ok;
     }
     void release() {
-        if (ev) cudaEventDestroy(ev);
-        if (p) cudaFreeHost(p);
-        p = nullptr;
-        ev = nullptr;
+        for (int b = 0; b < 2; ++b) {
+            if (ev[b]) cudaEventDestroy(ev[b]);
+            if (p[b]) cudaFreeHost(p[b]);
+            p[b] = nullptr;
+            ev[b] = nullptr;
+        }
         n = 0;
+        slot = 0;
     }
 };
 
@@ -2077,6 +2190,9 @@ struct Prefill::Impl {
     cudaEvent_t hand_done[2] = {};
     cudaEvent_t hand_ev[2][kHandPiecesMax] = {};
     cudaEvent_t p2p_ev = nullptr;         // layer split: async NVLink P2P hand-off completion event
+    cudaEvent_t p2p_ev_dbl[2] = {};       // Packed conveyor: double-buffered P2P hand-off completion events (indexed by hand_buf_ & 1)
+    cudaEvent_t p2p_r_done_ev = nullptr;  // Packed conveyor: GPU-side consumer-done event on single-buffered R (this stage's device)
+    bool        p2p_r_done_rec = false;   // Packed conveyor: true once p2p_r_done_ev was recorded for this stage's prior chunk
     std::unique_ptr<HandWorker> hand_worker;   // STRATA_HANDOFF_PIPE: the next stage's chunks' thread (lazily)
     // C-4: the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
@@ -2303,7 +2419,15 @@ void Prefill::release() {
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
         if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; impl_->ple_raw_row_cap = 0; }
     }
-    if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
+    {
+        const core::OnDevice on_p2p_dev(impl_->device);
+        if (impl_->p2p_ev) { (void) cudaEventDestroy(impl_->p2p_ev); impl_->p2p_ev = nullptr; }
+        for (int b = 0; b < 2; ++b) {
+            if (impl_->p2p_ev_dbl[b]) { (void) cudaEventDestroy(impl_->p2p_ev_dbl[b]); impl_->p2p_ev_dbl[b] = nullptr; }
+        }
+        if (impl_->p2p_r_done_ev) { (void) cudaEventDestroy(impl_->p2p_r_done_ev); impl_->p2p_r_done_ev = nullptr; }
+        impl_->p2p_r_done_rec = false;
+    }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->fr_xq) cudaFree(impl_->fr_xq);
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
@@ -3242,9 +3366,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         if (m.ple_raw_dev != nullptr && m.ple_raw_row_cap == 0) m.ple_raw_row_cap = ple_raw_row_max;
     }
-    // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
-    // waits on their slots' release, so a wait on it could idle the compute stream for longer than the DMA itself
-    const bool want_ple_copy = (ple_copy_stream_on() && m.ple_raw_dev != nullptr) ||
+    // STRATA_PLE_COPY_STREAM / STRATA_PLE_PRE_L0_OVERLAP: a stream of its own, not the expert copy stream - that one may
+    // hold a ring of blobs and waits on their slots' release, so a wait on it could idle the compute stream for longer
+    // than the DMA itself
+    const bool want_ple_copy = ((ple_copy_stream_on() || ple_pre_l0_overlap_on()) && m.ple_raw_dev != nullptr) ||
                                (strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_ASYNC", true));
     if (want_ple_copy &&
         ((!m.ple_copy && cudaStreamCreateWithFlags(&m.ple_copy, cudaStreamNonBlocking) != cudaSuccess) ||
@@ -3449,7 +3574,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     {
         const auto& agx_penv = strata::agx::prefill_env();
         if (agx_penv.pf_gemm_w8a8_on &&
-            (agx_penv.pf_w8a8_fused || agx_penv.pf_gdn_qkvz_cat2 || agx_penv.pf_qsa_qkv_cat3)) {
+            (agx_penv.pf_w8a8_fused || agx_penv.pf_gdn_qkvz_cat2 || agx_penv.pf_qsa_qkv_cat3 || pf_shexp_cat2())) {
             const int64_t pw_lb = stage_lb_ >= 0 ? stage_lb_ : 0;
             const int64_t pw_le = (stage_le_ > 0 && stage_le_ <= g.n_layers) ? stage_le_ : g.n_layers;
             static constexpr const char* kDenseNames[] = {
@@ -4008,7 +4133,13 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // y[rows, n_out] = x[rows, k] . w^T for a Q8_0 matrix: MMQ from the FP32 rows (bounds slot 0: rows, 1: rows*hc)
     auto proj = [&](const float* x, const uint16_t* x16, const void* w, float* y, int64_t rows, int64_t n_out,
                     int64_t k, int slot) {
-        if (!q8) { m.gemm.native(x16, kQ8_0, w, y, rows, n_out, k); return; }
+        if (!q8) {
+#ifdef STRATA_RTX30_CUDA
+            m.gemm.invalidate_x_cache();
+#endif
+            m.gemm.native(x16, kQ8_0, w, y, rows, n_out, k);
+            return;
+        }
         mmq::quantize(x, nullptr, xq, kQ8_0, k, k, rows, m.cs);
         mmq::Product p;
         p.w = w; p.type = kQ8_0; p.w_rows = n_out; p.w_cols = k; p.expert_bytes = mmq::matrix_bytes(kQ8_0, n_out, k);
@@ -5384,10 +5515,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     // An early return must drain DMA before the caller refills the borrowed expert slots.
     struct KvDrain {
+        int dev;
         cudaStream_t stream;
-        ~KvDrain() { if (stream) cudaStreamSynchronize(stream); }
-    } kv_drain{kv_prefetch ? m.kv_copy : nullptr};
-    KvDrain ple_drain{m.ple_copy};   // STRATA_PLE_COPY_STREAM: no upload left in flight from a buffer the next run refills
+        ~KvDrain() {
+            if (stream) {
+                const core::OnDevice on(dev);
+                (void) cudaStreamSynchronize(stream);
+            }
+        }
+    } kv_drain{m.device, kv_prefetch ? m.kv_copy : nullptr};
+    KvDrain ple_drain{m.device, m.ple_copy};   // STRATA_PLE_COPY_STREAM / STRATA_PLE_PRE_L0_OVERLAP: no upload left in flight from a buffer the next run refills
     int64_t kv_prefetches = 0;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
@@ -5407,7 +5544,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
     int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     STRATA_AGX_HOOK(if (hand_in_ == nullptr && forced <= 0) C = strata::agx::prefill_resolve_run_chunk_agx(strata::agx::prefill_resolve_pp4_micro_chunk_agx(agx_, n, C, stage_count()), n, stage_count(), stream_all_min()));   // AGX-HOOK:pf-run-mc
-    STRATA_AGX_HOOK(if (hand_in_ == nullptr && forced <= 0 && strata::agx::pp_micro_green_enabled_agx() && g_share_blocked.load(std::memory_order_acquire)) { int64_t mg_c = std::min(C, strata::agx::pp_micro_green_slice_tokens_agx()); if (m.fused_bufs && mg_c < stream_all_min() && mg_c > tail_room()) mg_c = std::min(C, stream_all_min()); if (mg_c > 0) C = mg_c; });   // AGX-HOOK:pf-micro-green-slice
+    STRATA_AGX_HOOK(if (hand_in_ == nullptr && forced <= 0 && g_share_blocked.load(std::memory_order_acquire)) { int64_t sl_c = strata::agx::pp_micro_green_enabled_agx() ? strata::agx::pp_micro_green_slice_tokens_agx() : int64_t{0}; const int64_t prio_sl = conc_prio_slice_tokens(); if (prio_sl > 0) sl_c = (sl_c > 0) ? std::min(sl_c, prio_sl) : prio_sl; if (sl_c > 0) { int64_t mg_c = std::min(C, sl_c); if (m.fused_bufs && mg_c < stream_all_min() && mg_c > tail_room()) mg_c = std::min(C, stream_all_min()); if (mg_c > 0) C = mg_c; } });   // AGX-HOOK:pf-micro-green-slice
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
     const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
@@ -5550,6 +5687,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_AGX_EXT   // AGX-HOOK:pf-zc-r-guard
     struct PfZcRGuard { float*& r; float* orig; strata::agx::ExtPtr<strata::agx::PrefillExt>& ext; void* cs; ~PfZcRGuard() { strata::agx::prefill_zc_leave_run_agx(ext, r, orig, cs); } } pf_zc_r_guard{m.R, m.R, agx_, (void*) m.cs};
     strata::agx::prefill_zc_begin_run_agx(agx_, next_ ? &next_->agx_ : nullptr, m.R, m.T, std::min(n, C), D, m.cs, hand_in_ != nullptr, m.R16 == nullptr && m.Rb16 == nullptr && !STRATA_AGX_PF_LOOP_ACTIVE && !pf_cyc_vis);
+    bool had_tap_or_land_rows = false;
+    bool had_stage_ckpt_due = false;
 #endif
     for (int64_t c0 = 0, c0_step = C; c0 < n; c0 += c0_step) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -5653,6 +5792,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
 #else
         const int64_t tap_t0 = 0, tap_rows = 0, land_t0 = 0, land_rows = 0;
+#endif
+#ifdef STRATA_AGX_EXT
+        if ((tap_rows > 0 && static_cast<bool>(on_taps)) ||
+            (land_rows > 0 && static_cast<bool>(on_landmark_taps))) {
+            had_tap_or_land_rows = true;
+        }
 #endif
 #ifdef STRATA_WITH_LOOP
         if (cyc_vis_ == nullptr || cyc_vis_->owner_first) ++stats_.chunks;
@@ -5799,15 +5944,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return ple_gather(c0, b, ple_next_err);
             });
         bool ple_pending = ple_on;
+        const bool ple_async_r9700 = strata::core::r9700_pf_active() &&
+                                     strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_ASYNC", true);
+        const bool ple_async_pre_l0 = ple_pre_l0_overlap_on() && m.ple_raw_dev != nullptr;
         bool ple_pre_uploaded = false;
+        bool ple_pre_uploaded_raw = false;
         if (ple_on && m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
-            strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_ASYNC", true) &&
+            (ple_async_r9700 || ple_async_pre_l0) &&
             ple_next.valid() && ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
             }
-            if (!m.ple_compact[ple_buf] && m.ple_pageable[ple_buf].empty()) {
+            const int pre_compact_fmt = m.ple_compact[ple_buf];
+            if (ple_async_pre_l0 && pre_compact_fmt != 0 && m.ple_pageable[ple_buf].empty()) {
+                const size_t raw_row_b = pre_compact_fmt == 3   ? (size_t) strata::kernels::PLE_ROW_BYTES_BF16
+                                         : pre_compact_fmt == 2 ? (size_t) strata::kernels::PLE_ROW_BYTES_Q8_0
+                                                                : (size_t) strata::kernels::PLE_ROW_BYTES;
+                const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * raw_row_b;
+                if (cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess ||
+                    cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, m.ple_copy) != cudaSuccess ||
+                    cudaEventRecord(m.ple_copied[ple_buf], m.ple_copy) != cudaSuccess) {
+                    err = std::string("prefill: pre-L0 async raw PLE upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                ple_pre_uploaded = true;
+                ple_pre_uploaded_raw = true;
+            } else if (ple_async_r9700 && !pre_compact_fmt && m.ple_pageable[ple_buf].empty()) {
                 if ((c0 > 0 && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
                     cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.ple_copy) != cudaSuccess ||
                     cudaEventRecord(m.ple_copied[ple_buf], m.ple_copy) != cudaSuccess) {
@@ -5833,6 +5996,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (cudaStreamWaitEvent(m.cs, m.ple_copied[ple_buf], 0) != cudaSuccess) {
                     err = std::string("prefill: async PLE wait failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
+                }
+                if (ple_pre_uploaded_raw) {
+                    const int compact_fmt = m.ple_compact[ple_buf];
+                    if (compact_fmt == 3) {
+                        strata::kernels::ple_bf16_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+                    } else if (compact_fmt == 2) {
+                        strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+                    } else {
+                        strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+                    }
+                    if (cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+                        err = std::string("prefill: async PLE raw release record failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
                 }
                 if (c0 + T < n) {
                     if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
@@ -6564,6 +6741,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
                     uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
                     const float* emb = m.ple_emb + s0 * N;
+#ifdef STRATA_RTX30_CUDA
+                    m.gemm.invalidate_x_cache();
+#endif
                     if (pw.key_bf16 != nullptr) {
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                         m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
@@ -7149,7 +7329,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     bool agx_fqla = false;   // AGX-HOOK:pf-gdn-flashqla-gates
                     STRATA_AGX_HOOK(agx_fqla = !kva_state_only && !qkvz_cat_done && !qkv_is_bf16 && !z_is_bf16 && (strata::agx::env().gdn_flashqla || strata::agx::env().gdn_flashqla_v2 > 0));
-                    if (!agx_fqla) gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                    const bool defer_gdn_gates = !agx_fqla && !kva_state_only && !qkvz_cat_done &&
+                                                 pf_gdn_prep_inline_gates_enabled() &&
+                                                 m.ab != nullptr && wdt->data != nullptr && wsa->data != nullptr;
+                    if (!agx_fqla && !defer_gdn_gates) gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool fused_gdn = false;
                     bool gdn_y_bf16 = false;
@@ -7162,11 +7345,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     STRATA_AGX_HOOK(if (agx_fqla) fused_gdn = strata::agx::prefill_try_gdn_flashqla_agx(conv, m.qkv, (const float*) wc->data, m.hbuf, m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, state, qkvz_cat_done ? (m.qkv + C) : m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, ld_y, gdn_y_bf16_ptr, m.cs));   // AGX-HOOK:pf-gdn-flashqla-run
                     if (agx_fqla && !fused_gdn) gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
-                    if (!kva_state_only && !fused_gdn)
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
-                                                              qkvz_cat_done ? (m.qkv + C) : m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
-                                                              qkvz_cat_done ? (C + ZV) : 0, qkvz_cat_done ? (C + ZV) : 0, qkv_is_bf16, z_is_bf16);
+                    if (!kva_state_only && !fused_gdn) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+                        if (defer_gdn_gates) {
+                            fused_gdn = gdn_conv_recurrence_fused_inline_gates(
+                                conv, m.qkv, (const float*) wc->data, m.hbuf, state,
+                                m.ab, (const float*) wdt->data, (const float*) wsa->data,
+                                m.z, (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
+                                0, 0, qkv_is_bf16, z_is_bf16);
+                            if (!fused_gdn) gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                        }
+#endif
+                        if (!fused_gdn)
+                            fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
+                                                                  qkvz_cat_done ? (m.qkv + C) : m.z,
+                                                                  (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
+                                                                  qkvz_cat_done ? (C + ZV) : 0, qkvz_cat_done ? (C + ZV) : 0, qkv_is_bf16, z_is_bf16);
+                    }
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     if (!kva_state_only)
                         fused_gdn = gdn_conv_recurrence_fused(conv,m.qkv,(const float*)wc->data,m.hbuf,state,m.gate,m.beta,
@@ -7923,6 +8118,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             sh_cat_done = m.gemm.native_bf16_cat2(m.mixed_bf, wsg->native_type, wsg->native_data,
                                                                   wsu->native_type, wsu->native_data, m.sgate, T, kFF, kFF, N);
                             if (sh_cat_done) swiglu_pair_interleaved(m.sgate, m.sh_h, T, m.cs, &sh_bf16);
+                        }
+#elif defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
+                        if (!sh_cat_done && pf_shexp_cat2() && !m.f16_io && T >= 128 &&
+#ifdef STRATA_WITH_LOOP
+                            !loop_on &&
+#endif
+                            !strata::agx::LoraRuntime::instance().needs_runtime_delta() &&
+                            m.mixed_h && m.sgate && m.sup && m.sh_h &&
+                            wsg->native_data && wsu->native_data &&
+                            wsg->ne1 == 512 && wsu->ne1 == 512 && wsg->ne0 == 2048 && wsu->ne0 == 2048 &&
+                            kFF == 512 && N == 2048) {
+                            const uint64_t agx_w_epoch = strata::agx::w8i8_kgrp_weight_epoch().load(std::memory_order_acquire);
+                            sh_cat_done = m.gemm.native_cat2_split_agx(
+                                m.mixed_h, wsg->native_type, wsg->native_data,
+                                wsu->native_type, wsu->native_data,
+                                m.sgate, m.sup, T, (int64_t) kFF, (int64_t) kFF, (int64_t) N, false, m.mixed_bf);
+                            if (sh_cat_done) {
+                                static std::atomic<bool> shexp_cat2_logged{false};
+                                if (!shexp_cat2_logged.exchange(true, std::memory_order_relaxed)) {
+                                    std::fprintf(stderr,
+                                                 "[strata-agx] prefill: shexp_cat2 active=1 (site=shared_expert, T=%lld, N1=%d, N2=%d, K=%d, w_epoch=%llu, 0-ULP)\n",
+                                                 (long long) T, kFF, kFF, (int) N, (unsigned long long) agx_w_epoch);
+                                }
+                                swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, &sh_bf16);
+                            }
                         }
 #endif
                         if (sh_cat_done) {
@@ -11231,7 +11451,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
             }
 #ifdef STRATA_AGX_EXT   // AGX-HOOK:pf-bf16-begin
-            const int bf16_rc = strata::agx::prefill_bf16_handoff_begin_agx(agx_, next_->agx_, hand_buf_, hp, m.R, T, D, m.cs, err);
+            const int bf16_rc = strata::agx::prefill_bf16_handoff_begin_agx(agx_, next_->agx_, hand_buf_, hp, m.R, T, D, m.cs, err, !next_run_.valid());
             if (bf16_rc < 0) return false;
             if (bf16_rc > 0) {} else
 #endif
@@ -11275,7 +11495,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // Wait only for the DIRECT successor's previous chunk. That successor
             // may already have forwarded its older chunk to later GPUs.
 #ifdef STRATA_AGX_EXT   // AGX-HOOK:pf-async-ckpt
-            if (on_stage_chunk && strata::agx::prefill_conveyor_is_lead_seg_agx(agx_) && !strata::agx::prefill_async_ckpt_submit_agx(agx_, p0 + T, m.cs, on_stage_chunk, err, on_stage_ckpt_due)) return false;
+            if (on_stage_chunk && strata::agx::prefill_conveyor_is_lead_seg_agx(agx_)) {
+                if (!on_stage_ckpt_due || on_stage_ckpt_due(p0 + T) != 0) had_stage_ckpt_due = true;
+                if (!strata::agx::prefill_async_ckpt_submit_agx(agx_, p0 + T, m.cs, on_stage_chunk, err, on_stage_ckpt_due)) return false;
+            }
 #else
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
 #endif
@@ -11287,12 +11510,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (bf16_fin > 0) { next_->hand_in_ = h; } else
 #endif
             if (p2p_stage) {
-                if (!m.p2p_ev && cudaEventCreateWithFlags(&m.p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
+                cudaEvent_t& p2p_ev = m.p2p_ev_dbl[hand_buf_ & 1];
+                if (!p2p_ev && cudaEventCreateWithFlags(&p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
                     err = std::string("prefill: the layer split's P2P hand-off event: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
+                if (next_->impl_->p2p_r_done_rec && next_->impl_->p2p_r_done_ev != nullptr &&
+                    cudaStreamWaitEvent(m.cs, next_->impl_->p2p_r_done_ev, 0) != cudaSuccess) {
+                    err = std::string("prefill: the layer split's P2P consumer-done wait: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
                 if (cudaMemcpyPeerAsync(next_->impl_->R, next_->impl_->device, m.R, m.device, (size_t) T * D * 4, m.cs) != cudaSuccess ||
-                    cudaEventRecord(m.p2p_ev, m.cs) != cudaSuccess) {
+                    cudaEventRecord(p2p_ev, m.cs) != cudaSuccess) {
                     err = std::string("prefill: the layer split's P2P hand-off copy: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
@@ -11301,7 +11530,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 next_->hand_in_ = h;
             }
             next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_])
-                                     : (p2p_stage ? static_cast<const void*>(&m.p2p_ev) : nullptr);
+                                     : (p2p_stage ? static_cast<const void*>(&m.p2p_ev_dbl[hand_buf_ & 1]) : nullptr);
             next_->hand_pieces_ = hp;
             next_->single_chunk_ = single_chunk;
             next_->pipe_chunked_ = pipe_chunked;
@@ -11385,7 +11614,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
         if (on_chunk || on_stage_chunk || STRATA_AGX_IF(strata::agx::prefill_conveyor_has_multi_cb_agx(agx_, static_cast<bool>(on_multi_chunk)))) {
             const auto toc = Clock::now();
-            if ((!STRATA_AGX_IF(strata::agx::prefill_can_skip_final_sync_agx(agx_, p0 + T, on_stage_ckpt_due)) || STRATA_AGX_IF(strata::agx::prefill_conveyor_active_agx(agx_))) && cudaStreamSynchronize(m.cs) != cudaSuccess) {   // AGX-HOOK:pf-skip-final-sync
+            const bool agx_multi_cb = STRATA_AGX_IF(strata::agx::prefill_conveyor_has_multi_cb_agx(agx_, static_cast<bool>(on_multi_chunk)));
+            const bool agx_lead_seg = STRATA_AGX_OR(strata::agx::prefill_conveyor_is_lead_seg_agx(agx_), true);
+            const bool agx_stage_ckpt_due = static_cast<bool>(on_stage_chunk) && agx_lead_seg && STRATA_AGX_OR(!on_stage_ckpt_due || on_stage_ckpt_due(p0 + T) != 0, true);
+            STRATA_AGX_HOOK(if (agx_stage_ckpt_due) had_stage_ckpt_due = true);
+            const bool need_final_cb_sync = (static_cast<bool>(on_chunk) && agx_lead_seg) || agx_multi_cb || agx_stage_ckpt_due;
+            if (need_final_cb_sync && (!STRATA_AGX_IF(strata::agx::prefill_can_skip_final_sync_agx(agx_, p0 + T, on_stage_ckpt_due)) || STRATA_AGX_IF(strata::agx::prefill_conveyor_has_mrope_agx(agx_)) || agx_multi_cb) && cudaStreamSynchronize(m.cs) != cudaSuccess) {   // AGX-HOOK:pf-skip-final-sync
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -11430,25 +11664,68 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bad(ss.gdn_state, 64 * 1024);
         std::fprintf(stderr, "\n");
     }
+    // Packed conveyor: Downstream stages record consumer-done on m.cs after all compute/outgoing P2P/callbacks
+    // so the upstream stage's next cudaMemcpyPeerAsync into our single-buffered m.R cannot race.
+    if (hand_in_ != nullptr) {
+        if (!m.p2p_r_done_ev && cudaEventCreateWithFlags(&m.p2p_r_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            err = std::string("prefill: the layer split's P2P consumer-done event: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        if (cudaEventRecord(m.p2p_r_done_ev, m.cs) != cudaSuccess) {
+            err = std::string("prefill: the layer split's P2P consumer-done event record: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        m.p2p_r_done_rec = true;
+    }
 #ifdef STRATA_AGX_EXT   // AGX-HOOK:pf-zc-tail-sync
-    if (const int zc_ts_rc = strata::agx::prefill_zc_tail_sync_agx(agx_, hand_in_ != nullptr, next_ != nullptr, pt.on || kv_prefetch || stats_.experts_streamed > 0, m.cs, err); zc_ts_rc < 0) return false; else if (zc_ts_rc == 0)
+    uint32_t pf_tail_force_mask = 0u;
+    if (pt.on) pf_tail_force_mask |= 0x001u;
+    if (kv_prefetches > 0) pf_tail_force_mask |= 0x002u;
+    if (stats_.experts_streamed > 0) pf_tail_force_mask |= 0x004u;
+    if (had_tap_or_land_rows) pf_tail_force_mask |= 0x008u;
+    if (n > C) pf_tail_force_mask |= 0x010u;
+    if (ple_on) pf_tail_force_mask |= 0x020u;
+    if (strata::agx::prefill_conveyor_has_mrope_agx(agx_)) pf_tail_force_mask |= 0x040u;
+    if (next_ != nullptr) {
+        if (static_cast<bool>(on_chunk)) pf_tail_force_mask |= 0x080u;
+        if (static_cast<bool>(on_multi_chunk)) pf_tail_force_mask |= 0x100u;
+        if (had_stage_ckpt_due && !strata::agx::prefill_env().pf_async_ckpt) pf_tail_force_mask |= 0x200u;
+    }
+    const bool pf_tail_force_full = (pf_tail_force_mask != 0u);
+    if (pf_tail_force_full && hand_in_ != nullptr && next_ != nullptr) {
+        strata::agx::prefill_note_tail_force_mask_agx(pf_tail_force_mask);
+    }
+    const int zc_ts_rc = strata::agx::prefill_zc_tail_sync_agx(
+        agx_, hand_in_ != nullptr, next_ != nullptr, pf_tail_force_full, m.cs, err);
+    if (zc_ts_rc < 0) return false;
+    if (zc_ts_rc == 0)
 #endif
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     // (PR #121) an expert copy that failed on the copy stream surfaces here, not in the next request
+#ifdef STRATA_AGX_EXT
+    if (!(zc_ts_rc > 0 && stats_.experts_streamed == 0 && kv_prefetches == 0))
+#endif
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
     if (kv_prefetch) {
-        if (const cudaError_t cst = cudaStreamSynchronize(m.kv_copy); cst != cudaSuccess) {
-            err = std::string("prefill: KV prefetch stream: ") + cudaGetErrorString(cst);
-            return false;
+#ifdef STRATA_AGX_EXT
+        if (zc_ts_rc > 0 && kv_prefetches == 0) {
+            kv_drain.stream = nullptr;
+        } else
+#endif
+        {
+            if (const cudaError_t cst = cudaStreamSynchronize(m.kv_copy); cst != cudaSuccess) {
+                err = std::string("prefill: KV prefetch stream: ") + cudaGetErrorString(cst);
+                return false;
+            }
+            std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
+                         (long long) kv_prefetches);
         }
-        std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
-                     (long long) kv_prefetches);
     }
     stats_.ms_total += ms_since(t_start);
 #if !defined(STRATA_GPU_METAL)
@@ -12094,8 +12371,8 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     for (Prefill* q = this; q != nullptr; q = q->next_) { q->lm_force_ = true; q->force_chunk_ = 0; q->force_single_ = false; q->force_planned_ = false; }
     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
     if (STRATA_AGX_IF(!strata::agx::prefill_validate_vision_pack_segs_agx(segs, err))) return false;   // AGX-HOOK:vision-pack-validate
-    STRATA_AGX_HOOK(if (strata::agx::prefill_packed_conveyor_enabled_agx() && packed_conveyor_can_run_agx(segs)) return run_packed_conveyor_agx(segs, err));   // AGX-HOOK:pf-packed-conv-multi
-    STRATA_AGX_HOOK(if (strata::agx::prefill_conveyor_pp4_eligible_agx(next_ != nullptr, hand_in_ != nullptr, !tap_layers_.empty(), embd_rows != nullptr, segs)) return strata::agx::prefill_run_conveyor_pp4_agx(*this, stage_count(), segs, err));   // AGX-HOOK:pf-conv-multi
+    STRATA_AGX_HOOK(if (strata::agx::prefill_packed_conveyor_enabled_agx()) { std::string pc_why; if (packed_conveyor_can_run_agx(segs, &pc_why)) { strata::agx::packed_conveyor_record_attempt_agx(true); return run_packed_conveyor_agx(segs, err); } strata::agx::packed_conveyor_record_attempt_agx(false, pc_why); });   // AGX-HOOK:pf-packed-conv-multi
+    STRATA_AGX_HOOK(if (strata::agx::prefill_conveyor_pp4_eligible_agx(next_ != nullptr, hand_in_ != nullptr, !tap_layers_.empty(), embd_rows != nullptr, segs)) return strata::agx::prefill_run_conveyor_pp4_agx(*this, stage_count(), segs, err, /*check_packed=*/false));   // AGX-HOOK:pf-conv-multi
     if (lm_prepare_chain(total, why, embd_rows != nullptr) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
     bool ok = lm_run(segs, 0, nullptr, err);
     std::string drain_err;
@@ -12131,7 +12408,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (!tap_layers_.empty()) return decline("DFlash2 taps active");
     if (kva_config().on) return decline("STRATA_KVA active");
     if (m.pp || helper_ != nullptr || core::peer_portable()) return decline("peer GPU active");
-    if (pf_r16() || pf_dm16() || strata::kernels::cvec().n_embd != 0) return decline("r16/dm16/cvec active");
+    if (pf_r16() || strata::kernels::cvec().n_embd != 0) return decline("r16/cvec active");
     if (!staged_group_entry_on() || !staged_group_gather() || pf_wmma() || cpu_pool_ != nullptr ||
         ws::mode() != 0 || fused::p1a_wanted() || fused::h11p_wanted())
         return decline("non-fused expert mode active");
@@ -12367,6 +12644,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             core::NativeDense::hc_bf16_release(cs, 0, 0);
             core::NativeDense::hc_bf16_release(cs, 1, 0);
         }
+#ifdef STRATA_RTX30_CUDA
+        m.gemm.invalidate_x_cache();
+#endif
         return true;
     };
 
@@ -12440,7 +12720,8 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             // STRATA_PF_ALIAS=1 m.ple_emb==m.bo is never clobbered), then run per-segment at exact M=S_i
             // against each segment's own ple_hist (shared weights on m.ss->ple, matching lm_run).
             if (l == 1 && ple_on) {
-                if (cudaEventSynchronize(m.ple_copied[0]) != cudaSuccess) {
+                if ((m.ple_copy != nullptr && cudaStreamSynchronize(m.ple_copy) != cudaSuccess) ||
+                    cudaEventSynchronize(m.ple_copied[0]) != cudaSuccess) {
                     err = "prefill (suffix batch): PLE buffer sync failed";
                     return false;
                 }
@@ -12480,6 +12761,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 }
                 if (compact_fmt == 2) strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T_tot * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
                 else if (compact_fmt == 1) strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T_tot * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
+                if (compact_fmt != 0 && m.ple_copy != nullptr && m.ple_raw_free != nullptr) {
+                    (void) cudaEventRecord(m.ple_raw_free, cs);
+                }
 
                 for (const SuffixSlice& sl : sb.slices) {
                     core::SessionState& ss_cur = *ss_of(sl.seg_idx);
@@ -12508,6 +12792,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                                 if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
                             } else {
                                 to_f16(emb, e16, nb * N, cs);
+#ifdef STRATA_RTX30_CUDA
+                                m.gemm.invalidate_x_cache();
+#endif
                                 m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
                                 to_bf16(emb, e16, nb * N, cs, e16_lo);
                             }
@@ -12641,7 +12928,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         rope(m.q_idx, sl.n, kIdxQHeads, kIdxK, kIdxQW, sl.pos0, strata::kernels::rope_scaling(), cs);
                     }
                     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, sl.n * kNHead, cs);
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, nullptr, 0};
                     try {
                         if (!per_token_idx) {
                             strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, sl.n, sl.pos0, 0, (const float*) wikn->data,
@@ -12756,6 +13043,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             const int per_launch = wide_b ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
             const int max_stream_batch = m.ring >= 2 ? std::max(1, m.ring / 2) : 1;
             const size_t blob_bytes = (size_t) lay.blob_bytes(l);
+            const bool want_dm16 =
+                pf_dm16() && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0;
+            bool dm16_used = false;
             for (int32_t e = 0; e < NE;) {
                 fused::Batch b;
                 std::optional<fused::WideBatch> wb;
@@ -12794,10 +13084,11 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 if (fp4_l) {
                     fp4_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
                 } else if (fp8_l) {
-                    fp8_mxf_tc::want_dm_f16(false);
+                    fp8_mxf_tc::want_dm_f16(want_dm16);
                     fp8_mxf_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                    dm16_used = fp8_mxf_tc::dm_f16_used();
                 } else {
-                    fused::want_dm_f16(false);
+                    fused::want_dm_f16(want_dm16);
                     fused::p1a_input(nullptr, 0);
                     if (wb) {
                         wb->e0 = b.e0; wb->e1 = b.e1;
@@ -12805,6 +13096,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     } else {
                         fused::experts_native(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
                     }
+                    dm16_used = fused::dm_f16_used();
                 }
                 for (int si = 0; si < n_staged; ++si) {
                     cudaEventRecord(m.used[staged_in_batch[si]], cs);
@@ -12812,7 +13104,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 }
             }
             // Exact k=0..K-1 routing-slot combine order (0-ULP bit-identical to run_impl!).
-            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs, nullptr);
+            if (dm16_used)
+                moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs);
+            else
+                moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs, nullptr);
             // Phase 1d: HC write per slice back into m.R.
             for (const SuffixSlice& sl : sb.slices) {
                 gr_write(m.R + sl.off * D, m.bo + sl.off * N, m.inj + sl.off * HC, HC, sl.n, cs);
@@ -12890,8 +13185,7 @@ bool Prefill::packed_conveyor_can_run_agx(const std::vector<Seg>& segs, std::str
     // Global & debug mode guards.
     if (kva_config().on) return decline("STRATA_KVA active");
     if (core::peer_portable()) return decline("peer GPU active");
-    if (pf_r16() || pf_dm16() || strata::kernels::cvec().n_embd != 0) return decline("r16/dm16/cvec active");
-    if (pf_gdn_alias_on() || pf_qsa_alias_on()) return decline("STRATA_PF_ALIAS active");
+    if (pf_r16() || strata::kernels::cvec().n_embd != 0) return decline("r16/cvec active");
     if (!staged_group_entry_on() || !staged_group_gather() || pf_wmma() ||
         ws::mode() != 0 || fused::p1a_wanted() || fused::h11p_wanted())
         return decline("non-fused expert mode active");
@@ -12925,7 +13219,8 @@ bool Prefill::packed_conveyor_can_run_agx(const std::vector<Seg>& segs, std::str
             return decline("stage not initialized");
         const Impl& pm = *p->impl_;
         if (pm.ss->meta_only) return decline("metadata-only session");
-        if (p->hand_in_ != nullptr || p->next_run_.valid()) return decline("stage hand-off busy");
+        if (strata::agx::prefill_packed_conveyor_stage_busy_agx(k, p->hand_in_ != nullptr, p->next_run_.valid()))
+            return decline("stage hand-off busy");
 #ifdef STRATA_WITH_LOOP
         if (p->cyc_ != nullptr || strata::kernels::loop_adapter().loaded()) return decline("loop adapter active");
 #endif
@@ -13004,6 +13299,31 @@ bool Prefill::packed_conveyor_can_run_agx(const std::vector<Seg>& segs, std::str
     }
     if (expected_lb != g.n_layers) return decline("stage chain incomplete");
 
+    // Packed conveyor ROI gate: compute exact pack_cap & batches; decline when packing does not
+    // reduce stage passes (`batches.empty() || batches.size() >= segs.size()`) so long cohorts
+    // stay on the faster `prefill_conveyor_pp4` (`run_impl`) path.
+    int64_t min_stage_T = chain[0]->impl_->T;
+    for (size_t k = 1; k < chain.size(); ++k) {
+        min_stage_T = std::min(min_stage_T, chain[k]->impl_->T);
+    }
+    const bool share_blocked = g_share_blocked.load(std::memory_order_acquire);
+    const bool mg_dec_active =
+        strata::agx::pp_micro_green_enabled_agx() && share_blocked;
+    int64_t pack_cap = strata::agx::prefill_packed_conveyor_cap_agx(
+        min_stage_T, mg_dec_active, strata::agx::pp_micro_green_slice_tokens_agx());
+    if (share_blocked) {
+        const int64_t prio_sl = conc_prio_slice_tokens();
+        if (prio_sl > 0) pack_cap = std::max<int64_t>(1, std::min<int64_t>(pack_cap, prio_sl));
+    }
+    std::vector<int64_t> seg_lens(segs.size()), seg_pos0(segs.size());
+    for (size_t si = 0; si < segs.size(); ++si) {
+        seg_lens[si] = segs[si].n;
+        seg_pos0[si] = segs[si].pos0;
+    }
+    if (!strata::agx::prefill_packed_conveyor_roi_ok_agx(seg_lens, seg_pos0, pack_cap)) {
+        return decline("packing does not reduce batches");
+    }
+
     strata::agx::PackedConveyorEligibility el{};
     el.enabled = true;
     el.stage_count = static_cast<int>(chain.size());
@@ -13070,17 +13390,19 @@ bool Prefill::run_packed_stage_batch_agx(
     bool copy_used = false;
     bool completed_ok = false;
     struct DrainOnFail {
+        strata::agx::ExtPtr<strata::agx::PrefillExt>& agx;
         cudaStream_t cs;
         cudaStream_t copy;
         const bool& copy_used;
         const bool& completed_ok;
         ~DrainOnFail() {
             if (!completed_ok) {
+                strata::agx::prefill_packed_handoff_drain_agx(agx);
                 if (copy_used && copy != nullptr) (void) cudaStreamSynchronize(copy);
                 if (cs != nullptr) (void) cudaStreamSynchronize(cs);
             }
         }
-    } drain_on_fail{cs, m.copy, copy_used, completed_ok};
+    } drain_on_fail{agx_, cs, m.copy, copy_used, completed_ok};
 
     const bool ple_on = (LB <= 1 && 1 < LE && m.ss->ple.ready());
     const bool ple_batch = ple_on && ple_batch_enabled() && strata::kernels::ple_native_postops_enabled() &&
@@ -13214,7 +13536,10 @@ bool Prefill::run_packed_stage_batch_agx(
         }
         gr_broadcast(m.emb, m.R, T_tot, cs);
     } else {
-        if (hand_is_p2p) {
+        const int packed_ce_in_rc = strata::agx::prefill_packed_handoff_receive_agx(agx_, m.R, T_tot, D, cs, err);
+        if (packed_ce_in_rc < 0) return false;
+        if (packed_ce_in_rc > 0) {
+        } else if (hand_is_p2p) {
             if (hand_ev_ptr != nullptr) {
                 const cudaEvent_t ev = *static_cast<const cudaEvent_t*>(hand_ev_ptr);
                 if (ev != nullptr && cudaStreamWaitEvent(cs, ev, 0) != cudaSuccess) {
@@ -13256,7 +13581,9 @@ bool Prefill::run_packed_stage_batch_agx(
 
         // Layer 1 PLE: batched gather/upload (incl. BF16 PLE compact_fmt == 3), per-slice isolated ple_hist!
         if (l == 1 && ple_on) {
-            if (stage0_prev == nullptr || cudaEventSynchronize(m.ple_copied[0]) != cudaSuccess) {
+            if (stage0_prev == nullptr ||
+                (m.ple_copy != nullptr && cudaStreamSynchronize(m.ple_copy) != cudaSuccess) ||
+                cudaEventSynchronize(m.ple_copied[0]) != cudaSuccess) {
                 err = "prefill (packed conveyor): PLE buffer sync failed";
                 return false;
             }
@@ -13301,6 +13628,9 @@ bool Prefill::run_packed_stage_batch_agx(
             if (compact_fmt == 3) strata::kernels::ple_bf16_dequant(m.ple_raw_dev, T_tot * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
             else if (compact_fmt == 2) strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T_tot * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
             else if (compact_fmt == 1) strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T_tot * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
+            if (compact_fmt != 0 && m.ple_copy != nullptr && m.ple_raw_free != nullptr) {
+                (void) cudaEventRecord(m.ple_raw_free, cs);
+            }
 
             for (const PackedSliceArgAgx& sl : slices) {
                 core::SessionState& ss_cur = *ss_of(sl.seg_idx);
@@ -13329,6 +13659,9 @@ bool Prefill::run_packed_stage_batch_agx(
                             if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
                         } else {
                             to_f16(emb, e16, nb * N, cs);
+#ifdef STRATA_RTX30_CUDA
+                            m.gemm.invalidate_x_cache();
+#endif
                             m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
                             to_bf16(emb, e16, nb * N, cs, e16_lo);
                         }
@@ -13375,26 +13708,102 @@ bool Prefill::run_packed_stage_batch_agx(
 
             const int64_t ld_y = pf_pad() && T_tot >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
             const int64_t y_stride = ld_y > 0 ? ld_y : ZV;
-            for (const PackedSliceArgAgx& sl : slices) {
-                core::SessionState& ss_cur = *ss_of(sl.seg_idx);
-                ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
-                float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
-                const float* qkv_s = m.qkv + sl.off * C;
-                const float* z_s = m.z + sl.off * ZV;
-                const float* gate_s = m.gate + sl.off * HV;
-                const float* beta_s = m.beta + sl.off * HV;
-                float* hbuf_s = m.hbuf + sl.off * C;
-                float* y_s = m.y + sl.off * ZV;
-                uint16_t* yh_s = m.y_h + sl.off * y_stride;
-                bool fused_gdn = false;
-#if defined(STRATA_USE_HIP)
-                fused_gdn = gdn_conv_recurrence_fused(conv, qkv_s, (const float*) wc->data, hbuf_s, state, gate_s, beta_s, z_s,
-                                                      (const float*) wnm->data, EPS, EPS, y_s, yh_s, sl.n, cs, ld_y);
+            bool varlen_gdn_done = false;
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (pf_gdn_varlen_packed_enabled() && slices.size() >= 2 && slices.size() <= 32 &&
+                g.ssm_state_size == 128 && g.ssm_k_heads == 16 && g.ssm_v_heads == 32 &&
+                g.ssm_conv_channels == 8192 && g.ssm_d_conv == 4 &&
+                m.region != nullptr && m.y != nullptr && m.y_h != nullptr) {
+                static const bool varlen_env_blocked = [] {
+                    const char* tc = std::getenv("STRATA_GDN_TC");
+                    const bool tc_zero = (tc != nullptr && tc[0] == '0' && tc[1] == '\0');
+                    return tc_zero ||
+                           std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr ||
+                           std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+                }();
+                if (!varlen_env_blocked) {
+                    int32_t cu_seqlens[33];
+                    float* state_ptrs[32];
+                    float* conv_ptrs[32];
+                    cu_seqlens[0] = 0;
+                    bool contig_ok = true;
+                    int64_t cur_off = 0;
+                    for (size_t si = 0; si < slices.size(); ++si) {
+                        const PackedSliceArgAgx& sl = slices[si];
+                        if (sl.off != cur_off || sl.n <= 0 || cur_off + sl.n > T_tot) {
+                            contig_ok = false;
+                            break;
+                        }
+                        core::SessionState& ss_cur = *ss_of(sl.seg_idx);
+                        ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
+                        float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
+                        float* conv = state + (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
+                        state_ptrs[si] = state;
+                        conv_ptrs[si] = conv;
+                        cur_off += sl.n;
+                        cu_seqlens[si + 1] = static_cast<int32_t>(cur_off);
+                    }
+                    if (contig_ok && cur_off == T_tot) {
+                        const uint64_t gdn_tail_off = (gdn_set_bytes((size_t) m.T) + 255ull) & ~255ull;
+                        void* tc_scratch = (m.region_bytes > gdn_tail_off) ? (m.region + gdn_tail_off) : nullptr;
+                        const size_t tc_scratch_bytes =
+                            (m.region_bytes > gdn_tail_off) ? static_cast<size_t>(m.region_bytes - gdn_tail_off) : 0u;
+                        // 2-phase alias-safe FLA varlen GDN: Phase 1 varlen gdn_conv (m.qkv -> m.hbuf) ->
+                        // stream FIFO alias barrier -> Phase 2 varlen gdn_tc_prep+scan (m.hbuf -> m.y/m.y_h).
+                        varlen_gdn_done = strata::agx::cuda::try_gdn_varlen_packed_agx(
+                            static_cast<int>(slices.size()), cu_seqlens, state_ptrs, conv_ptrs,
+                            m.qkv, (const float*) wc->data, m.hbuf, m.gate, m.beta, m.z,
+                            (const float*) wnm->data, EPS, m.y, m.y_h, ld_y, /*out_bf16=*/false,
+                            tc_scratch, tc_scratch_bytes, cs);
+                    }
+                }
+            }
 #endif
-                if (!fused_gdn) {
+            // STRATA_PF_ALIAS=1 safe: split GDN into Phase 1 (gdn_conv reads m.qkv -> writes disjoint
+            // m.hbuf) and Phase 2 (gdn_recurrence reads m.hbuf -> writes m.y/m.y_h, which alias dead m.qkv).
+            if (!varlen_gdn_done && pf_gdn_alias_on()) {
+                for (const PackedSliceArgAgx& sl : slices) {
+                    core::SessionState& ss_cur = *ss_of(sl.seg_idx);
+                    ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
+                    float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
+                    float* conv = state + (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
+                    const float* qkv_s = m.qkv + sl.off * C;
+                    float* hbuf_s = m.hbuf + sl.off * C;
                     gdn_conv(conv, qkv_s, (const float*) wc->data, hbuf_s, sl.n, EPS, cs);
+                }
+                for (const PackedSliceArgAgx& sl : slices) {
+                    core::SessionState& ss_cur = *ss_of(sl.seg_idx);
+                    float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
+                    const float* hbuf_s = m.hbuf + sl.off * C;
+                    const float* gate_s = m.gate + sl.off * HV;
+                    const float* beta_s = m.beta + sl.off * HV;
+                    const float* z_s = m.z + sl.off * ZV;
+                    float* y_s = m.y + sl.off * ZV;
+                    uint16_t* yh_s = m.y_h + sl.off * y_stride;
                     gdn_recurrence(state, hbuf_s, gate_s, beta_s, z_s, (const float*) wnm->data, EPS, y_s, yh_s, sl.n, cs, ld_y);
+                }
+            } else if (!varlen_gdn_done) {
+                for (const PackedSliceArgAgx& sl : slices) {
+                    core::SessionState& ss_cur = *ss_of(sl.seg_idx);
+                    ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
+                    float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
+                    float* conv = state + (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
+                    const float* qkv_s = m.qkv + sl.off * C;
+                    const float* z_s = m.z + sl.off * ZV;
+                    const float* gate_s = m.gate + sl.off * HV;
+                    const float* beta_s = m.beta + sl.off * HV;
+                    float* hbuf_s = m.hbuf + sl.off * C;
+                    float* y_s = m.y + sl.off * ZV;
+                    uint16_t* yh_s = m.y_h + sl.off * y_stride;
+                    bool fused_gdn = false;
+#if defined(STRATA_USE_HIP)
+                    fused_gdn = gdn_conv_recurrence_fused(conv, qkv_s, (const float*) wc->data, hbuf_s, state, gate_s, beta_s, z_s,
+                                                          (const float*) wnm->data, EPS, EPS, y_s, yh_s, sl.n, cs, ld_y);
+#endif
+                    if (!fused_gdn) {
+                        gdn_conv(conv, qkv_s, (const float*) wc->data, hbuf_s, sl.n, EPS, cs);
+                        gdn_recurrence(state, hbuf_s, gate_s, beta_s, z_s, (const float*) wnm->data, EPS, y_s, yh_s, sl.n, cs, ld_y);
+                    }
                 }
             }
             if (!native_proj(m.gemm, wo, m.y_h, m.bo, T_tot, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
@@ -13416,6 +13825,9 @@ bool Prefill::run_packed_stage_batch_agx(
             if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T_tot, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
             if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T_tot, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
 
+            // STRATA_PF_ALIAS=1 safe: Phase 1 consumes all Phase-1 union buffers
+            // (`m.Kc`, `m.Vc`, `m.idx_raw`, `m.q_idx`, `m.sel_scores`) into per-agent KV/indexer and disjoint
+            // (`m.q`, `m.sel_ids`) across all slices; Phase 2 then safely writes Phase-2 union (`m.attn_h`, `m.attn_scratch`).
             const int64_t ld_a = pf_pad() && T_tot >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
             const int64_t a_stride = ld_a > 0 ? ld_a : ZV;
             for (const PackedSliceArgAgx& sl : slices) {
@@ -13427,8 +13839,6 @@ bool Prefill::run_packed_stage_batch_agx(
                 float* q_s = m.q + sl.off * kQW;
                 float* idx_raw_s = m.idx_raw + sl.off * kIdxK;
                 float* q_idx_s = m.q_idx + sl.off * kIdxQW;
-                float* attn_s = m.attn + sl.off * ZV;
-                uint16_t* attn_h_s = m.attn_h + sl.off * a_stride;
                 int32_t* sel_ids_s = m.sel_ids + sl.off * m.cap;
                 const int32_t* steps_s_dev = m.steps_dev + sl.off * strata::kernels::kStepCount;
                 const int32_t* steps_s_host = m.steps_host.data() + sl.off * strata::kernels::kStepCount;
@@ -13488,7 +13898,7 @@ bool Prefill::run_packed_stage_batch_agx(
                     rope(q_idx_s, sl.n, kIdxQHeads, kIdxK, kIdxQW, sl.pos0, strata::kernels::rope_scaling(), cs);
                 }
                 if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(q_s, sl.n * kNHead, cs);
-                const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, nullptr, 0};
                 try {
                     if (!per_token_idx) {
                         strata::kernels::native_qsa_indexer_append_batch(idx_raw_s, sl.n, sl.pos0, 0, (const float*) wikn->data,
@@ -13522,6 +13932,21 @@ bool Prefill::run_packed_stage_batch_agx(
                         strata::kernels::qsa_block_scores(m.selector_op, st.idx_pooled, st.idx_dead, q_idx_s + t0 * kIdxQW, steps0, nb,
                                                           m.max_blocks, s, m.sel_scores, cs, active);
                     strata::kernels::qsa_block_topk(m.selector_op, m.sel_scores, steps0, nb, m.max_blocks, m.cap, s, sel_ids_s + t0 * m.cap, cs, active);
+                }
+            }
+            for (const PackedSliceArgAgx& sl : slices) {
+                core::SessionState& ss_cur = *ss_of(sl.seg_idx);
+                const core::QsaState& st = ss_cur.qsa_states[qsa_index];
+                float* Qf_s = m.Qf + sl.off * kQFull;
+                float* q_s = m.q + sl.off * kQW;
+                float* attn_s = m.attn + sl.off * ZV;
+                uint16_t* attn_h_s = m.attn_h + sl.off * a_stride;
+                int32_t* sel_ids_s = m.sel_ids + sl.off * m.cap;
+                const int32_t* steps_s_dev = m.steps_dev + sl.off * strata::kernels::kStepCount;
+                const bool staged = st.kv_mode == 1;
+                if (staged && slices.size() > 1u) {
+                    strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage), st.host, core::qsa_kv_format(st),
+                                                        (sl.pos0 + sl.n + s.page_size - 1) / s.page_size, s, cs);
                 }
                 const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage) : core::qsa_attn_pools(st);
                 bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
@@ -13570,11 +13995,37 @@ bool Prefill::run_packed_stage_batch_agx(
             m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T_tot, 1, N);
             if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T_tot, 1, N, 0, 1.0f);
         }
-        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T_tot, v.name("ffn_gate_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
-        strata::agx::prefill_lora_delta_agx(m.device, m.mixed, m.sgate, l, strata::kernels::LoopTarget::kShGate, (int) T_tot, cs);
-        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T_tot, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
-        strata::agx::prefill_lora_delta_agx(m.device, m.mixed, m.sup, l, strata::kernels::LoopTarget::kShUp, (int) T_tot, cs);
-        swiglu_pair(m.sgate, m.sup, m.sh_h, T_tot, cs);
+        bool sh_cat_done = false;
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (pf_shexp_cat2() && !m.f16_io && T_tot >= 128 &&
+            !strata::agx::LoraRuntime::instance().needs_runtime_delta() &&
+            m.mixed_h && m.sgate && m.sup && m.sh_h &&
+            wsg->native_data && wsu->native_data &&
+            wsg->ne1 == 512 && wsu->ne1 == 512 && wsg->ne0 == 2048 && wsu->ne0 == 2048 &&
+            kFF == 512 && N == 2048) {
+            const uint64_t agx_w_epoch = strata::agx::w8i8_kgrp_weight_epoch().load(std::memory_order_acquire);
+            sh_cat_done = m.gemm.native_cat2_split_agx(
+                m.mixed_h, wsg->native_type, wsg->native_data,
+                wsu->native_type, wsu->native_data,
+                m.sgate, m.sup, T_tot, (int64_t) kFF, (int64_t) kFF, (int64_t) N, false, m.mixed_bf);
+            if (sh_cat_done) {
+                static std::atomic<bool> shexp_cat2_pc_logged{false};
+                if (!shexp_cat2_pc_logged.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr,
+                                 "[strata-agx] prefill: shexp_cat2 active=1 (site=packed_conveyor, T=%lld, N1=%d, N2=%d, K=%d, w_epoch=%llu, 0-ULP)\n",
+                                 (long long) T_tot, kFF, kFF, (int) N, (unsigned long long) agx_w_epoch);
+                }
+                swiglu_pair(m.sgate, m.sup, m.sh_h, T_tot, cs);
+            }
+        }
+#endif
+        if (!sh_cat_done) {
+            if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T_tot, v.name("ffn_gate_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
+            strata::agx::prefill_lora_delta_agx(m.device, m.mixed, m.sgate, l, strata::kernels::LoopTarget::kShGate, (int) T_tot, cs);
+            if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T_tot, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
+            strata::agx::prefill_lora_delta_agx(m.device, m.mixed, m.sup, l, strata::kernels::LoopTarget::kShUp, (int) T_tot, cs);
+            swiglu_pair(m.sgate, m.sup, m.sh_h, T_tot, cs);
+        }
         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T_tot, v.name("ffn_down_shexp.weight"), err)) return false;
 
         const auto& f = lay.fmt[(size_t) l];
@@ -13590,6 +14041,9 @@ bool Prefill::run_packed_stage_batch_agx(
         const int per_launch = wide_b ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
         const int max_stream_batch = m.ring >= 2 ? std::max(1, m.ring / 2) : 1;
         const size_t blob_bytes = (size_t) lay.blob_bytes(l);
+        const bool want_dm16 =
+            pf_dm16() && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0;
+        bool dm16_used = false;
         for (int32_t e = 0; e < NE;) {
             fused::Batch b;
             std::optional<fused::WideBatch> wb;
@@ -13628,10 +14082,11 @@ bool Prefill::run_packed_stage_batch_agx(
             if (fp4_l) {
                 fp4_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
             } else if (fp8_l) {
-                fp8_mxf_tc::want_dm_f16(false);
+                fp8_mxf_tc::want_dm_f16(want_dm16);
                 fp8_mxf_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                dm16_used = fp8_mxf_tc::dm_f16_used();
             } else {
-                fused::want_dm_f16(false);
+                fused::want_dm_f16(want_dm16);
                 fused::p1a_input(nullptr, 0);
                 if (wb) {
                     wb->e0 = b.e0; wb->e1 = b.e1;
@@ -13639,13 +14094,17 @@ bool Prefill::run_packed_stage_batch_agx(
                 } else {
                     fused::experts_native(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
                 }
+                dm16_used = fused::dm_f16_used();
             }
             for (int si = 0; si < n_staged; ++si) {
                 cudaEventRecord(m.used[staged_in_batch[si]], cs);
                 m.used_of[staged_in_batch[si]] = staged_in_batch[si];
             }
         }
-        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs, nullptr);
+        if (dm16_used)
+            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs);
+        else
+            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs, nullptr);
         gr_write(m.R, m.bo, m.inj, HC, T_tot, cs);
     }
 
@@ -13692,18 +14151,32 @@ bool Prefill::run_packed_stage_batch_agx(
         const float* nxt_ptr = h;
         const void* nxt_ev = nullptr;
         if (p2p_stage) {
-            if (!m.p2p_ev && cudaEventCreateWithFlags(&m.p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
-                err = std::string("prefill (packed conveyor): P2P event: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+            const int packed_ce_rc = strata::agx::prefill_packed_handoff_enqueue_agx(
+                agx_, next_->agx_, hand_buf_, m.R, T_tot, D, cs, err);
+            if (packed_ce_rc < 0) return false;
+            if (packed_ce_rc > 0) {
+                nxt_ptr = nullptr;
+                nxt_ev = nullptr;
+            } else {
+                cudaEvent_t& p2p_ev = m.p2p_ev_dbl[hand_buf_ & 1];
+                if (!p2p_ev && cudaEventCreateWithFlags(&p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    err = std::string("prefill (packed conveyor): P2P event: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (next_->impl_->p2p_r_done_rec && next_->impl_->p2p_r_done_ev != nullptr &&
+                    cudaStreamWaitEvent(cs, next_->impl_->p2p_r_done_ev, 0) != cudaSuccess) {
+                    err = std::string("prefill (packed conveyor): P2P consumer-done wait: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (cudaMemcpyPeerAsync(next_->impl_->R, next_->impl_->device, m.R, m.device,
+                                        (size_t) T_tot * D * sizeof(float), cs) != cudaSuccess ||
+                    cudaEventRecord(p2p_ev, cs) != cudaSuccess) {
+                    err = std::string("prefill (packed conveyor): P2P copy: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                nxt_ptr = next_->impl_->R;
+                nxt_ev = static_cast<const void*>(&p2p_ev);
             }
-            if (cudaMemcpyPeerAsync(next_->impl_->R, next_->impl_->device, m.R, m.device,
-                                    (size_t) T_tot * D * sizeof(float), cs) != cudaSuccess ||
-                cudaEventRecord(m.p2p_ev, cs) != cudaSuccess) {
-                err = std::string("prefill (packed conveyor): P2P copy: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-            nxt_ptr = next_->impl_->R;
-            nxt_ev = static_cast<const void*>(&m.p2p_ev);
         }
 
         if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
@@ -13724,6 +14197,20 @@ bool Prefill::run_packed_stage_batch_agx(
                     })) {
                 return false;
             }
+        }
+        // Packed conveyor: Record consumer-done event on downstream stages (stage_idx > 0) strictly AFTER
+        // outgoing P2P copy AND on_multi_stage_anchor_agx so the upstream stage's next P2P DMA
+        // into our single-buffered m.R cannot race with compute, outgoing P2P copy, or anchors.
+        if (stage_idx > 0) {
+            if (!m.p2p_r_done_ev && cudaEventCreateWithFlags(&m.p2p_r_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+                err = std::string("prefill (packed conveyor): P2P consumer-done event: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            if (cudaEventRecord(m.p2p_r_done_ev, cs) != cudaSuccess) {
+                err = std::string("prefill (packed conveyor): P2P consumer-done event record: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            m.p2p_r_done_rec = true;
         }
         hand_buf_ ^= 1;
         completed_ok = true;
@@ -13753,6 +14240,17 @@ bool Prefill::run_packed_stage_batch_agx(
             return false;
         }
     }
+    if (stage_idx > 0) {
+        if (!m.p2p_r_done_ev && cudaEventCreateWithFlags(&m.p2p_r_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            err = std::string("prefill (packed conveyor): P2P consumer-done event: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        if (cudaEventRecord(m.p2p_r_done_ev, cs) != cudaSuccess) {
+            err = std::string("prefill (packed conveyor): P2P consumer-done event record: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        m.p2p_r_done_rec = true;
+    }
     return true;
 #endif
 }
@@ -13776,10 +14274,33 @@ bool Prefill::run_packed_conveyor_agx(const std::vector<Seg>& segs, std::string&
         min_stage_T = std::min(min_stage_T, p->impl_->T);
         ++n_stages;
     }
+    const bool share_blocked = g_share_blocked.load(std::memory_order_acquire);
     const bool mg_dec_active =
-        strata::agx::pp_micro_green_enabled_agx() && g_share_blocked.load(std::memory_order_acquire);
-    const int64_t pack_cap = strata::agx::prefill_packed_conveyor_cap_agx(
+        strata::agx::pp_micro_green_enabled_agx() && share_blocked;
+    int64_t pack_cap = strata::agx::prefill_packed_conveyor_cap_agx(
         min_stage_T, mg_dec_active, strata::agx::pp_micro_green_slice_tokens_agx());
+    if (share_blocked) {
+        const int64_t prio_sl = conc_prio_slice_tokens();
+        if (prio_sl > 0) pack_cap = std::max<int64_t>(1, std::min<int64_t>(pack_cap, prio_sl));
+    }
+
+    // Packed conveyor: Mirror lm_prepare_chain — clear stale downstream hand-off pointers left by a prior
+    // run_impl, and settle any residual downstream P2P stream work before resetting p2p_r_done_rec.
+    for (Prefill* p = next_; p != nullptr; p = p->next_) {
+        p->hand_in_ = nullptr;
+        STRATA_AGX_HOOK(strata::agx::prefill_bf16_handoff_clear_in_agx(p->agx_));   // AGX-HOOK:pf-bf16-lm-clear
+        p->hand_ev_ = nullptr;
+        p->hand_pieces_ = 0;
+        if (p->impl_ && p->impl_->p2p_r_done_rec) {
+            const core::OnDevice on_p(p->impl_->device);
+            if (p->impl_->cs != nullptr && cudaStreamSynchronize(p->impl_->cs) != cudaSuccess) {
+                err = std::string("prefill (packed conveyor): stale stage sync: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            p->impl_->p2p_r_done_rec = false;
+        }
+    }
 
     // Prepare all shared KV ranges across all stages BEFORE mutating any session state.
     for (int st_i = 0; ; ++st_i) {
@@ -13822,7 +14343,29 @@ bool Prefill::run_packed_conveyor_agx(const std::vector<Seg>& segs, std::string&
                      n_stages, (long long) pack_cap);
     }
 
-    // Anti-Xid RAII drain guard: unconditionally join all downstream HandWorker futures before exit.
+    // Anti-Xid RAII drain guard: unconditionally join all downstream HandWorker futures, sync every
+    // stage's compute stream (incl. post-p2p_ev sparse GDN anchors), and reset p2p_r_done_rec.
+    auto sync_all_stages_and_reset_p2p = [&](std::string* sync_err) -> bool {
+        bool ok = true;
+        for (Prefill* q = this; q != nullptr; q = q->next_) {
+            strata::agx::prefill_packed_handoff_drain_agx(q->agx_);
+            if (!q->impl_) continue;
+            const core::OnDevice on_q(q->impl_->device);
+            if (q->impl_->cs != nullptr) {
+                const cudaError_t st = cudaStreamSynchronize(q->impl_->cs);
+                if (st != cudaSuccess && ok) {
+                    ok = false;
+                    if (sync_err != nullptr) {
+                        *sync_err = std::string("prefill (packed conveyor): stage stream sync: ") +
+                                    cudaGetErrorString(st);
+                    }
+                }
+            }
+            q->impl_->p2p_r_done_rec = false;
+        }
+        return ok;
+    };
+
     struct PackedDrainGuard {
         Prefill* self = nullptr;
         bool armed = true;
@@ -13830,9 +14373,25 @@ bool Prefill::run_packed_conveyor_agx(const std::vector<Seg>& segs, std::string&
             if (armed && self != nullptr) {
                 std::string de;
                 (void) self->drain_pipeline(de);
+                for (Prefill* q = self; q != nullptr; q = q->next_) {
+                    strata::agx::prefill_packed_handoff_drain_agx(q->agx_);
+                    if (!q->impl_) continue;
+                    const core::OnDevice on_q(q->impl_->device);
+                    if (q->impl_->cs != nullptr) (void) cudaStreamSynchronize(q->impl_->cs);
+                    q->impl_->p2p_r_done_rec = false;
+                }
             }
         }
     } drain_guard{this, true};
+
+    strata::agx::SarathiYieldContextAgx* const sarathi_ctx = strata::agx::sarathi_active_yield_ctx_agx();
+    const bool sarathi_hook_ready =
+        (sarathi_ctx != nullptr && sarathi_ctx->quantum_tokens > 0 &&
+         static_cast<bool>(sarathi_ctx->has_active_decoders) &&
+         static_cast<bool>(sarathi_ctx->yield_round_fn));
+    const int64_t sarathi_quantum =
+        sarathi_hook_ready ? strata::agx::sarathi_snap_quantum_agx(sarathi_ctx->quantum_tokens, pack_cap) : int64_t{0};
+    int64_t tokens_since_yield = 0;
 
     for (size_t bi = 0; bi < batches.size(); ++bi) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -13852,12 +14411,44 @@ bool Prefill::run_packed_conveyor_agx(const std::vector<Seg>& segs, std::string&
                                         nullptr, nullptr, false, err)) {
             return false;
         }
+        tokens_since_yield += sb.total_tokens;
+        if (sarathi_hook_ready && sarathi_quantum > 0 && bi + 1u < batches.size() &&
+            tokens_since_yield >= sarathi_quantum && sarathi_ctx->has_active_decoders()) {
+            std::string yd_err;
+            const bool drain_ok = drain_pipeline(yd_err);
+            std::string sync_err;
+            const bool sync_ok = sync_all_stages_and_reset_p2p(&sync_err);
+            if (!drain_ok || !sync_ok) {
+                drain_guard.armed = false;
+                err = !drain_ok ? yd_err : sync_err;
+                return false;
+            }
+            for (size_t si = 0; si < segs.size(); ++si) {
+                core::SessionState* s0 =
+                    (!segs[si].stage_ss.empty() && segs[si].stage_ss[0] != nullptr) ? segs[si].stage_ss[0] : impl_->ss;
+                s0->ple_prev[0] = stage0_prev[si][0];
+                s0->ple_prev[1] = stage0_prev[si][1];
+            }
+            std::string yr_err;
+            if (!sarathi_ctx->yield_round_fn(yr_err)) {
+                drain_guard.armed = false;
+                err = yr_err.empty() ? "prefill (packed conveyor): sarathi decode round failed" : yr_err;
+                return false;
+            }
+            strata::agx::packed_conveyor_telemetry_agx().sarathi_yields.fetch_add(1, std::memory_order_relaxed);
+            strata::agx::packed_conveyor_telemetry_agx().sarathi_yield_tokens.fetch_add(
+                static_cast<uint64_t>(tokens_since_yield), std::memory_order_relaxed);
+            tokens_since_yield = 0;
+        }
     }
 
     drain_guard.armed = false;
     std::string drain_err;
-    if (!drain_pipeline(drain_err)) {
-        err = drain_err;
+    const bool drain_ok = drain_pipeline(drain_err);
+    std::string sync_err;
+    const bool sync_ok = sync_all_stages_and_reset_p2p(&sync_err);
+    if (!drain_ok || !sync_ok) {
+        err = !drain_ok ? drain_err : sync_err;
         return false;
     }
 
@@ -14839,6 +15430,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
                         } else {
                             to_f16(emb, e16, nb * N, cs);
+#ifdef STRATA_RTX30_CUDA
+                            m.gemm.invalidate_x_cache();
+#endif
                             m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
                             to_bf16(emb, e16, nb * N, cs, e16_lo);
                         }
@@ -14944,12 +15538,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         pt.mark(kPfGdnConv, cs);
-                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
+                        const bool defer_stage_gates = pf_gdn_prep_inline_gates_enabled() &&
+                                                       m.ab != nullptr && wdt->data != nullptr && wsa->data != nullptr;
+                        if (!defer_stage_gates) gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
                         bool fused_gdn = false;
                         bool gdn_y_bf16 = false;
 #if !defined(STRATA_GPU_METAL)
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+                        if (defer_stage_gates) {
+                            fused_gdn = gdn_conv_recurrence_fused_inline_gates(
+                                conv, m.qkv, (const float*) wc->data, m.hbuf, state,
+                                m.ab, (const float*) wdt->data, (const float*) wsa->data,
+                                m.z, (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
+                            if (!fused_gdn) gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
+                        }
+#endif
+                        if (!fused_gdn)
+                            fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                                                  (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
 #endif
                         if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
                         pt.mark(kPfGdnRec, cs);

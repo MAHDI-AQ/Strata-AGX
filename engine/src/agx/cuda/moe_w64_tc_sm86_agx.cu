@@ -1,16 +1,16 @@
-// src/agx/cuda/moe_w64_tc_sm86_agx.cu - Opt-in 40/40 0-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP
+// src/agx/cuda/moe_w64_tc_sm86_agx.cu - Opt-in 40/40 0-reg-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP
 // W64_TC=10 exact Gate/Up and Down kernels for Ampere sm_86 & Ada sm_89
 // (`STRATA_SM86_W64_EXACT_4CTA=1`, default 0).
 //
 // Complete 40/40-layer Q4_K_S expert format coverage (all 6 kernels: STACK=0, LOCAL=0, <= 24,576 B):
 //   GU (40/40 layers):
-//     1. IQ4_XS (type 23): 0 spills (eliminates 32 B spill), 24,272 B SMEM, 4 CTAs/SM, adaptive L2 hint.
-//     2. Q4_K   (type 12): 0 spills (eliminates 16 B spill), 23,200 B SMEM (+33.3% occ 3->4 CTAs/SM).
-//     3. Q3_K   (type 11): 0 spills (eliminates 416 B spill), 24,272 B SMEM, 4 CTAs/SM, adaptive L2 hint.
-//     4. Q2_K   (type 10): 0 spills (eliminates 416 B spill), 20,944 B SMEM, 4 CTAs/SM, adaptive L2 hint.
+//     1. IQ4_XS (type 23): 0 B ptxas reg-spills (eliminates 32 B spill), 24,272 B SMEM, 4 CTAs/SM, cp.async.cg.
+//     2. Q4_K   (type 12): 0 B ptxas reg-spills (eliminates 16 B spill), 23,200 B SMEM (+33.3% occ 3->4 CTAs/SM).
+//     3. Q3_K   (type 11): 0 B ptxas reg-spills (eliminates 416 B spill), 24,272 B SMEM, 4 CTAs/SM, cp.async.cg.
+//     4. Q2_K   (type 10): 0 B ptxas reg-spills (eliminates 416 B spill), 20,944 B SMEM, 4 CTAs/SM, cp.async.cg.
 //   Down (40/40 layers):
-//     5. IQ4_XS (type 23): 0 spills, 20,640 B SMEM, 4 CTAs/SM, 0-LDC LUT + adaptive L2 hint.
-//     6. Q4_K   (type 12): 0 spills (eliminates 16 B spill), 23,840 B SMEM, 4 CTAs/SM, adaptive L2 hint.
+//     5. IQ4_XS (type 23): 0 B ptxas reg-spills, 20,640 B SMEM, 4 CTAs/SM, 0-LDC LUT + cp.async.cg.
+//     6. Q4_K   (type 12): 0 B ptxas reg-spills (eliminates 16 B spill), 23,840 B SMEM, 4 CTAs/SM, cp.async.cg.
 //
 // Compiled into strata_kernels WITHOUT -use_fast_math (matching iq_kernels.cu FP semantics bit-for-bit).
 
@@ -132,21 +132,12 @@ __device__ __forceinline__ void sm86_mma_m16n8k16(int32_t (&d)[4], uint32_t a0, 
 }
 
 // =================================================================================================
-// 1. IQ4_XS (type 23) 0-Spill 4-CTA/SM Exact 0-ULP GU Kernel (<= 24,576 B SMEM, L2::evict_first)
+// 1. IQ4_XS (type 23) 0-Reg-Spill 4-CTA/SM Exact 0-ULP GU Kernel (<= 24,576 B SMEM, cp.async.cg)
 // =================================================================================================
 
-__device__ __forceinline__ uint64_t sm86_l2_evict_normal_policy() {
-    uint64_t policy = 0ull;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(policy));
-#endif
-    return policy;
-}
-
-// 128-bit predicated cp.async.cg (strictly zero .L2::cache_hint on cp.async — avoids sm_86 CUDA 715
-// Trap #2, and NO .L2::128B prefetch so tree-order 136B IQ4_XS superblocks do not overfetch).
-__device__ __forceinline__ void sm86_cp_async_cg_16_z_hint(unsigned sm, uintptr_t src, int z, uint64_t policy) {
-    (void) policy;
+// 128-bit predicated cp.async.cg (strictly zero .L2::cache_hint on cp.async for sm_86/sm_89 safety,
+// and NO .L2::128B prefetch so tree-order 136B IQ4_XS superblocks do not overfetch).
+__device__ __forceinline__ void sm86_cp_async_cg_16_z_plain(unsigned sm, uintptr_t src, int z) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                  :: "r"(sm), "l"(src), "r"(z) : "memory");
@@ -158,6 +149,7 @@ __device__ __forceinline__ void sm86_cp_async_cg_16_z_hint(unsigned sm, uintptr_
 __device__ __forceinline__ void sm86_cpasync_iq4xs_w64_ef(
     uint8_t* s_w, const uint8_t* w_gate, const uint8_t* w_up, int kb, int tid,
     uintptr_t blob_lo, uintptr_t blob_hi, int multi_tile) {
+    (void) multi_tile;
     constexpr size_t kSbB = 136u;
     constexpr size_t kSbS = 144u;
     constexpr int kSegs = 9;
@@ -168,8 +160,6 @@ __device__ __forceinline__ void sm86_cpasync_iq4xs_w64_ef(
     if (hl < kSegs) {
         const uint8_t* base = (hw < 4) ? w_gate : w_up;
         const int r0 = (hw < 4) ? (hw * 8) : ((hw - 4) * 8);
-        const uint64_t l2_pol = (multi_tile != 0) ? sm86_l2_evict_normal_policy()
-                                                  : strata::agx::sm86_l2_evict_first_policy();
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int sr = hw * 8 + i;
@@ -180,7 +170,7 @@ __device__ __forceinline__ void sm86_cpasync_iq4xs_w64_ef(
             const bool full16 = (addr >= blob_lo) && (addr + 16u <= blob_hi);
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * kSbS + static_cast<size_t>(hl) * 16u));
-            sm86_cp_async_cg_16_z_hint(sm, full16 ? addr : safe16, full16 ? 16 : 0, l2_pol);
+            sm86_cp_async_cg_16_z_plain(sm, full16 ? addr : safe16, full16 ? 16 : 0);
         }
     }
 }
@@ -356,8 +346,7 @@ moe_w64_gu_exact_iq4xs_4cta_agx_kernel(
             s_hdr.w_up = wu;
             s_hdr.blob_lo = blo;
             s_hdr.blob_hi = bhi;
-            // Adaptive per-tile L2 policy: evict_first on single-tile streaming experts,
-            // evict_normal when adjacent N-tiles reuse the same expert weights in L2.
+            // Adjacent-tile reuse flag (retained for tile header layout; cp.async.cg omits .L2::cache_hint).
             const int multi_tile =
                 ((ntile > 0 && static_cast<int>((tile_desc[ntile - 1] >> 17) & 0xFFFu) == grp) ||
                  (ntile + 1 < s_hdr.ntot && static_cast<int>((tile_desc[ntile + 1] >> 17) & 0xFFFu) == grp)) ? 2 : 0;
@@ -429,7 +418,7 @@ moe_w64_gu_exact_iq4xs_4cta_agx_kernel(
                     }
                 }
             }
-            // Park 7 floats of p0 into bank-conflict-free SMEM so Half 1 stays strictly <= 128 regs (0 spills).
+            // Park 7 floats of p0 into bank-conflict-free SMEM so Half 1 stays strictly <= 128 regs (0 B ptxas reg-spills).
             s_p0_park[0][tid] = p0[0][0];
             s_p0_park[1][tid] = p0[0][1];
             s_p0_park[2][tid] = p0[0][2];
@@ -554,13 +543,13 @@ moe_w64_gu_exact_iq4xs_4cta_agx_kernel(
 }
 
 // =================================================================================================
-// 2. Q4_K (type 12) 0-Spill 4-CTA/SM Exact 0-ULP GU Kernel (23,200 B SMEM <= 24,576 B, L2::evict_first)
+// 2. Q4_K (type 12) 0-Reg-Spill 4-CTA/SM Exact 0-ULP GU Kernel (23,200 B SMEM <= 24,576 B, cp.async.cg L2::128B)
 // =================================================================================================
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 
 __device__ __forceinline__ void sm86_cpasync_q4k_w16_4sb_ef(
-    uint8_t* s_w, const uint8_t* w_base, int kb_base, int tid, uint64_t l2_pol) {
+    uint8_t* s_w, const uint8_t* w_base, int kb_base, int tid) {
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 8u * kSbB;
     constexpr int kSegs = 9;
@@ -577,7 +566,7 @@ __device__ __forceinline__ void sm86_cpasync_q4k_w16_4sb_ef(
                                    static_cast<size_t>(sr) * kRowBytes + k_off + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr * 4 + kb_l) * kSbB + static_cast<size_t>(hl) * 16u));
-            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, l2_pol);
+            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, 0ull);
         }
     }
 }
@@ -669,7 +658,7 @@ moe_w64_gu_exact_q4k_4cta_agx_kernel(
     constexpr size_t kRowBytes = 8u * kSbB;
 
     // Total static SMEM = 18,432 (double-buf 4-SB) + 2,048 (s_epi) + 2,688 (4-SB u_x) + 32 (s_tok)
-    //                   = 23,200 B <= 24,576 B -> 4 CTAs/SM (+33.3% occupancy vs stock 25,888 B 3-CTA!).
+    //                   = 23,200 B <= 24,576 B -> 4 CTAs/SM (+33.3% occupancy vs stock 25,888 B 3-CTA).
     __shared__ alignas(16) uint8_t s_w[2][16 * 4 * kSbB];
     __shared__ struct {
         float gate[kSm86ExactBN][32];
@@ -710,11 +699,6 @@ moe_w64_gu_exact_q4k_4cta_agx_kernel(
 
         const uint8_t* const blob = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(grp_ptr[grp]));
         const int m0 = m_tile * 32;
-        const bool multi_tile =
-            (ntile > 0 && static_cast<int>((tile_desc[ntile - 1] >> 17) & 0xFFFu) == grp) ||
-            (ntile + 1 < ntot && static_cast<int>((tile_desc[ntile + 1] >> 17) & 0xFFFu) == grp);
-        const uint64_t l2_pol = multi_tile ? sm86_l2_evict_normal_policy()
-                                           : strata::agx::sm86_l2_evict_first_policy();
 
         for (int pass = 0; pass < 4; ++pass) {
             const bool is_up = (pass >= 2);
@@ -723,7 +707,7 @@ moe_w64_gu_exact_q4k_4cta_agx_kernel(
                 blob + (is_up ? up_off : size_t(0)) + static_cast<size_t>(m0 + r_sub) * kRowBytes;
 
             // Kick Half 0 (kb = 0..3) into s_w[0]
-            sm86_cpasync_q4k_w16_4sb_ef(s_w[0], w_base, 0, tid, l2_pol);
+            sm86_cpasync_q4k_w16_4sb_ef(s_w[0], w_base, 0, tid);
             asm volatile("cp.async.commit_group;" ::: "memory");
 
             float ev[4][4];
@@ -774,7 +758,7 @@ moe_w64_gu_exact_q4k_4cta_agx_kernel(
                 if (j == 0) {
                     asm volatile("cp.async.wait_group 0;" ::: "memory");
                     __syncthreads();
-                    sm86_cpasync_q4k_w16_4sb_ef(s_w[1], w_base, 4, tid, l2_pol);
+                    sm86_cpasync_q4k_w16_4sb_ef(s_w[1], w_base, 4, tid);
                     asm volatile("cp.async.commit_group;" ::: "memory");
                 } else {
                     __syncthreads();
@@ -889,7 +873,7 @@ moe_w64_gu_exact_q4k_4cta_agx_kernel(
 }
 
 // =================================================================================================
-// 3. Q3_K (type 11) & Q2_K (type 10) 0-Spill 4-CTA/SM Exact 0-ULP GU Kernels (416 B -> 0 B spills)
+// 3. Q3_K (type 11) & Q2_K (type 10) 0-Reg-Spill 4-CTA/SM Exact 0-ULP GU Kernels (416 B -> 0 B ptxas reg-spills)
 // =================================================================================================
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -898,6 +882,7 @@ template <size_t SB_B, size_t SB_S, int N_SB, bool SPLIT_HALF>
 __device__ __forceinline__ void sm86_cpasync_unaligned_w64_hint(
     uint8_t* s_w, const uint8_t* w_base0, const uint8_t* w_base1, int kb, int tid,
     uintptr_t blob_lo, uintptr_t blob_hi, int multi_tile) {
+    (void) multi_tile;
     constexpr int kSegs = static_cast<int>(SB_S / 16u);
     constexpr size_t kRowBytes = static_cast<size_t>(N_SB) * SB_B;
     const size_t k_off = static_cast<size_t>(kb) * SB_B;
@@ -906,8 +891,6 @@ __device__ __forceinline__ void sm86_cpasync_unaligned_w64_hint(
     if (hl < kSegs) {
         const uint8_t* base = (!SPLIT_HALF || hw < 4) ? w_base0 : w_base1;
         const int r0 = (!SPLIT_HALF || hw < 4) ? (hw * 8) : ((hw - 4) * 8);
-        const uint64_t l2_pol = (multi_tile != 0) ? sm86_l2_evict_normal_policy()
-                                                  : strata::agx::sm86_l2_evict_first_policy();
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int sr = hw * 8 + i;
@@ -918,7 +901,7 @@ __device__ __forceinline__ void sm86_cpasync_unaligned_w64_hint(
             const bool full16 = (addr >= blob_lo) && (addr + 16u <= blob_hi);
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * SB_S + static_cast<size_t>(hl) * 16u));
-            sm86_cp_async_cg_16_z_hint(sm, full16 ? addr : safe16, full16 ? 16 : 0, l2_pol);
+            sm86_cp_async_cg_16_z_plain(sm, full16 ? addr : safe16, full16 ? 16 : 0);
         }
     }
 }
@@ -1100,7 +1083,7 @@ __device__ __forceinline__ void sm86_q2k_mma_sb_exact(
 }
 
 __device__ __forceinline__ void sm86_cpasync_q4k_down_w64_ef(
-    uint8_t* s_w, const uint8_t* w_down, int kb, int tid, uint64_t l2_pol) {
+    uint8_t* s_w, const uint8_t* w_down, int kb, int tid) {
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 2u * kSbB;
     constexpr int kSegs = 9;
@@ -1116,7 +1099,7 @@ __device__ __forceinline__ void sm86_cpasync_q4k_down_w64_ef(
                                    static_cast<size_t>(sr) * kRowBytes + k_off + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * kSbB + static_cast<size_t>(hl) * 16u));
-            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, l2_pol);
+            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, 0ull);
         }
     }
 }
@@ -1137,7 +1120,7 @@ moe_w64_gu_exact_q3k_4cta_agx_kernel(
     constexpr size_t kSbS = 128u;
     constexpr size_t kRowBytes = 8u * kSbB;
 
-    // Total static SMEM = 8,192 + 2,048 + 128 + 32 + 13,824 + 48 = 24,272 B <= 24,576 B (4 CTAs/SM, 0 spills).
+    // Total static SMEM = 8,192 + 2,048 + 128 + 32 + 13,824 + 48 = 24,272 B <= 24,576 B (4 CTAs/SM, 0 B ptxas reg-spills).
     __shared__ union {
         alignas(16) uint8_t sw[64 * kSbS];
         struct {
@@ -1395,7 +1378,7 @@ moe_w64_gu_exact_q2k_4cta_agx_kernel(
     constexpr size_t kSbS = 96u;
     constexpr size_t kRowBytes = 8u * kSbB;
 
-    // Total static SMEM = 6,144 + 2,048 + 128 + 256 + 32 + 12,288 + 48 = 20,944 B <= 24,576 B (4 CTAs/SM, 0 spills).
+    // Total static SMEM = 6,144 + 2,048 + 128 + 256 + 32 + 12,288 + 48 = 20,944 B <= 24,576 B (4 CTAs/SM, 0 B ptxas reg-spills).
     __shared__ union {
         alignas(16) uint8_t sw[64 * kSbS];
         struct {
@@ -1640,7 +1623,7 @@ moe_w64_down_exact_iq4xs_4cta_agx_kernel(
     constexpr size_t kSbS = 144u;
     constexpr size_t kRowBytes = 2u * kSbB;
 
-    // Total static SMEM = 18,432 + 2,048 + 128 + 32 = 20,640 B <= 24,576 B (4 CTAs/SM, 0 spills).
+    // Total static SMEM = 18,432 + 2,048 + 128 + 32 = 20,640 B <= 24,576 B (4 CTAs/SM, 0 B ptxas reg-spills).
     __shared__ union {
         alignas(16) uint8_t sw[2][64 * kSbS];
         alignas(16) float sout[kSm86ExactBN][64];
@@ -1779,7 +1762,7 @@ moe_w64_down_exact_q4k_4cta_agx_kernel(
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 2u * kSbB;
 
-    // Total static SMEM = 18,432 + 4,096 + 256 + 1,024 + 32 = 23,840 B <= 24,576 B (4 CTAs/SM, 0 spills).
+    // Total static SMEM = 18,432 + 4,096 + 256 + 1,024 + 32 = 23,840 B <= 24,576 B (4 CTAs/SM, 0 B ptxas reg-spills).
     __shared__ union {
         alignas(16) uint8_t sw[2][64 * kSbB];
         alignas(16) float sout[kSm86ExactBN][64];
@@ -1810,14 +1793,9 @@ moe_w64_down_exact_q4k_4cta_agx_kernel(
         const uint8_t* const blob = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(grp_ptr[grp]));
         const int m0 = m_tile * 64;
         const uint8_t* const w_down = blob + down_off + static_cast<size_t>(m0) * kRowBytes;
-        const bool multi_tile =
-            (ntile > 0 && static_cast<int>((tile_desc[ntile - 1] >> 17) & 0xFFFu) == grp) ||
-            (ntile + 1 < ntot && static_cast<int>((tile_desc[ntile + 1] >> 17) & 0xFFFu) == grp);
-        const uint64_t l2_pol = multi_tile ? sm86_l2_evict_normal_policy()
-                                           : strata::agx::sm86_l2_evict_first_policy();
 
-        sm86_cpasync_q4k_down_w64_ef(u.sw[0], w_down, 0, tid, l2_pol);
-        sm86_cpasync_q4k_down_w64_ef(u.sw[1], w_down, 1, tid, l2_pol);
+        sm86_cpasync_q4k_down_w64_ef(u.sw[0], w_down, 0, tid);
+        sm86_cpasync_q4k_down_w64_ef(u.sw[1], w_down, 1, tid);
         asm volatile("cp.async.commit_group;" ::: "memory");
 
         // 8 tokens x 2 sb x 8 b = 128 blocks -> 1 block per thread
@@ -1930,7 +1908,7 @@ moe_w64_down_exact_q4k_4cta_agx_kernel(
 }
 
 // =================================================================================================
-// 5. Triple-Pipe SASS-Overlapped 0-Spill 4-CTA/SM Exact 0-ULP Kernels (`STRATA_MOE_W64_TRIPLE_PIPE=1`)
+// 5. Triple-Pipe SASS-Overlapped 0-Reg-Spill 4-CTA/SM Exact 0-ULP Kernels (`STRATA_MOE_W64_TRIPLE_PIPE=1`)
 //    Overlaps Pipe 1 (TC IMMA) || Pipe 2 (Split Half-0/Half-1 LDGSTS cp.async) ||
 //    Pipe 3 (INT32 ALU LOP3+PRMT nibble unpack + s_xq32 load) with 100.000% bit-exact 0-ULP math.
 // =================================================================================================
@@ -1984,6 +1962,7 @@ template <int HALF>
 __device__ __forceinline__ void sm86_cpasync_iq4xs_w64_ef_half(
     uint8_t* s_w, const uint8_t* w_gate, const uint8_t* w_up, int kb, int tid,
     uintptr_t blob_lo, uintptr_t blob_hi, int multi_tile) {
+    (void) multi_tile;
     constexpr size_t kSbB = 136u;
     constexpr size_t kSbS = 144u;
     constexpr int kSegs = 9;
@@ -1994,8 +1973,6 @@ __device__ __forceinline__ void sm86_cpasync_iq4xs_w64_ef_half(
     if (hl < kSegs) {
         const uint8_t* base = (hw < 4) ? w_gate : w_up;
         const int r0 = (hw < 4) ? (hw * 8) : ((hw - 4) * 8);
-        const uint64_t l2_pol = (multi_tile != 0) ? sm86_l2_evict_normal_policy()
-                                                  : strata::agx::sm86_l2_evict_first_policy();
         constexpr int i_beg = HALF * 4;
 #pragma unroll 1
         for (int i = i_beg; i < i_beg + 4; ++i) {
@@ -2007,7 +1984,7 @@ __device__ __forceinline__ void sm86_cpasync_iq4xs_w64_ef_half(
             const bool full16 = (addr >= blob_lo) && (addr + 16u <= blob_hi);
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * kSbS + static_cast<size_t>(hl) * 16u));
-            sm86_cp_async_cg_16_z_hint(sm, full16 ? addr : safe16, full16 ? 16 : 0, l2_pol);
+            sm86_cp_async_cg_16_z_plain(sm, full16 ? addr : safe16, full16 ? 16 : 0);
         }
     }
 }
@@ -2016,6 +1993,7 @@ template <size_t SB_B, size_t SB_S, int N_SB, bool SPLIT_HALF, int HALF>
 __device__ __forceinline__ void sm86_cpasync_unaligned_w64_hint_half(
     uint8_t* s_w, const uint8_t* w_base0, const uint8_t* w_base1, int kb, int tid,
     uintptr_t blob_lo, uintptr_t blob_hi, int multi_tile) {
+    (void) multi_tile;
     constexpr int kSegs = static_cast<int>(SB_S / 16u);
     constexpr size_t kRowBytes = static_cast<size_t>(N_SB) * SB_B;
     const size_t k_off = static_cast<size_t>(kb) * SB_B;
@@ -2024,8 +2002,6 @@ __device__ __forceinline__ void sm86_cpasync_unaligned_w64_hint_half(
     if (hl < kSegs) {
         const uint8_t* base = (!SPLIT_HALF || hw < 4) ? w_base0 : w_base1;
         const int r0 = (!SPLIT_HALF || hw < 4) ? (hw * 8) : ((hw - 4) * 8);
-        const uint64_t l2_pol = (multi_tile != 0) ? sm86_l2_evict_normal_policy()
-                                                  : strata::agx::sm86_l2_evict_first_policy();
         constexpr int i_beg = HALF * 4;
 #pragma unroll 1
         for (int i = i_beg; i < i_beg + 4; ++i) {
@@ -2037,14 +2013,14 @@ __device__ __forceinline__ void sm86_cpasync_unaligned_w64_hint_half(
             const bool full16 = (addr >= blob_lo) && (addr + 16u <= blob_hi);
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * SB_S + static_cast<size_t>(hl) * 16u));
-            sm86_cp_async_cg_16_z_hint(sm, full16 ? addr : safe16, full16 ? 16 : 0, l2_pol);
+            sm86_cp_async_cg_16_z_plain(sm, full16 ? addr : safe16, full16 ? 16 : 0);
         }
     }
 }
 
 template <int HALF>
 __device__ __forceinline__ void sm86_cpasync_q4k_w16_4sb_ef_half(
-    uint8_t* s_w, const uint8_t* w_base, int kb_base, int tid, uint64_t l2_pol) {
+    uint8_t* s_w, const uint8_t* w_base, int kb_base, int tid) {
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 8u * kSbB;
     constexpr int kSegs = 9;
@@ -2062,14 +2038,14 @@ __device__ __forceinline__ void sm86_cpasync_q4k_w16_4sb_ef_half(
                                    static_cast<size_t>(sr) * kRowBytes + k_off + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr * 4 + kb_l) * kSbB + static_cast<size_t>(hl) * 16u));
-            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, l2_pol);
+            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, 0ull);
         }
     }
 }
 
 template <int HALF>
 __device__ __forceinline__ void sm86_cpasync_q4k_down_w64_ef_half(
-    uint8_t* s_w, const uint8_t* w_down, int kb, int tid, uint64_t l2_pol) {
+    uint8_t* s_w, const uint8_t* w_down, int kb, int tid) {
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 2u * kSbB;
     constexpr int kSegs = 9;
@@ -2086,7 +2062,7 @@ __device__ __forceinline__ void sm86_cpasync_q4k_down_w64_ef_half(
                                    static_cast<size_t>(sr) * kRowBytes + k_off + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * kSbB + static_cast<size_t>(hl) * 16u));
-            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, l2_pol);
+            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, 0ull);
         }
     }
 }
@@ -2344,7 +2320,7 @@ moe_w64_gu_exact_iq4xs_triple_pipe_4cta_agx_kernel(
         };
 
         // Half 0 (kb in {0, 4, 2, 6}): exact 0-ULP binary tree order.
-        // Park 7 floats of (kb0+kb4) into s_p0_park BEFORE kb=2/6 so p0 + tmp stay <= 128 regs (0 spills).
+        // Park 7 floats of (kb0+kb4) into s_p0_park BEFORE kb=2/6 so p0 + tmp stay <= 128 regs (0 B ptxas reg-spills).
         float p0_hi[6][4];
         float p0_b1_3;
         {
@@ -2433,7 +2409,7 @@ moe_w64_gu_exact_iq4xs_triple_pipe_4cta_agx_kernel(
                 __syncthreads();
             }
             // u.sw[0] (9,216 B = 18 floats/thread) is dead during kb=7 (next_kb == -1); park p0_hi[0..3][0..3]
-            // plus p0_hi[4][0..1] (18 floats/thread = 9,216 B, bank-conflict-free) so kb=7 stays <= 128 regs (0 spills).
+            // plus p0_hi[4][0..1] (18 floats/thread = 9,216 B, bank-conflict-free) so kb=7 stays <= 128 regs (0 B ptxas reg-spills).
             float* const s_p0_hi_park = reinterpret_cast<float*>(u.sw[0]);
 #pragma unroll
             for (int pb = 0; pb < 4; ++pb) {
@@ -2561,7 +2537,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 8u * kSbB;
 
-    // Total static SMEM = 23,200 B <= 24,576 B (4 CTAs/SM, 0 spills).
+    // Total static SMEM = 23,200 B <= 24,576 B (4 CTAs/SM, 0 B ptxas reg-spills).
     __shared__ alignas(16) uint8_t s_w[2][16 * 4 * kSbB];
     __shared__ struct {
         float gate[kSm86ExactBN][32];
@@ -2601,11 +2577,6 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
 
         const uint8_t* const blob = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(grp_ptr[grp]));
         const int m0 = m_tile * 32;
-        const bool multi_tile =
-            (ntile > 0 && static_cast<int>((tile_desc[ntile - 1] >> 17) & 0xFFFu) == grp) ||
-            (ntile + 1 < ntot && static_cast<int>((tile_desc[ntile + 1] >> 17) & 0xFFFu) == grp);
-        const uint64_t l2_pol = multi_tile ? sm86_l2_evict_normal_policy()
-                                           : strata::agx::sm86_l2_evict_first_policy();
 
         auto w_base_for_pass = [&](int p) -> const uint8_t* {
             const bool is_up = (p >= 2);
@@ -2614,7 +2585,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
         };
 
         // Kick pass 0 Half 0 (kb = 0..3) into s_w[0]
-        sm86_cpasync_q4k_w16_4sb_ef(s_w[0], w_base_for_pass(0), 0, tid, l2_pol);
+        sm86_cpasync_q4k_w16_4sb_ef(s_w[0], w_base_for_pass(0), 0, tid);
         asm volatile("cp.async.commit_group;" ::: "memory");
 
         auto load_x_4sb = [&](int kb_base, int j) {
@@ -2671,7 +2642,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
                 sm86_mma_m16n8k16(d1, a0_1, a1_1, b0_1);
 
                 if (fire_half1 && kb_l == 1) {
-                    sm86_cpasync_q4k_w16_4sb_ef_half<1>(sw_pf, w_pf, kb_pf, tid, l2_pol);
+                    sm86_cpasync_q4k_w16_4sb_ef_half<1>(sw_pf, w_pf, kb_pf, tid);
                     asm volatile("cp.async.commit_group;" ::: "memory");
                 }
 
@@ -2721,7 +2692,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
                 if (j == 0) {
                     asm volatile("cp.async.wait_group 0;" ::: "memory");
                     __syncthreads();
-                    sm86_cpasync_q4k_w16_4sb_ef_half<0>(s_w[1], w_base, 4, tid, l2_pol);
+                    sm86_cpasync_q4k_w16_4sb_ef_half<0>(s_w[1], w_base, 4, tid);
                 } else {
                     __syncthreads();
                 }
@@ -2737,7 +2708,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
                     asm volatile("cp.async.wait_group 0;" ::: "memory");
                     __syncthreads();
                     if (w_next != nullptr) {
-                        sm86_cpasync_q4k_w16_4sb_ef_half<0>(s_w[0], w_next, 0, tid, l2_pol);
+                        sm86_cpasync_q4k_w16_4sb_ef_half<0>(s_w[0], w_next, 0, tid);
                     }
                 } else {
                     __syncthreads();
@@ -2805,7 +2776,7 @@ moe_w64_down_exact_iq4xs_triple_pipe_4cta_agx_kernel(
     constexpr size_t kSbS = 144u;
     constexpr size_t kRowBytes = 2u * kSbB;
 
-    // Total static SMEM = 20,640 B <= 24,576 B (4 CTAs/SM, 0 spills).
+    // Total static SMEM = 20,640 B <= 24,576 B (4 CTAs/SM, 0 B ptxas reg-spills).
     __shared__ union {
         alignas(16) uint8_t sw[2][64 * kSbS];
         alignas(16) float sout[kSm86ExactBN][64];
@@ -2946,7 +2917,7 @@ moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 2u * kSbB;
 
-    // Total static SMEM = 23,840 B <= 24,576 B (4 CTAs/SM, 0 spills).
+    // Total static SMEM = 23,840 B <= 24,576 B (4 CTAs/SM, 0 B ptxas reg-spills).
     __shared__ union {
         alignas(16) uint8_t sw[2][64 * kSbB];
         alignas(16) float sout[kSm86ExactBN][64];
@@ -2977,14 +2948,9 @@ moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
         const uint8_t* const blob = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(grp_ptr[grp]));
         const int m0 = m_tile * 64;
         const uint8_t* const w_down = blob + down_off + static_cast<size_t>(m0) * kRowBytes;
-        const bool multi_tile =
-            (ntile > 0 && static_cast<int>((tile_desc[ntile - 1] >> 17) & 0xFFFu) == grp) ||
-            (ntile + 1 < ntot && static_cast<int>((tile_desc[ntile + 1] >> 17) & 0xFFFu) == grp);
-        const uint64_t l2_pol = multi_tile ? sm86_l2_evict_normal_policy()
-                                           : strata::agx::sm86_l2_evict_first_policy();
 
-        // Kick kb=0 first while loading all 128 Q8_1 blocks; overlap kb=1 split Half-0/Half-1 during qi=0 kb=0 IMMA!
-        sm86_cpasync_q4k_down_w64_ef(u.sw[0], w_down, 0, tid, l2_pol);
+        // Kick kb=0 first while loading all 128 Q8_1 blocks; overlap kb=1 split Half-0/Half-1 during qi=0 kb=0 IMMA.
+        sm86_cpasync_q4k_down_w64_ef(u.sw[0], w_down, 0, tid);
         asm volatile("cp.async.commit_group;" ::: "memory");
 
         {
@@ -3033,7 +2999,7 @@ moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
         // qi = 0 (q4 = 0): overlap Half-0 (before ji=0) and Half-1 (inside ji=1 IMMA) of u.sw[1] (kb=1).
         {
             float t0_0[4][4];
-            sm86_cpasync_q4k_down_w64_ef_half<0>(u.sw[1], w_down, 1, tid, l2_pol);
+            sm86_cpasync_q4k_down_w64_ef_half<0>(u.sw[1], w_down, 1, tid);
 
             uint32_t a0_0, a1_0, a0_1, a1_1, b0_0, b0_1;
             sm86_q4k_load_nibs_xq(
@@ -3052,7 +3018,7 @@ moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
                 sm86_mma_m16n8k16(d1, a0_1, a1_1, b0_1);
 
                 if (ji == 1) {
-                    sm86_cpasync_q4k_down_w64_ef_half<1>(u.sw[1], w_down, 1, tid, l2_pol);
+                    sm86_cpasync_q4k_down_w64_ef_half<1>(u.sw[1], w_down, 1, tid);
                     asm volatile("cp.async.commit_group;" ::: "memory");
                 }
                 if (ji < 3) {
@@ -3227,8 +3193,8 @@ inline void log_moe_w64_triple_pipe_once(const char* stage, int qtype) noexcept 
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
-                     "[strata-agx] moe_w64_triple_pipe: active "
-                     "(STRATA_MOE_W64_TRIPLE_PIPE=1, 4-CTA/SM 0-ULP exact, first=%s type=%d)\n",
+                     "[strata-agx] moe_w64_tc_overlap: active "
+                     "(STRATA_MOE_W64_TRIPLE_PIPE=1, 2-stage SMEM LDGSTS||PRMT+LOP3||IMMA, 4-CTA/SM 0-ULP exact, first=%s type=%d)\n",
                      stage, qtype);
     }
 }

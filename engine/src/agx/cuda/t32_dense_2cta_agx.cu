@@ -1,17 +1,8 @@
-// src/agx/cuda/t32_dense_2cta_agx.cu - True 2-CTA/SM (__launch_bounds__(512, 2), <=64 GPRs,
-// 0 spills) 0.000000-ULP Q8_0 multi-matrix and Q6_K single-matrix exact dense kernels for
-// T=17..32 on sm_80+ (STRATA_T32_DENSE_2CTA=1, default 0).
-//
-// Architectural improvements over upstream t32_dense_exact.cuh (which falls back to 1 CTA/SM
-// under STRATA_AGX_EXT due to >64 GPR pressure):
-//   - Q8_0 multi (`q8_0_tc_exact_w32_2cta_kernel`): flushes persistent sum_w into SMEM
-//     `sm.sum[8][4][32][8]` (32 KiB) with single-buffered L2-hot `sm.sx[32][304]` (9.5 KiB) +
-//     double-buffered `sm.sw[2][8][272]` (4.25 KiB) = 46,848 B (<=48 KiB static, 2x <=99 KiB
-//     carveout), and recomputes w/x0/x1 staging addresses & epilogue y ptrs on the fly ->
-//     <=52 GPRs, 0 spills, true 2 CTAs/SM (66.7% occupancy on sm_86/sm_89)!
-//   - Q6_K single (`q6k_tc_exact_w32_2cta_kernel`): keeps 46,336 B SMEM, recomputes compact
-//     `kw` coordinates and w/x0/x1 staging pointers inside lambdas, and scopes tile-a / tile-b
-//     d8/xb temporaries inside w4=0..3 -> <=56 GPRs, 0 spills, true 2 CTAs/SM!
+// src/agx/cuda/t32_dense_2cta_agx.cu - 2-CTA/SM (`__launch_bounds__(512, 2)`, <=64 GPRs,
+// 0 B ptxas reg-spills) 0-ULP Q8_0 multi-matrix and Q6_K single-matrix exact dense kernels for
+// T=17..32 on sm_80+ (`STRATA_T32_DENSE_2CTA=1`, default 0).
+// Flushes Q8_0 persistent accumulators into SMEM (`<= 48 KiB` static) and recomputes compact
+// staging pointers inside loops to hold <=56 GPRs and 2 CTAs/SM on sm_86/sm_89.
 
 #include "strata/agx/cuda/moe_wide_tc_agx.hpp"
 #include "strata/agx/moe_kqp_marlin_env.hpp"
@@ -102,7 +93,7 @@ q8_0_tc_exact_w32_2cta_kernel(const uint8_t* __restrict__ w0, float* y0, int n0,
     const int tid    = static_cast<int>(threadIdx.x);
     const int chunks = n_in >> 8;
 
-    // Select active matrix slice (re-derived in epilogue so y/n_out/m0 stay off live GPRs!).
+    // Select active matrix slice (re-derived in epilogue so y/n_out/m0 stay off live GPRs).
     const uint8_t* weights_m0 = nullptr;
     int rows_rem = 0;
     {
@@ -521,7 +512,7 @@ q6k_tc_exact_w32_2cta_kernel(const uint8_t* __restrict__ weights,
             }
         }
 
-        // Recompute compact kw/lane coordinates inline -> zero Q6KwCoords GPRs live across staging!
+        // Recompute compact kw/lane coordinates inline -> zero Q6KwCoords GPRs live across staging.
         const int warp = tid >> 5;
         const int lane = tid & 31;
         const int kw   = warp & 7;
@@ -564,8 +555,8 @@ q6k_tc_exact_w32_2cta_kernel(const uint8_t* __restrict__ weights,
         const int xq_off0 = b0_x * kBlockXBytes + 4 + half16 * 16 + tig * 4;
         const int xq_off1 = b1_x * kBlockXBytes + 4 + half16 * 16 + tig * 4;
 
-        // Scope tile A then tile B so d8/xb live ranges never overlap (cuts peak live GPRs by 6!).
-        // Uniform warp-level has_b guard skips dead tile B MMAs/SMEM for tw==1 on T=17..24!
+        // Scope tile A then tile B so d8/xb live ranges never overlap (cuts peak live GPRs by 6).
+        // Uniform warp-level has_b guard skips dead tile B MMAs/SMEM for tw==1 on T=17..24.
         {
             const float d8_00a = (t0_a     < T) ? t2c_smem_fp16(&sm.sx[t0_a][b0_x * kBlockXBytes])     : 0.0f;
             const float d8_01a = (t0_a + 1 < T) ? t2c_smem_fp16(&sm.sx[t0_a + 1][b0_x * kBlockXBytes]) : 0.0f;
@@ -689,6 +680,21 @@ q6k_tc_exact_w32_2cta_kernel(const uint8_t* __restrict__ weights,
 #endif
 }
 
+std::atomic<int> g_t32_2cta_carveout[64]{};
+
+bool t32_2cta_set_carveout_current_dev(int dev) noexcept {
+    const cudaError_t e0 = cudaFuncSetAttribute(
+        q8_0_tc_exact_w32_2cta_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    const cudaError_t e1 = cudaFuncSetAttribute(
+        q6k_tc_exact_w32_2cta_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    if (e0 == cudaSuccess && e1 == cudaSuccess) {
+        g_t32_2cta_carveout[dev].store(1, std::memory_order_release);
+        return true;
+    }
+    (void) cudaGetLastError();
+    return false;
+}
+
 bool t32_2cta_device_ready(cudaStream_t stream, int& dev_out) noexcept {
     dev_out = -1;
     int dev = 0;
@@ -715,21 +721,20 @@ bool t32_2cta_device_ready(cudaStream_t stream, int& dev_out) noexcept {
     if (cap <= 0) return false;
 
     // Mandatory PreferredSharedMemoryCarveout=100 for 2 CTAs/SM (~95 KiB <= 99 KiB on sm_86/sm_89).
-    // Swap to cudaStreamCaptureModeRelaxed (matching cudaFuncGetAttributes above) so first-use inside
-    // CUDA Graph capture still configures carveout=100 instead of silently staying at 1 CTA/SM.
-    (void) stream;
-    static std::atomic<int> carveout[64]{};
-    if (carveout[dev].load(std::memory_order_acquire) == 0) {
+    // verifier_on_init_agx pre-warms carveout=100 strictly outside CUDA Graph capture; keep
+    // cudaStreamCaptureModeRelaxed here as defense-in-depth so any edge caller inside capture
+    // never drops to 1 CTA/SM or poisons capture state.
+    if (g_t32_2cta_carveout[dev].load(std::memory_order_acquire) == 0) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool non_capturing =
+            (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone);
+        if (!non_capturing) (void) cudaGetLastError();
         cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
         const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-        const cudaError_t e0 = cudaFuncSetAttribute(
-            q8_0_tc_exact_w32_2cta_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        const cudaError_t e1 = cudaFuncSetAttribute(
-            q6k_tc_exact_w32_2cta_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        if (e0 != cudaSuccess || e1 != cudaSuccess) (void) cudaGetLastError();
+        const bool ok = t32_2cta_set_carveout_current_dev(dev);
         if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&prev_mode);
-        if (e0 == cudaSuccess && e1 == cudaSuccess) {
-            carveout[dev].store(1, std::memory_order_release);
+        if (!ok && non_capturing) {
+            g_t32_2cta_carveout[dev].store(-1, std::memory_order_release);
         }
     }
     dev_out = dev;
@@ -785,6 +790,32 @@ bool t32_2cta_ptr_local_vram(const void* ptr, int dev) noexcept {
 }
 
 }  // namespace
+
+void prewarm_t32_dense_2cta_carveout(int dev) noexcept {
+    if (dev < 0 || dev >= 64 || !strata::agx::t32_dense_2cta_enabled()) return;
+    if (g_t32_2cta_carveout[dev].load(std::memory_order_acquire) != 0) return;
+    int prev_dev = -1;
+    bool restore_dev = false;
+    if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+    } else if (prev_dev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        restore_dev = true;
+    }
+    if (!t32_2cta_set_carveout_current_dev(dev)) {
+        g_t32_2cta_carveout[dev].store(-1, std::memory_order_release);
+    }
+    if (restore_dev) {
+        if (cudaSetDevice(prev_dev) != cudaSuccess) (void) cudaGetLastError();
+    }
+}
 
 bool try_t32_dense_2cta_q8_multi_agx(bool eligible_gate,
                                      const void* x_q8_1, int n_in, int ncols,
@@ -849,7 +880,7 @@ bool try_t32_dense_2cta_q6_single_agx(bool eligible_gate,
     if (!t32_2cta_ptr_local_vram(weights, dev) || !t32_2cta_ptr_local_vram(x_q8_1, dev)) return false;
 
     // For K=2048 at T=17..18 (exact 3x6=18 balance) or large Q6_K LM heads (N>=16384, L2::evict_first),
-    // the 2-CTA/SM single-slab nospill kernel is 35-40% faster than 8-barrier TC staging at 0-ULP!
+    // the 2-CTA/SM single-slab nospill kernel is 35-40% faster than 8-barrier TC staging at 0-ULP.
     if (n_in == 2048 && (ncols <= 18 || n_out >= 16384)) {
         if (strata::agx::try_dense_exact_nospill_cuda_agx(
                 kTypeQ6_K, weights, x_q8_1, y, n_in, n_out, ncols, stream, /*force_enable=*/true)) {

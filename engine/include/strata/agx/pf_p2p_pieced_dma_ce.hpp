@@ -11,7 +11,7 @@
 //       2. `cudaStreamWaitEvent(ce_p2p, dst_unpack_done_ev)` (consumer prior unpack on `slot` -> P2P DMA CE),
 //       3. per-piece `cudaEventRecord(piece_ev[i], ce_p2p)` + final `cudaEventRecord(p2p_ev, ce_p2p)`,
 //       4. consumer `cudaStreamWaitEvent(dst_cs, piece_ev[i])` -> pipelined unpack of piece `i` while
-//          pieces `i+1..N-1` remain in flight over PCIe/P2P!
+//          pieces `i+1..N-1` remain in flight over PCIe/P2P.
 //   - Exact 0-ULP byte identity (pure DMA peer copy, zero arithmetic modification).
 //   - CUDA Graph capture safe (fails closed when stream is capturing) and Anti-Xid teardown safe
 //     (`cudaErrorCudartUnloading` guard + stream sync before destroy).

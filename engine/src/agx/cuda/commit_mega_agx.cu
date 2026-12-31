@@ -1,36 +1,16 @@
-// src/agx/cuda/commit_mega_agx.cu - Single-launch per-GPU heterogeneous stage commit mega-kernel
-// (`STRATA_FUSE_COMMIT_MEGA=1`, default 0, 0-ULP `memcmp == 0` across all 5 commit ranges).
-//
-// Self-contained `-rdc=false` CUDA TU compiled into `strata_kernels` WITHOUT `-use_fast_math`.
-// Replaces per-layer / per-slot commit launches on each PP stage with ONE 1D warp-per-CTA kernel
-// (`blockDim.x == 32`, `__launch_bounds__(32, 16)`, 0 B SMEM, 0 `__syncthreads()`, 0 spills on
-// sm_86 and sm_89, 100% CUDA-Graph-capture safe, zero `cudaMalloc`):
-//
-//   - Range A (`mirror_commit ? n_runs : 0` CTAs):
-//       Coherently mirrors mapped host `commit_src[0..commit_stride-1]` -> `commit_dst[...]`.
-//       All other ranges read `commit_src` directly via `ld.global.cv.s32` (0 cross-CTA sync).
-//   - Range D (`n_qsa_entries` CTAs):
-//       Restores `tail` from `tail_src` (when non-null) and appends `ntok` steps from `idx_raw_base`
-//       using `pos = commit_src[2 + step_idx]`, bit-identical (`0-ULP`) to `native_qsa_indexer_append`
-//       / `native_qsa_indexer_append_groups` (exact FP16 round-trip, exact 1-warp `(p0+p2)+(p1+p3)`
-//       RMSNorm reduction, exact `--use_fast_math` PTX twin for `rsqrt`/`pow`/`cos`/`sin`/`log`,
-//       exact YaRN/Linear/None scaling, exact M-RoPE table lookup, exact paged & unpaged writeback).
-//   - Range B (`n_gdn * n_runs` CTAs):
-//       GDN `d_conv = 4` conv history commit (`keep = commit_src[0]`), bit-identical to `gdn_conv_commit`.
-//   - Range E (`has_ple ? n_runs : 0` CTAs):
-//       PLE history `copy_indexed` using `idx = commit_src[1]` (skipped if `idx < 0`).
-//   - Range C (`n_gdn * n_runs * h_v * 16` CTAs, `128/8 = 16` col-groups x 32 threads):
-//       GDN state-only recurrence commit (`keep = commit_src[0]`), bit-identical to
-//       `gdn_step_norm_multi_kernel<false, false>`: honors `STRATA_GDN_QH` (`-DSTRATA_GDN_PAIR_GROUPED`),
-//       warp-hoisted `g = __expf(...)` and `b`, strict left-to-right `((k0 + k1) + k2) + k3`,
-//       `delta = (v - g * kv_col) * b`, `s[r] = fmaf(g, s[r], k * delta)`, and streaming
-//       `ld.global.cs.f32` / `st.global.cs.f32` (`LDG.E.EF` / `STG.E.EF`, 0 L2 eviction).
+// src/agx/cuda/commit_mega_agx.cu - Single-launch per-GPU stage commit mega-kernel
+// (`STRATA_FUSE_COMMIT_MEGA=1`, default 0; 0-ULP FP parity across all 5 commit ranges).
+// Compiled without `-use_fast_math`; 32 threads/CTA (`__launch_bounds__(32, 16)`), 0 B SMEM,
+// 0 B ptxas local-memory register spills on sm_86/sm_89, CUDA-Graph capture-safe.
+// Fuses commit_src mirror (Range A), QSA indexer append (Range D), GDN conv commit (Range B),
+// PLE history copy (Range E), and GDN state-only recurrence commit with streaming loads/stores (Range C).
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/gdn_replay_ssm.hpp"
 #include "strata/agx/gdn_transposed_zbarrier.hpp"
 #include "strata/agx/indirect_slot_map.hpp"
+#include "strata/agx/mrope_decoupled.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -49,6 +29,7 @@ namespace {
 
 static_assert(sizeof(CommitMegaParamAgx) + 64 <= 4096,
               "CommitMegaParamAgx + extra args must fit 4096-byte CUDA constant param bank");
+static_assert(kMropeSlotStride == 8, "M-RoPE slot record indexing assumes kMropeSlotStride == 8");
 
 #if defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7))
@@ -71,6 +52,16 @@ __device__ __forceinline__ int32_t cm_ld_cv_i32(const int32_t* ptr) {
     return v;
 #else
     return *static_cast<const volatile int32_t*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ int32_t cm_ld_cg_s32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    int32_t v;
+    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
 #endif
 }
 
@@ -237,7 +228,7 @@ commit_mega_stage_kernel(const STRATA_CM_GRID_CONST CommitMegaParamAgx p,
         const int32_t* pos_ptr = rd.commit_src + 2;
         const int max_cells = e.max_cells;
         const int n_steps   = rd.ntok;
-        const int pair      = lane;  // ROT/2 == 32 == warp width!
+        const int pair      = lane;  // ROT/2 == 32 == warp width.
         const float pair_pow = __powf(theta_scale, static_cast<float>(pair));
 
         for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
@@ -589,7 +580,8 @@ __device__ __forceinline__ void cm_qsa_append_warp(
     float rope_ext_factor,
     float rope_attn_factor,
     const int32_t* __restrict__ mtab,
-    bool cv_pos) {
+    bool cv_pos,
+    const int32_t* __restrict__ mrope_delta_ptr = nullptr) {
     const int lane = static_cast<int>(threadIdx.x);
     const int pair = lane;
     const float pair_pow = __powf(theta_scale, static_cast<float>(pair));
@@ -645,8 +637,31 @@ __device__ __forceinline__ void cm_qsa_append_warp(
                 }
 
                 const int b = pos >> 2;
-                const int rope_pos = (pos == 0) ? 0 : (kQsaR * b);
-                const int rot_p = (pos == 0) ? 0 : strata::kernels::mrope_pos(mtab, rope_pos, pair);
+                const int block_cell = kQsaR * b;
+                int rot_p = 0;
+                if (pos != 0) {
+                    if (mtab != nullptr) {
+                        rot_p = strata::kernels::mrope_pos(mtab, block_cell, pair);
+                    } else if (mrope_delta_ptr != nullptr) {
+                        int md = 0;
+                        int bc = -1;
+                        if (lane == 0) {
+                            md = cm_ld_cg_s32(mrope_delta_ptr);
+                            bc = cm_ld_cg_s32(mrope_delta_ptr + 1);
+                        }
+                        md = __shfl_sync(0xffffffffu, md, 0);
+                        bc = __shfl_sync(0xffffffffu, bc, 0);
+                        if (bc >= 0 && block_cell == bc) {
+                            int b_axis = 0;
+                            if (lane < 3) b_axis = cm_ld_cg_s32(mrope_delta_ptr + 2 + lane);
+                            rot_p = __shfl_sync(0xffffffffu, b_axis, pair % 3);
+                        } else {
+                            rot_p = block_cell + md;
+                        }
+                    } else {
+                        rot_p = block_cell;
+                    }
+                }
                 const float theta_extrap = static_cast<float>(rot_p) * pair_pow;
                 float cs_c, cs_s;
                 cm_rope_scaled_angle_fm(theta_extrap, rope_freq_scale, rope_corr_low, rope_corr_high,
@@ -696,7 +711,7 @@ __device__ __forceinline__ void cm_qsa_append_warp(
                         }
                     }
                 }
-                if (lane == 0 && pos != 0) *block_pos = rope_pos;
+                if (lane == 0 && pos != 0) *block_pos = block_cell;
             }
         }
         if (n_steps > 1) __syncwarp();
@@ -720,24 +735,29 @@ qsa_indexer_append_fp32_indirect_kernel(
     float rope_corr_high,
     float rope_ext_factor,
     float rope_attn_factor,
-    const int32_t* __restrict__ mtab) {
+    const int32_t* __restrict__ mtab,
+    const int32_t* __restrict__ mdelta_base) {
     const int ri = static_cast<int>(blockIdx.x);
     if (ri >= cm_ind_ld_i32(&d_desc->n_runs)) return;
     const int b     = cm_ind_ld_i8(d_desc->run_slot, ri);
     const int first = cm_ind_ld_i8(d_desc->run_first, ri);
     const int ntok  = cm_ind_ld_i8(d_desc->run_ntok, ri);
-    if (b < 0 || b >= d_tbl->n_slots || ntok <= 0) return;
+    if (qi_l < 0 || qi_l >= d_tbl->n_qsa_stage || b < 0 || b >= d_tbl->n_slots || first < 0 || ntok <= 0) return;
     const auto& ql = d_tbl->qsa[qi_l];
     float* tail = ql.idx_tail[b];
-    float* dead = const_cast<float*>(ql.idx_dead[b]);
+    float* dead = ql.idx_dead[b];
     float* pooled = ql.idx_pooled[b];
     int32_t* block_pos = ql.idx_block_pos[b];
     if (!tail || !dead || !pooled || !block_pos) return;
+    const int32_t* mdelta_ptr =
+        (mdelta_base != nullptr && b < kMropeMaxSlots)
+            ? (mdelta_base + (static_cast<size_t>(b) << 3))
+            : nullptr;
     cm_qsa_append_warp(tail, dead, pooled, block_pos, ql.page_table[b], ql.total_pages[b],
                        ql.max_cells[b], gamma, raw + static_cast<size_t>(first) * kQsaD,
                        pos + static_cast<size_t>(first) * static_cast<size_t>(pos_stride),
                        pos_stride, ntok, eps, theta_scale, rope_freq_scale, rope_corr_low,
-                       rope_corr_high, rope_ext_factor, rope_attn_factor, mtab, false);
+                       rope_corr_high, rope_ext_factor, rope_attn_factor, mtab, false, mdelta_ptr);
 }
 
 // Sites #13 & #14: indirect deferred stage commit mega-kernel reading IndirectSlotMapDesc[g][buf]
@@ -748,6 +768,7 @@ commit_mega_indirect_kernel(const STRATA_CM_GRID_CONST IndirectCommitMegaParamAg
                             const IndirectSlotMapDesc* __restrict__ d_desc,
                             const IndirectSlotTableDev* __restrict__ d_tbl,
                             float theta_scale, const int32_t* __restrict__ mtab,
+                            const int32_t* __restrict__ mdelta_base,
                             uint32_t off_d, uint32_t off_b, uint32_t off_e, uint32_t off_c) {
     const uint32_t bid  = blockIdx.x;
     const int      lane = static_cast<int>(threadIdx.x);
@@ -773,15 +794,16 @@ commit_mega_indirect_kernel(const STRATA_CM_GRID_CONST IndirectCommitMegaParamAg
         const uint32_t idx_d = bid - off_d;
         const uint32_t ql = idx_d / max_runs_u;
         const int ri = static_cast<int>(idx_d - ql * max_runs_u);
-        if (ri >= n_runs || static_cast<int>(ql) >= p.n_qsa) return;
+        if (ri >= n_runs || static_cast<int>(ql) >= p.n_qsa || static_cast<int>(ql) >= d_tbl->n_qsa_stage) return;
         const int b     = cm_ind_ld_i8(d_desc->run_slot, ri);
         const int first = cm_ind_ld_i8(d_desc->run_first, ri);
         const int ntok  = cm_ind_ld_i8(d_desc->run_ntok, ri);
-        if (b < 0 || b >= d_tbl->n_slots || ntok <= 0) return;
+        if (b < 0 || b >= d_tbl->n_slots || first < 0 || ntok <= 0 ||
+            static_cast<int64_t>(2 + ntok) > p.commit_stride) return;
 
         const auto& qs = d_tbl->qsa[ql];
         float* tail = qs.idx_tail[b];
-        float* dead = const_cast<float*>(qs.idx_dead[b]);
+        float* dead = qs.idx_dead[b];
         float* pooled = qs.idx_pooled[b];
         int32_t* block_pos = qs.idx_block_pos[b];
         if (!tail || !dead || !pooled || !block_pos) return;
@@ -800,10 +822,14 @@ commit_mega_indirect_kernel(const STRATA_CM_GRID_CONST IndirectCommitMegaParamAg
             (static_cast<size_t>(ql) * static_cast<size_t>(p.qsa_layer_rows) +
              static_cast<size_t>(first)) * kQsaD;
         const int32_t* pos_ptr = p.commit_src_base + static_cast<size_t>(b) * static_cast<size_t>(p.commit_stride) + 2;
+        const int32_t* mdelta_ptr =
+            (mdelta_base != nullptr && b < kMropeMaxSlots)
+                ? (mdelta_base + (static_cast<size_t>(b) << 3))
+                : nullptr;
         cm_qsa_append_warp(tail, dead, pooled, block_pos, qs.page_table[b], qs.total_pages[b],
                            qs.max_cells[b], p.qsa_wikn[ql], raw_base, pos_ptr, 1, ntok,
                            p.eps, theta_scale, p.rope_freq_scale, p.rope_corr_low, p.rope_corr_high,
-                           p.rope_ext_factor, p.rope_attn_factor, mtab, true);
+                           p.rope_ext_factor, p.rope_attn_factor, mtab, true, mdelta_ptr);
         return;
     }
 
@@ -815,7 +841,7 @@ commit_mega_indirect_kernel(const STRATA_CM_GRID_CONST IndirectCommitMegaParamAg
         if (ri >= n_runs) return;
         const int b     = cm_ind_ld_i8(d_desc->run_slot, ri);
         const int first = cm_ind_ld_i8(d_desc->run_first, ri);
-        if (b < 0 || b >= d_tbl->n_slots || d_tbl->gdn_state_base[b] == nullptr) return;
+        if (b < 0 || b >= d_tbl->n_slots || first < 0 || d_tbl->gdn_state_base[b] == nullptr) return;
 
         const int32_t* commit_src = p.commit_src_base + static_cast<size_t>(b) * static_cast<size_t>(p.commit_stride);
         int keep = 0;
@@ -849,7 +875,7 @@ commit_mega_indirect_kernel(const STRATA_CM_GRID_CONST IndirectCommitMegaParamAg
         if (ri >= n_runs) return;
         const int b     = cm_ind_ld_i8(d_desc->run_slot, ri);
         const int first = cm_ind_ld_i8(d_desc->run_first, ri);
-        if (b < 0 || b >= d_tbl->n_slots || d_tbl->ple_hist[b] == nullptr) return;
+        if (b < 0 || b >= d_tbl->n_slots || first < 0 || d_tbl->ple_hist[b] == nullptr) return;
         const int32_t* commit_src = p.commit_src_base + static_cast<size_t>(b) * static_cast<size_t>(p.commit_stride);
         int idx = -1;
         if (lane == 0) idx = cm_ld_cv_i32(commit_src + 1);
@@ -897,7 +923,7 @@ commit_mega_indirect_kernel(const STRATA_CM_GRID_CONST IndirectCommitMegaParamAg
 
     const int b     = cm_ind_ld_i8(d_desc->run_slot, ri);
     const int first = cm_ind_ld_i8(d_desc->run_first, ri);
-    if (b < 0 || b >= d_tbl->n_slots || d_tbl->gdn_state_base[b] == nullptr) return;
+    if (b < 0 || b >= d_tbl->n_slots || first < 0 || d_tbl->gdn_state_base[b] == nullptr) return;
 
     const int32_t* commit_src = p.commit_src_base + static_cast<size_t>(b) * static_cast<size_t>(p.commit_stride);
     int keep = 0;
@@ -920,36 +946,72 @@ commit_mega_indirect_kernel(const STRATA_CM_GRID_CONST IndirectCommitMegaParamAg
 
     if constexpr (GDN_TRANSPOSED) {
         const int dv_base = cg * 8;
-        float4* const rows_base = reinterpret_cast<float4*>(
-            state + (static_cast<size_t>(head) * kGdnS + static_cast<size_t>(dv_base)) * kGdnS);
-        float4 s4[8];
+        if ((reinterpret_cast<uintptr_t>(state) & 15u) == 0u) {
+            float4* const rows_base = reinterpret_cast<float4*>(
+                state + (static_cast<size_t>(head) * kGdnS + static_cast<size_t>(dv_base)) * kGdnS);
+            float4 s4[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) s4[j] = cm_ld_cs_v4(rows_base + j * (kGdnS / 4) + lane);
-        for (int t = 0; t < keep; ++t) {
-            float g = 0.0f, bv = 0.0f;
-            if (lane == 0) {
-                g = __expf(gate_g[static_cast<size_t>(t) * h_v + head]);
-                bv = beta_g[static_cast<size_t>(t) * h_v + head];
+            for (int j = 0; j < 8; ++j) s4[j] = cm_ld_cs_v4(rows_base + j * (kGdnS / 4) + lane);
+            for (int t = 0; t < keep; ++t) {
+                float g = 0.0f, bv = 0.0f;
+                if (lane == 0) {
+                    g = __expf(gate_g[static_cast<size_t>(t) * h_v + head]);
+                    bv = beta_g[static_cast<size_t>(t) * h_v + head];
+                }
+                g = __shfl_sync(0xffffffffu, g, 0);
+                bv = __shfl_sync(0xffffffffu, bv, 0);
+                const float* ht = hbuf + static_cast<size_t>(t) * C;
+                const float4 k4 = __ldg(reinterpret_cast<const float4*>(ht + qk + qh * kGdnS) + lane);
+                const float* v_base = ht + 2 * qk + head * kGdnS + dv_base;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float kv = cm_dot4_fma(s4[j], k4);
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) kv = __fadd_rn(kv, __shfl_xor_sync(0xffffffffu, kv, off));
+                    const float delta = (__ldg(v_base + j) - g * kv) * bv;
+                    s4[j].x = fmaf(g, s4[j].x, k4.x * delta);
+                    s4[j].y = fmaf(g, s4[j].y, k4.y * delta);
+                    s4[j].z = fmaf(g, s4[j].z, k4.z * delta);
+                    s4[j].w = fmaf(g, s4[j].w, k4.w * delta);
+                }
             }
-            g = __shfl_sync(0xffffffffu, g, 0);
-            bv = __shfl_sync(0xffffffffu, bv, 0);
-            const float* ht = hbuf + static_cast<size_t>(t) * C;
-            const float4 k4 = __ldg(reinterpret_cast<const float4*>(ht + qk + qh * kGdnS) + lane);
-            const float* v_base = ht + 2 * qk + head * kGdnS + dv_base;
 #pragma unroll
+            for (int j = 0; j < 8; ++j) cm_st_cs_v4(rows_base + j * (kGdnS / 4) + lane, s4[j]);
+        } else {
+            // Scalar fallback for misaligned transposed per-slot state (outer j loop preserves low register count).
+            const int k0 = lane * 4;
             for (int j = 0; j < 8; ++j) {
-                float kv = cm_dot4_fma(s4[j], k4);
+                float* const row_ptr = state +
+                    (static_cast<size_t>(head) * kGdnS + static_cast<size_t>(dv_base + j)) * kGdnS + k0;
+                float4 s_j = make_float4(cm_ld_cs_f32(row_ptr + 0), cm_ld_cs_f32(row_ptr + 1),
+                                         cm_ld_cs_f32(row_ptr + 2), cm_ld_cs_f32(row_ptr + 3));
+                for (int t = 0; t < keep; ++t) {
+                    float g = 0.0f, bv = 0.0f;
+                    if (lane == 0) {
+                        g = __expf(gate_g[static_cast<size_t>(t) * h_v + head]);
+                        bv = beta_g[static_cast<size_t>(t) * h_v + head];
+                    }
+                    g = __shfl_sync(0xffffffffu, g, 0);
+                    bv = __shfl_sync(0xffffffffu, bv, 0);
+                    const float* ht = hbuf + static_cast<size_t>(t) * C;
+                    const float* k_ptr = ht + qk + qh * kGdnS + k0;
+                    const float4 k4 = make_float4(__ldg(k_ptr + 0), __ldg(k_ptr + 1),
+                                                  __ldg(k_ptr + 2), __ldg(k_ptr + 3));
+                    float kv = cm_dot4_fma(s_j, k4);
 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) kv = __fadd_rn(kv, __shfl_xor_sync(0xffffffffu, kv, off));
-                const float delta = (__ldg(v_base + j) - g * kv) * bv;
-                s4[j].x = fmaf(g, s4[j].x, k4.x * delta);
-                s4[j].y = fmaf(g, s4[j].y, k4.y * delta);
-                s4[j].z = fmaf(g, s4[j].z, k4.z * delta);
-                s4[j].w = fmaf(g, s4[j].w, k4.w * delta);
+                    for (int off = 16; off > 0; off >>= 1) kv = __fadd_rn(kv, __shfl_xor_sync(0xffffffffu, kv, off));
+                    const float delta = (__ldg(ht + 2 * qk + head * kGdnS + dv_base + j) - g * kv) * bv;
+                    s_j.x = fmaf(g, s_j.x, k4.x * delta);
+                    s_j.y = fmaf(g, s_j.y, k4.y * delta);
+                    s_j.z = fmaf(g, s_j.z, k4.z * delta);
+                    s_j.w = fmaf(g, s_j.w, k4.w * delta);
+                }
+                cm_st_cs_f32(row_ptr + 0, s_j.x);
+                cm_st_cs_f32(row_ptr + 1, s_j.y);
+                cm_st_cs_f32(row_ptr + 2, s_j.z);
+                cm_st_cs_f32(row_ptr + 3, s_j.w);
             }
         }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) cm_st_cs_v4(rows_base + j * (kGdnS / 4) + lane, s4[j]);
         return;
     }
 
@@ -1130,10 +1192,12 @@ bool try_qsa_indexer_append_fp32_indirect_agx(
     const float theta_scale = std::pow(static_cast<float>(scaling.freq_base), -2.0f / static_cast<float>(kQsaRot));
     const auto rka = scaling.kernel_args(kQsaRot);
     const int32_t* mtab = strata::kernels::mrope_table();
+    const int32_t* mdelta_base = (mtab == nullptr && env().mrope_decoupled_prefill)
+                                     ? mrope_decoupled_delta_base_dev_ptr_agx() : nullptr;
     qsa_indexer_append_fp32_indirect_kernel<<<static_cast<unsigned>(max_runs), 32u, 0,
                                               static_cast<cudaStream_t>(stream)>>>(
         d_desc, d_tbl, qi_l, raw, pos, pos_stride, gamma, epsilon, theta_scale,
-        rka.freq_scale, rka.corr_low, rka.corr_high, rka.ext_factor, rka.attn_factor, mtab);
+        rka.freq_scale, rka.corr_low, rka.corr_high, rka.ext_factor, rka.attn_factor, mtab, mdelta_base);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1147,15 +1211,32 @@ bool try_commit_mega_indirect_agx(
     if (param.n_gdn < 0 || param.n_qsa < 0 || param.n_qsa > kIndirectCommitMaxQsa) return false;
     if (param.n_gdn == 0 && param.n_qsa == 0 && param.has_ple == 0 && param.mirror_commit == 0) return false;
     if (param.commit_stride < 3 || param.commit_src_base == nullptr) return false;
-    if (param.mirror_commit && param.commit_dst_base == nullptr) return false;
+    if (param.mirror_commit && (param.commit_dst_base == nullptr || param.commit_dst_base == param.commit_src_base)) {
+        return false;
+    }
     if (param.n_gdn > 0) {
+        if (param.gdn_deltalog_mode < 0 || param.gdn_deltalog_mode > 1) return false;
+        if (param.gdn_deltalog_mode == 1 && param.gdn_deltalog_ring_m != kGdnDeltaLogM) return false;
         if (!param.qkv_base || !param.h_base || !param.gate_base || !param.beta_base) return false;
         if (param.conv_channels <= 0 || param.h_k <= 0 || param.h_v <= 0 || (param.h_v % param.h_k) != 0) return false;
-        if (param.gdn_deltalog_mode == 1 && param.gdn_deltalog_ring_m != kGdnDeltaLogM) return false;
+        if (param.gdn_layer_rows <= 0) return false;
+        if (param.conv_channels < kGdnS * (2 * param.h_k + param.h_v)) return false;
+        const uint64_t state_floats = static_cast<uint64_t>(kGdnS) * static_cast<uint64_t>(param.h_v) *
+                                      static_cast<uint64_t>(kGdnS);
+        if (param.gdn_conv_off < state_floats) return false;
+        if (param.n_gdn > 1 && param.gdn_floats < param.gdn_conv_off + static_cast<uint64_t>(param.conv_channels) * 3ull) {
+            return false;
+        }
     }
     if (param.n_qsa > 0) {
         if (!param.idx_raw_base || param.qsa_layer_rows <= 0 || param.nQ_b <= 0) return false;
         if (param.idx_block != kQsaR || param.idx_key_dim != kQsaD || param.idx_rot_dim != kQsaRot) return false;
+        if (!std::isfinite(param.eps) || param.eps <= 0.0f) return false;
+        if (!std::isfinite(param.rope_freq_base) || param.rope_freq_base <= 1.0f) return false;
+        if (!std::isfinite(param.rope_freq_scale) || param.rope_freq_scale <= 0.0f) return false;
+        if (!std::isfinite(param.rope_attn_factor) || param.rope_attn_factor <= 0.0f) return false;
+        if (!std::isfinite(param.rope_ext_factor) || param.rope_ext_factor < 0.0f) return false;
+        if (!std::isfinite(param.rope_corr_low) || !std::isfinite(param.rope_corr_high)) return false;
         for (int ql = 0; ql < param.n_qsa; ++ql) {
             if (param.qsa_wikn[ql] == nullptr) return false;
         }
@@ -1181,16 +1262,24 @@ bool try_commit_mega_indirect_agx(
         ? std::pow(param.rope_freq_base, -2.0f / static_cast<float>(kQsaRot))
         : 1.0f;
     const int32_t* mtab = (param.n_qsa > 0) ? strata::kernels::mrope_table() : nullptr;
+    const int32_t* mdelta_base = (param.n_qsa > 0 && mtab == nullptr && env().mrope_decoupled_prefill)
+                                     ? mrope_decoupled_delta_base_dev_ptr_agx() : nullptr;
     const bool gdn_tr = (param.n_gdn > 0) && (param.gdn_deltalog_mode == 0) && gdn_state_transposed_enabled_agx();
+    if (gdn_tr) {
+        if ((reinterpret_cast<uintptr_t>(param.h_base) & 15u) != 0u ||
+            (param.conv_channels & 3) != 0 || (param.gdn_floats & 3u) != 0u) {
+            return false;
+        }
+    }
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (gdn_tr) {
         commit_mega_indirect_kernel<true><<<static_cast<unsigned>(total), 32u, 0, st>>>(
-            param, d_desc, d_tbl, theta_scale, mtab,
+            param, d_desc, d_tbl, theta_scale, mtab, mdelta_base,
             static_cast<uint32_t>(off_d), static_cast<uint32_t>(off_b),
             static_cast<uint32_t>(off_e), static_cast<uint32_t>(off_c));
     } else {
         commit_mega_indirect_kernel<false><<<static_cast<unsigned>(total), 32u, 0, st>>>(
-            param, d_desc, d_tbl, theta_scale, mtab,
+            param, d_desc, d_tbl, theta_scale, mtab, mdelta_base,
             static_cast<uint32_t>(off_d), static_cast<uint32_t>(off_b),
             static_cast<uint32_t>(off_e), static_cast<uint32_t>(off_c));
     }
@@ -1210,9 +1299,10 @@ bool try_commit_mega_stage_agx(const CommitMegaParamAgx& param, void* stream) no
                 break;
             }
         }
-        // Paged/shared-KV pools store plain FP32 idx_pooled without shadow hooks; only unpaged pools need shadow/mrope hooks.
-        if (any_unpaged &&
-            (env().qsa_indexer_tc > 0 || env().qsa_indexer_tc_zeroshadow > 0 || env().mrope_decoupled_prefill)) {
+        // Paged/shared-KV pools store plain FP32 idx_pooled without shadow hooks; decoupled M-RoPE
+        // requires the split path on both paged and unpaged pools.
+        if (env().mrope_decoupled_prefill ||
+            (any_unpaged && (env().qsa_indexer_tc > 0 || env().qsa_indexer_tc_zeroshadow > 0))) {
             return false;
         }
     }

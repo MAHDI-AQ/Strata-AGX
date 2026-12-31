@@ -1,26 +1,9 @@
 #pragma once
-// include/strata/agx/entropy_draft_budget.hpp - Opt-in Entropy-Gated Dynamic EAGLE / NEXTN
-// Draft Allocation (0..3 steps) inside STRATA_SPEC_ROW_BUDGET & Static-Capacity CUDA Graphs.
-//
-// Activated strictly when `STRATA_ENTROPY_DRAFT_BUDGET=1` (default 0: upstream-identical).
-//
-// Core design:
-//   1. Zero-overhead Top-64 logit confidence & Shannon entropy `(p_top1, H_bits)` extracted
-//      directly inside the existing split-head BM=64 Top-64 warp merge epilogue (0 extra DRAM
-//      reads, 0 full-vocab scans, 0 per-element logf, 0 spills on sm_86/sm_89, CUDA-Graph safe).
-//   2. Unbiased censored-geometric acceptance EMA `alpha_ema_b` from verify verdicts
-//      `(drafts_offered, drafts_accepted)` using exact observed Bernoulli trials `min(a + 1, d)`
-//      so promoting a slot from 1 -> 3 drafts never biases `alpha_ema` downward.
-//   3. Schmitt-trigger hysteresis + minimum dwell time classifying slots into 4 draft tiers:
-//        - Tier 3 (code/JSON/tool-call, alpha >= 0.80 or H <= 0.35): up to 3 drafts (T = 4)
-//        - Tier 2 (structured prose): up to 2 drafts (T = 3)
-//        - Tier 1 (normal prose): up to 1 draft (T = 2)
-//        - Tier 0 (high-entropy <think>, H >= 1.80 or consecutive rejections): 0 drafts (T = 1,
-//          skip blk.40 MoE/draft-head completely; reallocate freed verify rows to coding siblings).
-//   4. Exact globally optimal laminar-polymatroid marginal-utility solver guaranteeing:
-//        sum_b (1 + drafts_b) <= STRATA_SPEC_ROW_BUDGET  AND  sum_{b in g} (1 + drafts_b) <= group_cap
-//      with bounded per-group static layout caching (zero CUDA Graph key explosion under
-//      STRATA_GRAPH_KEY_COLLAPSE=1).
+// include/strata/agx/entropy_draft_budget.hpp - Entropy-gated dynamic speculative draft allocation
+// (0..3 steps) inside `STRATA_SPEC_ROW_BUDGET` (`STRATA_ENTROPY_DRAFT_BUDGET=1`, default 0).
+// Combines Top-64 confidence/entropy `(p_top1, H_bits)` from the split-head merge epilogue with a
+// censored-geometric acceptance EMA, hysteresis tiering (0..3 drafts), and a laminar-polymatroid
+// budget solver respecting both global row budget and per-group graph capacities.
 
 #include <algorithm>
 #include <array>
@@ -36,7 +19,7 @@ inline constexpr int kEntropyMaxSlots = 64;
 inline constexpr int kEntropyMaxGroups = 16;
 inline constexpr int kEntropyMaxGroupSlots = 16;
 inline constexpr int kEntropyMaxDrafts = 3;          ///< Base high-concurrency MTP tier ceiling (backwards-compatible)
-inline constexpr int kEntropyMaxMtpDrafts = 5;       ///< Matches piped_spec::kAdaptiveMaxMtpDrafts == 5 (NOT 4!)
+inline constexpr int kEntropyMaxMtpDrafts = 5;       ///< Matches piped_spec::kAdaptiveMaxMtpDrafts == 5 (NOT 4)
 inline constexpr int kEntropyMaxSamDrafts = 6;       ///< Maximum confident SAM span depth (D=6 -> T=7 <= kVerifyNarrowT)
 inline constexpr int kEntropyCliffGuardRows = 16;    ///< Decode cliff guard when T>16 dense exact kernels are enabled (< T=18)
 inline constexpr int kEntropyTightCliffRows = 12;    ///< Tight T=12->18 decode cliff guard when T>16 dense exact kernels are off
@@ -48,7 +31,7 @@ static_assert(kEntropyMaxMtpDrafts == 5, "Hard invariant: kAdaptiveMaxMtpDrafts 
 static_assert(kEntropyMaxSamDrafts == 6, "Hard invariant: SAM span ceiling == 6 (T=7 <= kVerifyNarrowT=8)");
 
 // =================================================================================================
-// 1. Device-Side Warp-Level Top-64 (p_top1, H_bits) Epilogue Helper (0 SMEM, 0 Spills, Graph-Safe)
+// 1. Device-Side Warp-Level Top-64 (p_top1, H_bits) Epilogue Helper (0 SMEM, 0 B ptxas reg-spills, Graph-Safe)
 // =================================================================================================
 #if defined(__CUDACC__)
 /// Computes exact Top-K truncated softmax `(p_top1, H_bits)` from sorted descending `s_vals[0..k-1]`
@@ -185,7 +168,7 @@ struct SlotEntropyTelemetry {
 
     // Unbiased censored-geometric acceptance statistics:
     //   n_acc_ema += accepted,  n_obs_ema += min(accepted + 1, offered)
-    //   E[accepted] / E[min(accepted + 1, offered)] == true alpha for every draft depth d >= 1!
+    //   E[accepted] / E[min(accepted + 1, offered)] == true alpha for every draft depth d >= 1.
     float n_acc_ema = 0.0f;
     float n_obs_ema = 0.0f;
     float alpha_ema = 0.55f;
@@ -221,7 +204,7 @@ struct EntropyCliffGuardContext {
     int c_active = 1;                  ///< Total active decode slots across all groups
     bool t32_dense_exact_on = false;   ///< True when cliff-free T>16 dense/MoE kernels are enabled
     bool wide_hc_unlock = false;       ///< True only when wide high-concurrency (T>16) is explicitly unlocked
-    int mtp_max_drafts = kEntropyMaxMtpDrafts;  ///< Solo/low-C MTP ceiling (== 5, NOT 4!)
+    int mtp_max_drafts = kEntropyMaxMtpDrafts;  ///< Solo/low-C MTP ceiling (== 5, NOT 4)
     int sam_max_drafts = kEntropyMaxSamDrafts;  ///< Confident SAM span ceiling (== 6)
 };
 

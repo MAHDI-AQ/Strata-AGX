@@ -1,7 +1,7 @@
 // src/agx/cuda/vram_integrity_canary_agx.cu - Layer 1 & Layer 2 Non-ECC VRAM Integrity Kernels.
 //
 // Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (zero -use_fast_math so
-// IEEE-754 non-finite bit tests are exact; zero STACK and zero LOCAL spills on sm_86 and sm_89):
+// IEEE-754 non-finite bit tests are exact; zero STACK and zero ptxas local reg-spills on sm_86 and sm_89):
 //   1. vram_crc32_slabs_batch_kernel:
 //      Vectorized uint4 (128-bit) coalesced warp-reduced GPU IEEE 802.3 CRC-32 across all registered
 //      dense/LoRA weight slabs in ONE batched launch (< 0.4 ms on Ada/Ampere).
@@ -286,7 +286,7 @@ vram_canary_page_verify_kernel(const uint8_t* __restrict__ page_bytes,
         out_partials[b] = cta_crc;
     }
 
-    // Fast path: 0 corrupted words in this CTA -> single non-atomic per-CTA write (zero PCIe atomics!).
+    // Fast path: 0 corrupted words in this CTA -> single non-atomic per-CTA write (zero PCIe atomics).
     if (__syncthreads_or(local_bad_words != 0u) == 0) {
         if (tid == 0) {
             out_checks[b].corrupt_words      = 0u;

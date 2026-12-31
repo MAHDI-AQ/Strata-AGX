@@ -21,9 +21,13 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import unittest
 from unittest import mock
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures)")
 
 _TERM_ROOT = Path(__file__).resolve().parents[1]
 if str(_TERM_ROOT) not in sys.path:

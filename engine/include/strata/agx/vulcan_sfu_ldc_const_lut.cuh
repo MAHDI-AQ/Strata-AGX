@@ -10,7 +10,7 @@
 //     consuming the 4 packed words loaded ONCE warp-uniformly from `c_vulcan_iq4nl_pack[0..3]`.
 //   - Batched RoPE (`vulcan_rope_batched_ldc_agx`) maps `lane = row % 32` and loops/grids over
 //     warp-uniform `pair`, emitting 1-cycle `ULDC` broadcasts of `(inv_hi, inv_lo, yarn_ramp,
-//     mrope_sector)` with ZERO device `powf`, ZERO FP64 `DMUL/DADD`, and ZERO divergence!
+//     mrope_sector)` with ZERO device `powf`, ZERO FP64 `DMUL/DADD`, and ZERO divergence.
 //   - Multi-GPU & CUDA-Graph capture safety:
 //       * All `cudaMemcpyToSymbol` uploads are tracked per device (`0..63`) via signature hash
 //         and are STRICTLY forbidden while `cudaStreamIsCapturing != cudaStreamCaptureStatusNone`.
@@ -54,7 +54,7 @@ struct VulcanRopeConstConfig {
 
 // Pure host helper: compute compensated FP32 (hi, lo) effective frequency per RoPE pair in FP64
 // so device code evaluates `ang = fmaf(pos_f, inv_hi, pos_f * inv_lo)` with ZERO FP64 SASS
-// while preserving < 2e-6 angle accuracy even at pos = 262,144!
+// while preserving < 2e-6 angle accuracy even at pos = 262,144.
 inline void vulcan_compute_rope_const_tables(const VulcanRopeConstConfig& cfg,
                                              float (&inv_hi)[kVulcanConstMaxRopePairs],
                                              float (&inv_lo)[kVulcanConstMaxRopePairs],
@@ -110,12 +110,12 @@ bool vulcan_const_gdn_layer_ready_agx(int device, int layer) noexcept;
 /// Reset cached per-device upload state (for unit tests only).
 void vulcan_const_reset_state_for_tests_agx() noexcept;
 
-/// Batched NEOX partial RoPE using 1-cycle warp-uniform `__constant__` `ULDC` broadcasts!
+/// Batched NEOX partial RoPE using 1-cycle warp-uniform `__constant__` `ULDC` broadcasts.
 /// Maps `lane = row % 32` and iterates warp-uniformly over `pair = 0..n_rot/2-1` when `rows >= 16`
 /// (with global-L1 fallback for small `rows < 16` so `LDC` NEVER diverges).
 /// Supports in-place (`x == out`) and out-of-place (`x != out`), optional M-RoPE `mtab`,
 /// and exact CUDA-Graph capture safety (fails closed returning false if device LUT not pre-uploaded
-/// during capture!).
+/// during capture).
 bool vulcan_rope_batched_ldc_agx(const float* x, float* out, int64_t rows, int head_dim, int n_rot,
                                  const int32_t* pos_dev, const int32_t* mtab_dev,
                                  const VulcanRopeConstConfig& cfg, void* stream) noexcept;

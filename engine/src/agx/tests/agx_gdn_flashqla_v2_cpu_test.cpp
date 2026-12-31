@@ -53,7 +53,7 @@ ParityStats run_flashqla_v2_case(
         S_v2[i] = iv;
     }
 
-    // Allocate padded buffers and poison tail rows [T .. pad_T) with NaN / 1e30 to prove zero tail leakage!
+    // Allocate padded buffers and poison tail rows [T .. pad_T) with NaN / 1e30 to prove zero tail leakage.
     const int pad_T = ((T + kCH - 1) / kCH) * kCH;
     const float qnan = std::numeric_limits<float>::quiet_NaN();
     std::vector<float> q_all(static_cast<size_t>(pad_T) * kD, qnan);
@@ -169,7 +169,7 @@ bool test_suite1_odd_tails() {
 }
 
 bool test_suite2_262k_decay_stress() {
-    // T = 4096 tokens (64 chunks of 64) with gate in [-12.0, -0.5] -> cumulative Gamma ~ -25,600 (< -25,000)!
+    // T = 4096 tokens (64 chunks of 64) with gate in [-12.0, -0.5] -> cumulative Gamma ~ -25,600 (< -25,000)
     const auto st_steep = run_flashqla_v2_case<false>(4096, -12.0, -0.5, false, 262144u);
     // Also test ultra-slow decay + long horizon (near-zero decay where S accumulates monotonically across 64 chunks)
     const auto st_slow = run_flashqla_v2_case<false>(1024, -0.001, -1e-6, false, 262145u);
@@ -245,14 +245,14 @@ bool test_suite5_roofline_and_smem_contract() {
 
     // 30 GDN layers at T = 4096:
     //   v1 (CH=32): 128 chunks/layer * 30 = 3,840 sequential chunk transitions, 0 HMMA.
-    //   v2 (CH=64):  64 chunks/layer * 30 = 1,920 sequential chunk transitions (2.0x fewer!), 100% HMMA.16816.
+    //   v2 (CH=64):  64 chunks/layer * 30 = 1,920 sequential chunk transitions (2.0x fewer), 100% HMMA.16816.
     //   Total TC FLOPs per 64-token chunk per value head (3-pass split):
     //     K@S + Q@S: 2 * (2 * 64 * 128 * 128) = 4.194 MFLOP (logical)
     //     W@Y + P@D: 2 * (10/16) * (2 * 64 * 64 * 128) = 1.311 MFLOP (logical, lower-tri skip)
     //     K^T@Dd:    2 * 128 * 64 * 128 = 2.097 MFLOP (logical)
-    //     Total logical FLOPs/chunk/head = 7.602 MFLOP -> x 32 heads x 64 chunks x 30 layers = 467.1 GFLOP/4096 tok!
+    //     Total logical FLOPs/chunk/head = 7.602 MFLOP -> x 32 heads x 64 chunks x 30 layers = 467.1 GFLOP/4096 tok.
     //     Even with 3-pass split (3x = 1.401 TFLOP), on RTX 4090 (165.2 TF/s HMMA.F32) compute floor = 8.48 ms
-    //     across all 30 GDN layers for 4,096 tokens (483K tok/s GDN scan ceiling -> ample margin for >90K tok/s e2e!).
+    //     across all 30 GDN layers for 4,096 tokens (483K tok/s GDN scan ceiling -> ample margin for >90K tok/s e2e).
     const double flops_4096_30l_3pass = 3.0 * 7.602176e6 * 32.0 * 64.0 * 30.0;
     const double gdn_floor_ms_4090 = (flops_4096_30l_3pass / 165.2e12) * 1e3;
     const bool ok = (kScanSmem <= 49152u) && (kPrepSmem <= 49152u) && (gdn_floor_ms_4090 < 10.0);

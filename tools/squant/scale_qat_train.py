@@ -133,7 +133,7 @@ def run_scale_qat_for_build(
     torch.cuda.set_device(int(device.split(":")[1]) if ":" in device else 0)
     print(f"[Scale-QAT {build}] Starting on {device} from {strata_path.name}...", flush=True)
 
-    teacher_recs = torch.load(teacher_path, map_location="cpu", weights_only=False)
+    teacher_recs = torch.load(teacher_path, map_location="cpu", weights_only=True)
     runner = StrataHy4Runner(strata_path, engram_q8_path, model_dir, device=device)
 
     # Pre-cache quantized hidden states entering the final output_norm + lm_head, AND learnable per-layer

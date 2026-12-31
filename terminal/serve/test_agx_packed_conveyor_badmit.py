@@ -1,4 +1,4 @@
-"""Unit tests for K-S85 widened packed-conveyor / 64-SM GreenCtx BADMIT limits."""
+"""Unit tests for widened packed-conveyor / 64-SM GreenCtx BADMIT limits."""
 
 from __future__ import annotations
 
@@ -9,9 +9,13 @@ import queue
 import sys
 import threading
 import time
+import unittest
 from pathlib import Path
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures and parametrize)")
 
 _TERM_DIR = Path(__file__).resolve().parent.parent
 if str(_TERM_DIR) not in sys.path:
@@ -22,7 +26,7 @@ from serve.agx import badmit  # noqa: E402
 import serve.server as server_mod  # noqa: E402
 
 
-_K_S85_ENV_KEYS = (
+_PACKED_CONVEYOR_ENV_KEYS = (
     "STRATA_PF_PACKED_CONVEYOR",
     "STRATA_PP_MICRO_GREEN",
     "STRATA_BATCH_ADMIT",
@@ -46,9 +50,9 @@ _K_S85_ENV_KEYS = (
 
 @pytest.fixture(autouse=True)
 def _restore_env():
-    saved_env = {k: os.environ.get(k) for k in _K_S85_ENV_KEYS}
+    saved_env = {k: os.environ.get(k) for k in _PACKED_CONVEYOR_ENV_KEYS}
     try:
-        for k in _K_S85_ENV_KEYS:
+        for k in _PACKED_CONVEYOR_ENV_KEYS:
             os.environ.pop(k, None)
         agx_pkg.refresh_all_env_settings({})
         yield

@@ -1,5 +1,9 @@
-"""SSE keepalive pump (`STRATA_SSE_KEEPALIVE_S`), Zero-Alloc Pre-Compiled Fast SSE Framing,
-and Micro-Batched Burst Write Coalescing (`STRATA_SSE_FAST_BATCH=1`, default=0).
+"""SSE keepalive pump (`STRATA_SSE_KEEPALIVE_S`), pre-compiled template SSE framing,
+and micro-batched burst write coalescing (`STRATA_SSE_FAST_BATCH=1`, default=0).
+
+Pre-encodes the invariant request envelope bytes once per request and JSON-escapes delta text
+in CPython's C `encode_basestring`, avoiding per-token Python dict/`json.dumps` allocations
+(each emitted SSE chunk still allocates a Python `bytes` frame).
 """
 from __future__ import annotations
 
@@ -39,12 +43,12 @@ def sse_keepalive_s() -> float:
 
 
 def sse_fast_batch_enabled() -> bool:
-    """Opt-in zero-alloc pre-compiled SSE framing & micro-batch coalescing (`STRATA_SSE_FAST_BATCH=1`)."""
+    """Opt-in pre-compiled template SSE framing & micro-batch coalescing (`STRATA_SSE_FAST_BATCH=1`)."""
     return os.environ.get("STRATA_SSE_FAST_BATCH", "0").strip() == "1"
 
 
 def epoll_client_watch_enabled() -> bool:
-    """Single shared `selectors.DefaultSelector` (`epoll`/OS selector) disconnect watcher (`K-S14 S5`).
+    """Single shared `selectors.DefaultSelector` (`epoll`/OS selector) disconnect watcher.
 
     Active when `STRATA_EPOLL_CLIENT_WATCH=1`, or automatically with `STRATA_SSE_FAST_BATCH=1`
     unless explicitly disabled via `STRATA_EPOLL_CLIENT_WATCH=0`.
@@ -60,18 +64,48 @@ _DIRECT_SSE_TLS = threading.local()
 _WAKE_SENTINEL = object()
 
 
+_WIN_WS2_LIB: Any = None
+_WIN_FIONREAD = 0x4004667F
+
+
+def _win_sock_bytes_available(sock: Any) -> int | None:
+    """Query unread bytes on a Windows socket via `ioctlsocket(FIONREAD)` without mutating socket timeout/FIONBIO."""
+    global _WIN_WS2_LIB
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        if _WIN_WS2_LIB is None:
+            lib = ctypes.WinDLL("ws2_32", winmode=0x00000800)
+            lib.ioctlsocket.argtypes = [ctypes.c_size_t, ctypes.c_long, ctypes.POINTER(ctypes.c_ulong)]
+            lib.ioctlsocket.restype = ctypes.c_int
+            _WIN_WS2_LIB = lib
+        fd = sock.fileno()
+        if fd < 0:
+            return None
+        avail = ctypes.c_ulong(0)
+        rc = _WIN_WS2_LIB.ioctlsocket(ctypes.c_size_t(fd), ctypes.c_long(_WIN_FIONREAD), ctypes.byref(avail))
+        if rc != 0:
+            return None
+        return int(avail.value)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 class _WatchedClientEntry:
-    __slots__ = ("sock", "cancel", "done", "on_disconnect")
+    __slots__ = ("sock", "cancel", "done", "on_disconnect", "io_lock")
 
     def __init__(self, sock: Any, cancel: threading.Event, done: threading.Event, on_disconnect: Callable[[], None]) -> None:
         self.sock = sock
         self.cancel = cancel
         self.done = done
         self.on_disconnect = on_disconnect
+        self.io_lock = threading.Lock()
 
 
 class _SharedDisconnectWatcher:
-    """Single shared OS-selector (`epoll`/`kqueue`/`select`) disconnect watcher (K-S14 S5).
+    """Single shared OS-selector (`epoll`/`kqueue`/`select`) disconnect watcher.
 
     Replaces 24-36 per-request 10 Hz polling threads (`240-360` GIL wakeups/sec) with ONE
     daemon thread sleeping at 0 Hz until a client socket signals FIN/EOF/RST or unregisters.
@@ -196,6 +230,8 @@ class _SharedDisconnectWatcher:
                     if val is entry:
                         del self._entries[k_fd]
             self._wake_locked()
+        with entry.io_lock:
+            pass
 
     def active_count(self) -> int:
         with self._lock:
@@ -229,26 +265,54 @@ class _SharedDisconnectWatcher:
                     continue
                 entry: _WatchedClientEntry = data
                 with self._lock:
+                    if self._entries.get(key.fd) is not entry:
+                        continue
                     if entry.done.is_set() or entry.cancel.is_set():
                         try:
                             sel.unregister(entry.sock)
                         except (KeyError, ValueError, OSError):
                             pass
-                        self._entries.pop(key.fd, None)
+                        if self._entries.get(key.fd) is entry:
+                            self._entries.pop(key.fd, None)
                         continue
-                    try:
-                        peek = entry.sock.recv(1, socket.MSG_PEEK)
-                        gone = (peek == b"")
-                    except BlockingIOError:
-                        continue
-                    except (ConnectionError, TimeoutError):
-                        gone = True
-                    except (OSError, ValueError):
-                        try:
-                            sel.unregister(entry.sock)
-                        except (KeyError, ValueError, OSError):
-                            pass
-                        self._entries.pop(key.fd, None)
+                    sock = entry.sock
+                gone = False
+                skip_unregister = False
+                unreg_on_err = False
+                peek_flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+                has_dontwait = hasattr(socket, "MSG_DONTWAIT")
+                try:
+                    if not has_dontwait:
+                        # Never mutate shared socket timeout (settimeout(0.0) toggles FIONBIO and races wfile.write()).
+                        if os.name == "nt":
+                            with entry.io_lock:
+                                if entry.done.is_set() or entry.cancel.is_set():
+                                    skip_unregister = True
+                                else:
+                                    avail = _win_sock_bytes_available(sock)
+                                    if avail is None:
+                                        unreg_on_err = True
+                                    else:
+                                        gone = (avail == 0)
+                        else:
+                            unreg_on_err = True
+                    else:
+                        with entry.io_lock:
+                            if entry.done.is_set() or entry.cancel.is_set():
+                                skip_unregister = True
+                            else:
+                                peek = sock.recv(1, peek_flags)
+                                gone = (peek == b"")
+                except BlockingIOError:
+                    skip_unregister = True
+                except (ConnectionError, TimeoutError):
+                    gone = True
+                except (OSError, ValueError):
+                    unreg_on_err = True
+                if skip_unregister:
+                    continue
+                with self._lock:
+                    if self._entries.get(key.fd) is not entry:
                         continue
                     # Either disconnected OR unread bytes (pipelined HTTP/1.1): unregister so epoll never busy-spins.
                     try:
@@ -256,7 +320,7 @@ class _SharedDisconnectWatcher:
                     except (KeyError, ValueError, OSError):
                         pass
                     self._entries.pop(key.fd, None)
-                    if gone and not entry.done.is_set():
+                    if not unreg_on_err and gone and not entry.done.is_set():
                         entry.done.set()
                         to_fire.append(entry.on_disconnect)
             for cb in to_fire:
@@ -342,7 +406,7 @@ def validate_http11_request_framing(headers: Any) -> tuple[bool, str]:
         for raw in cl_list:
             for part in raw.split(","):
                 s = part.strip()
-                if not s or not s.isdigit():
+                if not s or not (s.isascii() and s.isdigit()):
                     return False, "invalid Content-Length header"
                 parsed_vals.add(int(s))
         if len(parsed_vals) != 1:
@@ -547,7 +611,7 @@ def sse_post_loop_guard(ka_pump: SseKeepalivePump | None):
 
 
 # =================================================================================================
-# Zero-Alloc Pre-Compiled Fast SSE Framer + Micro-Batched Coalescing Writer
+# Pre-Compiled Template Fast SSE Framer + Micro-Batched Coalescing Writer
 # =================================================================================================
 
 class FastSseFramer:
@@ -1171,6 +1235,9 @@ class _KeepaliveLockedWriter:
 def install(server_ns: dict[str, Any]) -> None:
     global _SERVER_NS
     _SERVER_NS = server_ns
+    if server_ns.get("_agx_sse_fast_installed"):
+        _refresh_env_settings()
+        return
     _refresh_env_settings()
     server_ns["_sse_keepalive_s"] = sse_keepalive_s
     server_ns["_SseKeepalivePump"] = SseKeepalivePump
@@ -1187,7 +1254,7 @@ def install(server_ns: dict[str, Any]) -> None:
     server_ns["epoll_client_watch_enabled"] = epoll_client_watch_enabled
     server_ns["_SHARED_DISCONNECT_WATCHER"] = _SHARED_DISCONNECT_WATCHER
 
-    # A1: Zero-copy `_ChunkedWriter.write` using `writelines` (eliminates temporary buffer concatenation per SSE chunk).
+    # A1: Emit each HTTP chunk in a single `write(hdr + data + b"\r\n")` call rather than 3-segment `writelines`.
     ChunkedWriter = server_ns.get("_ChunkedWriter")
     if ChunkedWriter is not None and not getattr(ChunkedWriter, "_agx_writelines_patched", False):
         def _agx_chunked_write(self, data: bytes) -> int:
@@ -1195,11 +1262,7 @@ def install(server_ns: dict[str, Any]) -> None:
                 return 0
             hdr = f"{len(data):x}\r\n".encode("ascii")
             try:
-                wl = getattr(self._raw, "writelines", None)
-                if callable(wl):
-                    wl((hdr, data, b"\r\n"))
-                else:
-                    self._raw.write(hdr + data + b"\r\n")
+                self._raw.write(hdr + data + b"\r\n")
             except OSError:
                 self._finished = True
                 raise
@@ -1417,7 +1480,11 @@ def install(server_ns: dict[str, Any]) -> None:
                         elif ka_on:
                             self._agx_join_watch_client()
                         if ka_on:
-                            if self._agx_sse_had_error or not self._agx_ka_eligible:
+                            sse_unfinished = (
+                                self._sse_writer is not None
+                                and not bool(getattr(self._sse_writer, "_finished", False))
+                            )
+                            if self._agx_sse_had_error or not self._agx_ka_eligible or sse_unfinished:
                                 self.close_connection = True
                             if self._agx_ka_reqs >= http_keepalive_max_reqs():
                                 self.close_connection = True
@@ -1726,3 +1793,4 @@ def install(server_ns: dict[str, Any]) -> None:
             return AgxFastSseHandler
 
         server_ns["make_handler"] = _agx_fast_sse_make_handler
+    server_ns["_agx_sse_fast_installed"] = True

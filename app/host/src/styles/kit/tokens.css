@@ -2,16 +2,17 @@
    Light is default; dark via <html data-theme="dark">.
    Values marked (derived) are not in the Gainsty source and were added for the app. */
 
-/* #6068: the font files class the spacing accents ` ¨ ¯ ´ ¸ ˆ ˇ ˘ ˙ ˚ ˜ ˝ as combining marks, so the
-   browser draws them with no width ("```" collapses into one mark). The faces leave those characters to the next font. */
-@font-face{font-family:"GT Walsheim Pro";src:url("/fonts/GTWalsheimPro-Regular.woff2") format("woff2");font-weight:400;font-display:swap;unicode-range:U+0000-005F,U+0061-00A7,U+00A9-00AE,U+00B0-00B3,U+00B5-00B7,U+00B9-02C5,U+02C8-02D7,U+02DB,U+02DE-10FFFF}
-@font-face{font-family:"GT Walsheim Pro";src:url("/fonts/GTWalsheimPro-Medium.woff2") format("woff2");font-weight:500;font-display:swap;unicode-range:U+0000-005F,U+0061-00A7,U+00A9-00AE,U+00B0-00B3,U+00B5-00B7,U+00B9-02C5,U+02C8-02D7,U+02DB,U+02DE-10FFFF}
-@font-face{font-family:"GT Walsheim Pro";src:url("/fonts/GTWalsheimPro-Bold.woff2") format("woff2");font-weight:700;font-display:swap;unicode-range:U+0000-005F,U+0061-00A7,U+00A9-00AE,U+00B0-00B3,U+00B5-00B7,U+00B9-02C5,U+02C8-02D7,U+02DB,U+02DE-10FFFF}
-@font-face{font-family:"GT Walsheim Pro";src:url("/fonts/GTWalsheimPro-Black.woff2") format("woff2");font-weight:900;font-display:swap;unicode-range:U+0000-005F,U+0061-00A7,U+00A9-00AE,U+00B0-00B3,U+00B5-00B7,U+00B9-02C5,U+02C8-02D7,U+02DB,U+02DE-10FFFF}
+/* Outfit (SIL Open Font License 1.1, public/fonts/OFL.txt): variable font, weights 100-900.
+   #6068: exclude the spacing accents ` ¨ ¯ ´ ¸ ˆ ˇ ˘ ˙ ˚ ˜ ˝ so the browser leaves them to the next font. */
+@font-face{font-family:"Outfit";src:url("/fonts/outfit-latin-wght.woff2") format("woff2-variations");font-weight:400;font-display:swap;unicode-range:U+0000-005F,U+0061-00A7,U+00A9-00AE,U+00B0-00B3,U+00B5-00B7,U+00B9-02C5,U+02C8-02D7,U+02DB,U+02DE-10FFFF}
+@font-face{font-family:"Outfit";src:url("/fonts/outfit-latin-wght.woff2") format("woff2-variations");font-weight:500;font-display:swap;unicode-range:U+0000-005F,U+0061-00A7,U+00A9-00AE,U+00B0-00B3,U+00B5-00B7,U+00B9-02C5,U+02C8-02D7,U+02DB,U+02DE-10FFFF}
+@font-face{font-family:"Outfit";src:url("/fonts/outfit-latin-wght.woff2") format("woff2-variations");font-weight:700;font-display:swap;unicode-range:U+0000-005F,U+0061-00A7,U+00A9-00AE,U+00B0-00B3,U+00B5-00B7,U+00B9-02C5,U+02C8-02D7,U+02DB,U+02DE-10FFFF}
+@font-face{font-family:"Outfit";src:url("/fonts/outfit-latin-wght.woff2") format("woff2-variations");font-weight:900;font-display:swap;unicode-range:U+0000-005F,U+0061-00A7,U+00A9-00AE,U+00B0-00B3,U+00B5-00B7,U+00B9-02C5,U+02C8-02D7,U+02DB,U+02DE-10FFFF}
+@font-face{font-family:"Outfit Ext";src:url("/fonts/outfit-latin-ext-wght.woff2") format("woff2-variations");font-weight:100 900;font-display:swap;unicode-range:U+0100-02BA,U+02BD-02C5,U+02C8-02CC,U+02CE-02D7,U+02DE-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF}
 
 :root{
   /* type */
-  --st-font:"GT Walsheim Pro",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --st-font:"Outfit","Outfit Ext",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
   --st-font-mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace; /* (derived) */
   --st-fs-xs:12px;  --st-fs-sm:13px; --st-fs-md:14px; --st-fs-base:16px;
   --st-fs-lg:18px;  --st-fs-xl:24px; --st-fs-stat:32px; --st-fs-display:40px;

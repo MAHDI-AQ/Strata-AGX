@@ -7,7 +7,7 @@
 //   - IEEE 802.3 CRC32 prefix verification matching Python `zlib.crc32`
 //   - `BADMIT <K> <s0> ...` + `K` atomic `BGBD` tickets -> coalesced multi-stage `Prefill::run_multi`
 //   - Always emits `DONE ...` + `BADM <slot> 1` on success, or `ERR BGEND_MISMATCH <slot>` /
-//     `ERR BADMIT_SLOT <slot> <why>` + `BADM <slot> 0` on per-ticket failure (never hangs caller!).
+//     `ERR BADMIT_SLOT <slot> <why>` + `BADM <slot> 0` on per-ticket failure (never hangs caller).
 
 #include "strata/agx/burst_edit_agx.hpp"
 #include "strata/agx/contig_snapshot_clone.hpp"
@@ -35,6 +35,7 @@
 #include "strata/prefill/prefill.hpp"
 
 #include <atomic>
+#include <type_traits>
 #include <cuda_runtime.h>
 #endif
 
@@ -443,20 +444,80 @@ inline int64_t badmit_subcohort_min_toks_agx() noexcept {
     return (n > 0) ? static_cast<int64_t>(n) : int64_t{0};
 }
 
+inline bool badmit_mixed_swarm_cap_agx() noexcept {
+    static const bool cached = []() noexcept {
+        const char* v = std::getenv("STRATA_BADMIT_MIXED_SWARM_CAP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return cached;
+}
+
+inline int64_t badmit_subcohort_max_toks_agx() noexcept {
+    const char* v = std::getenv("STRATA_BADMIT_SUBCOHORT_MAX_TOKS");
+    if (v != nullptr && v[0] != '\0') {
+        const long long n = std::atoll(v);
+        return (n > 0) ? static_cast<int64_t>(n) : int64_t{0};
+    }
+    return badmit_mixed_swarm_cap_agx() ? int64_t{16384} : int64_t{0};
+}
+
+/// Pure host-testable gate for inter-leader `pump_interleave_fn()` inside Phase-B hierarchical
+/// clustered snapshot multicast. Fires ONLY when `mixed_swarm_cap_on` is enabled, decoders are
+/// active, and BOTH `!conc_green_active` (never races/deadlocks the concurrent green decode thread)
+/// AND `!any_shared_kv_flag` (never evicts pending shared-KV tickets), strictly AFTER `prev_omc0`
+/// restore, `drain_conveyor_agx()`, `refill_fn()`, and all stage + MTP stream synchronizations.
+inline bool badmit_should_interleave_leader_pump_agx(
+    bool mixed_swarm_cap_on, bool conc_green_active, bool any_shared_kv_flag,
+    bool has_active_decoders = true) noexcept {
+    return mixed_swarm_cap_on && !conc_green_active && !any_shared_kv_flag && has_active_decoders;
+}
+
+/// Pure host-testable gate for Phase-1 swarm leader prefill Sarathi routing (`DRR/Sarathi routing`).
+/// Armed strictly AFTER `park_slot` and `checkpoint_restore` (hard safety invariant) so
+/// yields happen ONLY on whole chunk boundaries after `drain_pipeline` completes.
+inline bool badmit_leader_should_use_sarathi_conveyor_agx(
+    bool conc_green_active, int64_t sarathi_q_raw, bool has_active_decoders,
+    int64_t pfx_seg_n) noexcept {
+    return !conc_green_active && sarathi_q_raw > 0 && has_active_decoders &&
+           pfx_seg_n > sarathi_q_raw;
+}
+
 /// Partition `n_segs` admission segments into streaming sub-cohorts (`[start, end)` ranges).
 /// Fails closed to a single pass `[0, n_segs)` when `stream_on` is false, `any_shared_kv` is true
 /// (preventing `evict_idle_shared_kv` during inter-subcohort `pump()` from evicting pending subsequent
-/// sub-cohort shared-KV pages), `total_pf_toks` is provided (`>= 0`) and `<= min_pf_toks` (prevents
-/// shattering small `24x58` cohorts like `SUS24`/`FAN24`!), or `n_segs <= subcohort_size`.
+/// sub-cohort shared-KV pages), or `total_pf_toks` is provided (`>= 0`) and `<= min_pf_toks` (avoids
+/// splitting small multi-slot cohorts such as 24x58).
+/// When `seg_toks != nullptr` and `max_wave_toks > 0` (`STRATA_BADMIT_SUBCOHORT_MAX_TOKS`), packs
+/// token-budgeted waves (`<= max_wave_toks` and `<= subcohort_size` segments, always >= 1 segment/wave).
 inline std::vector<std::pair<size_t, size_t>> badmit_plan_subcohort_waves_agx(
     size_t n_segs, bool stream_on, int subcohort_size, bool any_shared_kv = false,
-    int64_t total_pf_toks = -1, int64_t min_pf_toks = kBadmitSubcohortDefaultMinToks) {
+    int64_t total_pf_toks = -1, int64_t min_pf_toks = kBadmitSubcohortDefaultMinToks,
+    const std::vector<int64_t>* seg_toks = nullptr, int64_t max_wave_toks = 0) {
     std::vector<std::pair<size_t, size_t>> ranges;
     if (n_segs == 0u) return ranges;
     const size_t step = (subcohort_size > 0) ? static_cast<size_t>(subcohort_size) : n_segs;
     const bool below_tok_gate = (total_pf_toks >= 0 && min_pf_toks > 0 && total_pf_toks <= min_pf_toks);
-    if (!stream_on || any_shared_kv || below_tok_gate || n_segs <= step) {
+    const bool use_tok_budget =
+        (seg_toks != nullptr && seg_toks->size() == n_segs && max_wave_toks > 0);
+    if (!stream_on || any_shared_kv || below_tok_gate || (!use_tok_budget && n_segs <= step)) {
         ranges.emplace_back(0u, n_segs);
+        return ranges;
+    }
+    if (use_tok_budget) {
+        size_t lo = 0u;
+        while (lo < n_segs) {
+            size_t hi = lo;
+            int64_t wave_toks = 0;
+            while (hi < n_segs && (hi - lo) < step) {
+                const int64_t st = std::max<int64_t>(0, (*seg_toks)[hi]);
+                if (hi > lo && wave_toks + st > max_wave_toks) break;
+                wave_toks += st;
+                ++hi;
+            }
+            if (hi == lo) hi = lo + 1u;
+            ranges.emplace_back(lo, hi);
+            lo = hi;
+        }
         return ranges;
     }
     for (size_t lo = 0u; lo < n_segs; lo += step) {
@@ -523,7 +584,7 @@ inline int badmit_effective_max_inline_agx(int batch_admit_max) noexcept {
 }
 
 /// Returns true ONLY when a BGBD ticket requests a non-default LoRA scale override while a LoRA is loaded
-/// (e.g. vision bypass `lora_scale=0.0` vs active default `0.5`). Default-scale text turns admit in BADMIT!
+/// (e.g. vision bypass `lora_scale=0.0` vs active default `0.5`). Default-scale text turns admit in BADMIT.
 inline bool serve_badmit_needs_serial_lora_agx(bool has_lora_scale, float req_scale,
                                                bool lora_loaded, float default_scale) noexcept {
     if (!has_lora_scale || !lora_loaded) return false;
@@ -531,7 +592,7 @@ inline bool serve_badmit_needs_serial_lora_agx(bool has_lora_scale, float req_sc
 }
 
 // =================================================================================================
-// 1b. Concurrent Green-Context Zero-Drain BADMIT Policy & Cross-GC Fence Guards (K-S75B)
+// 1b. Concurrent Green-Context Zero-Drain BADMIT Policy & Cross-GC Fence Guards (conc-green-ctx)
 // =================================================================================================
 
 /// Opt-in gate (`STRATA_BADMIT_CONC_GREEN=1` or `STRATA_PP_MICRO_GREEN=1`, default 0, zero `env.hpp` edit):
@@ -544,7 +605,48 @@ inline bool badmit_conc_green_env_agx() noexcept {
     return mg != nullptr && mg[0] != '\0' && !(mg[0] == '0' && mg[1] == '\0');
 }
 
-/// Guard against banned `STRATA_LORA_D2D_SLABS=1` (must remain 0 under K-S75B).
+/// Opt-in Primary-Context Prioritized Concurrent BADMIT (`STRATA_BADMIT_CONC_PRIO=1`, default 0,
+/// zero `env.hpp` edit, zero static Green-Context SM carving, +0 B VRAM, 0-ULP).
+inline bool badmit_conc_prio_env_agx() noexcept {
+    const char* v = std::getenv("STRATA_BADMIT_CONC_PRIO");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+/// Opt-in multi-turn warm-prefix + async checkpoint restore unlock under concurrent BADMIT
+/// (`STRATA_BADMIT_CONC_ALLOW_WARM_CKPT=1`, default 0, zero `env.hpp` edit).
+inline bool badmit_conc_allow_warm_ckpt_env_agx() noexcept {
+    const char* v = std::getenv("STRATA_BADMIT_CONC_ALLOW_WARM_CKPT");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+/// Optional dynamic prefill slice cap while concurrent decode is live (`STRATA_CONC_PRIO_SLICE=1024|2048`,
+/// default 0 = disabled; keeps solo prefill at full T when `g_share_blocked == false`).
+inline int64_t badmit_conc_prio_slice_env_agx() noexcept {
+    const char* v = std::getenv("STRATA_CONC_PRIO_SLICE");
+    if (v == nullptr || v[0] == '\0') return 0;
+    const int64_t parsed = std::atoll(v);
+    return (parsed > 0) ? parsed : 0;
+}
+
+/// Pure CPU-testable effective slice cap resolver for concurrent prefill under `g_share_blocked`.
+inline int64_t badmit_conc_resolve_slice_cap_agx(
+    int64_t base_cap,
+    bool share_blocked,
+    bool pp_micro_green_on,
+    int64_t pp_micro_green_slice,
+    int64_t prio_slice) noexcept {
+    if (base_cap <= 0 || !share_blocked) return base_cap;
+    int64_t eff = base_cap;
+    if (pp_micro_green_on && pp_micro_green_slice > 0) {
+        eff = (std::min)(eff, pp_micro_green_slice);
+    }
+    if (prio_slice > 0) {
+        eff = (std::min)(eff, prio_slice);
+    }
+    return (std::max)(int64_t{1}, eff);
+}
+
+/// Guard against banned `STRATA_LORA_D2D_SLABS=1` (must remain 0 under conc-green-ctx).
 inline bool badmit_lora_d2d_slabs_env_agx() noexcept {
     const char* v = std::getenv("STRATA_LORA_D2D_SLABS");
     return v != nullptr && std::atoi(v) != 0;
@@ -576,8 +678,12 @@ struct BadmitConcGreenGateInput {
     bool piped = false;
     int  n_pipe = 0;
     bool green_pool_active = false;
+    bool primary_prio = false;
     bool green_streams_distinct = false;
     bool piped_concurrent_ok = false;
+    bool no_borrow = true;
+    bool all_resident = true;
+    bool conveyor_pp4_ok = true;
     bool shared_kv_pool_on = false;
     bool lora_d2d_slabs_on = false;
     bool pf_cuda_graph_on = false;
@@ -596,7 +702,8 @@ struct BadmitConcGreenDecision {
     const char* reason = "disabled";
 };
 
-/// Pure CPU-testable pre-`pipe_drain()` bypass gate for `STRATA_BADMIT_CONC_GREEN=1`.
+/// Pure CPU-testable pre-`pipe_drain()` bypass gate for concurrent zero-drain BADMIT
+/// (`STRATA_BADMIT_CONC_GREEN=1`, `STRATA_PP_MICRO_GREEN=1`, or primary-context `STRATA_BADMIT_CONC_PRIO=1`).
 /// Fails closed cleanly to `pipe_drain()` on any missing prerequisite or `#385732` capture conflict.
 inline BadmitConcGreenDecision evaluate_badmit_conc_green_gate_agx(
     const BadmitConcGreenGateInput& in) noexcept {
@@ -604,9 +711,12 @@ inline BadmitConcGreenDecision evaluate_badmit_conc_green_gate_agx(
     if (!in.env_enabled)            { d.reason = "disabled"; return d; }
     if (!in.batch_admit_enabled)    { d.reason = "batch_admit_off"; return d; }
     if (!in.piped || in.n_pipe < 2) { d.reason = "not_piped_multistage"; return d; }
-    if (!in.green_pool_active)      { d.reason = "green_ctx_inactive"; return d; }
+    if (!in.green_pool_active && !in.primary_prio) { d.reason = "green_ctx_inactive"; return d; }
     if (!in.green_streams_distinct) { d.reason = "green_streams_not_distinct"; return d; }
     if (!in.piped_concurrent_ok)    { d.reason = "piped_concurrent_off"; return d; }
+    if (!in.no_borrow)              { d.reason = "prefill_borrow_active"; return d; }
+    if (!in.all_resident)           { d.reason = "experts_not_all_resident"; return d; }
+    if (in.primary_prio && !in.conveyor_pp4_ok) { d.reason = "conveyor_pp4_off"; return d; }
     if (in.shared_kv_pool_on)       { d.reason = "shared_kv_pool_on"; return d; }
     if (in.lora_d2d_slabs_on)       { d.reason = "lora_d2d_slabs_banned"; return d; }
     if (in.pf_cuda_graph_on)        { d.reason = "pf_cuda_graph_on"; return d; }
@@ -655,6 +765,242 @@ inline BadmitConcGreenDecision evaluate_badmit_conc_green_cohort_agx(
     return d;
 }
 
+/// Pure CPU-testable per-stage concurrent stream descriptor unifying Green-Context
+/// (`green_pf_streams`) and Primary-Context Prioritized (`primary_pf_streams`) modes.
+/// Guarantees `post_fence_green_to_decode` and all `pf_s_k` sites NEVER skip fencing
+/// when `green_pool == nullptr` in Primary-Context mode.
+struct BadmitConcStreamsAgx {
+    bool primary_prio = false;
+    std::vector<void*> green_pf_streams;
+    std::vector<void*> primary_pf_streams;
+
+    bool has_green_streams(size_t n_stages = 0u) const noexcept {
+        const size_t n = (n_stages > 0u) ? n_stages : green_pf_streams.size();
+        if (n < 2u || n > 8u || green_pf_streams.size() != n) return false;
+        for (size_t k = 0; k < n; ++k) {
+            if (green_pf_streams[k] == nullptr) return false;
+        }
+        return true;
+    }
+
+    bool has_primary_streams(size_t n_stages = 0u) const noexcept {
+        if (!primary_prio) return false;
+        const size_t n = (n_stages > 0u) ? n_stages : primary_pf_streams.size();
+        if (n < 2u || n > 8u || primary_pf_streams.size() != n) return false;
+        for (size_t k = 0; k < n; ++k) {
+            if (primary_pf_streams[k] == nullptr) return false;
+        }
+        return true;
+    }
+
+    bool has_conc_streams(size_t n_stages = 0u) const noexcept {
+        return has_green_streams(n_stages) || has_primary_streams(n_stages);
+    }
+
+    void* stage_prefill_stream(size_t k, bool green_bound) const noexcept {
+        if (green_bound && k < green_pf_streams.size() && green_pf_streams[k] != nullptr) {
+            return green_pf_streams[k];
+        }
+        if (k < primary_pf_streams.size() && primary_pf_streams[k] != nullptr) {
+            return primary_pf_streams[k];
+        }
+        return nullptr;
+    }
+};
+
+/// Execute per-stage pre-fence (`dec_s_k -> pf_s_k`) or post-fence (`pf_s_k -> dec_s_k`) across all
+/// `[0..n_stages)` stages using `streams.stage_prefill_stream(k, green_bound)`.
+/// Fails closed if `!streams.has_conc_streams(n_stages)` or any stage stream aliases/is null.
+template <typename DevFn, typename DecStreamFn, typename FenceFn>
+inline bool badmit_conc_fence_all_stages_agx(
+    const BadmitConcStreamsAgx& streams,
+    size_t n_stages,
+    bool green_bound,
+    bool post_fence,
+    DevFn&& dev_fn,
+    DecStreamFn&& dec_stream_fn,
+    FenceFn&& fence_fn) noexcept {
+    if (!streams.has_conc_streams(n_stages)) return false;
+    for (size_t k = 0; k < n_stages; ++k) {
+        void* pf_s_k = streams.stage_prefill_stream(k, green_bound);
+        void* dec_s_k = dec_stream_fn(k);
+        if (pf_s_k == nullptr || dec_s_k == nullptr || pf_s_k == dec_s_k) return false;
+        const int dev_k = dev_fn(k);
+        const int slot_idx = (post_fence ? 8 : 0) + static_cast<int>(k);
+        void* src_s = post_fence ? pf_s_k : dec_s_k;
+        void* dst_s = post_fence ? dec_s_k : pf_s_k;
+        if (!fence_fn(slot_idx, dev_k, src_s, dst_s, pf_s_k)) return false;
+    }
+    return true;
+}
+
+/// Settle each valid target slot's own MTP draft (`poll_draft_fn(b)`) STRICTLY BEFORE inspecting
+/// `has_wide_job_fn(b)` so already-finished idle target drafts never trigger false `mtp_wide_busy`
+/// fail-closed drains.
+template <typename SlotAtFn, typename PollDraftFn, typename HasWideJobFn>
+inline BadmitConcGreenDecision badmit_conc_settle_and_eval_cohort_agx(
+    size_t n_tickets,
+    bool pmtp,
+    bool check_wide_mtp,
+    BadmitConcGreenCohortInput& cin,
+    SlotAtFn&& slot_at_fn,
+    PollDraftFn&& poll_draft_fn,
+    HasWideJobFn&& has_wide_job_fn,
+    bool& draft_settle_err_out) noexcept {
+    draft_settle_err_out = false;
+    if (pmtp) {
+        for (size_t i = 0; i < n_tickets; ++i) {
+            const int b = slot_at_fn(i);
+            if (b < 0) continue;
+            if (!poll_draft_fn(b)) {
+                draft_settle_err_out = true;
+                return BadmitConcGreenDecision{false, "draft_settle_failed"};
+            }
+        }
+    }
+    if (check_wide_mtp) {
+        for (size_t i = 0; i < n_tickets; ++i) {
+            const int b = slot_at_fn(i);
+            if (b < 0) continue;
+            if (has_wide_job_fn(b)) {
+                cin.any_mtp_busy = true;
+            }
+        }
+    }
+    return evaluate_badmit_conc_green_cohort_agx(cin);
+}
+
+/// Pure eligibility gate for `run_sc_prefill` under `conc_green_active`:
+/// MUST route through chunk-major PP2/PP4 conveyor directly and NEVER fall through to
+/// `sp.run_multi()->lm_run()` (which calls `cudaMalloc` and deadlocks against live CUDA-Graph decode).
+inline bool badmit_conc_sc_conveyor_eligible_agx(
+    bool has_multi_stages,
+    bool conveyor_pp4_enabled,
+    bool vision_cohort,
+    bool pre_cow_ok,
+    size_t n_segs,
+    bool all_segs_valid) noexcept {
+    return has_multi_stages && conveyor_pp4_enabled && !vision_cohort && pre_cow_ok &&
+           n_segs >= 1u && all_segs_valid;
+}
+
+/// Pure CPU-testable gate mirroring `warm_piggyback_restore_ckpt_async_agx` eligibility,
+/// including `park_per_device_ring` (`ckpt.dev_tag != 0 && !park_per_device_ring`) and
+/// `gdn_l2_compressed` fail-closed protection.
+inline bool badmit_conc_warm_ckpt_async_allowed_agx(
+    bool badmit_piggyback_warm,
+    bool pp_micro_green,
+    bool allow_warm_ckpt_env,
+    const void* vk_stream,
+    uint64_t ckpt_dev_tag,
+    bool park_per_device_ring,
+    bool has_gdn_defer,
+    bool gdn_cow_fork,
+    bool replay_ssm_or_state16_no_deltalog,
+    bool gdn_l2_compressed = false) noexcept {
+    if ((!badmit_piggyback_warm && !pp_micro_green && !allow_warm_ckpt_env) || vk_stream == nullptr) {
+        return false;
+    }
+    if ((ckpt_dev_tag != 0u && !park_per_device_ring) || has_gdn_defer || gdn_cow_fork ||
+        replay_ssm_or_state16_no_deltalog || gdn_l2_compressed) {
+        return false;
+    }
+    return true;
+}
+
+/// Validates that async warm checkpoint `shared_kv_truncate` NEVER receives a null stream (`dec_s_k`).
+inline bool badmit_conc_shared_kv_truncate_stream_ok_agx(
+    bool any_shared_kv_flag,
+    bool slot_has_shared_kv,
+    const void* dec_s_k) noexcept {
+    if (!any_shared_kv_flag || !slot_has_shared_kv) return true;
+    return dec_s_k != nullptr;
+}
+
+// =================================================================================================
+// 1c. Vision Cohort Concurrency Gates: Between-Segment Sarathi + Image-Keyed ContigSnapshotClone
+// =================================================================================================
+
+inline constexpr size_t kBadmitConveyorMaxStages = 8u;
+
+/// Opt-in between-segment Vision Sarathi conveyor yield (`STRATA_BADMIT_VISION_SARATHI_YIELD=1`,
+/// default=0, zero `env.hpp` edit, +0 B VRAM, 0-ULP).
+inline bool badmit_vision_sarathi_yield_env_agx() noexcept {
+    const char* v = std::getenv("STRATA_BADMIT_VISION_SARATHI_YIELD");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+/// Opt-in image-keyed BADMIT ContigSnapshotClone for vision cohorts
+/// (`STRATA_BADMIT_VISION_SNAPSHOT_CLONE=1`, default=0, zero `env.hpp` edit, +0 B VRAM, 0-ULP).
+/// Requires BOTH `STRATA_CONTIG_SNAPSHOT_CLONE=1` AND `STRATA_CONTIG_SNAPSHOT_IMAGE_KEYS=1`.
+inline bool badmit_vision_snapshot_clone_env_agx() noexcept {
+    const char* v = std::getenv("STRATA_BADMIT_VISION_SNAPSHOT_CLONE");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+/// Fail-closed gate for image-keyed BADMIT vision snapshot cloning:
+/// NEVER allows vision snapshot cloning unless ALL THREE flags are explicitly enabled.
+inline constexpr bool badmit_vision_snapshot_clone_eligible_agx(
+    bool contig_snapshot_clone,
+    bool contig_snapshot_image_keys,
+    bool vision_snapshot_clone_env) noexcept {
+    return contig_snapshot_clone && contig_snapshot_image_keys && vision_snapshot_clone_env;
+}
+
+/// Fail-closed MTP snapshot gate: disables `contig_snapshot_mtp` on ALL vision cohorts until
+/// MTP snapshot keys carry `image_key_hash` (prevents cross-image draft KV foreign leaks).
+inline constexpr bool badmit_vision_snapshot_mtp_allowed_agx(
+    bool vision_cohort,
+    bool contig_snapshot_mtp) noexcept {
+    return !vision_cohort && contig_snapshot_mtp;
+}
+
+/// Packed-conveyor eligibility flag for `prefill_run_conveyor_pp4_agx`:
+/// ALWAYS `false` on vision cohorts so vision segments route strictly through the chunk-major
+/// between-segment conveyor (`!has_vision_seg` mid-segment split guard preserved).
+inline constexpr bool badmit_vision_conveyor_check_packed_agx(
+    bool vision_cohort,
+    size_t n_segs) noexcept {
+    return !vision_cohort && n_segs >= 2u;
+}
+
+/// Explicit `prefill_conveyor_pp4_eligible_agx` safety gate for vision cohorts before
+/// `badmit_driver.hpp` directly invokes `prefill_run_conveyor_pp4_agx` (between-segment Sarathi
+/// yield and declined multi-prompt read fallback). Fails closed on ANY violated precondition.
+template <typename SegT>
+inline bool badmit_vision_sarathi_conveyor_eligible_agx(
+    bool vision_sarathi_yield_env,
+    bool has_next_stage,
+    bool has_hand_in,
+    bool has_taps,
+    bool has_stage0_embd_rows,
+    bool badmit_vision_pack,
+    bool mrope_decoupled_prefill,
+    bool mrope_force_global,
+    int  pf_cuda_graph,
+    const std::vector<SegT>& segs,
+    size_t max_stages = kBadmitConveyorMaxStages) noexcept {
+    if (!vision_sarathi_yield_env) return false;
+    if (!has_next_stage || has_hand_in || has_taps || has_stage0_embd_rows) return false;
+    if (segs.size() < 2u) return false;
+    if (!badmit_vision_pack || !mrope_decoupled_prefill || mrope_force_global || pf_cuda_graph > 0) {
+        return false;
+    }
+    for (const auto& sg : segs) {
+        if (sg.tokens == nullptr || sg.n <= 0) return false;
+        if (sg.stage_ss.size() > max_stages) return false;
+        if constexpr (requires { sg.embd_rows; sg.mrope_table; sg.mrope_cells; sg.pos0; }) {
+            if (sg.embd_rows == nullptr || sg.mrope_table == nullptr ||
+                sg.pos0 < 0 || sg.mrope_cells < sg.pos0 + sg.n) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 #ifndef STRATA_BADMIT_CPU_STANDALONE
 
 inline uint64_t badmit_fnv1a_agx(const void* data, size_t n, uint64_t h = 14695981039346656037ULL) noexcept {
@@ -680,10 +1026,11 @@ inline bool badmit_load_vision_embeddings_agx(
     std::vector<strata::core::ConversationImageKey>& req_imgs,
     std::string& ve) noexcept {
     const int64_t n = static_cast<int64_t>(ids.size());
-    if (n < 2 || n > cells) {
+    if (n < 2 || n > cells || n_embd < 1) {
         ve = "vision prompt exceeds position table";
         return false;
     }
+    try {
     row_ptr.assign(static_cast<size_t>(n), nullptr);
     mrope_host.assign(static_cast<size_t>(cells) * 3u, 0);
     req_imgs.clear();
@@ -697,30 +1044,43 @@ inline bool badmit_load_vision_embeddings_agx(
 
     struct ImgRec { int64_t n, nx, ny; size_t off; };
     std::vector<ImgRec> imgs;
-    std::FILE* f = std::fopen(emb_uri.c_str(), "rb");
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> f(std::fopen(emb_uri.c_str(), "rb"), &std::fclose);
     if (!f) {
         ve = "cannot open " + emb_uri;
         return false;
     }
+    int64_t total_img_rows = 0;
     while (ve.empty()) {
         int32_t hdr[5]{};
-        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f.get());
         if (got == 0) break;
         if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+            hdr[4] < 1 || hdr[1] > cells || total_img_rows > cells - hdr[1] ||
             static_cast<int64_t>(hdr[2]) * hdr[3] != hdr[1] || hdr[4] != static_cast<int32_t>(n_embd)) {
             ve = "bad vision embeddings record";
             break;
         }
         const size_t off = img_rows.size();
-        const size_t cnt = static_cast<size_t>(hdr[1]) * static_cast<size_t>(hdr[4]);
+        const uint64_t h1 = static_cast<uint64_t>(hdr[1]);
+        const uint64_t h4 = static_cast<uint64_t>(hdr[4]);
+        if (h1 > (static_cast<uint64_t>(SIZE_MAX) / sizeof(float)) / h4) {
+            ve = "vision embeddings record size overflow";
+            break;
+        }
+        const size_t cnt = static_cast<size_t>(h1 * h4);
+        if (cnt > SIZE_MAX - off) {
+            ve = "vision embeddings buffer size overflow";
+            break;
+        }
         img_rows.resize(off + cnt);
-        if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) {
+        if (std::fread(img_rows.data() + off, sizeof(float), cnt, f.get()) != cnt) {
             ve = "short vision embeddings file";
             break;
         }
+        total_img_rows += hdr[1];
         imgs.push_back({hdr[1], hdr[2], hdr[3], off});
     }
-    std::fclose(f);
+    f.reset();
     if (!ve.empty()) return false;
 
     auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
@@ -760,18 +1120,25 @@ inline bool badmit_load_vision_embeddings_agx(
     if (ve.empty() && n > 0 && ids[static_cast<size_t>(n - 1)] == image_pad_id) ve = "prompt cannot end in image";
     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
     return ve.empty();
+    } catch (...) {
+        ve = "out of memory loading vision embeddings";
+        return false;
+    }
 }
 
 struct BadmitNoopInterleave {
     void operator()() const noexcept {}
 };
 
-/// Runtime context for concurrent Green-Context zero-drain BADMIT (`STRATA_BADMIT_CONC_GREEN=1` / `STRATA_PP_MICRO_GREEN=1`).
+/// Runtime context for concurrent zero-drain BADMIT (`STRATA_BADMIT_CONC_GREEN=1`,
+/// `STRATA_PP_MICRO_GREEN=1`, or primary-context `STRATA_BADMIT_CONC_PRIO=1`).
 struct BadmitConcGreenCtx {
     bool bypass_active = false;
     bool pp_micro_green = false;
+    bool primary_prio = false;
     const GreenPartitionPoolAgx* green_pool = nullptr;
     void* main_cs = nullptr;
+    BadmitConcStreamsAgx streams{};
     bool* pump_fatal_out = nullptr;
     std::function<bool()> decode_active_fn;
     std::function<bool()> fallback_drain_fn;
@@ -779,14 +1146,38 @@ struct BadmitConcGreenCtx {
     std::function<void(int)> conc_green_park_fn;
     std::function<bool(int)> slot_poll_draft_fn;
     std::function<bool(const std::function<bool(std::string&)>&, std::string&, bool&)> run_concurrent_fn;
+
+    bool has_green_streams(size_t n_stages = 0u) const noexcept {
+        if (green_pool != nullptr && green_pool->active()) {
+            const size_t n = (n_stages > 0u) ? n_stages : green_pool->size();
+            return n >= 2u && n <= 8u && green_pool->size() == n;
+        }
+        return streams.has_green_streams(n_stages);
+    }
+
+    bool has_conc_streams(size_t n_stages = 0u) const noexcept {
+        return has_green_streams(n_stages) || streams.has_primary_streams(n_stages);
+    }
+
+    void* stage_prefill_stream(size_t k, bool green_bound) const noexcept {
+        if (green_bound && green_pool != nullptr && green_pool->active() && k < green_pool->size()) {
+            return green_pool->prefill_cs(k);
+        }
+        if (void* s = streams.stage_prefill_stream(k, green_bound); s != nullptr) {
+            return s;
+        }
+        return (k == 0u) ? main_cs : nullptr;
+    }
 };
 
-/// Pre-`pipe_drain()` bypass gate for `STRATA_BADMIT_CONC_GREEN=1` (`generate.cpp` main loop).
-/// Returns true ONLY when opt-in env is on, K-S30 Green Contexts are active across all stages with
-/// disjoint prefill/decode streams, zero streams are capturing a CUDA Graph (`#385732`),
-/// `STRATA_PIPED_CONCURRENT=1`, `STRATA_SHARED_KV_POOL=0`, `STRATA_LORA_D2D_SLABS=0`, and every
-/// target slot in the `BADMIT` header is disjoint from all active/in-flight decode groups.
-template <typename BSlotVec, typename PGroupVec, typename StageDevFn, typename StageDecStreamFn>
+/// Pre-`pipe_drain()` bypass gate for concurrent zero-drain BADMIT (`generate.cpp` main loop).
+/// Supports BOTH Green-Context mode (`STRATA_BADMIT_CONC_GREEN=1` / `STRATA_PP_MICRO_GREEN=1`)
+/// AND Primary-Context Prioritized mode (`STRATA_BADMIT_CONC_PRIO=1`, zero static SM carving).
+/// Enforces disjoint `pf_s != dec_s`, zero active CUDA Graph capture (`#385732`), `no_borrow`,
+/// `all_resident` across `[0..n_pipe-1]`, `!any_shared_kv`, `!pf_cuda_graph`, `conveyor_pp4_ok`,
+/// and slot disjointness from all active/in-flight decode groups.
+template <typename BSlotVec, typename PGroupVec, typename StageDevFn, typename StageDecStreamFn,
+          typename StagePfStreamFn>
 inline bool serve_try_bypass_pipe_drain_badmit_green_agx(
     const std::string& line,
     bool piped,
@@ -806,8 +1197,14 @@ inline bool serve_try_bypass_pipe_drain_badmit_green_agx(
     const PGroupVec& pg,
     StageDevFn&& stage_dev_fn,
     StageDecStreamFn&& stage_dec_stream_fn,
-    bool slot_read_ahead_on = false) noexcept {
-    if (!badmit_conc_green_env_agx()) return false;
+    StagePfStreamFn&& stage_pf_stream_fn,
+    bool slot_read_ahead_on = false,
+    bool no_borrow = true,
+    bool all_resident = true,
+    bool conveyor_pp4_ok = true) noexcept {
+    const bool want_green = badmit_conc_green_env_agx();
+    const bool want_prio = badmit_conc_prio_env_agx();
+    if (!want_green && !want_prio) return false;
     if (line.rfind("BADMIT ", 0) != 0) return false;
     if (!piped || n_pipe < 2 || n_pipe > 8) return false;
 
@@ -839,13 +1236,15 @@ inline bool serve_try_bypass_pipe_drain_badmit_green_agx(
     }
 
     const bool pool_ok = green_pool.active() && green_pool.size() == static_cast<size_t>(n_pipe);
-    bool streams_distinct = pool_ok;
+    const bool use_primary_prio = !pool_ok && want_prio;
+    bool streams_distinct = (pool_ok || use_primary_prio);
     int cap_devs[16] = {};
     void* cap_streams[16] = {};
     int n_cap = 0;
-    if (pool_ok) {
+    if (streams_distinct) {
         for (int k = 0; k < n_pipe; ++k) {
-            void* pf_s = green_pool.prefill_cs(static_cast<size_t>(k));
+            void* pf_s = pool_ok ? green_pool.prefill_cs(static_cast<size_t>(k))
+                                 : stage_pf_stream_fn(k);
             void* dec_s = stage_dec_stream_fn(k);
             if (pf_s == nullptr || dec_s == nullptr || pf_s == dec_s) {
                 streams_distinct = false;
@@ -869,8 +1268,12 @@ inline bool serve_try_bypass_pipe_drain_badmit_green_agx(
     in.piped                  = piped;
     in.n_pipe                 = n_pipe;
     in.green_pool_active      = pool_ok;
+    in.primary_prio           = use_primary_prio;
     in.green_streams_distinct = streams_distinct;
     in.piped_concurrent_ok    = piped_concurrent_ok;
+    in.no_borrow              = no_borrow;
+    in.all_resident           = all_resident;
+    in.conveyor_pp4_ok        = conveyor_pp4_ok;
     in.shared_kv_pool_on      = any_shared_kv;
     in.lora_d2d_slabs_on      = badmit_lora_d2d_slabs_env_agx();
     in.pf_cuda_graph_on       = (prefill_env().pf_cuda_graph > 0);
@@ -887,9 +1290,10 @@ inline bool serve_try_bypass_pipe_drain_badmit_green_agx(
     if (!dec.allow_concurrent) {
         static std::atomic<int> s_gate_miss_logs{0};
         if (s_gate_miss_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
-            std::fprintf(stderr, "strata-agx badmit conc_green gate_miss: reason=%s piped=%d n_pipe=%d pool=%d(%zu) distinct=%d conc_ok=%d skv=%d lora=%d pf_g=%d gdn_cow=%d elastic=%d busy=%d(skvd=%d,skvu=%d,inpr=%d,ha=%d,nf=%d,ab=%d) cap=%d hdr=%d k=%d disj=%d\n",
-                         dec.reason, (int) piped, n_pipe, (int) pool_ok, green_pool.size(),
-                         (int) streams_distinct, (int) piped_concurrent_ok, (int) any_shared_kv,
+            std::fprintf(stderr, "strata-agx badmit conc gate_miss: reason=%s prio=%d piped=%d n_pipe=%d pool=%d(%zu) distinct=%d conc_ok=%d noborr=%d all_res=%d conv=%d skv=%d lora=%d pf_g=%d gdn_cow=%d elastic=%d busy=%d(skvd=%d,skvu=%d,inpr=%d,ha=%d,nf=%d,ab=%d) cap=%d hdr=%d k=%d disj=%d\n",
+                         dec.reason, (int) use_primary_prio, (int) piped, n_pipe, (int) pool_ok, green_pool.size(),
+                         (int) streams_distinct, (int) piped_concurrent_ok, (int) no_borrow, (int) all_resident,
+                         (int) conveyor_pp4_ok, (int) any_shared_kv,
                          (int) in.lora_d2d_slabs_on, (int) in.pf_cuda_graph_on, (int) in.gdn_cow_fork_on,
                          (int) in.slot_elastic_on, (int) in.pipeline_busy_blocker,
                          (int) pipe_skv_drain, (int) pipe_skv_uploads, (int) in_prompt_read,
@@ -1024,6 +1428,9 @@ inline bool serve_handle_badmit_cohort_agx(
         std::vector<int32_t> vis_mrope_host;
         std::vector<const float*> vis_row_ptr;
         std::vector<strata::core::ConversationImageKey> vis_req_imgs;
+        std::vector<ContigImageSpan> vis_spans;
+        bool vis_spans_ok = false;
+        bool vis_delta_clean = false;
         int32_t vis_mrope_delta = 0;
         int32_t vis_bcell = -1;
         int32_t vis_bt = 0;
@@ -1137,8 +1544,11 @@ inline bool serve_handle_badmit_cohort_agx(
                     t.fail_reason = ve.empty() ? "vision_pack_load_failed" : ve;
                     continue;
                 }
-                if (!mrope_decoupled_compute_delta_agx(t.all, image_pad_id, t.vis_mrope_host,
-                                                       n_i, g.idx_block, t.vis_mrope_delta)) {
+                if (mrope_decoupled_compute_delta_agx(t.all, image_pad_id, t.vis_mrope_host,
+                                                      n_i, g.idx_block, t.vis_mrope_delta)) {
+                    t.vis_delta_clean = true;
+                } else {
+                    t.vis_delta_clean = false;
                     const int64_t blk = (std::max)(int64_t{1}, g.idx_block);
                     const int64_t bcell = ((n_i - 1) / blk) * blk;
                     const int64_t cells = static_cast<int64_t>(t.vis_mrope_host.size() / 3u);
@@ -1158,15 +1568,15 @@ inline bool serve_handle_badmit_cohort_agx(
         }
     }
 
-    // Concurrent Green-Context zero-drain BADMIT (`STRATA_BADMIT_CONC_GREEN=1`, K-S75B):
-    // Validate parsed cohort tickets and establish explicit non-blocking pre-prefill CUDA event
-    // fences (`decode_stream[k] -> prefill_cs[k]`, strictly outside CUDA Graph capture per #385732).
-    // Any disqualifier (vision, warm prefix, checkpoint restore, GPU park sync, logit bias, busy
-    // wide MTP, or capture conflict) fails closed cleanly back to `pipe_drain()`.
+    // Concurrent zero-drain BADMIT (`STRATA_BADMIT_CONC_GREEN=1` / `STRATA_PP_MICRO_GREEN=1` /
+    // Primary-Context `STRATA_BADMIT_CONC_PRIO=1`):
+    // Settle this cohort's own idle target slots' MTP drafts BEFORE checking `slot_has_wide_job`,
+    // validate parsed cohort tickets, and establish explicit non-blocking pre-prefill CUDA event
+    // fences (`decode_stream[k] -> pf_s_k`, strictly outside CUDA Graph capture per #385732).
+    // Any disqualifier fails closed cleanly back to `pipe_drain()`.
     bool conc_green_active =
         (conc_green_ctx != nullptr && conc_green_ctx->bypass_active &&
-         conc_green_ctx->green_pool != nullptr && conc_green_ctx->green_pool->active() &&
-         conc_green_ctx->green_pool->size() == bslot_ss.size() &&
+         conc_green_ctx->has_conc_streams(bslot_ss.size()) &&
          bslot_ss.size() >= 2u && bslot_ss.size() <= 8u &&
          static_cast<bool>(conc_green_ctx->run_concurrent_fn));
     bool conc_green_skip_settle_empty = false;
@@ -1183,9 +1593,11 @@ inline bool serve_handle_badmit_cohort_agx(
     };
     if (conc_green_active) {
         BadmitConcGreenCohortInput cin{};
+        const bool allow_warm_ckpt =
+            conc_green_ctx->pp_micro_green || badmit_conc_allow_warm_ckpt_env_agx();
         cin.vision_cohort = vision_cohort;
-        cin.allow_warm_pfx = conc_green_ctx->pp_micro_green;
-        cin.allow_async_ckpt = conc_green_ctx->pp_micro_green && !any_shared_kv_flag && !env().gdn_cow_fork;
+        cin.allow_warm_pfx = allow_warm_ckpt;
+        cin.allow_async_ckpt = allow_warm_ckpt && !any_shared_kv_flag && !env().gdn_cow_fork;
         cin.park_nonblocking_ok = static_cast<bool>(conc_green_ctx->conc_green_park_fn);
         for (size_t i = 0; i < bn; ++i) {
             const Ticket& t = tk[i];
@@ -1199,16 +1611,27 @@ inline bool serve_handle_badmit_cohort_agx(
                 conc_green_ctx->slot_needs_park_fn(t.b)) {
                 cin.any_needs_park = true;
             }
-            if (batch_mtp && !batch_df2 && grp_mtp.slot_has_wide_job(t.b)) {
-                cin.any_mtp_busy = true;
-            }
         }
-        const auto cdec = evaluate_badmit_conc_green_cohort_agx(cin);
+        bool draft_settle_err = false;
+        const auto cdec = badmit_conc_settle_and_eval_cohort_agx(
+            bn,
+            pmtp && static_cast<bool>(conc_green_ctx->slot_poll_draft_fn),
+            batch_mtp && !batch_df2,
+            cin,
+            [&](size_t i) -> int { return tk[i].ok ? tk[i].b : -1; },
+            [&](int b) -> bool { return conc_green_ctx->slot_poll_draft_fn(b); },
+            [&](int b) -> bool { return grp_mtp.slot_has_wide_job(b); },
+            draft_settle_err);
+        if (draft_settle_err) {
+            badmit_err("draft settlement failed");
+            return true;
+        }
         if (!cdec.allow_concurrent) {
             static std::atomic<int> s_cohort_miss_logs{0};
             if (s_cohort_miss_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
-                std::fprintf(stderr, "strata-agx badmit conc_green cohort_miss: reason=%s n_valid=%d vis=%d ckpt=%d warm=%d park=%d park_nb=%d bias=%d mtp_busy=%d\n",
-                             cdec.reason, cin.n_valid_tickets, (int) cin.vision_cohort, (int) cin.any_from_ckpt,
+                std::fprintf(stderr, "strata-agx badmit conc cohort_miss: reason=%s prio=%d n_valid=%d vis=%d ckpt=%d warm=%d park=%d park_nb=%d bias=%d mtp_busy=%d\n",
+                             cdec.reason, (int) conc_green_ctx->primary_prio, cin.n_valid_tickets,
+                             (int) cin.vision_cohort, (int) cin.any_from_ckpt,
                              (int) cin.any_warm_pfx, (int) cin.any_needs_park, (int) cin.park_nonblocking_ok,
                              (int) cin.any_has_bias, (int) cin.any_mtp_busy);
             }
@@ -1221,28 +1644,21 @@ inline bool serve_handle_badmit_cohort_agx(
         }
     }
     if (conc_green_active) {
-        // Settle ONLY this cohort's own idle target slots' MTP drafts (never active decode peers!).
-        if (pmtp && conc_green_ctx->slot_poll_draft_fn) {
-            for (size_t i = 0; i < bn; ++i) {
-                if (tk[i].ok && !conc_green_ctx->slot_poll_draft_fn(tk[i].b)) {
-                    badmit_err("draft settlement failed");
-                    return true;
-                }
-            }
-        }
         // Pre-prefill explicit CUDA event fence: order any deferred decode commits on
-        // `decode_stream[k]` strictly before `green_pool->prefill_cs(k)` touches target slots.
-        bool pre_fence_ok = true;
-        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-            const int dev_k = (k == 0) ? strata::core::primary_device() : stages[k - 1]->dev;
-            void* dec_s_k = (k == 0) ? ver.stream() : stages[k - 1]->ver.stream();
-            void* pf_cs_k = conc_green_ctx->green_pool->prefill_cs(k);
-            if (green_fence_streams_outside_capture_agx(static_cast<int>(k), dev_k, dec_s_k, pf_cs_k) !=
-                GreenCrossCtxFenceStatus::kOk) {
-                pre_fence_ok = false;
-                break;
-            }
-        }
+        // `decode_stream[k]` strictly before `pf_s_k` touches target slots.
+        const bool pre_green_bound =
+            conc_green_ctx->has_green_streams(bslot_ss.size()) &&
+            green_idle_aware_bind_prefill_agx(
+                conc_green_ctx->pp_micro_green, true,
+                (!conc_green_ctx->decode_active_fn) || conc_green_ctx->decode_active_fn(), false);
+        const bool pre_fence_ok = badmit_conc_fence_all_stages_agx(
+            conc_green_ctx->streams, bslot_ss.size(), pre_green_bound, /*post_fence=*/false,
+            [&](size_t k) -> int { return (k == 0) ? strata::core::primary_device() : stages[k - 1]->dev; },
+            [&](size_t k) -> void* { return (k == 0) ? ver.stream() : stages[k - 1]->ver.stream(); },
+            [&](int slot_idx, int dev_k, void* src_s, void* dst_s, void*) -> bool {
+                return green_fence_streams_outside_capture_agx(slot_idx, dev_k, src_s, dst_s) ==
+                       GreenCrossCtxFenceStatus::kOk;
+            });
         if (!pre_fence_ok && !fail_closed_to_drain()) {
             return true;
         }
@@ -1270,13 +1686,24 @@ inline bool serve_handle_badmit_cohort_agx(
     std::string err;
 
     // Pass 1: Park overwritten slots and ensure GDN/KV allocations for all valid tickets first so
-    // Track N (ContigSnapshotClone) and Delta #1 (Async per-stage session_zero) can batch across slots!
+    // Track N (ContigSnapshotClone) and Delta #1 (Async per-stage session_zero) can batch across slots.
+    // Ring-streaming: Interleave one decode round between back-to-back multi-slot parks (`!conc_green_active`
+    // and `parked_slots > 0`) when `park_per_device_ring` is on so active decode streams never stall
+    // behind a burst of sequential L2 parks.
+    size_t parked_slots = 0u;
     for (size_t i = 0; i < bn; ++i) {
         Ticket& t = tk[i];
         if (!t.ok) continue;
         const int b = t.b;
         const int64_t n_i = static_cast<int64_t>(t.all.size());
         if ((t.p.pfx == 0 || t.from_ckpt != nullptr) && bs[static_cast<size_t>(b)].cached) {
+            if (!conc_green_active && parked_slots > 0u && env().park_per_device_ring) {
+                if constexpr (std::is_same_v<decltype(pump_interleave_fn()), bool>) {
+                    if (!pump_interleave_fn()) return true;
+                } else {
+                    pump_interleave_fn();
+                }
+            }
             if (conc_green_active) {
                 if (conc_green_ctx->conc_green_park_fn) {
                     conc_green_ctx->conc_green_park_fn(b);
@@ -1284,6 +1711,7 @@ inline bool serve_handle_badmit_cohort_agx(
             } else {
                 park_slot_fn(b);
             }
+            ++parked_slots;
         }
         if (!ensure_slot_gdn_fn(b, err) || !ensure_slot_kv_fn(b, n_i + 64, err)) {
             t.ok = false;
@@ -1294,9 +1722,9 @@ inline bool serve_handle_badmit_cohort_agx(
         if (!conc_green_active && n_i > t.p.pfx) evict_skv_fn(b, n_i - t.p.pfx);
     }
 
-    // RAII per-stage Prefill Green Context compute stream binder for `conc_green_active` (K-S75B / K-S85).
+    // RAII per-stage Prefill Green Context compute stream binder for `conc_green_active` (conc-green-ctx / packed-conveyor).
     // Idle-aware under `STRATA_PP_MICRO_GREEN=1`: binds `green_pool->prefill_cs(k)` ONLY when
-    // `batch_on() || pipe_inflight()` (0 active decode slots -> stays on full 128/82-SM primary stream!).
+    // `batch_on() || pipe_inflight()` (0 active decode slots -> stays on full 128/82-SM primary stream).
     struct ScopedBadmitGreenStreams {
         std::vector<PrefillT*> pf_stages;
         std::vector<int> devs;
@@ -1305,7 +1733,10 @@ inline bool serve_handle_badmit_cohort_agx(
 
         ScopedBadmitGreenStreams(bool active, PrefillT& s0, StagesVecT& sts,
                                  const BadmitConcGreenCtx* ctx) {
-            if (!active || ctx == nullptr || ctx->green_pool == nullptr) return;
+            if (!active || ctx == nullptr || !ctx->has_green_streams(1u + sts.size()) ||
+                ctx->green_pool == nullptr) {
+                return;
+            }
             const bool decode_now = (!ctx->decode_active_fn) || ctx->decode_active_fn();
             if (!green_idle_aware_bind_prefill_agx(ctx->pp_micro_green, true, decode_now, false)) return;
             const size_t n_st = 1u + sts.size();
@@ -1347,18 +1778,20 @@ inline bool serve_handle_badmit_cohort_agx(
     };
 
     auto stage_work_stream = [&](size_t k) -> void* {
-        if (conc_green_active && conc_green_ctx != nullptr && conc_green_ctx->green_pool != nullptr) {
-            if (green_streams_guard.bound) {
-                return conc_green_ctx->green_pool->prefill_cs(k);
+        if (conc_green_active && conc_green_ctx != nullptr &&
+            conc_green_ctx->has_conc_streams(bslot_ss.size())) {
+            if (void* s = conc_green_ctx->stage_prefill_stream(k, green_streams_guard.bound); s != nullptr) {
+                return s;
             }
             return (k == 0) ? conc_green_ctx->main_cs : static_cast<void*>(stages[k - 1]->stream);
         }
         return stage_dec_stream(k);
     };
 
-    // Async private-slot checkpoint restore under `conc_green_active` (`STRATA_PP_MICRO_GREEN=1`):
+    // Async private-slot checkpoint restore under `conc_green_active`:
     // zero `cudaDeviceSynchronize()`, strictly forbids CUDA Graph capture on `stage_dec_stream(k)` and
-    // `stage_work_stream(k)`, and fences `dec_s_k -> work_s_k` via explicit non-blocking CUDA event.
+    // `stage_work_stream(k)`, passes non-null `dec_s_k` to `shared_kv_truncate` if shared KV is present,
+    // and fences `dec_s_k -> work_s_k` via explicit non-blocking CUDA event.
     // Returns: 1 = restored async, 0 = ineligible / capture active (caller fails closed), -1 = hard error.
     auto try_async_restore_ckpt_all_stages = [&](const auto& ck_root, int slot_b, std::string& aerr) -> int {
         int cap_devs[16] = {};
@@ -1381,9 +1814,15 @@ inline bool serve_handle_badmit_cohort_agx(
             void* dec_s_k = stage_dec_stream(k);
             void* work_s_k = stage_work_stream(k);
             const auto& ck_part = (k == 0) ? ck_root : ck_root.stage_parts[k - 1];
-            const int rc = warm_piggyback_restore_ckpt_async_agx(
-                ck_part, *bslot_ss[k][static_cast<size_t>(slot_b)], g, dec_s_k, aerr);
+            auto& dst_ss = *bslot_ss[k][static_cast<size_t>(slot_b)];
+            const int rc = warm_piggyback_restore_ckpt_async_agx(ck_part, dst_ss, g, dec_s_k, aerr);
             if (rc <= 0) return rc;
+            if (any_shared_kv_flag && dst_ss.shared_kv) {
+                if (!badmit_conc_shared_kv_truncate_stream_ok_agx(any_shared_kv_flag, true, dec_s_k)) {
+                    return 0;
+                }
+                strata::core::shared_kv_truncate(dst_ss, static_cast<int64_t>(ck_root.ids.size()), dec_s_k);
+            }
             if (dec_s_k != work_s_k) {
                 if (green_fence_streams_outside_capture_agx(static_cast<int>(k), dev_k, dec_s_k, work_s_k) !=
                     GreenCrossCtxFenceStatus::kOk) {
@@ -1394,23 +1833,57 @@ inline bool serve_handle_badmit_cohort_agx(
         return 1;
     };
 
+    auto has_active_decoders = [&]() -> bool {
+        for (const auto& s : bs) {
+            if (s.active) return true;
+        }
+        return false;
+    };
+    const int64_t sarathi_q_raw = sarathi_pf_quantum_raw_agx(static_cast<int>(bslot_ss.size()));
+    // Helper to construct a Sarathi yield context for whole-chunk prefill yields.
+    // HARD SAFETY INVARIANT: `ScopedSarathiYieldHookAgx` MUST ONLY be armed around whole-chunk
+    // prefill runs (`run_leader_pf` / `run_sc_prefill`), NEVER during `park_slot` or mid-`checkpoint_restore`!
+    auto make_sarathi_yield_ctx = [&](bool drain_async_mtp) -> SarathiYieldContextAgx {
+        SarathiYieldContextAgx ctx{};
+        ctx.quantum_tokens = sarathi_q_raw;
+        ctx.has_active_decoders = has_active_decoders;
+        ctx.yield_round_fn = [&, drain_async_mtp](std::string& yerr) -> bool {
+            if (drain_async_mtp && batch_mtp && !batch_df2) {
+                grp_mtp.badmit_async_drain_all();
+            }
+            if constexpr (std::is_same_v<decltype(pump_interleave_fn()), bool>) {
+                if (!pump_interleave_fn()) {
+                    yerr = "badmit: sarathi decode round failed";
+                    return false;
+                }
+            } else {
+                pump_interleave_fn();
+            }
+            return true;
+        };
+        return ctx;
+    };
+
     // Post-prefill explicit CUDA event fence (`work_s_k -> decode_stream[k]`): guarantees
     // 0.0-ULP KL==0.0 memory visibility of newly prefilled KV/GDN/PLE state before decode consumes
     // admitted slots, with zero cross-GC CUDA Graph edges (falls back to stream sync on error).
+    // Guarded on `has_conc_streams()` (NEVER `green_pool == nullptr`!) so Primary-Context mode
+    // unconditionally fences `pf_cs_k -> dec_s_k`.
     auto post_fence_green_to_decode = [&]() noexcept {
-        if (!conc_green_active || conc_green_ctx == nullptr || conc_green_ctx->green_pool == nullptr) return;
-        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-            const int dev_k = (k == 0) ? strata::core::primary_device() : stages[k - 1]->dev;
-            void* pf_cs_k = stage_work_stream(k);
-            void* dec_s_k = stage_dec_stream(k);
-            if (pf_cs_k == dec_s_k) continue;
-            if (green_fence_streams_outside_capture_agx(8 + static_cast<int>(k), dev_k, pf_cs_k, dec_s_k) !=
-                GreenCrossCtxFenceStatus::kOk) {
-                const strata::core::OnDevice on_k(dev_k);
-                (void) cudaStreamSynchronize(static_cast<cudaStream_t>(pf_cs_k));
-                (void) cudaGetLastError();
-            }
-        }
+        if (!conc_green_active || conc_green_ctx == nullptr || !conc_green_ctx->has_conc_streams()) return;
+        (void) badmit_conc_fence_all_stages_agx(
+            conc_green_ctx->streams, bslot_ss.size(), green_streams_guard.bound, /*post_fence=*/true,
+            [&](size_t k) -> int { return (k == 0) ? strata::core::primary_device() : stages[k - 1]->dev; },
+            [&](size_t k) -> void* { return stage_dec_stream(k); },
+            [&](int slot_idx, int dev_k, void* src_s, void* dst_s, void* pf_s_k) -> bool {
+                if (green_fence_streams_outside_capture_agx(slot_idx, dev_k, src_s, dst_s) !=
+                    GreenCrossCtxFenceStatus::kOk) {
+                    const strata::core::OnDevice on_k(dev_k);
+                    (void) cudaStreamSynchronize(static_cast<cudaStream_t>(pf_s_k));
+                    (void) cudaGetLastError();
+                }
+                return true;
+            });
     };
     bool green_pump_fatal = false;
 
@@ -1455,15 +1928,38 @@ inline bool serve_handle_badmit_cohort_agx(
 
     // Hierarchical Natural-Boundary Prefix-Tree + Clustered Snapshot Multicast + Multi-GPU BAR1-P2P MTP Clone
     // (`STRATA_CONTIG_SNAPSHOT_CLONE=1`, default=0, 0.0% decode overhead):
-    //   1. Unblock BOTH cold (`p.pfx == 0`) AND checkpointed/live (`from_ckpt != nullptr` or `p.pfx > 0`) tickets!
+    //   1. Unblock BOTH cold (`p.pfx == 0`) AND checkpointed/live (`from_ckpt != nullptr` or `p.pfx > 0`) tickets.
     //   2. Phase A: Probe Natural-Boundary Host Prefix Trie — overrides `from_ckpt != nullptr` whenever
     //      `m.prefix_len >= t.p.pfx` (eliminating `N x 104ms` host-RAM copies) and live slots whenever `m.prefix_len > t.p.pfx`.
-    //   3. Phase B: Cluster by `(base_pfx, shared_L)` up to depth 4 — ONLY 1 leader restores `from_ckpt` (once!)
+    //   3. Phase B: Cluster by `(base_pfx, shared_L)` up to depth 4 — ONLY 1 leader restores `from_ckpt` (once)
     //      + prefills `base_pfx -> shared_L` via chunk-major PP4/PP2 `run_nodrain_agx` (zero super-chunk OOM),
     //      captures all-stage VRAM snapshot + MTP `[0..shared_L - 1)`, and GPU-VRAM multicasts `shared_L` to all
-    //      followers (clearing `from_ckpt = nullptr`, skipping BOTH follower checkpoint copies and redundant prefix reads!).
+    //      followers (clearing `from_ckpt = nullptr`, skipping BOTH follower checkpoint copies and redundant prefix reads).
     int n_contig_clones = 0;
-    if (env().contig_snapshot_clone && !vision_cohort) {
+    const bool vision_contig_clone_on =
+        vision_cohort && badmit_vision_snapshot_clone_eligible_agx(
+            env().contig_snapshot_clone,
+            env().contig_snapshot_image_keys,
+            badmit_vision_snapshot_clone_env_agx());
+    if (vision_contig_clone_on) {
+        for (size_t i = 0; i < bn; ++i) {
+            Ticket& t = tk[i];
+            if (!t.ok || !t.vis_delta_clean || t.vis_req_imgs.empty()) continue;
+            std::vector<int64_t> starts(t.vis_req_imgs.size());
+            std::vector<uint64_t> hashes(t.vis_req_imgs.size());
+            for (size_t j = 0; j < t.vis_req_imgs.size(); ++j) {
+                starts[j] = t.vis_req_imgs[j].start;
+                hashes[j] = t.vis_req_imgs[j].hash;
+            }
+            t.vis_spans_ok = contig_build_image_spans_agx(
+                t.all.data(), static_cast<int64_t>(t.all.size()), image_pad_id,
+                starts.data(), hashes.data(), t.vis_req_imgs.size(),
+                t.vis_mrope_host.empty() ? nullptr : t.vis_mrope_host.data(),
+                static_cast<int64_t>(t.vis_mrope_host.size() / 3u),
+                /*encoder_rev=*/1u, t.vis_spans) && !t.vis_spans.empty();
+        }
+    }
+    if (env().contig_snapshot_clone && (!vision_cohort || vision_contig_clone_on)) {
         const int64_t idx_blk = std::max<int64_t>(1, strata::kernels::qsa_real_shapes().idx_block);
         const int64_t min_pfx = static_cast<int64_t>(env().contig_snapshot_min_prefix);
         const uint64_t lora_ep = LoraRuntime::instance().kv_cache_key_mix();
@@ -1474,13 +1970,16 @@ inline bool serve_handle_badmit_cohort_agx(
         std::vector<size_t> cand_idx;
         cand_idx.reserve(bn);
         for (size_t i = 0; i < bn; ++i) {
-            if (tk[i].ok && static_cast<int64_t>(tk[i].all.size()) > min_pfx + 1) {
+            if (tk[i].ok && static_cast<int64_t>(tk[i].all.size()) > min_pfx + 1 &&
+                (!vision_cohort || (tk[i].vis_spans_ok && tk[i].vis_delta_clean))) {
                 cand_idx.push_back(i);
             }
         }
 
         // Atomic all-stage probe helper (zero partial-stage writes on any miss).
-        auto all_stages_have_snapshot = [&](const int64_t* ids_ptr, int64_t cand_L, int sample_b) -> bool {
+        auto all_stages_have_snapshot = [&](const int64_t* ids_ptr, int64_t cand_L, int sample_b,
+                                            uint64_t image_key_hash) -> bool {
+            if (vision_cohort && image_key_hash == 0) return false;
             std::string serr;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 const int dev_k = (k == 0) ? strata::core::primary_device() : stages[k - 1]->dev;
@@ -1494,13 +1993,14 @@ inline bool serve_handle_badmit_cohort_agx(
                 contig_prefix_hash128_i64(ids_ptr, cand_L, key.prefix_hash_lo, key.prefix_hash_hi);
                 key.prefix_len = cand_L;
                 key.lora_epoch = lora_ep;
+                key.image_key_hash = image_key_hash;
                 key.kv_format  = info.kv_format;
                 key.kv_rot     = info.kv_rot;
                 key.zs_mode    = info.zs_mode;
                 key.kv_mode    = info.kv_mode;
                 key.stage_idx  = static_cast<uint32_t>(k);
                 key.device     = dev_k;
-                auto& pool = contig_snapshot_stage_pool_agx(static_cast<int>(k));
+                auto& pool = contig_snapshot_stage_pool_agx(static_cast<int>(k), dev_k);
                 auto* probe = pool.acquire(key);
                 if (probe == nullptr) return false;
                 pool.release_sync(probe, /*discard_on_fail=*/false);
@@ -1508,11 +2008,12 @@ inline bool serve_handle_badmit_cohort_agx(
             return true;
         };
 
-        // Multi-device BAR1-P2P MTP restore helper (`[0..cand_L - 1)` strictly; per-GPU local hit or peer-pool P2P).
+        // Multi-device BAR1-P2P MTP restore helper (`[0..cand_L - 1)` strictly; disabled on vision cohorts).
         auto restore_mtp_group = [&](const std::vector<size_t>& members, int64_t cand_L) {
-            if (!env().contig_snapshot_mtp || !batch_mtp || batch_df2 || members.empty() || cand_L < 2) return;
+            if (!badmit_vision_snapshot_mtp_allowed_agx(vision_cohort, env().contig_snapshot_mtp) ||
+                !batch_mtp || batch_df2 || members.empty() || cand_L < 2) return;
             const int64_t* ids_ptr = tk[members[0]].all.data();
-            // Partition members by their owning `slot_mtp` CUDA device (respects 1/2/3/4-pool & EXCLUDE_DEVS!).
+            // Partition members by their owning `slot_mtp` CUDA device (respects 1/2/3/4-pool & EXCLUDE_DEVS).
             std::vector<int> mtp_devs;
             std::vector<std::vector<size_t>> dev_members;
             for (size_t idx : members) {
@@ -1588,12 +2089,15 @@ inline bool serve_handle_badmit_cohort_agx(
             }
         };
 
-        // Multicast-restore trunk across ALL stages for a group of tickets sharing `cand_L`.
-        auto restore_trunk_and_mtp_group = [&](const std::vector<size_t>& members, int64_t cand_L) -> bool {
+        // Multicast-restore trunk across ALL stages for a group of tickets sharing `(cand_L, image_key_hash)`.
+        auto restore_trunk_and_mtp_group = [&](const std::vector<size_t>& members, int64_t cand_L,
+                                               uint64_t image_key_hash) -> bool {
             if (members.empty() || green_pump_fatal) return false;
+            if (vision_cohort && image_key_hash == 0) return false;
             const int64_t* ids_ptr = tk[members[0]].all.data();
-            if (!all_stages_have_snapshot(ids_ptr, cand_L, tk[members[0]].b)) return false;
+            if (!all_stages_have_snapshot(ids_ptr, cand_L, tk[members[0]].b, image_key_hash)) return false;
 
+            int32_t restored_mrope_delta = 0;
             auto run_restore_gpu = [&](std::string&) -> bool {
                 bool all_stages_ok = true;
                 std::string serr;
@@ -1610,7 +2114,8 @@ inline bool serve_handle_badmit_cohort_agx(
                         }
                         if (!contig_snapshot_try_restore_multicast_agx(
                                 static_cast<int>(k), dev_k, ids_ptr, cand_L, lora_ep,
-                                dsts_k.data(), chunk_n, g, st_stream, serr)) {
+                                dsts_k.data(), chunk_n, g, st_stream, serr, image_key_hash,
+                                (k == 0 && off == 0 && vision_cohort) ? &restored_mrope_delta : nullptr)) {
                             for (size_t prev_k = 0; prev_k <= k; ++prev_k) {
                                 const strata::core::OnDevice on_p(prev_k == 0 ? strata::core::primary_device() : stages[prev_k - 1]->dev);
                                 void* ps = stage_work_stream(prev_k);
@@ -1645,11 +2150,14 @@ inline bool serve_handle_badmit_cohort_agx(
                 restore_ok = run_restore_gpu(r_err);
             }
             if (!restore_ok) return false;
-            if (!conc_green_active) restore_mtp_group(members, cand_L);
+            if (!conc_green_active && !vision_cohort) restore_mtp_group(members, cand_L);
             for (size_t idx : members) {
                 tk[idx].from_ckpt = nullptr;
                 tk[idx].p.pfx = cand_L;
                 tk[idx].contig_cloned = true;
+                if (vision_cohort && cand_L == static_cast<int64_t>(tk[idx].all.size()) - 1) {
+                    tk[idx].vis_mrope_delta = restored_mrope_delta;
+                }
             }
             n_contig_clones += static_cast<int>(members.size());
             return true;
@@ -1657,64 +2165,119 @@ inline bool serve_handle_badmit_cohort_agx(
 
         auto run_trie_probe_pass = [&](const std::vector<size_t>& pool_idx) -> bool {
             struct TrieGroupKey {
-                int64_t  plen = 0;
-                uint64_t h_lo = 0;
-                uint64_t h_hi = 0;
+                int64_t  plen     = 0;
+                uint64_t h_lo     = 0;
+                uint64_t h_hi     = 0;
+                uint64_t img_hash = 0;
                 bool operator==(const TrieGroupKey& o) const noexcept {
-                    return plen == o.plen && h_lo == o.h_lo && h_hi == o.h_hi;
+                    return plen == o.plen && h_lo == o.h_lo && h_hi == o.h_hi && img_hash == o.img_hash;
                 }
             };
             std::vector<TrieGroupKey> hit_keys;
             std::vector<std::vector<size_t>> hit_groups;
+            auto record_hit = [&](size_t idx, const TrieGroupKey& gk) {
+                size_t gpos = hit_keys.size();
+                for (size_t j = 0; j < hit_keys.size(); ++j) {
+                    if (hit_keys[j] == gk) { gpos = j; break; }
+                }
+                if (gpos == hit_keys.size()) {
+                    hit_keys.push_back(gk);
+                    hit_groups.emplace_back();
+                }
+                hit_groups[gpos].push_back(idx);
+            };
 
             for (size_t idx : pool_idx) {
                 Ticket& t = tk[idx];
                 const int64_t max_pfx = static_cast<int64_t>(t.all.size()) - 1;
-                auto matches = pfx_trie.find_matches_descending_i64(t.all.data(), max_pfx, lora_ep, /*image_key_hash=*/0);
-                for (const auto& m : matches) {
-                    if (m.prefix_len < min_pfx) break;
-                    // For `from_ckpt != nullptr`: `m.prefix_len >= t.p.pfx` avoids a 104ms host-RAM
-                    // `conv_cache` checkpoint restore (and strictly longer skips redundant prefix prefill!).
-                    // For live VRAM (`from_ckpt == nullptr`): require strictly longer `m.prefix_len > t.p.pfx`.
-                    const bool trie_improves = (t.from_ckpt != nullptr)
-                        ? (m.prefix_len >= t.p.pfx)
-                        : (m.prefix_len > t.p.pfx);
-                    if (!trie_improves) break;
-                    if (!all_stages_have_snapshot(t.all.data(), m.prefix_len, t.b)) {
-                        // Evicted from VRAM pool since registration: prune stale trie node and try shorter ancestor!
-                        (void) pfx_trie.erase_by_hash(m.prefix_len, m.prefix_hash_lo, m.prefix_hash_hi, lora_ep, 0);
-                        continue;
+                if (!vision_cohort) {
+                    auto matches = pfx_trie.find_matches_descending_i64(t.all.data(), max_pfx, lora_ep, /*image_key_hash=*/0);
+                    for (const auto& m : matches) {
+                        if (m.prefix_len < min_pfx) break;
+                        // For `from_ckpt != nullptr`: `m.prefix_len >= t.p.pfx` avoids a 104ms host-RAM
+                        // `conv_cache` checkpoint restore (and strictly longer skips redundant prefix prefill).
+                        // For live VRAM (`from_ckpt == nullptr`): require strictly longer `m.prefix_len > t.p.pfx`.
+                        const bool trie_improves = (t.from_ckpt != nullptr)
+                            ? (m.prefix_len >= t.p.pfx)
+                            : (m.prefix_len > t.p.pfx);
+                        if (!trie_improves) break;
+                        if (!all_stages_have_snapshot(t.all.data(), m.prefix_len, t.b, /*image_key_hash=*/0)) {
+                            // Evicted from VRAM pool since registration: prune stale trie node and try shorter ancestor.
+                            (void) pfx_trie.erase_by_hash(m.prefix_len, m.prefix_hash_lo, m.prefix_hash_hi, lora_ep, 0);
+                            continue;
+                        }
+                        record_hit(idx, TrieGroupKey{m.prefix_len, m.prefix_hash_lo, m.prefix_hash_hi, 0});
+                        break;
                     }
-                    const TrieGroupKey gk{m.prefix_len, m.prefix_hash_lo, m.prefix_hash_hi};
-                    size_t gpos = hit_keys.size();
-                    for (size_t j = 0; j < hit_keys.size(); ++j) {
-                        if (hit_keys[j] == gk) { gpos = j; break; }
+                } else {
+                    if (!t.vis_spans_ok || !t.vis_delta_clean) continue;
+                    bool matched = false;
+                    for (size_t span_cnt = t.vis_spans.size(); span_cnt >= 1u && !matched; --span_cnt) {
+                        const auto& last_sp = t.vis_spans[span_cnt - 1u];
+                        const int64_t span_end = last_sp.start + last_sp.count;
+                        const int64_t upper_L = (span_cnt == t.vis_spans.size())
+                            ? max_pfx
+                            : (std::min)(max_pfx, t.vis_spans[span_cnt].start);
+                        if (upper_L < min_pfx || upper_L < span_end) continue;
+                        uint64_t cand_img_hash = 0;
+                        if (!contig_compute_image_prefix_key_agx(t.vis_spans, upper_L, cand_img_hash) ||
+                            cand_img_hash == 0) {
+                            continue;
+                        }
+                        auto matches = pfx_trie.find_matches_descending_i64(t.all.data(), upper_L, lora_ep, cand_img_hash);
+                        for (const auto& m : matches) {
+                            if (m.prefix_len < min_pfx) break;
+                            const bool trie_improves = (t.from_ckpt != nullptr)
+                                ? (m.prefix_len >= t.p.pfx)
+                                : (m.prefix_len > t.p.pfx);
+                            if (!trie_improves) break;
+                            uint64_t exact_img_hash = 0;
+                            if (!contig_compute_image_prefix_key_agx(t.vis_spans, m.prefix_len, exact_img_hash) ||
+                                exact_img_hash == 0 || exact_img_hash != cand_img_hash) {
+                                continue;
+                            }
+                            if (!all_stages_have_snapshot(t.all.data(), m.prefix_len, t.b, exact_img_hash)) {
+                                (void) pfx_trie.erase_by_hash(m.prefix_len, m.prefix_hash_lo, m.prefix_hash_hi,
+                                                              lora_ep, exact_img_hash);
+                                continue;
+                            }
+                            record_hit(idx, TrieGroupKey{m.prefix_len, m.prefix_hash_lo, m.prefix_hash_hi, exact_img_hash});
+                            matched = true;
+                            break;
+                        }
                     }
-                    if (gpos == hit_keys.size()) {
-                        hit_keys.push_back(gk);
-                        hit_groups.emplace_back();
+                    // Direct exact-length pool probe fallback for repeated screenshots even if trie evicted metadata.
+                    if (!matched && max_pfx >= min_pfx && max_pfx > t.p.pfx) {
+                        uint64_t full_img_hash = 0;
+                        if (contig_compute_image_prefix_key_agx(t.vis_spans, max_pfx, full_img_hash) &&
+                            full_img_hash != 0 &&
+                            all_stages_have_snapshot(t.all.data(), max_pfx, t.b, full_img_hash)) {
+                            uint64_t h_lo = 0, h_hi = 0;
+                            contig_prefix_hash128_i64(t.all.data(), max_pfx, h_lo, h_hi);
+                            record_hit(idx, TrieGroupKey{max_pfx, h_lo, h_hi, full_img_hash});
+                        }
                     }
-                    hit_groups[gpos].push_back(idx);
-                    break;
                 }
             }
             bool any_hit = false;
             for (size_t gi = 0; gi < hit_groups.size(); ++gi) {
-                if (restore_trunk_and_mtp_group(hit_groups[gi], hit_keys[gi].plen)) any_hit = true;
+                if (restore_trunk_and_mtp_group(hit_groups[gi], hit_keys[gi].plen, hit_keys[gi].img_hash)) {
+                    any_hit = true;
+                }
             }
             return any_hit;
         };
 
         if (!cand_idx.empty()) {
-            // Phase A: Probe Natural-Boundary Host Prefix Trie for ALL eligible tickets (cold AND from_ckpt!).
+            // Phase A: Probe Natural-Boundary Host Prefix Trie for ALL eligible tickets (cold AND from_ckpt).
             // Group tickets matching the exact same cached `(prefix_len, hash128)` so they multicast-restore
-            // in ONE kernel launch per stage instead of N individual copies!
+            // in ONE kernel launch per stage instead of N individual copies.
             (void) run_trie_probe_pass(cand_idx);
 
             // Phase B: Multi-Level Hierarchical Clustered Snapshot Multicast (up to 4 levels deep).
             // Handles BOTH cold (`base_pfx = 0`) AND checkpointed (`from_ckpt != nullptr`, e.g. `24,576 -> 27,008`)
             // cohorts: ONLY 1 leader restores `from_ckpt` + prefills `base_pfx -> shared_L`, captures the
-            // all-stage VRAM snapshot + MTP `[0..shared_L - 1)`, and GPU-VRAM multicasts to all followers!
+            // all-stage VRAM snapshot + MTP `[0..shared_L - 1)`, and GPU-VRAM multicasts to all followers.
             constexpr int kMaxTreeDepth = 4;
             bool phase_b_inserted = false;
             for (int depth = 0; depth < kMaxTreeDepth && cand_idx.size() >= 2; ++depth) {
@@ -1727,22 +2290,50 @@ inline bool serve_handle_badmit_cohort_agx(
                     lens[ci] = static_cast<int64_t>(t.all.size());
                     base_pfxs[ci] = t.p.pfx;
                 }
-                auto clusters = contig_cluster_prefixes_agx(
-                    seqs.data(), lens.data(), base_pfxs.data(),
-                    static_cast<int>(cand_idx.size()), idx_blk, min_pfx);
+                std::vector<ContigVisionPrefixCluster> clusters;
+                if (!vision_cohort) {
+                    auto text_clusters = contig_cluster_prefixes_agx(
+                        seqs.data(), lens.data(), base_pfxs.data(),
+                        static_cast<int>(cand_idx.size()), idx_blk, min_pfx);
+                    clusters.reserve(text_clusters.size());
+                    for (auto& tc : text_clusters) {
+                        ContigVisionPrefixCluster vc{};
+                        vc.member_indices = std::move(tc.member_indices);
+                        vc.base_pfx = tc.base_pfx;
+                        vc.shared_len = tc.shared_len;
+                        vc.image_key_hash = 0;
+                        clusters.push_back(std::move(vc));
+                    }
+                } else {
+                    std::vector<const std::vector<ContigImageSpan>*> span_ptrs(cand_idx.size(), nullptr);
+                    std::vector<uint8_t> delta_clean_flags(cand_idx.size(), 0);
+                    for (size_t ci = 0; ci < cand_idx.size(); ++ci) {
+                        const Ticket& t = tk[cand_idx[ci]];
+                        if (t.vis_spans_ok && t.vis_delta_clean) {
+                            span_ptrs[ci] = &t.vis_spans;
+                            delta_clean_flags[ci] = 1u;
+                        }
+                    }
+                    clusters = contig_cluster_vision_prefixes_agx(
+                        seqs.data(), lens.data(), base_pfxs.data(),
+                        span_ptrs.data(), delta_clean_flags.data(),
+                        static_cast<int>(cand_idx.size()), idx_blk, min_pfx);
+                }
                 if (clusters.empty()) break;
 
                 bool any_progress = false;
                 for (auto& cl : clusters) {
                     const int64_t shared_L = cl.shared_len;
                     const int64_t base_pfx = cl.base_pfx;
+                    const uint64_t shared_img_hash = cl.image_key_hash;
+                    if (vision_cohort && shared_img_hash == 0) continue;
                     std::vector<size_t> members;
                     members.reserve(cl.member_indices.size());
                     for (int mi : cl.member_indices) members.push_back(cand_idx[static_cast<size_t>(mi)]);
 
-                    // Fast path: check if `shared_L` is ALREADY cached in the snapshot pool across all stages!
-                    if (restore_trunk_and_mtp_group(members, shared_L)) {
-                        pfx_trie.insert_i64(tk[members[0]].all.data(), shared_L, lora_ep, /*image_key_hash=*/0);
+                    // Fast path: check if `shared_L` is ALREADY cached in the snapshot pool across all stages.
+                    if (restore_trunk_and_mtp_group(members, shared_L, shared_img_hash)) {
+                        pfx_trie.insert_i64(tk[members[0]].all.data(), shared_L, lora_ep, shared_img_hash);
                         any_progress = true;
                         phase_b_inserted = true;
                         continue;
@@ -1750,7 +2341,7 @@ inline bool serve_handle_badmit_cohort_agx(
 
                     // Pick cluster leader: prefer a member whose VRAM is already live (`from_ckpt == nullptr`)
                     // when `base_pfx > 0`, and among preferred candidates pick a slot whose `slot_mtp` resides
-                    // on `last_dev_pfx` for zero-copy MTP residual prefill!
+                    // on `last_dev_pfx` for zero-copy MTP residual prefill.
                     bool any_live_at_base = false;
                     if (base_pfx > 0) {
                         for (size_t idx : members) {
@@ -1787,7 +2378,7 @@ inline bool serve_handle_badmit_cohort_agx(
                     Ticket& leader = tk[members[0]];
                     const int b0 = leader.b;
 
-                    // Verify flat contiguous private-slot eligibility BEFORE touching leader VRAM!
+                    // Verify flat contiguous private-slot eligibility BEFORE touching leader VRAM.
                     bool flat_ok = true;
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
                         const auto* ss0 = bslot_ss[k][static_cast<size_t>(b0)].get();
@@ -1797,6 +2388,16 @@ inline bool serve_handle_badmit_cohort_agx(
                         }
                     }
                     if (!flat_ok) continue;
+
+                    int32_t cap_mrope_delta = 0;
+                    if (vision_cohort) {
+                        if (prefill_env().pf_cuda_graph > 0 || sp.embd_rows != nullptr ||
+                            leader.vis_row_ptr.empty() || leader.vis_mrope_host.empty() ||
+                            !mrope_decoupled_compute_delta_agx(leader.all, image_pad_id, leader.vis_mrope_host,
+                                                               shared_L, idx_blk, cap_mrope_delta)) {
+                            continue;
+                        }
+                    }
 
                     std::string pe_pfx;
                     if (!lend_fn(shared_L - base_pfx, pe_pfx)) continue;
@@ -1813,8 +2414,8 @@ inline bool serve_handle_badmit_cohort_agx(
                             }
                         }
                     } else if (leader.from_ckpt != nullptr) {
-                        // ONLY the 1 leader restores `from_ckpt` (once!) before prefilling `base_pfx -> shared_L`;
-                        // all followers receive `[0..shared_L)` directly via GPU-VRAM multicast!
+                        // ONLY the 1 leader restores `from_ckpt` (once) before prefilling `base_pfx -> shared_L`;
+                        // all followers receive `[0..shared_L)` directly via GPU-VRAM multicast.
                         if (conc_green_active) {
                             std::string aerr;
                             const int arc = try_async_restore_ckpt_all_stages(*leader.from_ckpt, b0, aerr);
@@ -1855,6 +2456,13 @@ inline bool serve_handle_badmit_cohort_agx(
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
                         pfx_seg[0].stage_ss[k] = bslot_ss[k][static_cast<size_t>(b0)].get();
                     }
+                    if (vision_cohort) {
+                        pfx_seg[0].embd_rows = leader.vis_row_ptr.data();
+                        pfx_seg[0].mrope_table = leader.vis_mrope_host.data();
+                        pfx_seg[0].mrope_cells = (std::min)(
+                            static_cast<int64_t>(leader.vis_mrope_host.size() / 3u),
+                            static_cast<int64_t>(leader.all.size()) + 1);
+                    }
 
                     auto prev_oc0 = std::move(last_pf.on_chunk);
                     auto prev_omc0 = std::move(last_pf.on_multi_chunk);
@@ -1869,7 +2477,8 @@ inline bool serve_handle_badmit_cohort_agx(
                     }
                     const bool want_mtp_cap =
                         !conc_green_active &&
-                        env().contig_snapshot_mtp && batch_mtp && !batch_df2 && shared_L >= 2 &&
+                        badmit_vision_snapshot_mtp_allowed_agx(vision_cohort, env().contig_snapshot_mtp) &&
+                        batch_mtp && !batch_df2 && shared_L >= 2 &&
                         static_cast<size_t>(b0) < slot_mtp.size() && slot_mtp[static_cast<size_t>(b0)] &&
                         leader_mtp_base_valid;
                     bool mtp_pfx_ok = false;
@@ -1914,13 +2523,45 @@ inline bool serve_handle_badmit_cohort_agx(
                         }
                     }
 
-                    // Run single-segment leader prefill `[base_pfx .. shared_L)` via chunk-major
-                    // `run_nodrain_agx` + `drain_conveyor_agx`: works on 1/2/4-GPU splits with 0 B
-                    // layer-major super-chunk VRAM allocation, works regardless of `STRATA_PF_CONVEYOR_PP4`,
-                    // and invokes `last_pf.on_multi_chunk` identically!
+                    // Run single-segment leader prefill `[base_pfx .. shared_L)`.
+                    // `DRR/Sarathi routing` + hard safety invariant: `park_slot` and `checkpoint_restore`
+                    // are already complete here; arm `ScopedSarathiYieldHookAgx` strictly around
+                    // Phase-1 leader prefill and route long `pfx_seg` (`n > sarathi_q_raw`) through
+                    // `prefill_run_conveyor_pp4_agx` so 30K-65K swarm leaders yield strictly on whole
+                    // chunk boundaries after `drain_pipeline` instead of blocking active decoders.
+                    const bool leader_dec_active = has_active_decoders();
+                    const bool leader_sarathi_armed =
+                        (!conc_green_active && !vision_cohort && sarathi_q_raw > 0 && leader_dec_active);
+                    const bool leader_use_conveyor =
+                        !vision_cohort && badmit_leader_should_use_sarathi_conveyor_agx(
+                            conc_green_active, sarathi_q_raw, leader_dec_active, pfx_seg[0].n);
+                    SarathiYieldContextAgx leader_sarathi_ctx{};
+                    if (leader_sarathi_armed) {
+                        leader_sarathi_ctx = make_sarathi_yield_ctx(/*drain_async_mtp=*/false);
+                    }
                     auto run_leader_pf = [&](std::string& lerr) -> bool {
-                        bool ok_l = sp.run_nodrain_agx(pfx_seg[0].tokens, pfx_seg[0].n, pfx_seg[0].pos0,
-                                                       lerr, &pfx_seg[0].stage_ss, /*seg_idx=*/0);
+                        ScopedSarathiYieldHookAgx leader_sarathi_guard(
+                            leader_sarathi_armed ? &leader_sarathi_ctx : nullptr);
+                        if (leader_use_conveyor) {
+                            return prefill_run_conveyor_pp4_agx(
+                                sp, static_cast<int>(bslot_ss.size()), pfx_seg, lerr, /*check_packed=*/false);
+                        }
+                        bool ok_l = false;
+                        if (vision_cohort) {
+                            const float* const* const saved_embd = sp.embd_rows;
+                            struct LeaderEmbdRestore {
+                                std::remove_reference_t<decltype(sp)>* p;
+                                const float* const* prev;
+                                ~LeaderEmbdRestore() noexcept { p->embd_rows = prev; }
+                            } embd_guard{&sp, saved_embd};
+                            sp.embd_rows = pfx_seg[0].embd_rows;
+                            ok_l = sp.run_nodrain_agx(pfx_seg[0].tokens, pfx_seg[0].n, pfx_seg[0].pos0,
+                                                      lerr, &pfx_seg[0].stage_ss, /*seg_idx=*/0,
+                                                      pfx_seg[0].mrope_table, pfx_seg[0].mrope_cells);
+                        } else {
+                            ok_l = sp.run_nodrain_agx(pfx_seg[0].tokens, pfx_seg[0].n, pfx_seg[0].pos0,
+                                                      lerr, &pfx_seg[0].stage_ss, /*seg_idx=*/0);
+                        }
                         std::string dr_err;
                         if (!sp.drain_conveyor_agx(dr_err, /*commit_shadow=*/ok_l) && ok_l) {
                             ok_l = false;
@@ -1971,7 +2612,7 @@ inline bool serve_handle_badmit_cohort_agx(
                                 if (!contig_snapshot_capture_and_multicast_agx(
                                         static_cast<int>(k), dev_k, leader.all.data(), shared_L, lora_ep,
                                         *bslot_ss[k][static_cast<size_t>(b0)], peers_k.data(), static_cast<int>(cnt),
-                                        g, st_stream, serr)) {
+                                        g, st_stream, serr, shared_img_hash, cap_mrope_delta)) {
                                     ok_m = false;
                                     serr.clear();
                                 }
@@ -2000,7 +2641,7 @@ inline bool serve_handle_badmit_cohort_agx(
                     }
                     if (!mcast_ok) {
                         // Leader already prefilled cleanly to `shared_L`: advance leader's cursor so it never
-                        // re-reads `[base_pfx .. shared_L)` while followers fall back cleanly to normal admission!
+                        // re-reads `[base_pfx .. shared_L)` while followers fall back cleanly to normal admission.
                         leader.from_ckpt = nullptr;
                         leader.p.pfx = shared_L;
                         leader.contig_cloned = true;
@@ -2008,8 +2649,8 @@ inline bool serve_handle_badmit_cohort_agx(
                         continue;
                     }
 
-                    // Register natural boundary `shared_L` in host Prefix Trie!
-                    pfx_trie.insert_i64(leader.all.data(), shared_L, lora_ep, /*image_key_hash=*/0);
+                    // Register natural boundary `shared_L` in host Prefix Trie.
+                    pfx_trie.insert_i64(leader.all.data(), shared_L, lora_ep, shared_img_hash);
 
                     // Multi-GPU BAR1-P2P MTP capture + 1x cudaMemcpyPeerAsync per remote GPU + local multicast.
                     if (mtp_pfx_ok) {
@@ -2078,7 +2719,7 @@ inline bool serve_handle_badmit_cohort_agx(
                                     }
                                 }
                             }
-                            // 2. Remote MTP GPUs: 1x `cudaMemcpyPeerAsync` per GPU + local pool capture + local multicast!
+                            // 2. Remote MTP GPUs: 1x `cudaMemcpyPeerAsync` per GPU + local pool capture + local multicast.
                             for (size_t ri = 0; ri < remote_devs.size(); ++ri) {
                                 const int rdev = remote_devs[ri];
                                 const auto& rm = remote_idx[ri];
@@ -2123,6 +2764,18 @@ inline bool serve_handle_badmit_cohort_agx(
                     n_contig_clones += static_cast<int>(members.size() - 1u);
                     any_progress = true;
                     phase_b_inserted = true;
+                    // Strictly after `prev_oc0`/`prev_omc0` restore, `drain_conveyor_agx()`, `refill_fn()`,
+                    // and stage + MTP stream synchronizations: interleave one decode round between leaders.
+                    if (!conc_green_active && !any_shared_kv_flag &&
+                        badmit_should_interleave_leader_pump_agx(
+                            badmit_mixed_swarm_cap_agx(), conc_green_active, any_shared_kv_flag,
+                            has_active_decoders())) {
+                        if constexpr (std::is_same_v<decltype(pump_interleave_fn()), bool>) {
+                            if (!pump_interleave_fn()) return true;
+                        } else {
+                            pump_interleave_fn();
+                        }
+                    }
                 }
                 if (!any_progress) break;
             }
@@ -2135,7 +2788,7 @@ inline bool serve_handle_badmit_cohort_agx(
         }
     }
 
-    // Out-of-the-Box Delta #1 (`STRATA_BADMIT_ASYNC_PREP=1`, default=0) & K-S75B (`conc_green_active`):
+    // Out-of-the-Box Delta #1 (`STRATA_BADMIT_ASYNC_PREP=1`, default=0) & conc-green-ctx (`conc_green_active`):
     // Batch all cold slot `session_zero` calls asynchronously per stage. Under `conc_green_active`,
     // launch directly on `green_pool->prefill_cs(k)` with ZERO `cudaDeviceSynchronize()` and ZERO
     // `ver.stream()` contention (CUDA stream order guarantees zero completes strictly before `run_multi`).
@@ -2281,7 +2934,7 @@ inline bool serve_handle_badmit_cohort_agx(
                 sx.set_prompt_len(t.all.size());
             }
             // Security invariant: store per-request tool_ids strictly per-slot in slot_sfx[b]
-            // (NEVER ingest into shared gpu_sam_trie so SCHED13 cross-tenant isolation stays airtight!).
+            // (NEVER ingest into shared gpu_sam_trie so cross-tenant isolation stays airtight).
             if (tool_shadow_enabled_agx() && !t.p.tool_ids.empty()) {
                 sx.set_tool_schema_tokens(t.p.tool_ids.data(), t.p.tool_ids.size());
             }
@@ -2339,8 +2992,8 @@ inline bool serve_handle_badmit_cohort_agx(
         const auto now_t = Clock::now();
         auto& sl = bs[static_cast<size_t>(b)];
         // Preserve slot checkpoints ONLY up to `orig_pfx` (the pre-clone prefix already held on slot `b`)
-        // so cold slots overwritten by K-S70A (`orig_pfx == 0`, `p.pfx > 0`) NEVER inherit stale checkpoints
-        // from a prior session (`SCHED13` / `PARK=1` cross-session isolation)!
+        // so cold slots overwritten by cold-slot-reuse (`orig_pfx == 0`, `p.pfx > 0`) NEVER inherit stale checkpoints
+        // from a prior session (`PARK=1` cross-session isolation)
         auto saved_checks = (t.orig_pfx > 0) ? std::move(sl.checks) : decltype(sl.checks){};
         sl = typename BSlotVecT::value_type{};
         sl.active = true;
@@ -2397,9 +3050,27 @@ inline bool serve_handle_badmit_cohort_agx(
                 if (static_cast<int64_t>(ck.ids.size()) <= t.orig_pfx) sl.checks.push_back(std::move(ck));
             }
         }
-        std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %zu 0 chunk=%lld experts_streamed=0\n",
-                    static_cast<long long>(n_i), elapsed_ms / static_cast<double>(bn),
-                    static_cast<long long>(t.p.pfx), t.delta, static_cast<long long>(sp.chunk()));
+        const auto& pc_tel = packed_conveyor_telemetry_agx();
+        const unsigned long long pc_att = pc_tel.attempts.load(std::memory_order_relaxed);
+        const unsigned long long pc_sy = pc_tel.sarathi_yields.load(std::memory_order_relaxed);
+        if (pc_att > 0ULL || pc_sy > 0ULL) {
+            std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %zu 0 chunk=%lld experts_streamed=0 "
+                        "packed_conv_hits=%llu packed_conv_attempts=%llu packed_conv_dm16=%llu "
+                        "packed_conv_alias=%llu packed_conv_taps=%llu packed_conv_other=%llu sarathi_yields=%llu\n",
+                        static_cast<long long>(n_i), elapsed_ms / static_cast<double>(bn),
+                        static_cast<long long>(t.p.pfx), t.delta, static_cast<long long>(sp.chunk()),
+                        static_cast<unsigned long long>(pc_tel.hits.load(std::memory_order_relaxed)),
+                        pc_att,
+                        static_cast<unsigned long long>(pc_tel.decline_dm16.load(std::memory_order_relaxed)),
+                        static_cast<unsigned long long>(pc_tel.decline_alias.load(std::memory_order_relaxed)),
+                        static_cast<unsigned long long>(pc_tel.decline_taps.load(std::memory_order_relaxed)),
+                        static_cast<unsigned long long>(pc_tel.decline_other.load(std::memory_order_relaxed)),
+                        pc_sy);
+        } else {
+            std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %zu 0 chunk=%lld experts_streamed=0\n",
+                        static_cast<long long>(n_i), elapsed_ms / static_cast<double>(bn),
+                        static_cast<long long>(t.p.pfx), t.delta, static_cast<long long>(sp.chunk()));
+        }
         std::printf("BADM %d 1\n", b);
         ++n_admitted;
     };
@@ -2408,10 +3079,19 @@ inline bool serve_handle_badmit_cohort_agx(
     // with decode pump interleaving between sub-cohorts when `STRATA_BADMIT_SUBCOHORT_STREAM=1` AND
     // `total_pf_toks > STRATA_BADMIT_SUBCOHORT_MIN_TOKS` [default 8192] so short `24x58` cohorts stay atomic).
     const int last_dev = stages.empty() ? strata::core::primary_device() : stages.back()->dev;
+    std::vector<int64_t> seg_toks_plan;
+    seg_toks_plan.reserve(segs.size());
+    for (const auto& sg : segs) seg_toks_plan.push_back(sg.n);
+    const int64_t sc_max_toks = badmit_subcohort_max_toks_agx();
+    const bool sc_stream_on =
+        (env().badmit_subcohort_stream ||
+         (badmit_mixed_swarm_cap_agx() && sc_max_toks > 0 && has_active_decoders())) &&
+        !vision_cohort;
     const auto subcohorts = badmit_plan_subcohort_waves_agx(
-        segs.size(), env().badmit_subcohort_stream && !vision_cohort,
+        segs.size(), sc_stream_on,
         env().badmit_subcohort_size, any_shared_kv_flag,
-        total_pf_toks, badmit_subcohort_min_toks_agx());
+        total_pf_toks, badmit_subcohort_min_toks_agx(),
+        &seg_toks_plan, sc_max_toks);
     const bool streaming_subcohorts = (subcohorts.size() > 1u);
 
     // Persistent non-static multi-pool async MTP staging ring owned by `grp_mtp` (`serve()` lifetime,
@@ -2442,7 +3122,7 @@ inline bool serve_handle_badmit_cohort_agx(
         bool lent_ok = lend_fn(sc_toks, pe);
         bool pf_ok = false;
         if (lent_ok) {
-            // Suppress solo `on_chunk` and install multi-segment `on_multi_chunk` on the LAST stage's Prefill!
+            // Suppress solo `on_chunk` and install multi-segment `on_multi_chunk` on the LAST stage's Prefill.
             auto prev_oc = std::move(last_pf.on_chunk);
             auto prev_omc = std::move(last_pf.on_multi_chunk);
             last_pf.on_chunk = nullptr;
@@ -2551,24 +3231,83 @@ inline bool serve_handle_badmit_cohort_agx(
                     }
                 }
             }
+            if (conc_green_active) {
+                bool all_segs_valid = !sc_segs.empty();
+                for (const auto& sg : sc_segs) {
+                    if (sg.tokens == nullptr || sg.n <= 0 ||
+                        sg.stage_ss.size() > static_cast<size_t>(kConveyorMaxStages)) {
+                        all_segs_valid = false;
+                        break;
+                    }
+                }
+                if (!badmit_conc_sc_conveyor_eligible_agx(
+                        !stages.empty(), prefill_conveyor_pp4_enabled_agx(),
+                        vision_cohort, pre_cow_ok, sc_segs.size(), all_segs_valid)) {
+                    post_fence_green_to_decode();
+                    did_post_fence = true;
+                    green_streams_guard.restore();
+                    if (!fail_closed_to_drain()) return true;
+                }
+            }
+            const bool sarathi_armed = (!conc_green_active && sarathi_q_raw > 0 && has_active_decoders());
+            SarathiYieldContextAgx sarathi_ctx{};
+            if (sarathi_armed) {
+                sarathi_ctx = make_sarathi_yield_ctx(/*drain_async_mtp=*/use_mtp_async);
+            }
+            ScopedSarathiYieldHookAgx sarathi_guard(sarathi_armed ? &sarathi_ctx : nullptr);
+
             auto run_sc_prefill = [&](std::string& run_err) -> bool {
                 if (!pre_cow_ok) return false;
-                if (conc_green_active && !stages.empty() && sc_segs.size() == 1u) {
-                    // Single-segment concurrent green cohort: run chunk-major PP4 conveyor directly
-                    // to avoid temporary layer-major VRAM allocation while decode is live.
-                    return prefill_run_conveyor_pp4_agx(sp, static_cast<int>(bslot_ss.size()), sc_segs, run_err);
+                if (conc_green_active) {
+                    // Concurrent zero-drain BADMIT (Green Context or Primary-Context Prioritized):
+                    // invoke chunk-major PP2/PP4 conveyor directly (trying packed_conveyor when >= 2 segs)
+                    // and NEVER fall through to `sp.run_multi()->lm_run()` (`cudaMalloc` deadlock).
+                    if (stages.empty() || !prefill_conveyor_pp4_enabled_agx() || vision_cohort || sc_segs.empty()) {
+                        run_err = "badmit_conc: conveyor ineligible (refusing lm_run cudaMalloc)";
+                        return false;
+                    }
+                    return prefill_run_conveyor_pp4_agx(
+                        sp, static_cast<int>(bslot_ss.size()), sc_segs, run_err,
+                        /*check_packed=*/sc_segs.size() >= 2u);
+                }
+                const bool vision_sarathi_conveyor_ok =
+                    vision_cohort &&
+                    badmit_vision_sarathi_conveyor_eligible_agx(
+                        badmit_vision_sarathi_yield_env_agx(),
+                        /*has_next_stage=*/!stages.empty(),
+                        /*has_hand_in=*/false,
+                        /*has_taps=*/batch_df2,
+                        /*has_stage0_embd_rows=*/sp.embd_rows != nullptr,
+                        env().badmit_vision_pack,
+                        env().mrope_decoupled_prefill,
+                        mrope_decoupled_force_global_agx(),
+                        prefill_env().pf_cuda_graph,
+                        sc_segs,
+                        static_cast<size_t>(kConveyorMaxStages));
+                const bool check_packed_sc = badmit_vision_conveyor_check_packed_agx(vision_cohort, sc_segs.size());
+                if (sarathi_armed && !stages.empty() &&
+                    ((!vision_cohort && sc_segs.size() >= 1u) || vision_sarathi_conveyor_ok) &&
+                    sc_toks > sarathi_q_raw) {
+                    // Large BADMIT cohort (text >= 1 seg, or opt-in vision >= 2 segs passing all
+                    // explicit `prefill_conveyor_pp4_eligible_agx` guards) while decoders are live:
+                    // route through PP2/PP4 conveyor (`check_packed=false` on vision cohorts) so
+                    // whole-chunk / between-segment Sarathi quantum yields run (`0-ULP`).
+                    return prefill_run_conveyor_pp4_agx(sp, static_cast<int>(bslot_ss.size()), sc_segs, run_err,
+                                                        /*check_packed=*/check_packed_sc);
                 }
                 bool ok_r = sp.run_multi(sc_segs, run_err);
-                if (!ok_r && !vision_cohort && run_err.rfind("prefill: multi-prompt read declined", 0) == 0) {
+                if (!ok_r && (!vision_cohort || vision_sarathi_conveyor_ok) &&
+                    run_err.rfind("prefill: multi-prompt read declined", 0) == 0) {
                     run_err.clear();
                     if (!stages.empty()) {
                         // Multi-stage PP2/PP4 chunk-major conveyor fallback when layer-major super-chunk
                         // prefill declines (e.g., tight VRAM margin or `STRATA_PF_CONVEYOR_PP4=0`): prevents
-                        // cascading BADMIT -> serial BGEN fallback!
-                        ok_r = prefill_run_conveyor_pp4_agx(sp, static_cast<int>(bslot_ss.size()), sc_segs, run_err);
-                    } else if (sp.suffix_batch_can_run(sc_segs)) {
+                        // cascading BADMIT -> serial BGEN fallback.
+                        ok_r = prefill_run_conveyor_pp4_agx(sp, static_cast<int>(bslot_ss.size()), sc_segs, run_err,
+                                                            /*check_packed=*/check_packed_sc);
+                    } else if (!vision_cohort && sp.suffix_batch_can_run(sc_segs)) {
                         ok_r = sp.run_suffix_batch(sc_segs, run_err);
-                    } else {
+                    } else if (!vision_cohort) {
                         ok_r = true;
                         for (size_t si = 0; si < sc_segs.size() && ok_r; ++si) {
                             const int b = tk[sc_owner[si]].b;
@@ -2625,7 +3364,11 @@ inline bool serve_handle_badmit_cohort_agx(
             for (size_t idx : sc_owner) finalize_ticket(idx, sc_ms);
             std::fflush(stdout);
             if (!conc_green_active && sc_idx + 1u < subcohorts.size()) {
-                pump_interleave_fn();
+                if constexpr (std::is_same_v<decltype(pump_interleave_fn()), bool>) {
+                    if (!pump_interleave_fn()) return true;
+                } else {
+                    pump_interleave_fn();
+                }
             }
         }
     }
@@ -2637,7 +3380,7 @@ inline bool serve_handle_badmit_cohort_agx(
 
     // Phase C: Capture natural prompt-end boundary (`n_i - 1`) for up to 2 unclustered
     // solo cold tickets (`!t.contig_cloned`) so staggered follow-up/branching agents hit via Prefix Trie.
-    if (env().contig_snapshot_clone && !vision_cohort && !conc_green_active) {
+    if (env().contig_snapshot_clone && (!vision_cohort || vision_contig_clone_on) && !conc_green_active) {
         const int64_t min_pfx = static_cast<int64_t>(env().contig_snapshot_min_prefix);
         const uint64_t lora_ep = LoraRuntime::instance().kv_cache_key_mix();
         int captured_solo = 0;
@@ -2646,6 +3389,16 @@ inline bool serve_handle_badmit_cohort_agx(
             if (!t.ok || t.contig_cloned) continue;
             const int64_t prompt_end = static_cast<int64_t>(t.all.size()) - 1;
             if (prompt_end < min_pfx || (t.orig_pfx > 0 && prompt_end - t.orig_pfx < min_pfx)) continue;
+            uint64_t cap_img_hash = 0;
+            int32_t cap_mrope_delta = 0;
+            if (vision_cohort) {
+                if (!t.vis_spans_ok || !t.vis_delta_clean) continue;
+                if (!contig_compute_image_prefix_key_agx(t.vis_spans, prompt_end, cap_img_hash) ||
+                    cap_img_hash == 0) {
+                    continue;
+                }
+                cap_mrope_delta = t.vis_mrope_delta;
+            }
             bool cap_ok = true;
             std::string serr;
             for (size_t k = 0; k < bslot_ss.size() && cap_ok; ++k) {
@@ -2653,15 +3406,17 @@ inline bool serve_handle_badmit_cohort_agx(
                 void* st_stream = (k == 0) ? ver.stream() : stages[k - 1]->ver.stream();
                 if (!contig_snapshot_capture_and_multicast_agx(
                         static_cast<int>(k), dev_k, t.all.data(), prompt_end, lora_ep,
-                        *bslot_ss[k][static_cast<size_t>(t.b)], nullptr, 0, g, st_stream, serr) ||
+                        *bslot_ss[k][static_cast<size_t>(t.b)], nullptr, 0, g, st_stream, serr,
+                        cap_img_hash, cap_mrope_delta) ||
                     !contig_snapshot_sync_stream_agx(dev_k, st_stream)) {
                     cap_ok = false;
                     serr.clear();
                 }
             }
             if (cap_ok) {
-                contig_prefix_trie_agx().insert_i64(t.all.data(), prompt_end, lora_ep, /*image_key_hash=*/0);
-                if (env().contig_snapshot_mtp && batch_mtp && !batch_df2 && t.mtp_prefilled &&
+                contig_prefix_trie_agx().insert_i64(t.all.data(), prompt_end, lora_ep, cap_img_hash);
+                if (badmit_vision_snapshot_mtp_allowed_agx(vision_cohort, env().contig_snapshot_mtp) &&
+                    batch_mtp && !batch_df2 && t.mtp_prefilled &&
                     prompt_end >= 2 && static_cast<size_t>(t.b) < slot_mtp.size() && slot_mtp[static_cast<size_t>(t.b)]) {
                     auto* sm = slot_mtp[static_cast<size_t>(t.b)].get();
                     const strata::core::OnDevice on_m(sm->device());
@@ -2684,10 +3439,25 @@ inline bool serve_handle_badmit_cohort_agx(
         finalize_ticket(i, ba_ms);
     }
     std::fflush(stdout);
-    std::fprintf(stderr,
-                 "strata-agx badmit: admitted %d/%zu slots (%lld prefill tokens, clones=%d%s) in %.1f ms\n",
-                 n_admitted, bn, static_cast<long long>(total_pf_toks), n_contig_clones,
-                 conc_green_active ? ", conc_green=1" : "", ba_ms);
+    const auto& pc_tel_sum = packed_conveyor_telemetry_agx();
+    const unsigned long long pc_att_sum = pc_tel_sum.attempts.load(std::memory_order_relaxed);
+    const unsigned long long pc_hit_sum = pc_tel_sum.hits.load(std::memory_order_relaxed);
+    const unsigned long long pc_sy_sum = pc_tel_sum.sarathi_yields.load(std::memory_order_relaxed);
+    const char* conc_tag = conc_green_active
+        ? ((conc_green_ctx != nullptr && conc_green_ctx->primary_prio) ? ", conc_prio=1" : ", conc_green=1")
+        : "";
+    if (pc_att_sum > 0ULL || pc_sy_sum > 0ULL) {
+        std::fprintf(stderr,
+                     "strata-agx badmit: admitted %d/%zu slots (%lld prefill tokens, clones=%d%s, "
+                     "packed_conv=%llu/%llu, sarathi_yields=%llu) in %.1f ms\n",
+                     n_admitted, bn, static_cast<long long>(total_pf_toks), n_contig_clones,
+                     conc_tag, pc_hit_sum, pc_att_sum, pc_sy_sum, ba_ms);
+    } else {
+        std::fprintf(stderr,
+                     "strata-agx badmit: admitted %d/%zu slots (%lld prefill tokens, clones=%d%s) in %.1f ms\n",
+                     n_admitted, bn, static_cast<long long>(total_pf_toks), n_contig_clones,
+                     conc_tag, ba_ms);
+    }
     return true;
 }
 

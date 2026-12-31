@@ -4,6 +4,8 @@ from __future__ import annotations
 import array
 import collections
 import contextlib
+import functools
+import inspect
 import logging
 import os
 import queue
@@ -20,6 +22,7 @@ from serve.agx.ipc_zerocopy import (
     prefix_crc32_zero_copy,
     prefix_eq_zero_copy,
     select_bin_ids,
+    shm_token_ring_enabled,
     to_i32_array,
 )
 from serve.agx.nvme_tier import (
@@ -85,6 +88,254 @@ def _entry_is_vision(entry) -> bool:
     return len(entry) > 4 and bool(getattr(entry[4], "_agx_admit_is_vision", False))
 
 
+def _admit_cont_immunity_on() -> bool:
+    """Opt-in (`STRATA_ADMIT_CONT_IMMUNITY=1`, default 0): preserve `req_start_monotonic`
+    and priority class `0` on Pass-2+ continuations (answer_room / reasoning recovery / tool retry)
+    so continuations never starve behind `ADMIT_SHORT_FIRST=2048` or the `ADMIT_MAX_WAIT_S` cliff."""
+    if "STRATA_ADMIT_CONT_IMMUNITY" in os.environ:
+        return os.environ["STRATA_ADMIT_CONT_IMMUNITY"].strip() == "1"
+    return bool(_SERVER_NS.get("ADMIT_CONT_IMMUNITY", False))
+
+
+def _badmit_swarm_decode_clamp_on() -> bool:
+    """Opt-in (`STRATA_BADMIT_SWARM_DECODE_CLAMP=1`, default 0): clamp `has_swarm_cluster`
+    budget expansion to `mixed_cold_budget` (or `STRATA_BADMIT_SWARM_MIXED_BUDGET`) whenever
+    `active_decode_claim > 0` so multi-agent prefix clusters never cause HOL decode freezes."""
+    if "STRATA_BADMIT_SWARM_DECODE_CLAMP" in os.environ:
+        return os.environ["STRATA_BADMIT_SWARM_DECODE_CLAMP"].strip() == "1"
+    return bool(_SERVER_NS.get("BADMIT_SWARM_DECODE_CLAMP", False))
+
+
+def _badmit_mixed_swarm_cap_on() -> bool:
+    """Opt-in (`STRATA_BADMIT_MIXED_SWARM_CAP=1`, default 0): enforce `mixed_cold_budget`
+    across ALL 3 swarm-budget sites (wait loop `eff_cold_budget_w`, `ticket_max_delta`, and
+    claim `cold_cohort_budget`/peer guard) whenever `active_decode_claim > 0`, while preserving
+    full 131K swarm coalescing when `active_decode_claim == 0`."""
+    if "STRATA_BADMIT_MIXED_SWARM_CAP" in os.environ:
+        return os.environ["STRATA_BADMIT_MIXED_SWARM_CAP"].strip().lower() in ("1", "true", "yes", "on")
+    return bool(_SERVER_NS.get("BADMIT_MIXED_SWARM_CAP", False))
+
+
+def _pp4_group_total_busy_on() -> bool:
+    """Opt-in (`STRATA_PP4_GROUP_TOTAL_BUSY=1`, default 0): rank PP4 slot groups by
+    `(decoding_in + prefilling_in, heavy_in, ctx_tok)` on both short (`eff_l_rem <= 2048`)
+    and long prompts to prevent PP4 admission clumping into a single group."""
+    if "STRATA_PP4_GROUP_TOTAL_BUSY" in os.environ:
+        return os.environ["STRATA_PP4_GROUP_TOTAL_BUSY"].strip().lower() in ("1", "true", "yes", "on")
+    return bool(_SERVER_NS.get("PP4_GROUP_TOTAL_BUSY", False))
+
+
+_BGEN_BYIELD_MIN_READ = 16384
+_BGEN_BYIELD_COST_GATE_DEFAULT_MAX_POS = 98304
+
+
+def _bgen_byield_agx_on() -> bool:
+    """Opt-in (`STRATA_BGEN_BYIELD_AGX=1`, default 0): enable chunk-boundary BYIELD preemption
+    on >16K serial BGEN prompt reads in `_agx_generate_batched`."""
+    if "STRATA_BGEN_BYIELD_AGX" in os.environ:
+        return os.environ["STRATA_BGEN_BYIELD_AGX"].strip().lower() in ("1", "true", "yes", "on")
+    return bool(_SERVER_NS.get("BGEN_BYIELD_AGX", False))
+
+
+def _bgen_byield_cost_gate_on() -> bool:
+    """Opt-in (`STRATA_BGEN_BYIELD_COST_GATE=1`, default 0): restrict BYIELD preemption to
+    BADMIT/SLOT_READ-only short waiters (<=16384 on PP4 / <=8192 on PP2), apply a net-gain
+    cost gate against yield overhead, default MAX_POS to 98304, and keep starvation fallback."""
+    if "STRATA_BGEN_BYIELD_COST_GATE" in os.environ:
+        return os.environ["STRATA_BGEN_BYIELD_COST_GATE"].strip().lower() in ("1", "true", "yes", "on")
+    return bool(_SERVER_NS.get("BGEN_BYIELD_COST_GATE", False))
+
+
+def _bgen_byield_max_pos() -> int:
+    """Upper ceiling on prompt tokens read so far before refusing further BYIELD
+    (`STRATA_BGEN_BYIELD_MAX_POS`, default 98304 when STRATA_BGEN_BYIELD_COST_GATE=1, else 0)."""
+    if "STRATA_BGEN_BYIELD_MAX_POS" in os.environ:
+        raw = os.environ["STRATA_BGEN_BYIELD_MAX_POS"].strip().lower()
+        if not raw or raw in ("0", "off", "false", "no"):
+            return 0
+        try:
+            v = int(raw)
+            return max(1, min(262144, v)) if v > 0 else 0
+        except ValueError:
+            return _BGEN_BYIELD_COST_GATE_DEFAULT_MAX_POS if _bgen_byield_cost_gate_on() else 0
+    cfg = _SERVER_NS.get("BGEN_BYIELD_MAX_POS")
+    if cfg is not None:
+        try:
+            v = int(cfg)
+            if v > 0:
+                return max(1, min(262144, v))
+        except (TypeError, ValueError):
+            pass
+    return _BGEN_BYIELD_COST_GATE_DEFAULT_MAX_POS if _bgen_byield_cost_gate_on() else 0
+
+
+def _badmit_cohort_group_balance_on() -> bool:
+    """Opt-in (`STRATA_BADMIT_COHORT_GROUP_BALANCE=1`, default 0): pass cohort-claimed slots
+    into `_agx_pick_slot` incrementing projected `decoding_in[g]` to prevent multi-group cohort
+    clumping while preserving session lease, held-prefix affinity, and solo SLOT_READ isolation."""
+    if "STRATA_BADMIT_COHORT_GROUP_BALANCE" in os.environ:
+        return os.environ["STRATA_BADMIT_COHORT_GROUP_BALANCE"].strip().lower() in ("1", "true", "yes", "on")
+    return bool(_SERVER_NS.get("BADMIT_COHORT_GROUP_BALANCE", False))
+
+
+def _bgen_byield_min_read() -> int:
+    """Minimum per-leg prompt tokens read before allowing a BYIELD preemption
+    (`STRATA_BGEN_BYIELD_MIN_READ`, default 16384; clamped to [1, 262144])."""
+    raw = os.environ.get("STRATA_BGEN_BYIELD_MIN_READ", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            return max(1, min(262144, v)) if v > 0 else _BGEN_BYIELD_MIN_READ
+        except ValueError:
+            pass
+    cfg = _SERVER_NS.get("BGEN_BYIELD_MIN_READ")
+    if cfg is not None:
+        try:
+            v = int(cfg)
+            return max(1, min(262144, v)) if v > 0 else _BGEN_BYIELD_MIN_READ
+        except (TypeError, ValueError):
+            pass
+    return _BGEN_BYIELD_MIN_READ
+
+
+def _bgen_byield_max_read() -> int:
+    """Optional upper ceiling on total prompt tokens already read before refusing further BYIELD
+    (`STRATA_BGEN_BYIELD_MAX_READ`, default 0 = disabled/unlimited; when > 0, clamped to [1, 262144])."""
+    raw = os.environ.get("STRATA_BGEN_BYIELD_MAX_READ", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            return max(1, min(262144, v)) if v > 0 else 0
+        except ValueError:
+            pass
+    cfg = _SERVER_NS.get("BGEN_BYIELD_MAX_READ")
+    if cfg is not None:
+        try:
+            v = int(cfg)
+            return max(1, min(262144, v)) if v > 0 else 0
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def _bgen_byield_max_yields(prompt_len: int, base_max: int = 2) -> int:
+    """Per-request BYIELD cap: base YIELDS_MAX (default 2), adaptive up to 4 for >65K prompts.
+    Optional `STRATA_BGEN_BYIELD_MAX_YIELDS` (> 0, clamped to [1, 8]) overrides the cap explicitly."""
+    raw = os.environ.get("STRATA_BGEN_BYIELD_MAX_YIELDS", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v > 0:
+                return max(1, min(8, v))
+        except ValueError:
+            pass
+    cfg = _SERVER_NS.get("BGEN_BYIELD_MAX_YIELDS")
+    if cfg is not None:
+        try:
+            v = int(cfg)
+            if v > 0:
+                return max(1, min(8, v))
+        except (TypeError, ValueError):
+            pass
+    base = int(base_max)
+    if base <= 0:
+        return 0
+    if prompt_len > 65536:
+        return min(4, max(base, 4))
+    return min(4, base)
+
+
+def _badmit_swarm_mixed_budget() -> int:
+    raw = os.environ.get("STRATA_BADMIT_SWARM_MIXED_BUDGET", "").strip()
+    if not raw:
+        return 0
+    try:
+        v = int(raw)
+        return max(1024, min(131072, v)) if v > 0 else 0
+    except ValueError:
+        return 0
+
+
+def _admit_drr_aging_on() -> bool:
+    """Opt-in (`STRATA_ADMIT_DRR_AGING=1`, default 0): DRR deficit credit + smooth HRRN aging
+    toward tunable `STRATA_ADMIT_MAX_WAIT_S` so long prompts smoothly overtake short streams."""
+    if "STRATA_ADMIT_DRR_AGING" in os.environ:
+        return os.environ["STRATA_ADMIT_DRR_AGING"].strip() == "1"
+    return bool(_SERVER_NS.get("ADMIT_DRR_AGING", False))
+
+
+def _admit_drr_quantum_toks() -> int:
+    raw = os.environ.get("STRATA_ADMIT_DRR_QUANTUM_TOKS", "").strip()
+    if not raw:
+        return 2048
+    try:
+        return max(256, min(65536, int(raw)))
+    except ValueError:
+        return 2048
+
+
+_SARATHI_DRR_DEFAULT_SHORT_FIRST = 4608
+
+
+def _sarathi_drr_enabled() -> bool:
+    """True when any DRR/aging/continuation admission feature is enabled."""
+    return _admit_cont_immunity_on() or _badmit_swarm_decode_clamp_on() or _admit_drr_aging_on()
+
+
+def _admit_short_first_eff() -> int:
+    """Effective STRATA_ADMIT_SHORT_FIRST threshold: respects explicit env value, else defaults
+    to 4608 when DRR/aging admission is enabled so 4K interactive prompts stay in the SHORT bucket."""
+    raw = os.environ.get("STRATA_ADMIT_SHORT_FIRST")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            return 0
+    if _sarathi_drr_enabled():
+        return _SARATHI_DRR_DEFAULT_SHORT_FIRST
+    return int(_SERVER_NS.get("ADMIT_SHORT_FIRST", 0) or 0)
+
+
+def _admit_max_wait_s_eff() -> float:
+    raw = os.environ.get("STRATA_ADMIT_MAX_WAIT_S")
+    if raw is not None and raw.strip() != "":
+        try:
+            v = float(raw.strip())
+            return max(0.0, v)
+        except ValueError:
+            pass
+    return float(_SERVER_NS.get("ADMIT_MAX_WAIT_S", 0.0) or 0.0)
+
+
+def _cancel_is_continuation(cancel) -> bool:
+    if cancel is None:
+        return False
+    return bool(getattr(cancel, "_strata_is_continuation", False)) or (
+        getattr(cancel, "_strata_continuation_ts", None) is not None
+    )
+
+
+def _entry_is_continuation(entry) -> bool:
+    if entry is None or len(entry) <= 4:
+        return False
+    return _cancel_is_continuation(entry[4])
+
+
+def _continuation_arrival(cancel, now_ts: float) -> float:
+    if cancel is None:
+        return now_ts
+    ts = getattr(cancel, "_strata_continuation_ts", None)
+    if ts is None:
+        ts = getattr(cancel, "_strata_req_start_monotonic", None)
+    if ts is None:
+        return now_ts
+    try:
+        f_ts = float(ts)
+        return min(now_ts, f_ts) if f_ts > 0.0 else now_ts
+    except (TypeError, ValueError):
+        return now_ts
+
+
 def _hrrn_affinity_on() -> bool:
     return os.environ.get("STRATA_HRRN_AFFINITY", "0").strip() == "1"
 
@@ -94,11 +345,46 @@ def _sched_fair_max_cold_on() -> bool:
 
 
 def _env_first(*names: str) -> str | None:
-    """Return the first present env value from `names`, supporting legacy/canonical aliases."""
+    """Return the first present non-empty env value from `names`, supporting legacy/canonical aliases."""
     for name in names:
-        if name in os.environ:
-            return os.environ[name]
+        val = os.environ.get(name)
+        if val is not None and val.strip() != "":
+            return val
     return None
+
+
+def _env_int_clamped(raw: str | None, default: int, lo: int, hi: int | None = None) -> int:
+    s = (raw or "").strip()
+    if not s:
+        v = default
+    else:
+        try:
+            v = int(s)
+        except ValueError:
+            v = default
+    if v < lo:
+        v = lo
+    if hi is not None and v > hi:
+        v = hi
+    return v
+
+
+def _env_float_clamped(raw: str | None, default: float, lo: float, hi: float | None = None) -> float:
+    s = (raw or "").strip()
+    if not s:
+        v = default
+    else:
+        try:
+            v = float(s)
+            if v != v or v in (float("inf"), float("-inf")):
+                v = default
+        except ValueError:
+            v = default
+    if v < lo:
+        v = lo
+    if hi is not None and v > hi:
+        v = hi
+    return v
 
 
 def _qwen4_pp4_group_balance_on() -> bool:
@@ -344,16 +630,6 @@ def _badmit_subcohort_stream_on() -> bool:
     return bool(_SERVER_NS.get("BADMIT_SUBCOHORT_STREAM", False))
 
 
-def _badmit_subcohort_size() -> int:
-    raw = os.environ.get("STRATA_BADMIT_SUBCOHORT_SIZE", "").strip()
-    if raw:
-        try:
-            return max(1, min(64, int(raw)))
-        except ValueError:
-            return 8
-    return max(1, min(64, int(_SERVER_NS.get("BADMIT_SUBCOHORT_SIZE", 8) or 8)))
-
-
 def _bgeni_binary_ipc_on() -> bool:
     if "STRATA_BGENI_BINARY_IPC" in os.environ:
         return os.environ["STRATA_BGENI_BINARY_IPC"].strip().lower() in ("1", "true", "yes", "on")
@@ -484,6 +760,52 @@ def _plan_swarm_prefix_clusters(cand: list, min_pfx: int) -> dict[str, Any]:
     return info
 
 
+def _swarm_min_multicast_budget(swarm_plan: dict[str, Any] | None, cand: list) -> int:
+    """Minimum cohort token budget needed to keep at least one `ContigSnapshotClone` multicast
+    pair (cluster leader + shortest peer suffix) together, preventing clamp-induced `len==1`
+    fallback into serial `BGEN`."""
+    if not swarm_plan or not swarm_plan.get("leader_ids"):
+        return 0
+    cluster_id = swarm_plan["cluster_id"]
+    eff_delta = swarm_plan["eff_delta"]
+    min_budget = 0
+    for lid in swarm_plan["leader_ids"]:
+        cid = cluster_id.get(lid)
+        leff = int(eff_delta.get(lid, 0) or 0)
+        if cid is None or leff <= 0:
+            continue
+        peer_effs = [
+            int(eff_delta.get(id(t), t.plen) or 0)
+            for t in cand
+            if id(t) != lid and cluster_id.get(id(t)) == cid
+        ]
+        if peer_effs:
+            min_budget = max(min_budget, min(262144, leff + min(peer_effs)))
+    return min_budget
+
+
+def _swarm_cluster_min_peer_eff(swarm_plan: dict[str, Any] | None, cand: list) -> dict[int, int]:
+    """Map each swarm `cid` to its shortest peer suffix delta for atomic multicast pair gating."""
+    out: dict[int, int] = {}
+    if not swarm_plan or not swarm_plan.get("leader_ids"):
+        return out
+    cluster_id = swarm_plan["cluster_id"]
+    leader_ids = swarm_plan["leader_ids"]
+    eff_delta = swarm_plan["eff_delta"]
+    for t in cand:
+        tid = id(t)
+        if tid in leader_ids:
+            continue
+        cid = cluster_id.get(tid)
+        if cid is None:
+            continue
+        peff = int(eff_delta.get(tid, t.plen) or 0)
+        prev = out.get(cid)
+        if prev is None or peff < prev:
+            out[cid] = peff
+    return out
+
+
 def _vision_inflight_count() -> int:
     try:
         from serve import vision as _vis_mod
@@ -583,76 +905,90 @@ def _refresh_env_settings(cfg: dict | None = None) -> None:
                 os.environ.setdefault(sk, str(v))
     ns = _SERVER_NS
     timeout_env = ns.get("_timeout_env", lambda _n, d: d)
-    try:
-        ns["ADMIT_SHORT_FIRST"] = max(0, int(os.environ.get("STRATA_ADMIT_SHORT_FIRST") or 0))
-    except ValueError:
-        ns["ADMIT_SHORT_FIRST"] = 0
     ns["ADMIT_MAX_WAIT_S"] = timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
     ns["ADMIT_FIFO"] = os.environ.get("STRATA_ADMIT_FIFO", "0").strip() == "1"
     ns["ADMIT_INTERLEAVE_AGED"] = os.environ.get("STRATA_ADMIT_INTERLEAVE_AGED", "0").strip() == "1"
-    try:
-        ns["PF_PACKED_CONVEYOR"] = os.environ.get("STRATA_PF_PACKED_CONVEYOR", "0").strip().lower() in ("1", "true", "yes", "on")
-        mg_raw = os.environ.get("STRATA_PP_MICRO_GREEN", "0").strip().lower()
-        ns["PP_MICRO_GREEN"] = mg_raw not in ("", "0", "false", "no", "off")
-        wide_pack = ns["PF_PACKED_CONVEYOR"] or ns["PP_MICRO_GREEN"]
-        ns["BATCH_ADMIT"] = os.environ.get("STRATA_BATCH_ADMIT", "0").strip() == "1"
-        ns["BATCH_ADMIT_WINDOW_MS"] = max(0, int(os.environ.get("STRATA_BATCH_ADMIT_WINDOW_MS") or 12))
-        ns["BATCH_ADMIT_MAX"] = max(2, min(64, int(os.environ.get("STRATA_BATCH_ADMIT_MAX") or (24 if wide_pack else 8))))
-        ns["BATCH_ADMIT_MAX_DELTA"] = max(256, int(os.environ.get("STRATA_BATCH_ADMIT_MAX_DELTA") or 2048))
-        ns["BATCH_ADMIT_WAKE"] = os.environ.get("STRATA_BATCH_ADMIT_WAKE", "0").strip() == "1"
-        ns["BADMIT_STEAL_IDLE_LEASE"] = os.environ.get("STRATA_BADMIT_STEAL_IDLE_LEASE", "0").strip() == "1"
-        ns["BATCH_ADMIT_PREP_WINDOW_MS"] = _parse_prep_window_ms_env()
-        ns["BADMIT_HEAVY_MAX_DELTA"] = _parse_heavy_max_delta_env()
-        ns["BADMIT_HEAVY_PREP_WINDOW_MS"] = _parse_heavy_prep_window_ms_env()
-        ns["SLOT_HELD_FAST_META"] = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
-        ns["HASH_V2_PREHYDRATE"] = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
-        ns["BADMIT_THINK_REWIND"] = os.environ.get("STRATA_BADMIT_THINK_REWIND", "0").strip() == "1"
-        ns["BADMIT_ZERO_WAIT_BYPASS"] = os.environ.get("STRATA_BADMIT_ZERO_WAIT_BYPASS", "0").strip() == "1"
-        ns["BADMIT_PIGGYBACK_WARM"] = os.environ.get("STRATA_BADMIT_PIGGYBACK_WARM", "0").strip() == "1"
-        ns["BADMIT_PIGGYBACK_MAX_DELTA"] = max(64, min(2048, int(os.environ.get("STRATA_BADMIT_PIGGYBACK_MAX_DELTA") or 1024)))
-        ic = os.environ.get("STRATA_BADMIT_IDLE_COALESCE_MS", "").strip()
-        ns["BADMIT_IDLE_COALESCE_MS"] = max(0.0, min(20.0, float(ic) if ic != "" else 0.0))
-        ps = os.environ.get("STRATA_BADMIT_PREP_SLIDE_MAX_MS", "").strip()
-        ns["BADMIT_PREP_SLIDE_MAX_MS"] = max(0.0, min(60.0, float(ps) if ps != "" else 0.0))
-        pg = os.environ.get("STRATA_BADMIT_PREP_SLIDE_GAP_MS", "").strip()
-        ns["BADMIT_PREP_SLIDE_GAP_MS"] = max(1.0, min(25.0, float(pg) if pg != "" else 4.0))
-        ns["FAST_BINARY_PREFIX"] = os.environ.get("STRATA_FAST_BINARY_PREFIX", "0").strip() == "1"
-        ns["BINARY_IPC"] = os.environ.get("STRATA_BINARY_IPC", "0").strip() == "1"
-        ns["BIN_TOKEN_IPC"] = bin_token_ipc_enabled()
-        ns["NVME_SINGLEFLIGHT"] = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
-        ns["SINGLEFLIGHT_HIERARCHY"] = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
-        ns["QWEN4_PP4_GROUP_BALANCE"] = (_env_first("STRATA_QWEN4_PP4_GROUP_BALANCE", "STRATA_PP4_GROUP_BALANCE") or "0").strip() == "1"
-        ns["QWEN4_SCHED_HRRN_LREM"] = (_env_first("STRATA_QWEN4_SCHED_HRRN_LREM", "STRATA_SCHED_HRRN_LREM") or "0").strip() == "1"
-        conc_raw = _env_first("STRATA_QWEN4_BADMIT_CONC_PREFILL", "STRATA_BADMIT_CONC_PREFILL")
-        ns["QWEN4_BADMIT_CONC_PREFILL"] = (conc_raw.strip() == "1") if conc_raw is not None else wide_pack
-        ns["QWEN4_BADMIT_COLD_CAP"] = max(2, min(64, int((_env_first("STRATA_QWEN4_BADMIT_COLD_CAP", "STRATA_BADMIT_COLD_CAP") or "").strip() or (24 if wide_pack else 2))))
-        ns["QWEN4_BADMIT_COLD_MAX_DELTA"] = max(256, min(131072, int((_env_first("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "STRATA_BADMIT_COLD_MAX_DELTA") or "").strip() or (32768 if wide_pack else 8704))))
-        ns["QWEN4_BADMIT_COLD_COHORT_BUDGET"] = max(2048, min(131072, int((_env_first("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET", "STRATA_BADMIT_COLD_COHORT_BUDGET") or "").strip() or (65536 if wide_pack else 34816))))
-        ns["QWEN4_BADMIT_MIXED_COLD_BUDGET"] = max(2048, min(32768, int((_env_first("STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET", "STRATA_BADMIT_MIXED_COLD_BUDGET") or "").strip() or (16384 if wide_pack else 8192))))
-        ci = (_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS", "STRATA_BADMIT_COLD_COALESCE_INIT_MS") or "").strip()
-        ns["QWEN4_BADMIT_COLD_COALESCE_INIT_MS"] = max(0.0, min(50.0, float(ci) if ci != "" else 7.0))
-        cg = (_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS", "STRATA_BADMIT_COLD_COALESCE_GAP_MS") or "").strip()
-        ns["QWEN4_BADMIT_COLD_COALESCE_GAP_MS"] = max(0.0, min(20.0, float(cg) if cg != "" else 2.5))
-        cm = (_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS", "STRATA_BADMIT_COLD_COALESCE_MAX_MS") or "").strip()
-        ns["QWEN4_BADMIT_COLD_COALESCE_MAX_MS"] = max(0.0, min(50.0, float(cm) if cm != "" else 14.0))
-        ns["ADMIT_VISION_FAIR_QUOTA"] = _admit_vision_fair_quota()
-        ns["ADMIT_COHORT_AUTO_WIDTH"] = os.environ.get("STRATA_ADMIT_COHORT_AUTO_WIDTH", "0").strip().lower() in ("1", "true", "yes", "on")
-        ns["BADMIT_SUBCOHORT_STREAM"] = os.environ.get("STRATA_BADMIT_SUBCOHORT_STREAM", "0").strip().lower() in ("1", "true", "yes", "on")
-        ns["BADMIT_SUBCOHORT_SIZE"] = max(1, min(64, int(os.environ.get("STRATA_BADMIT_SUBCOHORT_SIZE") or 8)))
-        ns["SLOT_READ_COLD_NODRAIN"] = os.environ.get("STRATA_SLOT_READ_COLD_NODRAIN", "0").strip().lower() in ("1", "true", "yes", "on")
-        ns["BADMIT_MTP_RING_ASYNC"] = os.environ.get("STRATA_BADMIT_MTP_RING_ASYNC", "0").strip().lower() in ("1", "true", "yes", "on")
-        ns["CONTIG_SNAPSHOT_CLONE"] = os.environ.get("STRATA_CONTIG_SNAPSHOT_CLONE", "0").strip().lower() in ("1", "true", "yes", "on")
-        ns["CONTIG_SNAPSHOT_MIN_PREFIX"] = max(4, min(131072, int(os.environ.get("STRATA_CONTIG_SNAPSHOT_MIN_PREFIX") or 256)))
-        ns["CONTIG_SNAPSHOT_MTP"] = os.environ.get("STRATA_CONTIG_SNAPSHOT_MTP", "0").strip().lower() in ("1", "true", "yes", "on")
-        ns["BGENI_BINARY_IPC"] = os.environ.get("STRATA_BGENI_BINARY_IPC", "0").strip().lower() in ("1", "true", "yes", "on")
-        ns["BADMIT_VISION_PACK"] = os.environ.get("STRATA_BADMIT_VISION_PACK", "0").strip().lower() in ("1", "true", "yes", "on")
-        ns["BADMIT_VISION_PACK_MAX"] = max(2, min(32, int(os.environ.get("STRATA_BADMIT_VISION_PACK_MAX") or 4)))
-        vc_ms = os.environ.get("STRATA_BADMIT_VISION_COALESCE_MS", "").strip()
-        ns["BADMIT_VISION_COALESCE_MS"] = max(0.0, min(250.0, float(vc_ms))) if vc_ms != "" else 0.0
-        vc_gap = os.environ.get("STRATA_BADMIT_VISION_COALESCE_GAP_MS", "").strip()
-        ns["BADMIT_VISION_COALESCE_GAP_MS"] = max(0.0, min(100.0, float(vc_gap))) if vc_gap != "" else 8.0
-    except ValueError:
-        pass
+    ns["ADMIT_CONT_IMMUNITY"] = os.environ.get("STRATA_ADMIT_CONT_IMMUNITY", "0").strip() == "1"
+    ns["BADMIT_SWARM_DECODE_CLAMP"] = os.environ.get("STRATA_BADMIT_SWARM_DECODE_CLAMP", "0").strip() == "1"
+    ns["BADMIT_MIXED_SWARM_CAP"] = os.environ.get("STRATA_BADMIT_MIXED_SWARM_CAP", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["PP4_GROUP_TOTAL_BUSY"] = os.environ.get("STRATA_PP4_GROUP_TOTAL_BUSY", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["BGEN_BYIELD_COST_GATE"] = os.environ.get("STRATA_BGEN_BYIELD_COST_GATE", "0").strip().lower() in ("1", "true", "yes", "on")
+    raw_byield_mp = os.environ.get("STRATA_BGEN_BYIELD_MAX_POS", "").strip().lower()
+    if raw_byield_mp:
+        if raw_byield_mp in ("0", "off", "false", "no"):
+            ns["BGEN_BYIELD_MAX_POS"] = 0
+        else:
+            try:
+                v_mp = int(raw_byield_mp)
+                ns["BGEN_BYIELD_MAX_POS"] = max(1, min(262144, v_mp)) if v_mp > 0 else 0
+            except ValueError:
+                ns["BGEN_BYIELD_MAX_POS"] = _BGEN_BYIELD_COST_GATE_DEFAULT_MAX_POS if ns["BGEN_BYIELD_COST_GATE"] else 0
+    else:
+        ns["BGEN_BYIELD_MAX_POS"] = _BGEN_BYIELD_COST_GATE_DEFAULT_MAX_POS if ns["BGEN_BYIELD_COST_GATE"] else 0
+    ns["BADMIT_COHORT_GROUP_BALANCE"] = os.environ.get("STRATA_BADMIT_COHORT_GROUP_BALANCE", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["ADMIT_DRR_AGING"] = os.environ.get("STRATA_ADMIT_DRR_AGING", "0").strip() == "1"
+    raw_sf = os.environ.get("STRATA_ADMIT_SHORT_FIRST")
+    if raw_sf is not None and raw_sf.strip() != "":
+        try:
+            ns["ADMIT_SHORT_FIRST"] = max(0, int(raw_sf.strip()))
+        except ValueError:
+            ns["ADMIT_SHORT_FIRST"] = 0
+    elif ns["ADMIT_CONT_IMMUNITY"] or ns["BADMIT_SWARM_DECODE_CLAMP"] or ns["ADMIT_DRR_AGING"]:
+        ns["ADMIT_SHORT_FIRST"] = _SARATHI_DRR_DEFAULT_SHORT_FIRST
+    else:
+        ns["ADMIT_SHORT_FIRST"] = 0
+    ns["PF_PACKED_CONVEYOR"] = os.environ.get("STRATA_PF_PACKED_CONVEYOR", "0").strip().lower() in ("1", "true", "yes", "on")
+    mg_raw = os.environ.get("STRATA_PP_MICRO_GREEN", "0").strip().lower()
+    ns["PP_MICRO_GREEN"] = mg_raw not in ("", "0", "false", "no", "off")
+    wide_pack = ns["PF_PACKED_CONVEYOR"] or ns["PP_MICRO_GREEN"]
+    ns["BATCH_ADMIT"] = os.environ.get("STRATA_BATCH_ADMIT", "0").strip() == "1"
+    ns["BATCH_ADMIT_WINDOW_MS"] = _env_int_clamped(os.environ.get("STRATA_BATCH_ADMIT_WINDOW_MS"), 12, 0)
+    ns["BATCH_ADMIT_MAX"] = _env_int_clamped(os.environ.get("STRATA_BATCH_ADMIT_MAX"), 24 if wide_pack else 8, 2, 64)
+    ns["BATCH_ADMIT_MAX_DELTA"] = _env_int_clamped(os.environ.get("STRATA_BATCH_ADMIT_MAX_DELTA"), 2048, 256)
+    ns["BATCH_ADMIT_WAKE"] = os.environ.get("STRATA_BATCH_ADMIT_WAKE", "0").strip() == "1"
+    ns["BADMIT_STEAL_IDLE_LEASE"] = os.environ.get("STRATA_BADMIT_STEAL_IDLE_LEASE", "0").strip() == "1"
+    ns["BATCH_ADMIT_PREP_WINDOW_MS"] = _parse_prep_window_ms_env()
+    ns["BADMIT_HEAVY_MAX_DELTA"] = _parse_heavy_max_delta_env()
+    ns["BADMIT_HEAVY_PREP_WINDOW_MS"] = _parse_heavy_prep_window_ms_env()
+    ns["SLOT_HELD_FAST_META"] = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
+    ns["HASH_V2_PREHYDRATE"] = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
+    ns["BADMIT_THINK_REWIND"] = os.environ.get("STRATA_BADMIT_THINK_REWIND", "0").strip() == "1"
+    ns["BADMIT_ZERO_WAIT_BYPASS"] = os.environ.get("STRATA_BADMIT_ZERO_WAIT_BYPASS", "0").strip() == "1"
+    ns["BADMIT_PIGGYBACK_WARM"] = os.environ.get("STRATA_BADMIT_PIGGYBACK_WARM", "0").strip() == "1"
+    ns["BADMIT_PIGGYBACK_MAX_DELTA"] = _env_int_clamped(os.environ.get("STRATA_BADMIT_PIGGYBACK_MAX_DELTA"), 1024, 64, 2048)
+    ns["BADMIT_IDLE_COALESCE_MS"] = _env_float_clamped(os.environ.get("STRATA_BADMIT_IDLE_COALESCE_MS"), 0.0, 0.0, 20.0)
+    ns["BADMIT_PREP_SLIDE_MAX_MS"] = _env_float_clamped(os.environ.get("STRATA_BADMIT_PREP_SLIDE_MAX_MS"), 0.0, 0.0, 60.0)
+    ns["BADMIT_PREP_SLIDE_GAP_MS"] = _env_float_clamped(os.environ.get("STRATA_BADMIT_PREP_SLIDE_GAP_MS"), 4.0, 1.0, 25.0)
+    ns["FAST_BINARY_PREFIX"] = os.environ.get("STRATA_FAST_BINARY_PREFIX", "0").strip() == "1"
+    ns["BINARY_IPC"] = os.environ.get("STRATA_BINARY_IPC", "0").strip() == "1"
+    ns["BIN_TOKEN_IPC"] = bin_token_ipc_enabled()
+    ns["NVME_SINGLEFLIGHT"] = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
+    ns["SINGLEFLIGHT_HIERARCHY"] = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
+    ns["QWEN4_PP4_GROUP_BALANCE"] = (_env_first("STRATA_QWEN4_PP4_GROUP_BALANCE", "STRATA_PP4_GROUP_BALANCE") or "0").strip() == "1"
+    ns["QWEN4_SCHED_HRRN_LREM"] = (_env_first("STRATA_QWEN4_SCHED_HRRN_LREM", "STRATA_SCHED_HRRN_LREM") or "0").strip() == "1"
+    conc_raw = _env_first("STRATA_QWEN4_BADMIT_CONC_PREFILL", "STRATA_BADMIT_CONC_PREFILL")
+    ns["QWEN4_BADMIT_CONC_PREFILL"] = (conc_raw.strip() == "1") if conc_raw is not None else wide_pack
+    ns["QWEN4_BADMIT_COLD_CAP"] = _env_int_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_CAP", "STRATA_BADMIT_COLD_CAP"), 24 if wide_pack else 2, 2, 64)
+    ns["QWEN4_BADMIT_COLD_MAX_DELTA"] = _env_int_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "STRATA_BADMIT_COLD_MAX_DELTA"), 32768 if wide_pack else 8704, 256, 131072)
+    ns["QWEN4_BADMIT_COLD_COHORT_BUDGET"] = _env_int_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET", "STRATA_BADMIT_COLD_COHORT_BUDGET"), 65536 if wide_pack else 34816, 2048, 131072)
+    ns["QWEN4_BADMIT_MIXED_COLD_BUDGET"] = _env_int_clamped(_env_first("STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET", "STRATA_BADMIT_MIXED_COLD_BUDGET"), 16384 if wide_pack else 8192, 2048, 32768)
+    ns["QWEN4_BADMIT_COLD_COALESCE_INIT_MS"] = _env_float_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS", "STRATA_BADMIT_COLD_COALESCE_INIT_MS"), 7.0, 0.0, 50.0)
+    ns["QWEN4_BADMIT_COLD_COALESCE_GAP_MS"] = _env_float_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS", "STRATA_BADMIT_COLD_COALESCE_GAP_MS"), 2.5, 0.0, 20.0)
+    ns["QWEN4_BADMIT_COLD_COALESCE_MAX_MS"] = _env_float_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS", "STRATA_BADMIT_COLD_COALESCE_MAX_MS"), 14.0, 0.0, 50.0)
+    ns["ADMIT_VISION_FAIR_QUOTA"] = _admit_vision_fair_quota()
+    ns["ADMIT_COHORT_AUTO_WIDTH"] = os.environ.get("STRATA_ADMIT_COHORT_AUTO_WIDTH", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["BADMIT_SUBCOHORT_STREAM"] = os.environ.get("STRATA_BADMIT_SUBCOHORT_STREAM", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["BADMIT_SUBCOHORT_SIZE"] = _env_int_clamped(os.environ.get("STRATA_BADMIT_SUBCOHORT_SIZE"), 8, 1, 64)
+    ns["SLOT_READ_COLD_NODRAIN"] = os.environ.get("STRATA_SLOT_READ_COLD_NODRAIN", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["BADMIT_MTP_RING_ASYNC"] = os.environ.get("STRATA_BADMIT_MTP_RING_ASYNC", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["CONTIG_SNAPSHOT_CLONE"] = os.environ.get("STRATA_CONTIG_SNAPSHOT_CLONE", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["CONTIG_SNAPSHOT_MIN_PREFIX"] = _env_int_clamped(os.environ.get("STRATA_CONTIG_SNAPSHOT_MIN_PREFIX"), 256, 4, 131072)
+    ns["CONTIG_SNAPSHOT_MTP"] = os.environ.get("STRATA_CONTIG_SNAPSHOT_MTP", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["BGENI_BINARY_IPC"] = os.environ.get("STRATA_BGENI_BINARY_IPC", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["BADMIT_VISION_PACK"] = os.environ.get("STRATA_BADMIT_VISION_PACK", "0").strip().lower() in ("1", "true", "yes", "on")
+    ns["BADMIT_VISION_PACK_MAX"] = _env_int_clamped(os.environ.get("STRATA_BADMIT_VISION_PACK_MAX"), 4, 2, 32)
+    ns["BADMIT_VISION_COALESCE_MS"] = _env_float_clamped(os.environ.get("STRATA_BADMIT_VISION_COALESCE_MS"), 0.0, 0.0, 250.0)
+    ns["BADMIT_VISION_COALESCE_GAP_MS"] = _env_float_clamped(os.environ.get("STRATA_BADMIT_VISION_COALESCE_GAP_MS"), 8.0, 0.0, 100.0)
     # Only overwrite COALESCE_* globals when the corresponding STRATA_COALESCE_* env var is
     # explicitly set (prevents silent drift from server_parts/base.py defaults 16384/0/3/250).
     if os.environ.get("STRATA_COALESCE_PREFILL"):
@@ -710,11 +1046,14 @@ def install(server_ns: dict[str, Any]) -> None:
     prefill_leg_stats = server_ns["prefill_leg_stats"]
     btrace = server_ns.get("btrace", lambda *_a, **_kw: None)
 
+    def _monotonic() -> float:
+        return server_ns.get("time", time).monotonic()
+
     orig_engine_init = StrataEngine.__init__
     orig_engine_pump = getattr(StrataEngine, "_pump", None)
 
     class _GrammarMaskStdoutProxy:
-        """Zero-overhead stdout proxy intercepting `MQS`/`MQB` directly on the pump thread."""
+        """Lightweight Python stdout iterator proxy intercepting `MQS`/`MQB` lines on the pump thread (adds one `isinstance` + `startswith` check per stdout line)."""
 
         def __init__(self, inner, engine):
             self._inner = inner
@@ -1009,6 +1348,8 @@ def install(server_ns: dict[str, Any]) -> None:
 
     @staticmethod
     def _entry_priority_rank(entry) -> int:
+        if _admit_cont_immunity_on() and _entry_is_continuation(entry):
+            return 0
         rq = entry[4] if len(entry) > 4 else None
         raw = str(getattr(rq, "_strata_priority", "") or "").strip().lower() if rq is not None else ""
         if raw == "interactive":
@@ -1043,21 +1384,81 @@ def install(server_ns: dict[str, Any]) -> None:
         ae = entry[5] if len(entry) > 5 else None
         return ae is None or ae is False or self.ctl_epoch > ae or self.waiting <= 1
 
-    def _schedule_and_wake_next_locked(self):
+    def _ctl_ev_map(self) -> dict:
+        m = self.__dict__.get("_ctl_ev_by_id")
+        if m is None:
+            m = {}
+            self._ctl_ev_by_id = m
+        return m
+
+    def _wake_all_waiters_locked(self) -> None:
+        self.__dict__["_sched_next_entry"] = None
+        meta_map = self.__dict__.get("_sched_meta")
+        if meta_map:
+            for meta in list(meta_map.values()):
+                meta["ev"].set()
+        ev_map = self.__dict__.get("_ctl_ev_by_id")
+        if ev_map:
+            for ev in list(ev_map.values()):
+                ev.set()
+        self.slot_cv.notify_all()
+
+    def _pick_live_fifo_handoff_locked(self, fifo_q, ev_map):
+        if not fifo_q:
+            return None
+        now = time.monotonic()
+        live = []
+        for e in fifo_q:
+            cancel_e = e[4] if len(e) > 4 else None
+            dead_entry = False
+            if cancel_e is not None:
+                if cancel_e.is_set():
+                    dead_entry = True
+                else:
+                    dl_e = getattr(cancel_e, "_strata_queue_deadline", None)
+                    if dl_e is not None and now >= dl_e:
+                        dead_entry = True
+            if dead_entry:
+                ev = ev_map.get(id(e))
+                if ev is not None:
+                    ev.set()
+            else:
+                live.append(e)
+        if not live:
+            return None
+        return self._admit_next_fifo(live)
+
+    def _schedule_and_wake_next_locked(self, *, wake: bool = True):
         if not _sched_fair_max_cold_on():
-            self.slot_cv.notify_all()
+            if wake:
+                self.slot_cv.notify_all()
             return None
         meta_map = self._sched_meta_map()
         if not self.alive() and not getattr(self, "starting", False):
-            self.__dict__["_sched_next_entry"] = None
-            for meta in list(meta_map.values()):
-                meta["ev"].set()
-            self.slot_cv.notify_all()
+            self._wake_all_waiters_locked()
             return None
         wait_lens = getattr(self, "wait_lens", ()) or ()
-        admit_sf = int(server_ns.get("ADMIT_SHORT_FIRST", 0) or 0)
-        order_active = admit_sf > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()
-        nxt = self._admit_next() if order_active else None
+        admit_sf = _admit_short_first_eff()
+        order_active = (
+            admit_sf > 0
+            or _qwen4_sched_hrrn_lrem_on()
+            or _hrrn_affinity_on()
+            or _admit_drr_aging_on()
+            or _admit_cont_immunity_on()
+        )
+        nxt = None
+        for e in wait_lens:
+            if (
+                len(e) > 5
+                and not e[2]
+                and e[5] is not None
+                and e[5] is not False
+                and self._entry_after_ok_locked(e)
+            ):
+                nxt = e
+                break
+        if nxt is None:
+            nxt = self._admit_next() if order_active else None
         if nxt is None:
             for e in wait_lens:
                 if not self._entry_after_ok_locked(e):
@@ -1066,22 +1467,84 @@ def install(server_ns: dict[str, Any]) -> None:
                     nxt = e
                     break
         self.__dict__["_sched_next_entry"] = nxt
-        if nxt is not None:
+        if wake and nxt is not None:
             meta = meta_map.get(id(nxt))
             if meta is not None:
                 meta["ev"].set()
                 self.__dict__["_sched_o1_wakeups"] = int(self.__dict__.get("_sched_o1_wakeups", 0)) + 1
+        now_c = time.monotonic()
         for e in wait_lens:
             rq = e[4] if len(e) > 4 else None
-            if rq is not None and rq.is_set():
-                meta = meta_map.get(id(e))
-                if meta is not None:
-                    meta["ev"].set()
+            if rq is not None:
+                dl_e = getattr(rq, "_strata_queue_deadline", None)
+                if rq.is_set() or (dl_e is not None and now_c >= dl_e):
+                    meta = meta_map.get(id(e))
+                    if meta is not None:
+                        meta["ev"].set()
         return nxt
+
+    def _handoff_or_release_ctl_locked(self, *, release_lock: bool = True) -> bool:
+        use_fifo = bool(server_ns.get("ADMIT_FIFO", False))
+        fair_o1 = _sched_fair_max_cold_on() and not use_fifo
+        locked_fn = getattr(self.ctl, "locked", None)
+
+        def _do_release():
+            self._ctl_owner = None
+            if release_lock and (locked_fn is None or locked_fn()):
+                self.ctl.release()
+
+        if not self.alive():
+            _do_release()
+            self._ctl_seq = getattr(self, "_ctl_seq", 0) + 1
+            self._wake_all_waiters_locked()
+            return False
+
+        if use_fifo:
+            fifo_q = self.__dict__.get("_ctl_fifo_q")
+            ev_map = self.__dict__.get("_ctl_ev_by_id") or {}
+            nxt = self._pick_live_fifo_handoff_locked(fifo_q, ev_map) if fifo_q else None
+            if nxt is not None and id(nxt) in ev_map and (locked_fn is None or locked_fn()):
+                self._ctl_owner = nxt
+                ev_map[id(nxt)].set()
+                self.__dict__["_ctl_direct_handoffs"] = int(self.__dict__.get("_ctl_direct_handoffs", 0)) + 1
+                return True
+            _do_release()
+            if getattr(self, "_admit_tickets", None):
+                self.slot_cv.notify_all()
+            return False
+
+        if fair_o1:
+            self._ctl_seq = getattr(self, "_ctl_seq", 0) + 1
+            has_tickets = bool(getattr(self, "_admit_tickets", None))
+            if not has_tickets and (locked_fn is None or locked_fn()):
+                meta_map = self._sched_meta_map()
+                nxt = self._schedule_and_wake_next_locked(wake=False)
+                if nxt is not None:
+                    cancel_e = nxt[4] if len(nxt) > 4 else None
+                    dl_e = getattr(cancel_e, "_strata_queue_deadline", None) if cancel_e is not None else None
+                    if (cancel_e is None or not cancel_e.is_set()) and (dl_e is None or time.monotonic() < dl_e):
+                        meta = meta_map.get(id(nxt))
+                        if meta is not None:
+                            self._ctl_owner = nxt
+                            meta["ev"].set()
+                            self.__dict__["_sched_o1_wakeups"] = int(self.__dict__.get("_sched_o1_wakeups", 0)) + 1
+                            self.__dict__["_ctl_direct_handoffs"] = int(self.__dict__.get("_ctl_direct_handoffs", 0)) + 1
+                            return True
+            _do_release()
+            self._schedule_and_wake_next_locked()
+            if has_tickets:
+                self.slot_cv.notify_all()
+            return False
+
+        _do_release()
+        if server_ns.get("BATCH_ADMIT", False) and server_ns.get("BATCH_ADMIT_WAKE", False):
+            self._ctl_seq = getattr(self, "_ctl_seq", 0) + 1
+            self.slot_cv.notify_all()
+        return False
 
     def _next_starve_timeout_locked(self, entry, now: float, max_wait: float) -> float:
         timeout = max_wait
-        admit_max_wait = float(server_ns.get("ADMIT_MAX_WAIT_S", 0.0) or 0.0)
+        admit_max_wait = _admit_max_wait_s_eff()
         if admit_max_wait > 0 and self._count_cold_active() < self._max_cold_prefills():
             for e in getattr(self, "wait_lens", ()) or ():
                 if len(e) > 2 and e[2]:
@@ -1091,23 +1554,13 @@ def install(server_ns: dict[str, Any]) -> None:
         return max(0.001, timeout) if timeout > 0.0 else 0.0
 
     def _release_control(self) -> None:
-        if server_ns.get("ADMIT_FIFO", False):
+        if (
+            server_ns.get("ADMIT_FIFO", False)
+            or _sched_fair_max_cold_on()
+            or (server_ns.get("BATCH_ADMIT", False) and server_ns.get("BATCH_ADMIT_WAKE", False))
+        ):
             with self.slot_cv:
-                self._ctl_owner = None
-                self.ctl.release()
-                self.slot_cv.notify_all()
-        elif _sched_fair_max_cold_on():
-            with self.slot_cv:
-                self._ctl_seq = getattr(self, "_ctl_seq", 0) + 1
-                self.ctl.release()
-                self._schedule_and_wake_next_locked()
-                if getattr(self, "_admit_tickets", None):
-                    self.slot_cv.notify_all()
-        elif server_ns.get("BATCH_ADMIT", False) and server_ns.get("BATCH_ADMIT_WAKE", False):
-            with self.slot_cv:
-                self._ctl_seq = getattr(self, "_ctl_seq", 0) + 1
-                self.ctl.release()
-                self.slot_cv.notify_all()
+                self._handoff_or_release_ctl_locked()
         else:
             self.ctl.release()
 
@@ -1152,6 +1605,117 @@ def install(server_ns: dict[str, Any]) -> None:
         prio = ((w_ms + s_est_ms) / s_est_ms) * (1.25 if tier_hit else 1.0)
         return (-prio, l_rem, arr_ts)
 
+    @staticmethod
+    def _drr_hrrn_priority_key(
+        l_rem: int,
+        arr_ts: float,
+        now_ts: float,
+        tier_hit: bool,
+        admit_max_wait: float,
+        long_deficit: int,
+        admit_sf: int,
+        prompt_len: int = 0,
+        force_long: bool = False,
+    ) -> tuple[int, int, float, int, float]:
+        w_s = max(0.0, now_ts - arr_ts)
+        is_aged = 0 if (admit_max_wait > 0.0 and w_s >= admit_max_wait) else 1
+        if is_aged == 0:
+            return (0, 0, 0.0, 0, arr_ts)
+        short_lim = admit_sf if admit_sf > 0 else _SARATHI_DRR_DEFAULT_SHORT_FIRST
+        is_long = bool(force_long) or (l_rem > short_lim) or (l_rem > 512 and prompt_len >= 32768)
+        drr_promoted = 0 if (is_long and long_deficit >= l_rem) else 1
+        if drr_promoted == 0:
+            return (1, 0, arr_ts, l_rem, arr_ts)
+        # Bucket order: 0 = DRR-promoted LONG (earned deficit), 1 = SHORT (<= short_lim, default 4608),
+        # 2 = unpromoted LONG (> short_lim or heavy >=32K turn). Keeps 4K prompts in SHORT bucket while
+        # preventing warm heavy 131K-229K turns from jumping short interactive turns.
+        bucket = 1 if not is_long else 2
+        eff_rem = max(1, l_rem - long_deficit) if (is_long and long_deficit > 0) else max(1, l_rem)
+        w_ms = w_s * 1000.0
+        ctx_ms = (float(prompt_len) / 500.0) if prompt_len > 0 else 0.0
+        s_est_ms = max(15.0, float(eff_rem) / 35.0 + ctx_ms)
+        age_boost = (1.0 + 4.0 * min(1.0, w_s / admit_max_wait) ** 2) if admit_max_wait > 0.0 else 1.0
+        prio = ((w_ms + s_est_ms) / s_est_ms) * (1.25 if tier_hit else 1.0) * age_boost
+        return (1, bucket, -prio, l_rem, arr_ts)
+
+    def _drr_entry_key(self, e, now_ts: float) -> tuple[int, int, float, int, float]:
+        prompt_e = e[3] if len(e) > 3 else None
+        cancel_e = e[4] if len(e) > 4 else None
+        l_rem, hit = self._hrrn_lrem_and_hit(e[0], prompt_e, cancel_e)
+        admit_sf = _admit_short_first_eff()
+        admit_max_wait = _admit_max_wait_s_eff()
+        long_deficit = int(getattr(self, "_agx_drr_long_deficit", 0) or 0)
+        prompt_len = len(prompt_e) if prompt_e is not None else int(e[0] or 0)
+        force_long = self._entry_is_heavy(e) or (l_rem > 512 and prompt_len >= 32768)
+        return self._drr_hrrn_priority_key(
+            l_rem, float(e[1]), now_ts, hit, admit_max_wait, long_deficit, admit_sf,
+            prompt_len=prompt_len, force_long=force_long,
+        )
+
+    def _record_admit_drr_deficit_locked(self, entry, queue_entries=None) -> None:
+        if not _admit_drr_aging_on() or entry is None:
+            return
+        admit_sf = _admit_short_first_eff()
+        short_lim = admit_sf if admit_sf > 0 else _SARATHI_DRR_DEFAULT_SHORT_FIRST
+        prompt_e = entry[3] if len(entry) > 3 else None
+        cancel_e = entry[4] if len(entry) > 4 else None
+        l_rem = self._hrrn_lrem_and_hit(entry[0], prompt_e, cancel_e)[0]
+        prompt_len = len(prompt_e) if prompt_e is not None else int(entry[0] or 0)
+        is_long = (l_rem > short_lim) or (l_rem > 512 and prompt_len >= 32768) or self._entry_is_heavy(entry)
+        cur = int(getattr(self, "_agx_drr_long_deficit", 0) or 0)
+        if is_long:
+            self._agx_drr_long_deficit = min(max(0, cur - l_rem), 65536)
+            return
+        q = self.wait_lens if queue_entries is None else queue_entries
+
+        def _waiter_long_lrem(e) -> int:
+            if e is entry or len(e) <= 2 or not e[2]:
+                return 0
+            pe = e[3] if len(e) > 3 else None
+            ce = e[4] if len(e) > 4 else None
+            e_lrem = self._hrrn_lrem_and_hit(e[0], pe, ce)[0]
+            e_plen = len(pe) if pe is not None else int(e[0] or 0)
+            if (e_lrem > short_lim) or (e_lrem > 512 and e_plen >= 32768) or self._entry_is_heavy(e):
+                return max(1, e_lrem)
+            return 0
+
+        max_waiter_lrem = 0
+        for e in q:
+            wl = _waiter_long_lrem(e)
+            if wl > max_waiter_lrem:
+                max_waiter_lrem = wl
+        for tk in getattr(self, "_admit_tickets", ()):
+            te = getattr(tk, "entry", None)
+            if te is not None:
+                wl = _waiter_long_lrem(te)
+                if wl > max_waiter_lrem:
+                    max_waiter_lrem = wl
+        if max_waiter_lrem > 0:
+            cap = min(max(65536, max_waiter_lrem), 262144)
+            self._agx_drr_long_deficit = min(cap, cur + _admit_drr_quantum_toks())
+        else:
+            self._agx_drr_long_deficit = 0
+
+    def get_packed_conveyor_stats(self) -> dict | None:
+        raw = self.__dict__.get("_agx_packed_conveyor_stats")
+        if not isinstance(raw, dict) or not raw:
+            if not _pf_packed_conveyor_on() and not os.environ.get("STRATA_SARATHI_PF_QUANTUM", "").strip():
+                return None
+            raw = {}
+        hits = int(raw.get("packed_conv_hits", 0) or 0)
+        attempts = int(raw.get("packed_conv_attempts", 0) or 0)
+        return {
+            "enabled": _pf_packed_conveyor_on(),
+            "hits": hits,
+            "attempts": attempts,
+            "hit_rate": round(hits / attempts, 4) if attempts > 0 else 0.0,
+            "decline_dm16": int(raw.get("packed_conv_dm16", 0) or 0),
+            "decline_alias": int(raw.get("packed_conv_alias", 0) or 0),
+            "decline_taps": int(raw.get("packed_conv_taps", 0) or 0),
+            "decline_other": int(raw.get("packed_conv_other", 0) or 0),
+            "sarathi_yields": int(raw.get("sarathi_yields", 0) or 0),
+        }
+
     def _hrrn_entry_key(self, e, now_ts: float) -> tuple[float, int, float]:
         prompt_e = e[3] if len(e) > 3 else None
         cancel_e = e[4] if len(e) > 4 else None
@@ -1159,7 +1723,7 @@ def install(server_ns: dict[str, Any]) -> None:
         return self._hrrn_priority_key(l_rem, e[1], now_ts, hit)
 
     def _aged_starvation_pick(self, candidates, now: float, l_rem_fn):
-        admit_max_wait = float(server_ns.get("ADMIT_MAX_WAIT_S", 0.0) or 0.0)
+        admit_max_wait = _admit_max_wait_s_eff()
         if admit_max_wait <= 0:
             return None
         aged = [e for e in candidates if (now - float(e[1])) >= admit_max_wait]
@@ -1190,13 +1754,19 @@ def install(server_ns: dict[str, Any]) -> None:
         ]
         if not eligible:
             return None
+        if _admit_cont_immunity_on():
+            cont_waiters = [e for e in eligible if _entry_is_continuation(e)]
+            if cont_waiters:
+                return min(cont_waiters, key=lambda e: float(e[1]))
         vis_quota = _admit_vision_fair_quota()
         if vis_quota > 0 and int(getattr(self, "_agx_short_since_vision", 0)) >= vis_quota:
             vis_waiters = [e for e in eligible if _entry_is_vision(e)]
             if vis_waiters:
                 return min(vis_waiters, key=lambda e: e[1])
         admit_sf = int(server_ns.get("ADMIT_SHORT_FIRST", 0) or 0)
-        admit_max_wait = float(server_ns.get("ADMIT_MAX_WAIT_S", 0.0) or 0.0)
+        admit_max_wait = _admit_max_wait_s_eff()
+        if _admit_drr_aging_on():
+            return min(eligible, key=lambda e: self._drr_entry_key(e, now))
         if _qwen4_sched_hrrn_lrem_on():
             rescued = self._aged_starvation_pick(
                 eligible,
@@ -1319,12 +1889,13 @@ def install(server_ns: dict[str, Any]) -> None:
     def _drain_admit_outcomes(self, chosen, born, lines_q, ownership=None):
         pending = {t.slot: t for t in chosen}
         admitted_by_slot: dict[int, Any] = {}
+        cancel_requested: set[int] = set()
         cancelled_slots: set[int] = set()
         retried: set[int] = set()
         want_retry: set[int] = set()
         retry_tickets: list = []
         pending_done = None
-        subcohort_stream_on = _badmit_subcohort_stream_on()
+        subcohort_stream_on = _badmit_subcohort_stream_on() or _badmit_mixed_swarm_cap_on()
         last_rx = beat = time.monotonic()
         engine_stall_s = server_ns.get("ENGINE_STALL_S") or 30.0
         limit = max(10.0, float(engine_stall_s))
@@ -1370,7 +1941,7 @@ def install(server_ns: dict[str, Any]) -> None:
             pending_done = None
             keep = []
             for t in retry_tickets:
-                if t.cancel.is_set() or t.slot in cancelled_slots:
+                if t.cancel.is_set() or t.slot in cancel_requested or t.slot in cancelled_slots:
                     self._free_admit_slot(t)
                     self._set_admit_outcome(t, "cancel")
                 else:
@@ -1399,9 +1970,8 @@ def install(server_ns: dict[str, Any]) -> None:
                         self._set_admit_outcome(t, "engine_died")
                     raise EngineDied("the engine stopped while a batch admission was being read")
                 for t in list(pending.values()):
-                    if t.cancel.is_set() and t.slot not in cancelled_slots:
-                        cancelled_slots.add(t.slot)
-                        self._release_slot_when_done(t.slot, None, born)
+                    if t.cancel.is_set() and t.slot not in cancel_requested:
+                        cancel_requested.add(t.slot)
                         self._set_admit_outcome(t, "cancel")
                 if not pending:
                     finish_retries()
@@ -1446,10 +2016,14 @@ def install(server_ns: dict[str, Any]) -> None:
                     t = pending.pop(slot, None)
                     if t is None:
                         continue
-                    if t.cancel.is_set() or slot in cancelled_slots:
+                    if t.cancel.is_set() or slot in cancel_requested or slot in cancelled_slots:
                         self._release_base_singleflight(self, t.cancel, ok=False)
-                        if status != "1":
-                            self._free_admit_slot(t)
+                        if slot not in cancelled_slots:
+                            if status == "1":
+                                cancelled_slots.add(slot)
+                                self._release_slot_when_done(slot, None, born)
+                            else:
+                                self._free_admit_slot(t)
                         self._set_admit_outcome(t, "cancel")
                     elif status == "1":
                         t.admit_done = done_for_slot
@@ -1472,6 +2046,7 @@ def install(server_ns: dict[str, Any]) -> None:
                     )
                     if (
                         t is not None
+                        and slot not in cancel_requested
                         and slot not in cancelled_slots
                         and slot not in retried
                         and len(t.prompt) <= retry_max_delta
@@ -1537,14 +2112,20 @@ def install(server_ns: dict[str, Any]) -> None:
         batch_max = int(server_ns.get("BATCH_ADMIT_MAX", 8) or 8)
         batch_max_delta = int(server_ns.get("BATCH_ADMIT_MAX_DELTA", 2048) or 2048)
         batch_wake = bool(server_ns.get("BATCH_ADMIT_WAKE", False))
-        admit_sf = int(server_ns.get("ADMIT_SHORT_FIRST", 0) or 0)
-        admit_max_wait = float(server_ns.get("ADMIT_MAX_WAIT_S", 0.0) or 0.0)
+        admit_sf = _admit_short_first_eff()
+        admit_max_wait = _admit_max_wait_s_eff()
+        cont_immunity_on = _admit_cont_immunity_on()
+        swarm_clamp_on = _badmit_swarm_decode_clamp_on()
+        mixed_swarm_cap_on = _badmit_mixed_swarm_cap_on()
+        drr_aging_on = _admit_drr_aging_on()
+        drr_long_deficit = int(getattr(self, "_agx_drr_long_deficit", 0) or 0) if drr_aging_on else 0
 
         cold_conc_on = _qwen4_badmit_conc_prefill_on()
         cold_cap = _qwen4_badmit_cold_cap() if cold_conc_on else 0
         cold_max_delta = _qwen4_badmit_cold_max_delta() if cold_conc_on else batch_max_delta
         cold_cohort_budget_cfg = _qwen4_badmit_cold_cohort_budget()
-        mixed_cold_budget = _qwen4_badmit_mixed_cold_budget() if cold_conc_on else 8192
+        mixed_cold_budget_base = _qwen4_badmit_mixed_cold_budget() if (cold_conc_on or mixed_swarm_cap_on) else 8192
+        mixed_cold_budget = mixed_cold_budget_base
         wide_pack_on = _badmit_wide_pack_defaults_on() and not is_vision_cohort
         if wide_pack_on:
             slot_pack_cap = max(2, min(24, int(self.batch)))
@@ -1622,7 +2203,11 @@ def install(server_ns: dict[str, Any]) -> None:
                     if new_arrival:
                         last_enqueue = now
                 recent = sum(1 for ts in self.arrivals if now - ts <= window)
-                active_decode = self._active_decode_slots() if (cold_conc_on or auto_width_on) else 0
+                active_decode = (
+                    self._active_decode_slots()
+                    if (cold_conc_on or auto_width_on or swarm_clamp_on or mixed_swarm_cap_on)
+                    else 0
+                )
                 eff_cold_budget = (
                     cold_cohort_budget_cfg if active_decode == 0 else min(cold_cohort_budget_cfg, mixed_cold_budget)
                 )
@@ -1681,7 +2266,11 @@ def install(server_ns: dict[str, Any]) -> None:
                         burst_cold_tokens = sum(
                             swarm_plan_wait["eff_delta"].get(id(t), t.plen) for t in burst_cold
                         )
-                        eff_cold_budget_w = max(eff_cold_budget, min(131072, swarm_plan_wait["cluster_total_eff"] + 4096))
+                        if mixed_swarm_cap_on and active_decode > 0:
+                            swarm_wait_cap = _badmit_swarm_mixed_budget() or mixed_cold_budget_base
+                            eff_cold_budget_w = min(eff_cold_budget, swarm_wait_cap)
+                        else:
+                            eff_cold_budget_w = max(eff_cold_budget, min(131072, swarm_plan_wait["cluster_total_eff"] + 4096))
                     else:
                         burst_cold_tokens = sum(t.plen for t in burst_cold)
                         eff_cold_budget_w = eff_cold_budget
@@ -1741,10 +2330,25 @@ def install(server_ns: dict[str, Any]) -> None:
                     eff_deadline = deadline
                 if zero_wait_bypass_on:
                     inflight_tok = int(getattr(tok_proxy, "inflight_count", 0) or 0) if tok_proxy is not None else 0
+                    non_swarm_max_delta = (
+                        min(ticket_max_delta, eff_cold_budget)
+                        if (active_decode > 0 and not is_vision_cohort)
+                        else ticket_max_delta
+                    )
                     eligible_cand = [
                         t for t in cand
-                        if (has_swarm_cluster_wait and id(t) in swarm_plan_wait["cluster_id"])
-                        or _est_ticket_delta(t) <= ticket_max_delta
+                        if (
+                            has_swarm_cluster_wait
+                            and id(t) in swarm_plan_wait["cluster_id"]
+                            and (
+                                not (mixed_swarm_cap_on and active_decode > 0)
+                                or _est_ticket_delta(t) <= ticket_max_delta
+                            )
+                        )
+                        or (
+                            not (has_swarm_cluster_wait and id(t) in swarm_plan_wait["cluster_id"])
+                            and _est_ticket_delta(t) <= non_swarm_max_delta
+                        )
                     ]
                     lead_over_delta = lead is not None and lead in cand and lead not in eligible_cand
                     if not eligible_cand:
@@ -1772,34 +2376,50 @@ def install(server_ns: dict[str, Any]) -> None:
         now_sort = time.monotonic()
         swarm_plan = _plan_swarm_prefix_clusters(cand, contig_min_pfx) if contig_clone_on else None
         has_swarm_cluster = bool(swarm_plan and swarm_plan["leader_ids"])
-        if has_swarm_cluster:
-            swarm_max_slots = min(max(1, self.batch), 24)
-            batch_max = max(batch_max, swarm_max_slots)
-            cold_cap = max(cold_cap, swarm_max_slots)
-            ticket_max_delta = max(ticket_max_delta, min(131072, swarm_plan["max_cluster_prompt"]))
-            cold_cohort_budget_cfg = max(
-                cold_cohort_budget_cfg,
-                min(131072, swarm_plan["cluster_total_eff"] + 4096),
-            )
 
         def _cohort_sort_key(t):
             arr = t.entry[1] if (getattr(t, "entry", None) and len(t.entry) > 1) else 0.0
+            cont_cls = 0 if (cont_immunity_on and _entry_is_continuation(getattr(t, "entry", None))) else 1
+            if cont_cls == 0:
+                return (0, 0, 0, 0, arr)
             if has_swarm_cluster:
                 cid = swarm_plan["cluster_id"].get(id(t))
                 if cid is not None:
                     is_peer = 0 if (id(t) in swarm_plan["leader_ids"]) else 1
-                    return (0, cid, is_peer, arr)
-                return (1, 0, 0, arr)
+                    return (1, 1, cid, is_peer, arr)
+                is_aged_inter = admit_max_wait > 0.0 and (now_sort - arr) >= admit_max_wait
+                if is_aged_inter:
+                    # aged interactive tickets jump ahead of unaged swarm clusters
+                    # so interactive turns never starve behind repeated swarm waves.
+                    return (1, 0, 0, 0, arr)
+                return (1, 2, 0, 0, arr)
+            if drr_aging_on:
+                l_rem, hit = self._hrrn_lrem_and_hit(t.plen, t.prompt, t.cancel, session_id=t.session_id)
+                p_len = len(t.prompt) if t.prompt is not None else int(t.plen or 0)
+                return (
+                    1,
+                    *self._drr_hrrn_priority_key(
+                        l_rem,
+                        arr,
+                        now_sort,
+                        hit,
+                        admit_max_wait,
+                        drr_long_deficit,
+                        admit_sf,
+                        prompt_len=p_len,
+                        force_long=_is_heavy_turn(t, l_rem),
+                    ),
+                )
             if hrrn_on:
                 l_rem, hit = self._hrrn_lrem_and_hit(t.plen, t.prompt, t.cancel, session_id=t.session_id)
-                return self._hrrn_priority_key(l_rem, arr, now_sort, hit)
+                return (1, *self._hrrn_priority_key(l_rem, arr, now_sort, hit))
             if admit_sf > 0:
                 aged = admit_max_wait > 0 and (now_sort - arr) >= admit_max_wait
                 is_long = 0 if (t.plen <= admit_sf or aged) else 1
                 sub_plen = t.plen if (t.plen <= admit_sf and not aged) else 0
                 sub_ctx = len(t.prompt) if sub_plen > 0 else 0
-                return (is_long, sub_plen, sub_ctx, arr)
-            return (arr,)
+                return (1, is_long, sub_plen, sub_ctx, arr)
+            return (1, arr)
 
         cand.sort(key=_cohort_sort_key)
         window_ms = (time.monotonic() - started) * 1000.0
@@ -1814,25 +2434,67 @@ def install(server_ns: dict[str, Any]) -> None:
         cohort_short_led = [False]
         cohort_cold_count = [0]
         deferred_tickets: set = set()
+        deferred_swarm_cids: set[int] = set()
+        swarm_min_peer_eff = _swarm_cluster_min_peer_eff(swarm_plan, cand) if has_swarm_cluster else {}
         with self.slot_cv:
-            active_decode_claim = self._active_decode_slots() if (cold_conc_on or auto_width_on) else 0
+            # Re-filter `cand` against live non-cancelled waiting tickets after re-acquiring `slot_cv`
+            # (prevents TOCTOU ValueError on `_admit_tickets.remove(t)` + permanent GPU slot leak).
+            live_waiting_ids = {
+                id(x) for x in self._admit_tickets if x.state == "waiting" and not x.cancel.is_set()
+            }
+            if any(id(t) not in live_waiting_ids for t in cand):
+                cand = [t for t in cand if id(t) in live_waiting_ids]
+                if contig_clone_on:
+                    swarm_plan = _plan_swarm_prefix_clusters(cand, contig_min_pfx)
+                    has_swarm_cluster = bool(swarm_plan and swarm_plan["leader_ids"])
+                    swarm_min_peer_eff = _swarm_cluster_min_peer_eff(swarm_plan, cand) if has_swarm_cluster else {}
+            active_decode_claim = (
+                self._active_decode_slots()
+                if (cold_conc_on or auto_width_on or swarm_clamp_on or mixed_swarm_cap_on)
+                else 0
+            )
+            if has_swarm_cluster:
+                swarm_max_slots = min(max(1, self.batch), 24)
+                batch_max = max(batch_max, swarm_max_slots)
+                cold_cap = max(cold_cap, swarm_max_slots)
+                if not (mixed_swarm_cap_on and active_decode_claim > 0):
+                    ticket_max_delta = max(ticket_max_delta, min(131072, swarm_plan["max_cluster_prompt"]))
+                    cold_cohort_budget_cfg = max(
+                        cold_cohort_budget_cfg,
+                        min(131072, swarm_plan["cluster_total_eff"] + 4096),
+                    )
             cold_cohort_budget = (
                 cold_cohort_budget_cfg if active_decode_claim == 0 else min(cold_cohort_budget_cfg, mixed_cold_budget)
             )
+            mixed_non_swarm_budget = cold_cohort_budget
             if has_swarm_cluster:
-                cold_cohort_budget = max(
-                    cold_cohort_budget,
-                    min(131072, swarm_plan["cluster_total_eff"] + 4096),
-                )
+                if mixed_swarm_cap_on and active_decode_claim > 0:
+                    swarm_mixed_cap = _badmit_swarm_mixed_budget() or mixed_cold_budget_base
+                    cold_cohort_budget = min(cold_cohort_budget, swarm_mixed_cap)
+                elif swarm_clamp_on and active_decode_claim > 0:
+                    swarm_mixed_cap = _badmit_swarm_mixed_budget() or mixed_cold_budget_base
+                    # clamp extra peer suffixes under active decode while preserving at
+                    # least one `ContigSnapshotClone` multicast pair (`leader + shortest peer`) so
+                    # the cluster NEVER drops to `len==1` and falls back to serial `BGEN`!
+                    min_multicast_budget = _swarm_min_multicast_budget(swarm_plan, cand)
+                    cold_cohort_budget = max(min(cold_cohort_budget, swarm_mixed_cap), min_multicast_budget)
+                else:
+                    cold_cohort_budget = max(
+                        cold_cohort_budget,
+                        min(131072, swarm_plan["cluster_total_eff"] + 4096),
+                    )
             nvme_persist_on = self._engine_nvme_flag("STRATA_NVME_PERSIST", "0")
             steal_idle_on = _badmit_steal_idle_lease_on()
             fast_meta_on = _slot_held_fast_meta_on()
+            cohort_group_bal_on = _badmit_cohort_group_balance_on()
             try:
                 allow_steal_pass1 = os.environ.get("STRATA_STRICT_SESSION_LEASE") != "1"
             except Exception:
                 allow_steal_pass1 = True
 
             def _try_claim_ticket(t, hyd: int, eff_hint: int, *, allow_steal_flag: bool, is_steal_pass: bool) -> bool:
+                if t.cancel.is_set() or t.state != "waiting" or t not in self._admit_tickets:
+                    return True
                 active_before = (
                     self.session_leases.get_leased_slots()
                     if (is_steal_pass and hasattr(self, "session_leases") and self.session_leases is not None)
@@ -1840,13 +2502,15 @@ def install(server_ns: dict[str, Any]) -> None:
                 )
                 is_ephem_t = bool(getattr(t.cancel, "_strata_ephemeral", False))
                 eff_steal_flag = False if is_ephem_t else allow_steal_flag
-                slot = self.pick_slot(
-                    t.prompt,
-                    session_id=(None if is_ephem_t else t.session_id),
-                    allow_lease_steal=eff_steal_flag,
-                    allow_nvme_promote=False,
-                    l_rem=eff_hint,
-                )
+                pick_kw: dict[str, Any] = {
+                    "session_id": (None if is_ephem_t else t.session_id),
+                    "allow_lease_steal": eff_steal_flag,
+                    "allow_nvme_promote": False,
+                    "l_rem": eff_hint,
+                }
+                if cohort_group_bal_on:
+                    pick_kw["cohort_claimed_slots"] = chosen_slots
+                slot = self.pick_slot(t.prompt, **pick_kw)
                 if slot is None or slot in chosen_slots:
                     return False
                 displaced_sid = ""
@@ -1936,12 +2600,37 @@ def install(server_ns: dict[str, Any]) -> None:
                 if has_swarm_cluster and id(t) in swarm_plan["eff_delta"]:
                     delta_t = min(delta_t, swarm_plan["eff_delta"][id(t)])
                 if delta_t > ticket_max_delta:
+                    if (
+                        mixed_swarm_cap_on
+                        and active_decode_claim > 0
+                        and has_swarm_cluster
+                        and id(t) in swarm_plan["leader_ids"]
+                    ):
+                        l_cid = swarm_plan["cluster_id"].get(id(t))
+                        if l_cid is not None:
+                            deferred_swarm_cids.add(l_cid)
+                    return True
+                is_swarm_t = bool(has_swarm_cluster and id(t) in swarm_plan["cluster_id"])
+                if (
+                    active_decode_claim > 0
+                    and not is_vision_cohort
+                    and not is_swarm_t
+                    and delta_t > mixed_non_swarm_budget
+                ):
                     return True
                 if is_vision_cohort and chosen:
                     if len(chosen) >= batch_max or (cohort_delta[0] + delta_t) > cold_cohort_budget_cfg:
                         deferred_tickets.add(t)
                         return True
                 is_swarm_peer_t = bool(has_swarm_cluster and id(t) in swarm_plan["shared_lcp"])
+                if is_swarm_peer_t and (swarm_clamp_on or mixed_swarm_cap_on) and active_decode_claim > 0 and chosen:
+                    if len(chosen) >= batch_max or (cohort_delta[0] + delta_t) > cold_cohort_budget:
+                        deferred_tickets.add(t)
+                        return True
+                if mixed_swarm_cap_on and active_decode_claim > 0 and not is_vision_cohort and chosen:
+                    if len(chosen) >= batch_max or (cohort_delta[0] + delta_t) > cold_cohort_budget:
+                        deferred_tickets.add(t)
+                        return True
                 if (cold_conc_on or auto_width_on) and not is_vision_cohort and not is_swarm_peer_t and chosen:
                     is_cold_t = delta_t > batch_max_delta
                     is_burst_cold_t = delta_t >= burst_min_tokens
@@ -2071,6 +2760,10 @@ def install(server_ns: dict[str, Any]) -> None:
                     deferred_tickets.add(t)
             pass2_deferred: list[tuple[object, int, int]] = []
             for t in cand[:cand_limit]:
+                t_swarm_cid = swarm_plan["cluster_id"].get(id(t)) if has_swarm_cluster else None
+                if t_swarm_cid is not None and t_swarm_cid in deferred_swarm_cids:
+                    deferred_tickets.add(t)
+                    continue
                 eff = self._estimate_uncached_len(t.prompt, session_id=t.session_id)
                 if has_swarm_cluster and id(t) in swarm_plan["eff_delta"]:
                     eff = min(eff, swarm_plan["eff_delta"][id(t)])
@@ -2079,7 +2772,43 @@ def install(server_ns: dict[str, Any]) -> None:
                     eff = min(eff, max(1, len(t.prompt) - hyd))
                 if eff > ticket_max_delta and (not (has_swarm_cluster and id(t) in swarm_plan["cluster_id"])) and len(t.prompt) > ticket_max_delta:
                     continue
+                if (
+                    active_decode_claim > 0
+                    and not is_vision_cohort
+                    and t_swarm_cid is None
+                    and eff > mixed_non_swarm_budget
+                ):
+                    continue
+                if (
+                    mixed_swarm_cap_on
+                    and active_decode_claim > 0
+                    and t_swarm_cid is not None
+                    and id(t) in swarm_plan["leader_ids"]
+                    and (eff > ticket_max_delta or eff > cold_cohort_budget)
+                ):
+                    # Under active decode, an oversized swarm leader (> ticket_max_delta or > mixed_cold_budget)
+                    # defers its peer suffixes and routes cleanly via serial fallback into concurrent BGEN
+                    # without starving >32K prompts or letting peers mis-charge suffix-only deltas.
+                    deferred_swarm_cids.add(t_swarm_cid)
+                    continue
+                # If `chosen` already holds an earlier higher-priority ticket (e.g., aged interactive
+                # or Pass-2 continuation) and a swarm leader + its shortest peer cannot both fit in
+                # the remaining budget, defer the entire cluster intact so multicast is preserved!
+                if (
+                    t_swarm_cid is not None
+                    and id(t) in swarm_plan["leader_ids"]
+                    and chosen
+                    and (
+                        len(chosen) + 2 > batch_max
+                        or (cohort_delta[0] + eff + swarm_min_peer_eff.get(t_swarm_cid, 0)) > cold_cohort_budget
+                    )
+                ):
+                    deferred_swarm_cids.add(t_swarm_cid)
+                    deferred_tickets.add(t)
+                    continue
                 if _cohort_budget_exceeded(t, eff):
+                    if t_swarm_cid is not None and id(t) in swarm_plan["leader_ids"]:
+                        deferred_swarm_cids.add(t_swarm_cid)
                     deferred_tickets.add(t)
                     continue
                 placed_or_terminal = _try_claim_ticket(
@@ -2097,9 +2826,11 @@ def install(server_ns: dict[str, Any]) -> None:
                 for t in chosen:
                     self.slot_busy[t.slot] = False
                     self.slot_claims.discard(t.slot)
+                    chosen_slots.discard(t.slot)
                     setattr(t.cancel, "_strata_slot", None)
                     t.slot = None
-                    self._admit_tickets.remove(t)
+                    if t in self._admit_tickets:
+                        self._admit_tickets.remove(t)
                     self._set_admit_outcome(t, "serial")
                     if getattr(t.cancel, "_strata_admit_ticket", None) is t:
                         t.cancel._strata_admit_ticket = None
@@ -2108,7 +2839,8 @@ def install(server_ns: dict[str, Any]) -> None:
                         continue
                     if bool(getattr(t, "embeddings", None)) != is_vision_cohort and not t.cancel.is_set():
                         continue
-                    self._admit_tickets.remove(t)
+                    if t in self._admit_tickets:
+                        self._admit_tickets.remove(t)
                     self._set_admit_outcome(t, "serial")
                     if getattr(t.cancel, "_strata_admit_ticket", None) is t:
                         t.cancel._strata_admit_ticket = None
@@ -2143,7 +2875,8 @@ def install(server_ns: dict[str, Any]) -> None:
                     else:
                         ids = t.prompt[t.pfx:] if t.pfx else t.prompt
                 records.append((t.slot, head, ids))
-                self._admit_tickets.remove(t)
+                if t in self._admit_tickets:
+                    self._admit_tickets.remove(t)
                 t.state = "sent"
                 self.slot_live[t.slot] = {
                     "slot": t.slot,
@@ -2162,10 +2895,19 @@ def install(server_ns: dict[str, Any]) -> None:
                     continue
                 if bool(getattr(t, "embeddings", None)) != is_vision_cohort and not t.cancel.is_set():
                     continue
-                self._admit_tickets.remove(t)
+                if t in self._admit_tickets:
+                    self._admit_tickets.remove(t)
                 self._set_admit_outcome(t, "serial")
                 if getattr(t.cancel, "_strata_admit_ticket", None) is t:
                     t.cancel._strata_admit_ticket = None
+            if drr_aging_on and chosen:
+                chosen_entries = {
+                    id(t.entry) for t in chosen if getattr(t, "entry", None) is not None
+                }
+                rem_entries = [e for e in self.wait_lens if id(e) not in chosen_entries]
+                for t in chosen:
+                    if getattr(t, "entry", None) is not None:
+                        self._record_admit_drr_deficit_locked(t.entry, queue_entries=rem_entries)
             self._schedule_and_wake_next_locked()
             self.slot_cv.notify_all()
         claim_ms = (time.monotonic() - claimed_at) * 1000.0
@@ -2233,7 +2975,7 @@ def install(server_ns: dict[str, Any]) -> None:
         batch_window_ms = int(server_ns.get("BATCH_ADMIT_WINDOW_MS", 12) or 12)
         batch_max_delta = int(server_ns.get("BATCH_ADMIT_MAX_DELTA", 2048) or 2048)
         admit_fifo = bool(server_ns.get("ADMIT_FIFO", False))
-        admit_sf = int(server_ns.get("ADMIT_SHORT_FIRST", 0) or 0)
+        admit_sf = _admit_short_first_eff()
         zero_wait_bypass = _badmit_zero_wait_bypass_on()
         piggyback_warm_on = _badmit_piggyback_warm_on()
         bypass_ticket_create = False
@@ -2244,11 +2986,14 @@ def install(server_ns: dict[str, Any]) -> None:
         entry = None
         my_ev = None
         enqueued_early = False
+        acquired_ctl = False
         parked = after_epoch is not None
 
         def _enqueue_entry_locked(now_enq: float) -> None:
             nonlocal entry, ticket, my_ev, enqueued_early
             arr_ts = now_enq if arrival is None else arrival
+            if _admit_cont_immunity_on() and _cancel_is_continuation(cancel):
+                arr_ts = _continuation_arrival(cancel, arr_ts)
             entry = [plen, arr_ts, new, prompt, cancel, after_epoch if parked else None]
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2257,6 +3002,7 @@ def install(server_ns: dict[str, Any]) -> None:
             if use_fifo:
                 fifo_q = self.__dict__.setdefault("_ctl_fifo_q", collections.deque())
                 fifo_q.append(entry)
+                my_ev = self._ctl_ev_map().setdefault(id(entry), threading.Event())
             if fair_o1:
                 my_ev = self._sched_entry_meta(entry)["ev"]
             if (
@@ -2284,7 +3030,7 @@ def install(server_ns: dict[str, Any]) -> None:
             other_waiters = int(getattr(self, "_idle_coalesce_waiters", 0) or 0)
             if other_waiters > 0:
                 self._idle_coalesce_gen = int(getattr(self, "_idle_coalesce_gen", 0) or 0) + 1
-                _enqueue_entry_locked(time.monotonic())
+                _enqueue_entry_locked(_monotonic())
                 self.slot_cv.notify_all()
                 return False, False
             if self.ctl.locked():
@@ -2293,9 +3039,9 @@ def install(server_ns: dict[str, Any]) -> None:
             self._idle_coalesce_waiters = other_waiters + 1
             ic_clean_bypass = False
             try:
-                ic_deadline = time.monotonic() + idle_coalesce_ms / 1000.0
+                ic_deadline = _monotonic() + idle_coalesce_ms / 1000.0
                 while True:
-                    rem = ic_deadline - time.monotonic()
+                    rem = ic_deadline - _monotonic()
                     if rem <= 0.0 or cancel.is_set():
                         break
                     self.slot_cv.wait(timeout=rem)
@@ -2317,7 +3063,7 @@ def install(server_ns: dict[str, Any]) -> None:
                         prep_guard.release(under_slot_cv=True)
                     return False, True
                 if idle_ok:
-                    now_ic = time.monotonic()
+                    now_ic = _monotonic()
                     rec_ic = sum(1 for t in self.arrivals if now_ic - t <= batch_window_ms / 1000.0)
                     cur_raw_pre = getattr(self, "_pre_admit", 0) if batch_wake else 0
                     cur_other_pre = max(0, cur_raw_pre - own_pre)
@@ -2328,7 +3074,7 @@ def install(server_ns: dict[str, Any]) -> None:
                         and (rec_ic < 2 or (zero_wait_bypass and not getattr(self, "_admit_tickets", None)))
                     )
                 if not idle_ok:
-                    _enqueue_entry_locked(time.monotonic())
+                    _enqueue_entry_locked(_monotonic())
                 ic_clean_bypass = bool(idle_ok)
                 return idle_ok, False
             finally:
@@ -2338,7 +3084,7 @@ def install(server_ns: dict[str, Any]) -> None:
                     self.slot_cv.notify_all()
 
         if batch_admit and not admit_fifo and new and prompt is not None and lines_q is not None:
-            now = time.monotonic()
+            now = _monotonic()
             tok_proxy_tc = getattr(self, "_tok_proxy", None)
             inflight_tok_tc = int(getattr(tok_proxy_tc, "inflight_count", 0) or 0) if tok_proxy_tc is not None else 0
             if zero_wait_bypass or piggyback_warm_on:
@@ -2407,16 +3153,17 @@ def install(server_ns: dict[str, Any]) -> None:
                     if not self.alive() and not getattr(self, "starting", False):
                         self.ctl.release()
                         raise EngineDied("the engine stopped while this request waited; it was not sent")
-                    self.arrivals.append(time.monotonic())
+                    self.arrivals.append(_monotonic())
                     self.ctl_epoch += 1
                     self._schedule_and_wake_next_locked()
-                    self.slot_cv.notify_all()
+                    if not fair_o1 or self._admit_tickets:
+                        self.slot_cv.notify_all()
                     return True
 
         if not enqueued_early:
             with self.slot_cv:
-                _enqueue_entry_locked(time.monotonic())
-        beat = time.monotonic()
+                _enqueue_entry_locked(_monotonic())
+        beat = _monotonic()
         try:
             while True:
                 seen_seq = None
@@ -2431,7 +3178,8 @@ def install(server_ns: dict[str, Any]) -> None:
                                 self._admit_tickets.remove(ticket)
                             self.ctl_epoch += 1
                             self._schedule_and_wake_next_locked()
-                            self.slot_cv.notify_all()
+                            if not fair_o1 or self._admit_tickets:
+                                self.slot_cv.notify_all()
                         cohort_claimed = True
                         return True
                     if outcome == "cancel":
@@ -2456,7 +3204,7 @@ def install(server_ns: dict[str, Any]) -> None:
                                 step = 0.25
                                 deadline = getattr(cancel, "_strata_queue_deadline", None)
                                 if deadline is not None:
-                                    step = min(step, max(0.001, deadline - time.monotonic()))
+                                    step = min(step, max(0.001, deadline - _monotonic()))
                                 self.slot_cv.wait_for(
                                     lambda: (
                                         ticket.outcome is not None
@@ -2473,103 +3221,228 @@ def install(server_ns: dict[str, Any]) -> None:
                         if not self.alive() and not getattr(self, "starting", False):
                             raise EngineDied("the engine stopped while this request waited; it was not sent")
                         deadline = getattr(cancel, "_strata_queue_deadline", None)
-                        if deadline is not None and time.monotonic() >= deadline:
+                        if deadline is not None and _monotonic() >= deadline:
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                        if time.monotonic() - beat >= 10.0:
-                            beat = time.monotonic()
+                        if _monotonic() - beat >= 10.0:
+                            beat = _monotonic()
                             yield None
                         continue
 
                 deadline = getattr(cancel, "_strata_queue_deadline", None)
-                if deadline is not None and time.monotonic() >= deadline:
+                if deadline is not None and _monotonic() >= deadline:
                     raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                 if not self.alive() and not getattr(self, "starting", False):
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
-                left = deadline - time.monotonic() if deadline is not None else 0.5
+                left = deadline - _monotonic() if deadline is not None else 0.5
                 if use_fifo:
                     got = False
+                    wait_s = None
                     with self.slot_cv:
+                        locked_fn = getattr(self.ctl, "locked", None)
+                        if self.__dict__.get("_ctl_owner") is not None and locked_fn is not None and not locked_fn():
+                            self._ctl_owner = None
                         fifo_q = self.__dict__.setdefault("_ctl_fifo_q", collections.deque())
-                        if (
+                        if self.__dict__.get("_ctl_owner") is entry:
+                            if cancel.is_set():
+                                return False
+                            if not self.alive() and not getattr(self, "starting", False):
+                                raise EngineDied("the engine stopped while this request waited; it was not sent")
+                            if not self.alive():
+                                # Engine is restarting: release transferred ownership so restart can proceed.
+                                self._handoff_or_release_ctl_locked()
+                                my_ev.clear()
+                                wait_s = min(0.5, max(0.0, left))
+                            elif deadline is not None and _monotonic() >= deadline:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            else:
+                                if new and _admit_vision_fair_quota() > 0:
+                                    self._record_admit_vision_fairness_locked(entry, fifo_q)
+                                elif new and _admit_drr_aging_on():
+                                    self._record_admit_drr_deficit_locked(entry, fifo_q)
+                                if entry in fifo_q:
+                                    fifo_q.remove(entry)
+                                if new and _admit_interleave_aged_on():
+                                    self._record_admitted_aged_heavy(entry)
+                                acquired_ctl = True
+                                got = True
+                        elif (
                             self.__dict__.get("_ctl_owner") is None
                             and self.alive()
                             and left > 0
                             and self._admit_next_fifo(fifo_q) is entry
                             and self.ctl.acquire(blocking=False)
                         ):
-                            if deadline is not None and time.monotonic() >= deadline:
+                            if cancel.is_set():
+                                self.ctl.release()
+                                return False
+                            if deadline is not None and _monotonic() >= deadline:
                                 self.ctl.release()
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             self._ctl_owner = entry
                             if new and _admit_vision_fair_quota() > 0:
                                 self._record_admit_vision_fairness_locked(entry, fifo_q)
+                            elif new and _admit_drr_aging_on():
+                                self._record_admit_drr_deficit_locked(entry, fifo_q)
                             if entry in fifo_q:
                                 fifo_q.remove(entry)
                             if new and _admit_interleave_aged_on():
                                 self._record_admitted_aged_heavy(entry)
+                            acquired_ctl = True
                             got = True
                         else:
-                            self.slot_cv.wait(timeout=min(0.5, max(0, left)))
+                            if not self.alive() and not getattr(self, "starting", False):
+                                self._wake_all_waiters_locked()
+                                raise EngineDied("the engine stopped while this request waited; it was not sent")
+                            if self.__dict__.get("_ctl_owner") is None and self._admit_next_fifo(fifo_q) is entry:
+                                self.slot_cv.wait(timeout=min(0.5, max(0.0, left)))
+                            else:
+                                my_ev.clear()
+                                now_w = time.monotonic()
+                                beat_left = max(0.001, 10.0 - (now_w - beat))
+                                cap_w = min(max(0.0, left), beat_left) if deadline is not None else beat_left
+                                wait_s = min(0.5, cap_w)
                     if got:
                         break
+                    if wait_s is not None and wait_s > 0.0:
+                        my_ev.wait(timeout=wait_s)
                 elif fair_o1:
                     order_active = (
                         admit_sf > 0
                         or _qwen4_sched_hrrn_lrem_on()
                         or _hrrn_affinity_on()
                         or _admit_vision_fair_quota() > 0
+                        or _admit_drr_aging_on()
+                        or _admit_cont_immunity_on()
                     )
+                    got = False
                     wait_s = None
+                    try_blocking = False
                     with self.slot_cv:
-                        cur_next = self.__dict__.get("_sched_next_entry")
-                        if cur_next is None or (cur_next not in self.wait_lens) or not self._entry_after_ok_locked(cur_next):
-                            self._schedule_and_wake_next_locked()
+                        locked_fn = getattr(self.ctl, "locked", None)
+                        if self.__dict__.get("_ctl_owner") is not None and locked_fn is not None and not locked_fn():
+                            self._ctl_owner = None
+                        if self.__dict__.get("_ctl_owner") is entry:
+                            if cancel.is_set():
+                                return False
+                            if not self.alive() and not getattr(self, "starting", False):
+                                raise EngineDied("the engine stopped while this request waited; it was not sent")
+                            if not self.alive():
+                                self._handoff_or_release_ctl_locked()
+                                my_ev.clear()
+                                now_w = time.monotonic()
+                                beat_left = max(0.001, 10.0 - (now_w - beat))
+                                cap_w = min(max(0.0, left), beat_left) if deadline is not None else beat_left
+                                wait_s = self._next_starve_timeout_locked(entry, now_w, cap_w)
+                            elif deadline is not None and _monotonic() >= deadline:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            else:
+                                if new and order_active and _admit_interleave_aged_on():
+                                    self._record_admitted_aged_heavy(entry)
+                                if new and _admit_vision_fair_quota() > 0:
+                                    self._record_admit_vision_fairness_locked(entry)
+                                elif new and _admit_drr_aging_on():
+                                    self._record_admit_drr_deficit_locked(entry)
+                                acquired_ctl = True
+                                got = True
+                        else:
                             cur_next = self.__dict__.get("_sched_next_entry")
-                        after_ok = self._entry_after_ok_locked(entry)
-                        turn = after_ok and ((cur_next is entry) if (new and order_active) else (cur_next is entry or not order_active))
-                        if not turn or not self.alive():
-                            my_ev.clear()
-                            now_w = time.monotonic()
-                            beat_left = max(0.001, 10.0 - (now_w - beat))
-                            cap_w = min(max(0.0, left), beat_left) if deadline is not None else beat_left
-                            wait_s = self._next_starve_timeout_locked(entry, now_w, cap_w)
-                    if turn and self.alive() and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                        if new and order_active:
-                            with self.slot_cv:
-                                first = self._admit_next() is entry
-                                if not first:
+                            if cur_next is None or (cur_next not in self.wait_lens) or not self._entry_after_ok_locked(cur_next):
+                                self._schedule_and_wake_next_locked()
+                                cur_next = self.__dict__.get("_sched_next_entry")
+                            after_ok = self._entry_after_ok_locked(entry)
+                            if not new and after_epoch is not None:
+                                turn = after_ok
+                            else:
+                                turn = after_ok and ((cur_next is entry) if (new and order_active) else (cur_next is entry or not order_active))
+                            if (
+                                turn
+                                and self.alive()
+                                and left > 0
+                                and self.__dict__.get("_ctl_owner") is None
+                                and self.ctl.acquire(blocking=False)
+                            ):
+                                if cancel.is_set():
                                     self.ctl.release()
                                     self._schedule_and_wake_next_locked()
-                            if not first:
+                                    return False
+                                if new and order_active and self._admit_next() is not entry:
+                                    self.ctl.release()
+                                    self._schedule_and_wake_next_locked()
+                                    my_ev.clear()
+                                    now_w = time.monotonic()
+                                    beat_left = max(0.001, 10.0 - (now_w - beat))
+                                    cap_w = min(max(0.0, left), beat_left) if deadline is not None else beat_left
+                                    wait_s = self._next_starve_timeout_locked(entry, now_w, cap_w)
+                                elif deadline is not None and time.monotonic() >= deadline:
+                                    self.ctl.release()
+                                    self._schedule_and_wake_next_locked()
+                                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                else:
+                                    self._ctl_owner = entry
+                                    if new and order_active and _admit_interleave_aged_on():
+                                        self._record_admitted_aged_heavy(entry)
+                                    if new and _admit_vision_fair_quota() > 0:
+                                        self._record_admit_vision_fairness_locked(entry)
+                                    elif new and _admit_drr_aging_on():
+                                        self._record_admit_drr_deficit_locked(entry)
+                                    acquired_ctl = True
+                                    got = True
+                            elif turn and self.alive() and left > 0 and self.__dict__.get("_ctl_owner") is None:
+                                try_blocking = True
+                            else:
+                                if not self.alive() and not getattr(self, "starting", False):
+                                    self._wake_all_waiters_locked()
+                                    raise EngineDied("the engine stopped while this request waited; it was not sent")
+                                my_ev.clear()
+                                now_w = time.monotonic()
+                                beat_left = max(0.001, 10.0 - (now_w - beat))
+                                cap_w = min(max(0.0, left), beat_left) if deadline is not None else beat_left
+                                wait_s = self._next_starve_timeout_locked(entry, now_w, cap_w)
+                    if got:
+                        break
+                    if try_blocking and self.ctl.acquire(timeout=min(0.5, left)):
+                        with self.slot_cv:
+                            if cancel.is_set():
+                                self.ctl.release()
+                                self._schedule_and_wake_next_locked()
+                                return False
+                            if new and order_active and self._admit_next() is not entry:
+                                self.ctl.release()
+                                self._schedule_and_wake_next_locked()
                                 continue
-                        if self.alive():
+                            if not self.alive():
+                                self.ctl.release()
+                                self._schedule_and_wake_next_locked()
+                                continue
                             if deadline is not None and time.monotonic() >= deadline:
                                 self.ctl.release()
-                                with self.slot_cv:
-                                    self._schedule_and_wake_next_locked()
+                                self._schedule_and_wake_next_locked()
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            self._ctl_owner = entry
                             if new and order_active and _admit_interleave_aged_on():
-                                with self.slot_cv:
-                                    self._record_admitted_aged_heavy(entry)
+                                self._record_admitted_aged_heavy(entry)
                             if new and _admit_vision_fair_quota() > 0:
-                                with self.slot_cv:
-                                    self._record_admit_vision_fairness_locked(entry)
+                                self._record_admit_vision_fairness_locked(entry)
+                            elif new and _admit_drr_aging_on():
+                                self._record_admit_drr_deficit_locked(entry)
+                            acquired_ctl = True
                             break
-                        self.ctl.release()
-                        with self.slot_cv:
-                            self._schedule_and_wake_next_locked()
-                        continue
                     if wait_s is not None and wait_s > 0.0:
                         woke = my_ev.wait(timeout=wait_s)
                         if not woke:
                             with self.slot_cv:
-                                self._schedule_and_wake_next_locked()
+                                if not self.alive() and not getattr(self, "starting", False):
+                                    self._wake_all_waiters_locked()
+                                else:
+                                    self._schedule_and_wake_next_locked()
                 else:
                     order_active = (
                         admit_sf > 0
                         or _qwen4_sched_hrrn_lrem_on()
                         or _hrrn_affinity_on()
                         or _admit_vision_fair_quota() > 0
+                        or _admit_drr_aging_on()
+                        or _admit_cont_immunity_on()
                     )
                     with self.slot_cv:
                         turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
@@ -2585,7 +3458,7 @@ def install(server_ns: dict[str, Any]) -> None:
                                     self.slot_cv.notify_all()
                                 continue
                         if self.alive():
-                            if deadline is not None and time.monotonic() >= deadline:
+                            if deadline is not None and _monotonic() >= deadline:
                                 self.ctl.release()
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             if new and order_active and _admit_interleave_aged_on():
@@ -2594,6 +3467,9 @@ def install(server_ns: dict[str, Any]) -> None:
                             if new and _admit_vision_fair_quota() > 0:
                                 with self.slot_cv:
                                     self._record_admit_vision_fairness_locked(entry)
+                            elif new and _admit_drr_aging_on():
+                                with self.slot_cv:
+                                    self._record_admit_drr_deficit_locked(entry)
                             break
                         self.ctl.release()
                         turn = False
@@ -2606,8 +3482,8 @@ def install(server_ns: dict[str, Any]) -> None:
                                 self.slot_cv.wait(timeout=min(0.5, max(0, left)))
                 if cancel.is_set():
                     return False
-                if time.monotonic() - beat >= 10.0:
-                    beat = time.monotonic()
+                if _monotonic() - beat >= 10.0:
+                    beat = _monotonic()
                     yield None
         finally:
             with self.slot_cv:
@@ -2618,12 +3494,26 @@ def install(server_ns: dict[str, Any]) -> None:
                 fifo_q = self.__dict__.get("_ctl_fifo_q")
                 if fifo_q is not None and entry in fifo_q:
                     fifo_q.remove(entry)
+                if use_fifo:
+                    self._ctl_ev_map().pop(id(entry), None)
                 if fair_o1:
                     self._sched_meta_map().pop(id(entry), None)
                     if self.__dict__.get("_sched_next_entry") is entry:
                         self.__dict__["_sched_next_entry"] = None
-                    self._schedule_and_wake_next_locked()
-                elif use_fifo or (previous_waiting > 1 and self.waiting <= 1) or (new and (admit_sf > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on())):
+                if not acquired_ctl and self.__dict__.get("_ctl_owner") is entry:
+                    _handoff_or_release_ctl_locked(self)
+                elif not self.alive() and not getattr(self, "starting", False):
+                    _wake_all_waiters_locked(self)
+                elif fair_o1:
+                    if not acquired_ctl:
+                        self._schedule_and_wake_next_locked()
+                elif use_fifo:
+                    if not acquired_ctl and self.__dict__.get("_ctl_owner") is None:
+                        ev_map = self.__dict__.get("_ctl_ev_by_id") or {}
+                        nxt = self._pick_live_fifo_handoff_locked(fifo_q, ev_map) if fifo_q else None
+                        if nxt is not None and id(nxt) in ev_map:
+                            ev_map[id(nxt)].set()
+                elif (previous_waiting > 1 and self.waiting <= 1) or (new and (admit_sf > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on() or _admit_drr_aging_on() or _admit_cont_immunity_on())):
                     self.slot_cv.notify_all()
                 if ticket is not None:
                     if ticket in self._admit_tickets:
@@ -2637,8 +3527,13 @@ def install(server_ns: dict[str, Any]) -> None:
                         self.slot_cv.notify_all()
         with self.slot_cv:
             self.ctl_epoch += 1
-            if fair_o1:
-                self._schedule_and_wake_next_locked()
+            if not self.alive() and not getattr(self, "starting", False):
+                _wake_all_waiters_locked(self)
+            elif use_fifo:
+                pass
+            elif fair_o1:
+                if getattr(self, "_admit_tickets", None) or self.__dict__.get("_ctl_owner") is None:
+                    self._schedule_and_wake_next_locked()
             else:
                 self.slot_cv.notify_all()
         return True
@@ -2715,24 +3610,60 @@ def install(server_ns: dict[str, Any]) -> None:
             tier2_k = self._tier2_shadow_lookup_lcp(session_id, prompt)
             if tier2_k > best_k:
                 best_k = tier2_k
+            leases = getattr(self, "session_leases", None)
+            if leases is not None:
+                tier, sdata = leases.get_session_tier(session_id)
+                if tier == "ram" and sdata is not None:
+                    tids = sdata.get("token_ids") if isinstance(sdata, dict) else getattr(sdata, "token_ids", None)
+                    if tids:
+                        if _fast_binary_prefix_on():
+                            t_arr = sdata.get("token_ids_arr") if isinstance(sdata, dict) else getattr(sdata, "token_ids_arr", None)
+                            mv_t = (
+                                memoryview(t_arr)
+                                if (isinstance(t_arr, array.array) and t_arr.typecode == "i" and len(t_arr) == len(tids))
+                                else None
+                            )
+                            l2_k = lcp_len_zero_copy(prompt, tids, mv_b=mv_t)
+                        else:
+                            lim = min(plen, len(tids))
+                            l2_k = 0
+                            while l2_k < lim and prompt[l2_k] == tids[l2_k]:
+                                l2_k += 1
+                        l2_k = min(l2_k, plen - 1)
+                        if l2_k > best_k:
+                            best_k = l2_k
+                    else:
+                        held = int(
+                            getattr(sdata, "held_count", 0)
+                            or (sdata.get("held_count", 0) if isinstance(sdata, dict) else 0)
+                        )
+                        if 0 < held < plen and held > best_k:
+                            best_k = held
         return max(1, plen - best_k)
 
     def _ticket_can_lead(self, ticket) -> bool:
         hrrn_on = _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()
-        admit_sf = int(server_ns.get("ADMIT_SHORT_FIRST", 0) or 0)
-        admit_max_wait = float(server_ns.get("ADMIT_MAX_WAIT_S", 0.0) or 0.0)
-        if not hrrn_on and admit_sf <= 0:
+        drr_on = _admit_drr_aging_on()
+        cont_on = _admit_cont_immunity_on()
+        admit_sf = _admit_short_first_eff()
+        admit_max_wait = _admit_max_wait_s_eff()
+        if not hrrn_on and not drr_on and not cont_on and admit_sf <= 0:
             return True
         with self.slot_cv:
             nxt = self._admit_next()
             if nxt is None or nxt is ticket.entry:
                 return True
-            if hrrn_on:
+            if cont_on and _entry_is_continuation(nxt):
+                if len(nxt) > 4 and getattr(nxt[4], "_strata_admit_ticket", None) is None:
+                    return False
+                return True
+            if hrrn_on or drr_on:
                 if len(nxt) > 4 and getattr(nxt[4], "_strata_admit_ticket", None) is None:
                     return False
                 return True
             if (
-                nxt[0] <= admit_sf
+                admit_sf > 0
+                and nxt[0] <= admit_sf
                 and nxt[0] < ticket.plen
                 and (admit_max_wait <= 0 or (time.monotonic() - nxt[1]) < admit_max_wait)
                 and len(nxt) > 4
@@ -2743,7 +3674,7 @@ def install(server_ns: dict[str, Any]) -> None:
 
     @staticmethod
     def _entry_is_heavy(e) -> bool:
-        admit_sf = int(server_ns.get("ADMIT_SHORT_FIRST", 0) or 0)
+        admit_sf = _admit_short_first_eff()
         plen_e = e[0]
         if admit_sf > 0 and plen_e > admit_sf:
             return True
@@ -2789,6 +3720,7 @@ def install(server_ns: dict[str, Any]) -> None:
         )
 
     def _record_admit_vision_fairness_locked(self, entry, queue_entries=None) -> None:
+        self._record_admit_drr_deficit_locked(entry, queue_entries=queue_entries)
         if _entry_is_vision(entry):
             self._agx_short_since_vision = 0
             return
@@ -2803,7 +3735,7 @@ def install(server_ns: dict[str, Any]) -> None:
             self._agx_short_since_vision = 0
 
     def _admit_next(self):
-        now = time.monotonic()
+        now = _monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         sleeping = getattr(self, "_slot_waiters", None)
         if sleeping:
@@ -2815,13 +3747,19 @@ def install(server_ns: dict[str, Any]) -> None:
             ordered = [e for e in ordered if self._entry_after_ok_locked(e)]
         if not ordered:
             return None
+        if _admit_cont_immunity_on():
+            cont_entries = [e for e in ordered if _entry_is_continuation(e)]
+            if cont_entries:
+                return min(cont_entries, key=lambda e: float(e[1]))
         vis_quota = _admit_vision_fair_quota()
         if vis_quota > 0:
             vis_entries = [e for e in ordered if _entry_is_vision(e)]
             if vis_entries and int(getattr(self, "_agx_short_since_vision", 0)) >= vis_quota:
                 return min(vis_entries, key=lambda e: e[1])
-        admit_sf = int(server_ns.get("ADMIT_SHORT_FIRST", 0) or 0)
-        admit_max_wait = float(server_ns.get("ADMIT_MAX_WAIT_S", 0.0) or 0.0)
+        admit_sf = _admit_short_first_eff()
+        admit_max_wait = _admit_max_wait_s_eff()
+        if _admit_drr_aging_on() and not _sched_fair_max_cold_on():
+            return min(ordered, key=lambda e: self._drr_entry_key(e, now))
         if _sched_fair_max_cold_on() and (_qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()):
             hrrn_lrem_mode = _qwen4_sched_hrrn_lrem_on()
             mode = "hrrn_lrem" if hrrn_lrem_mode else "hrrn_affinity"
@@ -2875,14 +3813,72 @@ def install(server_ns: dict[str, Any]) -> None:
             ),
         )
 
+    def _shorter_waiting_delta_agx(self, rem_tokens: int, pos_tokens: int = 0) -> bool:
+        """True when a waiting request has uncached delta <= rem_tokens // 2 and can use a free/parked/preslot slot.
+        When `STRATA_BGEN_BYIELD_COST_GATE=1`, filters to BADMIT/SLOT_READ-only short waiters
+        (<=16384 on PP4 / <=8192 on PP2, never BGEN->BGEN ping-pong) plus a net-gain cost gate
+        against yield overhead while keeping the starvation fallback intact."""
+        if rem_tokens <= 0:
+            return False
+        cost_gate_on = _bgen_byield_cost_gate_on()
+        waiter_cap = 16384 if int(getattr(self, "slot_groups", 1) or 1) >= 4 else 8192
+        yield_cost_toks = 2048 + max(0, int(pos_tokens)) // 16
+        admit_max_wait = _admit_max_wait_s_eff() if cost_gate_on else 0.0
+        now = time.monotonic() if cost_gate_on else 0.0
+        slot_read_on = bool(getattr(self, "slot_read", False)) if cost_gate_on else False
+        with self.slot_cv:
+            free = any(not b for b in self.slot_busy)
+            for entry in self.wait_lens:
+                if not entry:
+                    continue
+                length = int(entry[0])
+                request = entry[4] if len(entry) > 4 else None
+                parked = entry[5] if len(entry) > 5 else None
+                if request is not None and request.is_set():
+                    continue
+                can_slot = (
+                    free
+                    or (parked is not None and parked is not False)
+                    or (request is not None and getattr(request, "_strata_preslot", None) is not None)
+                )
+                if not can_slot or length < 0:
+                    continue
+                if not cost_gate_on:
+                    if length * 2 <= rem_tokens:
+                        return True
+                    continue
+                arr_ts = float(entry[1]) if len(entry) > 1 else now
+                is_starving = admit_max_wait > 0.0 and (now - arr_ts) >= admit_max_wait
+                if is_starving:
+                    if length * 2 <= rem_tokens:
+                        return True
+                    continue
+                is_new = bool(entry[2]) if len(entry) > 2 else True
+                if not is_new or (parked is not None and parked is not False):
+                    continue
+                if length > waiter_cap:
+                    continue
+                ticket = getattr(request, "_strata_admit_ticket", None) if request is not None else None
+                has_badmit_ticket = ticket is not None and getattr(ticket, "outcome", None) is None
+                if not (has_badmit_ticket or slot_read_on):
+                    continue
+                if rem_tokens >= length * 2 + yield_cost_toks:
+                    return True
+            return False
+
+    orig_pick_slot = getattr(StrataEngine, "pick_slot", None)
+
     def _agx_pick_slot(
         self,
         prompt: list[int],
+        patience_until: float | None = None,
+        *,
         session_id: str | None = None,
         allow_lease_steal: bool = True,
         allow_nvme_promote: bool = True,
-        patience_until: float | None = None,
         l_rem: int | None = None,
+        cohort_claimed_slots: set[int] | None = None,
+        cancel: threading.Event | None = None,
     ) -> int | None:
         if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
             sps = getattr(self, "slot_prompt", None)
@@ -2894,13 +3890,20 @@ def install(server_ns: dict[str, Any]) -> None:
         if hasattr(self, "session_leases") and self.session_leases is not None:
             if self.session_leases.cleanup_expired() and _sched_fair_max_cold_on():
                 self._bump_sched_cache_epoch(wake=True)
-        free = [b for b in self.slot_order if not self.slot_busy[b]]
+        releasing = getattr(self, "slot_releasing", None) or ()
+        cohort_bal_on = cohort_claimed_slots is not None and _badmit_cohort_group_balance_on()
+        free = [
+            b for b in self.slot_order
+            if not self.slot_busy[b]
+            and b not in releasing
+            and not (cohort_bal_on and b in cohort_claimed_slots)
+        ]
         if not free:
             return None
         slot_group = getattr(self, "slot_group", None) or [0] * self.batch
         busy_in = {}
         for b in range(self.batch):
-            if self.slot_busy[b]:
+            if self.slot_busy[b] or b in releasing or (cohort_bal_on and b in cohort_claimed_slots):
                 busy_in[slot_group[b]] = busy_in.get(slot_group[b], 0) + 1
         ram_held_est = 0
         if session_id and hasattr(self, "session_leases") and self.session_leases is not None:
@@ -2918,7 +3921,70 @@ def install(server_ns: dict[str, Any]) -> None:
                     nvme_pool,
                     key=lambda b: (busy_in.get(slot_group[b], 0) if self.slot_groups > 1 else 0, bool(self.slot_held[b]), self.slot_used[b]),
                 )
-                if self.session_leases.promote_from_nvme(session_id, candidate_slot, self) and _sched_fair_max_cold_on():
+                if cancel is not None and cancel.is_set():
+                    return None
+                cv = getattr(self, "slot_cv", None)
+                held_cv = bool(cv is not None and hasattr(cv, "_is_owned") and cv._is_owned())
+                promote_fn = self.session_leases.promote_from_nvme
+
+                def _call_promote(staged_out: dict[str, Any] | None) -> bool:
+                    kw: dict[str, Any] = {}
+                    try:
+                        params = inspect.signature(promote_fn).parameters
+                        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                        if has_varkw or "cancel" in params:
+                            kw["cancel"] = cancel
+                        if staged_out is not None and (has_varkw or "staged_out" in params):
+                            kw["staged_out"] = staged_out
+                    except (TypeError, ValueError):
+                        pass
+                    return bool(promote_fn(session_id, candidate_slot, self, **kw))
+
+                promoted = False
+                if held_cv:
+                    # Reserve `candidate_slot` on the current generation's slot tables and unlock
+                    # `slot_cv` around potentially slow (up to 30s) NVMe hydration so other slots
+                    # can admit/complete concurrently without ever clobbering a restarted generation.
+                    # Stage hydrated metadata/tokens while unlocked; commit `slot_held`/`slot_used`
+                    # and `session_leases.acquire()` ONLY after re-acquiring `slot_cv` and verifying
+                    # `engine.gen == orig_gen` and `not cancel.is_set()`.
+                    orig_gen = getattr(self, "gen", None)
+                    orig_busy = self.slot_busy
+                    orig_claims = getattr(self, "slot_claims", None)
+                    orig_busy[candidate_slot] = True
+                    if orig_claims is not None:
+                        orig_claims.add(candidate_slot)
+                    staged_nvme: dict[str, Any] = {}
+                    saved_state = cv._release_save()
+                    erred = False
+                    try:
+                        promoted = _call_promote(staged_nvme)
+                    except BaseException:
+                        erred = True
+                        raise
+                    finally:
+                        cv._acquire_restore(saved_state)
+                        if candidate_slot < len(orig_busy):
+                            orig_busy[candidate_slot] = False
+                        if orig_claims is not None:
+                            orig_claims.discard(candidate_slot)
+                        gen_changed = getattr(self, "gen", None) != orig_gen
+                        cancelled = bool(cancel is not None and cancel.is_set())
+                        if erred or gen_changed or cancelled:
+                            cv.notify_all()
+                    if getattr(self, "gen", None) != orig_gen:
+                        return None
+                    if cancel is not None and cancel.is_set():
+                        return None
+                    if promoted and staged_nvme:
+                        commit_fn = getattr(self.session_leases, "commit_nvme_promotion", None)
+                        if callable(commit_fn):
+                            promoted = bool(commit_fn(staged_nvme, self))
+                else:
+                    promoted = _call_promote(None)
+                    if cancel is not None and cancel.is_set():
+                        return None
+                if promoted and _sched_fair_max_cold_on():
                     self._bump_sched_cache_epoch(wake=True)
                 return candidate_slot
             elif tier == "ram":
@@ -2943,30 +4009,47 @@ def install(server_ns: dict[str, Any]) -> None:
         pool = unleased_free if unleased_free else free
         pp4_balance_key = None
         pp4_group_rank = None
-        if _qwen4_pp4_group_balance_on() and self.slot_groups > 1:
+        pp4_total_busy_on = _pp4_group_total_busy_on()
+        if (_qwen4_pp4_group_balance_on() or pp4_total_busy_on or cohort_bal_on) and self.slot_groups > 1:
             decoding_in = {g: 0 for g in range(self.slot_groups)}
             prefilling_in = {g: 0 for g in range(self.slot_groups)}
+            heavy_in = {g: 0 for g in range(self.slot_groups)}
             ctx_tok = {g: 0 for g in range(self.slot_groups)}
             slot_live = getattr(self, "slot_live", None) or []
             for b in range(self.batch):
-                if not self.slot_busy[b]:
+                in_cohort_claimed = cohort_bal_on and b in cohort_claimed_slots
+                if not self.slot_busy[b] and not in_cohort_claimed:
                     continue
                 g = slot_group[b]
                 live = slot_live[b] if b < len(slot_live) else None
-                if live is not None and live.get("state") == "decoding":
+                if (live is not None and live.get("state") == "decoding") or in_cohort_claimed:
                     decoding_in[g] = decoding_in.get(g, 0) + 1
-                    ctx_tok[g] = ctx_tok.get(g, 0) + int(live.get("prompt_tokens", 0) or 0) + int(live.get("generated", 0) or 0)
+                    if live is not None:
+                        slot_ctx = int(live.get("prompt_tokens", 0) or 0) + int(live.get("generated", 0) or 0)
+                        ctx_tok[g] = ctx_tok.get(g, 0) + slot_ctx
+                        if slot_ctx >= 32768:
+                            heavy_in[g] = heavy_in.get(g, 0) + 1
                 else:
                     prefilling_in[g] = prefilling_in.get(g, 0) + 1
                     if live is not None:
-                        ctx_tok[g] = ctx_tok.get(g, 0) + int(live.get("prompt_tokens", 0) or 0)
+                        slot_ctx = int(live.get("prompt_tokens", 0) or 0)
+                        ctx_tok[g] = ctx_tok.get(g, 0) + slot_ctx
+                        if slot_ctx >= 32768:
+                            heavy_in[g] = heavy_in.get(g, 0) + 1
             if l_rem is not None:
                 eff_l_rem = max(0, int(l_rem))
             else:
                 agreed_est = {}
                 best_pfx_est = max((self._slot_prefix(b, prompt, agreed_est) for b in pool if self.slot_held[b]), default=0)
                 eff_l_rem = max(0, len(prompt) - max(best_pfx_est, ram_held_est))
-            if eff_l_rem <= 2048:
+            if pp4_total_busy_on:
+                def pp4_group_rank(g: int):
+                    return (
+                        decoding_in.get(g, 0) + prefilling_in.get(g, 0),
+                        heavy_in.get(g, 0),
+                        ctx_tok.get(g, 0),
+                    )
+            elif eff_l_rem <= 2048:
                 def pp4_group_rank(g: int):
                     return (1 if decoding_in.get(g, 0) > 0 else 0, decoding_in.get(g, 0), ctx_tok.get(g, 0), prefilling_in.get(g, 0))
             else:
@@ -3006,6 +4089,9 @@ def install(server_ns: dict[str, Any]) -> None:
             ),
         )
 
+    if callable(orig_pick_slot):
+        _agx_pick_slot = functools.wraps(orig_pick_slot)(_agx_pick_slot)
+
     orig_generate_batched = StrataEngine.generate_batched
     from serve.agx.lora_api import (
         needs_exclusive_lora_solo,
@@ -3022,10 +4108,19 @@ def install(server_ns: dict[str, Any]) -> None:
             or bool(server_ns.get("ADMIT_FIFO", False))
             or os.environ.get("STRATA_BINARY_IPC", "0") == "1"
             or bin_token_ipc_enabled()
+            or shm_token_ring_enabled()
+            or getattr(self, "_shm_token_bridge", None) is not None
             or self._engine_nvme_flag("STRATA_NVME_PERSIST", "0")
             or _sched_fair_max_cold_on()
             or _qwen4_sched_hrrn_lrem_on()
+            or _admit_cont_immunity_on()
+            or _badmit_swarm_decode_clamp_on()
+            or _badmit_mixed_swarm_cap_on()
+            or _admit_drr_aging_on()
             or _qwen4_pp4_group_balance_on()
+            or _pp4_group_total_busy_on()
+            or _badmit_cohort_group_balance_on()
+            or _bgen_byield_agx_on()
             or _admit_vision_fair_quota() > 0
             or _admit_cohort_auto_width_on()
             or _badmit_subcohort_stream_on()
@@ -3127,16 +4222,25 @@ def install(server_ns: dict[str, Any]) -> None:
             setattr(cancel, "_agx_admit_is_vision", bool(embeddings or pictures))
         except (AttributeError, TypeError):
             pass
+        now_admit = time.monotonic()
+        need_arrival = (
+            (server_ns.get("ADMIT_SHORT_FIRST", 0) or 0) > 0
+            or _admit_vision_fair_quota() > 0
+            or _admit_drr_aging_on()
+            or _qwen4_sched_hrrn_lrem_on()
+            or (_admit_cont_immunity_on() and _cancel_is_continuation(cancel))
+        )
+        eff_arrival = (
+            _continuation_arrival(cancel, now_admit)
+            if (_admit_cont_immunity_on() and _cancel_is_continuation(cancel))
+            else (now_admit if need_arrival else None)
+        )
         try:
             ok = yield from self._take_control(
                 cancel,
                 eff_plen,
                 new=True,
-                arrival=(
-                    time.monotonic()
-                    if ((server_ns.get("ADMIT_SHORT_FIRST", 0) or 0) > 0 or _admit_vision_fair_quota() > 0)
-                    else None
-                ),
+                arrival=eff_arrival,
                 prompt=(
                     prompt
                     if (
@@ -3176,6 +4280,9 @@ def install(server_ns: dict[str, Any]) -> None:
         stop_sent = False
         admission_pending, admission_before = False, None
         yields, solo_again, refused = 0, 0, 0
+        slot_read_so_far = 0
+        leg_start_read = 0
+        resumed_from_yield = False
         solo_leg = None
         admit_wait, admit_since, admit_said = False, 0.0, False
         image_drain_held = False
@@ -3281,10 +4388,31 @@ def install(server_ns: dict[str, Any]) -> None:
                             allow_steal = False if is_ephem_slot else ((not strict_lease) or (admit_wait and (time.monotonic() - admit_since >= 0.05)))
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, patience_until=patience)
-                                if slot is not None:
-                                    self.slot_busy[slot] = True
-                                    self.slot_claims.add(slot)
+                                if cancel.is_set():
+                                    slot = None
+                                    if admit_wait:
+                                        admit_wait = False
+                                        self.admitting = max(0, self.admitting - 1)
+                                    self.slot_cv.notify_all()
+                                    return
+                                picked = self.pick_slot(
+                                    prompt,
+                                    session_id=session_id,
+                                    allow_lease_steal=allow_steal,
+                                    patience_until=patience,
+                                    cancel=cancel,
+                                )
+                                if cancel.is_set():
+                                    slot = None
+                                    if admit_wait:
+                                        admit_wait = False
+                                        self.admitting = max(0, self.admitting - 1)
+                                    self.slot_cv.notify_all()
+                                    return
+                                if picked is not None:
+                                    self.slot_busy[picked] = True
+                                    self.slot_claims.add(picked)
+                                    slot = picked
                                     setattr(cancel, "_strata_slot", slot)
                                     if session_id:
                                         setattr(cancel, "_strata_session_id", session_id)
@@ -3299,11 +4427,11 @@ def install(server_ns: dict[str, Any]) -> None:
                                 self._release_control()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, patience_until=patience) is None:
+                                if self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, patience_until=patience, allow_nvme_promote=False) is None:
                                     if (engine_stall_s or 0) > 0 and time.monotonic() - admit_since >= engine_stall_s and not admit_said:
                                         admit_said = True
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, patience_until=patience) is None:
+                                if self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, patience_until=patience, allow_nvme_promote=False) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -3334,7 +4462,7 @@ def install(server_ns: dict[str, Any]) -> None:
                         head = f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"BGEN {slot} {left}{leg_keys()}{pf}{pred_wire}{tool_wire}{sr}"
                         live = {
                             "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0,
+                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": min(len(prompt), slot_read_so_far),
                             "generated": 0, "started": began, "first_token": None,
                             "max_tokens": int(max_new) if max_new else None,
                         }
@@ -3343,7 +4471,8 @@ def install(server_ns: dict[str, Any]) -> None:
                         self._last_done = None
                         held_snap = list(self.slot_held[slot]) if self.slot_held[slot] else []
                         can_delta = (
-                            not embeddings
+                            not resumed_from_yield
+                            and not embeddings
                             and os.environ.get("STRATA_BINARY_IPC", "0") == "1"
                             and os.environ.get("STRATA_IPC_DELTA", "0") == "1"
                             and array.array("i").itemsize == 4
@@ -3380,32 +4509,103 @@ def install(server_ns: dict[str, Any]) -> None:
                         else:
                             nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
                             self._send(f"{head}{nvme_opts} {','.join(str(int(t)) for t in prompt)}")
-                        if not getattr(cancel, "_strata_ephemeral", False):
+                        if not resumed_from_yield and not getattr(cancel, "_strata_ephemeral", False):
                             self._tier2_on_slot_overwrite(slot, held_snap, getattr(cancel, "_strata_nvme_key", None) or session_id)
+                        resumed_from_yield = False
                         self._set_slot_held(slot, [])
                         adm_from = len(out)
                         admission_pending, admission_before = True, self.last
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                         self._ctl_erred = False
+                        asked = False
+                        byield_on = _bgen_byield_agx_on()
+                        byield_max = _bgen_byield_max_yields(len(prompt), getattr(self, "YIELDS_MAX", 2))
+                        min_leg_read = _bgen_byield_min_read()
+                        max_yield_read = _bgen_byield_max_read()
+                        max_yield_pos = _bgen_byield_max_pos()
+                        leg_seen_pp = False
+
+                        def ask():
+                            nonlocal asked
+                            leg_delta = max(0, slot_read_so_far - leg_start_read)
+                            rem_tokens = max(0, len(prompt) - slot_read_so_far)
+                            if (
+                                byield_on
+                                and not asked
+                                and not embeddings
+                                and not cancel.is_set()
+                                and self._supports_byield()
+                                and yields < byield_max
+                                and leg_delta >= min_leg_read
+                                and (max_yield_read <= 0 or slot_read_so_far <= max_yield_read)
+                                and (max_yield_pos <= 0 or slot_read_so_far <= max_yield_pos)
+                                and self._shorter_waiting_delta_agx(rem_tokens, slot_read_so_far)
+                            ):
+                                self._send_for(born, f"BYIELD {slot}")
+                                asked = True
+
+                        def note_progress(done: int, total: int | None):
+                            nonlocal slot_read_so_far, leg_start_read, leg_seen_pp
+                            if live["state"] != "reading":
+                                return
+                            ptotal = len(prompt) if total is None else total
+                            clamped = min(max(0, done), ptotal)
+                            live["prompt_read"] = clamped
+                            if total is None:
+                                if self._yielded is None and not leg_seen_pp:
+                                    slot_read_so_far = clamped
+                                    leg_start_read = clamped
+                                elif clamped > slot_read_so_far:
+                                    slot_read_so_far = clamped
+                            else:
+                                leg_seen_pp = True
+                                if clamped > slot_read_so_far:
+                                    slot_read_so_far = clamped
+                                if leg_start_read > slot_read_so_far:
+                                    leg_start_read = slot_read_so_far
+                            if total is None and clamped > 0 and (self.progress is None or clamped > self.progress[0]):
+                                self.progress = (clamped, ptotal)
+
                         try:
-                            for x in self._control(cancel, arrived, want_lp=want_lp, lines_q=lines_q):
+                            for x in self._control(
+                                cancel,
+                                arrived,
+                                on_quiet=ask,
+                                want_lp=want_lp,
+                                lines_q=lines_q,
+                                on_progress=note_progress,
+                            ):
                                 while pending:
                                     t = pending.pop(0)
                                     out.append(t)
                                     yield t
                                 if x is None:
+                                    ask()
                                     yield None
                         except ValueError as e:
                             if can_delta and "BGEND_MISMATCH" in str(e):
                                 self._ctl_erred = False
-                                self._send_bin(head.replace("BGEN ", "BGENB ", 1), prompt)
-                                for x in self._control(cancel, arrived, want_lp=want_lp, lines_q=lines_q):
+                                asked = False
+                                leg_seen_pp = False
+                                slot_read_so_far = leg_start_read
+                                delta_prev_len, delta_prev_crc = 0, None
+                                nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
+                                self._send_bin(head.replace("BGEN ", "BGENB ", 1) + nvme_opts, select_bin_ids(prompt, cancel))
+                                for x in self._control(
+                                    cancel,
+                                    arrived,
+                                    on_quiet=ask,
+                                    want_lp=want_lp,
+                                    lines_q=lines_q,
+                                    on_progress=note_progress,
+                                ):
                                     while pending:
                                         t = pending.pop(0)
                                         out.append(t)
                                         yield t
                                     if x is None:
+                                        ask()
                                         yield None
                             else:
                                 raise
@@ -3418,6 +4618,59 @@ def install(server_ns: dict[str, Any]) -> None:
                             yield t
                         if not cont and self._done_finish() == "nonfinite":
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        if not cont:
+                            self._raise_if_closed_under(self._done_finish(), cancel)
+                        if (
+                            byield_on
+                            and not cont
+                            and self._yielded is not None
+                            and self._yielded[0] == slot
+                            and not cancel.is_set()
+                        ):
+                            if isinstance(self.last, dict):
+                                yielded_legs.append(dict(self.last))
+                            yielded_q = min(len(prompt), max(0, int(self._yielded[1])))
+                            slot_read_so_far = yielded_q
+                            leg_start_read = yielded_q
+                            self._set_slot_held(slot, list(prompt[:yielded_q]))
+                            if self.slot_live[slot] is None:
+                                self.slot_live[slot] = {
+                                    "slot": slot,
+                                    "request_id": getattr(cancel, "_strata_request_id", None),
+                                    "state": "reading",
+                                    "prompt_tokens": len(prompt),
+                                    "prompt_read": slot_read_so_far,
+                                    "generated": 0,
+                                    "started": began,
+                                    "first_token": None,
+                                    "max_tokens": int(max_new) if max_new else None,
+                                }
+                            elif self.slot_live[slot].get("state") == "reading":
+                                self.slot_live[slot]["prompt_read"] = slot_read_so_far
+                            self._yielded = None
+                            yields += 1
+                            resumed_from_yield = True
+                            cancel._strata_admit_ticket = None
+                            with self._stats_lock():
+                                self.progress, self.progress_ms = None, 0
+                            with self.slot_cv:
+                                epoch = self.ctl_epoch
+                            self._release_control()
+                            holding = False
+                            ok = yield from self._take_control(
+                                cancel,
+                                max(1, len(prompt) - slot_read_so_far),
+                                after_epoch=epoch,
+                                new=False,
+                            )
+                            if not ok:
+                                return
+                            if self.gen != born:
+                                holding = True
+                                raise EngineDied("the engine restarted while this request waited for it; it was not completed")
+                            holding = True
+                            lines_q, sq = getattr(self, "lines", None), getattr(self, "slot_q", None)
+                            continue
                         self._release_base_singleflight(self, cancel)
                         break
                     else:
@@ -3483,6 +4736,12 @@ def install(server_ns: dict[str, Any]) -> None:
                         if live["first_token"] is None:
                             live.update(state="decoding", first_token=first_at or time.time())
                             self._notify_slot_live_changed()
+                        if cancel.is_set():
+                            if not stop_sent:
+                                self.clear_slot_grammar_ctrl(slot)
+                                self._send_for(born, f"BSTOP {slot}")
+                                stop_sent = True
+                            continue
                         yield t
                         if cancel.is_set() and not stop_sent:
                             self.clear_slot_grammar_ctrl(slot)
@@ -3495,6 +4754,12 @@ def install(server_ns: dict[str, Any]) -> None:
                             if live["first_token"] is None:
                                 live.update(state="decoding", first_token=first_at or time.time())
                                 self._notify_slot_live_changed()
+                            if cancel.is_set():
+                                if not stop_sent:
+                                    self.clear_slot_grammar_ctrl(slot)
+                                    self._send_for(born, f"BSTOP {slot}")
+                                    stop_sent = True
+                                continue
                             yield t
                             if cancel.is_set() and not stop_sent:
                                 self.clear_slot_grammar_ctrl(slot)
@@ -3612,6 +4877,8 @@ def install(server_ns: dict[str, Any]) -> None:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     self._release_slot_when_done(slot, stream, born)
                 else:
+                    if yields > 0 or resumed_from_yield:
+                        self._set_slot_held(slot, [])
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
@@ -3636,12 +4903,20 @@ def install(server_ns: dict[str, Any]) -> None:
     StrataEngine._entry_priority_rank = _entry_priority_rank
     StrataEngine._cached_entry_lrem_and_hit = _cached_entry_lrem_and_hit
     StrataEngine._entry_after_ok_locked = _entry_after_ok_locked
+    StrataEngine._ctl_ev_map = _ctl_ev_map
+    StrataEngine._wake_all_waiters_locked = _wake_all_waiters_locked
+    StrataEngine._pick_live_fifo_handoff_locked = _pick_live_fifo_handoff_locked
     StrataEngine._schedule_and_wake_next_locked = _schedule_and_wake_next_locked
+    StrataEngine._handoff_or_release_ctl_locked = _handoff_or_release_ctl_locked
     StrataEngine._next_starve_timeout_locked = _next_starve_timeout_locked
     StrataEngine._release_control = _release_control
     StrataEngine._hrrn_lrem_and_hit = _hrrn_lrem_and_hit
     StrataEngine._hrrn_priority_key = _hrrn_priority_key
     StrataEngine._hrrn_entry_key = _hrrn_entry_key
+    StrataEngine._drr_hrrn_priority_key = _drr_hrrn_priority_key
+    StrataEngine._drr_entry_key = _drr_entry_key
+    StrataEngine._record_admit_drr_deficit_locked = _record_admit_drr_deficit_locked
+    StrataEngine.get_packed_conveyor_stats = get_packed_conveyor_stats
     StrataEngine._aged_starvation_pick = _aged_starvation_pick
     StrataEngine._admit_next_fifo = _admit_next_fifo
     StrataEngine._set_admit_outcome = _set_admit_outcome
@@ -3658,6 +4933,25 @@ def install(server_ns: dict[str, Any]) -> None:
     StrataEngine._merkle_affinity_lrem = _merkle_affinity_lrem
     StrataEngine._record_admitted_aged_heavy = _record_admitted_aged_heavy
     StrataEngine._record_admit_vision_fairness_locked = _record_admit_vision_fairness_locked
+    def _agx_shorter_waiting(self, plen: int) -> bool:
+        """Give way to a prompt at most half as long that can use a slot.
+
+        Honors numeric after_epoch=0 (parked=True) stored in entry[5] by _take_control.
+        """
+        with self.slot_cv:
+            free = not all(self.slot_busy)
+            return any(
+                length * 2 <= plen
+                and (
+                    free
+                    or (parked is not None and parked is not False)
+                    or getattr(request, "_strata_preslot", None) is not None
+                )
+                for length, _, _, _, request, parked in self.wait_lens
+            )
+
     StrataEngine._admit_next = _admit_next
+    StrataEngine._shorter_waiting = _agx_shorter_waiting
+    StrataEngine._shorter_waiting_delta_agx = _shorter_waiting_delta_agx
     StrataEngine.pick_slot = _agx_pick_slot
     StrataEngine.generate_batched = _agx_generate_batched

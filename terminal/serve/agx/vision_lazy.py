@@ -86,10 +86,11 @@ def _int_env(
     env: dict[str, str] | None = None,
     cfg_env: dict[str, Any] | None = None,
 ) -> int:
-    src = os.environ if env is None else env
-    raw = src.get(name)
-    if raw is None and isinstance(cfg_env, dict) and cfg_env.get(name) is not None:
-        raw = str(cfg_env[name])
+    if isinstance(cfg_env, dict) and name in cfg_env and cfg_env[name] is not None:
+        raw: str | None = str(cfg_env[name])
+    else:
+        src = os.environ if env is None else env
+        raw = src.get(name)
     if raw is None or not str(raw).strip():
         return default
     try:
@@ -159,19 +160,40 @@ def vision_prewarm_fhd_enabled(env: dict[str, str] | None = None, cfg_env: dict[
     return _truthy_env("STRATA_VISION_PREWARM_FHD", env=env, cfg_env=cfg_env)
 
 
+def _raw_env_value(name: str, env: dict[str, str] | None = None, cfg_env: dict[str, Any] | None = None) -> str | None:
+    if isinstance(cfg_env, dict) and name in cfg_env and cfg_env[name] is not None:
+        val = str(cfg_env[name]).strip()
+        if val != "":
+            return val
+    src = os.environ if env is None else env
+    raw = src.get(name)
+    if raw is not None:
+        val = str(raw).strip()
+        if val != "":
+            return val
+    return None
+
+
 def vit_fp8_fast_accum_enabled(env: dict[str, str] | None = None, cfg_env: dict[str, Any] | None = None) -> bool:
-    """Opt-in (`default=0`): enable fast accumulation on ViT FP8 TC path (`STRATA_VIT_FP8_FAST_ACCUM`)."""
-    return _truthy_env("STRATA_VIT_FP8_FAST_ACCUM", env=env, cfg_env=cfg_env)
+    """Fast accumulation on ViT FP8 TC path (`STRATA_VIT_FP8_FAST_ACCUM`, matches C++ default=1)."""
+    raw = _raw_env_value("STRATA_VIT_FP8_FAST_ACCUM", env=env, cfg_env=cfg_env)
+    if raw is None:
+        return True
+    return raw.lower() not in ("0", "false", "off", "no")
 
 
 def vit_fp8_f16_out_enabled(env: dict[str, str] | None = None, cfg_env: dict[str, Any] | None = None) -> bool:
-    """Opt-in (`default=0`): enable FP16 output on ViT FP8 TC path (`STRATA_VIT_FP8_F16_OUT`)."""
-    return _truthy_env("STRATA_VIT_FP8_F16_OUT", env=env, cfg_env=cfg_env)
+    """Deprecated alias for `STRATA_VIT_FP8_OUT_F16` (`default=0`)."""
+    return _truthy_env("STRATA_VIT_FP8_OUT_F16", env=env, cfg_env=cfg_env) or _truthy_env(
+        "STRATA_VIT_FP8_F16_OUT", env=env, cfg_env=cfg_env
+    )
 
 
 def vit_fp8_out_f16_enabled(env: dict[str, str] | None = None, cfg_env: dict[str, Any] | None = None) -> bool:
     """Opt-in (`default=0`): enable FP16 output on ViT FP8 path (`STRATA_VIT_FP8_OUT_F16`)."""
-    return _truthy_env("STRATA_VIT_FP8_OUT_F16", env=env, cfg_env=cfg_env)
+    return _truthy_env("STRATA_VIT_FP8_OUT_F16", env=env, cfg_env=cfg_env) or _truthy_env(
+        "STRATA_VIT_FP8_F16_OUT", env=env, cfg_env=cfg_env
+    )
 
 
 def vision_tex_hw_mode_env(env: dict[str, str] | None = None, cfg_env: dict[str, Any] | None = None) -> int:
@@ -221,8 +243,7 @@ def propagate_vision_pipeline_env(
     int8_ends = vit_int8_protect_ends_level(env=env, cfg_env=cfg_env)
     low_prio_on = vision_low_prio_stream_enabled(env=env, cfg_env=cfg_env)
     prewarm_fhd_on = vision_prewarm_fhd_enabled(env=env, cfg_env=cfg_env)
-    fp8_fast_accum = vit_fp8_fast_accum_enabled(env=env, cfg_env=cfg_env)
-    fp8_f16_out = vit_fp8_f16_out_enabled(env=env, cfg_env=cfg_env)
+    fp8_fast_accum_raw = _raw_env_value("STRATA_VIT_FP8_FAST_ACCUM", env=env, cfg_env=cfg_env)
     fp8_out_f16 = vit_fp8_out_f16_enabled(env=env, cfg_env=cfg_env)
     tex_hw_mode = vision_tex_hw_mode_env(env=env, cfg_env=cfg_env)
     vit_rows = vit_rows_env(env=env, cfg_env=cfg_env)
@@ -239,8 +260,7 @@ def propagate_vision_pipeline_env(
         and int8_ends == 0
         and not low_prio_on
         and not prewarm_fhd_on
-        and not fp8_fast_accum
-        and not fp8_f16_out
+        and fp8_fast_accum_raw is None
         and not fp8_out_f16
         and tex_hw_mode == 0
         and vit_rows == 0
@@ -285,11 +305,8 @@ def propagate_vision_pipeline_env(
     if prewarm_fhd_on and "STRATA_VISION_PREWARM_FHD" not in v_env:
         v_env["STRATA_VISION_PREWARM_FHD"] = "1"
         changed = True
-    if fp8_fast_accum and "STRATA_VIT_FP8_FAST_ACCUM" not in v_env:
-        v_env["STRATA_VIT_FP8_FAST_ACCUM"] = "1"
-        changed = True
-    if fp8_f16_out and "STRATA_VIT_FP8_F16_OUT" not in v_env:
-        v_env["STRATA_VIT_FP8_F16_OUT"] = "1"
+    if fp8_fast_accum_raw is not None and "STRATA_VIT_FP8_FAST_ACCUM" not in v_env:
+        v_env["STRATA_VIT_FP8_FAST_ACCUM"] = "0" if fp8_fast_accum_raw.lower() in ("0", "false", "off", "no") else "1"
         changed = True
     if fp8_out_f16 and "STRATA_VIT_FP8_OUT_F16" not in v_env:
         v_env["STRATA_VIT_FP8_OUT_F16"] = "1"
@@ -582,6 +599,8 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
         from serve.agx import refresh_all_env_settings
 
         refresh_all_env_settings(cfg)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("vision"), dict):
+        return cfg
     cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
 
     if isinstance(cfg.get("vision"), dict):
@@ -644,6 +663,15 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
                 elif isinstance(nv_off.get("cuda_device"), str) and nv_off["cuda_device"].strip().lower() in ("auto", "max_free"):
                     nv_off.pop("cuda_device", None)
                     changed = True
+            if (
+                cfg.get("backend")
+                and isinstance(nv_off.get("cuda_devices"), list)
+                and len(nv_off["cuda_devices"]) >= 2
+                and nv_off.get("gpu") is True
+                and nv_off.get("_agx_backend") != cfg["backend"]
+            ):
+                nv_off["_agx_backend"] = cfg["backend"]
+                changed = True
             if changed:
                 cfg["vision"] = nv_off
         return cfg
@@ -681,6 +709,14 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
         if flag not in args and not any(isinstance(a, str) and a.startswith(f"{flag}=") for a in args):
             args += [flag, "1280"]
             cfg["args"] = args
+    if (
+        cfg.get("backend")
+        and isinstance(nv.get("cuda_devices"), list)
+        and len(nv["cuda_devices"]) >= 2
+        and nv.get("gpu") is True
+        and nv.get("_agx_backend") != cfg["backend"]
+    ):
+        nv["_agx_backend"] = cfg["backend"]
     cfg["vision"] = nv
     return cfg
 
@@ -955,6 +991,26 @@ def install(server_ns: dict[str, Any]) -> None:
     server_ns["_resolve_vision_gpu_dev"] = resolve_vision_gpu_dev
     server_ns["apply_vision_lazy_env"] = apply_vision_lazy_env
     server_ns["_agx_create_vision"] = create_vision
+    Vision = server_ns.get("Vision")
+    if Vision is not None and not getattr(Vision, "_agx_pool_new_wrapped", False):
+        orig_vision_new = Vision.__new__
+
+        def _agx_vision_new(cls, *args, **kwargs):
+            vcfg = args[0] if args else kwargs.get("cfg")
+            if (
+                isinstance(vcfg, dict)
+                and isinstance(vcfg.get("cuda_devices"), list)
+                and len(vcfg["cuda_devices"]) >= 2
+                and vcfg.get("gpu") is True
+            ):
+                log = args[1] if len(args) > 1 else kwargs.get("log")
+                env = args[2] if len(args) > 2 else kwargs.get("env")
+                lazy = args[3] if len(args) > 3 else kwargs.get("lazy", False)
+                return create_vision(cls, vcfg, {"backend": vcfg.get("_agx_backend")}, env or {}, bool(lazy), log)
+            return orig_vision_new(cls)
+
+        Vision.__new__ = _agx_vision_new
+        Vision._agx_pool_new_wrapped = True
     _install_vision_worker_extensions(server_ns)
     _install_async_vision_encode(server_ns)
     from serve.agx import vision_batch_delta as _agx_vbd

@@ -5,6 +5,7 @@
 #include "strata/agx/bar1_p2p_sem.hpp"
 #include "strata/agx/core_hooks.hpp"
 #include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env_prefill.hpp"
 #include "strata/agx/ext_prefill.hpp"
 #include "strata/agx/sparse_gdn_anchors.hpp"
@@ -33,7 +34,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -48,6 +51,7 @@ constexpr int kPfFmtFp32 = 0;       // STRATA_PF_HANDOFF_BF16=0: exact 0-ULP FP3
 constexpr int kPfFmtRawBf16 = 1;    // STRATA_PF_HANDOFF_BF16=1: raw 7-bit BF16
 constexpr int kPfFmtPow2Fp16 = 2;   // STRATA_PF_HANDOFF_BF16=2: diagnostic pow2-FP16
 constexpr size_t kPfFp32MinFreeVramBytes = size_t(600) << 20;  // 600 MiB free VRAM floor for FP32 handoff buffers
+constexpr size_t kPfPackedMinFreeVramBytes = size_t(256) << 20;  // 256 MiB free VRAM floor for packed-conveyor CE handoff allocs
 
 inline const char* pf_handoff_fmt_name(int fmt_mode) noexcept {
     if (fmt_mode == kPfFmtRawBf16) return "raw-bf16";
@@ -55,7 +59,21 @@ inline const char* pf_handoff_fmt_name(int fmt_mode) noexcept {
     return "fp32-0ulp";
 }
 
-inline bool pf_fp32_vram_floor_ok(int dev, size_t need_alloc_bytes) noexcept {
+inline uint64_t effective_prefill_spin_timeout_ns(int dev) noexcept {
+    int64_t ms = prefill_env().bar1_p2p_sem_timeout_ms;
+    const char* explicit_env = std::getenv("STRATA_BAR1_P2P_SEM_TIMEOUT_MS");
+    if (explicit_env == nullptr || explicit_env[0] == '\0') {
+        const DevicePolicy pol = device_policy_agx(dev);
+        if (pol.spin_wait_timeout_ms > 0 && ms > pol.spin_wait_timeout_ms) {
+            // TDR watchdog active (WDDM/WSL2/display): clamp default spin timeout to 1200 ms
+            // (<= 0.60 * 2000 ms stock Windows TdrDelay; NEVER 250 ms).
+            ms = pol.spin_wait_timeout_ms;
+        }
+    }
+    return bar1_p2p_timeout_ms_to_ns(ms);
+}
+
+inline bool pf_vram_floor_ok(int dev, size_t need_alloc_bytes, size_t floor_bytes) noexcept {
     if (need_alloc_bytes == 0u) return true;
     const strata::core::OnDevice on(dev);
     size_t free_b = 0u, total_b = 0u;
@@ -63,7 +81,128 @@ inline bool pf_fp32_vram_floor_ok(int dev, size_t need_alloc_bytes) noexcept {
         (void) cudaGetLastError();
         return false;
     }
-    return free_b >= need_alloc_bytes + kPfFp32MinFreeVramBytes;
+    return free_b >= need_alloc_bytes + floor_bytes;
+}
+
+inline bool pf_fp32_vram_floor_ok(int dev, size_t need_alloc_bytes) noexcept {
+    return pf_vram_floor_ok(dev, need_alloc_bytes, kPfFp32MinFreeVramBytes);
+}
+
+inline bool pf_packed_vram_floor_ok(int dev, size_t need_alloc_bytes) noexcept {
+    return pf_vram_floor_ok(dev, need_alloc_bytes, kPfPackedMinFreeVramBytes);
+}
+
+inline bool pf_parse_bool_env(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    return std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0;
+}
+
+inline bool pf_pp4_async_tail_sync_enabled() noexcept {
+    static const bool on = pf_parse_bool_env("STRATA_PF_PP4_ASYNC_TAIL_SYNC");
+    return on;
+}
+
+inline bool pf_borrow_upstream_hand_enabled() noexcept {
+    static const bool on = pf_parse_bool_env("STRATA_PF_BORROW_UPSTREAM_HAND");
+    return on;
+}
+
+inline bool pf_packed_handoff_ce_enabled() noexcept {
+    static const bool on = pf_parse_bool_env("STRATA_PREFILL_PACKED_HANDOFF_CE");
+    return on;
+}
+
+inline bool pf_packed_handoff_bf16_enabled() noexcept {
+    static const bool on = pf_parse_bool_env("STRATA_PREFILL_PACKED_HANDOFF_BF16");
+    return on;
+}
+
+struct PfPiecedTailTelemetry {
+    std::atomic<uint64_t> hits{0u};
+    std::atomic<uint64_t> misses{0u};
+    std::atomic<uint64_t> no_slot_cnt{0u};
+    std::atomic<uint64_t> force_full_cnt{0u};
+    std::atomic<uint64_t> zc_cnt{0u};
+    std::atomic<uint64_t> not_p2p_cnt{0u};
+    std::atomic<uint64_t> not_early_cnt{0u};
+    std::atomic<uint32_t> miss_mask{0u};
+    std::atomic<uint32_t> force_full_mask{0u};
+
+    static constexpr uint32_t kMissZcPath       = 0x01u;
+    static constexpr uint32_t kMissNoPiecedSlot = 0x02u;
+    static constexpr uint32_t kMissForceFull    = 0x04u;
+    static constexpr uint32_t kMissNextNotP2p   = 0x08u;
+    static constexpr uint32_t kMissModeNotEarly = 0x10u;
+
+    void record_hit() noexcept {
+        hits.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void record_miss(uint32_t bits) noexcept {
+        misses.fetch_add(1u, std::memory_order_relaxed);
+        if (bits != 0u) {
+            miss_mask.fetch_or(bits, std::memory_order_relaxed);
+            if (bits & kMissZcPath)       zc_cnt.fetch_add(1u, std::memory_order_relaxed);
+            if (bits & kMissNoPiecedSlot) no_slot_cnt.fetch_add(1u, std::memory_order_relaxed);
+            if (bits & kMissForceFull)    force_full_cnt.fetch_add(1u, std::memory_order_relaxed);
+            if (bits & kMissNextNotP2p)   not_p2p_cnt.fetch_add(1u, std::memory_order_relaxed);
+            if (bits & kMissModeNotEarly) not_early_cnt.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    void note_force_mask(uint32_t fmask) noexcept {
+        if (fmask != 0u) force_full_mask.fetch_or(fmask, std::memory_order_relaxed);
+    }
+
+    void log_summary(const char* where) const noexcept {
+        if (!pf_pp4_async_tail_sync_enabled()) return;
+        const uint64_t h = hits.load(std::memory_order_relaxed);
+        const uint64_t m = misses.load(std::memory_order_relaxed);
+        const uint32_t mask = miss_mask.load(std::memory_order_relaxed);
+        const uint32_t fmask = force_full_mask.load(std::memory_order_relaxed);
+        if (h == 0u && m == 0u && mask == 0u && fmask == 0u) return;
+        std::fprintf(stderr,
+                     "strata-agx prefill: PP4 async tail sync stats (%s): "
+                     "pieced_tail_hits=%llu pieced_tail_misses=%llu "
+                     "no_slot_cnt=%llu force_full_cnt=%llu "
+                     "miss_mask=0x%02x (zc=%llu no_slot=%llu force_full=%llu not_p2p=%llu not_early=%llu) "
+                     "force_full_mask=0x%03x (pt=%u kv=%u exp=%u tap=%u n_gt_c=%u ple=%u mrope=%u on_chunk=%u on_mchunk=%u ckpt=%u)\n",
+                     where,
+                     static_cast<unsigned long long>(h),
+                     static_cast<unsigned long long>(m),
+                     static_cast<unsigned long long>(no_slot_cnt.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(force_full_cnt.load(std::memory_order_relaxed)),
+                     static_cast<unsigned>(mask),
+                     static_cast<unsigned long long>(zc_cnt.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(no_slot_cnt.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(force_full_cnt.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(not_p2p_cnt.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(not_early_cnt.load(std::memory_order_relaxed)),
+                     static_cast<unsigned>(fmask),
+                     (fmask & 0x001u) ? 1u : 0u,
+                     (fmask & 0x002u) ? 1u : 0u,
+                     (fmask & 0x004u) ? 1u : 0u,
+                     (fmask & 0x008u) ? 1u : 0u,
+                     (fmask & 0x010u) ? 1u : 0u,
+                     (fmask & 0x020u) ? 1u : 0u,
+                     (fmask & 0x040u) ? 1u : 0u,
+                     (fmask & 0x080u) ? 1u : 0u,
+                     (fmask & 0x100u) ? 1u : 0u,
+                     (fmask & 0x200u) ? 1u : 0u);
+        std::fflush(stderr);
+    }
+
+    ~PfPiecedTailTelemetry() noexcept {
+        log_summary("exit");
+    }
+};
+
+inline PfPiecedTailTelemetry& pf_pieced_tail_telemetry() noexcept {
+    static PfPiecedTailTelemetry tel;
+    return tel;
 }
 
 inline void pf_handoff_piece(int64_t T, int P, int i, int64_t& r0, int64_t& nr) noexcept {
@@ -84,10 +223,10 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!started_) {
                 started_ = true;
+                stop_ = false;
                 th_ = std::thread([this] { loop(); });
             }
-            pending_ = std::move(job);
-            has_job_ = true;
+            queue_.push_back(std::move(job));
         }
         cv_.notify_one();
         return f;
@@ -101,9 +240,10 @@ public:
         }
         cv_.notify_one();
         if (th_.joinable()) th_.join();
+        std::lock_guard<std::mutex> lk(mu_);
         started_ = false;
         stop_ = false;
-        has_job_ = false;
+        queue_.clear();
     }
 
 private:
@@ -112,10 +252,10 @@ private:
             std::packaged_task<bool()> job;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this] { return stop_ || has_job_; });
-                if (stop_ && !has_job_) return;
-                job = std::move(pending_);
-                has_job_ = false;
+                cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) return;
+                job = std::move(queue_.front());
+                queue_.pop_front();
             }
             job();
         }
@@ -123,8 +263,7 @@ private:
 
     std::mutex mu_;
     std::condition_variable cv_;
-    std::packaged_task<bool()> pending_;
-    bool has_job_ = false;
+    std::deque<std::packaged_task<bool()>> queue_;
     bool stop_ = false;
     bool started_ = false;
     std::thread th_;
@@ -170,31 +309,53 @@ struct PrefillExt {
     PrefillGraphStageState* graph_state = nullptr;
 
     // ---- Opt-in Inter-Stage Prefill Handoff (`STRATA_PF_HANDOFF_BF16=0|1|2`, `P2P_DIRECT`, `ASYNC_H2D`) ----
-    // Strictly disjoint incoming (`d_bf16_in[2]`) and outgoing (`d_bf16_out`) byte buffers so
+    // Strictly disjoint incoming (`d_bf16_in[2]`) and outgoing (`d_bf16_out[2]`) byte buffers so
     // an incoming P2P write or double-buffered async H2D prefetch from prev_stage can never
-    // overwrite an in-flight outgoing async D2H or active consumer unpack.
+    // overwrite an in-flight outgoing async D2H or active consumer unpack. On P2P paths only
+    // `d_bf16_out[0]` is allocated (`+0 B` extra); on host-staged async-H2D links `d_bf16_out[0..1]`
+    // double-buffers outgoing D2H when free VRAM allows.
     uint8_t* h_bf16[2] = {nullptr, nullptr};
+    bool h_bf16_borrowed = false;
     uint8_t* d_bf16_in[2] = {nullptr, nullptr};
-    uint8_t* d_bf16_out = nullptr;
+    uint8_t* d_bf16_out[2] = {nullptr, nullptr};
     size_t bf16_host_cap_bytes = 0;
     size_t bf16_in_dev_cap_bytes[2] = {0, 0};
-    size_t bf16_out_dev_cap_bytes = 0;
+    size_t bf16_out_dev_cap_bytes[2] = {0, 0};
     cudaStream_t d2h_stream = nullptr;
     cudaStream_t h2d_stream = nullptr;
-    cudaEvent_t pack_done = nullptr;
+    cudaEvent_t pack_done[2] = {nullptr, nullptr};
     cudaEvent_t d2h_done[2] = {nullptr, nullptr};
     cudaEvent_t h2d_done[2] = {nullptr, nullptr};
     cudaEvent_t unpack_done[2] = {nullptr, nullptr};
     cudaEvent_t piece_ev[2][kPfHandoffPiecesMax] = {};
-    cudaEvent_t p2p_ev = nullptr;
+    cudaEvent_t p2p_ev[2] = {nullptr, nullptr};
+    cudaEvent_t pieced_tail_ev[2] = {nullptr, nullptr};
+    bool pack_done_rec[2] = {false, false};
     bool d2h_in_flight[2] = {false, false};
     bool unpack_done_rec[2] = {false, false};
     int last_d2h_buf = -1;
-    bool p2p_in_flight = false;
-    int pending_send_mode = 0;   // 0=none, 1=host-staged, 2=direct-p2p, 3=bar1-p2p-async, 4=bar1-p2p-zerocopy, 5=sm86-pf-wc, 7=sm86-pf-wc-defer
+    bool p2p_in_flight[2] = {false, false};
+    int last_p2p_slot = -1;
+    int cur_hand_slot = -1;
+    bool pieced_tail_rec[2] = {false, false};
+    int pieced_active_slot = -1;
+    int last_finished_send_mode = 0;
+    int pending_send_mode = 0;   // 0=none, 1=host-staged, 2=direct-p2p, 3=bar1-p2p-async, 4=bar1-p2p-zerocopy, 5=sm86-pf-wc, 7=sm86-pf-wc-defer, 8=pieced-p2p-early
     int pending_hp = 0;
     int pending_fmt_mode = kPfFmtFp32;  // 0=0-ULP fp32, 1=raw bf16, 2=diagnostic pow2-fp16
     size_t pending_row_bytes = 0;
+
+    // Dedicated incoming descriptor for packed-conveyor pieced DMA CE handoff
+    // (`STRATA_PREFILL_PACKED_HANDOFF_CE=1`, FP32 0-ULP default; `STRATA_PREFILL_PACKED_HANDOFF_BF16=1` BF16).
+    bool packed_ce_in_active = false;
+    int packed_ce_in_slot = 0;
+    int packed_ce_in_mode = kPfFmtFp32;
+    size_t packed_ce_in_row_bytes = 0u;
+    int64_t packed_ce_in_total_n = 0;
+    int packed_ce_in_pieces = 0;
+    const cudaEvent_t* packed_ce_in_piece_ev = nullptr;
+    cudaEvent_t packed_ce_in_ev = nullptr;
+    bool packed_ce_used = false;
 
     // Cross-thread guard for consumer-side async H2D prefetch (`STRATA_PF_HANDOFF_ASYNC_H2D=1`).
     std::mutex h2d_mu;
@@ -248,6 +409,7 @@ struct PrefillExt {
 
     // ---- Opt-In Fused Stage-Exit gr_write + BF16 Pack (`STRATA_PF_EXIT_FUSE_PACK=1`) ----
     bool fused_exit_packed = false;
+    int fused_exit_packed_slot = 0;
     int64_t fused_exit_packed_T = 0;
     int64_t fused_exit_packed_D = 0;
     const float* fused_exit_packed_R = nullptr;
@@ -256,7 +418,7 @@ struct PrefillExt {
     cudaStream_t p2p_stream = nullptr;
     uint32_t* d_p2p_ready_sem = nullptr;       // Consumer's OWN local VRAM ready generation semaphore
     uint32_t* d_p2p_free_sem = nullptr;        // Producer's OWN local VRAM reverse in_buf_free credit semaphore
-    uint32_t* d_p2p_push_cta_ctr = nullptr;    // Local VRAM CTA arrival counter for outgoing p2p_push/direct_publish (never remote BAR1!)
+    uint32_t* d_p2p_push_cta_ctr = nullptr;    // Local VRAM CTA arrival counter for outgoing p2p_push/direct_publish (never remote BAR1)
     uint32_t* d_p2p_unpack_cta_ctr = nullptr;  // Local VRAM CTA arrival counter for incoming unpack_signal_free on compute stream cs
     Bar1P2pHostCtrl* h_p2p_ctrl = nullptr;
     Bar1P2pHostCtrl* d_p2p_ctrl = nullptr;
@@ -313,8 +475,8 @@ struct PrefillExt {
     cudaEvent_t ckpt_ver_ev = nullptr;
     cudaEvent_t ckpt_slice_ev[2] = {nullptr, nullptr};
     uint8_t* h_ckpt_ring[2] = {nullptr, nullptr};
-    bool ckpt_snap_pending = false;
-    bool ckpt_ver_ev_pending = false;
+    std::atomic<bool> ckpt_snap_pending{false};
+    std::atomic<bool> ckpt_ver_ev_pending{false};
     AsyncCkptWorker ckpt_worker;
     std::mutex ckpt_mu;
     std::future<bool> ckpt_future;
@@ -414,15 +576,17 @@ struct PrefillExt {
             h_p2p_ctrl->abort_flag = 0u;
             h_p2p_ctrl->fault_flag = 0u;
         }
-        if (pack_done == nullptr && cudaEventCreateWithFlags(&pack_done, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "prefill_agx: BAR1-P2P pack_done event creation failed";
-            return false;
-        }
-        if (p2p_ev == nullptr && cudaEventCreateWithFlags(&p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "prefill_agx: BAR1-P2P p2p_ev creation failed";
-            return false;
+        for (int b = 0; b < 2; ++b) {
+            if (pack_done[b] == nullptr && cudaEventCreateWithFlags(&pack_done[b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "prefill_agx: BAR1-P2P pack_done event creation failed";
+                return false;
+            }
+            if (p2p_ev[b] == nullptr && cudaEventCreateWithFlags(&p2p_ev[b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "prefill_agx: BAR1-P2P p2p_ev creation failed";
+                return false;
+            }
         }
         if (need_stream && p2p_stream == nullptr && !create_p2p_stream_on_prefill_ctx()) {
             (void) cudaGetLastError();
@@ -451,6 +615,19 @@ struct PrefillExt {
                 cudaEventCreateWithFlags(&zc_stage_done_ev[b], cudaEventDisableTiming) != cudaSuccess) {
                 (void) cudaGetLastError();
                 err = "prefill_agx: zero-copy zc_stage_done_ev creation failed";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool ensure_pieced_tail_events(std::string& err) noexcept {
+        const strata::core::OnDevice on(device);
+        for (int b = 0; b < 2; ++b) {
+            if (pieced_tail_ev[b] == nullptr &&
+                cudaEventCreateWithFlags(&pieced_tail_ev[b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "prefill_agx: pieced P2P pieced_tail_ev creation failed";
                 return false;
             }
         }
@@ -555,10 +732,13 @@ struct PrefillExt {
             if (prev_stage->p2p_stream != nullptr) {
                 (void) cudaStreamSynchronize(prev_stage->p2p_stream);
             }
-            if (prev_stage->p2p_in_flight && prev_stage->p2p_ev != nullptr) {
-                (void) cudaEventSynchronize(prev_stage->p2p_ev);
-                prev_stage->p2p_in_flight = false;
+            for (int b = 0; b < 2; ++b) {
+                if (prev_stage->p2p_in_flight[b] && prev_stage->p2p_ev[b] != nullptr) {
+                    (void) cudaEventSynchronize(prev_stage->p2p_ev[b]);
+                    prev_stage->p2p_in_flight[b] = false;
+                }
             }
+            prev_stage->last_p2p_slot = -1;
             if (prev_stage->zc_p2p_in_flight) {
                 for (int b = 0; b < 2; ++b) {
                     if (prev_stage->zc_p2p_done_rec[b] && prev_stage->zc_p2p_done_ev[b] != nullptr) {
@@ -619,7 +799,7 @@ struct PrefillExt {
     }
 
     // Ensure one incoming P2P slot + unpack_done event exist (safe to call while peer is busy on slot^1).
-    bool ensure_bf16_in_p2p_slot(int slot, size_t bytes, std::string& err) noexcept {
+    bool ensure_bf16_in_p2p_slot(int slot, size_t bytes, std::string& err, size_t row_bytes_hint = 0u) noexcept {
         std::lock_guard<std::mutex> lk(h2d_mu);
         const strata::core::OnDevice on(device);
         if (unpack_done[slot] == nullptr &&
@@ -629,7 +809,8 @@ struct PrefillExt {
             return false;
         }
         if (bf16_in_dev_cap_bytes[slot] >= bytes && d_bf16_in[slot] != nullptr) return true;
-        const size_t alloc_bytes = presize_handoff_bytes(bytes, bf16_in_row_bytes);
+        const size_t rb_hint = (row_bytes_hint > 0u) ? row_bytes_hint : bf16_in_row_bytes;
+        const size_t alloc_bytes = presize_handoff_bytes(bytes, rb_hint);
         if (d_bf16_in[slot] != nullptr) {
             if (unpack_done_rec[slot] && unpack_done[slot] != nullptr) {
                 (void) cudaEventSynchronize(unpack_done[slot]);
@@ -667,10 +848,9 @@ struct PrefillExt {
         return true;
     }
 
-    // Called ONLY while this stage is idle (after producer's next_run_.get()) so both
-    // double-buffered incoming slots + async h2d_stream are ready before the next begin_agx.
-    bool ensure_bf16_in_async(size_t bytes, std::string& err) noexcept {
-        std::lock_guard<std::mutex> lk(h2d_mu);
+    // Called ONLY while this stage is idle (`!next_run_.valid()` or after `next_run_.get()`)
+    // with `h2d_mu` held so both double-buffered incoming slots + async `h2d_stream` are ready.
+    bool ensure_bf16_in_async_locked(size_t bytes, size_t row_bytes_hint, std::string& err) noexcept {
         const strata::core::OnDevice on(device);
         if (h2d_stream == nullptr &&
             cudaStreamCreateWithFlags(&h2d_stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -678,6 +858,7 @@ struct PrefillExt {
             err = "prefill_agx: handoff async H2D side stream creation failed";
             return false;
         }
+        const size_t rb_hint = (row_bytes_hint > 0u) ? row_bytes_hint : bf16_in_row_bytes;
         for (int b = 0; b < 2; ++b) {
             if (h2d_done[b] == nullptr &&
                 cudaEventCreateWithFlags(&h2d_done[b], cudaEventDisableTiming) != cudaSuccess) {
@@ -692,7 +873,7 @@ struct PrefillExt {
                 return false;
             }
             if (bf16_in_dev_cap_bytes[b] < bytes || d_bf16_in[b] == nullptr) {
-                const size_t alloc_bytes = presize_handoff_bytes(bytes, bf16_in_row_bytes);
+                const size_t alloc_bytes = presize_handoff_bytes(bytes, rb_hint);
                 if (d_bf16_in[b] != nullptr) {
                     (void) cudaStreamSynchronize(h2d_stream);
                     (void) cudaDeviceSynchronize();
@@ -701,6 +882,8 @@ struct PrefillExt {
                     d_bf16_in[b] = nullptr;
                     bf16_in_dev_cap_bytes[b] = 0;
                     h2d_prefetched[b] = false;
+                    h2d_done_rec[b] = false;
+                    unpack_done_rec[b] = false;
                 }
                 const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&d_bf16_in[b]), alloc_bytes);
                 if (e != cudaSuccess) {
@@ -715,44 +898,67 @@ struct PrefillExt {
         return true;
     }
 
-    bool ensure_bf16_out(size_t bytes, std::string& err) noexcept {
-        if (bf16_out_dev_cap_bytes >= bytes && d_bf16_out != nullptr) return true;
-        const size_t alloc_bytes = presize_handoff_bytes(bytes, pending_row_bytes);
+    bool ensure_bf16_in_async(size_t bytes, std::string& err, size_t row_bytes_hint = 0u) noexcept {
+        std::lock_guard<std::mutex> lk(h2d_mu);
+        return ensure_bf16_in_async_locked(bytes, row_bytes_hint, err);
+    }
+
+    bool ensure_bf16_out(int out_slot, size_t bytes, std::string& err, size_t row_bytes_hint = 0u) noexcept {
+        out_slot &= 1;
+        if (bf16_out_dev_cap_bytes[out_slot] >= bytes && d_bf16_out[out_slot] != nullptr) return true;
+        const size_t rb_hint = (row_bytes_hint > 0u) ? row_bytes_hint : pending_row_bytes;
+        const size_t alloc_bytes = presize_handoff_bytes(bytes, rb_hint);
         const strata::core::OnDevice on(device);
-        if (d_bf16_out != nullptr) {
+        if (d_bf16_out[out_slot] != nullptr) {
             if (d2h_stream) (void) cudaStreamSynchronize(d2h_stream);
             if (p2p_stream) (void) cudaStreamSynchronize(p2p_stream);
-            if (p2p_in_flight && p2p_ev != nullptr) {
-                (void) cudaEventSynchronize(p2p_ev);
-                p2p_in_flight = false;
+            for (int b = 0; b < 2; ++b) {
+                if (pack_done_rec[b] && pack_done[b] != nullptr) {
+                    (void) cudaEventSynchronize(pack_done[b]);
+                    pack_done_rec[b] = false;
+                }
+                d2h_in_flight[b] = false;
             }
-            (void) cudaFree(d_bf16_out);
-            d_bf16_out = nullptr;
-            bf16_out_dev_cap_bytes = 0;
+            if (p2p_in_flight[0] || p2p_in_flight[1] || packed_ce_used) {
+                (void) global_pf_p2p_pieced_dma_ce_router().sync_device(device);
+                for (int b = 0; b < 2; ++b) {
+                    if (p2p_in_flight[b] && p2p_ev[b] != nullptr) {
+                        (void) cudaEventSynchronize(p2p_ev[b]);
+                    }
+                    p2p_in_flight[b] = false;
+                }
+                last_p2p_slot = -1;
+            }
+            (void) cudaFree(d_bf16_out[out_slot]);
+            d_bf16_out[out_slot] = nullptr;
+            bf16_out_dev_cap_bytes[out_slot] = 0;
         }
-        const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&d_bf16_out), alloc_bytes);
+        const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&d_bf16_out[out_slot]), alloc_bytes);
         if (e != cudaSuccess) {
             (void) cudaGetLastError();
             err = std::string("prefill_agx: handoff outgoing device buffer alloc failed: ") +
                   cudaGetErrorString(e);
             return false;
         }
-        bf16_out_dev_cap_bytes = alloc_bytes;
+        bf16_out_dev_cap_bytes[out_slot] = alloc_bytes;
         return true;
     }
 
-    bool ensure_bf16_producer(size_t bytes, int hp, bool need_host, std::string& err) noexcept {
-        if (!ensure_bf16_out(bytes, err)) return false;
+    bool ensure_bf16_producer(int out_slot, size_t bytes, int hp, bool need_host, std::string& err,
+                              size_t row_bytes_hint = 0u) noexcept {
+        if (!ensure_bf16_out(out_slot, bytes, err, row_bytes_hint)) return false;
         const strata::core::OnDevice on(device);
-        if (pack_done == nullptr && cudaEventCreateWithFlags(&pack_done, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "prefill_agx: handoff pack_done event creation failed";
-            return false;
-        }
-        if (p2p_ev == nullptr && cudaEventCreateWithFlags(&p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "prefill_agx: handoff p2p_ev creation failed";
-            return false;
+        for (int b = 0; b < 2; ++b) {
+            if (pack_done[b] == nullptr && cudaEventCreateWithFlags(&pack_done[b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "prefill_agx: handoff pack_done event creation failed";
+                return false;
+            }
+            if (p2p_ev[b] == nullptr && cudaEventCreateWithFlags(&p2p_ev[b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "prefill_agx: handoff p2p_ev creation failed";
+                return false;
+            }
         }
         if (!need_host) return true;
         if (d2h_stream == nullptr &&
@@ -767,23 +973,42 @@ struct PrefillExt {
             d2h_in_flight[1] = false;
             for (int b = 0; b < 2; ++b) {
                 if (h_bf16[b] != nullptr) {
-                    (void) cudaFreeHost(h_bf16[b]);
+                    if (!h_bf16_borrowed) {
+                        (void) cudaFreeHost(h_bf16[b]);
+                    }
                     h_bf16[b] = nullptr;
                 }
             }
+            h_bf16_borrowed = false;
             bf16_host_cap_bytes = 0;
-            for (int b = 0; b < 2; ++b) {
-                if (cudaHostAlloc(reinterpret_cast<void**>(&h_bf16[b]), bytes, cudaHostAllocPortable) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    for (int k = 0; k < b; ++k) {
-                        (void) cudaFreeHost(h_bf16[k]);
-                        h_bf16[k] = nullptr;
-                    }
-                    err = "prefill_agx: handoff pinned host alloc failed";
-                    return false;
+            if (prefill_can_borrow_upstream_hand_agx(
+                    pf_borrow_upstream_hand_enabled(),
+                    upstream_hand[0], upstream_hand[1], upstream_hand_bytes, bytes)) {
+                h_bf16[0] = static_cast<uint8_t*>(upstream_hand[0]);
+                h_bf16[1] = static_cast<uint8_t*>(upstream_hand[1]);
+                h_bf16_borrowed = true;
+                bf16_host_cap_bytes = upstream_hand_bytes;
+                static std::atomic<bool> logged_borrow{false};
+                if (!logged_borrow.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr,
+                                 "strata-agx prefill: STRATA_PF_BORROW_UPSTREAM_HAND=1 active "
+                                 "(borrowing 2x%.2f MiB upstream pinned host slots, +0 MiB extra pinned RAM)\n",
+                                 static_cast<double>(upstream_hand_bytes) / (1024.0 * 1024.0));
                 }
+            } else {
+                for (int b = 0; b < 2; ++b) {
+                    if (cudaHostAlloc(reinterpret_cast<void**>(&h_bf16[b]), bytes, cudaHostAllocPortable) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        for (int k = 0; k < b; ++k) {
+                            (void) cudaFreeHost(h_bf16[k]);
+                            h_bf16[k] = nullptr;
+                        }
+                        err = "prefill_agx: handoff pinned host alloc failed";
+                        return false;
+                    }
+                }
+                bf16_host_cap_bytes = bytes;
             }
-            bf16_host_cap_bytes = bytes;
         }
         const int np = std::clamp(hp, 0, kPfHandoffPiecesMax);
         for (int b = 0; b < 2; ++b) {
@@ -875,10 +1100,11 @@ struct PrefillExt {
 
     bool ensure_ckpt_pinned_ring() noexcept {
         const strata::core::OnDevice on(device);
-        if (ckpt_d2h_stream == nullptr &&
-            cudaStreamCreateWithFlags(&ckpt_d2h_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
+        if (ckpt_d2h_stream == nullptr) {
+            if (cudaStreamCreateWithFlags(&ckpt_d2h_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
         }
         if (ckpt_ready_ev == nullptr &&
             cudaEventCreateWithFlags(&ckpt_ready_ev, cudaEventDisableTiming) != cudaSuccess) {
@@ -955,6 +1181,12 @@ struct PrefillExt {
         }
         ckpt_worker.stop();
 
+        int probe_dev = -1;
+        const cudaError_t probe = cudaGetDevice(&probe_dev);
+        if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+            return;
+        }
+
         prefill_graph_stage_destroy_agx(graph_state);
 
         // Anti-Xid cross-GPU teardown protocol:
@@ -997,7 +1229,9 @@ struct PrefillExt {
                 (void) cudaStreamSynchronize(prev_stage->d2h_stream);
             }
             (void) cudaDeviceSynchronize();
-            prev_stage->p2p_in_flight = false;
+            prev_stage->p2p_in_flight[0] = false;
+            prev_stage->p2p_in_flight[1] = false;
+            prev_stage->last_p2p_slot = -1;
             prev_stage->p2p_chan.mark_idle_after_sync();
             if (prev_stage->sm86_pf_wc_chan) {
                 prev_stage->sm86_pf_wc_chan->destroy();
@@ -1104,8 +1338,17 @@ struct PrefillExt {
         }
         p2p_chan.reset();
         pending_src_R = nullptr;
-        if (pack_done != nullptr) { (void) cudaEventDestroy(pack_done); pack_done = nullptr; }
-        if (p2p_ev != nullptr) { (void) cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
+        for (int b = 0; b < 2; ++b) {
+            if (pack_done[b] != nullptr) { (void) cudaEventDestroy(pack_done[b]); pack_done[b] = nullptr; }
+            if (p2p_ev[b] != nullptr) { (void) cudaEventDestroy(p2p_ev[b]); p2p_ev[b] = nullptr; }
+            if (pieced_tail_ev[b] != nullptr) { (void) cudaEventDestroy(pieced_tail_ev[b]); pieced_tail_ev[b] = nullptr; }
+            p2p_in_flight[b] = false;
+            pieced_tail_rec[b] = false;
+        }
+        last_p2p_slot = -1;
+        cur_hand_slot = -1;
+        pieced_active_slot = -1;
+        last_finished_send_mode = 0;
         if (ckpt_ready_ev != nullptr) { (void) cudaEventDestroy(ckpt_ready_ev); ckpt_ready_ev = nullptr; }
         if (ckpt_ver_ev != nullptr) { (void) cudaEventDestroy(ckpt_ver_ev); ckpt_ver_ev = nullptr; }
         if (mtp_prefill_order_ev != nullptr) { (void) cudaEventDestroy(mtp_prefill_order_ev); mtp_prefill_order_ev = nullptr; }
@@ -1137,8 +1380,8 @@ struct PrefillExt {
         zc_in_ready_ev = nullptr;
         zc_active_slot = -1;
         zc_h2d_active_slot = -1;
-        ckpt_snap_pending = false;
-        ckpt_ver_ev_pending = false;
+        ckpt_snap_pending.store(false, std::memory_order_release);
+        ckpt_ver_ev_pending.store(false, std::memory_order_release);
         for (int b = 0; b < 2; ++b) {
             if (d2h_done[b] != nullptr) { (void) cudaEventDestroy(d2h_done[b]); d2h_done[b] = nullptr; }
             if (h2d_done[b] != nullptr) { (void) cudaEventDestroy(h2d_done[b]); h2d_done[b] = nullptr; }
@@ -1146,16 +1389,35 @@ struct PrefillExt {
             for (int i = 0; i < kPfHandoffPiecesMax; ++i) {
                 if (piece_ev[b][i] != nullptr) { (void) cudaEventDestroy(piece_ev[b][i]); piece_ev[b][i] = nullptr; }
             }
-            if (h_bf16[b] != nullptr) { (void) cudaFreeHost(h_bf16[b]); h_bf16[b] = nullptr; }
+            if (h_bf16[b] != nullptr) {
+                if (!h_bf16_borrowed) {
+                    (void) cudaFreeHost(h_bf16[b]);
+                }
+                h_bf16[b] = nullptr;
+            }
             if (d_bf16_in[b] != nullptr) { (void) cudaFree(d_bf16_in[b]); d_bf16_in[b] = nullptr; }
+            if (d_bf16_out[b] != nullptr) { (void) cudaFree(d_bf16_out[b]); d_bf16_out[b] = nullptr; }
             bf16_in_dev_cap_bytes[b] = 0;
+            bf16_out_dev_cap_bytes[b] = 0;
+            pack_done_rec[b] = false;
             d2h_in_flight[b] = false;
             unpack_done_rec[b] = false;
             h2d_prefetched[b] = false;
         }
+        h_bf16_borrowed = false;
         last_d2h_buf = -1;
-        p2p_in_flight = false;
-        if (d_bf16_out != nullptr) { (void) cudaFree(d_bf16_out); d_bf16_out = nullptr; bf16_out_dev_cap_bytes = 0; }
+        p2p_in_flight[0] = false;
+        p2p_in_flight[1] = false;
+        last_p2p_slot = -1;
+        packed_ce_in_active = false;
+        packed_ce_in_slot = 0;
+        packed_ce_in_mode = kPfFmtFp32;
+        packed_ce_in_row_bytes = 0u;
+        packed_ce_in_total_n = 0;
+        packed_ce_in_pieces = 0;
+        packed_ce_in_piece_ev = nullptr;
+        packed_ce_in_ev = nullptr;
+        packed_ce_used = false;
         bf16_host_cap_bytes = 0;
         if (d_shadow_arena != nullptr) { (void) cudaFree(d_shadow_arena); d_shadow_arena = nullptr; shadow_arena_bytes = 0; }
         shadow_active = false;
@@ -1198,7 +1460,7 @@ void prefill_on_init_agx(ExtPtr<PrefillExt>& ext, int device, int64_t lb, int64_
         }
     }
 
-    // K-S28 Part C: Boot-time pre-quantized K_GRP=256 HC (down/up) & K_GRP=128 ssm_out/attn_output
+    // prefill-opt Part C: Boot-time pre-quantized K_GRP=256 HC (down/up) & K_GRP=128 ssm_out/attn_output
     // (runs AFTER static LoRA merge; opt-in via STRATA_PF_HC_K256_PREQUANT / STRATA_PF_KGRP128_OUT_SM89).
     if (prefill_env().pf_hc_k256_prequant || prefill_env().pf_kgrp128_out_sm89) {
         cuda::pf_hc_k256_prequant_init_stage_agx(device, lb, le, wt);
@@ -1214,7 +1476,7 @@ int64_t prefill_resolve_draft_kv_batch_agx(
     bool uncap_opt_in) noexcept {
     if (B <= 0 || hc <= 0) return 0;
     // Mandatory OOB guard: when q8 (MMQ) OR dense W8A8 is active, draft_kv projects nb * hc rows
-    // through activation scratch sized for m_T rows. NEVER allow B * hc > m_T (prevents Xid 31!).
+    // through activation scratch sized for m_T rows. NEVER allow B * hc > m_T (prevents Xid 31).
     if (q8 || pf_gemm_w8a8_on) {
         if (m_T <= 0) return 0;
         const int64_t safe_b = (m_T / hc) & ~int64_t(63);
@@ -1276,6 +1538,9 @@ void prefill_zc_begin_run_agx(
     ext->s3_r_active_slot = -1;
     ext->s3_r_dbl_active = false;
     ext->fused_exit_packed = false;
+    ext->pieced_active_slot = -1;
+    ext->last_finished_send_mode = 0;
+    ext->cur_hand_slot = -1;
     const bool ok = run_eligible && (r_orig != nullptr) && (cap_T > 0) &&
                     (prefill_env().pf_cuda_graph == 0);
     ext->zc_layout_eligible = ok;
@@ -1302,7 +1567,16 @@ void prefill_zc_leave_run_agx(
         ext->zc_h2d_active_slot = -1;
         if (stream != nullptr && ext->unpack_done[hslot] != nullptr) {
             const strata::core::OnDevice on(ext->device);
-            if (cudaEventRecord(ext->unpack_done[hslot], static_cast<cudaStream_t>(stream)) == cudaSuccess) {
+            const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+            cudaEvent_t mtp_ev = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(ext->h2d_mu);
+                if (ext->s3_mtp_done_rec[hslot] && ext->s3_mtp_done_ev[hslot] != nullptr) {
+                    mtp_ev = ext->s3_mtp_done_ev[hslot];
+                }
+            }
+            if (mtp_ev != nullptr) (void) cudaStreamWaitEvent(cs, mtp_ev, 0);
+            if (cudaEventRecord(ext->unpack_done[hslot], cs) == cudaSuccess) {
                 std::lock_guard<std::mutex> lk(ext->h2d_mu);
                 ext->unpack_done_rec[hslot] = true;
             } else {
@@ -1338,6 +1612,9 @@ void prefill_zc_leave_run_agx(
     ext->s3_r_active_slot = -1;
     ext->s3_r_dbl_active = false;
     ext->fused_exit_packed = false;
+    ext->pieced_active_slot = -1;
+    ext->last_finished_send_mode = 0;
+    ext->cur_hand_slot = -1;
 }
 
 int prefill_s3_begin_chunk_agx(
@@ -1409,9 +1686,15 @@ bool prefill_mark_mtp_prefill_done_agx(
     int64_t first_needed,
     std::string& err) noexcept {
     if (!ext || mtp_stream == nullptr) return true;
-    if (!ext->s3_r_dbl_active || ext->s3_r_active_slot < 0) return true;
+    int slot = -1;
+    if (ext->s3_r_dbl_active && ext->s3_r_active_slot >= 0) {
+        slot = ext->s3_r_active_slot & 1;
+    } else if (ext->zc_h2d_active_slot >= 0) {
+        slot = ext->zc_h2d_active_slot & 1;
+    } else {
+        return true;
+    }
     if (p0 + T <= first_needed) return true;
-    const int slot = ext->s3_r_active_slot & 1;
     const strata::core::OnDevice on(ext->device);
     if (!ext->ensure_s3_events(err)) return false;
     if (cudaEventRecord(ext->s3_mtp_done_ev[slot], static_cast<cudaStream_t>(mtp_stream)) != cudaSuccess) {
@@ -1449,11 +1732,12 @@ bool prefill_try_fused_exit_pack_agx(
     }
     const int64_t D = N * HC;
     const size_t total_bytes = static_cast<size_t>(T) * static_cast<size_t>(D) * sizeof(uint16_t);
+    constexpr int kOutSlot = 0;
     const strata::core::OnDevice on(ext->device);
-    if (ext->d_bf16_out == nullptr || ext->bf16_out_dev_cap_bytes < total_bytes) {
+    if (ext->d_bf16_out[kOutSlot] == nullptr || ext->bf16_out_dev_cap_bytes[kOutSlot] < total_bytes) {
         if (!pf_fp32_vram_floor_ok(ext->device, total_bytes)) return false;
         std::string alloc_err;
-        if (!ext->ensure_bf16_producer(total_bytes, /*pieces=*/0, /*need_host=*/false, alloc_err)) {
+        if (!ext->ensure_bf16_producer(kOutSlot, total_bytes, /*pieces=*/0, /*need_host=*/false, alloc_err)) {
             return false;
         }
     }
@@ -1465,17 +1749,26 @@ bool prefill_try_fused_exit_pack_agx(
             return false;
         }
     }
-    if (ext->p2p_in_flight && ext->p2p_ev != nullptr) {
-        if (cudaStreamWaitEvent(cs, ext->p2p_ev, 0) != cudaSuccess) {
+    const int prev_p2p = (ext->cur_hand_slot >= 0) ? (ext->cur_hand_slot ^ 1) : ext->last_p2p_slot;
+    if (prev_p2p >= 0 && ext->p2p_in_flight[prev_p2p] && ext->p2p_ev[prev_p2p] != nullptr) {
+        if (cudaStreamWaitEvent(cs, ext->p2p_ev[prev_p2p], 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (ext->last_p2p_slot >= 0 && ext->last_p2p_slot != prev_p2p &&
+        ext->p2p_in_flight[ext->last_p2p_slot] && ext->p2p_ev[ext->last_p2p_slot] != nullptr) {
+        if (cudaStreamWaitEvent(cs, ext->p2p_ev[ext->last_p2p_slot], 0) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
     }
     if (!cuda::try_gr_write_and_pack_bf16_agx(
-            R, bo, inj, inj_ld, reinterpret_cast<uint16_t*>(ext->d_bf16_out), T, N, HC, stream)) {
+            R, bo, inj, inj_ld, reinterpret_cast<uint16_t*>(ext->d_bf16_out[kOutSlot]), T, N, HC, stream)) {
         return false;
     }
     ext->fused_exit_packed = true;
+    ext->fused_exit_packed_slot = kOutSlot;
     ext->fused_exit_packed_T = T;
     ext->fused_exit_packed_D = D;
     ext->fused_exit_packed_R = R;
@@ -1488,40 +1781,72 @@ bool prefill_arm_ckpt_stream_ev_agx(
     void* ver_stream,
     std::string& err) noexcept {
     if (!ext) return false;
+    {
+        // Prevent ckpt_ready_ev aliasing if an async stage checkpoint worker is still draining.
+        std::lock_guard<std::mutex> lk(ext->ckpt_mu);
+        if (!ext->join_ckpt_locked(err)) return false;
+    }
     const strata::core::OnDevice on(ext->device);
-    if (ext->ckpt_ready_ev == nullptr &&
-        cudaEventCreateWithFlags(&ext->ckpt_ready_ev, cudaEventDisableTiming) != cudaSuccess) {
-        err = std::string("prefill_agx: ckpt_ready_ev creation failed: ") +
-              cudaGetErrorString(cudaGetLastError());
-        return false;
+    if (ext->ckpt_ready_ev == nullptr) {
+        const cudaError_t ce = cudaEventCreateWithFlags(&ext->ckpt_ready_ev, cudaEventDisableTiming);
+        if (ce != cudaSuccess) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "prefill_agx: ckpt_ready_ev creation failed: dev=%d err=%d (%s)",
+                          ext->device, static_cast<int>(ce), cudaGetErrorString(ce));
+            err = buf;
+            return false;
+        }
     }
     if (pf_stream != nullptr) {
-        if (cudaEventRecord(ext->ckpt_ready_ev, static_cast<cudaStream_t>(pf_stream)) != cudaSuccess) {
-            err = std::string("prefill_agx: ckpt_ready_ev record failed: ") +
-                  cudaGetErrorString(cudaGetLastError());
+        const cudaStream_t pf_cs = static_cast<cudaStream_t>(pf_stream);
+        const cudaError_t re = cudaEventRecord(ext->ckpt_ready_ev, pf_cs);
+        if (re != cudaSuccess) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "prefill_agx: ckpt_ready_ev record failed: dev=%d err=%d (%s)",
+                          ext->device, static_cast<int>(re), cudaGetErrorString(re));
+            err = buf;
             return false;
         }
-        ext->ckpt_snap_pending = true;
+        (void) cudaStreamQuery(pf_cs);
+        ext->ckpt_snap_pending.store(true, std::memory_order_release);
     } else {
-        ext->ckpt_snap_pending = false;
+        ext->ckpt_snap_pending.store(false, std::memory_order_release);
     }
     if (ver_stream != nullptr && ver_stream != pf_stream) {
-        if (ext->ckpt_ver_ev == nullptr &&
-            cudaEventCreateWithFlags(&ext->ckpt_ver_ev, cudaEventDisableTiming) != cudaSuccess) {
-            err = std::string("prefill_agx: ckpt_ver_ev creation failed: ") +
-                  cudaGetErrorString(cudaGetLastError());
+        if (ext->ckpt_ver_ev == nullptr) {
+            const cudaError_t ce = cudaEventCreateWithFlags(&ext->ckpt_ver_ev, cudaEventDisableTiming);
+            if (ce != cudaSuccess) {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "prefill_agx: ckpt_ver_ev creation failed: dev=%d err=%d (%s)",
+                              ext->device, static_cast<int>(ce), cudaGetErrorString(ce));
+                err = buf;
+                return false;
+            }
+        }
+        const cudaStream_t ver_cs = static_cast<cudaStream_t>(ver_stream);
+        const cudaError_t re = cudaEventRecord(ext->ckpt_ver_ev, ver_cs);
+        if (re != cudaSuccess) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "prefill_agx: ckpt_ver_ev record failed: dev=%d err=%d (%s)",
+                          ext->device, static_cast<int>(re), cudaGetErrorString(re));
+            err = buf;
             return false;
         }
-        if (cudaEventRecord(ext->ckpt_ver_ev, static_cast<cudaStream_t>(ver_stream)) != cudaSuccess) {
-            err = std::string("prefill_agx: ckpt_ver_ev record failed: ") +
-                  cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        ext->ckpt_ver_ev_pending = true;
+        (void) cudaStreamQuery(ver_cs);
+        ext->ckpt_ver_ev_pending.store(true, std::memory_order_release);
     } else {
-        ext->ckpt_ver_ev_pending = false;
+        ext->ckpt_ver_ev_pending.store(false, std::memory_order_release);
     }
     return true;
+}
+
+void prefill_note_tail_force_mask_agx(uint32_t mask) noexcept {
+    if (!pf_pp4_async_tail_sync_enabled() || mask == 0u) return;
+    pf_pieced_tail_telemetry().note_force_mask(mask);
 }
 
 int prefill_zc_tail_sync_agx(
@@ -1535,16 +1860,57 @@ int prefill_zc_tail_sync_agx(
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
 
     // Record deferred non-P2P zero-copy H2D consumer-done event now that chunk compute + draft_kv finished.
+    // Under STRATA_PF_PP4_ASYNC_TAIL_SYNC=1 on the final stage, sync only unpack_done[hslot^1]
+    // (1-chunk-deep async consumer tail sync) and return 1 so the consumer worker overlaps immediately.
     if (ext->zc_h2d_active_slot >= 0) {
         const int hslot = ext->zc_h2d_active_slot & 1;
         ext->zc_h2d_active_slot = -1;
         if (ext->unpack_done[hslot] != nullptr) {
             const strata::core::OnDevice on(ext->device);
-            if (cudaEventRecord(ext->unpack_done[hslot], cs) == cudaSuccess) {
+            cudaEvent_t mtp_ev = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(ext->h2d_mu);
+                if (ext->s3_mtp_done_rec[hslot] && ext->s3_mtp_done_ev[hslot] != nullptr) {
+                    mtp_ev = ext->s3_mtp_done_ev[hslot];
+                }
+            }
+            if (mtp_ev != nullptr && cudaStreamWaitEvent(cs, mtp_ev, 0) != cudaSuccess) {
+                err = std::string("prefill_agx: async H2D mtp wait before unpack_done failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+            if (cudaEventRecord(ext->unpack_done[hslot], cs) != cudaSuccess) {
+                err = std::string("prefill_agx: async H2D unpack_done record failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+            (void) cudaStreamQuery(cs);
+            const int prev_h = hslot ^ 1;
+            cudaEvent_t prev_ev = nullptr;
+            {
                 std::lock_guard<std::mutex> lk(ext->h2d_mu);
                 ext->unpack_done_rec[hslot] = true;
-            } else {
-                (void) cudaGetLastError();
+                if (ext->unpack_done_rec[prev_h] && ext->unpack_done[prev_h] != nullptr) {
+                    prev_ev = ext->unpack_done[prev_h];
+                }
+            }
+            if (prefill_should_async_h2d_tail_sync_agx(
+                    pf_pp4_async_tail_sync_enabled(), is_downstream, has_next, force_full_sync, true)) {
+                if (prev_ev != nullptr && cudaEventSynchronize(prev_ev) != cudaSuccess) {
+                    err = std::string("prefill_agx: async H2D prev-slot tail sync failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                    return -1;
+                }
+                ext->s3_r_active_slot = -1;
+                ext->s3_r_dbl_active = false;
+                static std::atomic<bool> logged_h2d_tail{false};
+                if (!logged_h2d_tail.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr,
+                                 "strata-agx prefill: async H2D 1-chunk consumer tail sync active "
+                                 "(STRATA_PF_PP4_ASYNC_TAIL_SYNC=1, stage=%d, GPU%d)\n",
+                                 ext->stage_idx, ext->device);
+                }
+                return 1;
             }
         }
     }
@@ -1583,7 +1949,71 @@ int prefill_zc_tail_sync_agx(
             }
             return 1;
         }
+        // Opt-in PP4 1-chunk async tail sync for 4-piece P2P DMA CE (`STRATA_PF_PP4_ASYNC_TAIL_SYNC=1`):
+        // Uses ext->pieced_active_slot recorded in begin_agx (NEVER post-toggle hand_buf_), records
+        // pieced_tail_ev[pslot] on m.cs, and syncs ONLY pieced_tail_ev[pslot^1] (chunk k-2).
+        const bool pieced_enabled = pf_pp4_async_tail_sync_enabled();
+        if (has_next && ext->pieced_active_slot >= 0) {
+            const int pslot = ext->pieced_active_slot & 1;
+            const int finished_mode = ext->last_finished_send_mode;
+            ext->pieced_active_slot = -1;
+            ext->last_finished_send_mode = 0;
+            const bool next_p2p = (ext->next_stage != nullptr && ext->next_stage->bf16_in_p2p);
+            const bool mode_early = (finished_mode == kPfSendModePiecedP2pEarly ||
+                                     ext->pending_send_mode == kPfSendModePiecedP2pEarly);
+            const bool pieced_ok =
+                pieced_enabled && is_downstream && !force_full_sync && next_p2p && mode_early;
+            if (!pieced_ok) {
+                if (pieced_enabled && is_downstream) {
+                    uint32_t mbits = 0u;
+                    if (force_full_sync) mbits |= PfPiecedTailTelemetry::kMissForceFull;
+                    if (!next_p2p) mbits |= PfPiecedTailTelemetry::kMissNextNotP2p;
+                    if (!mode_early) mbits |= PfPiecedTailTelemetry::kMissModeNotEarly;
+                    pf_pieced_tail_telemetry().record_miss(mbits);
+                }
+                return 0;
+            }
+            const strata::core::OnDevice on(ext->device);
+            if (!ext->ensure_pieced_tail_events(err)) return -1;
+            if (cudaEventRecord(ext->pieced_tail_ev[pslot], cs) != cudaSuccess) {
+                err = std::string("prefill_agx: pieced P2P pieced_tail_ev record failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+            (void) cudaStreamQuery(cs);
+            const int prev_s = pslot ^ 1;
+            cudaEvent_t prev_ev = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(ext->h2d_mu);
+                ext->pieced_tail_rec[pslot] = true;
+                if (ext->pieced_tail_rec[prev_s] && ext->pieced_tail_ev[prev_s] != nullptr) {
+                    prev_ev = ext->pieced_tail_ev[prev_s];
+                }
+            }
+            if (prev_ev != nullptr && cudaEventSynchronize(prev_ev) != cudaSuccess) {
+                err = std::string("prefill_agx: pieced P2P prev-slot tail sync failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+            pf_pieced_tail_telemetry().record_hit();
+            static std::atomic<bool> logged_pieced_tail{false};
+            if (!logged_pieced_tail.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "strata-agx prefill: PP4 1-chunk async tail sync active "
+                             "(STRATA_PF_PP4_ASYNC_TAIL_SYNC=1, pieced P2P DMA CE, stage=%d, GPU%d)\n",
+                             ext->stage_idx, ext->device);
+            }
+            return 1;
+        }
+        if (pieced_enabled && is_downstream && has_next) {
+            uint32_t mbits = PfPiecedTailTelemetry::kMissNoPiecedSlot;
+            if (force_full_sync) mbits |= PfPiecedTailTelemetry::kMissForceFull;
+            pf_pieced_tail_telemetry().record_miss(mbits);
+        }
         return 0;
+    }
+    if (pf_pp4_async_tail_sync_enabled() && is_downstream && has_next) {
+        pf_pieced_tail_telemetry().record_miss(PfPiecedTailTelemetry::kMissZcPath);
     }
     const int slot = ext->zc_active_slot & 1;
 
@@ -1606,7 +2036,7 @@ int prefill_zc_tail_sync_agx(
     // 1-chunk-deep async tail sync on downstream stages (S1, S2, S3):
     // Sync ONLY the previous chunk's (slot ^ 1) completion event instead of blocking on the current
     // chunk's m.cs. Keeps GPU queue depth bounded to <= 1 chunk ahead (zero event overwrite, zero
-    // CPU runaway) while eliminating the ~1-2 ms inter-chunk CPU launch bubble on S1/S2/S3!
+    // CPU runaway) while eliminating the ~1-2 ms inter-chunk CPU launch bubble on S1/S2/S3.
     const bool allow_tail_async =
         is_downstream && !force_full_sync &&
         (has_next || prefill_env().pf_async_ckpt_mode >= 2);
@@ -1715,6 +2145,12 @@ void prefill_register_host_hand_agx(
     void* hand1,
     size_t slot_bytes) noexcept {
     if (!ext) return;
+    if (ext->h_bf16_borrowed && (ext->upstream_hand[0] != hand0 || ext->upstream_hand[1] != hand1)) {
+        ext->h_bf16[0] = nullptr;
+        ext->h_bf16[1] = nullptr;
+        ext->h_bf16_borrowed = false;
+        ext->bf16_host_cap_bytes = 0u;
+    }
     ext->upstream_hand[0] = hand0;
     ext->upstream_hand[1] = hand1;
     ext->upstream_hand_bytes = (hand0 != nullptr && hand1 != nullptr) ? slot_bytes : 0u;
@@ -1897,8 +2333,9 @@ int prefill_bf16_handoff_receive_agx(
     void* stream,
     std::string& err) noexcept {
     if (!ext) return 0;
+    ext->cur_hand_slot = hand_buf & 1;
 
-    // Fast path 0a: Zero-copy double-buffered BAR1-P2P consumer (Stages 1..3, +0.0 MiB VRAM, 0 D2D copies!).
+    // Fast path 0a: Zero-copy double-buffered BAR1-P2P consumer (Stages 1..3, +0.0 MiB VRAM, 0 D2D copies).
     if (ext->zc_in_active) {
         const int slot = ext->zc_in_slot & 1;
         const size_t row_bytes = static_cast<size_t>(D) * sizeof(float);
@@ -2032,7 +2469,7 @@ int prefill_bf16_handoff_receive_agx(
         }
         if (ext->bf16_in_p2p_sem) {
             const bool last_slice = (c0 + T >= ext->bf16_in_total_n);
-            const uint64_t timeout_ns = bar1_p2p_timeout_ms_to_ns(prefill_env().bar1_p2p_sem_timeout_ms);
+            const uint64_t timeout_ns = effective_prefill_spin_timeout_ns(ext->device);
             const uint32_t* d_abort = ext->d_p2p_ctrl
                 ? const_cast<const uint32_t*>(&ext->d_p2p_ctrl->abort_flag)
                 : nullptr;
@@ -2131,7 +2568,7 @@ int prefill_bf16_handoff_receive_agx(
     }
 
     // Fast path: chunk was asynchronously prefetched onto this GPU's h2d_stream while this GPU
-    // computed the previous chunk (`STRATA_PF_HANDOFF_ASYNC_H2D=1`). Zero serialized H2D stall on m.cs!
+    // computed the previous chunk (`STRATA_PF_HANDOFF_ASYNC_H2D=1`). Zero serialized H2D stall on m.cs.
     bool prefetched_hit = false;
     {
         std::lock_guard<std::mutex> lk(ext->h2d_mu);
@@ -2156,8 +2593,9 @@ int prefill_bf16_handoff_receive_agx(
             return -1;
         }
         // Zero-copy R_in[slot] pointer-flip for exact 0-ULP FP32 async H2D on final stage (non-P2P sm_86):
-        // skips 64 MiB local D2D copy and defers unpack_done[slot] record to chunk exit (WAR-safe!).
-        if (fmt_mode == kPfFmtFp32 && ext->zc_run_eligible && c0 == 0 && ext->next_stage == nullptr) {
+        // skips 64 MiB local D2D copy and defers unpack_done[slot] record to chunk exit (WAR-safe).
+        if (fmt_mode == kPfFmtFp32 && ext->zc_run_eligible &&
+            c0 == 0 && T == ext->bf16_in_total_n && ext->next_stage == nullptr) {
             dst_R = reinterpret_cast<float*>(ext->d_bf16_in[slot]);
             ext->zc_h2d_active_slot = slot;
             return 1;
@@ -2223,9 +2661,39 @@ int prefill_bf16_handoff_receive_agx(
         }
     }
     if (!copy_ok) {
+        {
+            std::lock_guard<std::mutex> lk(ext->h2d_mu);
+            ext->h2d_done_rec[slot] = false;
+        }
         err = std::string("prefill_agx: handoff H2D upload failed: ") +
               cudaGetErrorString(cudaGetLastError());
         return -1;
+    }
+    // Fix stale h2d_done[slot] fallback race: record h2d_done[slot] on cs immediately after the
+    // fallback host->device copy (+ WDDM cudaStreamQuery flush) so the producer's next d2h_stream
+    // wait on slot fences THIS fallback H2D instead of a stale prior prefetch event.
+    {
+        std::lock_guard<std::mutex> lk(ext->h2d_mu);
+        if (ext->h2d_done[slot] == nullptr && prefill_env().pf_handoff_async_h2d) {
+            const strata::core::OnDevice on(ext->device);
+            if (cudaEventCreateWithFlags(&ext->h2d_done[slot], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ext->h2d_done[slot] = nullptr;
+            }
+        }
+        if (ext->h2d_done[slot] != nullptr) {
+            const strata::core::OnDevice on(ext->device);
+            if (cudaEventRecord(ext->h2d_done[slot], cs) != cudaSuccess) {
+                ext->h2d_done_rec[slot] = false;
+                err = std::string("prefill_agx: fallback H2D h2d_done record failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+            (void) cudaStreamQuery(cs);
+            ext->h2d_done_rec[slot] = true;
+        } else {
+            ext->h2d_done_rec[slot] = false;
+        }
     }
     if (!direct_fp32_h2d) {
         Sm86L2ScopedWindow l2_scope(ext->device, stream, ext->d_bf16_in[slot], total_bytes);
@@ -2254,11 +2722,16 @@ int prefill_bf16_handoff_begin_agx(
     int64_t T,
     int64_t D,
     void* src_stream,
-    std::string& err) noexcept {
+    std::string& err,
+    bool next_idle) noexcept {
     if (ext && next_ext) {
         ext->link_next_stage(next_ext.get());
         if (ext->lb == 0) ext->stage_idx = 0;
         next_ext->stage_idx = ext->stage_idx + 1;
+    }
+    if (ext) {
+        ext->pieced_active_slot = -1;
+        ext->last_finished_send_mode = 0;
     }
     const int64_t ho_cfg = prefill_env().pf_handoff_bf16;
     const int p2p_direct_req = prefill_env().pf_p2p_direct;
@@ -2342,8 +2815,8 @@ int prefill_bf16_handoff_begin_agx(
                 // strictly AFTER next_run_.get() completes so we never race or UAF an active consumer.
                 if (ext->sm86_pf_wc_chan && ext->sm86_pf_wc_chan->initialized()) {
                     const strata::core::OnDevice on_prod_defer(ext->device);
-                    if (ext->pack_done == nullptr &&
-                        cudaEventCreateWithFlags(&ext->pack_done, cudaEventDisableTiming) != cudaSuccess) {
+                    if (ext->pack_done[slot] == nullptr &&
+                        cudaEventCreateWithFlags(&ext->pack_done[slot], cudaEventDisableTiming) != cudaSuccess) {
                         err = std::string("prefill_agx: sm86_pf_wc defer pack_done event creation failed: ") +
                               cudaGetErrorString(cudaGetLastError());
                         ext->pending_send_mode = 0;
@@ -2351,8 +2824,8 @@ int prefill_bf16_handoff_begin_agx(
                         return -1;
                     }
                     const cudaStream_t cs_defer = static_cast<cudaStream_t>(src_stream);
-                    if (cudaEventRecord(ext->pack_done, cs_defer) != cudaSuccess ||
-                        cudaEventSynchronize(ext->pack_done) != cudaSuccess) {
+                    if (cudaEventRecord(ext->pack_done[slot], cs_defer) != cudaSuccess ||
+                        cudaEventSynchronize(ext->pack_done[slot]) != cudaSuccess) {
                         err = std::string("prefill_agx: sm86_pf_wc defer pack_done sync failed: ") +
                               cudaGetErrorString(cudaGetLastError());
                         ext->pending_send_mode = 0;
@@ -2374,7 +2847,7 @@ int prefill_bf16_handoff_begin_agx(
                 wcfg.dim = D;
                 wcfg.n_slices = kWcSlices;
                 wcfg.use_wc_host = (wc_transport == Sm86PfHandoffTransport::kZeroD2dKernel);
-                wcfg.timeout_ns = bar1_p2p_timeout_ms_to_ns(prefill_env().bar1_p2p_sem_timeout_ms);
+                wcfg.timeout_ns = effective_prefill_spin_timeout_ns(next_ext->device);
                 wcfg.prod_dev = ext->device;
                 wcfg.cons_dev = next_ext->device;
                 wcfg.ext_payload[0] = ext->upstream_hand[0];
@@ -2402,8 +2875,8 @@ int prefill_bf16_handoff_begin_agx(
             }
 
             const strata::core::OnDevice on_prod(ext->device);
-            if (ext->pack_done == nullptr &&
-                cudaEventCreateWithFlags(&ext->pack_done, cudaEventDisableTiming) != cudaSuccess) {
+            if (ext->pack_done[slot] == nullptr &&
+                cudaEventCreateWithFlags(&ext->pack_done[slot], cudaEventDisableTiming) != cudaSuccess) {
                 err = std::string("prefill_agx: sm86_pf_wc pack_done event creation failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 ext->pending_send_mode = 0;
@@ -2411,7 +2884,7 @@ int prefill_bf16_handoff_begin_agx(
                 return -1;
             }
             const cudaStream_t cs_wc = static_cast<cudaStream_t>(src_stream);
-            if (cudaEventRecord(ext->pack_done, cs_wc) != cudaSuccess) {
+            if (cudaEventRecord(ext->pack_done[slot], cs_wc) != cudaSuccess) {
                 err = std::string("prefill_agx: sm86_pf_wc pack_done record failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 ext->pending_send_mode = 0;
@@ -2430,7 +2903,7 @@ int prefill_bf16_handoff_begin_agx(
                 return -1;
             }
             (void) cudaStreamQuery(cs_wc);
-            if (cudaEventSynchronize(ext->pack_done) != cudaSuccess) {
+            if (cudaEventSynchronize(ext->pack_done[slot]) != cudaSuccess) {
                 err = std::string("prefill_agx: sm86_pf_wc pack_done sync failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 ext->pending_send_mode = 0;
@@ -2460,7 +2933,7 @@ int prefill_bf16_handoff_begin_agx(
     Bar1P2pDirectMode direct_mode = bar1_p2p_resolve_direct_mode(
         p2p_direct_req, use_p2p, /*peer_no_p2p=*/false, /*strict_iommu=*/false, ext->device, next_ext->device);
 
-    // Propagate run_max_T downstream so every stage allocates slot 1 once at full ramp peak (zero reallocs!).
+    // Propagate run_max_T downstream so every stage allocates slot 1 once at full ramp peak (zero reallocs).
     if (ext->r_run_max_T > 0 && next_ext->r_slot0_cap_T > 0) {
         const int64_t prop_T = std::min<int64_t>(ext->r_run_max_T, next_ext->r_slot0_cap_T);
         if (prop_T > next_ext->r_run_max_T) next_ext->r_run_max_T = prop_T;
@@ -2514,8 +2987,8 @@ int prefill_bf16_handoff_begin_agx(
             static std::atomic<bool> logged_zc{false};
             if (!logged_zc.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr,
-                             "strata-agx prefill: zero-copy double-buffered BAR1-P2P active "
-                             "(transport=%s, +0.0 MiB on S1..S3, event-only, 0.0-ULP FP32, %.2f MiB/chunk, slot1=%.2f MiB)\n",
+                             "strata-agx prefill: double-buffered BAR1-P2P active "
+                             "(transport=%s, FP32, %.2f MiB/chunk, slot1=%.2f MiB)\n",
                              used_ce ? "dma-ce" : "bar1-sm32",
                              static_cast<double>(total_bytes) / (1024.0 * 1024.0),
                              static_cast<double>(alloc_bytes) / (1024.0 * 1024.0));
@@ -2525,7 +2998,7 @@ int prefill_bf16_handoff_begin_agx(
             return 1;
         }
         // First time zc_slot==1 before next_ext->d_bf16_in[1] is allocated:
-        // zero host pack_done sync — finish_agx allocates slot 1 (or degrades to slot 0) and enqueues GPU-fenced!
+        // zero host pack_done sync — finish_agx allocates slot 1 (or degrades to slot 0) and enqueues GPU-fenced.
         ext->pending_src_R = src_R;
         ext->pending_send_mode = kPfSendModeZcP2pDefer;
         return 1;
@@ -2545,6 +3018,10 @@ int prefill_bf16_handoff_begin_agx(
     }
 
     // Strict 600 MiB free VRAM floor checks for exact 0-ULP FP32 BAR1-P2P & double-buffered async H2D.
+    // On P2P paths (`use_p2p`), only `d_bf16_out[0]` is used (`+0 B` extra); on non-P2P async H2D
+    // links (`!use_p2p && async_h2d_req`), double-buffer `d_bf16_out[0..1]` when free VRAM permits
+    // (falling back to single-buffered `d_bf16_out[0]` fenced on `d2h_done[last_d2h_buf]` if tight).
+    bool use_dbl_out = false;
     if (fp32_bar1_p2p) {
         size_t need_in = 0u;
         {
@@ -2566,20 +3043,22 @@ int prefill_bf16_handoff_begin_agx(
         }
         if (direct_mode == Bar1P2pDirectMode::kAsyncSideStream) {
             const size_t need_out =
-                (ext->d_bf16_out == nullptr || ext->bf16_out_dev_cap_bytes < total_bytes) ? total_bytes : 0u;
+                (ext->d_bf16_out[0] == nullptr || ext->bf16_out_dev_cap_bytes[0] < total_bytes) ? total_bytes : 0u;
             if (!pf_fp32_vram_floor_ok(ext->device, need_out)) {
                 static std::atomic<bool> logged_p2p_deg{false};
                 if (!logged_p2p_deg.exchange(true, std::memory_order_relaxed)) {
                     std::fprintf(stderr,
-                                 "strata-agx prefill: 0-ULP FP32 BAR1-P2P direct=1 degraded to direct=2 "
+                                 "strata-agx prefill: FP32 BAR1-P2P direct=1 degraded to direct=2 "
                                  "(GPU%d free VRAM below 600 MiB floor for outgoing buffer)\n", ext->device);
                 }
                 direct_mode = Bar1P2pDirectMode::kZeroCopyDirect;
             }
         }
     } else if (fp32_async_h2d || fp32_p2p_pieced) {
-        const size_t need_out =
-            (ext->d_bf16_out == nullptr || ext->bf16_out_dev_cap_bytes < total_bytes) ? total_bytes : 0u;
+        const size_t need_out0 =
+            (ext->d_bf16_out[0] == nullptr || ext->bf16_out_dev_cap_bytes[0] < total_bytes) ? total_bytes : 0u;
+        const size_t need_out1 =
+            (ext->d_bf16_out[1] == nullptr || ext->bf16_out_dev_cap_bytes[1] < total_bytes) ? total_bytes : 0u;
         size_t need_in = 0u;
         {
             std::lock_guard<std::mutex> lk(next_ext->h2d_mu);
@@ -2589,7 +3068,7 @@ int prefill_bf16_handoff_begin_agx(
                 }
             }
         }
-        if (!pf_fp32_vram_floor_ok(ext->device, need_out) ||
+        if (!pf_fp32_vram_floor_ok(ext->device, need_out0) ||
             !pf_fp32_vram_floor_ok(next_ext->device, need_in)) {
             static std::atomic<bool> logged_h2d_floor{false};
             if (!logged_h2d_floor.exchange(true, std::memory_order_relaxed)) {
@@ -2601,6 +3080,17 @@ int prefill_bf16_handoff_begin_agx(
             ext->pending_send_mode = 0;
             ext->pending_src_R = nullptr;
             return 0;
+        }
+        if (fp32_async_h2d && pf_fp32_vram_floor_ok(ext->device, need_out0 + need_out1)) {
+            use_dbl_out = true;
+        }
+    } else if (!use_p2p && async_h2d_req) {
+        const size_t need_out0 =
+            (ext->d_bf16_out[0] == nullptr || ext->bf16_out_dev_cap_bytes[0] < total_bytes) ? total_bytes : 0u;
+        const size_t need_out1 =
+            (ext->d_bf16_out[1] == nullptr || ext->bf16_out_dev_cap_bytes[1] < total_bytes) ? total_bytes : 0u;
+        if (pf_fp32_vram_floor_ok(ext->device, need_out0 + need_out1)) {
+            use_dbl_out = true;
         }
     }
 
@@ -2615,12 +3105,12 @@ int prefill_bf16_handoff_begin_agx(
 
     const cudaStream_t cs = static_cast<cudaStream_t>(src_stream);
 
-    // STRATA_PF_P2P_DIRECT=2: Zero-copy direct 128-bit BAR1 push from m.R (0 MiB d_bf16_out VRAM!).
+    // STRATA_PF_P2P_DIRECT=2: Zero-copy direct 128-bit BAR1 push from m.R (0 MiB d_bf16_out VRAM).
     // Honors STRATA_PF_HANDOFF_BF16 (0=exact 0-ULP FP32, 1=raw BF16, 2=diagnostic pow2-FP16).
     if (direct_mode == Bar1P2pDirectMode::kZeroCopyDirect) {
         if (!ext->ensure_bar1_p2p_sem_resources(/*need_stream=*/false, err)) return -1;
-        if (cudaEventRecord(ext->pack_done, cs) != cudaSuccess ||
-            cudaEventSynchronize(ext->pack_done) != cudaSuccess) {
+        if (cudaEventRecord(ext->pack_done[slot], cs) != cudaSuccess ||
+            cudaEventSynchronize(ext->pack_done[slot]) != cudaSuccess) {
             err = std::string("prefill_agx: BAR1-P2P direct=2 compute sync failed: ") +
                   cudaGetErrorString(cudaGetLastError());
             return -1;
@@ -2629,7 +3119,7 @@ int prefill_bf16_handoff_begin_agx(
         if (!logged_z.exchange(true, std::memory_order_relaxed)) {
             std::fprintf(stderr,
                          "strata-agx prefill: BAR1-P2P zero-copy direct push active "
-                         "(STRATA_PF_P2P_DIRECT=2 [%s], 0 MiB d_bf16_out, %.2f MiB/chunk)\n",
+                         "(STRATA_PF_P2P_DIRECT=2 [%s], %.2f MiB/chunk)\n",
                          pf_handoff_fmt_name(fmt_mode),
                          static_cast<double>(total_bytes) / (1024.0 * 1024.0));
         }
@@ -2654,48 +3144,73 @@ int prefill_bf16_handoff_begin_agx(
         (void) cudaGetLastError();
     }
 
-    if (!ext->ensure_bf16_producer(total_bytes, hp, /*need_host=*/!use_p2p, err)) return -1;
+    const PrefillAsyncH2dOutPlan out_plan = prefill_plan_async_h2d_out_agx(
+        slot,
+        use_dbl_out,
+        ext->last_d2h_buf,
+        ext->d2h_in_flight[0],
+        ext->d2h_in_flight[1],
+        async_h2d_req,
+        prefill_env().pf_async_ckpt && ext->shadow_active,
+        ext->pack_done_rec[0],
+        ext->pack_done_rec[1]);
+    const int out_slot = out_plan.out_slot;
+
+    if (!ext->ensure_bf16_producer(out_slot, total_bytes, hp, /*need_host=*/!use_p2p, err, row_bytes)) return -1;
     if (direct_mode == Bar1P2pDirectMode::kAsyncSideStream) {
         if (!ext->ensure_bar1_p2p_sem_resources(/*need_stream=*/true, err)) return -1;
     }
 
-    // Ensure any prior outgoing read of ext->d_bf16_out (async D2H or peer copy/push) has completed
-    // before packing the new chunk into ext->d_bf16_out.
-    if (ext->last_d2h_buf >= 0 && ext->d2h_in_flight[ext->last_d2h_buf] &&
-        ext->d2h_done[ext->last_d2h_buf] != nullptr) {
-        if (cudaStreamWaitEvent(cs, ext->d2h_done[ext->last_d2h_buf], 0) != cudaSuccess) {
-            err = std::string("prefill_agx: handoff prev-D2H wait failed: ") +
-                  cudaGetErrorString(cudaGetLastError());
-            return -1;
-        }
-    }
-    if (ext->p2p_in_flight && ext->p2p_ev != nullptr) {
-        if (cudaStreamWaitEvent(cs, ext->p2p_ev, 0) != cudaSuccess) {
-            err = std::string("prefill_agx: handoff prev-P2P wait failed: ") +
-                  cudaGetErrorString(cudaGetLastError());
-            return -1;
-        }
-    }
-
     const bool skip_pack =
         ext->fused_exit_packed &&
+        (ext->fused_exit_packed_slot == out_slot) &&
         (fmt_mode == kPfFmtRawBf16) &&
         (direct_mode != Bar1P2pDirectMode::kZeroCopyDirect) &&
         (ext->fused_exit_packed_T == T) &&
         (ext->fused_exit_packed_D == D) &&
         (ext->fused_exit_packed_R == src_R) &&
-        (ext->d_bf16_out != nullptr) &&
-        (ext->bf16_out_dev_cap_bytes >= total_bytes);
+        (ext->d_bf16_out[out_slot] != nullptr) &&
+        (ext->bf16_out_dev_cap_bytes[out_slot] >= total_bytes);
     ext->fused_exit_packed = false;
-    if (!skip_pack && !pf_handoff_pack_dispatch(fmt_mode, src_R, ext->d_bf16_out, T, D, src_stream)) {
-        err = "prefill_agx: handoff pack failed";
-        return -1;
+    if (!skip_pack) {
+        // Ensure any prior outgoing read of ext->d_bf16_out[out_slot] (async D2H or peer copy/push)
+        // has completed before packing the new chunk into ext->d_bf16_out[out_slot].
+        // When double-buffered (`use_dbl_out`), fence only `d2h_done[slot]` so chunk k packs in
+        // parallel with chunk k-1's D2H on `slot^1`; when single-buffered, fence `d2h_done[last_d2h_buf]`.
+        if (out_plan.d2h_fence_slot >= 0 && ext->d2h_done[out_plan.d2h_fence_slot] != nullptr) {
+            if (cudaStreamWaitEvent(cs, ext->d2h_done[out_plan.d2h_fence_slot], 0) != cudaSuccess) {
+                err = std::string("prefill_agx: handoff prev-D2H wait failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+        }
+        const int prev_p2p = slot ^ 1;
+        if (ext->p2p_in_flight[prev_p2p] && ext->p2p_ev[prev_p2p] != nullptr) {
+            if (cudaStreamWaitEvent(cs, ext->p2p_ev[prev_p2p], 0) != cudaSuccess) {
+                err = std::string("prefill_agx: handoff prev-P2P wait failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+        }
+        if (ext->last_p2p_slot >= 0 && ext->last_p2p_slot != prev_p2p &&
+            ext->p2p_in_flight[ext->last_p2p_slot] && ext->p2p_ev[ext->last_p2p_slot] != nullptr) {
+            if (cudaStreamWaitEvent(cs, ext->p2p_ev[ext->last_p2p_slot], 0) != cudaSuccess) {
+                err = std::string("prefill_agx: handoff prev-P2P wait failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+        }
+        if (!pf_handoff_pack_dispatch(fmt_mode, src_R, ext->d_bf16_out[out_slot], T, D, src_stream)) {
+            err = "prefill_agx: handoff pack failed";
+            return -1;
+        }
     }
-    if (cudaEventRecord(ext->pack_done, cs) != cudaSuccess) {
+    if (cudaEventRecord(ext->pack_done[slot], cs) != cudaSuccess) {
         err = std::string("prefill_agx: handoff pack_done record failed: ") +
               cudaGetErrorString(cudaGetLastError());
         return -1;
     }
+    ext->pack_done_rec[slot] = true;
 
     if (direct_mode == Bar1P2pDirectMode::kAsyncSideStream) {
         static std::atomic<bool> logged_a{false};
@@ -2706,7 +3221,7 @@ int prefill_bf16_handoff_begin_agx(
                          pf_handoff_fmt_name(fmt_mode),
                          static_cast<double>(total_bytes) / (1024.0 * 1024.0));
         }
-        if (cudaEventSynchronize(ext->pack_done) != cudaSuccess) {
+        if (cudaEventSynchronize(ext->pack_done[slot]) != cudaSuccess) {
             err = std::string("prefill_agx: BAR1-P2P direct=1 pack_done sync failed: ") +
                   cudaGetErrorString(cudaGetLastError());
             return -1;
@@ -2757,14 +3272,16 @@ int prefill_bf16_handoff_begin_agx(
                 int issued = 0;
                 std::string p2p_err;
                 if (global_pf_p2p_pieced_dma_ce_router().enqueue_pieced_p2p_async(
-                        ext->device, next_ext->device, ext->d_bf16_out, dst_slot_ptr,
+                        ext->device, next_ext->device, ext->d_bf16_out[0], dst_slot_ptr,
                         T, row_bytes, req_pcs,
-                        static_cast<void*>(ext->pack_done), dst_unpack_ev,
-                        piece_ev_ptrs, req_pcs, static_cast<void*>(ext->p2p_ev),
+                        static_cast<void*>(ext->pack_done[slot]), dst_unpack_ev,
+                        piece_ev_ptrs, req_pcs, static_cast<void*>(ext->p2p_ev[slot]),
                         /*is_early_enqueue=*/true, issued, p2p_err)) {
-                    ext->p2p_in_flight = true;
+                    ext->p2p_in_flight[slot] = true;
+                    ext->last_p2p_slot = slot;
                     ext->pending_hp = issued;
                     ext->pending_send_mode = kPfSendModePiecedP2pEarly;
+                    ext->pieced_active_slot = slot;
                     return 1;
                 }
                 if (!p2p_err.empty()) {
@@ -2778,7 +3295,7 @@ int prefill_bf16_handoff_begin_agx(
             ext->pending_send_mode = 2;
             return 1;
         }
-        if (cudaEventSynchronize(ext->pack_done) != cudaSuccess) {
+        if (cudaEventSynchronize(ext->pack_done[slot]) != cudaSuccess) {
             err = std::string("prefill_agx: P2P handoff pack sync failed: ") +
                   cudaGetErrorString(cudaGetLastError());
             return -1;
@@ -2788,7 +3305,7 @@ int prefill_bf16_handoff_begin_agx(
     }
 
     // Host-staged async D2H on dedicated non-blocking side stream (overlaps next chunk & H2D).
-    bool ok = cudaStreamWaitEvent(ext->d2h_stream, ext->pack_done, 0) == cudaSuccess;
+    bool ok = cudaStreamWaitEvent(ext->d2h_stream, ext->pack_done[slot], 0) == cudaSuccess;
     if (ok) {
         cudaEvent_t prev_h2d_ev = nullptr;
         {
@@ -2808,14 +3325,14 @@ int prefill_bf16_handoff_begin_agx(
             pf_handoff_piece(T, hp, i, r0, nr);
             if (nr > 0) {
                 ok = cudaMemcpyAsync(hbuf + static_cast<size_t>(r0) * row_bytes,
-                                     ext->d_bf16_out + static_cast<size_t>(r0) * row_bytes,
+                                     ext->d_bf16_out[out_slot] + static_cast<size_t>(r0) * row_bytes,
                                      static_cast<size_t>(nr) * row_bytes,
                                      cudaMemcpyDeviceToHost, ext->d2h_stream) == cudaSuccess;
             }
             ok = ok && cudaEventRecord(ext->piece_ev[slot][i], ext->d2h_stream) == cudaSuccess;
         }
     } else if (ok) {
-        ok = cudaMemcpyAsync(hbuf, ext->d_bf16_out, total_bytes,
+        ok = cudaMemcpyAsync(hbuf, ext->d_bf16_out[out_slot], total_bytes,
                              cudaMemcpyDeviceToHost, ext->d2h_stream) == cudaSuccess;
     }
     ok = ok && cudaEventRecord(ext->d2h_done[slot], ext->d2h_stream) == cudaSuccess;
@@ -2832,13 +3349,27 @@ int prefill_bf16_handoff_begin_agx(
     // Opt-in double-buffered async consumer H2D prefetch (`STRATA_PF_HANDOFF_ASYNC_H2D=1`, also
     // active under X570 micro-slicing with uplink arbitration lease):
     // Queued BEFORE next_run_.get() while next_ext is still computing chunk k-1 on slot (1-slot),
-    // pulling chunk k's payload over PCIe Gen4 x4 into next_ext->d_bf16_in[slot] in parallel!
+    // pulling chunk k's payload over PCIe Gen4 x4 into next_ext->d_bf16_in[slot] in parallel.
+    // When `!next_run_.valid()` (`next_idle`), prewarm consumer buffers under `next_ext->h2d_mu`
+    // so Chunk 0 overlaps immediately instead of falling back to synchronous H2D on `cs`.
     if (prefill_env().pf_handoff_async_h2d) {
         std::lock_guard<std::mutex> lk(next_ext->h2d_mu);
-        if (next_ext->h2d_stream != nullptr &&
-            next_ext->h2d_done[slot] != nullptr &&
-            next_ext->d_bf16_in[slot] != nullptr &&
-            next_ext->bf16_in_dev_cap_bytes[slot] >= total_bytes) {
+        bool slot_ready =
+            (next_ext->h2d_stream != nullptr &&
+             next_ext->h2d_done[slot] != nullptr &&
+             next_ext->d_bf16_in[slot] != nullptr &&
+             next_ext->bf16_in_dev_cap_bytes[slot] >= total_bytes);
+        if (prefill_should_prewarm_async_h2d_agx(true, next_idle, slot_ready)) {
+            if (!next_ext->ensure_bf16_in_async_locked(total_bytes, row_bytes, err)) {
+                return -1;
+            }
+            slot_ready =
+                (next_ext->h2d_stream != nullptr &&
+                 next_ext->h2d_done[slot] != nullptr &&
+                 next_ext->d_bf16_in[slot] != nullptr &&
+                 next_ext->bf16_in_dev_cap_bytes[slot] >= total_bytes);
+        }
+        if (slot_ready) {
             const strata::core::OnDevice on_next(next_ext->device);
             bool h2d_ok = true;
             if (next_ext->unpack_done_rec[slot] && next_ext->unpack_done[slot] != nullptr) {
@@ -2885,9 +3416,16 @@ int prefill_bf16_handoff_begin_agx(
     }
 
     // When STRATA_PF_ASYNC_CKPT>=1 shadow is active, drop blocking pack_done host sync (d2h_stream
-    // and next-chunk pack are strictly GPU event-ordered via pack_done / d2h_done / h2d_done!).
-    if (!(prefill_env().pf_async_ckpt && ext->shadow_active)) {
-        if (cudaEventSynchronize(ext->pack_done) != cudaSuccess) {
+    // and next-chunk pack are strictly GPU event-ordered via pack_done / d2h_done / h2d_done).
+    // When STRATA_PF_HANDOFF_ASYNC_H2D=1 is active, bound producer queue depth to 1 chunk ahead
+    // by syncing only pack_done[slot^1] (after flushing cs for WDDM) with double-buffered d_bf16_out[2]
+    // (or single-buffered d2h_done[last_d2h_buf] fence).
+    if (async_h2d_req) {
+        (void) cudaStreamQuery(cs);
+    }
+    if (out_plan.sync_pack_host && out_plan.sync_pack_slot >= 0 &&
+        ext->pack_done[out_plan.sync_pack_slot] != nullptr) {
+        if (cudaEventSynchronize(ext->pack_done[out_plan.sync_pack_slot]) != cudaSuccess) {
             err = std::string("prefill_agx: handoff pack_done sync failed: ") +
                   cudaGetErrorString(cudaGetLastError());
             return -1;
@@ -2923,6 +3461,7 @@ int prefill_bf16_handoff_finish_agx(
     const size_t total_bytes = static_cast<size_t>(T) * row_bytes;
     const int slot = hand_buf & 1;
     ext->pending_send_mode = 0;
+    ext->last_finished_send_mode = 0;
 
     if (mode == 5) {
         if (!ext->sm86_pf_wc_chan || !ext->sm86_pf_wc_chan->initialized()) {
@@ -2993,7 +3532,7 @@ int prefill_bf16_handoff_finish_agx(
         wcfg.dim = D;
         wcfg.n_slices = kSm86PfHandoffDefSlices;
         wcfg.use_wc_host = (wc_transport == Sm86PfHandoffTransport::kZeroD2dKernel);
-        wcfg.timeout_ns = bar1_p2p_timeout_ms_to_ns(prefill_env().bar1_p2p_sem_timeout_ms);
+        wcfg.timeout_ns = effective_prefill_spin_timeout_ns(next_ext->device);
         wcfg.prod_dev = ext->device;
         wcfg.cons_dev = next_ext->device;
         wcfg.ext_payload[0] = ext->upstream_hand[0];
@@ -3030,7 +3569,7 @@ int prefill_bf16_handoff_finish_agx(
 
     if (mode == kPfSendModeZcP2pEarly) {
         const int zslot = ext->zc_pending_slot & 1;
-        // Pre-allocate next_ext->d_bf16_in[1] once while next_ext is idle so chunk 1 hits early-enqueue too!
+        // Pre-allocate next_ext->d_bf16_in[1] once while next_ext is idle so chunk 1 hits early-enqueue too.
         if (zslot == 0 && ext->zc_pending_alloc_bytes > 0u) {
             bool floor_blocked = false;
             (void) next_ext->ensure_zc_slot1(ext->zc_pending_alloc_bytes, floor_blocked);
@@ -3059,7 +3598,7 @@ int prefill_bf16_handoff_finish_agx(
             if (next_ext->ensure_zc_slot1(ab, floor_blocked)) {
                 dst_ptr = next_ext->d_bf16_in[1];
             } else {
-                // Graceful 600 MiB VRAM-floor fallback: target next_ext's R_slot[0] (0 MiB extra!).
+                // Graceful 600 MiB VRAM-floor fallback: target next_ext's R_slot[0] (0 MiB extra).
                 dst_slot = 0;
                 dst_ptr = next_ext->r_slot0_ptr;
             }
@@ -3089,7 +3628,7 @@ int prefill_bf16_handoff_finish_agx(
         }
         uint32_t wait_free_gen = 0u;
         const uint32_t gen = ext->p2p_chan.begin_send(wait_free_gen);
-        const uint64_t timeout_ns = bar1_p2p_timeout_ms_to_ns(prefill_env().bar1_p2p_sem_timeout_ms);
+        const uint64_t timeout_ns = effective_prefill_spin_timeout_ns(ext->device);
         const uint32_t* d_abort = ext->d_p2p_ctrl
             ? const_cast<const uint32_t*>(&ext->d_p2p_ctrl->abort_flag)
             : nullptr;
@@ -3099,8 +3638,8 @@ int prefill_bf16_handoff_finish_agx(
 
         const strata::core::OnDevice on_s(ext->device);
         if (mode == 3) {
-            // STRATA_PF_P2P_DIRECT=1: Async non-blocking p2p_stream overlap (compute stream m.cs returns immediately!).
-            if (cudaStreamWaitEvent(ext->p2p_stream, ext->pack_done, 0) != cudaSuccess) {
+            // STRATA_PF_P2P_DIRECT=1: Async non-blocking p2p_stream overlap (compute stream m.cs returns immediately).
+            if (cudaStreamWaitEvent(ext->p2p_stream, ext->pack_done[slot], 0) != cudaSuccess) {
                 err = std::string("prefill_agx: BAR1-P2P direct=1 pack_done wait failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 return -1;
@@ -3112,22 +3651,23 @@ int prefill_bf16_handoff_finish_agx(
             }
             const bool pushed = (fmt_mode == kPfFmtFp32)
                 ? cuda::try_bar1_p2p_push_fp32_publish_agx(
-                      reinterpret_cast<const float*>(ext->d_bf16_out),
+                      reinterpret_cast<const float*>(ext->d_bf16_out[0]),
                       reinterpret_cast<float*>(next_ext->d_bf16_in[p2p_slot]),
                       T * D, ext->d_p2p_push_cta_ctr, next_ext->d_p2p_ready_sem, gen, d_abort, ext->p2p_stream)
                 : cuda::try_bar1_p2p_push_bf16_publish_agx(
-                      reinterpret_cast<const uint16_t*>(ext->d_bf16_out),
+                      reinterpret_cast<const uint16_t*>(ext->d_bf16_out[0]),
                       reinterpret_cast<uint16_t*>(next_ext->d_bf16_in[p2p_slot]),
                       static_cast<int64_t>(total_bytes / sizeof(uint16_t)),
                       ext->d_p2p_push_cta_ctr, next_ext->d_p2p_ready_sem, gen, d_abort, ext->p2p_stream);
-            if (!pushed || cudaEventRecord(ext->p2p_ev, ext->p2p_stream) != cudaSuccess) {
+            if (!pushed || cudaEventRecord(ext->p2p_ev[slot], ext->p2p_stream) != cudaSuccess) {
                 err = std::string("prefill_agx: BAR1-P2P direct=1 push+publish failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 return -1;
             }
-            ext->p2p_in_flight = true;
+            ext->p2p_in_flight[slot] = true;
+            ext->last_p2p_slot = slot;
         } else {
-            // STRATA_PF_P2P_DIRECT=2: Zero-copy direct push from m.R into peer d_bf16_in + release semaphore!
+            // STRATA_PF_P2P_DIRECT=2: Zero-copy direct push from m.R into peer d_bf16_in + release semaphore.
             const float* src_r = ext->pending_src_R;
             ext->pending_src_R = nullptr;
             if (wait_free_gen > 0u &&
@@ -3153,9 +3693,10 @@ int prefill_bf16_handoff_finish_agx(
                 err = "prefill_agx: BAR1-P2P direct=2 push+publish failed";
                 return -1;
             }
-            ext->p2p_in_flight = false;
+            ext->p2p_in_flight[slot] = false;
         }
 
+        ext->last_finished_send_mode = mode;
         next_ext->bf16_in_active = true;
         next_ext->bf16_in_p2p = true;
         next_ext->bf16_in_p2p_sem = true;
@@ -3190,8 +3731,9 @@ int prefill_bf16_handoff_finish_agx(
         next_ext->bf16_in_host = nullptr;
         next_ext->bf16_in_piece_ev = (issued > 1) ? ext->piece_ev[slot] : nullptr;
         next_ext->bf16_in_pieces = (issued > 1) ? issued : 0;
-        next_ext->bf16_in_ev = ext->p2p_ev;
+        next_ext->bf16_in_ev = ext->p2p_ev[slot];
         next_ext->bf16_in_total_n = T;
+        ext->last_finished_send_mode = kPfSendModePiecedP2pEarly;
         return 1;
     }
 
@@ -3218,12 +3760,15 @@ int prefill_bf16_handoff_finish_agx(
             int issued = 0;
             std::string p2p_err;
             if (global_pf_p2p_pieced_dma_ce_router().enqueue_pieced_p2p_async(
-                    ext->device, next_ext->device, ext->d_bf16_out, next_ext->d_bf16_in[slot],
+                    ext->device, next_ext->device, ext->d_bf16_out[0], next_ext->d_bf16_in[slot],
                     T, row_bytes, req_pcs,
-                    static_cast<void*>(ext->pack_done), dst_unpack_ev,
-                    piece_ev_ptrs, req_pcs, static_cast<void*>(ext->p2p_ev),
+                    static_cast<void*>(ext->pack_done[slot]), dst_unpack_ev,
+                    piece_ev_ptrs, req_pcs, static_cast<void*>(ext->p2p_ev[slot]),
                     /*is_early_enqueue=*/false, issued, p2p_err)) {
-                ext->p2p_in_flight = true;
+                ext->p2p_in_flight[slot] = true;
+                ext->last_p2p_slot = slot;
+                ext->pieced_active_slot = slot;
+                ext->last_finished_send_mode = kPfSendModePiecedP2pEarly;
                 next_ext->bf16_in_active = true;
                 next_ext->bf16_in_p2p = true;
                 next_ext->bf16_in_p2p_sem = false;
@@ -3235,7 +3780,7 @@ int prefill_bf16_handoff_finish_agx(
                 next_ext->bf16_in_host = nullptr;
                 next_ext->bf16_in_piece_ev = (issued > 1) ? ext->piece_ev[slot] : nullptr;
                 next_ext->bf16_in_pieces = (issued > 1) ? issued : 0;
-                next_ext->bf16_in_ev = ext->p2p_ev;
+                next_ext->bf16_in_ev = ext->p2p_ev[slot];
                 next_ext->bf16_in_total_n = T;
                 return 1;
             }
@@ -3245,7 +3790,7 @@ int prefill_bf16_handoff_finish_agx(
             }
             // Small-tail (<64 KiB) or capture fallback: fence pack_done before legacy mode==2
             // peer copy since begin_agx skipped blocking pack_done sync under pf_p2p_pieced_dma_ce.
-            if (ext->pack_done != nullptr && cudaEventSynchronize(ext->pack_done) != cudaSuccess) {
+            if (ext->pack_done[slot] != nullptr && cudaEventSynchronize(ext->pack_done[slot]) != cudaSuccess) {
                 err = std::string("prefill_agx: P2P fallback pack sync failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 return -1;
@@ -3256,11 +3801,11 @@ int prefill_bf16_handoff_finish_agx(
         const strata::core::OnDevice on_s(ext->device);
         std::string ce_err;
         if (global_vulcan_dma_ce_router().try_copy_p2p_async(
-                next_ext->device, next_ext->d_bf16_in[slot], ext->device, ext->d_bf16_out,
+                next_ext->device, next_ext->d_bf16_in[slot], ext->device, ext->d_bf16_out[0],
                 total_bytes, src_stream, nullptr, nullptr, 0u, ce_err)) {
             void* ce_st = global_vulcan_dma_ce_router().get_ce_stream(ext->device, VulcanDmaTransferKind::kP2P);
             if (ce_st == nullptr ||
-                cudaEventRecord(ext->p2p_ev, static_cast<cudaStream_t>(ce_st)) != cudaSuccess) {
+                cudaEventRecord(ext->p2p_ev[slot], static_cast<cudaStream_t>(ce_st)) != cudaSuccess) {
                 err = std::string("prefill_agx: P2P DMA CE event record failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 return -1;
@@ -3270,14 +3815,16 @@ int prefill_bf16_handoff_finish_agx(
                 err = ce_err;
                 return -1;
             }
-            if (cudaMemcpyPeerAsync(next_ext->d_bf16_in[slot], next_ext->device, ext->d_bf16_out, ext->device, total_bytes, cs) != cudaSuccess ||
-                cudaEventRecord(ext->p2p_ev, cs) != cudaSuccess) {
+            if (cudaMemcpyPeerAsync(next_ext->d_bf16_in[slot], next_ext->device, ext->d_bf16_out[0], ext->device, total_bytes, cs) != cudaSuccess ||
+                cudaEventRecord(ext->p2p_ev[slot], cs) != cudaSuccess) {
                 err = std::string("prefill_agx: P2P handoff peer copy failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 return -1;
             }
         }
-        ext->p2p_in_flight = true;
+        ext->p2p_in_flight[slot] = true;
+        ext->last_p2p_slot = slot;
+        ext->last_finished_send_mode = mode;
         next_ext->bf16_in_active = true;
         next_ext->bf16_in_p2p = true;
         next_ext->bf16_in_p2p_sem = false;
@@ -3289,14 +3836,14 @@ int prefill_bf16_handoff_finish_agx(
         next_ext->bf16_in_host = nullptr;
         next_ext->bf16_in_piece_ev = nullptr;
         next_ext->bf16_in_pieces = 0;
-        next_ext->bf16_in_ev = ext->p2p_ev;
+        next_ext->bf16_in_ev = ext->p2p_ev[slot];
         next_ext->bf16_in_total_n = T;
         return 1;
     }
 
     // Arm double-buffered async H2D slots while next_ext is idle so subsequent chunks prefetch cleanly.
     if (prefill_env().pf_handoff_async_h2d) {
-        if (!next_ext->ensure_bf16_in_async(total_bytes, err)) return -1;
+        if (!next_ext->ensure_bf16_in_async(total_bytes, err, row_bytes)) return -1;
     }
 
     const int hp = std::clamp(ext->pending_hp > 0 ? ext->pending_hp : hand_pieces, 0, kPfHandoffPiecesMax);
@@ -3340,6 +3887,9 @@ void prefill_bf16_handoff_clear_in_agx(ExtPtr<PrefillExt>& ext) noexcept {
     ext->s3_r_active_slot = -1;
     ext->s3_r_dbl_active = false;
     ext->fused_exit_packed = false;
+    ext->pieced_active_slot = -1;
+    ext->last_finished_send_mode = 0;
+    ext->cur_hand_slot = -1;
     ext->bf16_in_active = false;
     ext->bf16_in_p2p = false;
     ext->bf16_in_p2p_sem = false;
@@ -3359,6 +3909,354 @@ void prefill_bf16_handoff_clear_in_agx(ExtPtr<PrefillExt>& ext) noexcept {
     ext->sm86_pf_wc_in_gen = 0u;
     ext->sm86_pf_wc_in_T = 0;
     ext->sm86_pf_wc_in_D = 0;
+    ext->packed_ce_in_active = false;
+    ext->packed_ce_in_slot = 0;
+    ext->packed_ce_in_mode = kPfFmtFp32;
+    ext->packed_ce_in_row_bytes = 0u;
+    ext->packed_ce_in_total_n = 0;
+    ext->packed_ce_in_pieces = 0;
+    ext->packed_ce_in_piece_ev = nullptr;
+    ext->packed_ce_in_ev = nullptr;
+}
+
+int prefill_packed_handoff_enqueue_agx(
+    ExtPtr<PrefillExt>& ext,
+    ExtPtr<PrefillExt>& next_ext,
+    int hand_buf,
+    const float* src_R,
+    int64_t T,
+    int64_t D,
+    void* src_stream,
+    std::string& err) noexcept {
+    if (next_ext) {
+        next_ext->packed_ce_in_active = false;
+        next_ext->packed_ce_in_piece_ev = nullptr;
+        next_ext->packed_ce_in_pieces = 0;
+        next_ext->packed_ce_in_ev = nullptr;
+    }
+    const bool ce_enabled = pf_packed_handoff_ce_enabled();
+    if (!ce_enabled || !ext || !next_ext || src_R == nullptr || src_stream == nullptr ||
+        T <= 0 || D <= 0 || ext->device == next_ext->device) {
+        return 0;
+    }
+
+    ext->link_next_stage(next_ext.get());
+    const int slot = hand_buf & 1;
+    const bool bf16_opt_in = pf_packed_handoff_bf16_enabled();
+
+    // Check active zero-copy R_slot[1] collision and pointer aliasing before touching d_bf16_in[0..1].
+    const bool zc_busy =
+        ext->zc_in_active || next_ext->zc_in_active ||
+        ext->zc_active_slot >= 0 || next_ext->zc_active_slot >= 0 ||
+        next_ext->zc_h2d_active_slot >= 0 ||
+        ext->zc_p2p_in_flight || next_ext->zc_p2p_in_flight;
+
+    size_t out_cap = ext->bf16_out_dev_cap_bytes[0];
+    size_t in_cap_min = 0u;
+    bool ptr_alias = false;
+    {
+        std::lock_guard<std::mutex> lk(next_ext->h2d_mu);
+        const size_t c0 = (next_ext->d_bf16_in[0] != nullptr) ? next_ext->bf16_in_dev_cap_bytes[0] : 0u;
+        const size_t c1 = (next_ext->d_bf16_in[1] != nullptr) ? next_ext->bf16_in_dev_cap_bytes[1] : 0u;
+        in_cap_min = std::min(c0, c1);
+        if (next_ext->r_slot0_ptr != nullptr &&
+            (reinterpret_cast<const void*>(next_ext->d_bf16_in[0]) == static_cast<const void*>(next_ext->r_slot0_ptr) ||
+             reinterpret_cast<const void*>(next_ext->d_bf16_in[1]) == static_cast<const void*>(next_ext->r_slot0_ptr))) {
+            ptr_alias = true;
+        }
+    }
+    if (ext->d_bf16_out[0] != nullptr &&
+        reinterpret_cast<const void*>(ext->d_bf16_out[0]) == static_cast<const void*>(src_R)) {
+        ptr_alias = true;
+    }
+
+    const size_t row_bytes_probe = static_cast<size_t>(D) * (bf16_opt_in ? sizeof(uint16_t) : sizeof(float));
+    const size_t total_bytes_probe = static_cast<size_t>(T) * row_bytes_probe;
+    const size_t need_out = (ext->d_bf16_out[0] == nullptr || out_cap < total_bytes_probe) ? total_bytes_probe : 0u;
+    size_t need_in = 0u;
+    {
+        std::lock_guard<std::mutex> lk(next_ext->h2d_mu);
+        for (int b = 0; b < 2; ++b) {
+            if (next_ext->d_bf16_in[b] == nullptr || next_ext->bf16_in_dev_cap_bytes[b] < total_bytes_probe) {
+                need_in += total_bytes_probe;
+            }
+        }
+    }
+    const bool alloc_floor_ok =
+        pf_packed_vram_floor_ok(ext->device, need_out) &&
+        pf_packed_vram_floor_ok(next_ext->device, need_in);
+
+    const PrefillPackedCeDecision dec = prefill_eval_packed_handoff_ce_agx(
+        ce_enabled, bf16_opt_in, T, D, zc_busy, ptr_alias, out_cap, in_cap_min, alloc_floor_ok);
+    if (!dec.active) {
+        return 0;
+    }
+
+    const int fmt_mode = dec.fmt_mode;
+    const size_t row_bytes = dec.row_bytes;
+    const size_t total_bytes = dec.total_bytes;
+
+    const cudaStream_t cs = static_cast<cudaStream_t>(src_stream);
+    const strata::core::OnDevice on_s(ext->device);
+    {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+    }
+
+    // Pre-check pieced DMA CE plan before allocating or packing so tiny/ineligible batches fall back with 0 work.
+    const int req_pcs = kPfP2pPiecedDefaultPieces;
+    const PfP2pPiecedPlan pre_plan = pf_p2p_compute_pieced_plan(
+        /*enabled=*/true, /*p2p_available=*/true, /*is_capturing=*/false, T, row_bytes, req_pcs, true);
+    if (!pre_plan.active) {
+        return 0;
+    }
+
+    if (!ext->ensure_bf16_producer(/*out_slot=*/0, total_bytes, req_pcs, /*need_host=*/false, err, row_bytes) ||
+        !ext->ensure_p2p_piece_events(req_pcs, err) ||
+        !next_ext->ensure_bf16_in_p2p_slot(0, total_bytes, err, row_bytes) ||
+        !next_ext->ensure_bf16_in_p2p_slot(1, total_bytes, err, row_bytes)) {
+        return -1;
+    }
+
+    // Fence any prior CE P2P read from ext->d_bf16_out[0] before packing this super-batch.
+    for (int b = 0; b < 2; ++b) {
+        if (ext->p2p_in_flight[b] && ext->p2p_ev[b] != nullptr) {
+            if (cudaStreamWaitEvent(cs, ext->p2p_ev[b], 0) != cudaSuccess) {
+                err = std::string("prefill_agx: packed CE prev-P2P wait failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+        }
+    }
+    if (!pf_handoff_pack_dispatch(fmt_mode, src_R, ext->d_bf16_out[0], T, D, src_stream)) {
+        err = "prefill_agx: packed CE handoff pack failed";
+        return -1;
+    }
+    if (cudaEventRecord(ext->pack_done[slot], cs) != cudaSuccess) {
+        err = std::string("prefill_agx: packed CE pack_done record failed: ") +
+              cudaGetErrorString(cudaGetLastError());
+        return -1;
+    }
+    ext->pack_done_rec[slot] = true;
+
+    uint8_t* dst_slot_ptr = nullptr;
+    void* dst_unpack_ev = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(next_ext->h2d_mu);
+        if (next_ext->d_bf16_in[slot] == nullptr || next_ext->bf16_in_dev_cap_bytes[slot] < total_bytes) {
+            return 0;
+        }
+        dst_slot_ptr = next_ext->d_bf16_in[slot];
+        if (next_ext->unpack_done_rec[slot] && next_ext->unpack_done[slot] != nullptr) {
+            dst_unpack_ev = static_cast<void*>(next_ext->unpack_done[slot]);
+        }
+    }
+
+    int issued = 0;
+    auto& router = global_pf_p2p_pieced_dma_ce_router();
+    if (router.enabled()) {
+        void* piece_ev_ptrs[kPfP2pPiecedMaxPieces] = {};
+        for (int i = 0; i < req_pcs; ++i) piece_ev_ptrs[i] = static_cast<void*>(ext->piece_ev[slot][i]);
+        std::string p2p_err;
+        if (!router.enqueue_pieced_p2p_async(
+                ext->device, next_ext->device, ext->d_bf16_out[0], dst_slot_ptr,
+                T, row_bytes, req_pcs,
+                static_cast<void*>(ext->pack_done[slot]), dst_unpack_ev,
+                piece_ev_ptrs, req_pcs, static_cast<void*>(ext->p2p_ev[slot]),
+                /*is_early_enqueue=*/true, issued, p2p_err)) {
+            if (!p2p_err.empty()) {
+                err = p2p_err;
+                return -1;
+            }
+            return 0;
+        }
+    } else {
+        // Standalone STRATA_PREFILL_PACKED_HANDOFF_CE=1 (without global STRATA_PF_P2P_PIECED_DMA_CE=1):
+        // reuse the exact same per-device CE stream from PfP2pPiecedDmaCeRouter.
+        std::string ce_err;
+        if (!router.ensure_device(ext->device, ce_err)) {
+            if (!ce_err.empty()) {
+                err = ce_err;
+                return -1;
+            }
+            return 0;
+        }
+        cudaStream_t ce_st = static_cast<cudaStream_t>(router.get_p2p_stream(ext->device));
+        if (ce_st == nullptr) return 0;
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ce_st, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+
+        cudaError_t ce = cudaStreamWaitEvent(ce_st, ext->pack_done[slot], 0u);
+        if (ce == cudaSuccess && dst_unpack_ev != nullptr) {
+            ce = cudaStreamWaitEvent(ce_st, static_cast<cudaEvent_t>(dst_unpack_ev), 0u);
+        }
+        for (int i = 0; ce == cudaSuccess && i < pre_plan.num_pieces; ++i) {
+            const PfP2pPieceRange& pc = pre_plan.pieces[static_cast<size_t>(i)];
+            if (pc.byte_len == 0u) continue;
+            ce = cudaMemcpyPeerAsync(dst_slot_ptr + pc.byte_offset, next_ext->device,
+                                     ext->d_bf16_out[0] + pc.byte_offset, ext->device,
+                                     pc.byte_len, ce_st);
+            if (ce == cudaSuccess && ext->piece_ev[slot][i] != nullptr) {
+                ce = cudaEventRecord(ext->piece_ev[slot][i], ce_st);
+            }
+        }
+        if (ce == cudaSuccess) {
+            ce = cudaEventRecord(ext->p2p_ev[slot], ce_st);
+        }
+        if (ce != cudaSuccess) {
+            err = std::string("prefill_agx: packed CE peer copy failed: ") + cudaGetErrorString(ce);
+            (void) cudaGetLastError();
+            return -1;
+        }
+        (void) cudaStreamQuery(ce_st);
+        issued = pre_plan.num_pieces;
+    }
+
+    ext->p2p_in_flight[slot] = true;
+    ext->last_p2p_slot = slot;
+    ext->packed_ce_used = true;
+
+    next_ext->packed_ce_in_active = true;
+    next_ext->packed_ce_in_slot = slot;
+    next_ext->packed_ce_in_mode = fmt_mode;
+    next_ext->packed_ce_in_row_bytes = row_bytes;
+    next_ext->packed_ce_in_total_n = T;
+    next_ext->packed_ce_in_pieces = (issued > 1) ? issued : 0;
+    next_ext->packed_ce_in_piece_ev = (issued > 1) ? ext->piece_ev[slot] : nullptr;
+    next_ext->packed_ce_in_ev = ext->p2p_ev[slot];
+    next_ext->packed_ce_used = true;
+
+    static std::atomic<bool> logged_packed_ce{false};
+    if (!logged_packed_ce.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "strata-agx prefill: packed-conveyor pieced DMA CE handoff active "
+                     "(STRATA_PREFILL_PACKED_HANDOFF_CE=1 [%s], pieces=%d, %.2f MiB/batch, GPU%d -> GPU%d)\n",
+                     pf_handoff_fmt_name(fmt_mode), issued,
+                     static_cast<double>(total_bytes) / (1024.0 * 1024.0),
+                     ext->device, next_ext->device);
+    }
+    return 1;
+}
+
+int prefill_packed_handoff_receive_agx(
+    ExtPtr<PrefillExt>& ext,
+    float* dst_R,
+    int64_t T,
+    int64_t D,
+    void* stream,
+    std::string& err) noexcept {
+    if (!ext || !ext->packed_ce_in_active) return 0;
+    const int slot = ext->packed_ce_in_slot & 1;
+    const int fmt_mode = ext->packed_ce_in_mode;
+    const size_t row_bytes = (ext->packed_ce_in_row_bytes > 0u)
+                                 ? ext->packed_ce_in_row_bytes
+                                 : pf_handoff_row_bytes_for(fmt_mode, D);
+    const size_t total_bytes = static_cast<size_t>(T) * row_bytes;
+    const int64_t expected_n = ext->packed_ce_in_total_n;
+    const int pieces = ext->packed_ce_in_pieces;
+    const cudaEvent_t* piece_evs = ext->packed_ce_in_piece_ev;
+    const cudaEvent_t done_ev = ext->packed_ce_in_ev;
+
+    // Clear incoming descriptor unconditionally before work so stale state never survives an error.
+    ext->packed_ce_in_active = false;
+    ext->packed_ce_in_piece_ev = nullptr;
+    ext->packed_ce_in_pieces = 0;
+    ext->packed_ce_in_ev = nullptr;
+
+    if (dst_R == nullptr || stream == nullptr || T <= 0 || D <= 0 || T != expected_n ||
+        ext->d_bf16_in[slot] == nullptr || ext->bf16_in_dev_cap_bytes[slot] < total_bytes) {
+        err = "prefill_agx: packed CE incoming buffer missing or out of bounds";
+        return -1;
+    }
+
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (pieces > 1 && piece_evs != nullptr) {
+        const PfP2pPiecedPlan rplan = pf_p2p_compute_pieced_plan(
+            /*enabled=*/true, /*p2p_available=*/true, /*is_capturing=*/false, T, row_bytes, pieces, true);
+        if (rplan.active && rplan.num_pieces == pieces) {
+            for (int i = 0; i < rplan.num_pieces; ++i) {
+                const PfP2pPieceRange& pc = rplan.pieces[static_cast<size_t>(i)];
+                if (piece_evs[i] != nullptr &&
+                    cudaStreamWaitEvent(cs, piece_evs[i], 0) != cudaSuccess) {
+                    err = std::string("prefill_agx: packed CE piece wait failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                    return -1;
+                }
+                if (pc.num_rows > 0) {
+                    if (!pf_handoff_unpack_dispatch(
+                            fmt_mode,
+                            ext->d_bf16_in[slot] + pc.byte_offset,
+                            dst_R + static_cast<size_t>(pc.row_begin) * static_cast<size_t>(D),
+                            pc.num_rows, D, stream)) {
+                        err = "prefill_agx: packed CE piece unpack failed";
+                        return -1;
+                    }
+                }
+            }
+        } else {
+            if (done_ev != nullptr && cudaStreamWaitEvent(cs, done_ev, 0) != cudaSuccess) {
+                err = std::string("prefill_agx: packed CE done wait failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return -1;
+            }
+            if (!pf_handoff_unpack_dispatch(fmt_mode, ext->d_bf16_in[slot], dst_R, T, D, stream)) {
+                err = "prefill_agx: packed CE unpack failed";
+                return -1;
+            }
+        }
+    } else {
+        if (done_ev != nullptr && cudaStreamWaitEvent(cs, done_ev, 0) != cudaSuccess) {
+            err = std::string("prefill_agx: packed CE done wait failed: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            return -1;
+        }
+        if (!pf_handoff_unpack_dispatch(fmt_mode, ext->d_bf16_in[slot], dst_R, T, D, stream)) {
+            err = "prefill_agx: packed CE unpack failed";
+            return -1;
+        }
+    }
+
+    if (ext->unpack_done[slot] != nullptr) {
+        if (cudaEventRecord(ext->unpack_done[slot], cs) != cudaSuccess) {
+            err = std::string("prefill_agx: packed CE unpack_done record failed: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            return -1;
+        }
+        (void) cudaStreamQuery(cs);
+        std::lock_guard<std::mutex> lk(ext->h2d_mu);
+        ext->unpack_done_rec[slot] = true;
+    }
+    return 1;
+}
+
+void prefill_packed_handoff_drain_agx(ExtPtr<PrefillExt>& ext) noexcept {
+    if (!ext) return;
+    (void) global_pf_p2p_pieced_dma_ce_router().sync_device(ext->device);
+    {
+        std::lock_guard<std::mutex> lk(ext->h2d_mu);
+        ext->unpack_done_rec[0] = false;
+        ext->unpack_done_rec[1] = false;
+    }
+    ext->p2p_in_flight[0] = false;
+    ext->p2p_in_flight[1] = false;
+    ext->last_p2p_slot = -1;
+    ext->pack_done_rec[0] = false;
+    ext->pack_done_rec[1] = false;
+    ext->packed_ce_in_active = false;
+    ext->packed_ce_in_slot = 0;
+    ext->packed_ce_in_mode = kPfFmtFp32;
+    ext->packed_ce_in_row_bytes = 0u;
+    ext->packed_ce_in_total_n = 0;
+    ext->packed_ce_in_pieces = 0;
+    ext->packed_ce_in_piece_ev = nullptr;
+    ext->packed_ce_in_ev = nullptr;
+    ext->packed_ce_used = false;
 }
 
 void prefill_bind_green_streams_agx(
@@ -3480,6 +4378,7 @@ strata::core::SessionState& prefill_working_session_agx(
     if (!ext->ensure_shadow_state(real_ss, g)) {
         return real_ss;
     }
+    const strata::core::OnDevice on(ext->device);
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     if (gdn_deltalog_split4_enabled_agx() && real_ss.gdn_state != nullptr) {
         // Materialize any pending DeltaLog ring entries into real_ss.gdn_state ONCE on prefill entry
@@ -3487,7 +4386,13 @@ strata::core::SessionState& prefill_working_session_agx(
         real_ss.flush_gdn_deferred(stream);
     }
     if (!ext->copy_running_state_d2d(real_ss, ext->work_ss, cs)) {
-        (void) cudaGetLastError();
+        const cudaError_t e = cudaPeekAtLastError();
+        if (e != cudaErrorUnknown && e != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        std::fprintf(stderr,
+                     "strata-agx prefill: working session D2D failed: dev=%d err=%d (%s)\n",
+                     ext->device, static_cast<int>(e), cudaGetErrorString(e));
         return real_ss;
     }
     ext->shadow_active = true;
@@ -3564,26 +4469,44 @@ bool prefill_async_ckpt_submit_agx(
 
     const bool have_ring = ext->ensure_ckpt_pinned_ring();
 
-    // 2. Snapshot working shadow `B` -> frozen real_ss `A` via ~20 us on-GPU D2D (non-blocking!).
-    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (!ext->copy_running_state_d2d(ext->work_ss, *ext->bound_real_ss, cs) ||
-        cudaEventRecord(ext->ckpt_ready_ev, cs) != cudaSuccess) {
-        err = std::string("prefill_agx: async checkpoint shadow D2D failed: ") +
-              cudaGetErrorString(cudaGetLastError());
-        return false;
+    // 2. Snapshot working shadow `B` -> frozen real_ss `A` via ~20 us on-GPU D2D (non-blocking).
+    {
+        const strata::core::OnDevice on(ext->device);
+        const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+        const bool d2d_ok = ext->copy_running_state_d2d(ext->work_ss, *ext->bound_real_ss, cs);
+        cudaError_t se = cudaSuccess;
+        if (!d2d_ok) {
+            se = cudaPeekAtLastError();
+            if (se != cudaErrorUnknown && se != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
+        } else {
+            se = cudaEventRecord(ext->ckpt_ready_ev, cs);
+        }
+        if (!d2d_ok || se != cudaSuccess) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "prefill_agx: async checkpoint shadow D2D failed: dev=%d err=%d (%s)",
+                          ext->device, static_cast<int>(se), cudaGetErrorString(se));
+            err = buf;
+            std::fprintf(stderr, "strata serve: checkpoint submit: %s\n", err.c_str());
+            return false;
+        }
+        (void) cudaStreamQuery(cs);
     }
 
     // 3. Dispatch on_stage_chunk(done) to this stage's background worker.
     //    When the per-stage pinned ring is active, prefill_save_stage_ckpt_pinned_agx orders
-    //    ckpt_d2h_stream after ckpt_ready_ev on GPU via cudaStreamWaitEvent (zero host stall
-    //    before resizing host vectors!). Otherwise sync ckpt_ready_ev off-thread before cb.
+    //    ckpt_d2h_stream after ckpt_ready_ev on GPU via cudaStreamWaitEvent (or host
+    //    cudaEventSynchronize on WDDM/WSL2) without stalling before resizing host vectors.
+    //    Otherwise sync ckpt_ready_ev off-thread before cb.
     PrefillExt* const self = ext.get();
     auto cb = on_stage_chunk;
     std::lock_guard<std::mutex> lk(ext->ckpt_mu);
     ext->ckpt_err.clear();
     ext->ckpt_in_flight_done = done;
     ext->ckpt_pending_next_due = (next_due2 > done) ? next_due2 : -1;
-    ext->ckpt_snap_pending = true;
+    ext->ckpt_snap_pending.store(true, std::memory_order_release);
     ext->ckpt_future = ext->ckpt_worker.submit(std::packaged_task<bool()>([self, done, have_ring, cb = std::move(cb)]() mutable -> bool {
         const strata::core::OnDevice on(self->device);
         if (self->next_stage == nullptr) {
@@ -3592,9 +4515,8 @@ bool prefill_async_ckpt_submit_agx(
                 std::lock_guard<std::mutex> lk(p->ckpt_mu);
                 if (p->ckpt_future.valid() && p->ckpt_in_flight_done <= done) {
                     if (!p->join_ckpt_locked(prev_err)) {
-                        if (self->ckpt_snap_pending) {
+                        if (self->ckpt_snap_pending.exchange(false, std::memory_order_acq_rel)) {
                             (void) cudaEventSynchronize(self->ckpt_ready_ev);
-                            self->ckpt_snap_pending = false;
                         }
                         self->ckpt_err = std::move(prev_err);
                         return false;
@@ -3604,24 +4526,26 @@ bool prefill_async_ckpt_submit_agx(
         }
         if (!have_ring) {
             const cudaError_t we = cudaEventSynchronize(self->ckpt_ready_ev);
-            self->ckpt_snap_pending = false;
+            self->ckpt_snap_pending.store(false, std::memory_order_release);
             if (we != cudaSuccess) {
-                self->ckpt_err = std::string("prefill_agx: async checkpoint ready wait failed: ") + cudaGetErrorString(we);
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "prefill_agx: async checkpoint ready wait failed: dev=%d err=%d (%s)",
+                              self->device, static_cast<int>(we), cudaGetErrorString(we));
+                self->ckpt_err = buf;
                 return false;
             }
         }
         std::string cb_err;
         if (!cb(done, cb_err)) {
-            if (self->ckpt_snap_pending) {
+            if (self->ckpt_snap_pending.exchange(false, std::memory_order_acq_rel)) {
                 (void) cudaEventSynchronize(self->ckpt_ready_ev);
-                self->ckpt_snap_pending = false;
             }
             self->ckpt_err = std::move(cb_err);
             return false;
         }
-        if (self->ckpt_snap_pending) {
+        if (self->ckpt_snap_pending.exchange(false, std::memory_order_acq_rel)) {
             (void) cudaEventSynchronize(self->ckpt_ready_ev);
-            self->ckpt_snap_pending = false;
         }
         return true;
     }));
@@ -3646,10 +4570,19 @@ bool prefill_async_ckpt_barrier_up_to_agx(
     // through Stage 3's dedicated ckpt_d2h_stream + 2 x 4 MiB portable pinned ring cleanly.
     if (stream != nullptr && ext->ensure_ckpt_pinned_ring()) {
         const strata::core::OnDevice on(ext->device);
-        if (cudaEventRecord(ext->ckpt_ready_ev, static_cast<cudaStream_t>(stream)) == cudaSuccess) {
-            ext->ckpt_snap_pending = true;
+        const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+        const cudaError_t re = cudaEventRecord(ext->ckpt_ready_ev, cs);
+        if (re == cudaSuccess) {
+            (void) cudaStreamQuery(cs);
+            ext->ckpt_snap_pending.store(true, std::memory_order_release);
         } else {
-            (void) cudaGetLastError();
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "prefill_agx: ckpt_ready_ev record failed: dev=%d err=%d (%s)",
+                          ext->device, static_cast<int>(re), cudaGetErrorString(re));
+            err = buf;
+            std::fprintf(stderr, "strata serve: checkpoint barrier: %s\n", err.c_str());
+            return false;
         }
     }
     return true;
@@ -3670,17 +4603,23 @@ int prefill_save_stage_ckpt_pinned_agx(
     if ((!prefill_env().pf_async_ckpt && !prefill_env().pf_async_ckpt_pinned) || !ext) return 0;
 
     auto sync_snap_for_fallback = [&]() noexcept {
-        if (ext->ckpt_snap_pending && ext->ckpt_ready_ev != nullptr) {
+        if (ext->ckpt_snap_pending.exchange(false, std::memory_order_acq_rel) && ext->ckpt_ready_ev != nullptr) {
             const strata::core::OnDevice on(ext->device);
-            (void) cudaEventSynchronize(ext->ckpt_ready_ev);
-            (void) cudaGetLastError();
-            ext->ckpt_snap_pending = false;
+            const cudaError_t se = cudaEventSynchronize(ext->ckpt_ready_ev);
+            if (se != cudaSuccess) {
+                std::fprintf(stderr,
+                             "strata serve: checkpoint save: ckpt_ready_ev fallback sync failed: dev=%d err=%d (%s)\n",
+                             ext->device, static_cast<int>(se), cudaGetErrorString(se));
+            }
         }
-        if (ext->ckpt_ver_ev_pending && ext->ckpt_ver_ev != nullptr) {
+        if (ext->ckpt_ver_ev_pending.exchange(false, std::memory_order_acq_rel) && ext->ckpt_ver_ev != nullptr) {
             const strata::core::OnDevice on(ext->device);
-            (void) cudaEventSynchronize(ext->ckpt_ver_ev);
-            (void) cudaGetLastError();
-            ext->ckpt_ver_ev_pending = false;
+            const cudaError_t se = cudaEventSynchronize(ext->ckpt_ver_ev);
+            if (se != cudaSuccess) {
+                std::fprintf(stderr,
+                             "strata serve: checkpoint save: ckpt_ver_ev fallback sync failed: dev=%d err=%d (%s)\n",
+                             ext->device, static_cast<int>(se), cudaGetErrorString(se));
+            }
         }
     };
 
@@ -3744,22 +4683,71 @@ int prefill_save_stage_ckpt_pinned_agx(
         return -1;
     }
 
-    // Strict GPU ordering: wait on ckpt_snap_done_ev (D2D shadow->real on stages 0..2, or m.cs on stage 3)
+    // Strict GPU ordering: wait on ckpt_ready_ev (D2D shadow->real on stages 0..2, or m.cs on stage 3)
     // plus optional verifier stream event (`STRATA_PF_ASYNC_CKPT_PINNED=1`).
-    if (ext->ckpt_snap_pending && ext->ckpt_ready_ev != nullptr) {
-        const cudaError_t we = cudaStreamWaitEvent(ext->ckpt_d2h_stream, ext->ckpt_ready_ev, 0);
-        ext->ckpt_snap_pending = false;
+    // On WDDM/WSL2, cross-thread cudaStreamWaitEvent on a cudaStreamNonBlocking stream can fail with
+    // cudaErrorUnknown; use cudaEventSynchronize directly on WDDM before issuing D2H on ckpt_d2h_stream.
+    // On non-WDDM cross-context streams (e.g. Green Context vs primary ckpt_d2h_stream), if
+    // cudaStreamWaitEvent fails, clear sticky error and fall back cleanly to cudaEventSynchronize.
+    const bool is_wddm = device_profile_agx(ext->device).is_wddm();
+    if (ext->ckpt_snap_pending.exchange(false, std::memory_order_acq_rel) && ext->ckpt_ready_ev != nullptr) {
+        cudaError_t we = is_wddm
+            ? cudaEventSynchronize(ext->ckpt_ready_ev)
+            : cudaStreamWaitEvent(ext->ckpt_d2h_stream, ext->ckpt_ready_ev, 0);
+        if (!is_wddm && we != cudaSuccess) {
+            (void) cudaGetLastError();
+            const cudaError_t se = cudaEventSynchronize(ext->ckpt_ready_ev);
+            if (se == cudaSuccess) {
+                we = cudaSuccess;
+            } else {
+                if (se != cudaErrorUnknown) (void) cudaGetLastError();
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "prefill_agx: ckpt_d2h_stream wait failed: dev=%d err=%d (%s) (sync fallback: err=%d (%s))",
+                              ext->device, static_cast<int>(we), cudaGetErrorString(we),
+                              static_cast<int>(se), cudaGetErrorString(se));
+                err = buf;
+                std::fprintf(stderr, "strata serve: checkpoint save: %s\n", err.c_str());
+                return -1;
+            }
+        }
         if (we != cudaSuccess) {
-            err = std::string("prefill_agx: ckpt_d2h_stream wait failed: ") + cudaGetErrorString(we);
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "prefill_agx: ckpt_d2h_stream wait failed: dev=%d err=%d (%s)",
+                          ext->device, static_cast<int>(we), cudaGetErrorString(we));
+            err = buf;
             std::fprintf(stderr, "strata serve: checkpoint save: %s\n", err.c_str());
             return -1;
         }
     }
-    if (ext->ckpt_ver_ev_pending && ext->ckpt_ver_ev != nullptr) {
-        const cudaError_t we = cudaStreamWaitEvent(ext->ckpt_d2h_stream, ext->ckpt_ver_ev, 0);
-        ext->ckpt_ver_ev_pending = false;
+    if (ext->ckpt_ver_ev_pending.exchange(false, std::memory_order_acq_rel) && ext->ckpt_ver_ev != nullptr) {
+        cudaError_t we = is_wddm
+            ? cudaEventSynchronize(ext->ckpt_ver_ev)
+            : cudaStreamWaitEvent(ext->ckpt_d2h_stream, ext->ckpt_ver_ev, 0);
+        if (!is_wddm && we != cudaSuccess) {
+            (void) cudaGetLastError();
+            const cudaError_t se = cudaEventSynchronize(ext->ckpt_ver_ev);
+            if (se == cudaSuccess) {
+                we = cudaSuccess;
+            } else {
+                if (se != cudaErrorUnknown) (void) cudaGetLastError();
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "prefill_agx: ckpt_d2h_stream ver wait failed: dev=%d err=%d (%s) (sync fallback: err=%d (%s))",
+                              ext->device, static_cast<int>(we), cudaGetErrorString(we),
+                              static_cast<int>(se), cudaGetErrorString(se));
+                err = buf;
+                std::fprintf(stderr, "strata serve: checkpoint save: %s\n", err.c_str());
+                return -1;
+            }
+        }
         if (we != cudaSuccess) {
-            err = std::string("prefill_agx: ckpt_d2h_stream ver wait failed: ") + cudaGetErrorString(we);
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "prefill_agx: ckpt_d2h_stream ver wait failed: dev=%d err=%d (%s)",
+                          ext->device, static_cast<int>(we), cudaGetErrorString(we));
+            err = buf;
             std::fprintf(stderr, "strata serve: checkpoint save: %s\n", err.c_str());
             return -1;
         }
@@ -3849,8 +4837,12 @@ int prefill_save_stage_ckpt_pinned_agx(
 
     if (ce != cudaSuccess) {
         (void) cudaStreamSynchronize(ext->ckpt_d2h_stream);
-        (void) cudaGetLastError();
-        err = std::string("prefill_agx: pinned checkpoint D2H failed: ") + cudaGetErrorString(ce);
+        if (ce != cudaErrorUnknown) (void) cudaGetLastError();
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "prefill_agx: pinned checkpoint D2H failed: dev=%d err=%d (%s)",
+                      ext->device, static_cast<int>(ce), cudaGetErrorString(ce));
+        err = buf;
         std::fprintf(stderr, "strata serve: checkpoint save: %s\n", err.c_str());
         return -1;
     }
@@ -3859,8 +4851,12 @@ int prefill_save_stage_ckpt_pinned_agx(
     const bool d1 = drain_slot(cur);
     if (!d0 || !d1 || ce != cudaSuccess) {
         (void) cudaStreamSynchronize(ext->ckpt_d2h_stream);
-        (void) cudaGetLastError();
-        err = std::string("prefill_agx: pinned checkpoint event sync failed: ") + cudaGetErrorString(ce);
+        if (ce != cudaErrorUnknown) (void) cudaGetLastError();
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "prefill_agx: pinned checkpoint event sync failed: dev=%d err=%d (%s)",
+                      ext->device, static_cast<int>(ce), cudaGetErrorString(ce));
+        err = buf;
         std::fprintf(stderr, "strata serve: checkpoint save: %s\n", err.c_str());
         return -1;
     }
@@ -3915,7 +4911,10 @@ bool prefill_on_drain_agx(
         ext->zc_compute_done_rec[0] || ext->zc_compute_done_rec[1] ||
         ext->zc_stage_done_rec[0] || ext->zc_stage_done_rec[1] ||
         ext->s3_stage_done_rec[0] || ext->s3_stage_done_rec[1] ||
-        ext->s3_mtp_done_rec[0] || ext->s3_mtp_done_rec[1];
+        ext->s3_mtp_done_rec[0] || ext->s3_mtp_done_rec[1] ||
+        ext->pieced_tail_rec[0] || ext->pieced_tail_rec[1] ||
+        ext->unpack_done_rec[0] || ext->unpack_done_rec[1] ||
+        ext->pack_done_rec[0] || ext->pack_done_rec[1];
     for (int b = 0; b < 2; ++b) {
         if (ext->s3_stage_done_rec[b] && ext->s3_stage_done_ev[b] != nullptr) {
             if (cudaEventSynchronize(ext->s3_stage_done_ev[b]) != cudaSuccess) {
@@ -3935,6 +4934,33 @@ bool prefill_on_drain_agx(
                 ok = false;
             }
         }
+        if (ext->pieced_tail_rec[b] && ext->pieced_tail_ev[b] != nullptr) {
+            if (cudaEventSynchronize(ext->pieced_tail_ev[b]) != cudaSuccess) {
+                if (err.empty()) {
+                    err = std::string("prefill_agx: pieced P2P pieced_tail_ev drain failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                }
+                ok = false;
+            }
+        }
+        if (ext->pack_done_rec[b] && ext->pack_done[b] != nullptr) {
+            if (cudaEventSynchronize(ext->pack_done[b]) != cudaSuccess) {
+                if (err.empty()) {
+                    err = std::string("prefill_agx: handoff pack_done drain failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                }
+                ok = false;
+            }
+        }
+        if (ext->unpack_done_rec[b] && ext->unpack_done[b] != nullptr) {
+            if (cudaEventSynchronize(ext->unpack_done[b]) != cudaSuccess) {
+                if (err.empty()) {
+                    err = std::string("prefill_agx: handoff unpack_done drain failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                }
+                ok = false;
+            }
+        }
     }
     {
         std::lock_guard<std::mutex> lk(ext->h2d_mu);
@@ -3943,11 +4969,22 @@ bool prefill_on_drain_agx(
         ext->zc_stage_done_rec[0] = ext->zc_stage_done_rec[1] = false;
         ext->s3_stage_done_rec[0] = ext->s3_stage_done_rec[1] = false;
         ext->s3_mtp_done_rec[0] = ext->s3_mtp_done_rec[1] = false;
+        ext->pieced_tail_rec[0] = ext->pieced_tail_rec[1] = false;
+        ext->unpack_done_rec[0] = ext->unpack_done_rec[1] = false;
+        ext->h2d_prefetched[0] = ext->h2d_prefetched[1] = false;
+        ext->h2d_done_rec[0] = ext->h2d_done_rec[1] = false;
     }
+    ext->pack_done_rec[0] = ext->pack_done_rec[1] = false;
+    ext->zc_h2d_active_slot = -1;
     ext->s3_r_active_slot = -1;
     ext->s3_r_dbl_active = false;
     ext->fused_exit_packed = false;
-    if (ext->p2p_in_flight) {
+    ext->pieced_active_slot = -1;
+    ext->last_finished_send_mode = 0;
+    ext->cur_hand_slot = -1;
+    if (ext->p2p_in_flight[0] || ext->p2p_in_flight[1] || ext->packed_ce_used) {
+        (void) global_pf_p2p_pieced_dma_ce_router().sync_device(ext->device);
+        ext->packed_ce_used = false;
         if (ext->p2p_stream != nullptr) {
             if (cudaStreamSynchronize(ext->p2p_stream) != cudaSuccess) {
                 if (err.empty()) {
@@ -3957,16 +4994,19 @@ bool prefill_on_drain_agx(
                 ok = false;
             }
         }
-        if (ext->p2p_ev != nullptr) {
-            if (cudaEventSynchronize(ext->p2p_ev) != cudaSuccess) {
-                if (err.empty()) {
-                    err = std::string("prefill_agx: P2P event drain failed: ") +
-                          cudaGetErrorString(cudaGetLastError());
+        for (int b = 0; b < 2; ++b) {
+            if (ext->p2p_in_flight[b] && ext->p2p_ev[b] != nullptr) {
+                if (cudaEventSynchronize(ext->p2p_ev[b]) != cudaSuccess) {
+                    if (err.empty()) {
+                        err = std::string("prefill_agx: P2P event drain failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                    }
+                    ok = false;
                 }
-                ok = false;
             }
+            ext->p2p_in_flight[b] = false;
         }
-        ext->p2p_in_flight = false;
+        ext->last_p2p_slot = -1;
     }
     if (ext->d_p2p_push_cta_ctr != nullptr || ext->d_p2p_unpack_cta_ctr != nullptr) {
         if (stream != nullptr) {
@@ -3979,10 +5019,26 @@ bool prefill_on_drain_agx(
             }
         }
         if (ext->d_p2p_push_cta_ctr != nullptr) {
-            (void) cudaMemset(ext->d_p2p_push_cta_ctr, 0, sizeof(uint32_t));
+            if (cudaMemset(ext->d_p2p_push_cta_ctr, 0, sizeof(uint32_t)) != cudaSuccess) {
+                if (err.empty()) {
+                    err = std::string("prefill_agx: BAR1-P2P push CTA counter reset failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                } else {
+                    (void) cudaGetLastError();
+                }
+                ok = false;
+            }
         }
         if (ext->d_p2p_unpack_cta_ctr != nullptr) {
-            (void) cudaMemset(ext->d_p2p_unpack_cta_ctr, 0, sizeof(uint32_t));
+            if (cudaMemset(ext->d_p2p_unpack_cta_ctr, 0, sizeof(uint32_t)) != cudaSuccess) {
+                if (err.empty()) {
+                    err = std::string("prefill_agx: BAR1-P2P unpack CTA counter reset failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                } else {
+                    (void) cudaGetLastError();
+                }
+                ok = false;
+            }
         }
     }
     if (ext->h_p2p_ctrl != nullptr && ext->h_p2p_ctrl->fault_flag != 0u) {
@@ -4056,6 +5112,7 @@ bool prefill_on_drain_agx(
         }
         ext->d2h_in_flight[0] = false;
         ext->d2h_in_flight[1] = false;
+        ext->last_d2h_buf = -1;
     }
     {
         std::lock_guard<std::mutex> lk(ext->h2d_mu);
@@ -4095,20 +5152,24 @@ bool prefill_on_drain_agx(
         ext->ckpt_pending_next_due = -1;
     }
     if (ext->ckpt_d2h_stream != nullptr) {
-        if (cudaStreamSynchronize(ext->ckpt_d2h_stream) != cudaSuccess) {
+        const cudaError_t de = cudaStreamSynchronize(ext->ckpt_d2h_stream);
+        if (de != cudaSuccess) {
             if (err.empty()) {
-                err = std::string("prefill_agx: ckpt_d2h_stream drain failed: ") +
-                      cudaGetErrorString(cudaGetLastError());
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "prefill_agx: ckpt_d2h_stream drain failed: dev=%d err=%d (%s)",
+                              ext->device, static_cast<int>(de), cudaGetErrorString(de));
+                err = buf;
             }
             ok = false;
         }
     }
-    ext->ckpt_snap_pending = false;
-    ext->ckpt_ver_ev_pending = false;
+    ext->ckpt_snap_pending.store(false, std::memory_order_release);
+    ext->ckpt_ver_ev_pending.store(false, std::memory_order_release);
 
     // 3. Flush final working shadow B -> real_ss A ONLY when the prompt completed cleanly (`commit_shadow`).
     //    On the final stage (first to unwind in drain_pipeline), pre-kick shadow D2D across all idle
-    //    predecessor stages concurrently before any stage blocks on cudaStreamSynchronize!
+    //    predecessor stages concurrently before any stage blocks on cudaStreamSynchronize.
     const bool do_commit = commit_shadow && ext->drain_commit_shadow;
     if (do_commit && ext->next_stage == nullptr) {
         for (PrefillExt* p = ext->prev_stage; p != nullptr; p = p->prev_stage) {
@@ -4157,6 +5218,7 @@ bool prefill_on_drain_agx(
     const bool async_tail_needs_sync =
         zc_had_async_tail || (prefill_env().pf_async_ckpt_mode >= 2 && ext->next_stage == nullptr);
     if (!stream_synced && async_tail_needs_sync && stream != nullptr) {
+        const strata::core::OnDevice on_d(ext->device);
         if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) != cudaSuccess) {
             if (err.empty()) {
                 err = std::string("prefill_agx: async compute-stream drain failed: ") +
@@ -4165,7 +5227,10 @@ bool prefill_on_drain_agx(
             ok = false;
         }
     }
-    ext->drain_commit_shadow = true;
+    if (ok) ext->drain_commit_shadow = true;
+    if (ext->prev_stage == nullptr) {
+        pf_pieced_tail_telemetry().log_summary("drain");
+    }
     return ok;
 }
 
@@ -4853,9 +5918,9 @@ bool prefill_gdn_qkvz_bf16_eligible_agx(int64_t T, int64_t C, int64_t ZV, int64_
     if (!prefill_env().pf_gdn_qkvz_bf16) return false;
     if (f16_io || kva_state_only || loop_on || ld_y != 0) return false;
     if (T < 256 || !wqkv_nat || !wg_nat || (C & 7) != 0 || (ZV & 7) != 0 || (N & 63) != 0) return false;
-    // Red-Team r3 Guard #1: runtime LoRA delta adds FP32 into m.qkv/m.z -> fail closed when active.
+    // eligibility-review Guard #1: runtime LoRA delta adds FP32 into m.qkv/m.z -> fail closed when active.
     if (LoraRuntime::instance().loaded() && LoraRuntime::instance().needs_runtime_delta()) return false;
-    // Red-Team r3 Guard #2: require CUDA fused GDN TC path (`STRATA_GDN_FUSE_QK=1`, TC on, no serial/probe).
+    // eligibility-review Guard #2: require CUDA fused GDN TC path (`STRATA_GDN_FUSE_QK=1`, TC on, no serial/probe).
     const char* fq = std::getenv("STRATA_GDN_FUSE_QK");
     if (fq == nullptr || std::atoi(fq) == 0) return false;
     const char* tc = std::getenv("STRATA_GDN_TC");

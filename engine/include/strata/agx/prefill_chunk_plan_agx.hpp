@@ -16,15 +16,73 @@
 
 namespace strata::agx {
 
+/// Effective minimum streamed chunk floor clamped strictly to `max(1024, live stream_all_min())`,
+/// aligned up to 512 when `pf_hc_strip == 512` (else 256). NEVER hardcodes 1024 so `fused_bufs`
+/// remains valid when `stream_all_min()` is 1536, 3072, or user-overridden.
+inline constexpr int64_t prefill_stage_eff_floor_agx(int64_t min_floor,
+                                                     int64_t pf_hc_strip = 0) noexcept {
+    const int64_t base = (min_floor > int64_t{1024}) ? min_floor : int64_t{1024};
+    const int64_t gran = (pf_hc_strip == 512) ? int64_t{512} : int64_t{256};
+    return ((base + gran - 1) / gran) * gran;
+}
+
+/// Pure dual-rig PP2/PP4 stage cost-model micro-chunk selector (`STRATA_PREFILL_STAGE_MICRO_CHUNK=1`,
+/// 1-release alias `STRATA_PP4_MICRO_CHUNK=2`):
+///   - PP4 (`n_stages >= 4`): `n <= 12288 -> 1024`, `n > 12288 -> 2048`
+///   - PP2/PP3 (`n_stages == 2 || n_stages == 3`): `n <= 8192 -> 1024`, `n <= 50176 (49K) -> 2048`, `n > 50176 -> 4096`
+///   - Single-stage (`n_stages < 2`): returns `cap` untouched.
+/// Strictly clamped to `eff_floor = align_up_{256|512}(max(1024, live stream_all_min()))`.
+/// Under `pf_cuda_graph > 0`, snaps strictly UP onto the capturable `{512, 1024, 2048}` graph bucket
+/// set (`>= eff_floor`), failing closed to `cap` if no valid bucket satisfies `>= eff_floor`.
+inline constexpr int64_t resolve_stage_micro_chunk_agx(int64_t n,
+                                                       int64_t cap,
+                                                       int n_stages,
+                                                       int64_t min_floor,
+                                                       int64_t pf_cuda_graph = 0,
+                                                       int64_t pf_hc_strip = 0) noexcept {
+    if (n <= 0 || cap <= 0 || n_stages < 2) return cap;
+    const int64_t eff_floor = prefill_stage_eff_floor_agx(min_floor, pf_hc_strip);
+    int64_t raw_target = cap;
+    if (n_stages >= 4) {
+        raw_target = (n <= int64_t{12288}) ? int64_t{1024} : int64_t{2048};
+    } else {
+        if (n <= int64_t{8192}) {
+            raw_target = int64_t{1024};
+        } else if (n <= int64_t{50176}) {
+            raw_target = int64_t{2048};
+        } else {
+            raw_target = int64_t{4096};
+        }
+    }
+    int64_t target = (raw_target > eff_floor) ? raw_target : eff_floor;
+    if (pf_cuda_graph > 0) {
+        // Capturable prefill CUDA graph buckets are strictly {512, 1024, 2048}.
+        if (target <= 512) {
+            target = 512;
+        } else if (target <= 1024) {
+            target = 1024;
+        } else if (target <= 2048) {
+            target = 2048;
+        } else {
+            return cap;
+        }
+    }
+    if (target >= cap || n <= target) return cap;
+    return target;
+}
+
 /// Pure tail-balanced uniform chunk resolver:
 ///   k = ceil(n / cap), rem = n - (k - 1) * cap
-///   Only reshapes when 0 < rem < 1024 (runt tail), computing C' = align_up(ceil(n / k), 256).
-///   Refuses any split below knee = max(3072, min_floor) or producing a tail < 1024, preserving
-///   non-runt prompts (e.g. 32,531 -> 4096x7 + 3859) and short prompts (e.g. 4,584) bit-exact.
+///   Only reshapes when 0 < rem < 1024 (runt tail), computing C' = align_up(ceil(n / k), 256)
+///   (or align_up_512 when `pf_hc_strip == 512`).
+///   Uses scaled knee = max(eff_floor, align_up_256(cap * 3 / 4)) (3072 at cap=4096, 1536 at cap=2048),
+///   enforces `new_tail >= eff_floor` (preserving `fused_bufs` on `stream_all_min()` 1536/3072/override),
+///   and under `pf_cuda_graph > 0` rejects any non-`{512, 1024, 2048}` graph bucket.
 int64_t resolve_tail_balanced_chunk_agx(int64_t n,
                                         int64_t cap,
                                         int64_t min_floor,
-                                        int64_t pf_cuda_graph = 0) noexcept;
+                                        int64_t pf_cuda_graph = 0,
+                                        int64_t pf_hc_strip = 0) noexcept;
 
 /// Build the complete deterministic chunk-size sequence for prompt length `n` and max buffer `cap`.
 /// Guarantees:
@@ -41,7 +99,8 @@ std::vector<int64_t> plan_prefill_chunks_agx(int64_t n,
                                              int64_t min_floor,
                                              bool tail_balance,
                                              int ramp_mode,
-                                             int64_t pf_cuda_graph = 0);
+                                             int64_t pf_cuda_graph = 0,
+                                             int64_t pf_hc_strip = 0);
 
 /// Pure step lookup returning the exact chunk length `T` starting at offset `c0` in `[0, n)`.
 /// Returns `min(cap, n - c0)` identically when disabled or when `is_downstream == true`.
@@ -53,7 +112,8 @@ int64_t prefill_chunk_step_t_pure_agx(int64_t c0,
                                       int64_t min_floor,
                                       bool tail_balance,
                                       int ramp_mode,
-                                      int64_t pf_cuda_graph = 0) noexcept;
+                                      int64_t pf_cuda_graph = 0,
+                                      int64_t pf_hc_strip = 0) noexcept;
 
 /// True when `STRATA_PP4_RAMP_CHUNKS` is enabled (> 0) in prefill_env().
 bool prefill_ramp_chunks_active_agx() noexcept;
