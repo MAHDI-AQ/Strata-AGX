@@ -8,7 +8,7 @@
 
 ## 1. Archival Hardware & Configuration Disclosure (`300 W`/GPU Cap)
 
-> **Hardware Power Disclosure:** Both RTX 3090 GPUs were power-capped at `300 W`/GPU (`600 W` total GPU budget) on a `1000 W` PSU with uniform clocks across Upstream Vanilla and Strata-AGX during this December 21–22 study. Current `v0.2.42-agx` guidance tightens the PSU-safe curve to **`285 W`/GPU**.
+> **Hardware Power Disclosure:** Both RTX 3090 GPUs were power-capped at `300 W`/GPU (`600 W` total GPU budget) on a `1000 W` PSU with uniform clocks across Upstream Vanilla and Strata-AGX during this December 21-22 study. Current `v0.2.42-agx` guidance tightens the PSU-safe curve to **`285 W`/GPU**.
 
 | Component | Archival `2026-12-22` Configuration |
 | --- | --- |
@@ -23,7 +23,7 @@
 
 ## 2. Archival Standalone Serving Benchmarks (`2× RTX 3090`, `300 W`/GPU)
 
-### 2A. Cold Prompt Processing (`4K–480K`, Single User, `0` Cached Tokens)
+### 2A. Cold Prompt Processing (`4K-480K`, Single User, `0` Cached Tokens)
 
 | Arm (`2× RTX 3090`, `48 GiB`) | Context | `4K` | `8K` | `16K` | `32K` | `64K` | `131K` | `256K` | `320K` | `480K` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -70,7 +70,7 @@
 | **Strata-AGX (`Q3_K_XXS`, `BF16 PLE`)** | 49.0 tpm / 29.4 s (PASS) | 3,370 | 0.0 / 1,920.9 | **`mean KL 0.010`, `30/30` top-1, `5/6` gen** |
 | **Strata-AGX (`Q3_K_XXS`, `BF16 PLE` + LoRA)** | 4.2 tpm / 342.0 s (FAIL) | 3,370 | 0.0 / 0.0 | `mean KL 0.027`, `30/30` top-1, `5/6` gen |
 
-<sub>All Strata-AGX arms passed the `>= 600 MiB` VRAM floor with `0` NVMe write bytes (`io_write_end_bytes = 0`). The `pyramid` chaos test hit `FAIL` on Strata-AGX arms (`2.9–5.2 tpm` vs. `5.4 tpm` Vanilla), recorded alongside realistic async multi-agent throughput up to `3.03×` (`79.8` vs. `26.3 tpm`). Post-stress host `VmSwap` increased on the `64 GiB` workstation under concurrent long-context stress.</sub>
+<sub>All Strata-AGX arms passed the `>= 600 MiB` VRAM floor with `0` NVMe write bytes (`io_write_end_bytes = 0`). The `pyramid` chaos test hit `FAIL` on Strata-AGX arms (`2.9-5.2 tpm` vs. `5.4 tpm` Vanilla), recorded alongside realistic async multi-agent throughput up to `3.03×` (`79.8` vs. `26.3 tpm`). Post-stress host `VmSwap` increased on the `64 GiB` workstation under concurrent long-context stress.</sub>
 
 ---
 
@@ -84,7 +84,7 @@ On a `64 GiB` workstation, locking the full `BF16` PLE table (`38.8 GiB` locked 
 | **Hybrid `30 GiB` RAM Cap + Read-Only NVMe** | 100.9 / 187.7 / 236.6 | 90.6 / 137.4 / 177.1 | 8.2 / 10.6 | **0.0 / 0.0** | **-24.6%** |
 | **Hybrid `20 GiB` RAM Cap + Read-Only NVMe** | 87.0 / 181.7 / 204.5 | 73.3 / 112.6 / 184.1 | 7.7 / 10.1 | **0.0 / 0.0** | **-34.8%** |
 
-**Takeaway:** Because layer-major token lookup scatters reads across the `BF16` table, capping RAM causes a `24.6%–34.8%` decode penalty — use Full-RAM `BF16` PLE (`>= 64 GiB` min, `96 GiB+` recommended) when memory allows, and reserve Hybrid NVMe strictly for RAM-constrained systems.
+**Takeaway:** Because layer-major token lookup scatters reads across the `BF16` table, capping RAM causes a `24.6%-34.8%` decode penalty - use Full-RAM `BF16` PLE (`>= 64 GiB` min, `96 GiB+` recommended) when memory allows, and reserve Hybrid NVMe strictly for RAM-constrained systems.
 
 ---
 
@@ -94,23 +94,23 @@ Harbor Docker runtime was unavailable on this workstation, so `Terminal-Bench 2.
 
 | Suite | Upstream Vanilla (`IQ3_XXS`, `320K`) | Strata-AGX (`IQ3_XXS`, `Q8_0 PLE` + LoRA) | Strata-AGX (`IQ3_XXS`, `BF16 PLE`) | Significant Delta vs. Vanilla (`BH-FDR q < 0.05`) |
 | --- | ---: | ---: | ---: | ---: |
-| **GPQA-Diamond (`avg@3`, `n=594`)** | 80.64% (`479/594`) | 79.63% (`473/594`) | **80.81% (`480/594`)** | None (`q = 0.90–1.00`) |
-| **MMLU-Pro (`n=1,000`)** | 72.30% (`723/1,000`) | **74.10% (`741/1,000`)** | 71.40% (`714/1,000`) | None (`q = 0.41–1.00`) |
-| **LiveBench Reasoning (`avg@3`, `n=600`)** | **85.50% (`513/600`)** | 84.67% (`508/600`) | 85.33% (`512/600`) | None (`q = 0.90–1.00`) |
+| **GPQA-Diamond (`avg@3`, `n=594`)** | 80.64% (`479/594`) | 79.63% (`473/594`) | **80.81% (`480/594`)** | None (`q = 0.90-1.00`) |
+| **MMLU-Pro (`n=1,000`)** | 72.30% (`723/1,000`) | **74.10% (`741/1,000`)** | 71.40% (`714/1,000`) | None (`q = 0.41-1.00`) |
+| **LiveBench Reasoning (`avg@3`, `n=600`)** | **85.50% (`513/600`)** | 84.67% (`508/600`) | 85.33% (`512/600`) | None (`q = 0.90-1.00`) |
 | **AIME 2025 (`avg@3`, `n=90`)** | 78.89% (`71/90`) | 78.89% (`71/90`) | 77.78% (`70/90`) | None (`q = 1.00`) |
-| **HMMT Feb 2025 (`avg@3`, `n=90`)** | **53.33% (`48/90`)** | 50.00% (`45/90`) | 51.11% (`46/90`) | None (`q = 0.90–1.00`) |
+| **HMMT Feb 2025 (`avg@3`, `n=90`)** | **53.33% (`48/90`)** | 50.00% (`45/90`) | 51.11% (`46/90`) | None (`q = 0.90-1.00`) |
 | **HumanEval+ (`avg@3`, `n=492`)** | 80.08% (`394/492`) | 79.88% (`393/492`) | 80.08% (`394/492`) | None (`q = 1.00`) |
-| **LiveCodeBench (`16K`, `n=400`)** | **65.50% (`262/400`)** | 62.25% (`249/400`) | 65.25% (`261/400`) | None (`q = 0.44–1.00`) |
-| **Aider Polyglot (`n=60`)** | 36.67% (`22/60`) | **41.67% (`25/60`)** | 36.67% (`22/60`) | None (`q = 0.70–1.00`) |
+| **LiveCodeBench (`16K`, `n=400`)** | **65.50% (`262/400`)** | 62.25% (`249/400`) | 65.25% (`261/400`) | None (`q = 0.44-1.00`) |
+| **Aider Polyglot (`n=60`)** | 36.67% (`22/60`) | **41.67% (`25/60`)** | 36.67% (`22/60`) | None (`q = 0.70-1.00`) |
 | **LoCoDiff (`n=60`, `4K` cap†)** | 25.00% (`15/60`) | **26.67% (`16/60`)** | 25.00% (`15/60`) | None (`q = 1.00`) |
 | **BFCL Schema (`n=5,051`, corrected)** | 76.50% (`3,864/5,051`) | **79.57% (`4,019/5,051`)** | 76.64% (`3,871/5,051`) | **LoRA `+3.07 pp` (`q = 8.5e-12`)** |
-| — *Valid Tool Calls (`n=3,929`)* | 95.04% (`3,734/3,929`) | 94.43% (`3,710/3,929`) | **95.09% (`3,736/3,929`)** | None (`q = 0.20–1.00`) |
-| — *Irrelevance Refusal (`n=1,122`)* | 11.59% (`130/1,122`) | **27.54% (`309/1,122`)** | 12.03% (`135/1,122`) | **LoRA `+15.95 pp` (`q = 1.7e-23`)** |
+| - *Valid Tool Calls (`n=3,929`)* | 95.04% (`3,734/3,929`) | 94.43% (`3,710/3,929`) | **95.09% (`3,736/3,929`)** | None (`q = 0.20-1.00`) |
+| - *Irrelevance Refusal (`n=1,122`)* | 11.59% (`130/1,122`) | **27.54% (`309/1,122`)** | 12.03% (`135/1,122`) | **LoRA `+15.95 pp` (`q = 1.7e-23`)** |
 | **BFCL Multi-Turn (`n=150`)** | 97.33% (`146/150`) | 97.33% (`146/150`) | **98.00% (`147/150`)** | None (`q = 1.00`) |
 | **MRCR (`avg@3`, `n=288`)** | 69.44% (`200/288`) | **84.38% (`243/288`)** | **84.38% (`243/288`)** | **`+14.93 / +14.93 pp` (`q < 1e-6`)** |
 | **RULER (Within-Ceiling / Raw `54`)** | 100.0% (`30/30`) / 55.6% (`30/54`) | **100.0% (`48/48`) / 88.9% (`48/54`)** | **100.0% (`48/48`) / 88.9% (`48/54`)** | **`+33.33 pp` raw (`q < 6e-5`)** |
 
-<sub>†`LoCoDiff` `4,096`-token completion cap hit on `66.7%–68.3%` of prompts across all Ampere arms. All 13 Ampere suites completed `100%` across all 3 certified arms (including full `288/288` `MRCR` on both `Strata-AGX` arms).</sub>
+<sub>†`LoCoDiff` `4,096`-token completion cap hit on `66.7%-68.3%` of prompts across all Ampere arms. All 13 Ampere suites completed `100%` across all 3 certified arms (including full `288/288` `MRCR` on both `Strata-AGX` arms).</sub>
 
 ---
 

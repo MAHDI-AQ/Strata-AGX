@@ -76,8 +76,8 @@ server {
 
 Because Strata-AGX serves a standard `/v1/chat/completions` endpoint with shared prefix caching (`X-Strata-Session-Id`), coding agents or small client scripts can run a **2-round, 3-peer equal-teamwork** loop directly against `https://localhost:8443/v1` (or `http://127.0.0.1:8080/v1`):
 
-1. **Round 1 — 3 parallel blind drafts:** Send three concurrent `POST /v1/chat/completions` requests sharing the same system/problem prefix (for example: First-Principles Formalizer at `temperature=0.2`, Edge-Case Skeptic at `temperature=0.6`, and Verification Engineer at `temperature=0.6`). Shared prefixes hit the KV prefix cache cleanly.
-2. **Round 2 — Anonymous peer critique & revision:** Strip `<think>` blocks and peer labels, shuffle the other two drafts as `[Candidate X]` and `[Candidate Y]`, and ask each peer in parallel to check defects and produce a revised final answer.
+1. **Round 1 - 3 parallel blind drafts:** Send three concurrent `POST /v1/chat/completions` requests sharing the same system/problem prefix (for example: First-Principles Formalizer at `temperature=0.2`, Edge-Case Skeptic at `temperature=0.6`, and Verification Engineer at `temperature=0.6`). Shared prefixes hit the KV prefix cache cleanly.
+2. **Round 2 - Anonymous peer critique & revision:** Strip `<think>` blocks and peer labels, shuffle the other two drafts as `[Candidate X]` and `[Candidate Y]`, and ask each peer in parallel to check defects and produce a revised final answer.
 3. **Consensus selection:** Select the majority answer deterministically (`3-0`, `2-1`) without a separate judge model, or surface all candidates on a `1-1-1` split.
 
 ### Quick `curl` Smoke Test
@@ -105,7 +105,7 @@ curl -sS https://localhost:8443/v1/chat/completions \
 | Metric | Single Call (`1×`) | 3-Peer Team (`2 rounds`) |
 | --- | --- | --- |
 | Upstream requests | `1` | `6` (`3` Round 1 + `3` Round 2) |
-| Output tokens | `1×` | `~6–7×` (Round 1 drafts + Round 2 critiques/revisions) |
+| Output tokens | `1×` | `~6-7×` (Round 1 drafts + Round 2 critiques/revisions) |
 | Wall-clock latency | `1×` | `~2.5×` (parallel within each round) |
 
 Use single calls for routine edits and reserve 3-peer teamwork for hard math, debugging, and design questions where accuracy outweighs latency and token budget. For client configuration templates (OpenCode, Hermes, Cursor, Cline, Continue, Roo Code, Anthropic SDK), see [`clients/README.md`](../../clients/README.md).

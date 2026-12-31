@@ -1,4 +1,4 @@
-# Strata-AGX Naming Cleanup Inventory (Waves 2–3)
+# Strata-AGX Naming Cleanup Inventory (Waves 2-3)
 
 This document catalogs the codebase naming audit across `engine/` and `terminal/`, the Wave 2 internal symbol/file/comment renames, the Wave 3 zero-breakage 1-release dual-read `STRATA_*` environment aliases, and the planned CUDA test relocation inventory.
 
@@ -6,7 +6,7 @@ All renames follow the 5-slot ML-systems naming grammar (`<domain>_<op>_<quant>_
 
 ## 1. Audit Summary (Baseline `0c68f9dc7`)
 
-| Category | Audited Scope | Findings | Wave 2–3 Action |
+| Category | Audited Scope | Findings | Wave 2-3 Action |
 |---|---|---:|---|
 | Opaque codename files & symbols (`vulcan*`) | `engine/` + `terminal/` | 30 files, 2,240 hits | **Executed (Wave 2):** 30 `vulcan*` files (+2 test files) renamed to functional domain names; 0 residual non-alias `vulcan` identifiers |
 | Misleading pipeline depth (`triple_pipe`) | `moe_w64_tc_sm86_agx.cu`, `short_mma_overlap_gemv.cuh`, `env_prefill.hpp` | 102 hits across 12 files | **Executed (Wave 2+3):** 4 W64 kernels renamed to `*_2stage_ovlp_4cta_kernel`; comments/banners corrected to 2-stage SMEM (`sw[2]`) + MMA/DMA/ALU overlap; dual-read alias `STRATA_MOE_W64_PIPE_OVERLAP` |

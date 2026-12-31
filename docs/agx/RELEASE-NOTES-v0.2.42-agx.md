@@ -2,7 +2,7 @@
 
 **Release Date:** `2026-12-31` · **Upstream Pin:** [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` *(1-to-1 upstream version alignment; zero-GGML release binary, MIT; upstream latest `v0.2.47` as of Dec 30, 2026)* · **Targets:** Ada (`sm_89` / RTX 4090) & Ampere (`sm_86` / RTX 3090).
 
-`v0.2.42-agx` consolidates the full dual-rig **`Q4_K_S` + RAM-locked `BF16` PLE** serving stack, official **`NVIDIA aiperf` + `evalscope` + `harbor`** evaluation campaign, Vision SHM & WDDM safety fixes, and **Waves 2–3 `0-ULP` naming cleanup** with **1-release dual-read `STRATA_*` aliases** — aligned 1-to-1 with upstream `Niko1221/Strata v0.2.42 @ 64056e7d7`.
+`v0.2.42-agx` consolidates the full dual-rig **`Q4_K_S` + RAM-locked `BF16` PLE** serving stack, official **`NVIDIA aiperf` + `evalscope` + `harbor`** evaluation campaign, Vision SHM & WDDM safety fixes, and **Waves 2-3 `0-ULP` naming cleanup** with **1-release dual-read `STRATA_*` aliases** - aligned 1-to-1 with upstream `Niko1221/Strata v0.2.42 @ 64056e7d7`.
 
 ## Key Highlights
 
@@ -11,7 +11,7 @@
 - **WDDM & Vision SHM Race Fixes:** Fixed WSL2/WDDM async checkpoint stream-sync (`0` errors on `2×3090`), greedy `T <= 0.0` sampling sanitization, and multi-worker Vision SHM write-lease ownership + `2 s` grace window (`0` HTTP 400s / slot mismatches on `ocr_bench`: `79.0%` 0-LoRA, `81.0%` `+LoRA :0.5`).
 - **Lossless Internal Batching & Clean Silicon:** `0 B` disallowed `ptxas` register spills across all 3 archives, `0` Xids, and bit-exact internal `KL = 0.000000` (`78/78` & `72/72` on `4×4090*`; `42/42` & `36/36` on `2×3090`).
 - **Official OSS Verification:** All serving, energy, and 12-suite quality numbers come from `NVIDIA aiperf 0.14.0`, `evalscope[bfcl,sandbox]`, and `harbor` (`docs/results/2026-12-30/official_oss_eval_summary.json`).
-- **Waves 2–3 `0-ULP` Naming Cleanup & Dual-Read Aliases:** Renamed `32` AGX sidecar files and internal symbols to silicon-accurate names, added canonical-first dual-read aliases in `env_alias.hpp` (`3,120` synced settings), and preserved 100% of Blind Swarm 1–6 safety fixes with zero behavioral changes (`KL = 0.0`, `15/15` on both rigs).
+- **Waves 2-3 `0-ULP` Naming Cleanup & Dual-Read Aliases:** Renamed `32` AGX sidecar files and internal symbols to silicon-accurate names, added canonical-first dual-read aliases in `env_alias.hpp` (`3,120` synced settings), and preserved 100% of Blind Swarm 1-6 safety fixes with zero behavioral changes (`KL = 0.0`, `15/15` on both rigs).
 - **`17` Option-B Showcase PNGs & Live Pages Gallery:** Refreshed `8` dual-theme Silicon Monograph plates (`fig1..fig6`, `fig8`, `fig10`) + `1280×640` social preview in `docs/assets/` (`17/17 all_verified=true`) plus the live full-screen Pages gallery.
 
 ---
@@ -20,7 +20,7 @@
 
 - **Lossless internal batching (`KL = 0.000000`):** `batch_mtp=1 vs 0` and all-slot `>2K` M-RoPE vs. `c=1` are bit-identical (`78/78` & `72/72` on `4×4090*`, `42/42` & `36/36` on `2×3090`, `6/6` greedy32 on both rigs).
 - **Cross-engine BF16/IMMA FMA re-association vs. `64056e7d7`:** `mean KL = 0.60` / `p50 = 0.31` on `4×4090*` (`57/78` top-1, `max 4.7095`) and `mean KL = 0.31` on `2×3090` (`38/42` top-1, `max 1.4891`); the `4.71` max outlier comes from 1 single `3,865`-token bimodal boundary (`T4096_ops_s11`) tipping `</think>` (`91.0%`) vs. `"6"` (`92.3%`), flipping the *exact opposite* way on sibling `T4096_ops_s14`. Greedy math differs only in whitespace (`"37*43"` vs. `"37 * 43"`).
-- **`AIME 2025` attribution (`R2` vs. `R3`):** Pure 0-LoRA engine **`R2`** ties **`R0`** Vanilla at `24/30` (`80.00%`, `0.00 pp`, McNemar `p = 1.0`) and leads `BFCL-v4` (`59.57%`). Optional third-party `Pi-Agent-LoRA v5.0` (`:0.5`, `R3`) lifts `LiveCodeBench` to `95.00%` (`+12.50 pp` vs. `R2`) and `HumanEval+` to `93.29%` (`+3.05 pp`) for `86.58%` macro while trading `-2/30` olympiad math items (`22/30 = 73.33%`, exact same `idx=6, 11` on both rigs) — omit `--lora` for pure math or `BFCL-v4`.
+- **`AIME 2025` attribution (`R2` vs. `R3`):** Pure 0-LoRA engine **`R2`** ties **`R0`** Vanilla at `24/30` (`80.00%`, `0.00 pp`, McNemar `p = 1.0`) and leads `BFCL-v4` (`59.57%`). Optional third-party `Pi-Agent-LoRA v5.0` (`:0.5`, `R3`) lifts `LiveCodeBench` to `95.00%` (`+12.50 pp` vs. `R2`) and `HumanEval+` to `93.29%` (`+3.05 pp`) for `86.58%` macro while trading `-2/30` olympiad math items (`22/30 = 73.33%`, exact same `idx=6, 11` on both rigs) - omit `--lora` for pure math or `BFCL-v4`.
 
 ---
 
@@ -55,7 +55,7 @@ Stack: `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`, `47b07532...`, Apache-2.0) + `Qwe
       <td align="right">3.52</td>
       <td align="right">463.6</td>
       <td align="right">1,300.9</td>
-      <td align="right">—</td>
+      <td align="right"> - </td>
       <td align="right">18.14</td>
       <td align="right">1.670</td>
     </tr>
@@ -99,7 +99,7 @@ Stack: `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`, `47b07532...`, Apache-2.0) + `Qwe
 | Arm (`4×4090*`) | 12-Bench Macro (%) | `HumanEval+` (%) | `LiveCodeBench` (%) | `BFCL-v4` (%) | `AIME 2025` (%) | `GPQA-D` (%) | `OCRBench` (%) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **R0. Upstream `v0.2.42`** | `86.01` | `90.24` | `87.50` | `55.32` | **`80.00`** | `84.00` | **`81.00`** |
-| **R1. Strata-AGX** (`0L, bmtp=0`) | *eq. R2* | — | — | — | — | — | — |
+| **R1. Strata-AGX** (`0L, bmtp=0`) | *eq. R2* | - | - | - | - | - | - |
 | **R2. Strata-AGX** (`0L, bmtp=1`) | `85.70` | `90.24` | `82.50` | **`59.57`** | **`80.00`** | **`88.00`** | `79.00` |
 | **R3. Strata-AGX Prod** (`+LoRA :0.5`) | **`86.58`** | **`93.29`** | **`95.00`** | `55.32` | `73.33` | `86.00` | **`81.00`** |
 
@@ -121,7 +121,7 @@ Stack: `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`, `47b07532...`, Apache-2.0) + `Qwe
 | `2×3090` | `128→512 c=12` | tok/s | `584.5` | `766.0` | **`771.7`** | **`+32.0%`** |
 | `2×3090` | `2K→256 c=12` | tok/s | `317.3` | **`376.8`** | `373.8` | **`+17.8%`** |
 | `2×3090` | `Poisson 1.0 req/s` | tok/s/u | `83.3` | `137.9` | **`139.8`** | **`1.68×`** |
-| `2×3090` | `1080p Vision c=1` | TTFT ms | —<sup>†</sup> | **`847.1`** | `1,154.5` | AGX-only<sup>†</sup> |
+| `2×3090` | `1080p Vision c=1` | TTFT ms |  - <sup>†</sup> | **`847.1`** | `1,154.5` | AGX-only<sup>†</sup> |
 
 <sub><sup>†</sup><code>2×3090</code> ran <code>12 × 262K</code> max-ctx (<code>--kv-resident 163840</code>, <code>--layer-split 21</code>, <code>--vram-reserve-mib 900/900</code>, <code>285 W</code>/GPU). Vanilla <code>2×3090</code> lacked <code>strata-vision</code> and timed out on <code>bfcl_v4</code> (<code>APITimeoutError</code> @ <code>1,690.5 s</code>; 8 common: Van <code>89.72%</code> vs. AGX <code>88.97%</code>/<code>89.01%</code>, 12-bench macro: AGX <code>0L 86.44%</code> / <code>+LoRA 86.16%</code>).</sub>
 
@@ -137,7 +137,7 @@ Stack: `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`, `47b07532...`, Apache-2.0) + `Qwe
 
 ---
 
-## 4. Waves 2–3 Naming Cleanup & 1-Release Dual-Read `STRATA_*` Aliases
+## 4. Waves 2-3 Naming Cleanup & 1-Release Dual-Read `STRATA_*` Aliases
 
 Included in `v0.2.42-agx` with **zero behavioral or mathematical changes (`0-ULP`)** and **1-release backward compatibility** for legacy flag names.
 
@@ -147,7 +147,7 @@ Included in `v0.2.42-agx` with **zero behavioral or mathematical changes (`0-ULP
 | **Dual-Read Env Aliases (`env_alias.hpp`)** | Added canonical-first dual-read aliases honoring explicit `"0"`/`"false"`/`"off"` and single-char `"t/T/y/Y/f/F/n/N"` bool tokens; dual-read `STRATA_L2_EVICT_FIRST` in `moe_kqp_marlin_env.hpp` | Legacy names remain active for 1 release; emits one-shot `[strata-agx] deprecated env: <OLD> -> use <NEW>` notice |
 | **Python Serving Precedence** | Fixed inverted `_env_first` precedence in `terminal/serve/agx/badmit.py` so canonical `STRATA_*` overrides legacy `STRATA_QWEN4_*`; added one-shot warnings in `badmit.py` and `vision_tex_dma.py` | Existing `STRATA_QWEN4_*` configs continue to load |
 | **Settings Register Scanner** | Updated `tools/settings_register.py` to recognize `env_alias_*` wrappers around `env_var("STRATA_...")` so canonical flags record exact `flag`/`int`/`float` types | `3,120` synced settings in `terminal/data/settings-register.json` & `docs/SETTINGS.md` |
-| **Safety Preservation** | Retained all Blind Swarm 1–6 bounds, alignment, device-guard, and ring fixes intact (`dma_ce_router_agx.cpp`, `mtp_sparse24_agx.cu`, `sfu_base2_ldc_agx.cu`, `vision_tex_prep_vit.cu`, `vit_fp8_tc_vit.cu`, `terminal/serve/agx/__init__.py`, `badmit.py`) | Zero divergent rebase |
+| **Safety Preservation** | Retained all Blind Swarm 1-6 bounds, alignment, device-guard, and ring fixes intact (`dma_ce_router_agx.cpp`, `mtp_sparse24_agx.cu`, `sfu_base2_ldc_agx.cu`, `vision_tex_prep_vit.cu`, `vit_fp8_tc_vit.cu`, `terminal/serve/agx/__init__.py`, `badmit.py`) | Zero divergent rebase |
 
 - **Dual-Rig Alias Verification:** `0-ULP` rename/alias cleanup; live `KL = 0.0 (15/15)` parity on `4× RTX 4090` (`sm_89`) and `2× RTX 3090` (`sm_86`), `sm_86;sm_89` `cuobjdump` `0 B` new/worse register spills, `CUDA2` `compute-sanitizer memcheck` `0` errors, `agx_env_alias_test` PASS, and `10/10` Linux Docker CI mirror PASS.
 - **Migration Notes:** Existing configs work unchanged during the 1-release compatibility window. See [NAMING-MIGRATION.md](NAMING-MIGRATION.md) and [NAMING-INVENTORY-W2W3.md](NAMING-INVENTORY-W2W3.md) for the complete rename map.

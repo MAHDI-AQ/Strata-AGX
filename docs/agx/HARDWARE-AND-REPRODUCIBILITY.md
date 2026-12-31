@@ -12,30 +12,30 @@ Every `v0.2.42-agx` `Q4_K_S` benchmark and paired evaluation ran the exact five 
 
 | # | Component | Exact Artifact / Source | SHA-256 Prefix / Specs | License & Usage Notes |
 | --- | --- | --- | --- | --- |
-| 1 | **Base Checkpoint (`Q4_K_S` + `blk.40` MTP)** | [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (`Q4_K_S-00001-of-00002.gguf`, `20,924,383,488` B) | `47b07532c358…` | `Apache-2.0` — 130-projection attention fine-tune of `Qwen/Qwen4-35B-A3B` via GSQ-RCO. Identical in AGX and Vanilla arms. |
+| 1 | **Base Checkpoint (`Q4_K_S` + `blk.40` MTP)** | [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (`Q4_K_S-00001-of-00002.gguf`, `20,924,383,488` B) | `47b07532c358…` | `Apache-2.0` - 130-projection attention fine-tune of `Qwen/Qwen4-35B-A3B` via GSQ-RCO. Identical in AGX and Vanilla arms. |
 | 2 | **Quantization Method (`GSQ-RCO`)** | **IST-DASLab** & `@mhelcig` ([GSQ arXiv:2604.18556](https://arxiv.org/abs/2604.18556), [RCO arXiv:2605.00649](https://arxiv.org/abs/2605.00649)) | `4.50 bpw` mixed K-quant (`IQ4_XS` / `Q4_K` / `Q3_K` / `Q2_K`) | `Apache-2.0`. Stock [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) Shard 1 (`1176f80cdc04…`) is **not** the Dec-30 showcase file. |
 | 3 | **`BF16` PLE Shard & Vision Projector** | `Qwen/Qwen4-35B-A3B` (`ngram-BF16.gguf`, `40,960,917,696` B) + `mmproj-BF16.gguf` (`902,822,048` B) | PLE: `7acac59cc1bc…`<br>ViT: `93d26db1c905…` | `Apache-2.0`. `BF16` PLE RAM-locked (`--ple-io anon` on `4×4090`, `--ple-io ram` on `2×3090`; `>= 64 GiB` min / `96 GiB+` rec). |
 | 4 | **Optional Runtime LoRA Adapter** | [`jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA`](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA) v5.0 (unmodified, scale `0.5`) | `c1c600c2…` (prefix), `r=8`, `alpha=16`, `eff_scale=1.0`, `310` dense hooks (`0` routed/ViT/MTP) | `Apache-2.0`; `+0 MiB` VRAM via `STRATA_LORA_STATIC_MERGE_Q8=1`. **`vis-orth-k32` was NOT loaded** (`KL = 1.398`; [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)). Omit `--lora` to opt out. |
-| 5 | **Multi-GPU BAR1-P2P Driver Patch** | [`tinygrad/open-gpu-kernel-modules`](https://github.com/tinygrad/open-gpu-kernel-modules) | PCIe BAR1 P2P DMA on consumer `2×–4× RTX 4090*` | `MIT` / `GPL-2.0` dual license (stock GeForce drivers disable PCIe P2P). |
+| 5 | **Multi-GPU BAR1-P2P Driver Patch** | [`tinygrad/open-gpu-kernel-modules`](https://github.com/tinygrad/open-gpu-kernel-modules) | PCIe BAR1 P2P DMA on consumer `2×-4× RTX 4090*` | `MIT` / `GPL-2.0` dual license (stock GeForce drivers disable PCIe P2P). |
 
 <details><summary><b>Full 64-character SHA-256 checksums</b></summary>
 
 Cross-referenced with [ATTRIBUTION.md](ATTRIBUTION.md) (no weights are redistributed in this repository):
 
 ```text
-# Row 1 — Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf (20,924,383,488 B, showcase file)
+# Row 1 - Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf (20,924,383,488 B, showcase file)
 47b07532c358d98bc9ccb444bce8816703465146b3876b0f6b62e51ac9129ee3
 
-# Row 2 (comparison only, NOT used in Dec-30 showcase) — ISTA-DASLab stock Shard 1 (20,924,383,520 B)
+# Row 2 (comparison only, NOT used in Dec-30 showcase) - ISTA-DASLab stock Shard 1 (20,924,383,520 B)
 1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374
 
-# Row 3a — Qwen4-35B-A3B-ngram-BF16.gguf (40,960,917,696 B)
+# Row 3a - Qwen4-35B-A3B-ngram-BF16.gguf (40,960,917,696 B)
 7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49
 
-# Row 3b — mmproj-Qwen4-35B-A3B-BF16.gguf (902,822,048 B)
+# Row 3b - mmproj-Qwen4-35B-A3B-BF16.gguf (902,822,048 B)
 93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a
 
-# Row 4 — jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA v5.0 (verified prefix recorded in summary JSON)
+# Row 4 - jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA v5.0 (verified prefix recorded in summary JSON)
 c1c600c2...
 ```
 
@@ -61,7 +61,7 @@ c1c600c2...
 | **Power & V/F Policy** | Stock `450 W`/GPU board limit, default fan curve | Active thermal guard targeting `<= 75 °C` core, ramped fan curve, GDDR6X junction monitoring |
 | **Host RAM & PLE** | `4 KiB` pages, default `mmap` / disk-backed PLE | **`>= 64 GiB` min (`96 GiB+` rec)**, **`2 MiB` THP**, **`BF16` PLE RAM-locked** (`--ple-io anon` / `ram`, swap `< 512 MiB`) |
 | **Inter-Host Link** | Standard LAN | Local Linux serving host |
-| **Thermal Telemetry** | `nvidia-smi` / NVML core & memory telemetry | NVML with **post-exit cooldown wait** (`5–8 s` after PID exits) to avoid multi-GPU teardown faults |
+| **Thermal Telemetry** | `nvidia-smi` / NVML core & memory telemetry | NVML with **post-exit cooldown wait** (`5-8 s` after PID exits) to avoid multi-GPU teardown faults |
 | **Device Ordering** | Default CUDA fast-first order | `CUDA_DEVICE_ORDER=PCI_BUS_ID` (mandatory) |
 
 ### 1B. Ampere `2× RTX 3090` (`sm_86`): Stock vs. Reference Tuned
@@ -81,8 +81,8 @@ c1c600c2...
 #### (a) Daily-Production Profile & Upstream `64056e7d7` Baseline Tuning (`7` vs. `43` Flags)
 
 - **Daily-Prod Runtime Configs:** All `v0.2.42-agx` primary benchmarks ran sanitized configs archived in [`docs/results/2026-12-30/configs/`](../results/2026-12-30/configs/) (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`; starter configs live at [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json)) compiled with `-DSTRATA_WINDOW_MAX_T=32` (upstream CUDA `auto` = `8`), `--lora :0.5`, `--conversation-spill-*` (`150K` resume served `100%` from **L2 Host-RAM**, `from SSD = 0`), `STRATA_Q8_PACKED=0`, `STRATA_PARK_ASYNC_PIPELINE=1` (`131K` park `275.8 -> 62.9 ms` at `52,032.9 tok/s` engine / `50,529` wall), lazy GPU LoRA delta allocation (`delta_pairs=0` across `6/6` GPUs), and Ada `L2HotArena` (`120/120` shared-expert tensors, `+0 MiB` net VRAM on `4×4090*`). Mixed-commit serving note on `4×4090`: the `cdd77eb1f` `strata` binary ran alongside `terminal/serve/` and `strata-vision` from `0c68f9dc7`.
-- **`env_to_user` Default:** Upstream `terminal/serve/frontend.py:775–776` defaults `ENV_TO_USER = False`. Starter configs and `vanilla_4x4090_baseline_high_bg4.json` keep `env_to_user: false`; archived `agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json` ran `env_to_user: true` (this fork adds an `O(N)` anchor fix avoiding upstream's `O(N^2)` regex backtracking on long prompts without `<env>`).
-- **Clean Single-Config Baseline (`7` vs. `43` Flags):** An all-on `43`-flag experimental bundle (`upstream_43_flag_bundle_audit` in `dual_rig_showcase_summary.json`, not an upstream-recommended preset) caused KL drift (`6/15` top-1 match, `max KL = 2.99`) and ran `13–24%` slower than single-config tuned upstream (`bg=4`, `reasoning_effort=high`). We therefore use single-config tuned upstream (`vanilla_4x4090_baseline_high_bg4.json` with **`7` env vars** on `4×4090*`; `vanilla_2x3090_bg2_pmtp0.json` with `48` env vars / `46` stock flags dumped verbatim on `2×3090`) as the stronger, numerically clean baseline. Upstream `v0.2.42` does not engage batched MTP drafting at `c >= 4` (`vanilla_draft_accept_rate = 0.0`), whereas Strata-AGX Stage-0 MTP sustains `54.0%–72.3%`.
+- **`env_to_user` Default:** Upstream `terminal/serve/frontend.py:775-776` defaults `ENV_TO_USER = False`. Starter configs and `vanilla_4x4090_baseline_high_bg4.json` keep `env_to_user: false`; archived `agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json` ran `env_to_user: true` (this fork adds an `O(N)` anchor fix avoiding upstream's `O(N^2)` regex backtracking on long prompts without `<env>`).
+- **Clean Single-Config Baseline (`7` vs. `43` Flags):** An all-on `43`-flag experimental bundle (`upstream_43_flag_bundle_audit` in `dual_rig_showcase_summary.json`, not an upstream-recommended preset) caused KL drift (`6/15` top-1 match, `max KL = 2.99`) and ran `13-24%` slower than single-config tuned upstream (`bg=4`, `reasoning_effort=high`). We therefore use single-config tuned upstream (`vanilla_4x4090_baseline_high_bg4.json` with **`7` env vars** on `4×4090*`; `vanilla_2x3090_bg2_pmtp0.json` with `48` env vars / `46` stock flags dumped verbatim on `2×3090`) as the stronger, numerically clean baseline. Upstream `v0.2.42` does not engage batched MTP drafting at `c >= 4` (`vanilla_draft_accept_rate = 0.0`), whereas Strata-AGX Stage-0 MTP sustains `54.0%-72.3%`.
 - **KL Scope Separation:**
 
 | Comparison Scope | `4× RTX 4090*` (`sm_89`) | `2× RTX 3090` (`sm_86`) | Note |
@@ -104,9 +104,9 @@ c1c600c2...
 
 #### (c) NVML Sub-1s Power-Window, Scaling Anomalies & Sensor Notes
 
-- **Sub-1s Prefill Power Window (`4×4090*`):** `8K` (`284 ms`) and `16K` (`443 ms`) prefill bursts finish faster than NVML's `~1 s` power-averaging window (`tok/J` nulled in JSON; use `32K–131K` `>= 740 ms` at `~39.5–40.3 tok/J`).
+- **Sub-1s Prefill Power Window (`4×4090*`):** `8K` (`284 ms`) and `16K` (`443 ms`) prefill bursts finish faster than NVML's `~1 s` power-averaging window (`tok/J` nulled in JSON; use `32K-131K` `>= 740 ms` at `~39.5-40.3 tok/J`).
 - **`c=4` Energy Ratio Convention:** `agx_tok_per_j_pure = 1.163` is `median(tps_i / W_i)` vs. `1.021` ratio-of-medians (`944.4 / 925.28 W`) due to rep-1 wattage ramp (`749.7 W`).
-- **Short Scaling Sweeps (`1×–3× RTX 4090`):** `16–30 s` sweeps hit driver `615.71.09` NVML Average Power Draw refresh lag (`tok/J` omitted); `2×4090*` saw a rep-0 cold prefill spike (`16,610` vs. `27,300 tok/s` median); `3×4090*` (`18 × 262K`) dipped to `min_free_mib = 398 MiB` (`< 600 MiB` target).
+- **Short Scaling Sweeps (`1×-3× RTX 4090`):** `16-30 s` sweeps hit driver `615.71.09` NVML Average Power Draw refresh lag (`tok/J` omitted); `2×4090*` saw a rep-0 cold prefill spike (`16,610` vs. `27,300 tok/s` median); `3×4090*` (`18 × 262K`) dipped to `min_free_mib = 398 MiB` (`< 600 MiB` target).
 - **WSL2 Sensor Caveat (`RTX 3090`):** WSL2 `nvidia-smi` reports `VRAM Tj: N/A` (monitored separately via Windows-host NVAPI).
 
 ---
@@ -115,7 +115,7 @@ c1c600c2...
 
 - **GPUs & Topology:** `4× NVIDIA RTX 4090` (`24 GiB` GDDR6X each, `72 MiB` L2 cache per GPU, `sm_89`). Cards are addressed in `PCI_BUS_ID` order across a 4-stage pipeline split (`--layer-split 10,21,32 --split-device 3,2,1` on `Q4_K_S`, `24 × 262K` static `--kv q4_0`).
 - **BAR1-P2P & `gpu_unlock` Caveat:** Consumer RTX 4090 drivers disable peer-to-peer DMA (`cudaDeviceCanAccessPeer == 0`) by default. Enabling `BAR1-P2P` via community-patched `open-gpu-kernel-modules` (and `gpu_unlock` where applicable) allows direct inter-GPU transfers for stage handoffs. If you run **stock** NVIDIA drivers, disable P2P-only flags (`STRATA_PF_P2P_DIRECT=0`, `STRATA_PF_P2P_PIECED_DMA_CE=0`; note reference `configs/qwen4-35b-a3b-q4ks-4x4090.json` and `agx_4x4090_daily_prod.json` already keep `STRATA_PF_P2P_DIRECT=0` with `STRATA_PF_P2P_PIECED_DMA_CE=1`) and expect higher stage-handoff latency on large prefill chunks and multi-GPU collectives.
-- **Clocks & Thermals:** Memory runs at stock CUDA P2 (`10,501 MHz` Micron GDDR6X spec). Sustained runs monitor GPU core temperature (`<= 75 °C` target) and GDDR6X memory temperature under an active fan curve. As a driver stability precaution during multi-GPU teardown, avoid polling `nvidia-smi`/NVML concurrently while a 4-GPU CUDA process is exiting; wait for `/proc/<pid>` to disappear, pause `5–8 s`, and then query telemetry once.
+- **Clocks & Thermals:** Memory runs at stock CUDA P2 (`10,501 MHz` Micron GDDR6X spec). Sustained runs monitor GPU core temperature (`<= 75 °C` target) and GDDR6X memory temperature under an active fan curve. As a driver stability precaution during multi-GPU teardown, avoid polling `nvidia-smi`/NVML concurrently while a 4-GPU CUDA process is exiting; wait for `/proc/<pid>` to disappear, pause `5-8 s`, and then query telemetry once.
 - **`2 MiB` THP & `BF16` PLE:** Configure `2 MiB` Transparent Huge Pages (`madvise` or `always` per host kernel) and verify sufficient free host memory (`>= 64 GiB` min / `96 GiB+` recommended) before launching with `--ple-io ram` (or `anon`). Keeping the `BF16` Per-Layer Embedding table RAM-locked avoids disk latency and preserves output fidelity compared to quantizing the PLE table.
 
 ---
@@ -205,14 +205,14 @@ export STRATA_URL="http://127.0.0.1:8080"
 export API_KEY="local"
 export MODEL_ID="Swift-Qwen4-35B-A3B-Q4_K_S"
 
-# 1. NVIDIA aiperf==0.14.0 — Concurrent decode (128->512, c=24 on 4x4090 or c=12 on 2x3090)
+# 1. NVIDIA aiperf==0.14.0 - Concurrent decode (128->512, c=24 on 4x4090 or c=12 on 2x3090)
 aiperf profile --endpoint-type chat --streaming --url "$STRATA_URL" --model "$MODEL_ID" --api-key "$API_KEY" \
   --extra-inputs ignore_eos:true --gpu-telemetry pynvml --random-seed 42 \
   --concurrency 24 --request-count 48 \
   --synthetic-input-tokens-mean 128 --synthetic-input-tokens-stddev 0 \
   --output-tokens-mean 512 --output-tokens-stddev 0
 
-# 2. NVIDIA aiperf==0.14.0 — Prompt-heavy decode (2K->256) & Poisson open-loop arrivals (2.0 req/s)
+# 2. NVIDIA aiperf==0.14.0 - Prompt-heavy decode (2K->256) & Poisson open-loop arrivals (2.0 req/s)
 aiperf profile --endpoint-type chat --streaming --url "$STRATA_URL" --model "$MODEL_ID" --api-key "$API_KEY" \
   --extra-inputs ignore_eos:true --gpu-telemetry pynvml --random-seed 42 \
   --concurrency 24 --request-count 48 \
@@ -225,7 +225,7 @@ aiperf profile --endpoint-type chat --streaming --url "$STRATA_URL" --model "$MO
   --synthetic-input-tokens-mean 1024 --synthetic-input-tokens-stddev 0 \
   --output-tokens-mean 256 --output-tokens-stddev 0
 
-# 3. NVIDIA aiperf==0.14.0 — Full-HD (1080p PNG) multimodal vision (c=1 and c=4)
+# 3. NVIDIA aiperf==0.14.0 - Full-HD (1080p PNG) multimodal vision (c=1 and c=4)
 aiperf profile --endpoint-type chat --streaming --url "$STRATA_URL" --model "$MODEL_ID" --api-key "$API_KEY" \
   --extra-inputs ignore_eos:true --gpu-telemetry pynvml --random-seed 42 \
   --concurrency 4 --request-count 8 \
@@ -234,7 +234,7 @@ aiperf profile --endpoint-type chat --streaming --url "$STRATA_URL" --model "$MO
   --image-width-mean 1920 --image-height-mean 1080 \
   --image-width-stddev 0 --image-height-stddev 0 --image-batch-size 1 --image-format png
 
-# 4. evalscope[bfcl,sandbox] — Real multi-turn + live AST BFCL-v4, Docker-sandboxed HumanEval+, & 131K MRCR
+# 4. evalscope[bfcl,sandbox] - Real multi-turn + live AST BFCL-v4, Docker-sandboxed HumanEval+, & 131K MRCR
 evalscope eval --model "$MODEL_ID" --api-url "$STRATA_URL/v1" --api-key "$API_KEY" --eval-type openai_api \
   --datasets bfcl_v4 --dataset-args '{"bfcl_v4":{"subset_list":["live_multiple","live_parallel","live_irrelevance","multi_turn_base","multi_turn_miss_func","multi_turn_miss_param"],"extra_params":{"is_fc_model":true,"underscore_to_dot":true},"filters":{"remove_until":"</think>"}}}' \
   --generation-config '{"temperature":0.0,"max_tokens":4096,"timeout":300}' --seed 42 --eval-batch-size 8 --limit 25
@@ -249,7 +249,7 @@ evalscope eval --model "$MODEL_ID" --api-url "$STRATA_URL/v1" --api-key "$API_KE
   --dataset-args '{"openai_mrcr":{"dataset_id":"openai/mrcr","extra_params":{"needle_count":[4],"min_context_size":32768,"max_context_size":131072,"tik_enc":"o200k_base"},"filters":{"remove_until":"</think>"}}}' \
   --generation-config '{"temperature":0.0,"max_tokens":2048,"timeout":300}' --seed 42 --eval-batch-size 4 --limit 16
 
-# 5. Laude harbor — Terminal-Bench 2.0 (alphabetical A..F 30-task slice, c=6)
+# 5. Laude harbor - Terminal-Bench 2.0 (alphabetical A..F 30-task slice, c=6)
 harbor run --dataset terminal-bench@2.0 --agent terminus-2 --model "openai/$MODEL_ID" \
   --agent-kwarg "api_base=$STRATA_URL/v1" --n-concurrent 6
 ```

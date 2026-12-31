@@ -25,7 +25,7 @@ All arms ran identical base weights (**`ukisai/Swift-Qwen4-35B-A3B`** `Q4_K_S`),
 </thead>
 <tbody>
 <tr><td>Internal <code>bmtp=1</code> vs. <code>bmtp=0</code></td><td>78</td><td>78/78</td><td>0.000000</td><td>0.000000</td><td>6/6</td><td>42</td><td>42/42</td><td>0.000000</td><td>0.000000</td><td>6/6</td></tr>
-<tr><td>Internal <code>&gt;2K</code> M-RoPE vs. <code>c=1</code></td><td>72</td><td>72/72</td><td>0.000000</td><td>0.000000</td><td>—†</td><td>36</td><td>36/36</td><td>0.000000</td><td>0.000000</td><td>—†</td></tr>
+<tr><td>Internal <code>&gt;2K</code> M-RoPE vs. <code>c=1</code></td><td>72</td><td>72/72</td><td>0.000000</td><td>0.000000</td><td> - †</td><td>36</td><td>36/36</td><td>0.000000</td><td>0.000000</td><td> - †</td></tr>
 <tr><td>0-LoRA AGX vs. <code>64056e7d7</code></td><td>78</td><td>57/78</td><td>0.5969</td><td>4.7095</td><td>2/6</td><td>42</td><td>38/42</td><td>0.3134</td><td>1.4891</td><td>4/6</td></tr>
 </tbody>
 </table>
@@ -80,7 +80,7 @@ Source: [`official_oss_eval_summary.json`](../results/2026-12-30/official_oss_ev
 <tr><td><code>docvqa</code></td><td>50</td><td>97.21</td><td>97.21</td><td>97.16</td><td>0.00</td><td>-0.05</td><td>-0.05</td></tr>
 <tr><td><code>real_world_qa</code></td><td>50</td><td>88.00</td><td>86.00</td><td><b>90.00</b></td><td>-2.00</td><td>+4.00</td><td>+2.00</td></tr>
 <tr><td><code>openai_mrcr</code></td><td>16</td><td>100.00</td><td>100.00</td><td>99.99</td><td>0.00</td><td>-0.01</td><td>-0.01</td></tr>
-<tr><td><b>12-Bench Macro</b></td><td>—</td><td>86.01</td><td>85.70</td><td><b>86.58</b></td><td>-0.32</td><td><b>+0.88</b></td><td><b>+0.57</b></td></tr>
+<tr><td><b>12-Bench Macro</b></td><td> - </td><td>86.01</td><td>85.70</td><td><b>86.58</b></td><td>-0.32</td><td><b>+0.88</b></td><td><b>+0.57</b></td></tr>
 </tbody>
 </table>
 
@@ -145,12 +145,12 @@ Atomic 12-benchmark + macro table (`%`; `accuracy` except `ifeval` `prompt_level
 <tr><td><code>humaneval_plus</code></td><td>164</td><td><b>92.07</b></td><td>91.46</td><td>91.46</td></tr>
 <tr><td><code>live_code_bench</code></td><td>40</td><td>92.50</td><td>87.50</td><td>92.50</td></tr>
 <tr><td><code>openai_mrcr</code></td><td>16</td><td>100.00</td><td>100.00</td><td>100.00</td></tr>
-<tr><td><code>bfcl_v4</code></td><td>141</td><td>—†</td><td><b>55.32</b></td><td>54.61</td></tr>
-<tr><td><code>ocr_bench</code></td><td>100</td><td>—‡</td><td><b>81.00</b></td><td>80.00</td></tr>
-<tr><td><code>docvqa</code></td><td>50</td><td>—‡</td><td>97.21</td><td>97.21</td></tr>
-<tr><td><code>real_world_qa</code></td><td>50</td><td>—‡</td><td><b>92.00</b></td><td>90.00</td></tr>
-<tr><td><b>8-Common Macro</b></td><td>—</td><td><b>89.72</b></td><td>88.97</td><td>89.01</td></tr>
-<tr><td><b>12-Bench Macro</b></td><td>—</td><td>—†</td><td><b>86.44</b></td><td>86.16</td></tr>
+<tr><td><code>bfcl_v4</code></td><td>141</td><td> - †</td><td><b>55.32</b></td><td>54.61</td></tr>
+<tr><td><code>ocr_bench</code></td><td>100</td><td> - ‡</td><td><b>81.00</b></td><td>80.00</td></tr>
+<tr><td><code>docvqa</code></td><td>50</td><td> - ‡</td><td>97.21</td><td>97.21</td></tr>
+<tr><td><code>real_world_qa</code></td><td>50</td><td> - ‡</td><td><b>92.00</b></td><td>90.00</td></tr>
+<tr><td><b>8-Common Macro</b></td><td> - </td><td><b>89.72</b></td><td>88.97</td><td>89.01</td></tr>
+<tr><td><b>12-Bench Macro</b></td><td> - </td><td> - †</td><td><b>86.44</b></td><td>86.16</td></tr>
 </tbody>
 </table>
 

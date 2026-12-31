@@ -5,11 +5,11 @@
   </picture>
 </p>
 
-<h2 align="center">Strata-AGX — Multi-GPU CUDA & Serving Sidecar for Ada (<code>sm_89</code>) & Ampere (<code>sm_86</code>)</h2>
+<h2 align="center">Strata-AGX - Multi-GPU CUDA & Serving Sidecar for Ada (<code>sm_89</code>) & Ampere (<code>sm_86</code>)</h2>
 
 <p align="center">
-  C++/CUDA multi-GPU LLM inference sidecar pinned to <a href="https://github.com/Niko1221/Strata"><code>Niko1221/Strata</code></a> <code>v0.2.42 @ 64056e7d7</code> (release binary links zero GGML — MIT; upstream latest <code>v0.2.47</code> as of Dec 30, 2026) targeting <b>NVIDIA RTX 4090 (<code>sm_89</code>)</b> and <b>RTX 3090 (<code>sm_86</code>)</b>.<br>
-  <b><code>0 B</code> disallowed <code>ptxas</code> register spills · Bit-exact lossless speculative &amp; multi-slot M-RoPE batching (<code>KL = 0.000000</code>, <code>78/78</code> &amp; <code>72/72</code> on <code>4×4090*</code>, <code>42/42</code> &amp; <code>36/36</code> on <code>2×3090</code>) · Official 12-suite <code>evalscope</code> parity (<a href="#numerical-parity">BF16/IMMA FMA physics</a>) · <code>0</code> Xids · <code>2×–4× RTX 4090*</code> requires community <code>BAR1-P2P</code> driver patches.</b>
+  C++/CUDA multi-GPU LLM inference sidecar pinned to <a href="https://github.com/Niko1221/Strata"><code>Niko1221/Strata</code></a> <code>v0.2.42 @ 64056e7d7</code> (release binary links zero GGML - MIT; upstream latest <code>v0.2.47</code> as of Dec 30, 2026) targeting <b>NVIDIA RTX 4090 (<code>sm_89</code>)</b> and <b>RTX 3090 (<code>sm_86</code>)</b>.<br>
+  <b><code>0 B</code> disallowed <code>ptxas</code> register spills · Bit-exact lossless speculative &amp; multi-slot M-RoPE batching (<code>KL = 0.000000</code>, <code>78/78</code> &amp; <code>72/72</code> on <code>4×4090*</code>, <code>42/42</code> &amp; <code>36/36</code> on <code>2×3090</code>) · Official 12-suite <code>evalscope</code> parity (<a href="#numerical-parity">BF16/IMMA FMA physics</a>) · <code>0</code> Xids · <code>2×-4× RTX 4090*</code> requires community <code>BAR1-P2P</code> driver patches.</b>
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
   <a href="#factorized-ablation"><b>1. Ablation</b></a> ·
   <a href="#dual-rig-results"><b>2. Dual-Rig &amp; Parity</b></a> ·
   <a href="#showcase-gallery"><b>8-Plate Gallery</b></a> ·
-  <a href="#consumer-gpu-scaling"><b>3. 1×–4× Scaling</b></a> ·
+  <a href="#consumer-gpu-scaling"><b>3. 1×-4× Scaling</b></a> ·
   <a href="#architecture"><b>4. Architecture</b></a> ·
   <a href="#quickstart"><b>5. Quickstart</b></a> ·
   <a href="docs/agx/README.md"><b>AGX Docs</b></a>
@@ -72,7 +72,7 @@
       <td align="right">463.6</td>
       <td align="right">8.25</td>
       <td align="right">1,300.9</td>
-      <td align="right">—</td>
+      <td align="right"> - </td>
       <td align="right">18.14</td>
       <td align="right">1.670</td>
     </tr>
@@ -149,12 +149,12 @@
     <tr>
       <td><b>R1. Strata-AGX</b> (0-LoRA, <code>bmtp=0</code>)</td>
       <td align="right"><i>eq. R2</i></td>
-      <td align="right">—</td>
-      <td align="right">—</td>
-      <td align="right">—</td>
-      <td align="right">—</td>
-      <td align="right">—</td>
-      <td align="right">—</td>
+      <td align="right"> - </td>
+      <td align="right"> - </td>
+      <td align="right"> - </td>
+      <td align="right"> - </td>
+      <td align="right"> - </td>
+      <td align="right"> - </td>
     </tr>
     <tr>
       <td><b>R2. Strata-AGX</b> (0-LoRA, <code>bmtp=1</code>)</td>
@@ -180,7 +180,7 @@
 </table>
 
 - **Pure engine (`R2`, 0-LoRA) preserves math and leads tool-calling:** `R2` ties `R0` on **`AIME 2025`** (`24/30 = 80.00%`, `0.00 pp`, McNemar `p = 1.0`), leads **`BFCL-v4`** (`59.57%` vs. `55.32%`), and matches `R1` bit-for-bit (`KL = 0.000000`, `78/78` &amp; `6/6` greedy32).
-- **Optional `Pi-Agent-LoRA v5.0` (`:0.5`, `R3`) trades math for code:** Adds **`+12.50 pp`** on `LiveCodeBench` (`95.00%` vs. `R2`) and **`+3.05 pp`** on Docker-sandboxed `HumanEval+` (`93.29%`) for an **`86.58%`** macro, while trading `-2/30` olympiad math items (`22/30 = 73.33%`, exact same `idx=6, 11` on both rigs) — omit `--lora` for pure math or multi-turn `BFCL-v4`.
+- **Optional `Pi-Agent-LoRA v5.0` (`:0.5`, `R3`) trades math for code:** Adds **`+12.50 pp`** on `LiveCodeBench` (`95.00%` vs. `R2`) and **`+3.05 pp`** on Docker-sandboxed `HumanEval+` (`93.29%`) for an **`86.58%`** macro, while trading `-2/30` olympiad math items (`22/30 = 73.33%`, exact same `idx=6, 11` on both rigs) - omit `--lora` for pure math or multi-turn `BFCL-v4`.
 
 <details>
 <summary><b>Artifact SHA-256 provenance &amp; disclosed TTFT tradeoffs</b></summary>
@@ -190,9 +190,9 @@
   - PLE shard: `Qwen4-35B-A3B-ngram-BF16.gguf` (`7acac59c...`, `--ple-io anon` on `4×4090*`, `ram` on `2×3090`)
   - Vision projector: `mmproj-Qwen4-35B-A3B-BF16.gguf` (`93d26db1...`)
   - Optional LoRA: `jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA` v5.0 (`c1c600c2...`, scale `0.5`, `+0 MiB` VRAM via static merge; omit `--lora` for `R2`)
-  - Multi-GPU P2P: `tinygrad/open-gpu-kernel-modules` `BAR1-P2P` + `gpu_unlock` (`2×–4× RTX 4090*`)
+  - Multi-GPU P2P: `tinygrad/open-gpu-kernel-modules` `BAR1-P2P` + `gpu_unlock` (`2×-4× RTX 4090*`)
 - **Disclosed `aiperf` TTFT regressions ([docs/agx/BENCHMARKS.md](docs/agx/BENCHMARKS.md)):**
-  - `4×4090*` `dec_128_512_c24` TTFT p50 rises `230.4 -> 345.8` (`R2`) / `412.2 ms` (`R3`) while aggregate throughput rises `+81.8%`–`+97.1%` and ITL p95 drops `-46.4%`–`-51.1%`.
+  - `4×4090*` `dec_128_512_c24` TTFT p50 rises `230.4 -> 345.8` (`R2`) / `412.2 ms` (`R3`) while aggregate throughput rises `+81.8%`-`+97.1%` and ITL p95 drops `-46.4%`-`-51.1%`.
   - `2×3090` `poisson_05rps` TTFT p50 rises `305.8 -> 671.7` (`0L`) / `764.7 ms` (`+LoRA`), `poisson_10rps` rises `316.9 -> 862.6` (`0L`) / `715.8 ms` (`+LoRA`), and `vis_1080p_c4` `+LoRA` rises `2.96 -> 6.07 s` (`-35.0%` tok/s vs. `0L`).
 
 </details>
@@ -200,11 +200,11 @@
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig4">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig4_quality_pareto_and_honesty_dark.png">
-    <img src="docs/assets/fig4_quality_pareto_and_honesty_light.png" alt="Plate 4 — 4-Row Official aiperf and evalscope Factorized Ablation and 12-Benchmark Paired Deltas">
+    <img src="docs/assets/fig4_quality_pareto_and_honesty_light.png" alt="Plate 4 - 4-Row Official aiperf and evalscope Factorized Ablation and 12-Benchmark Paired Deltas">
   </picture>
 </a>
 
-<sub>Plate 4 — 4-row factorized <code>NVIDIA aiperf</code> + <code>evalscope[bfcl,sandbox]</code> ablation (<code>4×4090*</code>) and 12-benchmark paired deltas. 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig4"><b>1-Click Full-Screen Zoom</b></a> · Raw 2400px PNG: <a href="docs/assets/fig4_quality_pareto_and_honesty_dark.png">Dark</a> / <a href="docs/assets/fig4_quality_pareto_and_honesty_light.png">Light</a> · Breakdown: <a href="docs/agx/QUALITY-LIFT.md">QUALITY-LIFT.md</a></sub>
+<sub>Plate 4 - 4-row factorized <code>NVIDIA aiperf</code> + <code>evalscope[bfcl,sandbox]</code> ablation (<code>4×4090*</code>) and 12-benchmark paired deltas. 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig4"><b>1-Click Full-Screen Zoom</b></a> · Raw 2400px PNG: <a href="docs/assets/fig4_quality_pareto_and_honesty_dark.png">Dark</a> / <a href="docs/assets/fig4_quality_pareto_and_honesty_light.png">Light</a> · Breakdown: <a href="docs/agx/QUALITY-LIFT.md">QUALITY-LIFT.md</a></sub>
 
 ---
 
@@ -325,8 +325,8 @@
     <tr>
       <td><b><code>2×3090</code></b></td>
       <td><code>1080p Vision c=1</code> (tok/s, TTFT p50)</td>
-      <td align="right">—<sup>†</sup></td>
-      <td align="right">—<sup>†</sup></td>
+      <td align="right"> - <sup>†</sup></td>
+      <td align="right"> - <sup>†</sup></td>
       <td align="right"><b>79.5</b></td>
       <td align="right"><b>847.1</b></td>
       <td align="right">66.3</td>
@@ -341,11 +341,11 @@
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig1">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig1_ada_serving_scaling_dark.png">
-    <img src="docs/assets/fig1_ada_serving_scaling_light.png" alt="Plate 1 — 4x RTX 4090 Official NVIDIA aiperf Multi-User Decode Scaling">
+    <img src="docs/assets/fig1_ada_serving_scaling_light.png" alt="Plate 1 - 4x RTX 4090 Official NVIDIA aiperf Multi-User Decode Scaling">
   </picture>
 </a>
 
-<sub>Plate 1 — <code>4× RTX 4090*</code> multi-user decode scaling (<code>NVIDIA aiperf 0.14.0</code>). 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig1"><b>1-Click Full-Screen Zoom</b></a> · Raw 2400px PNG: <a href="docs/assets/fig1_ada_serving_scaling_dark.png">Dark</a> / <a href="docs/assets/fig1_ada_serving_scaling_light.png">Light</a></sub>
+<sub>Plate 1 - <code>4× RTX 4090*</code> multi-user decode scaling (<code>NVIDIA aiperf 0.14.0</code>). 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig1"><b>1-Click Full-Screen Zoom</b></a> · Raw 2400px PNG: <a href="docs/assets/fig1_ada_serving_scaling_dark.png">Dark</a> / <a href="docs/assets/fig1_ada_serving_scaling_light.png">Light</a></sub>
 
 <a id="numerical-parity"></a>
 
@@ -377,19 +377,19 @@
       <a href="https://mahdi-aq.github.io/Strata-AGX/#fig2">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig2_multi_agent_stability_and_latency_dark.png">
-          <img src="docs/assets/fig2_multi_agent_stability_and_latency_light.png" alt="Plate 2 — Multi-Agent Stability, 150K L2 Host-RAM Resume, and Agentic TTFT">
+          <img src="docs/assets/fig2_multi_agent_stability_and_latency_light.png" alt="Plate 2 - Multi-Agent Stability, 150K L2 Host-RAM Resume, and Agentic TTFT">
         </picture>
       </a><br>
-      <sub><b>Plate 2</b> — Multi-agent stability &amp; 150K L2 Host-RAM resume · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig2">Zoom</a> · <a href="docs/assets/fig2_multi_agent_stability_and_latency_dark.png">Dark</a> / <a href="docs/assets/fig2_multi_agent_stability_and_latency_light.png">Light</a></sub>
+      <sub><b>Plate 2</b> - Multi-agent stability &amp; 150K L2 Host-RAM resume · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig2">Zoom</a> · <a href="docs/assets/fig2_multi_agent_stability_and_latency_dark.png">Dark</a> / <a href="docs/assets/fig2_multi_agent_stability_and_latency_light.png">Light</a></sub>
     </td>
     <td width="50%" valign="top">
       <a href="https://mahdi-aq.github.io/Strata-AGX/#fig5">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig5_reasoning_failure_tax_and_energy_dark.png">
-          <img src="docs/assets/fig5_reasoning_failure_tax_and_energy_light.png" alt="Plate 5 — Live NVML Energy Efficiency across 4x4090 and 2x3090">
+          <img src="docs/assets/fig5_reasoning_failure_tax_and_energy_light.png" alt="Plate 5 - Live NVML Energy Efficiency across 4x4090 and 2x3090">
         </picture>
       </a><br>
-      <sub><b>Plate 5</b> — Live <code>pynvml</code> energy (<code>tok/J</code> &amp; <code>kJ/solve</code>) · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig5">Zoom</a> · <a href="docs/assets/fig5_reasoning_failure_tax_and_energy_dark.png">Dark</a> / <a href="docs/assets/fig5_reasoning_failure_tax_and_energy_light.png">Light</a></sub>
+      <sub><b>Plate 5</b> - Live <code>pynvml</code> energy (<code>tok/J</code> &amp; <code>kJ/solve</code>) · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig5">Zoom</a> · <a href="docs/assets/fig5_reasoning_failure_tax_and_energy_dark.png">Dark</a> / <a href="docs/assets/fig5_reasoning_failure_tax_and_energy_light.png">Light</a></sub>
     </td>
   </tr>
   <tr>
@@ -397,19 +397,19 @@
       <a href="https://mahdi-aq.github.io/Strata-AGX/#fig3">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig3_ampere_workstation_dark.png">
-          <img src="docs/assets/fig3_ampere_workstation_light.png" alt="Plate 3 — 2x RTX 3090 Official aiperf and evalscope Ampere Workstation Benchmarks">
+          <img src="docs/assets/fig3_ampere_workstation_light.png" alt="Plate 3 - 2x RTX 3090 Official aiperf and evalscope Ampere Workstation Benchmarks">
         </picture>
       </a><br>
-      <sub><b>Plate 3</b> — <code>2× RTX 3090</code> workstation &amp; paired parity · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig3">Zoom</a> · <a href="docs/assets/fig3_ampere_workstation_dark.png">Dark</a> / <a href="docs/assets/fig3_ampere_workstation_light.png">Light</a></sub>
+      <sub><b>Plate 3</b> - <code>2× RTX 3090</code> workstation &amp; paired parity · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig3">Zoom</a> · <a href="docs/assets/fig3_ampere_workstation_dark.png">Dark</a> / <a href="docs/assets/fig3_ampere_workstation_light.png">Light</a></sub>
     </td>
     <td width="50%" valign="top">
       <a href="https://mahdi-aq.github.io/Strata-AGX/#fig6">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig6_terminal_bench_trajectories_dark.png">
-          <img src="docs/assets/fig6_terminal_bench_trajectories_light.png" alt="Plate 6 — Terminal-Bench 2.0 Harbor Agent Trajectories">
+          <img src="docs/assets/fig6_terminal_bench_trajectories_light.png" alt="Plate 6 - Terminal-Bench 2.0 Harbor Agent Trajectories">
         </picture>
       </a><br>
-      <sub><b>Plate 6</b> — <code>Terminal-Bench 2.0</code> trajectories (<code>n=30</code>) · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig6">Zoom</a> · <a href="docs/assets/fig6_terminal_bench_trajectories_dark.png">Dark</a> / <a href="docs/assets/fig6_terminal_bench_trajectories_light.png">Light</a></sub>
+      <sub><b>Plate 6</b> - <code>Terminal-Bench 2.0</code> trajectories (<code>n=30</code>) · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig6">Zoom</a> · <a href="docs/assets/fig6_terminal_bench_trajectories_dark.png">Dark</a> / <a href="docs/assets/fig6_terminal_bench_trajectories_light.png">Light</a></sub>
     </td>
   </tr>
 </table>
@@ -423,11 +423,11 @@
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig10">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig10_community_gpu_scaling_dark.png">
-    <img src="docs/assets/fig10_community_gpu_scaling_light.png" alt="Plate 10 — Consumer GPU Scaling 1x to 4x RTX 3090 and RTX 4090 in Uniform HTTP Wall tok/s">
+    <img src="docs/assets/fig10_community_gpu_scaling_light.png" alt="Plate 10 - Consumer GPU Scaling 1x to 4x RTX 3090 and RTX 4090 in Uniform HTTP Wall tok/s">
   </picture>
 </a>
 
-<sub>Plate 10 — Uniform <b>HTTP wall <code>tok/s</code></b> across <code>1×3090..4×4090*</code> (<code>Q4_K_S</code> + RAM-locked <code>BF16</code> PLE, <code>0%</code>-cache cold prefill &amp; decode ladders). Source: <a href="docs/results/2026-12-30/community_scaling_summary.json"><code>community_scaling_summary.json</code></a> · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig10"><b>1-Click Full-Screen Zoom</b></a> · Raw 2400px PNG: <a href="docs/assets/fig10_community_gpu_scaling_dark.png">Dark</a> / <a href="docs/assets/fig10_community_gpu_scaling_light.png">Light</a> · <a href="https://mahdi-aq.github.io/Strata-AGX/explorer/">Interactive Explorer ↗</a></sub>
+<sub>Plate 10 - Uniform <b>HTTP wall <code>tok/s</code></b> across <code>1×3090..4×4090*</code> (<code>Q4_K_S</code> + RAM-locked <code>BF16</code> PLE, <code>0%</code>-cache cold prefill &amp; decode ladders). Source: <a href="docs/results/2026-12-30/community_scaling_summary.json"><code>community_scaling_summary.json</code></a> · 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig10"><b>1-Click Full-Screen Zoom</b></a> · Raw 2400px PNG: <a href="docs/assets/fig10_community_gpu_scaling_dark.png">Dark</a> / <a href="docs/assets/fig10_community_gpu_scaling_light.png">Light</a> · <a href="https://mahdi-aq.github.io/Strata-AGX/explorer/">Interactive Explorer ↗</a></sub>
 
 ---
 
@@ -440,11 +440,11 @@ Core AGX code lives in explicit `agx/` sidecars (`engine/src/agx/`, `engine/incl
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig8">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig8_engine_pipeline_architecture_dark.png">
-    <img src="docs/assets/fig8_engine_pipeline_architecture_light.png" alt="Plate 8 — Strata-AGX Multi-GPU Engine Pipeline Architecture">
+    <img src="docs/assets/fig8_engine_pipeline_architecture_light.png" alt="Plate 8 - Strata-AGX Multi-GPU Engine Pipeline Architecture">
   </picture>
 </a>
 
-<sub>Plate 8 — Dual-silicon pipeline: Ada <code>W8A8 INT8 TC</code> (text) / <code>FP8</code> (ViT), <code>GROUP_DIST_MTP=3</code> / <code>PIPED_MTP=2</code>, RAM-locked <code>BF16</code> PLE (<code>--ple-io anon</code> / <code>ram</code>), and <code>150K</code> L2 Host-RAM resume (<code>110.2 ms</code>, <code>99.98%</code> hit, <code>from SSD = 0</code>). 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig8"><b>1-Click Full-Screen Zoom</b></a> · Raw 2400px PNG: <a href="docs/assets/fig8_engine_pipeline_architecture_dark.png">Dark</a> / <a href="docs/assets/fig8_engine_pipeline_architecture_light.png">Light</a></sub>
+<sub>Plate 8 - Dual-silicon pipeline: Ada <code>W8A8 INT8 TC</code> (text) / <code>FP8</code> (ViT), <code>GROUP_DIST_MTP=3</code> / <code>PIPED_MTP=2</code>, RAM-locked <code>BF16</code> PLE (<code>--ple-io anon</code> / <code>ram</code>), and <code>150K</code> L2 Host-RAM resume (<code>110.2 ms</code>, <code>99.98%</code> hit, <code>from SSD = 0</code>). 🔍 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig8"><b>1-Click Full-Screen Zoom</b></a> · Raw 2400px PNG: <a href="docs/assets/fig8_engine_pipeline_architecture_dark.png">Dark</a> / <a href="docs/assets/fig8_engine_pipeline_architecture_light.png">Light</a></sub>
 
 ---
 
@@ -484,7 +484,7 @@ evalscope eval --model "$MODEL_ID" --api-url "$STRATA_URL/v1" --api-key "$API_KE
 
 ### Documentation Index (`17` Showcase PNGs in `docs/assets/`)
 
-- **Live Web Views:** [Full-Screen 8-Plate Benchmark Gallery (Live)](https://mahdi-aq.github.io/Strata-AGX/) · [Interactive Explorer — Searchable 51 Negative Results &amp; Scaling Tables (Live)](https://mahdi-aq.github.io/Strata-AGX/explorer/) · [Static Explorer (Local)](docs/explorer/index.html)
+- **Live Web Views:** [Full-Screen 8-Plate Benchmark Gallery (Live)](https://mahdi-aq.github.io/Strata-AGX/) · [Interactive Explorer - Searchable 51 Negative Results &amp; Scaling Tables (Live)](https://mahdi-aq.github.io/Strata-AGX/explorer/) · [Static Explorer (Local)](docs/explorer/index.html)
 - **Benchmarks &amp; Dual-Rig Plates (`fig1, fig2, fig3, fig5, fig6, fig10`):** [BENCHMARKS.md](docs/agx/BENCHMARKS.md) · [AMPERE-DUAL-3090.md](docs/agx/AMPERE-DUAL-3090.md) · [ARCHIVAL-3BIT-STUDY-2026-12.md](docs/agx/archive/ARCHIVAL-3BIT-STUDY-2026-12.md)
 - **Quality Parity &amp; Factorized Ablation (`fig4`):** [QUALITY-LIFT.md](docs/agx/QUALITY-LIFT.md)
 - **Active Kernels Guide &amp; Naming Migration (`fig8`):** [ARCHITECTURE.md](docs/agx/ARCHITECTURE.md) · [NAMING-MIGRATION.md](docs/agx/NAMING-MIGRATION.md)

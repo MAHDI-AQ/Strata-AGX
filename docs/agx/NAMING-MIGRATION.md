@@ -1,18 +1,18 @@
 # Flag & Kernel Naming Migration Plan (`v0.2.42-agx`)
 
-> **1-Release Dual-Read Compatibility in `v0.2.42-agx`:** Waves 1–3 naming cleanup and canonical `STRATA_*` aliases ship in **`v0.2.42-agx`** with **zero behavioral or mathematical changes (`0-ULP`)**. **All legacy `STRATA_*` environment flags remain active via dual-read fallback for at least one full release** (emitting a one-shot deprecation notice on first use). This document publishes the migration map across `terminal/data/settings-register.json` (`3,120` tracked register entries; `docs/SETTINGS.md` lists human-facing switches) so operators and contributors can adopt canonical industry-standard names without breaking existing configs.
+> **1-Release Dual-Read Compatibility in `v0.2.42-agx`:** Waves 1-3 naming cleanup and canonical `STRATA_*` aliases ship in **`v0.2.42-agx`** with **zero behavioral or mathematical changes (`0-ULP`)**. **All legacy `STRATA_*` environment flags remain active via dual-read fallback for at least one full release** (emitting a one-shot deprecation notice on first use). This document publishes the migration map across `terminal/data/settings-register.json` (`3,120` tracked register entries; `docs/SETTINGS.md` lists human-facing switches) so operators and contributors can adopt canonical industry-standard names without breaking existing configs.
 
 ---
 
-## 1. Why We Are Standardizing Names (Waves 1–3)
+## 1. Why We Are Standardizing Names (Waves 1-3)
 
-During rapid multi-GPU kernel iteration, several internal names drifted away from what the compiled PTX/SASS actually executes on silicon — for example, a `2`-stage double-buffered SMEM pipeline named `TRIPLE_PIPE`, a `Q4_K`/`IQ4_XS` INT8 Tensor Core kernel named `E4M3_DM16` or `KSCALAR`, dual-arch `sm_86 + sm_89` flags carrying an `SM86_` prefix, or model/codename/version tags (`QWEN4_`, `VULCAN_`, `SH9_`, `_V2`/`_V3`/`_V4`, `_FAST`).
+During rapid multi-GPU kernel iteration, several internal names drifted away from what the compiled PTX/SASS actually executes on silicon - for example, a `2`-stage double-buffered SMEM pipeline named `TRIPLE_PIPE`, a `Q4_K`/`IQ4_XS` INT8 Tensor Core kernel named `E4M3_DM16` or `KSCALAR`, dual-arch `sm_86 + sm_89` flags carrying an `SM86_` prefix, or model/codename/version tags (`QWEN4_`, `VULCAN_`, `SH9_`, `_V2`/`_V3`/`_V4`, `_FAST`).
 
 Following conventions used by `NVIDIA CUTLASS`, `FlashInfer`, `vLLM`, `SGLang`, and `llama.cpp`, Strata-AGX executes naming hygiene in **three zero-breakage waves**:
 
-1. **Wave 1 (`v0.2.42-agx` — Documentation & Hygiene):** Publish this complete migration table, clarify exact silicon behavior in documentation and PTX comments, and enforce public-boundary CI hygiene (`tools/agx/check_public_boundary.py --mode repo --strict`).
-2. **Wave 2 (`v0.2.42-agx` — Internal Symbols & Filenames):** Rename internal C++/CUDA entry-point kernels, helper functions, and `.cu`/`.cuh` files to match actual silicon behavior (`0` config breakage, verified via PTX/SASS equivalence, `0` register spills, and `KL = 0.0` on both rigs).
-3. **Wave 3 (`v0.2.42-agx` — 1-Release Dual-Read `STRATA_*` Aliases):** Introduce canonical `STRATA_<SUBSYSTEM>_<MECHANISM>` flags as the primary env readers while continuing to honor every legacy flag as a fallback for **at least one full release**, emitting a single `[strata-agx] deprecated env: STRATA_OLD -> use STRATA_NEW` notice on first use.
+1. **Wave 1 (`v0.2.42-agx` - Documentation & Hygiene):** Publish this complete migration table, clarify exact silicon behavior in documentation and PTX comments, and enforce public-boundary CI hygiene (`tools/agx/check_public_boundary.py --mode repo --strict`).
+2. **Wave 2 (`v0.2.42-agx` - Internal Symbols & Filenames):** Rename internal C++/CUDA entry-point kernels, helper functions, and `.cu`/`.cuh` files to match actual silicon behavior (`0` config breakage, verified via PTX/SASS equivalence, `0` register spills, and `KL = 0.0` on both rigs).
+3. **Wave 3 (`v0.2.42-agx` - 1-Release Dual-Read `STRATA_*` Aliases):** Introduce canonical `STRATA_<SUBSYSTEM>_<MECHANISM>` flags as the primary env readers while continuing to honor every legacy flag as a fallback for **at least one full release**, emitting a single `[strata-agx] deprecated env: STRATA_OLD -> use STRATA_NEW` notice on first use.
 
 ---
 
@@ -56,7 +56,7 @@ Following conventions used by `NVIDIA CUTLASS`, `FlashInfer`, `vLLM`, `SGLang`, 
 | `STRATA_QSA_ZS_DECODE_MQ4` | `STRATA_QSA_INPLACE_DECODE_MQ4` | Multi-query (`4`-query) in-place QSA sparse decode scorer. | 1-release dual-read alias |
 | `STRATA_VULCAN_DMA_CE` | `STRATA_VISION_DMA_CE` | Asynchronous Copy Engine (`CE`) DMA transfer router for vision pipelines. | 1-release dual-read alias |
 | `STRATA_VULCAN_DMA_CE_MIN_KIB` | `STRATA_VISION_DMA_CE_MIN_KIB` | Minimum transfer size in KiB before routing to async Copy Engine (`16..4096`, default `64`). | 1-release dual-read alias |
-| `STRATA_VULCAN_L2_PERSIST` | `STRATA_L2_PERSIST_SPLIT` | Scoped split-window L2 persistence policy (`GA102 <= 2.8 MiB`, `AD102 48–54 MiB`). | 1-release dual-read alias |
+| `STRATA_VULCAN_L2_PERSIST` | `STRATA_L2_PERSIST_SPLIT` | Scoped split-window L2 persistence policy (`GA102 <= 2.8 MiB`, `AD102 48-54 MiB`). | 1-release dual-read alias |
 | `STRATA_VULCAN_L2_PERSIST_MIB` | `STRATA_L2_PERSIST_SPLIT_MIB` | Scoped split-window L2 persistence budget in MiB (`0` = arch auto ceiling). | 1-release dual-read alias |
 | `STRATA_VULCAN_TRIPLE_PIPE` | `STRATA_MOE_SHORT_MMA_OVLP_MODE` | Short-MMA pipeline overlap selector (`1` = 2-stage 4-CTA, `2` = 3-stage 3-CTA). | 1-release dual-read alias |
 | `STRATA_BGENI_BINARY_IPC` | `STRATA_VISION_IPC_BINARY` | Binary `int32` little-endian framing for multimodal vision token IPC (fail-closed fallback). | 1-release dual-read alias |
@@ -101,11 +101,11 @@ Following conventions used by `NVIDIA CUTLASS`, `FlashInfer`, `vLLM`, `SGLang`, 
 | `STRATA_VIT_FP8_FAST_ACCUM` | `STRATA_VIT_FP8_CUBLASLT_FAST_ACCUM` | Maps directly to cuBLASLt `CUBLASLT_MATMUL_DESC_FAST_ACCUM` for `STRATA_VIT_FP8_TC=1` (**default `=1`** when ViT FP8 is active; `0` = full FP32 accumulation). | 1-release dual-read alias |
 | `STRATA_QSA_ATTN_FAST` | `STRATA_QSA_DECODE_ATTN_TILED` | Opt-in tiled QSA decode attention path in `qsa_decode_attn_agx.cu`. | 1-release dual-read alias |
 | `STRATA_KV_HOST_FAST_INIT` | `STRATA_KV_HOST_LAZY_ZERO_INIT` | Opt-in lazy zero-initialization for host-side KV conversation slabs. | 1-release dual-read alias |
-| `STRATA_Q4_OPT`, `STRATA_RTX30_Q4`, `STRATA_RTX30_Q4_PF_DENSE_MODE` | *(Upstream `Niko1221/Strata` flags — retained unchanged)* | Upstream-defined `q4_lite` (`STRATA_Q4_OPT` default-ON on CUDA `q4_lite` builds) and Ampere `sm_86` INT8 prefill switches; never renamed unilaterally by the sidecar. | Upstream-owned |
+| `STRATA_Q4_OPT`, `STRATA_RTX30_Q4`, `STRATA_RTX30_Q4_PF_DENSE_MODE` | *(Upstream `Niko1221/Strata` flags - retained unchanged)* | Upstream-defined `q4_lite` (`STRATA_Q4_OPT` default-ON on CUDA `q4_lite` builds) and Ampere `sm_86` INT8 prefill switches; never renamed unilaterally by the sidecar. | Upstream-owned |
 
 ---
 
-## 3. Internal Kernel & Helper Clarifications (Wave 2 — Shipped in `v0.2.42-agx`, Zero Config Impact)
+## 3. Internal Kernel & Helper Clarifications (Wave 2 - Shipped in `v0.2.42-agx`, Zero Config Impact)
 
 In `v0.2.42-agx`, internal non-ABI symbols were brought into 1:1 silicon truthfulness without altering generated PTX/SASS math:
 
