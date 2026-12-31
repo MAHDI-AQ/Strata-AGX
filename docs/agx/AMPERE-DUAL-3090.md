@@ -6,7 +6,7 @@ Dedicated guide and official **`NVIDIA aiperf==0.14.0` + `evalscope[bfcl,sandbox
 
 ---
 
-## 1. Hardware, Config & Ampere Kernel Profile (`v0.2.43-agx` `Q4_K_S`)
+## 1. Hardware, Config & Ampere Kernel Profile (`v0.2.42-agx` `Q4_K_S`)
 
 | Component | Production Specification (`2× RTX 3090`) |
 | --- | --- |

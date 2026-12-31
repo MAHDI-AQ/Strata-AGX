@@ -7,7 +7,7 @@ Rules enforced on all non-AGX upstream files:
   3. Zero new `__global__` CUDA kernels in upstream files outside `agx/` sidecar directories.
 
 When `tools/agx/hook_budget_baseline.json` is present, `run_check()` applies the reconciled
-per-file caps and pre-existing legacy `__global__` allowlist for v0.2.43-agx diffs so any
+per-file caps and pre-existing legacy `__global__` allowlist for v0.2.42-agx diffs so any
 further hunk growth, newly touched upstream file over budget, or new non-`agx/` kernel fails.
 """
 from __future__ import annotations

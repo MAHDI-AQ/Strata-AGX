@@ -8,14 +8,14 @@
 <h2 align="center">Strata-AGX — Multi-GPU CUDA & Serving Sidecar for Ada (<code>sm_89</code>) & Ampere (<code>sm_86</code>)</h2>
 
 <p align="center">
-  C++/CUDA multi-GPU LLM inference sidecar pinned to <a href="https://github.com/Niko1221/Strata"><code>Niko1221/Strata</code></a> <code>v0.2.42 @ 64056e7d7</code> (release binary links zero GGML — MIT; fork tags <code>v0.2.43-agx</code>/<code>v0.2.44-agx</code> stay on the <code>v0.2.42</code> base, upstream latest <code>v0.2.47</code> as of Dec 30, 2026) targeting <b>NVIDIA RTX 4090 (<code>sm_89</code>)</b> and <b>RTX 3090 (<code>sm_86</code>)</b>.<br>
+  C++/CUDA multi-GPU LLM inference sidecar pinned to <a href="https://github.com/Niko1221/Strata"><code>Niko1221/Strata</code></a> <code>v0.2.42 @ 64056e7d7</code> (release binary links zero GGML — MIT; upstream latest <code>v0.2.47</code> as of Dec 30, 2026) targeting <b>NVIDIA RTX 4090 (<code>sm_89</code>)</b> and <b>RTX 3090 (<code>sm_86</code>)</b>.<br>
   <b><code>0 B</code> disallowed <code>ptxas</code> register spills · Bit-exact lossless speculative &amp; multi-slot M-RoPE batching (<code>KL = 0.000000</code>, <code>78/78</code> &amp; <code>72/72</code> on <code>4×4090*</code>, <code>42/42</code> &amp; <code>36/36</code> on <code>2×3090</code>) · Official 12-suite <code>evalscope</code> parity (<a href="#numerical-parity">BF16/IMMA FMA physics</a>) · <code>0</code> Xids · <code>2×–4× RTX 4090*</code> requires community <code>BAR1-P2P</code> driver patches.</b>
 </p>
 
 <p align="center">
   <a href="https://github.com/MAHDI-AQ/Strata-AGX/actions/workflows/agx-ci.yml"><img src="https://github.com/MAHDI-AQ/Strata-AGX/actions/workflows/agx-ci.yml/badge.svg?branch=main" alt="AGX Sidecar Gates"></a>
   <a href="https://github.com/MAHDI-AQ/Strata-AGX/actions/workflows/docs.yml"><img src="https://github.com/MAHDI-AQ/Strata-AGX/actions/workflows/docs.yml/badge.svg?branch=main" alt="Docs CI"></a>
-  <a href="https://github.com/MAHDI-AQ/Strata-AGX/releases"><img src="https://img.shields.io/badge/release-v0.2.44--agx-0ab887" alt="Release v0.2.44-agx"></a>
+  <a href="https://github.com/MAHDI-AQ/Strata-AGX/releases"><img src="https://img.shields.io/badge/release-v0.2.42--agx-0ab887" alt="Release v0.2.42-agx"></a>
   <a href="https://github.com/Niko1221/Strata/releases/tag/v0.2.42"><img src="https://img.shields.io/badge/upstream%20base-v0.2.42-2563eb" alt="Upstream Base v0.2.42"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/CUDA-sm__89%20%7C%20sm__86-76B900?logo=nvidia&logoColor=white" alt="CUDA sm_89 and sm_86">
@@ -39,7 +39,7 @@
 
 ## 1. 4-Row Factorized Ablation (`4× RTX 4090*`, Official `NVIDIA aiperf` + `evalscope`)
 
-> Every `v0.2.43-agx` / `v0.2.44-agx` (`0-ULP` naming-alias release) benchmark serves `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`) + RAM-locked `Qwen4-35B-A3B-ngram-BF16.gguf` + `mmproj-Qwen4-35B-A3B-BF16.gguf` (`R3` adds optional `Pi-Agent-LoRA v5.0` at `:0.5`, `+0 MiB` VRAM), measured via `NVIDIA aiperf 0.14.0` and `evalscope[bfcl,sandbox]` (`T=0.0, seed=42`, `</think>` stripped) against a clean upstream `v0.2.42 @ 64056e7d7` checkout (`docs/results/2026-12-30/official_oss_eval_summary.json`).
+> Every `v0.2.42-agx` benchmark serves `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`) + RAM-locked `Qwen4-35B-A3B-ngram-BF16.gguf` + `mmproj-Qwen4-35B-A3B-BF16.gguf` (`R3` adds optional `Pi-Agent-LoRA v5.0` at `:0.5`, `+0 MiB` VRAM), measured via `NVIDIA aiperf 0.14.0` and `evalscope[bfcl,sandbox]` (`T=0.0, seed=42`, `</think>` stripped) against a clean upstream `v0.2.42 @ 64056e7d7` checkout (`docs/results/2026-12-30/official_oss_eval_summary.json`).
 
 ### 1A. Serving Throughput, Tail Latency &amp; Energy (`NVIDIA aiperf 0.14.0`)
 
@@ -487,5 +487,5 @@ evalscope eval --model "$MODEL_ID" --api-url "$STRATA_URL/v1" --api-key "$API_KE
 - **Quality Parity &amp; Factorized Ablation (`fig4`):** [QUALITY-LIFT.md](docs/agx/QUALITY-LIFT.md)
 - **Active Kernels Guide &amp; Naming Migration (`fig8`):** [ARCHITECTURE.md](docs/agx/ARCHITECTURE.md) · [NAMING-MIGRATION.md](docs/agx/NAMING-MIGRATION.md)
 - **Hardware, Provenance &amp; Operator Guide:** [HARDWARE-AND-REPRODUCIBILITY.md](docs/agx/HARDWARE-AND-REPRODUCIBILITY.md) · [OPERATOR-GUIDE.md](docs/agx/OPERATOR-GUIDE.md)
-- **Releases &amp; Negative Results (`51` Total):** [RELEASE-NOTES-v0.2.44-agx.md](docs/agx/RELEASE-NOTES-v0.2.44-agx.md) · [RELEASE-NOTES-v0.2.43-agx.md](docs/agx/RELEASE-NOTES-v0.2.43-agx.md) · [CHANGELOG.md](CHANGELOG.md) · [NEGATIVE-RESULTS.md](docs/agx/NEGATIVE-RESULTS.md)
+- **Releases &amp; Negative Results (`51` Total):** [RELEASE-NOTES-v0.2.42-agx.md](docs/agx/RELEASE-NOTES-v0.2.42-agx.md) · [CHANGELOG.md](CHANGELOG.md) · [NEGATIVE-RESULTS.md](docs/agx/NEGATIVE-RESULTS.md)
 - **Recipes, Engineering &amp; Attribution:** [COMMUNITY-RECIPES.md](docs/agx/COMMUNITY-RECIPES.md) · [AGENTIC-ENGINEERING.md](docs/agx/AGENTIC-ENGINEERING.md) · [ATTRIBUTION.md](docs/agx/ATTRIBUTION.md) · [SUPPORTERS.md](SUPPORTERS.md) · [LICENSE](LICENSE)

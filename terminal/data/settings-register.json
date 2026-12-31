@@ -20675,7 +20675,7 @@
    "owner": "",
    "note": "PERMANENTLY BANNED (outlier-row needle erasure); read only to emit warning and refuse at engine/include/strata/agx/gdn_compress.hpp:47.",
    "retire_after": "",
-   "retired_in": "v0.2.43-agx"
+   "retired_in": "v0.2.42-agx"
   },
   {
    "name": "STRATA_GDN_PINGPONG",
@@ -51453,7 +51453,7 @@
     "docs/agx/NAMING-INVENTORY-W2W3.md:96",
     "docs/agx/NAMING-MIGRATION.md:29",
     "docs/agx/NAMING-MIGRATION.md:30",
-    "docs/agx/RELEASE-NOTES-v0.2.44-agx.md:10"
+    "docs/agx/RELEASE-NOTES-v0.2.42-agx.md:147"
    ],
    "status": "opt-in",
    "owner": "",
@@ -68073,7 +68073,7 @@
     "docs/agx/ARCHITECTURE.md:83",
     "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:83",
     "docs/agx/OPERATOR-GUIDE.md:115",
-    "docs/agx/RELEASE-NOTES-v0.2.43-agx.md:8"
+    "docs/agx/RELEASE-NOTES-v0.2.42-agx.md:10"
    ],
    "status": "opt-in",
    "owner": "",
@@ -77453,8 +77453,8 @@
     "docs/agx/OPERATOR-GUIDE.md:126",
     "docs/agx/OPERATOR-GUIDE.md:138",
     "docs/agx/OPERATOR-GUIDE.md:161",
-    "docs/agx/RELEASE-NOTES-v0.2.43-agx.md:138",
-    "README.md:452"
+    "docs/agx/RELEASE-NOTES-v0.2.42-agx.md:159",
+    "README.md:453"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -89280,7 +89280,7 @@
     "docs/agx/OPERATOR-GUIDE.md:43",
     "docs/agx/OPERATOR-GUIDE.md:101",
     "docs/agx/OPERATOR-GUIDE.md:113",
-    "README.md:365",
+    "README.md:366",
     "AGENTS.md:9"
    ],
    "first_commit": "1a47ed2c80",

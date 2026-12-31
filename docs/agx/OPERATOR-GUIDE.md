@@ -1,4 +1,4 @@
-# Strata-AGX Operator & Agent Guide (`v0.2.43-agx`)
+# Strata-AGX Operator & Agent Guide (`v0.2.42-agx`)
 
 Strata-AGX adds opt-in multi-GPU CUDA kernels, Merkle prefix caching, bounded direct-NVMe session persistence, and quality-lift add-ons (RAM-locked `BF16` PLE, LoRA adapters, lazy vision sidecar) on top of [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.42 @ 64056e7d7`). Most AGX runtime switches default to off (`0`); use a separate clean `64056e7d7` checkout binary for strict clean-upstream A/B comparisons.
 
@@ -7,15 +7,15 @@ Strata-AGX adds opt-in multi-GPU CUDA kernels, Merkle prefix caching, bounded di
 > - **5 `engine/src/agx/env.cpp` flags (`default=true`):** `STRATA_CONTIG_SNAPSHOT_STREAM_ST`, `STRATA_PLE_VRAM_DISTRIBUTED`, `STRATA_LORA_STATIC_MERGE_Q8`, `STRATA_LORA_FAST_BF16`, `STRATA_LORA_PROMOTE_Q8`.
 > - **`STRATA_VIT_FP8_FAST_ACCUM=1`:** Default-ON whenever ViT FP8 (`STRATA_VIT_FP8_TC=1`) is active.
 
-See [docs/SETTINGS.md](../SETTINGS.md) (human-facing switches; `3,091` tracked register entries in `terminal/data/settings-register.json`), [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md), [QUALITY-LIFT.md](QUALITY-LIFT.md), and [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md).
+See [docs/SETTINGS.md](../SETTINGS.md) (human-facing switches; `3,120` tracked register entries in `terminal/data/settings-register.json`), [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md), [QUALITY-LIFT.md](QUALITY-LIFT.md), and [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md).
 
 ---
 
-## 1. Quickstart: `v0.2.43-agx` `Q4_K_S` Reference Configs
+## 1. Quickstart: `v0.2.42-agx` `Q4_K_S` Reference Configs
 
-Start from the two sanitized `v0.2.43-agx` daily-production **`Q4_K_S` + `BF16` PLE** configs in `configs/` (replace `<path-to-model>` and `<path-to-spill-dir>` with your local paths) or explore presets in [configs/agx-profiles.json](../../configs/agx-profiles.json).
+Start from the two sanitized `v0.2.42-agx` daily-production **`Q4_K_S` + `BF16` PLE** configs in `configs/` (replace `<path-to-model>` and `<path-to-spill-dir>` with your local paths) or explore presets in [configs/agx-profiles.json](../../configs/agx-profiles.json).
 
-### Daily-Production `Q4_K_S` Reference Configs (`v0.2.43-agx`)
+### Daily-Production `Q4_K_S` Reference Configs (`v0.2.42-agx`)
 
 | Config File | Target Hardware | Quant / PLE | Topology (`--kv q4_0`) | Concurrent Slots |
 | :--- | :--- | :--- | :--- | :--- |
@@ -24,7 +24,7 @@ Start from the two sanitized `v0.2.43-agx` daily-production **`Q4_K_S` + `BF16` 
 
 <sub>Archived `2026-12-30` `2×3090` benchmark config (`agx_2x3090_daily_prod.json`) ran `--layer-split 21`, `--vram-reserve-mib 900`, `--vram-reserve-later-mib 900`, and `--kv-resident 163840`. Legacy `2026-12-21` `IQ3_XXS`/`Q3_K_XXS` configs (`configs/qwen4-35b-{iq3xxs,q3kxxs}-*.json`) remain checked in for historical `3-bit` profiles.</sub>
 
-### Measured `v0.2.43-agx` `Q4_K_S` Reference Headlines (`2026-12-30`)
+### Measured `v0.2.42-agx` `Q4_K_S` Reference Headlines (`2026-12-30`)
 
 > **Mandatory Build Flag (`-DSTRATA_WINDOW_MAX_T=32`):** Always pass **`-DSTRATA_WINDOW_MAX_T=32`** when compiling `engine/` for Ada (`sm_89`) or Ampere (`sm_86`). Upstream CMake `auto` defaults non-Blackwell CUDA builds to `8` rows, which silently disables `STRATA_PIPED_MTP` at high concurrency (`c >= 12`).
 
@@ -188,10 +188,10 @@ Run `python3 tools/settings_register.py --check` after any engine flag edit, `py
 
 ## 5. Related Documentation
 
-- [BENCHMARKS.md](BENCHMARKS.md) — Dual-rig `v0.2.43-agx` serving, energy, token efficiency, and provenance.
+- [BENCHMARKS.md](BENCHMARKS.md) — Dual-rig `v0.2.42-agx` serving, energy, token efficiency, and provenance.
 - [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md) — Stock vs. modded drivers, `285 W` V/F curve, and verification commands.
 - [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) — Dual RTX 3090 (`sm_86`) guide and standalone report.
 - [COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md) — `1×`–`4×` scaling matrix and extended `12–96 GB` GPU catalog.
 - [QUALITY-LIFT.md](QUALITY-LIFT.md) — Quant × PLE × LoRA Pareto matrix.
-- [SETTINGS.md](../SETTINGS.md) — Auto-generated human-facing switches (all `3,091` tracked register entries live in `terminal/data/settings-register.json`).
+- [SETTINGS.md](../SETTINGS.md) — Auto-generated human-facing switches (all `3,120` tracked register entries live in `terminal/data/settings-register.json`).
 - [ATTRIBUTION.md](ATTRIBUTION.md) & [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Licenses and citations.

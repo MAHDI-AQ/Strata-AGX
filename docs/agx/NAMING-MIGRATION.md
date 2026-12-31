@@ -1,6 +1,6 @@
-# Flag & Kernel Naming Migration Plan (`v0.2.43-agx` → `v0.2.44+`)
+# Flag & Kernel Naming Migration Plan (`v0.2.42-agx`)
 
-> **Zero Breaking Changes in `v0.2.43-agx`:** The compiled C++/CUDA binary in `v0.2.43-agx` is **100% frozen** against all published benchmark receipts. **No existing `STRATA_*` environment flags, CLI switches, or config JSON keys are renamed or removed in `v0.2.43-agx`.** This document publishes the **Wave-1** transparent migration map across `terminal/data/settings-register.json` (`3,091` tracked register entries; `docs/SETTINGS.md` lists human-facing switches) so operators and contributors know which legacy flags will adopt industry-standard names in `v0.2.44+` under a strict **1-release dual-read backward-compatibility guarantee**.
+> **1-Release Dual-Read Compatibility in `v0.2.42-agx`:** Waves 1–3 naming cleanup and canonical `STRATA_*` aliases ship in **`v0.2.42-agx`** with **zero behavioral or mathematical changes (`0-ULP`)**. **All legacy `STRATA_*` environment flags remain active via dual-read fallback for at least one full release** (emitting a one-shot deprecation notice on first use). This document publishes the migration map across `terminal/data/settings-register.json` (`3,120` tracked register entries; `docs/SETTINGS.md` lists human-facing switches) so operators and contributors can adopt canonical industry-standard names without breaking existing configs.
 
 ---
 
@@ -10,17 +10,17 @@ During rapid multi-GPU kernel iteration, several internal names drifted away fro
 
 Following conventions used by `NVIDIA CUTLASS`, `FlashInfer`, `vLLM`, `SGLang`, and `llama.cpp`, Strata-AGX executes naming hygiene in **three zero-breakage waves**:
 
-1. **Wave 1 (`v0.2.43-agx` — Docs Only, Zero Binary Diff):** Publish this complete migration table, clarify exact silicon behavior in documentation and PTX comments, and enforce public-boundary CI hygiene (`tools/agx/check_public_boundary.py --mode repo --strict`).
-2. **Wave 2 (`v0.2.44-agx` — Internal Symbols & Filenames):** Rename internal C++/CUDA entry-point kernels, helper functions, and `.cu`/`.cuh` files to match actual silicon behavior (`0` config breakage, verified via PTX/SASS equivalence, `0` register spills, and `KL = 0.0` on both rigs).
-3. **Wave 3 (`v0.2.44-agx` → `v0.2.45-agx` — 1-Release Dual-Read `STRATA_*` Aliases):** Introduce canonical `STRATA_<SUBSYSTEM>_<MECHANISM>` flags as the primary env readers while continuing to honor every legacy flag as a fallback for **at least one full release**, emitting a single `[strata-agx] deprecated env: STRATA_OLD -> use STRATA_NEW` notice on first use.
+1. **Wave 1 (`v0.2.42-agx` — Documentation & Hygiene):** Publish this complete migration table, clarify exact silicon behavior in documentation and PTX comments, and enforce public-boundary CI hygiene (`tools/agx/check_public_boundary.py --mode repo --strict`).
+2. **Wave 2 (`v0.2.42-agx` — Internal Symbols & Filenames):** Rename internal C++/CUDA entry-point kernels, helper functions, and `.cu`/`.cuh` files to match actual silicon behavior (`0` config breakage, verified via PTX/SASS equivalence, `0` register spills, and `KL = 0.0` on both rigs).
+3. **Wave 3 (`v0.2.42-agx` — 1-Release Dual-Read `STRATA_*` Aliases):** Introduce canonical `STRATA_<SUBSYSTEM>_<MECHANISM>` flags as the primary env readers while continuing to honor every legacy flag as a fallback for **at least one full release**, emitting a single `[strata-agx] deprecated env: STRATA_OLD -> use STRATA_NEW` notice on first use.
 
 ---
 
-## 2. Deployed `STRATA_*` Flag Migration Map (`v0.2.44+`)
+## 2. Deployed `STRATA_*` Flag Migration Map (`v0.2.42-agx`)
 
-### 2A. Core Engine & CUDA Kernel Flags (Dual-Read in `v0.2.44-agx`)
+### 2A. Core Engine & CUDA Kernel Flags (Dual-Read in `v0.2.42-agx`)
 
-| Legacy Deployed Flag (`v0.2.43-agx`) | Planned Canonical Flag (`v0.2.44+`) | Actual Silicon / Runtime Behavior | Compatibility Guarantee |
+| Legacy Deployed Flag | Canonical Flag (`v0.2.42-agx`) | Actual Silicon / Runtime Behavior | Compatibility Guarantee |
 | --- | --- | --- | --- |
 | `STRATA_MOE_W64_TRIPLE_PIPE` | `STRATA_MOE_W64_PIPE_OVERLAP` | Uses a **2-stage** SMEM double buffer (`sw[2]`) overlapping `IMMA` + split `cp.async` + INT32 ALU unpack (not a 3-stage SMEM buffer). | 1-release dual-read alias |
 | `STRATA_PF_E4M3_DM16` | `STRATA_PF_MOE_FP16_OUT` | Delegates `100%` to `INT8` Tensor Core (`s8.s8`) MoE prefill with FP16 output staging (`0` FP8 `e4m3` MMA instructions). | 1-release dual-read alias |
@@ -69,7 +69,7 @@ Following conventions used by `NVIDIA CUTLASS`, `FlashInfer`, `vLLM`, `SGLang`, 
 
 ### 2B. Model-Scoped (`STRATA_QWEN4_*`), Upstream-Inherited (`RTX30`), Version-Suffixed (`_V2`/`_V3`), and Informal (`_FAST`/`TURBO`/`OPT`) Flags
 
-| Legacy Deployed Flag (`v0.2.43-agx`) | Planned Canonical Flag (`v0.2.44+`) | Actual Silicon / Runtime Behavior | Compatibility Guarantee |
+| Legacy Deployed Flag | Canonical Flag (`v0.2.42-agx`) | Actual Silicon / Runtime Behavior | Compatibility Guarantee |
 | --- | --- | --- | --- |
 | `STRATA_QWEN4_DEC_HANDOFF_BF16` | `STRATA_DEC_HANDOFF_BF16` | BF16 cross-stage decode activation handoff (model-agnostic). | Already dual-read |
 | `STRATA_QWEN4_GRAPH_COALESCE` | `STRATA_GRAPH_COALESCE` | Coalesced CUDA Graph replay across multi-stage decode launches. | Already dual-read |
@@ -105,9 +105,9 @@ Following conventions used by `NVIDIA CUTLASS`, `FlashInfer`, `vLLM`, `SGLang`, 
 
 ---
 
-## 3. Planned Internal Kernel & Helper Clarifications (Wave 2 — Zero Config Impact)
+## 3. Internal Kernel & Helper Clarifications (Wave 2 — Shipped in `v0.2.42-agx`, Zero Config Impact)
 
-In `v0.2.44+`, internal non-ABI symbols will also be brought into 1:1 silicon truthfulness without altering generated PTX/SASS math:
+In `v0.2.42-agx`, internal non-ABI symbols were brought into 1:1 silicon truthfulness without altering generated PTX/SASS math:
 
 - **L2 Prefetch Helpers (`*_ef` → `*_l2_128b`):** Helpers such as `sm86_cp_async_cg_16_ef`, `dq_cp16_ef`, and `planar_cp_async_16_ef` emit `cp.async.cg.shared.global.L2::128B` (prefetch) rather than `.L2::evict_first` after stripping `.L2::cache_hint` for `sm_8x` safety; Wave 2 drops dead `policy` arguments and renames them to `cp_async_cg_16_l2_128b*`.
 - **Dual-Arch Symbols (`sm86_*` / `ad102_*` / `*_sm89` → arch-neutral):** Files and kernels compiled for `__CUDA_ARCH__ >= 800` (both `sm_86` and `sm_89`) drop misleading single-arch suffixes (`l2_evict_policy.cuh`, `l2_persist_policy.{hpp,cpp}`, `ple_postops_24cta_kernel`).
@@ -116,8 +116,8 @@ In `v0.2.44+`, internal non-ABI symbols will also be brought into 1:1 silicon tr
 
 ---
 
-## 4. Operator Migration Checklist (When Upgrading to `v0.2.44+`)
+## 4. Operator Migration Checklist (`v0.2.42-agx`)
 
-1. **On `v0.2.43-agx`:** Change nothing. All existing configs and `recipes/community/` profiles continue to run unchanged.
-2. **On `v0.2.44-agx`:** Existing configs continue working via dual-read fallback. Inspect startup stderr for any `[strata-agx] deprecated env: ...` line and update your JSON/systemd environment block to the canonical name in Section 2.
-3. **Verification:** Run `python3 tools/agx/sync_settings_register.py --check-only` and `python3 tools/settings_register.py --check` to confirm `terminal/data/settings-register.json` (`3,091` tracked register entries) and `docs/SETTINGS.md` (human-facing switches) stay synchronized.
+1. **Existing Configs:** Legacy configs and `recipes/community/` profiles continue working unchanged in `v0.2.42-agx` via the 1-release dual-read fallback.
+2. **Adopting Canonical Names:** Inspect startup stderr for any `[strata-agx] deprecated env: ...` line and update your JSON/systemd environment block to the canonical name in Section 2.
+3. **Verification:** Run `python3 tools/agx/sync_settings_register.py --check-only` and `python3 tools/settings_register.py --check` to confirm `terminal/data/settings-register.json` (`3,120` tracked register entries) and `docs/SETTINGS.md` (human-facing switches) stay synchronized.

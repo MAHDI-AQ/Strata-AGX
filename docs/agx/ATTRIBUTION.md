@@ -4,7 +4,7 @@
 
 ## Upstream Engine & Direct Forks
 
-- **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`MIT`) — Upstream C++/CUDA/HIP/SYCL/Metal inference engine (zero-GGML release engine), Python OpenAI/Anthropic-compatible serving plane, desktop host, and terminal CLI. `v0.2.43-agx` is pinned to upstream `v0.2.42` (`64056e7d7`; note that upstream `Strata v0.2.45` shipped December 29, 2026) and maintains verified `KL = 0.0` unflagged parity when opt-in AGX switches are disabled.
+- **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`MIT`) — Upstream C++/CUDA/HIP/SYCL/Metal inference engine (zero-GGML release engine), Python OpenAI/Anthropic-compatible serving plane, desktop host, and terminal CLI. `v0.2.42-agx` is pinned to upstream `v0.2.42` (`64056e7d7`; note that upstream `Strata v0.2.45` shipped December 29, 2026) and maintains verified `KL = 0.0` unflagged parity when opt-in AGX switches are disabled.
 - **[`mw00/project-maya`](https://github.com/mw00/project-maya)** & **[`merbanan/project-maya`](https://github.com/merbanan/project-maya)** (`MIT`) — DeepSeek-V4.1 engine port (`engine/src/dsv41/`), Glimmer Volta kernels (`engine/src/glimmer/`), and `engine/src/inkling2/ink_gguf_loader.h` (see `engine/third_party/project-maya/NOTICE.md`).
 - **[`alesha-pro/Strata`](https://github.com/alesha-pro/Strata)** (`MIT`) — Looped `Qwen3.8-Flash-Next` checkpoint/CUDA integration, `qwen4-opt` fused speedups referenced in upstream Strata's `q4_lite` lineage, and `mistral5-nano-sm86` MXFP4 decode ideas referenced in `engine/src/nemochonk/NOTICE.md`.
 - **[`jesdga95/basalt`](https://github.com/jesdga95/basalt)** (`MIT`) — Expert-grouped FP8 prefill tile design referenced in `engine/src/nemochonk/NOTICE.md`.
@@ -33,9 +33,9 @@
 - **[`aktor-lab/cuda-xray`](https://github.com/aktor-lab/cuda-xray)** — Offline SASS/PTX compiler inspection and kernel bottleneck analysis workflows.
 - **[`RitOnchain/llm-inference-engineering`](https://github.com/RitOnchain/llm-inference-engineering)** — First-principles roofline, memory-hierarchy, quantization, and serving-engine engineering handbook.
 
-## Canonical `v0.2.43-agx` Benchmark Stack Provenance (`2026-12-30` `Q4_K_S` Showcase)
+## Canonical `v0.2.42-agx` Benchmark Stack Provenance (`2026-12-30` `Q4_K_S` Showcase)
 
-Every published `v0.2.43-agx` `Q4_K_S` benchmark and paired evaluation ran the exact five external artifacts listed below (none are redistributed in this repository):
+Every published `v0.2.42-agx` `Q4_K_S` benchmark and paired evaluation ran the exact five external artifacts listed below (none are redistributed in this repository):
 
 | # | Component | Exact Artifact / Source | SHA-256 Prefix / Specs | License & Usage Notes |
 | --- | --- | --- | --- | --- |

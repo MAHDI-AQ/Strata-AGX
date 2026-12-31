@@ -236,7 +236,7 @@
       "pixel_width": 2400,
       "pixel_height": 1072,
       "svg_text_count": 31,
-      "sha256": "ae30e10eade678a4826258ac8814fa0956c06c02093c2f716ab49006941982ce"
+      "sha256": "78d2459b21192fd2758cc340615ce7299d8f30a3fba8bb39c7ea140194525c7f"
     },
     {
       "filename": "fig8_engine_pipeline_architecture_light.png",
@@ -248,7 +248,7 @@
       "pixel_width": 2400,
       "pixel_height": 1072,
       "svg_text_count": 31,
-      "sha256": "d45080b7eb6a440e5b221a6e43a5777b019956f5f5ad6754659626090aff9cb9"
+      "sha256": "9346d1955219f533fd436cdcc7e0dbeb477e61ed7346e29f6319c60685c09ec6"
     },
     {
       "filename": "fig10_community_gpu_scaling_dark.png",

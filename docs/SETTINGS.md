@@ -565,7 +565,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_KV_STREAM_FAST` | number | NVIDIA and AMD | - |
 | `STRATA_KV_TURBOQUANT` | number | NVIDIA and AMD | [NAMING-MIGRATION.md](agx/NAMING-MIGRATION.md) |
 | `STRATA_L2_ASYNC_PARK` | on / off | NVIDIA and AMD | - |
-| `STRATA_L2_EVICT_FIRST` | on / off | NVIDIA and AMD | [NAMING-INVENTORY-W2W3.md](agx/NAMING-INVENTORY-W2W3.md), [NAMING-MIGRATION.md](agx/NAMING-MIGRATION.md), [RELEASE-NOTES-v0.2.44-agx.md](agx/RELEASE-NOTES-v0.2.44-agx.md) |
+| `STRATA_L2_EVICT_FIRST` | on / off | NVIDIA and AMD | [NAMING-INVENTORY-W2W3.md](agx/NAMING-INVENTORY-W2W3.md), [NAMING-MIGRATION.md](agx/NAMING-MIGRATION.md), [RELEASE-NOTES-v0.2.42-agx.md](agx/RELEASE-NOTES-v0.2.42-agx.md) |
 | `STRATA_L2_EVICT_LAST_HOT` | on / off | NVIDIA and AMD | - |
 | `STRATA_L2_GDN_CODEC` | on / off | NVIDIA and AMD | - |
 | `STRATA_L2_GDN_COMPRESS` | on / off | NVIDIA and AMD | - |
