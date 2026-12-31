@@ -135,7 +135,9 @@ Keep hardware-specific measurements in an external JSON profile rather than hard
     "ect_hol_cap_ms": 1500.0,
     "vision_fast_tier": true,
     "vision_reserve_slots": 2,
-    "pin_ttl_s": 3600.0
+    "pin_ttl_s": 3600.0,
+    "first_user_turn_sticky": true,
+    "active_pin_window_s": 90.0
   },
   "backends": [
     {
@@ -182,3 +184,5 @@ Keep hardware-specific measurements in an external JSON profile rather than hard
 | `STRATA_CHBL_DEFAULT_OUT_TOKENS` | `512` | Default output token estimate when a request omits `max_tokens`. |
 | `STRATA_CHBL_VISION_RESERVE_SLOTS` | `0` | Soft-degrading vision reserve slots on the fast tier (yielded at full cluster saturation). |
 | `STRATA_CHBL_PIN_TTL_S` | `1800.0` | Sticky session pin expiry window in seconds. |
+| `STRATA_CHBL_FIRST_USER_STICKY` | `0` | Opt-in conversation pinning (`1` = hash `[system + tools + first_user_turn]` when clients omit session headers, keeping `prefix_sha256` strictly `[system + tools]`). |
+| `STRATA_CHBL_ACTIVE_PIN_WINDOW_S` | `0.0` | Opt-in active-session VRAM admission window in seconds (`>0` uses `max(inflight, recent_active_pins)` for cold placement so staggered multi-agent bursts claim idle secondary VRAM slots before overbooking the primary node). |
