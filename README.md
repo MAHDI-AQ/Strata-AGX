@@ -8,7 +8,7 @@
 <h2 align="center">Strata-AGX — Multi-GPU CUDA & Serving Sidecar for Ada (<code>sm_89</code>) & Ampere (<code>sm_86</code>)</h2>
 
 <p align="center">
-  C++/CUDA multi-GPU LLM inference sidecar pinned to <a href="https://github.com/Niko1221/Strata"><code>Niko1221/Strata</code></a> <code>v0.2.42 @ 64056e7d7</code> (release binary links zero GGML — MIT; upstream <code>v0.2.45</code> shipped Dec 29, 2026) targeting <b>NVIDIA RTX 4090 (<code>sm_89</code>)</b> and <b>RTX 3090 (<code>sm_86</code>)</b>.<br>
+  C++/CUDA multi-GPU LLM inference sidecar pinned to <a href="https://github.com/Niko1221/Strata"><code>Niko1221/Strata</code></a> <code>v0.2.42 @ 64056e7d7</code> (release binary links zero GGML — MIT; fork tags <code>v0.2.43-agx</code>/<code>v0.2.44-agx</code> stay on the <code>v0.2.42</code> base, upstream latest <code>v0.2.47</code> as of Dec 30, 2026) targeting <b>NVIDIA RTX 4090 (<code>sm_89</code>)</b> and <b>RTX 3090 (<code>sm_86</code>)</b>.<br>
   <b><code>0 B</code> disallowed <code>ptxas</code> register spills · Bit-exact lossless speculative &amp; multi-slot M-RoPE batching (<code>KL = 0.000000</code>, <code>78/78</code> &amp; <code>72/72</code> on <code>4×4090*</code>, <code>42/42</code> &amp; <code>36/36</code> on <code>2×3090</code>) · Official 12-suite <code>evalscope</code> parity (<a href="#numerical-parity">BF16/IMMA FMA physics</a>) · <code>0</code> Xids · <code>2×–4× RTX 4090*</code> requires community <code>BAR1-P2P</code> driver patches.</b>
 </p>
 
@@ -16,6 +16,7 @@
   <a href="https://github.com/MAHDI-AQ/Strata-AGX/actions/workflows/agx-ci.yml"><img src="https://github.com/MAHDI-AQ/Strata-AGX/actions/workflows/agx-ci.yml/badge.svg?branch=main" alt="AGX Sidecar Gates"></a>
   <a href="https://github.com/MAHDI-AQ/Strata-AGX/actions/workflows/docs.yml"><img src="https://github.com/MAHDI-AQ/Strata-AGX/actions/workflows/docs.yml/badge.svg?branch=main" alt="Docs CI"></a>
   <a href="https://github.com/MAHDI-AQ/Strata-AGX/releases"><img src="https://img.shields.io/badge/release-v0.2.44--agx-0ab887" alt="Release v0.2.44-agx"></a>
+  <a href="https://github.com/Niko1221/Strata/releases/tag/v0.2.42"><img src="https://img.shields.io/badge/upstream%20base-v0.2.42-2563eb" alt="Upstream Base v0.2.42"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/CUDA-sm__89%20%7C%20sm__86-76B900?logo=nvidia&logoColor=white" alt="CUDA sm_89 and sm_86">
 </p>

@@ -1,6 +1,6 @@
 # Strata-AGX `v0.2.43-agx` Release Notes
 
-**Release Date:** `2026-12-30` · **Upstream Pin:** [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` (zero-GGML release binary, MIT; upstream `v0.2.45` shipped Dec 29, 2026) · **Targets:** Ada (`sm_89` / RTX 4090) & Ampere (`sm_86` / RTX 3090).
+**Release Date:** `2026-12-30` · **Upstream Pin:** [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` *(zero-GGML release binary, MIT; fork sidecar increment on `v0.2.42`, not a rebase onto upstream `v0.2.43` — upstream latest `v0.2.47` as of Dec 30, 2026)* · **Targets:** Ada (`sm_89` / RTX 4090) & Ampere (`sm_86` / RTX 3090).
 
 ## Key Highlights
 

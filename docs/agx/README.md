@@ -1,6 +1,6 @@
 # Strata-AGX Documentation Hub (`v0.2.44-agx`)
 
-Documentation namespace for **Strata-AGX** — the opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (baseline pinned to `v0.2.42 @ 64056e7d7`; upstream `v0.2.45` shipped Dec 29; release binary links zero GGML, MIT).
+Documentation namespace for **Strata-AGX** — the opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (baseline pinned to `v0.2.42 @ 64056e7d7`; fork tags `v0.2.43-agx`/`v0.2.44-agx` remain on the `v0.2.42` base while upstream latest is `v0.2.47` as of Dec 30; release binary links zero GGML, MIT).
 
 ## Core Engineering Guides
 
