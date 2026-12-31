@@ -1045,6 +1045,15 @@ class GPUStackRouteAdapter:
         cold_proportional_fill: bool | None = None,
         cold_proportional_max_tokens: int | None = None,
         vision_fast_tier: bool | None = None,
+        vision_reserve_slots: int | None = None,
+        ect_enabled: bool | None = None,
+        ect_alpha: float | None = None,
+        ect_migration_penalty_ms: float | None = None,
+        ect_hol_weight: float | None = None,
+        ect_hol_cap_ms: float | None = None,
+        fast_queue_fraction: float | None = None,
+        default_out_tokens: int | None = None,
+        pin_ttl_s: float | None = None,
     ) -> None:
         self._bounded_load_factor = float(bounded_load_factor)
         self._warm_wait_s = float(warm_wait_s)
@@ -1054,6 +1063,15 @@ class GPUStackRouteAdapter:
         self._cold_proportional_fill = cold_proportional_fill
         self._cold_proportional_max_tokens = cold_proportional_max_tokens
         self._vision_fast_tier = vision_fast_tier
+        self._vision_reserve_slots = vision_reserve_slots
+        self._ect_enabled = ect_enabled
+        self._ect_alpha = ect_alpha
+        self._ect_migration_penalty_ms = ect_migration_penalty_ms
+        self._ect_hol_weight = ect_hol_weight
+        self._ect_hol_cap_ms = ect_hol_cap_ms
+        self._fast_queue_fraction = fast_queue_fraction
+        self._default_out_tokens = default_out_tokens
+        self._pin_ttl_s = pin_ttl_s
         self._lock = threading.Lock()
         self._routers: dict[str, CHBLRouter] = {}
         self._fingerprints: dict[str, tuple[tuple[str, int, float, str], ...]] = {}
@@ -1151,6 +1169,14 @@ class GPUStackRouteAdapter:
                     slots=slots,
                     weight=slots,
                     prefill_speed_factor=pf,
+                    queue_cap=t.get("queue_cap"),
+                    pf_tok_s=t.get("pf_tok_s"),
+                    dec_tok_s_agg=t.get("dec_tok_s_agg"),
+                    dec_tok_s_c1=t.get("dec_tok_s_c1"),
+                    vit_ms_per_img=t.get("vit_ms_per_img"),
+                    vram_resident_tokens=int(t.get("vram_resident_tokens") or 0),
+                    profile_matched_by=str(t.get("profile_matched_by") or "none"),
+                    supports_vision=bool(t.get("supports_vision", True)),
                     target_kind=target_kind,
                     target_meta={
                         "target_id": t.get("id"),
@@ -1193,6 +1219,15 @@ class GPUStackRouteAdapter:
                     cold_proportional_fill=self._cold_proportional_fill,
                     cold_proportional_max_tokens=self._cold_proportional_max_tokens,
                     vision_fast_tier=self._vision_fast_tier,
+                    vision_reserve_slots=self._vision_reserve_slots,
+                    ect_enabled=self._ect_enabled,
+                    ect_alpha=self._ect_alpha,
+                    ect_migration_penalty_ms=self._ect_migration_penalty_ms,
+                    ect_hol_weight=self._ect_hol_weight,
+                    ect_hol_cap_ms=self._ect_hol_cap_ms,
+                    fast_queue_fraction=self._fast_queue_fraction,
+                    default_out_tokens=self._default_out_tokens,
+                    pin_ttl_s=self._pin_ttl_s,
                 )
                 self._fingerprints[key] = fp
             return self._routers[key]

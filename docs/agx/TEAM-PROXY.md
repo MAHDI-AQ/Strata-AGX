@@ -109,3 +109,76 @@ curl -sS https://localhost:8443/v1/chat/completions \
 | Wall-clock latency | `1×` | `~2.5×` (parallel within each round) |
 
 Use single calls for routine edits and reserve 3-peer teamwork for hard math, debugging, and design questions where accuracy outweighs latency and token budget. For client configuration templates (OpenCode, Hermes, Cursor, Cline, Continue, Roo Code, Anthropic SDK), see [`clients/README.md`](../../clients/README.md).
+
+---
+
+## 5. Multi-Node Heterogeneous Routing (`CHBL` + Configurable Roofline-ECT)
+
+When serving across two or more heterogeneous nodes (for example, a fast primary GPU node paired with a slower secondary GPU node), `terminal/serve/agx/chbl_router.py` provides consistent-hashed bounded-load (`CHBL`) sticky prefix routing with an opt-in **Roofline Expected Completion Time (`ECT`)** scheduler.
+
+### Why Roofline-ECT Matters on Mixed GPUs
+
+Naive proportional or linear `agg / k` load models overestimate single-stream (`c=1`) decode speed on slower nodes and spill light traffic off the faster primary node too early. Roofline-ECT anchors each backend's decode curve to both its single-stream bandwidth ceiling (`dec_tok_s_c1`) and its saturated batch throughput (`dec_tok_s_agg` at `slots`), keeping light-to-medium waves on the faster node while spilling heavy concurrent waves (and optional `X-Strata-Priority: background` requests) cleanly to the secondary node without breaking warm KV-cache stickiness.
+
+### Example JSON Router Profile (`STRATA_CHBL_PROFILE_PATH`)
+
+Keep hardware-specific measurements in an external JSON profile rather than hardcoding rig constants in code. Backends match by precedence: `node_id` -> `match_url` -> `match_kind`. When unprofiled, `CHBLRouter` starts from smooth hardware-agnostic ratios and self-calibrates via dual-anchor EWMA (`observe_lease_perf`).
+
+```json
+{
+  "schema_version": 1,
+  "router": {
+    "ect_enabled": true,
+    "ect_alpha": 0.2,
+    "ect_migration_penalty_ms": 250.0,
+    "ect_hol_weight": 0.08,
+    "ect_hol_cap_ms": 1500.0,
+    "vision_fast_tier": true,
+    "vision_reserve_slots": 2,
+    "pin_ttl_s": 3600.0
+  },
+  "backends": [
+    {
+      "node_id": "primary",
+      "match_url": "http://127.0.0.1:8096",
+      "match_kind": "local_model",
+      "slots": 24,
+      "prefill_speed_factor": 4.0,
+      "supports_vision": true,
+      "pf_tok_s": 50000.0,
+      "dec_tok_s_agg": 2500.0,
+      "dec_tok_s_c1": 250.0,
+      "vit_ms_per_img": 170.0,
+      "vram_resident_tokens": 0
+    },
+    {
+      "node_id": "secondary",
+      "match_url": "http://127.0.0.1:8098",
+      "match_kind": "external_provider",
+      "slots": 12,
+      "prefill_speed_factor": 1.0,
+      "supports_vision": false,
+      "pf_tok_s": 8000.0,
+      "dec_tok_s_agg": 770.0,
+      "dec_tok_s_c1": 125.0,
+      "vit_ms_per_img": 550.0,
+      "vram_resident_tokens": 196608
+    }
+  ]
+}
+```
+
+### Environment Variables (`STRATA_CHBL_*`)
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `STRATA_CHBL_PROFILE_PATH` | `""` | Path to external JSON router profile (Last-Known-Good cached on mtime/size). |
+| `STRATA_CHBL_ECT_ENABLED` | `0` | Enable Roofline-ECT placement (`1` = on; `0` = classic CHBL ring). |
+| `STRATA_CHBL_ECT_ALPHA` | `0.2` | EWMA smoothing factor for live `pf_tok_s` / `dec_tok_s_c1` / `dec_tok_s_agg` calibration. |
+| `STRATA_CHBL_ECT_MIGRATION_PENALTY_MS` | `250.0` | Cold migration penalty in milliseconds added to unpinned non-cached candidates. |
+| `STRATA_CHBL_ECT_HOL_WEIGHT` | `0.08` | Head-of-line prefill contention tax multiplier per active inflight slot. |
+| `STRATA_CHBL_ECT_HOL_CAP_MS` | `1500.0` | Hard cap on head-of-line prefill contention tax in milliseconds. |
+| `STRATA_CHBL_FAST_QUEUE_FRACTION` | `0.15` | Fast-tier queue headroom fraction above physical slots when all peers are full. |
+| `STRATA_CHBL_DEFAULT_OUT_TOKENS` | `512` | Default output token estimate when a request omits `max_tokens`. |
+| `STRATA_CHBL_VISION_RESERVE_SLOTS` | `0` | Soft-degrading vision reserve slots on the fast tier (yielded at full cluster saturation). |
+| `STRATA_CHBL_PIN_TTL_S` | `1800.0` | Sticky session pin expiry window in seconds. |

@@ -1613,3 +1613,161 @@ def test_live_health_bloom_cache_digest_routes_to_warm_tier_and_invalidates_evic
         t.join(timeout=2.0)
 
 
+# ---------------------------------------------------------------------------
+# 10. Configurable Roofline-ECT, External JSON Profiles, Priority & EWMA
+# ---------------------------------------------------------------------------
+
+
+def test_roofline_ect_neutral_priors_and_2_anchor_saturation():
+    from serve.agx.chbl_router import load_chbl_profile, match_backend_profile
+
+    # Neutral hardware-agnostic priors scale smoothly with (slots, prefill_speed_factor).
+    b_fast = RouterBackend(node_id="fast-16", url="http://127.0.0.1:9001", slots=16, prefill_speed_factor=2.5)
+    b_slow = RouterBackend(node_id="slow-8", url="http://127.0.0.1:9002", slots=8, prefill_speed_factor=1.0)
+    assert abs(b_fast.perf.pf_tok_s - 25000.0) < 1e-6
+    assert abs(b_slow.perf.pf_tok_s - 10000.0) < 1e-6
+    assert b_fast.perf.dec_slot_rate(1) > b_fast.perf.dec_slot_rate(8) > b_fast.perf.dec_slot_rate(16)
+
+    # Explicitly profiled 2-anchor Roofline curve matches exact c=1 and k=slots endpoints.
+    router = CHBLRouter(
+        [
+            RouterBackend(
+                node_id="primary-24",
+                url="http://127.0.0.1:8096",
+                slots=24,
+                prefill_speed_factor=4.0,
+                pf_tok_s=50000.0,
+                dec_tok_s_agg=2500.0,
+                dec_tok_s_c1=250.0,
+                vit_ms_per_img=170.0,
+                supports_vision=True,
+            ),
+            RouterBackend(
+                node_id="secondary-12",
+                url="http://127.0.0.1:8098",
+                slots=12,
+                prefill_speed_factor=1.0,
+                pf_tok_s=8000.0,
+                dec_tok_s_agg=770.0,
+                dec_tok_s_c1=125.0,
+                vit_ms_per_img=550.0,
+                vram_resident_tokens=196608,
+                supports_vision=False,
+            ),
+        ],
+        ect_enabled=True,
+        vision_fast_tier=True,
+        vision_reserve_slots=2,
+    )
+    assert abs(router.get_backend("primary-24").perf.dec_slot_rate(1) - 250.0) < 1e-6
+    assert abs(router.get_backend("primary-24").perf.dec_slot_rate(24) - (2500.0 / 24.0)) < 1e-6
+    assert abs(router.get_backend("secondary-12").perf.dec_slot_rate(1) - 125.0) < 1e-6
+
+    # First 16 concurrent sessions stay on primary-24 (no premature spillover at session #3/#4),
+    # and all 36 physical slots fill cleanly (vision reserve yields at slots 35-36).
+    leases = []
+    for i in range(36):
+        leases.append(
+            router.acquire(
+                headers={"X-Strata-Session-Id": f"roofline-sess-{i:02d}"},
+                estimated_tokens=12000,
+                output_tokens=1024,
+            )
+        )
+    nodes = [l.backend.node_id for l in leases]
+    assert all(n == "primary-24" for n in nodes[:16]), nodes[:16]
+    assert nodes.count("primary-24") == 24
+    assert nodes.count("secondary-12") == 12
+    assert nodes[34] == "primary-24" and nodes[35] == "primary-24"
+    for l in leases:
+        l.release()
+
+    # VRAM-resident cliff penalty on secondary-12 above 196608 tokens.
+    c_under = router.ect_cost_ms("secondary-12", cold_tokens=180000, out_tokens=1024)
+    c_over = router.ect_cost_ms("secondary-12", cold_tokens=240000, out_tokens=1024)
+    assert (c_over - c_under) > (1000.0 * 60000.0 / 8000.0) + 2500.0
+    assert load_chbl_profile("") == ({}, 0)
+    assert match_backend_profile({}, node_id="x") == ({}, "none")
+
+
+def test_roofline_profile_loader_ewma_guards_and_background_priority(tmp_path):
+    from serve.agx.chbl_router import load_chbl_profile, match_backend_profile
+
+    pfile = tmp_path / "router-profile.json"
+    prof_data = {
+        "schema_version": 1,
+        "router": {"ect_enabled": True, "vision_fast_tier": True, "vision_reserve_slots": 2, "pin_ttl_s": 3600.0},
+        "backends": [
+            {
+                "node_id": "primary",
+                "match_url": "http://127.0.0.1:8096",
+                "match_kind": "local_model",
+                "slots": 24,
+                "prefill_speed_factor": 4.0,
+                "pf_tok_s": 50000.0,
+                "dec_tok_s_agg": 2500.0,
+                "dec_tok_s_c1": 250.0,
+                "supports_vision": True,
+            },
+            {
+                "match_url": "http://127.0.0.1:8098",
+                "match_kind": "external_provider",
+                "slots": 12,
+                "prefill_speed_factor": 1.0,
+                "pf_tok_s": 8000.0,
+                "dec_tok_s_agg": 770.0,
+                "dec_tok_s_c1": 125.0,
+                "vram_resident_tokens": 196608,
+                "supports_vision": False,
+            },
+        ],
+    }
+    pfile.write_text(json.dumps(prof_data), encoding="utf-8")
+    loaded, gen1 = load_chbl_profile(str(pfile))
+    assert gen1 >= 1
+    m_url, by_url = match_backend_profile(loaded, node_id="rotated-id", url="http://127.0.0.1:8098/", target_kind="local_model")
+    assert by_url == "match_url" and m_url["vram_resident_tokens"] == 196608
+
+    # build_heterogeneous_router loads profile cleanly.
+    router = build_heterogeneous_router(profile_path=str(pfile))
+    snap = router.stats_snapshot()
+    assert snap["ect_enabled"] is True
+    assert snap["pin_ttl_s"] == 3600.0
+    assert snap["nodes"]["primary"]["profile_matched_by"] == "node_id"
+    assert snap["nodes"]["secondary"]["profile_matched_by"] == "match_url"
+    assert snap["nodes"]["secondary"]["vram_resident_tokens"] == 196608
+
+    # Malformed JSON preserves Last-Known-Good profile without raising.
+    pfile.write_text("{invalid-json", encoding="utf-8")
+    lkg, gen2 = load_chbl_profile(str(pfile))
+    assert gen2 == gen1 and lkg["router"]["ect_enabled"] is True
+
+    # Background priority routes unpinned short text jobs to secondary, keeping vision on primary.
+    with router.acquire(headers={"X-Strata-Session-Id": "bg-1", "X-Strata-Priority": "background"}, estimated_tokens=2048) as l_bg:
+        assert l_bg.backend.node_id == "secondary"
+        assert l_bg.decision.reason == "background_secondary_tier"
+
+    with router.acquire(headers={"X-Strata-Session-Id": "bg-vis-1", "X-Strata-Priority": "background"}, estimated_tokens=2048, has_vision=True) as l_vis:
+        assert l_vis.backend.node_id == "primary"
+        assert l_vis.decision.reason == "vision_fast_tier"
+
+    # Cold-only pf_tok_s EWMA blocks cached-turn & stream=false poisoning; solo c=1 calibrates dec_tok_s_c1.
+    prim = router.get_backend("primary")
+    p0, a0, c0 = prim.perf.pf_tok_s, prim.perf.dec_tok_s_agg, prim.perf.dec_tok_s_c1
+    with router.acquire(headers={"X-Strata-Session-Id": "cached-turn"}, estimated_tokens=100000) as l_c:
+        router.observe_lease_perf(
+            l_c, t_start=1.0, t_first=1.06, t_end=2.06,
+            prompt_tokens=100000, cached_tokens=99000, completion_tokens=100, active_slots=6,
+        )
+    assert prim.perf.pf_tok_s == p0 and prim.perf.dec_tok_s_agg == a0
+
+    with router.acquire(headers={"X-Strata-Session-Id": "solo-turn"}, estimated_tokens=1024) as l_s:
+        router.observe_lease_perf(
+            l_s, t_start=10.0, t_first=10.05, t_end=12.05,
+            prompt_tokens=1024, cached_tokens=0, completion_tokens=560, active_slots=1,
+        )
+    assert abs(prim.perf.dec_tok_s_c1 - (0.8 * c0 + 0.2 * 280.0)) < 1e-3
+    assert prim.perf.dec_tok_s_agg == a0
+
+
+
