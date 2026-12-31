@@ -5,7 +5,7 @@
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/indirect_slot_map.hpp"
-#include "strata/agx/vulcan_sfu_ldc_math.cuh"
+#include "strata/agx/sfu_base2_math.cuh"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -607,8 +607,8 @@ bool try_qsa_decode_attn_agx(const void* q, const void* k_cache, const void* v_c
     if (q == nullptr || k_cache == nullptr || v_cache == nullptr || topk_idx == nullptr || out == nullptr) return false;
     if (batch <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || head_dim > 256 || topk <= 0) return false;
     if ((kv_fmt == 2 || kv_fmt == 3) && (head_dim & 31) != 0) return false;
-    if (env().vulcan_base2_ex2_sfu &&
-        vulcan_qsa_decode_ex2_agx(static_cast<const float*>(q), k_cache, v_cache, topk_idx, slot_table,
+    if (env().base2_ex2_sfu &&
+        sfu_qsa_decode_ex2_agx(static_cast<const float*>(q), k_cache, v_cache, topk_idx, slot_table,
                                   static_cast<float*>(out), batch, n_heads, n_kv_heads, head_dim, topk,
                                   kv_fmt, stream)) {
         return true;

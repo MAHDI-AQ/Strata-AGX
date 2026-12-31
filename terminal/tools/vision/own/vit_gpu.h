@@ -68,7 +68,7 @@ public:
 
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
-#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
+#if defined(STRATA_AGX_VISION_TEX_HW) && defined(STRATA_VIT_CUDA)
     bool encode_file_tex_hw(const std::string& img_path, int min_tokens, int max_tokens, std::vector<float>& rows, int& nx, int& ny, std::string& err);
     bool encode_u8_tex_hw(const ImageU8& src, int min_tokens, int max_tokens, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 #endif

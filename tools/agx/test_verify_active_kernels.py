@@ -1258,7 +1258,7 @@ class TestVerifyActiveKernels(unittest.TestCase):
             "ROUTER_FUSED_WIDE",
             "DENSE_Q6K_NOSPILL",
             "T32_DENSE_2CTA",
-            "MOE_W64_TRIPLE_PIPE",
+            "MOE_W64_PIPE_OVERLAP",
             "PF_SKIP_UNREAD_L39",
             "PP4_RAMP_CHUNKS",
             "PREFILL_TAIL_BALANCE",
@@ -1319,7 +1319,7 @@ class TestVerifyActiveKernels(unittest.TestCase):
             "SM86_PF_HANDOFF_WC",
             "SM86_GREEN_CTX",
             "SM86_WDDM_LOCKFREE_DEC",
-            "MOE_W64_TRIPLE_PIPE",
+            "MOE_W64_PIPE_OVERLAP",
             "SPLIT_HEAD_TP2_WC_BRIDGE",
             "SPLIT_HEAD_PLANAR_Q6K",
         ):

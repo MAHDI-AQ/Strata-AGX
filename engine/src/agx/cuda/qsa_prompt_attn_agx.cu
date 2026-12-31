@@ -14,7 +14,7 @@
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/ext_prefill.hpp"
-#include "strata/agx/vulcan_sfu_ldc_math.cuh"
+#include "strata/agx/sfu_base2_math.cuh"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -464,7 +464,7 @@ qsa_prompt_attn_gated_agx_kernel(const float* __restrict__ q,
                 float sum = 0.0f;
 #pragma unroll
                 for (int j = 0; j < kPer; ++j) {
-                    const float e = (x[j] == -INFINITY) ? 0.0f : (Base2Sfu ? vulcan_ex2_ftz(x[j] - m_new) : exp2f(x[j] - m_new));
+                    const float e = (x[j] == -INFINITY) ? 0.0f : (Base2Sfu ? agx_ex2_ftz(x[j] - m_new) : exp2f(x[j] - m_new));
                     S.s[r][sub * kPer + j] = e;
                     sum += e;
                 }
@@ -472,7 +472,7 @@ qsa_prompt_attn_gated_agx_kernel(const float* __restrict__ q,
                 for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
                 __syncwarp();
                 if (sub == 0) {
-                    const float a = (m_old == -INFINITY) ? 0.0f : (Base2Sfu ? vulcan_ex2_ftz(m_old - m_new) : exp2f(m_old - m_new));
+                    const float a = (m_old == -INFINITY) ? 0.0f : (Base2Sfu ? agx_ex2_ftz(m_old - m_new) : exp2f(m_old - m_new));
                     S.alpha[r] = a;
                     S.lsum[r] = fmaf(S.lsum[r], a, sum);
                     S.mrow[r] = m_new;
@@ -641,7 +641,7 @@ qsa_prompt_attn_gated_agx_kernel(const float* __restrict__ q,
         for (int i = 0; i < 8; ++i) {
             const int d = i * 32 + lane;
             const float gv = __ldg(g_row + d);
-            const float g_sig = Base2Sfu ? vulcan_sigmoid_ex2_rcp(gv) : (1.0f / (1.0f + expf(-gv)));
+            const float g_sig = Base2Sfu ? agx_sigmoid_ex2_rcp(gv) : (1.0f / (1.0f + expf(-gv)));
             o_row[d] = __half_as_ushort(__float2half_rn(reg[i] * g_sig));
         }
     }
@@ -665,7 +665,7 @@ bool launch_pa_gated(const float* q,
                      int64_t n_q,
                      cudaStream_t st) noexcept {
     constexpr int bytes = static_cast<int>(sizeof(PaGatedSmem<KV_MODE>));
-    const bool base2_sfu = env().vulcan_base2_ex2_sfu;
+    const bool base2_sfu = env().base2_ex2_sfu;
     auto* fn = base2_sfu ? qsa_prompt_attn_gated_agx_kernel<KV_MODE, ROT_OUT, true>
                          : qsa_prompt_attn_gated_agx_kernel<KV_MODE, ROT_OUT, false>;
     if constexpr (bytes > 49152) {

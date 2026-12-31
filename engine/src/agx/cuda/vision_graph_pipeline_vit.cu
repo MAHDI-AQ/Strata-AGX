@@ -75,9 +75,9 @@ inline uint64_t vit_fp8_fa2_hd72_scratch_epoch(int) noexcept { return 0ull; }
 #endif
 
 #if defined(STRATA_AGX_VULCAN_VIT_FP8) && !defined(STRATA_VIT_HIP)
-uint64_t vulcan_vit_fp8_scratch_epoch(int device) noexcept;
+uint64_t agx_vit_fp8_scratch_epoch(int device) noexcept;
 #else
-inline uint64_t vulcan_vit_fp8_scratch_epoch(int) noexcept { return 0ull; }
+inline uint64_t agx_vit_fp8_scratch_epoch(int) noexcept { return 0ull; }
 #endif
 
 namespace {
@@ -1147,7 +1147,7 @@ bool vision_graph_pipeline_encode(
     const uint64_t cur_int8_epoch =
         int8_tc_active ? strata::agx::vit_int8_imma_sm86_scratch_epoch(tower.device) : 0ull;
     const uint64_t cur_fp8_fa2_epoch = strata::agx::vit_fp8_fa2_hd72_scratch_epoch(tower.device);
-    const uint64_t cur_vulcan_fp8_epoch = strata::agx::vulcan_vit_fp8_scratch_epoch(tower.device);
+    const uint64_t cur_vulcan_fp8_epoch = strata::agx::agx_vit_fp8_scratch_epoch(tower.device);
 
     // Order vit_stream strictly after any stream-0 upload / TEX fence that produced `d_patch_in`.
     if (ctx->stream0_fence_ev != nullptr) {

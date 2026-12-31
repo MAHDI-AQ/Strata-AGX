@@ -16,8 +16,8 @@
 #include "../../../../engine/include/strata/agx/vision_graph_pipeline.hpp"
 #endif
 #include <thread>
-#if defined(STRATA_AGX_VULCAN_VIT_FP8) && !defined(STRATA_VIT_HIP)
-#include "../../../../engine/include/strata/agx/vulcan_sparsity_vit_fp8.hpp"
+#if defined(STRATA_AGX_VIT_FP8_TC) && !defined(STRATA_VIT_HIP)
+#include "../../../../engine/include/strata/agx/vit_fp8_tc.hpp"
 #endif
 
 #if defined(STRATA_VIT_HIP)
@@ -70,8 +70,8 @@
 #define VIT_GEMM_DEFAULT CUBLAS_GEMM_DEFAULT
 #define VIT_SHFL_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
 #endif
-#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
-#include "../../../../engine/include/strata/agx/vulcan_vision_tex_dma_vit_hook.hpp"
+#if defined(STRATA_AGX_VISION_TEX_HW) && defined(STRATA_VIT_CUDA)
+#include "../../../../engine/include/strata/agx/vision_tex_vit_hook.hpp"
 #endif
 
 namespace strata_vit {
@@ -490,7 +490,7 @@ struct VitGpuImpl {
 #if defined(STRATA_AGX_VISION_GRAPH_PIPELINE) && defined(STRATA_VIT_CUDA)
     strata::agx::VisionGraphPipelineCtx* vision_graph_ctx = nullptr;
 #endif
-    bool vision_skip_host_d2h = false; uint16_t* patch_w_f16 = nullptr; bool vulcan_prefilled_f16 = false;
+    bool vision_skip_host_d2h = false; uint16_t* patch_w_f16 = nullptr; bool agx_prefilled_f16 = false;
     int kRows = 512;      // rows per chunk of the matrix products (STRATA_VIT_ROWS overrides: a diagnostic)
     size_t kScoreElems = (size_t) 8 << 20;     // scores per attention chunk, 8M: 16 MB of F16 (STRATA_VIT_SCORES, in M elements, overrides)
     size_t kScoreElemsLarge = (size_t) 512 << 20;   // the chunk above 16,384 patches: 512M scores, 1 GB of F16 (see size_buffers)
@@ -697,24 +697,24 @@ struct VitGpuImpl {
         return true;
     }
 
-#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
-    strata::agx::VulcanVisionTexCtx* vulcan_tex_ctx = nullptr;
-    bool vulcan_prefilled_d_ctx = false;
+#if defined(STRATA_AGX_VISION_TEX_HW) && defined(STRATA_VIT_CUDA)
+    strata::agx::AgxVisionTexCtx* vision_tex_ctx = nullptr;
+    bool tex_prefilled_d_ctx = false;
 #endif
     ~VitGpuImpl() {
 #if defined(STRATA_AGX_VISION_GRAPH_PIPELINE) && defined(STRATA_VIT_CUDA)
         if (vision_graph_ctx) { strata::agx::vision_graph_pipeline_destroy(vision_graph_ctx); vision_graph_ctx = nullptr; }
 #endif
         (void) cudaSetDevice(device);
-#if defined(STRATA_AGX_VULCAN_VIT_FP8) && !defined(STRATA_VIT_HIP)
-        strata::agx::vulcan_vit_fp8_release_device(device);
+#if defined(STRATA_AGX_VIT_FP8_TC) && !defined(STRATA_VIT_HIP)
+        strata::agx::agx_vit_fp8_release_device(device);
 #endif
         strata::agx::vit_fp8_fa2_hd72_release_device(device); strata::agx::vit_fp8_kgrp128_release_device(device); strata::agx::vit_int8_imma_sm86_release_device(device);
 #if defined(STRATA_VIT_HIPBLASLT)
         lt_close();
 #endif
-#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
-        if (vulcan_tex_ctx) { strata::agx::vulcan_vision_tex_ctx_destroy(vulcan_tex_ctx); vulcan_tex_ctx = nullptr; }
+#if defined(STRATA_AGX_VISION_TEX_HW) && defined(STRATA_VIT_CUDA)
+        if (vision_tex_ctx) { strata::agx::agx_vision_tex_ctx_destroy(vision_tex_ctx); vision_tex_ctx = nullptr; }
 #endif
         for (void* p : allocs) (void) cudaFree(p);
         if (blas) cublasDestroy(blas);
@@ -799,8 +799,8 @@ struct VitGpuImpl {
             k_bf16_to_f16<<<blocks_for(n), 256>>>(dev, n);
             if (cudaGetLastError() != cudaSuccess) { err = "the BF16 to F16 conversion failed on the GPU"; return false; }
         }
-#if defined(STRATA_AGX_VULCAN_VIT_FP8) && !defined(STRATA_VIT_HIP)
-        if (strata::agx::vulcan_vit_fp8_tc_active(device)) (void) strata::agx::vulcan_vit_fp8_register_weight(device, w.p, w.p, w.kind == K_BF16 ? strata::agx::kVulcanVitBF16 : strata::agx::kVulcanVitF16, w.rows, w.cols, name.c_str(), nullptr);
+#if defined(STRATA_AGX_VIT_FP8_TC) && !defined(STRATA_VIT_HIP)
+        if (strata::agx::agx_vit_fp8_tc_active(device)) (void) strata::agx::agx_vit_fp8_register_weight(device, w.p, w.p, w.kind == K_BF16 ? strata::agx::kAgxVitBF16 : strata::agx::kAgxVitF16, w.rows, w.cols, name.c_str(), nullptr);
 #endif
         if (strata::agx::vit_int8_imma_sm86_active(device)) (void) strata::agx::vit_int8_imma_sm86_register_weight(device, w.p, w.p, w.kind == K_BF16 ? strata::agx::kVitInt8SrcBF16 : strata::agx::kVitInt8SrcF16, w.rows, w.cols, name.c_str(), nullptr);
         return true;
@@ -824,9 +824,9 @@ struct VitGpuImpl {
             wp = d_q8_f16;
         }
         bool done = false;
-#if defined(STRATA_AGX_VULCAN_VIT_FP8) && !defined(STRATA_VIT_HIP)
-        if (!w.is_q8 && kind_a != CUDA_R_32F && strata::agx::vulcan_vit_fp8_tc_active(device))
-            done = strata::agx::vulcan_vit_fp8_gemm(device, w.p, A, kind_a == CUDA_R_16BF ? strata::agx::kVulcanVitBF16 : strata::agx::kVulcanVitF16, M, w.rows, w.cols, (float*) y, err, nullptr);
+#if defined(STRATA_AGX_VIT_FP8_TC) && !defined(STRATA_VIT_HIP)
+        if (!w.is_q8 && kind_a != CUDA_R_32F && strata::agx::agx_vit_fp8_tc_active(device))
+            done = strata::agx::agx_vit_fp8_gemm(device, w.p, A, kind_a == CUDA_R_16BF ? strata::agx::kAgxVitBF16 : strata::agx::kAgxVitF16, M, w.rows, w.cols, (float*) y, err, nullptr);
 #endif
 #if defined(STRATA_VIT_HIPBLASLT)
         if (lt_weights && kind_a != CUDA_R_32F)
@@ -936,9 +936,9 @@ static cudaError_t set_device_retrying(int device) {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
-#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
-bool VitGpu::encode_file_tex_hw(const std::string& p, int mn, int mx, std::vector<float>& r, int& nx, int& ny, std::string& e) { return impl_ ? strata::agx::vulcan_vit_encode_file_impl(*impl_, p, mn, mx, [this](const PreparedImage& im, std::vector<float>& rr, int& x, int& y, std::string& er) { return encode(im, rr, x, y, er); }, r, nx, ny, e) : (e = "the tower is not loaded", false); }
-bool VitGpu::encode_u8_tex_hw(const ImageU8& s, int mn, int mx, std::vector<float>& r, int& nx, int& ny, std::string& e) { return impl_ ? strata::agx::vulcan_vit_encode_u8_impl(*impl_, s, mn, mx, [this](const PreparedImage& im, std::vector<float>& rr, int& x, int& y, std::string& er) { return encode(im, rr, x, y, er); }, r, nx, ny, e) : (e = "the tower is not loaded", false); }
+#if defined(STRATA_AGX_VISION_TEX_HW) && defined(STRATA_VIT_CUDA)
+bool VitGpu::encode_file_tex_hw(const std::string& p, int mn, int mx, std::vector<float>& r, int& nx, int& ny, std::string& e) { return impl_ ? strata::agx::agx_vit_encode_file_impl(*impl_, p, mn, mx, [this](const PreparedImage& im, std::vector<float>& rr, int& x, int& y, std::string& er) { return encode(im, rr, x, y, er); }, r, nx, ny, e) : (e = "the tower is not loaded", false); }
+bool VitGpu::encode_u8_tex_hw(const ImageU8& s, int mn, int mx, std::vector<float>& r, int& nx, int& ny, std::string& e) { return impl_ ? strata::agx::agx_vit_encode_u8_impl(*impl_, s, mn, mx, [this](const PreparedImage& im, std::vector<float>& rr, int& x, int& y, std::string& er) { return encode(im, rr, x, y, er); }, r, nx, ny, e) : (e = "the tower is not loaded", false); }
 #endif
 
 bool VitGpu::available(std::string& why) {
@@ -1077,8 +1077,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 #endif
     if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
     if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
-#if defined(STRATA_AGX_VULCAN_VIT_FP8) && !defined(STRATA_VIT_HIP)
-    else if (strata::agx::vulcan_vit_fp8_tc_active(device)) m.kRows = 2048;
+#if defined(STRATA_AGX_VIT_FP8_TC) && !defined(STRATA_VIT_HIP)
+    else if (strata::agx::agx_vit_fp8_tc_active(device)) m.kRows = 2048;
 #endif
     else if (strata::agx::vit_int8_imma_sm86_active(device)) m.kRows = 2048;
     if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
@@ -1123,8 +1123,8 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     };
     const int K0 = 3 * P * P;
     bool skip_pm = false, prefilled_f16 = false;
-#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
-    skip_pm = m.vulcan_prefilled_d_ctx; m.vulcan_prefilled_d_ctx = false; prefilled_f16 = m.vulcan_prefilled_f16; m.vulcan_prefilled_f16 = false;
+#if defined(STRATA_AGX_VISION_TEX_HW) && defined(STRATA_VIT_CUDA)
+    skip_pm = m.tex_prefilled_d_ctx; m.tex_prefilled_d_ctx = false; prefilled_f16 = m.agx_prefilled_f16; m.agx_prefilled_f16 = false;
 #endif
     if (!skip_pm)
     {   // the patch matrix [N][K0], channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)

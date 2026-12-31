@@ -1,14 +1,17 @@
 // src/agx/cuda/dense_q6k_exact_agx.cu - 0 B ptxas reg-spill, 0-ULP Q6_K (K=2048, T=9..32) and Q8_0
 // exact dense MMVQ sidecar kernels for sm_86 & sm_89 (STRATA_DENSE_Q6K_NOSPILL=1, default 0).
 //
-// Compiled without --use_fast_math to match upstream dense_i8_tc_q6k_exact_k2048_kernel and
-// dense_i8_tc_q8_exact_swiz_kernel bitwise (memcmp == 0) with 0 B local-memory register spills:
-//   - Q6_K T=9..16:  RW=4, TW=2, NT=8 (256 thr, 2+ CTAs/SM, 8 rows/CTA, cp.async.cg).
-//   - Q6_K T=17..18: RW=4, TW=3, NT=6 (384 thr, 2 CTAs/SM, 8 rows/CTA, 6/6/6 tok/warp).
-//   - Q6_K T=19..24: RW=4, TW=3, NT=8 (384 thr, 2 CTAs/SM, 8 rows/CTA).
-//   - Q6_K T=25..32: RW=2, TW=4, NT=8 (256 thr, 2+ CTAs/SM, 4 rows/CTA, uint32 SMEM offsets + prmt.b32).
-//   - Q8_0 T=9..128 (KMODE=1,2): TW=1, NTILES=2 (grid_t=(T+15)/16, 256 thr, 2 CTAs/SM).
-//   - Q8_0 KMODE=0 (chunks > 4 && chunks != 8): TW=1, NTILES=1 (grid_t=(T+7)/8, 32 floats).
+// Compiled WITHOUT --use_fast_math to guarantee bitwise identical (memcmp == 0) output vs upstream
+// dense_i8_tc_q6k_exact_k2048_kernel and dense_i8_tc_q8_exact_swiz_kernel while eliminating every
+// 32B/48B/80B local-stack spill:
+//   - Q6_K T=9..16:  RW=4, TW=2, NT=8 (256 thr, 2+ CTAs/SM, 8 rows/CTA, 0 spills, plain cp.async.cg).
+//   - Q6_K T=17..18: RW=4, TW=3, NT=6 (384 thr, 2 CTAs/SM, 8 rows/CTA, 100% balanced 6/6/6 tok/warp, 0 spills).
+//   - Q6_K T=19..24: RW=4, TW=3, NT=8 (384 thr, 2 CTAs/SM, 8 rows/CTA, 0 idle token warps, 0 spills).
+//   - Q6_K T=25..32: RW=2, TW=4, NT=8 (256 thr, 2+ CTAs/SM, 4 rows/CTA, single weight pass, 0 spills).
+//     Replaces 64-bit row_p[RPW] with uint32_t SMEM offsets + packs 4 signed int8 scales into 1 uint32_t
+//     unpacked via 1-cycle PTX prmt.b32 sign-replicate (0x8880/0x9991/0xAAA2/0xBBB3).
+//   - Q8_0 T=9..128 (KMODE=1,2): TW=1, NTILES=2 (grid_t=(T+15)/16, 256 thr, 2 CTAs/SM, 0 spills).
+//   - Q8_0 KMODE=0 (chunks > 4 && chunks != 8): TW=1, NTILES=1 (grid_t=(T+7)/8, 32 floats total, 0 spills).
 
 #include "strata/agx/cuda/moe_wide_tc_agx.hpp"
 #include "strata/agx/moe_kqp_marlin_env.hpp"
@@ -34,9 +37,9 @@ static_assert(sizeof(ExactQ81Block) == 36, "ExactQ81Block must match 36B block_q
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 
-__device__ __forceinline__ void dq_cp16(void* dst_smem, const void* src_glob, int z_bytes) {
+__device__ __forceinline__ void dense_cp_async_cg_16_z(void* dst_smem, const void* src_glob, int z_bytes) {
     const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(dst_smem));
-    // Plain cp.async.cg without .L2::cache_hint (avoids illegal instruction on sm_86/sm_89).
+    // sm_8x hardware rule: never emit .L2::cache_hint on cp.async.cg (illegal instruction on Ampere/Ada).
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(sm), "l"(src_glob), "r"(z_bytes) : "memory");
 }
@@ -85,10 +88,10 @@ __device__ __forceinline__ void dq_mma_s8_m16n8k16(int32_t (&d)[4], uint32_t a0,
 //   - T=25..32: <2, 4, 8, 2> (256t, 4 rows/CTA, 2+ CTAs/SM, single weight pass)
 template <int RW, int TW, int NT, int MIN_CTA>
 __global__ void __launch_bounds__(RW * TW * 32, MIN_CTA)
-dense_q6k_exact_k2048_nospill_kernel(const uint8_t* __restrict__ weights,
-                                     const ExactQ81Block* __restrict__ xq,
-                                     float* __restrict__ y,
-                                     int n_out, int T) {
+dense_mmvq_q6k_k2048_0ulp_kernel(const uint8_t* __restrict__ weights,
+                                 const ExactQ81Block* __restrict__ xq,
+                                 float* __restrict__ y,
+                                 int n_out, int T) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int kThreads = RW * TW * 32;
     constexpr int RPW = 2;
@@ -120,8 +123,8 @@ dense_q6k_exact_k2048_nospill_kernel(const uint8_t* __restrict__ weights,
         const uintptr_t base16 = raw & ~uintptr_t(15);
         const uintptr_t addr   = base16 + static_cast<size_t>(seg) * 16u;
         const bool full16      = ok && (addr >= w_lo) && (addr + 16u <= w_hi);
-        dq_cp16(&sw[sr][seg * 16], reinterpret_cast<const void*>(full16 ? addr : safe16),
-                full16 ? 16 : 0);
+        dense_cp_async_cg_16_z(&sw[sr][seg * 16], reinterpret_cast<const void*>(full16 ? addr : safe16),
+                               full16 ? 16 : 0);
     }
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     if (__builtin_expect(tile_has_edge, 0)) {
@@ -327,11 +330,11 @@ dense_q8_exact_nospill_kernel(const uint8_t* __restrict__ weights,
         const int w_seg = tid & 15;
         const bool ok0 = (m0 + w_row) < n_out;
         const uint8_t* src0 = weights + static_cast<size_t>(ok0 ? (m0 + w_row) : 0) * rbytes + coff + static_cast<size_t>(w_seg) * 16u;
-        dq_cp16(&u.k.sw[slot][w_row][w_seg * 16], src0, ok0 ? 16 : 0);
+        dense_cp_async_cg_16_z(&u.k.sw[slot][w_row][w_seg * 16], src0, ok0 ? 16 : 0);
         if (tid < 16) {
             const bool ok1 = (m0 + tid) < n_out;
             const uint8_t* src1 = weights + static_cast<size_t>(ok1 ? (m0 + tid) : 0) * rbytes + coff + 256u;
-            dq_cp16(&u.k.sw[slot][tid][256], src1, ok1 ? 16 : 0);
+            dense_cp_async_cg_16_z(&u.k.sw[slot][tid][256], src1, ok1 ? 16 : 0);
         }
     };
 
@@ -640,16 +643,16 @@ bool try_dense_exact_nospill_cuda_agx(int ggml_type, const void* weights, const 
         log_dense_nospill_once();
         if (T <= 16) {
             const unsigned grid_m = static_cast<unsigned>((n_out + 7) / 8);
-            dense_q6k_exact_k2048_nospill_kernel<4, 2, 8, 2><<<dim3(grid_m, 1u), 256u, 0, s>>>(w, xq, y, n_out, T);
+            dense_mmvq_q6k_k2048_0ulp_kernel<4, 2, 8, 2><<<dim3(grid_m, 1u), 256u, 0, s>>>(w, xq, y, n_out, T);
         } else if (T <= 18) {
             const unsigned grid_m = static_cast<unsigned>((n_out + 7) / 8);
-            dense_q6k_exact_k2048_nospill_kernel<4, 3, 6, 2><<<dim3(grid_m, 1u), 384u, 0, s>>>(w, xq, y, n_out, T);
+            dense_mmvq_q6k_k2048_0ulp_kernel<4, 3, 6, 2><<<dim3(grid_m, 1u), 384u, 0, s>>>(w, xq, y, n_out, T);
         } else if (T <= 24) {
             const unsigned grid_m = static_cast<unsigned>((n_out + 7) / 8);
-            dense_q6k_exact_k2048_nospill_kernel<4, 3, 8, 2><<<dim3(grid_m, 1u), 384u, 0, s>>>(w, xq, y, n_out, T);
+            dense_mmvq_q6k_k2048_0ulp_kernel<4, 3, 8, 2><<<dim3(grid_m, 1u), 384u, 0, s>>>(w, xq, y, n_out, T);
         } else {
             const unsigned grid_m = static_cast<unsigned>((n_out + 3) / 4);
-            dense_q6k_exact_k2048_nospill_kernel<2, 4, 8, 2><<<dim3(grid_m, 1u), 256u, 0, s>>>(w, xq, y, n_out, T);
+            dense_mmvq_q6k_k2048_0ulp_kernel<2, 4, 8, 2><<<dim3(grid_m, 1u), 256u, 0, s>>>(w, xq, y, n_out, T);
         }
         return cudaGetLastError() == cudaSuccess;
     }

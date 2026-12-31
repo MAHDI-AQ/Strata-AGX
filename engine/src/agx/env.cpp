@@ -1,5 +1,6 @@
-// src/agx/env.cpp - Centralized Strata-AGX environment switch registry & NVIDIA defaults filter hook.
+// src/agx/env.cpp - Centralized Strata-AGX environment switch registry & arch defaults filter hook.
 #include "strata/agx/env.hpp"
+#include "strata/agx/env_alias.hpp"
 #include "strata/agx/marlin_runtime_agx.hpp"
 
 #include <algorithm>
@@ -125,7 +126,7 @@ EnvFlags load_env_flags() noexcept {
     f.x570_async_hop_overlap = env_flag("STRATA_X570_ASYNC_HOP_OVERLAP", false);
     f.x570_hop_slice_mib     = std::clamp(env_int("STRATA_X570_HOP_SLICE_MIB", 4), 1, 16);
     f.segpool_v2             = env_flag("STRATA_SEGPOOL_V2", false);
-    f.dec_handoff_bf16       = env_flag("STRATA_DEC_HANDOFF_BF16", false) || env_flag("STRATA_QWEN4_DEC_HANDOFF_BF16", false);
+    f.dec_handoff_bf16       = env_alias_bool(env_var("STRATA_DEC_HANDOFF_BF16"), env_var("STRATA_QWEN4_DEC_HANDOFF_BF16"), false);
     f.dec_p2p_direct         = env_flag("STRATA_DEC_P2P_DIRECT", false);
     f.dec_p2p_direct_w32     = env_flag("STRATA_DEC_P2P_DIRECT_W32", false);
     f.l2_persist_mib         = env_u64("STRATA_L2_PERSIST_MIB", 0);
@@ -141,7 +142,7 @@ EnvFlags load_env_flags() noexcept {
     f.indirect_knapsack      = env_flag("STRATA_INDIRECT_KNAPSACK", false);
     f.dynamic_pgroup         = env_flag("STRATA_DYNAMIC_PGROUP", false);
     f.graph_lazy_capture_hits = std::clamp(env_int("STRATA_GRAPH_LAZY_CAPTURE_HITS", 0), 0, 1024);
-    f.graph_coalesce         = env_flag("STRATA_GRAPH_COALESCE", false) || env_flag("STRATA_QWEN4_GRAPH_COALESCE", false);
+    f.graph_coalesce         = env_alias_bool(env_var("STRATA_GRAPH_COALESCE"), env_var("STRATA_QWEN4_GRAPH_COALESCE"), false);
     f.batch_graph_cap        = std::max(0, env_int("STRATA_BATCH_GRAPH_CAP", 0));
     f.gdn_pingpong           = env_flag("STRATA_GDN_PINGPONG", false);  // deprecated 1-release compatibility no-op
     f.split_head_bm64_topk64 = env_flag("STRATA_SPLIT_HEAD_BM64_TOPK64", false);
@@ -261,16 +262,17 @@ EnvFlags load_env_flags() noexcept {
     f.batch_admit            = env_flag("STRATA_BATCH_ADMIT", false);
     f.batch_admit_max        = std::clamp(env_int("STRATA_BATCH_ADMIT_MAX", 8), 1, 64);
     {
-        const int md_a = env_int("STRATA_BATCH_ADMIT_MAX_DELTA", 0);
-        const int md_b = env_int("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", 0);
-        const int md_c = env_int("STRATA_BADMIT_COLD_MAX_DELTA", 0);
-        f.batch_admit_max_delta = (md_a > 0) ? md_a : ((md_b > 0) ? md_b : ((md_c > 0) ? md_c : 8704));
+        const int64_t md = env_alias_i64_3(
+            env_var("STRATA_BATCH_ADMIT_MAX_DELTA"),
+            env_var("STRATA_BADMIT_COLD_MAX_DELTA"),
+            env_var("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA"),
+            8704);
+        f.batch_admit_max_delta = (md > 0) ? static_cast<int>(md) : 8704;
     }
-    f.badmit_conc_prefill    = env_flag("STRATA_BADMIT_CONC_PREFILL", false) || env_flag("STRATA_QWEN4_BADMIT_CONC_PREFILL", false);
+    f.badmit_conc_prefill    = env_alias_bool(env_var("STRATA_BADMIT_CONC_PREFILL"), env_var("STRATA_QWEN4_BADMIT_CONC_PREFILL"), false);
     {
-        const int cc_a = env_int("STRATA_BADMIT_COLD_CAP", 0);
-        const int cc_b = env_int("STRATA_QWEN4_BADMIT_COLD_CAP", 0);
-        f.badmit_cold_cap = (cc_a > 0) ? cc_a : cc_b;
+        const int cc = env_alias_int(env_var("STRATA_BADMIT_COLD_CAP"), env_var("STRATA_QWEN4_BADMIT_COLD_CAP"), 0);
+        f.badmit_cold_cap = (cc > 0) ? cc : 0;
     }
     f.badmit_piggyback_warm  = env_flag("STRATA_BADMIT_PIGGYBACK_WARM", false);
     f.badmit_piggyback_max_delta = std::clamp(env_int("STRATA_BADMIT_PIGGYBACK_MAX_DELTA", 1024), 64, 2048);
@@ -290,12 +292,12 @@ EnvFlags load_env_flags() noexcept {
         f.contig_snapshot_min_prefix = std::clamp(env_int("STRATA_CONTIG_SNAPSHOT_MIN_PREFIX", 256), 4, 131072);
         f.contig_snapshot_stream_st = env_flag("STRATA_CONTIG_SNAPSHOT_STREAM_ST", true);
     }
-    f.pp4_group_balance      = env_flag("STRATA_PP4_GROUP_BALANCE", false) || env_flag("STRATA_QWEN4_PP4_GROUP_BALANCE", false);
+    f.pp4_group_balance      = env_alias_bool(env_var("STRATA_PP4_GROUP_BALANCE"), env_var("STRATA_QWEN4_PP4_GROUP_BALANCE"), false);
     f.pp4_micro_chunk        = env_flag("STRATA_PP4_MICRO_CHUNK", false);
     f.disjoint_draft_scratch = env_flag("STRATA_DISJOINT_DRAFT_SCRATCH", false);
     f.pf_i8_2cta             = env_flag("STRATA_PF_MOE_I8_2CTA", false);
     f.marlin_repack          = env_flag("STRATA_MARLIN_REPACK", false);
-    f.pf_dm16_e4m3           = env_flag("STRATA_PF_E4M3_DM16", false);
+    f.pf_dm16_e4m3           = env_alias_bool(env_var("STRATA_PF_MOE_FP16_OUT"), env_var("STRATA_PF_E4M3_DM16"), false);
     f.pf_hc_imma             = env_flag("STRATA_PF_HC_IMMA", false);
     f.pf_hc_down_silu_bf16   = env_flag("STRATA_PF_HC_DOWN_SILU_BF16", false);
     f.pf_shexp_imma          = env_flag("STRATA_PF_SHEXP_IMMA", false);
@@ -371,13 +373,11 @@ EnvFlags load_env_flags() noexcept {
 
     f.ple_hugepage_ram       = env_flag("STRATA_PLE_HUGEPAGE_RAM", false);
     f.ple_gather_pool        = env_flag("STRATA_PLE_GATHER_POOL", false);
-    {
-        // Keep STRATA_QWEN4_PLE_POSTOPS_FAST=0 authoritative (sm_86 Ampere is also hard-gated off at dispatch).
-        const char* q4_ple = std::getenv("STRATA_QWEN4_PLE_POSTOPS_FAST");
-        const bool explicit_off = (q4_ple != nullptr && q4_ple[0] == '0' && q4_ple[1] == '\0');
-        f.ple_postops_fast = !explicit_off &&
-                             (env_flag("STRATA_PLE_POSTOPS_FAST", false) || env_flag("STRATA_QWEN4_PLE_POSTOPS_FAST", false));
-    }
+    f.ple_postops_fast       = env_alias_bool3(
+        env_var("STRATA_PLE_POSTOPS_COALESCED_24CTA"),
+        env_var("STRATA_PLE_POSTOPS_FAST"),
+        env_var("STRATA_QWEN4_PLE_POSTOPS_FAST"),
+        false);
     f.ple_history_rewind     = env_flag("STRATA_PLE_HISTORY_REWIND", false);
     f.ple_vram_cache_mib     = env_u64("STRATA_PLE_VRAM_CACHE_MIB", 0);
     f.ple_vram_per_gpu_mib   = env_u64("STRATA_PLE_VRAM_PER_GPU_MIB", 0);
@@ -413,12 +413,12 @@ EnvFlags load_env_flags() noexcept {
 
     f.qsa_idx_fp8            = env_flag("STRATA_QSA_IDX_FP8", false);  // deprecated 1-release compatibility no-op
     f.qsa_indexer_tc         = std::clamp(env_int("STRATA_QSA_INDEXER_TC", 0), 0, 4);
-    f.qsa_indexer_tc_zeroshadow = std::clamp(env_int("STRATA_QSA_INDEXER_TC_ZEROSHADOW", 0), 0, 2);
-    f.qsa_zs_pf_tiled        = env_flag("STRATA_QSA_ZS_PF_TILED", false);
-    f.qsa_topk_gvr           = env_flag("STRATA_QSA_TOPK_GVR", false);  // deprecated 1-release compatibility no-op
+    f.qsa_indexer_tc_zeroshadow = env_alias_mode(env_var("STRATA_QSA_INDEXER_TC_INPLACE"), env_var("STRATA_QSA_INDEXER_TC_ZEROSHADOW"), 0, 2);
+    f.qsa_zs_pf_tiled        = env_alias_bool(env_var("STRATA_QSA_INPLACE_PF_TILED"), env_var("STRATA_QSA_ZS_PF_TILED"), false);
+    f.qsa_topk_gvr           = env_flag("STRATA_QSA_TOPK_GVR", false);
     f.hc_wide_fused          = env_flag("STRATA_HC_WIDE_FUSED", false);
     f.shm_token_ring         = env_flag("STRATA_SHM_TOKEN_RING", false);
-    f.ruling4_filter         = env_flag("STRATA_AGX_RULING4", false);
+    f.ruling4_filter         = env_alias_bool(env_var("STRATA_AGX_ARCH_DEFAULTS_FILTER"), env_var("STRATA_AGX_RULING4"), false);
 
     f.vision_shm_ipc         = env_flag("STRATA_VISION_SHM_IPC", false);
     f.vision_cuda_ipc        = env_flag("STRATA_VISION_CUDA_IPC", false);
@@ -442,25 +442,25 @@ EnvFlags load_env_flags() noexcept {
     f.contig_snapshot_image_keys = env_flag("STRATA_CONTIG_SNAPSHOT_IMAGE_KEYS", false);
     f.ratio_of_sums_governor     = env_flag("STRATA_RATIO_OF_SUMS_GOVERNOR", false);
     f.burst_edit                 = env_flag("STRATA_BURST_EDIT", false);
-    f.vulcan_mtp_24_sparse            = std::clamp(env_int("STRATA_MTP_24_SPARSE", 0), 0, 5);
+    f.mtp_24_sparse            = std::clamp(env_int("STRATA_MTP_24_SPARSE", 0), 0, 5);
     {
         const char* cp = std::getenv("STRATA_MTP_24_CALIB_PATH");
         if (cp != nullptr && cp[0] != '\0') {
-            f.vulcan_mtp_24_calib_path = std::string(cp);
+            f.mtp_24_calib_path = std::string(cp);
         }
     }
-    f.vulcan_qsa_coarse_s4            = std::clamp(env_int("STRATA_QSA_COARSE_S4", 0), 0, 2);
-    f.vulcan_qsa_coarse_s4_oversample = std::clamp(env_int("STRATA_QSA_COARSE_S4_OVERSAMPLE", 4), 2, 8);
-    f.vulcan_vit_fp8_tc               = std::clamp(env_int("STRATA_VIT_FP8_TC", 0), 0, 3);
+    f.qsa_coarse_s4            = std::clamp(env_int("STRATA_QSA_COARSE_S4", 0), 0, 2);
+    f.qsa_coarse_s4_oversample = std::clamp(env_int("STRATA_QSA_COARSE_S4_OVERSAMPLE", 4), 2, 8);
+    f.vit_fp8_tc               = std::clamp(env_int("STRATA_VIT_FP8_TC", 0), 0, 3);
     f.vit_fp8_protect_ends            = std::clamp(env_int("STRATA_VIT_FP8_PROTECT_ENDS", 0), 0, 3);
-    f.vulcan_base2_ex2_sfu            = env_flag("STRATA_BASE2_EX2_SFU", false);
-    f.vulcan_const_ldc_lut            = env_flag("STRATA_CONST_LDC_LUT", false);
-    f.vulcan_triple_pipe              = env_flag("STRATA_VULCAN_TRIPLE_PIPE", false);
-    f.vulcan_l2_persist               = env_flag("STRATA_VULCAN_L2_PERSIST", false);
-    f.vulcan_l2_persist_mib           = std::clamp(env_int("STRATA_VULCAN_L2_PERSIST_MIB", 0), 0, 54);
-    f.vulcan_vision_tex_hw            = env_flag("STRATA_VISION_TEX_HW", false);
-    f.vulcan_dma_ce                   = env_flag("STRATA_VULCAN_DMA_CE", false);
-    f.vulcan_dma_ce_min_kib           = std::clamp(env_int("STRATA_VULCAN_DMA_CE_MIN_KIB", 64), 16, 4096);
+    f.base2_ex2_sfu            = env_flag("STRATA_BASE2_EX2_SFU", false);
+    f.const_ldc_lut            = env_flag("STRATA_CONST_LDC_LUT", false);
+    f.short_mma_ovlp_mode      = env_alias_bool(env_var("STRATA_MOE_SHORT_MMA_OVLP_MODE"), env_var("STRATA_VULCAN_TRIPLE_PIPE"), false);
+    f.l2_persist_split         = env_alias_bool(env_var("STRATA_L2_PERSIST_SPLIT"), env_var("STRATA_VULCAN_L2_PERSIST"), false);
+    f.l2_persist_split_mib     = std::clamp(env_alias_int(env_var("STRATA_L2_PERSIST_SPLIT_MIB"), env_var("STRATA_VULCAN_L2_PERSIST_MIB"), 0), 0, 54);
+    f.vision_tex_hw            = env_flag("STRATA_VISION_TEX_HW", false);
+    f.dma_ce                   = env_alias_bool(env_var("STRATA_VISION_DMA_CE"), env_var("STRATA_VULCAN_DMA_CE"), false);
+    f.dma_ce_min_kib           = std::clamp(env_alias_int(env_var("STRATA_VISION_DMA_CE_MIN_KIB"), env_var("STRATA_VULCAN_DMA_CE_MIN_KIB"), 64), 16, 4096);
 
     f.shm_grammar_mask                = env_flag("STRATA_SHM_GRAMMAR_MASK", false);
     f.shm_grammar_mask_max_slots      = std::clamp(env_int("STRATA_SHM_GRAMMAR_MASK_MAX_SLOTS", 64), 1, 64);
@@ -483,7 +483,7 @@ EnvFlags load_env_flags() noexcept {
     f.slot_read_cold_nodrain          = env_flag("STRATA_SLOT_READ_COLD_NODRAIN", false);
     f.badmit_mtp_ring_async           = env_flag("STRATA_BADMIT_MTP_RING_ASYNC", false);
     f.contig_snapshot_mtp             = env_flag("STRATA_CONTIG_SNAPSHOT_MTP", false);
-    f.bgeni_binary_ipc                = env_flag("STRATA_BGENI_BINARY_IPC", false);
+    f.bgeni_binary_ipc                = env_alias_bool(env_var("STRATA_VISION_IPC_BINARY"), env_var("STRATA_BGENI_BINARY_IPC"), false);
     f.badmit_vision_pack              = env_flag("STRATA_BADMIT_VISION_PACK", false);
     f.badmit_vision_pack_max          = std::clamp(env_int("STRATA_BADMIT_VISION_PACK_MAX", 4), 1, 16);
 
@@ -529,7 +529,7 @@ void reset_env_for_tests() noexcept {
 void filter_nv_defaults(std::vector<std::pair<std::string, std::string>>& t, int major, int minor) {
     if (!env().ruling4_filter) return;
     if (major == 8 && minor == 9) {
-        // Strata-AGX sm_89 policy: keep unset defaults clean so explicit serve recipes govern switches.
+        // Arch defaults filter (sm_89): keep unset defaults clean so explicit serve recipes govern switches.
         t.clear();
         return;
     }

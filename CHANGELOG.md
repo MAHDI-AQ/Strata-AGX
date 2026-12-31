@@ -2,6 +2,12 @@
 
 All notable Strata-AGX releases are documented here. Upstream multi-vendor release notes remain under `docs/release-notes-*.md`.
 
+## `v0.2.44-agx` (2026-12-31) — Waves 2–3 Naming Cleanup & 1-Release Dual-Read `STRATA_*` Aliases
+
+- **Internal Renames (`0-ULP`):** Renamed `32` AGX sidecar files and internal `vulcan*` / misleading `triple_pipe` / `*_ef` / dual-arch `sm86_*` / `_sm89` symbols to silicon-accurate domain names while preserving compatibility forwarding headers and 100% of `v0.2.43-agx` safety fixes.
+- **1-Release Dual-Read Aliases (`env_alias.hpp`):** Added strict canonical-first dual-read aliases with one-shot deprecation notices (including single-char `"t/T/y/Y/f/F/n/N"` bool tokens and `STRATA_L2_EVICT_FIRST` in `moe_kqp_marlin_env.hpp`), fixed inverted `_env_first` precedence in `terminal/serve/agx/badmit.py`, and updated `tools/settings_register.py` to classify `env_alias_*` wrappers accurately (`3,120` synced settings).
+- **Details:** See [docs/agx/RELEASE-NOTES-v0.2.44-agx.md](docs/agx/RELEASE-NOTES-v0.2.44-agx.md), [docs/agx/NAMING-MIGRATION.md](docs/agx/NAMING-MIGRATION.md), and [docs/agx/NAMING-INVENTORY-W2W3.md](docs/agx/NAMING-INVENTORY-W2W3.md).
+
 ## `v0.2.43-agx` (2026-12-30) — Official `NVIDIA aiperf` + `evalscope` Dual-Rig Campaign, Vision SHM Ownership Fix & Transparency Release
 
 - **Upstream Base & Runtime Additions:** Audited sidecar pinned to [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` (zero-GGML release binary, MIT; upstream `v0.2.45` shipped Dec 29, 2026), compiled with `-DSTRATA_WINDOW_MAX_T=32` (required on Ada/Ampere so `STRATA_PIPED_MTP` stays active at high concurrency). Adds async park/evict KV pipeline (`STRATA_PARK_ASYNC_PIPELINE=1`), lazy GPU LoRA delta allocation (`delta_pairs=0` across `6/6` GPUs), Ada `L2HotArena` (`120/120` shared-expert tensors, `+0 MiB` VRAM), WDDM/WSL2 async checkpoint stream-sync fix (`0` errors), greedy `T <= 0.0` sampling sanitization, and multi-worker Vision SHM write-lease ownership + `2 s` grace fix (verified with `0` HTTP 400s and `0` slot mismatches on `evalscope` `ocr_bench`: `79.0%` 0-LoRA, `81.0%` `+LoRA :0.5`). Internal `batch_mtp=1 vs 0` and all-slot `>2K` M-RoPE parity is bit-exact `KL = 0.0` (`78/78` & `72/72` on `4×4090*`; `42/42` & `36/36` on `2×3090`), with disclosed `max_kl = 4.7095` (`4×4090*`) / `1.4891` (`2×3090`) vs. clean upstream `64056e7d7` from opt-in BF16/IMMA speed flags.

@@ -63,7 +63,7 @@
 #include "strata_pascal_dp4a.cuh"
 #endif
 #if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
-#include "strata/agx/vulcan_sparsity_mtp24.hpp"   // AGX-HOOK:vulcan-mtp24-inc
+#include "strata/agx/mtp_sparse24.hpp"   // AGX-HOOK:mtp24-inc
 #include "strata/agx/cuda/moe_wide_tc_agx.hpp"     // AGX-HOOK:moe-wide-tc-inc
 #endif
 
@@ -6221,7 +6221,7 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
-    if (strata::agx::cuda::try_vulcan_mtp24_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {   // AGX-HOOK:vulcan-mtp24-mmvq
+    if (strata::agx::cuda::try_agx_mtp24_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {   // AGX-HOOK:mtp24-mmvq
         strata::dispatch::kernel(strata::dispatch::kDense, 34, ggml_type, n_in, n_out, ncols); return; }
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)

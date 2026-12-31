@@ -474,7 +474,7 @@ PERMANENTLY_BANNED_FLAGS: dict[str, str] = {
 UNWIRED_STANDALONE_FLAGS: dict[str, str] = {}
 
 _UNWIRED_TRIPLE_PIPE_RE = re.compile(r"^STRATA_[A-Z0-9_]*TRIPLE_PIPE$")
-_WIRED_TRIPLE_PIPE_FLAGS: frozenset[str] = frozenset({"STRATA_MOE_W64_TRIPLE_PIPE"})
+_WIRED_TRIPLE_PIPE_FLAGS: frozenset[str] = frozenset({"STRATA_MOE_W64_PIPE_OVERLAP", "STRATA_MOE_W64_TRIPLE_PIPE"})
 
 _EXPLICIT_SINGLE_L2_FLAGS: frozenset[str] = frozenset(
     {"STRATA_L2_PERSIST_MIB", "STRATA_SM86_L2_PERSIST_MIB"}
@@ -634,10 +634,10 @@ LEVER_SPECS: tuple[LeverSpec, ...] = (
         ),
     ),
     LeverSpec(
-        name="MOE_W64_TRIPLE_PIPE",
-        trigger_flags=("STRATA_MOE_W64_TRIPLE_PIPE",),
+        name="MOE_W64_PIPE_OVERLAP",
+        trigger_flags=("STRATA_MOE_W64_PIPE_OVERLAP", "STRATA_MOE_W64_TRIPLE_PIPE"),
         active_patterns=(
-            _rx(r"(?:\[strata-agx\]|strata-agx:?)\s*(?:moe_w64_triple_pipe:\s*active|STRATA_MOE_W64_TRIPLE_PIPE=1\s+active)"),
+            _rx(r"(?:\[strata-agx\]|strata-agx:?)\s*(?:moe_w64_(?:pipe_overlap|triple_pipe):\s*active|STRATA_MOE_W64_(?:PIPE_OVERLAP|TRIPLE_PIPE)=1\s+active)"),
             _rx(r"(?:\[strata-agx\]|strata-agx)\s*moe_w64_4cta:\s*active[^\n]*\btp=1\b"),
         ),
     ),

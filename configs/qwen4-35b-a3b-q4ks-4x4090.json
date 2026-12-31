@@ -390,7 +390,7 @@
     "STRATA_VIT_FP8_TC": "3",
     "STRATA_VIT_ROWS": "2048",
     "STRATA_VRAM_INTEGRITY_CANARY": "1",
-    "STRATA_VULCAN_DMA_CE_MIN_KIB": "64"
+    "STRATA_VISION_DMA_CE_MIN_KIB": "64"
   },
   "args": [
     "--mmap-experts",

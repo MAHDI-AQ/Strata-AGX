@@ -1655,7 +1655,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 278,
+     "line": 280,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -1711,7 +1711,7 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_AGX_RULING4",
+   "name": "STRATA_AGX_ARCH_DEFAULTS_FILTER",
    "backends": [
     "cuda-hip"
    ],
@@ -1720,7 +1720,7 @@
      "file": "engine/src/agx/env.cpp",
      "line": 421,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -1732,6 +1732,38 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:116",
+    "docs/agx/NAMING-MIGRATION.md:63"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_AGX_RULING4. Opt-in GPU-architecture default-switch filter for AGX runtime; keeps upstream nv_defaults_test intact when unset.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_AGX_RULING4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 421,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:116",
     "docs/agx/NAMING-MIGRATION.md:63"
    ],
    "status": "opt-in",
@@ -1774,6 +1806,37 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/AMD_HIP.md:687), 2 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_AMPERE_TILE_SPEC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 367,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:101",
+    "docs/agx/NAMING-MIGRATION.md:36"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SM86_TILE_SPEC. Opt-in Ampere sm_86 82-SM tile specialization enabling 4-CTA/SM wave-aligned W8I8 K_GRP=32 dense tiles for N <= 512 and TR=64 MoE prefill tiles for avg rows/expert <= 72 (default 0 = off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -3473,7 +3536,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 281,
+     "line": 283,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -3501,9 +3564,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 271,
+     "line": 274,
      "backend": "cuda-hip",
-     "fn": "env_int"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -3517,6 +3580,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:124",
     "docs/agx/NAMING-MIGRATION.md:77",
     "docs/agx/OPERATOR-GUIDE.md:116",
     "docs/agx/OPERATOR-GUIDE.md:123"
@@ -3535,14 +3599,14 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 266,
+     "line": 267,
      "backend": "cuda-hip",
-     "fn": "env_int"
+     "fn": "env_var"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
-   "code_default": "0",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [
@@ -3551,6 +3615,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:125",
     "docs/agx/NAMING-MIGRATION.md:68",
     "docs/agx/NAMING-MIGRATION.md:78"
    ],
@@ -3642,9 +3707,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 269,
+     "line": 272,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -3658,6 +3723,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:123",
     "docs/agx/NAMING-MIGRATION.md:76"
    ],
    "status": "opt-in",
@@ -3725,7 +3791,7 @@
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 913
+     "line": 933
     }
    ],
    "doc_mentions": [],
@@ -3760,7 +3826,7 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 983
+     "line": 1003
     }
    ],
    "doc_mentions": [],
@@ -3778,7 +3844,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 276,
+     "line": 278,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -3795,11 +3861,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 573
+     "line": 590
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 958
+     "line": 978
     }
    ],
    "doc_mentions": [],
@@ -3817,7 +3883,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 277,
+     "line": 279,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -3845,7 +3911,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 275,
+     "line": 277,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -3862,11 +3928,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 568
+     "line": 585
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 957
+     "line": 977
     }
    ],
    "doc_mentions": [],
@@ -3957,7 +4023,7 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 981
+     "line": 1001
     }
    ],
    "doc_mentions": [],
@@ -3992,11 +4058,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 629
+     "line": 646
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 980
+     "line": 1000
     }
    ],
    "doc_mentions": [],
@@ -4031,11 +4097,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 641
+     "line": 661
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 988
+     "line": 1008
     }
    ],
    "doc_mentions": [],
@@ -4070,11 +4136,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 646
+     "line": 666
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 989
+     "line": 1009
     }
    ],
    "doc_mentions": [],
@@ -4148,7 +4214,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 367,
+     "line": 369,
      "backend": "cuda-hip",
      "fn": "env_int"
     },
@@ -4160,7 +4226,7 @@
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 387,
+     "line": 373,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -4216,7 +4282,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 261,
+     "line": 262,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -4234,11 +4300,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 944
+     "line": 964
     },
     {
      "file": "terminal/serve/agx/jinja_fast.py",
-     "line": 312
+     "line": 341
     }
    ],
    "doc_mentions": [
@@ -4260,7 +4326,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 262,
+     "line": 263,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -4277,7 +4343,7 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 946
+     "line": 966
     }
    ],
    "doc_mentions": [
@@ -4298,14 +4364,14 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 264,
+     "line": 266,
      "backend": "cuda-hip",
-     "fn": "env_int"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": "0",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [
@@ -4315,10 +4381,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 947
+     "line": 967
     }
    ],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:125",
     "docs/agx/NAMING-MIGRATION.md:68",
     "docs/agx/NAMING-MIGRATION.md:78"
    ],
@@ -4888,7 +4955,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 145,
+     "line": 146,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -6324,7 +6391,7 @@
      "file": "engine/src/agx/env.cpp",
      "line": 486,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -6339,14 +6406,15 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 635
+     "line": 655
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 987
+     "line": 1007
     }
    ],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:115",
     "docs/agx/NAMING-MIGRATION.md:62"
    ],
    "status": "opt-in",
@@ -7394,7 +7462,7 @@
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 947,
+     "line": 948,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7605,7 +7673,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 949,
+     "line": 950,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7948,7 +8016,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 252,
+     "line": 253,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -8111,7 +8179,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 282,
+     "line": 284,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -8128,11 +8196,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 681
+     "line": 701
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 984
+     "line": 1004
     }
    ],
    "doc_mentions": [],
@@ -8178,13 +8246,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 287,
+     "line": 289,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 288,
+     "line": 290,
      "backend": "cuda-hip",
      "fn": "env_u64"
     }
@@ -8240,7 +8308,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 290,
+     "line": 292,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -8257,11 +8325,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 686
+     "line": 706
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 985
+     "line": 1005
     }
    ],
    "doc_mentions": [],
@@ -8296,7 +8364,7 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 986
+     "line": 1006
     }
    ],
    "doc_mentions": [],
@@ -8342,13 +8410,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 284,
+     "line": 286,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 285,
+     "line": 287,
      "backend": "cuda-hip",
      "fn": "env_u64"
     }
@@ -8404,7 +8472,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 291,
+     "line": 293,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -9176,6 +9244,37 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CUDA_GREEN_CTX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 352,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:98",
+    "docs/agx/NAMING-MIGRATION.md:33"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SM86_GREEN_CTX. Opt-in separate-graph CUDA Green Context SM partition spec (e.g. 70,12 on 82-SM sm_86 GA102, 96,32 or 112,16 on 128-SM sm_89 AD102, or auto), live-wired into single-GPU and multi-stage PP2/PP4 Green Context prefill SM resolution when STRATA_GREEN_PREFILL_SMS is unset, with zero cross-Green-Context graph edges and graceful fallback on unsupported drivers/WDDM (default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -9986,7 +10085,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 255,
+     "line": 256,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10075,7 +10174,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 254,
+     "line": 255,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10172,7 +10271,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 249,
+     "line": 250,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10200,7 +10299,7 @@
    "reads": [
     {
      "file": "engine/src/agx/core/verify_agx.cpp",
-     "line": 1880,
+     "line": 1882,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10228,7 +10327,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 250,
+     "line": 251,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10256,9 +10355,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 128,
+     "line": 129,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -10270,9 +10369,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/AMPERE-DUAL-3090.md:18",
     "docs/agx/ARCHITECTURE.md:69",
     "docs/agx/COMMUNITY-RECIPES.md:209",
     "docs/agx/COMMUNITY-RECIPES.md:211",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:121",
     "docs/agx/NAMING-MIGRATION.md:74",
     "docs/agx/OPERATOR-GUIDE.md:116",
     "docs/agx/OPERATOR-GUIDE.md:122"
@@ -10291,7 +10392,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 347,
+     "line": 350,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -10304,7 +10405,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/agx/AMPERE-DUAL-3090.md:18"
+   ],
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in 0-ULP coalesced 128-bit streaming FP32 decode handoff (st.global.cs.v4.u32 pack/publish + coherent ld.global.L1::no_allocate.L2::cache_hint unpack; default 0 = upstream-identical).",
@@ -10319,7 +10422,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 348,
+     "line": 351,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -10347,7 +10450,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 129,
+     "line": 130,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10375,7 +10478,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 130,
+     "line": 131,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10403,7 +10506,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 253,
+     "line": 254,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10431,7 +10534,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 251,
+     "line": 252,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10459,13 +10562,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 238,
+     "line": 239,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 240,
+     "line": 241,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10495,13 +10598,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 241,
+     "line": 242,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 243,
+     "line": 244,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -10529,7 +10632,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 247,
+     "line": 248,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -10557,7 +10660,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 248,
+     "line": 249,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -10663,7 +10766,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 196,
+     "line": 197,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -11247,7 +11350,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 130,
+     "line": 125,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -13838,7 +13941,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 295,
+     "line": 297,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -16060,7 +16163,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 142,
+     "line": 143,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -16350,7 +16453,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 236,
+     "line": 237,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -19304,7 +19407,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 302,
+     "line": 304,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -19713,7 +19816,7 @@
    "reads": [
     {
      "file": "engine/src/agx/core/prefill_agx.cpp",
-     "line": 5926,
+     "line": 5928,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -19778,7 +19881,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 343,
+     "line": 345,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -19808,7 +19911,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 344,
+     "line": 346,
      "backend": "cuda-hip",
      "fn": "env_u64"
     }
@@ -19836,7 +19939,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 345,
+     "line": 347,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -20047,7 +20150,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 305,
+     "line": 307,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -20075,7 +20178,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 307,
+     "line": 309,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20150,7 +20253,7 @@
    "reads": [
     {
      "file": "engine/src/agx/core/prefill_agx.cpp",
-     "line": 5922,
+     "line": 5924,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -20347,7 +20450,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 304,
+     "line": 306,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -20579,7 +20682,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 146,
+     "line": 147,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -20818,7 +20921,7 @@
    "reads": [
     {
      "file": "engine/src/agx/core/prefill_agx.cpp",
-     "line": 5926,
+     "line": 5928,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -20943,13 +21046,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 322,
+     "line": 324,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 327,
+     "line": 329,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -20977,7 +21080,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 324,
+     "line": 326,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -21005,7 +21108,7 @@
    "reads": [
     {
      "file": "engine/src/agx/cuda/gdn_tc_agx.cu",
-     "line": 1631,
+     "line": 1645,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -21199,7 +21302,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 330,
+     "line": 332,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21261,7 +21364,7 @@
    "reads": [
     {
      "file": "engine/src/agx/cuda/gdn_tc_agx.cu",
-     "line": 1550,
+     "line": 1564,
      "backend": "cuda-hip",
      "fn": "parse_gdn_env_bool"
     }
@@ -21289,7 +21392,7 @@
    "reads": [
     {
      "file": "engine/src/agx/cuda/gdn_tc_agx.cu",
-     "line": 1560,
+     "line": 1574,
      "backend": "cuda-hip",
      "fn": "parse_gdn_env_bool"
     }
@@ -21318,7 +21421,7 @@
    "reads": [
     {
      "file": "engine/src/agx/core/prefill_agx.cpp",
-     "line": 5924,
+     "line": 5926,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -21562,7 +21665,7 @@
    "reads": [
     {
      "file": "engine/src/agx/cuda/gdn_tc_agx.cu",
-     "line": 1622,
+     "line": 1636,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -21657,7 +21760,7 @@
    "reads": [
     {
      "file": "engine/src/agx/cuda/gdn_tc_agx.cu",
-     "line": 1585,
+     "line": 1599,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21685,7 +21788,7 @@
    "reads": [
     {
      "file": "engine/src/agx/cuda/gdn_tc_agx.cu",
-     "line": 1531,
+     "line": 1545,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21779,7 +21882,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 303,
+     "line": 305,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -23049,7 +23152,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 190,
+     "line": 191,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -23077,13 +23180,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 184,
+     "line": 185,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 187,
+     "line": 188,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -23111,7 +23214,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 182,
+     "line": 183,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -23185,9 +23288,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 144,
+     "line": 145,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -23199,6 +23302,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:122",
     "docs/agx/NAMING-MIGRATION.md:75"
    ],
    "status": "opt-in",
@@ -23215,7 +23319,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 135,
+     "line": 136,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23243,7 +23347,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 134,
+     "line": 135,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23271,7 +23375,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 143,
+     "line": 144,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -23596,7 +23700,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 172,
+     "line": 173,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
@@ -23633,7 +23737,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 172,
+     "line": 173,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
@@ -23674,7 +23778,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 173,
+     "line": 174,
      "backend": "cuda-hip",
      "fn": "env_dev_id_list_mask"
     }
@@ -26985,7 +27089,7 @@
    "reads": [
     {
      "file": "engine/src/agx/core/verify_agx.cpp",
-     "line": 1878,
+     "line": 1880,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -35470,7 +35574,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 141,
+     "line": 142,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -47388,7 +47492,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 193,
+     "line": 194,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -51314,6 +51418,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L2_EVICT_FIRST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 339,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    },
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 104,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:96",
+    "docs/agx/NAMING-MIGRATION.md:29",
+    "docs/agx/NAMING-MIGRATION.md:30",
+    "docs/agx/RELEASE-NOTES-v0.2.44-agx.md:9",
+    "docs/agx/RELEASE-NOTES-v0.2.44-agx.md:16"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SM86_L2_EVICT_FIRST. Opt-in sm_80+ PTX cp.async.cg.shared.global.L2::128B prefetch weight loads (no .L2::cache_hint or .EF on cp.async for sm_86 safety; legacy env name retained for compatibility) in W64_TC MoE kernels on sm_86 and sm_89 (also honored via STRATA_MOE_RO_EVICT_FIRST=1; default 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L2_EVICT_LAST_HOT",
    "backends": [
     "cuda-hip"
@@ -51321,7 +51465,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 132,
+     "line": 133,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -51556,6 +51700,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L2_PERSIST_GUARD_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 326,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    },
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 106,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:97",
+    "docs/agx/NAMING-MIGRATION.md:32"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SM86_L2_PERSIST_MIB. Opt-in persisting L2 cache set-aside budget (integer or fractional MiB e.g. 3.5, 2.5) with hard <= 3.5 MiB anti-thrash ceiling on L2 <= 8 MiB GPUs (e.g. GA102 6 MiB L2) and WDDM-safe no-op fallback (default 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L2_PERSIST_MIB",
    "backends": [
     "cuda-hip"
@@ -51563,13 +51744,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 131,
+     "line": 132,
      "backend": "cuda-hip",
      "fn": "env_u64"
     },
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 103,
+     "line": 105,
      "backend": "cuda-hip",
      "fn": "parse_env_i64_km"
     }
@@ -51586,6 +51767,74 @@
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in per-device L2 persisting cache set-aside budget in MiB (default 0 = off; strictly clamped to hardware persistingL2CacheMaxSize such as 49.5 MiB on AD102 / 4.125 MiB on GA102).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L2_PERSIST_SPLIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 459,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    },
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 107,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:104",
+    "docs/agx/NAMING-MIGRATION.md:59"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_VULCAN_L2_PERSIST. Opt-in partition-aware Split-L2 persistence policy capping GA102 (2x3 MiB split L2) at <= 2.8 MiB and AD102 (72 MiB unified L2) at 48-54 MiB without stomping existing limits (default 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L2_PERSIST_SPLIT_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 460,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:105",
+    "docs/agx/NAMING-MIGRATION.md:60"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_VULCAN_L2_PERSIST_MIB. Optional MiB override for STRATA_VULCAN_L2_PERSIST (0 = architecture auto; clamped strictly to <= 2.8 MiB on GA102 and <= 54 MiB on AD102).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56134,7 +56383,8 @@
    "doc_mentions": [
     "docs/agx/ARCHITECTURE.md:41",
     "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:75",
-    "docs/agx/OPERATOR-GUIDE.md:3"
+    "docs/agx/OPERATOR-GUIDE.md:3",
+    "docs/agx/OPERATOR-GUIDE.md:130"
    ],
    "status": "rollback",
    "owner": "",
@@ -56253,7 +56503,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 85,
+     "line": 87,
      "backend": "cuda-hip",
      "fn": "parse_env_i64_km"
     }
@@ -56281,7 +56531,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 132,
+     "line": 127,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -56309,7 +56559,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 297,
+     "line": 299,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -56337,7 +56587,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 99,
+     "line": 101,
      "backend": "cuda-hip",
      "fn": "parse_env_i64_km"
     }
@@ -56365,7 +56615,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 94,
+     "line": 96,
      "backend": "cuda-hip",
      "fn": "parse_env_i64_km"
     }
@@ -62627,7 +62877,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 135,
+     "line": 130,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -62659,7 +62909,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 136,
+     "line": 131,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -62717,19 +62967,19 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 339,
+     "line": 341,
      "backend": "cuda-hip",
-     "fn": "pf_env_bool"
+     "fn": "env_var"
     },
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 102,
+     "line": 104,
      "backend": "cuda-hip",
-     "fn": "parse_env_bool_km"
+     "fn": "env_var"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -62737,6 +62987,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:96",
     "docs/agx/NAMING-MIGRATION.md:30"
    ],
    "status": "opt-in",
@@ -62804,9 +63055,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 127,
+     "line": 123,
      "backend": "cuda-hip",
-     "fn": "parse_env_i64_km"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -62819,11 +63070,106 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/agx/ARCHITECTURE.md:15",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:117",
     "docs/agx/NAMING-MIGRATION.md:64"
    ],
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in 0-ULP Q8_0 INT8 Tensor Core fused shared-expert path (Gate+Up+SwiGLU->Q8_1 + Down, BN=16) for T<=32 decode windows, cutting shared-expert weight reads 4x at T=17..32 and widening lfuse gate eligibility to T<=32 (default 0 = off; 1 = T=17..32 or non-SH9, 2 = all T=1..32 non-SH9).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MOE_SHORT_MMA_OVLP_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 458,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:103",
+    "docs/agx/NAMING-MIGRATION.md:61"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_VULCAN_TRIPLE_PIPE. Opt-in overlapped LOP3+PRMT || IMMA/HMMA || LDGSTS fused dequant-GEMV microkernels for Q4_K and IQ4_XS with 0-ULP integer dot parity (default 0 = off; env name kept for backward compatibility).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MOE_W64_EXACT_4CTA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 362,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:95",
+    "docs/agx/NAMING-MIGRATION.md:28"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SM86_W64_EXACT_4CTA. Opt-in dual-arch (sm_86 & sm_89) 0-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP W64_TC=10 exact Gate/Up (IQ4_XS, Q4_K, Q3_K, Q2_K) and Down (IQ4_XS, Q4_K) kernels using cp.async.cg.shared.global.L2::128B prefetch (no .L2::cache_hint on cp.async; 0 = upstream-identical, 1 = 4-CTA exact keeping upstream buckets, 2 = 4-CTA exact + silicon-calibrated per-quant min_cnt).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MOE_W64_PIPE_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 364,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:12",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:92",
+    "docs/agx/NAMING-MIGRATION.md:25"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_MOE_W64_TRIPLE_PIPE. Opt-in 2-stage SMEM with overlapped LDGSTS || PRMT+LOP3 dequant || IMMA, 0-spill 4-CTA/SM 0-ULP W64_TC=10 exact Gate/Up and Down kernels for IQ4_XS and Q4_K on sm_86 and sm_89 (default 0 = off; env name kept for backward compatibility).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -62880,7 +63226,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 341,
+     "line": 344,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -62908,9 +63254,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 378,
+     "line": 364,
      "backend": "cuda-hip",
-     "fn": "pf_env_bool"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -62923,6 +63269,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/agx/AMPERE-DUAL-3090.md:18",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:92",
     "docs/agx/NAMING-MIGRATION.md:25",
     "docs/agx/NEGATIVE-RESULTS.md:102",
     "docs/agx/OPERATOR-GUIDE.md:122"
@@ -62941,7 +63288,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 280,
+     "line": 282,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -63024,7 +63371,7 @@
    ],
    "reads": [
     {
-     "file": "engine/src/agx/core/vulcan_sparsity_mtp24_agx.cpp",
+     "file": "engine/src/agx/core/mtp_sparse24_agx.cpp",
      "line": 53,
      "backend": "cuda-hip",
      "fn": "getenv"
@@ -63310,7 +63657,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 197,
+     "line": 198,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -63542,7 +63889,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 192,
+     "line": 193,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -63773,7 +64120,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 198,
+     "line": 199,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -64048,7 +64395,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 195,
+     "line": 196,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -64129,7 +64476,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 191,
+     "line": 192,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -66397,7 +66744,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/nvme_delta_v2.hpp",
-     "line": 105,
+     "line": 106,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66425,7 +66772,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/nvme_delta_v2.hpp",
-     "line": 89,
+     "line": 90,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66465,7 +66812,7 @@
     },
     {
      "file": "engine/include/strata/agx/nvme_delta_v2.hpp",
-     "line": 52,
+     "line": 53,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66511,7 +66858,7 @@
     },
     {
      "file": "engine/include/strata/agx/nvme_delta_v2.hpp",
-     "line": 42,
+     "line": 43,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66662,12 +67009,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 2485,
+     "line": 2506,
      "value": "\"0\""
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 4112,
+     "line": 4133,
      "value": "\"0\""
     },
     {
@@ -66727,22 +67074,22 @@
     },
     {
      "file": "terminal/serve/agx/nvme_tier.py",
-     "line": 1747,
+     "line": 1749,
      "value": "\"0\""
     },
     {
      "file": "terminal/serve/agx/nvme_tier.py",
-     "line": 1754,
+     "line": 1756,
      "value": "\"0\""
     },
     {
      "file": "terminal/serve/agx/nvme_tier.py",
-     "line": 1906,
+     "line": 1908,
      "value": "\"0\""
     },
     {
      "file": "terminal/serve/agx/nvme_tier.py",
-     "line": 1907,
+     "line": 1909,
      "value": "\"0\""
     }
    ],
@@ -67464,7 +67811,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 124,
+     "line": 125,
      "backend": "cuda-hip",
      "fn": "env_mask_u32"
     }
@@ -67659,7 +68006,7 @@
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 946,
+     "line": 947,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -67952,7 +68299,7 @@
    "reads": [
     {
      "file": "engine/src/agx/core/park_per_device_ring_agx.cpp",
-     "line": 897,
+     "line": 950,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68038,7 +68385,7 @@
    "reads": [
     {
      "file": "engine/src/agx/core/park_per_device_ring_agx.cpp",
-     "line": 903,
+     "line": 956,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68182,7 +68529,7 @@
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 694,
+     "line": 695,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -68276,7 +68623,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 123,
+     "line": 124,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -69694,7 +70041,7 @@
     },
     {
      "file": "engine/src/agx/cuda/ple_sharded_compressed_agx.cu",
-     "line": 973,
+     "line": 985,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69906,19 +70253,19 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 370,
+     "line": 372,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 391,
+     "line": 377,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 397,
+     "line": 383,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -69949,7 +70296,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 486,
+     "line": 461,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -70177,7 +70524,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 428,
+     "line": 403,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -70205,7 +70552,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 430,
+     "line": 405,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -70233,7 +70580,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 431,
+     "line": 406,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -70261,7 +70608,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 432,
+     "line": 407,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -70382,9 +70729,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 426,
+     "line": 401,
      "backend": "cuda-hip",
-     "fn": "pf_env_i64"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -70396,6 +70743,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:94",
     "docs/agx/NAMING-MIGRATION.md:27"
    ],
    "status": "opt-in",
@@ -70480,7 +70828,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 485,
+     "line": 460,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -70508,9 +70856,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 298,
+     "line": 300,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -70522,6 +70870,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:93",
     "docs/agx/NAMING-MIGRATION.md:26"
    ],
    "status": "opt-in",
@@ -70538,7 +70887,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 487,
+     "line": 462,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -71775,7 +72124,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 309,
+     "line": 310,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -71803,7 +72152,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 450,
+     "line": 425,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -71831,7 +72180,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 302,
+     "line": 304,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -71929,7 +72278,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 448,
+     "line": 423,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -71959,7 +72308,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 449,
+     "line": 424,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -72085,7 +72434,7 @@
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 421,
+     "line": 396,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -72223,7 +72572,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 322,
+     "line": 323,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -72251,13 +72600,13 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 311,
+     "line": 312,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 318,
+     "line": 319,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -72274,6 +72623,37 @@
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in inter-stage prefill handoff precision mode (0 = exact 0-ULP FP32 default, 1 = raw 7-bit BF16, 2 = diagnostic per-stream pow2-scaled FP16 e5m10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_HANDOFF_WC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 363,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:99",
+    "docs/agx/NAMING-MIGRATION.md:34"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SM86_PF_HANDOFF_WC. Opt-in double-buffered pinned/WC Zero-D2D and pipelined-DMA streaming prefill handoff channel live-wired on non-P2P host-staged hops on sm_86 & sm_89 with separate non-WC coherent release/acquire slice semaphores (0 = off/upstream-identical, 1 = exact 0-ULP FP32 Pipelined-DMA, 2 = per-stream pow2-FP16 Pipelined-DMA 2x wire cut, 3 = exact 0-ULP FP32 Zero-D2D kernel, 4 = per-stream pow2-FP16 Zero-D2D kernel).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -72370,13 +72750,13 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 473,
+     "line": 448,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 479,
+     "line": 454,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -72404,7 +72784,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 300,
+     "line": 302,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -72432,7 +72812,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 299,
+     "line": 301,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -72460,7 +72840,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 455,
+     "line": 430,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -72488,7 +72868,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 454,
+     "line": 429,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -72561,7 +72941,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 458,
+     "line": 433,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -72589,7 +72969,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 462,
+     "line": 437,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -72617,7 +72997,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 460,
+     "line": 435,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -72645,7 +73025,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 419,
+     "line": 394,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -72772,7 +73152,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 456,
+     "line": 431,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -72899,7 +73279,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 404,
+     "line": 390,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -73011,7 +73391,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 75,
+     "line": 77,
      "backend": "cuda-hip",
      "fn": "parse_env_u32_km"
     }
@@ -73039,7 +73419,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 134,
+     "line": 129,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -73060,6 +73440,70 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_MOE_FP16_OUT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 300,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:15",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:93",
+    "docs/agx/NAMING-MIGRATION.md:26"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_PF_E4M3_DM16. Opt-in E4M3 DM16 prefill kernel path in AGX sidecar.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_MOE_FP16_OUT_MIN_T",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 401,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "256",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:15",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:94",
+    "docs/agx/NAMING-MIGRATION.md:27"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_PF_DM16_MIN_T. Minimum prompt token count T for opt-in FP16 Down (DM16) MoE output in AGX sidecar (default 256 for short-prompt precision).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_MOE_HYBRID_DISPATCH",
    "backends": [
     "cuda-hip"
@@ -73067,7 +73511,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 74,
+     "line": 76,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -73095,7 +73539,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 76,
+     "line": 78,
      "backend": "cuda-hip",
      "fn": "parse_env_i64_km"
     }
@@ -73116,6 +73560,81 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_MOE_I8TC_BN128",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 128,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:109",
+    "docs/agx/NAMING-MIGRATION.md:43"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_PF_MOE_KSCALAR_V3_BN128. Canonical alias for STRATA_PF_MOE_KSCALAR_V3_BN128.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_MOE_I8TC_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 112,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    },
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 113,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 116,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:108",
+    "docs/agx/NAMING-MIGRATION.md:41",
+    "docs/agx/NAMING-MIGRATION.md:42"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_PF_MOE_KSCALAR_V3. Opt-in 4W x 2T (BM=64, BN=64, BK=256) 16B-aligned cp.async.cg raw-superblock MoE prefill INT8 Tensor Core kernel with deterministic SMEM prefix-sum persistent grid (0 global atomics) and 2-FFMA scale collapse across IQ4_XS and Q4_K pairs (default 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_MOE_I8_2CTA",
    "backends": [
     "cuda-hip"
@@ -73123,19 +73642,19 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 296,
+     "line": 298,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 106,
+     "line": 108,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 107,
+     "line": 109,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -73165,7 +73684,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 433,
+     "line": 408,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -73193,18 +73712,12 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 111,
+     "line": 112,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 117,
-     "backend": "cuda-hip",
-     "fn": "parse_env_i64_km"
+     "fn": "env_var"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": "0",
    "engine_sets": [],
@@ -73214,6 +73727,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/agx/ARCHITECTURE.md:15",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:108",
     "docs/agx/NAMING-MIGRATION.md:41"
    ],
    "status": "opt-in",
@@ -73236,9 +73750,9 @@
     },
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 133,
+     "line": 128,
      "backend": "cuda-hip",
-     "fn": "parse_env_bool_km"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -73250,6 +73764,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:109",
     "docs/agx/NAMING-MIGRATION.md:43"
    ],
    "status": "opt-in",
@@ -73296,9 +73811,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 120,
+     "line": 116,
      "backend": "cuda-hip",
-     "fn": "parse_env_bool_km"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -73310,6 +73825,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:108",
     "docs/agx/NAMING-MIGRATION.md:42"
    ],
    "status": "opt-in",
@@ -73326,7 +73842,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 382,
+     "line": 368,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -73354,7 +73870,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 126,
+     "line": 122,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -74038,13 +74554,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 365,
+     "line": 367,
      "backend": "cuda-hip",
      "fn": "env_int"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 385,
+     "line": 371,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -74137,11 +74653,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 406
+     "line": 423
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 940
+     "line": 960
     }
    ],
    "doc_mentions": [],
@@ -74750,7 +75266,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 310,
+     "line": 311,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -74771,6 +75287,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_QSA_Q4_TC_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 391,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:110",
+    "docs/agx/NAMING-MIGRATION.md:48",
+    "docs/agx/NAMING-MIGRATION.md:49"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_PF_QSA_Q4_V3. Opt-in 4-warp/CTA Q4_0 V3 transposed Tensor-Core QSA prompt attention with 9x16B L2-cached cp.async.ca and fused FWHT-256 + sigmoid gate epilogue (0=off, 1=Ozaki exact, 2=1-pass FP16).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_QSA_Q4_V3",
    "backends": [
     "cuda-hip"
@@ -74778,18 +75326,12 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 406,
+     "line": 391,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 412,
-     "backend": "cuda-hip",
-     "fn": "pf_env_i64"
+     "fn": "env_var"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": "0",
    "engine_sets": [],
@@ -74799,6 +75341,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/agx/ARCHITECTURE.md:13",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:110",
     "docs/agx/NAMING-MIGRATION.md:48"
    ],
    "status": "opt-in",
@@ -74815,7 +75358,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 452,
+     "line": 427,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -74843,7 +75386,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 453,
+     "line": 428,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -75117,7 +75660,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 301,
+     "line": 303,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -75150,7 +75693,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 434,
+     "line": 409,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -75283,7 +75826,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 403,
+     "line": 389,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -75727,7 +76270,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 343,
+     "line": 346,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -75847,7 +76390,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 451,
+     "line": 426,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -75875,13 +76418,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 348,
+     "line": 350,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 279,
+     "line": 280,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -75909,7 +76452,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 346,
+     "line": 348,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -75940,7 +76483,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 422,
+     "line": 397,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -75968,7 +76511,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 420,
+     "line": 395,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -75998,7 +76541,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 424,
+     "line": 399,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -76217,7 +76760,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 484,
+     "line": 459,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -76849,7 +77392,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 220,
+     "line": 221,
      "backend": "cuda-hip",
      "fn": "env_int"
     },
@@ -76927,7 +77470,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 174,
+     "line": 175,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -76957,13 +77500,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 176,
+     "line": 177,
      "backend": "cuda-hip",
      "fn": "env_int"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 177,
+     "line": 178,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -76991,7 +77534,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 208,
+     "line": 209,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77058,7 +77601,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 181,
+     "line": 182,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -78584,7 +79127,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 373,
+     "line": 375,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
@@ -78700,7 +79243,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 372,
+     "line": 374,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
@@ -78730,16 +79273,16 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_PLE_POSTOPS_FAST",
+   "name": "STRATA_PLE_POSTOPS_COALESCED_24CTA",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 379,
+     "line": 377,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -78751,8 +79294,41 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:120",
+    "docs/agx/NAMING-MIGRATION.md:67",
+    "docs/agx/NAMING-MIGRATION.md:80"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_PLE_POSTOPS_FAST. Opt-in fused PLE post-op path in AGX runtime.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_POSTOPS_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 378,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
     "docs/agx/COMMUNITY-RECIPES.md:209",
     "docs/agx/COMMUNITY-RECIPES.md:210",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:120",
     "docs/agx/NAMING-MIGRATION.md:67",
     "docs/agx/OPERATOR-GUIDE.md:116",
     "docs/agx/OPERATOR-GUIDE.md:123"
@@ -79508,7 +80084,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 295,
+     "line": 296,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -79536,9 +80112,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 293,
+     "line": 295,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -79552,6 +80128,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:126",
     "docs/agx/NAMING-MIGRATION.md:79",
     "docs/agx/OPERATOR-GUIDE.md:115",
     "docs/agx/OPERATOR-GUIDE.md:123"
@@ -79570,19 +80147,19 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 294,
+     "line": 296,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 282,
+     "line": 283,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 291,
+     "line": 292,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -79610,13 +80187,13 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 437,
+     "line": 412,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 443,
+     "line": 418,
      "backend": "cuda-hip",
      "fn": "pf_env_i64"
     }
@@ -79816,11 +80393,11 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 412
+     "line": 429
     },
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 941
+     "line": 961
     }
    ],
    "doc_mentions": [],
@@ -82128,13 +82705,13 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 300,
+     "line": 301,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 302,
+     "line": 303,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -82310,7 +82887,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 435,
+     "line": 410,
      "backend": "cuda-hip",
      "fn": "pf_env_bool"
     }
@@ -91910,6 +92487,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_INDEXER_TC_INPLACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 416,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:111",
+    "docs/agx/NAMING-MIGRATION.md:50"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_QSA_INDEXER_TC_ZEROSHADOW. Opt-in Zero-Shadow Negative-VRAM In-Place QSA TC Indexer replacing 512 B/block FP32 idx_pooled in-place with packed INT8 K_GRP=32 (1=144 B/block, -71.9% pooled VRAM, 3.56x less DRAM, full-rate IMMA.16832) or FP16 (2=256 B/block, -50.0% pooled VRAM, 2.00x less DRAM, HMMA.16816) + 0-CALL 10-bit Histogram Top-K (0=off default).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_INDEXER_TC_ZEROSHADOW",
    "backends": [
     "cuda-hip"
@@ -91919,7 +92527,7 @@
      "file": "engine/src/agx/env.cpp",
      "line": 416,
      "backend": "cuda-hip",
-     "fn": "env_int"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -91932,11 +92540,105 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/agx/ARCHITECTURE.md:13",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:111",
     "docs/agx/NAMING-MIGRATION.md:50"
    ],
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in Zero-Shadow Negative-VRAM In-Place QSA TC Indexer replacing 512 B/block FP32 idx_pooled in-place with packed INT8 K_GRP=32 (1=144 B/block, -71.9% pooled VRAM, 3.56x less DRAM, full-rate IMMA.16832) or FP16 (2=256 B/block, -50.0% pooled VRAM, 2.00x less DRAM, HMMA.16816) + 0-CALL 10-bit Histogram Top-K (0=off default).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_INPLACE_PF_FUSED_TOPK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 392,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:113",
+    "docs/agx/NAMING-MIGRATION.md:52"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_QSA_ZS_PF_FUSED_TOPK. Opt-in Zero-Shadow 2-pass zero-DRAM-scores prefill Top-K selector using cp.async.ca TC scoring, warp-coalesced 10-bit coarse histogram, and super-tile pruned band-only exact emit inside m.sel_scores scratch (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_INPLACE_PF_TILED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 417,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:112",
+    "docs/agx/NAMING-MIGRATION.md:51"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_QSA_ZS_PF_TILED. Opt-in QM=32 tiled Zero-Shadow INT8/FP16 prefill block scorer (16x key reuse via m16n8k32 INT8 IMMA / m16n8k16 FP16 HMMA) dispatched for nq >= 16 under STRATA_QSA_INDEXER_TC_ZEROSHADOW (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_INPLACE_PF_U16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 393,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:114",
+    "docs/agx/NAMING-MIGRATION.md:53"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_QSA_ZS_PF_U16. Canonical alias for STRATA_QSA_ZS_PF_U16.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -92331,7 +93033,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 256,
+     "line": 257,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -92359,7 +93061,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 257,
+     "line": 258,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -92387,7 +93089,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 259,
+     "line": 260,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -92415,7 +93117,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 258,
+     "line": 259,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -93050,9 +93752,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 417,
+     "line": 392,
      "backend": "cuda-hip",
-     "fn": "pf_env_bool"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -93064,6 +93766,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:113",
     "docs/agx/NAMING-MIGRATION.md:52",
     "docs/agx/NEGATIVE-RESULTS.md:74"
    ],
@@ -93083,7 +93786,7 @@
      "file": "engine/src/agx/env.cpp",
      "line": 417,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -93096,6 +93799,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/agx/ARCHITECTURE.md:13",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:112",
     "docs/agx/NAMING-MIGRATION.md:51"
    ],
    "status": "opt-in",
@@ -93112,9 +93816,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 418,
+     "line": 393,
      "backend": "cuda-hip",
-     "fn": "pf_env_bool"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -93126,6 +93830,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:114",
     "docs/agx/NAMING-MIGRATION.md:53"
    ],
    "status": "opt-in",
@@ -93309,9 +94014,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 272,
+     "line": 274,
      "backend": "cuda-hip",
-     "fn": "env_int"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -93325,6 +94030,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:124",
     "docs/agx/NAMING-MIGRATION.md:77"
    ],
    "status": "opt-in",
@@ -93341,14 +94047,14 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 265,
+     "line": 268,
      "backend": "cuda-hip",
-     "fn": "env_int"
+     "fn": "env_var"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
-   "code_default": "0",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [
@@ -93357,6 +94063,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:125",
     "docs/agx/NAMING-MIGRATION.md:78"
    ],
    "status": "opt-in",
@@ -93373,9 +94080,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 269,
+     "line": 272,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -93389,6 +94096,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:123",
     "docs/agx/NAMING-MIGRATION.md:76"
    ],
    "status": "opt-in",
@@ -93405,9 +94113,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 128,
+     "line": 129,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -93419,6 +94127,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:121",
     "docs/agx/NAMING-MIGRATION.md:74"
    ],
    "status": "opt-in",
@@ -93435,9 +94144,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 144,
+     "line": 145,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -93449,6 +94158,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:122",
     "docs/agx/NAMING-MIGRATION.md:75"
    ],
    "status": "opt-in",
@@ -93495,19 +94205,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 376,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/agx/env.cpp",
      "line": 379,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -93515,6 +94219,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:120",
     "docs/agx/NAMING-MIGRATION.md:80"
    ],
    "status": "opt-in",
@@ -93531,9 +94236,9 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 293,
+     "line": 295,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -93547,6 +94252,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:126",
     "docs/agx/NAMING-MIGRATION.md:79"
    ],
    "status": "opt-in",
@@ -100856,6 +101562,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ROUTER_BATCHED_256X8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 349,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:100",
+    "docs/agx/NAMING-MIGRATION.md:35"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SM86_ROUTER_BATCHED. Opt-in 0-ULP batched 256x8 router_top10_fast_kernel unlock on Ampere sm_86 without enabling non-0-ULP #8211 flags (default 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ROUTER_BLOCK",
    "backends": [
     "hip",
@@ -100936,7 +101673,7 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 129,
+     "line": 124,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -102771,7 +103508,7 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 1702
+     "line": 1722
     }
    ],
    "doc_mentions": [],
@@ -103072,7 +103809,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 127,
+     "line": 128,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -103999,9 +104736,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 83,
+     "line": 85,
      "backend": "cuda-hip",
-     "fn": "parse_env_bool_km"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -104013,6 +104750,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:119",
     "docs/agx/NAMING-MIGRATION.md:65"
    ],
    "status": "opt-in",
@@ -104029,9 +104767,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 79,
+     "line": 81,
      "backend": "cuda-hip",
-     "fn": "parse_env_i64_km"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -104043,11 +104781,105 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:118",
     "docs/agx/NAMING-MIGRATION.md:66"
    ],
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in maximum verify window width (1..16, default 0 = upstream) for 9th-route fused shared-expert decode (SH9) on sm_80+ GPUs, widening both verify.cpp and iq_kernels.cu together.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SHARED_EXPERT_ADA_ALL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 85,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:119",
+    "docs/agx/NAMING-MIGRATION.md:65"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SH9_ADA_ALL. Opt-in flag enabling 9th-route fused shared-expert decode (SH9) across all eligible IQ4_XS/Q4_K/Q5_K/Q6_K/Q8_0 layers up to T=16 on sm_80+ GPUs (default 0 = upstream).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SHARED_EXPERT_MAX_N",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 81,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:118",
+    "docs/agx/NAMING-MIGRATION.md:66"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SH9_MAX_N. Opt-in maximum verify window width (1..16, default 0 = upstream) for 9th-route fused shared-expert decode (SH9) on sm_80+ GPUs, widening both verify.cpp and iq_kernels.cu together.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SHARED_EXPERT_Q8TC_W32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
+     "line": 123,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:117",
+    "docs/agx/NAMING-MIGRATION.md:64"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_MOE_SH9_W32. Opt-in 0-ULP Q8_0 INT8 Tensor Core fused shared-expert path (Gate+Up+SwiGLU->Q8_1 + Down, BN=16) for T<=32 decode windows, cutting shared-expert weight reads 4x at T=17..32 and widening lfuse gate eligibility to T<=32 (default 0 = off; 1 = T=17..32 or non-SH9, 2 = all T=1..32 non-SH9).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -105577,7 +106409,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 279,
+     "line": 281,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -105622,7 +106454,7 @@
    "launch_reads": [
     {
      "file": "terminal/serve/agx/badmit.py",
-     "line": 982
+     "line": 1002
     }
    ],
    "doc_mentions": [],
@@ -106275,12 +107107,12 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 349,
+     "line": 352,
      "backend": "cuda-hip",
-     "fn": "getenv"
+     "fn": "env_var"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -106289,6 +107121,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:98",
     "docs/agx/NAMING-MIGRATION.md:33"
    ],
    "status": "opt-in",
@@ -106305,13 +107138,13 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 338,
+     "line": 340,
      "backend": "cuda-hip",
-     "fn": "pf_env_bool"
+     "fn": "env_var"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -106319,6 +107152,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:96",
     "docs/agx/NAMING-MIGRATION.md:29"
    ],
    "status": "opt-in",
@@ -106335,26 +107169,27 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 324,
+     "line": 327,
      "backend": "cuda-hip",
-     "fn": "getenv"
+     "fn": "env_var"
     },
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 104,
+     "line": 106,
      "backend": "cuda-hip",
-     "fn": "parse_env_i64_km"
+     "fn": "env_var"
     }
    ],
-   "parse": "float",
+   "parse": "flag",
    "default_state": null,
-   "code_default": "0",
+   "code_default": "0.0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:97",
     "docs/agx/NAMING-MIGRATION.md:32"
    ],
    "status": "opt-in",
@@ -106418,18 +107253,12 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 368,
+     "line": 363,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 374,
-     "backend": "cuda-hip",
-     "fn": "pf_env_i64"
+     "fn": "env_var"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": "0",
    "engine_sets": [],
@@ -106438,6 +107267,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:99",
     "docs/agx/NAMING-MIGRATION.md:34"
    ],
    "status": "opt-in",
@@ -106454,9 +107284,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 346,
+     "line": 349,
      "backend": "cuda-hip",
-     "fn": "pf_env_bool"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -106468,6 +107298,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:100",
     "docs/agx/NAMING-MIGRATION.md:35"
    ],
    "status": "opt-in",
@@ -106484,9 +107315,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 381,
+     "line": 367,
      "backend": "cuda-hip",
-     "fn": "pf_env_bool"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -106498,6 +107329,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:101",
     "docs/agx/NAMING-MIGRATION.md:36"
    ],
    "status": "opt-in",
@@ -106514,18 +107346,12 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 358,
+     "line": 362,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 364,
-     "backend": "cuda-hip",
-     "fn": "pf_env_i64"
+     "fn": "env_var"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": "0",
    "engine_sets": [],
@@ -106536,6 +107362,7 @@
    "doc_mentions": [
     "docs/agx/AMPERE-DUAL-3090.md:18",
     "docs/agx/ARCHITECTURE.md:15",
+    "docs/agx/NAMING-INVENTORY-W2W3.md:95",
     "docs/agx/NAMING-MIGRATION.md:28",
     "docs/agx/NEGATIVE-RESULTS.md:102",
     "docs/agx/OPERATOR-GUIDE.md:122"
@@ -106554,9 +107381,9 @@
    "reads": [
     {
      "file": "engine/include/strata/agx/env_prefill.hpp",
-     "line": 379,
+     "line": 365,
      "backend": "cuda-hip",
-     "fn": "pf_env_bool"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -106568,6 +107395,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:102",
     "docs/agx/NAMING-MIGRATION.md:37",
     "docs/agx/NEGATIVE-RESULTS.md:34"
    ],
@@ -106728,7 +107556,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 948,
+     "line": 949,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -106776,7 +107604,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 948,
+     "line": 949,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -107614,7 +108442,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 203,
+     "line": 204,
      "backend": "cuda-hip",
      "fn": "env_int"
     }
@@ -108315,7 +109143,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 148,
+     "line": 149,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -108371,7 +109199,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 147,
+     "line": 148,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -108404,7 +109232,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 149,
+     "line": 150,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -108432,7 +109260,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 165,
+     "line": 166,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -108460,7 +109288,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 171,
+     "line": 172,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -108488,7 +109316,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 166,
+     "line": 167,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -108518,7 +109346,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 167,
+     "line": 168,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -108546,7 +109374,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 150,
+     "line": 151,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -108574,7 +109402,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 153,
+     "line": 154,
      "backend": "cuda-hip",
      "fn": "env_mask_u32"
     }
@@ -108602,13 +109430,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 160,
+     "line": 161,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 162,
+     "line": 163,
      "backend": "cuda-hip",
      "fn": "env_u64"
     }
@@ -108636,7 +109464,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 156,
+     "line": 157,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -108664,7 +109492,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 168,
+     "line": 169,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -112747,13 +113575,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 207,
+     "line": 208,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 131,
+     "line": 126,
      "backend": "cuda-hip",
      "fn": "parse_env_bool_km"
     }
@@ -112783,13 +113611,13 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 205,
+     "line": 206,
      "backend": "cuda-hip",
      "fn": "env_int"
     },
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 206,
+     "line": 207,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
@@ -113673,7 +114501,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 199,
+     "line": 200,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -113701,7 +114529,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 200,
+     "line": 201,
      "backend": "cuda-hip",
      "fn": "env_float"
     }
@@ -113729,7 +114557,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 201,
+     "line": 202,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -113757,7 +114585,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 202,
+     "line": 203,
      "backend": "cuda-hip",
      "fn": "env_float"
     }
@@ -116766,7 +117594,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 194,
+     "line": 195,
      "backend": "cuda-hip",
      "fn": "env_float"
     }
@@ -117537,7 +118365,7 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 576,
+     "line": 577,
      "value": "\"1\""
     },
     {
@@ -117551,6 +118379,84 @@
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in same-GPU cudaIpcMemHandle_t fast path for vision embedding transfer; verified via physical PCI Bus ID and fails closed back to POSIX shm across devices or under WSL2 /dev/dxg.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VISION_DMA_CE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 462,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/agx/vision_tex_dma.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/serve/agx/vision_tex_dma.py",
+     "line": 141,
+     "value": "\"1\""
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:106",
+    "docs/agx/NAMING-MIGRATION.md:57"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_VULCAN_DMA_CE. Opt-in dedicated hardware DMA Copy Engine asynchronous stream router for bulk cross-bus H2D/D2H/P2P transfers >= min_kib with bounded pinned bounce staging and zero SM contention (default 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VISION_DMA_CE_MIN_KIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 463,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/agx/vision_tex_dma.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/serve/agx/vision_tex_dma.py",
+     "line": 145,
+     "value": "str(dma_ce_min_kib(env=env, cfg_env=cfg_env))"
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:107",
+    "docs/agx/NAMING-MIGRATION.md:58"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_VULCAN_DMA_CE_MIN_KIB. Payload crossover threshold in KiB for STRATA_VULCAN_DMA_CE (default 64; env parser clamps 16..4096 matching engine env.cpp, while the DMA CE router enforces a 32 KiB hard floor via max(32 KiB, min_kib * 1024); smaller transfers remain on inline SM/stream paths).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -117587,6 +118493,44 @@
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in multi-agent dynamic ViT micro-batching coalescing concurrent arrivals into ragged cu_seqlens dispatches (default 0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VISION_IPC_BINARY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/agx/env.cpp",
+     "line": 486,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/agx/badmit.py"
+   ],
+   "launch_sets": [],
+   "launch_reads": [
+    {
+     "file": "terminal/serve/agx/badmit.py",
+     "line": 651
+    }
+   ],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:115",
+    "docs/agx/NAMING-MIGRATION.md:62"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_BGENI_BINARY_IPC. Opt-in binary int32 LE BGENIB framing for vision requests replacing ASCII token-ID lists (default 0 = off; fail-closed fallback to BGENI).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -117698,12 +118642,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 154,
+     "line": 155,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 302,
+     "line": 303,
      "value": "\"1\""
     }
    ],
@@ -117823,12 +118767,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 114,
+     "line": 115,
      "value": "1, 1, 2, env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 278,
+     "line": 279,
      "value": "str(depth)"
     }
    ],
@@ -117926,12 +118870,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 159,
+     "line": 160,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 305,
+     "line": 306,
      "value": "\"1\""
     }
    ],
@@ -117974,7 +118918,7 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 578,
+     "line": 579,
      "value": "\"1\""
     },
     {
@@ -118030,7 +118974,7 @@
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 573,
+     "line": 574,
      "value": "\"1\""
     },
     {
@@ -118151,7 +119095,7 @@
      "fn": "env_flag"
     },
     {
-     "file": "engine/include/strata/agx/vulcan_vision_tex_dma_prep.hpp",
+     "file": "engine/include/strata/agx/vision_tex_prep.hpp",
      "line": 87,
      "backend": "cuda-hip",
      "fn": "getenv"
@@ -118164,33 +119108,33 @@
    "engine_defaults": [],
    "launch_files": [
     "terminal/serve/agx/vision_lazy.py",
-    "terminal/serve/agx/vulcan_vision_tex.py"
+    "terminal/serve/agx/vision_tex_dma.py"
    ],
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 314,
+     "line": 315,
      "value": "str(tex_hw_mode)"
     },
     {
-     "file": "terminal/serve/agx/vulcan_vision_tex.py",
+     "file": "terminal/serve/agx/vision_tex_dma.py",
      "line": 45,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
-     "file": "terminal/serve/agx/vulcan_vision_tex.py",
-     "line": 111,
+     "file": "terminal/serve/agx/vision_tex_dma.py",
+     "line": 137,
      "value": "str(mode)"
     }
    ],
    "launch_reads": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 200
+     "line": 201
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 201
+     "line": 202
     }
    ],
    "doc_mentions": [],
@@ -118242,12 +119186,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 109,
+     "line": 110,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 275,
+     "line": 276,
      "value": "\"1\""
     }
    ],
@@ -118287,7 +119231,7 @@
     "terminal/serve/agx/vision_lazy.py",
     "terminal/serve/agx/vision_shm_ipc.py",
     "terminal/serve/agx/vision_stream_prefill.py",
-    "terminal/serve/agx/vulcan_vision_tex.py"
+    "terminal/serve/agx/vision_tex_dma.py"
    ],
    "launch_sets": [
     {
@@ -118297,7 +119241,7 @@
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 555,
+     "line": 556,
      "value": "\"1\""
     },
     {
@@ -118385,12 +119329,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 104,
+     "line": 105,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 272,
+     "line": 273,
      "value": "\"1\""
     }
    ],
@@ -118428,12 +119372,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 129,
+     "line": 130,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 287,
+     "line": 288,
      "value": "\"1\""
     }
    ],
@@ -118499,12 +119443,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 134,
+     "line": 135,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 290,
+     "line": 291,
      "value": "\"1\""
     }
    ],
@@ -118540,12 +119484,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 139,
+     "line": 140,
      "value": "0, 0, 3, env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 293,
+     "line": 294,
      "value": "str(fp8_fa2_ends)"
     }
    ],
@@ -118564,7 +119508,7 @@
    ],
    "reads": [
     {
-     "file": "engine/include/strata/agx/vulcan_sparsity_vit_fp8.hpp",
+     "file": "engine/include/strata/agx/vit_fp8_tc.hpp",
      "line": 35,
      "backend": "cuda-hip",
      "fn": "getenv"
@@ -118581,17 +119525,17 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 178,
+     "line": 179,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 245,
+     "line": 246,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 308,
+     "line": 309,
      "value": "\"0\" if fp8_fast_accum_raw.lower() in (\"0\", \"false\", \"off\", \"no\") else \"1\""
     }
    ],
@@ -118701,7 +119645,7 @@
    ],
    "reads": [
     {
-     "file": "engine/include/strata/agx/vulcan_sparsity_vit_fp8.hpp",
+     "file": "engine/include/strata/agx/vit_fp8_tc.hpp",
      "line": 49,
      "backend": "cuda-hip",
      "fn": "getenv"
@@ -118718,17 +119662,17 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 186,
+     "line": 187,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 193,
+     "line": 194,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 311,
+     "line": 312,
      "value": "\"1\""
     }
    ],
@@ -118782,12 +119726,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 124,
+     "line": 125,
      "value": "0, 0, 3, env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 284,
+     "line": 285,
      "value": "str(fp8_ends)"
     }
    ],
@@ -118841,12 +119785,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 119,
+     "line": 120,
      "value": "0, 0, 3, env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 281,
+     "line": 282,
      "value": "str(fp8_mode)"
     }
    ],
@@ -118888,12 +119832,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 149,
+     "line": 150,
      "value": "0, 0, 3, env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 299,
+     "line": 300,
      "value": "str(int8_ends)"
     }
    ],
@@ -118929,12 +119873,12 @@
    "launch_sets": [
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 144,
+     "line": 145,
      "value": "env=env, cfg_env=cfg_env"
     },
     {
      "file": "terminal/serve/agx/vision_lazy.py",
-     "line": 296,
+     "line": 297,
      "value": "\"1\""
     }
    ],
@@ -119220,7 +120164,7 @@
      "file": "engine/src/agx/env.cpp",
      "line": 462,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -119229,22 +120173,12 @@
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [
-    "terminal/serve/agx/vulcan_vision_tex.py"
+    "terminal/serve/agx/vision_tex_dma.py"
    ],
-   "launch_sets": [
-    {
-     "file": "terminal/serve/agx/vulcan_vision_tex.py",
-     "line": 71,
-     "value": "env=env, cfg_env=cfg_env"
-    },
-    {
-     "file": "terminal/serve/agx/vulcan_vision_tex.py",
-     "line": 115,
-     "value": "\"1\""
-    }
-   ],
+   "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:106",
     "docs/agx/NAMING-MIGRATION.md:57"
    ],
    "status": "opt-in",
@@ -119263,7 +120197,7 @@
      "file": "engine/src/agx/env.cpp",
      "line": 463,
      "backend": "cuda-hip",
-     "fn": "env_int"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -119272,27 +120206,12 @@
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [
-    "terminal/serve/agx/vulcan_vision_tex.py"
+    "terminal/serve/agx/vision_tex_dma.py"
    ],
-   "launch_sets": [
-    {
-     "file": "terminal/serve/agx/vulcan_vision_tex.py",
-     "line": 82,
-     "value": "env=env, cfg_env=cfg_env"
-    },
-    {
-     "file": "terminal/serve/agx/vulcan_vision_tex.py",
-     "line": 117,
-     "value": "env=env, cfg_env=cfg_env"
-    },
-    {
-     "file": "terminal/serve/agx/vulcan_vision_tex.py",
-     "line": 119,
-     "value": "str(vulcan_dma_ce_min_kib(env=env, cfg_env=cfg_env))"
-    }
-   ],
+   "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:107",
     "docs/agx/NAMING-MIGRATION.md:58"
    ],
    "status": "opt-in",
@@ -119311,24 +120230,25 @@
      "file": "engine/src/agx/env.cpp",
      "line": 459,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     },
     {
      "file": "engine/include/strata/agx/moe_kqp_marlin_env.hpp",
-     "line": 105,
+     "line": 107,
      "backend": "cuda-hip",
-     "fn": "parse_env_bool_km"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0.0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:104",
     "docs/agx/NAMING-MIGRATION.md:59"
    ],
    "status": "opt-in",
@@ -119347,7 +120267,7 @@
      "file": "engine/src/agx/env.cpp",
      "line": 460,
      "backend": "cuda-hip",
-     "fn": "env_int"
+     "fn": "env_var"
     }
    ],
    "parse": "int",
@@ -119359,6 +120279,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:105",
     "docs/agx/NAMING-MIGRATION.md:60"
    ],
    "status": "opt-in",
@@ -119377,7 +120298,7 @@
      "file": "engine/src/agx/env.cpp",
      "line": 458,
      "backend": "cuda-hip",
-     "fn": "env_flag"
+     "fn": "env_var"
     }
    ],
    "parse": "flag",
@@ -119389,6 +120310,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:103",
     "docs/agx/NAMING-MIGRATION.md:61"
    ],
    "status": "opt-in",
@@ -119633,6 +120555,37 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/AMD_HIP.md:152)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WDDM_LOCKFREE_DEC_HANDOFF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/agx/env_prefill.hpp",
+     "line": 365,
+     "backend": "cuda-hip",
+     "fn": "env_var"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/agx/NAMING-INVENTORY-W2W3.md:102",
+    "docs/agx/NAMING-MIGRATION.md:37"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Canonical alias for STRATA_SM86_WDDM_LOCKFREE_DEC. Opt-in single-CTA WDDM lock-free decode stage handoff fusing wait_handoff and 4x-unrolled coherent FP32 unpack (CONST=0) into one CUDA Graph node paired with streaming release-publish (default 0 = off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -120144,7 +121097,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 125,
+     "line": 126,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -120172,7 +121125,7 @@
    "reads": [
     {
      "file": "engine/src/agx/env.cpp",
-     "line": 126,
+     "line": 127,
      "backend": "cuda-hip",
      "fn": "env_int"
     }

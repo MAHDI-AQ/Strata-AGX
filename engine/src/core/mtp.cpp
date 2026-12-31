@@ -22,7 +22,7 @@
 #ifdef STRATA_AGX_EXT
 #include "strata/agx/env.hpp"
 #include "strata/agx/l2_policy_arbiter.hpp"      // AGX-HOOK:l2-mtp-dense-inc
-#include "strata/agx/vulcan_sparsity_mtp24.hpp"   // AGX-HOOK:vulcan-mtp24-inc
+#include "strata/agx/mtp_sparse24.hpp"   // AGX-HOOK:mtp24-inc
 #endif
 
 #include "strata/core/native_head.hpp"
@@ -329,7 +329,7 @@ MtpDrafter::~MtpDrafter() {
     if (sh_join_) cudaEventDestroy(sh_join_);
     if (owns_weights_ && dense_) {
 #ifdef STRATA_AGX_EXT
-        strata::agx::cuda::vulcan_mtp24_release_device(device_);   // AGX-HOOK:vulcan-mtp24-rel
+        strata::agx::cuda::agx_mtp24_release_device(device_);   // AGX-HOOK:mtp24-rel
         strata::agx::l2_arbiter_unregister_mtp_dense_agx(device_, dense_);   // AGX-HOOK:l2-mtp-dense-unreg
 #endif
         for (const auto& t : tensors_)   // the STRATA_MTP_Q8_SM60 registrations first (a no-op for the rest)
@@ -541,9 +541,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
 #ifdef STRATA_AGX_EXT
-        if (strata::agx::env().vulcan_mtp_24_sparse > 0)   // AGX-HOOK:vulcan-mtp24-reg
+        if (strata::agx::env().mtp_24_sparse > 0)   // AGX-HOOK:mtp24-reg
             for (const auto& t : tensors_) if (t.kind == "q8_0") { int tp = 0; const void* kp = wq(t.name.c_str(), tp);
-                strata::agx::cuda::vulcan_mtp24_register_device_weight_with_key(kp, dense_ + t.off, t.name.c_str(), GGML_Q8_0, tp, (int) t.rows, (int) t.cols, device_); }
+                strata::agx::cuda::agx_mtp24_register_device_weight_with_key(kp, dense_ + t.off, t.name.c_str(), GGML_Q8_0, tp, (int) t.rows, (int) t.cols, device_); }
 #endif
     }
 #if defined(STRATA_HAVE_Q4S)

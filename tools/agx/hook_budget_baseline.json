@@ -23,7 +23,7 @@
     },
     "CHANGELOG.md": {
       "max_hunks": 6,
-      "max_hunk_lines": 35
+      "max_hunk_lines": 39
     },
     "README.md": {
       "max_hunks": 65,
@@ -510,8 +510,8 @@
       "max_hunk_lines": 3
     },
     "tools/settings_register.py": {
-      "max_hunks": 12,
-      "max_hunk_lines": 16
+      "max_hunks": 13,
+      "max_hunk_lines": 21
     },
     "tools/squant/scale_qat_train.py": {
       "max_hunks": 1,

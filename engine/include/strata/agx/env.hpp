@@ -110,7 +110,7 @@ struct EnvFlags {
     bool disjoint_draft_scratch = false;   // STRATA_DISJOINT_DRAFT_SCRATCH
     bool pf_i8_2cta = false;               // STRATA_PF_MOE_I8_2CTA (40/40 Q4_K_S + IQ3_S INT8 TC prefill)
     bool marlin_repack = false;            // STRATA_MARLIN_REPACK (opt-in pack-trunk40 v2 Marlin TC pre-swizzle, default 0)
-    bool pf_dm16_e4m3 = false;             // STRATA_PF_E4M3_DM16
+    bool pf_dm16_e4m3 = false;             // STRATA_PF_MOE_FP16_OUT (legacy alias: STRATA_PF_E4M3_DM16)
     bool pf_hc_imma = false;               // STRATA_PF_HC_IMMA
     bool pf_hc_down_silu_bf16 = false;     // STRATA_PF_HC_DOWN_SILU_BF16 (fused BF16->FP32 MMA + SiLU -> lo16 prefill HC down, default 0)
     bool pf_shexp_imma = false;            // STRATA_PF_SHEXP_IMMA
@@ -134,7 +134,7 @@ struct EnvFlags {
     // ---- PLE Hugepage RAM & Distributed Per-GPU Hot VRAM Cache ----
     bool     ple_hugepage_ram = false;     // STRATA_PLE_HUGEPAGE_RAM (2 MiB THP / 1 GiB hugetlb)
     bool     ple_gather_pool = false;      // STRATA_PLE_GATHER_POOL
-    bool     ple_postops_fast = false;     // STRATA_PLE_POSTOPS_FAST (24-CTA sm_89+)
+    bool     ple_postops_fast = false;     // STRATA_PLE_POSTOPS_COALESCED_24CTA (legacy aliases: STRATA_PLE_POSTOPS_FAST, STRATA_QWEN4_PLE_POSTOPS_FAST)
     bool     ple_history_rewind = false;   // STRATA_PLE_HISTORY_REWIND (0-ULP 1-row PLE norm capture + rewind commit, 8/9 dc_hist VRAM savings, default 0)
     uint64_t ple_vram_cache_mib = 0;       // STRATA_PLE_VRAM_CACHE_MIB (total or per-GPU budget; 0=off)
     uint64_t ple_vram_per_gpu_mib = 0;     // STRATA_PLE_VRAM_PER_GPU_MIB (explicit per-GPU distributed BF16 PLE MiB)
@@ -166,12 +166,12 @@ struct EnvFlags {
     // ---- Decode Kernels (GDN / QSA / HC) ----
     bool qsa_idx_fp8 = false;              // STRATA_QSA_IDX_FP8 (deprecated 1-release compatibility no-op)
     int  qsa_indexer_tc = 0;               // STRATA_QSA_INDEXER_TC (0=off, 1=INT8 TC+Bitonic+ExactRescore, 2=sm_89 FP8 E4M3 TC+Bitonic+ExactRescore, 3=INT8 TC+Bitonic fast, 4=FP8 E4M3 TC+Bitonic fast)
-    int  qsa_indexer_tc_zeroshadow = 0;    // STRATA_QSA_INDEXER_TC_ZEROSHADOW (0=off, 1=in-place INT8 K_GRP=32 144B/blk, 2=in-place FP16 256B/blk)
-    bool qsa_zs_pf_tiled = false;          // STRATA_QSA_ZS_PF_TILED (QM=32 tiled Zero-Shadow INT8/FP16 prefill block scorer with 16x key reuse, default 0)
-    bool qsa_topk_gvr = false;             // STRATA_QSA_TOPK_GVR (deprecated 1-release compatibility no-op)
+    int  qsa_indexer_tc_zeroshadow = 0;    // STRATA_QSA_INDEXER_TC_INPLACE (legacy: STRATA_QSA_INDEXER_TC_ZEROSHADOW; 0=off, 1=in-place INT8 K_GRP=32, 2=in-place FP16)
+    bool qsa_zs_pf_tiled = false;          // STRATA_QSA_INPLACE_PF_TILED (legacy: STRATA_QSA_ZS_PF_TILED; QM=32 tiled in-place INT8/FP16 prefill block scorer)
+    bool qsa_topk_gvr = false;             // STRATA_QSA_TOPK_GVR
     bool hc_wide_fused = false;            // STRATA_HC_WIDE_FUSED
-    bool shm_token_ring = false;           // STRATA_SHM_TOKEN_RING (atomic SPSC SHM token ring with mutex-guarded lifecycle, default 0)
-    bool ruling4_filter = false;           // STRATA_AGX_RULING4 (explicit opt-in; keeps upstream nv_defaults_test intact)
+    bool shm_token_ring = false;           // STRATA_SHM_TOKEN_RING (lock-free SPSC SHM token ring, default 0)
+    bool ruling4_filter = false;           // STRATA_AGX_ARCH_DEFAULTS_FILTER (legacy: STRATA_AGX_RULING4; keeps upstream nv_defaults_test intact)
 
     // ---- Vision Zero-Copy Shared-Memory & CUDA IPC Transport ----
     bool vision_shm_ipc = false;           // STRATA_VISION_SHM_IPC (opt-in zero-copy POSIX shm / memfd ring)
@@ -192,20 +192,20 @@ struct EnvFlags {
     bool        burst_edit = false;                 // STRATA_BURST_EDIT (OpenAI prediction shadow view for SuffixDrafter, default 0)
 
     // ---- Dormant Silicon & Microarchitectural Levers (opt-in default=0) ----
-    int         vulcan_mtp_24_sparse = 0;            // STRATA_MTP_24_SPARSE (0=off, 1=Wanda W4A8 2:4, 2=Mag W4A8 2:4, 3=Wanda INT8 2:4, 4=Mag INT8 2:4, 5=W24C collector)
-    std::string vulcan_mtp_24_calib_path;            // STRATA_MTP_24_CALIB_PATH (optional activation-norm calibration file for Wanda 2:4)
-    int         vulcan_qsa_coarse_s4 = 0;            // STRATA_QSA_COARSE_S4 (0=off, 1=INT4 m8n8k32.s4 Stage-1 + exact Stage-2 rescore)
-    int         vulcan_qsa_coarse_s4_oversample = 4; // STRATA_QSA_COARSE_S4_OVERSAMPLE (coarse candidate multiplier, 2..8, default 4)
-    int         vulcan_vit_fp8_tc = 0;               // STRATA_VIT_FP8_TC (0=off, 1=sm_89 FP8 E4M3 per-tensor, 2=per-row dynamic, 3=K_GRP=128 block-scaled QMMA)
+    int         mtp_24_sparse = 0;            // STRATA_MTP_24_SPARSE (0=off, 1=Wanda W4A8 2:4, 2=Mag W4A8 2:4, 3=Wanda INT8 2:4, 4=Mag INT8 2:4, 5=W24C collector)
+    std::string mtp_24_calib_path;            // STRATA_MTP_24_CALIB_PATH (optional activation-norm calibration file for Wanda 2:4)
+    int         qsa_coarse_s4 = 0;            // STRATA_QSA_COARSE_S4 (0=off, 1=INT4 m8n8k32.s4 Stage-1 + exact Stage-2 rescore)
+    int         qsa_coarse_s4_oversample = 4; // STRATA_QSA_COARSE_S4_OVERSAMPLE (coarse candidate multiplier, 2..8, default 4)
+    int         vit_fp8_tc = 0;               // STRATA_VIT_FP8_TC (0=off, 1=sm_89 FP8 E4M3 per-tensor, 2=per-row dynamic, 3=K_GRP=128 block-scaled QMMA)
     int         vit_fp8_protect_ends = 0;            // STRATA_VIT_FP8_PROTECT_ENDS (0=off, 1=blk.0+26, 2=blk.0+26+mm.0+mm.2, 3=blk.0+1+25+26+mm.0+mm.2)
-    bool        vulcan_base2_ex2_sfu = false;        // STRATA_BASE2_EX2_SFU (base-2 MUFU.EX2 + audited MUFU.TANH SFU offload)
-    bool        vulcan_const_ldc_lut = false;        // STRATA_CONST_LDC_LUT (warp-uniform __constant__ LDC 1-cycle LUT broadcasts)
-    bool        vulcan_triple_pipe = false;          // STRATA_VULCAN_TRIPLE_PIPE (2-stage sw[2] / 3-stage sw[3] LOP3+PRMT || IMMA || LDGSTS overlap)
-    bool        vulcan_l2_persist = false;           // STRATA_VULCAN_L2_PERSIST (partition-aware GA102 <=2.8 MiB / AD102 48-54 MiB L2)
-    int         vulcan_l2_persist_mib = 0;           // STRATA_VULCAN_L2_PERSIST_MIB (0=arch auto ceiling, >0 explicit MiB clamped to arch cap)
-    bool        vulcan_vision_tex_hw = false;        // STRATA_VISION_TEX_HW (NVDEC nvJPEG + TEX cudaTextureObject_t zero-SM 1440p prep)
-    bool        vulcan_dma_ce = false;               // STRATA_VULCAN_DMA_CE (dedicated DMA Copy Engine non-blocking stream routing)
-    int         vulcan_dma_ce_min_kib = 64;          // STRATA_VULCAN_DMA_CE_MIN_KIB (DMA CE payload crossover KiB, 16..4096, default 64)
+    bool        base2_ex2_sfu = false;        // STRATA_BASE2_EX2_SFU (base-2 MUFU.EX2 + audited MUFU.TANH SFU offload)
+    bool        const_ldc_lut = false;        // STRATA_CONST_LDC_LUT (warp-uniform __constant__ LDC 1-cycle LUT broadcasts)
+    bool        short_mma_ovlp_mode = false;        // STRATA_MOE_SHORT_MMA_OVLP_MODE (legacy: STRATA_VULCAN_TRIPLE_PIPE; 2/3-stage LOP3+PRMT || IMMA || LDGSTS overlap)
+    bool        l2_persist_split = false;           // STRATA_L2_PERSIST_SPLIT (legacy: STRATA_VULCAN_L2_PERSIST; partition-aware GA102 <=2.8 MiB / AD102 48-54 MiB L2)
+    int         l2_persist_split_mib = 0;           // STRATA_L2_PERSIST_SPLIT_MIB (legacy: STRATA_VULCAN_L2_PERSIST_MIB; 0=arch auto ceiling, >0 explicit MiB)
+    bool        vision_tex_hw = false;              // STRATA_VISION_TEX_HW (NVDEC nvJPEG + TEX cudaTextureObject_t zero-SM 1440p prep)
+    bool        dma_ce = false;                     // STRATA_VISION_DMA_CE (legacy: STRATA_VULCAN_DMA_CE; dedicated DMA Copy Engine async stream routing)
+    int         dma_ce_min_kib = 64;                // STRATA_VISION_DMA_CE_MIN_KIB (legacy: STRATA_VULCAN_DMA_CE_MIN_KIB; crossover KiB, 16..4096, default 64)
 
     // ---- Zero-Copy Parallel Shared-Memory Grammar Bitmask Pool (opt-in default=0) ----
     bool        shm_grammar_mask = false;           // STRATA_SHM_GRAMMAR_MASK (zero-copy slotted SHM grammar mask exchange, default 0)
@@ -231,7 +231,7 @@ struct EnvFlags {
     bool        slot_read_cold_nodrain = false;     // STRATA_SLOT_READ_COLD_NODRAIN (exempt cold short slot_read=1 from pipe_drain under strict invariants, default 0)
     bool        badmit_mtp_ring_async = false;      // STRATA_BADMIT_MTP_RING_ASYNC (2-slot event-fenced async MTP bounce ring during BADMIT, default 0)
     bool        contig_snapshot_mtp = false;        // STRATA_CONTIG_SNAPSHOT_MTP (snapshot & multicast blk.40 MTP KV alongside trunk prefix, default 0)
-    bool        bgeni_binary_ipc = false;           // STRATA_BGENI_BINARY_IPC (binary int32 LE BGENIB framing for vision requests, default 0)
+    bool        bgeni_binary_ipc = false;           // STRATA_VISION_IPC_BINARY (legacy: STRATA_BGENI_BINARY_IPC; binary int32 LE BGENIB framing for vision requests)
     bool        badmit_vision_pack = false;         // STRATA_BADMIT_VISION_PACK (dedicated vision-only BADMIT BGBDI cohort packing, default 0)
     int         badmit_vision_pack_max = 4;         // STRATA_BADMIT_VISION_PACK_MAX (max packed vision tickets per BADMIT cohort, default 4, clamped 1..16)
 
@@ -258,8 +258,8 @@ const EnvFlags& env() noexcept;
 /// Force re-reading environment variables (intended for unit tests only).
 void reset_env_for_tests() noexcept;
 
-/// NVIDIA default-override filter seam called via 1-line hook in src/core/nv_defaults.cpp.
-/// Only active when STRATA_AGX_RULING4=1 is set so upstream nv_defaults_test stays green.
+/// Arch defaults filter seam called via 1-line hook in src/core/nv_defaults.cpp.
+/// Active when STRATA_AGX_ARCH_DEFAULTS_FILTER=1 (legacy alias: STRATA_AGX_RULING4=1) is set.
 void filter_nv_defaults(std::vector<std::pair<std::string, std::string>>& t, int major, int minor);
 
 }  // namespace strata::agx

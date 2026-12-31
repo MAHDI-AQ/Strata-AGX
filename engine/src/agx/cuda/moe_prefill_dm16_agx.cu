@@ -58,12 +58,16 @@ dm_f32_to_f16_scalar_kernel(const float* __restrict__ src_f32, uint16_t* __restr
 
 }  // namespace
 
-bool try_moe_prefill_dm16_native(const AgxMoeNativeArgs& args) noexcept {
-    // Never write FP16 into `dm` unless caller explicitly requested DM16 (`args.dm16_want == true`).
+bool try_moe_prefill_fp16_out_native(const AgxMoeNativeArgs& args) noexcept {
+    // Never write FP16 into `dm` unless caller explicitly requested FP16 down output (`args.dm16_want == true`).
     if (!args.dm16_want || !strata::agx::env().pf_dm16_e4m3) return false;
     // Delegate to the unified 2-CTA/SM INT8 TC DM16 path (2x faster than Ada half-rate FP8:
     // 660 TOPS INT8 vs 330 TFLOPS FP8, and KL-clean on both sm_86 and sm_89).
     return try_moe_prefill_i8_2cta_native(args);
+}
+
+bool try_moe_prefill_dm16_native(const AgxMoeNativeArgs& args) noexcept {
+    return try_moe_prefill_fp16_out_native(args);
 }
 
 void convert_dm_f32_to_f16_agx(const float* src_f32, uint16_t* dst_f16, int64_t n_elems, void* stream) noexcept {

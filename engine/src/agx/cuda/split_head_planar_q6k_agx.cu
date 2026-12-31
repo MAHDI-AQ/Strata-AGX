@@ -1,8 +1,20 @@
-// src/agx/cuda/split_head_planar_q6k_agx.cu - In-place 16-row block-planar Q6_K (hi4/lo2)
-// two-pass exact screening and rescore (`STRATA_SPLIT_HEAD_PLANAR_Q6K=1`, default 0; sm_80+;
-// 0 B ptxas reg-spills). Compiled without `-use_fast_math` for IEEE-754 directed-rounding
-// interval bounds (`__fmul_ru`/`__fmaf_ru`/`__fsub_rd`/`__fadd_ru`) and 0-ULP Pass-2 rescore
-// matching `bm64_eval_q6k_nrange`; falls back to 1-pass exact on >18% survival or non-finite.
+// src/agx/cuda/split_head_planar_q6k_agx.cu - In-Place 16-Row Block-Planar Q6_K (hi4/lo2)
+// Exact 2-Pass Screening with PTX Directed-Rounding Outward Enclosure & 0.0-ULP Pass-2 Rescore
+// (`STRATA_SPLIT_HEAD_PLANAR_Q6K=1`, default 0; sm_80+; 0 B STACK/LOCAL spills).
+//
+// Self-contained -rdc=false CUDA sidecar TU (compiled WITHOUT `-use_fast_math` for exact IEEE-754
+// directed rounding `__fmul_ru`, `__fmaf_ru`, `__fsub_rd`, `__fadd_ru`, `__float2half_ru`):
+//   1. In-place load-time repack (`+0.00 MiB` VRAM, 26,880 B SMEM/16-row tile, `0` opt-in SMEM)
+//      + exact AoS `gather_rows` unpack (`memcmp == 0`).
+//   2. Pass-1 Form B exact-interval screening over `hi4/sc/d` ONLY (`69.52%` bytes, 100% skips `lo2`),
+//      plain `cp.async.cg` 16B staging (no `.L2::cache_hint` on sm_8x `cp.async`),
+//      zero bank conflicts (`sw_hi4[2][64][36]`), zero `LDS.U16`, zero `__funnelshift_r`,
+//      exact PTX outward enclosure (`m_safe = __fmaf_ru(m, 1.002f, 1e-6f)` -> `[lo, hi]`),
+//      and L2-resident rounded-UP FP16 `d_row_hi_f16` (`STG.E`, NOT `.cs`).
+//   3. Clustering-immune threshold (`tau_64` / `tau_1`) + L2-hot warp-ballot row filter (fail-closed
+//      on >18% survival or non-finite -> exact 1-pass planar fallback).
+//   4. 1-warp/row Pass-2 exact rescore reproducing `bm64_eval_q6k_nrange`'s `(chunk, n, half16, qid)`
+//      FP32 FMA order bit-for-bit (`0.0-ULP` `memcmp == 0` across `TP1==TP2==TP3==TP4` & `native_mmvq`).
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/split_head_planar_q6k.hpp"
@@ -35,10 +47,10 @@ static_assert(sizeof(PlanarQ81Block) == 36, "PlanarQ81Block must be 36 B");
 
 #if defined(__CUDACC__)
 
-__device__ __forceinline__ void planar_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+__device__ __forceinline__ void planar_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    // Omit .L2::cache_hint on cp.async.cg (unsupported on sm_89).
+    // sm_8x hardware rule: never emit .L2::cache_hint on cp.async.cg (illegal instruction on Ampere/Ada).
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
                  :: "r"(saddr), "l"(gmem_ptr)
                  : "memory");
@@ -339,7 +351,7 @@ __device__ __forceinline__ void planar_stage_chunk_pass1(
             planar_row_plane_ptrs(planar_w, nsb, full_rows, gr, p_hi4, p_sc, p_d, p_lo2);
             const uint8_t* src = p_hi4 + static_cast<size_t>(chunk) * kPlanarQ6kHi4SbBytes + v4 * 16;
             if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
-                planar_cp_async_16(dst4, src);
+                planar_cp_async_cg_16(dst4, src);
             } else {
                 const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
                 *dst4 = make_uint4(s32[0], s32[1], s32[2], s32[3]);
@@ -358,7 +370,7 @@ __device__ __forceinline__ void planar_stage_chunk_pass1(
             planar_row_plane_ptrs(planar_w, nsb, full_rows, gr, p_hi4, p_sc, p_d, p_lo2);
             const uint8_t* sc_src = p_sc + static_cast<size_t>(chunk) * kPlanarQ6kScSbBytes;
             if ((reinterpret_cast<uintptr_t>(sc_src) & 15u) == 0u) {
-                planar_cp_async_16(sc_dst, sc_src);
+                planar_cp_async_cg_16(sc_dst, sc_src);
             } else {
                 const uint16_t* s16 = reinterpret_cast<const uint16_t*>(sc_src);
                 uint16_t* d16 = reinterpret_cast<uint16_t*>(s_sc[r]);
@@ -389,7 +401,7 @@ __device__ __forceinline__ void planar_stage_chunk_exact(
             planar_row_plane_ptrs(planar_w, nsb, full_rows, gr, p_hi4, p_sc, p_d, p_lo2);
             const uint8_t* src = p_lo2 + static_cast<size_t>(chunk) * kPlanarQ6kLo2SbBytes + v4 * 16;
             if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
-                planar_cp_async_16(dst4, src);
+                planar_cp_async_cg_16(dst4, src);
             } else {
                 const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
                 uint16_t* d16 = reinterpret_cast<uint16_t*>(dst4);

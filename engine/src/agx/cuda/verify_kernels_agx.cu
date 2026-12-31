@@ -2,7 +2,7 @@
 // Promoter Install, and legacy PLE Postops compatibility stub.
 //
 // Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (WITHOUT -use_fast_math).
-// 0-ULP 24-CTA `ple_postops_slot_batch_24cta_sm89_kernel` lives in `ple_postops_fast_agx.cu`
+// 0-ULP 24-CTA `ple_postops_slot_batch_24cta_kernel` lives in `ple_postops_fast_agx.cu`
 // compiled with `--use_fast_math` matching upstream `native_ple_postops.cu`.
 // Zero ptxas reg-spills across sm_86 and sm_89.
 
@@ -384,7 +384,7 @@ __global__ void ple_install_promoted_agx_kernel(
 
 // Legacy compatibility kernel retained for existing agx_cuda_parity_test.cu coverage.
 __launch_bounds__(256, 4)
-__global__ void ple_postops_24cta_sm89_kernel(
+__global__ void ple_postops_24cta_kernel(
     const float* ple_in,
     const float* gate_w,
     const float* up_w,
@@ -444,7 +444,7 @@ bool try_ple_postops_24cta_sm89(const float* ple_in, const void* gate_w, const v
     if (cc < 89) return false;
     if (ple_in == nullptr || gate_w == nullptr || up_w == nullptr || residual_io == nullptr) return false;
     if (n_tokens <= 0 || dim <= 0) return false;
-    ple_postops_24cta_sm89_kernel<<<24u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+    ple_postops_24cta_kernel<<<24u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         ple_in, static_cast<const float*>(gate_w), static_cast<const float*>(up_w),
         residual_io, n_tokens, dim);
     return cudaGetLastError() == cudaSuccess;

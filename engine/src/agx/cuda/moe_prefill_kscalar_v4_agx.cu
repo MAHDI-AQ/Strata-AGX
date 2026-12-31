@@ -1,6 +1,6 @@
 // src/agx/cuda/moe_prefill_kscalar_v4_agx.cu - prefill-v4 Stage 1A: 3-Bucket Dynamic Work-Stealing
 // INT8 Tensor Core MoE Prefill Sidecar for ALL 40/40 layers (IQ4_XS, Q4_K, Q3_K, Q2_K) on sm_86 & sm_89
-// (`STRATA_PF_MOE_KSCALAR_V3=3` or `STRATA_PF_MOE_KSCALAR_V4=1`, default 0).
+// (`STRATA_PF_MOE_I8TC_MODE=3`, legacy aliases `STRATA_PF_MOE_KSCALAR_V3=3` / `STRATA_PF_MOE_KSCALAR_V4=1`, default 0).
 //
 // Verified Architecture (<= 45 KiB SMEM, 2 CTAs/SM, 0 B ptxas reg-spills on sm_86;sm_89,
 // 0 .L2::cache_hint on cp.async, 0-ULP exact IMMA.16832.S8, CUDA-Graph safe via cudaMemsetAsync):

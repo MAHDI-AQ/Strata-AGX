@@ -19,7 +19,7 @@
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/device_profile.hpp"
 #include "strata/agx/env.hpp"
-#include "strata/agx/vulcan_sfu_ldc_math.cuh"
+#include "strata/agx/sfu_base2_math.cuh"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 
@@ -638,7 +638,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
     // When Base2Sfu is active, gate is pre-scaled once by log2(e) so 64x64 P/A loops emit raw MUFU.EX2.
     auto load_compensated_gamma = [&](int vh) {
         if (tid < kCH) {
-            const float g_s = Base2Sfu ? kVulcanLog2E : 1.0f;
+            const float g_s = Base2Sfu ? kAgxLog2E : 1.0f;
             s_gam_hi[tid] = (tid < n) ? (gate[(tb + tid) * hv + vh] * g_s) : 0.0f;
             s_bet[tid] = (tid < n) ? beta[(tb + tid) * hv + vh] : 0.0f;
         }
@@ -677,9 +677,9 @@ gdn_flashqla_v2_kkt_solve_kernel(
                 const float g_i = __fadd_rn(s_gam_hi[tid], s_gam_lo[tid]);
                 const float dg_end = fqla2_dd_sub(gL_hi, gL_lo, s_gam_hi[tid], s_gam_lo[tid]);
                 sc_v = make_float4(s_bet[tid],
-                                   Base2Sfu ? vulcan_ex2_ftz(g_i) : expf(g_i),
-                                   Base2Sfu ? vulcan_ex2_ftz(dg_end) : expf(dg_end),
-                                   Base2Sfu ? (g_i * kVulcanLn2) : g_i);
+                                   Base2Sfu ? agx_ex2_ftz(g_i) : expf(g_i),
+                                   Base2Sfu ? agx_ex2_ftz(dg_end) : expf(dg_end),
+                                   Base2Sfu ? (g_i * kAgxLn2) : g_i);
             }
             sc_out[(static_cast<size_t>(ch) * hv + vh) * kCH + tid] = sc_v;
         }
@@ -695,7 +695,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
             float pv = 0.0f;
             if (t < n && i <= t) {
                 const float dg = fqla2_dd_sub(s_gam_hi[t], s_gam_lo[t], s_gam_hi[i], s_gam_lo[i]);
-                pv = (Base2Sfu ? vulcan_ex2_ftz(dg) : expf(dg)) * u_main.gram[1][idx];
+                pv = (Base2Sfu ? agx_ex2_ftz(dg) : expf(dg)) * u_main.gram[1][idx];
             }
             p_loc[m] = pv;
             p_max = fmaxf(p_max, fabsf(pv));
@@ -726,7 +726,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
             // Temporarily stash p_scale in .y and exp(gL) in .w; Phase 3 fills w_scale in .x.
             const float gL_val = __fadd_rn(gL_hi, gL_lo);
             scales_out[static_cast<size_t>(ch) * hv + vh] = make_float4(
-                1.0f, fqla2_pow2(-eP), 0.0f, Base2Sfu ? vulcan_ex2_ftz(gL_val) : expf(gL_val));
+                1.0f, fqla2_pow2(-eP), 0.0f, Base2Sfu ? agx_ex2_ftz(gL_val) : expf(gL_val));
         }
         __syncthreads();
     }
@@ -753,7 +753,7 @@ gdn_flashqla_v2_kkt_solve_kernel(
             float a_val = 0.0f;
             if (t < n && i < t) {
                 const float dg = fqla2_dd_sub(s_gam_hi[t], s_gam_lo[t], s_gam_hi[i], s_gam_lo[i]);
-                a_val = s_bet[t] * (Base2Sfu ? vulcan_ex2_ftz(dg) : expf(dg)) * u_main.gram[0][idx];
+                a_val = s_bet[t] * (Base2Sfu ? agx_ex2_ftz(dg) : expf(dg)) * u_main.gram[0][idx];
             }
             if (t < 32 && i < 32) {
                 s_A00[t][i] = a_val;
@@ -1556,7 +1556,7 @@ bool gdn_flashqla_v2_chunk_scan_and_norm(
     if (!sc.kq || !sc.W || !sc.P || !sc.sc || !sc.scales) return false;
 
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    const bool base2_sfu = env().vulcan_base2_ex2_sfu;
+    const bool base2_sfu = env().base2_ex2_sfu;
     int scan_ntl = 8;
     {
         const DevicePolicyOverrides ov = read_device_policy_overrides_from_env_agx();

@@ -67,8 +67,9 @@ bool try_moe_prefill_iq_gu_stage_agx(const AgxMoeNativeArgs& args, bool fp32_h_t
 bool try_moe_prefill_iq_down_stage_agx(const AgxMoeNativeArgs& args, bool use_dm16) noexcept;
 bool try_moe_prefill_iq_rot_quant_h_agx(const AgxMoeNativeArgs& args) noexcept;
 
-/// Launches AGX sm_89 E4M3_ASYNC DM16 MoE prefill (opt-in STRATA_PF_E4M3_DM16=1).
-/// Returns true if handled, false to fall through.
+/// Launches AGX dual-arch INT8 TC MoE prefill with FP16 down output (opt-in `STRATA_PF_MOE_FP16_OUT=1`,
+/// 1-release legacy alias `STRATA_PF_E4M3_DM16=1`). Returns true if handled, false to fall through.
+bool try_moe_prefill_fp16_out_native(const AgxMoeNativeArgs& args) noexcept;
 bool try_moe_prefill_dm16_native(const AgxMoeNativeArgs& args) noexcept;
 
 /// Direct dense prefill GEMM dispatch descriptor for grouped INT8 TC (W8I8_KGRP=32/128,
