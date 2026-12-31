@@ -16,12 +16,12 @@ Full artifact SHA-256 hashes and driver attribution: [ATTRIBUTION.md](ATTRIBUTIO
 <details>
 <summary><b>Protocol, prefix-reuse, MTP &amp; BF16/IMMA KL physics disclosures</b></summary>
 
-- **Prefill prefix reuse (`aiperf` vs. strict `0%`-cache cold stress):** `aiperf` draws synthetic English prose prompts and reuses `--random-seed 42` prefixes sequentially across `pf_8k -> pf_32k -> pf_64k -> pf_131k` (`4×4090*` `cache_read_pct`: `0.0%`, `24.98%`, `49.98%`, `49.99%`, identical across `R0..R3`; `2×3090`: `0.0%` at `8K`/`32K`, `41.00%` AGX vs. `24.99%` Vanilla at `64K`). Under strict `0%`-cache uniform-vocab cold stress (`dual_rig_showcase_summary.json`), both engines scale `~1.6×` slower (`49.2K`–`51.5K` vs. `22.3K`–`23.0K`) with the same `~2.24×` speedup ratio.
+- **Prefill prefix reuse (`aiperf` vs. strict `0%`-cache cold stress):** `aiperf` draws synthetic English prose prompts and reuses `--random-seed 42` prefixes sequentially across `pf_8k -> pf_32k -> pf_64k -> pf_131k` (`4×4090*` `cache_read_pct`: `0.0%`, `24.98%`, `49.98%`, `49.99%`, identical across `R0..R3`; `2×3090`: `0.0%` at `8K`/`32K`, `41.00%` AGX vs. `24.99%` Vanilla at `64K`). Under strict `0%`-cache uniform-vocab cold stress (`dual_rig_showcase_summary.json`), both engines scale `~1.6×` slower (`49.2K`-`51.5K` vs. `22.3K`-`23.0K`) with the same `~2.24×` speedup ratio.
 - **MTP trade-off (`bmtp=0` vs. `bmtp=1`):** On synthetic random-text `aiperf` prompts (`ignore_eos:true`), `R1` (`bmtp=0`: `2,563.7 tok/s`) edges `R2`/`R3` (`bmtp=1`: `2,365.4` / `2,402.1 tok/s`) at `c=24`, whereas `bmtp=1` gains `+56.7%` over `bmtp=0` at `c=4` (`+79.4%` over Vanilla), cuts `c=24` power `-13.5%` (`+10.7%` `tok/J` to `2.385 tok/J`), and reaches `72.3%` draft acceptance (`2,848.8` e2e / `3,120.8` pure `tok/s`) on real-text multi-agent workloads.
-- **KL physics (internal vs. cross-engine):** Internal `batch_mtp=1 vs 0` and all-slot `>2K` M-RoPE parity are bit-exact **`KL = 0.000000`** (`78/78` & `72/72` on `4×4090*`; `42/42` & `36/36` on `2×3090`). Against clean upstream `v0.2.42` (`64056e7d7`), 0-LoRA AGX records `57/78` top-1 (`p50 KL = 0.31`, `mean KL = 0.5969`, `max KL = 4.7095`) on `4×4090*` from opt-in BF16/IMMA rounding — dominated by a single `3.8K`-token `</think>`-vs-`"6"` boundary flip (`T4096_ops_s11`) that flips the opposite way on `T4096_ops_s14` — and `38/42` (`mean KL = 0.3134`, `max KL = 1.4891`) on `2×3090`.
+- **KL physics (internal vs. cross-engine):** Internal `batch_mtp=1 vs 0` and all-slot `>2K` M-RoPE parity are bit-exact **`KL = 0.000000`** (`78/78` & `72/72` on `4×4090*`; `42/42` & `36/36` on `2×3090`). Against clean upstream `v0.2.42` (`64056e7d7`), 0-LoRA AGX records `57/78` top-1 (`p50 KL = 0.31`, `mean KL = 0.5969`, `max KL = 4.7095`) on `4×4090*` from opt-in BF16/IMMA rounding - dominated by a single `3.8K`-token `</think>`-vs-`"6"` boundary flip (`T4096_ops_s11`) that flips the opposite way on `T4096_ops_s14` - and `38/42` (`mean KL = 0.3134`, `max KL = 1.4891`) on `2×3090`.
 - **L2 Host-RAM vs. L3 NVMe KV restore:** In the `150K` KV resume gate (`110.16 ms`, `99.98%` hit, `28.38×` vs. `3,126.27 ms` cold), 100% of restored tokens came from **L2 Host-RAM** (`from SSD = 0`; L3 NVMe `O_DIRECT` spill was blocked by `global_tbw_governor(): force_ram_only`).
 - **`2×3090` Vanilla gaps:** `vanilla_0l/bfcl_v4` exited with `APITimeoutError` after `1,690.5 s` (`rc=1`; AGX finished in `401.9 s` / `377.9 s`), and Vanilla `2×3090` did not ship `strata-vision`.
-- **Hardware note:** `*` marks `2×–4× RTX 4090` running `tinygrad` `BAR1-P2P` + `gpu_unlock`.
+- **Hardware note:** `*` marks `2×-4× RTX 4090` running `tinygrad` `BAR1-P2P` + `gpu_unlock`.
 
 </details>
 
@@ -51,7 +51,7 @@ Config: `--batch 24 --batch-groups 4 --ple-io anon --kv q4_0`, `-DSTRATA_WINDOW_
 </thead>
 <tbody>
 <tr><td><b>R0. Upstream <code>v0.2.42</code></b> (0L)</td><td>32,671</td><td>37,218</td><td>2,008</td><td>3,523</td><td>463.6</td><td>754.0</td><td>1,300.9</td><td>18.14</td><td>1.670</td><td>763</td><td>86.01</td><td>55.32</td><td>87.50</td><td>90.24</td></tr>
-<tr><td><b>R1. Strata-AGX</b> (0L, <code>bmtp=0</code>)</td><td>71,288</td><td>80,447</td><td>920</td><td>1,629</td><td>530.8</td><td>994.4</td><td><b>2,563.7</b></td><td><b>8.87</b></td><td>2.155</td><td>1,110</td><td>—†</td><td>—†</td><td>—†</td><td>—†</td></tr>
+<tr><td><b>R1. Strata-AGX</b> (0L, <code>bmtp=0</code>)</td><td>71,288</td><td>80,447</td><td>920</td><td>1,629</td><td>530.8</td><td>994.4</td><td><b>2,563.7</b></td><td><b>8.87</b></td><td>2.155</td><td>1,110</td><td> - †</td><td> - †</td><td> - †</td><td> - †</td></tr>
 <tr><td><b>R2. Strata-AGX</b> (0L, <code>bmtp=1</code>)</td><td><b>73,015</b></td><td><b>82,899</b></td><td><b>898</b></td><td><b>1,581</b></td><td><b>831.9</b></td><td><b>1,337.1</b></td><td>2,365.4</td><td>9.72</td><td>2.336</td><td>975</td><td>85.70</td><td><b>59.57</b></td><td>82.50</td><td>90.24</td></tr>
 <tr><td><b>R3. Strata-AGX Prod</b> (<code>+LoRA :0.5</code>)</td><td>71,356</td><td>82,130</td><td>919</td><td>1,596</td><td>830.2</td><td>1,271.2</td><td>2,402.1</td><td>9.55</td><td><b>2.385</b></td><td>961</td><td><b>86.58</b></td><td>55.32</td><td><b>95.00</b></td><td><b>93.29</b></td></tr>
 </tbody>
@@ -61,7 +61,7 @@ Config: `--batch 24 --batch-groups 4 --ple-io anon --kv q4_0`, `-DSTRATA_WINDOW_
 
 ---
 
-## 2. `4× RTX 4090*` (`96 GiB`, Ada `sm_89`) — Official `NVIDIA aiperf` & Silicon Gates
+## 2. `4× RTX 4090*` (`96 GiB`, Ada `sm_89`) - Official `NVIDIA aiperf` & Silicon Gates
 
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig1">
 <picture>
@@ -98,8 +98,8 @@ Prefill throughput (`prefill_throughput_per_user_p50`, `tok/s`) and `TTFT p50` (
 <tr><td><code>pf_32k</code></td><td>24.98</td><td>22,132</td><td>1,483</td><td>46,170</td><td>710</td><td>46,782</td><td>701</td><td><b>47,140</b></td><td><b>695</b></td><td>2.13×</td></tr>
 <tr><td><code>pf_64k</code></td><td>49.98</td><td>32,671</td><td>2,008</td><td>71,288</td><td>920</td><td><b>73,015</b></td><td><b>898</b></td><td>71,356</td><td>919</td><td>2.18×</td></tr>
 <tr><td><code>pf_131k</code></td><td>49.99</td><td>37,218</td><td>3,523</td><td>80,447</td><td>1,629</td><td><b>82,899</b></td><td><b>1,581</b></td><td>82,130</td><td>1,596</td><td>2.21×</td></tr>
-<tr><td><code>cold_64k</code></td><td>0.00</td><td>22,330</td><td>2,980</td><td>—†</td><td>—†</td><td>—†</td><td>—†</td><td><b>49,199</b></td><td><b>1,382</b></td><td>2.20×</td></tr>
-<tr><td><code>cold_131k</code></td><td>0.00</td><td>23,023</td><td>5,785</td><td>—†</td><td>—†</td><td>—†</td><td>—†</td><td><b>51,513</b></td><td><b>2,626</b></td><td>2.24×</td></tr>
+<tr><td><code>cold_64k</code></td><td>0.00</td><td>22,330</td><td>2,980</td><td> - †</td><td> - †</td><td> - †</td><td> - †</td><td><b>49,199</b></td><td><b>1,382</b></td><td>2.20×</td></tr>
+<tr><td><code>cold_131k</code></td><td>0.00</td><td>23,023</td><td>5,785</td><td> - †</td><td> - †</td><td> - †</td><td> - †</td><td><b>51,513</b></td><td><b>2,626</b></td><td>2.24×</td></tr>
 </tbody>
 </table>
 
@@ -136,7 +136,7 @@ Prefill throughput (`prefill_throughput_per_user_p50`, `tok/s`) and `TTFT p50` (
 </tbody>
 </table>
 
-**Fixed-Concurrency Latency — `TTFT p50 (ms)` & `ITL p95 (ms)`:**
+**Fixed-Concurrency Latency - `TTFT p50 (ms)` & `ITL p95 (ms)`:**
 
 <table>
 <thead>
@@ -219,7 +219,7 @@ Image + 128-token prompt to 128 output tokens (`mmproj-Qwen4-35B-A3B-BF16.gguf`)
 </table>
 
 - **Real-text & silicon gates:** `c=24` real-text `2,848.8` e2e / `3,120.8` pure (`72.3%` DAR, `dual_rig_showcase_summary.json`); `Chaos 110 PASS` (`110/110` in `92.56 s`, `0` stalls `>2 s`, `max_gap = 858.4 ms`, `0` bleed/canary/unclosed `<think>`); `150K` **L2 Host-RAM** restore `110.16 ms` (`99.98%` hit, `28.38×` vs. `3,126.3 ms` cold, `from SSD = 0`).
-- **Disclosed TTFT regression:** At `dec_128_512` `c=24`, TTFT p50 rises `230.4 -> 345.8 ms` (`R2`) / `412.2 ms` (`R3`, `R1 413.3 ms`) while aggregate throughput rises `+81.8%`–`+97.1%` and ITL p95 drops `-46.4%`–`-51.1%`.
+- **Disclosed TTFT regression:** At `dec_128_512` `c=24`, TTFT p50 rises `230.4 -> 345.8 ms` (`R2`) / `412.2 ms` (`R3`, `R1 413.3 ms`) while aggregate throughput rises `+81.8%`-`+97.1%` and ITL p95 drops `-46.4%`-`-51.1%`.
 
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig2">
 <picture>
@@ -264,13 +264,13 @@ Metrics (`%`): `accuracy` on `aime25`, `gpqa_diamond`, `math_500`, `mmlu_pro`, `
 <tr><td><code>ifeval</code></td><td>99</td><td>85.86</td><td>83.84</td><td>85.86</td><td>77.78</td><td><b>83.84</b></td><td>79.80</td></tr>
 <tr><td><code>humaneval_plus</code></td><td>164</td><td>90.24</td><td>90.24</td><td><b>93.29</b></td><td><b>92.07</b></td><td>91.46</td><td>91.46</td></tr>
 <tr><td><code>live_code_bench</code></td><td>40</td><td>87.50</td><td>82.50</td><td><b>95.00</b></td><td>92.50</td><td>87.50</td><td>92.50</td></tr>
-<tr><td><code>bfcl_v4</code></td><td>141</td><td>55.32</td><td><b>59.57</b></td><td>55.32</td><td>—†</td><td><b>55.32</b></td><td>54.61</td></tr>
-<tr><td><code>ocr_bench</code></td><td>100</td><td>81.00</td><td>79.00</td><td>81.00</td><td>—‡</td><td><b>81.00</b></td><td>80.00</td></tr>
-<tr><td><code>docvqa</code></td><td>50</td><td>97.21</td><td>97.21</td><td>97.16</td><td>—‡</td><td>97.21</td><td>97.21</td></tr>
-<tr><td><code>real_world_qa</code></td><td>50</td><td>88.00</td><td>86.00</td><td><b>90.00</b></td><td>—‡</td><td><b>92.00</b></td><td>90.00</td></tr>
+<tr><td><code>bfcl_v4</code></td><td>141</td><td>55.32</td><td><b>59.57</b></td><td>55.32</td><td> - †</td><td><b>55.32</b></td><td>54.61</td></tr>
+<tr><td><code>ocr_bench</code></td><td>100</td><td>81.00</td><td>79.00</td><td>81.00</td><td> - ‡</td><td><b>81.00</b></td><td>80.00</td></tr>
+<tr><td><code>docvqa</code></td><td>50</td><td>97.21</td><td>97.21</td><td>97.16</td><td> - ‡</td><td>97.21</td><td>97.21</td></tr>
+<tr><td><code>real_world_qa</code></td><td>50</td><td>88.00</td><td>86.00</td><td><b>90.00</b></td><td> - ‡</td><td><b>92.00</b></td><td>90.00</td></tr>
 <tr><td><code>openai_mrcr</code></td><td>16</td><td>100.00</td><td>100.00</td><td>99.99</td><td>100.00</td><td>100.00</td><td>100.00</td></tr>
-<tr><td><b>12-Bench Macro</b></td><td>—</td><td>86.01</td><td>85.70</td><td><b>86.58</b></td><td>—†</td><td><b>86.44</b></td><td>86.16</td></tr>
-<tr><td><b>8-Common Macro</b></td><td>—</td><td>88.83</td><td>88.32</td><td><b>89.43</b></td><td><b>89.72</b></td><td>88.97</td><td>89.01</td></tr>
+<tr><td><b>12-Bench Macro</b></td><td> - </td><td>86.01</td><td>85.70</td><td><b>86.58</b></td><td> - †</td><td><b>86.44</b></td><td>86.16</td></tr>
+<tr><td><b>8-Common Macro</b></td><td> - </td><td>88.83</td><td>88.32</td><td><b>89.43</b></td><td><b>89.72</b></td><td>88.97</td><td>89.01</td></tr>
 </tbody>
 </table>
 
@@ -307,8 +307,8 @@ Metrics (`%`): `accuracy` on `aime25`, `gpqa_diamond`, `math_500`, `mmlu_pro`, `
 <tr><td><code>aiperf</code> <code>pf_8k</code></td><td>4,537</td><td>5,231</td><td><b>5,466</b></td><td>1,890</td><td>1,755</td><td><b>1,646</b></td><td>+20.5%</td></tr>
 <tr><td><code>aiperf</code> <code>pf_32k</code></td><td>6,232</td><td><b>8,164</b></td><td>8,124</td><td>5,268</td><td><b>4,016</b></td><td>4,035</td><td>+30.4%</td></tr>
 <tr><td><code>aiperf</code> <code>pf_64k</code>†</td><td>9,612</td><td>13,776</td><td>13,949</td><td>7,049</td><td>4,759</td><td>4,699</td><td>+45.1%</td></tr>
-<tr><td><code>cold_64k</code> (<code>0%</code> cache)</td><td>7,858</td><td>—‡</td><td><b>10,341</b></td><td>8,291</td><td>—‡</td><td><b>6,320</b></td><td>1.32×</td></tr>
-<tr><td><code>cold_128k</code> (<code>0%</code> cache)</td><td>8,005</td><td>—‡</td><td><b>11,551</b></td><td>16,268</td><td>—‡</td><td><b>11,289</b></td><td>1.44×</td></tr>
+<tr><td><code>cold_64k</code> (<code>0%</code> cache)</td><td>7,858</td><td> - ‡</td><td><b>10,341</b></td><td>8,291</td><td> - ‡</td><td><b>6,320</b></td><td>1.32×</td></tr>
+<tr><td><code>cold_128k</code> (<code>0%</code> cache)</td><td>8,005</td><td> - ‡</td><td><b>11,551</b></td><td>16,268</td><td> - ‡</td><td><b>11,289</b></td><td>1.44×</td></tr>
 </tbody>
 </table>
 
@@ -335,8 +335,8 @@ Metrics (`%`): `accuracy` on `aime25`, `gpqa_diamond`, `math_500`, `mmlu_pro`, `
 <tr><td><code>dec_128_512</code> <code>c=8</code></td><td>531.9</td><td><b>684.1</b></td><td>657.0</td><td>869.8</td><td><b>581.8</b></td><td>745.7</td><td>14.31</td><td><b>11.69</b></td><td>11.80</td><td>+23.5%</td></tr>
 <tr><td><code>dec_128_512</code> <code>c=12</code></td><td>584.5</td><td>766.0</td><td><b>771.7</b></td><td>1,324.8</td><td><b>679.5</b></td><td>696.9</td><td>19.49</td><td><b>14.89</b></td><td>15.53</td><td>+32.0%</td></tr>
 <tr><td><code>dec_2k256</code> <code>c=12</code></td><td>317.3</td><td><b>376.8</b></td><td>373.8</td><td>3,243.4</td><td>1,975.6</td><td><b>1,697.2</b></td><td>34.93</td><td><b>28.26</b></td><td>28.31</td><td>+17.8%</td></tr>
-<tr><td><code>vis_1080p</code> <code>c=1</code></td><td>—§</td><td><b>79.5</b></td><td>66.3</td><td>—§</td><td><b>847.1</b></td><td>1,154.5</td><td>—§</td><td><b>4.83</b></td><td>5.11</td><td>—§</td></tr>
-<tr><td><code>vis_1080p</code> <code>c=4</code></td><td>—§</td><td><b>114.5</b></td><td>74.5</td><td>—§</td><td><b>2,962.8</b></td><td>6,070.4</td><td>—§</td><td>12.88</td><td><b>5.20</b></td><td>—§</td></tr>
+<tr><td><code>vis_1080p</code> <code>c=1</code></td><td> - §</td><td><b>79.5</b></td><td>66.3</td><td> - §</td><td><b>847.1</b></td><td>1,154.5</td><td> - §</td><td><b>4.83</b></td><td>5.11</td><td> - §</td></tr>
+<tr><td><code>vis_1080p</code> <code>c=4</code></td><td> - §</td><td><b>114.5</b></td><td>74.5</td><td> - §</td><td><b>2,962.8</b></td><td>6,070.4</td><td> - §</td><td>12.88</td><td><b>5.20</b></td><td> - §</td></tr>
 </tbody>
 </table>
 
@@ -344,7 +344,7 @@ Metrics (`%`): `accuracy` on `aime25`, `gpqa_diamond`, `math_500`, `mmlu_pro`, `
 
 ---
 
-## 5. Consumer GPU Scaling (`1×3090`–`4×4090*`) & `Terminal-Bench 2.0` (`harbor`)
+## 5. Consumer GPU Scaling (`1×3090`-`4×4090*`) & `Terminal-Bench 2.0` (`harbor`)
 
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig10">
 <picture>
@@ -375,14 +375,14 @@ Strict `0%`-cache ladders (`Q4_K_S` + RAM-locked `BF16` PLE). Source: [`communit
 <tbody>
 <tr><td><code>1× RTX 3090</code> (0L)</td><td>24</td><td>6,634</td><td>5,323</td><td>1.25×</td><td>236.0</td><td>213.6</td><td>+10.5%</td><td>2</td><td>249.1</td><td>211.7</td><td>+17.7%</td><td>1.282</td></tr>
 <tr><td><code>2× RTX 3090</code> (<code>+LoRA</code>)</td><td>48</td><td>10,341</td><td>7,858</td><td>1.32×</td><td>231.6</td><td>234.0</td><td>-1.0%</td><td>12</td><td>925.3</td><td>664.6</td><td>+39.2%</td><td>2.180†</td></tr>
-<tr><td><code>1× RTX 4090</code> (0L, no ViT)</td><td>24</td><td>10,124</td><td>8,629</td><td>1.17×</td><td>292.3</td><td>236.7</td><td>+23.5%</td><td>2</td><td>383.0</td><td>298.1</td><td>+28.5%</td><td>—‡</td></tr>
-<tr><td><code>2× RTX 4090*</code> (0L, no ViT)</td><td>48</td><td>27,300</td><td>14,695</td><td>1.86×</td><td>322.1</td><td>311.8</td><td>+3.3%</td><td>12</td><td>1,485.1</td><td>878.5</td><td>+69.0%</td><td>—‡</td></tr>
-<tr><td><code>3× RTX 4090*</code> (0L, no ViT)</td><td>72</td><td>36,472</td><td>17,896</td><td>2.04×</td><td>367.6</td><td>295.3</td><td>+24.5%</td><td>18</td><td>2,228.7</td><td>874.0</td><td>+155.0%</td><td>—‡</td></tr>
+<tr><td><code>1× RTX 4090</code> (0L, no ViT)</td><td>24</td><td>10,124</td><td>8,629</td><td>1.17×</td><td>292.3</td><td>236.7</td><td>+23.5%</td><td>2</td><td>383.0</td><td>298.1</td><td>+28.5%</td><td> - ‡</td></tr>
+<tr><td><code>2× RTX 4090*</code> (0L, no ViT)</td><td>48</td><td>27,300</td><td>14,695</td><td>1.86×</td><td>322.1</td><td>311.8</td><td>+3.3%</td><td>12</td><td>1,485.1</td><td>878.5</td><td>+69.0%</td><td> - ‡</td></tr>
+<tr><td><code>3× RTX 4090*</code> (0L, no ViT)</td><td>72</td><td>36,472</td><td>17,896</td><td>2.04×</td><td>367.6</td><td>295.3</td><td>+24.5%</td><td>18</td><td>2,228.7</td><td>874.0</td><td>+155.0%</td><td> - ‡</td></tr>
 <tr><td><code>4× RTX 4090*</code> (<code>+LoRA</code>, ViT)</td><td>96</td><td>49,199</td><td>22,330</td><td>2.20×</td><td>371.2</td><td>376.6</td><td>-1.4%</td><td>24</td><td>2,848.8</td><td>1,764.3</td><td>+61.5%</td><td>2.385§</td></tr>
 </tbody>
 </table>
 
-<sub><code>*</code> Patched <code>BAR1-P2P</code> + <code>gpu_unlock</code>. †<code>2×3090</code> <code>c=12</code> burst NVML efficiency (<code>s12_mt512</code> sustained: <code>1.926 tok/J</code>). ‡Short <code>16–30 s</code> <code>1×–3× 4090</code> sweeps hit NVML average-power refresh lag, so <code>tok/J</code> is omitted. §<code>4×4090*</code> <code>aiperf</code> <code>pynvml</code> efficiency at <code>c=24</code> (<code>2,402.1 tok/s</code> synthetic; <code>2,848.8 tok/s</code> real-text).</sub>
+<sub><code>*</code> Patched <code>BAR1-P2P</code> + <code>gpu_unlock</code>. †<code>2×3090</code> <code>c=12</code> burst NVML efficiency (<code>s12_mt512</code> sustained: <code>1.926 tok/J</code>). ‡Short <code>16-30 s</code> <code>1×-3× 4090</code> sweeps hit NVML average-power refresh lag, so <code>tok/J</code> is omitted. §<code>4×4090*</code> <code>aiperf</code> <code>pynvml</code> efficiency at <code>c=24</code> (<code>2,402.1 tok/s</code> synthetic; <code>2,848.8 tok/s</code> real-text).</sub>
 
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig6">
 <picture>

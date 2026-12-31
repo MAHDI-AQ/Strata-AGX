@@ -1,21 +1,21 @@
 # Strata-AGX Documentation Hub (`v0.2.42-agx`)
 
-Documentation namespace for **Strata-AGX** — the opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (pinned 1-to-1 to `v0.2.42 @ 64056e7d7`; upstream latest is `v0.2.47` as of Dec 30; release binary links zero GGML, MIT).
+Documentation namespace for **Strata-AGX** - the opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (pinned 1-to-1 to `v0.2.42 @ 64056e7d7`; upstream latest is `v0.2.47` as of Dec 30; release binary links zero GGML, MIT).
 
 ## Core Engineering Guides
 
 | Guide | What It Covers |
 | --- | --- |
-| **[RELEASE-NOTES-v0.2.42-agx.md](RELEASE-NOTES-v0.2.42-agx.md)** | `v0.2.42-agx` release summary, KL/BF16 parity physics, dual-rig tables, Waves 2–3 naming cleanup, and verification |
+| **[RELEASE-NOTES-v0.2.42-agx.md](RELEASE-NOTES-v0.2.42-agx.md)** | `v0.2.42-agx` release summary, KL/BF16 parity physics, dual-rig tables, Waves 2-3 naming cleanup, and verification |
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | `sm_89` / `sm_86` sidecar layout, hook boundary (`check_agx_hooks.py`), and upstream cherry-pick workflow |
 | **[BENCHMARKS.md](BENCHMARKS.md)** | Official `NVIDIA aiperf` + `evalscope` tables (`2026-12-30`), archival 3-bit study, and disclosures |
 | **[AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md)** | Dual `RTX 3090 (sm_86)` tuning (`285 W`/GPU, WSL2/WDDM reserve, `6 MiB` L2, `Q4_K_S` receipts) |
 | **[HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md)** | Stock vs. modded hardware (`BAR1-P2P`, `gpu_unlock`, THP `BF16` PLE), A/B isolation, and repro commands |
 | **[AGENTIC-ENGINEERING.md](AGENTIC-ENGINEERING.md)** | Dual-plane workflow, pre-silicon CPU sim, 3-tier quality gates, and local pre-push CI parity |
 | **[NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)** | `42` numbered campaigns + `9` related rejections (`51` total) grouped by physical root cause |
-| **[NAMING-MIGRATION.md](NAMING-MIGRATION.md)** | Waves 1–3 flag & kernel naming migration map shipped in `v0.2.42-agx` with 1-release dual-read aliases |
+| **[NAMING-MIGRATION.md](NAMING-MIGRATION.md)** | Waves 1-3 flag & kernel naming migration map shipped in `v0.2.42-agx` with 1-release dual-read aliases |
 | **[QUALITY-LIFT.md](QUALITY-LIFT.md)** | 12-benchmark `evalscope[bfcl,sandbox]` parity, `BFCL-v4` 6-subset breakdown, and `AIME 2026` teamwork |
-| **[COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md)** | Verified `1×3090..4×4090` recipes (`recipes/community/`) and pre-silicon `12–96 GiB` catalog |
+| **[COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md)** | Verified `1×3090..4×4090` recipes (`recipes/community/`) and pre-silicon `12-96 GiB` catalog |
 | **[OPERATOR-GUIDE.md](OPERATOR-GUIDE.md)** | Multi-GPU deployment, `-DSTRATA_WINDOW_MAX_T=32`, `2 MiB` THP, RAM-locked PLE, and prefix caching |
 | **[CONTRIBUTING-CI.md](CONTRIBUTING-CI.md)** | Local-first CI mirror (`local_ci_mirror.py`), Linux Python 3.12 parity, and failure remediation |
 | **[TEAM-PROXY.md](TEAM-PROXY.md)** | TLS reverse proxy and OpenAI-compatible 3-peer equal-teamwork guide (`clients/`) |
@@ -24,12 +24,12 @@ Documentation namespace for **Strata-AGX** — the opt-in multi-GPU NVIDIA Ada L
 
 ## Showcase Figures (`docs/assets/`, `17` PNGs) & Live Views
 
-All **`8` dual-theme (`light` + `dark`) Silicon Monograph plates** (`fig1`–`fig6`, `fig8`, `fig10`) and the `1280×640` social preview (`17` PNGs total, verified in [`showcase_manifest.json`](../assets/showcase_manifest.json)) render directly from `docs/results/2026-12-30/` and appear **inline in root [README.md](../../README.md)** as well as full-screen on GitHub Pages:
+All **`8` dual-theme (`light` + `dark`) Silicon Monograph plates** (`fig1`-`fig6`, `fig8`, `fig10`) and the `1280×640` social preview (`17` PNGs total, verified in [`showcase_manifest.json`](../assets/showcase_manifest.json)) render directly from `docs/results/2026-12-30/` and appear **inline in root [README.md](../../README.md)** as well as full-screen on GitHub Pages:
 
 - **Full-Screen 8-Plate Gallery (Live):** <https://mahdi-aq.github.io/Strata-AGX/>
 - **Interactive Explorer (Live):** <https://mahdi-aq.github.io/Strata-AGX/explorer/> (local static copy: [docs/explorer/index.html](../explorer/index.html))
 - **Plate Index in Root [README.md](../../README.md):**
-  - **Primary:** `fig4` (4-Row Factorized Ablation), `fig1` (`4×4090*` Serving Scaling), `fig10` (`1×3090`–`4×4090*` HTTP Wall Scaling), `fig8` (Multi-GPU Pipeline Architecture).
+  - **Primary:** `fig4` (4-Row Factorized Ablation), `fig1` (`4×4090*` Serving Scaling), `fig10` (`1×3090`-`4×4090*` HTTP Wall Scaling), `fig8` (Multi-GPU Pipeline Architecture).
   - **2×2 Bento Grid (`#showcase-gallery`):** `fig2` (Multi-Agent Stability & 150K L2 Resume), `fig5` (Live `pynvml` Energy), `fig3` (`2×3090` Workstation), `fig6` (`Terminal-Bench 2.0` Trajectories).
 
 For upstream multi-vendor Strata documentation (AMD HIP, Intel Arc, Apple Silicon Metal, desktop app), see [docs/README.md](../README.md).

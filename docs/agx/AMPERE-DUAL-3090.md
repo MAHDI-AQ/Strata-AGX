@@ -70,11 +70,11 @@ Units: prefill throughput in `tok/s`, `TTFT p50` in `ms`, cache hit in `%`, ener
 </tr>
 </thead>
 <tbody>
-<tr><td><code>aiperf</code> <code>pf_8k</code></td><td>0.00</td><td>0.00</td><td>4,537</td><td>5,231</td><td><b>5,466</b></td><td>+20.5%</td><td>1,890</td><td>1,755</td><td><b>1,646</b></td><td>—‡</td><td>—‡</td></tr>
-<tr><td><code>aiperf</code> <code>pf_32k</code></td><td>0.00</td><td>0.00</td><td>6,232</td><td><b>8,164</b></td><td>8,124</td><td>+30.4%</td><td>5,268</td><td><b>4,016</b></td><td>4,035</td><td>—‡</td><td>—‡</td></tr>
-<tr><td><code>aiperf</code> <code>pf_64k</code>†</td><td>24.99</td><td>41.00</td><td>9,612</td><td>13,776</td><td>13,949</td><td>+45.1%</td><td>7,049</td><td>4,759</td><td>4,699</td><td>—‡</td><td>—‡</td></tr>
-<tr><td><code>cold_64k</code></td><td>0.00</td><td>0.00</td><td>7,858</td><td>—§</td><td><b>10,341</b></td><td>1.32×</td><td>8,291</td><td>—§</td><td><b>6,320</b></td><td>17.88</td><td><b>23.55</b></td></tr>
-<tr><td><code>cold_128k</code></td><td>0.00</td><td>0.00</td><td>8,005</td><td>—§</td><td><b>11,551</b></td><td>1.44×</td><td>16,268</td><td>—§</td><td><b>11,289</b></td><td>16.84</td><td><b>24.01</b></td></tr>
+<tr><td><code>aiperf</code> <code>pf_8k</code></td><td>0.00</td><td>0.00</td><td>4,537</td><td>5,231</td><td><b>5,466</b></td><td>+20.5%</td><td>1,890</td><td>1,755</td><td><b>1,646</b></td><td> - ‡</td><td> - ‡</td></tr>
+<tr><td><code>aiperf</code> <code>pf_32k</code></td><td>0.00</td><td>0.00</td><td>6,232</td><td><b>8,164</b></td><td>8,124</td><td>+30.4%</td><td>5,268</td><td><b>4,016</b></td><td>4,035</td><td> - ‡</td><td> - ‡</td></tr>
+<tr><td><code>aiperf</code> <code>pf_64k</code>†</td><td>24.99</td><td>41.00</td><td>9,612</td><td>13,776</td><td>13,949</td><td>+45.1%</td><td>7,049</td><td>4,759</td><td>4,699</td><td> - ‡</td><td> - ‡</td></tr>
+<tr><td><code>cold_64k</code></td><td>0.00</td><td>0.00</td><td>7,858</td><td> - §</td><td><b>10,341</b></td><td>1.32×</td><td>8,291</td><td> - §</td><td><b>6,320</b></td><td>17.88</td><td><b>23.55</b></td></tr>
+<tr><td><code>cold_128k</code></td><td>0.00</td><td>0.00</td><td>8,005</td><td> - §</td><td><b>11,551</b></td><td>1.44×</td><td>16,268</td><td> - §</td><td><b>11,289</b></td><td>16.84</td><td><b>24.01</b></td></tr>
 </tbody>
 </table>
 
@@ -153,12 +153,12 @@ Units: prefill throughput in `tok/s`, `TTFT p50` in `ms`, cache hit in `%`, ener
 </tr>
 </thead>
 <tbody>
-<tr><td><code>vis_1080p</code> <code>c=1</code></td><td>—†</td><td><b>847.1</b></td><td>1,154.5</td><td>—†</td><td><b>79.5</b></td><td>66.3</td><td>—†</td><td><b>4.83</b></td><td>5.11</td></tr>
-<tr><td><code>vis_1080p</code> <code>c=4</code></td><td>—†</td><td><b>2,962.8</b></td><td>6,070.4</td><td>—†</td><td><b>114.5</b></td><td>74.5</td><td>—†</td><td>12.88</td><td><b>5.20</b></td></tr>
+<tr><td><code>vis_1080p</code> <code>c=1</code></td><td> - †</td><td><b>847.1</b></td><td>1,154.5</td><td> - †</td><td><b>79.5</b></td><td>66.3</td><td> - †</td><td><b>4.83</b></td><td>5.11</td></tr>
+<tr><td><code>vis_1080p</code> <code>c=4</code></td><td> - †</td><td><b>2,962.8</b></td><td>6,070.4</td><td> - †</td><td><b>114.5</b></td><td>74.5</td><td> - †</td><td>12.88</td><td><b>5.20</b></td></tr>
 </tbody>
 </table>
 
-<sub>†Vanilla <code>2×3090</code> did not ship <code>strata-vision</code>. <b>Disclosed regressions:</b> <code>poisson_05rps</code> / <code>poisson_10rps</code> TTFT p50 rose from <code>305.8</code> / <code>316.9 ms</code> to <code>671.7–862.6 ms</code> under batching, and <code>vis_1080p c=4 +LoRA</code> TTFT p50 rose <code>2,962.8 → 6,070.4 ms</code> (<code>-35.0%</code> throughput vs. <code>0L</code>). Live NVML <code>c=12</code> efficiency: burst <code>2.180</code> vs. <code>1.263 tok/J</code> (<code>+72.6%</code>), sustained <code>1.926</code> vs. <code>1.449 tok/J</code> (<code>+32.9%</code>); <code>0</code> Xids, max core <code>44.0 °C</code>, <code>VRAM Tj: N/A</code> under WSL2 (monitor via Windows NVAPI).</sub>
+<sub>†Vanilla <code>2×3090</code> did not ship <code>strata-vision</code>. <b>Disclosed regressions:</b> <code>poisson_05rps</code> / <code>poisson_10rps</code> TTFT p50 rose from <code>305.8</code> / <code>316.9 ms</code> to <code>671.7-862.6 ms</code> under batching, and <code>vis_1080p c=4 +LoRA</code> TTFT p50 rose <code>2,962.8 → 6,070.4 ms</code> (<code>-35.0%</code> throughput vs. <code>0L</code>). Live NVML <code>c=12</code> efficiency: burst <code>2.180</code> vs. <code>1.263 tok/J</code> (<code>+72.6%</code>), sustained <code>1.926</code> vs. <code>1.449 tok/J</code> (<code>+32.9%</code>); <code>0</code> Xids, max core <code>44.0 °C</code>, <code>VRAM Tj: N/A</code> under WSL2 (monitor via Windows NVAPI).</sub>
 
 ---
 
@@ -188,12 +188,12 @@ Metrics (`%`): `accuracy` except `ifeval` (`prompt_level_strict`), `docvqa` (`AN
 <tr><td><code>openai_mrcr</code></td><td>16</td><td>100.00</td><td>100.00</td><td>100.00</td></tr>
 <tr><td><code>humaneval_plus</code></td><td>164</td><td><b>92.07</b></td><td>91.46</td><td>91.46</td></tr>
 <tr><td><code>live_code_bench</code></td><td>40</td><td>92.50</td><td>87.50</td><td>92.50</td></tr>
-<tr><td><code>bfcl_v4</code></td><td>141</td><td>—†</td><td><b>55.32</b></td><td>54.61</td></tr>
-<tr><td><code>ocr_bench</code></td><td>100</td><td>—‡</td><td><b>81.00</b></td><td>80.00</td></tr>
-<tr><td><code>docvqa</code></td><td>50</td><td>—‡</td><td>97.21</td><td>97.21</td></tr>
-<tr><td><code>real_world_qa</code></td><td>50</td><td>—‡</td><td><b>92.00</b></td><td>90.00</td></tr>
-<tr><td><b>8-Common Macro</b></td><td>—</td><td><b>89.72</b></td><td>88.97</td><td>89.01</td></tr>
-<tr><td><b>12-Bench Macro</b></td><td>—</td><td>—†</td><td><b>86.44</b></td><td>86.16</td></tr>
+<tr><td><code>bfcl_v4</code></td><td>141</td><td> - †</td><td><b>55.32</b></td><td>54.61</td></tr>
+<tr><td><code>ocr_bench</code></td><td>100</td><td> - ‡</td><td><b>81.00</b></td><td>80.00</td></tr>
+<tr><td><code>docvqa</code></td><td>50</td><td> - ‡</td><td>97.21</td><td>97.21</td></tr>
+<tr><td><code>real_world_qa</code></td><td>50</td><td> - ‡</td><td><b>92.00</b></td><td>90.00</td></tr>
+<tr><td><b>8-Common Macro</b></td><td> - </td><td><b>89.72</b></td><td>88.97</td><td>89.01</td></tr>
+<tr><td><b>12-Bench Macro</b></td><td> - </td><td> - †</td><td><b>86.44</b></td><td>86.16</td></tr>
 </tbody>
 </table>
 

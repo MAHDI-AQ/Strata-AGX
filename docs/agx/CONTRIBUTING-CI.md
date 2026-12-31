@@ -25,7 +25,7 @@ python3 tools/agx/open_pr.py --title "[Engine] short summary" --body-file pr.md
 ### Why Clean-Snapshot Linux Parity Matters
 
 - **Clean `git archive <sha>` isolation:** Never lets untracked files or unstaged working-tree edits mask missing links, stale registers, or broken imports.
-- **Linux `ubuntu-24.04` / Python 3.12 / Node 22 parity:** Catches Windows-vs-Linux failures locally before push — case-sensitive links (`ext4` vs `NTFS`), `CRLF` blobs, missing `+x` (`100755`) bits, Python `3.13/3.14`-only syntax, and undeclared third-party imports.
+- **Linux `ubuntu-24.04` / Python 3.12 / Node 22 parity:** Catches Windows-vs-Linux failures locally before push - case-sensitive links (`ext4` vs `NTFS`), `CRLF` blobs, missing `+x` (`100755`) bits, Python `3.13/3.14`-only syntax, and undeclared third-party imports.
 - **Cached SHA-256-bound receipt:** A passing `--pre-push` run writes a SHA-256-bound receipt under `.git/agx-ci-receipts/<commit_sha>.json` so the subsequent `git push` verifies in `<1s`.
 
 ## 2. Mirrored vs. GitHub-Hosted Workflows (`ci_mirror_manifest.json`)

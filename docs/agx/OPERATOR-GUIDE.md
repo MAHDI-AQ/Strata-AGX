@@ -30,7 +30,7 @@ Start from the two sanitized `v0.2.42-agx` daily-production **`Q4_K_S` + `BF16` 
 
 From [`docs/results/2026-12-30/official_oss_eval_summary.json`](../results/2026-12-30/official_oss_eval_summary.json) (`NVIDIA aiperf==0.14.0` + `evalscope[bfcl,sandbox]`) and [`dual_rig_showcase_summary.json`](../results/2026-12-30/dual_rig_showcase_summary.json) (both rigs running daily prod with `STRATA_Q8_PACKED=0` vs. clean upstream `v0.2.42`):
 
-- **`4× RTX 4090*` (`sm_89`, `BAR1-P2P`):** `aiperf` `128→512` `c=24` `2,402.1` (`R1 bmtp=0: 2,563.7`) vs. `1,300.9 tok/s` (`+84.6%`–`+97.1%`, `2.385` vs. `1.670 tok/J`, ITL p95 `9.55` vs. `18.14 ms`); `aiperf` `pf_131k` `82,899` vs. `37,218 tok/s` (`2.23×`; `0%`-cache cold `51,513` vs. `23,023`, `2.24×`); `evalscope` 12-bench macro `86.58%` (`R3`) / `85.70%` (`R2`) vs. `86.01%` (`R0`).
+- **`4× RTX 4090*` (`sm_89`, `BAR1-P2P`):** `aiperf` `128→512` `c=24` `2,402.1` (`R1 bmtp=0: 2,563.7`) vs. `1,300.9 tok/s` (`+84.6%`-`+97.1%`, `2.385` vs. `1.670 tok/J`, ITL p95 `9.55` vs. `18.14 ms`); `aiperf` `pf_131k` `82,899` vs. `37,218 tok/s` (`2.23×`; `0%`-cache cold `51,513` vs. `23,023`, `2.24×`); `evalscope` 12-bench macro `86.58%` (`R3`) / `85.70%` (`R2`) vs. `86.01%` (`R0`).
 - **`2× RTX 3090` (`sm_86`, `285 W`/GPU):** `aiperf` `128→512` `c=12` `771.7` (`0L 766.0`) vs. `584.5 tok/s` (`+32.0%`, ITL p95 `15.53` vs. `19.49 ms`, `-20.3%`); `0%`-cache `128K` cold prefill `11,551` vs. `8,005 tok/s` (`1.44×`); `evalscope` 12-bench `86.44%` (`0L`) / `86.16%` (`+LoRA`).
 
 ### Preset Profiles (`configs/agx-profiles.json`)
@@ -106,7 +106,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 
 ## 2. Flag Classification (Verified 1:1 Against `configs/qwen4-35b-a3b-q4ks-*.json`)
 
-### 2.1 Shared Flags (Identical Values in Both `4× 4090` and `2× 3090` Reference Configs — `172` Identical Keys)
+### 2.1 Shared Flags (Identical Values in Both `4× 4090` and `2× 3090` Reference Configs - `172` Identical Keys)
 
 | Subsystem | Key Flags | Note |
 | :--- | :--- | :--- |
@@ -115,7 +115,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 | **Direct-NVMe L3 & Park** | `STRATA_NVME_PERSIST=1` · `STRATA_NVME_DELTA_V2=1` · `STRATA_NVME_REAPER=1` · `STRATA_NVME_TBW_HARD_GB=200` · `STRATA_NVME_TTL_SEC=604800` · `STRATA_PARK_ASYNC_PIPELINE=1` · `STRATA_PF_ASYNC_CKPT=2` | Bounded L3 persistence + async L2 park/evict |
 | **PLE & Memory (`2 MiB` THP)** | `STRATA_PLE_HUGEPAGE_RAM=1` · `STRATA_PLE_COMPACT=1` · `STRATA_PLE_COPY_STREAM=1` · `STRATA_PLE_GATHER_POOL=1` | Keep `BF16` PLE RAM-locked (`--ple-io anon`/`ram`, `>= 64 GiB` min / `96 GiB+` rec) |
 | **Sparse Attn & Prefill Core** | `STRATA_QSA_IDX_FP16=0` · `STRATA_SPLIT_HEAD_BM64_TOPK64=1` · `STRATA_GDN_STATE_BF16=0` · `STRATA_GDN_TC_NP=2` · `STRATA_HC_SOA128=1` · `STRATA_HC_UPMIX=1` · `STRATA_PF_GDN_BF16OUT=1` · `STRATA_PF_W8I8_KGRP=0` · `STRATA_MOE_W64_TC=10` · `STRATA_RESIDENT_PLAN_FAST=1` · `STRATA_PREFILL_HELP=0` | Exact sparse QSA/GDN/HC/MoE fast path |
-| **Spec-Dec & Admission** | `STRATA_BATCH_ADMIT=1` · `STRATA_BATCH_MTP=1` · `STRATA_BATCH_SELF_COMMIT=0` · `STRATA_SPLIT_MTP_BATCH=0` · `STRATA_PIPED_CONCURRENT=1` · `STRATA_PIPED_LOOKUP=1` | Per-rig `STRATA_PIPED_MTP` in §§2.2–2.3 |
+| **Spec-Dec & Admission** | `STRATA_BATCH_ADMIT=1` · `STRATA_BATCH_MTP=1` · `STRATA_BATCH_SELF_COMMIT=0` · `STRATA_SPLIT_MTP_BATCH=0` · `STRATA_PIPED_CONCURRENT=1` · `STRATA_PIPED_LOOKUP=1` | Per-rig `STRATA_PIPED_MTP` in §§2.2-2.3 |
 | **Serving IPC & LoRA** | `STRATA_FAST_PROMPT_PREP=1` · `STRATA_BINARY_IPC=1` · `STRATA_BIN_TOKEN_IPC=1` · `STRATA_IPC_DELTA=1` · `STRATA_HTTP_TCP_NODELAY=1` · `STRATA_CANONICAL_TOOLS=1` · `STRATA_LORA_FAST_BF16=1` · `STRATA_LORA_STATIC_MERGE_Q8=1` | Binary IPC, fast prompt prep, static Q8 LoRA merge |
 
 ### 2.2 Ada Lovelace (`sm_89` / `4× RTX 4090`) Specific Flags
@@ -146,7 +146,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 
 - **`BF16` PLE (`--ple-io ram`):** Production configs lock `Qwen4-35B-A3B-ngram-BF16.gguf` in RAM (`>= 64 GiB` host RAM min; `96 GiB+` recommended) to preserve full fidelity. Only fall back to `--ple-io direct` on `32 GiB` host-RAM PCs where RAM locking would swap.
 - **LoRA Adapters:** Pass `--lora <file>[:scale]` (daily-prod benchmark configs use `:0.5`). When `STRATA_LORA_PROMOTE_Q8=1` (default-ON), pass an explicit `--layer-split` for balanced multi-GPU placement. See [QUALITY-LIFT.md](QUALITY-LIFT.md) for LoRA parity and tradeoff notes.
-- **Frontend Safety Default:** Upstream `terminal/serve/frontend.py:775–776` defaults `ENV_TO_USER = False`; starter configs (`configs/qwen4-35b-a3b-q4ks-*.json`) and `vanilla_4x4090_baseline_high_bg4.json` keep `"env_to_user": false`, whereas archived `2026-12-30` prod configs (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json`) ran with **`"env_to_user": true`** (our fork adds a local `O(N)` anchor fix to avoid upstream's `O(N^2)` regex backtracking on long prompts without `<env>` tags).
+- **Frontend Safety Default:** Upstream `terminal/serve/frontend.py:775-776` defaults `ENV_TO_USER = False`; starter configs (`configs/qwen4-35b-a3b-q4ks-*.json`) and `vanilla_4x4090_baseline_high_bg4.json` keep `"env_to_user": false`, whereas archived `2026-12-30` prod configs (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json`) ran with **`"env_to_user": true`** (our fork adds a local `O(N)` anchor fix to avoid upstream's `O(N^2)` regex backtracking on long prompts without `<env>` tags).
 - **Tool Recovery & Reasoning:** Enable `"tool_call_recovery": true`, `"fit_max_tokens": true`, `"reasoning_close_retry": true`, and `"reasoning_loop_recovery": true`.
 - **Allocator, Prompt-Cache & WDDM VRAM Safety:** Preload `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2` (`MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000`) on Linux and WSL2 so freed arena pages return to the OS (measured `-10.75 GiB` non-reclaimable `RssAnon` on `2×3090` WSL2 vs stock glibc). Use `--prompt-cache 6` + `STRATA_PARK_SPILL_QUEUE_DEPTH=1` to cut worst-case multi-slot GDN checkpoint and spill-queue RAM spikes without affecting append-only multi-turn cache reuse. On `2× RTX 3090` under Windows WDDM (`23.0 GiB` cliff), pair `STRATA_PARK_RING_FLOOR_MIB_BY_DEV=1536,1536` + `STRATA_BATCH_GRAPH_CAP=128` (and `--kv-resident 196608` when running 12 simultaneous `>230K` agents) to keep peak VRAM below `22.5 GiB`.
 - **GDSF & TBW Governance:** `STRATA_CONV_CACHE_GDSF=1` enables constraint-aware Greedy-Dual-Size-Frequency L2 RAM eviction (weighting prefix recompute cost and hit count over byte footprint, with a 64-entry taken-hint ring for up to 24+ concurrent agents). Use canonical decimal-GB vars `STRATA_NVME_TBW_SOFT_GB` (default `150 GB/day`) and `STRATA_NVME_TBW_HARD_GB` (default `200 GB/day`) across both the C++ engine and `nvme_reaper.py`; legacy aliases (`STRATA_TBW_SOFT_GB_DAY`, binary-GiB `STRATA_NVME_DAILY_BUDGET_GIB`) remain supported as lower-precedence fallbacks.
@@ -173,7 +173,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 ### Config Precedence
 
 When resolving settings from [configs/agx-profiles.json](../../configs/agx-profiles.json) and a recipe JSON:
-1. Explicit process environment variables (`os.environ`) — highest priority
+1. Explicit process environment variables (`os.environ`) - highest priority
 2. Recipe JSON `"env": { ... }`
 3. Selected profile `"env"` + `"quant_overrides"`
 4. `"_base_universal"` (when `inherit_universal` is `true`)
@@ -190,10 +190,10 @@ Run `python3 tools/settings_register.py --check` after any engine flag edit, `py
 
 ## 5. Related Documentation
 
-- [BENCHMARKS.md](BENCHMARKS.md) — Dual-rig `v0.2.42-agx` serving, energy, token efficiency, and provenance.
-- [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md) — Stock vs. modded drivers, `285 W` V/F curve, and verification commands.
-- [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) — Dual RTX 3090 (`sm_86`) guide and standalone report.
-- [COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md) — `1×`–`4×` scaling matrix and extended `12–96 GB` GPU catalog.
-- [QUALITY-LIFT.md](QUALITY-LIFT.md) — Quant × PLE × LoRA Pareto matrix.
-- [SETTINGS.md](../SETTINGS.md) — Auto-generated human-facing switches (all `3,120` tracked register entries live in `terminal/data/settings-register.json`).
-- [ATTRIBUTION.md](ATTRIBUTION.md) & [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Licenses and citations.
+- [BENCHMARKS.md](BENCHMARKS.md) - Dual-rig `v0.2.42-agx` serving, energy, token efficiency, and provenance.
+- [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md) - Stock vs. modded drivers, `285 W` V/F curve, and verification commands.
+- [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) - Dual RTX 3090 (`sm_86`) guide and standalone report.
+- [COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md) - `1×`-`4×` scaling matrix and extended `12-96 GB` GPU catalog.
+- [QUALITY-LIFT.md](QUALITY-LIFT.md) - Quant × PLE × LoRA Pareto matrix.
+- [SETTINGS.md](../SETTINGS.md) - Auto-generated human-facing switches (all `3,120` tracked register entries live in `terminal/data/settings-register.json`).
+- [ATTRIBUTION.md](ATTRIBUTION.md) & [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) - Licenses and citations.
