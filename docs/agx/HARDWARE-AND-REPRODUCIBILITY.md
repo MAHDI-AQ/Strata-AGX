@@ -10,13 +10,36 @@ Published `Strata-AGX` `v0.2.43-agx` latency and throughput numbers come from tw
 
 Every `v0.2.43-agx` `Q4_K_S` benchmark and paired evaluation ran the exact five external artifacts below (matching [ATTRIBUTION.md](ATTRIBUTION.md); none are redistributed in this repository):
 
-| # | Component | Exact Artifact / Source | Verified SHA-256 / Specs | License & Usage Notes |
+| # | Component | Exact Artifact / Source | SHA-256 Prefix / Specs | License & Usage Notes |
 | --- | --- | --- | --- | --- |
-| 1 | **Base Checkpoint (`Q4_K_S` Trunk + `blk.40` MTP)** | [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (`Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf`, `20,924,383,488` B) | `47b07532c358d98bc9ccb444bce8816703465146b3876b0f6b62e51ac9129ee3` | `Apache-2.0` — 130-projection attention fine-tune of `Qwen/Qwen4-35B-A3B` quantized via IST-DASLab GSQ-RCO. Used identically in both Strata-AGX and Vanilla arms. |
-| 2 | **Quantization Method (`GSQ-RCO`)** | **IST-DASLab** & `@mhelcig` ([GSQ arXiv:2604.18556](https://arxiv.org/abs/2604.18556), [RCO arXiv:2605.00649](https://arxiv.org/abs/2605.00649)) | `4.50 bpw` mixed K-quant (`IQ4_XS` / `Q4_K` / `Q3_K` / `Q2_K`) | `Apache-2.0`. Stock [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) Shard 1 (`1176f80c...`) is **not** the Dec-30 showcase file. |
-| 3 | **`BF16` PLE Shard & Vision Projector** | `Qwen/Qwen4-35B-A3B` (`Qwen4-35B-A3B-ngram-BF16.gguf`, `40,960,917,696` B) + `mmproj-Qwen4-35B-A3B-BF16.gguf` (`902,822,048` B) | PLE: `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49`<br>ViT: `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a` | `Apache-2.0`. `BF16` PLE is RAM-locked (`--ple-io anon` on `4×4090`, `--ple-io ram` on `2×3090`; `>= 64 GiB` min / `96 GiB+` recommended). |
-| 4 | **Optional Runtime LoRA Adapter** | [`jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA`](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA) v5.0 (unmodified, scale `0.5`) | `c1c600c2...`, `r=8`, `alpha=16`, `eff_scale=1.0`, `310` dense hooks (`0` routed experts/ViT/MTP), `+0 MiB` VRAM via `STRATA_LORA_STATIC_MERGE_Q8=1` | `Apache-2.0`. **`vis-orth-k32` was NOT loaded** (rejected for text `KL = 1.398`; see [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)). Opt out cleanly by omitting `--lora`. |
-| 5 | **Multi-GPU BAR1-P2P Driver Patch** | [`tinygrad/open-gpu-kernel-modules`](https://github.com/tinygrad/open-gpu-kernel-modules) | Enables PCIe BAR1 peer-to-peer DMA on consumer GeForce `2×–4× RTX 4090*` rigs | `MIT` / `GPL-2.0` dual license (stock GeForce drivers disable PCIe P2P). |
+| 1 | **Base Checkpoint (`Q4_K_S` + `blk.40` MTP)** | [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (`Q4_K_S-00001-of-00002.gguf`, `20,924,383,488` B) | `47b07532c358…` | `Apache-2.0` — 130-projection attention fine-tune of `Qwen/Qwen4-35B-A3B` via GSQ-RCO. Identical in AGX and Vanilla arms. |
+| 2 | **Quantization Method (`GSQ-RCO`)** | **IST-DASLab** & `@mhelcig` ([GSQ arXiv:2604.18556](https://arxiv.org/abs/2604.18556), [RCO arXiv:2605.00649](https://arxiv.org/abs/2605.00649)) | `4.50 bpw` mixed K-quant (`IQ4_XS` / `Q4_K` / `Q3_K` / `Q2_K`) | `Apache-2.0`. Stock [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) Shard 1 (`1176f80cdc04…`) is **not** the Dec-30 showcase file. |
+| 3 | **`BF16` PLE Shard & Vision Projector** | `Qwen/Qwen4-35B-A3B` (`ngram-BF16.gguf`, `40,960,917,696` B) + `mmproj-BF16.gguf` (`902,822,048` B) | PLE: `7acac59cc1bc…`<br>ViT: `93d26db1c905…` | `Apache-2.0`. `BF16` PLE RAM-locked (`--ple-io anon` on `4×4090`, `--ple-io ram` on `2×3090`; `>= 64 GiB` min / `96 GiB+` rec). |
+| 4 | **Optional Runtime LoRA Adapter** | [`jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA`](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA) v5.0 (unmodified, scale `0.5`) | `c1c600c2…` (prefix), `r=8`, `alpha=16`, `eff_scale=1.0`, `310` dense hooks (`0` routed/ViT/MTP) | `Apache-2.0`; `+0 MiB` VRAM via `STRATA_LORA_STATIC_MERGE_Q8=1`. **`vis-orth-k32` was NOT loaded** (`KL = 1.398`; [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)). Omit `--lora` to opt out. |
+| 5 | **Multi-GPU BAR1-P2P Driver Patch** | [`tinygrad/open-gpu-kernel-modules`](https://github.com/tinygrad/open-gpu-kernel-modules) | PCIe BAR1 P2P DMA on consumer `2×–4× RTX 4090*` | `MIT` / `GPL-2.0` dual license (stock GeForce drivers disable PCIe P2P). |
+
+<details><summary><b>Full 64-character SHA-256 checksums</b></summary>
+
+Cross-referenced with [ATTRIBUTION.md](ATTRIBUTION.md) (no weights are redistributed in this repository):
+
+```text
+# Row 1 — Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf (20,924,383,488 B, showcase file)
+47b07532c358d98bc9ccb444bce8816703465146b3876b0f6b62e51ac9129ee3
+
+# Row 2 (comparison only, NOT used in Dec-30 showcase) — ISTA-DASLab stock Shard 1 (20,924,383,520 B)
+1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374
+
+# Row 3a — Qwen4-35B-A3B-ngram-BF16.gguf (40,960,917,696 B)
+7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49
+
+# Row 3b — mmproj-Qwen4-35B-A3B-BF16.gguf (902,822,048 B)
+93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a
+
+# Row 4 — jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA v5.0 (verified prefix recorded in summary JSON)
+c1c600c2...
+```
+
+</details>
 
 ### Building `strata-vision` & Preparing `pack-trunk40` from GGUF
 
@@ -29,22 +52,62 @@ Every `v0.2.43-agx` `Q4_K_S` benchmark and paired evaluation ran the exact five 
 
 ## 1. Stock vs. Modded / Reference Environment Matrix
 
-| Dimension | Ada Lovelace (`4× RTX 4090`, `sm_89`) — Stock | Ada Lovelace (`4× RTX 4090`, `sm_89`) — Reference Modded | Ampere (`2× RTX 3090`, `sm_86`) — Stock | Ampere (`2× RTX 3090`, `sm_86`) — Reference Tuned |
-| --- | --- | --- | --- | --- |
-| **OS & Driver** | Linux, stock GeForce driver (`cudaDeviceCanAccessPeer == 0`; PCIe P2P disabled) | Linux, community-patched `open-gpu-kernel-modules` enabling **`BAR1-P2P`** (`0xF` mesh, `34.93 GB/s` aggregate) + **`gpu_unlock`** (`iommu=pt`) | Windows / Linux stock GeForce driver (`350 W` TDP default) | Windows host + **WSL2 (`WDDM`)**, stock NVIDIA driver (starter `q4ks-2x3090.json`: `--vram-reserve-mib 2500`; archived `agx_2x3090_daily_prod.json`: `--vram-reserve-mib 900 --vram-reserve-later-mib 900 --layer-split 21 --kv-resident 163840`) |
-| **Memory Clock (P2)** | `10,501 MHz` effective (stock Micron GDDR6X CUDA P2 state) | **`10,501 MHz`** effective (stock P2; no manual VRAM overclock) | `10,001 MHz` effective (stock Micron GDDR6X CUDA P2 state) | **`10,001 MHz`** effective (stock P2; no manual VRAM overclock) |
-| **Power & V/F Policy** | Stock `450 W`/GPU board limit, default fan curve | Active thermal guard targeting `<= 75 °C` core with ramped fan curve and GDDR6X junction monitoring | Stock `350 W`/GPU TDP (high transient spikes on `1000 W` consumer PSU) | **PSU-safe `285 W`/GPU undervolted V/F curve** (tightened from earlier `300 W`/GPU cap for transient headroom) |
-| **Host RAM & PLE** | `4 KiB` pages, default `mmap` / disk-backed PLE | **`>= 64 GiB` min (`96 GiB+` recommended)** host RAM, **`2 MiB` Transparent Huge Pages (`THP`)**, **`BF16` PLE RAM-locked** (`--ple-io ram` / `anon`, host swap `< 512 MiB`) | `4 KiB` pages, default `mmap` / disk-backed PLE | **`>= 64 GiB` min (`96 GiB+` recommended)** host RAM (Windows + WSL2 split), **`BF16` PLE RAM-resident** (`--ple-io ram` / `anon`, host swap `< 512 MiB`) |
-| **Inter-Host Link** | Standard LAN | Local Linux serving host | Standard LAN | Dedicated **`2.5 GbE` umbilical** between host services (affects API/artifact transfer only, not intra-host GPU token generation) |
-| **Thermal Telemetry** | `nvidia-smi` / NVML core & memory telemetry | NVML telemetry with **post-exit cooldown wait** (`5–8 s` after PID exits before polling) to avoid multi-GPU teardown faults | `nvidia-smi` inside WSL2 (omits GDDR6X `Tj`) | WSL2 NVML core telemetry + **Windows-host NVAPI GDDR6X VRAM `Tj` sentinel** |
-| **Device Ordering** | Default CUDA fast-first order | `CUDA_DEVICE_ORDER=PCI_BUS_ID` (mandatory) | Default CUDA fast-first order | `CUDA_DEVICE_ORDER=PCI_BUS_ID` (mandatory) |
+### 1A. Ada `4× RTX 4090` (`sm_89`): Stock vs. Reference Modded
 
-> **Canonical Hardware, Baseline & Negative-Result Disclosures:**
-> - **Daily-Production Profile (`--lora :0.5`, Async L2 Park & Spill Config):** All `v0.2.43-agx` primary `4×4090*` and `2×3090` benchmarks ran the exact sanitized runtime configs archived in [`docs/results/2026-12-30/configs/`](../results/2026-12-30/configs/) (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`; streamlined starter configs live at [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json)) compiled with `-DSTRATA_WINDOW_MAX_T=32` (upstream CUDA default `auto` = `8`), `--lora :0.5`, `--conversation-spill-*` (configured spill tier; `150K` resume served `100%` from **L2 Host-RAM** with `from SSD = 0`), `STRATA_Q8_PACKED=0`, async park/evict pipeline (`STRATA_PARK_ASYNC_PIPELINE=1`, cutting `131K` back-to-back park latency `275.8 -> 62.9 ms` at `52,032.9 tok/s` engine / `50,529` wall), lazy GPU LoRA delta allocation (`delta_pairs=0` across `6/6` GPUs), and Ada `L2HotArena` (`120/120` shared-expert tensors, `+0 MiB` net VRAM on `4×4090*`). Note mixed-commit serving on `4×4090`: the `cdd77eb1f` `strata` binary ran alongside `terminal/serve/` and `strata-vision` from `0c68f9dc7`.
-> - **Upstream `v0.2.42` (`64056e7d7`) Baseline Integrity:** (a) Upstream `terminal/serve/frontend.py:775–776` defaults `ENV_TO_USER = False`; starter configs and `vanilla_4x4090_baseline_high_bg4.json` keep `env_to_user: false`, while archived `agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json` ran with `env_to_user: true` (this fork adds a local `O(N)` anchor fix to avoid upstream's `O(N^2)` regex backtracking on long prompts without `<env>`). (b) An all-on `43`-flag experimental configuration (`upstream_43_flag_bundle_audit` in `dual_rig_showcase_summary.json`, not an upstream-recommended bundle) caused KL drift (`6/15` top-1 match, `max KL = 2.99`) and ran `13–24%` slower than single-config tuned upstream (`bg=4`, `reasoning_effort=high`), so single-config tuned upstream (`vanilla_4x4090_baseline_high_bg4.json` with `7` env vars on `4×4090*`, `vanilla_2x3090_bg2_pmtp0.json` with `48` env vars / `46` stock flags dumped verbatim on `2×3090`) is used as the stronger, numerically clean baseline. (c) Upstream `v0.2.42` does not engage batched MTP drafting at `c >= 4` (`vanilla_draft_accept_rate = 0.0`), whereas Strata-AGX Stage-0 MTP sustains `54.0%–72.3%`. (d) **KL scope separation:** AGX internal `batch_mtp=1 vs 0` and all-slot `>2K` M-RoPE parity is bit-exact **`KL = 0.0`** on both rigs (`4×4090*`: `78/78` `bmtp`, `72/72` `>2K` M-RoPE, `6/6` greedy32; `2×3090`: `42/42` `bmtp`, `36/36` `>2K` M-RoPE, `6/6` greedy32), whereas 0-LoRA AGX vs. clean Upstream `v0.2.42` (`64056e7d7`) records `57/78` top-1 (`max_kl = 4.7095`, `mean_kl = 0.5969`, `2/6` greedy32) on `4×4090*` and `38/42` (`max_kl = 1.4891`, `mean_kl = 0.3134`, `4/6` greedy32) on `2×3090` from opt-in BF16/IMMA speed flags (on the compact 15-prompt `kl_suite_extended.py` fixture: `15/15` internal `KL = 0.0`, `9/15` / `max_kl = 2.155` vs. upstream `v0.2.42`).
-> - **`STRATA_Q8_PACKED=1` Negative Live A/B (`=0` Shipped):** Packed `Q8_0` decode swap buffers regressed live decode on both rigs (`4×4090*`: `-2.64%` `c=1`, `-5.07%` `c=8`, `1,310 MiB` free VRAM cost, `-54.9 tok/s` mixed prefill-decode; `2×3090`: `-7.65%` `c=1`, `748`/`672 MiB` VRAM cost) and remain disabled (`STRATA_Q8_PACKED=0`).
-> - **Fairness, Latency & Oversubscription Tradeoffs:** (a) On `4×4090*` mixed prefill-decode (`n=64`), both arms record `verdict=FAIL` against the strict interactive TTFT p95 (`1,500 ms`) and throughput (`280 tok/s`) SLOs; AGX improves mixed prefill-decode throughput `3.07×` and cuts TTFT p95 `-52.8%` while trading `+35.9%` pooled interactive ITL p95 (`24.6` vs. `18.1 ms`). (b) On the 110-request burst storm (`chaos_110`), AGX eliminates `>2 s` stalls (`0` vs. `156`) and cuts overall TTFT p95 `2.10×` while trading lower Jain project fairness (`0.405` vs. `0.951`; agent `0.503` vs. `0.851`) and higher per-class p50 TTFT on `branch`/`warm_delta`/`rehydrate`/`bg_reader`; separately, a 60-second `36`-agent oversubscription probe (`chaos_36agent_60s` on `24` slots, AGX only) recorded `FAIL` (`95/116 ok`, `151.9 tok/s`, Jain `0.732`). (c) On `concurrent_toolcall_mixed` (`n=108` pooled across `c=12/24/36`), AGX cuts pooled p50 TTFT `2.25×` and completes `108/108` tool calls (vs. `105/108` upstream, `0` parse errors) while trading lower Jain fairness at `c=24` (`0.369` vs. `0.738`) and `c=36` (`0.401` vs. `0.980`). (d) On `2×3090`, AGX trades `+22.4%` to `+85.4%` higher ITL p95 at `c >= 4` (`c=4 +71.0%`, `c=8 +85.4%`, `c=12 +65.2%`, sustained `c=12 +22.4%`) for `+39.2%` to `+85.3%` higher decode throughput and `-62.1%` to `-72.4%` lower TTFT; isolated upstream `bg=2` sustained `c=12` measured `768.3 tok/s` vs. `664.58 tok/s` median (`-13.5%`) in the formal 3-rep paired ladder.
-> - **NVML Power Lag, Scaling Anomalies & Sensor Caveats:** (a) On `4×4090*`, `8K` (`284 ms`) and `16K` (`443 ms`) prefill bursts finish faster than NVML's `~1 s` power-averaging window (`tok/J` nulled in JSON; use `32K–131K` `>= 740 ms` at `~39.5–40.3 tok/J`), and `c=4` `agx_tok_per_j_pure = 1.163` is `median(tps_i/W_i)` vs. `1.021` ratio-of-medians (`944.4 / 925.28 W`) due to rep-1 wattage ramp (`749.7 W`). (b) Short `16–30 s` `1×–3× RTX 4090` scaling sweeps hit driver `615.71.09` NVML Average Power Draw refresh lag (`tok/J` omitted); `2×4090*` recorded a rep-0 cold prefill spike (`16,610 tok/s` vs. `27,300` median); `3×4090*` (`18 × 262K`) dipped to `min_free_mib = 398 MiB` (`< 600 MiB` target). (c) WSL2 `nvidia-smi` reports `VRAM Tj: N/A` on RTX 3090 (monitored separately via Windows-host NVAPI).
+| Dimension | Stock | Reference Modded |
+| --- | --- | --- |
+| **OS & Driver** | Linux, stock GeForce driver (`cudaDeviceCanAccessPeer == 0`; PCIe P2P disabled) | Linux, community-patched `open-gpu-kernel-modules` enabling **`BAR1-P2P`** (`0xF` mesh, `34.93 GB/s` aggregate) + **`gpu_unlock`** (`iommu=pt`) |
+| **Memory Clock (P2)** | `10,501 MHz` effective (stock Micron GDDR6X P2) | **`10,501 MHz`** effective (stock P2; no manual VRAM OC) |
+| **Power & V/F Policy** | Stock `450 W`/GPU board limit, default fan curve | Active thermal guard targeting `<= 75 °C` core, ramped fan curve, GDDR6X junction monitoring |
+| **Host RAM & PLE** | `4 KiB` pages, default `mmap` / disk-backed PLE | **`>= 64 GiB` min (`96 GiB+` rec)**, **`2 MiB` THP**, **`BF16` PLE RAM-locked** (`--ple-io anon` / `ram`, swap `< 512 MiB`) |
+| **Inter-Host Link** | Standard LAN | Local Linux serving host |
+| **Thermal Telemetry** | `nvidia-smi` / NVML core & memory telemetry | NVML with **post-exit cooldown wait** (`5–8 s` after PID exits) to avoid multi-GPU teardown faults |
+| **Device Ordering** | Default CUDA fast-first order | `CUDA_DEVICE_ORDER=PCI_BUS_ID` (mandatory) |
+
+### 1B. Ampere `2× RTX 3090` (`sm_86`): Stock vs. Reference Tuned
+
+| Dimension | Stock | Reference Tuned |
+| --- | --- | --- |
+| **OS & Driver** | Windows / Linux stock GeForce driver (`350 W` TDP default) | Windows host + **WSL2 (`WDDM`)**, stock NVIDIA driver (starter `q4ks-2x3090.json`: `--vram-reserve-mib 2500`; archived `agx_2x3090_daily_prod.json`: `--vram-reserve-mib 900 --vram-reserve-later-mib 900 --layer-split 21 --kv-resident 163840`) |
+| **Memory Clock (P2)** | `10,001 MHz` effective (stock Micron GDDR6X P2) | **`10,001 MHz`** effective (stock P2; no manual VRAM OC) |
+| **Power & V/F Policy** | Stock `350 W`/GPU TDP (transient spikes on `1000 W` PSU) | **PSU-safe `285 W`/GPU undervolted V/F curve** (tightened from earlier `300 W`/GPU cap) |
+| **Host RAM & PLE** | `4 KiB` pages, default `mmap` / disk-backed PLE | **`>= 64 GiB` min (`96 GiB+` rec)** (Windows + WSL2 split), **`BF16` PLE RAM-resident** (`--ple-io ram` / `anon`, swap `< 512 MiB`) |
+| **Inter-Host Link** | Standard LAN | Dedicated **`2.5 GbE` umbilical** (API/artifact transfer only, not intra-host GPU token gen) |
+| **Thermal Telemetry** | `nvidia-smi` inside WSL2 (omits GDDR6X `Tj`) | WSL2 NVML core telemetry + **Windows-host NVAPI GDDR6X VRAM `Tj` sentinel** |
+| **Device Ordering** | Default CUDA fast-first order | `CUDA_DEVICE_ORDER=PCI_BUS_ID` (mandatory) |
+
+### 1.3 Benchmark Integrity & Disclosed Tradeoffs
+
+#### (a) Daily-Production Profile & Upstream `64056e7d7` Baseline Tuning (`7` vs. `43` Flags)
+
+- **Daily-Prod Runtime Configs:** All `v0.2.43-agx` primary benchmarks ran sanitized configs archived in [`docs/results/2026-12-30/configs/`](../results/2026-12-30/configs/) (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`; starter configs live at [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json)) compiled with `-DSTRATA_WINDOW_MAX_T=32` (upstream CUDA `auto` = `8`), `--lora :0.5`, `--conversation-spill-*` (`150K` resume served `100%` from **L2 Host-RAM**, `from SSD = 0`), `STRATA_Q8_PACKED=0`, `STRATA_PARK_ASYNC_PIPELINE=1` (`131K` park `275.8 -> 62.9 ms` at `52,032.9 tok/s` engine / `50,529` wall), lazy GPU LoRA delta allocation (`delta_pairs=0` across `6/6` GPUs), and Ada `L2HotArena` (`120/120` shared-expert tensors, `+0 MiB` net VRAM on `4×4090*`). Mixed-commit serving note on `4×4090`: the `cdd77eb1f` `strata` binary ran alongside `terminal/serve/` and `strata-vision` from `0c68f9dc7`.
+- **`env_to_user` Default:** Upstream `terminal/serve/frontend.py:775–776` defaults `ENV_TO_USER = False`. Starter configs and `vanilla_4x4090_baseline_high_bg4.json` keep `env_to_user: false`; archived `agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json` ran `env_to_user: true` (this fork adds an `O(N)` anchor fix avoiding upstream's `O(N^2)` regex backtracking on long prompts without `<env>`).
+- **Clean Single-Config Baseline (`7` vs. `43` Flags):** An all-on `43`-flag experimental bundle (`upstream_43_flag_bundle_audit` in `dual_rig_showcase_summary.json`, not an upstream-recommended preset) caused KL drift (`6/15` top-1 match, `max KL = 2.99`) and ran `13–24%` slower than single-config tuned upstream (`bg=4`, `reasoning_effort=high`). We therefore use single-config tuned upstream (`vanilla_4x4090_baseline_high_bg4.json` with **`7` env vars** on `4×4090*`; `vanilla_2x3090_bg2_pmtp0.json` with `48` env vars / `46` stock flags dumped verbatim on `2×3090`) as the stronger, numerically clean baseline. Upstream `v0.2.42` does not engage batched MTP drafting at `c >= 4` (`vanilla_draft_accept_rate = 0.0`), whereas Strata-AGX Stage-0 MTP sustains `54.0%–72.3%`.
+- **KL Scope Separation:**
+
+| Comparison Scope | `4× RTX 4090*` (`sm_89`) | `2× RTX 3090` (`sm_86`) | Note |
+| --- | --- | --- | --- |
+| **AGX Internal (`batch_mtp=1 vs 0`, `>2K` M-RoPE)** | `78/78` `bmtp`, `72/72` M-RoPE, `6/6` greedy32 (`KL = 0.0`) | `42/42` `bmtp`, `36/36` M-RoPE, `6/6` greedy32 (`KL = 0.0`) | Bit-exact internal parity (`15/15` on `kl_suite_extended.py`) |
+| **0-LoRA AGX vs. Clean Upstream `64056e7d7`** | `57/78` top-1 (`max_kl = 4.7095`, `mean_kl = 0.5969`, `2/6` greedy32) | `38/42` top-1 (`max_kl = 1.4891`, `mean_kl = 0.3134`, `4/6` greedy32) | From opt-in BF16/IMMA speed flags (`9/15`, `max_kl = 2.155` on compact fixture) |
+
+- **`STRATA_Q8_PACKED=1` Negative Live A/B (`=0` Shipped):** Regressed live decode on both rigs (`4×4090*`: `-2.64%` `c=1`, `-5.07%` `c=8`, `1,310 MiB` free VRAM cost, `-54.9 tok/s` mixed prefill-decode; `2×3090`: `-7.65%` `c=1`, `748`/`672 MiB` VRAM cost). Kept disabled (`STRATA_Q8_PACKED=0`).
+
+#### (b) Fairness, Latency & Oversubscription Disclosures
+
+| Workload / Rig | Primary Win | Disclosed Tradeoff / SLO Status |
+| --- | --- | --- |
+| **`mixed_pd` (`4×4090*`, `n=64`)** | Throughput `3.07×`, TTFT p95 `-52.8%` | Both arms **`verdict=FAIL`** vs. strict interactive TTFT p95 (`1,500 ms`) and throughput (`280 tok/s`) SLOs; AGX trades `+35.9%` pooled interactive ITL p95 (`24.6` vs. `18.1 ms`). |
+| **`chaos_110` (`4×4090*`, 110-req storm)** | `0` vs. `156` `>2 s` stalls; overall TTFT p95 `2.10×` lower | Lower Jain project fairness (`0.405` vs. `0.951`; agent `0.503` vs. `0.851`) and higher per-class p50 TTFT on `branch`/`warm_delta`/`rehydrate`/`bg_reader`. |
+| **`chaos_36agent_60s` (`4×4090*`, 24 slots)** | Oversubscription stress probe (AGX only) | **`FAIL`** (`95/116 ok`, `151.9 tok/s`, Jain `0.732`). |
+| **`concurrent_toolcall_mixed` (`n=108`, `c=12/24/36`)** | Pooled p50 TTFT `2.25×` lower; `108/108` vs. `105/108` tool calls (`0` parse errors) | Lower Jain fairness at `c=24` (`0.369` vs. `0.738`) and `c=36` (`0.401` vs. `0.980`). |
+| **`2×3090` High Concurrency (`c >= 4`)** | `+39.2%` to `+85.3%` decode throughput; `-62.1%` to `-72.4%` TTFT | Trades `+22.4%` to `+85.4%` higher ITL p95 (`c=4 +71.0%`, `c=8 +85.4%`, `c=12 +65.2%`, sustained `c=12 +22.4%`); isolated upstream `bg=2` sustained `c=12` hit `768.3` vs. `664.58 tok/s` median (`-13.5%`) in the formal 3-rep paired ladder. |
+
+#### (c) NVML Sub-1s Power-Window, Scaling Anomalies & Sensor Notes
+
+- **Sub-1s Prefill Power Window (`4×4090*`):** `8K` (`284 ms`) and `16K` (`443 ms`) prefill bursts finish faster than NVML's `~1 s` power-averaging window (`tok/J` nulled in JSON; use `32K–131K` `>= 740 ms` at `~39.5–40.3 tok/J`).
+- **`c=4` Energy Ratio Convention:** `agx_tok_per_j_pure = 1.163` is `median(tps_i / W_i)` vs. `1.021` ratio-of-medians (`944.4 / 925.28 W`) due to rep-1 wattage ramp (`749.7 W`).
+- **Short Scaling Sweeps (`1×–3× RTX 4090`):** `16–30 s` sweeps hit driver `615.71.09` NVML Average Power Draw refresh lag (`tok/J` omitted); `2×4090*` saw a rep-0 cold prefill spike (`16,610` vs. `27,300 tok/s` median); `3×4090*` (`18 × 262K`) dipped to `min_free_mib = 398 MiB` (`< 600 MiB` target).
+- **WSL2 Sensor Caveat (`RTX 3090`):** WSL2 `nvidia-smi` reports `VRAM Tj: N/A` (monitored separately via Windows-host NVAPI).
 
 ---
 
@@ -95,18 +158,43 @@ flowchart LR
 
 ## 5. Reproducibility & Verification Matrix
 
-Run these repository-native commands to independently verify zero register spills, unit parity, same-binary `STRATA_Q4_OPT=0/1` A/B checks, hardware recipe generation, showcase chart rendering, hook budgets, and public-boundary hygiene:
-
-| Verification Gate | Exact Command | Pass Criterion |
+| Gate | Target / Script | Pass Criterion |
 | --- | --- | --- |
-| **Build (`4× RTX 4090`, `sm_89`)** | `cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="89" -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=32 && cmake --build build-q4lite -j` | Clean release build with CUDA + `q4_lite` geometry + `WINDOW_MAX_T=32` |
-| **Zero CUDA Register Spills (3 Archives)** | `python3 tools/check_cuda_spills.py build-q4lite/libstrata_kernels.a build-q4lite/libstrata_core.a build-q4lite/libstrata_engine.a` | `0` disallowed `STACK` / `LOCAL` register spills across `sm_86` and `sm_89` |
-| **C++/CUDA Unit Parity Suite** | `ctest --test-dir build-q4lite --output-on-failure -R agx_` | `100%` pass (exact integer / `0-ULP` FP reference parity) |
-| **Same-Binary `STRATA_Q4_OPT=0` vs. AGX A/B** | `python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json --rounds 3` (add `--dry-run` to preview) | Greedy parity match + matched `STRATA_Q4_OPT=0` vs. AGX throughput table *(use a separate clean `64056e7d7` checkout binary for strict upstream A/B)* |
-| **Extended Teacher-Forced KL Suite** | `python3 tools/agx/kl_suite_extended.py capture --base-url http://127.0.0.1:8080/v1 --model Qwen4-35B-A3B-Q4_K_S --save cand.json` then `python3 tools/agx/kl_suite_extended.py compare --ref ref.json --cand cand.json` | Subcommands exit `0` (`--url` and `--base-url` are accepted aliases); `KL = 0.0` internal / `batch_mtp` parity (`78/78` on `4×4090*`, `42/42` on `2×3090`; vs. clean upstream `64056e7d7`: `max_kl = 4.7095` on `4×4090*`, `1.4891` on `2×3090`, and `2.155` on the 15-prompt fixture from opt-in BF16/IMMA speed flags) |
-| **Hardware Auto-Detect & Recipe Wizard** | `python3 tools/agx_wizard.py --list`, `python3 tools/agx_wizard.py --probe`, and `python3 tools/agx_wizard.py --check-rendered` | All exit `0`; generated `31` files match `configs/agx-profiles.json` |
-| **Showcase Chart Renderer** | `python3 scripts/render_showcase_v3.py --help` | Renders `17` PNG assets (`8` dual-theme figures + `1280×640` social preview) and `docs/assets/showcase_manifest.json` from `docs/results/2026-12-30/` |
-| **Settings Register, Hooks & Public Boundary** | `python3 tools/settings_register.py --check`, `python3 tools/agx/check_agx_hooks.py`, and `python3 tools/agx/check_public_boundary.py --mode repo --strict` | `0` settings-register drift (`3,091` tracked register entries; `docs/SETTINGS.md` lists human-facing switches), `0` disallowed upstream hooks, `0` privacy/boundary leaks |
+| **Build (`sm_89` / `sm_86`)** | `cmake -S engine -B build-q4lite` (`q4_lite`, `WINDOW_MAX_T=32`) | Clean Release build with CUDA split & native experts |
+| **Zero CUDA Register Spills** | `tools/check_cuda_spills.py` (3 static `.a` archives) | `0` disallowed `STACK` / `LOCAL` spills (`sm_86`, `sm_89`) |
+| **C++/CUDA Unit Parity** | `ctest --test-dir build-q4lite -R agx_` | `100%` pass (exact integer / `0-ULP` FP parity) |
+| **Same-Binary A/B Toggle** | `tools/agx_ab_verify.py` (`--dry-run` or `--rounds 3`) | Greedy parity + matched `STRATA_Q4_OPT=0` vs. AGX table |
+| **Extended KL Suite** | `tools/agx/kl_suite_extended.py` (`capture` / `compare`) | Exit `0`; `KL = 0.0` internal (`78/78` `4×4090*`, `42/42` `2×3090`); vs. `64056e7d7`: `max_kl = 4.7095` / `1.4891` (`2.155` fixture) |
+| **Hardware Wizard & Recipes** | `tools/agx_wizard.py` (`--list`, `--probe`, `--check-rendered`) | All exit `0`; `31` files match `configs/agx-profiles.json` |
+| **Showcase Chart Renderer** | `scripts/render_showcase_v3.py --help` | Renders `17` PNGs + `showcase_manifest.json` from `2026-12-30/` |
+| **Register, Hooks & Boundary** | `settings_register.py`, `check_agx_hooks.py`, `check_public_boundary.py` | `0` drift (`3,091` entries), `0` disallowed hooks, `0` leaks |
+
+```bash
+# 1. Build (4x RTX 4090 sm_89; use "86;89" for dual-rig builds)
+cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="89" \
+  -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON \
+  -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=32
+cmake --build build-q4lite -j
+
+# 2. Zero CUDA register spills (3 static archives) & C++/CUDA unit parity
+python3 tools/check_cuda_spills.py build-q4lite/libstrata_kernels.a build-q4lite/libstrata_core.a build-q4lite/libstrata_engine.a
+ctest --test-dir build-q4lite --output-on-failure -R agx_
+
+# 3. Same-binary STRATA_Q4_OPT=0 vs. AGX A/B (use separate clean 64056e7d7 checkout for strict upstream A/B)
+python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json --rounds 3  # add --dry-run to preview
+
+# 4. Extended teacher-forced KL suite (--url and --base-url are accepted aliases)
+python3 tools/agx/kl_suite_extended.py capture --base-url http://127.0.0.1:8080/v1 --model Qwen4-35B-A3B-Q4_K_S --save cand.json
+python3 tools/agx/kl_suite_extended.py compare --ref ref.json --cand cand.json
+
+# 5. Hardware wizard, showcase renderer, settings register, hooks & public boundary
+python3 tools/agx_wizard.py --list && python3 tools/agx_wizard.py --probe && python3 tools/agx_wizard.py --check-rendered
+python3 scripts/render_showcase_v3.py --help
+python3 tools/settings_register.py --check
+python3 tools/agx/check_agx_hooks.py
+python3 tools/agx/check_public_boundary.py --mode repo --strict
+```
 
 ### Sanitized Official OSS Benchmark Reproduction (`aiperf`, `evalscope`, `harbor`)
 

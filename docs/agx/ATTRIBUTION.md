@@ -37,13 +37,34 @@
 
 Every published `v0.2.43-agx` `Q4_K_S` benchmark and paired evaluation ran the exact five external artifacts listed below (none are redistributed in this repository):
 
-| # | Component | Exact Artifact / Source | Verified SHA-256 / Specs | License & Usage Notes |
+| # | Component | Exact Artifact / Source | SHA-256 Prefix / Specs | License & Usage Notes |
 | --- | --- | --- | --- | --- |
-| 1 | **Base Checkpoint (`Q4_K_S` Trunk + `blk.40` MTP)** | [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (`Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf`, `20,924,383,488` B) | `47b07532c358d98bc9ccb444bce8816703465146b3876b0f6b62e51ac9129ee3` | `Apache-2.0` — 130-projection attention fine-tune of `Qwen/Qwen4-35B-A3B` for shorter reasoning, quantized via IST-DASLab GSQ-RCO. Used identically in both Strata-AGX and Vanilla arms. |
-| 2 | **Quantization Method (`GSQ-RCO`)** | **IST-DASLab** (IST Austria) & `@mhelcig` ([GSQ arXiv:2604.18556](https://arxiv.org/abs/2604.18556), [RCO arXiv:2605.00649](https://arxiv.org/abs/2605.00649)) | `4.50 bpw` mixed K-quant (`IQ4_XS` / `Q4_K` / `Q3_K` / `Q2_K`) | `Apache-2.0`. **Important distinction:** stock [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) Shard 1 (`20,924,383,520` B, SHA-256 `1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374`) is **NOT** the file used in the Dec-30 `Q4_K_S` showcase (which used row 1 `47b07532...`). |
-| 3 | **`BF16` PLE Shard & Vision Projector** | `Qwen/Qwen4-35B-A3B` (`Qwen4-35B-A3B-ngram-BF16.gguf`, `40,960,917,696` B) + `mmproj-Qwen4-35B-A3B-BF16.gguf` (`902,822,048` B) | PLE: `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49`<br>ViT: `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a` | `Apache-2.0` (see `notices/QWEN4-35B-A3B-APACHE-2.0.txt`). `BF16` PLE is RAM-locked (`--ple-io ram` / `anon`) on all production runs (`>= 64 GiB` host RAM min, `96 GiB+` recommended). |
-| 4 | **Optional Runtime LoRA Adapter** | [`jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA`](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA) v5.0 (unmodified, loaded at scale `0.5`) | `c1c600c2...`, `r=8`, `alpha=16`, `eff_scale=1.0`, `310` dense hooks (`0` routed experts/ViT/MTP), `+0 MiB` VRAM via `STRATA_LORA_STATIC_MERGE_Q8=1` | `Apache-2.0`. **`vis-orth-k32` was NOT loaded** (rejected for text `KL = 1.398`; see [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)). Opt out cleanly by omitting `--lora`. |
+| 1 | **Base Checkpoint (`Q4_K_S` Trunk + `blk.40` MTP)** | [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (`Q4_K_S-00001-of-00002.gguf`, `20,924,383,488` B) | `47b07532c358…` | `Apache-2.0` — 130-projection attention fine-tune of `Qwen/Qwen4-35B-A3B` for shorter reasoning, quantized via IST-DASLab GSQ-RCO. Used identically in both Strata-AGX and Vanilla arms. |
+| 2 | **Quantization Method (`GSQ-RCO`)** | **IST-DASLab** (IST Austria) & `@mhelcig` ([GSQ arXiv:2604.18556](https://arxiv.org/abs/2604.18556), [RCO arXiv:2605.00649](https://arxiv.org/abs/2605.00649)) | `4.50 bpw` mixed K-quant (`IQ4_XS` / `Q4_K` / `Q3_K` / `Q2_K`) | `Apache-2.0`. **Important distinction:** stock [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) Shard 1 (`20,924,383,520` B, `1176f80cdc04…`) is **NOT** the file used in the Dec-30 `Q4_K_S` showcase (which used row 1 `47b07532c358…`). |
+| 3 | **`BF16` PLE Shard & Vision Projector** | `Qwen/Qwen4-35B-A3B` (`ngram-BF16.gguf`, `40,960,917,696` B) + `mmproj-BF16.gguf` (`902,822,048` B) | PLE: `7acac59cc1bc…`<br>ViT: `93d26db1c905…` | `Apache-2.0` (see `notices/QWEN4-35B-A3B-APACHE-2.0.txt`). `BF16` PLE is RAM-locked (`--ple-io ram` / `anon`) on all production runs (`>= 64 GiB` host RAM min, `96 GiB+` recommended). |
+| 4 | **Optional Runtime LoRA Adapter** | [`jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA`](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA) v5.0 (unmodified, loaded at scale `0.5`) | `c1c600c2…` (prefix), `r=8`, `alpha=16`, `eff_scale=1.0`, `310` dense hooks (`0` routed experts/ViT/MTP) | `Apache-2.0`; `+0 MiB` VRAM via `STRATA_LORA_STATIC_MERGE_Q8=1`. **`vis-orth-k32` was NOT loaded** (rejected for text `KL = 1.398`; see [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)). Opt out cleanly by omitting `--lora`. |
 | 5 | **Multi-GPU BAR1-P2P Driver Patch** | [`tinygrad/open-gpu-kernel-modules`](https://github.com/tinygrad/open-gpu-kernel-modules) | Enables PCIe BAR1 peer-to-peer DMA on consumer GeForce `2×–4× RTX 4090*` rigs | `MIT` / `GPL-2.0` dual license (stock GeForce drivers disable PCIe P2P; see [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md)). |
+
+<details><summary><b>Full 64-character SHA-256 checksums</b></summary>
+
+```text
+# Row 1 — Swift-Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf (20,924,383,488 B, showcase file)
+47b07532c358d98bc9ccb444bce8816703465146b3876b0f6b62e51ac9129ee3
+
+# Row 2 (comparison only, NOT used in Dec-30 showcase) — ISTA-DASLab stock Shard 1 (20,924,383,520 B)
+1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374
+
+# Row 3a — Qwen4-35B-A3B-ngram-BF16.gguf (40,960,917,696 B)
+7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49
+
+# Row 3b — mmproj-Qwen4-35B-A3B-BF16.gguf (902,822,048 B)
+93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a
+
+# Row 4 — jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA v5.0 (verified prefix recorded in summary JSON)
+c1c600c2...
+```
+
+</details>
 
 ## Additional Models, Archival Quantizations & Screened Adapters
 

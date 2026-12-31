@@ -3582,8 +3582,8 @@
    "doc_mentions": [
     "docs/agx/NAMING-INVENTORY-W2W3.md:124",
     "docs/agx/NAMING-MIGRATION.md:77",
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/OPERATOR-GUIDE.md:128",
+    "docs/agx/OPERATOR-GUIDE.md:140"
    ],
    "status": "opt-in",
    "owner": "",
@@ -3754,7 +3754,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:86"
+    "docs/agx/NEGATIVE-RESULTS.md:146",
+    "docs/agx/NEGATIVE-RESULTS.md:157"
    ],
    "status": "opt-in",
    "owner": "",
@@ -4308,9 +4309,9 @@
     }
    ],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:122",
-    "docs/agx/COMMUNITY-RECIPES.md:211",
-    "docs/agx/OPERATOR-GUIDE.md:110"
+    "docs/agx/COMMUNITY-RECIPES.md:224",
+    "docs/agx/COMMUNITY-RECIPES.md:315",
+    "docs/agx/OPERATOR-GUIDE.md:118"
    ],
    "status": "opt-in",
    "owner": "",
@@ -4347,8 +4348,8 @@
     }
    ],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/OPERATOR-GUIDE.md:128",
+    "docs/agx/OPERATOR-GUIDE.md:140"
    ],
    "status": "opt-in",
    "owner": "",
@@ -4871,8 +4872,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/AMPERE-DUAL-3090.md:32",
+    "docs/agx/OPERATOR-GUIDE.md:138"
    ],
    "first_commit": "a92c03e32d",
    "first_date": "2026-12-07",
@@ -5207,7 +5208,7 @@
    "doc_mentions": [
     "docs/BATCHING.md:48",
     "docs/INTEL.md:744",
-    "docs/agx/OPERATOR-GUIDE.md:110"
+    "docs/agx/OPERATOR-GUIDE.md:118"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -5513,7 +5514,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:88"
+    "docs/agx/NEGATIVE-RESULTS.md:159"
    ],
    "first_commit": "fc309684ad",
    "first_date": "2026-12-07",
@@ -5693,9 +5694,9 @@
     "docs/BATCHING.md:147",
     "docs/BATCHING.md:556",
     "docs/BATCHING.md:644",
-    "docs/agx/COMMUNITY-RECIPES.md:188",
-    "docs/agx/OPERATOR-GUIDE.md:110",
-    "docs/agx/OPERATOR-GUIDE.md:143"
+    "docs/agx/COMMUNITY-RECIPES.md:292",
+    "docs/agx/OPERATOR-GUIDE.md:118",
+    "docs/agx/OPERATOR-GUIDE.md:161"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -6473,8 +6474,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/AMPERE-DUAL-3090.md:32",
+    "docs/agx/OPERATOR-GUIDE.md:138"
    ],
    "status": "unsure",
    "owner": "",
@@ -8486,9 +8487,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:41",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:75",
-    "docs/agx/OPERATOR-GUIDE.md:3"
+    "docs/agx/ARCHITECTURE.md:50",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:138",
+    "docs/agx/OPERATOR-GUIDE.md:7"
    ],
    "status": "opt-in",
    "owner": "",
@@ -8551,7 +8552,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/OPERATOR-GUIDE.md:114"
    ],
    "first_commit": "94dde6d77e",
    "first_date": "2026-12-21",
@@ -10369,14 +10370,15 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/ARCHITECTURE.md:69",
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/COMMUNITY-RECIPES.md:211",
+    "docs/agx/AMPERE-DUAL-3090.md:33",
+    "docs/agx/AMPERE-DUAL-3090.md:35",
+    "docs/agx/ARCHITECTURE.md:82",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/COMMUNITY-RECIPES.md:315",
     "docs/agx/NAMING-INVENTORY-W2W3.md:121",
     "docs/agx/NAMING-MIGRATION.md:74",
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:122"
+    "docs/agx/OPERATOR-GUIDE.md:127",
+    "docs/agx/OPERATOR-GUIDE.md:136"
    ],
    "status": "opt-in",
    "owner": "",
@@ -10406,7 +10408,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18"
+    "docs/agx/AMPERE-DUAL-3090.md:33"
    ],
    "status": "opt-in",
    "owner": "",
@@ -10582,7 +10584,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:31"
+    "docs/agx/NEGATIVE-RESULTS.md:33",
+    "docs/agx/NEGATIVE-RESULTS.md:42"
    ],
    "status": "opt-in",
    "owner": "",
@@ -11364,7 +11367,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:16"
+    "docs/agx/ARCHITECTURE.md:25"
    ],
    "status": "opt-in",
    "owner": "",
@@ -16467,7 +16470,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:106"
+    "docs/agx/NEGATIVE-RESULTS.md:188"
    ],
    "status": "opt-in",
    "owner": "",
@@ -19895,7 +19898,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:56"
+    "docs/agx/NEGATIVE-RESULTS.md:98"
    ],
    "status": "opt-in",
    "owner": "",
@@ -19953,7 +19956,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:14"
+    "docs/agx/ARCHITECTURE.md:23"
    ],
    "status": "opt-in",
    "owner": "",
@@ -21156,7 +21159,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:75"
+    "docs/agx/NEGATIVE-RESULTS.md:121",
+    "docs/agx/NEGATIVE-RESULTS.md:131"
    ],
    "status": "unsure",
    "owner": "",
@@ -21316,9 +21320,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:188",
-    "docs/agx/OPERATOR-GUIDE.md:109",
-    "docs/agx/OPERATOR-GUIDE.md:144"
+    "docs/agx/COMMUNITY-RECIPES.md:292",
+    "docs/agx/OPERATOR-GUIDE.md:117",
+    "docs/agx/OPERATOR-GUIDE.md:162"
    ],
    "status": "opt-in",
    "owner": "",
@@ -21348,7 +21352,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:36"
+    "docs/agx/NEGATIVE-RESULTS.md:38",
+    "docs/agx/NEGATIVE-RESULTS.md:47"
    ],
    "status": "opt-in",
    "owner": "",
@@ -21469,7 +21474,7 @@
     "docs/DETAILS.md:1971",
     "docs/DETAILS.md:1979",
     "docs/GDN_CONTRACT.md:64",
-    "docs/agx/ARCHITECTURE.md:14"
+    "docs/agx/ARCHITECTURE.md:23"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -21610,7 +21615,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:77"
+    "docs/agx/NEGATIVE-RESULTS.md:133"
    ],
    "status": "opt-in",
    "owner": "",
@@ -21709,9 +21714,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:14",
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/OPERATOR-GUIDE.md:109"
+    "docs/agx/ARCHITECTURE.md:23",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/OPERATOR-GUIDE.md:117"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -23720,8 +23725,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:115",
-    "docs/agx/OPERATOR-GUIDE.md:147"
+    "docs/agx/OPERATOR-GUIDE.md:126"
    ],
    "status": "opt-in",
    "owner": "",
@@ -23757,12 +23761,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/ARCHITECTURE.md:17",
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/OPERATOR-GUIDE.md:115",
-    "docs/agx/OPERATOR-GUIDE.md:123",
-    "docs/agx/OPERATOR-GUIDE.md:147"
+    "docs/agx/AMPERE-DUAL-3090.md:32",
+    "docs/agx/AMPERE-DUAL-3090.md:35",
+    "docs/agx/ARCHITECTURE.md:26",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/OPERATOR-GUIDE.md:126",
+    "docs/agx/OPERATOR-GUIDE.md:138",
+    "docs/agx/OPERATOR-GUIDE.md:165"
    ],
    "status": "opt-in",
    "owner": "",
@@ -23792,7 +23797,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:115"
+    "docs/agx/OPERATOR-GUIDE.md:126"
    ],
    "status": "opt-in",
    "owner": "",
@@ -27796,8 +27801,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1663",
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/OPERATOR-GUIDE.md:109"
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/OPERATOR-GUIDE.md:117"
    ],
    "first_commit": "4729427c52",
    "first_date": "2026-12-09",
@@ -27888,7 +27893,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:14"
+    "docs/agx/ARCHITECTURE.md:23"
    ],
    "status": "opt-in",
    "owner": "",
@@ -28055,7 +28060,7 @@
     "docs/STRIX_HALO.md:147",
     "docs/STRIX_HALO_WINDOWS.md:70",
     "docs/STRIX_HALO_WINDOWS.md:76",
-    "docs/agx/OPERATOR-GUIDE.md:109",
+    "docs/agx/OPERATOR-GUIDE.md:117",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:106",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:30",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:154"
@@ -30195,7 +30200,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:115"
+    "docs/agx/OPERATOR-GUIDE.md:125"
    ],
    "status": "opt-in",
    "owner": "",
@@ -50829,7 +50834,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:160"
+    "docs/agx/COMMUNITY-RECIPES.md:264"
    ],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
@@ -51448,8 +51453,7 @@
     "docs/agx/NAMING-INVENTORY-W2W3.md:96",
     "docs/agx/NAMING-MIGRATION.md:29",
     "docs/agx/NAMING-MIGRATION.md:30",
-    "docs/agx/RELEASE-NOTES-v0.2.44-agx.md:9",
-    "docs/agx/RELEASE-NOTES-v0.2.44-agx.md:16"
+    "docs/agx/RELEASE-NOTES-v0.2.44-agx.md:10"
    ],
    "status": "opt-in",
    "owner": "",
@@ -51629,11 +51633,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/ARCHITECTURE.md:17",
-    "docs/agx/ARCHITECTURE.md:52",
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/AMPERE-DUAL-3090.md:33",
+    "docs/agx/ARCHITECTURE.md:26",
+    "docs/agx/ARCHITECTURE.md:65",
+    "docs/agx/OPERATOR-GUIDE.md:127",
+    "docs/agx/OPERATOR-GUIDE.md:139"
    ],
    "status": "opt-in",
    "owner": "",
@@ -56318,12 +56322,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:41",
-    "docs/agx/COMMUNITY-RECIPES.md:175",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:75",
+    "docs/agx/ARCHITECTURE.md:50",
+    "docs/agx/COMMUNITY-RECIPES.md:279",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:138",
     "docs/agx/NAMING-MIGRATION.md:84",
-    "docs/agx/OPERATOR-GUIDE.md:3",
-    "docs/agx/OPERATOR-GUIDE.md:111"
+    "docs/agx/OPERATOR-GUIDE.md:7",
+    "docs/agx/OPERATOR-GUIDE.md:119"
    ],
    "status": "rollback",
    "owner": "",
@@ -56381,10 +56385,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:41",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:75",
-    "docs/agx/OPERATOR-GUIDE.md:3",
-    "docs/agx/OPERATOR-GUIDE.md:130"
+    "docs/agx/ARCHITECTURE.md:50",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:138",
+    "docs/agx/OPERATOR-GUIDE.md:7",
+    "docs/agx/OPERATOR-GUIDE.md:148"
    ],
    "status": "rollback",
    "owner": "",
@@ -56414,16 +56418,16 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:18",
-    "docs/agx/ARCHITECTURE.md:41",
+    "docs/agx/ARCHITECTURE.md:27",
+    "docs/agx/ARCHITECTURE.md:50",
     "docs/agx/ATTRIBUTION.md:45",
-    "docs/agx/COMMUNITY-RECIPES.md:174",
+    "docs/agx/COMMUNITY-RECIPES.md:278",
     "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:18",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:75",
-    "docs/agx/NEGATIVE-RESULTS.md:79",
-    "docs/agx/OPERATOR-GUIDE.md:3",
-    "docs/agx/OPERATOR-GUIDE.md:111",
-    "docs/agx/QUALITY-LIFT.md:11",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:138",
+    "docs/agx/NEGATIVE-RESULTS.md:135",
+    "docs/agx/OPERATOR-GUIDE.md:7",
+    "docs/agx/OPERATOR-GUIDE.md:119",
+    "docs/agx/QUALITY-LIFT.md:12",
     "docs/agx/THIRD_PARTY_NOTICES.md:62"
    ],
    "status": "rollback",
@@ -61951,7 +61955,7 @@
     "docs/DETAILS.md:1965",
     "docs/MMVQ_IL_TABLE.md:40",
     "docs/MMVQ_IL_TABLE.md:42",
-    "docs/agx/OPERATOR-GUIDE.md:116"
+    "docs/agx/OPERATOR-GUIDE.md:127"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62140,7 +62144,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:1622",
     "docs/MMVQ_IL_TABLE.md:10",
-    "docs/agx/OPERATOR-GUIDE.md:116"
+    "docs/agx/OPERATOR-GUIDE.md:127"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62891,9 +62895,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
+    "docs/agx/AMPERE-DUAL-3090.md:31",
     "docs/agx/NAMING-MIGRATION.md:45",
-    "docs/agx/NEGATIVE-RESULTS.md:42"
+    "docs/agx/NEGATIVE-RESULTS.md:57",
+    "docs/agx/NEGATIVE-RESULTS.md:68"
    ],
    "status": "opt-in",
    "owner": "",
@@ -63034,7 +63039,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1658",
-    "docs/agx/NEGATIVE-RESULTS.md:102"
+    "docs/agx/NEGATIVE-RESULTS.md:184"
    ],
    "first_commit": "ddfe4d3414",
    "first_date": "2026-12-07",
@@ -63069,7 +63074,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:15",
+    "docs/agx/ARCHITECTURE.md:24",
     "docs/agx/NAMING-INVENTORY-W2W3.md:117",
     "docs/agx/NAMING-MIGRATION.md:64"
    ],
@@ -63201,11 +63206,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/ARCHITECTURE.md:15",
-    "docs/agx/NEGATIVE-RESULTS.md:102",
-    "docs/agx/OPERATOR-GUIDE.md:109",
-    "docs/agx/OPERATOR-GUIDE.md:122"
+    "docs/agx/AMPERE-DUAL-3090.md:31",
+    "docs/agx/ARCHITECTURE.md:24",
+    "docs/agx/NEGATIVE-RESULTS.md:184",
+    "docs/agx/OPERATOR-GUIDE.md:117",
+    "docs/agx/OPERATOR-GUIDE.md:136"
    ],
    "first_commit": "632426f71b",
    "first_date": "2026-12-07",
@@ -63268,11 +63273,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
+    "docs/agx/AMPERE-DUAL-3090.md:31",
     "docs/agx/NAMING-INVENTORY-W2W3.md:92",
     "docs/agx/NAMING-MIGRATION.md:25",
-    "docs/agx/NEGATIVE-RESULTS.md:102",
-    "docs/agx/OPERATOR-GUIDE.md:122"
+    "docs/agx/NEGATIVE-RESULTS.md:184",
+    "docs/agx/OPERATOR-GUIDE.md:136"
    ],
    "status": "opt-in",
    "owner": "",
@@ -63595,7 +63600,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:94"
+    "docs/agx/NEGATIVE-RESULTS.md:165"
    ],
    "status": "opt-in",
    "owner": "",
@@ -64791,7 +64796,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:108"
+    "docs/agx/NEGATIVE-RESULTS.md:190"
    ],
    "status": "opt-in",
    "owner": "",
@@ -66834,9 +66839,9 @@
     }
    ],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:70",
+    "docs/agx/ARCHITECTURE.md:83",
     "docs/agx/NAMING-MIGRATION.md:85",
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/OPERATOR-GUIDE.md:115"
    ],
    "status": "opt-in",
    "owner": "",
@@ -67108,8 +67113,8 @@
     }
    ],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:70",
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/ARCHITECTURE.md:83",
+    "docs/agx/OPERATOR-GUIDE.md:115"
    ],
    "status": "opt-in",
    "owner": "",
@@ -67169,7 +67174,7 @@
     }
    ],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/OPERATOR-GUIDE.md:115"
    ],
    "status": "opt-in",
    "owner": "",
@@ -68064,11 +68069,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:17",
-    "docs/agx/ARCHITECTURE.md:70",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:43",
-    "docs/agx/OPERATOR-GUIDE.md:107",
-    "docs/agx/RELEASE-NOTES-v0.2.43-agx.md:5"
+    "docs/agx/ARCHITECTURE.md:26",
+    "docs/agx/ARCHITECTURE.md:83",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:83",
+    "docs/agx/OPERATOR-GUIDE.md:115",
+    "docs/agx/RELEASE-NOTES-v0.2.43-agx.md:8"
    ],
    "status": "opt-in",
    "owner": "",
@@ -68282,8 +68287,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:17",
-    "docs/agx/OPERATOR-GUIDE.md:116"
+    "docs/agx/ARCHITECTURE.md:26",
+    "docs/agx/OPERATOR-GUIDE.md:128"
    ],
    "status": "opt-in",
    "owner": "",
@@ -68369,7 +68374,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:116"
+    "docs/agx/OPERATOR-GUIDE.md:128"
    ],
    "status": "opt-in",
    "owner": "",
@@ -68427,8 +68432,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/OPERATOR-GUIDE.md:128",
+    "docs/agx/OPERATOR-GUIDE.md:140"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -70279,8 +70284,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/AMPERE-DUAL-3090.md:33",
+    "docs/agx/OPERATOR-GUIDE.md:115"
    ],
    "status": "opt-in",
    "owner": "",
@@ -70703,12 +70708,12 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/RADEON_780M.md:117",
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/COMMUNITY-RECIPES.md:152",
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/COMMUNITY-RECIPES.md:210",
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/AMPERE-DUAL-3090.md:30",
+    "docs/agx/COMMUNITY-RECIPES.md:256",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/COMMUNITY-RECIPES.md:314",
+    "docs/agx/OPERATOR-GUIDE.md:127",
+    "docs/agx/OPERATOR-GUIDE.md:139"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -72194,9 +72199,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:152",
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/OPERATOR-GUIDE.md:109"
+    "docs/agx/COMMUNITY-RECIPES.md:256",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/OPERATOR-GUIDE.md:117"
    ],
    "status": "opt-in",
    "owner": "",
@@ -72292,7 +72297,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:71"
+    "docs/agx/NEGATIVE-RESULTS.md:127"
    ],
    "status": "opt-in",
    "owner": "",
@@ -72322,7 +72327,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:14"
+    "docs/agx/ARCHITECTURE.md:23"
    ],
    "status": "opt-in",
    "owner": "",
@@ -72882,7 +72887,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:71"
+    "docs/agx/NEGATIVE-RESULTS.md:127"
    ],
    "status": "opt-in",
    "owner": "",
@@ -73067,7 +73072,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:14",
+    "docs/agx/ARCHITECTURE.md:23",
     "docs/agx/NAMING-MIGRATION.md:46"
    ],
    "status": "opt-in",
@@ -73167,7 +73172,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/agx/NAMING-MIGRATION.md:39",
-    "docs/agx/NEGATIVE-RESULTS.md:71"
+    "docs/agx/NEGATIVE-RESULTS.md:127"
    ],
    "status": "opt-in",
    "owner": "",
@@ -73668,7 +73673,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:15"
+    "docs/agx/ARCHITECTURE.md:24"
    ],
    "status": "opt-in",
    "owner": "",
@@ -73726,7 +73731,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:15",
+    "docs/agx/ARCHITECTURE.md:24",
     "docs/agx/NAMING-INVENTORY-W2W3.md:108",
     "docs/agx/NAMING-MIGRATION.md:41"
    ],
@@ -74574,9 +74579,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:69",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:54",
-    "docs/agx/OPERATOR-GUIDE.md:115"
+    "docs/agx/ARCHITECTURE.md:82",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:117",
+    "docs/agx/OPERATOR-GUIDE.md:125"
    ],
    "status": "opt-in",
    "owner": "",
@@ -74606,9 +74611,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:69",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:54",
-    "docs/agx/OPERATOR-GUIDE.md:115"
+    "docs/agx/ARCHITECTURE.md:82",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:117",
+    "docs/agx/OPERATOR-GUIDE.md:125"
    ],
    "status": "opt-in",
    "owner": "",
@@ -75340,7 +75345,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:13",
+    "docs/agx/ARCHITECTURE.md:22",
     "docs/agx/NAMING-INVENTORY-W2W3.md:110",
     "docs/agx/NAMING-MIGRATION.md:48"
    ],
@@ -75674,10 +75679,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:152",
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:122"
+    "docs/agx/COMMUNITY-RECIPES.md:256",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/OPERATOR-GUIDE.md:127",
+    "docs/agx/OPERATOR-GUIDE.md:136"
    ],
    "status": "opt-in",
    "owner": "",
@@ -76466,8 +76471,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/OPERATOR-GUIDE.md:109"
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/OPERATOR-GUIDE.md:117"
    ],
    "status": "opt-in",
    "owner": "",
@@ -77112,10 +77117,10 @@
     "docs/QWEN4_35B.md:272",
     "docs/QWEN4_35B.md:289",
     "docs/QWEN4_35B.md:301",
-    "docs/agx/NEGATIVE-RESULTS.md:59",
-    "docs/agx/OPERATOR-GUIDE.md:110",
-    "docs/agx/OPERATOR-GUIDE.md:141",
-    "docs/agx/OPERATOR-GUIDE.md:142",
+    "docs/agx/NEGATIVE-RESULTS.md:101",
+    "docs/agx/OPERATOR-GUIDE.md:118",
+    "docs/agx/OPERATOR-GUIDE.md:159",
+    "docs/agx/OPERATOR-GUIDE.md:160",
     "docs/bench-results/2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/README.md:83"
    ],
    "first_commit": "4058aa782b",
@@ -77335,7 +77340,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:92"
+    "docs/agx/NEGATIVE-RESULTS.md:163"
    ],
    "first_commit": "02547cc9a2",
    "first_date": "2026-12-07",
@@ -77370,7 +77375,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:110"
+    "docs/agx/OPERATOR-GUIDE.md:118"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -77442,14 +77447,14 @@
     "docs/BATCHING.md:561",
     "docs/BATCHING.md:693",
     "docs/release-notes-0.2.7.md:41",
-    "docs/agx/ARCHITECTURE.md:17",
-    "docs/agx/OPERATOR-GUIDE.md:24",
-    "docs/agx/OPERATOR-GUIDE.md:110",
-    "docs/agx/OPERATOR-GUIDE.md:115",
-    "docs/agx/OPERATOR-GUIDE.md:123",
-    "docs/agx/OPERATOR-GUIDE.md:143",
-    "docs/agx/RELEASE-NOTES-v0.2.43-agx.md:40",
-    "README.md:117"
+    "docs/agx/ARCHITECTURE.md:26",
+    "docs/agx/OPERATOR-GUIDE.md:29",
+    "docs/agx/OPERATOR-GUIDE.md:118",
+    "docs/agx/OPERATOR-GUIDE.md:126",
+    "docs/agx/OPERATOR-GUIDE.md:138",
+    "docs/agx/OPERATOR-GUIDE.md:161",
+    "docs/agx/RELEASE-NOTES-v0.2.43-agx.md:138",
+    "README.md:452"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -77484,7 +77489,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:115"
+    "docs/agx/OPERATOR-GUIDE.md:126"
    ],
    "status": "opt-in",
    "owner": "",
@@ -77548,8 +77553,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:115",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/OPERATOR-GUIDE.md:126",
+    "docs/agx/OPERATOR-GUIDE.md:138"
    ],
    "status": "opt-in",
    "owner": "",
@@ -77615,8 +77620,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:115",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/OPERATOR-GUIDE.md:126",
+    "docs/agx/OPERATOR-GUIDE.md:139"
    ],
    "status": "opt-in",
    "owner": "",
@@ -78526,8 +78531,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:85",
-    "docs/agx/OPERATOR-GUIDE.md:115"
+    "docs/agx/NEGATIVE-RESULTS.md:145",
+    "docs/agx/NEGATIVE-RESULTS.md:156",
+    "docs/agx/OPERATOR-GUIDE.md:125"
    ],
    "status": "unsure",
    "owner": "",
@@ -78910,8 +78916,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1980",
-    "docs/agx/NEGATIVE-RESULTS.md:47",
-    "docs/agx/OPERATOR-GUIDE.md:108",
+    "docs/agx/NEGATIVE-RESULTS.md:73",
+    "docs/agx/OPERATOR-GUIDE.md:116",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135"
    ],
    "first_commit": "4058aa782b",
@@ -79077,7 +79083,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1980",
-    "docs/agx/OPERATOR-GUIDE.md:108",
+    "docs/agx/OPERATOR-GUIDE.md:116",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135"
    ],
    "first_commit": "4058aa782b",
@@ -79147,7 +79153,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:108"
+    "docs/agx/OPERATOR-GUIDE.md:116"
    ],
    "status": "opt-in",
    "owner": "",
@@ -79263,8 +79269,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:159",
-    "docs/agx/OPERATOR-GUIDE.md:108"
+    "docs/agx/COMMUNITY-RECIPES.md:263",
+    "docs/agx/OPERATOR-GUIDE.md:116"
    ],
    "status": "opt-in",
    "owner": "",
@@ -79326,12 +79332,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/COMMUNITY-RECIPES.md:210",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/COMMUNITY-RECIPES.md:314",
     "docs/agx/NAMING-INVENTORY-W2W3.md:120",
     "docs/agx/NAMING-MIGRATION.md:67",
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/OPERATOR-GUIDE.md:127",
+    "docs/agx/OPERATOR-GUIDE.md:139"
    ],
    "status": "opt-in",
    "owner": "",
@@ -79471,7 +79477,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:60"
+    "docs/agx/NEGATIVE-RESULTS.md:102"
    ],
    "status": "opt-in",
    "owner": "",
@@ -79529,10 +79535,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:41",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:75",
-    "docs/agx/NEGATIVE-RESULTS.md:60",
-    "docs/agx/OPERATOR-GUIDE.md:3"
+    "docs/agx/ARCHITECTURE.md:50",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:138",
+    "docs/agx/NEGATIVE-RESULTS.md:102",
+    "docs/agx/OPERATOR-GUIDE.md:7"
    ],
    "status": "rollback",
    "owner": "",
@@ -79658,7 +79664,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:88"
+    "docs/agx/NEGATIVE-RESULTS.md:159"
    ],
    "status": "unsure",
    "owner": "",
@@ -80130,8 +80136,8 @@
    "doc_mentions": [
     "docs/agx/NAMING-INVENTORY-W2W3.md:126",
     "docs/agx/NAMING-MIGRATION.md:79",
-    "docs/agx/OPERATOR-GUIDE.md:115",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/OPERATOR-GUIDE.md:125",
+    "docs/agx/OPERATOR-GUIDE.md:139"
    ],
    "status": "opt-in",
    "owner": "",
@@ -81542,9 +81548,9 @@
     "docs/MULTI_GPU.md:148",
     "docs/MULTI_GPU.md:294",
     "docs/MULTI_GPU.md:295",
-    "docs/agx/COMMUNITY-RECIPES.md:188",
-    "docs/agx/OPERATOR-GUIDE.md:109",
-    "docs/agx/OPERATOR-GUIDE.md:142",
+    "docs/agx/COMMUNITY-RECIPES.md:292",
+    "docs/agx/OPERATOR-GUIDE.md:117",
+    "docs/agx/OPERATOR-GUIDE.md:160",
     "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/README.md:104"
    ],
    "first_commit": "4058aa782b",
@@ -82039,7 +82045,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:56"
+    "docs/agx/NEGATIVE-RESULTS.md:86",
+    "docs/agx/NEGATIVE-RESULTS.md:98"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -83253,7 +83260,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/OPERATOR-GUIDE.md:114"
    ],
    "first_commit": "b7d5d232c9",
    "first_date": "2026-12-09",
@@ -89255,26 +89262,25 @@
     "docs/AMD_HIP.md:748",
     "docs/DETAILS.md:1449",
     "docs/DETAILS.md:1462",
-    "docs/agx/ARCHITECTURE.md:43",
-    "docs/agx/COMMUNITY-RECIPES.md:173",
-    "docs/agx/COMMUNITY-RECIPES.md:197",
-    "docs/agx/COMMUNITY-RECIPES.md:227",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:73",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:74",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:76",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:80",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:81",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:85",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:98",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:105",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:178",
+    "docs/agx/ARCHITECTURE.md:52",
+    "docs/agx/COMMUNITY-RECIPES.md:277",
+    "docs/agx/COMMUNITY-RECIPES.md:301",
+    "docs/agx/COMMUNITY-RECIPES.md:331",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:136",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:137",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:139",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:143",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:144",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:148",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:166",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:184",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:266",
     "docs/agx/NAMING-MIGRATION.md:104",
-    "docs/agx/OPERATOR-GUIDE.md:3",
-    "docs/agx/OPERATOR-GUIDE.md:38",
-    "docs/agx/OPERATOR-GUIDE.md:96",
-    "docs/agx/OPERATOR-GUIDE.md:106",
-    "docs/agx/README.md:13",
-    "README.md:81",
+    "docs/agx/OPERATOR-GUIDE.md:6",
+    "docs/agx/OPERATOR-GUIDE.md:43",
+    "docs/agx/OPERATOR-GUIDE.md:101",
+    "docs/agx/OPERATOR-GUIDE.md:113",
+    "README.md:365",
     "AGENTS.md:9"
    ],
    "first_commit": "1a47ed2c80",
@@ -91091,7 +91097,7 @@
     "docs/NVIDIA_V100.md:50",
     "docs/NVIDIA_V100.md:69",
     "docs/NVIDIA_V100.md:93",
-    "docs/agx/NEGATIVE-RESULTS.md:103"
+    "docs/agx/NEGATIVE-RESULTS.md:185"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -91216,17 +91222,17 @@
     "docs/OLDER_GPUS.md:350",
     "docs/RADEON_780M.md:86",
     "docs/STRIX_HALO.md:115",
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/ARCHITECTURE.md:51",
-    "docs/agx/ARCHITECTURE.md:52",
-    "docs/agx/BENCHMARKS.md:26",
-    "docs/agx/COMMUNITY-RECIPES.md:188",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:43",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:45",
-    "docs/agx/NEGATIVE-RESULTS.md:49",
-    "docs/agx/OPERATOR-GUIDE.md:26",
-    "docs/agx/OPERATOR-GUIDE.md:106",
-    "docs/agx/OPERATOR-GUIDE.md:140"
+    "docs/agx/AMPERE-DUAL-3090.md:30",
+    "docs/agx/ARCHITECTURE.md:65",
+    "docs/agx/BENCHMARKS.md:32",
+    "docs/agx/COMMUNITY-RECIPES.md:292",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:83",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:93",
+    "docs/agx/NEGATIVE-RESULTS.md:64",
+    "docs/agx/NEGATIVE-RESULTS.md:75",
+    "docs/agx/OPERATOR-GUIDE.md:31",
+    "docs/agx/OPERATOR-GUIDE.md:113",
+    "docs/agx/OPERATOR-GUIDE.md:158"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -92076,7 +92082,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:13"
+    "docs/agx/ARCHITECTURE.md:22"
    ],
    "status": "opt-in",
    "owner": "",
@@ -92539,7 +92545,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:13",
+    "docs/agx/ARCHITECTURE.md:22",
     "docs/agx/NAMING-INVENTORY-W2W3.md:111",
     "docs/agx/NAMING-MIGRATION.md:50"
    ],
@@ -93768,7 +93774,7 @@
    "doc_mentions": [
     "docs/agx/NAMING-INVENTORY-W2W3.md:113",
     "docs/agx/NAMING-MIGRATION.md:52",
-    "docs/agx/NEGATIVE-RESULTS.md:74"
+    "docs/agx/NEGATIVE-RESULTS.md:130"
    ],
    "status": "opt-in",
    "owner": "",
@@ -93798,7 +93804,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:13",
+    "docs/agx/ARCHITECTURE.md:22",
     "docs/agx/NAMING-INVENTORY-W2W3.md:112",
     "docs/agx/NAMING-MIGRATION.md:51"
    ],
@@ -101266,9 +101272,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:209",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
     "docs/agx/NAMING-MIGRATION.md:90",
-    "docs/agx/OPERATOR-GUIDE.md:109"
+    "docs/agx/OPERATOR-GUIDE.md:117"
    ],
    "first_commit": "a0d31c3858",
    "first_date": "2026-12-07",
@@ -101687,7 +101693,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:16"
+    "docs/agx/ARCHITECTURE.md:25"
    ],
    "status": "opt-in",
    "owner": "",
@@ -102548,12 +102554,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/COMMUNITY-RECIPES.md:178",
+    "docs/agx/AMPERE-DUAL-3090.md:30",
+    "docs/agx/COMMUNITY-RECIPES.md:282",
     "docs/agx/NAMING-MIGRATION.md:104",
-    "docs/agx/OPERATOR-GUIDE.md:38",
-    "docs/agx/OPERATOR-GUIDE.md:115",
-    "docs/agx/OPERATOR-GUIDE.md:122"
+    "docs/agx/OPERATOR-GUIDE.md:43",
+    "docs/agx/OPERATOR-GUIDE.md:125",
+    "docs/agx/OPERATOR-GUIDE.md:136"
    ],
    "first_commit": "d5a1a65825",
    "first_date": "2026-12-16",
@@ -103068,10 +103074,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/COMMUNITY-RECIPES.md:178",
+    "docs/agx/AMPERE-DUAL-3090.md:30",
+    "docs/agx/COMMUNITY-RECIPES.md:282",
     "docs/agx/NAMING-MIGRATION.md:104",
-    "docs/agx/OPERATOR-GUIDE.md:122"
+    "docs/agx/OPERATOR-GUIDE.md:136"
    ],
    "first_commit": "5d68675ed2",
    "first_date": "2026-12-16",
@@ -103540,7 +103546,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:94"
+    "docs/agx/NEGATIVE-RESULTS.md:165"
    ],
    "status": "opt-in",
    "owner": "",
@@ -103894,9 +103900,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1662",
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/COMMUNITY-RECIPES.md:152",
-    "docs/agx/OPERATOR-GUIDE.md:122"
+    "docs/agx/AMPERE-DUAL-3090.md:30",
+    "docs/agx/COMMUNITY-RECIPES.md:256",
+    "docs/agx/OPERATOR-GUIDE.md:136"
    ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
@@ -104938,8 +104944,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/OPERATOR-GUIDE.md:114"
    ],
    "status": "opt-in",
    "owner": "",
@@ -105048,7 +105054,7 @@
     }
    ],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/OPERATOR-GUIDE.md:114"
    ],
    "first_commit": "b7d5d232c9",
    "first_date": "2026-12-09",
@@ -105111,8 +105117,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/COMMUNITY-RECIPES.md:211",
-    "docs/agx/OPERATOR-GUIDE.md:107"
+    "docs/agx/COMMUNITY-RECIPES.md:315",
+    "docs/agx/OPERATOR-GUIDE.md:114"
    ],
    "status": "opt-in",
    "owner": "",
@@ -106388,7 +106394,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:94"
+    "docs/agx/NEGATIVE-RESULTS.md:165"
    ],
    "first_commit": "9787d4a6a9",
    "first_date": "2026-11-19",
@@ -107360,12 +107366,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/ARCHITECTURE.md:15",
+    "docs/agx/AMPERE-DUAL-3090.md:31",
+    "docs/agx/ARCHITECTURE.md:24",
     "docs/agx/NAMING-INVENTORY-W2W3.md:95",
     "docs/agx/NAMING-MIGRATION.md:28",
-    "docs/agx/NEGATIVE-RESULTS.md:102",
-    "docs/agx/OPERATOR-GUIDE.md:122"
+    "docs/agx/NEGATIVE-RESULTS.md:184",
+    "docs/agx/OPERATOR-GUIDE.md:136"
    ],
    "status": "opt-in",
    "owner": "",
@@ -107397,7 +107403,7 @@
    "doc_mentions": [
     "docs/agx/NAMING-INVENTORY-W2W3.md:102",
     "docs/agx/NAMING-MIGRATION.md:37",
-    "docs/agx/NEGATIVE-RESULTS.md:34"
+    "docs/agx/NEGATIVE-RESULTS.md:45"
    ],
    "status": "opt-in",
    "owner": "",
@@ -108456,7 +108462,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:107"
+    "docs/agx/NEGATIVE-RESULTS.md:189"
    ],
    "status": "opt-in",
    "owner": "",
@@ -109213,10 +109219,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:16",
-    "docs/agx/COMMUNITY-RECIPES.md:209",
-    "docs/agx/COMMUNITY-RECIPES.md:211",
-    "docs/agx/OPERATOR-GUIDE.md:109"
+    "docs/agx/ARCHITECTURE.md:25",
+    "docs/agx/COMMUNITY-RECIPES.md:313",
+    "docs/agx/COMMUNITY-RECIPES.md:315",
+    "docs/agx/OPERATOR-GUIDE.md:117"
    ],
    "status": "opt-in",
    "owner": "",
@@ -109330,7 +109336,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/NEGATIVE-RESULTS.md:44"
+    "docs/agx/NEGATIVE-RESULTS.md:59",
+    "docs/agx/NEGATIVE-RESULTS.md:70"
    ],
    "status": "opt-in",
    "owner": "",
@@ -109706,9 +109713,9 @@
     "docs/BATCHING.md:313",
     "docs/MULTI_GPU.md:149",
     "docs/MULTI_GPU.md:296",
-    "docs/agx/COMMUNITY-RECIPES.md:188",
-    "docs/agx/OPERATOR-GUIDE.md:110",
-    "docs/agx/OPERATOR-GUIDE.md:141",
+    "docs/agx/COMMUNITY-RECIPES.md:292",
+    "docs/agx/OPERATOR-GUIDE.md:118",
+    "docs/agx/OPERATOR-GUIDE.md:159",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:109",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:134",
     "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:78"
@@ -113595,7 +113602,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:16"
+    "docs/agx/ARCHITECTURE.md:25"
    ],
    "status": "opt-in",
    "owner": "",
@@ -113785,8 +113792,8 @@
     }
    ],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:116",
-    "docs/agx/OPERATOR-GUIDE.md:123"
+    "docs/agx/OPERATOR-GUIDE.md:129",
+    "docs/agx/OPERATOR-GUIDE.md:141"
    ],
    "status": "opt-in",
    "owner": "",
@@ -114082,8 +114089,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:47",
-    "docs/agx/OPERATOR-GUIDE.md:124"
+    "docs/agx/AMPERE-DUAL-3090.md:35",
+    "docs/agx/OPERATOR-GUIDE.md:143"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -118210,10 +118217,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/AMPERE-DUAL-3090.md:18",
-    "docs/agx/COMMUNITY-RECIPES.md:188",
-    "docs/agx/OPERATOR-GUIDE.md:122",
-    "docs/agx/OPERATOR-GUIDE.md:145"
+    "docs/agx/AMPERE-DUAL-3090.md:32",
+    "docs/agx/AMPERE-DUAL-3090.md:35",
+    "docs/agx/COMMUNITY-RECIPES.md:292",
+    "docs/agx/OPERATOR-GUIDE.md:137",
+    "docs/agx/OPERATOR-GUIDE.md:163"
    ],
    "first_commit": "e78cd033ca",
    "first_date": "2026-11-21",
@@ -118990,7 +118998,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:118"
+    "docs/agx/OPERATOR-GUIDE.md:130"
    ],
    "status": "opt-in",
    "owner": "",
@@ -119340,7 +119348,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/OPERATOR-GUIDE.md:118"
+    "docs/agx/OPERATOR-GUIDE.md:130"
    ],
    "status": "opt-in",
    "owner": "",
@@ -119383,7 +119391,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:18"
+    "docs/agx/ARCHITECTURE.md:27"
    ],
    "status": "opt-in",
    "owner": "",
@@ -119541,10 +119549,10 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:42",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:75",
+    "docs/agx/ARCHITECTURE.md:51",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:138",
     "docs/agx/NAMING-MIGRATION.md:101",
-    "docs/agx/OPERATOR-GUIDE.md:3"
+    "docs/agx/OPERATOR-GUIDE.md:8"
    ],
    "status": "opt-in",
    "owner": "",
@@ -119602,7 +119610,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:18"
+    "docs/agx/ARCHITECTURE.md:27"
    ],
    "status": "opt-in",
    "owner": "",
@@ -119796,11 +119804,12 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/agx/ARCHITECTURE.md:18",
-    "docs/agx/ARCHITECTURE.md:42",
-    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:75",
+    "docs/agx/ARCHITECTURE.md:27",
+    "docs/agx/ARCHITECTURE.md:51",
+    "docs/agx/HARDWARE-AND-REPRODUCIBILITY.md:138",
     "docs/agx/NAMING-MIGRATION.md:101",
-    "docs/agx/OPERATOR-GUIDE.md:118"
+    "docs/agx/OPERATOR-GUIDE.md:8",
+    "docs/agx/OPERATOR-GUIDE.md:130"
    ],
    "status": "opt-in",
    "owner": "",

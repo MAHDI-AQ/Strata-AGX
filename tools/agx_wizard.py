@@ -1073,6 +1073,19 @@ def _fmt_ctx(tokens: int) -> str:
     return f"{tokens // 1024}K"
 
 
+_SHORT_CATALOG_CAVEATS: dict[str, str] = {
+    "rtx-3080-12g": "Tight 12 GiB; smaller ctx/batch",
+    "rtx-4070-ti-12g": "192-bit bus (504 GB/s) BW cap",
+    "rtx-4080-16g": "Tight 16 GiB vs. 24 GiB 4090",
+    "rtx-3090-24g": "285 W/GPU cap (1000 W PSU)",
+    "rtx-4090-24g": "BAR1-P2P + >=96 GiB BF16 PLE",
+    "rtx-5070-ti-16g": "1st-boot PTX JIT; sm_120 driver",
+    "rtx-5080-16g": "1st-boot PTX JIT; sm_120 driver",
+    "rtx-5090-32g": "Plan PSU for 575 W/GPU TDP",
+    "rtx-pro-6000-96g": "Needs >=96 GiB RAM for BF16 PLE",
+}
+
+
 def render_community_catalog_markdown(profiles: dict[str, Any]) -> str:
     """Render the deterministic 12-96 GB GPU catalog section from configs/agx-profiles.json."""
     skipped = profiles.get("skipped_vram_tiers") or []
@@ -1084,6 +1097,7 @@ def render_community_catalog_markdown(profiles: dict[str, Any]) -> str:
         "Generated deterministically from [`configs/agx-profiles.json`](../../configs/agx-profiles.json) via `python3 tools/agx_wizard.py --render-community-recipes` (drift-checked in CI with `--check-rendered`).",
         "",
         "- **Evidence tags are strict:** only owned `1–2× RTX 3090` and `1–4× RTX 4090` configs carry `[HW-VERIFIED]`. Unowned Ampere/Ada cards are marked `[PRE-SILICON: sm_86/sm_89 ISA-Compat]` and Blackwell cards are marked `[PRE-SILICON: sm_120 PTX-JIT]` — no live hardware benchmarks are claimed for unowned GPUs.",
+        "- **Unowned GPU caveat:** Unowned `[PRE-SILICON: ...]` cards carry zero live hardware benchmarks, OOM checks, or kernel occupancy measurements.",
     ]
     for tier in skipped:
         exs = ", ".join(f"`{e}`" for e in tier.get("examples") or [])
@@ -1105,7 +1119,7 @@ def render_community_catalog_markdown(profiles: dict[str, Any]) -> str:
                 f"`{cnt}×`: `{pc['recommended_slots']}×{_fmt_ctx(int(pc['recommended_max_context']))}`, `batch={pc['recommended_batch']}`"
             )
         bf16_floor = int((entry.get("ple_ram_floors_gib") or {}).get("bf16_ram", 96))
-        caveat = (entry.get("caveats") or [""])[0]
+        caveat = _SHORT_CATALOG_CAVEATS.get(entry["id"]) or (entry.get("caveats") or [""])[0][:45]
         lines.append(
             f"| **`{entry['label']}`** | `{entry['vram_per_gpu_gib']} GiB` | `{entry['gpu_arch']}` | "
             f"`{entry['evidence_tag']}` | {' · '.join(per_parts)} | `{bf16_floor} GiB` | {caveat} |"

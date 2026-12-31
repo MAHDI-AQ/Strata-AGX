@@ -41,16 +41,16 @@ Per-rig recipe folders (each containing `README.md`, `docker-compose.yml`, `conf
 
 ## 2. Hardware Sizing & Recipe Matrix (`Qwen4-35B-A3B`)
 
-All six consumer NVIDIA topologies — **`1×` & `2× RTX 3090`** (`sm_86`, PSU-safe `285 W`/GPU V/F curve in `v0.2.43-agx`; earlier `2026-12-22` sweeps used a `300 W`/GPU cap) and **`1×`, `2×`, `3×`, & `4× RTX 4090`** (`sm_89`) — are empirically verified in [`docs/results/2026-12-30/community_scaling_summary.json`](../results/2026-12-30/community_scaling_summary.json) (`Q4_K_S + BF16 PLE`) and historical [`docs/results/2026-12-22/community_scaling_summary.json`](../results/2026-12-22/community_scaling_summary.json) (`IQ3_XXS + BF16 PLE`).
+All 6 topologies below are hardware-verified — **`1×` & `2× RTX 3090`** (`sm_86`, PSU-safe `285 W`/GPU V/F curve in `v0.2.43-agx`; earlier `2026-12-22` sweeps used a `300 W`/GPU cap) and **`1×`, `2×`, `3×`, & `4× RTX 4090`** (`sm_89`) — in [`docs/results/2026-12-30/community_scaling_summary.json`](../results/2026-12-30/community_scaling_summary.json) (`Q4_K_S + BF16 PLE`) and historical [`docs/results/2026-12-22/community_scaling_summary.json`](../results/2026-12-22/community_scaling_summary.json) (`IQ3_XXS + BF16 PLE`).
 
-| Topology | Arch / VRAM | Single-Agent Quality (`Q3_K_XXS`) | Multi-Agent Concurrency (`IQ3_XXS`) | Layer Split / Devices | Verified Slots × Max Context | Est. Peak RAM (`Q8_0` / `BF16` PLE) | Status |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`1× RTX 3090`** | `sm_86` (`24 GiB`, `285 W`) | [`1x3090-24gb-quality.json`](../../recipes/community/1x3090-24gb-quality.json) | [`1x3090-24gb-concurrency.json`](../../recipes/community/1x3090-24gb-concurrency.json) | *(single GPU)* | `2 × 128K` (`1 × 256K` solo & `2 × 256K` probe verified) | `8.91 GiB` (`--ple-io direct`, `32 GB` PC) · `49.6 GiB` (`BF16`) | **Verified** (`1×` sweep) |
-| **`2× RTX 3090`** | `sm_86` (`48 GiB`, `285 W`/GPU) | [`2x3090-48gb-quality.json`](../../recipes/community/2x3090-48gb-quality.json) | [`2x3090-48gb-concurrency.json`](../../recipes/community/2x3090-48gb-concurrency.json) | `14` (`display`) / `20` (`headless`) · dev `1` | `4 × 512K` (`display`) / `12 × 262K` (`Q4_K_S`) | `36.9 GiB` / `54.8 GiB` | **Verified** (`2×` daily-prod + sweep) |
-| **`1× RTX 4090`** | `sm_89` (`24 GiB`) | [`1x4090-24gb-quality.json`](../../recipes/community/1x4090-24gb-quality.json) | [`1x4090-24gb-concurrency.json`](../../recipes/community/1x4090-24gb-concurrency.json) | *(single GPU)* | `2 × 128K` (`1 × 256K` solo verified) | `32.9 GiB` (`Q8_0`; `--ple-io direct` on `32 GB`) · `55.5 GiB` (`BF16`) | **Verified** (`1×` sweep) |
-| **`2× RTX 4090`** | `sm_89` (`48 GiB`) | [`2x4090-48gb-quality.json`](../../recipes/community/2x4090-48gb-quality.json) | [`2x4090-48gb-concurrency.json`](../../recipes/community/2x4090-48gb-concurrency.json) | `20` · dev `1` | `4 × 512K` (`12 × 262K` `Q4_K_S` sweep) | `38.9 GiB` / `46.5 GiB` | **Verified** (`2×` sweep) |
-| **`3× RTX 4090`** | `sm_89` (`72 GiB`) | [`3x4090-72gb-quality.json`](../../recipes/community/3x4090-72gb-quality.json) | [`3x4090-72gb-concurrency.json`](../../recipes/community/3x4090-72gb-concurrency.json) | `14,27` · dev `2,1` | `8 × 512K` (`18 × 262K` `Q4_K_S` sweep) | `42.9 GiB` / `50.9 GiB` | **Verified** (`3×` sweep) |
-| **`4× RTX 4090`** | `sm_89` (`96 GiB`) | [`4x4090-96gb-quality.json`](../../recipes/community/4x4090-96gb-quality.json) | [`4x4090-96gb-concurrency.json`](../../recipes/community/4x4090-96gb-concurrency.json) | `10,21,32` (`Q4_K_S` prod) / `9,21,33` · dev `3,2,1` | `24 × 262K` (`Q4_K_S`) / `24 × 512K` (`IQ3_XXS`) | `52.9 GiB` / `70.8 GiB` | **Verified** (`4×` daily-prod + sweep) |
+| Topology | Arch / VRAM | Recipes (`Q3_K_XXS` / `IQ3_XXS`) | Layer Split / Devices | Verified Slots × Max Context | Est. Peak RAM (`Q8_0` / `BF16` PLE) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`1× RTX 3090`** | `sm_86` (`24 GiB`, `285 W`) | [quality](../../recipes/community/1x3090-24gb-quality.json) / [concurrency](../../recipes/community/1x3090-24gb-concurrency.json) | *(single GPU)* | `2 × 128K` (`1 × 256K` solo & `2 × 256K` probe) | `8.91 GiB` (`direct`, `32 GB`) · `49.6 GiB` (`BF16`) |
+| **`2× RTX 3090`** | `sm_86` (`48 GiB`, `285 W`/GPU) | [quality](../../recipes/community/2x3090-48gb-quality.json) / [concurrency](../../recipes/community/2x3090-48gb-concurrency.json) | `14` (`disp.`) / `20` (`headl.`) · dev `1` | `4 × 512K` (`disp.`) / `12 × 262K` (`Q4_K_S`) | `36.9 GiB` / `54.8 GiB` |
+| **`1× RTX 4090`** | `sm_89` (`24 GiB`) | [quality](../../recipes/community/1x4090-24gb-quality.json) / [concurrency](../../recipes/community/1x4090-24gb-concurrency.json) | *(single GPU)* | `2 × 128K` (`1 × 256K` solo) | `32.9 GiB` (`Q8_0`) · `55.5 GiB` (`BF16`) |
+| **`2× RTX 4090`** | `sm_89` (`48 GiB`) | [quality](../../recipes/community/2x4090-48gb-quality.json) / [concurrency](../../recipes/community/2x4090-48gb-concurrency.json) | `20` · dev `1` | `4 × 512K` (`12 × 262K` `Q4_K_S` sweep) | `38.9 GiB` / `46.5 GiB` |
+| **`3× RTX 4090`** | `sm_89` (`72 GiB`) | [quality](../../recipes/community/3x4090-72gb-quality.json) / [concurrency](../../recipes/community/3x4090-72gb-concurrency.json) | `14,27` · dev `2,1` | `8 × 512K` (`18 × 262K` `Q4_K_S` sweep) | `42.9 GiB` / `50.9 GiB` |
+| **`4× RTX 4090`** | `sm_89` (`96 GiB`) | [quality](../../recipes/community/4x4090-96gb-quality.json) / [concurrency](../../recipes/community/4x4090-96gb-concurrency.json) | `10,21,32` (`prod`) / `9,21,33` · dev `3,2,1` | `24 × 262K` (`Q4_K_S`) / `24 × 512K` (`IQ3_XXS`) | `52.9 GiB` / `70.8 GiB` |
 
 > **Power Safety (RTX 3090):** Enforce the PSU-safe undervolted **`285 W`/GPU V/F curve** (tightened from the earlier `300 W`/GPU cap, `sudo nvidia-smi -pl 285` on Linux) on `1000 W` consumer PSUs. See [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) for full details.
 
@@ -61,19 +61,20 @@ All six consumer NVIDIA topologies — **`1×` & `2× RTX 3090`** (`sm_86`, PSU-
 Generated deterministically from [`configs/agx-profiles.json`](../../configs/agx-profiles.json) via `python3 tools/agx_wizard.py --render-community-recipes` (drift-checked in CI with `--check-rendered`).
 
 - **Evidence tags are strict:** only owned `1–2× RTX 3090` and `1–4× RTX 4090` configs carry `[HW-VERIFIED]`. Unowned Ampere/Ada cards are marked `[PRE-SILICON: sm_86/sm_89 ISA-Compat]` and Blackwell cards are marked `[PRE-SILICON: sm_120 PTX-JIT]` — no live hardware benchmarks are claimed for unowned GPUs.
+- **Unowned GPU caveat:** Unowned `[PRE-SILICON: ...]` cards carry zero live hardware benchmarks, OOM checks, or kernel occupancy measurements.
 - **`8 GB` Cards Explicitly Skipped:** `RTX 3070 8G`, `RTX 3070 Ti 8G`, `RTX 4060 8G`, `RTX 4060 Ti 8G`, `RTX 5060 8G`. Skipped intentionally: Qwen4-35B-A3B quantized trunk weights, KV cache, and CUDA workspace exceed an 8 GiB VRAM budget without heavy CPU offload that defeats local interactive latency.
 
 | GPU Model | VRAM / Card | Arch | Evidence Tag | Recommended Counts (`--max-context`, `--batch`) | `BF16` PLE RAM Floor | Key Caveat |
 | :--- | ---: | :--- | :--- | :--- | ---: | :--- |
-| **`RTX 3080 12 GB`** | `12 GiB` | `sm_86` | `[PRE-SILICON: sm_86 ISA-Compat]` | `1×`: `1×64K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | Unowned GPU: [PRE-SILICON: sm_86 ISA-Compat] only — no live hardware benchmark or OOM verification claimed. |
-| **`RTX 4070 Ti 12 GB`** | `12 GiB` | `sm_89` | `[PRE-SILICON: sm_89 ISA-Compat]` | `1×`: `1×64K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | Unowned GPU: [PRE-SILICON: sm_89 ISA-Compat] only — no live hardware benchmark or OOM verification claimed. |
-| **`RTX 4080 16 GB`** | `16 GiB` | `sm_89` | `[PRE-SILICON: sm_89 ISA-Compat]` | `1×`: `1×128K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | Unowned GPU: [PRE-SILICON: sm_89 ISA-Compat] only — no live hardware benchmark or OOM verification claimed. |
-| **`RTX 3090 24 GB`** | `24 GiB` | `sm_86` | `[HW-VERIFIED]` | `1×`: `2×128K`, `batch=2` · `2×`: `12×256K`, `batch=12` | `96 GiB` | Lock power limit to 285 W/GPU (sudo nvidia-smi -pl 285) on 1000 W consumer PSUs. |
-| **`RTX 4090 24 GB`** | `24 GiB` | `sm_89` | `[HW-VERIFIED]` | `1×`: `2×128K`, `batch=2` · `2×`: `12×256K`, `batch=12` · `3×`: `18×256K`, `batch=18` · `4×`: `24×256K`, `batch=24` | `96 GiB` | Published 4x RTX 4090 multi-GPU numbers reflect BAR1-P2P enablement and >= 96 GiB host RAM for RAM-locked BF16 PLE. |
-| **`RTX 5070 Ti 16 GB`** | `16 GiB` | `sm_120` | `[PRE-SILICON: sm_120 PTX-JIT]` | `1×`: `1×128K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | Unowned GPU: [PRE-SILICON: sm_120 PTX-JIT] only — zero live Blackwell hardware runs or kernel occupancy measurements claimed. |
-| **`RTX 5080 16 GB`** | `16 GiB` | `sm_120` | `[PRE-SILICON: sm_120 PTX-JIT]` | `1×`: `1×128K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | Unowned GPU: [PRE-SILICON: sm_120 PTX-JIT] only — zero live Blackwell hardware runs or kernel occupancy measurements claimed. |
-| **`RTX 5090 32 GB`** | `32 GiB` | `sm_120` | `[PRE-SILICON: sm_120 PTX-JIT]` | `1×`: `2×256K`, `batch=2` · `2×`: `8×512K`, `batch=8` · `4×`: `24×512K`, `batch=24` | `96 GiB` | Unowned GPU: [PRE-SILICON: sm_120 PTX-JIT] only — zero live Blackwell hardware runs or kernel occupancy measurements claimed. |
-| **`RTX Pro 6000 96 GB`** | `96 GiB` | `sm_120` | `[PRE-SILICON: sm_120 PTX-JIT]` | `1×`: `16×512K`, `batch=16` · `2×`: `24×512K`, `batch=24` · `4×`: `32×512K`, `batch=32` | `96 GiB` | Unowned GPU: [PRE-SILICON: sm_120 PTX-JIT] only — zero live Blackwell hardware runs or kernel occupancy measurements claimed. |
+| **`RTX 3080 12 GB`** | `12 GiB` | `sm_86` | `[PRE-SILICON: sm_86 ISA-Compat]` | `1×`: `1×64K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | Tight 12 GiB; smaller ctx/batch |
+| **`RTX 4070 Ti 12 GB`** | `12 GiB` | `sm_89` | `[PRE-SILICON: sm_89 ISA-Compat]` | `1×`: `1×64K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | 192-bit bus (504 GB/s) BW cap |
+| **`RTX 4080 16 GB`** | `16 GiB` | `sm_89` | `[PRE-SILICON: sm_89 ISA-Compat]` | `1×`: `1×128K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | Tight 16 GiB vs. 24 GiB 4090 |
+| **`RTX 3090 24 GB`** | `24 GiB` | `sm_86` | `[HW-VERIFIED]` | `1×`: `2×128K`, `batch=2` · `2×`: `12×256K`, `batch=12` | `96 GiB` | 285 W/GPU cap (1000 W PSU) |
+| **`RTX 4090 24 GB`** | `24 GiB` | `sm_89` | `[HW-VERIFIED]` | `1×`: `2×128K`, `batch=2` · `2×`: `12×256K`, `batch=12` · `3×`: `18×256K`, `batch=18` · `4×`: `24×256K`, `batch=24` | `96 GiB` | BAR1-P2P + >=96 GiB BF16 PLE |
+| **`RTX 5070 Ti 16 GB`** | `16 GiB` | `sm_120` | `[PRE-SILICON: sm_120 PTX-JIT]` | `1×`: `1×128K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | 1st-boot PTX JIT; sm_120 driver |
+| **`RTX 5080 16 GB`** | `16 GiB` | `sm_120` | `[PRE-SILICON: sm_120 PTX-JIT]` | `1×`: `1×128K`, `batch=1` · `2×`: `2×128K`, `batch=2` | `96 GiB` | 1st-boot PTX JIT; sm_120 driver |
+| **`RTX 5090 32 GB`** | `32 GiB` | `sm_120` | `[PRE-SILICON: sm_120 PTX-JIT]` | `1×`: `2×256K`, `batch=2` · `2×`: `8×512K`, `batch=8` · `4×`: `24×512K`, `batch=24` | `96 GiB` | Plan PSU for 575 W/GPU TDP |
+| **`RTX Pro 6000 96 GB`** | `96 GiB` | `sm_120` | `[PRE-SILICON: sm_120 PTX-JIT]` | `1×`: `16×512K`, `batch=16` · `2×`: `24×512K`, `batch=24` · `4×`: `32×512K`, `batch=32` | `96 GiB` | Needs >=96 GiB RAM for BF16 PLE |
 
 ```bash
 # Query single-source GPU fit recommendations (skips 8 GB cards)
@@ -94,16 +95,117 @@ python3 tools/agx_wizard.py --check-rendered
 
 All numbers below are sourced directly from [`docs/results/2026-12-30/community_scaling_summary.json`](../results/2026-12-30/community_scaling_summary.json) (`64K` cold HTTP prefill, paired against clean tuned Upstream Strata `v0.2.42` with `0` AGX flags). Short `16–30 s` scaling sweeps omit `tok/J` due to driver `615.71.09` Average Power Draw refresh lag.
 
-| Topology | SHA / Profile | `64K` Cold PF (AGX / Vanilla) | `c=1` Decode (AGX / Vanilla) | `c=max` Decode (AGX / Vanilla) |
-| :--- | :--- | ---: | ---: | ---: |
-| **`1× RTX 3090`** (`sm_86`, `285 W`) | `0c68f9dc7` (no LoRA) | **6,634.0** / 5,323.2 tok/s (`1.25×`) | **236.0** / 213.6 tok/s | **`c=2`: 249.1** / 211.7 tok/s |
-| **`2× RTX 3090`** (`sm_86`, `285 W`/GPU) | `cdd77eb1f` (prod `+LoRA 0.5`) | **10,340.6** / 7,857.5 tok/s (`1.32×`) | **231.6** / 234.0 tok/s | **`c=12` burst: 885.0** / 477.6 · **`s12`: 925.3** / 664.6 tok/s |
-| **`1× RTX 4090`** (`sm_89`, no ViT) | `0c68f9dc7` (no LoRA) | **10,124.3** / 8,629.4 tok/s (`1.17×`) | **292.3** / 236.7 tok/s | **`c=2`: 383.0** / 298.1 tok/s |
-| **`2× RTX 4090*`** (`sm_89`, no ViT) | `0c68f9dc7` (no LoRA) | **27,300.3**§ / 14,694.7 tok/s (`1.86×`) | **322.1** / 311.8 tok/s | **`c=12`: 1,485.1** / 878.5 tok/s |
-| **`3× RTX 4090*`** (`sm_89`, no ViT) | `0c68f9dc7` (no LoRA) | **36,472.1** / 17,896.1 tok/s (`2.04×`) | **367.6** / 295.3 tok/s | **`c=18`: 2,228.7** / 874.0 tok/s¶ |
-| **`4× RTX 4090*`** (`sm_89`, w/ ViT) | `cdd77eb1f` (prod `+LoRA 0.5`) | **49,199.1** / 22,330.1 tok/s (`2.20×`) | **371.2** e2e (`386.2` pure) / 376.6 tok/s | **`c=24`: 2,848.8** / 1,764.3 tok/s |
+<table>
+<thead>
+<tr>
+<th rowspan="2" align="left">Topology</th>
+<th rowspan="2" align="left">Profile</th>
+<th colspan="3" align="center"><code>64K</code> Cold Prefill (tok/s)</th>
+<th colspan="2" align="center"><code>c=1</code> Decode (tok/s)</th>
+<th colspan="3" align="center"><code>c=max</code> Decode (tok/s)</th>
+</tr>
+<tr>
+<th align="right">AGX</th>
+<th align="right">Van.</th>
+<th align="right">Speedup</th>
+<th align="right">AGX</th>
+<th align="right">Van.</th>
+<th align="center">Regime</th>
+<th align="right">AGX</th>
+<th align="right">Van.</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="left"><b><code>1× RTX 3090</code></b> (<code>sm_86</code>, <code>285 W</code>)</td>
+<td align="left"><code>0c68f9dc7</code> (0L)</td>
+<td align="right"><b>6,634.0</b></td>
+<td align="right">5,323.2</td>
+<td align="right">1.25×</td>
+<td align="right"><b>236.0</b></td>
+<td align="right">213.6</td>
+<td align="center"><code>c=2</code></td>
+<td align="right"><b>249.1</b></td>
+<td align="right">211.7</td>
+</tr>
+<tr>
+<td align="left"><b><code>2× RTX 3090</code></b> (<code>sm_86</code>, <code>285 W</code>/GPU)</td>
+<td align="left"><code>cdd77eb1f</code> (prod)</td>
+<td align="right"><b>10,340.6</b></td>
+<td align="right">7,857.5</td>
+<td align="right">1.32×</td>
+<td align="right"><b>231.6</b></td>
+<td align="right">234.0</td>
+<td align="center"><code>c=12</code> burst</td>
+<td align="right"><b>885.0</b></td>
+<td align="right">477.6</td>
+</tr>
+<tr>
+<td align="left"><b><code>2× RTX 3090</code></b> (<code>s12</code> sustained)</td>
+<td align="left"><code>cdd77eb1f</code> (prod)</td>
+<td align="right">—</td>
+<td align="right">—</td>
+<td align="right">—</td>
+<td align="right">—</td>
+<td align="right">—</td>
+<td align="center"><code>s12</code></td>
+<td align="right"><b>925.3</b></td>
+<td align="right">664.6</td>
+</tr>
+<tr>
+<td align="left"><b><code>1× RTX 4090</code></b> (<code>sm_89</code>, no ViT)</td>
+<td align="left"><code>0c68f9dc7</code> (0L)</td>
+<td align="right"><b>10,124.3</b></td>
+<td align="right">8,629.4</td>
+<td align="right">1.17×</td>
+<td align="right"><b>292.3</b></td>
+<td align="right">236.7</td>
+<td align="center"><code>c=2</code></td>
+<td align="right"><b>383.0</b></td>
+<td align="right">298.1</td>
+</tr>
+<tr>
+<td align="left"><b><code>2× RTX 4090*</code></b> (<code>sm_89</code>, no ViT)</td>
+<td align="left"><code>0c68f9dc7</code> (0L)</td>
+<td align="right"><b>27,300.3</b>§</td>
+<td align="right">14,694.7</td>
+<td align="right">1.86×</td>
+<td align="right"><b>322.1</b></td>
+<td align="right">311.8</td>
+<td align="center"><code>c=12</code></td>
+<td align="right"><b>1,485.1</b></td>
+<td align="right">878.5</td>
+</tr>
+<tr>
+<td align="left"><b><code>3× RTX 4090*</code></b> (<code>sm_89</code>, no ViT)</td>
+<td align="left"><code>0c68f9dc7</code> (0L)</td>
+<td align="right"><b>36,472.1</b></td>
+<td align="right">17,896.1</td>
+<td align="right">2.04×</td>
+<td align="right"><b>367.6</b></td>
+<td align="right">295.3</td>
+<td align="center"><code>c=18</code></td>
+<td align="right"><b>2,228.7</b>¶</td>
+<td align="right">874.0</td>
+</tr>
+<tr>
+<td align="left"><b><code>4× RTX 4090*</code></b> (<code>sm_89</code>, w/ ViT)</td>
+<td align="left"><code>cdd77eb1f</code> (prod)</td>
+<td align="right"><b>49,199.1</b></td>
+<td align="right">22,330.1</td>
+<td align="right">2.20×</td>
+<td align="right"><b>371.2</b></td>
+<td align="right">376.6</td>
+<td align="center"><code>c=24</code></td>
+<td align="right"><b>2,848.8</b></td>
+<td align="right">1,764.3</td>
+</tr>
+</tbody>
+</table>
 
-<sub>`*` Multi-GPU `2×–4× RTX 4090` benchmarks use community-patched `BAR1-P2P` + `gpu_unlock`. §`2× RTX 4090*` recorded a rep-0 cold prefill spike (`16,610 tok/s`, TTFT p95 `3,989 ms`) before settling to `27,300.3 tok/s` median. ¶`3× RTX 4090*` (`18 × 262K`) dipped to `min_free_mib = 398 MiB` (`< 600 MiB` floor); reduce `--batch` for extra VRAM headroom.</sub>
+<sub>`*` Multi-GPU `2×–4× RTX 4090` benchmarks use community-patched `BAR1-P2P` + `gpu_unlock`; `0L` = no LoRA, `prod` = `+LoRA 0.5`; `4× RTX 4090*` `c=1` pure decode is `386.2 tok/s` (`371.2` e2e). §`2× RTX 4090*` recorded a rep-0 cold prefill spike (`16,610 tok/s`, TTFT p95 `3,989 ms`) before settling to `27,300.3 tok/s` median. ¶`3× RTX 4090*` (`18 × 262K`) dipped to `min_free_mib = 398 MiB` (`< 600 MiB` floor); reduce `--batch` for extra VRAM headroom.</sub>
+
+<details><summary><b>Historical 3-Bit (IQ3_XXS / Q3_K_XXS) Scaling Reference (2026-12-21 / 2026-12-22)</b></summary>
 
 ### 3b. Historical `IQ3_XXS + BF16 PLE` Scaling Matrix (`2026-12-22`, Earlier `300 W`/GPU Cap on `3090`)
 
@@ -139,6 +241,8 @@ All metrics below are from [`docs/results/2026-12-21/dual_rig_showcase_summary.j
 | **`2× RTX 3090` AGX** | `Q3_K_XXS` / `BF16` | 145.16 | 313.77 | — | 9,059.75 | 8,304.46 | 3,370 |
 
 <sub>Historical `2× RTX 3090` `2026-12-21` baseline ran at `c=1..4` with the earlier `300 W`/GPU cap and `2.5 GiB` GPU 0 display reserve; `v0.2.43-agx` `Q4_K_S` daily-prod uses `285 W`/GPU (see Section 3a and [`docs/results/2026-12-30/dual_rig_showcase_summary.json`](../results/2026-12-30/dual_rig_showcase_summary.json)).</sub>
+
+</details>
 
 ---
 
