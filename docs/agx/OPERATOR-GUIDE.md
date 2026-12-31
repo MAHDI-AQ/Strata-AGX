@@ -126,7 +126,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 | **Multi-Pool MTP** | `STRATA_GROUP_DIST_MTP=3` · `STRATA_PIPED_MTP=2` · `STRATA_PIPED_SUFFIX=1` · `STRATA_PIPED_MTP_ADAPTIVE_DEPTH=1` · `STRATA_PIPED_MTP_WIDE=32` | `env.cpp` accepts `0|1|2|3|4` (alias `STRATA_GROUP_DISTRIBUTED_MTP`, opt. `STRATA_GROUP_DIST_MTP_EXCLUDE_DEVS`) |
 | **Ada Kernel & Cache** | `STRATA_DEC_HANDOFF_BF16=1` · `STRATA_PF_SHEXP_IMMA=0` · `STRATA_L2_HOT_ARENA=1` · `STRATA_MMVQ_IL_PF=1` · `STRATA_MMVQ_IL_WIDE=1` · `STRATA_PF_DM16=1` · `STRATA_PLE_POSTOPS_FAST=1` | `L2_HOT_ARENA=1` uses `+0 MiB` net VRAM on `4×4090` |
 | **Park & Admission** | `STRATA_PARK_PER_DEVICE_RING=1` · `STRATA_PARK_RING_MIB_BY_DEV=512,512,512,512` · `STRATA_PARK_SEGPOOL_MIB=4608` · `STRATA_BADMIT_COLD_CAP=24` · `STRATA_BATCH_ADMIT_MAX=24` | Per-device VRAM bounce rings + 24-slot admission |
-| **NVMe Watermarks** | `STRATA_TBW_SOFT_GB_DAY=85` · `STRATA_NVME_HIGH_GIB=160` · `STRATA_NVME_LOW_GIB=120` · `STRATA_NVME_MIN_FREE_GIB=64` | Daily TBW soft governor + free-space bounds |
+| **NVMe Watermarks** | `STRATA_NVME_TBW_SOFT_GB=85` · `STRATA_NVME_HIGH_GIB=160` · `STRATA_NVME_LOW_GIB=120` · `STRATA_NVME_MIN_FREE_GIB=64` | Daily TBW soft governor + free-space bounds |
 | **Vision Sidecar** | `STRATA_VISION_SHM_IPC=1` · `STRATA_VIT_CUDA_GRAPH=1` · `STRATA_VIT_FP8_TC=3` | Elastic unload after `300 s` idle |
 
 ### 2.3 Ampere (`sm_86` / `2× RTX 3090`, `285 W`/GPU Cap) Specific Flags
@@ -138,7 +138,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 | **Decode & Scheduling** | `STRATA_BATCH_FIXED_GRAPH=1` · `STRATA_BGEN_INPLACE_STREAMED=1` · `STRATA_PIPED_MTP=1` · `STRATA_PIPED_MTP_WIDE=1` · `STRATA_GROUP_DIST_MTP=0` | Archived `agx_2x3090_daily_prod.json` ran `STRATA_GROUP_DIST_MTP=1` |
 | **Disabled on Ampere** | `STRATA_PF_DM16=0` · `STRATA_PLE_POSTOPS_FAST=0` · `STRATA_L2_HOT_ARENA=0` · `STRATA_PP4_GROUP_BALANCE=0` · `STRATA_PIPED_SUFFIX=0` | Slower or inapplicable on `sm_86` `6 MiB` L2 |
 | **Park & Admission** | `STRATA_PARK_SEGPOOL_MIB=2048` · `STRATA_BADMIT_COLD_CAP=12` · `STRATA_BATCH_ADMIT_MAX=12` | Sized for 12-slot dual-3090 pool |
-| **NVMe Watermarks** | `STRATA_TBW_SOFT_GB_DAY=150` · `STRATA_NVME_HIGH_GIB=120` · `STRATA_NVME_LOW_GIB=90` · `STRATA_NVME_MIN_FREE_GIB=48` | Daily TBW soft governor + free-space bounds |
+| **NVMe Watermarks** | `STRATA_NVME_TBW_SOFT_GB=150` · `STRATA_NVME_HIGH_GIB=120` · `STRATA_NVME_LOW_GIB=90` · `STRATA_NVME_MIN_FREE_GIB=48` | Daily TBW soft governor + free-space bounds |
 
 - **Dual-3090 Budget & PSU Safety:** Starter config sets `12 × 262K` static `--kv q4_0`, `--layer-split 20 --split-device 1`, `--vram-reserve-mib 2500 --vram-reserve-later-mib 250`. **Benchmarked `2026-12-30` prod runs** (`agx_2x3090_daily_prod.json`) ran `--max-context 262144 --kv-resident 163840` (`160K`), `--layer-split 21`, `--vram-reserve-mib 900 --vram-reserve-later-mib 900` (and carried upstream fault-injection `STRATA_TEST_PAGEABLE=1`, removed from the starter config). Always enforce the **`285 W`/GPU undervolted V/F curve** (tightened from the earlier `300 W`/GPU cap on `1000 W` consumer PSUs).
 
@@ -148,6 +148,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 - **LoRA Adapters:** Pass `--lora <file>[:scale]` (daily-prod benchmark configs use `:0.5`). When `STRATA_LORA_PROMOTE_Q8=1` (default-ON), pass an explicit `--layer-split` for balanced multi-GPU placement. See [QUALITY-LIFT.md](QUALITY-LIFT.md) for LoRA parity and tradeoff notes.
 - **Frontend Safety Default:** Upstream `terminal/serve/frontend.py:775–776` defaults `ENV_TO_USER = False`; starter configs (`configs/qwen4-35b-a3b-q4ks-*.json`) and `vanilla_4x4090_baseline_high_bg4.json` keep `"env_to_user": false`, whereas archived `2026-12-30` prod configs (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json`) ran with **`"env_to_user": true`** (our fork adds a local `O(N)` anchor fix to avoid upstream's `O(N^2)` regex backtracking on long prompts without `<env>` tags).
 - **Tool Recovery & Reasoning:** Enable `"tool_call_recovery": true`, `"fit_max_tokens": true`, `"reasoning_close_retry": true`, and `"reasoning_loop_recovery": true`.
+- **GDSF & TBW Governance:** `STRATA_CONV_CACHE_GDSF=1` enables constraint-aware Greedy-Dual-Size-Frequency L2 RAM eviction (weighting prefix recompute cost and hit count over byte footprint, with a 64-entry taken-hint ring for up to 24+ concurrent agents). Use canonical decimal-GB vars `STRATA_NVME_TBW_SOFT_GB` (default `150 GB/day`) and `STRATA_NVME_TBW_HARD_GB` (default `200 GB/day`) across both the C++ engine and `nvme_reaper.py`; legacy aliases (`STRATA_TBW_SOFT_GB_DAY`, binary-GiB `STRATA_NVME_DAILY_BUDGET_GIB`) remain supported as lower-precedence fallbacks.
 
 ---
 

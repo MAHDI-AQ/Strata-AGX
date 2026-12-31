@@ -159,7 +159,6 @@
       "STRATA_NVME_DELTA_V2": "1",
       "STRATA_NVME_REAPER": "1",
       "STRATA_NVME_TTL_SEC": "604800",
-      "STRATA_TBW_SOFT_GB_DAY": "150",
       "STRATA_NVME_TBW_HARD_GB": "200",
       "STRATA_CONV_CACHE_GDSF": "1",
       "STRATA_BASE_CLONE_DIRECT": "1",
@@ -194,7 +193,8 @@
       "STRATA_IPC_DELTA": "1",
       "STRATA_HTTP_TCP_NODELAY": "1",
       "STRATA_CANONICAL_TOOLS": "1",
-      "STRATA_Q8_PACKED": "0"
+      "STRATA_Q8_PACKED": "0",
+      "STRATA_NVME_TBW_SOFT_GB": "150"
     }
   },
   "quants": {

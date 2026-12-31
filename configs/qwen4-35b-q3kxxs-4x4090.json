@@ -113,7 +113,7 @@
     "STRATA_SPLIT_HEAD_BM64_TOPK64": "1",
     "STRATA_SPLIT_MTP_BATCH": "0",
     "STRATA_SSE_KEEPALIVE_S": "15",
-    "STRATA_TBW_SOFT_GB_DAY": "150"
+    "STRATA_NVME_TBW_SOFT_GB": "150"
   },
   "args": [
     "--mmap-experts",

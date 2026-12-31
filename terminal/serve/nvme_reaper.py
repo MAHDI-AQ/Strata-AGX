@@ -577,19 +577,19 @@ class DailyTbwBudget:
         else:
             self.cpp_state_path = ""
         if daily_budget_gib is None:
-            raw_gib = os.environ.get("STRATA_NVME_DAILY_BUDGET_GIB", "").strip()
             raw_hard_gb = os.environ.get("STRATA_NVME_TBW_HARD_GB", "").strip()
-            raw_soft_gb = os.environ.get("STRATA_TBW_SOFT_GB_DAY", "").strip() or os.environ.get("STRATA_NVME_TBW_SOFT_GB", "").strip()
-            if raw_gib.isdigit() and int(raw_gib) > 0:
-                self.daily_budget_bytes = int(raw_gib) * _GIB
-            elif raw_gib == "0":
-                self.daily_budget_bytes = 0
-            elif raw_hard_gb.isdigit() and int(raw_hard_gb) > 0:
+            raw_gib = os.environ.get("STRATA_NVME_DAILY_BUDGET_GIB", "").strip()
+            raw_soft_gb = os.environ.get("STRATA_NVME_TBW_SOFT_GB", "").strip() or os.environ.get("STRATA_TBW_SOFT_GB_DAY", "").strip()
+            if raw_hard_gb.isdigit() and int(raw_hard_gb) > 0:
                 self.daily_budget_bytes = int(raw_hard_gb) * _GB_DEC
             elif raw_hard_gb == "0":
                 self.daily_budget_bytes = 0
+            elif raw_gib.isdigit() and int(raw_gib) > 0:
+                self.daily_budget_bytes = int(raw_gib) * _GIB
+            elif raw_gib == "0":
+                self.daily_budget_bytes = 0
             elif raw_soft_gb.isdigit() and int(raw_soft_gb) > 0:
-                self.daily_budget_bytes = int(raw_soft_gb) * _GB_DEC
+                self.daily_budget_bytes = max(200 * _GB_DEC, int(raw_soft_gb) * _GB_DEC)
             else:
                 self.daily_budget_bytes = 0
         else:

@@ -52,7 +52,9 @@ bool tbw_governor_enabled() noexcept {
     };
     return is_enabled_env("STRATA_NVME_TBW_PROFILE") ||
            is_enabled_env("STRATA_NVME_TBW_SOFT_GB") ||
-           is_enabled_env("STRATA_NVME_TBW_HARD_GB");
+           is_enabled_env("STRATA_TBW_SOFT_GB_DAY") ||
+           is_enabled_env("STRATA_NVME_TBW_HARD_GB") ||
+           is_enabled_env("STRATA_NVME_DAILY_BUDGET_GIB");
 }
 
 std::string sanitize_ipc_token(std::string s) {

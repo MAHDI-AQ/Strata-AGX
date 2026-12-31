@@ -682,7 +682,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_NUMA_ARENA` | on / off | NVIDIA and AMD, CPU | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_NV8211` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_NVFP4_DEC_SM120` | on / off | NVIDIA | - |
-| `STRATA_NVME_DAILY_BUDGET_GIB` | on / off | NVIDIA and AMD | - |
+| `STRATA_NVME_DAILY_BUDGET_GIB` | on / off | NVIDIA and AMD | [OPERATOR-GUIDE.md](agx/OPERATOR-GUIDE.md) |
 | `STRATA_NVME_DELTA_KEEP_CKPTS` | number | NVIDIA and AMD | - |
 | `STRATA_NVME_DELTA_SLOT_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_NVME_DELTA_V2` | on / off | NVIDIA and AMD | [ARCHITECTURE.md](agx/ARCHITECTURE.md), [NAMING-MIGRATION.md](agx/NAMING-MIGRATION.md), [OPERATOR-GUIDE.md](agx/OPERATOR-GUIDE.md) |
@@ -693,7 +693,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_NVME_PERSIST` | on / off | NVIDIA and AMD | [ARCHITECTURE.md](agx/ARCHITECTURE.md), [OPERATOR-GUIDE.md](agx/OPERATOR-GUIDE.md) |
 | `STRATA_NVME_TBW_HARD_GB` | on / off | NVIDIA and AMD | [OPERATOR-GUIDE.md](agx/OPERATOR-GUIDE.md) |
 | `STRATA_NVME_TBW_PROFILE` | on / off | NVIDIA and AMD | - |
-| `STRATA_NVME_TBW_SOFT_GB` | on / off | NVIDIA and AMD | - |
+| `STRATA_NVME_TBW_SOFT_GB` | on / off | NVIDIA and AMD | [OPERATOR-GUIDE.md](agx/OPERATOR-GUIDE.md) |
 | `STRATA_NVME_WRITE_QUEUE_MIB` | on / off | NVIDIA and AMD | - |
 | `STRATA_NV_Q4` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [QWEN4_35B.md](QWEN4_35B.md) |
 | `STRATA_NV_Q4_EXACT` | on / off | NVIDIA and AMD | - |

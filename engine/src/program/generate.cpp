@@ -19166,7 +19166,7 @@ int main(int argc, char** argv) {
                 const bool agx_l2_gdn_ok = strata::core::validate_l2_gdn_for_spill_local(img, e);
                 STRATA_AGX_FIELD(uint64_t agx_tbw_bo = 0; const char* agx_tbw_why = nullptr;)   // AGX-HOOK:tbw-governor
                 const bool agx_v2_direct = STRATA_AGX_IF(strata::agx::conv_nvme_delta_v2_enabled_agx() && !img.live.ids.empty());
-                const bool agx_tbw_ok = agx_l2_gdn_ok && (agx_v2_direct || STRATA_AGX_OR(!(strata::agx::conv_nvme_persist_enabled_agx() || std::getenv("STRATA_NVME_TBW_PROFILE") || std::getenv("STRATA_NVME_TBW_SOFT_GB") || std::getenv("STRATA_NVME_TBW_HARD_GB")) || strata::agx::conv_delta_v2_precheck_tbw_agx(true, img.live.ids.size(), 1, img.bytes(), agx_tbw_bo, &agx_tbw_why), true));
+                const bool agx_tbw_ok = agx_l2_gdn_ok && (agx_v2_direct || STRATA_AGX_OR(!(strata::agx::conv_nvme_persist_enabled_agx() || std::getenv("STRATA_NVME_TBW_PROFILE") || std::getenv("STRATA_NVME_TBW_SOFT_GB") || std::getenv("STRATA_TBW_SOFT_GB_DAY") || std::getenv("STRATA_NVME_TBW_HARD_GB") || std::getenv("STRATA_NVME_DAILY_BUDGET_GIB")) || strata::agx::conv_delta_v2_precheck_tbw_agx(true, img.live.ids.size(), 1, img.bytes(), agx_tbw_bo, &agx_tbw_why), true));
                 const bool ok = agx_l2_gdn_ok && agx_tbw_ok && spill_id && spill.put(img, *spill_id, e, &serial, wopts);
                 STRATA_AGX_HOOK(if (!agx_l2_gdn_ok) {} else if (!agx_tbw_ok) e = agx_tbw_why ? agx_tbw_why : "tbw_cap"; else if (ok) (void) strata::agx::conv_nvme_on_spill_saved_agx(spill.dir(), serial, *spill_id, img, foreground); else if (!agx_v2_direct) strata::agx::conv_delta_v2_release_tbw_agx(img.bytes()));
                 spill_flush_bytes.store(0, std::memory_order_release);
@@ -22289,7 +22289,15 @@ int main(int argc, char** argv) {
             });
         }
 #endif
+        bool idle_spill_armed = false;
+        bool agx_req_ran = false;
+        std::chrono::steady_clock::time_point idle_spill_deadline{};
         auto next_line = [&](std::string& out) -> bool {
+            if (agx_req_ran) {
+                idle_spill_armed = true;
+                idle_spill_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(o.conversation_spill_idle_s);
+                agx_req_ran = false;
+            }
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
 #if defined(STRATA_GPU_METAL)
@@ -22348,13 +22356,18 @@ int main(int argc, char** argv) {
             }
 #endif
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
-            // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
-            while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
-                   !in_cv.wait_for(lk, std::chrono::seconds(o.conversation_spill_idle_s), ready)) {
+            // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write).
+            // Passive status probes (NVME_CACHE_STATUS, VRAM, etc.) neither reset the deadline nor re-arm after !more.
+            while (spill_persist_one && o.conversation_spill_idle_s > 0 && idle_spill_armed &&
+                   !in_cv.wait_until(lk, idle_spill_deadline, ready)) {
                 lk.unlock();
                 const bool more = (spill_live && spill_live("idle", std::nullopt)) || spill_persist_one("idle");
                 lk.lock();
-                if (!more) break;
+                if (!more) {
+                    idle_spill_armed = false;
+                    break;
+                }
+                idle_spill_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(o.conversation_spill_idle_s);
             }
             STRATA_AGX_HOOK(while (strata::agx::vram_canary_idle_wait_agx(lk, in_cv, ready)) {});   // AGX-HOOK:vram-idle-canary
             in_cv.wait(lk, ready);
@@ -28225,6 +28238,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (STRATA_AGX_IF(strata::agx::serve_try_handle_drop_cmd_agx(line, {[&](const std::string& k, std::string& d) { return strata::agx::serve_conv_drop_target_agx(conversations, k, d); }, [&](int sl, std::string& d) { if (sl < 0 || sl >= (int) bs.size()) { d = "oob"; return false; } if (bs[(size_t) sl].active) { d = "busy"; return false; } bs[(size_t) sl].cached = false; bs[(size_t) sl].ids.clear(); bs[(size_t) sl].checks.clear(); release_slot_shared_kv(sl); d = "dropped"; return true; }, [&](std::string& d) { const size_t n = strata::agx::conv_nvme_flush_all_agx(); size_t p = 0; if (spill_persist_one) while (spill_persist_one("flush_all")) ++p; d = "flushed=" + std::to_string(n + p); return true; }, [&](std::string& d) { d = strata::agx::conv_nvme_cache_status_agx(); return true; }}))) continue;   // AGX-HOOK:conv-slot-drop
+            agx_req_ran = true;
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!agx_pb_nodrain && !agx_badmit_green_nodrain && !adapt_tick(true)) {   // AGX-HOOK:pb-skip-adapt

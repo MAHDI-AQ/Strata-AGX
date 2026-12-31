@@ -1529,7 +1529,7 @@ private:
 #endif
     uint64_t tick_ = 0;
     size_t taken_head_ = 0;
-    std::array<TakenHint, 16> taken_ring_{};
+    std::array<TakenHint, 64> taken_ring_{};
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
