@@ -26,6 +26,7 @@ _SUBMODULES = (
     "nvme_tier",
     "prediction_shadow",
     "prefix_cache",
+    "reasoning_loop_breaker",
     "shm_grammar_mask",
     "sse_fast",
     "think_tool_guard",

@@ -3900,13 +3900,18 @@ def install(server_ns: dict[str, Any]) -> None:
         cohort_claimed_slots: set[int] | None = None,
         cancel: threading.Event | None = None,
     ) -> int | None:
-        if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
-            sps = getattr(self, "slot_prompt", None)
-            if sps is not None:
-                for b in range(min(self.batch, len(sps))):
-                    sp = sps[b]
-                    if self.slot_busy[b] and sp and len(prompt) > len(sp) and prefix_eq_zero_copy(prompt, sp, len(sp)):
-                        return None
+        if patience_until is not None and time.monotonic() < patience_until:
+            _wait_own = bool(getattr(self, "inkling_engine", False))
+            if not _wait_own:
+                from serve.agx.reasoning_loop_breaker import loop_breaker_enabled as _lb_on
+                _wait_own = _lb_on()
+            if _wait_own:
+                sps = getattr(self, "slot_prompt", None)
+                if sps is not None:
+                    for b in range(min(self.batch, len(sps))):
+                        sp = sps[b]
+                        if self.slot_busy[b] and sp and len(prompt) > len(sp) and prefix_eq_zero_copy(prompt, sp, len(sp)):
+                            return None
         if hasattr(self, "session_leases") and self.session_leases is not None:
             if self.session_leases.cleanup_expired() and _sched_fair_max_cold_on():
                 self._bump_sched_cache_epoch(wake=True)

@@ -762,6 +762,12 @@ def install(server_ns: dict[str, Any]) -> None:
             print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
         if not key or not reasoning:
             return
+        from serve.agx.reasoning_loop_breaker import (
+            sanitize_historical_reasoning as _san_hist,
+            sanitize_looped_think_enabled as _san_on,
+        )
+        if _san_on():
+            reasoning = _san_hist(reasoning)
         dkey = _reasoning_digest(key)
         ctx_tail = self.tok.decode(ids[-160:])
         debug_on = os.environ.get("STRATA_DEBUG") == "1"
@@ -828,7 +834,11 @@ def install(server_ns: dict[str, Any]) -> None:
                     self.recent_reasoning.move_to_end(dkey)
             r = self._reasoning_for(entries_snap, messages[i - 1] if i else None)
             if r:
-                m["reasoning_content"] = r
+                from serve.agx.reasoning_loop_breaker import (
+                    sanitize_historical_reasoning as _san_hist,
+                    sanitize_looped_think_enabled as _san_on,
+                )
+                m["reasoning_content"] = _san_hist(r) if _san_on() else r
             elif debug_on and log and m is messages[-2 if len(messages) > 1 else -1]:
                 with lock:
                     raw_map = getattr(self, "_reasoning_raw_keys", None)
