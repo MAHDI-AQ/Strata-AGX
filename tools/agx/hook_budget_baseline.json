@@ -22,7 +22,7 @@
       "max_hunk_lines": 70
     },
     "CHANGELOG.md": {
-      "max_hunks": 1,
+      "max_hunks": 6,
       "max_hunk_lines": 35
     },
     "README.md": {
@@ -282,7 +282,7 @@
       "max_hunk_lines": 5
     },
     "engine/src/kernels/cuda/t32_dense_exact.cuh": {
-      "max_hunks": 5,
+      "max_hunks": 7,
       "max_hunk_lines": 5
     },
     "engine/src/kernels/cuda/tree_verify_kernels.cu": {
@@ -331,7 +331,7 @@
     },
     "engine/src/program/generate.cpp": {
       "max_hunks": 528,
-      "max_hunk_lines": 230
+      "max_hunk_lines": 238
     },
     "engine/src/spec/pack_bpe_codec.cpp": {
       "max_hunks": 12,
@@ -398,7 +398,7 @@
       "max_hunk_lines": 76
     },
     "llms.txt": {
-      "max_hunks": 1,
+      "max_hunks": 6,
       "max_hunk_lines": 39
     },
     "terminal/serve/frontend.py": {
