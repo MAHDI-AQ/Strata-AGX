@@ -1997,6 +1997,17 @@ def render_fig4(
     tpj_r0 = r0_ap["dec_128_512_c24"]["nvidia_output_tokens_per_joule"]
     tpj_gain = (tpj_r3 / tpj_r0 - 1.0) * 100.0
 
+    kl_mean_4090 = kl4["agx_0l_bmtp1_vs_vanilla_64056e7d7_c24"]["mean_kl"]
+    kl_max_4090 = kl4["agx_0l_bmtp1_vs_vanilla_64056e7d7_c24"]["max_kl"]
+    kl_top1_4090 = kl4["agx_0l_bmtp1_vs_vanilla_64056e7d7_c24"]["top1_match"]
+    kl_n_4090 = kl4["agx_0l_bmtp1_vs_vanilla_64056e7d7_c24"]["prompts"]
+    kl_mean_2x3090 = data["official_oss"]["silicon_gates"]["kl_parity_2x3090"]["agx_0l_bmtp1_vs_vanilla_64056e7d7_c12"]["mean_kl"]
+    kl_max_2x3090 = data["official_oss"]["silicon_gates"]["kl_parity_2x3090"]["agx_0l_bmtp1_vs_vanilla_64056e7d7_c12"]["max_kl"]
+    aime_r0_c = int(r0_es["aime25"]["num_correct"])
+    aime_r2_c = int(r2_es["aime25"]["num_correct"])
+    aime_r3_c = int(r3_es["aime25"]["num_correct"])
+    aime_n = int(r0_es["aime25"]["num"])
+
     headline = (
         f"Official 4-row ablation: +{c24_r1_pct:.0f}% c=24 CUDA, +{c4_r2_pct:.0f}% c=4 MTP (KL=0), "
         f"& {m12_r3:.1f}% vs {m12_r0:.1f}% evalscope"
@@ -2006,11 +2017,13 @@ def render_fig4(
         "on 4× RTX 4090*: factorized speed & pynvml tok/J (left) and 12-benchmark paired deltas (right)."
     )
     footer = (
-        f"Source: official_oss_eval_summary.json (2026-12-30; *4×4090 BAR1-P2P, --ple-io anon, 0 Xids). "
-        f"R3 loads unmodified jamesarslan Pi-Agent-LoRA v5.0 :0.5 (omit --lora for R2). "
-        f"12-bench evalscope macro: R0 {m12_r0:.2f}% · R2 (0-LoRA) {m12_r2:.2f}% (BFCL-v4 {r2_es['bfcl_v4']['score_pct']:.1f}%) · R3 (+LoRA) {m12_r3:.2f}% (LCB {r3_es['live_code_bench']['score_pct']:.1f}%, HE+ {r3_es['humaneval_plus']['score_pct']:.1f}%). "
-        f"KL=0.0 (78/78 bmtp & 72/72 M-RoPE) internal; max_kl={kl4['agx_0l_bmtp1_vs_vanilla_64056e7d7_c24']['max_kl']:.2f} vs Vanilla v0.2.42. OCRBench post-SHM fix: R2 79%, R3 81% (0 HTTP 400s). c=24 tok/J +{tpj_gain:.1f}%."
+        f"KL=0.000000 internal (78/78 bmtp=1 vs 0 & 72/72 24-slot >2K M-RoPE); vs Vanilla v0.2.42 BF16/IMMA mean KL={kl_mean_4090:.2f} "
+        f"(max {kl_max_4090:.2f}, {kl_top1_4090}/{kl_n_4090} top-1; 2×3090 mean {kl_mean_2x3090:.2f}, max {kl_max_2x3090:.2f}; "
+        f"AIME25 R2=R0 {aime_r2_c}/{aime_n} tie, McNemar\u00a0p=1.0). "
+        f"Source: official_oss_eval_summary.json (2026-12-30; *4×4090 BAR1-P2P, --ple-io anon, 0 Xids; R3 Pi-Agent-LoRA v5.0 :0.5; "
+        f"OCRBench R2 79%, R3 81%; c=24 tok/J +{tpj_gain:.1f}%)."
     )
+    teal_txt = "#0F766E" if theme == "light" else p["strata_cobalt"]
 
     svg: list[str] = []
 
@@ -2035,7 +2048,7 @@ def render_fig4(
                 ("■ ", {"size": 11.2, "fill": p["strata_primary"]}),
                 ("c=24 Decode (tok/s, top)    ", {"size": 11.2, "weight": 700, "fill": p["strata_primary"]}),
                 ("■ ", {"size": 11.2, "fill": p["strata_cobalt"]}),
-                ("c=4 Decode (tok/s, bot)", {"size": 11.2, "weight": 700, "fill": p["strata_cobalt"]}),
+                ("c=4 Decode (tok/s, bot)", {"size": 11.2, "weight": 700, "fill": teal_txt}),
             ],
         )
     )
@@ -2068,11 +2081,12 @@ def render_fig4(
         is_van = idx == 0
         c24_col = p["vanilla_neutral"] if is_van else p["strata_primary"]
         c4_col = p["vanilla_neutral"] if is_van else p["strata_cobalt"]
+        c4_txt_col = p["vanilla_neutral"] if is_van else teal_txt
         svg.append(svg_text(bx0 - 10, cy, lbl, fill=p["ink_primary"] if not is_van else p["ink_muted"], size=11.2, weight=700 if not is_van else 400, anchor="end", baseline="central"))
         svg.append(f'<rect x="{bx0:.2f}" y="{cy - 12:.2f}" width="{max(2.0, sx_c24(v24) - bx0):.2f}" height="10.5" rx="1.6" fill="{c24_col}" fill-opacity="{0.74 if is_van else 0.92}" />')
         svg.append(f'<rect x="{bx0:.2f}" y="{cy + 1.5:.2f}" width="{max(2.0, sx_c4(v4) - bx0):.2f}" height="10.5" rx="1.6" fill="{c4_col}" fill-opacity="{0.56 if is_van else 0.92}" />')
         svg.append(svg_text(bx1 + 8, cy - 9.0, f"{fmt_int(v24)} c24", fill=c24_col, size=11.2, weight=700 if not is_van else 400, family="JetBrains Mono", baseline="central"))
-        svg.append(svg_text(bx1 + 8, cy + 9.0, f"{fmt_int(v4)} c4", fill=c4_col, size=11.2, weight=700 if not is_van else 400, family="JetBrains Mono", baseline="central"))
+        svg.append(svg_text(bx1 + 8, cy + 9.0, f"{fmt_int(v4)} c4", fill=c4_txt_col, size=11.2, weight=700 if not is_van else 400, family="JetBrains Mono", baseline="central"))
 
     svg.append(svg_text(bx0, by_bot + 16, "0", fill=p["ink_muted"], size=11.2, family="JetBrains Mono", anchor="middle"))
     svg.append(svg_text((bx0 + bx1) / 2.0, by_bot + 16, "1.4K/500", fill=p["ink_muted"], size=11.2, family="JetBrains Mono", anchor="middle"))
@@ -2081,42 +2095,45 @@ def render_fig4(
     # ---- LEFT PANEL BOTTOM (0..456, y=262..438): Factorized Attribution Table Card ----
     c_y = 262.0
     svg.append(
-        f'<rect x="0" y="{c_y:.2f}" width="454" height="176" rx="3" fill="{p["surface"]}" stroke="{p["grid"]}" stroke-width="1.1" data-box-id="ablation-card" />'
+        f'<rect x="0" y="{c_y:.2f}" width="458" height="176" rx="3" fill="{p["surface"]}" stroke="{p["grid"]}" stroke-width="1.1" data-box-id="ablation-card" />'
     )
     svg.append(
         svg_text(
             12,
             c_y + 20,
-            "OFFICIAL AIPERF + EVALSCOPE SUMMARY (4×4090*)",
+            "FACTORIZED SUMMARY (4×4090* · c=24 tok/J · KL: BMTP / MEAN)",
             fill=p["ink_muted"],
             size=11.2,
             weight=700,
             inside="ablation-card",
         )
     )
-    svg.append(f'<line x1="12" y1="{c_y + 30:.2f}" x2="442" y2="{c_y + 30:.2f}" stroke="{p["grid"]}" stroke-width="1.0" />')
+    svg.append(f'<line x1="12" y1="{c_y + 30:.2f}" x2="448" y2="{c_y + 30:.2f}" stroke="{p["grid"]}" stroke-width="1.0" />')
     svg.append(svg_text(12, c_y + 48, "Arm", fill=p["ink_muted"], size=11.2, weight=700, inside="ablation-card"))
-    svg.append(svg_text(218, c_y + 48, "tok/J", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
-    svg.append(svg_text(294, c_y + 48, "Eval12", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
-    svg.append(svg_text(372, c_y + 48, "BFCL4", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
-    svg.append(svg_text(442, c_y + 48, "KL", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+    svg.append(svg_text(174, c_y + 48, "tok/J", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+    svg.append(svg_text(234, c_y + 48, "Eval12", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+    svg.append(svg_text(292, c_y + 48, "AIME25", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+    svg.append(svg_text(352, c_y + 48, "BFCL4", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+    svg.append(svg_text(448, c_y + 48, "MTP/R0 KL", fill=p["ink_muted"], size=11.2, weight=700, family="JetBrains Mono", anchor="end", inside="ablation-card"))
 
+    kl_mean_short = f"{kl_mean_4090:.2f}".lstrip("0")
     card_rows = [
-        ("R0 Vanilla 0-LoRA", f"{r0_ap['dec_128_512_c24']['nvidia_output_tokens_per_joule']:.2f}", f"{m12_r0:.1f}%", f"{r0_es['bfcl_v4']['score_pct']:.1f}%", "ref", p["vanilla_neutral"]),
-        ("R1 AGX 0L bmtp=0", f"{r1_ap['dec_128_512_c24']['nvidia_output_tokens_per_joule']:.2f}", "eq R2", "eq R2", "0.0*", p["strata_primary"]),
-        ("R2 AGX 0L bmtp=1", f"{r2_ap['dec_128_512_c24']['nvidia_output_tokens_per_joule']:.2f}", f"{m12_r2:.1f}%", f"{r2_es['bfcl_v4']['score_pct']:.1f}%", "4.71", p["strata_primary"]),
-        ("R3 AGX +LoRA :0.5", f"{r3_ap['dec_128_512_c24']['nvidia_output_tokens_per_joule']:.2f}", f"{m12_r3:.1f}%", f"{r3_es['bfcl_v4']['score_pct']:.1f}%", "LoRA", p["strata_cobalt"]),
+        ("R0 Vanilla 0-LoRA", fmt_half_up(r0_ap["dec_128_512_c24"]["nvidia_output_tokens_per_joule"], 2), f"{m12_r0:.1f}%", f"{aime_r0_c}/{aime_n}", f"{r0_es['bfcl_v4']['score_pct']:.1f}%", "ref (base)", p["vanilla_neutral"]),
+        ("R1 AGX 0L bmtp=0", fmt_half_up(r1_ap["dec_128_512_c24"]["nvidia_output_tokens_per_joule"], 2), "eq R2", "eq R2", "eq R2", f"0.0 / {kl_mean_short}", teal_txt),
+        ("R2 AGX 0L bmtp=1", fmt_half_up(r2_ap["dec_128_512_c24"]["nvidia_output_tokens_per_joule"], 2), f"{m12_r2:.1f}%", f"{aime_r2_c}/{aime_n}", f"{r2_es['bfcl_v4']['score_pct']:.1f}%", f"0.0 / {kl_mean_short}", teal_txt),
+        ("R3 AGX +LoRA :0.5", fmt_half_up(r3_ap["dec_128_512_c24"]["nvidia_output_tokens_per_joule"], 2), f"{m12_r3:.1f}%", f"{aime_r3_c}/{aime_n}", f"{r3_es['bfcl_v4']['score_pct']:.1f}%", "+LoRA :0.5", p["strata_primary"]),
     ]
-    for idx, (albl, tpjs, evs, bfs, kls, col) in enumerate(card_rows):
+    for idx, (albl, tpjs, evs, ams, bfs, kls, col) in enumerate(card_rows):
         ry = c_y + 74 + idx * 26.0
         svg.append(svg_text(12, ry, albl, fill=col, size=11.2, weight=700, inside="ablation-card"))
-        svg.append(svg_text(218, ry, tpjs, fill=col if idx == 3 else p["ink_primary"], size=11.2, weight=700 if idx == 3 else 400, family="JetBrains Mono", anchor="end", inside="ablation-card"))
-        svg.append(svg_text(294, ry, evs, fill=col if idx == 3 else p["ink_primary"], size=11.2, weight=700 if idx == 3 else 400, family="JetBrains Mono", anchor="end", inside="ablation-card"))
-        svg.append(svg_text(372, ry, bfs, fill=col if idx == 2 else p["ink_primary"], size=11.2, weight=700 if idx == 2 else 400, family="JetBrains Mono", anchor="end", inside="ablation-card"))
-        svg.append(svg_text(442, ry, kls, fill=p["ink_muted"], size=11.2, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+        svg.append(svg_text(174, ry, tpjs, fill=col if idx == 3 else p["ink_primary"], size=11.2, weight=700 if idx == 3 else 400, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+        svg.append(svg_text(234, ry, evs, fill=col if idx == 3 else p["ink_primary"], size=11.2, weight=700 if idx == 3 else 400, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+        svg.append(svg_text(292, ry, ams, fill=teal_txt if idx == 2 else p["ink_primary"], size=11.2, weight=700 if idx == 2 else 400, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+        svg.append(svg_text(352, ry, bfs, fill=p["strata_primary"] if idx == 2 else p["ink_primary"], size=11.2, weight=700 if idx == 2 else 400, family="JetBrains Mono", anchor="end", inside="ablation-card"))
+        svg.append(svg_text(448, ry, kls, fill=p["strata_primary"] if idx == 2 else p["ink_muted"], size=11.2, weight=700 if idx == 2 else 400, family="JetBrains Mono", anchor="end", inside="ablation-card"))
 
-    # ---- RIGHT PANEL (478..1112): Official 12-Suite evalscope Paired Delta Chart (R3 & R2 vs R0) ----
-    fx0, fx1 = 640.0, 946.0
+    # ---- RIGHT PANEL (478..1112): Official 12-Suite evalscope Paired Delta Chart (R2 & R3 vs R0) ----
+    fx0, fx1 = 636.0, 922.0
     f_xmin, f_xmax = -10.0, 10.0
 
     def fsx(pp: float) -> float:
@@ -2126,7 +2143,7 @@ def render_fig4(
         svg_text(
             478,
             16,
-            "Official evalscope 12-bench delta vs. R0 Vanilla (pp, 4×4090*)",
+            "Official evalscope 12-bench delta vs. R0 Vanilla (pp, R3 abs %)",
             fill=p["ink_primary"],
             size=13.4,
             weight=700,
@@ -2139,12 +2156,16 @@ def render_fig4(
             478,
             35,
             [
+                ("◆ ", {"size": 11.4, "fill": p["strata_cobalt"]}),
+                ("R2 ≥0 (0-LoRA)  ", {"size": 11.2, "weight": 700, "fill": teal_txt}),
+                ("◆ ", {"size": 11.4, "fill": p["ampere_ochre"]}),
+                ("R2 <0  ", {"size": 11.2, "weight": 700, "fill": p["ampere_ochre"]}),
                 ("● ", {"size": 11.4, "fill": p["strata_primary"]}),
-                ("R3 +LoRA :0.5   ", {"size": 11.2, "weight": 700, "fill": p["strata_primary"]}),
-                ("◇ ", {"size": 11.4, "fill": p["strata_cobalt"]}),
-                ("R2 0-LoRA   ", {"size": 11.2, "weight": 700, "fill": p["strata_cobalt"]}),
+                ("R3 >0 (+LoRA)  ", {"size": 11.2, "weight": 700, "fill": p["strata_primary"]}),
+                ("● ", {"size": 11.4, "fill": p["vanilla_neutral"]}),
+                ("R3 =0  ", {"size": 11.2, "weight": 700, "fill": p["vanilla_neutral"]}),
                 ("● ", {"size": 11.4, "fill": p["signal_vermilion"]}),
-                ("Negative delta", {"size": 11.2, "weight": 700, "fill": p["signal_vermilion"]}),
+                ("R3 <0 (LoRA)", {"size": 11.2, "weight": 700, "fill": p["signal_vermilion"]}),
             ],
         )
     )
@@ -2207,6 +2228,8 @@ def render_fig4(
         d2 = s2 - s0
         d3 = s3 - s0
 
+        col2 = p["strata_cobalt"] if d2 >= -0.5 else p["ampere_ochre"]
+        col2_txt = teal_txt if d2 >= -0.5 else p["ampere_ochre"]
         if d3 > 0.05:
             col3 = p["strata_primary"]
         elif d3 < -0.5:
@@ -2223,7 +2246,7 @@ def render_fig4(
                 fx0 - 10,
                 cy,
                 rlabel,
-                fill=col3 if abs(d3) >= 2.0 else p["ink_primary"],
+                fill=p["ink_primary"],
                 size=11.2,
                 weight=700 if (abs(d3) >= 2.0 or abs(d2) >= 3.0) else 400,
                 anchor="end",
@@ -2231,24 +2254,29 @@ def render_fig4(
             )
         )
 
-        x3 = fsx(d3)
+        y2 = cy - 4.8
+        y3 = cy + 4.8
         x2 = fsx(d2)
-        svg.append(f'<line x1="{x0_line:.2f}" y1="{cy:.2f}" x2="{x3:.2f}" y2="{cy:.2f}" stroke="{col3}" stroke-width="2.4" />')
-        svg.append(marker_diamond(x2, cy, 4.4, p["ground"], p["strata_cobalt"], 1.7))
-        svg.append(marker_circle(x3, cy, 4.5, col3, p["ground"], 1.3))
+        x3 = fsx(d3)
+        svg.append(f'<line x1="{x0_line:.2f}" y1="{y2:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="{col2}" stroke-width="2.2" />')
+        svg.append(marker_diamond(x2, y2, 4.1, col2, p["ground"], 1.2))
+        svg.append(f'<line x1="{x0_line:.2f}" y1="{y3:.2f}" x2="{x3:.2f}" y2="{y3:.2f}" stroke="{col3}" stroke-width="2.2" />')
+        svg.append(marker_circle(x3, y3, 4.1, col3, p["ground"], 1.2))
 
-        s3_txt = f"{s3:.1f}%"
-        d3_s = f"+{d3:.1f}" if d3 > 0.05 else (f"−{abs(d3):.1f}" if d3 < -0.05 else "0.0")
-        d2_s = f"+{d2:.1f}" if d2 > 0.05 else (f"−{abs(d2):.1f}" if d2 < -0.05 else "0.0")
+        s3_txt = f"{fmt_half_up(s3, 1)}%"
+        d3_s = f"+{fmt_half_up(d3, 1)}" if d3 > 0.05 else (f"−{fmt_half_up(abs(d3), 1)}" if d3 < -0.05 else "\u00a00.0")
+        d2_s = f"+{fmt_half_up(d2, 1)}" if d2 > 0.05 else (f"−{fmt_half_up(abs(d2), 1)}" if d2 < -0.05 else "\u00a00.0")
         svg.append(
-            svg_text(
+            svg_mixed_text(
                 fx1 + 8,
                 cy,
-                f"{s3_txt} ({d3_s} / R2 {d2_s})",
-                fill=col3 if abs(d3) >= 2.0 else p["ink_secondary"],
-                size=11.2,
-                weight=700 if abs(d3) >= 2.0 else 400,
-                family="JetBrains Mono",
+                [
+                    ("R2 ", {"size": 11.2, "family": "JetBrains Mono", "fill": p["ink_muted"]}),
+                    (d2_s, {"size": 11.2, "family": "JetBrains Mono", "weight": 700, "fill": col2_txt}),
+                    (" · R3 ", {"size": 11.2, "family": "JetBrains Mono", "fill": p["ink_muted"]}),
+                    (d3_s, {"size": 11.2, "family": "JetBrains Mono", "weight": 700, "fill": col3}),
+                    (f" ({s3_txt})", {"size": 11.2, "family": "JetBrains Mono", "fill": p["ink_secondary"]}),
+                ],
                 baseline="central",
             )
         )

@@ -29,11 +29,15 @@ Passing pre-silicon checks does not replace real-GPU testing (`compute-sanitizer
 
 Token-level speedups are rejected if they degrade intelligence, long-context retrieval, tool calling, or response conciseness. Changes are gated across three tiers (thresholds codified in `docs/results/2026-12-30/inspect10_paired_summary.json` under `verbosity_gate_reference`):
 
-| Tier | When It Runs | Core Checks & Exact Thresholds |
-| --- | --- | --- |
-| **Tier 1 (Per Arm)** | Every candidate A/B arm | Exact/near-exact logit parity (`KL = 0.0` on `15/15` short + `6/6` long-context prompts), `15/15` regression guard, vision sanity (`12/12` FHD on `sm_89`) / concurrent burst isolation (`72/72`, `0` leaks on `sm_86`), and chaos checks (`0` bleed, `0` canary hits, `0` unclosed `<think>` tags, `0` tool-parse errors). |
-| **Tier 2 (Per Wave)** | Before stacking multiple waves | Full `507`-item `inspect-ai` evaluation suite checking **both** accuracy (`mean_acc >= 76.5%` and `>= base - 1.5 pp`; domain floors `inspect_bfcl_multiturn_fast >= 0.9800`, `inspect_tool_recovery_fast >= 0.7200`, `inspect_mrcr_fast >= 0.8125`, `inspect_gpqa_fast >= 0.8000`) **and** thinking-length ratchets (`reasoning_p50 <= 160` and `<= +15%`, `reasoning_p95 <= 3,450` and `<= +10%`, `reasoning_total <= +12%`, `think/output <= 0.85`, `unclosed_think == 0`). Regressions automatically block promotion. |
-| **Tier 3 (Dual-Rig Promotion)** | Every release / production cutover | Parallel official `evalscope[bfcl,sandbox]` 12-benchmark suites on **both** `sm_89` (`4× RTX 4090`) and `sm_86` (`2× RTX 3090`), plus paired adapter evaluations whenever LoRA weights or scales change (historical `Inspect10` retained in `inspect10_paired_summary.json`). |
+| Tier | Cadence | Primary Gate | Core Verdict |
+| --- | --- | --- | --- |
+| **Tier 1** | Every A/B arm | `KL = 0.0` + `15/15` guard + vision/burst + chaos | Pass/fail gate before recording throughput |
+| **Tier 2** | Per wave | `507`-item `inspect-ai` accuracy + thinking ratchets | Blocks stacking on regression |
+| **Tier 3** | Release cutover | Dual-rig `evalscope[bfcl,sandbox]` 12-bench suite | Required on both `sm_89` and `sm_86` |
+
+- **Tier 1 (Per Arm):** Exact/near-exact logit parity (`KL = 0.0` on `15/15` short + `6/6` long-context prompts), `15/15` regression guard, vision sanity (`12/12` FHD on `sm_89`) / concurrent burst isolation (`72/72`, `0` leaks on `sm_86`), and chaos checks (`0` bleed, `0` canary hits, `0` unclosed `<think>` tags, `0` tool-parse errors).
+- **Tier 2 (Per Wave):** Full `507`-item `inspect-ai` suite checking both **accuracy** (`mean_acc >= 76.5%`, `>= base - 1.5 pp`; domain floors `inspect_bfcl_multiturn_fast >= 0.9800`, `inspect_tool_recovery_fast >= 0.7200`, `inspect_mrcr_fast >= 0.8125`, `inspect_gpqa_fast >= 0.8000`) and **thinking-length ratchets** (`reasoning_p50 <= 160` and `<= +15%`, `reasoning_p95 <= 3,450` and `<= +10%`, `reasoning_total <= +12%`, `think/output <= 0.85`, `unclosed_think == 0`).
+- **Tier 3 (Dual-Rig Promotion):** Parallel official `evalscope[bfcl,sandbox]` 12-benchmark suites on **both** `sm_89` (`4× RTX 4090`) and `sm_86` (`2× RTX 3090`), plus paired adapter evaluations whenever LoRA weights or scales change (historical `Inspect10` retained in `inspect10_paired_summary.json`).
 
 Where sample sizes permit, head-to-head quality comparisons report exact denominators `(n=...)` alongside Wilson 95% CIs and exact two-sided McNemar / Benjamini-Hochberg FDR tests (see [QUALITY-LIFT.md](QUALITY-LIFT.md) and [BENCHMARKS.md](BENCHMARKS.md)).
 

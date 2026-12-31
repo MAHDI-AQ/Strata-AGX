@@ -6,61 +6,198 @@ Dedicated guide and official **`NVIDIA aiperf==0.14.0` + `evalscope[bfcl,sandbox
 
 ---
 
-## 1. Hardware, Power & Topology (`v0.2.43-agx` `Q4_K_S`)
+## 1. Hardware, Config & Ampere Kernel Profile (`v0.2.43-agx` `Q4_K_S`)
 
-| Component | Production Configuration (`2× RTX 3090`) |
+| Component | Production Specification (`2× RTX 3090`) |
 | --- | --- |
-| **GPUs & Power Cap** | `2× NVIDIA RTX 3090` (`24 GiB` GDDR6X each, `48 GiB` total, Ampere `sm_86`, `6 MiB` L2/GPU, stock `10,001 MHz` P2 memory clocks), **`285 W`/GPU undervolted V/F curve** (`570 W` combined on a `1000 W` PSU) |
-| **OS & Host RAM** | Windows + WSL2 (`WDDM`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`), `>= 64 GiB` host RAM min (`96 GiB+` recommended for RAM-locked `BF16` PLE with `2 MiB` THP) |
-| **Stack Provenance** | `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`, `47b07532...`) + RAM-locked `Qwen4-35B-A3B-ngram-BF16.gguf` (`7acac59c...`, `--ple-io ram`) + `mmproj-Qwen4-35B-A3B-BF16.gguf` (`93d26db1...`) |
-| **Topology & Optional LoRA** | Starter config `configs/qwen4-35b-a3b-q4ks-2x3090.json`: `--layer-split 20 --split-device 1`, `--vram-reserve-mib 2500 --vram-reserve-later-mib 250`, `--max-context 262144 --kv-resident 262144` (`12 × 262K`). **Benchmarked `2026-12-30` prod runs** (`agx_2x3090_daily_prod.json`): `--layer-split 21`, `--vram-reserve-mib 900 --vram-reserve-later-mib 900`, `--max-context 262144 --kv-resident 163840` (`160K` resident KV); optional `jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA` v5.0 (`c1c600c2...`, `:0.5`, `+0 MiB` static merge; omit `--lora` for 0-LoRA) |
+| **GPUs & Power Cap** | `2× RTX 3090` (`24 GiB` GDDR6X each, `sm_86`, `6 MiB` L2/GPU, `10,001 MHz` P2 mem), **`285 W`/GPU** (`570 W` on `1000 W` PSU) |
+| **OS & Host RAM** | Windows + WSL2 (`WDDM`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`), `>= 64 GiB` RAM min (`96 GiB+` recommended for `BF16` PLE + `2 MiB` THP) |
+| **Stack Provenance** | `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`) + RAM-locked `BF16` PLE (`--ple-io ram`) + `mmproj` `BF16`; SHA-256s in [ATTRIBUTION.md](ATTRIBUTION.md) |
 
-**Ampere (`sm_86`) Kernel Profile:** Enables `STRATA_RTX30_Q4=1`, `STRATA_RTX30_Q4_PF_DENSE_MODE=i8`, `STRATA_SELECT_F16=1`, `STRATA_MOE_W64_TC=10`, `STRATA_SM86_W64_EXACT_4CTA=2` (paired with `STRATA_MOE_W64_TRIPLE_PIPE=1`), `STRATA_VHEAD_BITPLANE=1` (`+277.6 MiB` VRAM, exact Q6_K bit-plane LM head on `2×3090` `Q4_K_S`; keep `0` on `1×3090` / tight-VRAM `IQ3_XXS` display profiles), `STRATA_BATCH_FIXED_GRAPH=1`, `STRATA_BGEN_INPLACE_STREAMED=1`, `STRATA_PF_ASYNC_CKPT=2` (with WSL2/WDDM stream-sync fix), and `-DSTRATA_WINDOW_MAX_T=32`. Disables `STRATA_Q8_PACKED=0`, `STRATA_L2_HOT_ARENA=0`, `STRATA_PF_DM16=0`, `STRATA_DEC_HANDOFF_BF16=0` in `configs/qwen4-35b-a3b-q4ks-2x3090.json` (uses `STRATA_DEC_HANDOFF_FP32_FUSED=1`; historical `IQ3_XXS` presets in `configs/agx-profiles.json` keep `STRATA_DEC_HANDOFF_BF16=1`), `STRATA_GROUP_DIST_MTP=0` (`=1` in archived `agx_2x3090_daily_prod.json`), and `STRATA_MOE_DEC_MLP_V2=0`.
+### Starter vs. Benchmarked Config
+
+| Parameter | Starter (`configs/qwen4-35b-a3b-q4ks-2x3090.json`) | Benchmarked `2026-12-30` (`agx_2x3090_daily_prod.json`) |
+| --- | --- | --- |
+| **Layer Split** | `--layer-split 20 --split-device 1` | `--layer-split 21 --split-device 1` |
+| **VRAM Reserve (MiB)** | `2500` (GPU 0) / `250` (GPU 1) | `900` (GPU 0) / `900` (GPU 1) |
+| **Context / Resident KV** | `262144` / `262144` (`12 × 262K`) | `262144` / `163840` (`160K` resident) |
+| **Optional LoRA** | Omit `--lora` (0-LoRA default) | `Pi-Agent-LoRA` v5.0 (`:0.5`, `+0 MiB` static merge) |
+
+### Ampere (`sm_86`) Kernel Flag Profile
+
+| Category | Enabled Flags | Disabled (`=0`) |
+| --- | --- | --- |
+| **Quant & Dense** | `STRATA_RTX30_Q4=1`, `STRATA_RTX30_Q4_PF_DENSE_MODE=i8`, `STRATA_SELECT_F16=1` | `STRATA_Q8_PACKED=0`, `STRATA_PF_DM16=0` |
+| **MoE & Attention** | `STRATA_MOE_W64_TC=10`, `STRATA_SM86_W64_EXACT_4CTA=2`, `STRATA_MOE_W64_TRIPLE_PIPE=1` | `STRATA_MOE_DEC_MLP_V2=0` |
+| **LM Head & Graph** | `STRATA_VHEAD_BITPLANE=1` (`+277.6 MiB`), `STRATA_BATCH_FIXED_GRAPH=1`, `STRATA_BGEN_INPLACE_STREAMED=1` | `STRATA_GROUP_DIST_MTP=0`† |
+| **Prefill & Memory** | `STRATA_PF_ASYNC_CKPT=2` (WSL2 sync fix), `STRATA_DEC_HANDOFF_FP32_FUSED=1`, `-DSTRATA_WINDOW_MAX_T=32` | `STRATA_L2_HOT_ARENA=0`, `STRATA_DEC_HANDOFF_BF16=0`‡ |
+
+<sub>†<code>STRATA_GROUP_DIST_MTP=1</code> was set in archived <code>agx_2x3090_daily_prod.json</code> (which also carried upstream fault-injection <code>STRATA_TEST_PAGEABLE=1</code>, removed from starter config). ‡Historical <code>IQ3_XXS</code> presets in <code>configs/agx-profiles.json</code> keep <code>STRATA_DEC_HANDOFF_BF16=1</code>; keep <code>STRATA_VHEAD_BITPLANE=0</code> on <code>1×3090</code> or tight-VRAM display profiles.</sub>
 
 ---
 
 ## 2. Official `NVIDIA aiperf==0.14.0` Serving Benchmarks (`2× RTX 3090`)
 
-Source: [`docs/results/2026-12-30/official_oss_eval_summary.json`](../results/2026-12-30/official_oss_eval_summary.json) (`--streaming`, `ignore_eos:true`, `seed=42`) & [`dual_rig_showcase_summary.json`](../results/2026-12-30/dual_rig_showcase_summary.json) (`0%`-cache cold prefill + live NVML `tok/J`).
+Sources: [`official_oss_eval_summary.json`](../results/2026-12-30/official_oss_eval_summary.json) (`--streaming`, `ignore_eos:true`, `seed=42`) & [`dual_rig_showcase_summary.json`](../results/2026-12-30/dual_rig_showcase_summary.json) (strict `0%`-cache cold prefill + live NVML `tok/J`).
 
+<a href="https://mahdi-aq.github.io/Strata-AGX/#fig3">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/fig3_ampere_workstation_dark.png">
   <img src="../assets/fig3_ampere_workstation_light.png" alt="2x RTX 3090 Official aiperf and evalscope Ampere Workstation Benchmarks">
 </picture>
+</a>
+<sub>🔍 Full-Screen Zoom · Raw 2400px PNG: <a href="../assets/fig3_ampere_workstation_dark.png">Dark</a> / <a href="../assets/fig3_ampere_workstation_light.png">Light</a></sub>
 
-| Workload (`2× RTX 3090`, `Q4_K_S` + `BF16` PLE) | Vanilla `v0.2.42` (`0L`) | AGX `0L` (`bmtp=1`) | AGX `+LoRA :0.5` | `+LoRA` vs. Vanilla |
-| --- | ---: | ---: | ---: | ---: |
-| `aiperf` `pf_8k` (`0%` cache · TTFT p50) | `4,537` (`1,890 ms`) | `5,231` (`1,755 ms`) | **`5,466`** (`1,646 ms`) | **`+20.5%`** |
-| `aiperf` `pf_32k` (`0%` cache · TTFT p50) | `6,232` (`5,268 ms`) | **`8,164`** (`4,016 ms`) | `8,124` (`4,035 ms`) | **`+30.4%`** (`0L +31.0%`) |
-| `aiperf` `pf_64k` (`41%` AGX / `25%` Van cache†) | `9,612` (`7,049 ms`) | `13,776` (`4,759 ms`) | `13,949` (`4,699 ms`) | *see 0% cold below†* |
-| Cold `0%`-cache `64K` / `128K` (NVML `tok/J`) | `7,858` (`17.88`) / `8,005` (`16.84`) | — | **`10,341`** (`23.55`) / **`11,551`** (`24.01`) | **`1.32×`** / **`1.44×`** (`+42.6% tok/J`) |
-| `aiperf` `128→512` `c=1` (`tok/s` · `tok/s/u`) | **`212.4`** (`246.0`) | `186.1` (`212.2`) | `192.5` (`219.5`) | `-9.4%` (`1×3090 0L +10.5%`) |
-| `aiperf` `128→512` `c=4` (`tok/s` · ITL p95) | `359.6` (`10.40 ms`) | `476.7` (`7.83 ms`) | **`510.4`** (**`7.39 ms`**) | **`+42.0%`** (`-28.9%` ITL) |
-| `aiperf` `128→512` `c=8` (`tok/s` · ITL p95) | `531.9` (`14.31 ms`) | **`684.1`** (**`11.69 ms`**) | `657.0` (`11.80 ms`) | **`+23.5%`** (`0L +28.6%`) |
-| `aiperf` `128→512` `c=12` (`tok/s` · TTFT · ITL p95) | `584.5` (`1,325 ms` · `19.49 ms`) | `766.0` (**`680 ms`** · **`14.89 ms`**) | **`771.7`** (`697 ms` · `15.53 ms`) | **`+32.0%`** (`-47.4%` TTFT · **`-20.3%` ITL**) |
-| `aiperf` `2K→256` `c=4` / `c=8` (`tok/s`) | `229.0` / `290.4` | `282.1` / `335.5` | **`284.7`** / **`336.7`** | `+24.3%` / `+15.9%` |
-| `aiperf` `2K→256` `c=12` (`tok/s` · TTFT p50) | `317.3` (`3,243 ms`) | **`376.8`** (`1,976 ms`) | `373.8` (**`1,697 ms`**) | **`+17.8%`** (**`-47.7%` TTFT**) |
-| `aiperf` `poisson_05rps` (`tok/s/u` · ITL p50) | `126.7` (`8.97 ms`) | `178.0` (`5.32 ms`) | **`178.0`** (**`5.21 ms`**) | **`1.40×`**/u (`-41.9%` ITL) |
-| `aiperf` `poisson_10rps` (`tok/s/u` · ITL p50) | `83.3` (`13.14 ms`) | `137.9` (**`7.30 ms`**) | **`139.8`** (`7.40 ms`) | **`1.68×`**/u (`-43.7%` ITL) |
-| `aiperf` `vis_1080p` `c=1` / `c=4` (TTFT p50) | *N/A (no `strata-vision`)†* | **`847 ms`** / **`2,963 ms`** | `1,155 ms` / `6,070 ms` | *AGX-only (`strata-vision`)* |
+### 2A. Prefill (`aiperf` Sequential + Strict `0%`-Cache Cold Stress)
 
-<sub>†Disclosures: `aiperf pf_64k` reused sequential prefixes unevenly (`41.0%` AGX vs. `25.0%` Vanilla), so rely on `aiperf pf_32k` (`0%` cache, `+31.0%`) and the `0%`-cache `64K`/`128K` ladder (`1.32×`/`1.44×`) for strict cold prefill. **Disclosed TTFT & vision regressions:** `poisson_05rps` TTFT p50 rose `305.8 -> 671.7 ms` (`0L`) / `764.7 ms` (`+LoRA`), `poisson_10rps` TTFT p50 rose `316.9 -> 862.6 ms` (`0L`) / `715.8 ms` (`+LoRA`), and `vis_1080p_c4` `+LoRA` TTFT p50 rose `2,962.8 -> 6,070.4 ms` (`114.5 -> 74.5 tok/s`, `-35.0%` vs. `0L`). Note archived `agx_2x3090_daily_prod.json` carried upstream fault-injection `STRATA_TEST_PAGEABLE=1` (removed from `configs/qwen4-35b-a3b-q4ks-2x3090.json`). Live NVML burst/sustained `c=12` efficiency: `2.180` vs. `1.263 tok/J` (`+72.6%`) and `1.926` vs. `1.449 tok/J` (`+32.9%`); `0` Xids, max core `44.0 °C`, `VRAM Tj: N/A` under WSL2 (monitor via Windows NVAPI).</sub>
+Units: prefill throughput in `tok/s`, `TTFT p50` in `ms`, cache hit in `%`, energy efficiency in `tok/J` (NVML on cold ladders).
+
+<table>
+<thead>
+<tr>
+<th rowspan="2">Workload</th>
+<th colspan="2">Cache Hit (%)</th>
+<th colspan="3">Prefill (tok/s)</th>
+<th rowspan="2">+LoRA vs. Van</th>
+<th colspan="3">TTFT p50 (ms)</th>
+<th colspan="2">NVML tok/J</th>
+</tr>
+<tr>
+<th>Van</th><th>AGX</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX +LoRA</th>
+</tr>
+</thead>
+<tbody>
+<tr><td><code>aiperf</code> <code>pf_8k</code></td><td>0.00</td><td>0.00</td><td>4,537</td><td>5,231</td><td><b>5,466</b></td><td>+20.5%</td><td>1,890</td><td>1,755</td><td><b>1,646</b></td><td>—‡</td><td>—‡</td></tr>
+<tr><td><code>aiperf</code> <code>pf_32k</code></td><td>0.00</td><td>0.00</td><td>6,232</td><td><b>8,164</b></td><td>8,124</td><td>+30.4%</td><td>5,268</td><td><b>4,016</b></td><td>4,035</td><td>—‡</td><td>—‡</td></tr>
+<tr><td><code>aiperf</code> <code>pf_64k</code>†</td><td>24.99</td><td>41.00</td><td>9,612</td><td>13,776</td><td>13,949</td><td>+45.1%</td><td>7,049</td><td>4,759</td><td>4,699</td><td>—‡</td><td>—‡</td></tr>
+<tr><td><code>cold_64k</code></td><td>0.00</td><td>0.00</td><td>7,858</td><td>—§</td><td><b>10,341</b></td><td>1.32×</td><td>8,291</td><td>—§</td><td><b>6,320</b></td><td>17.88</td><td><b>23.55</b></td></tr>
+<tr><td><code>cold_128k</code></td><td>0.00</td><td>0.00</td><td>8,005</td><td>—§</td><td><b>11,551</b></td><td>1.44×</td><td>16,268</td><td>—§</td><td><b>11,289</b></td><td>16.84</td><td><b>24.01</b></td></tr>
+</tbody>
+</table>
+
+<sub>†<code>aiperf pf_64k</code> reused sequential prefixes unevenly (<code>41.00%</code> AGX vs. <code>24.99%</code> Vanilla); rely on <code>pf_32k</code> and <code>cold_64k</code>/<code>cold_128k</code> for strict cold comparisons. ‡<code>aiperf</code> on <code>2×3090</code> did not poll <code>pynvml</code>. §Cold ladder ran paired Vanilla vs. AGX <code>+LoRA</code> only.</sub>
+
+### 2B. Multi-User Decode, Open-Loop Poisson & `1080p` Vision
+
+**Fixed-Concurrency Decode (`128→512` & `2K→256`, throughput in `tok/s`, latencies in `ms`):**
+
+<table>
+<thead>
+<tr>
+<th rowspan="2">Workload</th>
+<th colspan="3">Output (tok/s)</th>
+<th rowspan="2">+LoRA vs. Van</th>
+<th colspan="3">TTFT p50 (ms)</th>
+<th colspan="3">ITL p95 (ms)</th>
+</tr>
+<tr>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+</tr>
+</thead>
+<tbody>
+<tr><td><code>dec_128_512</code> <code>c=1</code></td><td><b>212.4</b></td><td>186.1</td><td>192.5</td><td>-9.4%</td><td>147.9</td><td>132.2</td><td><b>129.2</b></td><td><b>4.47</b></td><td>5.37</td><td>5.03</td></tr>
+<tr><td><code>dec_128_512</code> <code>c=4</code></td><td>359.6</td><td>476.7</td><td><b>510.4</b></td><td>+42.0%</td><td>612.8</td><td>495.1</td><td><b>441.2</b></td><td>10.40</td><td>7.83</td><td><b>7.39</b></td></tr>
+<tr><td><code>dec_128_512</code> <code>c=8</code></td><td>531.9</td><td><b>684.1</b></td><td>657.0</td><td>+23.5%</td><td>869.8</td><td><b>581.8</b></td><td>745.7</td><td>14.31</td><td><b>11.69</b></td><td>11.80</td></tr>
+<tr><td><code>dec_128_512</code> <code>c=12</code></td><td>584.5</td><td>766.0</td><td><b>771.7</b></td><td>+32.0%</td><td>1,324.8</td><td><b>679.5</b></td><td>696.9</td><td>19.49</td><td><b>14.89</b></td><td>15.53</td></tr>
+<tr><td><code>dec_2k256</code> <code>c=1</code></td><td><b>145.9</b></td><td>137.9</td><td>137.3</td><td>-5.9%</td><td>469.5</td><td><b>417.1</b></td><td>427.1</td><td><b>4.59</b></td><td>4.98</td><td>5.08</td></tr>
+<tr><td><code>dec_2k256</code> <code>c=4</code></td><td>229.0</td><td>282.1</td><td><b>284.7</b></td><td>+24.3%</td><td><b>1,397.7</b></td><td>1,748.5</td><td>1,754.8</td><td>14.84</td><td>10.51</td><td><b>10.04</b></td></tr>
+<tr><td><code>dec_2k256</code> <code>c=8</code></td><td>290.4</td><td>335.5</td><td><b>336.7</b></td><td>+15.9%</td><td>2,406.9</td><td>2,543.1</td><td><b>2,384.6</b></td><td>24.62</td><td>21.90</td><td><b>19.57</b></td></tr>
+<tr><td><code>dec_2k256</code> <code>c=12</code></td><td>317.3</td><td><b>376.8</b></td><td>373.8</td><td>+17.8%</td><td>3,243.4</td><td>1,975.6</td><td><b>1,697.2</b></td><td>34.93</td><td><b>28.26</b></td><td>28.31</td></tr>
+</tbody>
+</table>
+
+**Open-Loop Poisson (`1K→256`, per-user `tok/s/u`, latencies in `ms`):**
+
+<table>
+<thead>
+<tr>
+<th rowspan="2">Arrival Rate (req/s)</th>
+<th colspan="3">Per-User Output (tok/s/u)</th>
+<th rowspan="2">+LoRA / Van</th>
+<th colspan="3">TTFT p50 (ms)</th>
+<th colspan="3">ITL p50 (ms)</th>
+<th colspan="3">ITL p95 (ms)</th>
+</tr>
+<tr>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+</tr>
+</thead>
+<tbody>
+<tr><td>0.5</td><td>126.7</td><td>178.0</td><td><b>178.0</b></td><td>1.40×</td><td><b>305.8</b></td><td>671.7</td><td>764.7</td><td>8.97</td><td>5.32</td><td><b>5.21</b></td><td>12.61</td><td>8.58</td><td><b>8.57</b></td></tr>
+<tr><td>1.0</td><td>83.3</td><td>137.9</td><td><b>139.8</b></td><td>1.68×</td><td><b>316.9</b></td><td>862.6</td><td>715.8</td><td>13.14</td><td><b>7.30</b></td><td>7.40</td><td>16.24</td><td><b>12.64</b></td><td>12.99</td></tr>
+</tbody>
+</table>
+
+**Full-HD (`1080p`) Multimodal Vision (`c=1`, `c=4`):**
+
+<table>
+<thead>
+<tr>
+<th rowspan="2">Workload</th>
+<th colspan="3">TTFT p50 (ms)</th>
+<th colspan="3">Decode (tok/s)</th>
+<th colspan="3">ITL p95 (ms)</th>
+</tr>
+<tr>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+<th>Van 0L</th><th>AGX 0L</th><th>AGX +LoRA</th>
+</tr>
+</thead>
+<tbody>
+<tr><td><code>vis_1080p</code> <code>c=1</code></td><td>—†</td><td><b>847.1</b></td><td>1,154.5</td><td>—†</td><td><b>79.5</b></td><td>66.3</td><td>—†</td><td><b>4.83</b></td><td>5.11</td></tr>
+<tr><td><code>vis_1080p</code> <code>c=4</code></td><td>—†</td><td><b>2,962.8</b></td><td>6,070.4</td><td>—†</td><td><b>114.5</b></td><td>74.5</td><td>—†</td><td>12.88</td><td><b>5.20</b></td></tr>
+</tbody>
+</table>
+
+<sub>†Vanilla <code>2×3090</code> did not ship <code>strata-vision</code>. <b>Disclosed regressions:</b> <code>poisson_05rps</code> / <code>poisson_10rps</code> TTFT p50 rose from <code>305.8</code> / <code>316.9 ms</code> to <code>671.7–862.6 ms</code> under batching, and <code>vis_1080p c=4 +LoRA</code> TTFT p50 rose <code>2,962.8 → 6,070.4 ms</code> (<code>-35.0%</code> throughput vs. <code>0L</code>). Live NVML <code>c=12</code> efficiency: burst <code>2.180</code> vs. <code>1.263 tok/J</code> (<code>+72.6%</code>), sustained <code>1.926</code> vs. <code>1.449 tok/J</code> (<code>+32.9%</code>); <code>0</code> Xids, max core <code>44.0 °C</code>, <code>VRAM Tj: N/A</code> under WSL2 (monitor via Windows NVAPI).</sub>
 
 ---
 
 ## 3. Official `evalscope[bfcl,sandbox]` & KL Parity (`2× RTX 3090`)
 
-- **KL Parity (`2×3090`):** Internal `batch_mtp=1 vs 0` (`42/42`, `6/6` greedy32) and all-slot `>2K` M-RoPE (`36/36` across `12` slots) are bit-exact **`KL = 0.0`**. Against clean upstream `v0.2.42` (`64056e7d7`), 0-LoRA AGX records `38/42` top-1 (`max_kl = 1.4891`, `mean_kl = 0.3134`, `4/6` greedy32).
+- **KL parity:** Internal `batch_mtp=1 vs 0` (`42/42`, `6/6` greedy32) and all-slot `>2K` M-RoPE (`36/36` across `12` slots) are bit-exact **`KL = 0.000000`**. Against clean upstream `v0.2.42` (`64056e7d7`), 0-LoRA AGX records `38/42` top-1 (`mean KL = 0.3134`, `max KL = 1.4891`, `4/6` greedy32).
+- **`AIME 2025` note:** Pure 0-LoRA AGX scores `24/30` (`80.00%`) vs. Vanilla `25/30` (`83.33%`). The `-2/30` drop to `22/30` (`73.33%`) occurs on `idx=6, 11` (identical items on `4×4090*`) strictly from optional `Pi-Agent-LoRA :0.5`.
 
-| Official `evalscope` Benchmark (`n`) | Vanilla `0L` | AGX `0L` (`bmtp=1`) | AGX `+LoRA :0.5` |
-| --- | ---: | ---: | ---: |
-| `aime25` (`30`) / `math_500` (`60`) | **`83.33%`** / `98.33%` | `80.00%` / `98.33%` | `73.33%` / `98.33%` |
-| `gpqa_diamond` (`50`) / `mmlu_pro` (`98`) | `88.00%` / **`85.71%`** | `88.00%` / `82.65%` | **`92.00%`** / `84.69%` |
-| `ifeval` (`99` strict) / `openai_mrcr` (`16`) | `77.78%` / `100.00%` | **`83.84%`** / `100.00%` | `79.80%` / `100.00%` |
-| `humaneval_plus` (`164`, Docker) / `live_code_bench` (`40`) | **`92.07%`** / `92.50%` | `91.46%` / `87.50%` | `91.46%` / `92.50%` |
-| `bfcl_v4` (`141`, real multi-turn + AST) | *TIMEOUT (`1,690.5 s`)†* | **`55.32%`** (`401.9 s`) | `54.61%` (`377.9 s`) |
-| `ocr_bench` (`100`) / `docvqa` (`50`) / `real_world_qa` (`50`) | *N/A (no `strata-vision`)†* | `81.00%` / `97.21%` / **`92.00%`** | `80.00%` / `97.21%` / `90.00%` |
-| **8-Common Macro** / **12-Bench Macro** | **`89.72%`** / *N/A* | `88.97%` / **`86.44%`** | `89.01%` / `86.16%` |
+Metrics (`%`): `accuracy` except `ifeval` (`prompt_level_strict`), `docvqa` (`ANLS`), and `openai_mrcr` (`mrcr_score`).
+
+<table>
+<thead>
+<tr>
+<th>Benchmark</th>
+<th>n</th>
+<th>Vanilla 0L (%)</th>
+<th>AGX 0L (%)</th>
+<th>AGX +LoRA (%)</th>
+</tr>
+</thead>
+<tbody>
+<tr><td><code>aime25</code></td><td>30</td><td><b>83.33</b></td><td>80.00</td><td>73.33</td></tr>
+<tr><td><code>math_500</code></td><td>60</td><td>98.33</td><td>98.33</td><td>98.33</td></tr>
+<tr><td><code>gpqa_diamond</code></td><td>50</td><td>88.00</td><td>88.00</td><td><b>92.00</b></td></tr>
+<tr><td><code>mmlu_pro</code></td><td>98</td><td><b>85.71</b></td><td>82.65</td><td>84.69</td></tr>
+<tr><td><code>ifeval</code></td><td>99</td><td>77.78</td><td><b>83.84</b></td><td>79.80</td></tr>
+<tr><td><code>openai_mrcr</code></td><td>16</td><td>100.00</td><td>100.00</td><td>100.00</td></tr>
+<tr><td><code>humaneval_plus</code></td><td>164</td><td><b>92.07</b></td><td>91.46</td><td>91.46</td></tr>
+<tr><td><code>live_code_bench</code></td><td>40</td><td>92.50</td><td>87.50</td><td>92.50</td></tr>
+<tr><td><code>bfcl_v4</code></td><td>141</td><td>—†</td><td><b>55.32</b></td><td>54.61</td></tr>
+<tr><td><code>ocr_bench</code></td><td>100</td><td>—‡</td><td><b>81.00</b></td><td>80.00</td></tr>
+<tr><td><code>docvqa</code></td><td>50</td><td>—‡</td><td>97.21</td><td>97.21</td></tr>
+<tr><td><code>real_world_qa</code></td><td>50</td><td>—‡</td><td><b>92.00</b></td><td>90.00</td></tr>
+<tr><td><b>8-Common Macro</b></td><td>—</td><td><b>89.72</b></td><td>88.97</td><td>89.01</td></tr>
+<tr><td><b>12-Bench Macro</b></td><td>—</td><td>—†</td><td><b>86.44</b></td><td>86.16</td></tr>
+</tbody>
+</table>
+
+<sub>†<code>vanilla_0l/bfcl_v4</code> exited with <code>APITimeoutError</code> after <code>1,690.5 s</code> (<code>rc=1</code>; AGX completed in <code>401.9 s</code> / <code>377.9 s</code>). ‡Vanilla <code>2×3090</code> did not ship <code>strata-vision</code>.</sub>
 
 ---
 

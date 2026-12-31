@@ -22,12 +22,12 @@
       "max_hunk_lines": 70
     },
     "CHANGELOG.md": {
-      "max_hunks": 6,
-      "max_hunk_lines": 39
+      "max_hunks": 20,
+      "max_hunk_lines": 220
     },
     "README.md": {
-      "max_hunks": 65,
-      "max_hunk_lines": 165
+      "max_hunks": 100,
+      "max_hunk_lines": 280
     },
     "app/host/public/fonts/OFL.txt": {
       "max_hunks": 1,

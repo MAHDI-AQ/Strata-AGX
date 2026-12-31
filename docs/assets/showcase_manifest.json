@@ -163,8 +163,8 @@
       "device_scale_factor": 2,
       "pixel_width": 2400,
       "pixel_height": 1392,
-      "svg_text_count": 75,
-      "sha256": "6c602d4d8239c376d84f3de7be0de8590342b64cf30356a15ddaa127a39ac8c3"
+      "svg_text_count": 80,
+      "sha256": "35bd3866b9c4078aa39b556a67841eaaa19501612a0e63dcb5480884490b1738"
     },
     {
       "filename": "fig4_quality_pareto_and_honesty_light.png",
@@ -175,8 +175,8 @@
       "device_scale_factor": 2,
       "pixel_width": 2400,
       "pixel_height": 1392,
-      "svg_text_count": 75,
-      "sha256": "91eb5417f5504d339dffe4f230e61fa8586ba1a1c4ddad78495a5a65fe421981"
+      "svg_text_count": 80,
+      "sha256": "17e9b03fb1b45acb723db0b2a33ad41350e7e9b1e218956b49860a1ee295e0f1"
     },
     {
       "filename": "fig5_reasoning_failure_tax_and_energy_dark.png",
