@@ -85,6 +85,8 @@ DEFAULT_FAST_QUEUE_FRACTION = 0.15
 DEFAULT_OUT_TOKENS = 512
 DEFAULT_PIN_TTL_S = 1800.0
 DEFAULT_PIN_MAX_ENTRIES = 8192
+DEFAULT_FIRST_USER_STICKY = False
+DEFAULT_ACTIVE_PIN_WINDOW_S = 0.0
 DEFAULT_VNODE_SCALE = 8
 DEFAULT_FAILURE_THRESHOLD = 2
 DEFAULT_RECOVERY_SUCCESSES = 2
@@ -364,16 +366,51 @@ class StickyKeyResult:
     raw_key: str
 
 
+def _extract_first_non_system_message(body: Mapping[str, Any] | None) -> Any:
+    """Return the canonicalized first non-system/developer message (or prompt/input) for conversation identity."""
+    if not isinstance(body, Mapping):
+        return None
+    msgs = body.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs:
+            if isinstance(m, Mapping):
+                role = str(m.get("role") or "").strip().lower()
+                if role in ("system", "developer"):
+                    continue
+                return _strip_volatile_cache_fields(m)
+            elif m is not None:
+                return _strip_volatile_cache_fields(m)
+    inp = body.get("input")
+    if isinstance(inp, list) and inp:
+        for item in inp:
+            if isinstance(item, Mapping):
+                role = str(item.get("role") or "").strip().lower()
+                if role in ("system", "developer"):
+                    continue
+                return _strip_volatile_cache_fields(item)
+            elif item is not None:
+                return _strip_volatile_cache_fields(item)
+    elif inp is not None:
+        return _strip_volatile_cache_fields(inp)
+    if body.get("prompt") is not None:
+        return _strip_volatile_cache_fields(body.get("prompt"))
+    return None
+
+
 def extract_sticky_routing_key(
     headers: Any,
     body: Mapping[str, Any] | None,
+    *,
+    first_user_turn_sticky: bool = False,
 ) -> StickyKeyResult:
     """Resolve the sticky routing key using strict precedence:
 
     1. Explicit session headers (``X-Strata-Session-Id``, ``x-session-id``, etc.)
     2. Request body ``prompt_cache_key`` (then explicit ``session_id`` / ``metadata.session_id`` / ``conversation``)
-    3. Canonical ``[system + tools]`` prefix SHA-256 hash
-    4. Fallback canonical hash of first user turn / prompt / input
+    3. Optional ``[system + tools + first_user_turn]`` conversation hash when ``first_user_turn_sticky=True``
+       (keeps ``prefix_sha256`` strictly ``[system + tools]`` for shared-prefix cache checks)
+    4. Canonical ``[system + tools]`` prefix SHA-256 hash
+    5. Fallback canonical hash of first user turn / prompt / input
     """
     prefix_sha = canonical_prefix_sha256(body)
 
@@ -439,6 +476,21 @@ def extract_sticky_routing_key(
                 )
 
     if prefix_sha:
+        if first_user_turn_sticky:
+            first_turn = _extract_first_non_system_message(body)
+            if first_turn is not None:
+                conv_digest = hashlib.sha256(
+                    b"strata-chbl-conv-prefix-v1\x00"
+                    + prefix_sha.encode("ascii")
+                    + b"\x00"
+                    + _canonical_json_bytes(first_turn)
+                ).hexdigest()
+                return StickyKeyResult(
+                    sticky_key=f"convpfx:{conv_digest}",
+                    source="conv_prefix_sha256",
+                    prefix_sha256=prefix_sha,
+                    raw_key=conv_digest,
+                )
         return StickyKeyResult(
             sticky_key=f"pfx:{prefix_sha}",
             source="prefix_sha256",
@@ -493,27 +545,29 @@ def estimate_prompt_tokens(
 
     text_bytes = 0
     image_count = 0
-    stack: list[Any] = []
+    stack: list[tuple[Any, bool]] = []
     for k in ("system", "instructions", "tools", "messages", "input", "prompt"):
         if k in body and body[k] is not None:
-            stack.append(body[k])
+            stack.append((body[k], k != "tools"))
 
     while stack:
-        cur = stack.pop()
+        cur, count_images = stack.pop()
         if isinstance(cur, str):
             text_bytes += len(cur.encode("utf-8", errors="ignore"))
         elif isinstance(cur, (bytes, bytearray)):
             text_bytes += len(cur)
         elif isinstance(cur, Mapping):
-            ptype = str(cur.get("type") or "").lower()
-            if ptype in ("image", "image_url", "input_image") or "image_url" in cur or "input_image" in cur:
-                image_count += 1
-                continue
+            if count_images:
+                ptype = str(cur.get("type") or "").lower()
+                if ptype in ("image", "image_url", "input_image") or "image_url" in cur or "input_image" in cur:
+                    image_count += 1
+                    continue
             for v in cur.values():
                 if v is not None:
-                    stack.append(v)
+                    stack.append((v, count_images))
         elif isinstance(cur, (list, tuple)):
-            stack.extend(cur)
+            for item in cur:
+                stack.append((item, count_images))
 
     bpt = max(1.0, float(bytes_per_token))
     tok_from_bytes = int(math.ceil(text_bytes / bpt)) if text_bytes > 0 else 0
@@ -524,7 +578,11 @@ def detect_vision_payload(
     body: Mapping[str, Any] | None,
     headers: Any = None,
 ) -> bool:
-    """Fast detection of multimodal vision payloads (OpenAI `image_url`, Responses `input_image`, Anthropic `image`)."""
+    """Fast detection of multimodal vision payloads (OpenAI `image_url`, Responses `input_image`, Anthropic `image`).
+
+    Inspects only message/input/prompt/content/images fields so OpenAI tool schemas declaring
+    ``image_url`` or ``input_image`` parameters on text-only requests never false-positive.
+    """
     hdr_vis = _header_lookup(headers, ("X-Strata-Has-Vision",))
     if hdr_vis and hdr_vis.strip().lower() in ("1", "true", "yes", "on"):
         return True
@@ -532,13 +590,18 @@ def detect_vision_payload(
         return False
     if body.get("_strata_has_vision") is True:
         return True
+    if body.get("images"):
+        return True
     stack: list[Any] = []
     for k in ("messages", "input", "prompt", "content"):
         if k in body and body[k] is not None:
             stack.append(body[k])
     while stack:
         cur = stack.pop()
-        if isinstance(cur, Mapping):
+        if isinstance(cur, str):
+            if "data:image/" in cur:
+                return True
+        elif isinstance(cur, Mapping):
             ptype = str(cur.get("type") or "").lower()
             if ptype in ("image", "image_url", "input_image") or "image_url" in cur or "input_image" in cur:
                 return True
@@ -548,11 +611,11 @@ def detect_vision_payload(
                 if mt.startswith("image/"):
                     return True
             for v in cur.values():
-                if isinstance(v, (Mapping, list, tuple)):
+                if isinstance(v, (str, Mapping, list, tuple)):
                     stack.append(v)
         elif isinstance(cur, (list, tuple)):
             for item in cur:
-                if isinstance(item, (Mapping, list, tuple)):
+                if isinstance(item, (str, Mapping, list, tuple)):
                     stack.append(item)
     return False
 
@@ -1025,6 +1088,8 @@ class CHBLRouter:
         default_out_tokens: int | None = None,
         pin_ttl_s: float | None = None,
         pin_max_entries: int = DEFAULT_PIN_MAX_ENTRIES,
+        first_user_turn_sticky: bool | None = None,
+        active_pin_window_s: float | None = None,
         failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
         recovery_successes: int = DEFAULT_RECOVERY_SUCCESSES,
         open_cooldown_s: float = DEFAULT_OPEN_COOLDOWN_S,
@@ -1137,6 +1202,17 @@ class CHBLRouter:
             else float(pin_ttl_s)
         )
         self.pin_max_entries = max(16, int(pin_max_entries))
+        self.first_user_turn_sticky = (
+            _env_bool("STRATA_CHBL_FIRST_USER_STICKY", DEFAULT_FIRST_USER_STICKY)
+            if first_user_turn_sticky is None
+            else bool(first_user_turn_sticky)
+        )
+        raw_apw = (
+            float(os.environ.get("STRATA_CHBL_ACTIVE_PIN_WINDOW_S", str(DEFAULT_ACTIVE_PIN_WINDOW_S)))
+            if active_pin_window_s is None
+            else float(active_pin_window_s)
+        )
+        self.active_pin_window_s = max(0.0, raw_apw)
         self.failure_threshold = max(1, int(failure_threshold))
         self.recovery_successes = max(1, int(recovery_successes))
         self.open_cooldown_s = max(0.0, float(open_cooldown_s))
@@ -1201,12 +1277,14 @@ class CHBLRouter:
 
     def stats_snapshot(self) -> dict[str, Any]:
         with self._lock:
+            now = self._clock()
             nodes = {
                 nid: {
                     "url": b.url,
                     "slots": b.slots,
                     "inflight": b.inflight,
                     "waiting_warm": b.waiting_warm,
+                    "recent_active_pins": self._recent_active_pin_count_locked(nid, now),
                     "health": b.health.value,
                     "supports_vision": bool(b.supports_vision),
                     "prefill_speed_factor": b.prefill_speed_factor,
@@ -1248,6 +1326,8 @@ class CHBLRouter:
             "fast_queue_fraction": self.fast_queue_fraction,
             "default_out_tokens": self.default_out_tokens,
             "pin_ttl_s": self.pin_ttl_s,
+            "first_user_turn_sticky": self.first_user_turn_sticky,
+            "active_pin_window_s": self.active_pin_window_s,
             "counters": counters,
             "nodes": nodes,
         }
@@ -1819,15 +1899,42 @@ class CHBLRouter:
             vit_ms_per_img=vit_obs,
         )
 
-    def _has_free_physical_peer_locked(self, node_id: str, *, exclude: set[str] | None = None) -> bool:
+    def _recent_active_pin_count_locked(self, node_id: str, now: float) -> int:
+        """Count distinct pins touched on ``node_id`` within ``active_pin_window_s``."""
+        win = self.active_pin_window_s
+        if win <= 0.0 or not self._pins:
+            return 0
+        cutoff = now - win
+        count = 0
+        for pin in reversed(self._pins.values()):
+            if pin.last_used_at < cutoff:
+                break
+            if pin.node_id == node_id:
+                count += 1
+        return count
+
+    def _cold_effective_occupancy_locked(self, backend: RouterBackend, now: float) -> int:
+        if self.active_pin_window_s <= 0.0:
+            return backend.inflight
+        return max(backend.inflight, self._recent_active_pin_count_locked(backend.node_id, now))
+
+    def _has_free_physical_peer_locked(
+        self,
+        node_id: str,
+        *,
+        exclude: set[str] | None = None,
+        now: float | None = None,
+        use_active_pins: bool = False,
+    ) -> bool:
         excl = exclude or set()
-        return any(
-            b.is_routable
-            and b.node_id != node_id
-            and b.node_id not in excl
-            and b.inflight < int(b.max_inflight or b.slots)
-            for b in self._backends.values()
-        )
+        eff_now = self._clock() if (use_active_pins and now is None) else (now or 0.0)
+        for b in self._backends.values():
+            if not b.is_routable or b.node_id == node_id or b.node_id in excl:
+                continue
+            occ = self._cold_effective_occupancy_locked(b, eff_now) if use_active_pins else b.inflight
+            if occ < int(b.max_inflight or b.slots):
+                return True
+        return False
 
     def _vision_reserve_for_locked(
         self,
@@ -1836,6 +1943,8 @@ class CHBLRouter:
         *,
         has_vision: bool,
         exclude: set[str] | None = None,
+        now: float | None = None,
+        use_active_pins: bool = False,
     ) -> int:
         """Soft-degrading vision reserve on the fast tier; yields to 0 once peers saturate."""
         if has_vision or self.vision_reserve_slots <= 0 or not self.vision_fast_tier or not backend.supports_vision:
@@ -1849,7 +1958,9 @@ class CHBLRouter:
             max_speed > min_speed + 1e-6
             or any(not b.supports_vision for b in healthy if b.node_id != backend.node_id)
         )
-        if not is_fast or not self._has_free_physical_peer_locked(backend.node_id, exclude=exclude):
+        if not is_fast or not self._has_free_physical_peer_locked(
+            backend.node_id, exclude=exclude, now=now, use_active_pins=use_active_pins
+        ):
             return 0
         return min(self.vision_reserve_slots, phys - 1)
 
@@ -1860,9 +1971,18 @@ class CHBLRouter:
         *,
         has_vision: bool = False,
         exclude: set[str] | None = None,
+        now: float | None = None,
+        use_active_pins: bool = False,
     ) -> int:
         phys = int(backend.max_inflight or backend.slots)
-        reserve = self._vision_reserve_for_locked(backend, healthy, has_vision=has_vision, exclude=exclude)
+        reserve = self._vision_reserve_for_locked(
+            backend,
+            healthy,
+            has_vision=has_vision,
+            exclude=exclude,
+            now=now,
+            use_active_pins=use_active_pins,
+        )
         return max(1, phys - reserve)
 
     def _tiered_restore_cost_ms(
@@ -2015,8 +2135,18 @@ class CHBLRouter:
             tier_healthy = (fast_reason != "vision_fast_tier") or (top_speed >= max_cfg_speed - 1e-6)
             if tier_healthy:
                 fast_tier = [b for b in fast_sorted if b.prefill_speed_factor >= top_speed - 1e-6]
+                is_vis_fast = has_vision or fast_reason == "vision_fast_tier"
+                use_pin_occ = (not is_vis_fast) and self.active_pin_window_s > 0.0
                 for cand in fast_tier:
-                    if cand.inflight < self._placement_cap_locked(cand, all_healthy, has_vision=has_vision or fast_reason == "vision_fast_tier", exclude=exclude):
+                    occ = self._cold_effective_occupancy_locked(cand, now_sel) if use_pin_occ else cand.inflight
+                    if occ < self._placement_cap_locked(
+                        cand,
+                        all_healthy,
+                        has_vision=is_vis_fast,
+                        exclude=exclude,
+                        now=now_sel,
+                        use_active_pins=use_pin_occ,
+                    ):
                         return cand, fast_reason
 
         ring_order = self._ring_preference_order_locked(sticky_key, exclude=exclude)
@@ -2025,7 +2155,23 @@ class CHBLRouter:
 
         if use_ect and self.ect_enabled:
             eff_out = self.default_out_tokens if out_tokens is None else max(0, int(out_tokens))
-            phys_avail = [
+            pin_avail = (
+                [
+                    (idx, cand)
+                    for idx, cand in enumerate(ring_order)
+                    if self._cold_effective_occupancy_locked(cand, now_sel) < self._placement_cap_locked(
+                        cand,
+                        all_healthy,
+                        has_vision=has_vision,
+                        exclude=exclude,
+                        now=now_sel,
+                        use_active_pins=True,
+                    )
+                ]
+                if self.active_pin_window_s > 0.0
+                else []
+            )
+            phys_avail = pin_avail or [
                 (idx, cand)
                 for idx, cand in enumerate(ring_order)
                 if cand.inflight < self._placement_cap_locked(cand, all_healthy, has_vision=has_vision, exclude=exclude)
@@ -2107,7 +2253,7 @@ class CHBLRouter:
         output_tokens: int | None = None,
     ) -> RouteLease:
         """Select a backend node and acquire a tracked slot lease (sync, thread-safe)."""
-        sk = extract_sticky_routing_key(headers, body)
+        sk = extract_sticky_routing_key(headers, body, first_user_turn_sticky=self.first_user_turn_sticky)
         est_tok = estimate_prompt_tokens(body, headers) if estimated_tokens is None else max(0, int(estimated_tokens))
         is_background = _header_lookup(headers, PRIORITY_HEADERS).lower() in BACKGROUND_PRIORITY_VALUES
         excl = set(exclude_nodes or ())
@@ -2116,7 +2262,7 @@ class CHBLRouter:
         is_vision_req = (
             bool(has_vision)
             if has_vision is not None
-            else (detect_vision_payload(body, headers) if self.vision_fast_tier else False)
+            else detect_vision_payload(body, headers)
         )
         is_vision_fast = bool(self.vision_fast_tier and is_vision_req)
 
@@ -2125,6 +2271,10 @@ class CHBLRouter:
             now = start_t
             self._evict_expired_pins_locked(now)
             pin = self._pins.get(sk.sticky_key)
+            if is_vision_req:
+                for b in self._backends.values():
+                    if not b.supports_vision:
+                        excl.add(b.node_id)
 
             # Case 1: Session already has a pin.
             if pin is not None and pin.node_id not in excl:
@@ -2431,7 +2581,7 @@ class CHBLRouter:
     ) -> RouteLease:
         """Zero-bounce async acquisition: inline on fast paths (zero `asyncio.to_thread`), native
         `asyncio.Event` wakeup on warm-slot waits without blocking the event loop."""
-        sk = extract_sticky_routing_key(headers, body)
+        sk = extract_sticky_routing_key(headers, body, first_user_turn_sticky=self.first_user_turn_sticky)
         est_tok = estimate_prompt_tokens(body, headers) if estimated_tokens is None else max(0, int(estimated_tokens))
         is_background = _header_lookup(headers, PRIORITY_HEADERS).lower() in BACKGROUND_PRIORITY_VALUES
         excl = set(exclude_nodes or ())
@@ -2441,7 +2591,7 @@ class CHBLRouter:
         is_vision_req = (
             bool(has_vision)
             if has_vision is not None
-            else (detect_vision_payload(body, headers) if self.vision_fast_tier else False)
+            else detect_vision_payload(body, headers)
         )
         is_vision_fast = bool(self.vision_fast_tier and is_vision_req)
 
@@ -2454,6 +2604,10 @@ class CHBLRouter:
             now = start_t
             self._evict_expired_pins_locked(now)
             pin = self._pins.get(sk.sticky_key)
+            if is_vision_req:
+                for b in self._backends.values():
+                    if not b.supports_vision:
+                        excl.add(b.node_id)
 
             # Fast Path 1: Session already has a pin.
             if pin is not None and pin.node_id not in excl:
@@ -3318,6 +3472,8 @@ def build_heterogeneous_router(
     fast_queue_fraction: float | None = None,
     default_out_tokens: int | None = None,
     pin_ttl_s: float | None = None,
+    first_user_turn_sticky: bool | None = None,
+    active_pin_window_s: float | None = None,
     profile_path: str | None = None,
 ) -> CHBLRouter:
     """Construct a heterogeneous primary+secondary router, optionally configured from a JSON profile."""
@@ -3389,6 +3545,8 @@ def build_heterogeneous_router(
         fast_queue_fraction=float(rcfg["fast_queue_fraction"]) if (fast_queue_fraction is None and "fast_queue_fraction" in rcfg) else fast_queue_fraction,
         default_out_tokens=int(rcfg["default_out_tokens"]) if (default_out_tokens is None and "default_out_tokens" in rcfg) else default_out_tokens,
         pin_ttl_s=float(rcfg["pin_ttl_s"]) if (pin_ttl_s is None and "pin_ttl_s" in rcfg) else pin_ttl_s,
+        first_user_turn_sticky=_rb("first_user_turn_sticky", first_user_turn_sticky),
+        active_pin_window_s=float(rcfg["active_pin_window_s"]) if (active_pin_window_s is None and "active_pin_window_s" in rcfg) else active_pin_window_s,
     )
 
 
@@ -3402,6 +3560,7 @@ def _refresh_env_settings(cfg: dict[str, Any] | None = None) -> None:
 
 __all__ = [
     "CHBLRouter",
+    "DEFAULT_ACTIVE_PIN_WINDOW_S",
     "DEFAULT_BOUNDED_LOAD_FACTOR",
     "DEFAULT_COLD_PREFILL_TOKENS",
     "DEFAULT_COLD_PROPORTIONAL_FILL",
@@ -3412,6 +3571,7 @@ __all__ = [
     "DEFAULT_ECT_HOL_WEIGHT",
     "DEFAULT_ECT_MIGRATION_PENALTY_MS",
     "DEFAULT_FAST_QUEUE_FRACTION",
+    "DEFAULT_FIRST_USER_STICKY",
     "DEFAULT_OUT_TOKENS",
     "DEFAULT_SHARED_PREFIX_ZERO_WAIT",
     "DEFAULT_VISION_FAST_TIER",

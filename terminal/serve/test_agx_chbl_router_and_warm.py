@@ -1770,4 +1770,182 @@ def test_roofline_profile_loader_ewma_guards_and_background_priority(tmp_path):
     assert prim.perf.dec_tok_s_agg == a0
 
 
+def test_tool_schema_image_url_no_false_vision_and_conv_sticky_active_pin_admission():
+    from serve.agx.chbl_router import detect_vision_payload, estimate_prompt_tokens
+    from serve.agx.gpustack_chbl_asgi import extract_routing_fields_zero_parse
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "vision_analyze",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "image_url": {"type": "string"},
+                        "prompt": {"type": "string"},
+                    },
+                    "required": ["image_url"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "image_gen",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"input_image": {"type": "string"}},
+                },
+            },
+        },
+    ]
+
+    text_body = {
+        "model": "qwen4",
+        "tools": tools,
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Refactor module A."},
+        ],
+    }
+    raw_text = json.dumps(text_body).encode("utf-8")
+
+    # 1. Tool schemas containing `image_url` / `input_image` MUST NOT false-positive as vision
+    # on either full-dict inspection or zero-parse raw byte scanning, nor inflate image token counts.
+    assert detect_vision_payload(text_body) is False
+    zp_text = extract_routing_fields_zero_parse(raw_text)
+    assert zp_text is not None and zp_text["has_vision"] is False and zp_text["image_count"] == 0
+    assert estimate_prompt_tokens(text_body) < 250
+
+    # Real images (structured block or embedded data:image/ URI) MUST still trigger vision on both paths.
+    real_vis = {
+        "model": "qwen4",
+        "tools": tools,
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Compare with data:image/png;base64,AAAA"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                ],
+            },
+        ],
+    }
+    assert detect_vision_payload(real_vis) is True
+    zp_vis = extract_routing_fields_zero_parse(json.dumps(real_vis).encode("utf-8"))
+    assert zp_vis is not None and zp_vis["has_vision"] is True and zp_vis["image_count"] == 2
+
+    # 2. Opt-in `first_user_turn_sticky` + `active_pin_window_s` splits 36 staggered sibling subagents
+    # sharing identical `[system + tools]` (with zero session headers) cleanly across 24 primary + 12 secondary.
+    now = [1000.0]
+    router = CHBLRouter(
+        [
+            RouterBackend(
+                node_id="primary-24",
+                url="http://127.0.0.1:8096",
+                slots=24,
+                prefill_speed_factor=4.0,
+                pf_tok_s=50000.0,
+                dec_tok_s_agg=2500.0,
+                dec_tok_s_c1=250.0,
+                supports_vision=True,
+            ),
+            RouterBackend(
+                node_id="secondary-12",
+                url="http://127.0.0.1:8098",
+                slots=12,
+                prefill_speed_factor=1.0,
+                pf_tok_s=8000.0,
+                dec_tok_s_agg=770.0,
+                dec_tok_s_c1=125.0,
+                supports_vision=False,
+            ),
+        ],
+        ect_enabled=True,
+        vision_fast_tier=True,
+        vision_reserve_slots=2,
+        first_user_turn_sticky=True,
+        active_pin_window_s=90.0,
+        pin_ttl_s=3600.0,
+        clock=lambda: now[0],
+    )
+
+    shared_sys = "You are a coding subagent. " * 20
+
+    def _agent_t1(idx: int) -> dict:
+        return {
+            "model": "qwen4",
+            "tools": tools,
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": f"Subagent task #{idx:02d}: implement component {idx}."},
+            ],
+        }
+
+    active = {}
+    pinned_node = {}
+    skeys = set()
+    pfxs = set()
+    for i in range(1, 16):
+        l = router.acquire({}, _agent_t1(i), estimated_tokens=4000)
+        assert l.backend.node_id == "primary-24"
+        assert l.decision.sticky_source == "conv_prefix_sha256"
+        skeys.add(l.decision.sticky_key)
+        pfxs.add(l.decision.prefix_sha256)
+        pinned_node[i] = l.backend.node_id
+        active[i] = l
+
+    # 6 agents finish Turn 1 and pause on local tools (primary inflight drops 15 -> 9, recent_active_pins = 15).
+    for i in range(1, 7):
+        active.pop(i).release()
+
+    now[0] += 5.0
+    for i in range(16, 35):
+        l = router.acquire({}, _agent_t1(i), estimated_tokens=8000)
+        skeys.add(l.decision.sticky_key)
+        pfxs.add(l.decision.prefix_sha256)
+        pinned_node[i] = l.backend.node_id
+        active[i] = l
+
+    assert len(skeys) == 34 and len(pfxs) == 1
+    assert sum(1 for n in pinned_node.values() if n == "primary-24") == 22
+    assert sum(1 for n in pinned_node.values() if n == "secondary-12") == 12
+
+    # Agents #35..#36 yield the 2-slot vision reserve for full 36/36 fleet capacity.
+    for i in range(35, 37):
+        l = router.acquire({}, _agent_t1(i), estimated_tokens=4000)
+        assert l.backend.node_id == "primary-24"
+        pinned_node[i] = l.backend.node_id
+        active[i] = l
+
+    for l in list(active.values()):
+        l.release()
+    active.clear()
+
+    # Turn 2 of all 36 agents stays 100% pinned_warm on the exact Turn-1 node.
+    now[0] += 10.0
+    for i in range(1, 37):
+        t2 = _agent_t1(i)
+        t2["messages"].extend([
+            {"role": "assistant", "content": f"Implemented component {i}."},
+            {"role": "user", "content": "Add unit tests."},
+        ])
+        with router.acquire({}, t2, estimated_tokens=6000) as l2:
+            assert l2.backend.node_id == pinned_node[i]
+            assert l2.decision.reason == "pinned_warm"
+
+    # Real vision request still excludes `supports_vision=False` secondary and lands on primary-24.
+    with router.acquire({}, real_vis, estimated_tokens=2000) as lv:
+        assert lv.backend.node_id == "primary-24"
+        assert lv.decision.reason == "vision_fast_tier"
+
+    # After `active_pin_window_s` expires (> 90s idle), next cold agent returns to primary-first.
+    now[0] += 95.0
+    with router.acquire({}, _agent_t1(99), estimated_tokens=4000) as l99:
+        assert l99.backend.node_id == "primary-24"
+
+
+
 

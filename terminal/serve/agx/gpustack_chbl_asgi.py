@@ -197,7 +197,11 @@ def _scan_nested_value(
             slen = end - start - 2
             if slen >= 11 and buf[start + 1 : start + 12] == b"data:image/":
                 has_vis = True
-                img_cnt = 1
+                img_cnt = 1 if slen >= 4096 else max(1, buf[start + 1 : end - 1].count(b"data:image/"))
+            elif slen >= 11 and b"data:image/" in buf[start + 1 : end - 1]:
+                has_vis = True
+                img_cnt = max(1, buf[start + 1 : end - 1].count(b"data:image/"))
+                tbytes = slen
             else:
                 tbytes = slen
         return (end, has_vis, img_cnt, tbytes, [], None)
@@ -269,13 +273,25 @@ def _scan_nested_value(
                                 obj_counted_img[-1] = True
                                 img_cnt += 1
                     elif slen >= 11 and buf[tok_pos + 1 : tok_pos + 12] == b"data:image/":
+                        n_du = 1 if slen >= 4096 else max(1, buf[tok_pos + 1 : end_q - 1].count(b"data:image/"))
                         has_vis = True
                         if not obj_counted_img[-1]:
                             obj_counted_img[-1] = True
-                            img_cnt += 1
+                            img_cnt += n_du
+                        elif n_du > 1:
+                            img_cnt += n_du - 1
                     elif lk in (b'"url"', b'"data"', b'"image_url"', b'"input_image"') and slen >= 512:
                         # Skip large base64/data blobs from text token estimation.
                         pass
+                    elif slen >= 11 and b"data:image/" in buf[tok_pos + 1 : end_q - 1]:
+                        n_du = max(1, buf[tok_pos + 1 : end_q - 1].count(b"data:image/"))
+                        has_vis = True
+                        if not obj_counted_img[-1]:
+                            obj_counted_img[-1] = True
+                            img_cnt += n_du
+                        elif n_du > 1:
+                            img_cnt += n_du - 1
+                        text_bytes += slen
                     else:
                         text_bytes += slen
                     if stack[-1] == 123:
@@ -511,9 +527,10 @@ def extract_routing_fields_zero_parse(
                 routing_body[key] = json.loads(buf[v_start:v_end].decode("utf-8"))
             except Exception:
                 return None
-            if hv:
-                has_vision = True
-            image_count += ic
+            if key != "tools":
+                if hv:
+                    has_vision = True
+                image_count += ic
             text_bytes += tb
             pos = v_end
         elif key in ("messages", "input", "prompt"):
@@ -1054,6 +1071,8 @@ class GPUStackRouteAdapter:
         fast_queue_fraction: float | None = None,
         default_out_tokens: int | None = None,
         pin_ttl_s: float | None = None,
+        first_user_turn_sticky: bool | None = None,
+        active_pin_window_s: float | None = None,
     ) -> None:
         self._bounded_load_factor = float(bounded_load_factor)
         self._warm_wait_s = float(warm_wait_s)
@@ -1072,9 +1091,11 @@ class GPUStackRouteAdapter:
         self._fast_queue_fraction = fast_queue_fraction
         self._default_out_tokens = default_out_tokens
         self._pin_ttl_s = pin_ttl_s
+        self._first_user_turn_sticky = first_user_turn_sticky
+        self._active_pin_window_s = active_pin_window_s
         self._lock = threading.Lock()
         self._routers: dict[str, CHBLRouter] = {}
-        self._fingerprints: dict[str, tuple[tuple[str, int, float, str], ...]] = {}
+        self._fingerprints: dict[str, tuple[tuple[str, int, float, str, bool], ...]] = {}
         self._aliases: dict[str, str] = {}
 
     @staticmethod
@@ -1202,7 +1223,7 @@ class GPUStackRouteAdapter:
         backends = self.build_backends_from_targets(targets, default_total_slots=default_total_slots)
         if not backends:
             raise NoHealthyBackendError(f"route {route_name!r} has no active targets")
-        fp = tuple((b.node_id, b.slots, b.prefill_speed_factor, b.url) for b in backends)
+        fp = tuple((b.node_id, b.slots, b.prefill_speed_factor, b.url, bool(b.supports_vision)) for b in backends)
         key = self.canonical_route_key(route_name, canonical_name=canonical_name, route_id=route_id)
         raw_alias = (route_name or "").strip()
         with self._lock:
@@ -1228,6 +1249,8 @@ class GPUStackRouteAdapter:
                     fast_queue_fraction=self._fast_queue_fraction,
                     default_out_tokens=self._default_out_tokens,
                     pin_ttl_s=self._pin_ttl_s,
+                    first_user_turn_sticky=self._first_user_turn_sticky,
+                    active_pin_window_s=self._active_pin_window_s,
                 )
                 self._fingerprints[key] = fp
             return self._routers[key]
