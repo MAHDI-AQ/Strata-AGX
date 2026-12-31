@@ -465,9 +465,6 @@ from serve.agx.reasoning_loop_breaker import (  # noqa: E402
     check_reasoning_loop as agx_check_reasoning_loop,
     closure_text as agx_loop_closure_text,
     loop_breaker_enabled as agx_loop_breaker_enabled,
-    sanitize_historical_reasoning as agx_sanitize_historical_reasoning,
-    sanitize_looped_think_enabled as agx_sanitize_looped_think_enabled,
-    sanitize_messages_reasoning as agx_sanitize_messages_reasoning,
 )
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
@@ -3291,9 +3288,7 @@ class StrataEngine:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
-        if (patience_until is not None
-                and (getattr(self, "inkling_engine", False) or agx_loop_breaker_enabled())
-                and time.monotonic() < patience_until):
+        if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
             # a second pass of a request (the thinking budget's wrap-up: the prompt plus what the first pass wrote plus the wrap-up) arrives while
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
             for b in range(self.batch):
@@ -7404,8 +7399,6 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
-        if agx_sanitize_looped_think_enabled():
-            messages = agx_sanitize_messages_reasoning(messages)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids, closed = self._encode_prompt(messages, tools, kwargs)
         encoded_ids = ids
@@ -7809,8 +7802,6 @@ class Service:
             print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
         if not key or not reasoning:
             return
-        if agx_sanitize_looped_think_enabled():
-            reasoning = agx_sanitize_historical_reasoning(reasoning)
         written = self.recent_reasoning.setdefault(key, [])
         written.append((self.tok.decode(ids[-160:]), reasoning))
         del written[:-32]
@@ -7833,7 +7824,7 @@ class Service:
             key = self._answer_key(m.get("content"), m.get("tool_calls"))
             r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
             if r:
-                m["reasoning_content"] = agx_sanitize_historical_reasoning(r) if agx_sanitize_looped_think_enabled() else r
+                m["reasoning_content"] = r
                 self.recent_reasoning.move_to_end(key)   # a conversation in use keeps its turns' thinking
             elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
                 # only the turn before the new message is reported; a request with thinking off is quiet (its replies

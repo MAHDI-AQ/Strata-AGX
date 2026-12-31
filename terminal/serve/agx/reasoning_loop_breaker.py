@@ -420,3 +420,67 @@ def sanitize_messages_reasoning(messages: list[dict]) -> list[dict]:
                 out = list(messages)
             out[idx] = copied
     return messages if out is None else out
+
+
+def install(server_ns: dict) -> None:
+    """Install historical reasoning sanitizer and continuation-wait wrappers onto `serve.server`.
+
+    Keeps upstream `terminal/serve/server.py` hook count minimal by wrapping
+    `Service._prepare`, `Service._remember_reasoning`, `Service._restore_reasoning`,
+    and `StrataEngine.pick_slot` from the sidecar module.
+    """
+    svc_cls = server_ns.get("Service")
+    if svc_cls is not None and not getattr(svc_cls, "_agx_loop_breaker_installed", False):
+        orig_prepare = svc_cls._prepare
+        orig_remember = svc_cls._remember_reasoning
+        orig_restore = svc_cls._restore_reasoning
+
+        def _agx_prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained):
+            if sanitize_looped_think_enabled():
+                messages = sanitize_messages_reasoning(messages)
+            return orig_prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained)
+
+        def _agx_remember(self, ids, thinking, content, calls, reasoning):
+            if reasoning and sanitize_looped_think_enabled():
+                reasoning = sanitize_historical_reasoning(reasoning)
+            return orig_remember(self, ids, thinking, content, calls, reasoning)
+
+        def _agx_restore(self, messages, log=True):
+            orig_restore(self, messages, log=log)
+            if sanitize_looped_think_enabled() and isinstance(messages, list):
+                for m in messages:
+                    if not isinstance(m, dict) or m.get("role") != "assistant":
+                        continue
+                    for field in ("reasoning_content", "reasoning"):
+                        val = m.get(field)
+                        if isinstance(val, str) and val:
+                            cleaned = sanitize_historical_reasoning(val)
+                            if cleaned != val:
+                                m[field] = cleaned
+
+        svc_cls._prepare = _agx_prepare
+        svc_cls._remember_reasoning = _agx_remember
+        svc_cls._restore_reasoning = _agx_restore
+        svc_cls._agx_loop_breaker_installed = True
+
+    eng_cls = server_ns.get("StrataEngine")
+    if eng_cls is not None and not getattr(eng_cls, "_agx_loop_breaker_pick_installed", False):
+        orig_pick_slot = eng_cls.pick_slot
+        import time as _time
+
+        def _agx_pick_slot(self, prompt, patience_until=None):
+            if (
+                patience_until is not None
+                and not getattr(self, "inkling_engine", False)
+                and _time.monotonic() < patience_until
+                and loop_breaker_enabled()
+            ):
+                for b in range(self.batch):
+                    sp = self.slot_prompt[b]
+                    if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
+                        return None
+            return orig_pick_slot(self, prompt, patience_until=patience_until)
+
+        eng_cls.pick_slot = _agx_pick_slot
+        eng_cls._agx_loop_breaker_pick_installed = True
+
