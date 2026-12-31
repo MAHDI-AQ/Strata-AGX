@@ -197,13 +197,21 @@ def test_tbw_gb_vs_gib_and_idle_shadow_sync_harmonization(monkeypatch, tmp_path)
     monkeypatch.setenv("STRATA_NVME_DAILY_BUDGET_GIB", "100")
     assert agx_nvme._tbw_hard_bytes() == 100 * (1024 ** 3)
 
-    # DailyTbwBudget in nvme_reaper.py matches exact same decimal GB vs binary GiB contract.
+    # DailyTbwBudget in nvme_reaper.py matches exact same decimal GB vs binary GiB contract,
+    # with canonical STRATA_NVME_TBW_HARD_GB taking precedence over legacy STRATA_NVME_DAILY_BUDGET_GIB.
     b_gib = nvme_reaper.DailyTbwBudget(str(tmp_path / "b1"))
     assert b_gib.daily_budget_bytes == 100 * (1024 ** 3)
+    monkeypatch.setenv("STRATA_NVME_TBW_HARD_GB", "200")
+    b_both = nvme_reaper.DailyTbwBudget(str(tmp_path / "b_both"))
+    assert b_both.daily_budget_bytes == 200 * 1_000_000_000
     monkeypatch.delenv("STRATA_NVME_DAILY_BUDGET_GIB")
     monkeypatch.setenv("STRATA_NVME_TBW_HARD_GB", "150")
     b_gb = nvme_reaper.DailyTbwBudget(str(tmp_path / "b2"))
     assert b_gb.daily_budget_bytes == 150 * 1_000_000_000
+    monkeypatch.delenv("STRATA_NVME_TBW_HARD_GB")
+    monkeypatch.setenv("STRATA_NVME_TBW_SOFT_GB", "150")
+    b_soft_only = nvme_reaper.DailyTbwBudget(str(tmp_path / "b_soft"))
+    assert b_soft_only.daily_budget_bytes == 200 * 1_000_000_000
 
     # Idle shadow sync canonical + legacy alias.
     monkeypatch.setenv("STRATA_IDLE_SHADOW_SYNC", "1")

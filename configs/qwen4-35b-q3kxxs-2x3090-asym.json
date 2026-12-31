@@ -107,8 +107,8 @@
     "STRATA_SHARED_KV_TIER0_MAX_MIB": "1024",
     "STRATA_SPLIT_HEAD_BM64_TOPK64": "1",
     "STRATA_SPLIT_MTP_BATCH": "0",
-    "STRATA_TBW_SOFT_GB_DAY": "150",
-    "STRATA_VHEAD_BITPLANE": "0"
+    "STRATA_VHEAD_BITPLANE": "0",
+    "STRATA_NVME_TBW_SOFT_GB": "150"
   },
   "args": [
     "--mmap-experts",

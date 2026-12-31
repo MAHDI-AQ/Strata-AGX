@@ -30,7 +30,7 @@ public:
 
     struct Config {
         uint64_t soft_bytes_per_day       = 150ULL * 1000ULL * 1000ULL * 1000ULL;  // 150 GB/day
-        uint64_t hard_bytes_per_day       = 300ULL * 1000ULL * 1000ULL * 1000ULL;  // 300 GB/day
+        uint64_t hard_bytes_per_day       = 200ULL * 1000ULL * 1000ULL * 1000ULL;  // 200 GB/day
         uint64_t hard_base_trickle_per_day = 20ULL * 1000ULL * 1000ULL * 1000ULL;  // 20 GB/day base trickle
         uint64_t base_min_tokens          = 2048;
         uint64_t hard_base_min_tokens     = 8192;

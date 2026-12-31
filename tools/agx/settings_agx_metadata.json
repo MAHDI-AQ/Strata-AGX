@@ -1,4 +1,8 @@
 {
+  "STRATA_CONV_CACHE_GDSF": {
+    "status": "opt-in",
+    "note": "Enable constraint-aware Greedy-Dual-Size-Frequency (GDSF) eviction in L2 RAM conversation cache (64-entry taken-hint ring)."
+  },
   "defaults": {
     "agx_owner": "agx-sidecar",
     "agx_note_opt_in": "Strata-AGX opt-in sidecar setting (default OFF); keeps upstream v0.2.42 baseline invariant unless explicitly enabled.",
