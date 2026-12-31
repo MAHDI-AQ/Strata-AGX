@@ -1,6 +1,6 @@
-# Strata-AGX Benchmark & Qualification Reference (`v0.2.43-agx` `Q4_K_S`)
+# Strata-AGX Benchmark & Qualification Reference (`v0.2.42-agx` `Q4_K_S`)
 
-Paired serving, tail-latency, energy, consumer GPU scaling, and 12-benchmark quality evaluations for **`Strata-AGX v0.2.43-agx`** on **Ada Lovelace (`4× RTX 4090*`, `96 GiB`)** and **Ampere (`2× RTX 3090`, `48 GiB`)** using **`ukisai/Swift-Qwen4-35B-A3B` `Q4_K_S`** + RAM-locked **`BF16` PLE**.
+Paired serving, tail-latency, energy, consumer GPU scaling, and 12-benchmark quality evaluations for **`Strata-AGX v0.2.42-agx`** on **Ada Lovelace (`4× RTX 4090*`, `96 GiB`)** and **Ampere (`2× RTX 3090`, `48 GiB`)** using **`ukisai/Swift-Qwen4-35B-A3B` `Q4_K_S`** + RAM-locked **`BF16` PLE**.
 
 > **Archival 3-Bit (`2026-12-21` / `2026-12-22`) & `Qwen3.8` Note:** Earlier `v0.2.37` `3-bit` (`IQ3_XXS` / `Q3_K_XXS`) and `Qwen3.8-Flash-Next` (`125B`) studies are separated in [archive/ARCHIVAL-3BIT-STUDY-2026-12.md](archive/ARCHIVAL-3BIT-STUDY-2026-12.md) to prevent cross-era metric mixing.
 

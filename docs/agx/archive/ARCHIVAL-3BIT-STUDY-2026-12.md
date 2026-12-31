@@ -1,14 +1,14 @@
 # Archival Study: `2026-12-21` / `2026-12-22` 3-Bit (`IQ3_XXS` & `Q3_K_XXS`) Dual RTX 3090 Benchmarks
 
-> **Archival Notice:** This document preserves the historical `v0.2.37` (`2026-12-21` / `2026-12-22`) **3-bit (`IQ3_XXS` and `Q3_K_XXS`)** `2× RTX 3090` (`sm_86`, `300 W`/GPU cap, `4 × 512K` slots) serving study, hybrid RAM + NVMe `BF16` PLE comparison, and 13-suite paired accuracy certification. It is **not** the current `v0.2.43-agx` `Q4_K_S` daily-production release.
+> **Archival Notice:** This document preserves the historical `v0.2.37` (`2026-12-21` / `2026-12-22`) **3-bit (`IQ3_XXS` and `Q3_K_XXS`)** `2× RTX 3090` (`sm_86`, `300 W`/GPU cap, `4 × 512K` slots) serving study, hybrid RAM + NVMe `BF16` PLE comparison, and 13-suite paired accuracy certification. It is **not** the current `v0.2.42-agx` `Q4_K_S` daily-production release.
 >
-> For current `v0.2.43-agx` **`Q4_K_S` + RAM-locked `BF16` PLE** (`12 × 262K`, `285 W`/GPU undervolted V/F curve) benchmarks and guidance, see [AMPERE-DUAL-3090.md](../AMPERE-DUAL-3090.md) and [OPERATOR-GUIDE.md](../OPERATOR-GUIDE.md). Raw `2026-12-21` receipts live in [`docs/results/2026-12-21/dual_rig_showcase_summary.json`](../../results/2026-12-21/dual_rig_showcase_summary.json) and compact [`docs/results/2026-12-21/token_efficiency_summary.json`](../../results/2026-12-21/token_efficiency_summary.json).
+> For current `v0.2.42-agx` **`Q4_K_S` + RAM-locked `BF16` PLE** (`12 × 262K`, `285 W`/GPU undervolted V/F curve) benchmarks and guidance, see [AMPERE-DUAL-3090.md](../AMPERE-DUAL-3090.md) and [OPERATOR-GUIDE.md](../OPERATOR-GUIDE.md). Raw `2026-12-21` receipts live in [`docs/results/2026-12-21/dual_rig_showcase_summary.json`](../../results/2026-12-21/dual_rig_showcase_summary.json) and compact [`docs/results/2026-12-21/token_efficiency_summary.json`](../../results/2026-12-21/token_efficiency_summary.json).
 
 ---
 
 ## 1. Archival Hardware & Configuration Disclosure (`300 W`/GPU Cap)
 
-> **Hardware Power Disclosure:** Both RTX 3090 GPUs were power-capped at `300 W`/GPU (`600 W` total GPU budget) on a `1000 W` PSU with uniform clocks across Upstream Vanilla and Strata-AGX during this December 21–22 study. Current `v0.2.43-agx` guidance tightens the PSU-safe curve to **`285 W`/GPU**.
+> **Hardware Power Disclosure:** Both RTX 3090 GPUs were power-capped at `300 W`/GPU (`600 W` total GPU budget) on a `1000 W` PSU with uniform clocks across Upstream Vanilla and Strata-AGX during this December 21–22 study. Current `v0.2.42-agx` guidance tightens the PSU-safe curve to **`285 W`/GPU**.
 
 | Component | Archival `2026-12-22` Configuration |
 | --- | --- |

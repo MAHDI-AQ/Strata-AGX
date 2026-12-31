@@ -19,7 +19,7 @@ python3 tools/agx_wizard.py --non-interactive --write-config ./strata-local.json
 
 ## Reference `Q4_K_S` + `BF16` PLE Daily-Prod Configs
 
-Clean sanitized starter configs for `Q4_K_S` + RAM-locked `BF16` PLE serving (replace `<path-to-model>` and `<path-to-spill-dir>` with your local paths). For exact `v0.2.43-agx` benchmark CLI/env reproduction, use [`docs/results/2026-12-30/configs/agx_4x4090_daily_prod.json`](../../docs/results/2026-12-30/configs/agx_4x4090_daily_prod.json) and [`docs/results/2026-12-30/configs/agx_2x3090_daily_prod.json`](../../docs/results/2026-12-30/configs/agx_2x3090_daily_prod.json):
+Clean sanitized starter configs for `Q4_K_S` + RAM-locked `BF16` PLE serving (replace `<path-to-model>` and `<path-to-spill-dir>` with your local paths). For exact `v0.2.42-agx` benchmark CLI/env reproduction, use [`docs/results/2026-12-30/configs/agx_4x4090_daily_prod.json`](../../docs/results/2026-12-30/configs/agx_4x4090_daily_prod.json) and [`docs/results/2026-12-30/configs/agx_2x3090_daily_prod.json`](../../docs/results/2026-12-30/configs/agx_2x3090_daily_prod.json):
 
 | Reference Config | Topology | Capacity (`--kv q4_0`) | Highlights |
 | :--- | :--- | :--- | :--- |

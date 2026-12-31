@@ -364,7 +364,7 @@
     },
     "STRATA_GDN_PARK_FP8": {
       "status": "retired",
-      "retired_in": "v0.2.43-agx",
+      "retired_in": "v0.2.42-agx",
       "note": "PERMANENTLY BANNED (outlier-row needle erasure); read only to emit warning and refuse at engine/include/strata/agx/gdn_compress.hpp:47."
     },
     "STRATA_GDN_PINGPONG": {
@@ -1085,7 +1085,7 @@
     },
     "STRATA_READ_WIN_MAX_T": {
       "status": "retired",
-      "retired_in": "v0.2.43-agx",
+      "retired_in": "v0.2.42-agx",
       "note": "Legacy read-window guard superseded by automatic multi-stage --layer-split enforcement in engine/src/agx/core/prefill_agx.cpp:2157 (not read directly by env.cpp)."
     },
     "STRATA_ROUTER_BATCHED_256X8": {

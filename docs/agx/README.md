@@ -1,20 +1,19 @@
-# Strata-AGX Documentation Hub (`v0.2.44-agx`)
+# Strata-AGX Documentation Hub (`v0.2.42-agx`)
 
-Documentation namespace for **Strata-AGX** — the opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (baseline pinned to `v0.2.42 @ 64056e7d7`; fork tags `v0.2.43-agx`/`v0.2.44-agx` remain on the `v0.2.42` base while upstream latest is `v0.2.47` as of Dec 30; release binary links zero GGML, MIT).
+Documentation namespace for **Strata-AGX** — the opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (pinned 1-to-1 to `v0.2.42 @ 64056e7d7`; upstream latest is `v0.2.47` as of Dec 30; release binary links zero GGML, MIT).
 
 ## Core Engineering Guides
 
 | Guide | What It Covers |
 | --- | --- |
-| **[RELEASE-NOTES-v0.2.44-agx.md](RELEASE-NOTES-v0.2.44-agx.md)** | `0-ULP` Waves 2–3 naming cleanup, 1-release dual-read `STRATA_*` aliases, and verification |
-| **[RELEASE-NOTES-v0.2.43-agx.md](RELEASE-NOTES-v0.2.43-agx.md)** | `v0.2.43-agx` release summary, KL/BF16 parity physics, dual-rig tables, and verification commands |
+| **[RELEASE-NOTES-v0.2.42-agx.md](RELEASE-NOTES-v0.2.42-agx.md)** | `v0.2.42-agx` release summary, KL/BF16 parity physics, dual-rig tables, Waves 2–3 naming cleanup, and verification |
 | **[ARCHITECTURE.md](ARCHITECTURE.md)** | `sm_89` / `sm_86` sidecar layout, hook boundary (`check_agx_hooks.py`), and upstream cherry-pick workflow |
 | **[BENCHMARKS.md](BENCHMARKS.md)** | Official `NVIDIA aiperf` + `evalscope` tables (`2026-12-30`), archival 3-bit study, and disclosures |
 | **[AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md)** | Dual `RTX 3090 (sm_86)` tuning (`285 W`/GPU, WSL2/WDDM reserve, `6 MiB` L2, `Q4_K_S` receipts) |
 | **[HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md)** | Stock vs. modded hardware (`BAR1-P2P`, `gpu_unlock`, THP `BF16` PLE), A/B isolation, and repro commands |
 | **[AGENTIC-ENGINEERING.md](AGENTIC-ENGINEERING.md)** | Dual-plane workflow, pre-silicon CPU sim, 3-tier quality gates, and local pre-push CI parity |
 | **[NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)** | `42` numbered campaigns + `9` related rejections (`51` total) grouped by physical root cause |
-| **[NAMING-MIGRATION.md](NAMING-MIGRATION.md)** | Flag & kernel naming migration map (`v0.2.43-agx` → `v0.2.44+` with 1-release dual-read aliases) |
+| **[NAMING-MIGRATION.md](NAMING-MIGRATION.md)** | Waves 1–3 flag & kernel naming migration map shipped in `v0.2.42-agx` with 1-release dual-read aliases |
 | **[QUALITY-LIFT.md](QUALITY-LIFT.md)** | 12-benchmark `evalscope[bfcl,sandbox]` parity, `BFCL-v4` 6-subset breakdown, and `AIME 2026` teamwork |
 | **[COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md)** | Verified `1×3090..4×4090` recipes (`recipes/community/`) and pre-silicon `12–96 GiB` catalog |
 | **[OPERATOR-GUIDE.md](OPERATOR-GUIDE.md)** | Multi-GPU deployment, `-DSTRATA_WINDOW_MAX_T=32`, `2 MiB` THP, RAM-locked PLE, and prefix caching |

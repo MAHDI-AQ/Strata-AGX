@@ -1,6 +1,6 @@
 {
   "meta": {
-    "description": "Clean sanitized starter config for ukisai/Swift-Qwen4-35B-A3B Q4_K_S + RAM-locked BF16 PLE on 4x RTX 4090 (Ada sm_89, 96 GiB VRAM, 24 x 262K static Q4_0 KV, optional jamesarslan Pi-Agent-LoRA v5.0 :0.5 + async L2/L3 KV offload; STRATA_Q8_PACKED=0, STRATA_GROUP_DIST_MTP=3). For exact v0.2.43-agx benchmark CLI/env reproduction, use docs/results/2026-12-30/configs/agx_4x4090_daily_prod.json. Omit --lora to run 0-LoRA. On stock non-BAR1-P2P drivers, set STRATA_PF_P2P_DIRECT=0 and STRATA_PF_P2P_PIECED_DMA_CE=0.",
+    "description": "Clean sanitized starter config for ukisai/Swift-Qwen4-35B-A3B Q4_K_S + RAM-locked BF16 PLE on 4x RTX 4090 (Ada sm_89, 96 GiB VRAM, 24 x 262K static Q4_0 KV, optional jamesarslan Pi-Agent-LoRA v5.0 :0.5 + async L2/L3 KV offload; STRATA_Q8_PACKED=0, STRATA_GROUP_DIST_MTP=3). For exact v0.2.42-agx benchmark CLI/env reproduction, use docs/results/2026-12-30/configs/agx_4x4090_daily_prod.json. Omit --lora to run 0-LoRA. On stock non-BAR1-P2P drivers, set STRATA_PF_P2P_DIRECT=0 and STRATA_PF_P2P_PIECED_DMA_CE=0.",
     "topology": "4x4090",
     "gpu_model": "RTX 4090",
     "gpu_arch": "sm_89",

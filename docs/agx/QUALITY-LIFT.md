@@ -1,4 +1,4 @@
-# Strata-AGX Quality Parity & Factorized Evaluation Study (`v0.2.43-agx`)
+# Strata-AGX Quality Parity & Factorized Evaluation Study (`v0.2.42-agx`)
 
 Paired 12-benchmark official **`evalscope[bfcl,sandbox]`** evaluation (`temperature=0.0, seed=42`, `</think>` stripped, Docker sandbox on `humaneval_plus`), factorized 0-LoRA vs. `+LoRA :0.5` breakdown, `bfcl_v4` multi-turn + live AST sub-scores, and bit-exact KL scope separation for **`ukisai/Swift-Qwen4-35B-A3B` `Q4_K_S` + RAM-locked `BF16` PLE**.
 

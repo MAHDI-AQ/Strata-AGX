@@ -1,6 +1,6 @@
 # Strata-AGX: Dual-Rig Ada (`sm_89`) & Ampere (`sm_86`) Sidecar Architecture
 
-Technical architecture, sidecar code layout, multi-GPU topology profiles, verification gates, and upstream sync rules for `MAHDI-AQ/Strata-AGX` (`v0.2.43-agx`, pinned to [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7`; release binary links zero GGML, MIT; note upstream `Strata v0.2.45` shipped December 29, 2026) targeting NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090).
+Technical architecture, sidecar code layout, multi-GPU topology profiles, verification gates, and upstream sync rules for `MAHDI-AQ/Strata-AGX` (`v0.2.42-agx`, pinned to [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7`; release binary links zero GGML, MIT; note upstream `Strata v0.2.45` shipped December 29, 2026) targeting NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090).
 
 <a href="https://mahdi-aq.github.io/Strata-AGX/#fig8">
 <picture>
@@ -11,9 +11,9 @@ Technical architecture, sidecar code layout, multi-GPU topology profiles, verifi
 
 ---
 
-## 0. Active `v0.2.43-agx` Kernels Guide
+## 0. Active `v0.2.42-agx` Kernels Guide
 
-`engine/src/agx/` holds both the active `v0.2.43-agx` production stack and archived/opt-in experiments (`=0` by default; see [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)). Start auditing the live `v0.2.43-agx` fast path with these **24 active production files** (every path verified on disk):
+`engine/src/agx/` holds both the active `v0.2.42-agx` production stack and archived/opt-in experiments (`=0` by default; see [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)). Start auditing the live `v0.2.42-agx` fast path with these **24 active production files** (every path verified on disk):
 
 **Base path:** `engine/src/agx/` · All active CUDA kernels verified at `0 B` `ptxas` reg-spill.
 
@@ -28,7 +28,7 @@ Technical architecture, sidecar code layout, multi-GPU topology profiles, verifi
 
 ---
 
-## 1. Sidecar File Map, Hook Scope & Default-Flag Boundary (`v0.2.43-agx`)
+## 1. Sidecar File Map, Hook Scope & Default-Flag Boundary (`v0.2.42-agx`)
 
 Core Strata-AGX implementations live inside explicit `agx/` sidecar directories:
 
@@ -53,7 +53,7 @@ Core Strata-AGX implementations live inside explicit `agx/` sidecar directories:
 
 ---
 
-## 2. Dual-Rig Production Profiles (`v0.2.43-agx`, `Q4_K_S` + `BF16` PLE)
+## 2. Dual-Rig Production Profiles (`v0.2.42-agx`, `Q4_K_S` + `BF16` PLE)
 
 | Dimension | `4× RTX 4090*` (Ada `sm_89`) | `2× RTX 3090` (Ampere `sm_86`) |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ Core Strata-AGX implementations live inside explicit `agx/` sidecar directories:
 | **Driver / Power / Clocks** | Community-patched `BAR1-P2P` (`0xF`, `34.93 GB/s`) + `gpu_unlock`; stock `10,501 MHz` P2 | Windows + WSL2 (`WDDM`), PSU-safe `285 W`/GPU V/F curve; stock `10,001 MHz` P2 (`VRAM Tj: N/A` in WSL2) |
 | **Key Active / Off Notes** | `L2HotArena` (`120/120` shexp, `+0 MiB` VRAM); lazy LoRA (`delta_pairs=0`); `STRATA_Q8_PACKED=0`; `-DSTRATA_WINDOW_MAX_T=32` | WDDM async ckpt stream fix (`0` errors); lazy LoRA (`delta_pairs=0`); `STRATA_Q8_PACKED=0`; `STRATA_L2_HOT_ARENA=0` |
 
-Streamlined starter reference configs live at [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json); the exact sanitized runtime configs benchmarked in `v0.2.43-agx` live under [`docs/results/2026-12-30/configs/`](../results/2026-12-30/configs/). Full hardware/stock-vs-modded details live in [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md), flag lists in [OPERATOR-GUIDE.md](OPERATOR-GUIDE.md) and [SETTINGS.md](../SETTINGS.md) (`3,091` tracked entries), rejected levers in [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md) (`42` numbered + `9` related), and planned Wave-2/3 renames in [NAMING-MIGRATION.md](NAMING-MIGRATION.md).
+Streamlined starter reference configs live at [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json); the exact sanitized runtime configs benchmarked in `v0.2.42-agx` live under [`docs/results/2026-12-30/configs/`](../results/2026-12-30/configs/). Full hardware/stock-vs-modded details live in [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md), flag lists in [OPERATOR-GUIDE.md](OPERATOR-GUIDE.md) and [SETTINGS.md](../SETTINGS.md) (`3,120` tracked entries), rejected levers in [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md) (`42` numbered + `9` related), and Wave-2/3 renames in [NAMING-MIGRATION.md](NAMING-MIGRATION.md).
 
 ---
 
@@ -120,7 +120,7 @@ Every change develops on a clean `feat/*`, `fix/*`, `perf/*`, `docs/*`, `chore/*
 
 ## 6. Historical Note (`v0.2.29-agx`, `2026-12-14`)
 
-Earlier `v0.2.29-agx` releases targeted `Qwen4-35B-A3B` (`IQ3_XXS`, `16×512K`) and `Qwen3.8-Flash-Next` (`125B IQ3_S`, `8×512K`, `-DSTRATA_GEOMETRY=flash_next`) using legacy `STRATA_QWEN4_*` environment switches. Those historical benchmark snapshots are preserved under `docs/results/2026-12-08/` through `docs/results/2026-12-22/` and summarized in the archival sections of [BENCHMARKS.md](BENCHMARKS.md), [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md), and [QUALITY-LIFT.md](QUALITY-LIFT.md); deprecated/removed early flags are no longer part of `v0.2.43-agx` production configs.
+Earlier `v0.2.29-agx` releases targeted `Qwen4-35B-A3B` (`IQ3_XXS`, `16×512K`) and `Qwen3.8-Flash-Next` (`125B IQ3_S`, `8×512K`, `-DSTRATA_GEOMETRY=flash_next`) using legacy `STRATA_QWEN4_*` environment switches. Those historical benchmark snapshots are preserved under `docs/results/2026-12-08/` through `docs/results/2026-12-22/` and summarized in the archival sections of [BENCHMARKS.md](BENCHMARKS.md), [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md), and [QUALITY-LIFT.md](QUALITY-LIFT.md); deprecated/removed early flags are no longer part of `v0.2.42-agx` production configs.
 
 ---
 

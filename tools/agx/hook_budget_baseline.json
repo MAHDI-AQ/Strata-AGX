@@ -1,7 +1,7 @@
 {
   "version": 1,
   "base_commit": "64056e7d7",
-  "description": "Reconciled upstream hook budget caps for pre-existing v0.2.43-agx diffs. New upstream hunks must stay <= 5 lines and new __global__ kernels outside agx/ are forbidden.",
+  "description": "Reconciled upstream hook budget caps for pre-existing v0.2.42-agx diffs. New upstream hunks must stay <= 5 lines and new __global__ kernels outside agx/ are forbidden.",
   "default_max_hunk_lines": 5,
   "default_max_server_hunks": 4,
   "file_budgets": {
@@ -398,7 +398,7 @@
       "max_hunk_lines": 76
     },
     "llms.txt": {
-      "max_hunks": 6,
+      "max_hunks": 7,
       "max_hunk_lines": 39
     },
     "terminal/serve/frontend.py": {

@@ -1,14 +1,14 @@
 # Hardware Configuration & Reproducibility Notes
 
-Published `Strata-AGX` `v0.2.43-agx` latency and throughput numbers come from two specific consumer-GPU reference rigs. Because several operating-system, driver, and power-management choices materially affect peer-to-peer transfers, memory bandwidth, and sustained clocks, this page documents the exact configuration and separates **stock** behavior from **modded / non-stock** enablement.
+Published `Strata-AGX` `v0.2.42-agx` latency and throughput numbers come from two specific consumer-GPU reference rigs. Because several operating-system, driver, and power-management choices materially affect peer-to-peer transfers, memory bandwidth, and sustained clocks, this page documents the exact configuration and separates **stock** behavior from **modded / non-stock** enablement.
 
 > **Scope note:** `Strata-AGX` targets a narrower set of model architectures and block-quantized formats (primarily `Qwen4-35B-A3B` hybrid GDN+QSA MoE) than general-purpose engines such as `vLLM`, `SGLang`, `llama.cpp`, or `TensorRT-LLM`. Numbers measured on these two rigs should not be extrapolated to unmodified drivers, smaller host RAM, or different PCIe topologies.
 
 ---
 
-## 0. Canonical 5-Row Benchmark Stack Provenance (`v0.2.43-agx` `Q4_K_S` Showcase)
+## 0. Canonical 5-Row Benchmark Stack Provenance (`v0.2.42-agx` `Q4_K_S` Showcase)
 
-Every `v0.2.43-agx` `Q4_K_S` benchmark and paired evaluation ran the exact five external artifacts below (matching [ATTRIBUTION.md](ATTRIBUTION.md); none are redistributed in this repository):
+Every `v0.2.42-agx` `Q4_K_S` benchmark and paired evaluation ran the exact five external artifacts below (matching [ATTRIBUTION.md](ATTRIBUTION.md); none are redistributed in this repository):
 
 | # | Component | Exact Artifact / Source | SHA-256 Prefix / Specs | License & Usage Notes |
 | --- | --- | --- | --- | --- |
@@ -80,7 +80,7 @@ c1c600c2...
 
 #### (a) Daily-Production Profile & Upstream `64056e7d7` Baseline Tuning (`7` vs. `43` Flags)
 
-- **Daily-Prod Runtime Configs:** All `v0.2.43-agx` primary benchmarks ran sanitized configs archived in [`docs/results/2026-12-30/configs/`](../results/2026-12-30/configs/) (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`; starter configs live at [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json)) compiled with `-DSTRATA_WINDOW_MAX_T=32` (upstream CUDA `auto` = `8`), `--lora :0.5`, `--conversation-spill-*` (`150K` resume served `100%` from **L2 Host-RAM**, `from SSD = 0`), `STRATA_Q8_PACKED=0`, `STRATA_PARK_ASYNC_PIPELINE=1` (`131K` park `275.8 -> 62.9 ms` at `52,032.9 tok/s` engine / `50,529` wall), lazy GPU LoRA delta allocation (`delta_pairs=0` across `6/6` GPUs), and Ada `L2HotArena` (`120/120` shared-expert tensors, `+0 MiB` net VRAM on `4×4090*`). Mixed-commit serving note on `4×4090`: the `cdd77eb1f` `strata` binary ran alongside `terminal/serve/` and `strata-vision` from `0c68f9dc7`.
+- **Daily-Prod Runtime Configs:** All `v0.2.42-agx` primary benchmarks ran sanitized configs archived in [`docs/results/2026-12-30/configs/`](../results/2026-12-30/configs/) (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`; starter configs live at [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json)) compiled with `-DSTRATA_WINDOW_MAX_T=32` (upstream CUDA `auto` = `8`), `--lora :0.5`, `--conversation-spill-*` (`150K` resume served `100%` from **L2 Host-RAM**, `from SSD = 0`), `STRATA_Q8_PACKED=0`, `STRATA_PARK_ASYNC_PIPELINE=1` (`131K` park `275.8 -> 62.9 ms` at `52,032.9 tok/s` engine / `50,529` wall), lazy GPU LoRA delta allocation (`delta_pairs=0` across `6/6` GPUs), and Ada `L2HotArena` (`120/120` shared-expert tensors, `+0 MiB` net VRAM on `4×4090*`). Mixed-commit serving note on `4×4090`: the `cdd77eb1f` `strata` binary ran alongside `terminal/serve/` and `strata-vision` from `0c68f9dc7`.
 - **`env_to_user` Default:** Upstream `terminal/serve/frontend.py:775–776` defaults `ENV_TO_USER = False`. Starter configs and `vanilla_4x4090_baseline_high_bg4.json` keep `env_to_user: false`; archived `agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json` ran `env_to_user: true` (this fork adds an `O(N)` anchor fix avoiding upstream's `O(N^2)` regex backtracking on long prompts without `<env>`).
 - **Clean Single-Config Baseline (`7` vs. `43` Flags):** An all-on `43`-flag experimental bundle (`upstream_43_flag_bundle_audit` in `dual_rig_showcase_summary.json`, not an upstream-recommended preset) caused KL drift (`6/15` top-1 match, `max KL = 2.99`) and ran `13–24%` slower than single-config tuned upstream (`bg=4`, `reasoning_effort=high`). We therefore use single-config tuned upstream (`vanilla_4x4090_baseline_high_bg4.json` with **`7` env vars** on `4×4090*`; `vanilla_2x3090_bg2_pmtp0.json` with `48` env vars / `46` stock flags dumped verbatim on `2×3090`) as the stronger, numerically clean baseline. Upstream `v0.2.42` does not engage batched MTP drafting at `c >= 4` (`vanilla_draft_accept_rate = 0.0`), whereas Strata-AGX Stage-0 MTP sustains `54.0%–72.3%`.
 - **KL Scope Separation:**
@@ -167,7 +167,7 @@ flowchart LR
 | **Extended KL Suite** | `tools/agx/kl_suite_extended.py` (`capture` / `compare`) | Exit `0`; `KL = 0.0` internal (`78/78` `4×4090*`, `42/42` `2×3090`); vs. `64056e7d7`: `max_kl = 4.7095` / `1.4891` (`2.155` fixture) |
 | **Hardware Wizard & Recipes** | `tools/agx_wizard.py` (`--list`, `--probe`, `--check-rendered`) | All exit `0`; `31` files match `configs/agx-profiles.json` |
 | **Showcase Chart Renderer** | `scripts/render_showcase_v3.py --help` | Renders `17` PNGs + `showcase_manifest.json` from `2026-12-30/` |
-| **Register, Hooks & Boundary** | `settings_register.py`, `check_agx_hooks.py`, `check_public_boundary.py` | `0` drift (`3,091` entries), `0` disallowed hooks, `0` leaks |
+| **Register, Hooks & Boundary** | `settings_register.py`, `check_agx_hooks.py`, `check_public_boundary.py` | `0` drift (`3,120` entries), `0` disallowed hooks, `0` leaks |
 
 ```bash
 # 1. Build (4x RTX 4090 sm_89; use "86;89" for dual-rig builds)

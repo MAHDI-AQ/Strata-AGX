@@ -6,7 +6,7 @@
 
 ## 1. Starting a Local Strata-AGX Server
 
-Start from one of the sanitized `v0.2.43-agx` `Q4_K_S` reference configs (replace `<path-to-model>` and `<path-to-spill-dir>` with your local paths):
+Start from one of the sanitized `v0.2.42-agx` `Q4_K_S` reference configs (replace `<path-to-model>` and `<path-to-spill-dir>` with your local paths):
 
 ```bash
 # 4x RTX 4090 (Ada sm_89, 24 x 262K static Q4_0 KV)

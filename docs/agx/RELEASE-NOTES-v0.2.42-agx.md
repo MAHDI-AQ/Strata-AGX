@@ -1,14 +1,18 @@
-# Strata-AGX `v0.2.43-agx` Release Notes
+# Strata-AGX `v0.2.42-agx` Release Notes
 
-**Release Date:** `2026-12-30` · **Upstream Pin:** [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` *(zero-GGML release binary, MIT; fork sidecar increment on `v0.2.42`, not a rebase onto upstream `v0.2.43` — upstream latest `v0.2.47` as of Dec 30, 2026)* · **Targets:** Ada (`sm_89` / RTX 4090) & Ampere (`sm_86` / RTX 3090).
+**Release Date:** `2026-12-31` · **Upstream Pin:** [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` *(1-to-1 upstream version alignment; zero-GGML release binary, MIT; upstream latest `v0.2.47` as of Dec 30, 2026)* · **Targets:** Ada (`sm_89` / RTX 4090) & Ampere (`sm_86` / RTX 3090).
+
+`v0.2.42-agx` consolidates the full dual-rig **`Q4_K_S` + RAM-locked `BF16` PLE** serving stack, official **`NVIDIA aiperf` + `evalscope` + `harbor`** evaluation campaign, Vision SHM & WDDM safety fixes, and **Waves 2–3 `0-ULP` naming cleanup** with **1-release dual-read `STRATA_*` aliases** — aligned 1-to-1 with upstream `Niko1221/Strata v0.2.42 @ 64056e7d7`.
 
 ## Key Highlights
 
 - **Paired `Q4_K_S` + `BF16` PLE Dual-Rig Serving:** Ships `ukisai/Swift-Qwen4-35B-A3B` `Q4_K_S` + RAM-locked `Qwen4-35B-A3B-ngram-BF16.gguf` (`-DSTRATA_WINDOW_MAX_T=32`) on `4×4090*` (`24 × 262K`) and `2×3090` (`12 × 262K`).
 - **Async KV Pipeline & Zero-VRAM Optimizations:** Decoupled `STRATA_PARK_ASYNC_PIPELINE=1`, lazy GPU LoRA delta allocation (`delta_pairs=0` across `6/6` GPUs), and Ada `L2HotArena` (`120/120` shared-expert tensors, `+0 MiB` VRAM).
-- **WDDM & Vision SHM Race Fixes:** Fixed WSL2/WDDM async checkpoint stream-sync (`0` errors on `2×3090`) and multi-worker Vision SHM write-lease ownership + `2 s` grace window (`0` HTTP 400s / slot mismatches on `ocr_bench`: `79.0%` 0-LoRA, `81.0%` `+LoRA :0.5`).
+- **WDDM & Vision SHM Race Fixes:** Fixed WSL2/WDDM async checkpoint stream-sync (`0` errors on `2×3090`), greedy `T <= 0.0` sampling sanitization, and multi-worker Vision SHM write-lease ownership + `2 s` grace window (`0` HTTP 400s / slot mismatches on `ocr_bench`: `79.0%` 0-LoRA, `81.0%` `+LoRA :0.5`).
 - **Lossless Internal Batching & Clean Silicon:** `0 B` disallowed `ptxas` register spills across all 3 archives, `0` Xids, and bit-exact internal `KL = 0.000000` (`78/78` & `72/72` on `4×4090*`; `42/42` & `36/36` on `2×3090`).
 - **Official OSS Verification:** All serving, energy, and 12-suite quality numbers come from `NVIDIA aiperf 0.14.0`, `evalscope[bfcl,sandbox]`, and `harbor` (`docs/results/2026-12-30/official_oss_eval_summary.json`).
+- **Waves 2–3 `0-ULP` Naming Cleanup & Dual-Read Aliases:** Renamed `32` AGX sidecar files and internal symbols to silicon-accurate names, added canonical-first dual-read aliases in `env_alias.hpp` (`3,120` synced settings), and preserved 100% of Blind Swarm 1–6 safety fixes with zero behavioral changes (`KL = 0.0`, `15/15` on both rigs).
+- **`17` Option-B Showcase PNGs & Live Pages Gallery:** Refreshed `8` dual-theme Silicon Monograph plates (`fig1..fig6`, `fig8`, `fig10`) + `1280×640` social preview in `docs/assets/` (`17/17 all_verified=true`) plus the live full-screen Pages gallery.
 
 ---
 
@@ -133,7 +137,24 @@ Stack: `ukisai/Swift-Qwen4-35B-A3B` (`Q4_K_S`, `47b07532...`, Apache-2.0) + `Qwe
 
 ---
 
-## 4. Build Requirement, Showcase Assets & Verification
+## 4. Waves 2–3 Naming Cleanup & 1-Release Dual-Read `STRATA_*` Aliases
+
+Included in `v0.2.42-agx` with **zero behavioral or mathematical changes (`0-ULP`)** and **1-release backward compatibility** for legacy flag names.
+
+| Area | Change | Compatibility |
+| --- | --- | --- |
+| **Sidecar Files & Symbols** | Renamed `32` AGX sidecar files and internal symbols (`vulcan*`, `triple_pipe` → `2stage_ovlp`, `L2::evict_first` misnomers on `cp.async.cg`, single-arch suffixes on dual-arch helpers) to silicon-accurate names | Forwarding headers preserved (`sm86_l2_evict.cuh`, `sm86_l2_policy.hpp`, `ad102_l2_persist.hpp`, `nvme_delta_v2.hpp`, `prefill_s28_agx.hpp`) |
+| **Dual-Read Env Aliases (`env_alias.hpp`)** | Added canonical-first dual-read aliases honoring explicit `"0"`/`"false"`/`"off"` and single-char `"t/T/y/Y/f/F/n/N"` bool tokens; dual-read `STRATA_L2_EVICT_FIRST` in `moe_kqp_marlin_env.hpp` | Legacy names remain active for 1 release; emits one-shot `[strata-agx] deprecated env: <OLD> -> use <NEW>` notice |
+| **Python Serving Precedence** | Fixed inverted `_env_first` precedence in `terminal/serve/agx/badmit.py` so canonical `STRATA_*` overrides legacy `STRATA_QWEN4_*`; added one-shot warnings in `badmit.py` and `vision_tex_dma.py` | Existing `STRATA_QWEN4_*` configs continue to load |
+| **Settings Register Scanner** | Updated `tools/settings_register.py` to recognize `env_alias_*` wrappers around `env_var("STRATA_...")` so canonical flags record exact `flag`/`int`/`float` types | `3,120` synced settings in `terminal/data/settings-register.json` & `docs/SETTINGS.md` |
+| **Safety Preservation** | Retained all Blind Swarm 1–6 bounds, alignment, device-guard, and ring fixes intact (`dma_ce_router_agx.cpp`, `mtp_sparse24_agx.cu`, `sfu_base2_ldc_agx.cu`, `vision_tex_prep_vit.cu`, `vit_fp8_tc_vit.cu`, `terminal/serve/agx/__init__.py`, `badmit.py`) | Zero divergent rebase |
+
+- **Dual-Rig Alias Verification:** `0-ULP` rename/alias cleanup; live `KL = 0.0 (15/15)` parity on `4× RTX 4090` (`sm_89`) and `2× RTX 3090` (`sm_86`), `sm_86;sm_89` `cuobjdump` `0 B` new/worse register spills, `CUDA2` `compute-sanitizer memcheck` `0` errors, `agx_env_alias_test` PASS, and `10/10` Linux Docker CI mirror PASS.
+- **Migration Notes:** Existing configs work unchanged during the 1-release compatibility window. See [NAMING-MIGRATION.md](NAMING-MIGRATION.md) and [NAMING-INVENTORY-W2W3.md](NAMING-INVENTORY-W2W3.md) for the complete rename map.
+
+---
+
+## 5. Build Requirement, Showcase Assets & Verification
 
 1. **Mandatory `-DSTRATA_WINDOW_MAX_T=32`:** Always pass `-DSTRATA_WINDOW_MAX_T=32` on Ada/Ampere CUDA builds; upstream `auto` defaults non-Blackwell CUDA to `8` rows and disables `STRATA_PIPED_MTP` at high concurrency.
 2. **Multi-Worker Vision SHM Fix:** Tightened SHM write-lease ownership with a `2 s` grace window, eliminating concurrent `ocr_bench` HTTP 400 and slot-mismatch errors (`0` errors on `R2` & `R3`).

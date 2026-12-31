@@ -2,7 +2,7 @@
 
 Run `Qwen4-35B-A3B` across **consumer `1×` to `4×` 24 GiB NVIDIA GPUs** — both Ampere (`RTX 3090`, `sm_86`) and Ada Lovelace (`RTX 4090`, `sm_89`) — with schema-validated recipes, automatic hardware detection, explicit VRAM/RAM budgets, and zero magic-flag guesswork.
 
-Every recipe lives under [`recipes/community/`](../../recipes/community/) (see [`recipes/community/README.md`](../../recipes/community/README.md)) and is validated against [`recipes/community/schema.json`](../../recipes/community/schema.json). For the `v0.2.43-agx` daily-production **`Q4_K_S` + `BF16` PLE** reference configs, see [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) (`4× RTX 4090`, `24 × 262K`) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json) (`2× RTX 3090`, `285 W`/GPU, `12 × 262K`).
+Every recipe lives under [`recipes/community/`](../../recipes/community/) (see [`recipes/community/README.md`](../../recipes/community/README.md)) and is validated against [`recipes/community/schema.json`](../../recipes/community/schema.json). For the `v0.2.42-agx` daily-production **`Q4_K_S` + `BF16` PLE** reference configs, see [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) (`4× RTX 4090`, `24 × 262K`) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json) (`2× RTX 3090`, `285 W`/GPU, `12 × 262K`).
 
 ---
 
@@ -41,7 +41,7 @@ Per-rig recipe folders (each containing `README.md`, `docker-compose.yml`, `conf
 
 ## 2. Hardware Sizing & Recipe Matrix (`Qwen4-35B-A3B`)
 
-All 6 topologies below are hardware-verified — **`1×` & `2× RTX 3090`** (`sm_86`, PSU-safe `285 W`/GPU V/F curve in `v0.2.43-agx`; earlier `2026-12-22` sweeps used a `300 W`/GPU cap) and **`1×`, `2×`, `3×`, & `4× RTX 4090`** (`sm_89`) — in [`docs/results/2026-12-30/community_scaling_summary.json`](../results/2026-12-30/community_scaling_summary.json) (`Q4_K_S + BF16 PLE`) and historical [`docs/results/2026-12-22/community_scaling_summary.json`](../results/2026-12-22/community_scaling_summary.json) (`IQ3_XXS + BF16 PLE`).
+All 6 topologies below are hardware-verified — **`1×` & `2× RTX 3090`** (`sm_86`, PSU-safe `285 W`/GPU V/F curve in `v0.2.42-agx`; earlier `2026-12-22` sweeps used a `300 W`/GPU cap) and **`1×`, `2×`, `3×`, & `4× RTX 4090`** (`sm_89`) — in [`docs/results/2026-12-30/community_scaling_summary.json`](../results/2026-12-30/community_scaling_summary.json) (`Q4_K_S + BF16 PLE`) and historical [`docs/results/2026-12-22/community_scaling_summary.json`](../results/2026-12-22/community_scaling_summary.json) (`IQ3_XXS + BF16 PLE`).
 
 | Topology | Arch / VRAM | Recipes (`Q3_K_XXS` / `IQ3_XXS`) | Layer Split / Devices | Verified Slots × Max Context | Est. Peak RAM (`Q8_0` / `BF16` PLE) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -91,7 +91,7 @@ python3 tools/agx_wizard.py --check-rendered
 
 ## 3. Verified 1× to 4× Consumer Scaling Benchmark Reference (`Qwen4-35B-A3B`)
 
-### 3a. `v0.2.43-agx` Multi-GPU Scaling Matrix (`Q4_K_S + BF16 PLE`, `2026-12-30`, `n=3` Reps)
+### 3a. `v0.2.42-agx` Multi-GPU Scaling Matrix (`Q4_K_S + BF16 PLE`, `2026-12-30`, `n=3` Reps)
 
 All numbers below are sourced directly from [`docs/results/2026-12-30/community_scaling_summary.json`](../results/2026-12-30/community_scaling_summary.json) (`64K` cold HTTP prefill, paired against clean tuned Upstream Strata `v0.2.42` with `0` AGX flags). Short `16–30 s` scaling sweeps omit `tok/J` due to driver `615.71.09` Average Power Draw refresh lag.
 
@@ -240,7 +240,7 @@ All metrics below are from [`docs/results/2026-12-21/dual_rig_showcase_summary.j
 | **`2× RTX 3090` AGX** | `Q3_K_XXS` / `Q8_0` | 138.72 | 309.06 | — | 8,875.86 | 7,910.65 | 2,746 |
 | **`2× RTX 3090` AGX** | `Q3_K_XXS` / `BF16` | 145.16 | 313.77 | — | 9,059.75 | 8,304.46 | 3,370 |
 
-<sub>Historical `2× RTX 3090` `2026-12-21` baseline ran at `c=1..4` with the earlier `300 W`/GPU cap and `2.5 GiB` GPU 0 display reserve; `v0.2.43-agx` `Q4_K_S` daily-prod uses `285 W`/GPU (see Section 3a and [`docs/results/2026-12-30/dual_rig_showcase_summary.json`](../results/2026-12-30/dual_rig_showcase_summary.json)).</sub>
+<sub>Historical `2× RTX 3090` `2026-12-21` baseline ran at `c=1..4` with the earlier `300 W`/GPU cap and `2.5 GiB` GPU 0 display reserve; `v0.2.42-agx` `Q4_K_S` daily-prod uses `285 W`/GPU (see Section 3a and [`docs/results/2026-12-30/dual_rig_showcase_summary.json`](../results/2026-12-30/dual_rig_showcase_summary.json)).</sub>
 
 </details>
 

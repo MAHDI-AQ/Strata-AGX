@@ -2933,7 +2933,7 @@ def render_fig6(
 
 
 # ===========================================================================
-# FIGURE 8: v0.2.43-agx Dual-Silicon Engine Pipeline Monograph (1200 x 536)
+# FIGURE 8: v0.2.42-agx Dual-Silicon Engine Pipeline Monograph (1200 x 536)
 # ===========================================================================
 def render_fig8(
     font_css: str, theme: str, data: dict[str, Any]
@@ -2975,7 +2975,7 @@ def render_fig8(
     tb_hit = tb["aggregate_agent_stats"]["kv_cache_hit_ratio"] * 100.0
     tb_in_m = tb["aggregate_agent_stats"]["n_input_tokens"] / 1e6
 
-    headline = "Strata-AGX v0.2.43-agx: dual-silicon pipeline with PP4/PP2 graphs and 3-tier KV cache"
+    headline = "Strata-AGX v0.2.42-agx: dual-silicon pipeline with PP4/PP2 graphs and 3-tier KV cache"
     subtitle = (
         "ukisai/Swift-Qwen4-35B-A3B Q4_K_S + BF16 PLE (-DSTRATA_WINDOW_MAX_T=32): "
         "Ada W8A8 INT8 TC (text) / FP8 (ViT), GROUP_DIST_MTP=3 / PIPED_MTP=2, and L2 Host-RAM resume."
