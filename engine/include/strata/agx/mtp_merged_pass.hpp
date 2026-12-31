@@ -22,12 +22,90 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
 
 namespace strata::agx {
+
+/// Parse `STRATA_MTP_FAST_STAGE` env value (default=false when unset/empty/0/false/off).
+inline bool parse_mtp_fast_stage_value_agx(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return false;
+    if ((v[0] == '0' && v[1] == '\0') ||
+        std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+        std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+        return false;
+    }
+    return true;
+}
+
+/// Opt-in MTP zero-thrash indirect front + host-mirror Q4 KV append + non-blocking SAM & compact
+/// staging (`STRATA_MTP_FAST_STAGE=1`, default=0). Zero `env.hpp` edits.
+inline bool mtp_fast_stage_enabled_agx() noexcept {
+    static const bool on = parse_mtp_fast_stage_value_agx(std::getenv("STRATA_MTP_FAST_STAGE"));
+    return on;
+}
+
+/// Per-front-row device-mapped pinned host Q4_0 K/V mirror pointers for indirect multi-slot append.
+/// When non-null, writes exact Q4_0 blocks to identity host layout
+/// `((pos / page_size) * kv_heads + h) * page_size + (pos % page_size)`.
+struct MtpIndirectHostQ4 {
+    uint8_t* k_q4 = nullptr;
+    uint8_t* v_q4 = nullptr;
+};
+static_assert(sizeof(MtpIndirectHostQ4) == 16u, "MtpIndirectHostQ4 must be 16 bytes");
+
+/// Per-slot Xid-31-proof eligibility guard for `kv_append_q4_indirect_host_agx_kernel`.
+/// NEVER gates on process-global `qsa_kv_host_lazy()`: live serving runs `STRATA_KV_HOST_LAZY=1`
+/// for main-model `kv_mode == 1`, while `layer.cpp:1652` guarantees MTP `kv_mode == 2` is ALWAYS
+/// eagerly pinned with valid device-mapped `host_device_base` & `host_cpu_base`.
+inline bool mtp_slot_q4_indirect_host_ok_agx(int kv_mode,
+                                             const uint8_t* host_k_q4,
+                                             const uint8_t* host_v_q4,
+                                             const uint8_t* host_device_base,
+                                             const uint8_t* host_cpu_base,
+                                             bool kv_q4, bool kv_int8,
+                                             bool kv_fp8, bool kv_hybrid) noexcept {
+    return (kv_mode != 1) &&
+           (host_k_q4 == nullptr ||
+            (kv_mode == 2 && host_v_q4 != nullptr &&
+             host_device_base != nullptr && host_cpu_base != nullptr)) &&
+           kv_q4 && !kv_int8 && !kv_fp8 && !kv_hybrid;
+}
+
+/// Explicit GPU SAM init gate: under `fast_stage`, bare `mtp_full_chain_graph=1` MUST NOT
+/// implicitly spin up `gpu_sam_pool`; explicit SAM flags are required.
+inline bool mtp_gpu_sam_init_requested_agx(bool fast_stage,
+                                           bool gpu_sam_trie,
+                                           bool gpu_sam_arctic_shared,
+                                           bool shared_swarm_on,
+                                           bool mtp_sam_direct_handoff,
+                                           bool mtp_full_chain_graph) noexcept {
+    const bool explicit_sam =
+        gpu_sam_trie || gpu_sam_arctic_shared || shared_swarm_on || mtp_sam_direct_handoff;
+    if (fast_stage) return explicit_sam;
+    return explicit_sam || mtp_full_chain_graph;
+}
+
+/// Pure non-blocking SAM group async launch lifecycle transition:
+///   - `pending_state == 0`: idle -> returns `true` (safe to launch).
+///   - `pending_state == 2`: fast-path CPU prefilter miss (no GPU event) -> clears to 0, returns `true`.
+///   - `pending_state == 1`: prior async lookup event left unharvested (`NotReady`):
+///       * `event_ready == 1` (`cudaSuccess`): drains `pending_state` to 0, returns `true`.
+///       * `event_ready == 0` (`cudaErrorNotReady`): preserves `pending_state == 1`, returns `false` (skip).
+///       * `event_ready < 0` (CUDA error): fail-closed reset `pending_state` to 0, returns `true`.
+inline bool mtp_sam_try_acquire_group_slot_agx(uint8_t& pending_state, int event_ready) noexcept {
+    if (pending_state == 0u) return true;
+    if (pending_state == 2u) {
+        pending_state = 0u;
+        return true;
+    }
+    if (event_ready == 0) return false;
+    pending_state = 0u;
+    return true;
+}
 
 inline constexpr int kMtpMergedMaxSlots = 16;
 inline constexpr int kMtpMergedMaxFrontT = 32;
@@ -125,7 +203,7 @@ struct GpuSamTrieDevView;
 struct GpuSamLookupBatch;
 
 /// Live zero-host-sync CUDA 12.4+ CU_GRAPH_COND_TYPE_IF SAM -> blk.40 handoff (`STRATA_MTP_SAM_DIRECT_HANDOFF=1`).
-/// Node 1 (unconditional): committed blk.40 KV catch-up (`keep` accepted rows -> zero KV desync!)
+/// Node 1 (unconditional): committed blk.40 KV catch-up (`keep` accepted rows -> zero KV desync)
 ///   + `gpu_sam_lookup_drafts_indirect_cond_agx_kernel` setting `cond_h = !all_matched` directly on GPU.
 /// Node 2 (`CU_GRAPH_COND_TYPE_IF` body, runs ONLY when `all_matched == 0`, 0 host sync):
 ///   `blk.40` MoE + draft head for steps `0 .. n_out - 1` (zero-pollution ephemeral draft KV on steps `1..n_out-1`).
@@ -165,7 +243,8 @@ int mtp_try_launch_full_chain_cond_wide_agx(strata::core::MtpDrafter& d,
                                             void* wait_res_ev, void* wait_sam_ev, void* done_ev,
                                             int32_t* pinned_out_drafts, float* pinned_out_probs,
                                             int* out_rank_for_item, int& out_stride,
-                                            std::string& err) noexcept;
+                                            std::string& err,
+                                            bool skip_can_draft_check = false) noexcept;
 
 // =================================================================================================
 // 1. Pure Host+Device Planning Contracts (WT=16 & WT=32, Static CUDA-Graph Keys, Window Math)
@@ -247,6 +326,35 @@ struct MtpMergedChunkSlice {
     int front_rows = 0;
 };
 
+/// Zero-allocation stack-friendly chunk partitioner matching `partition_merged_chunks`.
+/// Returns number of slices written into `out_slices[0..max_slices-1]`, or 0 on invalid input/overflow.
+inline int partition_merged_chunks_into(const int* keeps, int n_items,
+                                        int max_rest_slots,
+                                        MtpMergedChunkSlice* out_slices, int max_slices,
+                                        int max_front_rows = kMtpMergedMaxFrontT) noexcept {
+    if (keeps == nullptr || out_slices == nullptr || n_items <= 0 ||
+        max_rest_slots < 1 || max_front_rows < 1 || max_slices < 1) {
+        return 0;
+    }
+    int n_out = 0;
+    int i = 0;
+    while (i < n_items) {
+        int cnt = 0;
+        int fsum = 0;
+        while (i + cnt < n_items && cnt < max_rest_slots) {
+            const int k = keeps[i + cnt];
+            if (k < 1 || k > max_front_rows) return 0;
+            if (cnt > 0 && fsum + k > max_front_rows) break;
+            fsum += k;
+            ++cnt;
+        }
+        if (n_out >= max_slices) return 0;
+        out_slices[n_out++] = {i, cnt, fsum};
+        i += cnt;
+    }
+    return n_out;
+}
+
 inline std::vector<MtpMergedChunkSlice> partition_merged_chunks(const int* keeps, int n_items,
                                                                 int max_rest_slots,
                                                                 int max_front_rows = kMtpMergedMaxFrontT) {
@@ -272,7 +380,7 @@ inline std::vector<MtpMergedChunkSlice> partition_merged_chunks(const int* keeps
 /// Exact committed-KV sliding window width for chained draft step `draft_step >= 1` when
 /// committed cells are `[0 .. C - 1]` and `draft_step` ephemeral draft cells sit at `[C .. C + draft_step - 1]`.
 /// When `window > 0`, `window_ids(step_c, eff_win)` selects `[max(floor, C - (window - draft_step)) .. C - 1]`
-/// = `[max(floor, (C + draft_step) - window) .. C - 1]`, matching 2-pass causal window cell-for-cell!
+/// = `[max(floor, (C + draft_step) - window) .. C - 1]`, matching 2-pass causal window cell-for-cell.
 inline int compute_committed_window_for_draft_step(int64_t window, int draft_step) noexcept {
     if (window <= 0) return 0;
     const int64_t eff = window - static_cast<int64_t>((std::max)(0, draft_step));
@@ -299,17 +407,174 @@ inline std::array<uintptr_t, 6> make_merged_indirect_graph_key(int n_front_rows,
     };
 }
 
+/// Zero-heap-allocation fixed-capacity graph cache key for multi-slot merged & full-chain-cond graphs.
+struct MtpBatchGraphKey {
+    static constexpr int kMaxWords = 64;
+    uint8_t len = 0;
+    std::array<uintptr_t, kMaxWords> w{};
+
+    void push_back(uintptr_t v) noexcept {
+        if (len < kMaxWords) w[static_cast<size_t>(len++)] = v;
+    }
+
+    bool operator==(const MtpBatchGraphKey& o) const noexcept {
+        if (len != o.len) return false;
+        for (uint8_t i = 0; i < len; ++i) {
+            if (w[static_cast<size_t>(i)] != o.w[static_cast<size_t>(i)]) return false;
+        }
+        return true;
+    }
+
+    bool operator!=(const MtpBatchGraphKey& o) const noexcept { return !(*this == o); }
+
+    bool operator<(const MtpBatchGraphKey& o) const noexcept {
+        if (len != o.len) return len < o.len;
+        for (uint8_t i = 0; i < len; ++i) {
+            if (w[static_cast<size_t>(i)] != o.w[static_cast<size_t>(i)]) {
+                return w[static_cast<size_t>(i)] < o.w[static_cast<size_t>(i)];
+            }
+        }
+        return false;
+    }
+};
+
+/// Build multi-slot merged batch graph key.
+/// When `front_kv_indirect == true`, drops `slot_t_acc` (and `states_acc`) so cardinality collapses
+/// from `2^chunk..3^chunk` (64..729) down to `<= 7` (`d=1`) / `<= 13` (`d=2`), while strictly
+/// KEEPING `slot_tagged_ptrs[0..chunk-1]` (`slot_ptr ^ cp_tag`) whenever `any_coupled == true`.
+inline MtpBatchGraphKey mtp_make_batch_graph_key_agx(
+    bool front_kv_indirect, bool any_coupled,
+    int n_front, int chunk, int n_drafts,
+    uint32_t kv_tag, bool has_floor, bool write_mapped_out,
+    int64_t sl_win, int64_t sl_cap,
+    const uintptr_t* state_ptrs, const int* slot_t_acc,
+    const uintptr_t* slot_tagged_ptrs) noexcept {
+    MtpBatchGraphKey gkey{};
+    if (front_kv_indirect) {
+        auto karr = make_merged_indirect_graph_key(n_front, chunk, n_drafts, kv_tag, has_floor, sl_win, sl_cap);
+        if (any_coupled) {
+            karr[3] = static_cast<uintptr_t>(static_cast<uint64_t>(karr[3]) | (1ull << 25));
+        }
+        karr[5] = static_cast<uintptr_t>(write_mapped_out ? 0u : 1u);
+        for (uintptr_t v : karr) gkey.push_back(v);
+        if (any_coupled && slot_tagged_ptrs != nullptr) {
+            for (int i = 0; i < chunk; ++i) gkey.push_back(slot_tagged_ptrs[i]);
+        }
+        return gkey;
+    }
+    gkey.push_back(kMtpMergedDirectMagic);
+    gkey.push_back(static_cast<uintptr_t>(n_front));
+    gkey.push_back(static_cast<uintptr_t>(chunk));
+    gkey.push_back(static_cast<uintptr_t>(
+        (static_cast<uint64_t>(kv_tag) << 16) |
+        (static_cast<uint64_t>(n_drafts) << 4) |
+        (has_floor ? 1ull : 0ull) |
+        (any_coupled ? 2ull : 0ull) |
+        (write_mapped_out ? 0ull : 4ull)));
+    gkey.push_back(static_cast<uintptr_t>(sl_win));
+    gkey.push_back(static_cast<uintptr_t>(sl_cap));
+    for (int i = 0; i < chunk; ++i) {
+        gkey.push_back(state_ptrs ? state_ptrs[i] : 0u);
+        gkey.push_back(slot_t_acc ? static_cast<uintptr_t>(slot_t_acc[i]) : 0u);
+        if (any_coupled && slot_tagged_ptrs != nullptr) {
+            gkey.push_back(slot_tagged_ptrs[i]);
+        }
+    }
+    return gkey;
+}
+
+/// Build multi-slot full-chain conditional graph key with the same `front_kv_indirect` collapse
+/// and strict `any_coupled` `slot_tagged_ptrs[0..chunk-1]` anti-aliasing invariant.
+inline MtpBatchGraphKey mtp_make_full_chain_cond_graph_key_agx(
+    bool front_kv_indirect, bool any_coupled,
+    int n_front, int chunk, int n_drafts,
+    uint32_t kv_tag, int tier_tag, bool has_floor,
+    int64_t sl_win, int64_t sl_cap, uintptr_t m_all_matched_dev,
+    const uintptr_t* state_ptrs, const int* slot_t_acc,
+    const uintptr_t* slot_tagged_ptrs) noexcept {
+    MtpBatchGraphKey gkey{};
+    gkey.push_back(kMtpFullChainCondMagic);
+    gkey.push_back(static_cast<uintptr_t>(n_front));
+    gkey.push_back(static_cast<uintptr_t>(chunk));
+    gkey.push_back(static_cast<uintptr_t>(
+        (static_cast<uint64_t>(kv_tag & 0xffffu) << 16) |
+        (static_cast<uint64_t>(n_drafts & 0xff) << 8) |
+        (static_cast<uint64_t>(tier_tag & 0xf) << 4) |
+        (has_floor ? 1ull : 0ull) |
+        (any_coupled ? 2ull : 0ull) |
+        (front_kv_indirect ? 4ull : 0ull)));
+    gkey.push_back(static_cast<uintptr_t>(sl_win));
+    gkey.push_back(static_cast<uintptr_t>(sl_cap));
+    gkey.push_back(m_all_matched_dev);
+    if (!front_kv_indirect) {
+        for (int i = 0; i < chunk; ++i) {
+            gkey.push_back(state_ptrs ? state_ptrs[i] : 0u);
+            gkey.push_back(slot_t_acc ? static_cast<uintptr_t>(slot_t_acc[i]) : 0u);
+            if (any_coupled && slot_tagged_ptrs != nullptr) {
+                gkey.push_back(slot_tagged_ptrs[i]);
+            }
+        }
+    } else if (any_coupled && slot_tagged_ptrs != nullptr) {
+        for (int i = 0; i < chunk; ++i) {
+            gkey.push_back(slot_tagged_ptrs[i]);
+        }
+    }
+    return gkey;
+}
+
+/// Compact batch staging byte-layout descriptor matching `MtpMergedPassState::carve_batch_stage`.
+/// Packs `DraftStepMeta[0..D-1]` contiguously after the front/acc prefix and places legacy `f_pos`
+/// at the tail so `STRATA_MTP_FAST_STAGE=1` uploads only `[0 .. active_bytes(n_drafts))` in 1 H2D.
+struct MtpBatchStageLayout {
+    uint64_t prefix_bytes = 0;
+    uint64_t step_bytes = 0;
+    uint64_t total_bytes = 0;
+
+    uint64_t active_bytes(int n_drafts, bool fast_stage, bool native_rope, int max_steps = 8) const noexcept {
+        if (!fast_stage || !native_rope) return total_bytes;
+        const int lim = (max_steps >= 1) ? max_steps : 1;
+        const int nd = (n_drafts < 1) ? 1 : ((n_drafts > lim) ? lim : n_drafts);
+        const uint64_t act = prefix_bytes + static_cast<uint64_t>(nd) * step_bytes;
+        return (act < total_bytes) ? act : total_bytes;
+    }
+};
+
+inline MtpBatchStageLayout mtp_compute_batch_stage_layout_agx(
+    uint64_t F, uint64_t S, uint64_t NH, uint64_t NKV, uint64_t D,
+    uint64_t qsa_pool_bytes = sizeof(strata::kernels::QsaAttnPools)) noexcept {
+    auto a16 = [](uint64_t n) noexcept -> uint64_t { return (n + 15ull) & ~15ull; };
+    uint64_t used = 0ull;
+    used += a16(F * sizeof(int32_t));
+    used += a16(F * 4u * sizeof(int32_t));
+    used += a16(F * NKV * sizeof(int32_t));
+    used += a16(F * sizeof(const float*));
+    used += a16(F * qsa_pool_bytes);
+    used += a16(F * sizeof(MtpIndirectHostQ4));
+    used += a16(S * sizeof(int32_t));
+    used += a16(S * sizeof(int32_t));
+    used += a16(S * qsa_pool_bytes);
+    const uint64_t prefix = used;
+    const uint64_t step = a16(S * 4u * sizeof(int32_t)) +
+                          a16(S * 4u * sizeof(int32_t)) +
+                          a16(S * NH * sizeof(int32_t)) +
+                          a16(S * NKV * sizeof(int32_t));
+    used += D * step;
+    used += a16(F * NH * sizeof(int32_t));
+    const uint64_t total = (used + 255ull) & ~255ull;
+    return {prefix, step, total};
+}
+
 /// First-principles launch & front-weight-read accounting comparing upstream 2-pass / multi-pass
 /// `draft_slots` (and untrimmed `chain_launch`) against the AGX merged single-pass path.
 struct MtpMergedRooflineMetrics {
     int baseline_front_passes = 1;       ///< upstream: `max_keep` passes (1..4) in multi-slot; 2 in draft_long
     int merged_front_passes = 1;         ///< merged single-pass: ALWAYS 1 single front pass for `[0 .. T_acc - 1]`
-    int baseline_mid_syncs = 0;          ///< upstream multi_mode: `max(0, max_keep - 2)` host stream syncs!
+    int baseline_mid_syncs = 0;          ///< upstream multi_mode: `max(0, max_keep - 2)` host stream syncs.
     int merged_mid_syncs = 0;            ///< merged single-pass: 0 host stream syncs (1 static CUDA Graph)
     int baseline_front_weight_reads = 1; ///< number of times dense front weights are streamed from DRAM
     int merged_front_weight_reads = 1;
     int baseline_draft_kv_writes = 0;    ///< speculative draft cells written into committed `QsaState`
-    int merged_draft_kv_writes = 0;      ///< merged single-pass: ALWAYS 0!
+    int merged_draft_kv_writes = 0;      ///< merged single-pass: ALWAYS 0.
 };
 
 inline MtpMergedRooflineMetrics compute_merged_roofline(int max_keep, int n_drafts,
@@ -341,7 +606,7 @@ inline MtpMergedRooflineMetrics compute_merged_roofline(int max_keep, int n_draf
 namespace cuda {
 
 /// Compact `n_slots` final-accepted rows (`acc_idx[0..n_slots-1]`) from flat merged front buffers
-/// into contiguous `[0..n_slots-1]` rest buffers in 1 CUDA-graph-capturable launch (0 spills).
+/// into contiguous `[0..n_slots-1]` rest buffers in 1 CUDA-graph-capturable launch (0 B ptxas reg-spills).
 void mtp_compact_accepted_rows_agx(const int32_t* acc_idx_d, int n_slots,
                                    const float* R_src, const float* inj_src,
                                    const float* mixed_src, const uint8_t* xq_src,
@@ -351,7 +616,7 @@ void mtp_compact_accepted_rows_agx(const int32_t* acc_idx_d, int n_slots,
                                    void* stream) noexcept;
 
 /// Store ephemeral `(kcur, vcur)` of chained draft step `draft_step` (`0 .. max_draft_kv - 1`)
-/// into private per-slot FP32 scratch (ZERO writes to committed `QsaState st_`, 0 spills).
+/// into private per-slot FP32 scratch (ZERO writes to committed `QsaState st_`, 0 B ptxas reg-spills).
 void mtp_draft_kv_store_agx(const float* kcur, const float* vcur,
                             float* draft_k, float* draft_v,
                             int n_slots, int draft_step, int max_draft_kv,
@@ -359,13 +624,25 @@ void mtp_draft_kv_store_agx(const float* kcur, const float* vcur,
 
 /// Exact FlashDecoding LSE merge of `n_draft_kv` (`1..7`) ephemeral draft KV cells into
 /// committed attention output `attn` using `(part_m, part_l)` already written in `scratch`
-/// by `qsa_decode_attn_*` (0 spills, CUDA-Graph capturable).
+/// by `qsa_decode_attn_*` (0 B ptxas reg-spills, CUDA-Graph capturable).
 void mtp_draft_kv_lse_merge_agx(const float* q, const float* draft_k, const float* draft_v,
                                 const float* scratch, const int32_t* steps_c, float* attn,
                                 int n_q, int n_head, int n_kv_heads, int head_dim,
                                 int n_chunks, long long scratch_stride,
                                 int n_draft_kv, int max_draft_kv, int slot_offset,
                                 void* stream) noexcept;
+
+/// Single-launch indirect Q4_0 KV append across `n_tokens` front rows with optional device-mapped
+/// host-mirror writes (`host_d[step_idx]`, identity logical layout
+/// `((pos / page_size) * kv_heads + h) * page_size + (pos % page_size)`).
+/// Bit-identical (`0.0-ULP`, `memcmp == 0`) to per-slot `kv_append_q4_steps` + `kv_append_q4_indirect`.
+void kv_append_q4_indirect_host_agx(const strata::kernels::QsaAttnPools* pools_d,
+                                    const MtpIndirectHostQ4* host_d,
+                                    const int32_t* steps, int step_stride,
+                                    const float* kcur, const float* vcur,
+                                    int cur_stride, int n_tokens,
+                                    const strata::kernels::QsaShapes& s,
+                                    void* stream) noexcept;
 
 }  // namespace cuda
 
@@ -440,7 +717,7 @@ inline bool is_mtp_capture_fallback_error_agx(const std::string& err) noexcept {
            has("shared expert join");
 }
 
-/// Non-blocking async packed WideLaunchBundle dispatch (ZERO `cudaStreamSynchronize` at launch!).
+/// Non-blocking async packed WideLaunchBundle dispatch (ZERO `cudaStreamSynchronize` at launch).
 /// Launches ONE captured static merged CUDA Graph on `d.stream()` after `wait_ev`, enqueues async
 /// D2H of `[n_drafts, out_stride]` into caller's per-group pinned buffers, and records `done_ev`.
 /// Returns 1 = async launched cleanly (`out_rank_for_item[i]` maps input item `i` to column index in
@@ -452,7 +729,8 @@ int mtp_launch_wide_slots_async_agx(strata::core::MtpDrafter& d,
                                     void* wait_ev, void* done_ev,
                                     int32_t* pinned_out_drafts, float* pinned_out_probs,
                                     int* out_rank_for_item, int& out_stride,
-                                    std::string& err);
+                                    std::string& err,
+                                    bool skip_can_draft_check = false);
 
 // =================================================================================================
 // 4. Deterministic Offline CPU Reference Engine (Parity, Causal Mask & Zero-Pollution Verifier)
@@ -708,7 +986,7 @@ inline CpuDraftRoundOutput run_two_pass_baseline(const CpuMtpModel& m, CpuMtpKvS
     for (int d = 0; d < n_drafts; ++d) {
         const int cell = pos0 + a + d;
         cpu_mtp_front_row(m, cur_hidden.data(), cur_tok, cell, mixed, k_vec, v_vec);
-        kv.write_cell(cell, k_vec.data(), v_vec.data());  // d >= 1 pollutes committed KV!
+        kv.write_cell(cell, k_vec.data(), v_vec.data());  // d >= 1 pollutes committed KV.
         std::vector<float> q(static_cast<size_t>(D));
         cpu_matvec(m.w_q, mixed.data(), q.data(), D, D);
         cpu_rope_apply(q.data(), m.n_head, m.head_dim, cell);
@@ -740,7 +1018,7 @@ inline CpuDraftRoundOutput run_merged_single_pass(const CpuMtpModel& m, CpuMtpKv
     out.logits.resize(static_cast<size_t>(n_drafts));
     out.attn_out.resize(static_cast<size_t>(n_drafts));
 
-    // Strictly committed prefix pages only — NEVER allocates shared KV pages for draft steps!
+    // Strictly committed prefix pages only — NEVER allocates shared KV pages for draft steps.
     kv.prepare_pages(pos0, t_acc);
     ++kv.front_pass_launches;
 
@@ -765,7 +1043,7 @@ inline CpuDraftRoundOutput run_merged_single_pass(const CpuMtpModel& m, CpuMtpKv
             std::vector<float> dk, dv;
             cpu_mtp_front_row(m, cur_hidden.data(), out.drafts[static_cast<size_t>(d - 1)], cell,
                               cur_mixed, dk, dv);
-            // Ephemeral scratch ONLY — ZERO committed KV writes!
+            // Ephemeral scratch ONLY — ZERO committed KV writes.
             ephem_k.push_back(std::move(dk));
             ephem_v.push_back(std::move(dv));
         }

@@ -1,18 +1,9 @@
 #pragma once
-// include/strata/agx/nvme_lz4_stream.hpp - Self-contained AVX2 FP32 Byte-Plane Shuffle +
-// RFC-standard LZ4 streaming block codec for NVMe Delta V2/V3 session persistence.
-//
-// Opt-in via STRATA_NVME_LZ4=1 (default OFF under STRATA_Q4_OPT):
-// - Zero external dependencies (C++20 standard library + optional x86_64 AVX2/SSE4.2 intrinsics).
-// - Exponent-aligned 4-lane FP32 byte-plane shuffle (rotl32(u, 1) groups all 8 IEEE-754 exponent
-//   bits into Plane 0 independent of sign, bit-exact lossless across all 2^32 bit patterns) with
-//   32-float unrolled AVX2 SIMD and portable scalar fallback.
-// - L2-cache-tiled 256 KiB independent blocks (4 x 64 KiB L1/L2-hot planes) with per-plane raw
-//   auto-bypass (zero-copy direct unshuffle for incompressible mantissa planes) and strict <92%
-//   stream auto-bypass (0% worst-case expansion on incompressible payloads).
-// - Strictly bounds-checked RFC LZ4 block decompressor hardened against truncated, overlapping,
-//   integer-overflow, and trailing-garbage streams.
-// - Lock-free work-stealing multi-threaded compression & decompression for <15 ms 60 MiB resume.
+// include/strata/agx/nvme_lz4_stream.hpp - AVX2 FP32 byte-plane shuffle + RFC LZ4 block codec
+// for NVMe Delta V2/V3 session persistence (`STRATA_NVME_LZ4=1`, default 0).
+// Uses exponent-aligned 4-lane FP32 byte-plane shuffle (AVX2 + scalar fallback), 256 KiB tiled
+// blocks with per-plane and <92% stream auto-bypass, bounds-checked decompression, and an atomic
+// work-stealing thread pool (mutex-guarded worker spawn and sleep/wake).
 
 #include <algorithm>
 #include <array>
@@ -27,6 +18,20 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64) || defined(__AVX2__) || defined(__SSE4_2__)
 #include <immintrin.h>
 #endif
@@ -35,6 +40,89 @@
 #endif
 
 namespace strata::core {
+
+/// Foreground inference activity counter: incremented while the serve loop is executing active
+/// prefill/decode so background spill writers and async L2 compressors throttle their LZ4 helper
+/// threads to 2..4 without starving foreground compute. Foreground L3 restore never enters a
+/// background throttle scope and always runs at full 16T.
+inline std::atomic<uint32_t>& nvme_lz4_foreground_busy_count() noexcept {
+    static std::atomic<uint32_t> cnt{0u};
+    return cnt;
+}
+
+inline bool nvme_lz4_foreground_is_busy() noexcept {
+    return nvme_lz4_foreground_busy_count().load(std::memory_order_acquire) > 0u;
+}
+
+struct NvmeLz4ForegroundBusyGuard {
+    bool active = false;
+    explicit NvmeLz4ForegroundBusyGuard(bool enable = true) noexcept : active(enable) {
+        if (active) nvme_lz4_foreground_busy_count().fetch_add(1u, std::memory_order_acq_rel);
+    }
+    ~NvmeLz4ForegroundBusyGuard() noexcept {
+        if (active) nvme_lz4_foreground_busy_count().fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    NvmeLz4ForegroundBusyGuard(const NvmeLz4ForegroundBusyGuard&) = delete;
+    NvmeLz4ForegroundBusyGuard& operator=(const NvmeLz4ForegroundBusyGuard&) = delete;
+};
+
+struct NvmeLz4BgThrottleTls {
+    bool active = false;
+    uint32_t explicit_cap = 0u;
+};
+
+inline NvmeLz4BgThrottleTls& nvme_lz4_bg_throttle_tls() noexcept {
+    thread_local NvmeLz4BgThrottleTls tls{};
+    return tls;
+}
+
+inline bool nvme_lz4_in_bg_context() noexcept {
+    return nvme_lz4_bg_throttle_tls().active;
+}
+
+/// Effective LZ4 worker thread budget for background spill_write / async L2 compression:
+/// - `STRATA_SPILL_BG_LZ4_THREADS=N`: explicit override (`1..16`, or `0` to disable cap).
+/// - Default: `2..4` threads (2 on <=24T hosts, 3 on 25..47T, 4 on >=48T while foreground busy;
+///   up to 4 while foreground idle) so background spill never causes foreground prefill/decode dips.
+inline uint32_t nvme_lz4_bg_spill_threads_for_state(bool fg_busy) noexcept {
+    if (const char* v = std::getenv("STRATA_SPILL_BG_LZ4_THREADS"); v != nullptr && v[0] != '\0') {
+        const int parsed = std::atoi(v);
+        if (parsed <= 0) return 0u;  // 0 disables background cap
+        return static_cast<uint32_t>(std::min(16, parsed));
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (fg_busy) {
+        if (hw <= 24u) return 2u;
+        if (hw < 48u) return 3u;
+        return 4u;
+    }
+    if (hw <= 8u) return 2u;
+    return 4u;
+}
+
+inline uint32_t nvme_lz4_effective_bg_threads() noexcept {
+    const auto& tls = nvme_lz4_bg_throttle_tls();
+    const uint32_t dyn = nvme_lz4_bg_spill_threads_for_state(nvme_lz4_foreground_is_busy());
+    if (tls.explicit_cap > 0u) {
+        return (dyn > 0u) ? std::min(tls.explicit_cap, dyn) : tls.explicit_cap;
+    }
+    return dyn;
+}
+
+struct NvmeLz4BackgroundThrottleScope {
+    NvmeLz4BgThrottleTls prev{};
+    explicit NvmeLz4BackgroundThrottleScope(uint32_t explicit_cap = 0u) noexcept {
+        auto& tls = nvme_lz4_bg_throttle_tls();
+        prev = tls;
+        tls.active = true;
+        tls.explicit_cap = explicit_cap;
+    }
+    ~NvmeLz4BackgroundThrottleScope() noexcept {
+        nvme_lz4_bg_throttle_tls() = prev;
+    }
+    NvmeLz4BackgroundThrottleScope(const NvmeLz4BackgroundThrottleScope&) = delete;
+    NvmeLz4BackgroundThrottleScope& operator=(const NvmeLz4BackgroundThrottleScope&) = delete;
+};
 
 /// Opt-in NVMe Delta V2/V3 AVX2 byte-shuffle + streaming LZ4 switch (default OFF under STRATA_Q4_OPT).
 inline bool nvme_lz4_enabled() noexcept {
@@ -262,7 +350,7 @@ inline uint32_t crc32c_fast(const void* data, size_t len) noexcept {
 //
 // Each 32-bit IEEE-754 float `u` is rotated left by 1 bit: `r = (u << 1) | (u >> 31)`.
 // That places all 8 exponent bits contiguously in byte 3 of `r` independent of sign:
-//   plane0[i] = (r >> 24) & 0xFF   // [e7..e0]      all 8 exponent bits (sign-invariant!)
+//   plane0[i] = (r >> 24) & 0xFF   // [e7..e0]      all 8 exponent bits (sign-invariant)
 //   plane1[i] = (r >> 16) & 0xFF   // [m22..m15]    high mantissa byte
 //   plane2[i] = (r >>  8) & 0xFF   // [m14..m7]     mid mantissa byte
 //   plane3[i] = (r >>  0) & 0xFF   // [m6..m0 | s]  low mantissa + sign bit
@@ -542,7 +630,7 @@ inline size_t lz4_compress_block_impl(const uint8_t* src, size_t src_size,
     return static_cast<size_t>(op - dst);
 }
 
-// ---- Persistent Lazy 16T Lock-Free Multi-Caller Worker Pool for Block Codec ----
+// ---- Persistent Lazy 16T Work-Stealing Worker Pool (atomic job claim; mutex-guarded spawn/wake) ----
 
 class NvmeLz4WorkerPool {
 public:
@@ -565,15 +653,14 @@ public:
     }
 
     // Runs fn(block_idx) across [0, n_blocks) using up to `req_threads` threads (caller + helpers).
-    // Lock-free multi-caller hot path: supports up to 16 concurrent callers sharing the 16T pool
-    // with zero single-caller `busy_` serialization. Deadlock-safe inline fallback if all 16 job
-    // slots are simultaneously saturated.
+    // Supports up to 16 concurrent callers via atomic job-slot claiming (worker spawn/sleep-wake
+    // use mutexes), with inline fallback if all job slots are saturated or called recursively.
     uint32_t parallel_for(uint32_t n_blocks, uint32_t req_threads,
                           const std::function<void(uint32_t)>& fn) {
         if (n_blocks == 0u) return 1u;
         const uint32_t target = (req_threads == 0u) ? default_thread_count() : std::min(req_threads, kMaxWorkers);
         const uint32_t eff_threads = std::min(target, n_blocks);
-        if (eff_threads <= 1u) {
+        if (eff_threads <= 1u || in_worker_flag()) {
             for (uint32_t b = 0; b < n_blocks; ++b) fn(b);
             return 1u;
         }
@@ -616,11 +703,18 @@ public:
         }
 
         // Caller thread participates as worker 0 for zero-idle latency.
-        for (;;) {
-            const uint32_t b = job.next_block.fetch_add(1u, std::memory_order_relaxed);
-            if (b >= n_blocks) break;
-            fn(b);
-            job.done_blocks.fetch_add(1u, std::memory_order_release);
+        {
+            struct InWorkerGuard {
+                bool prev;
+                InWorkerGuard() noexcept : prev(in_worker_flag()) { in_worker_flag() = true; }
+                ~InWorkerGuard() noexcept { in_worker_flag() = prev; }
+            } worker_guard;
+            for (;;) {
+                const uint32_t b = job.next_block.fetch_add(1u, std::memory_order_relaxed);
+                if (b >= n_blocks) break;
+                fn(b);
+                job.done_blocks.fetch_add(1u, std::memory_order_release);
+            }
         }
 
         // Wait until all blocks are finished, then atomically unpublish the slot bit BEFORE
@@ -651,6 +745,23 @@ private:
         std::atomic<uint32_t> in_flight{0u};
         std::atomic<uint32_t> active_helpers{0u};
     };
+
+    static inline bool& in_worker_flag() noexcept {
+        thread_local bool in_worker = false;
+        return in_worker;
+    }
+
+    static inline void lower_worker_thread_priority() noexcept {
+#if defined(_WIN32)
+        (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+        const long tid = ::syscall(SYS_gettid);
+        (void) ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
+        constexpr int kWhoProcess = 1, kClassBestEffort = 2, kLowest = 7, kClassShift = 13;
+        (void) ::syscall(SYS_ioprio_set, kWhoProcess, static_cast<int>(tid),
+                         (kClassBestEffort << kClassShift) | kLowest);
+#endif
+    }
 
     static inline void cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -700,26 +811,33 @@ private:
             const uint32_t bit = 1u << s;
             if ((mask & bit) == 0u) continue;
             JobSlot& job = jobs_[s];
-            if (job.next_block.load(std::memory_order_relaxed) >= job.n_blocks) continue;
 
-            // Dekker enter: increment in_flight BEFORE re-checking active_mask_ under seq_cst.
+            // Dekker enter: increment in_flight BEFORE re-checking active_mask_ under seq_cst
+            // and BEFORE reading any non-atomic field (`job.n_blocks`, `job.max_helpers`, `job.fn`).
             job.in_flight.fetch_add(1u, std::memory_order_seq_cst);
             if ((active_mask_.load(std::memory_order_seq_cst) & bit) != 0u) {
-                const uint32_t helpers_now = job.active_helpers.fetch_add(1u, std::memory_order_acq_rel);
-                if (helpers_now < job.max_helpers) {
-                    const auto* fn = job.fn;
-                    const uint32_t n_blocks = job.n_blocks;
-                    if (fn != nullptr) {
-                        for (;;) {
-                            const uint32_t b = job.next_block.fetch_add(1u, std::memory_order_relaxed);
-                            if (b >= n_blocks) break;
-                            (*fn)(b);
-                            job.done_blocks.fetch_add(1u, std::memory_order_release);
-                            did_work = true;
+                const uint32_t n_blocks = job.n_blocks;
+                if (job.next_block.load(std::memory_order_relaxed) < n_blocks) {
+                    const uint32_t helpers_now = job.active_helpers.fetch_add(1u, std::memory_order_acq_rel);
+                    if (helpers_now < job.max_helpers) {
+                        const auto* fn = job.fn;
+                        if (fn != nullptr) {
+                            struct InWorkerGuard {
+                                bool prev;
+                                InWorkerGuard() noexcept : prev(in_worker_flag()) { in_worker_flag() = true; }
+                                ~InWorkerGuard() noexcept { in_worker_flag() = prev; }
+                            } worker_guard;
+                            for (;;) {
+                                const uint32_t b = job.next_block.fetch_add(1u, std::memory_order_relaxed);
+                                if (b >= n_blocks) break;
+                                (*fn)(b);
+                                job.done_blocks.fetch_add(1u, std::memory_order_release);
+                                did_work = true;
+                            }
                         }
                     }
+                    job.active_helpers.fetch_sub(1u, std::memory_order_release);
                 }
-                job.active_helpers.fetch_sub(1u, std::memory_order_release);
             }
             job.in_flight.fetch_sub(1u, std::memory_order_seq_cst);
         }
@@ -727,6 +845,7 @@ private:
     }
 
     void worker_loop(uint32_t wid) {
+        lower_worker_thread_priority();
         uint32_t empty_polls = 0u;
         for (;;) {
             if (try_help_one_job(wid)) {
@@ -743,9 +862,11 @@ private:
                 continue;
             }
             empty_polls = 0u;
-            // Brief spin before sleeping to absorb back-to-back chunk bursts with ~0 us wakeup.
+            // Brief spin before sleeping to absorb back-to-back chunk bursts with ~0 us wakeup;
+            // shorten spin when foreground compute is busy so idle helpers yield cores immediately.
+            const int max_spins = nvme_lz4_foreground_is_busy() ? 8 : 64;
             bool found = false;
-            for (int spin = 0; spin < 64; ++spin) {
+            for (int spin = 0; spin < max_spins; ++spin) {
                 if (active_mask_.load(std::memory_order_acquire) != 0u) {
                     found = true;
                     break;
@@ -1062,7 +1183,7 @@ inline NvmeLz4CompressResult nvme_lz4_compress_sections(
             uint32_t plane_sz[4] = {0u, 0u, 0u, 0u};
             uint8_t pmask = 0u;
             // Per-plane cap at ~96% so only genuinely compressible planes pay LZ4 decode cost;
-            // incompressible mantissa planes stay zero-copy RAW during decompression!
+            // incompressible mantissa planes stay zero-copy RAW during decompression.
             const size_t max_plane_comp = (static_cast<size_t>(n_floats) * 96u) / 100u;
 
             for (uint32_t k = 0; k < 4u; ++k) {
@@ -1086,7 +1207,7 @@ inline NvmeLz4CompressResult nvme_lz4_compress_sections(
             }
             const size_t total_stored = static_cast<size_t>(wp - dst.data());
             if (pmask == 0u || total_stored >= raw_n) {
-                // No plane compressed usefully -> emit unshuffled RAW so decode is a single memcpy!
+                // No plane compressed usefully -> emit unshuffled RAW so decode is a single memcpy.
                 dst.resize(raw_n);
                 std::memcpy(dst.data(), job.src, raw_n);
                 block_plane_mask[bi] = 0xFFu;
@@ -1116,7 +1237,13 @@ inline NvmeLz4CompressResult nvme_lz4_compress_sections(
         }
     };
 
-    const uint32_t eff_req_threads = (total_raw < size_t(512) * 1024u) ? 1u : max_threads;
+    uint32_t eff_req_threads = (total_raw < size_t(512) * 1024u) ? 1u : max_threads;
+    if (eff_req_threads != 1u && nvme_lz4_in_bg_context()) {
+        const uint32_t bg_cap = nvme_lz4_effective_bg_threads();
+        if (bg_cap > 0u) {
+            eff_req_threads = (eff_req_threads == 0u) ? bg_cap : std::min(eff_req_threads, bg_cap);
+        }
+    }
     res.threads_used = nvme_lz4_detail::NvmeLz4WorkerPool::instance().parallel_for(
         n_blocks, eff_req_threads, compress_one);
 
@@ -1386,7 +1513,7 @@ inline bool nvme_lz4_decompress_sections(
                             failed.store(true, std::memory_order_relaxed);
                             return;
                         }
-                        // Zero-copy direct pointer into input stream for raw mantissa planes!
+                        // Zero-copy direct pointer into input stream for raw mantissa planes.
                         plane_ptrs[k] = sp;
                     } else {
                         uint8_t* scratch_k = tl_planes.data() + static_cast<size_t>(k) * n_floats;

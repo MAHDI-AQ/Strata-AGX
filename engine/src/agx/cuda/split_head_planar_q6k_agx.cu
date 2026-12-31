@@ -1,20 +1,8 @@
-// src/agx/cuda/split_head_planar_q6k_agx.cu - In-Place 16-Row Block-Planar Q6_K (hi4/lo2)
-// Exact 2-Pass Screening with PTX Directed-Rounding Outward Enclosure & 0.0-ULP Pass-2 Rescore
-// (`STRATA_SPLIT_HEAD_PLANAR_Q6K=1`, default 0; sm_80+; 0 B STACK/LOCAL spills).
-//
-// Self-contained -rdc=false CUDA sidecar TU (compiled WITHOUT `-use_fast_math` for exact IEEE-754
-// directed rounding `__fmul_ru`, `__fmaf_ru`, `__fsub_rd`, `__fadd_ru`, `__float2half_ru`):
-//   1. In-place load-time repack (`+0.00 MiB` VRAM, 26,880 B SMEM/16-row tile, `0` opt-in SMEM)
-//      + exact AoS `gather_rows` unpack (`memcmp == 0`).
-//   2. Pass-1 Form B exact-interval screening over `hi4/sc/d` ONLY (`69.52%` bytes, 100% skips `lo2`),
-//      `L2::evict_first` (`createpolicy.fractional.L2::evict_first.b64` + `cp.async.cg.L2::cache_hint`),
-//      zero bank conflicts (`sw_hi4[2][64][36]`), zero `LDS.U16`, zero `__funnelshift_r`,
-//      exact PTX outward enclosure (`m_safe = __fmaf_ru(m, 1.002f, 1e-6f)` -> `[lo, hi]`),
-//      and L2-resident rounded-UP FP16 `d_row_hi_f16` (`STG.E`, NOT `.cs`).
-//   3. Clustering-immune threshold (`tau_64` / `tau_1`) + L2-hot warp-ballot row filter (fail-closed
-//      on >18% survival or non-finite -> exact 1-pass planar fallback).
-//   4. 1-warp/row Pass-2 exact rescore reproducing `bm64_eval_q6k_nrange`'s `(chunk, n, half16, qid)`
-//      FP32 FMA order bit-for-bit (`0.0-ULP` `memcmp == 0` across `TP1==TP2==TP3==TP4` & `native_mmvq`).
+// src/agx/cuda/split_head_planar_q6k_agx.cu - In-place 16-row block-planar Q6_K (hi4/lo2)
+// two-pass exact screening and rescore (`STRATA_SPLIT_HEAD_PLANAR_Q6K=1`, default 0; sm_80+;
+// 0 B ptxas reg-spills). Compiled without `-use_fast_math` for IEEE-754 directed-rounding
+// interval bounds (`__fmul_ru`/`__fmaf_ru`/`__fsub_rd`/`__fadd_ru`) and 0-ULP Pass-2 rescore
+// matching `bm64_eval_q6k_nrange`; falls back to 1-pass exact on >18% survival or non-finite.
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/split_head_planar_q6k.hpp"
@@ -47,15 +35,10 @@ static_assert(sizeof(PlanarQ81Block) == 36, "PlanarQ81Block must be 36 B");
 
 #if defined(__CUDACC__)
 
-__device__ __forceinline__ uint64_t planar_l2_evict_first_policy() {
-    return 0ull;
-}
-
-__device__ __forceinline__ void planar_cp_async_16_ef(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
-    (void) pol;
+__device__ __forceinline__ void planar_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    // Dossier Trap #2: NEVER emit .L2::cache_hint on cp.async.cg (triggers CUDA 715 illegal instruction on sm_89).
+    // Omit .L2::cache_hint on cp.async.cg (unsupported on sm_89).
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
                  :: "r"(saddr), "l"(gmem_ptr)
                  : "memory");
@@ -342,7 +325,7 @@ __device__ __forceinline__ void planar_row_plane_ptrs(
 __device__ __forceinline__ void planar_stage_chunk_pass1(
     const uint8_t* planar_w, int nsb, int full_rows, int shard_rows, int m0, int chunk,
     uint32_t (*sw_hi4)[kPlanarHi4Stride], int8_t (*s_sc)[16], uint16_t* s_d,
-    int tid, uint64_t l2_pol) {
+    int tid) {
     // 1. 64 rows * 8 x 16B = 512 x 16B async loads for hi4 (2 loads/thread @ 256 threads).
 #pragma unroll
     for (int iter = 0; iter < 2; ++iter) {
@@ -356,7 +339,7 @@ __device__ __forceinline__ void planar_stage_chunk_pass1(
             planar_row_plane_ptrs(planar_w, nsb, full_rows, gr, p_hi4, p_sc, p_d, p_lo2);
             const uint8_t* src = p_hi4 + static_cast<size_t>(chunk) * kPlanarQ6kHi4SbBytes + v4 * 16;
             if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
-                planar_cp_async_16_ef(dst4, src, l2_pol);
+                planar_cp_async_16(dst4, src);
             } else {
                 const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
                 *dst4 = make_uint4(s32[0], s32[1], s32[2], s32[3]);
@@ -375,7 +358,7 @@ __device__ __forceinline__ void planar_stage_chunk_pass1(
             planar_row_plane_ptrs(planar_w, nsb, full_rows, gr, p_hi4, p_sc, p_d, p_lo2);
             const uint8_t* sc_src = p_sc + static_cast<size_t>(chunk) * kPlanarQ6kScSbBytes;
             if ((reinterpret_cast<uintptr_t>(sc_src) & 15u) == 0u) {
-                planar_cp_async_16_ef(sc_dst, sc_src, l2_pol);
+                planar_cp_async_16(sc_dst, sc_src);
             } else {
                 const uint16_t* s16 = reinterpret_cast<const uint16_t*>(sc_src);
                 uint16_t* d16 = reinterpret_cast<uint16_t*>(s_sc[r]);
@@ -393,8 +376,8 @@ __device__ __forceinline__ void planar_stage_chunk_pass1(
 __device__ __forceinline__ void planar_stage_chunk_exact(
     const uint8_t* planar_w, int nsb, int full_rows, int shard_rows, int m0, int chunk,
     uint32_t (*sw_hi4)[kPlanarHi4Stride], uint32_t (*sw_lo2)[kPlanarLo2Stride],
-    int8_t (*s_sc)[16], uint16_t* s_d, int tid, uint64_t l2_pol) {
-    planar_stage_chunk_pass1(planar_w, nsb, full_rows, shard_rows, m0, chunk, sw_hi4, s_sc, s_d, tid, l2_pol);
+    int8_t (*s_sc)[16], uint16_t* s_d, int tid) {
+    planar_stage_chunk_pass1(planar_w, nsb, full_rows, shard_rows, m0, chunk, sw_hi4, s_sc, s_d, tid);
     // 64 rows * 4 x 16B = 256 x 16B async loads for lo2 (1 load/thread @ 256 threads).
     {
         const int r  = tid >> 2;
@@ -406,7 +389,7 @@ __device__ __forceinline__ void planar_stage_chunk_exact(
             planar_row_plane_ptrs(planar_w, nsb, full_rows, gr, p_hi4, p_sc, p_d, p_lo2);
             const uint8_t* src = p_lo2 + static_cast<size_t>(chunk) * kPlanarQ6kLo2SbBytes + v4 * 16;
             if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
-                planar_cp_async_16_ef(dst4, src, l2_pol);
+                planar_cp_async_16(dst4, src);
             } else {
                 const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
                 uint16_t* d16 = reinterpret_cast<uint16_t*>(dst4);
@@ -606,7 +589,7 @@ q6k_screen_xmeta_kernel(const PlanarQ81Block* xq, int nsb, int T,
         const int8_t* qp = blk.qs + half16 * 16;
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            const int xi = static_cast<int>(qp[i]);   // Widen BEFORE abs (int8_t(-128) safe!)
+            const int xi = static_cast<int>(qp[i]);   // Widen BEFORE abs (int8_t(-128) safe)
             qsum += xi;
             asum += (xi < 0) ? -xi : xi;
         }
@@ -619,7 +602,7 @@ q6k_screen_xmeta_kernel(const PlanarQ81Block* xq, int nsb, int T,
 }
 
 // =================================================================================================
-// Kernel 4: Pass-1 Form B Outward-Enclosure Screener (`hi4/sc/d` ONLY -> 69.52% bytes!)
+// Kernel 4: Pass-1 Form B Outward-Enclosure Screener (`hi4/sc/d` ONLY -> 69.52% bytes)
 // =================================================================================================
 
 template <bool FlashMode>
@@ -647,7 +630,6 @@ q6k_planar_screen_pass1_kernel(
     const int nb32        = nsb * 8;
     const int full_rows   = (shard_rows / kPlanarQ6kTileRows) * kPlanarQ6kTileRows;
     const int sentinel_id = (full_n_vocab > 0) ? full_n_vocab : INT_MAX;
-    const uint64_t l2_pol = planar_l2_evict_first_policy();
     const bool has_nf_w   = (d_has_nonfinite_w != nullptr) && (*d_has_nonfinite_w != 0u);
 
     __shared__ union {
@@ -705,7 +687,7 @@ q6k_planar_screen_pass1_kernel(
         float m_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
         planar_stage_chunk_pass1(planar_w, nsb, full_rows, shard_rows, m0, 0,
-                                 sw_hi4[0], s_sc[0], s_d[0], tid, l2_pol);
+                                 sw_hi4[0], s_sc[0], s_d[0], tid);
         planar_cp_async_commit();
 
 #pragma unroll 1
@@ -714,7 +696,7 @@ q6k_planar_screen_pass1_kernel(
             const int nxt = cur ^ 1;
             if (chunk + 1 < nsb) {
                 planar_stage_chunk_pass1(planar_w, nsb, full_rows, shard_rows, m0, chunk + 1,
-                                         sw_hi4[nxt], s_sc[nxt], s_d[nxt], tid, l2_pol);
+                                         sw_hi4[nxt], s_sc[nxt], s_d[nxt], tid);
             }
             planar_cp_async_commit();
             planar_load_q81_chunk(xq, s_xq, s_dx, 0, T, nb32, chunk * 8, tid);
@@ -853,7 +835,7 @@ q6k_planar_screen_pass1_kernel(
                     }
                     mask0 = __shfl_sync(0xFFFFFFFFu, mask0, 0);
                     mask1 = __shfl_sync(0xFFFFFFFFu, mask1, 0);
-                    // All-zero grammar-mask tile skip ONLY when !has_nf_w && x_nf == 0!
+                    // All-zero grammar-mask tile skip ONLY when !has_nf_w && x_nf == 0.
                     if ((mask0 | mask1) == 0u && !has_nf_w && x_nf == 0u) {
                         if (ok0) d_row_hi_f16[static_cast<size_t>(t) * static_cast<size_t>(shard_rows) + r0] = 0xFC00u;
                         if (ok1) d_row_hi_f16[static_cast<size_t>(t) * static_cast<size_t>(shard_rows) + r1] = 0xFC00u;
@@ -935,7 +917,7 @@ q6k_planar_screen_pass1_kernel(
             if (lo1 == 0.0f) lo1 = 0.0f;
             if (hi1 == 0.0f) hi1 = 0.0f;
 
-            // Write rounded-UP FP16 upper bound into L2-hot global buffer (normal STG, NOT .cs!).
+            // Write rounded-UP FP16 upper bound into L2-hot global buffer (normal STG, NOT .cs).
             // Any non-finite raw bound becomes +Inf FP16 (0x7C00) even if grammar-masked so Pass-2 preserves nf.
             if (ok0) {
                 const uint16_t h16 = raw_nf0 ? 0x7C00u
@@ -1166,7 +1148,7 @@ __device__ __forceinline__ float planar_eval_exact_row_warp(
         const float sd_h0 = __fmul_rn(__fmul_rn(d_sb, static_cast<float>(sc_sb[2 * b])), dx_b);
         const float sd_h1 = __fmul_rn(__fmul_rn(d_sb, static_cast<float>(sc_sb[2 * b + 1])), dx_b);
 
-        // Exact (n=0..1, half16=0..1, qid=0..3) FP32 FMA order matching bm64_eval_q6k_nrange bit-for-bit!
+        // Exact (n=0..1, half16=0..1, qid=0..3) FP32 FMA order matching bm64_eval_q6k_nrange bit-for-bit.
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
 #pragma unroll
@@ -1333,7 +1315,7 @@ q6k_planar_exact_rescore_pass2_kernel(
             if (lane == 0) s_batch8[warp] = make_int2(i_fin, __float_as_int(v_fin));
             __syncthreads();
             if (warp == 0) {
-                // Warp 0 merges the 8 new scored rows into s_cta_cand[0..63] via exact bitonic merge!
+                // Warp 0 merges the 8 new scored rows into s_cta_cand[0..63] via exact bitonic merge.
                 float bv0 = (lane < 8) ? __int_as_float(s_batch8[lane].y) : __int_as_float(0xff800000);
                 int   bi0 = (lane < 8) ? s_batch8[lane].x : sentinel_id;
                 float bv1 = __int_as_float(0xff800000);
@@ -1461,7 +1443,6 @@ q6k_planar_exact_1pass_logits_kernel(
     const int grp_t     = min(kPlanarMaxT16, T - tok_start);
     const int nb32      = nsb * 8;
     const int full_rows = (shard_rows / kPlanarQ6kTileRows) * kPlanarQ6kTileRows;
-    const uint64_t l2_pol = planar_l2_evict_first_policy();
 
     __shared__ alignas(16) uint32_t sw_hi4[2][kPlanarTileM][kPlanarHi4Stride]; // 18,432 B
     __shared__ alignas(16) uint32_t sw_lo2[2][kPlanarTileM][kPlanarLo2Stride]; // 10,240 B
@@ -1473,7 +1454,7 @@ q6k_planar_exact_1pass_logits_kernel(
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     planar_stage_chunk_exact(planar_w, nsb, full_rows, shard_rows, m0, 0,
-                             sw_hi4[0], sw_lo2[0], s_sc[0], s_d[0], tid, l2_pol);
+                             sw_hi4[0], sw_lo2[0], s_sc[0], s_d[0], tid);
     planar_cp_async_commit();
 
 #pragma unroll 1
@@ -1482,7 +1463,7 @@ q6k_planar_exact_1pass_logits_kernel(
         const int nxt = cur ^ 1;
         if (chunk + 1 < nsb) {
             planar_stage_chunk_exact(planar_w, nsb, full_rows, shard_rows, m0, chunk + 1,
-                                     sw_hi4[nxt], sw_lo2[nxt], s_sc[nxt], s_d[nxt], tid, l2_pol);
+                                     sw_hi4[nxt], sw_lo2[nxt], s_sc[nxt], s_d[nxt], tid);
         }
         planar_cp_async_commit();
         planar_load_q81_chunk(xq, s_xq, s_dx, tok_start, grp_t, nb32, chunk * 8, tid);
@@ -1501,7 +1482,7 @@ q6k_planar_exact_1pass_logits_kernel(
             const int t0 = tok_base + 2 * tig;
             const int t1 = t0 + 1;
 
-            // Exact (n=0..1, half16=0..1, qid=0..3) FMA order matching bm64_eval_q6k_nrange bit-for-bit!
+            // Exact (n=0..1, half16=0..1, qid=0..3) FMA order matching bm64_eval_q6k_nrange bit-for-bit.
 #pragma unroll 1
             for (int n = 0; n < 2; ++n) {
 #pragma unroll 1
@@ -1590,7 +1571,6 @@ q6k_planar_exact_1pass_fallback_kernel(
     const int nb32        = nsb * 8;
     const int full_rows   = (shard_rows / kPlanarQ6kTileRows) * kPlanarQ6kTileRows;
     const int sentinel_id = (full_n_vocab > 0) ? full_n_vocab : INT_MAX;
-    const uint64_t l2_pol = planar_l2_evict_first_policy();
 
     __shared__ union {
         struct {
@@ -1640,7 +1620,7 @@ q6k_planar_exact_1pass_fallback_kernel(
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         planar_stage_chunk_exact(planar_w, nsb, full_rows, shard_rows, m0, 0,
-                                 sw_hi4[0], sw_lo2[0], s_sc[0], s_d[0], tid, l2_pol);
+                                 sw_hi4[0], sw_lo2[0], s_sc[0], s_d[0], tid);
         planar_cp_async_commit();
 
 #pragma unroll 1
@@ -1649,7 +1629,7 @@ q6k_planar_exact_1pass_fallback_kernel(
             const int nxt = cur ^ 1;
             if (chunk + 1 < nsb) {
                 planar_stage_chunk_exact(planar_w, nsb, full_rows, shard_rows, m0, chunk + 1,
-                                         sw_hi4[nxt], sw_lo2[nxt], s_sc[nxt], s_d[nxt], tid, l2_pol);
+                                         sw_hi4[nxt], sw_lo2[nxt], s_sc[nxt], s_d[nxt], tid);
             }
             planar_cp_async_commit();
             planar_load_q81_chunk(xq, s_xq, s_dx, tok_start, grp_t, nb32, chunk * 8, tid);
@@ -1936,6 +1916,8 @@ q6k_planar_fallback_merge_kernel(
 bool split_head_planar_q6k_repack_inplace(void* d_weights, int n_in, int rows,
                                           uint32_t* d_has_nonfinite_w, void* stream) noexcept {
     if (d_weights == nullptr || !planar_q6k_geometry_supported(14, n_in, rows)) return false;
+    if ((reinterpret_cast<uintptr_t>(d_weights) & 15u) != 0u) return false;
+    if (d_has_nonfinite_w != nullptr && (reinterpret_cast<uintptr_t>(d_has_nonfinite_w) & 3u) != 0u) return false;
 #if defined(__CUDACC__)
     const int nsb = n_in / 256;
     const int n_tiles = rows / kPlanarQ6kTileRows;
@@ -1950,12 +1932,14 @@ bool split_head_planar_q6k_repack_inplace(void* d_weights, int n_in, int rows,
     if (n_tiles > 0) {
         q6k_repack_tile16_inplace_kernel<<<static_cast<unsigned>(n_tiles), 256u, 0, cs>>>(
             static_cast<uint8_t*>(d_weights), nsb, d_has_nonfinite_w);
+        if (cudaGetLastError() != cudaSuccess) return false;
     }
     if (tail_rows > 0) {
         q6k_repack_tail_inplace_kernel<<<static_cast<unsigned>(tail_rows), 128u, 0, cs>>>(
             static_cast<uint8_t*>(d_weights), nsb, n_tiles * kPlanarQ6kTileRows, d_has_nonfinite_w);
+        if (cudaGetLastError() != cudaSuccess) return false;
     }
-    return cudaGetLastError() == cudaSuccess;
+    return true;
 #else
     (void) d_has_nonfinite_w; (void) stream;
     return false;
@@ -1966,7 +1950,11 @@ bool split_head_planar_q6k_gather_rows(const void* d_planar_weights, int n_in, i
                                        const int32_t* d_local_ids, int64_t n_rows,
                                        uint8_t* d_aos_out, void* stream) noexcept {
     if (d_planar_weights == nullptr || d_local_ids == nullptr || d_aos_out == nullptr ||
-        n_rows <= 0 || !planar_q6k_geometry_supported(14, n_in, total_rows)) {
+        n_rows <= 0 || n_rows > 0x7FFFFFFFll || !planar_q6k_geometry_supported(14, n_in, total_rows)) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(d_planar_weights) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_local_ids) & 3u) != 0u) {
         return false;
     }
 #if defined(__CUDACC__)
@@ -2063,6 +2051,11 @@ bool split_head_planar_q6k_materialize_logits(const void* d_planar_weights, cons
         T < 1 || !planar_q6k_geometry_supported(14, n_in, shard_rows)) {
         return false;
     }
+    if ((reinterpret_cast<uintptr_t>(d_planar_weights) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(xq) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(out_logits) & 3u) != 0u) {
+        return false;
+    }
 #if defined(__CUDACC__)
     const int nsb = n_in / 256;
     const unsigned grid_x = static_cast<unsigned>((shard_rows + kPlanarTileM - 1) / kPlanarTileM);
@@ -2089,7 +2082,17 @@ static bool launch_planar_q6k_screen_impl(
     const Topk64PenaltyTable* pen_table, const Topk64GrammarMaskTable* grammar_table) noexcept {
     if (d_planar_weights == nullptr || xq == nullptr || out_pkt == nullptr ||
         T < 1 || T > sc.max_t || shard_rows != sc.shard_rows || n_in != sc.n_in ||
+        sc.device < 0 || sc.d_has_nonfinite_w == nullptr || sc.d_x_nonfinite == nullptr ||
+        sc.d_xs16 == nullptr || sc.d_xa16 == nullptr || sc.d_row_hi_f16 == nullptr ||
+        sc.d_sub_lo == nullptr || sc.d_tau == nullptr || sc.d_surv_rows == nullptr ||
+        sc.d_surv_count == nullptr || sc.d_overflow == nullptr || sc.d_pass2_cand == nullptr ||
+        sc.d_pass2_pkt16 == nullptr || sc.d_pass2_nf == nullptr ||
         !planar_q6k_geometry_supported(14, n_in, shard_rows)) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(d_planar_weights) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(xq) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(out_pkt) & 3u) != 0u) {
         return false;
     }
 #if defined(__CUDACC__)
@@ -2134,7 +2137,7 @@ static bool launch_planar_q6k_screen_impl(
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // Wide T > 16: exact 1-pass planar chunks of 16 rows (0.0-ULP, zero SMEM overflow, 0 spills).
+    // Wide T > 16: exact 1-pass planar chunks of 16 rows (0.0-ULP, zero SMEM overflow, 0 B ptxas reg-spills).
     for (int t0 = 0; t0 < T; t0 += kPlanarMaxT16) {
         const int grp_t = std::min(kPlanarMaxT16, T - t0);
         if (cudaMemsetAsync(sc.d_pass2_nf, 0,

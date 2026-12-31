@@ -263,7 +263,7 @@ class TestFastMarkedTokenizer(unittest.TestCase):
             history = ""
             for turn in range(12):
                 history += _sample_chat_turn(turn, body_lines=6)
-                # Include store=False count probe between turns (L213 contract).
+                # Include store=False count probe between turns.
                 probe_txt = history + "<|im_start|>assistant\n"
                 self.assertEqual(
                     fast_pe.encode(probe_txt, store=False),
@@ -565,6 +565,34 @@ class TestFastMarkedTokenizer(unittest.TestCase):
             time.sleep(0.05)
         still_alive = [pid for pid in pids if _pid_alive(pid)]
         self.assertEqual(still_alive, [], f"orphan worker PIDs survived atexit: {still_alive}")
+
+    def test_11_cpp_bpe_fail_closed_guards_and_special_token_presplit(self):
+        """P0 tokenizer rule: C++ PackBpeCodec fails closed on nfc=True / unsupported pre and never sees special tokens."""
+        tok_nfc = _make_mini_bpe_tokenizer(pre="qwen4", normalizer="nfc")
+        self.assertIsNone(TFM._CppPackBpeBackend.try_create(tok_nfc))
+
+        for bad_pre in ("o200k", "deepseek3", "nemochonk"):
+            tok_other = _make_mini_bpe_tokenizer(pre=bad_pre)
+            self.assertIsNone(TFM._CppPackBpeBackend.try_create(tok_other))
+
+        tok_q4 = _make_mini_bpe_tokenizer(pre="qwen4")
+        with mock.patch.dict(os.environ, {"STRATA_BPE_LIB": "/nonexistent/path/libstrata_bpe.so"}, clear=False):
+            self.assertIsNone(TFM._CppPackBpeBackend.try_create(tok_q4))
+
+        # Verify special-token partitioning always runs BEFORE plain encoding even when C++ backend is active.
+        special_prompt = (
+            "<|im_start|>system\nYou are helpful.<|im_end|>\n"
+            "<|im_start|>user\n<|vision_start|>Image caption 🚀 café<|im_end|>\n"
+            "<|im_start|>assistant\n<think>plan</think><tool_call>{\"name\":\"read\"}</tool_call>"
+        )
+        proxy = TFM.FastMarkedTokenizerProxy(tok_q4, workers=0)
+        try:
+            got_ids, got_marks = proxy.encode_marked(special_prompt, parse_special=True)
+            ref_ids, ref_marks = tok_q4.encode_marked(special_prompt, parse_special=True)
+            self.assertEqual(got_ids, ref_ids)
+            self.assertEqual(got_marks, ref_marks)
+        finally:
+            proxy.close()
 
 
 if __name__ == "__main__":

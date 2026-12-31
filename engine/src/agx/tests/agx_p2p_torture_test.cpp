@@ -466,7 +466,7 @@ void run_direction_worker(const Options& opt, int hop_bit, int src_dev, int dst_
         if (iter > 0 && now >= deadline) break;
         const int slot = static_cast<int>(iter & (kSlots - 1));
 
-        // 1) 128 KiB decode-sized transfer (100% bitwise CRC32 verified every iteration!)
+        // 1) 128 KiB decode-sized transfer (100% bitwise CRC32 verified every iteration)
         {
             const auto t0 = Clock::now();
             std::string cerr;
@@ -602,7 +602,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Probe & enable P2P strictly for selected pairs (fail-closed under strict IOMMU!).
+    // Probe & enable P2P strictly for selected pairs (fail-closed under strict IOMMU).
     for (auto& p : pairs) {
 #if defined(__linux__)
         const bool strict = strata::core::detail::linux_bdf_strict_iommu(bdfs[static_cast<size_t>(p.dev_a)]) ||

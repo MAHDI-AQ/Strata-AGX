@@ -92,7 +92,7 @@ void test_packed_conveyor_isolation_and_packing() {
     CHECK(prefill_packed_conveyor_enabled_agx(), "STRATA_PF_PACKED_CONVEYOR=1 enables packed conveyor");
 
     // 2. Pack 24 multi-agent segments with odd tails (1, 13, 31, 63, 127, 513, 1025, 2048...)
-    //    into <= 1024-tok super-batches across 4 simulated stages and verify EXACT 0-ULP isolation!
+    //    into <= 1024-tok super-batches across 4 simulated stages and verify EXACT 0-ULP isolation.
     constexpr size_t kAgents = 24;
     const int64_t odd_lens[8] = {1, 13, 31, 63, 127, 513, 1025, 1537};
     std::vector<std::vector<int64_t>> prompts(kAgents);
@@ -107,7 +107,7 @@ void test_packed_conveyor_isolation_and_packing() {
         for (int64_t t = 0; t < len; ++t) {
             prompts[a][static_cast<size_t>(t)] = static_cast<int64_t>((a + 1) * 10000 + t * 7 + 3);
         }
-        // Pre-seed distinct warm histories per agent to catch any cross-tenant state bleed!
+        // Pre-seed distinct warm histories per agent to catch any cross-tenant state bleed.
         serial_st[a].gdn_state = static_cast<double>(a + 1) * 13.5;
         packed_st[a].gdn_state = serial_st[a].gdn_state;
         serial_st[a].ple_prev[0] = static_cast<int32_t>(a * 3 + 1);
@@ -228,7 +228,7 @@ void test_idle_aware_64_64_green_ctx_and_gates() {
     CHECK(green_resolve_prefill_sms_from_spec_agx(0, nullptr, 82, 8, 6, true) == 40, "pp_micro_green 3090 -> 40 SMs");
     CHECK(green_resolve_prefill_sms_from_spec_agx(32, nullptr, 128, 8, 9, true) == 32, "explicit base_req wins");
 
-    // 3. Idle-aware GreenCtx binding: 0 active slots -> full 128/82 SMs (false); >=1 slot -> 64/64 (true)!
+    // 3. Idle-aware GreenCtx binding: 0 active slots -> full 128/82 SMs (false); >=1 slot -> 64/64 (true)
     CHECK(!green_idle_aware_bind_prefill_agx(true, true, false, false), "idle (0 slots) stays on full SMs");
     CHECK(green_idle_aware_bind_prefill_agx(true, true, true, false), "batch_on -> binds 64/64 prefill_cs");
     CHECK(green_idle_aware_bind_prefill_agx(true, true, false, true), "pipe_inflight -> binds 64/64 prefill_cs");
@@ -277,7 +277,7 @@ void test_idle_aware_64_64_green_ctx_and_gates() {
     gi.any_stream_capturing = true;
     CHECK(!evaluate_badmit_conc_green_gate_agx(gi).allow_concurrent, "CUDA Graph capture rejected");
 
-    // Cohort gate: legacy blocks warm pfx & from_ckpt; pp_micro_green unblocks both!
+    // Cohort gate: legacy blocks warm pfx & from_ckpt; pp_micro_green unblocks both.
     BadmitConcGreenCohortInput ci{};
     ci.n_valid_tickets = 12;
     ci.any_warm_pfx = true;
@@ -301,12 +301,12 @@ void test_idle_aware_64_64_green_ctx_and_gates() {
     pp_micro_green_reset_for_tests_agx();
 }
 
-void test_ks70a_3f_floor_and_kv_mode1_guard() {
+void test_park_floor_and_kv_mode1_guard() {
     using namespace strata::agx;
 
-    // 1. Device 1 (3F) default park floor lowered 1200 -> 600 MiB (equal across all 4 GPUs).
+    // 1. Default park floor is uniform 600 MiB across all 4 GPUs.
     CHECK(contig_parse_park_floor_mib_agx("", 0) == 600, "dev 0 default park floor == 600 MiB");
-    CHECK(contig_parse_park_floor_mib_agx("", 1) == 600, "dev 1 (3F) default park floor lowered to 600 MiB");
+    CHECK(contig_parse_park_floor_mib_agx("", 1) == 600, "dev 1 default park floor == 600 MiB");
     CHECK(contig_parse_park_floor_mib_agx("", 2) == 600, "dev 2 default park floor == 600 MiB");
     CHECK(contig_parse_park_floor_mib_agx("", 3) == 600, "dev 3 default park floor == 600 MiB");
     CHECK(contig_parse_park_floor_mib_agx("600,900,600,600", 1) == 900, "explicit per-dev override still honored");
@@ -351,7 +351,7 @@ void test_ks70a_3f_floor_and_kv_mode1_guard() {
 int main() {
     test_packed_conveyor_isolation_and_packing();
     test_idle_aware_64_64_green_ctx_and_gates();
-    test_ks70a_3f_floor_and_kv_mode1_guard();
+    test_park_floor_and_kv_mode1_guard();
     if (g_fail > 0) {
         std::fprintf(stderr, "agx_packed_conveyor_64gc_test: %d FAILURE(S)\n", g_fail);
         return 1;

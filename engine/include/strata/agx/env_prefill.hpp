@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace strata::agx {
 
@@ -24,12 +25,22 @@ struct PrefillEnvFlags {
 
     // ---- PP4 Micro-Chunking & SGLang CPP Dynamic Shrinking (`STRATA_PP4_MICRO_CHUNK`) ----
     // 0 = off (upstream-identical); 1 = auto PP4 micro-chunking (caps 4-stage 4096 chunks at 2048
-    // to cut 47K fill/drain bubble 20.0% -> 11.1%); >= 512 = explicit micro-chunk token cap.
+    // to cut 47K fill/drain bubble 20.0% -> 11.1%); 2 = 1-release backward-compatible alias for
+    // `STRATA_PREFILL_STAGE_MICRO_CHUNK=1`; >= 512 = explicit micro-chunk token cap.
     // Setting STRATA_PP4_MICRO_CHUNK=dynamic or STRATA_PP4_DYNAMIC_SHRINK=1 enables smooth
     // context-length chunk shrinking over 131K-262K to equalize per-chunk QSA latency and collapse
     // pipeline drain bubbles (gamma = 0.50 at P_ref = 131072, floor >= max(512, stream_all_min)).
     int64_t pp4_micro_chunk_val = 0;
     int64_t pp4_dynamic_shrink = 0;        // STRATA_PP4_DYNAMIC_SHRINK (0=off, 1=default 50% @131K, or 10..200 percent)
+
+    // ---- Opt-In Dual-Rig Stage Cost-Model Micro-Chunk (`STRATA_PREFILL_STAGE_MICRO_CHUNK=1`, default 0) ----
+    // 1-release backward-compatible alias: `STRATA_PP4_MICRO_CHUNK=2`.
+    // Selects PP4 (<=12K->1024, >12K->2048) & PP2 (<=8K->1024, <=49K->2048, >49K->4096) strictly
+    // clamped to `eff_floor = align_up_256(max(1024, live stream_all_min()))` (preserves fused_bufs).
+    // Precedence: explicit `STRATA_PREFILL_STAGE_MICRO_CHUNK` (0 or 1) overrides `STRATA_PP4_MICRO_CHUNK=2`;
+    // `STRATA_PP4_MICRO_CHUNK=1` (legacy PP4 2048 cap) or `>= 512` applies when this flag is unset/0, and
+    // if both are enabled (`=1` + `=1`), stage micro-chunk refines within `<= cap` (>= `eff_floor`).
+    bool prefill_stage_micro_chunk = false;
 
     // ---- Opt-In Producer-Fused HC-Mix / RMSNorm -> Q8_1 (`STRATA_PF_FUSE_RMS_Q8=1`, default 0) ----
     // Eliminates the redundant 32 MiB FP32 m.mixed DRAM round-trip before MoE INT8 TC prefill.
@@ -61,9 +72,9 @@ struct PrefillEnvFlags {
     int64_t sm86_l2_persist_mib = 0;
     int64_t sm86_l2_persist_kib = 0;
 
-    // ---- Opt-In sm_80+ PTX L2::evict_first Streaming Loads (`STRATA_SM86_L2_EVICT_FIRST=1` or `STRATA_MOE_RO_EVICT_FIRST=1`, default 0) ----
-    // Emits LDGSTS.E.BYPASS.128.EF (`cp.async.cg.shared.global.L2::128B.L2::cache_hint`) in W64 TC MoE kernels
-    // on sm_86 and sm_89 so streamed expert weights never evict hot persisting activations from L2.
+    // ---- Opt-In sm_80+ PTX L2::128B / L2::evict_first Streaming Loads (`STRATA_SM86_L2_EVICT_FIRST=1` or `STRATA_MOE_RO_EVICT_FIRST=1`, default 0) ----
+    // Emits `cp.async.cg.shared.global.L2::128B` prefetch (strictly no `.L2::cache_hint` on `cp.async`
+    // to avoid sm_86/sm_89 illegal-instruction faults) and `L2::evict_first` on explicit `ld.global` paths.
     bool sm86_l2_evict_first = false;
 
     // ---- Opt-In W64_TC Minimum Entry Override (`STRATA_MOE_W64_TC_MIN_ENT`, default 0) ----
@@ -90,7 +101,7 @@ struct PrefillEnvFlags {
     // e.g. "70,12" on 82-SM sm_86 GA102, "96,32" / "112,16" on 128-SM sm_89 AD102, or "auto".
     char sm86_green_ctx[32] = {};
 
-    // ---- Opt-In 0-Spill 4-CTA/SM Exact W64_TC=10 GU & Down Kernels (`STRATA_SM86_W64_EXACT_4CTA`, default 0) ----
+    // ---- Opt-In 0-Reg-Spill 4-CTA/SM Exact W64_TC=10 GU & Down Kernels (`STRATA_SM86_W64_EXACT_4CTA`, default 0) ----
     // 0 = off (upstream-identical); 1 = 4-CTA/SM exact on sm_86 & sm_89 keeping upstream buckets;
     // 2 = 4-CTA/SM exact + silicon-calibrated per-quant min_cnt (hot-only bucketed IQ4_XS/Q3_K + Q2_K m>=2).
     int sm86_w64_exact_4cta = 0;
@@ -102,7 +113,7 @@ struct PrefillEnvFlags {
     int sm86_pf_handoff_wc = 0;
 
     // ---- Opt-In Triple-Pipe SASS 4-CTA/SM Exact W64_TC=10 MoE Kernels (`STRATA_MOE_W64_TRIPLE_PIPE=1`, default 0) ----
-    // Overlaps LDGSTS || PRMT+LOP3 dequant || IMMA for IQ4_XS and Q4_K GU & Down with 0-ULP parity and 0 spills.
+    // Overlaps LDGSTS || PRMT+LOP3 dequant || IMMA for IQ4_XS and Q4_K GU & Down with 0-ULP parity and 0 B ptxas reg-spills.
     bool moe_w64_triple_pipe = false;
 
     // ---- Opt-In Single-CTA WDDM Lock-Free Decode Handoff (`STRATA_SM86_WDDM_LOCKFREE_DEC=1`, default 0) ----
@@ -183,7 +194,7 @@ struct PrefillEnvFlags {
 
     // ---- Opt-In Signed-IQ 2-CTA/SM INT8 TC MoE Prefill (`STRATA_PF_MOE_IQ_I8_2CTA=1`, default 0) ----
     // Covers IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M (and mixed signed-IQ / K-scalar / IQ4_XS pairs)
-    // across all 40/40 layers on sm_86 and sm_89 at <= 48 KiB SMEM, 0 spills, including FWHT-128 down_rot.
+    // across all 40/40 layers on sm_86 and sm_89 at <= 48 KiB SMEM, 0 B ptxas reg-spills, including FWHT-128 down_rot.
     bool pf_moe_iq_i8_2cta = false;
 
     // ---- Opt-In Multi-Stage Unread Final-Layer (Layer 39) Skip (`STRATA_PF_SKIP_UNREAD_L39=1`, default 0) ----
@@ -200,7 +211,7 @@ struct PrefillEnvFlags {
     // 2 = tail-only 4096..,2048,1024 drain-bubble ramp on 4+ stage resident PP4.
     int pp4_ramp_chunks = 0;
 
-    // ---- K-S28 Prefill Overhaul Opt-In Flags (0 env.hpp edits, all default 0) ----
+    // ---- prefill-opt Prefill Overhaul Opt-In Flags (0 env.hpp edits, all default 0) ----
     // Part B: Fused W8A8 -> BF16 m.qkv/m.z (kills 25.4 GB/L R_32I round-trip; keeps state S strictly FP32).
     bool pf_gdn_qkvz_bf16 = false;       // STRATA_PF_GDN_QKVZ_BF16=1
     // Opt-in CUDA dense prefill fused W8A8 & multi-projection fusion (0 extra VRAM, 0 new spills, strict 0-ULP; default 0):
@@ -216,7 +227,7 @@ struct PrefillEnvFlags {
     bool pf_qsa_qkv_cat3_kgrp32 = false;    // STRATA_PF_QSA_QKV_CAT3_KGRP32=1
     // Part C: Boot-time pre-quantized K_GRP=256 HC down/up (eliminates hc_bf16_view + m.xn16/m.gated DRAM).
     bool pf_hc_k256_prequant = false;    // STRATA_PF_HC_K256_PREQUANT=1
-    // Opt-in inject fusion inside fused hc_write K256 (default false per L446 guard).
+    // Opt-in inject fusion inside fused hc_write K256 (default false for exact parity).
     bool pf_hc_k256_fuse_inj = false;    // STRATA_PF_HC_K256_FUSE_INJ=1
     // Part C: Boot-time pre-quantized K_GRP=128 ssm_out/attn_output on sm_89 (128x128 48 KiB 3-stage IMMA).
     bool pf_kgrp128_out_sm89 = false;    // STRATA_PF_KGRP128_OUT_SM89=1
@@ -284,6 +295,15 @@ inline PrefillEnvFlags load_prefill_env_flags() noexcept {
     const int64_t dyn_s = pf_env_i64("STRATA_PP4_DYNAMIC_SHRINK", -1);
     if (dyn_s >= 0) {
         f.pp4_dynamic_shrink = dyn_s;
+    }
+    {
+        const char* smc_s = std::getenv("STRATA_PREFILL_STAGE_MICRO_CHUNK");
+        if (smc_s != nullptr && smc_s[0] != '\0') {
+            f.prefill_stage_micro_chunk = pf_env_bool("STRATA_PREFILL_STAGE_MICRO_CHUNK", false);
+        } else {
+            // 1-release backward-compatible alias: STRATA_PP4_MICRO_CHUNK=2
+            f.prefill_stage_micro_chunk = (f.pp4_micro_chunk_val == 2);
+        }
     }
 
     f.pf_fuse_rms_q8 = pf_env_bool("STRATA_PF_FUSE_RMS_Q8", false);
@@ -468,6 +488,11 @@ inline PrefillEnvFlags load_prefill_env_flags() noexcept {
     return f;
 }
 
+inline std::mutex& pf_env_mu() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
 inline PrefillEnvFlags& pf_env_storage() noexcept {
     static PrefillEnvFlags g{};
     return g;
@@ -489,19 +514,25 @@ inline std::atomic<PlePreCloseFn>& ple_pre_close_slot() noexcept {
 
 inline const PrefillEnvFlags& prefill_env() noexcept {
     if (!detail::pf_env_inited().load(std::memory_order_acquire)) {
-        detail::pf_env_storage() = detail::load_prefill_env_flags();
-        detail::pf_env_inited().store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(detail::pf_env_mu());
+        if (!detail::pf_env_inited().load(std::memory_order_relaxed)) {
+            detail::pf_env_storage() = detail::load_prefill_env_flags();
+            detail::pf_env_inited().store(true, std::memory_order_release);
+        }
     }
     return detail::pf_env_storage();
 }
 
 inline void reset_prefill_env_for_tests() noexcept {
+    std::lock_guard<std::mutex> lk(detail::pf_env_mu());
     detail::pf_env_storage() = detail::load_prefill_env_flags();
     detail::pf_env_inited().store(true, std::memory_order_release);
 }
 
 inline int64_t pf_w8a8_reserve_bytes() noexcept {
-    return prefill_env().pf_w8a8_reserve_mib << 20;
+    constexpr int64_t kMaxReserveMib = int64_t(1) << 40;
+    const int64_t mib = std::clamp<int64_t>(prefill_env().pf_w8a8_reserve_mib, 0, kMaxReserveMib);
+    return static_cast<int64_t>(static_cast<uint64_t>(mib) << 20);
 }
 
 inline bool ple_vram_list_has_positive(const char* list) noexcept {
@@ -558,13 +589,13 @@ inline unsigned dec_handoff_wc_flag_agx(unsigned wc_flag) noexcept {
 
 /// Silicon-calibrated per-quant `min_cnt` for `STRATA_SM86_W64_EXACT_4CTA=2` (`mode=10`, `!tc_min_set`).
 /// Pure host-testable policy: avoids launching wide 8-row TC tiles on cold m=1..3 IQ4_XS groups while
-/// unlocking 0-spill 4-CTA Q2_K at m>=2 and keeping Q4_K/Q5_K/Q6_K GU on faster DP4A (`9999`).
+/// unlocking 0-reg-spill 4-CTA Q2_K at m>=2 and keeping Q4_K/Q5_K/Q6_K GU on faster DP4A (`9999`).
 inline constexpr int sm86_w64_exact_4cta_min_cnt(
     int gu_type, int d_type, int64_t cap_entries, int upstream_min_cnt) noexcept {
     (void) d_type;
     (void) cap_entries;
     if (gu_type == 12 || gu_type == 13 || gu_type == 14) return 9999;  // Q4_K/Q5_K/Q6_K GU: DP4A faster on skewed decode
-    if (gu_type == 10) return 2;                                       // Q2_K GU (0-spill 4-CTA): beats DP4A from m>=2
+    if (gu_type == 10) return 2;                                       // Q2_K GU (0-reg-spill 4-CTA): beats DP4A from m>=2
     if (gu_type == 11 || gu_type == 23) return 4;                      // Q3_K & IQ4_XS GU: bucketed m>=4 beats m=1 & DP4A
     return upstream_min_cnt;
 }

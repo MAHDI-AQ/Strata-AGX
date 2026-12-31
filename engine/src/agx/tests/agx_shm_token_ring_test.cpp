@@ -119,7 +119,7 @@ void test_100k_tokens_24_slots_throughput() {
     }
     constexpr uint64_t kTotalTokens = 100000ull;
     constexpr int32_t kNumSlots = 24;
-    constexpr uint32_t kRingCap = 4096u;  // Forces ~25 full wrap-arounds and active backpressure!
+    constexpr uint32_t kRingCap = 4096u;  // Forces ~25 full wrap-arounds and active backpressure.
 
     const std::string shm_name = make_unique_shm_name("100k");
     std::string err;
@@ -134,7 +134,7 @@ void test_100k_tokens_24_slots_throughput() {
           "producer attach_shm must succeed");
     if (!producer.is_open()) return;
 
-    // Immediately unlink /dev/shm entry while both mmap handles stay valid -> zero leak even on crash!
+    // Immediately unlink /dev/shm entry while both mmap handles stay valid -> zero leak even on crash.
     CHECK(consumer.unlink_shm(), "unlink_shm after attach must succeed");
     CHECK(!dev_shm_exists(shm_name), "/dev/shm file must be gone immediately after unlink_shm");
 
@@ -294,10 +294,14 @@ void test_adaptive_wake_eventfd_and_futex() {
         const std::string shm_name = make_unique_shm_name(use_efd ? "wake_efd" : "wake_futex");
         std::string err;
         ShmTokenRing consumer;
-        CHECK(consumer.create_shm(shm_name, 256u, use_efd, false, err), "create_shm for wake test");
+        const bool c_ok = consumer.create_shm(shm_name, 256u, use_efd, false, err);
+        CHECK(c_ok, "create_shm for wake test");
         ShmTokenRing producer;
-        CHECK(producer.attach_shm(shm_name, use_efd ? consumer.event_fd() : -1, true, err),
-              "attach_shm for wake test");
+        const bool p_ok = c_ok && producer.attach_shm(shm_name, use_efd ? consumer.event_fd() : -1, true, err);
+        CHECK(p_ok, "attach_shm for wake test");
+        if (!c_ok || !p_ok || consumer.header() == nullptr) {
+            continue;
+        }
         consumer.unlink_shm();
 
         constexpr int kBursts = 8;
@@ -375,7 +379,7 @@ void test_fail_closed_and_shm_cleanup() {
               "non-existent shm fails closed");
     }
 
-    // 3. RAII destructor unlinks /dev/shm automatically (zero leak!).
+    // 3. RAII destructor unlinks /dev/shm automatically (zero leak).
     const std::string leak_name = make_unique_shm_name("raii_cleanup");
     {
         ShmTokenRing creator;

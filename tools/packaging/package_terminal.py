@@ -542,7 +542,7 @@ def main() -> int:
     try:
         print("unpacking the interpreter")
         with tarfile.open(archive) as tf:
-            tf.extractall(root)
+            tf.extractall(root, filter="data")
         py = root / pin["python"]
         if not py.exists():
             raise SystemExit(f"the archive did not produce {py}")

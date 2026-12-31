@@ -1,10 +1,10 @@
 // src/agx/tests/agx_gdn_decode_prep_cpu_test.cpp - Offline CPU FP64/FP32 Parity & Speculative Rollback Suite
 // for Fused GDN Decode Prep (`STRATA_GDN_DEC_FUSE_PREP=1`).
 //
-// Strictly offline CPU verification (ZERO GPU touch!):
+// Strictly offline CPU verification (ZERO GPU touch):
 //   Suite 1: Single-slot FP64 oracle vs FP32 fused-prep parity across odd & boundary T in {1, 2, 3, 4, 5, 7, 8, 9,
 //            13, 16, 24, 31, 32} on Qwen4 q4_lite (N=2048, HK=16, HV=32, C=8192), flash_next (N=2560, HK=16, HV=48,
-//            C=10240), and non-256-multiple fallback (N=128) -> max_abs_err < 1e-6!
+//            C=10240), and non-256-multiple fallback (N=128) -> max_abs_err < 1e-6.
 //   Suite 2: Split-window t_begin > 0 (t_begin in {1, 2, 3, 8, 16}) exact equivalence vs contiguous window.
 //   Suite 3: Batched verify_groups (B in {1, 4, 8, 16, 24}, mixed ragged ntok[g] summing to <= 32, both
 //            keep_rows=false deferred commit and keep_rows=true 1-row/slot self-commit).
@@ -318,7 +318,7 @@ bool test_suite3_batched_verify_groups() {
             x.data(), w.w_alpha.data(), w.w_beta.data(), w.dt.data(), w.ssm_a.data(),
             g_f32.data(), b_f32.data(), w.N, w.HV, total_T);
 
-        // Compare every slot group against independent FP64 single-slot oracle!
+        // Compare every slot group against independent FP64 single-slot oracle.
         cur = 0;
         for (int b = 0; b < B; ++b) {
             const int nt = bc.ntoks[b];
@@ -405,7 +405,7 @@ bool test_suite4_speculative_rollback_and_deferred_commit() {
         std::vector<float> g_spec(static_cast<size_t>(T) * w.HV);
         std::vector<float> b_spec(static_cast<size_t>(T) * w.HV);
 
-        // Speculative verify: commit=false MUST leave conv_hist bitwise unchanged!
+        // Speculative verify: commit=false MUST leave conv_hist bitwise unchanged.
         prep_single_fp32_cpu(
             hist_spec.data(), qkv.data(), w.conv_w.data(), h_spec.data(),
             w.C, 2 * w.HK, kEps, T, 0, false,
@@ -597,7 +597,7 @@ bool test_suite6_replay_ssm_e2e_composition() {
             x.data(), w.w_alpha.data(), w.w_beta.data(), w.dt.data(), w.ssm_a.data(),
             g_f32.data(), b_f32.data(), N, HV);
 
-        // 2. Feed directly into ReplaySSM verify!
+        // 2. Feed directly into ReplaySSM verify.
         std::vector<float> q_win(T * kS), k_win(T * kS), v_win(T * kS), y_ssm(T * kS);
         for (int t = 0; t < T; ++t) {
             std::memcpy(q_win.data() + t * kS, h_f32.data() + t * C + 0 * kS, kS * sizeof(float));
@@ -692,8 +692,8 @@ bool test_suite7_env_default_and_roofline_audit() {
     //     launches = 2 * 30 = 60
     //     conv_w reads = 16 * 8192 * 4 * 4 = 2.00 MiB/layer vs fused 0.125 MiB/layer (16x reduction)
     //     qkv reads    = 4 * 16 * 8192 * 4 = 2.00 MiB/layer vs fused 0.50 MiB/layer (4x reduction)
-    //   At B=24 batched (without grouped conv): 25 * 30 = 750 launches -> 30 launches (-720 launches!)
-    //   At B=24 batched (with grouped conv):     2 * 30 =  60 launches -> 30 launches (-30 launches!)
+    //   At B=24 batched (without grouped conv): 25 * 30 = 750 launches -> 30 launches (-720 launches)
+    //   At B=24 batched (with grouped conv):     2 * 30 =  60 launches -> 30 launches (-30 launches)
     constexpr int kLayers = 30;
     constexpr int kLaunchesFused = kLayers;
     constexpr int kLaunchesBaselineGrouped = 2 * kLayers;

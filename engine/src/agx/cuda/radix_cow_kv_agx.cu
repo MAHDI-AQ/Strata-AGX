@@ -1,4 +1,4 @@
-// src/agx/cuda/radix_cow_kv_agx.cu - Zero-Spill Batched GPU Copy-on-Write, Scattered Page Clone,
+// src/agx/cuda/radix_cow_kv_agx.cu - Zero-Reg-Spill Batched GPU Copy-on-Write, Scattered Page Clone,
 // and Fragmented Gather/Scatter Kernels for the Radix-COW Paged KV Pool.
 //
 // Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels by agx_extensions.cmake.

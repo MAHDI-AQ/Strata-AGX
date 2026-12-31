@@ -145,7 +145,7 @@ void test_invertible_roundtrip_all_formats() {
         CHECK(std::memcmp(recovered.data(), raw.data(), raw.size()) == 0,
               "bit-exact 100% invertible repack <-> unpack (memcmp == 0)");
 
-        // Verify fail-closed corruption detection (flip 1 bit in reserved padding AND in weight qs!).
+        // Verify fail-closed corruption detection (flip 1 bit in reserved padding AND in weight qs).
         auto corrupted_pad = blob;
         corrupted_pad[sizeof(strata::agx::MarlinPackV2Header) + 37] ^= 0x04u;
         std::vector<uint8_t> bad_out;
@@ -205,7 +205,7 @@ void test_zero_ulp_mma_warp_parity() {
             std::vector<float> x_f32(static_cast<size_t>(sh.M * sh.K));
             for (size_t i = 0; i < x_f32.size(); ++i) {
                 float v = nd(rng);
-                // Inject 50x SwiGLU-like outlier spikes on 1% of channels to stress dynamic range!
+                // Inject 50x SwiGLU-like outlier spikes on 1% of channels to stress dynamic range.
                 if ((i % 97u) == 0u) v *= 25.0f;
                 x_f32[i] = v;
             }
@@ -311,7 +311,7 @@ void test_ada_fp8_vs_int8_numerical_audit() {
             const float sb_f8 = (bmax_all > 0) ? (bmax_all / 448.0f) : 1.0f;
             float acc_f32 = 0.0f;
             float acc_f16 = 0.0f;
-            // Scale to 16.0 max inside FP16 acc to prevent 65504 overflow on K=2048 (448*448=200704 overflows FP16 immediately!)
+            // Scale to 16.0 max inside FP16 acc to prevent 65504 overflow on K=2048 (448*448=200704 overflows FP16 immediately)
             const float sa_f16 = (amax_all > 0) ? (amax_all / 16.0f) : 1.0f;
             const float sb_f16 = (bmax_all > 0) ? (bmax_all / 16.0f) : 1.0f;
             for (int g = 0; g < K; g += 32) {

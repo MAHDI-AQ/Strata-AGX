@@ -1,4 +1,4 @@
-// src/agx/cuda/agx_decode_w32_parity_test.cu - Standalone 0.000000-ULP CUDA parity,
+// src/agx/cuda/agx_decode_w32_parity_test.cu - Standalone 0-ULP CUDA parity,
 // odd-tail dual-canary, fail-closed contract, and CUDA Graph capture/replay test suite for:
 //   1. STRATA_MOE_SH9_W32=1|2      (`try_moe_sh9_w32_agx`)
 //   2. STRATA_ROUTER_FUSED_WIDE=1  (`try_router_gemv_and_plan_wide_agx`)
@@ -407,7 +407,7 @@ void test_router_fused_wide(cudaStream_t cs) {
     std::vector<uint16_t> h_waux(kN);
     for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = f32_to_bf16_rn(dist(rng));
     for (size_t i = 0; i < h_waux.size(); ++i) h_waux[i] = f32_to_bf16_rn(dist(rng));
-    // Force identical rows 3 and 17 to exercise exact lowest-ID tie-breaking!
+    // Force identical rows 3 and 17 to exercise exact lowest-ID tie-breaking.
     std::memcpy(&h_w[17u * kN], &h_w[3u * kN], kN * sizeof(uint16_t));
 
     std::vector<int32_t> h_res(kNE);
@@ -583,7 +583,7 @@ void test_router_fused_wide(cudaStream_t cs) {
         }
     }
 
-    // CUDA Graph capture + 2x replay check at T=32 (verifies self-resetting ctr across replays!)
+    // CUDA Graph capture + 2x replay check at T=32 (verifies self-resetting ctr across replays)
     {
         constexpr int T = 32;
         cudaGraph_t graph = nullptr;
@@ -621,8 +621,8 @@ void test_router_fused_wide(cudaStream_t cs) {
         check_cuda(cudaGraphDestroy(graph), "rfw_graph_destroy");
     }
 
-    // Suite 2b: Cycle-1 Fused VerifyMoeTruncDesc (pad + tau + G==2 tb>0 cross-tile) + R=2 vs R=4
-    // 0-ULP memcmp==0 parity vs upstream (piped_moe_trunc_mask + resident_plan) + Dynamic Graph Replay!
+    // Suite 2b: Fused VerifyMoeTruncDesc (pad + tau + G==2 tb>0 cross-tile) + R=2 vs R=4
+    // 0-ULP memcmp==0 parity vs upstream (piped_moe_trunc_mask + resident_plan) + Dynamic Graph Replay.
     {
         std::printf("[SUITE 2b] STRATA_ROUTER_FUSED_WIDE=1 fused VerifyMoeTruncDesc (R=2 & R=4, pad/tau/tb>0 + dynamic graph replay)...\n");
         void* h_trunc_raw = nullptr;
@@ -650,7 +650,7 @@ void test_router_fused_wide(cudaStream_t cs) {
                 h_trunc->n_slots = 0;
                 h_trunc->total_rows = 0;
             } else if (cross_tile_straddle && T == 24) {
-                // 6 slots covering 24 rows, with slot 2 straddling tb=12 boundary (rows 10..13, real_len=2 -> rows 12,13 copy row 11 across tiles!).
+                // 6 slots covering 24 rows, with slot 2 straddling tb=12 boundary (rows 10..13, real_len=2 -> rows 12,13 copy row 11 across tiles).
                 const int16_t starts[6] = {0, 4, 10, 14, 18, 21};
                 const int16_t lens[6]   = {4, 6,  4,  4,  3,  3};
                 const int16_t rlens[6]  = {4, 3,  2,  1,  3,  2};
@@ -695,7 +695,7 @@ void test_router_fused_wide(cudaStream_t cs) {
         };
 
         // 2b.1: Sweep n_tok in {1, 2, 4, 6, 8, 12, 18, 24, 32} across {unpadded, pad, tau=0.12, pad+tau}
-        //       and verify BOTH R=4 (cta_rows=4) AND R=2 (cta_rows=2) match upstream piped_moe_trunc_mask + resident_plan bit-for-bit!
+        //       and verify BOTH R=4 (cta_rows=4) AND R=2 (cta_rows=2) match upstream piped_moe_trunc_mask + resident_plan bit-for-bit.
         const int kTruncTs[] = {1, 2, 4, 6, 8, 12, 18, 24, 32};
         for (int T : kTruncTs) {
             for (int mode = 0; mode < 4; ++mode) {
@@ -703,7 +703,7 @@ void test_router_fused_wide(cudaStream_t cs) {
                 const float tau_val = (mode == 2 || mode == 3) ? 0.12f : 0.0f;
                 stage_desc(T, use_pad, tau_val, false);
 
-                // Reference: unmasked router_fused_wide(m_trunc=nullptr) -> upstream try_piped_moe_trunc_mask_agx -> upstream resident_plan!
+                // Reference: unmasked router_fused_wide(m_trunc=nullptr) -> upstream try_piped_moe_trunc_mask_agx -> upstream resident_plan.
                 check_cuda(cudaMemsetAsync(d_perr.ptr(), 0, sizeof(uint32_t), cs), "rfw2b_clr_e0");
                 const bool ok_base = strata::agx::try_router_gemv_and_plan_wide_agx(
                     static_cast<const float*>(d_x.ptr()), kN,
@@ -789,7 +789,7 @@ void test_router_fused_wide(cudaStream_t cs) {
                                         static_cast<size_t>(ng) * sizeof(unsigned long long), lbl);
                     }
                 }
-                // R=2 vs R=4 bitwise identical weights!
+                // R=2 vs R=4 bitwise identical weights.
                 std::vector<float> w_r4(static_cast<size_t>(T) * kK), w_r2(static_cast<size_t>(T) * kK);
                 check_cuda(cudaMemcpy(w_r4.data(), d_weights.ptr(),  w_r4.size() * sizeof(float), cudaMemcpyDeviceToHost), "rfw2b_w4");
                 check_cuda(cudaMemcpy(w_r2.data(), d_agx_w_r2.ptr(), w_r2.size() * sizeof(float), cudaMemcpyDeviceToHost), "rfw2b_w2");
@@ -797,7 +797,7 @@ void test_router_fused_wide(cudaStream_t cs) {
                 std::snprintf(wlbl, sizeof(wlbl), "rfw2b_w_R2_vs_R4_T%d_m%d", T, mode);
                 expect_f32_eq(w_r4.data(), w_r2.data(), w_r4.size(), wlbl);
 
-                // P0 #2 regression: PLAN=false (want_plan=false, e.g. STRATA_AR_ROUTER_EXACT=2) MUST ALSO apply m_trunc!
+                // P0 #2 regression: PLAN=false (want_plan=false, e.g. STRATA_AR_ROUTER_EXACT=2) MUST ALSO apply m_trunc.
                 if (mode == 3 && (T == 6 || T == 12 || T == 18 || T == 32)) {
                     for (int r_cfg : {4, 2}) {
                         check_cuda(cudaMemsetAsync(d_agx_ids_r2.ptr(), 0, static_cast<size_t>(T) * kK * sizeof(int32_t), cs), "rfw2b_np_clr");
@@ -830,14 +830,14 @@ void test_router_fused_wide(cudaStream_t cs) {
             }
         }
 
-        // 2b.2: G==2 cross-tile tb>0 test (T=24 -> grp0 tb=0 n=12, grp1 tb=12 n=12; slot 2 straddles tb=12!)
+        // 2b.2: G==2 cross-tile tb>0 test (T=24 -> grp0 tb=0 n=12, grp1 tb=12 n=12; slot 2 straddles tb=12)
         {
             constexpr int Ttot = 24;
             constexpr int Half = 12;
             stage_desc(Ttot, /*use_pad=*/true, /*tau_val=*/0.12f, /*cross_tile_straddle=*/true);
             for (int r_cfg : {4, 2}) {
                 // Reference: base ids for all 24 rows -> piped_moe_trunc_mask(tb=0,12) + (tb=12,12) -> resident_plan(grp1)
-                (void) strata::agx::try_router_gemv_and_plan_wide_agx(
+                const bool ok_ref0 = strata::agx::try_router_gemv_and_plan_wide_agx(
                     static_cast<const float*>(d_x.ptr()), kN,
                     static_cast<const uint16_t*>(d_w.ptr()),
                     static_cast<float*>(d_ref_logits.ptr()), kNE,
@@ -848,18 +848,18 @@ void test_router_fused_wide(cudaStream_t cs) {
                     Ttot, false, nullptr, fake_cache, nullptr, kBlob,
                     nullptr, kCapx, static_cast<volatile uint32_t*>(d_perr.ptr()),
                     static_cast<uint32_t*>(d_ctr.ptr()), cs, nullptr, true, false, nullptr, 0, nullptr, 4);
-                (void) strata::agx::cuda::try_piped_moe_trunc_mask_agx(m_trunc, static_cast<int32_t*>(d_ref_ids.ptr()), 0, Half, kK, cs);
-                (void) strata::agx::cuda::try_piped_moe_trunc_mask_agx(m_trunc, static_cast<int32_t*>(d_ref_ids.ptr()), Half, Half, kK, cs);
+                const bool ok_tm0 = strata::agx::cuda::try_piped_moe_trunc_mask_agx(m_trunc, static_cast<int32_t*>(d_ref_ids.ptr()), 0, Half, kK, cs);
+                const bool ok_tm1 = strata::agx::cuda::try_piped_moe_trunc_mask_agx(m_trunc, static_cast<int32_t*>(d_ref_ids.ptr()), Half, Half, kK, cs);
                 check_cuda(cudaMemsetAsync(d_ref_plan.ptr(), 0, static_cast<size_t>(kPlanI32) * sizeof(int32_t), cs), "rfw2b_g2_rp");
                 strata::kernels::resident_plan(
                     static_cast<const int32_t*>(d_ref_ids.ptr()) + Half * kK, Half * kK, kK,
                     static_cast<const int32_t*>(d_res.ptr()), kNE, fake_cache, nullptr, kBlob,
                     static_cast<int32_t*>(d_ref_plan.ptr()), kCapx, nullptr, 0u, cs, static_cast<uint32_t*>(d_perr.ptr()));
 
-                // Fused grp0 (tb=0, n=12) then grp1 (tb=12, n=12) on same stream, passing ids_window_base = d_ids!
+                // Fused grp0 (tb=0, n=12) then grp1 (tb=12, n=12) on same stream, passing ids_window_base = d_ids.
                 auto* base_ids = static_cast<int32_t*>(d_ids.ptr());
                 check_cuda(cudaMemsetAsync(d_plan.ptr(), 0, static_cast<size_t>(kPlanI32) * sizeof(int32_t), cs), "rfw2b_g2_ap0");
-                (void) strata::agx::try_router_gemv_and_plan_wide_agx(
+                const bool ok_fg0 = strata::agx::try_router_gemv_and_plan_wide_agx(
                     static_cast<const float*>(d_x.ptr()), kN,
                     static_cast<const uint16_t*>(d_w.ptr()),
                     static_cast<float*>(d_agx_logits.ptr()), kNE,
@@ -871,7 +871,7 @@ void test_router_fused_wide(cudaStream_t cs) {
                     static_cast<volatile uint32_t*>(d_perr.ptr()), static_cast<uint32_t*>(d_ctr.ptr()), cs,
                     nullptr, true, false, m_trunc, 0, base_ids, r_cfg);
                 check_cuda(cudaMemsetAsync(d_agx_plan_r2.ptr(), 0, static_cast<size_t>(kPlanI32) * sizeof(int32_t), cs), "rfw2b_g2_ap1");
-                (void) strata::agx::try_router_gemv_and_plan_wide_agx(
+                const bool ok_fg1 = strata::agx::try_router_gemv_and_plan_wide_agx(
                     static_cast<const float*>(d_x.ptr()) + static_cast<size_t>(Half) * kN, kN,
                     static_cast<const uint16_t*>(d_w.ptr()),
                     static_cast<float*>(d_agx_logits.ptr()) + static_cast<size_t>(Half) * kNE, kNE,
@@ -883,6 +883,12 @@ void test_router_fused_wide(cudaStream_t cs) {
                     static_cast<volatile uint32_t*>(d_perr.ptr()), static_cast<uint32_t*>(d_ctr.ptr()), cs,
                     nullptr, true, false, m_trunc, Half, base_ids, r_cfg);
                 check_cuda(cudaStreamSynchronize(cs), "rfw2b_g2_sync");
+                if (!ok_ref0 || !ok_tm0 || !ok_tm1 || !ok_fg0 || !ok_fg1) {
+                    std::fprintf(stderr, "[FAIL] rfw2b_g2_cross_tile_R%d launch failed (ref=%d tm0=%d tm1=%d fg0=%d fg1=%d)\n",
+                                 r_cfg, int(ok_ref0), int(ok_tm0), int(ok_tm1), int(ok_fg0), int(ok_fg1));
+                    ++g_fail;
+                    continue;
+                }
 
                 std::vector<int32_t> ri(Ttot * kK), gi(Ttot * kK), rp(static_cast<size_t>(kPlanI32)), gp(static_cast<size_t>(kPlanI32));
                 check_cuda(cudaMemcpy(ri.data(), d_ref_ids.ptr(), ri.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "g2_ri");
@@ -905,7 +911,7 @@ void test_router_fused_wide(cudaStream_t cs) {
             }
         }
 
-        // 2b.3: Dynamic CUDA Graph Replay (0 recaptures!) — capture T=18 unpadded, replay {unpadded, pad, tau=0.12, unpadded}!
+        // 2b.3: Dynamic CUDA Graph Replay (0 recaptures) — capture T=18 unpadded, replay {unpadded, pad, tau=0.12, unpadded}!
         {
             constexpr int T = 18;
             stage_desc(T, false, 0.0f, false);
@@ -927,66 +933,79 @@ void test_router_fused_wide(cudaStream_t cs) {
                 static_cast<uint32_t*>(d_ctr.ptr()), cs,
                 nullptr, true, false, m_trunc, 0, static_cast<int32_t*>(d_ids.ptr()), 2);
             check_cuda(cudaStreamEndCapture(cs, &graph), "rfw2b_gcap_e");
-            if (!ok_c) { std::fprintf(stderr, "[FAIL] rfw2b dynamic graph capture T=18\n"); ++g_fail; }
-            check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "rfw2b_gcap_inst");
+            if (!ok_c) {
+                std::fprintf(stderr, "[FAIL] rfw2b dynamic graph capture T=18\n");
+                ++g_fail;
+                if (graph != nullptr) check_cuda(cudaGraphDestroy(graph), "rfw2b_gcap_gdest_fail");
+            } else {
+                check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "rfw2b_gcap_inst");
 
-            std::vector<int32_t> unpad_ids_0(T * kK), unpad_pl_0(static_cast<size_t>(kPlanI32));
-            for (int step = 0; step < 4; ++step) {
-                const bool use_pad = (step == 1);
-                const float tau_val = (step == 2) ? 0.12f : 0.0f;
-                stage_desc(T, use_pad, tau_val, false);
-                check_cuda(cudaGraphLaunch(exec, cs), "rfw2b_gcap_launch");
-                check_cuda(cudaStreamSynchronize(cs), "rfw2b_gcap_sync");
+                std::vector<int32_t> unpad_ids_0(T * kK), unpad_pl_0(static_cast<size_t>(kPlanI32));
+                for (int step = 0; step < 4; ++step) {
+                    const bool use_pad = (step == 1);
+                    const float tau_val = (step == 2) ? 0.12f : 0.0f;
+                    stage_desc(T, use_pad, tau_val, false);
+                    check_cuda(cudaMemsetAsync(d_plan.ptr(), 0, static_cast<size_t>(kPlanI32) * sizeof(int32_t), cs), "rfw2b_gcap_clr_ap");
+                    check_cuda(cudaGraphLaunch(exec, cs), "rfw2b_gcap_launch");
+                    check_cuda(cudaStreamSynchronize(cs), "rfw2b_gcap_sync");
 
-                // Compute eager upstream reference for this step's dynamic h_trunc state
-                (void) strata::agx::try_router_gemv_and_plan_wide_agx(
-                    static_cast<const float*>(d_x.ptr()), kN,
-                    static_cast<const uint16_t*>(d_w.ptr()),
-                    static_cast<float*>(d_ref_logits.ptr()), kNE,
-                    static_cast<const uint16_t*>(d_waux.ptr()),
-                    static_cast<float*>(d_ref_aux.ptr()), 1,
-                    static_cast<int32_t*>(d_ref_ids.ptr()),
-                    static_cast<float*>(d_agx_w_r2.ptr()),
-                    T, false, nullptr, fake_cache, nullptr, kBlob,
-                    nullptr, kCapx, static_cast<volatile uint32_t*>(d_perr.ptr()),
-                    static_cast<uint32_t*>(d_ctr.ptr()), cs, nullptr, true, false, nullptr, 0, nullptr, 4);
-                if (use_pad || tau_val > 0.0f) {
-                    (void) strata::agx::cuda::try_piped_moe_trunc_mask_agx(
-                        m_trunc, static_cast<int32_t*>(d_ref_ids.ptr()), 0, T, kK, cs);
-                }
-                check_cuda(cudaMemsetAsync(d_ref_plan.ptr(), 0, static_cast<size_t>(kPlanI32) * sizeof(int32_t), cs), "rfw2b_gcap_rp");
-                strata::kernels::resident_plan(
-                    static_cast<const int32_t*>(d_ref_ids.ptr()), T * kK, kK,
-                    static_cast<const int32_t*>(d_res.ptr()), kNE, fake_cache, nullptr, kBlob,
-                    static_cast<int32_t*>(d_ref_plan.ptr()), kCapx, nullptr, 0u, cs, static_cast<uint32_t*>(d_perr.ptr()));
-                check_cuda(cudaStreamSynchronize(cs), "rfw2b_gcap_rsync");
+                    // Compute eager upstream reference for this step's dynamic h_trunc state
+                    const bool ok_gr = strata::agx::try_router_gemv_and_plan_wide_agx(
+                        static_cast<const float*>(d_x.ptr()), kN,
+                        static_cast<const uint16_t*>(d_w.ptr()),
+                        static_cast<float*>(d_ref_logits.ptr()), kNE,
+                        static_cast<const uint16_t*>(d_waux.ptr()),
+                        static_cast<float*>(d_ref_aux.ptr()), 1,
+                        static_cast<int32_t*>(d_ref_ids.ptr()),
+                        static_cast<float*>(d_agx_w_r2.ptr()),
+                        T, false, nullptr, fake_cache, nullptr, kBlob,
+                        nullptr, kCapx, static_cast<volatile uint32_t*>(d_perr.ptr()),
+                        static_cast<uint32_t*>(d_ctr.ptr()), cs, nullptr, true, false, nullptr, 0, nullptr, 4);
+                    bool ok_gtm = true;
+                    if (use_pad || tau_val > 0.0f) {
+                        ok_gtm = strata::agx::cuda::try_piped_moe_trunc_mask_agx(
+                            m_trunc, static_cast<int32_t*>(d_ref_ids.ptr()), 0, T, kK, cs);
+                    }
+                    if (!ok_gr || !ok_gtm) {
+                        std::fprintf(stderr, "[FAIL] rfw2b_dyn_graph_T18_step%d ref launch failed (gr=%d gtm=%d)\n",
+                                     step, int(ok_gr), int(ok_gtm));
+                        ++g_fail;
+                        continue;
+                    }
+                    check_cuda(cudaMemsetAsync(d_ref_plan.ptr(), 0, static_cast<size_t>(kPlanI32) * sizeof(int32_t), cs), "rfw2b_gcap_rp");
+                    strata::kernels::resident_plan(
+                        static_cast<const int32_t*>(d_ref_ids.ptr()), T * kK, kK,
+                        static_cast<const int32_t*>(d_res.ptr()), kNE, fake_cache, nullptr, kBlob,
+                        static_cast<int32_t*>(d_ref_plan.ptr()), kCapx, nullptr, 0u, cs, static_cast<uint32_t*>(d_perr.ptr()));
+                    check_cuda(cudaStreamSynchronize(cs), "rfw2b_gcap_rsync");
 
-                std::vector<int32_t> ri(T * kK), gi(T * kK), rp(static_cast<size_t>(kPlanI32)), gp(static_cast<size_t>(kPlanI32));
-                check_cuda(cudaMemcpy(ri.data(), d_ref_ids.ptr(),  ri.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "gcap_ri");
-                check_cuda(cudaMemcpy(gi.data(), d_ids.ptr(),      gi.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "gcap_gi");
-                check_cuda(cudaMemcpy(rp.data(), d_ref_plan.ptr(), rp.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "gcap_rp");
-                check_cuda(cudaMemcpy(gp.data(), d_plan.ptr(),     gp.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "gcap_gp");
-                char lbl[64];
-                std::snprintf(lbl, sizeof(lbl), "rfw2b_dyn_graph_T18_step%d_ids", step);
-                expect_bytes_eq(ri.data(), gi.data(), ri.size() * sizeof(int32_t), lbl);
-                if (gp[0] != rp[0] || gp[1] != rp[1]) {
-                    std::fprintf(stderr, "[FAIL] rfw2b_dyn_graph_T18_step%d plan hdr got=(%d,%d) exp=(%d,%d)\n",
-                                 step, gp[0], gp[1], rp[0], rp[1]);
-                    ++g_fail;
-                } else {
-                    std::snprintf(lbl, sizeof(lbl), "rfw2b_dyn_graph_T18_step%d_dst", step);
-                    expect_bytes_eq(rp.data() + 4 + kCapx + 1, gp.data() + 4 + kCapx + 1, static_cast<size_t>(rp[1]) * sizeof(int32_t), lbl);
+                    std::vector<int32_t> ri(T * kK), gi(T * kK), rp(static_cast<size_t>(kPlanI32)), gp(static_cast<size_t>(kPlanI32));
+                    check_cuda(cudaMemcpy(ri.data(), d_ref_ids.ptr(),  ri.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "gcap_ri");
+                    check_cuda(cudaMemcpy(gi.data(), d_ids.ptr(),      gi.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "gcap_gi");
+                    check_cuda(cudaMemcpy(rp.data(), d_ref_plan.ptr(), rp.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "gcap_rp");
+                    check_cuda(cudaMemcpy(gp.data(), d_plan.ptr(),     gp.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "gcap_gp");
+                    char lbl[64];
+                    std::snprintf(lbl, sizeof(lbl), "rfw2b_dyn_graph_T18_step%d_ids", step);
+                    expect_bytes_eq(ri.data(), gi.data(), ri.size() * sizeof(int32_t), lbl);
+                    if (gp[0] != rp[0] || gp[1] != rp[1]) {
+                        std::fprintf(stderr, "[FAIL] rfw2b_dyn_graph_T18_step%d plan hdr got=(%d,%d) exp=(%d,%d)\n",
+                                     step, gp[0], gp[1], rp[0], rp[1]);
+                        ++g_fail;
+                    } else {
+                        std::snprintf(lbl, sizeof(lbl), "rfw2b_dyn_graph_T18_step%d_dst", step);
+                        expect_bytes_eq(rp.data() + 4 + kCapx + 1, gp.data() + 4 + kCapx + 1, static_cast<size_t>(rp[1]) * sizeof(int32_t), lbl);
+                    }
+                    if (step == 0) {
+                        unpad_ids_0 = gi;
+                        unpad_pl_0 = gp;
+                    } else if (step == 3) {
+                        expect_bytes_eq(unpad_ids_0.data(), gi.data(), gi.size() * sizeof(int32_t), "rfw2b_dyn_graph_disarm_ids");
+                        expect_bytes_eq(unpad_pl_0.data(),  gp.data(), 4 * sizeof(int32_t), "rfw2b_dyn_graph_disarm_hdr");
+                    }
                 }
-                if (step == 0) {
-                    unpad_ids_0 = gi;
-                    unpad_pl_0 = gp;
-                } else if (step == 3) {
-                    expect_bytes_eq(unpad_ids_0.data(), gi.data(), gi.size() * sizeof(int32_t), "rfw2b_dyn_graph_disarm_ids");
-                    expect_bytes_eq(unpad_pl_0.data(),  gp.data(), 4 * sizeof(int32_t), "rfw2b_dyn_graph_disarm_hdr");
-                }
+                check_cuda(cudaGraphExecDestroy(exec), "rfw2b_gcap_edest");
+                check_cuda(cudaGraphDestroy(graph), "rfw2b_gcap_gdest");
             }
-            check_cuda(cudaGraphExecDestroy(exec), "rfw2b_gcap_edest");
-            check_cuda(cudaGraphDestroy(graph), "rfw2b_gcap_gdest");
         }
 
         d_ref_ids.check_canaries("rfw2b_ref_ids");
@@ -1195,7 +1214,7 @@ void test_dense_q6k_nospill(cudaStream_t cs) {
     set_env_var("STRATA_DENSE_Q6K_NOSPILL", "1");
     strata::agx::reset_moe_kqp_marlin_env_for_tests();
 
-    // 3A. Q6_K K=2048, odd n_out=257 & 513 (including 2B-unaligned base offset +2!)
+    // 3A. Q6_K K=2048, odd n_out=257 & 513 (including 2B-unaligned base offset +2)
     {
         constexpr int kN = 2048;
         const int kOuts[] = {257, 513};
@@ -1219,7 +1238,7 @@ void test_dense_q6k_nospill(cudaStream_t cs) {
             d_w_aligned.alloc(h_w.size());
             d_ref.alloc(static_cast<size_t>(kMaxT) * n_out * sizeof(float));
             d_agx.alloc(static_cast<size_t>(kMaxT) * n_out * sizeof(float));
-            const size_t align_off = (n_out == 257) ? 2u : 0u;  // test unaligned 2B Q6_K edge on AGX!
+            const size_t align_off = (n_out == 257) ? 2u : 0u;  // test unaligned 2B Q6_K edge on AGX.
             check_cuda(cudaMemcpy(static_cast<uint8_t*>(d_w.ptr()) + align_off, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "dq6_w");
             check_cuda(cudaMemcpy(d_w_aligned.ptr(), h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "dq6_wa");
             check_cuda(cudaStreamSynchronize(nullptr), "dq6_w_h2d_sync");
@@ -1406,7 +1425,7 @@ void test_t32_dense_2cta(cudaStream_t cs) {
         }
     }
 
-    // 4B. Q6_K single-matrix across K={256, 512, 2048}, odd n_out=259 (+2B unaligned base!), T={17, 24, 31, 32}
+    // 4B. Q6_K single-matrix across K={256, 512, 2048}, odd n_out=259 (+2B unaligned base), T={17, 24, 31, 32}
     {
         const int kIns[] = {256, 512, 2048};
         const int kTs[]  = {17, 24, 31, 32};
@@ -1429,7 +1448,7 @@ void test_t32_dense_2cta(cudaStream_t cs) {
             check_cuda(cudaMemcpy(d_xf.ptr(), h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "t2c_q6_x");
             check_cuda(cudaMemcpy(static_cast<uint8_t*>(d_w.ptr()) + 2u, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "t2c_q6_w");
             check_cuda(cudaMemcpy(d_w_aligned.ptr(), h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "t2c_q6_wa");
-            const void* w_ptr = static_cast<const uint8_t*>(d_w.ptr()) + 2u;  // 2B-aligned edge stress on AGX!
+            const void* w_ptr = static_cast<const uint8_t*>(d_w.ptr()) + 2u;  // 2B-aligned edge stress on AGX.
             check_cuda(cudaStreamSynchronize(nullptr), "t2c_q6_h2d_sync");
             strata::kernels::native_quantize_q8_1(static_cast<const float*>(d_xf.ptr()), d_xq.ptr(), n_in, kMaxT, cs);
             check_cuda(cudaStreamSynchronize(cs), "t2c_q6_q8_sync");
@@ -1522,7 +1541,7 @@ int main(int argc, char** argv) {
     check_cuda(cudaStreamDestroy(cs), "stream_destroy");
 
     if (g_fail == 0) {
-        std::printf("[PASS] agx_decode_w32_parity_test: ALL 4 SUITES 0.000000-ULP + CANARIES + GRAPH REPLAY PASSED\n");
+        std::printf("[PASS] agx_decode_w32_parity_test: ALL 4 SUITES 0-ULP + CANARIES + GRAPH REPLAY PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] agx_decode_w32_parity_test: %d failure(s)\n", g_fail);

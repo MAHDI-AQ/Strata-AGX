@@ -1,24 +1,11 @@
-// src/agx/cuda/gdn_transposed_zbarrier_agx.cu - FP32 Transposed Zero-Barrier GDN Decode
-// (`STRATA_GDN_STATE_TRANSPOSED=1`, default 0 -> byte-identical upstream path).
-//
-// Self-contained `-rdc=false` CUDA TU compiled into `strata_kernels` WITHOUT `-use_fast_math`
-// (exact IEEE-754 FMA/FADD semantics matching verify_kernels.cu).
-//
-// Silicon design (`S[hv][dv][dk]` FP32 — strictly honors Dossier Trap #3: NEVER FP16/BF16 GDN state!):
-//   - State layout: `S[((hv * 128) + dv) * 128 + dk]` (4 B contiguous along dk -> 128 B cache-line float4!).
-//   - Pass 1 (Recurrence):
-//       * `dim3 block(128)` (`__launch_bounds__(128, 8)` -> <= 64 GPR budget, ~38 GPRs -> 0 B spills!)
-//       * `dim3 grid(h_v, 16, G)` (`512 * G` CTAs: 512 CTAs @ C1 = 4 full waves on 128 SMs; 3,072 @ SUS24)
-//       * 0 B static/dynamic SMEM, 0 BAR.SYNC (`__syncthreads()`)!
-//       * Each warp owns 2 adjacent `dv` rows (`dv0, dv1`), each lane owns 4 contiguous `dk` FP32 floats (`float4`).
-//       * `RO_STATE=true` (verify): `__ldg` float4 state loads (stays L2-warm for imminent commit).
-//       * `RO_STATE=false` (commit): `ld.global.cs.v4.f32` + `st.global.cs.v4.f32` (`LDG.E.EF.128` / `STG.E.EF.128`).
-//       * Warp-hoisted `__expf(gate)` + `beta` (32x fewer SFU ops), exact `dot4_fma + xor{16,8,4,2,1}` (`__fadd_rn`).
-//   - Pass 2 (`RMSNorm(128)` + `sigmoid(z)`/`SiLU(z)` + optional `Q8_1`):
-//       * `dim3 block(128)` (`__launch_bounds__(128, 8)`), 16 B SMEM (`wsum[4]`), 0 idle warps, 0 B spills.
-//       * Completely skipped on `state_only` commits (`commit_layers`, `commit_slots`, `groups state_only`).
-//   - 1-shot GPU transpose (`gdn_state_transpose_kernel<TO_TRANSPOSED>`):
-//       * 32x33 bank-conflict-free SMEM tiles, 100% coalesced reads & writes, 0 B spills.
+// src/agx/cuda/gdn_transposed_zbarrier_agx.cu - FP32 transposed zero-barrier GDN decode
+// (`STRATA_GDN_STATE_TRANSPOSED=1`, default 0 -> upstream path).
+// Compiled into `strata_kernels` without `-use_fast_math` (matches verify_kernels.cu IEEE-754 FMA/FADD).
+// Preserves FP32 recurrent state in transposed `S[hv][dv][dk]` layout (128 B float4 coalesced along dk):
+//   - Pass 1 (Recurrence): 128 thr/CTA (`__launch_bounds__(128, 8)`), `dim3(h_v, 16, G)` (`512*G` CTAs),
+//     0 B SMEM, 0 `__syncthreads()`, 0 B ptxas reg-spills, warp-hoisted `__expf(gate)` + `beta`.
+//   - Pass 2 (RMSNorm(128) + sigmoid/SiLU + optional Q8_1): 128 thr/CTA, 16 B SMEM, skipped on state_only.
+//   - 1-shot 32x33 bank-conflict-free GPU transpose for boundary transitions.
 
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/kernels/q8_1_finite.hpp"
@@ -44,10 +31,12 @@ constexpr int kS = 128;
 static_assert(kS == strata::core::kCompiledGeometry.ssm_state_size,
               "gdn_transposed_zbarrier_agx is compiled for core/geometry.hpp");
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-#define STRATA_AGX_GDN_TR_GRID_CONST const
-#else
+#if !defined(__HIPCC__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1)) && \
+    (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700))
 #define STRATA_AGX_GDN_TR_GRID_CONST const __grid_constant__
+#else
+#define STRATA_AGX_GDN_TR_GRID_CONST const
 #endif
 
 struct GdnTransposedQ81 {
@@ -215,8 +204,8 @@ gdn_transposed_zbarrier_multi_kernel(float* __restrict__ state,
 }
 
 // =================================================================================================
-// Kernel 2: Grouped Multi-Slot Zero-Barrier Transposed Recurrence (`SUS24` / `FAN24`)
-// Grid: (h_v, 16, G) = 512*G CTAs, Block: 128, 0 B SMEM, 0 BAR.SYNC, 0 B spills.
+// Kernel 2: Grouped Multi-Slot Zero-Barrier Transposed Recurrence (multi-slot decode batches)
+// Grid: (h_v, 16, G) = 512*G CTAs, Block: 128, 0 B SMEM, 0 BAR.SYNC, 0 B ptxas reg-spills.
 // =================================================================================================
 template <bool OUT, bool RO_STATE>
 __global__ void __launch_bounds__(128, 8)
@@ -252,7 +241,7 @@ gdn_transposed_zbarrier_groups_kernel(STRATA_AGX_GDN_TR_GRID_CONST strata::kerne
 
 // =================================================================================================
 // Kernel 3A & 3B: Pass-2 RMSNorm(128) + sigmoid(z)/SiLU(z) + optional Q8_1
-// 128 threads/CTA (4 warps, 0 idle warps, 16 B SMEM, 0 B spills).
+// 128 threads/CTA (4 warps, 0 idle warps, 16 B SMEM, 0 B ptxas reg-spills).
 // =================================================================================================
 template <bool Q, bool SILU>
 __device__ __forceinline__ void gdn_tr_out_norm_body(
@@ -442,7 +431,7 @@ gdn_transposed_commit_slots_state_kernel(STRATA_AGX_GDN_TR_GRID_CONST strata::ke
 
 // =================================================================================================
 // Kernel 6: Single-Token Separate-QKV Recurrence (`fused_gdn_step_norm`, `native_gdn_step`)
-// Grid: (h_v, 16), Block: 128, 0 B SMEM, 0 BAR.SYNC, 0 B spills.
+// Grid: (h_v, 16), Block: 128, 0 B SMEM, 0 BAR.SYNC, 0 B ptxas reg-spills.
 // =================================================================================================
 __global__ void __launch_bounds__(128, 8)
 gdn_transposed_single_step_kernel(float* __restrict__ state,
@@ -507,7 +496,7 @@ gdn_transposed_single_step_kernel(float* __restrict__ state,
 
 // =================================================================================================
 // Kernel 7: Bank-Conflict-Free 32x33 SMEM Tiled 1-Shot GPU Transpose (`[dk][hv][dv] <-> [hv][dv][dk]`)
-// Grid: (4, 4, h_v * n_layers), Block: (32, 8) = 256 threads, 0 B spills, 100% coalesced R+W.
+// Grid: (4, 4, h_v * n_layers), Block: (32, 8) = 256 threads, 0 B ptxas reg-spills, 100% coalesced R+W.
 //   - TO_TRANSPOSED == true:  src[(dk * h_v + hv) * 128 + dv] -> dst[(hv * 128 + dv) * 128 + dk]
 //   - TO_TRANSPOSED == false: src[(hv * 128 + dv) * 128 + dk] -> dst[(dk * h_v + hv) * 128 + dv]
 // =================================================================================================
@@ -570,28 +559,64 @@ gdn_state_transpose_kernel(float* __restrict__ dst, const float* __restrict__ sr
     }
 }
 
+bool gdn_tr_stream_is_capturing(cudaStream_t stream) noexcept {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail-closed: never cudaMalloc/cudaFree on capture query error
+    }
+    return st != cudaStreamCaptureStatusNone;
+}
+
 struct GdnTransposeScratch {
     float* ptr = nullptr;
     size_t cap_floats = 0;
     int dev = -1;
+    // Opaque stream identity for equality comparison only (never dereferenced in CUDA APIs).
+    uintptr_t last_stream_key = 0u;
+    bool has_last_stream = false;
 
-    float* ensure(size_t need_floats, int cur_dev) noexcept {
-        if (ptr != nullptr && cap_floats >= need_floats && dev == cur_dev) return ptr;
-        cudaStreamCaptureMode prev = cudaStreamCaptureModeRelaxed;
-        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev) == cudaSuccess);
+    float* ensure(size_t need_floats, int cur_dev, cudaStream_t stream) noexcept {
+        const uintptr_t skey = reinterpret_cast<uintptr_t>(stream);
+        if (ptr != nullptr && cap_floats >= need_floats && dev == cur_dev) {
+            if (has_last_stream && last_stream_key != skey) {
+                if (gdn_tr_stream_is_capturing(stream)) return nullptr;
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return nullptr;
+                }
+            }
+            last_stream_key = skey;
+            has_last_stream = true;
+            return ptr;
+        }
+        // Fail-closed during CUDA Graph capture (never cudaMalloc / cudaFree inside capture).
+        if (gdn_tr_stream_is_capturing(stream)) return nullptr;
         if (ptr != nullptr) {
             int saved = cur_dev;
-            if (dev >= 0 && dev != cur_dev) (void) cudaSetDevice(dev);
+            if (dev >= 0 && dev != cur_dev) {
+                if (cudaSetDevice(dev) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return nullptr;
+                }
+            }
+            const cudaError_t se = cudaDeviceSynchronize();
+            if (se != cudaSuccess) {
+                if (dev >= 0 && dev != cur_dev) (void) cudaSetDevice(saved);
+                (void) cudaGetLastError();
+                return nullptr;
+            }
             (void) cudaFree(ptr);
             if (dev >= 0 && dev != cur_dev) (void) cudaSetDevice(saved);
             (void) cudaGetLastError();
             ptr = nullptr;
             cap_floats = 0;
             dev = -1;
+            last_stream_key = 0u;
+            has_last_stream = false;
         }
         float* p = nullptr;
         const cudaError_t e = cudaMalloc(&p, need_floats * sizeof(float));
-        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&prev);
         if (e != cudaSuccess || p == nullptr) {
             (void) cudaGetLastError();
             return nullptr;
@@ -599,14 +624,29 @@ struct GdnTransposeScratch {
         ptr = p;
         cap_floats = need_floats;
         dev = cur_dev;
+        last_stream_key = skey;
+        has_last_stream = true;
         return ptr;
     }
 
     ~GdnTransposeScratch() {
         if (ptr != nullptr) {
             int prev_dev = -1;
-            const bool have_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
-            if (dev >= 0 && (!have_dev || dev != prev_dev)) (void) cudaSetDevice(dev);
+            const cudaError_t gd = cudaGetDevice(&prev_dev);
+            if (gd == cudaErrorCudartUnloading || gd == cudaErrorContextIsDestroyed) {
+                ptr = nullptr;
+                cap_floats = 0;
+                dev = -1;
+                return;
+            }
+            const bool have_dev = (gd == cudaSuccess);
+            if (dev >= 0 && (!have_dev || dev != prev_dev)) {
+                if (cudaSetDevice(dev) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return;
+                }
+            }
+            (void) cudaDeviceSynchronize();
             (void) cudaFree(ptr);
             if (have_dev && dev >= 0 && dev != prev_dev) (void) cudaSetDevice(prev_dev);
             (void) cudaGetLastError();
@@ -614,14 +654,14 @@ struct GdnTransposeScratch {
     }
 };
 
-float* transpose_scratch_for_device(size_t need_floats) noexcept {
+float* transpose_scratch_for_device(size_t need_floats, cudaStream_t stream) noexcept {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return nullptr;
     }
     static thread_local GdnTransposeScratch s_buf[64];
-    return s_buf[dev].ensure(need_floats, dev);
+    return s_buf[dev].ensure(need_floats, dev, stream);
 }
 
 void log_transposed_active_once(const char* tag, int h_v, int n_groups) noexcept {
@@ -647,7 +687,7 @@ bool try_gdn_transposed_multi_agx(float* state, const float* h, int conv_channel
                                   void* stream, int t_out_begin, void* xq_out) noexcept {
     if (!gdn_state_transposed_enabled_agx()) return false;
     if (state == nullptr || h == nullptr || gate == nullptr || beta == nullptr ||
-        h_k <= 0 || h_v <= 0 || (h_v % h_k) != 0 || n_tok < 1 ||
+        h_k <= 0 || h_v <= 0 || (h_v % h_k) != 0 || n_tok < 1 || t_out_begin < 0 ||
         conv_channels < 2 * kS * h_k + kS * h_v) {
         fail_closed_transposed("try_gdn_transposed_multi_agx", "invalid arguments");
     }
@@ -658,6 +698,9 @@ bool try_gdn_transposed_multi_agx(float* state, const float* h, int conv_channel
     }
 
     const bool want_out = (t_out_begin < n_tok);
+    if (want_out && (n_tok - t_out_begin) > 65535) {
+        fail_closed_transposed("try_gdn_transposed_multi_agx", "n_out exceeds grid.y limit");
+    }
     const bool ro_state = (n_keep == nullptr);
     if (want_out && (y == nullptr || z == nullptr || gamma == nullptr)) {
         fail_closed_transposed("try_gdn_transposed_multi_agx", "missing output buffers");
@@ -722,7 +765,7 @@ bool try_gdn_transposed_groups_agx(const strata::kernels::GdnGroups& groups, con
     int max_ntok = 0;
     for (int i = 0; i < groups.n; ++i) {
         if (groups.state[i] == nullptr || (reinterpret_cast<uintptr_t>(groups.state[i]) & 15u) != 0u ||
-            groups.ntok[i] < 1 || (commit && groups.keep[i] == nullptr)) {
+            groups.ntok[i] < 1 || groups.first[i] < 0 || (commit && groups.keep[i] == nullptr)) {
             fail_closed_transposed("try_gdn_transposed_groups_agx", "invalid/unaligned group state");
         }
         if (groups.ntok[i] > max_ntok) max_ntok = groups.ntok[i];
@@ -815,6 +858,7 @@ bool try_gdn_transposed_commit_slots_agx(const strata::kernels::GdnGroups& group
                                          void* stream) noexcept {
     if (!gdn_state_transposed_enabled_agx()) return false;
     if (groups.n < 1 || groups.n > strata::kernels::kGdnGroupsMax || layers <= 0 ||
+        static_cast<int64_t>(layers) * static_cast<int64_t>(groups.n) > 65535 ||
         qkv == nullptr || hidden == nullptr || gate == nullptr || beta == nullptr ||
         keys <= 0 || heads <= 0 || (heads % keys) != 0 || channels < 2 * kS * keys + kS * heads) {
         fail_closed_transposed("try_gdn_transposed_commit_slots_agx", "invalid arguments");
@@ -824,7 +868,7 @@ bool try_gdn_transposed_commit_slots_agx(const strata::kernels::GdnGroups& group
     }
     for (int i = 0; i < groups.n; ++i) {
         if (groups.state[i] == nullptr || (reinterpret_cast<uintptr_t>(groups.state[i]) & 15u) != 0u ||
-            groups.keep[i] == nullptr) {
+            groups.first[i] < 0 || groups.keep[i] == nullptr) {
             fail_closed_transposed("try_gdn_transposed_commit_slots_agx", "invalid/unaligned slot state");
         }
     }
@@ -908,6 +952,7 @@ bool gdn_state_legacy_to_transposed_agx(float* dst, const float* src, int h_v,
                                         int n_layers, int64_t layer_stride_floats,
                                         void* stream) noexcept {
     if (dst == nullptr || src == nullptr || dst == src || h_v <= 0 || n_layers <= 0) return false;
+    if (static_cast<int64_t>(h_v) * static_cast<int64_t>(n_layers) > 65535) return false;
     const int64_t state_floats = static_cast<int64_t>(h_v) * kS * kS;
     if (n_layers > 1 && layer_stride_floats < state_floats) return false;
     const int64_t eff_stride = (n_layers == 1) ? 0 : layer_stride_floats;
@@ -922,6 +967,7 @@ bool gdn_state_transposed_to_legacy_agx(float* dst, const float* src, int h_v,
                                         int n_layers, int64_t layer_stride_floats,
                                         void* stream) noexcept {
     if (dst == nullptr || src == nullptr || dst == src || h_v <= 0 || n_layers <= 0) return false;
+    if (static_cast<int64_t>(h_v) * static_cast<int64_t>(n_layers) > 65535) return false;
     const int64_t state_floats = static_cast<int64_t>(h_v) * kS * kS;
     if (n_layers > 1 && layer_stride_floats < state_floats) return false;
     const int64_t eff_stride = (n_layers == 1) ? 0 : layer_stride_floats;
@@ -938,10 +984,10 @@ bool gdn_state_transpose_inplace_agx(float* state, int h_v, int n_layers,
     if (state == nullptr || h_v <= 0 || n_layers <= 0) return false;
     const size_t state_floats = static_cast<size_t>(h_v) * kS * kS;
     if (n_layers > 1 && layer_stride_floats < static_cast<int64_t>(state_floats)) return false;
-    float* tmp = transpose_scratch_for_device(state_floats);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    float* tmp = transpose_scratch_for_device(state_floats, st);
     if (tmp == nullptr) return false;
 
-    cudaStream_t st = static_cast<cudaStream_t>(stream);
     const size_t bytes = state_floats * sizeof(float);
     for (int l = 0; l < n_layers; ++l) {
         float* sl = state + static_cast<size_t>(l) * static_cast<size_t>(n_layers == 1 ? 0 : layer_stride_floats);
@@ -960,7 +1006,7 @@ bool gdn_state_transpose_inplace_agx(float* state, int h_v, int n_layers,
 const float* gdn_state_temp_legacy_view_agx(const float* state, int h_v, void* stream) noexcept {
     if (state == nullptr || h_v <= 0) return nullptr;
     const size_t state_floats = static_cast<size_t>(h_v) * kS * kS;
-    float* tmp = transpose_scratch_for_device(state_floats);
+    float* tmp = transpose_scratch_for_device(state_floats, static_cast<cudaStream_t>(stream));
     if (tmp == nullptr) return nullptr;
     if (!gdn_state_transposed_to_legacy_agx(tmp, state, h_v, 1, 0, stream)) return nullptr;
     return tmp;

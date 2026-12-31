@@ -1,24 +1,9 @@
-// src/agx/cuda/vit_fa2_hd72_agx.cu - Dedicated head_dim=72 Fused FlashAttention-2 CUDA Sidecar.
-//
-// Self-contained -rdc=false CUDA TU targeting sm_80+ (sm_86 Ampere & sm_89 Ada), 0 STACK / 0 LOCAL spills.
-//
-// Microarchitecture:
-//   1. FP16/BF16 FA2 (`sm_80+`, `STRATA_VIT_FA2_HD72=1`):
-//      - Zero global padding overhead: Q, K, V read directly from row-major [N, D] (144 B/head = 9 x 16B).
-//      - Q @ K^T uses 5 mma.sync.aligned.m16n8k16 steps (internal SMEM pad 72 -> 80, zeroed once in prologue).
-//      - P @ V uses EXACTLY 9 mma.sync.aligned.m16n8k16 N-tiles (9 x 8 = 72, ZERO wasted output tiles!).
-//      - Direct FP16/HF/BF16 epilogue output (`Out16=true`) deletes 27+ k_cast / k_vg_cast launches & 2x DRAM writes.
-//      - 33.0 KiB static SMEM -> 3 CTAs/SM (12 warps/SM) on both sm_86 and sm_89!
-//   2. Ada `660 TF` FP8 E4M3 FA2 (`sm_89+`, `STRATA_VIT_FP8_FA2=1`):
-//      - SageAttention per-head Smooth-K (`K - mu_K`, exact softmax invariance) + Smooth-V (`V - mu_V`) +
-//        per-channel `[72]` V FP8 scaling (`O[:, d] = fmaf(o_acc * inv_l, s_v[d], mu_v[d])` once at epilogue).
-//      - `sm_89` `ldmatrix.trans` b8 trap solved: pre-transposes & permutes `V` (`[64, 72] -> V_T[72][64]`
-//        in `perm16` order) in Prep Kernel B so P@V uses plain non-transposed `ldmatrix.m8n8.x4` / `x2`
-//        with ZERO bank conflicts, ZERO `prmt`, ZERO warp shuffles, and ZERO SMEM `sP` buffer!
-//      - 25.5 KiB static SMEM (`K[2][64][128]` + `V_T[2][72][64]` + `s_sk[2][64]`) -> 3 CTAs/SM, 0 B spills!
-//      - Strict FP32 online softmax (`m_row`, `l_row`, `ex2.approx.ftz.f32`) + FP32 `O[9][4]` accumulators;
-//        `s_P = 1/224` folded via `+log2(224)` into `neg_m_log2_p` (cancels identically in `O / l_row`!).
-//      - Zero `.L2::cache_hint` on `cp.async` (Trap #2 = 0); 100% CUDA Graph capture-safe!
+// src/agx/cuda/vit_fa2_hd72_agx.cu - Head-dim 72 fused FlashAttention-2 CUDA sidecar (sm_80+,
+// 0 B ptxas local-memory register spills, CUDA-Graph safe):
+//   1. FP16/BF16 FA2 (`STRATA_VIT_FA2_HD72=1`): direct row-major `[N, 72]` loads, 5 QK^T + 9 PV
+//      `mma.m16n8k16` tiles, optional FP16/BF16 epilogue, 33 KiB static SMEM (3 CTAs/SM).
+//   2. sm_89 FP8 E4M3 FA2 (`STRATA_VIT_FP8_FA2=1`): Smooth-K / Smooth-V + per-channel V scaling,
+//      pre-transposed `V_T[72][64]` avoiding `ldmatrix.trans` b8 limits, FP32 online softmax, 25.5 KiB SMEM.
 
 #ifndef STRATA_AGX_VIT_FA2_HD72
 #define STRATA_AGX_VIT_FA2_HD72 1
@@ -212,7 +197,7 @@ __device__ __forceinline__ uint16_t fp8_cvt_2f32_to_e4m3x2_sat(float a, float b)
     const float fa = isfinite(a) ? a : 0.0f;
     const float fb = isfinite(b) ? b : 0.0f;
     uint16_t out = 0u;
-    // PTX operand order: %2 -> low byte (b? NO: %1 -> low byte, %2 -> high byte!).
+    // PTX operand order: %2 -> low byte (b? NO: %1 -> low byte, %2 -> high byte).
     // Matches proven vit_fp8_kgrp128_vit.cu: `cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1` -> fa in byte 0, fb in byte 1.
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(fa), "f"(fb));
     return out;
@@ -290,7 +275,7 @@ __device__ __forceinline__ float fp8_warp_max(float v) {
 }  // namespace
 
 // =================================================================================================
-// 1. Dedicated head_dim=72 FP16/BF16 Fused FlashAttention-2 Kernel (sm_80+, 0 STACK / 0 LOCAL spills)
+// 1. Dedicated head_dim=72 FP16/BF16 Fused FlashAttention-2 Kernel (sm_80+, 0 B ptxas reg-spills)
 //
 // Grid:
 //   Ragged=false: dim3((N + 63) / 64, H, 1)
@@ -418,7 +403,7 @@ vit_fa2_hd72_kernel(const uint16_t* __restrict__ q_all,
             cp_commit();
         }
 
-        // 5c. Online softmax in FP32 + direct register packing of P fragments (zero SMEM sP!).
+        // 5c. Online softmax in FP32 + direct register packing of P fragments (zero SMEM sP).
         const bool full_tile = (k0 + kBN <= seq_len);
         uint32_t p_frag[kKStepsPV][4];
         float corr[2];
@@ -561,12 +546,12 @@ vit_fa2_hd72_kernel(const uint16_t* __restrict__ q_all,
 }
 
 // =================================================================================================
-// 2. Ada sm_89 660 TF FP8 E4M3 ViT FlashAttention-2 Prep & Main Kernels (0 B Spills on sm_86;sm_89)
+// 2. Ada sm_89 FP8 E4M3 ViT FlashAttention-2 Prep & Main Kernels (0 B ptxas reg-spills on sm_86;sm_89)
 // =================================================================================================
 
 // Prep Kernel A: Single-pass deterministic per-head window stats (sum_k, sum_v, min_v, max_v).
 // Grid: dim3(H, split_n, num_windows), Block: 288 threads (9 warps = 4 rows x 72 channels, 100% active).
-// Zero atomics -> 100% bit-deterministic across runs; ~0.08 ms at 1440p across 128 CTAs!
+// Zero atomics -> 100% bit-deterministic across runs; ~0.08 ms at 1440p across 128 CTAs.
 template <bool Ragged>
 __global__ void __launch_bounds__(288, 4)
 k_vit_fp8_fa2_stats_kernel(const uint16_t* __restrict__ k_all,
@@ -652,7 +637,7 @@ k_vit_fp8_fa2_stats_kernel(const uint16_t* __restrict__ k_all,
 
 // Prep Kernel B: Fused Q (per-token E4M3) + Smooth-K (per-token E4M3) + Smooth-V per-channel [72]
 // E4M3 pre-transposed & perm16-permuted V_T[72][64] quantizer.
-// Grid: dim3(max_tiles, H, num_windows), Block: 256 threads (8 warps), ~6 KiB SMEM, 0 B spills!
+// Grid: dim3(max_tiles, H, num_windows), Block: 256 threads (8 warps), ~6 KiB SMEM, 0 B ptxas reg-spills.
 template <bool Ragged>
 __global__ void __launch_bounds__(256, 4)
 k_vit_fp8_fa2_quant_qkv_kernel(const uint16_t* __restrict__ q_all,
@@ -827,7 +812,7 @@ k_vit_fp8_fa2_quant_qkv_kernel(const uint16_t* __restrict__ q_all,
 }
 
 // =================================================================================================
-// 3. Ada sm_89 660 TF FP8 E4M3 ViT FlashAttention-2 Main Kernel (25.5 KiB SMEM, 3 CTAs/SM, 0 B Spills)
+// 3. Ada sm_89 FP8 E4M3 ViT FlashAttention-2 Main Kernel (25.5 KiB SMEM, 3 CTAs/SM, 0 B ptxas reg-spills)
 // =================================================================================================
 template <bool Ragged, bool Out16>
 __global__ void __launch_bounds__(kThreads, 3)
@@ -917,7 +902,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
         o[dt][3] = 0.0f;
     }
     float m_row[2] = {-INFINITY, -INFINITY};  // stored directly in log2 score units
-    float l_row[2] = {0.0f, 0.0f};            // scaled by kVitFp8Fa2PScale (224.0f) -> cancels identically in O/l_row!
+    float l_row[2] = {0.0f, 0.0f};            // scaled by kVitFp8Fa2PScale (224.0f) -> cancels identically in O/l_row.
 
     // 4. Prologue: issue K_0 (+ s_sk_0) into stage 0 and V_T_0 into stage 0 (2 async groups in flight).
     const int n_tiles = (seq_len + kBN - 1) / kBN;
@@ -930,7 +915,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
     const int vt8_r = 64 + (lane & 7);
     const int vt8_h = (lane >> 3) & 1;
 
-    // 5. Main double-buffered FlashAttention-2 loop (only 2 __syncthreads() per tile!).
+    // 5. Main double-buffered FlashAttention-2 loop (only 2 __syncthreads() per tile).
     for (int tile = 0; tile < n_tiles; ++tile) {
         const int cur = tile & 1;
         const int nxt = cur ^ 1;
@@ -941,7 +926,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
         cp_wait<1>();
         __syncthreads();
 
-        // 5a. S = Q_q @ K_q^T via 24 Ada 660 TF QMMA.16832.F32.E4M3.E4M3 instructions!
+        // 5a. S = Q_q @ K_q^T via 24 sm_89 QMMA.16832.F32.E4M3.E4M3 instructions.
         float s[kNTilesS][4];
 #pragma unroll
         for (int jt = 0; jt < kNTilesS; ++jt) {
@@ -973,7 +958,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
         }
 
         // 5c. Strict FP32 online softmax + per-token s_Q*s_K scaling + direct E4M3 P register handoff
-        //     (0 warp shuffles, 0 SMEM sP, 0 extra mul for s_P=1/224!).
+        //     (0 warp shuffles, 0 SMEM sP, 0 extra mul for s_P=1/224).
         const bool full_tile = (k0 + kBN <= seq_len);
         uint32_t p_frag[kVitFp8Fa2KStepsPV][4];
         float corr[2];
@@ -1022,7 +1007,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
             const float c = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : fast_exp2f(m_old - m_new);
             corr[u] = c;
             m_row[u] = m_new;
-            // Fold +log2(224) directly into offset so ex2 outputs 224 * exp2(s - m_new) in [0, 224]!
+            // Fold +log2(224) directly into offset so ex2 outputs 224 * exp2(s - m_new) in [0, 224]
             const float neg_m_p = kVitFp8Fa2Log2PScale - m_new;
 
             float sum = 0.0f;
@@ -1054,7 +1039,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
                     e7 = (b3 + 1 < seq_len) ? fast_exp2f(s[jbase + 3][u * 2 + 1] + neg_m_p) : 0.0f;
                 }
                 sum += ((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7));
-                // Direct m16n8k32 C->A register handoff matching perm16-ordered V_T (0 shuffles!).
+                // Direct m16n8k32 C->A register handoff matching perm16-ordered V_T (0 shuffles).
                 const uint16_t lo0 = fp8_cvt_2f32_to_e4m3x2_sat(e0, e1);
                 const uint16_t hi0 = fp8_cvt_2f32_to_e4m3x2_sat(e2, e3);
                 const uint16_t lo1 = fp8_cvt_2f32_to_e4m3x2_sat(e4, e5);
@@ -1085,7 +1070,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
         }
         __syncthreads();
 
-        // 5e. O += P @ V_T_tile via 18 Ada 660 TF QMMAs using plain non-transposed ldmatrix (0 bank conflicts!).
+        // 5e. O += P @ V_T_tile via 18 sm_89 QMMAs using plain non-transposed ldmatrix (0 bank conflicts).
 #pragma unroll
         for (int kp = 0; kp < kVitFp8Fa2KStepsPV; ++kp) {
             const int c_chunk = (kp << 1) | ldm_h;
@@ -1098,7 +1083,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
                 qmma_m16n8k32_e4m3_f32(o[dp * 2 + 0], p_frag[kp], vb[0], vb[2]);
                 qmma_m16n8k32_e4m3_f32(o[dp * 2 + 1], p_frag[kp], vb[1], vb[3]);
             }
-            // Exact 9th tile: head dims [64..71] (zero wasted output tiles!)
+            // Exact 9th tile: head dims [64..71] (zero wasted output tiles)
             const int c8 = (kp << 1) | vt8_h;
             const int sw8 = c8 ^ ((vt8_r >> 1) & 3);
             uint32_t vb8_0, vb8_1;
@@ -1106,7 +1091,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
             qmma_m16n8k32_e4m3_f32(o[8], p_frag[kp], vb8_0, vb8_1);
         }
 
-        // 5f. Overlap V_T_{tile+1} into double-buffered smem.V_T[nxt] (free since tile-1!).
+        // 5f. Overlap V_T_{tile+1} into double-buffered smem.V_T[nxt] (free since tile-1).
         if (has_next) {
             stage_fp8_vt_tile(smem.V_T[nxt],
                               vt_head + static_cast<size_t>(tile + 1) * static_cast<size_t>(kHD * kBN),
@@ -1115,7 +1100,7 @@ vit_fp8_fa2_hd72_kernel(const uint8_t* __restrict__ q_fp8,
         }
     }
 
-    // 6. Epilogue: O_final[:, d] = fmaf(o_acc[:, d] * inv_l, s_v[d], mu_v[d]) -> FP32 or direct 16-bit!
+    // 6. Epilogue: O_final[:, d] = fmaf(o_acc[:, d] * inv_l, s_v[d], mu_v[d]) -> FP32 or direct 16-bit.
     const float inv0 = (l_row[0] > 0.0f) ? (1.0f / l_row[0]) : 0.0f;
     const float inv1 = (l_row[1] > 0.0f) ? (1.0f / l_row[1]) : 0.0f;
     const float* const sv_head  = s_v + wh * kHD;
@@ -1215,7 +1200,7 @@ template <bool IsBF16, bool Ragged, bool Out16>
 void configure_carveout_once(int dev, cudaStream_t stream) noexcept {
     static std::atomic<bool> configured[kMaxDevs]{};
     if (dev >= 0 && dev < kMaxDevs && configured[dev].load(std::memory_order_acquire)) return;
-    if (stream != nullptr) {
+    {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
             (void) cudaGetLastError();
@@ -1235,7 +1220,7 @@ template <bool Ragged, bool Out16>
 void configure_fp8_carveout_once(int dev, cudaStream_t stream) noexcept {
     static std::atomic<bool> configured[kMaxDevs]{};
     if (dev >= 0 && dev < kMaxDevs && configured[dev].load(std::memory_order_acquire)) return;
-    if (stream != nullptr) {
+    {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
             (void) cudaGetLastError();
@@ -1250,6 +1235,42 @@ void configure_fp8_carveout_once(int dev, cudaStream_t stream) noexcept {
     if (ae != cudaSuccess) (void) cudaGetLastError();
     if (dev >= 0 && dev < kMaxDevs) configured[dev].store(true, std::memory_order_release);
 }
+
+struct ScopedCudaDevice {
+    int prev = -1;
+    bool switched = false;
+    bool ok = false;
+
+    explicit ScopedCudaDevice(int target) noexcept {
+        if (target < 0) return;
+        const cudaError_t gd = cudaGetDevice(&prev);
+        if (gd == cudaErrorCudartUnloading || gd == cudaErrorContextIsDestroyed) return;
+        if (gd != cudaSuccess) {
+            prev = -1;
+            (void) cudaGetLastError();
+        }
+        if (prev == target) {
+            ok = true;
+            return;
+        }
+        if (cudaSetDevice(target) == cudaSuccess) {
+            switched = true;
+            ok = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+
+    ~ScopedCudaDevice() noexcept {
+        if (switched && prev >= 0) {
+            (void) cudaSetDevice(prev);
+            (void) cudaGetLastError();
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
 
 // Per-device capture-safe scratch buffers for FP8 FA2 (pre-warmed before CUDA Graph capture).
 // Each pointer owns its own independent capacity field so growth on 4K never leaves a sibling undersized.
@@ -1270,6 +1291,7 @@ struct Fp8Fa2DevScratch {
     size_t   muv_cap      = 0;
     float*   d_part_stats = nullptr;
     size_t   part_cap     = 0;
+    uint64_t scratch_epoch = 0;
 };
 
 struct Fp8Fa2ScratchPool {
@@ -1284,7 +1306,7 @@ Fp8Fa2ScratchPool& fp8_fa2_scratch_pool() noexcept {
 
 template <typename T>
 bool ensure_dev_buf(T*& ptr, size_t& cap, size_t need, size_t min_init,
-                    bool capturing, cudaStream_t stream) noexcept {
+                    bool capturing, bool& dev_synced, uint64_t& epoch) noexcept {
     if (ptr != nullptr && cap >= need) return true;
     if (capturing) return false;
     const size_t alloc_n = std::max(need, min_init);
@@ -1294,11 +1316,19 @@ bool ensure_dev_buf(T*& ptr, size_t& cap, size_t need, size_t min_init,
         return false;
     }
     if (ptr != nullptr) {
-        if (stream != nullptr) (void) cudaStreamSynchronize(stream);
+        if (!dev_synced) {
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void) cudaFree(nb);
+                (void) cudaGetLastError();
+                return false;
+            }
+            dev_synced = true;
+        }
         (void) cudaFree(ptr);
     }
     ptr = nb;
     cap = alloc_n;
+    ++epoch;
     return true;
 }
 
@@ -1545,14 +1575,15 @@ bool vit_fp8_fa2_hd72_forward_f16(
     {
         std::lock_guard<std::mutex> lk(fp8_fa2_scratch_pool().mu);
         auto& sc = fp8_fa2_scratch_pool().dev[dev];
-        if (!ensure_dev_buf(sc.d_q_fp8, sc.q_cap, need_qk, kMinQk, capturing, stream) ||
-            !ensure_dev_buf(sc.d_k_fp8, sc.k_cap, need_qk, kMinQk, capturing, stream) ||
-            !ensure_dev_buf(sc.d_vt_fp8, sc.vt_cap, need_vt, kMinVt, capturing, stream) ||
-            !ensure_dev_buf(sc.d_s_q, sc.sq_cap, need_sqk, kMinSqk, capturing, stream) ||
-            !ensure_dev_buf(sc.d_s_k, sc.sk_cap, need_sqk, kMinSqk, capturing, stream) ||
-            !ensure_dev_buf(sc.d_s_v, sc.sv_cap, need_sv, kMinSv, capturing, stream) ||
-            !ensure_dev_buf(sc.d_mu_v, sc.muv_cap, need_sv, kMinSv, capturing, stream) ||
-            !ensure_dev_buf(sc.d_part_stats, sc.part_cap, need_part, kMinPart, capturing, stream)) {
+        bool dev_synced = false;
+        if (!ensure_dev_buf(sc.d_q_fp8, sc.q_cap, need_qk, kMinQk, capturing, dev_synced, sc.scratch_epoch) ||
+            !ensure_dev_buf(sc.d_k_fp8, sc.k_cap, need_qk, kMinQk, capturing, dev_synced, sc.scratch_epoch) ||
+            !ensure_dev_buf(sc.d_vt_fp8, sc.vt_cap, need_vt, kMinVt, capturing, dev_synced, sc.scratch_epoch) ||
+            !ensure_dev_buf(sc.d_s_q, sc.sq_cap, need_sqk, kMinSqk, capturing, dev_synced, sc.scratch_epoch) ||
+            !ensure_dev_buf(sc.d_s_k, sc.sk_cap, need_sqk, kMinSqk, capturing, dev_synced, sc.scratch_epoch) ||
+            !ensure_dev_buf(sc.d_s_v, sc.sv_cap, need_sv, kMinSv, capturing, dev_synced, sc.scratch_epoch) ||
+            !ensure_dev_buf(sc.d_mu_v, sc.muv_cap, need_sv, kMinSv, capturing, dev_synced, sc.scratch_epoch) ||
+            !ensure_dev_buf(sc.d_part_stats, sc.part_cap, need_part, kMinPart, capturing, dev_synced, sc.scratch_epoch)) {
             err = capturing
                       ? "vit_fp8_fa2_hd72: scratch reallocation forbidden during CUDA Graph capture"
                       : "vit_fp8_fa2_hd72: scratch cudaMalloc failed";
@@ -1629,6 +1660,11 @@ bool vit_fa2_hd72_dispatch_layer_f16(
     float* d_ctx, int N, int H, int D, float sm_scale,
     void* cuda_stream, bool& out_wrote_16, std::string& err) {
     out_wrote_16 = false;
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) {
+        err = "vit_fa2_hd72: cudaSetDevice failed";
+        return false;
+    }
     const int out_kind = vit_fa2_out_f32_forced() ? kVitFa2OutF32 : vit_fa2_out_kind_from_mat(o_mat_kind);
     const bool use_out16 = (out_kind != kVitFa2OutF32);
     const bool use_fp8 =
@@ -1659,17 +1695,24 @@ bool vit_fa2_hd72_dispatch_layer_f16(
         d_q, d_k, d_v, d_ctx, N, H, D, sm_scale, nullptr, 0, 0, cuda_stream, err);
 }
 
+uint64_t vit_fp8_fa2_hd72_scratch_epoch(int device) noexcept {
+    if (device < 0 || device >= kMaxDevs) return 0ull;
+    std::lock_guard<std::mutex> lk(fp8_fa2_scratch_pool().mu);
+    return fp8_fa2_scratch_pool().dev[device].scratch_epoch;
+}
+
 void vit_fp8_fa2_hd72_release_device(int device) noexcept {
     if (device < 0 || device >= kMaxDevs) return;
-    int cur = -1;
-    const cudaError_t gd = cudaGetDevice(&cur);
-    if (gd == cudaErrorCudartUnloading) return;
     std::lock_guard<std::mutex> lk(fp8_fa2_scratch_pool().mu);
-    if (cudaSetDevice(device) != cudaSuccess) {
-        (void) cudaGetLastError();
+    auto& sc = fp8_fa2_scratch_pool().dev[device];
+    const uint64_t next_epoch = sc.scratch_epoch + 1ull;
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) {
+        sc = Fp8Fa2DevScratch{};
+        sc.scratch_epoch = next_epoch;
         return;
     }
-    auto& sc = fp8_fa2_scratch_pool().dev[device];
+    (void) cudaDeviceSynchronize();
     if (sc.d_q_fp8)      (void) cudaFree(sc.d_q_fp8);
     if (sc.d_k_fp8)      (void) cudaFree(sc.d_k_fp8);
     if (sc.d_vt_fp8)     (void) cudaFree(sc.d_vt_fp8);
@@ -1679,7 +1722,7 @@ void vit_fp8_fa2_hd72_release_device(int device) noexcept {
     if (sc.d_mu_v)       (void) cudaFree(sc.d_mu_v);
     if (sc.d_part_stats) (void) cudaFree(sc.d_part_stats);
     sc = Fp8Fa2DevScratch{};
-    if (gd == cudaSuccess && cur >= 0 && cur != device) (void) cudaSetDevice(cur);
+    sc.scratch_epoch = next_epoch;
     (void) cudaGetLastError();
 }
 

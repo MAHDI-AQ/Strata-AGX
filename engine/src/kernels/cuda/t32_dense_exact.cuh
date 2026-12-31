@@ -1,5 +1,5 @@
 // engine/src/kernels/cuda/t32_dense_exact.cuh
-// 512-thread (2 CTAs/SM) single-pass 0-ULP Q6_K and Q8_0 Tensor Core MMVQ kernels for T = 17..32
+// 512-thread (1 CTA/SM, 0 B spills on sm_86/sm_89) single-pass 0-ULP Q6_K and Q8_0 Tensor Core MMVQ kernels for T = 17..32
 // (sm_80+, opt-in via STRATA_T32_DENSE_EXACT=1|2|3 on STRATA_WINDOW_MAX_T > 16 builds).
 //
 // MIT License
@@ -56,16 +56,11 @@ __device__ __forceinline__ void t32_mma_m8n8k16_z(int32_t (&d)[2], uint32_t a0, 
         : "r"(a0), "r"(b0), "r"(z));
 }
 #endif
-#if defined(STRATA_AGX_EXT) && defined(__CUDACC__)
-#pragma push_macro("__launch_bounds__")
-#undef __launch_bounds__
-#define __launch_bounds__(t, b) __attribute__((launch_bounds(t, 1)))
-#endif
 
 // ============================================================================
-// Kernel 1: 512-thread (2 CTAs/SM) 0-ULP Q8_0 Fast T=17..32 (1/2/3-matrix fused)
+// Kernel 1: 512-thread (1 CTA/SM, 0 B spills) 0-ULP Q8_0 Fast T=17..32 (1/2/3-matrix fused)
 // ============================================================================
-__global__ void __launch_bounds__(t32_dense_exact::kThreads, 2)
+__global__ void __launch_bounds__(t32_dense_exact::kThreads, 1)
 q8_0_tc_exact_w32_fast_kernel(const uint8_t* __restrict__ w0, float* y0, int n0, int b0,
                               const uint8_t* __restrict__ w1, float* y1, int n1, int b1,
                               const uint8_t* __restrict__ w2, float* y2, int n2,
@@ -341,9 +336,9 @@ q8_0_tc_exact_w32_fast_kernel(const uint8_t* __restrict__ w0, float* y0, int n0,
 }
 
 // ============================================================================
-// Kernel 2: 512-thread (2 CTAs/SM) 0-ULP Q6_K Single-Pass T=17..32 (45.25 KiB)
+// Kernel 2: 512-thread (1 CTA/SM, 0 B spills) 0-ULP Q6_K Single-Pass T=17..32 (45.25 KiB)
 // ============================================================================
-__global__ void __launch_bounds__(t32_dense_exact::kThreads, 2)
+__global__ void __launch_bounds__(t32_dense_exact::kThreads, 1)
 q6k_tc_exact_w32_kernel(const uint8_t* __restrict__ weights,
                         const Q81Block* xq_,
                         float* y_,
@@ -615,10 +610,6 @@ q6k_tc_exact_w32_kernel(const uint8_t* __restrict__ weights,
     (void) weights; (void) xq_; (void) y_; (void) n_in; (void) n_out; (void) T;
 #endif
 }
-
-#if defined(STRATA_AGX_EXT) && defined(__CUDACC__)
-#pragma pop_macro("__launch_bounds__")
-#endif
 
 static bool t32_dense_exact_device_ready(cudaStream_t stream, int& dev_out) {
     dev_out = -1;

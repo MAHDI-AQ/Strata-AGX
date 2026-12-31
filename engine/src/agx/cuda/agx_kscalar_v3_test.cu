@@ -2,7 +2,7 @@
 // Compute-Sanitizer & Cold-L2 Benchmark Suite for:
 //   1. STRATA_PF_MOE_KSCALAR_V3=1 (4W x 2T BM=64 BN=64 BK=256 cp.async.cg IQ4_XS & Q4_K)
 //   2. STRATA_MARLIN_M1_SPLITK2=1 (256-thr 8-warp K-parallel Marlin M=1 GU)
-//   3. STRATA_DENSE_Q6K_NOSPILL=1 (0-spill 0-ULP Q6_K K=2048 T=9..32 & Q8_0 T=17..32 / KMODE=0)
+//   3. STRATA_DENSE_Q6K_NOSPILL=1 (0-reg-spill 0-ULP Q6_K K=2048 T=9..32 & Q8_0 T=17..32 / KMODE=0)
 //   4. STRATA_ROUTER_FUSED_WIDE=1 (65-CTA 0-ULP redux.sync 256x8 router+aux+deterministic plan n=1..32)
 //
 // Modes:
@@ -319,7 +319,7 @@ void run_kscalar_v3_case(int gu_type, int d_type, int T, int n_exp, bool dm16,
     for (int t = 0; t < T; ++t) {
         for (int k = 0; k < top_k; ++k) {
             int e = (t < 65 && k == 0) ? 0 : ((n_exp >= 3 && k == 1 && (t & 3) == 0) ? 1 : edist(rng));
-            if (n_exp >= 4 && e == n_exp - 1) e = 0;  // leave last expert empty to test 0-row expert!
+            if (n_exp >= 4 && e == n_exp - 1) e = 0;  // leave last expert empty to test 0-row expert.
             exp_rows[static_cast<size_t>(e)].push_back(t);
         }
     }
@@ -387,7 +387,7 @@ void run_kscalar_v3_case(int gu_type, int d_type, int T, int n_exp, bool dm16,
     CHECK(try_moe_prefill_kscalar_v3_gu_stage_agx(a_v3), "kscalar v3 gu stage failed");
     CHECK(try_moe_prefill_kscalar_v3_down_stage_agx(a_v3, dm16), "kscalar v3 down stage failed");
 
-    // Candidate with RO_EF=1: must be bit-identical (memcmp == 0) to RO_EF=0!
+    // Candidate with RO_EF=1: must be bit-identical (memcmp == 0) to RO_EF=0.
     set_env_portable("STRATA_MOE_RO_EVICT_FIRST", "1");
     reset_moe_kqp_marlin_env_for_tests();
     AgxMoeNativeArgs a_ef1 = a_v3;
@@ -430,12 +430,12 @@ void run_kscalar_v3_case(int gu_type, int d_type, int T, int n_exp, bool dm16,
     }
 
     const Metrics m = compare_f32(f_v3.data(), f_v2.data(), f_v2.size());
-    // Subnormal guard: ensure subnormal IQ4_XS scales actually produce non-zero output (not FTZ-zeroed!).
+    // Subnormal guard: ensure subnormal IQ4_XS scales actually produce non-zero output (not FTZ-zeroed).
     double max_mag = 0.0;
     for (float v : f_v3) max_mag = std::max(max_mag, static_cast<double>(std::fabs(v)));
     CHECK(max_mag > 0.0, "kscalar v3 produced all-zero output (gu=%d d=%d T=%d subnorm=%d)",
           gu_type, d_type, T, subnormal_iq4_d ? 1 : 0);
-    // Strict 0-ULP contract: both FP32 and DM16 outputs must match fixed kscalar v2 at max_ulp == 0!
+    // Strict 0-ULP contract: both FP32 and DM16 outputs must match fixed kscalar v2 at max_ulp == 0.
     CHECK(m.nonfinite == 0 && m.max_ulp == 0u,
           "kscalar v3 0-ULP parity FAIL vs kscalar v2 (gu=%d d=%d T=%d dm16=%d sub=%d odd=%d): max_ulp=%u max_abs=%.3e rel_rmse=%.3e nf=%d",
           gu_type, d_type, T, dm16 ? 1 : 0, subnormal_iq4_d ? 1 : 0, odd_align_off ? 1 : 0,
@@ -532,7 +532,7 @@ void run_marlin_splitk2_case(int wt, int T, cudaStream_t stream) {
 
     std::vector<float> h_x_f32(static_cast<size_t>(T) * kEmbd);
     for (float& v : h_x_f32) v = nd(rng);
-    // Poison ds.y = +/-9999.0f to verify Marlin Q4_K M=1 split_k=2 ignores ds.y cleanly!
+    // Poison ds.y = +/-9999.0f to verify Marlin Q4_K M=1 split_k=2 ignores ds.y cleanly.
     auto h_x_q8 = quantize_f32_to_q8_1_36(h_x_f32, T, kEmbd, true);
 
     std::vector<int32_t> h_grp_start(static_cast<size_t>(n_groups + 1), 0);
@@ -660,7 +660,7 @@ void run_marlin_splitk2_case(int wt, int T, cudaStream_t stream) {
     std::vector<HostQ81Block36> hq2(hq_bytes / sizeof(HostQ81Block36));
     CK(cudaMemcpy(hq2.data(), static_cast<uint8_t*>(d_scratch.ptr()) + 3u * fa, hq_bytes, cudaMemcpyDeviceToHost));
 
-    // Verify Q8_1 hq[] differs by at most 1 quantization step (reassociation <= 1e-5 -> <= 1 step!).
+    // Verify Q8_1 hq[] differs by at most 1 quantization step (reassociation <= 1e-5 -> <= 1 step).
     int max_qstep = 0;
     for (size_t b = 0; b < hq1.size(); ++b) {
         for (int i = 0; i < 32; ++i) {
@@ -676,7 +676,7 @@ void run_marlin_splitk2_case(int wt, int T, cudaStream_t stream) {
           "Marlin split_k=2 parity FAIL (wt=%d T=%d): max_qstep=%d max_abs=%.3e rel_rmse=%.3e nf=%d",
           wt, T, max_qstep, m.max_abs, m.rel_rmse, m.nonfinite);
 
-    // CUDA Graph capture + 2x replay bit-exact self-determinism (memcmp == 0!).
+    // CUDA Graph capture + 2x replay bit-exact self-determinism (memcmp == 0).
     args.out = static_cast<float*>(d_outg.ptr());
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t gexec = nullptr;
@@ -831,7 +831,15 @@ void run_dense_nospill_case(int ggml_type, int n_in, int n_out, int T, size_t ba
     std::vector<float> h_got(static_cast<size_t>(T) * static_cast<size_t>(n_out));
     CK(cudaMemcpy(h_got.data(), d_y.ptr(), d_y.payload_bytes, cudaMemcpyDeviceToHost));
 
-    // Check against exact CPU reference (sub-sampled rows when n_out=16384 to stay fast on CPU).
+    // Verify all elements in h_got are finite (including rows >= 256 when n_out=16384).
+    int full_nonfinite = 0;
+    for (float v : h_got) {
+        if (!std::isfinite(v)) ++full_nonfinite;
+    }
+    CHECK(full_nonfinite == 0, "dense_nospill non-finite outputs (type=%d K=%d N=%d T=%d nf=%d)",
+          ggml_type, n_in, n_out, T, full_nonfinite);
+
+    // Check against exact CPU reference (head 256 rows + tail 256 rows when n_out > 256).
     const int ref_rows = std::min(n_out, 256);
     std::vector<float> h_ref(static_cast<size_t>(T) * static_cast<size_t>(ref_rows));
     if (ggml_type == T_Q6_K) cpu_ref_q6k_q81(h_w.data(), h_xq.data(), h_ref.data(), n_in, ref_rows, T);
@@ -848,6 +856,23 @@ void run_dense_nospill_case(int ggml_type, int n_in, int n_out, int T, size_t ba
           "dense_nospill parity FAIL (type=%d K=%d N=%d T=%d shift=%zu): max_abs=%.3e rel_rmse=%.3e nf=%d",
           ggml_type, n_in, n_out, T, base_shift, m.max_abs, m.rel_rmse, m.nonfinite);
 
+    if (n_out > ref_rows) {
+        const int tail_off = n_out - ref_rows;
+        const size_t row_bytes = blks_per_row * ((ggml_type == T_Q6_K) ? 210u : 34u);
+        const uint8_t* w_tail = h_w.data() + static_cast<size_t>(tail_off) * row_bytes;
+        if (ggml_type == T_Q6_K) cpu_ref_q6k_q81(w_tail, h_xq.data(), h_ref.data(), n_in, ref_rows, T);
+        else cpu_ref_q80_q81(w_tail, h_xq.data(), h_ref.data(), n_in, ref_rows, T);
+        for (int t = 0; t < T; ++t) {
+            std::memcpy(h_got_sub.data() + static_cast<size_t>(t) * ref_rows,
+                        h_got.data() + static_cast<size_t>(t) * n_out + tail_off,
+                        static_cast<size_t>(ref_rows) * sizeof(float));
+        }
+        const Metrics mt = compare_f32(h_got_sub.data(), h_ref.data(), h_ref.size());
+        CHECK(mt.nonfinite == 0 && mt.rel_rmse <= 1e-5 && mt.cos_sim >= 0.999999,
+              "dense_nospill tail parity FAIL (type=%d K=%d N=%d T=%d tail=%d): max_abs=%.3e rel_rmse=%.3e nf=%d",
+              ggml_type, n_in, n_out, T, tail_off, mt.max_abs, mt.rel_rmse, mt.nonfinite);
+    }
+
     // CUDA Graph 2-replay self-determinism check.
     if (T == 17 || T == 32) {
         cudaGraph_t graph = nullptr;
@@ -858,13 +883,16 @@ void run_dense_nospill_case(int ggml_type, int n_in, int n_out, int T, size_t ba
               "dense_nospill graph capture failed");
         CK(cudaStreamEndCapture(stream, &graph));
         CK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
-        CK(cudaMemsetAsync(d_y.ptr(), 0, d_y.payload_bytes, stream));
-        CK(cudaGraphLaunch(gexec, stream));
-        CK(cudaStreamSynchronize(stream));
-        std::vector<float> hg1(h_got.size());
-        CK(cudaMemcpy(hg1.data(), d_y.ptr(), d_y.payload_bytes, cudaMemcpyDeviceToHost));
-        CHECK(std::memcmp(hg1.data(), h_got.data(), d_y.payload_bytes) == 0,
-              "dense_nospill graph replay != eager (type=%d K=%d N=%d T=%d)", ggml_type, n_in, n_out, T);
+        std::vector<float> hg_rep(h_got.size());
+        for (int rep = 0; rep < 2; ++rep) {
+            CK(cudaMemsetAsync(d_y.ptr(), 0, d_y.payload_bytes, stream));
+            CK(cudaGraphLaunch(gexec, stream));
+            CK(cudaStreamSynchronize(stream));
+            CK(cudaMemcpy(hg_rep.data(), d_y.ptr(), d_y.payload_bytes, cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(hg_rep.data(), h_got.data(), d_y.payload_bytes) == 0,
+                  "dense_nospill graph replay %d != eager (type=%d K=%d N=%d T=%d)", rep, ggml_type, n_in, n_out, T);
+        }
+        d_y.check_canaries("dense_nospill graph y");
         CK(cudaGraphExecDestroy(gexec));
         CK(cudaGraphDestroy(graph));
     }
@@ -909,7 +937,7 @@ void run_router_wide_case(int n_tok, bool want_plan, bool fast_math, bool with_a
     std::vector<uint16_t> h_waux(static_cast<size_t>(kEmbd), 0u);
 
     if (tie_mode) {
-        // Construct exact ties (including +0.0f / -0.0f) across specific expert IDs!
+        // Construct exact ties (including +0.0f / -0.0f) across specific expert IDs.
         for (int t = 0; t < n_tok; ++t) {
             h_x[static_cast<size_t>(t) * kEmbd + 0] = (t & 1) ? -0.0f : 0.0f;
             h_x[static_cast<size_t>(t) * kEmbd + 1] = 1.0f;
@@ -1077,7 +1105,7 @@ void run_router_wide_case(int n_tok, bool want_plan, bool fast_math, bool with_a
     }
 
     if (want_plan) {
-        // Build exact deterministic first-appearance plan on CPU and verify BIT-EXACT match!
+        // Build exact deterministic first-appearance plan on CPU and verify BIT-EXACT match.
         std::vector<int32_t> first(kNE, 256);
         for (int i = 0; i < n_ent; ++i) first[ref_ids[i]] = std::min(first[ref_ids[i]], i);
         std::vector<int32_t> grp_firsts;
@@ -1111,7 +1139,7 @@ void run_router_wide_case(int n_tok, bool want_plan, bool fast_math, bool with_a
         }
         CHECK(exp_pos == n_ent, "router plan total entries mismatch");
 
-        // CUDA Graph capture + 2x replay bit-exact memcmp == 0!
+        // CUDA Graph capture + 2x replay bit-exact memcmp == 0.
         if (n_tok == 17 || n_tok == 32) {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t gexec = nullptr;
@@ -1317,7 +1345,7 @@ void suite_5_hc_down_silu_agx(cudaStream_t stream) {
             CK(cudaMemcpy(h_soa.data(),  d_o_soa.ptr(),  out_b, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(h_wbf.data(),  d_o_wbf.ptr(),  out_b, cudaMemcpyDeviceToHost));
 
-            // Strict 0-ULP contract: native SoA128 (w_layout=1) MUST match AoS (w_layout=0) bit-for-bit!
+            // Strict 0-ULP contract: native SoA128 (w_layout=1) MUST match AoS (w_layout=0) bit-for-bit.
             CHECK(std::memcmp(h_aos.data(), h_soa.data(), out_b) == 0,
                   "hc_down_silu_q8_imma SoA128 (layout=1) != AoS (layout=0) memcmp mismatch (T=%d ldx=%d)", T, ldx);
 

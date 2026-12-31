@@ -3,7 +3,7 @@
 //
 // Tests:
 //   1. ReplaySSM (L=16) GPU verify + early flush (h + 2*T > 16) + zero-copy commit + reject rollback
-//      + CUDA Graph capture/replay vs exact FP64 step-by-step oracle (0xDEAD/0xBEEF guard canaries!).
+//      + CUDA Graph capture/replay vs exact FP64 step-by-step oracle (0xDEAD/0xBEEF guard canaries).
 //   2. FlashQLA fused prep epilogue + decoupled FP32 chunkwise scan + output norm across odd tail lengths
 //      (T=13, 33, 65, 257), extreme decay stress, multimodal 1e20 outlier canaries, and ld16 pad sentinel.
 //   3. Restored K_GRP=128 ssm_out IMMA (FP16 & BF16 activations, FP32 & BF16 output) + GDN BF16OUT T>=256 gate.
@@ -11,6 +11,7 @@
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/gdn_flashqla.hpp"
 #include "strata/agx/gdn_replay_ssm.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -121,7 +122,7 @@ bool test_gpu_replay_ssm_and_graph_capture() {
     for (int c = 0; c < kS; ++c) { h_gamma[c] = 0.8f + 0.002f * c; h_gamma64[c] = h_gamma[c]; }
     d_gamma.upload(h_gamma);
 
-    // Capture a CUDA Graph for T=4 speculative verify + zero-copy commit!
+    // Capture a CUDA Graph for T=4 speculative verify + zero-copy commit.
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -132,7 +133,7 @@ bool test_gpu_replay_ssm_and_graph_capture() {
     CK(cudaStreamEndCapture(stream, &graph));
     CK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
-    // Replay the captured graph 8 consecutive times with varying accepts/rejects (crossing early flush!)
+    // Replay the captured graph 8 consecutive times with varying accepts/rejects (crossing early flush)
     const int keeps[8] = {3, 4, 2, 0, 4, 3, 1, 4};
     double max_err = 0.0;
     for (int step = 0; step < 8; ++step) {
@@ -196,7 +197,7 @@ bool test_gpu_replay_ssm_and_graph_capture() {
         }
     }
 
-    // Flush ring and check final [128 x HV x 128] state exactness + guard canaries!
+    // Flush ring and check final [128 x HV x 128] state exactness + guard canaries.
     cap_ok = cap_ok && cuda::gdn_replay_ssm_flush_layer(d_state.ptr, d_ring, HV, stream);
     CK(cudaStreamSynchronize(stream));
     std::vector<float> got_S;
@@ -224,7 +225,7 @@ bool test_gpu_flashqla_and_kgrp128() {
     using namespace strata::agx;
     constexpr int HK = 2, HV = 4, C = 2 * HK * kS + HV * kS, ZV = HV * kS;
     constexpr int T = 257;  // Odd tail > 256 to exercise BF16OUT + partial tail chunk (257 % 32 == 1)
-    constexpr int64_t ld16 = ZV + 64;  // Pad sentinel check per GDN_CONTRACT.md!
+    constexpr int64_t ld16 = ZV + 64;  // Pad sentinel check per GDN_CONTRACT.md.
 
     std::mt19937 rng(2574096u);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -243,7 +244,7 @@ bool test_gpu_flashqla_and_kgrp128() {
     std::vector<float> h_dt(HV, -1.0f), h_sa(HV, -0.8f), h_z(T * ZV, 0.2f), h_ng(kS, 1.0f);
     for (auto& v : h_qkv) v = nd(rng);
     for (auto& v : h_ab) v = nd(rng);
-    h_qkv[7] = 1e18f;  // Multimodal outlier canary!
+    h_qkv[7] = 1e18f;  // Multimodal outlier canary.
     d_hist.upload(h_hist); d_qkv.upload(h_qkv); d_cw.upload(h_cw); d_ab.upload(h_ab);
     d_dt.upload(h_dt); d_sa.upload(h_sa); d_z.upload(h_z); d_ng.upload(h_ng);
     d_state.zero();
@@ -258,6 +259,8 @@ bool test_gpu_flashqla_and_kgrp128() {
         d_yf32.ptr, d_y16.ptr, T, HK, HV, kS, ld16, true, nullptr);
     CK(cudaDeviceSynchronize());
 
+    std::vector<float> got_yf32;
+    d_yf32.download(got_yf32);
     std::vector<uint16_t> got_y16;
     d_y16.download(got_y16);
     bool pad_ok = true;
@@ -266,6 +269,98 @@ bool test_gpu_flashqla_and_kgrp128() {
             if (got_y16[static_cast<size_t>(t) * ld16 + c] != 0xBEEFu) pad_ok = false;
         }
     }
+
+    // Exact CPU reference for FlashQLA prep epilogue + chunkwise scan + output RMSNorm -> BF16
+    auto host_sigmoid = [](float x) -> float { return 1.0f / (1.0f + std::exp(-x)); };
+    auto host_softplus = [](float x) -> float { return (x > 20.0f) ? x : std::log1p(std::exp(x)); };
+    auto host_bf16_to_f32 = [](uint16_t bits) -> float {
+        const uint32_t u = static_cast<uint32_t>(bits) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    std::vector<float> ref_hbuf(static_cast<size_t>(T) * C, 0.0f);
+    for (int c = 0; c < C; ++c) {
+        const float w0 = h_cw[c * 4 + 0], w1 = h_cw[c * 4 + 1], w2 = h_cw[c * 4 + 2], w3 = h_cw[c * 4 + 3];
+        for (int t = 0; t < T; ++t) {
+            auto load_qkv = [&](int tt) -> float {
+                return (tt >= 0) ? h_qkv[static_cast<size_t>(tt) * C + c] : h_hist[c * 3 + (tt + 3)];
+            };
+            const float s = std::fma(load_qkv(t), w3,
+                                     std::fma(load_qkv(t - 1), w2,
+                                              std::fma(load_qkv(t - 2), w1, load_qkv(t - 3) * w0)));
+            ref_hbuf[static_cast<size_t>(t) * C + c] = s * host_sigmoid(s);
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        for (int head = 0; head < 2 * HK; ++head) {
+            gdn_flashqla_ref::l2_norm_overflow_safe_f32(
+                ref_hbuf.data() + static_cast<size_t>(t) * C + head * kS, kS, 1e-6f);
+        }
+    }
+    std::vector<float> ref_yf32(static_cast<size_t>(T) * ZV, 0.0f);
+    for (int vh = 0; vh < HV; ++vh) {
+        const int qh = STRATA_GDN_QH(vh, HK, HV);
+        std::vector<float> q_all(static_cast<size_t>(T) * kS), k_all(static_cast<size_t>(T) * kS);
+        std::vector<float> v_all(static_cast<size_t>(T) * kS), o_all(static_cast<size_t>(T) * kS, 0.0f);
+        std::vector<float> g_all(T), b_all(T), s_mat(static_cast<size_t>(kS) * kS, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            const float* ht = ref_hbuf.data() + static_cast<size_t>(t) * C;
+            std::memcpy(q_all.data() + static_cast<size_t>(t) * kS, ht + qh * kS, kS * sizeof(float));
+            std::memcpy(k_all.data() + static_cast<size_t>(t) * kS, ht + (HK + qh) * kS, kS * sizeof(float));
+            std::memcpy(v_all.data() + static_cast<size_t>(t) * kS, ht + (2 * HK + vh) * kS, kS * sizeof(float));
+            g_all[t] = host_softplus(h_ab[static_cast<size_t>(t) * 2 * HV + vh] + h_dt[vh]) * h_sa[vh];
+            b_all[t] = host_sigmoid(h_ab[static_cast<size_t>(t) * 2 * HV + HV + vh]);
+        }
+        gdn_flashqla_ref::flashqla_chunk_scan_fp32_cpu(
+            s_mat.data(), q_all.data(), k_all.data(), v_all.data(), g_all.data(), b_all.data(), o_all.data(), T, kS);
+        for (int t = 0; t < T; ++t) {
+            std::memcpy(ref_yf32.data() + static_cast<size_t>(t) * ZV + vh * kS,
+                        o_all.data() + static_cast<size_t>(t) * kS, kS * sizeof(float));
+        }
+    }
+
+    int fqla_nf = 0;
+    double fqla_f32_sse = 0.0, fqla_f32_ref_sq = 0.0, fqla_f32_max_abs = 0.0;
+    for (size_t i = 0; i < ref_yf32.size(); ++i) {
+        const float g = got_yf32[i], r = ref_yf32[i];
+        if (!std::isfinite(g) || !std::isfinite(r)) { ++fqla_nf; continue; }
+        const double d = static_cast<double>(g) - static_cast<double>(r);
+        fqla_f32_max_abs = std::max(fqla_f32_max_abs, std::fabs(d));
+        fqla_f32_sse += d * d;
+        fqla_f32_ref_sq += static_cast<double>(r) * static_cast<double>(r);
+    }
+    const double fqla_f32_rmse = (fqla_f32_ref_sq > 0.0) ? std::sqrt(fqla_f32_sse / fqla_f32_ref_sq) : fqla_f32_max_abs;
+
+    int y16_nf = 0;
+    double y16_sse = 0.0, y16_ref_sq = 0.0, y16_got_sq = 0.0, y16_dot = 0.0, y16_max_abs = 0.0;
+    for (int t = 0; t < T; ++t) {
+        for (int vh = 0; vh < HV; ++vh) {
+            const float* yr = ref_yf32.data() + static_cast<size_t>(t) * ZV + vh * kS;
+            const float* zr = h_z.data() + static_cast<size_t>(t) * ZV + vh * kS;
+            double ss = 0.0;
+            for (int c = 0; c < kS; ++c) ss += static_cast<double>(yr[c]) * static_cast<double>(yr[c]);
+            const float rn = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(kS)) + 1e-6f);
+            for (int c = 0; c < kS; ++c) {
+                const float ref_v = yr[c] * rn * h_ng[c] * host_sigmoid(zr[c]);
+                const float got_v = host_bf16_to_f32(got_y16[static_cast<size_t>(t) * ld16 + vh * kS + c]);
+                if (!std::isfinite(got_v) || !std::isfinite(ref_v)) { ++y16_nf; continue; }
+                const double d = static_cast<double>(got_v) - static_cast<double>(ref_v);
+                y16_max_abs = std::max(y16_max_abs, std::fabs(d));
+                y16_sse += d * d;
+                y16_ref_sq += static_cast<double>(ref_v) * static_cast<double>(ref_v);
+                y16_got_sq += static_cast<double>(got_v) * static_cast<double>(got_v);
+                y16_dot += static_cast<double>(got_v) * static_cast<double>(ref_v);
+            }
+        }
+    }
+    const double y16_rmse = (y16_ref_sq > 0.0) ? std::sqrt(y16_sse / y16_ref_sq) : y16_max_abs;
+    const double y16_cos = (y16_ref_sq > 0.0 && y16_got_sq > 0.0)
+                               ? (y16_dot / (std::sqrt(y16_ref_sq) * std::sqrt(y16_got_sq)))
+                               : 0.0;
+    const bool fqla_ok = (fqla_nf == 0) && (y16_nf == 0) && (fqla_f32_ref_sq > 0.0) && (y16_ref_sq > 0.0) &&
+                         (fqla_f32_rmse < 1e-4) && (y16_rmse < 1e-2) && (y16_cos > 0.9999);
 
     // Exercise restored K_GRP=128 IMMA directly (BF16 X x FP16 W -> FP32 Y on K=512, N=128, T=64)
     constexpr int KT = 64, KN = 128, KK = 512;
@@ -287,10 +382,44 @@ bool test_gpu_flashqla_and_kgrp128() {
                                                  dscr.ptr, dscr.count, nullptr);
     CK(cudaDeviceSynchronize());
 
-    const bool can_ok = pad_ok && d_y16.check_canaries("fqla_y16") && dy.check_canaries("kgrp128_y");
-    std::printf("[GPU Test 2: FlashQLA Odd-Tail/Outlier/Pad + K_GRP=128 IMMA] pad_ok=%d -> %s\n",
-                int(pad_ok), (ok && can_ok) ? "PASS" : "FAIL");
-    return ok && can_ok;
+    std::vector<float> got_k128;
+    dy.download(got_k128);
+    int k128_nf = 0;
+    double k128_sse = 0.0, k128_ref_sq = 0.0, k128_got_sq = 0.0, k128_dot = 0.0;
+    for (int t = 0; t < KT; ++t) {
+        for (int n = 0; n < KN; ++n) {
+            double acc = 0.0;
+            for (int k = 0; k < KK; ++k) {
+                const float xv = host_bf16_to_f32(hx[static_cast<size_t>(t) * KK + k]);
+                __half wh{};
+                std::memcpy(&wh, &hw[static_cast<size_t>(n) * KK + k], 2);
+                const float wv = __half2float(wh);
+                acc += static_cast<double>(xv) * static_cast<double>(wv);
+            }
+            const float g = got_k128[static_cast<size_t>(t) * KN + n];
+            if (!std::isfinite(g) || !std::isfinite(acc)) { ++k128_nf; continue; }
+            const double d = static_cast<double>(g) - acc;
+            k128_sse += d * d;
+            k128_ref_sq += acc * acc;
+            k128_got_sq += static_cast<double>(g) * static_cast<double>(g);
+            k128_dot += static_cast<double>(g) * acc;
+        }
+    }
+    const double k128_rmse = (k128_ref_sq > 0.0) ? std::sqrt(k128_sse / k128_ref_sq) : 1.0;
+    const double k128_cos = (k128_ref_sq > 0.0 && k128_got_sq > 0.0)
+                                ? (k128_dot / (std::sqrt(k128_ref_sq) * std::sqrt(k128_got_sq)))
+                                : 0.0;
+    const bool k128_ok = (k128_nf == 0) && (k128_ref_sq > 0.0) && (k128_got_sq > 0.0) &&
+                         (k128_rmse < 2e-2) && (k128_cos > 0.999);
+
+    const bool can_ok = pad_ok && d_y16.check_canaries("fqla_y16") && d_yf32.check_canaries("fqla_yf32") &&
+                        dy.check_canaries("kgrp128_y");
+    const bool all_ok = ok && fqla_ok && k128_ok && can_ok;
+    std::printf("[GPU Test 2: FlashQLA Odd-Tail/Outlier/Pad + K_GRP=128 IMMA] pad_ok=%d "
+                "fqla_f32_rmse=%.3e y16_rmse=%.3e y16_cos=%.6f k128_rmse=%.3e k128_cos=%.6f -> %s\n",
+                int(pad_ok), fqla_f32_rmse, y16_rmse, y16_cos, k128_rmse, k128_cos,
+                all_ok ? "PASS" : "FAIL");
+    return all_ok;
 }
 
 }  // namespace

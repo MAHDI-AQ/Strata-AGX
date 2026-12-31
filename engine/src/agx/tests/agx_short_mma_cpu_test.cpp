@@ -412,7 +412,7 @@ void dequant_row_fp32_ref(int t, const uint8_t* row, int K, float* out) {
 }
 
 // Simulate exact short_mma eval_sb_m16n8k32 integer dot + scale accumulation for 1 superblock (256 elems)
-// and also verify 0-ULP integer dot match against direct un-folded sub-block integer dot!
+// and also verify 0-ULP integer dot match against direct un-folded sub-block integer dot.
 float eval_sb_short_mma_cpu(int t, const uint8_t* blk, const CpuQ81Block* x_sb, int& exact_int_mismatches) {
     float acc = 0.0f;
     auto ld32 = [](const uint8_t* p) -> uint32_t {
@@ -789,7 +789,7 @@ void test_slab_alignment_and_edge_fixup() {
         // Test every valid alignment offset at BOTH blob_lo and blob_hi boundaries with 64B guard canaries
         for (size_t lead = 0; lead < 16u; lead += align_step) {
             constexpr size_t kGuard = 64u;
-            const size_t n_sb = 2u;  // 512 elems = 2 superblocks (matches n_ff=512!)
+            const size_t n_sb = 2u;  // 512 elems = 2 superblocks (matches n_ff=512)
             const size_t blob_bytes = n_sb * sb_b;
             std::vector<uint8_t> arena(kGuard + lead + blob_bytes + kGuard, 0xA5u);
             uint8_t* blob_lo_p = arena.data() + kGuard + lead;
@@ -822,7 +822,7 @@ void test_slab_alignment_and_edge_fixup() {
                         }
                     }
                 }
-                // Check SMEM canaries untouched and recovered super-block byte-identical!
+                // Check SMEM canaries untouched and recovered super-block byte-identical.
                 for (size_t c = 0; c < 16u; ++c) {
                     CHECK(smem_slab[c] == 0x5Au && smem_slab[16u + sb_s + c] == 0x5Au, "SMEM slab canary intact");
                 }
@@ -849,7 +849,7 @@ void test_end_to_end_t2_to_t16() {
         {T_Q4_K,    T_Q4_K,    8, 1},  // L10, L20, L40 MTP (All-TC min_cnt=1)
         {T_Q4_K,    T_IQ4_XS, 12, 2},  // L39
         // 40/40 IQ3_S / IQ3_XXS layer pairs across T in {2, 4, 8, 12, 16}
-        {T_IQ3_S,   T_IQ3_S,   2, 2},  // T=2 (degrades min_cnt->1 safely!)
+        {T_IQ3_S,   T_IQ3_S,   2, 2},  // T=2 (degrades min_cnt->1 safely)
         {T_IQ3_S,   T_IQ4_XS,  4, 2},  // T=4
         {T_IQ3_XXS, T_IQ3_XXS, 8, 2},  // T=8
         {T_IQ3_XXS, T_IQ3_S,  12, 2},  // T=12

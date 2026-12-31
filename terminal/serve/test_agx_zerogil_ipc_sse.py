@@ -429,6 +429,18 @@ class TestShmTokenRingPosix(unittest.TestCase):
             elapsed = time.perf_counter() - t0
             stats = ring.stats()
         finally:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
             ring.close()
 
         self.assertEqual(proc.returncode, 0, f"C++ bridge producer failed: stdout={out!r} stderr={err!r}")
@@ -496,6 +508,18 @@ class TestShmTokenRingPosix(unittest.TestCase):
             out, err = proc.communicate(timeout=15.0)
             stats = ring.stats()
         finally:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
             ring.close()
 
         self.assertEqual(proc.returncode, 0, f"C++ memfd producer failed: stdout={out!r} stderr={err!r}")

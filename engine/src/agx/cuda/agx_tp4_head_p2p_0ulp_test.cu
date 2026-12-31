@@ -3,7 +3,7 @@
 // Register-Only Batcher Bitonic Merge Verification Suite (<= 64 MiB VRAM on solo GPU):
 //   - n_shards in {2, 3 (asymmetric 96000/96000/56320), 4} across odd-tail T={1,3,5,7,8,9,12,13,15,16}
 //   - Both Tp4SyncMode::kGraphEvents AND Tp4SyncMode::kBar1LocalSem (8x mutating CUDA Graph replay
-//     proving device-resident monotonic d_epoch advances 1..8 with ZERO stale epoch!)
+//     proving device-resident monotonic d_epoch advances 1..8 with ZERO stale epoch)
 //   - Both Tp4HeadGatherMode::kTopk64_576B AND Tp4HeadGatherMode::kFlashSample_16B (16 B/row)
 //   - Optional 2-hop relay (T=16), fail-closed non-P2P WC host-bounce fallback + one-shot VRAM pull
 //   - Adversarial -0.0f/+0.0f & lowest-id tie-breaks, nf OR-reduce, zero-NaN all_masked_out,
@@ -60,8 +60,8 @@ bool host_better(const CandItem& a, const CandItem& b) {
     return (a.v > b.v) || (a.v == b.v && a.id < b.id);
 }
 
-// Simulated peer shard kernel: reads peer d_xq (verifying broadcast arrived!) and mixes a deterministic
-// signature from d_xq[t] into local cand / flash output so any stale-epoch broadcast is caught immediately!
+// Simulated peer shard kernel: reads peer d_xq (verifying broadcast arrived) and mixes a deterministic
+// signature from d_xq[t] into local cand / flash output so any stale-epoch broadcast is caught immediately.
 __global__ void sim_peer_shard_topk_kernel(
     const uint32_t* __restrict__ peer_xq_u32,
     int q8_u32_per_row,
@@ -72,12 +72,12 @@ __global__ void sim_peer_shard_topk_kernel(
     const int t = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     if (t >= T) return;
-    // Verify the broadcast payload tag matches this iteration's Q8_1 broadcast!
+    // Verify the broadcast payload tag matches this iteration's Q8_1 broadcast.
     const uint32_t got_tag = peer_xq_u32[t * q8_u32_per_row];
     for (int i = lane; i < strata::agx::kTp4TopkK; i += 32) {
         int2 e = base_cand[t * strata::agx::kTp4TopkK + i];
         if (got_tag != expect_tag) {
-            // Corrupt loudly if broadcast arrived stale or out-of-order!
+            // Corrupt loudly if broadcast arrived stale or out-of-order.
             e.x = -999;
         }
         out_cand[t * strata::agx::kTp4TopkK + i] = e;
@@ -363,7 +363,7 @@ int main() {
                         id = kFullVocab;
                         v = -INFINITY;
                     } else if (make_zero_ties && i < 4) {
-                        // Mix +0.0f, -0.0f, and exact 5.5f cross-shard ties!
+                        // Mix +0.0f, -0.0f, and exact 5.5f cross-shard ties.
                         v = (i == 0) ? 5.5f : ((i == 1) ? ((s & 1) ? -0.0f : 0.0f) : ((i == 2) ? 5.5f : -0.0f));
                     }
                     sc[i] = {v, id};
@@ -375,7 +375,7 @@ int main() {
                     return host_better(a, b);
                 });
                 for (int i = 0; i < 64; ++i) {
-                    // Intentionally keep -0.0f bit pattern in raw input on shard 1 to verify device canonicalization!
+                    // Intentionally keep -0.0f bit pattern in raw input on shard 1 to verify device canonicalization.
                     float raw_v = sc[i].v;
                     if (!make_all_masked && make_zero_ties && s == 1 && raw_v == 0.0f) raw_v = -0.0f;
                     uint32_t vb = 0u;
@@ -479,7 +479,7 @@ int main() {
                         }
                     }
 
-                    // 2. Peer shards wait bcast -> compute shard -> push gather (peers launched FIRST!)
+                    // 2. Peer shards wait bcast -> compute shard -> push gather (peers launched FIRST)
                     for (int s = 1; s < n_shards; ++s) {
                         if (!(test_relay && s == 1)) {
                             if (!strata::agx::cuda::tp4_head_peer_wait_bcast_agx(plan, s, 0, T, ps[s])) {
@@ -503,11 +503,11 @@ int main() {
                         }
                     }
 
-                    // Master computes shard 0 concurrently!
+                    // Master computes shard 0 concurrently.
                     check_cuda(cudaMemcpyAsync(d_local_cand[0], d_base_cand[0], c_b, cudaMemcpyDeviceToDevice, ms), "m0 c");
                     check_cuda(cudaMemcpyAsync(d_local_flash[0], d_base_flash[0], fl_b, cudaMemcpyDeviceToDevice, ms), "m0 f");
 
-                    // 3. Master waits for peers -> exact 0.0-ULP merge!
+                    // 3. Master waits for peers -> exact 0.0-ULP merge.
                     if (!strata::agx::cuda::tp4_head_master_wait_peers_agx(plan, 0, T, ms)) {
                         std::fprintf(stderr, "[FAIL] master wait failed\n");
                         ++g_fail;
@@ -585,7 +585,7 @@ int main() {
                     pass_cnt);
     }
 
-    // ---- Suite 2: kBar1LocalSem + 8x Mutating CUDA-Graph Replay (Device-Resident Monotonic d_epoch!) ----
+    // ---- Suite 2: kBar1LocalSem + 8x Mutating CUDA-Graph Replay (Device-Resident Monotonic d_epoch) ----
     for (auto gmode : {strata::agx::Tp4HeadGatherMode::kTopk64_576B,
                        strata::agx::Tp4HeadGatherMode::kFlashSample_16B}) {
         constexpr int T = 12;
@@ -607,9 +607,9 @@ int main() {
         }
         check_cuda(cudaStreamSynchronize(ms), "zero ep sync");
 
-        // Capture ONE unified multi-stream fork/join CUDA Graph using kBar1LocalSem (zero frozen host scalar gen!)
+        // Capture ONE unified multi-stream fork/join CUDA Graph using kBar1LocalSem (zero frozen host scalar gen)
         // Fork peers from ms via ev_bcast[0] ONLY so CUDA Graph capture discovers the peer streams as part of
-        // the graph; data dependency itself is enforced via kBar1LocalSem relaxed-poll-single-acquire + d_epoch!
+        // the graph; data dependency itself is enforced via kBar1LocalSem relaxed-poll-single-acquire + d_epoch.
         cudaEvent_t ev_graph_fork = nullptr, ev_graph_join[4]{};
         check_cuda(cudaEventCreateWithFlags(&ev_graph_fork, cudaEventDisableTiming), "ev_gf");
         for (int s = 1; s < 4; ++s) check_cuda(cudaEventCreateWithFlags(&ev_graph_join[s], cudaEventDisableTiming), "ev_gj");
@@ -621,7 +621,7 @@ int main() {
         check_cuda(cudaEventRecord(ev_graph_fork, ms), "rec fork");
         for (int s = 1; s < 4; ++s) check_cuda(cudaStreamWaitEvent(ps[s], ev_graph_fork, 0), "fork peer");
 
-        // Master broadcasts Q8_1 xq and bumps *d_master_bcast_epoch in-graph -> publishes to peer sems!
+        // Master broadcasts Q8_1 xq and bumps *d_master_bcast_epoch in-graph -> publishes to peer sems.
         if (!strata::agx::cuda::tp4_head_bcast_q8_bar1_agx(plan, d_master_xq, 0, T, ms)) {
             std::fprintf(stderr, "[FAIL] graph bcast failed\n");
             ++g_fail;
@@ -631,7 +631,7 @@ int main() {
         check_cuda(cudaMemcpyAsync(d_local_nf[0], d_base_nf[0], nf_b, cudaMemcpyDeviceToDevice, ms), "gm0 nf");
         check_cuda(cudaMemcpyAsync(d_local_flash[0], d_base_flash[0], fl_b, cudaMemcpyDeviceToDevice, ms), "gm0 f");
 
-        // Peers wait on d_peer_bcast_sem >= ++*d_peer_bcast_epoch -> compute -> push gather -> publish ++*d_peer_gather_epoch!
+        // Peers wait on d_peer_bcast_sem >= ++*d_peer_bcast_epoch -> compute -> push gather -> publish ++*d_peer_gather_epoch.
         for (int s = 1; s < 4; ++s) {
             if (!strata::agx::cuda::tp4_head_peer_wait_bcast_agx(plan, s, 0, T, ps[s])) {
                 std::fprintf(stderr, "[FAIL] graph peer wait failed\n");
@@ -655,7 +655,7 @@ int main() {
             check_cuda(cudaEventRecord(ev_graph_join[s], ps[s]), "rec gj");
         }
 
-        // Master waits on ALL 3 peer gather sems >= ++*d_master_gather_epoch (in-graph!) -> 0.0-ULP merge!
+        // Master waits on ALL 3 peer gather sems >= ++*d_master_gather_epoch (in-graph) -> 0.0-ULP merge.
         if (!strata::agx::cuda::tp4_head_master_wait_peers_agx(plan, 0, T, ms)) {
             std::fprintf(stderr, "[FAIL] graph master wait failed\n");
             ++g_fail;
@@ -675,13 +675,13 @@ int main() {
             strata::agx::cuda::tp4_head_merge4_flashsample_0ulp_agx(
                 mf, 4, T, kFullVocab, d_argmax, d_flash_max, d_out_nf, d_all_masked, ms);
         }
-        // Re-join peer streams into ms at graph tail to keep capture topology valid (after sem wait already completed!)
+        // Re-join peer streams into ms at graph tail to keep capture topology valid (after sem wait already completed)
         for (int s = 1; s < 4; ++s) check_cuda(cudaStreamWaitEvent(ms, ev_graph_join[s], 0), "tail join");
 
         check_cuda(cudaStreamEndCapture(ms, &graph), "endCapture");
         check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
 
-        // Replay 8x with DIFFERENT payloads & tags on every iteration!
+        // Replay 8x with DIFFERENT payloads & tags on every iteration.
         for (int iter = 0; iter < 8; ++iter) {
             const uint32_t tag = 0xA1000001u + static_cast<uint32_t>(iter) * 0x103u;
             std::vector<uint32_t> h_xq;
@@ -739,7 +739,7 @@ int main() {
             }
         }
 
-        // Verify ALL device-resident monotonic epochs advanced cleanly to 8 with 0 faults!
+        // Verify ALL device-resident monotonic epochs advanced cleanly to 8 with 0 faults.
         uint32_t mb_ep = 0u, mg_ep = 0u;
         check_cuda(cudaMemcpy(&mb_ep, d_master_bcast_ep, 4, cudaMemcpyDeviceToHost), "d2h mb_ep");
         check_cuda(cudaMemcpy(&mg_ep, d_master_gather_ep, 4, cudaMemcpyDeviceToHost), "d2h mg_ep");
@@ -813,7 +813,7 @@ int main() {
                 std::fprintf(stderr, "[FAIL] relay-mixed step=%d T=%d bcast failed\n", step, T);
                 ++g_fail;
             }
-            // 2. Relay shard 1 waits bcast, and when T>=16 forwards exact epoch to shards 2 & 3!
+            // 2. Relay shard 1 waits bcast, and when T>=16 forwards exact epoch to shards 2 & 3.
             if (!strata::agx::cuda::tp4_head_peer_wait_bcast_agx(plan, 1, 0, T, ps[1])) {
                 std::fprintf(stderr, "[FAIL] relay-mixed step=%d shard1 wait failed\n", step);
                 ++g_fail;
@@ -871,7 +871,7 @@ int main() {
         std::printf("[PASS] Suite 2b: Mixed T=16(relay) -> T=8(direct) -> T=16(relay) kBar1LocalSem (epoch=3/3, fault=0, memcmp == 0!)\n");
     }
 
-    // ---- Suite 2c: Tp4SyncMode::kLlUint2Flash 16x Mutating CUDA-Graph Replay (incl. verbatim -0.0f!) ----
+    // ---- Suite 2c: Tp4SyncMode::kLlUint2Flash 16x Mutating CUDA-Graph Replay (incl. verbatim -0.0f) ----
     {
         constexpr int T = 16;
         const size_t ll_bytes = static_cast<size_t>(kMaxT) * 4u * sizeof(uint2);
@@ -961,7 +961,7 @@ int main() {
                 for (int t = 0; t < T; ++t) {
                     auto& r = h_fl[s][t];
                     if (t == 0 && (iter % 2 == 0)) {
-                        // Explicitly test raw -0.0f (0x80000000) vs +0.0f bit preservation in LL uint2!
+                        // Explicitly test raw -0.0f (0x80000000) vs +0.0f bit preservation in LL uint2.
                         r.max_val   = (s == 1 || s == 3) ? -0.0f : +0.0f;
                         r.global_id = off + (t + iter) % rows;
                         r.nf_flag   = (s == 2) ? 1u : 0u;
@@ -1009,7 +1009,7 @@ int main() {
             check_cuda(cudaGraphLaunch(exec, ms), "ll launch");
             check_cuda(cudaStreamSynchronize(ms), "ll sync");
 
-            // Verify verbatim raw-bit survival (incl. -0.0f = 0x80000000 and _pad) on d_master_flash[1..3]!
+            // Verify verbatim raw-bit survival (incl. -0.0f = 0x80000000 and _pad) on d_master_flash[1..3]
             std::vector<strata::agx::Tp4FlashSampleRow> got_fl(T);
             for (int s = 1; s < 4; ++s) {
                 check_cuda(cudaMemcpy(got_fl.data(), d_master_flash[s], fl_b, cudaMemcpyDeviceToHost), "ll d2h mfl");
@@ -1054,7 +1054,7 @@ int main() {
 
     // ---- Suite 2d: Direct Standalone tp4_head_{push,wait_unpack}_flash16_ll_uint2_agx (T=1..32, 16x Graph Replay) ----
     {
-        // Negative bounds checks (P0 Trap #14) on tp4_head_master_wait_peers_agx & direct LL helpers:
+        // Negative bounds checks on tp4_head_master_wait_peers_agx & direct LL helpers:
         strata::agx::Tp4HeadTransportPlan bad_plan{};
         bad_plan.n_shards = 2; bad_plan.max_t = 32;
         if (strata::agx::cuda::tp4_head_master_wait_peers_agx(bad_plan, 0, 0, ms) ||
@@ -1163,7 +1163,7 @@ int main() {
         std::printf("[PASS] Suite 2d: Direct tp4_head_{push,wait_unpack}_flash16_ll_uint2_agx (T=1..32, 16x replay, memcmp == 0!)\n");
     }
 
-    // ---- Suite 4: 9-Lane BAR1-P2P Q8_1 Broadcast in decode_hc_up_mix_exact_q8_kernel (T=1..32 odd tails!) ----
+    // ---- Suite 4: 9-Lane BAR1-P2P Q8_1 Broadcast in decode_hc_up_mix_exact_q8_kernel (T=1..32 odd tails) ----
     {
         constexpr int kHcMaxT = 32;
         constexpr int kN      = strata::agx::kDecodeEpilogueN;    // 2048

@@ -3,7 +3,7 @@
 // In-Register Warp Bitonic Top-K Selection Sidecar (opt-in STRATA_QSA_INDEXER_TC, default 0).
 //
 // Self-contained -rdc=false CUDA TU compiled into strata_kernels:
-//   - 0 B STACK / 0 B LOCAL spills on both Ampere sm_86 and Ada sm_89.
+//   - 0 B ptxas reg-spills on both Ampere sm_86 and Ada sm_89.
 //   - .L2::evict_first hardware streaming policy (createpolicy.fractional.L2::evict_first.b64)
 //     so 131K-262K indexer block scans never evict hot MoE / KV weights from L2 cache.
 //   - 100% CUDA-Graph-capture safe (zero cudaMalloc or host sync inside capture; device-resident
@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -162,7 +163,7 @@ __device__ __forceinline__ void mma_e4m3_m16n8k32(float& d0, float& d1, float& d
 #endif
 }
 
-// 15-stage In-Register Warp Bitonic Sort (32 lanes, 0 SMEM, 0 spills).
+// 15-stage In-Register Warp Bitonic Sort (32 lanes, 0 SMEM, 0 B ptxas reg-spills).
 template <bool ASC>
 __device__ __forceinline__ void warp_bitonic_sort32(uint32_t& ok, uint32_t& ib, int lane) {
 #pragma unroll
@@ -250,7 +251,7 @@ __device__ __forceinline__ void cta_bitonic_sort256_asc(uint32_t* s_ok, uint32_t
     }
     __syncthreads();
 
-    // 2. Sizes 64, 128, 256: SMEM compare-exchange for stride >= 32, then in-register warp merge32!
+    // 2. Sizes 64, 128, 256: SMEM compare-exchange for stride >= 32, then in-register warp merge32.
 #pragma unroll
     for (int size = 64; size <= 256; size <<= 1) {
         for (int stride = size >> 1; stride >= 32; stride >>= 1) {
@@ -283,7 +284,7 @@ __device__ __forceinline__ void cta_bitonic_sort256_asc(uint32_t* s_ok, uint32_t
     }
 }
 
-// CTA-wide 1024-Element Descending Bitonic Merge (5 SMEM stages + 5 warp-shuffle stages, 0 spills).
+// CTA-wide 1024-Element Descending Bitonic Merge (5 SMEM stages + 5 warp-shuffle stages, 0 B ptxas reg-spills).
 template <int NT>
 __device__ __forceinline__ void cta_bitonic_merge1024_desc(uint32_t* s_ok, uint32_t* s_ib, int tid) {
     const int lane = tid & 31;
@@ -411,7 +412,7 @@ __device__ __forceinline__ void cta_bitonic_sort1024_u32_asc(uint32_t* s_v, int 
 }
 
 // =================================================================================================
-// 1. Incremental & Batch Pooled Key Quantization Kernels (0 SMEM, 0 Spills, Capturable)
+// 1. Incremental & Batch Pooled Key Quantization Kernels (0 SMEM, 0 B ptxas reg-spills, Capturable)
 // =================================================================================================
 
 template <bool IS_FP8>
@@ -525,14 +526,14 @@ qsa_idx_tc_quant_groups_kernel(QsaTcQuantGroupArgs args, const int32_t* __restri
 //   A = 16 Key Blocks x 32 K-elements (loaded via ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32
 //       into 2 KiB/warp XOR-swizzled SMEM -> ldmatrix.sync.aligned.m8n8.x4.shared.b16).
 //   B = 8 Columns (2 Queries x 4 Indexer Heads) x 32 K-elements, quantized on-chip once into
-//       8 persistent registers/thread (b_reg[4][2]) for the entire 131K-262K scan!
+//       8 persistent registers/thread (b_reg[4][2]) for the entire 131K-262K scan.
 //   2x M=16 tiles = 32 blocks/warp mapped 1-per-lane directly in registers -> fast threshold reject
 //   -> 15-stage In-Register Warp Bitonic Sort -> 1024-Element CTA Bitonic Merge into Top-576.
 
 union QsaTcSmemStage {
     // Active during MMA: 4 warps x 16 rows x 128 B = 8,192 B (16B-aligned XOR-swizzled).
     uint8_t  a_tile[4][16][kD];
-    // Active during Bitonic Merge: 1024 x 8 B = 8,192 B (zero extra SMEM!).
+    // Active during Bitonic Merge: 1024 x 8 B = 8,192 B (zero extra SMEM).
     struct {
         uint32_t ok[1024];
         uint32_t ib[1024];
@@ -560,12 +561,12 @@ qsa_idx_tc_score_bitonic_kernel(QsaTcPairDesc desc,
     __shared__ int32_t  s_buf_cnt[2];                                //      8 B
     __shared__ int32_t  s_nkv[2], s_nbid[2], s_width[2];             //     24 B
     __shared__ float    s_qsc[8][4];                                 //    128 B (per-head K_GRP=32 query scales)
-    // Total static SMEM = 21,664 B (~21.1 KiB -> 4 CTAs/SM on both sm_86 and sm_89!)
+    // Total static SMEM = 21,664 B (~21.1 KiB -> 4 CTAs/SM on both sm_86 and sm_89)
 
     const int pair_idx = static_cast<int>(blockIdx.y);
     if (pair_idx >= desc.n_pairs) return;
 
-    // Unrolled constant-memory select (prevents local-memory stack copy on sm_86!)
+    // Unrolled constant-memory select (prevents local-memory stack copy on sm_86)
     const uint8_t* k_codes = desc.codes[0];
     const float*   k_scales = desc.scales[0];
     int q0 = desc.q0[0];
@@ -608,7 +609,7 @@ qsa_idx_tc_score_bitonic_kernel(QsaTcPairDesc desc,
     const int nbid1 = (q1 >= 0 && s_nkv[1] > s_width[1] && s_nbid[1] > 0) ? min(s_nbid[1], static_cast<int>(max_blocks)) : 0;
     const int top_nbid = max(nbid0, nbid1);
 
-    // CTA early exit inside captured graphs when context is short or n_kv <= width!
+    // CTA early exit inside captured graphs when context is short or n_kv <= width.
     if (top_nbid <= gx * 128) {
         if (tid == 0) {
             cand_cnt[static_cast<size_t>(q0) * G_x + gx] = 0;
@@ -624,9 +625,9 @@ qsa_idx_tc_score_bitonic_kernel(QsaTcPairDesc desc,
     }
     __syncthreads();
 
-    // ---- On-chip Query Quantization directly into persistent MMA B-registers (0 SMEM!) ----
+    // ---- On-chip Query Quantization directly into persistent MMA B-registers (0 SMEM) ----
     // Matrix B has N = 8 columns: gid 0..3 = (q0, h=0..3), gid 4..7 = (q1, h=0..3).
-    // For each K=32 slice ks in 0..3, the 4 lanes sharing `gid` (tig = 0..3) cover all 32 elems!
+    // For each K=32 slice ks in 0..3, the 4 lanes sharing `gid` (tig = 0..3) cover all 32 elems.
     const int my_q = (gid < 4) ? q0 : q1;
     const int my_h = gid & 3;
     const float* q_row = (my_q >= 0) ? (q_idx + (static_cast<size_t>(my_q) * kH + my_h) * kD) : nullptr;
@@ -706,7 +707,7 @@ qsa_idx_tc_score_bitonic_kernel(QsaTcPairDesc desc,
 
     const uint64_t l2_pol = make_evict_first_policy();
     const uint32_t warp_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(&s_stage.a_tile[warp][0][0]));
-    const int ld_r0 = lane >> 3;   // 0..3 (8 lanes read one full 128-byte block row coalesced!)
+    const int ld_r0 = lane >> 3;   // 0..3 (8 lanes read one full 128-byte block row coalesced)
     const int ld_c  = lane & 7;    // 0..7 (chunk16 index)
     const int ldm_row = lane & 15; // 0..15 for ldmatrix.x4
     const int ldm_half = lane >> 4; // 0 or 1
@@ -818,7 +819,7 @@ qsa_idx_tc_score_bitonic_kernel(QsaTcPairDesc desc,
             step_i8(3, b_reg3_0, b_reg3_1, sk0.w, sk1.w);
         }
 
-        // Per-head ReLU + single-shuffle 4-head sum (tig=0,1 -> q0; tig=2,3 -> q1)!
+        // Per-head ReLU + single-shuffle 4-head sum (tig=0,1 -> q0; tig=2,3 -> q1)
         const float r0 = fmaxf(acc0, 0.0f) + fmaxf(acc1, 0.0f);
         const float r1 = fmaxf(acc2, 0.0f) + fmaxf(acc3, 0.0f);
         s_row0_out = r0 + __shfl_xor_sync(0xffffffffu, r0, 1);
@@ -838,7 +839,7 @@ qsa_idx_tc_score_bitonic_kernel(QsaTcPairDesc desc,
             else         { t1_r0 = r0; t1_r1 = r1; }
         }
 
-        // Map all 32 blocks 1-per-lane in registers across lanes 0..31 for BOTH q0 and q1!
+        // Map all 32 blocks 1-per-lane in registers across lanes 0..31 for BOTH q0 and q1.
         const float q0_t0    = (tig == 0) ? t0_r0 : t0_r1;
         const float q1_t0    = (tig == 2) ? t0_r0 : t0_r1;
         const float q1_t0_lo = __shfl_xor_sync(0xffffffffu, q1_t0, 2);
@@ -866,7 +867,7 @@ qsa_idx_tc_score_bitonic_kernel(QsaTcPairDesc desc,
             const unsigned mask = __ballot_sync(0xffffffffu, pass);
             if (mask != 0u) {
                 if (!pass) { my_ok = 0u; my_ib = 0u; }
-                // 15-stage In-Register Warp Bitonic Sort puts all surviving items in lanes 0..cnt-1!
+                // 15-stage In-Register Warp Bitonic Sort puts all surviving items in lanes 0..cnt-1.
                 warp_bitonic_sort32<false>(my_ok, my_ib, lane);
                 const int cnt = __popc(mask);
                 int dst_base = 0;
@@ -890,7 +891,7 @@ qsa_idx_tc_score_bitonic_kernel(QsaTcPairDesc desc,
         }
     }
 
-    // Write ONLY surviving Top-<=576 per-CTA candidates to compact L2-resident staging!
+    // Write ONLY surviving Top-<=576 per-CTA candidates to compact L2-resident staging.
     auto emit_cta_top = [&](int qi, int q_global, int q_nbid) {
         if (q_global < 0) return;
         const size_t base = (static_cast<size_t>(q_global) * G_x + gx) * kKeepK;
@@ -946,7 +947,7 @@ qsa_idx_tc_merge_emit_kernel(QsaTcPairDesc desc,
     __shared__ float s_tail_score;
     __shared__ int32_t s_n_sel;
     __shared__ int32_t s_take_pref[1024];              //  4,096 B
-    // Total static SMEM = ~21.0 KiB -> 4 CTAs/SM on both sm_86 and sm_89!
+    // Total static SMEM = ~21.0 KiB -> 4 CTAs/SM on both sm_86 and sm_89.
 
     const int qi  = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -959,13 +960,13 @@ qsa_idx_tc_merge_emit_kernel(QsaTcPairDesc desc,
     const int width = st[strata::kernels::kStepWidth];
     int32_t* out = ids + static_cast<int64_t>(qi) * cap;
 
-    // Fast identity path when n_kv <= width (<= 2051 cells): bit-identical to block_topk_kernel!
+    // Fast identity path when n_kv <= width (<= 2051 cells): bit-identical to block_topk_kernel.
     if (n_kv <= width) {
         for (int j = tid; j < n_kv; j += 256) out[j] = j;
         return;
     }
 
-    // Resolve owning slot's (pooled_fp32, dead) via unrolled constant-memory select (0 stack spills!).
+    // Resolve owning slot's (pooled_fp32, dead) via unrolled constant-memory select (0 B ptxas reg-spills).
     const float* pooled_fp32 = nullptr;
     const float* dead_fp32   = nullptr;
 #pragma unroll
@@ -1022,7 +1023,7 @@ qsa_idx_tc_merge_emit_kernel(QsaTcPairDesc desc,
         __syncthreads();
     };
 
-    // Threshold-pruned streaming merge across remaining CTAs gx = 1 .. G_x - 1!
+    // Threshold-pruned streaming merge across remaining CTAs gx = 1 .. G_x - 1.
     // Each CTA's list is sorted descending, so we stop scanning gx as soon as item <= s_top[575].
     int mcnt = 0;
     for (int gx = 1; gx < G_x; ++gx) {
@@ -1031,7 +1032,7 @@ qsa_idx_tc_merge_emit_kernel(QsaTcPairDesc desc,
         const size_t baseg = (static_cast<size_t>(qi) * G_x + gx) * kKeepK;
         const uint32_t th_ok = s_top_ok[kKeepK - 1];
         const uint32_t th_ib = s_top_ib[kKeepK - 1];
-        // Quick skip if even CTA gx's #1 element cannot beat global 576th!
+        // Quick skip if even CTA gx's #1 element cannot beat global 576th.
         const uint32_t top0_ok = cand_ok[baseg];
         const uint32_t top0_ib = cand_ib[baseg];
         if (!key_gt(top0_ok, top0_ib, th_ok, th_ib)) continue;
@@ -1046,7 +1047,7 @@ qsa_idx_tc_merge_emit_kernel(QsaTcPairDesc desc,
                 ib = cand_ib[baseg + idx];
                 pass = key_gt(ok, ib, s_top_ok[kKeepK - 1], s_top_ib[kKeepK - 1]);
             }
-            // Count passing items in this 256-item chunk (since sorted desc, passing items are a prefix [0..chunk_pass)!)
+            // Count passing items in this 256-item chunk (since sorted desc, passing items are a prefix [0..chunk_pass))
             // Use block-wide ballot/sum of pass flags.
             const unsigned pm = __ballot_sync(0xffffffffu, pass);
             const int wpass = __popc(pm);
@@ -1088,7 +1089,7 @@ qsa_idx_tc_merge_emit_kernel(QsaTcPairDesc desc,
     }
     if (mcnt > 0) merge_buf_into_top(mcnt);
 
-    // ---- Optional Exact FP32 Top-576 Candidate Rescore (0-ULP bit-identical to block_scores_kernel!) ----
+    // ---- Optional Exact FP32 Top-576 Candidate Rescore (0-ULP bit-identical to block_scores_kernel) ----
     if constexpr (EXACT_RESCORE) {
         if (pooled_fp32 != nullptr) {
             for (int i = tid; i < 1024; i += 256) {
@@ -1184,10 +1185,10 @@ qsa_idx_tc_merge_emit_kernel(QsaTcPairDesc desc,
     }
     __syncthreads();
 
-    // Sort selected blocks strictly in ASCENDING block_id order via 1024-element Bitonic Sort!
+    // Sort selected blocks strictly in ASCENDING block_id order via 1024-element Bitonic Sort.
     cta_bitonic_sort1024_u32_asc<256>(s_work_ok, tid);
 
-    // Compute exact output offsets and emit cells [0 .. width-1] in parallel!
+    // Compute exact output offsets and emit cells [0 .. width-1] in parallel.
     const int n_sel = s_n_sel;
     if (tid == 0) {
         int acc = 0;
@@ -1246,26 +1247,29 @@ inline bool ptr_aligned16(const void* p) noexcept {
 }
 
 bool stream_is_capturing(cudaStream_t st) noexcept {
-    if (st == nullptr) return false;
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess) {
         return cap_st != cudaStreamCaptureStatusNone;
     }
     (void) cudaGetLastError();
-    return false;
+    return true;  // Fail closed on capture query error.
 }
 
 int query_device_cc(int dev) noexcept {
     if (dev < 0 || dev >= kMaxDevs) return 0;
-    auto& reg = registry();
-    int cc = reg.scratch[dev].cc;
+    static std::mutex cc_mu;
+    static std::atomic<int> cc_dev[kMaxDevs]{};
+    int cc = cc_dev[dev].load(std::memory_order_acquire);
+    if (cc > 0) return cc;
+    std::lock_guard<std::mutex> lk(cc_mu);
+    cc = cc_dev[dev].load(std::memory_order_relaxed);
     if (cc > 0) return cc;
     ScopedCaptureRelaxed relax;
     int maj = 0, min = 0;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
         cc = maj * 10 + min;
-        reg.scratch[dev].cc = cc;
+        cc_dev[dev].store(cc, std::memory_order_release);
     } else {
         (void) cudaGetLastError();
     }
@@ -1290,7 +1294,7 @@ bool ensure_device_scratch_locked(int dev, int64_t nq_need, bool capturing, DevS
         out = ds;
         return true;
     }
-    if (capturing) return false;  // Strictly never cudaMalloc inside CUDA graph capture!
+    if (capturing) return false;  // Strictly never cudaMalloc inside CUDA graph capture.
 
     const strata::core::OnDevice on(dev);
     const int64_t alloc_nq = std::max<int64_t>(nq_need, 32);
@@ -1902,7 +1906,7 @@ bool try_qsa_indexer_tc_select_slots(const float* const* pooled, const float* co
     const bool capturing = stream_is_capturing(st);
     const bool is_fp8 = use_fp8_for_device(dev);
 
-    // Group adjacent rows sharing the same slot pointer into 2-query pairs for 2x key reuse!
+    // Group adjacent rows sharing the same slot pointer into 2-query pairs for 2x key reuse.
     QsaTcPairDesc desc{};
     for (int i = 0; i < static_cast<int>(nq); ) {
         const float* p_i = pooled[i];

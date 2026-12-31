@@ -1,25 +1,9 @@
 #pragma once
-// include/strata/agx/gdn_replay_ssm.hpp - CUDA-Graph-Capturable ReplaySSM Ring Buffer (L=16) for Gated DeltaNet.
-//
-// Based on "ReplaySSM: Cache SSM Inputs, Not State" (arXiv:2610.13778) adapted for Gated DeltaNet
-// speculative decoding and multi-slot batched verification in Strata-AGX (opt-in STRATA_GDN_REPLAY_SSM=1, default=0).
-//
-// Core invariants:
-//   1. Caches post-correction rank-1 update vectors u_j = beta_j * (v_j - g_j * S_{j-1}^T k_j)
-//      (NEVER raw v_j), along with normalized k_j and log-decay gamma_j = gate_j <= 0.
-//   2. True committed state at all times outside a running kernel:
-//        S_committed = exp(Gamma_{h-1}) * S_0 + sum_{j=0}^{h-1} exp(Gamma_{h-1} - Gamma_j) * k_j u_j^T
-//      where h = ring.head_len in [0, L).
-//   3. Early flush one window ahead: inside Verify, when (h > 0 && h + 2 * T > L), the kernel folds
-//      ONLY already-committed entries [0..h-1] into S_0 while S_0 is already in registers (zero extra
-//      S_0 DRAM read!), writes S_0' = S_h, and sets head_len = pending_base = 0 before staging the
-//      tentative speculative drafts at [pending_base, pending_base + T).
-//   4. Speculative T-row verification solves the exact T x T unit lower-triangular system
-//        (I + A) U = R,  W = (I + A)^{-1},  A[t,i] = beta_t * exp(Gamma_t - Gamma_i) * (k_t . k_i) (i < t)
-//      strictly on-chip in SMEM/registers, writing tentative (k, u, gamma) into [pending_base, pending_base + T).
-//   5. Speculative commit / rollback is a ZERO-COPY 4-byte GPU ring-pointer update:
-//        ring.head_len = ring.pending_base + clamp(*n_keep_dev, 0, ring.pending_T)
-//      requiring 0 bytes of [H, 128, 128] state read/write and 0 state copies on draft rejection.
+// include/strata/agx/gdn_replay_ssm.hpp - CUDA-Graph-capturable ReplaySSM ring buffer (L=16) for GDN
+// (`STRATA_GDN_REPLAY_SSM=1`, default 0; adapted from arXiv:2610.13778).
+// Caches post-correction rank-1 updates `(k_j, u_j, gamma_j)`, folds committed entries into `S_0`
+// one window ahead when `h + 2*T > L`, solves the T x T unit lower-triangular system in SMEM/regs,
+// and commits/rolls back via a 4-byte GPU ring-pointer update without touching `[H, 128, 128]` state.
 
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -245,8 +229,17 @@ bool gdn_deltalog_split4_flush_layers(float* state_base, int64_t state_stride,
 /// (`!split_ && G == 1 && tb == 0 && !tree_rec_`), and `max_t <= effective_ring_l` (`<= 8` for DeltaLog).
 bool gdn_solo_sidecar_allowed_agx(bool always_publish, int max_t, bool single_group_ok) noexcept;
 
+/// Single-slot batch windows (`n_runs == 1`, e.g. in-place BGEN `read_windows`/`first_window`/solo)
+/// follow the same `max_t <= kGdnDeltaLogM` gate as solo `gdn_solo_sidecar_allowed_agx()`,
+/// guaranteeing 0-ULP parity with solo `ver.run()` while keeping multi-slot (`n_runs >= 2`) DeltaLog 100% active.
+inline bool gdn_deltalog_group_runs_allowed_agx(int n_runs, int max_t) noexcept {
+    if (n_runs <= 0) return false;
+    if (n_runs == 1 && max_t > kGdnDeltaLogM) return false;
+    return true;
+}
+
 /// Batched verify/commit agreement guard matching verify.cpp `g_batch_gdn_groups` & `nv8211_batch_wide()`.
-bool gdn_batch_gdn_groups_allowed_agx(int S, int n_runs) noexcept;
+bool gdn_batch_gdn_groups_allowed_agx(int S, int n_runs, int max_t = 0) noexcept;
 
 /// Single-slot verify hook in verify.cpp (opt-in STRATA_GDN_REPLAY_SSM=1, default 0).
 /// Returns true if ReplaySSM handled the call, false to fall back cleanly to upstream.
@@ -263,7 +256,7 @@ bool verifier_try_gdn_replay_ssm_verify_groups_agx(
     const float* hbuf, int C, const float* gate, const float* beta,
     const float* z, const float* gamma, float eps, float* y,
     int h_k, int h_v, bool keep_rows, int tb, void* xq_out,
-    int device, void* stream, bool any_gdn_defer = false) noexcept;
+    int device, void* stream, bool any_gdn_defer = false, int max_t = 0) noexcept;
 
 /// Single-slot commit hook in verify.cpp: commits conv_hist via gdn_conv_commit_layers +
 /// zero-copy GPU ring-pointer update across all `n_gdn` layers in ONE launch.
@@ -278,7 +271,7 @@ bool verifier_try_gdn_replay_ssm_commit_batch_agx(
     const std::vector<strata::core::SessionState*>& slots, const int* rows, int S_rows,
     const int32_t* commitb, int64_t CB, int64_t gdn_ord_start, int n_gdn,
     uint64_t gdn_floats, uint64_t conv_off, const float* qkv_base, int64_t qkv_layer_stride,
-    int C, int h_v, void* stream) noexcept;
+    int C, int h_v, void* stream, int max_t = 0) noexcept;
 
 /// Resolve per-stage DeltaLog Split-4 ring base pointer for `commit_mega_agx.cu` Range C 4-byte commit.
 /// Returns nullptr (fail closed) unless DeltaLog Split-4 is active and every layer [gdn_ord_start, +n_gdn) is bound.
@@ -554,7 +547,7 @@ inline void replay_ssm_flush_cpu(float* S_mat, CpuRingHead& ring, int S = kGdnRe
 }  // namespace gdn_replay_ref
 
 // =================================================================================================
-// Header-Only CPU Reference Model for K-S47 DeltaLog Split-4 (2-Pass, Shared HK<=16, M=8, FP32)
+// Header-Only CPU Reference Model for DeltaLog-Split4 DeltaLog Split-4 (2-Pass, Shared HK<=16, M=8, FP32)
 // Mirrors gdn_deltalog_split4_verify_p1/p2_kernel, 4-byte commit, and streaming flush exactly.
 // =================================================================================================
 
@@ -581,7 +574,7 @@ inline int gqa_qh(int head, int h_k, int h_v) noexcept {
 }
 
 /// Exact 2-pass Split-4 CPU mirror over all `h_v` value heads and `h_k` shared key heads.
-/// State layout: S_layer[(r * h_v + head) * S + col] (matches GPU SessionState::gdn_state layout!).
+/// State layout: S_layer[(r * h_v + head) * S + col] (matches GPU SessionState::gdn_state layout).
 /// Input layouts:
 ///   hbuf[t * C + qh*S + r] = q, hbuf[t * C + qk + qh*S + r] = k, hbuf[t * C + 2*qk + head*S + col] = v
 ///   gate[t * h_v + head], beta[t * h_v + head], z[t * h_v * S + head * S + col], y[t * h_v * S + head * S + col].
@@ -593,6 +586,12 @@ inline bool deltalog_split4_verify_fp32_cpu(
     const float* z, const float* norm_gamma, float eps,
     float* y, int h_k, int h_v, int T, bool self_commit,
     int S = kGdnReplayHeadDim) noexcept {
+    if (T < 0 || T > kGdnDeltaLogM ||
+        h_k <= 0 || h_k > kGdnDeltaLogMaxHK ||
+        h_v <= 0 || h_v > kGdnDeltaLogMaxHV ||
+        S <= 0 || S > kGdnReplayHeadDim) {
+        return false;
+    }
     const int qk = S * h_k;
     const int value_dim = S * h_v;
     int raw_h = ring.head_len;

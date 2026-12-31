@@ -37,3 +37,7 @@ engine/third_party/strata-gguf-py/** text eol=lf
 # the image gate's recorded data (merges with their ranks, expected token ids, table hashes) is read byte for byte by the test programs
 # (terminal/tools/test_te_tokenizer.py: a CR at a line end made every merge unknown on a Windows checkout); never convert its line endings
 terminal/tools/image/gate/data/** -text
+
+# static explorer HTML has a strict < 25,600 B byte-budget test and must stay LF on Windows autocrlf=true checkouts
+docs/explorer/index.html text eol=lf
+docs/results/** text eol=lf

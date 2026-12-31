@@ -1,5 +1,5 @@
 // src/agx/cuda/agx_packed_conveyor_64gc_gpu_test.cu
-// Real CUDA GPU parity, isolation & GreenCtx test for K-S85 (`STRATA_PF_PACKED_CONVEYOR=1`,
+// Real CUDA GPU parity, isolation & GreenCtx test for packed-conveyor (`STRATA_PF_PACKED_CONVEYOR=1`,
 // `STRATA_PP_MICRO_GREEN=1`, and `kv_mode==1` multicast + host mirror reset).
 // Safe to run on single GPU (e.g. CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2) and under
 // `compute-sanitizer --tool memcheck`.
@@ -70,7 +70,7 @@ void test_gpu_packed_slice_dual_canary_isolation() {
     constexpr int kAgents = 12;
     constexpr int kD = 128;
     constexpr int kCanaryElems = 64;
-    const int64_t lens_tbl[6] = {1, 13, 63, 127, 257, 513};  // odd tails!
+    const int64_t lens_tbl[6] = {1, 13, 63, 127, 257, 513};  // odd tails.
 
     std::vector<int64_t> seg_lens(kAgents), seg_pos0(kAgents);
     std::vector<std::vector<float>> h_in(kAgents);

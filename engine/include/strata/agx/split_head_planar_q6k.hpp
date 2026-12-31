@@ -1,25 +1,9 @@
 #pragma once
-// include/strata/agx/split_head_planar_q6k.hpp - In-Place 16-Row Block-Planar Q6_K (hi4/lo2)
-// Geometry, MMA-Paired Bit Layout, Exact CPU Pack/Unpack, and Directed-Rounding Outward-Enclosure
-// Reference Math (`STRATA_SPLIT_HEAD_PLANAR_Q6K=1`, default 0).
-//
-// Pure C++20 header (zero CUDA runtime header dependencies) so offline CPU unit tests and GPU
-// kernels share identical byte offsets, bit packing, and soundness invariants.
-//
-// Layout invariant (+0.00 MiB extra VRAM):
-//   - Standard AoS Q6_K row (K = nsb * 256, nsb = K / 256): nsb * 210 B (1,680 B for K = 2,048).
-//   - Each 16-row tile (tile = r >> 4, lr = r & 15) occupies 16 * nsb * 210 B = 26,880 B (K = 2,048),
-//     partitioned into 4 128B-aligned planes:
-//       * Plane 0 `hi4` (q >> 2, 4b): [0               .. 16*nsb*128)  (1,024 B/row, 128 B/sb)
-//       * Plane 1 `sc`  (int8_t[16]): [16*nsb*128      .. 16*nsb*144)  (  128 B/row,  16 B/sb)
-//       * Plane 2 `d`   (fp16):       [16*nsb*144      .. 16*nsb*146)  (   16 B/row,   2 B/sb)
-//       * Plane 3 `lo2` (q & 3, 2b):  [16*nsb*146      .. 16*nsb*210)  (  512 B/row,  64 B/sb)
-//   - Trailing rows (r >= n_full_tiles * 16 when rows % 16 != 0) occupy 1 * nsb * 210 B per row at
-//     the tail base using identical per-row plane offsets [0, nsb*128, nsb*144, nsb*146].
-//   - Inside each (row, sb), half16=0 (sub=2*b) and half16=1 (sub=2*b+1) are MMA-paired side by side
-//     per (b=0..7, tig=0..3):
-//       * hi4_pair[b*4 + tig] (uint32_t): low 16b = 4 nibbles half16=0, high 16b = 4 nibbles half16=1
-//       * lo2_pair[b*4 + tig] (uint16_t): low  8b = 4x2b half16=0,      high  8b = 4x2b half16=1
+// include/strata/agx/split_head_planar_q6k.hpp - In-place 16-row block-planar Q6_K (hi4/lo2)
+// layout, exact CPU pack/unpack, and directed-rounding interval reference math
+// (`STRATA_SPLIT_HEAD_PLANAR_Q6K=1`, default 0; pure C++20, no CUDA header dependencies).
+// Partitions each 16-row tile (`16 * nsb * 210 B`) in place into 128 B-aligned `hi4`, `sc`, `d`,
+// and `lo2` planes with MMA-paired `(half16=0, half16=1)` bit layout and matching tail layout.
 
 #include <algorithm>
 #include <cmath>
@@ -381,7 +365,7 @@ inline PlanarQ6kRowBoundRef planar_q6k_eval_row_ref_cpu(const uint8_t* planar_w,
                             dot_exact += q_s * xi;
                             dot_h4    += h4s * xi;
                             q_sum     += xi;
-                            a_sum     += (xi < 0) ? -xi : xi;   // Widen BEFORE abs (safe for int8_t(-128)!)
+                            a_sum     += (xi < 0) ? -xi : xi;   // Widen BEFORE abs (safe for int8_t(-128))
                         }
                     }
                     const float sd = dw * dx;

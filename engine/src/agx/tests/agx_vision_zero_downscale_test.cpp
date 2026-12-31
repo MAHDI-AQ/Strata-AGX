@@ -220,14 +220,14 @@ int main() {
         CHECK(s_odd.h == 1056 && s_odd.h < 1060, "legacy std::round downscales 1920x1060 -> 1056");
     }
 
-    // 2. Prove STRATA_VISION_ZERO_DOWNSCALE=1 preserves 100% native pixels across every target shape!
+    // 2. Prove STRATA_VISION_ZERO_DOWNSCALE=1 preserves 100% native pixels across every target shape.
     struct Case { int w; int h; int exp_tokens_32; int exp_tokens_28; };
     const Case cases[] = {
         {1920, 1080, 2040, 2691},  // 1080p full-HD screenshot
         {2560, 1440, 3600, 4784},  // 1440p QHD screenshot
         {1920, 1060, 2040, 2622},  // odd-height desktop window (no taskbar)
-        {1900, 1060, 2040, 2584},  // both sides unaligned (legacy bicubic-upscaled!)
-        {1440,  900, 1305, 1716},  // 1440x900 (legacy round shrunk 900 -> 896!)
+        {1900, 1060, 2040, 2584},  // both sides unaligned (legacy bicubic-upscaled)
+        {1440,  900, 1305, 1716},  // 1440x900 (legacy round shrunk 900 -> 896)
         {3840, 2160, 8160, 10764}, // 4K UHD screenshot
     };
     for (const auto& c : cases) {
@@ -247,7 +247,7 @@ int main() {
     verify_exact_zero_downscale_case(2560, 1440, qwen3_geo, 2048);
     verify_exact_zero_downscale_case(1920, 1080, qwen3_geo, 2048);
 
-    // 3. End-to-end lossless PNG -> stb_image image_decode -> prepare_image 1px micro-text canary!
+    // 3. End-to-end lossless PNG -> stb_image image_decode -> prepare_image 1px micro-text canary.
     {
         const ImageU8 src = make_1px_microtext_canary(1900, 1060);
         const std::vector<uint8_t> png = encode_stored_png(src);
@@ -261,7 +261,7 @@ int main() {
         CHECK(prepare_image(decoded, qwen4_geo, 0, 2048, prep, err, &padded), "PNG zero-downscale prepare failed");
         const int left = (prep.w - src.w) / 2;
         const int top = (prep.h - src.h) / 2;
-        // Check every 1-pixel alternating vertical/horizontal stripe in the 256x128 micro-text canary region!
+        // Check every 1-pixel alternating vertical/horizontal stripe in the 256x128 micro-text canary region.
         size_t stripe_errors = 0;
         for (int y = 0; y < 128; ++y) {
             for (int x = 0; x < 256; ++x) {

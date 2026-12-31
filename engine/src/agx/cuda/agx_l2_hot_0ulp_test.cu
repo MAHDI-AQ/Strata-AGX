@@ -222,7 +222,7 @@ int main() {
         const int fail0 = g_fail;
         const size_t pmax = strata::agx::ad102_l2_persisting_max_agx(0);
         const size_t wmax = strata::agx::ad102_l2_max_window_agx(0);
-        // Intentionally request 64 MiB (> 49.5 MiB AD102 / > 4.125 MiB GA102) -> MUST clamp with zero CUDA error!
+        // Intentionally request 64 MiB (> 49.5 MiB AD102 / > 4.125 MiB GA102) -> MUST clamp with zero CUDA error.
         const size_t applied = strata::agx::ad102_l2_init_device_with_mib_agx(0, 64ull);
         if (pmax > 0u && (applied == 0u || applied > pmax)) {
             std::fprintf(stderr, "[FAIL] live ad102_l2_init_device clamp: applied=%zu pmax=%zu\n", applied, pmax);
@@ -236,7 +236,7 @@ int main() {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         {
-            // Request oversized 256 MiB window -> MUST clamp to <= accessPolicyMaxWindowSize (127.996 MiB)!
+            // Request oversized 256 MiB window -> MUST clamp to <= accessPolicyMaxWindowSize (127.996 MiB)
             strata::agx::Ad102L2AccessWindowGuard guard(st, 0, d_win, 256ull << 20);
             if (pmax > 0u && (!guard.active() || guard.applied_window_bytes() > wmax)) {
                 std::fprintf(stderr, "[FAIL] Ad102L2AccessWindowGuard clamp: win=%zu wmax=%zu\n",
@@ -248,7 +248,7 @@ int main() {
             check_cuda(cudaStreamEndCapture(st, &graph), "endCap L2");
             check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "inst L2");
         }
-        // Verify stream access policy window was cleared to num_bytes == 0 on scope exit (no sticky leak!)
+        // Verify stream access policy window was cleared to num_bytes == 0 on scope exit (no sticky leak)
         cudaStreamAttrValue chk{};
         check_cuda(cudaStreamGetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &chk), "getAttr L2");
         if (chk.accessPolicyWindow.num_bytes != 0u) {
@@ -436,7 +436,7 @@ int main() {
             strata::agx::reset_env_for_tests();
             bool ok_agx = false;
             if (T <= kUpstreamWide16Cap) {
-                // Route through real upstream hook in native_bf16.cu!
+                // Route through real upstream hook in native_bf16.cu.
                 ok_agx = strata::kernels::bf16_gemv_fp32_mmvf_multi_aux(
                     d_x, kN, d_wr, d_y_agx, kNE, kN, kNE, T, d_wa, d_ya_agx, 1, st);
             } else {
@@ -516,7 +516,7 @@ int main() {
                 set_env_var("STRATA_L2_EVICT_LAST_HOT", "1");
                 strata::agx::reset_env_for_tests();
                 if (T <= strata::kernels::kVerifyMaxT) {
-                    // Route through real upstream hook in shared_expert.cu!
+                    // Route through real upstream hook in shared_expert.cu.
                     strata::kernels::shared_expert_multi(
                         T, d_x, nullptr, nw, d_wa, d_sh_gate, d_sh_up, d_sh_g_agx, d_sh_out_agx,
                         kN, kFF, st, d_xq, lfuse);
@@ -588,7 +588,7 @@ int main() {
                         ++g_fail;
                     }
 
-                    // AGX L2::evict_last hook (through real upstream verify_kernels.cu!)
+                    // AGX L2::evict_last hook (through real upstream verify_kernels.cu)
                     set_env_var("STRATA_L2_EVICT_LAST_HOT", "1");
                     strata::agx::reset_env_for_tests();
                     const bool ok_a = strata::kernels::router_gemv_and_plan_256x8(

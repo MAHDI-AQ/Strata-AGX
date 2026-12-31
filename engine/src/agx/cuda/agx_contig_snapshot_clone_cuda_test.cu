@@ -75,7 +75,7 @@ void test_odd_tail_dual_canary(int dev, cudaStream_t stream) {
     for (bool stream_st : {false, true}) {
         for (int fanout : {1, 4, 12, 23}) {
             for (size_t unalign_off : align_offsets) {
-                // Only run full unaligned sweep for fanout 1 & 15 (keeps sanitizer fast!).
+                // Only run full unaligned sweep for fanout 1 & 15 (keeps sanitizer fast).
                 if (unalign_off != 0 && fanout != 1 && fanout != 12) continue;
 
                 std::vector<std::vector<uint8_t>> h_src(static_cast<size_t>(n_regs));
@@ -126,7 +126,7 @@ void test_odd_tail_dual_canary(int dev, cudaStream_t stream) {
                         for (size_t i = 0; i < kCanaryBytes + unalign_off; ++i) {
                             if (h_got[i] != kCanaryByte) ++canary_corrupt;
                         }
-                        // Exact payload memcmp == 0!
+                        // Exact payload memcmp == 0.
                         if (std::memcmp(h_got.data() + kCanaryBytes + unalign_off,
                                         h_src[static_cast<size_t>(r)].data(), n) != 0) {
                             ++mismatches;
@@ -154,7 +154,7 @@ void test_odd_tail_dual_canary(int dev, cudaStream_t stream) {
 // Suite 1b: Async Descriptor-Ring Wrap-Around Stress Test (#666 Finding #1)
 //   Fire 12 (> kRing=8) back-to-back async 1->12 multicast waves with 12 completely distinct
 //   source & destination buffer sets on ONE stream and ZERO intermediate cudaStreamSynchronize,
-//   then sync once and assert memcmp == 0 across all 144 destinations!
+//   then sync once and assert memcmp == 0 across all 144 destinations.
 // =================================================================================================
 void test_async_ring_wraparound_12waves(int dev, cudaStream_t stream) {
     constexpr int kWaves = 12;
@@ -189,7 +189,7 @@ void test_async_ring_wraparound_12waves(int dev, cudaStream_t stream) {
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    // Fire ALL 12 waves back-to-back asynchronously with ZERO intermediate stream sync!
+    // Fire ALL 12 waves back-to-back asynchronously with ZERO intermediate stream sync.
     for (int w = 0; w < kWaves; ++w) {
         const bool ok = strata::agx::cuda::contig_snapshot_multicast_copy_cuda(
             wave_regs[w].data(), kRegs, kFanout, /*use_streaming_store=*/(w & 1) != 0, dev, stream);
@@ -222,7 +222,7 @@ void test_async_ring_wraparound_12waves(int dev, cudaStream_t stream) {
 
 // =================================================================================================
 // Suite 2: Realistic Stage-2 Layout (3 QSA Q4_0 + WS-12 v2 144B + 9 GDN + ple + 4B block_pos),
-//          Parent/Sibling Immutability, & Multicast Latency/GB/s Benchmark (<= 700 MiB VRAM!)
+//          Parent/Sibling Immutability, & Multicast Latency/GB/s Benchmark (<= 700 MiB VRAM)
 // =================================================================================================
 void test_stage2_multicast_immutability_and_bench(int dev, cudaStream_t stream, bool quick) {
     // Stage-2 (12 layers = 3 QSA + 9 GDN) at 4K prefix:
@@ -233,7 +233,7 @@ void test_stage2_multicast_immutability_and_bench(int dev, cudaStream_t stream, 
     //     v_q4 (1,179,648 B)
     //     idx_pooled WS-12 v2 INT8 (1025 * 144 B = 147,600 B)
     //     idx_tail (1536 B), idx_dead (512 B), idx_block_pos (4 B)
-    //   Total per slot @ 4K = ~26.7 MiB -> 1 src + 23 dsts = 24 * 26.7 MiB = ~640 MiB <= 750 MiB!
+    //   Total per slot @ 4K = ~26.7 MiB -> 1 src + 23 dsts = 24 * 26.7 MiB = ~640 MiB <= 750 MiB.
     const int64_t prefix = 4096;
     const uint64_t gdn_bytes = 9ULL * (2129920ULL + 98304ULL);  // 20,054,016 B (~19.1 MiB)
     const uint64_t ple_bytes = 4096ULL;
@@ -295,7 +295,7 @@ void test_stage2_multicast_immutability_and_bench(int dev, cudaStream_t stream, 
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             if (stream_st && fanout == fanouts.back()) {
-                // Verify memcmp == 0 across ALL children & ALL regions!
+                // Verify memcmp == 0 across ALL children & ALL regions.
                 std::vector<uint8_t> h_child(static_cast<size_t>(lay.total_bytes));
                 for (int f = 0; f < fanout; ++f) {
                     CUDA_CHECK(cudaMemcpy(h_child.data(), d_children[static_cast<size_t>(f)],
@@ -307,7 +307,7 @@ void test_stage2_multicast_immutability_and_bench(int dev, cudaStream_t stream, 
                         EXPECT_TRUE(cmp == 0);
                     }
                 }
-                // Mutate ALL children -> verify immutable parent is untouched (`memcmp == 0`)!
+                // Mutate ALL children -> verify immutable parent is untouched (`memcmp == 0`)
                 for (int f = 0; f < fanout; ++f) {
                     CUDA_CHECK(cudaMemsetAsync(d_children[static_cast<size_t>(f)], 0x33 + f,
                                                static_cast<size_t>(lay.total_bytes), stream));
@@ -361,7 +361,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
     constexpr int64_t kMaxCells = 2048;
     constexpr int64_t kPromptN  = 1000;  // 10 text + 920 image_pad (40x23) + 70 text -> delta = -880
     constexpr int32_t kDelta    = -880;
-    constexpr int kDecodeSteps  = 16;    // cells 1000..1015 -> completes 4 QSA blocks (250..253)!
+    constexpr int kDecodeSteps  = 16;    // cells 1000..1015 -> completes 4 QSA blocks (250..253)
 
     // Build full host M-RoPE table.
     std::vector<int32_t> h_mrope(static_cast<size_t>(kMaxCells) * 3u, 0);
@@ -382,7 +382,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
     CUDA_CHECK(cudaMemcpyAsync(d_mrope_full, h_mrope.data(), h_mrope.size() * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
 
-    // ---- (a) QSA Indexer k_idx 0-ULP parity (BOTH WS-12 v2 INT8 and FP32!) ----
+    // ---- (a) QSA Indexer k_idx 0-ULP parity (BOTH WS-12 v2 INT8 and FP32) ----
     constexpr int kD = 128, kR = 4, kRot = 64;
     constexpr int64_t kPooledRows = kMaxCells / kR + 1;
     strata::kernels::QsaShapes shapes{};
@@ -457,7 +457,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
         strata::kernels::native_qsa_indexer_append_steps(
             d_raw, d_pos, 1, kDecodeSteps, 0, d_gamma, 1e-6f, bref, shapes, kMaxCells, scaling, stream);
 
-        // Decoupled run: global mrope_table=nullptr, STRATA_MROPE_DECOUPLED_PREFILL=1, slot delta = -880!
+        // Decoupled run: global mrope_table=nullptr, STRATA_MROPE_DECOUPLED_PREFILL=1, slot delta = -880.
         strata::kernels::mrope_table_set(nullptr);
         set_env_var("STRATA_MROPE_DECOUPLED_PREFILL", "1");
         strata::agx::reset_env_for_tests();
@@ -467,7 +467,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
             d_raw, d_pos, 1, kDecodeSteps, 0, d_gamma, 1e-6f, bdec, shapes, kMaxCells, scaling, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        // Compare ENTIRE pooled buffer + block_pos bit-for-bit (`memcmp == 0`)!
+        // Compare ENTIRE pooled buffer + block_pos bit-for-bit (`memcmp == 0`)
         std::vector<uint8_t> h_pool_ref(pooled_bytes), h_pool_dec(pooled_bytes);
         int32_t bpos_ref = -1, bpos_dec = -1;
         CUDA_CHECK(cudaMemcpy(h_pool_ref.data(), d_pool_ref, pooled_bytes, cudaMemcpyDeviceToHost));
@@ -477,9 +477,9 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
 
         EXPECT_TRUE(std::memcmp(h_pool_ref.data(), h_pool_dec.data(), pooled_bytes) == 0);
         EXPECT_TRUE(bpos_ref == bpos_dec);
-        EXPECT_TRUE(bpos_dec == 1012);  // last completed block cell = 4 * 253 = 1012 (NOT 1012 - 880!)
+        EXPECT_TRUE(bpos_dec == 1012);  // last completed block cell = 4 * 253 = 1012 (NOT 1012 - 880)
 
-        // ---- (a2) !strict_ok 3D boundary-block 0-ULP parity (cell 931 completes block 232 starting at 3D cell 928!) ----
+        // ---- (a2) !strict_ok 3D boundary-block 0-ULP parity (cell 931 completes block 232 starting at 3D cell 928) ----
         constexpr int32_t kBoundaryCell = 928;
         constexpr int32_t kBoundaryStart = 931;  // 1 text token after <|image_pad|> -> completes block 232 + 233..235
         std::vector<int32_t> h_pos_bnd(kDecodeSteps);
@@ -562,7 +562,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
     strata::kernels::mrope_table_set(d_mrope_full);
     strata::kernels::native_rope_apply(d_q_ref, d_q_ref, kDecodeSteps * kNHead, kHeadDim, kRot, scaling, d_pcell, stream);
 
-    // Decoupled: mrope_table == nullptr + (cell + delta) positions!
+    // Decoupled: mrope_table == nullptr + (cell + delta) positions.
     strata::kernels::mrope_table_set(nullptr);
     set_env_var("STRATA_MROPE_DECOUPLED_PREFILL", "1");
     strata::agx::reset_env_for_tests();
@@ -576,8 +576,8 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
 
     // ---- (c) Boundary-Block 3D M-RoPE 0-ULP parity (`1` trailing text token after <|image_pad|>) ----
     // Prompt ends at cell 931 (last image_pad = 929 -> trailing boundary block starts at cell 928,
-    // which has 3D t=10, h=32, w=38!). Decode steps [931..946] complete boundary block b=232 at pos=931
-    // AND post-image blocks b=233..236 using mtab==nullptr + mapped boundary 3D record (0 graph recapture!).
+    // which has 3D t=10, h=32, w=38). Decode steps [931..946] complete boundary block b=232 at pos=931
+    // AND post-image blocks b=233..236 using mtab==nullptr + mapped boundary 3D record (0 graph recapture).
     {
         constexpr int64_t kBndPromptN = 931;
         constexpr int32_t kBndCell = 928;
@@ -592,7 +592,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
         const int32_t bt = h_mrope[static_cast<size_t>(kBndCell) * 3u + 0u];
         const int32_t bh = h_mrope[static_cast<size_t>(kBndCell) * 3u + 1u];
         const int32_t bw = h_mrope[static_cast<size_t>(kBndCell) * 3u + 2u];
-        EXPECT_TRUE(bt != bh && bh != bw);  // genuinely 3D image coordinate!
+        EXPECT_TRUE(bt != bh && bh != bw);  // genuinely 3D image coordinate.
 
         for (int zs_mode : {0, 1}) {
             const size_t row_bytes = (zs_mode == 1) ? 144u : (kD * sizeof(float));
@@ -608,7 +608,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
             CUDA_CHECK(cudaMalloc(&d_dd, kD * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_pd, pooled_bytes));
             CUDA_CHECK(cudaMalloc(&d_bd, sizeof(int32_t)));
-            // Seed identical pre-existing tail[0..2] (from prefill cells 928, 929, 930)!
+            // Seed identical pre-existing tail[0..2] (from prefill cells 928, 929, 930)
             CUDA_CHECK(cudaMemcpyAsync(d_tr, d_raw, (kR - 1) * kD * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_td, d_raw, (kR - 1) * kD * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             CUDA_CHECK(cudaMemsetAsync(d_pr, 0, pooled_bytes, stream));
@@ -665,7 +665,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
     // ---- (d) 20-Iter Pre-Captured CUDA Graph Multi-Replay with Local-VRAM Slot Deltas & Boundaries ----
     // Captures ONE graph with mtab == nullptr reading per-device local-VRAM `d_dev_slot_deltas[dev]`,
     // then replays 20 times toggling `delta: 0 -> -142 -> 0 -> -85` and `boundary_cell: -1 -> 8 -> -1`,
-    // proving 0-ULP `memcmp == 0` coherence on EVERY replay without recapturing the graph!
+    // proving 0-ULP `memcmp == 0` coherence on EVERY replay without recapturing the graph.
     {
         constexpr int kGSteps = 12;  // positions 8..19 -> blocks b=2 (cell 8), b=3 (cell 12), b=4 (cell 16)
         constexpr int kGSlot  = 7;
@@ -703,7 +703,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
         strata::kernels::QsaIndexerBuffers bref{d_tr, d_dr, d_pr, d_br};
         strata::kernels::QsaIndexerBuffers bdec{d_td, d_dd, d_pd, d_bd};
 
-        // Capture ONE reusable CUDA Graph for `bdec` with `mtab == nullptr` under Global mode!
+        // Capture ONE reusable CUDA Graph for `bdec` with `mtab == nullptr` under Global mode.
         strata::kernels::mrope_table_set(nullptr);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         cudaGraph_t cap_g = nullptr;
@@ -755,7 +755,7 @@ void test_mrope_decoupled_0ulp_gpu(int dev, cudaStream_t stream, bool quick) {
             strata::kernels::native_qsa_indexer_append_steps(
                 d_raw, d_gpos, 1, kGSteps, 0, d_gamma, 1e-6f, bref, shapes, kMaxCells, scaling, stream);
 
-            // Replay SAME pre-captured graph after updating per-device local-VRAM slot record!
+            // Replay SAME pre-captured graph after updating per-device local-VRAM slot record.
             strata::kernels::mrope_table_set(nullptr);
             set_env_var("STRATA_MROPE_DECOUPLED_PREFILL", "1");
             strata::agx::reset_env_for_tests();

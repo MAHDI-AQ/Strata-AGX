@@ -143,7 +143,7 @@ bool test_exact_kv_position_and_causal_mask_equivalence() {
                         kv_base.write_cell(c, kb, vb);
                     }
 
-                    // 1. Verify committed KV [0 .. pos0 + t_acc - 1] is 0.0 bitwise identical!
+                    // 1. Verify committed KV [0 .. pos0 + t_acc - 1] is 0.0 bitwise identical.
                     for (int c = 0; c < pos0 + t_acc; ++c) {
                         if (kv_merged.written[static_cast<size_t>(c)] != 1u) {
                             std::fprintf(stderr, "FAIL: missing committed KV cell %d\n", c);
@@ -160,7 +160,7 @@ bool test_exact_kv_position_and_causal_mask_equivalence() {
                         }
                     }
 
-                    // 2. Verify exact attention, logit, KL == 0.0, and draft token match across ALL steps d=0..n_drafts-1!
+                    // 2. Verify exact attention, logit, KL == 0.0, and draft token match across ALL steps d=0..n_drafts-1.
                     for (int d = 0; d < n_drafts; ++d) {
                         for (int j = 0; j < D; ++j) {
                             max_attn_err = std::max(max_attn_err,
@@ -212,7 +212,7 @@ bool test_zero_draft_kv_pollution_on_reject_and_abort() {
 
     int pos0 = 8;
     // Sequence: full reject (T_acc=1 of 4), partial accept (2 of 4), partial accept (3 of 4), full accept (4 of 4),
-    // followed by a final full reject (1 of 4) + immediate slot abort/EOS!
+    // followed by a final full reject (1 of 4) + immediate slot abort/EOS.
     const int cases[][2] = {{4, 1}, {4, 2}, {4, 3}, {4, 4}, {4, 1}};
     for (const auto& c : cases) {
         const int n_ver = c[0];
@@ -247,7 +247,7 @@ bool test_zero_draft_kv_pollution_on_reject_and_abort() {
                 }
             }
         }
-        // Contrast: baseline DID pollute past expected_hw!
+        // Contrast: baseline DID pollute past expected_hw.
         CHECK(kv_base.committed_high_water > expected_hw,
               "baseline 2-pass with n_drafts=3 pollutes KV past pos0 + T_acc - 1");
         pos0 += t_acc;
@@ -276,7 +276,7 @@ bool test_wide_launch_bundle_wt16_wt32_and_2pool_packing() {
     using namespace strata::agx;
     using namespace strata::agx::mtp_merged_ref;
 
-    // 1. WT=16 ragged group: 4 slots x (n_verified=4), heterogeneous T_acc = {1, 4, 2, 3} -> N_front = 10, 6 rejected skipped!
+    // 1. WT=16 ragged group: 4 slots x (n_verified=4), heterogeneous T_acc = {1, 4, 2, 3} -> N_front = 10, 6 rejected skipped.
     MtpMergedSlotSpec specs16[4]{};
     const int acc16[4] = {1, 4, 2, 3};
     for (int i = 0; i < 4; ++i) {
@@ -296,7 +296,7 @@ bool test_wide_launch_bundle_wt16_wt32_and_2pool_packing() {
     CHECK(plan16.row_cell[4] == 123 && plan16.row_src_off[4] == 7 && plan16.committed_end_cell[1] == 124,
           "WT=16 row cell & src_off exact");
 
-    // 2. WT=32 full-accept stress: 8 slots x T_acc=4 -> N_front = 32 (single merged front pass!)
+    // 2. WT=32 full-accept stress: 8 slots x T_acc=4 -> N_front = 32 (single merged front pass)
     MtpMergedSlotSpec specs32[8]{};
     for (int i = 0; i < 8; ++i) {
         specs32[i].slot_id = i;
@@ -322,7 +322,7 @@ bool test_wide_launch_bundle_wt16_wt32_and_2pool_packing() {
           ch_r8[1].base == 8 && ch_r8[1].count == 8 && ch_r8[1].front_rows == 16,
           "WT=32 16x2 cleanly partitions into 2 chunks of 8 slots when max_rest=8");
 
-    // 4. WT=32 worst-case 16 slots x T_acc=4 (64 total rows) -> cleanly splits into 2 chunks of <= 32 front rows!
+    // 4. WT=32 worst-case 16 slots x T_acc=4 (64 total rows) -> cleanly splits into 2 chunks of <= 32 front rows.
     int keeps16x4[16];
     for (int i = 0; i < 16; ++i) keeps16x4[i] = 4;
     const auto ch_overflow = partition_merged_chunks(keeps16x4, 16, /*max_rest=*/16, /*max_front=*/32);
@@ -390,10 +390,10 @@ bool test_wide_launch_bundle_wt16_wt32_and_2pool_packing() {
             }
             const auto gplan = pack_merged_batch_plan(grp_specs, 4, 16);
             CHECK(gplan.valid && gplan.n_front_rows <= 16, "2-pool group merged plan valid");
-            ++total_merged_front_launches;  // 1 merged front launch for the whole group!
+            ++total_merged_front_launches;  // 1 merged front launch for the whole group.
             int max_keep = 1;
             for (int t = 0; t < 4; ++t) max_keep = std::max(max_keep, grp_specs[t].t_acc);
-            total_baseline_front_launches += max_keep;  // upstream runs max_keep separate front passes!
+            total_baseline_front_launches += max_keep;  // upstream runs max_keep separate front passes.
 
             for (int t = 0; t < 4; ++t) {
                 const int b = gi * 4 + t;
@@ -492,7 +492,7 @@ bool test_batch24_wt8_wt16_wt32_q8_1_and_chunking_invariants() {
     using namespace strata::agx;
 
     // 1. Exact Q8_1 byte sizing & pointer-stride parity for ncols=1..32 across Qwen4 hidden/FF/QSA dims
-    //    (proving zero dependency on native_q8_1_bytes's STRATA_VERIFY_MAX_T shape cap!).
+    //    (proving zero dependency on native_q8_1_bytes's STRATA_VERIFY_MAX_T shape cap).
     const int dims[] = {2048, 4096, 5120, 8192};
     for (int n_in : dims) {
         const size_t row_bytes = mtp_merged_q8_1_bytes(n_in, 1);
@@ -508,7 +508,7 @@ bool test_batch24_wt8_wt16_wt32_q8_1_and_chunking_invariants() {
           "mtp_merged_q8_1_bytes rejects invalid/unaligned dimensions cleanly");
 
     // 2. Verify WT=8, WT=16, and WT=32 column & rest-slot chunking limits across batch=24 (n_items=6..24,
-    //    n_front=24, 32 > MAX_NCOLS=16) so ZERO calls ever exceed kWindowMaxT or MAX_NCOLS!
+    //    n_front=24, 32 > MAX_NCOLS=16) so ZERO calls ever exceed kWindowMaxT or MAX_NCOLS.
     const int wt_builds[] = {8, 16, 32};
     for (int wt : wt_builds) {
         const int max_q8 = mtp_merged_max_q8_cols(wt);
@@ -565,7 +565,7 @@ bool test_batch24_wt8_wt16_wt32_q8_1_and_chunking_invariants() {
         }
     }
 
-    // 3. Explicit batch=24 group of 6 slots x T_acc=4 -> N_front = 24 (> MAX_NCOLS=16) packs into ONE front pass!
+    // 3. Explicit batch=24 group of 6 slots x T_acc=4 -> N_front = 24 (> MAX_NCOLS=16) packs into ONE front pass.
     MtpMergedSlotSpec batch24_grp[6]{};
     for (int i = 0; i < 6; ++i) {
         batch24_grp[i].slot_id = i;

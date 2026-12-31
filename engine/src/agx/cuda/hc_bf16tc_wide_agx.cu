@@ -1,28 +1,8 @@
-// src/agx/cuda/hc_bf16tc_wide_agx.cu - Single-weight-read T=9..64 BF16 Tensor Core wide Hyper-Connection kernels
-// (active under upstream `STRATA_HC_BF16TC=1`, kill-switch `STRATA_HC_BF16TC_WIDE=0`, 0.0-ULP `memcmp == 0`
-// vs upstream 8-token `launch_bf16tc_native` slices).
-//
-// Self-contained `-rdc=false` CUDA TU compiled into `strata_kernels` WITHOUT `-use_fast_math`
-// (defines `STRATA_Q81_FASTMATH_DIV=1` before `q8_1_finite.hpp` matching `fused_gr.cu:9`).
-//
-// Microarchitecture (q4_lite geometry: N=2048, HC=4, D=8192, LR=256, BF_KC=512, BF_NKC=16, BF_CPS=4):
-//   1. `hc_bf16tc_wide_down_kernel<APPLY>` (`__launch_bounds__(256, 2)`, dim3(5, 16) = 80 CTAs):
-//      Computes `xs_bf[n_tok][512]` (32 KiB static SMEM for n_tok <= 32) and `ssg[n_tok][16]` ONCE,
-//      then for each of the 4 16-row `w_down` tiles loads the 16x64 BF16 weights ONCE from HBM through
-//      a half-tile bank-conflict-free 9 KiB scratch (`s_w[8][8][36]`, unioned with `p_acc` and `red_b` ->
-//      41.0 KiB total static SMEM, 0 opt-in SMEM, >=2 CTAs/SM on sm_86/sm_89, 0 B spills!) into 16
-//      uint32 MMA fragment registers and loops `t0 = 0; t0 < n_tok; t0 += 8` with exact
-//      `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` and `p_acc` warp reduction.
-//      Inject CTA (`rg == 4`) preloads `w_inject` (16 floats/lane) ONCE and loops `t0 += 8` in exact FMA order.
-//   2. `hc_bf16tc_wide_part_reduce_kernel` (`__launch_bounds__(256, 4)`, `n_tok` CTAs):
-//      Flat contiguous clone of `gr_part_reduce_bf16_kernel` (`rs`, `lo`, `inject_out`, 0 B spills).
-//   3. `hc_bf16tc_wide_up_kernel<APPLY, WANT_Q8>` (`__launch_bounds__(256, 2)`, 128 CTAs):
-//      Loads `lo_bf[32][256]` (16 KiB) + `rsS[32][4]` (512 B) + `w_up` (16x128 BF16 per warp via 9 KiB
-//      unioned `s_w[8][8][36]` into 32 uint32 fragment regs) + `w_norm` ONCE per CTA (25.5 KiB total static
-//      SMEM, 0 B spills!), then loops `t0 += 8` emitting exact `R_out` (if `APPLY`) and `mixed`, followed
-//      by a single multi-token `q8_cnt` atomic tail quantizing all `n_tok` rows (`0.0-ULP`, `memcmp == 0`).
-//   4. 100% CUDA-Graph-capture safe: uses caller `xn_scratch` (`n_tok * 4176 <= n_tok * 8192` floats),
-//      zero `cudaMalloc`, zero host synchronization, zero `cp.async` cache_hint instructions.
+// src/agx/cuda/hc_bf16tc_wide_agx.cu - Single-weight-read T=9..64 BF16 Tensor Core wide HC kernels
+// (active under `STRATA_HC_BF16TC=1`, kill-switch `STRATA_HC_BF16TC_WIDE=0`; 0-ULP FP parity vs
+// upstream 8-token `launch_bf16tc_native` slices). Compiled without `-use_fast_math` (defines
+// `STRATA_Q81_FASTMATH_DIV=1` matching `fused_gr.cu`); <=41 KiB static SMEM, 0 B ptxas reg-spills
+// on sm_86/sm_89, CUDA-Graph capture-safe using caller `xn_scratch`.
 
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/agx/hc_bf16tc_wide.hpp"
@@ -242,7 +222,7 @@ hc_bf16tc_wide_down_kernel(HcBf16TcWideParam p, float* __restrict__ part, float*
     for (int tile = 0; tile < 4; ++tile) {
         const int r_base = rg * 64 + tile * 16;
 
-        // Half-tile bank-conflict-free transpose into 16 uint32 MMA fragment registers (0 B spills).
+        // Half-tile bank-conflict-free transpose into 16 uint32 MMA fragment registers (0 B ptxas reg-spills).
         uint32_t a0[4], a1[4], a2[4], a3[4];
         *reinterpret_cast<uint4*>(&u.s_w[warp][ld_r][ld_v * 4])     = pref[0];
         *reinterpret_cast<uint4*>(&u.s_w[warp][4 + ld_r][ld_v * 4]) = pref[1];
@@ -277,7 +257,7 @@ hc_bf16tc_wide_down_kernel(HcBf16TcWideParam p, float* __restrict__ part, float*
             }
         }
 
-        // Reuse the 16-row weight tile in registers across all 8-token slices (1.0x HBM weight read!).
+        // Reuse the 16-row weight tile in registers across all 8-token slices (1.0x HBM weight read).
         for (int t0 = 0; t0 < n_tok; t0 += 8) {
             const int nt = (n_tok - t0 < 8) ? (n_tok - t0) : 8;
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -445,7 +425,7 @@ hc_bf16tc_wide_up_kernel(HcBf16TcWideParam p) {
         lo_bf[k][r] = __bfloat16_as_ushort(__float2bfloat16_rn(p.lo[static_cast<size_t>(k) * kLR + r]));
     }
 
-    // Transpose both 64-BF16 stages of w_up into 32 uint32 MMA fragment registers (1.0x HBM weight read!).
+    // Transpose both 64-BF16 stages of w_up into 32 uint32 MMA fragment registers (1.0x HBM weight read).
     uint32_t a0[8], a1[8], a2[8], a3[8];
     *reinterpret_cast<uint4*>(&u.s_w[warp][ld_r][ld_v * 4])     = pref[0];
     *reinterpret_cast<uint4*>(&u.s_w[warp][4 + ld_r][ld_v * 4]) = pref[1];

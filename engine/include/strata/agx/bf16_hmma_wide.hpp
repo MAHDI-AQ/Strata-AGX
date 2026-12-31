@@ -6,9 +6,9 @@
 // (Ampere sm_86 & Ada sm_89) with a single-pass `cp.async.cg` + `HMMA.16816.F32.BF16` GEMM
 // using exact 3-term FP32 activation decomposition (`x = x_hi + x_mid + x_lo`, full 24-bit FP32
 // significand precision with zero extra weight reads):
-//   - Bit-exact BF16 input on Stage-0 PLE (`x_mid == x_lo == 0`, 1.0x weight read with L2::evict_first)
+//   - Bit-exact BF16 input on Stage-0 PLE (`x_mid == x_lo == 0`, 1.0x weight read with L2::128B)
 //   - Full FP32 precision on QSA `wiq`/`wik` and MoE router (deterministic zero-atomic reduction)
-//   - Zero STACK/LOCAL spills on sm_86 & sm_89, CUDA Graph capture-safe.
+//   - Zero ptxas local-memory register spills on sm_86 & sm_89, CUDA Graph capture-safe.
 
 #include <cstdint>
 

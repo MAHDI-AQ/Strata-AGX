@@ -93,7 +93,7 @@ void gf2_zero_bytes_matrix(uint64_t len, uint32_t out[32]) noexcept {
     }
     gf2_matrix_square(even, odd);   // 2 bits
     gf2_matrix_square(odd, even);   // 4 bits
-    // After one more square, `even` = 8 bits = 1 zero byte!
+    // After one more square, `even` = 8 bits = 1 zero byte.
     uint32_t step[32];
     gf2_matrix_square(step, odd);   // 1 byte
 
@@ -266,6 +266,24 @@ struct GpuCanaryContext {
                               d_works != nullptr || h_canary_partials != nullptr ||
                               h_canary_check != nullptr || h_slab_partials != nullptr);
         if (!had_any) return;
+        int probe_dev = -1;
+        const cudaError_t probe = cudaGetDevice(&probe_dev);
+        if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+            stream = nullptr;
+            d_tables = nullptr;
+            d_canary_page = nullptr;
+            d_works = nullptr;
+            d_works_cap = 0;
+            h_canary_partials = nullptr;
+            m_canary_partials = nullptr;
+            h_canary_check = nullptr;
+            m_canary_check = nullptr;
+            h_slab_partials = nullptr;
+            m_slab_partials = nullptr;
+            slab_partials_cap = 0;
+            gpu_resources_ready = false;
+            return;
+        }
         const strata::core::OnDevice on(device);
         if (stream != nullptr) {
             (void) cudaStreamSynchronize(stream);
@@ -1095,7 +1113,7 @@ void VramIntegrityCanary::on_lora_scale_swapped(float new_scale, float default_s
             const auto it = s.scale_crcs.find(skey);
             if (it != s.scale_crcs.end()) {
                 // Precomputed host-verified golden CRC exists (0.0 base or default_scale merged):
-                // switch expected CRC immediately without blindly trusting current VRAM contents!
+                // switch expected CRC immediately without blindly trusting current VRAM contents.
                 s.expected_crc32 = it->second;
                 s.has_expected = true;
                 s.needs_epoch_rebaseline = false;
@@ -1308,7 +1326,7 @@ VramCanarySweepSummary VramIntegrityCanary::run_quiescent_sweep(bool force) {
                 ++out.slabs_checked;
                 out.bytes_verified += snbytes;
 
-                // Race guard: if a LoRA swap bumped epoch mid-sweep, abort cleanly without false positive!
+                // Race guard: if a LoRA swap bumped epoch mid-sweep, abort cleanly without false positive.
                 if (lora_epoch_.load(std::memory_order_acquire) != epoch_before) {
                     out.aborted_epoch_race = true;
                     out.clean = true;
@@ -1382,7 +1400,7 @@ VramCanarySweepSummary VramIntegrityCanary::run_quiescent_sweep(bool force) {
         }
     }
 
-    // Final epoch check before declaring a fault!
+    // Final epoch check before declaring a fault.
     if (lora_epoch_.load(std::memory_order_acquire) != epoch_before) {
         out.aborted_epoch_race = true;
         out.clean = true;
@@ -1421,7 +1439,7 @@ VramStageNonFiniteEvent VramIntegrityCanary::pinpoint_nonfinite_stage(int fallba
     if (!enabled()) return ev;
 
     std::lock_guard<std::mutex> lk(impl_->mu);
-    // Walk pipeline stages in ascending layer_begin order (rank 0 -> 1 -> 2 -> 3) so the EARLIEST originating GPU wins!
+    // Walk pipeline stages in ascending layer_begin order (rank 0 -> 1 -> 2 -> 3) so the EARLIEST originating GPU wins.
     int rank_idx = 0;
     for (const auto& kv : impl_->stage_nf) {
         const StageNfRecord& sr = kv.second;
@@ -1573,13 +1591,13 @@ VramNonFiniteConfirmResult VramIntegrityCanary::confirm_pending_nonfinite() {
         prompt_pathologies_filtered_.fetch_add(1ull, std::memory_order_relaxed);
         std::fprintf(stderr,
                      "strata-agx vram-canary: Layer-2 NaN/Inf at stage=%d GPU%d (%s) classified as PROMPT_PATHOLOGY "
-                     "(1-tok golden PASS tok=%d, Layer-1 CRC32 & canary pages 100%% clean; no corruption report written)\n",
+                     "(1-tok golden PASS tok=%d, Layer-1 CRC32 & canary pages intact; no corruption report written)\n",
                      res.event.stage_idx, res.event.device, res.event.pci_bdf.c_str(), res.golden.actual_token);
         std::fflush(stderr);
         return res;
     }
 
-    // Real VRAM / silicon corruption CONFIRMED! Write atomic JSON report with combined Layer-2 + Layer-1 evidence.
+    // Real VRAM / silicon corruption CONFIRMED. Write atomic JSON report with combined Layer-2 + Layer-1 evidence.
     res.confirmed_corruption = true;
     res.classification = "confirmed_vram_corruption";
     VramCorruptionReport rep = layer1_fault ? res.layer1_sweep.first_fault : VramCorruptionReport{};

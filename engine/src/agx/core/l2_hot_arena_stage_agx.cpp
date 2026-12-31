@@ -5,6 +5,8 @@
 // strictly when `STRATA_L2_HOT_ARENA=1` on Ada sm_89 (zero I/O and zero VRAM when OFF or on sm_86).
 
 #include "strata/agx/l2_hot_arena.hpp"
+#include "strata/agx/core_hooks.hpp"
+#include "strata/agx/lora_static_merge_policy.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -38,6 +40,7 @@ bool l2_hot_arena_prepare_stage_files_agx(int device,
         return false;
     }
 
+    try {
     std::vector<L2HotCandidate> cands;
     cands.reserve(256);
 
@@ -49,10 +52,10 @@ bool l2_hot_arena_prepare_stage_files_agx(int device,
             while (std::fgets(line, sizeof line, f)) {
                 if (line[0] == '#') continue;
                 char name_buf[256] = {0};
-                unsigned long long dummy = 0, dst_bytes = 0;
+                unsigned long long dst_bytes = 0;
                 int f_id = 0, kind = 0;
-                if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu",
-                                name_buf, &f_id, &kind, &dummy, &dummy, &dummy, &dst_bytes) != 7) {
+                if (std::sscanf(line, "%255s %d %d %*llu %*llu %*llu %llu",
+                                name_buf, &f_id, &kind, &dst_bytes) != 4) {
                     continue;
                 }
                 if (dst_bytes == 0ull) continue;
@@ -91,10 +94,18 @@ bool l2_hot_arena_prepare_stage_files_agx(int device,
                 }
                 uint64_t bytes = 0;
                 bool use_packed = false;
-                if (tensor.type == 30 && (ne0 % 32u == 0u)) {
-                    // bf16_as_q8_0 promotion path in NativeDense::load
-                    bytes = (ne0 / 32u) * 34u * ne1;
-                } else if (strata::kernels::native_mmvq_supported(tensor.type)) {
+                // Exclude unquantized BF16 packs (type 30) and LoRA-promoted shexp tensors from
+                // L2HotArena so NativeDense::load never hits "native dense arena overflow" on LoRA
+                // or unquantized (!ref.quantized()) BF16 packs.
+                if (tensor.type == 30) {
+                    continue;
+                }
+                const bool will_lora_promote = native_dense_will_lora_promote_q8_agx(
+                    tensor.name, tensor.type, static_cast<int>(ne0), static_cast<int>(ne1));
+                if (lora_l2_hot_arena_exclude(will_lora_promote, tensor.type)) {
+                    continue;
+                }
+                if (strata::kernels::native_mmvq_supported(tensor.type)) {
                     bytes = strata::kernels::native_mmvq_weight_bytes(
                         tensor.type, static_cast<int>(ne0), static_cast<int>(ne1));
                     const bool do_inplace =
@@ -120,6 +131,9 @@ bool l2_hot_arena_prepare_stage_files_agx(int device,
 
     if (cands.empty()) return false;
     return l2_hot_arena_prepare_from_candidates_agx(device, lb, le, cands);
+    } catch (...) {
+        return false;
+    }
 }
 
 }  // namespace strata::agx

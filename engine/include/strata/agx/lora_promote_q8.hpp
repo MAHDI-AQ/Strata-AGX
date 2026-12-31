@@ -9,6 +9,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

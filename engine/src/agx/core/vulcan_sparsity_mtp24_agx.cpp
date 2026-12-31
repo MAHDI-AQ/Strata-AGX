@@ -98,10 +98,10 @@ VulcanSparseFmt vulcan_mtp24_choose_fmt(const char* tensor_name, int ggml_type,
     constexpr int kQ6_K = static_cast<int>(strata::quant::Type::Q6_K);
     constexpr int kBF16 = static_cast<int>(strata::quant::Type::BF16);
 
-    // Hard bpw rule: NEVER expand 4.50 bpw (Q4_0 / Q4_K) to 5.50 bpw INT8 2:4 or 10 bpw FP16 2:4!
+    // Hard bpw rule: NEVER expand 4.50 bpw (Q4_0 / Q4_K) to 5.50 bpw INT8 2:4 or 10 bpw FP16 2:4.
     if (ggml_type == kQ4_0 || ggml_type == kQ4_K) {
         if ((n_in % 64) != 0) return VulcanSparseFmt::kNone;
-        return VulcanSparseFmt::kW4A8_24_K32;  // 3.50 bpw strictly < 4.50 bpw (-22.2% DRAM!)
+        return VulcanSparseFmt::kW4A8_24_K32;  // 3.50 bpw strictly < 4.50 bpw (-22.2% DRAM)
     }
     if (ggml_type == kQ8_0 || ggml_type == kQ6_K) {
         if ((n_in % 64) != 0) return VulcanSparseFmt::kNone;
@@ -109,7 +109,7 @@ VulcanSparseFmt vulcan_mtp24_choose_fmt(const char* tensor_name, int ggml_type,
     }
     if (ggml_type == kBF16) {
         if ((n_in % 32) != 0) return VulcanSparseFmt::kNone;
-        return VulcanSparseFmt::kBf16_24_K32;  // 9.00 bpw strictly < 16.0 bpw (-43.75% DRAM!)
+        return VulcanSparseFmt::kBf16_24_K32;  // 9.00 bpw strictly < 16.0 bpw (-43.75% DRAM)
     }
     return VulcanSparseFmt::kNone;
 }
@@ -213,7 +213,7 @@ bool vulcan_pack_int8_24_k32_host(const float* w_f32, const float* x_rms, int n_
                         amax = std::max(amax, std::max(std::fabs(v0), std::fabs(v1)));
                         e_word |= static_cast<uint32_t>(nib) << (g * 4);
                     }
-                    // Post-prune scale re-fit strictly over surviving 50% weights!
+                    // Post-prune scale re-fit strictly over surviving 50% weights.
                     const float sc = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
                     const float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
                     sc16[kh] = vulcan_host_f32_to_f16(sc);

@@ -6,7 +6,7 @@
 // upstream `native_bf16.cu` (`--use_fast_math`) at literal 0.0-ULP (`memcmp == 0`) even on subnormals.
 // All static read-only weight loads emit `createpolicy.fractional.L2::evict_last.b64` (`UMOV UR*, 0x14f00000`)
 // + `ld.global.nc.L2::cache_hint` (NEVER `.nc` on peer-written RX buffers, NEVER policy hints on `cp.async.cg`).
-// Host-guarded `uint32_t` inner-loop byte offsets strip `IMAD.WIDE`. Zero STACK/LOCAL spills on sm_86 & sm_89!
+// Host-guarded `uint32_t` inner-loop byte offsets strip `IMAD.WIDE`. Zero ptxas reg-spills on sm_86 & sm_89.
 
 #include "strata/agx/l2_hot_kernels_agx.hpp"
 #include "strata/agx/env.hpp"
@@ -146,8 +146,8 @@ bool l2hot_sm80_ok() noexcept {
 
 // =================================================================================================
 // 1. T-Tiled (NTILES=1, 8 tok/CTA in blockIdx.y) + Fused w_aux CTA BF16 TC Router + Aux GEMV
-//    Grid = (n_out/16 + (has_aux ? 1 : 0), ceil(T/8)) -> 34/51/68 CTAs instead of 16 + 1!
-//    Matches upstream `bf16_gemv_fp32_mmvf_multi_aux` (TC router + 256T aux) at literal 0-ULP!
+//    Grid = (n_out/16 + (has_aux ? 1 : 0), ceil(T/8)) -> 34/51/68 CTAs instead of 16 + 1.
+//    Matches upstream `bf16_gemv_fp32_mmvf_multi_aux` (TC router + 256T aux) at literal 0-ULP.
 // =================================================================================================
 
 __global__ void __launch_bounds__(128, 6) bf16_router_aux_tc_l2hot_agx_kernel(
@@ -179,7 +179,7 @@ __global__ void __launch_bounds__(128, 6) bf16_router_aux_tc_l2hot_agx_kernel(
     } smem;
 
     // CTA-uniform branch: fused w_aux CTA reproducing bf16_f32_mmvf_multi_kernel<256>'s exact 256-thread
-    // ascending-pair reduction order in 2 low-register passes (tA = tid, tB = tid + 128) -> 0-ULP & 0 spills!
+    // ascending-pair reduction order in 2 low-register passes (tA = tid, tB = tid + 128) -> 0-ULP & 0 B ptxas reg-spills.
     if (r_base >= n_out) {
         if (w_aux == nullptr || y_aux == nullptr) return;
         const uint32_t n_pairs = n_in >> 1;
@@ -202,7 +202,7 @@ __global__ void __launch_bounds__(128, 6) bf16_router_aux_tc_l2hot_agx_kernel(
                     if (k < t_rem) {
                         const uint32_t x_off = ((t_base + k) * ldx + (pair << 1)) << 2;
                         const float2 in = *reinterpret_cast<const float2*>(x_b + x_off);
-                        // Exact non-FTZ __fmaf_rn matching native_bf16.cu:263-264 (even under --use_fast_math)!
+                        // Exact non-FTZ __fmaf_rn matching native_bf16.cu:263-264 (even under --use_fast_math)
                         acc[k] = __fmaf_rn(w0, in.x, acc[k]);
                         acc[k] = __fmaf_rn(w1, in.y, acc[k]);
                     }
@@ -229,7 +229,7 @@ __global__ void __launch_bounds__(128, 6) bf16_router_aux_tc_l2hot_agx_kernel(
         return;
     }
 
-    // Router TC CTA: 16 output rows x <=8 tokens, exact mma.sync.m16n8k16 + s_red[0..3] sum!
+    // Router TC CTA: 16 output rows x <=8 tokens, exact mma.sync.m16n8k16 + s_red[0..3] sum.
     const uint32_t r0 = r_base + g;
     const uint32_t r1 = r_base + 8u + g;
     const bool v0 = r0 < n_out;
@@ -291,7 +291,7 @@ __global__ void __launch_bounds__(128, 6) bf16_router_aux_tc_l2hot_agx_kernel(
     smem.tc.s_red[warp][8u + g][t0 + 1u] = acc3;
     __syncthreads();
 
-    // 16 * 8 = 128 threads -> 1 thread per output element (zero loop!)
+    // 16 * 8 = 128 threads -> 1 thread per output element (zero loop)
     const uint32_t r_loc = tid >> 3;
     const uint32_t t_loc = tid & 7u;
     const uint32_t r_glob = r_base + r_loc;
@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(128, 6) bf16_router_aux_tc_l2hot_agx_kernel(
 // 2 & 3. L2::evict_last + uint32_t-offset Shared Expert Q8_0 Swap-AB INT8 TC Kernels
 //        - `sh_gu_swiglu_q8_tc_w64_l2hot_agx_kernel`: 32 rows/CTA (128T), L2::evict_last + u32
 //        - `sh_down_q8_tc_w64_l2hot_agx_kernel`:      32 rows/CTA (64T, __launch_bounds__(64, 6))
-//          -> 128/192/256 CTAs (100% of sm_89 even at T=9..16), half SMEM, 0-ULP!
+//          -> 128/192/256 CTAs (100% of sm_89 even at T=9..16), half SMEM, 0-ULP.
 // =================================================================================================
 
 constexpr int kShBN        = 8;
@@ -569,7 +569,7 @@ __global__ void __launch_bounds__(128, 4) sh_gu_swiglu_q8_tc_w64_l2hot_agx_kerne
 }
 
 // 128-SM Saturated Stage 2: 32 output rows/CTA (2 warps = 64T, __launch_bounds__(64, 6)),
-// 128/192/256 CTAs (100% of sm_89 even at T=9..16), half SMEM (11.1 KiB), L2::evict_last + uint32_t offsets!
+// 128/192/256 CTAs (100% of sm_89 even at T=9..16), half SMEM (11.1 KiB), L2::evict_last + uint32_t offsets.
 __global__ void __launch_bounds__(64, 6) sh_down_q8_tc_w64_l2hot_agx_kernel(
     const uint8_t* w_down_,
     const ShQ81BlockL2H* hq_,
@@ -618,7 +618,7 @@ __global__ void __launch_bounds__(64, 6) sh_down_q8_tc_w64_l2hot_agx_kernel(
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     for (uint32_t kc = 0u; kc < n_chunks; ++kc) {
-        // All 64 threads load 64 Q8_1 blocks (8 tokens x 8 blocks) with zero idle threads!
+        // All 64 threads load 64 Q8_1 blocks (8 tokens x 8 blocks) with zero idle threads.
         {
             const uint32_t tk = tid >> 3;
             const uint32_t b8 = tid & 7u;
@@ -667,7 +667,7 @@ __global__ void __launch_bounds__(64, 6) sh_down_q8_tc_w64_l2hot_agx_kernel(
     if (t1 < r_cnt) { u.sout[t1][lr0] = acc[1]; u.sout[t1][lr1] = acc[3]; }
     __syncthreads();
 
-    // 64 threads = 8 rows x 8 float4 stores (32 floats/row) in one coalesced pass!
+    // 64 threads = 8 rows x 8 float4 stores (32 floats/row) in one coalesced pass.
     const uint32_t r = tid >> 3;
     const uint32_t c = (tid & 7u) << 2;
     if (r < r_cnt) {
@@ -1071,7 +1071,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_l2hot_agx_kern
 }  // namespace
 
 // =================================================================================================
-// Host Dispatch Wrappers (All Gated by STRATA_L2_EVICT_LAST_HOT=1 + Host uint32_t Byte Guards!)
+// Host Dispatch Wrappers (All Gated by STRATA_L2_EVICT_LAST_HOT=1 + Host uint32_t Byte Guards)
 // =================================================================================================
 
 bool try_bf16_router_aux_tc_l2hot_agx(
@@ -1128,10 +1128,19 @@ bool try_sh_w64_tc_l2hot_agx(
         return false;
     }
     if (n_tok <= 0 || n_embd <= 0 || n_ff <= 0 || (n_embd % 256) != 0 || (n_ff % 256) != 0) return false;
+    if (do_gate && (x_f32 == nullptr || gate_inp_bf16 == nullptr || g_out == nullptr)) return false;
     if ((reinterpret_cast<uintptr_t>(w_gate) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(w_up) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(w_down) & 15u) != 0u ||
-        (reinterpret_cast<uintptr_t>(out) & 15u) != 0u) {
+        (reinterpret_cast<uintptr_t>(out) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(hq_dst) & 3u) != 0u) {
+        return false;
+    }
+    if (do_gate &&
+        ((reinterpret_cast<uintptr_t>(x_f32) & 15u) != 0u ||
+         (reinterpret_cast<uintptr_t>(gate_inp_bf16) & 7u) != 0u ||
+         (reinterpret_cast<uintptr_t>(g_out) & 3u) != 0u)) {
         return false;
     }
 
@@ -1145,7 +1154,7 @@ bool try_sh_w64_tc_l2hot_agx(
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const unsigned nt_tiles = static_cast<unsigned>((n_tok + kShBN - 1) / kShBN);
     const dim3 g_gu(static_cast<unsigned>(n_ff >> 5) + (do_gate ? 1u : 0u), nt_tiles);
-    const dim3 g_dn(static_cast<unsigned>(n_embd >> 5), nt_tiles);  // 32 rows/CTA -> 128/192/256 CTAs!
+    const dim3 g_dn(static_cast<unsigned>(n_embd >> 5), nt_tiles);  // 32 rows/CTA -> 128/192/256 CTAs.
 
     strata::kernels::launch_pdl(
         sh_gu_swiglu_q8_tc_w64_l2hot_agx_kernel, g_gu, dim3(128u), 0, cs,
@@ -1173,8 +1182,16 @@ bool try_router_gemv_and_plan_256x8_l2hot_agx(
     if (!env().l2_evict_last_hot || !l2hot_sm80_ok()) return false;
     if (!(n_tok == 1 || (n_tok >= 5 && n_tok <= 8))) return false;
     if (!x || !w || !logits || !ids || !weights || !ctr || !stream) return false;
+    if (w_aux != nullptr && (y_aux == nullptr || ldy_aux < 0 || (n_tok > 1 && ldy_aux < 1))) return false;
+    if (do_plan && (!res_layer || !cache_base || !plan || capx < static_cast<long long>(n_tok) * 8ll)) return false;
     // Kernel hardcodes n_in=2048: allow ldx==0 when n_tok==1 (matching upstream), require ldx>=2048 when n_tok>1.
-    if (ldx < 0 || (ldx & 1) != 0 || (n_tok > 1 && (ldx < 2048 || ldy < 256))) return false;
+    if (ldx < 0 || (ldx & 1) != 0 || ldy < 0 || (n_tok > 1 && (ldx < 2048 || ldy < 256))) return false;
+    if ((reinterpret_cast<uintptr_t>(x) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(w) & 3u) != 0u ||
+        (w_aux != nullptr && (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0u) ||
+        (do_plan && (reinterpret_cast<uintptr_t>(plan) & 7u) != 0u)) {
+        return false;
+    }
 
     constexpr uint64_t kMaxU32Bytes = (1ull << 31);
     const uint64_t eff_ldx = (ldx > 0) ? static_cast<uint64_t>(ldx) : 2048ull;

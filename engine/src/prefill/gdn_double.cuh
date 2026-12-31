@@ -278,3 +278,236 @@ gdn_scan_double(float* __restrict__ state, const float* __restrict__ h, const ui
         p1[0] = s[kk][2]; p1[1] = s[kk][3];
     }
 }
+
+#if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
+// Compact double-buffered NP=2 scan (77,936 B SMEM at NTL=4, -8,192 B vs single-buffered 86,128 B):
+// strips dead ql[2] (17,408 B) and pl[2] (5,120 B) planes, unlocking full double-buffered staging on
+// sm_86 and sm_89 (101,376 B opt-in SMEM, +23,440 B L1 headroom with 1,024 B/CTA hardware reserve).
+template <int NTL = 4>
+constexpr size_t kTcScanDoubleCompactNp2Smem =
+    (size_t) 2 * (3 * GCH * GTC_KP * 2 + GCH * 16) +
+    (size_t) 2 * GCH * 36 * 4 +
+    (size_t) 2 * 3 * GCH * GTC_PP * 2 +
+    16 + (size_t) 2 * 3 * (GTC_CW8 / NTL) * 4;
+static_assert(kTcScanDoubleCompactNp2Smem<4> == 77936,
+              "gdn_double.cuh: compact NP=2 double-buffered SMEM must be exactly 77,936 B");
+static_assert(kTcScan8cSmemSplit<4> - kTcScanDoubleCompactNp2Smem<4> == 8192,
+              "gdn_double.cuh: compact NP=2 double-buffered SMEM must save 8,192 B vs single-buffered");
+
+template <int NTL = 4, int NP = 2>
+__global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, 1)
+gdn_scan_double_agx(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
+                    const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
+                    const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T) {
+#if !STRATA_GDN_TC_SM80
+    (void) state; (void) h; (void) tig_; (void) teg; (void) scg; (void) kqg; (void) pig; (void) oc_out;
+    (void) t0; (void) nch; (void) T;
+    __trap();
+#else
+    static_assert(NTL == 4 && NP == 2, "gdn_scan_double_agx: compact double-buffered specialization requires NTL=4, NP=2");
+    static_assert(GTC_CW8 % NTL == 0, "gdn_scan_double_agx: tiles of whole warps");
+    constexpr int NW = GTC_CW8 / NTL;
+    static_assert(NW >= 2 && (NW % 2) == 0, "gdn_scan_double_agx: paired warps for 16-column scale parity");
+    constexpr int NT = NW * 32;
+    constexpr int VP = 36;
+    static_assert((4 * GCH * S / 8) % NT == 0 && (GCH * (S / NTL) / 4) % NT == 0 && (2 * GCH * GCH / 8) % NT == 0,
+                  "gdn_scan_double_agx: even cp.async staging");
+    extern __shared__ __align__(16) unsigned char gtc_sm[];
+    // Compact NP=2 layout (77,936 B exact):
+    //   kh[2][32][136]  = 17,408 B  [0 .. 17,408)
+    //   kl[2][32][136]  = 17,408 B  [17,408 .. 34,816)
+    //   qh[2][32][136]  = 17,408 B  [34,816 .. 52,224)  (ql stripped)
+    //   sv[2][32][36]   =  9,216 B  [52,224 .. 61,440)
+    //   th/tl/ph[2]     = 15,360 B  [61,440 .. 76,800)  (3 planes/buf, stride 3*b*GCH*GTC_PP; pl stripped)
+    //   sc[2][32]       =  1,024 B  [76,800 .. 77,824)  (ph + 4*GCH*GTC_PP == th + 6*GCH*GTC_PP)
+    //   ste[4]          =     16 B  [77,824 .. 77,840)
+    //   smax[2][3][4]   =     96 B  [77,840 .. 77,936)
+    uint16_t* const kh = reinterpret_cast<uint16_t*>(gtc_sm);
+    uint16_t* const kl = kh + 2 * GCH * GTC_KP;
+    uint16_t* const qh = kl + 2 * GCH * GTC_KP;
+    float* const sv = reinterpret_cast<float*>(qh + 2 * GCH * GTC_KP);
+    uint16_t* const th = reinterpret_cast<uint16_t*>(sv + 2 * GCH * VP);
+    uint16_t* const tl = th + GCH * GTC_PP;
+    uint16_t* const ph = tl + GCH * GTC_PP;
+    float4* const sc = reinterpret_cast<float4*>(ph + 4 * GCH * GTC_PP);
+    float* const ste = reinterpret_cast<float*>(sc + 2 * GCH);
+    float* const smax = ste + 4;
+    const int vh = blockIdx.x / NTL, qhd = vh % HK, cb = (blockIdx.x % NTL) * (S / NTL);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const size_t rs = (size_t) HV * S;
+    auto stage = [&](int ch, int b, int parts) {
+        const int64_t c_t0 = t0 + (int64_t) ch * GCH;
+        const int n = (int) min((int64_t) GCH, T - c_t0);
+        if (parts & 1) {
+            const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
+            constexpr int kPerImg = GCH * S / 8 / NT;
+            constexpr int kRowStep = NT / (S / 8);
+            static_assert((GCH * S / 8) % NT == 0 && (NT % (S / 8)) == 0, "gdn_scan_double_agx: kq rows per image");
+            const int m_t0 = tid / (S / 8), m_r = (tid % (S / 8)) * 8;
+            int n_im = 3;
+            asm volatile("" : "+r"(n_im));
+#pragma unroll 1
+            for (int im = 0; im < n_im; ++im) {
+                uint16_t* dst_im = kh + (im * 2 + b) * GCH * GTC_KP + m_r;
+                const uint16_t* src_im = img + (size_t) im * GCH * S + m_r;
+#pragma unroll
+                for (int m = 0; m < kPerImg; ++m) {
+                    const int t = m_t0 + kRowStep * m;
+                    gdn_cp16(reinterpret_cast<float*>(dst_im + t * GTC_KP), reinterpret_cast<const float*>(src_im + t * S));
+                }
+            }
+            if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + b * GCH + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV + vh) * GCH + tid));
+            if (tid == 0) gdn_cp4(ste + b, teg + (int64_t) ch * HV + vh);
+#pragma unroll
+            for (int m = 0; m < GCH * (S / NTL) / 4 / NT; ++m) {
+                const int p = tid + NT * m, t = p / (S / NTL / 4), r = (p % (S / NTL / 4)) * 4;
+                float* dst = sv + (b * GCH + t) * VP + r;
+                if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + cb + r);
+                else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        if (parts & 2) {
+#pragma unroll
+            for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
+                const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
+                const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
+                const int dst = (3 * b * GCH + t) * GTC_PP + i;
+                gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
+                if (im == 0) gdn_cp16(reinterpret_cast<float*>(ph + dst), reinterpret_cast<const float*>(pig + src));
+            }
+        }
+        gdn_cp_commit();
+    };
+    const int c0 = 8 * warp;
+    const int ca = cb + c0;
+    float s[8][4];
+#pragma unroll
+    for (int kk = 0; kk < S / 16; ++kk) {
+        const float* p0 = state + (size_t) (16 * kk + gid) * rs + (size_t) vh * S + ca + 2 * tig;
+        const float* p1 = p0 + (size_t) 8 * rs;
+        s[kk][0] = p0[0]; s[kk][1] = p0[1];
+        s[kk][2] = p1[0]; s[kk][3] = p1[1];
+    }
+    stage(0, 0, 3);
+    const float out_scale = rsqrtf((float) S);
+    for (int ch = 0; ch < nch; ++ch) {
+        const int b = ch & 1;
+        const int64_t c_t0 = t0 + (int64_t) ch * GCH;
+        const int n = (int) min((int64_t) GCH, T - c_t0);
+        auto pair_max = [&](int slot, float wmax) {
+            float* row = smax + (b * 3 + slot) * NW;
+            if (lane == 0) row[warp] = wmax;
+            __syncthreads();
+            return fmaxf(row[warp & ~1], row[warp | 1]);
+        };
+        gdn_cp_wait_all();
+        __syncthreads();
+        if (ch + 1 < nch) stage(ch + 1, b ^ 1, 3);
+        const uint16_t* const bkh = kh + b * GCH * GTC_KP;
+        const uint16_t* const bkl = kl + b * GCH * GTC_KP;
+        const uint16_t* const bqh = qh + b * GCH * GTC_KP;
+        const uint16_t* const bql = nullptr;
+        const uint16_t* const bth = th + b * 3 * GCH * GTC_PP;
+        const uint16_t* const btl = tl + b * 3 * GCH * GTC_PP;
+        const uint16_t* const bph = ph + b * 3 * GCH * GTC_PP;
+        const uint16_t* const bpl = nullptr;
+        const float4* const bsc = sc + b * GCH;
+        // (a) X = K . S and QS = Q . S (pair_max matches 16-col warp max bit-for-bit)
+        float m4[4] = {};
+#pragma unroll
+        for (int kk = 0; kk < S / 16; ++kk)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) m4[q] = fmaxf(m4[q], fabsf(s[kk][q]));
+        const float ms = fmaxf(fmaxf(m4[0], m4[1]), fmaxf(m4[2], m4[3]));
+        const int es = gtc_scale_exp(pair_max(0, gtc_warp_max(ms)));
+        float x[2][4] = {}, qs[2][4] = {};
+        gtc_prod_state_8c<3, 1>(s, gtc_pow2(es), bkh, bkl, bqh, bql, x, qs);
+        // (b) Y = beta_i (V - e'_i X)
+        const float eS = gtc_pow2(-(8 + es));
+        float y[2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int t0_ = 16 * mt + gid, t1_ = t0_ + 8;
+            const float4 s0 = gtc_lds128(bsc + t0_), s1 = gtc_lds128(bsc + t1_);
+            const float2 v0 = *reinterpret_cast<const float2*>(sv + (b * GCH + t0_) * VP + c0 + 2 * tig);
+            const float2 v1 = *reinterpret_cast<const float2*>(sv + (b * GCH + t1_) * VP + c0 + 2 * tig);
+            const float e0 = s0.y * eS, e1 = s1.y * eS;
+            y[mt][0] = s0.x * fmaf(-e0, x[mt][0], v0.x);
+            y[mt][1] = s0.x * fmaf(-e0, x[mt][1], v0.y);
+            y[mt][2] = s1.x * fmaf(-e1, x[mt][2], v1.x);
+            y[mt][3] = s1.x * fmaf(-e1, x[mt][3], v1.y);
+        }
+        // (c) D = T . Y
+        float my4[4] = {};
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(y[mt][q]));
+        const int ey = gtc_scale_exp(pair_max(1, gtc_warp_max(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3])))));
+        float d[2][4] = {};
+        gtc_prod_dt_8c<true, 3>(y, gtc_pow2(ey), bth, btl, d);
+        const float sYT = gtc_pow2(-ey) * ste[b];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) d[mt][q] *= sYT;
+        // (d) o = e_t QS + P . D, coalesced float2 stores
+        float md4[4] = {};
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) md4[q] = fmaxf(md4[q], fabsf(d[mt][q]));
+        const int ed = gtc_scale_exp(pair_max(2, gtc_warp_max(fmaxf(fmaxf(md4[0], md4[1]), fmaxf(md4[2], md4[3])))));
+        const float sD = gtc_pow2(ed), sO = gtc_pow2(ed + 8), sOi = gtc_pow2(-(ed + 8)), eO = gtc_pow2(ed - es);
+        float o[2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const float e0 = gtc_lds128(bsc + 16 * mt + gid).y * eO;
+            const float e1 = gtc_lds128(bsc + 16 * mt + gid + 8).y * eO;
+            o[mt][0] = qs[mt][0] * e0; o[mt][1] = qs[mt][1] * e0;
+            o[mt][2] = qs[mt][2] * e1; o[mt][3] = qs[mt][3] * e1;
+        }
+        gtc_prod_dt_8c<true, 1>(d, sD, bph, bpl, o);
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int t0_ = 16 * mt + gid;
+            if (t0_ < n) {
+                *reinterpret_cast<float2*>(oc_out + (c_t0 + t0_) * rs + (size_t) vh * S + ca + 2 * tig) =
+                    make_float2((o[mt][0] * sOi) * out_scale, (o[mt][1] * sOi) * out_scale);
+            }
+            const int t1_ = t0_ + 8;
+            if (t1_ < n) {
+                *reinterpret_cast<float2*>(oc_out + (c_t0 + t1_) * rs + (size_t) vh * S + ca + 2 * tig) =
+                    make_float2((o[mt][2] * sOi) * out_scale, (o[mt][3] * sOi) * out_scale);
+            }
+        }
+        // (e) S = eL S0 + K^T . Dd (wait + CTA barrier at next iteration guard buffer b^1)
+        const float sPre = gtc_lds128(bsc + GCH - 1).y * sO;
+#pragma unroll
+        for (int kk = 0; kk < S / 16; ++kk)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) s[kk][q] *= sPre;
+        float dd[2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const float f0 = gtc_lds128(bsc + 16 * mt + gid).z * sD;
+            const float f1 = gtc_lds128(bsc + 16 * mt + gid + 8).z * sD;
+            dd[mt][0] = d[mt][0] * f0; dd[mt][1] = d[mt][1] * f0;
+            dd[mt][2] = d[mt][2] * f1; dd[mt][3] = d[mt][3] * f1;
+        }
+        gtc_update_state_8c<3>(s, dd, bkh, bkl);
+#pragma unroll
+        for (int kk = 0; kk < S / 16; ++kk)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) s[kk][q] *= sOi;
+    }
+#pragma unroll
+    for (int kk = 0; kk < S / 16; ++kk) {
+        float* p0 = state + (size_t) (16 * kk + gid) * rs + (size_t) vh * S + ca + 2 * tig;
+        float* p1 = p0 + (size_t) 8 * rs;
+        p0[0] = s[kk][0]; p0[1] = s[kk][1];
+        p1[0] = s[kk][2]; p1[1] = s[kk][3];
+    }
+#endif
+}
+#endif   // STRATA_AGX_EXT && !__HIPCC__

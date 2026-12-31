@@ -226,7 +226,7 @@ void test_exhaustive_dequant_parity(const PackedIqTables& tab) {
 }
 
 void test_moe_end_to_end(const PackedIqTables& tab, int gu_t, int d_t, int T, bool down_rot, bool dm16) {
-    // Representative MoE geometry (K_gu = 512, K_d = 256, N_ff = 256, N_embd = 512: whole 256-elem blocks & 128-elem FWHT!)
+    // Representative MoE geometry (K_gu = 512, K_d = 256, N_ff = 256, N_embd = 512: whole 256-elem blocks & 128-elem FWHT)
     constexpr int kN = 512;
     constexpr int kF = 256;
     constexpr int kE = 4;

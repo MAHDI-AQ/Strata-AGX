@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
 const css = await readFile(new URL('../src/styles/kit/tokens.css', import.meta.url), 'utf8');
-const faces = [...css.matchAll(/@font-face\{([^}]*)\}/g)].map(m => m[1]).filter(b => /font-family:"GT Walsheim Pro"/.test(b));
+const faces = [...css.matchAll(/@font-face\{([^}]*)\}/g)].map(m => m[1]).filter(b => /font-family:"Outfit"/.test(b));
 const ZERO_WIDTH_IN_FONT = [0x60, 0xa8, 0xaf, 0xb4, 0xb8, 0x2c6, 0x2c7, 0x2d8, 0x2d9, 0x2da, 0x2dc, 0x2dd];
 
 function ranges(block) {

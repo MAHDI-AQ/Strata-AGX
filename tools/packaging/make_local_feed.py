@@ -41,13 +41,15 @@ def extract_terminal(archive: Path, into: Path) -> Path:
     """Unpack a terminal archive; returns the folder that holds python/ and strata.py."""
     if archive.name.endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
+            _base = into.resolve()
+            for _m in zf.infolist():
+                _p = _m.filename.replace("\\", "/")
+                if _p.startswith("/") or ".." in _p.split("/") or ":" in _p.split("/")[0] or ((_m.external_attr >> 16) & 0o170000) == 0o120000 or not ((_base / _p).resolve() == _base or _base in (_base / _p).resolve().parents):
+                    raise ValueError(f"Unsafe zip member path: {_m.filename}")
             zf.extractall(into)
     else:
         with tarfile.open(archive) as tf:
-            try:
-                tf.extractall(into, filter="data")
-            except TypeError:                       # Python before 3.12 (a Mac's system 3.9): no extraction filters; the archive is our own
-                tf.extractall(into)
+            tf.extractall(into, filter="data")
     (inner,) = [p for p in into.iterdir() if p.is_dir()]
     return inner
 

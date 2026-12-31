@@ -80,12 +80,16 @@ class VisionLazyEnv(unittest.TestCase):
             apply_vision_lazy_env(cfg)
         self.assertEqual(cfg["vision"]["elastic_idle_s"], 300.0)
 
-    def test_one_creates_vision_section_when_absent(self):
+    def test_one_does_not_create_vision_section_when_absent(self):
         cfg = {}
         with mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1"}, clear=True):
-            apply_vision_lazy_env(cfg)
-        self.assertIs(cfg["vision"]["elastic"], True)
-        self.assertEqual(cfg["vision"]["elastic_idle_s"], 300.0)
+            out = apply_vision_lazy_env(cfg)
+        self.assertIs(out, cfg)
+        self.assertNotIn("vision", cfg)
+        cfg_disabled = {"ui_vision_enabled": False, "vision": None}
+        with mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1"}, clear=True):
+            apply_vision_lazy_env(cfg_disabled)
+        self.assertIsNone(cfg_disabled["vision"])
 
     def test_vision_gpu_dev_pins_explicit_device_with_lazy(self):
         cfg = {"vision": {"gpu": True}, "args": []}
@@ -242,9 +246,13 @@ class VisionLazySourceGuards(unittest.TestCase):
         self.assertIn("return True", body)
 
     def test_lazy_env_is_wired_into_the_config(self):
+        wired_inline = any("apply_vision_lazy_env(apply_vision_defaults(with_component_engine(" in l for l in self.lines)
+        wired_staged = any("cfg = apply_vision_lazy_env(cfg)" in l for l in self.lines) and any(
+            "apply_vision_defaults(with_component_engine(" in l for l in self.lines
+        )
         self.assertTrue(
-            any("apply_vision_lazy_env(apply_vision_defaults(with_component_engine(" in l for l in self.lines),
-            "apply_vision_lazy_env wraps apply_vision_defaults at the strata config site",
+            wired_inline or wired_staged,
+            "apply_vision_lazy_env is wired at the strata config site after apply_vision_defaults",
         )
 
     def test_shutdown_removes_the_encoder_directory(self):
@@ -256,6 +264,24 @@ class VisionLazySourceGuards(unittest.TestCase):
 
     def test_vision_pool_shutdown_also_cleans_up_workers(self):
         self.assertTrue(any("def shutdown(self)" in l for l in self.vision_lines))
+
+
+class IntEnvPrecedenceTests(unittest.TestCase):
+    def test_cfg_env_takes_precedence_over_process_env(self):
+        from serve.agx import vision_lazy as vl_mod
+
+        self.assertEqual(
+            vl_mod._int_env("STRATA_VIT_FP8_TC", 0, 0, 3, env={"STRATA_VIT_FP8_TC": "1"}, cfg_env={"STRATA_VIT_FP8_TC": "3"}),
+            3,
+        )
+        self.assertEqual(
+            vl_mod._int_env("STRATA_VIT_FP8_TC", 0, 0, 3, env={"STRATA_VIT_FP8_TC": "2"}, cfg_env={}),
+            2,
+        )
+        self.assertEqual(
+            vl_mod._int_env("STRATA_VIT_FP8_TC", 0, 0, 3, env={"STRATA_VIT_FP8_TC": "2"}, cfg_env={"STRATA_VIT_FP8_TC": 0}),
+            0,
+        )
 
 
 if __name__ == "__main__":

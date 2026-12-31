@@ -8,10 +8,10 @@
 //     (even if a new decode graph is captured concurrently while a vision prefill runs on a reader thread).
 //   - Vision `Prefill` uses a dedicated per-device `d_mrope_pf` table activated strictly around vision
 //     prefill passes (`ScopedPrefillMropeActive`) and masked out on decode threads (`ScopedDecodeMropeNull`).
-//   - Post-prompt decode tokens (`c >= n`) satisfy `t = h = w = c + (p_end - n)` (`0-ULP` bit-exact!).
+//   - Post-prompt decode tokens (`c >= n`) satisfy `t = h = w = c + (p_end - n)` (`0-ULP` bit-exact).
 //     Each slot stores its scalar `mrope_delta = p_end - n` (0 for text slots) in host + pinned-mapped
 //     device memory so Q/K/q_idx (`h_pos_`), QSA indexer k_idx (`4*b + *d_delta`), and `MtpDrafter`
-//     draft steps ALL apply the exact M-RoPE offset with zero syncs and zero graph recapture!
+//     draft steps ALL apply the exact M-RoPE offset with zero syncs and zero graph recapture.
 
 #include <cstdint>
 #include <vector>
@@ -80,7 +80,7 @@ struct ScopedDecodeMropeNull {
 /// Returns `true` and sets `out_delta` when every post-prompt decode cell `c >= n` AND the
 /// trailing QSA indexer block start `((n - 1) / idx_block) * idx_block` lie strictly past the last
 /// `<|image_pad|>` token (0-ULP bit-exact for Q, K, q_idx, k_idx, and MTP).
-/// Returns `false` (fail closed!) if `((n - 1) / idx_block) * idx_block <= last_img_cell` or if
+/// Returns `false` (fail closed) if `((n - 1) / idx_block) * idx_block <= last_img_cell` or if
 /// `mrope_host` does not have `t == h == w` at post-image cells.
 bool mrope_decoupled_compute_delta_agx(const std::vector<int64_t>& ids,
                                        int64_t image_pad_id,
@@ -105,7 +105,7 @@ bool mrope_decoupled_upload_pf_agx(int dev,
 
 /// Register a batch slot's QSA `idx_pooled` pointer so `qsa_indexer_tc_zeroshadow_agx.cu` and
 /// `native_qsa_indexer.cu` can resolve the constant mapped device pointer `&m_slot_deltas[dev][slot]`
-/// at graph-capture time (0 host/device overhead on replay!).
+/// at graph-capture time (0 host/device overhead on replay).
 void mrope_decoupled_register_pooled_slot_agx(const float* idx_pooled, int slot, int dev) noexcept;
 void mrope_decoupled_unregister_pooled_agx(const float* idx_pooled) noexcept;
 

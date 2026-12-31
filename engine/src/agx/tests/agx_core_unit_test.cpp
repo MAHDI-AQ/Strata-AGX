@@ -3,9 +3,9 @@
 // Verifies:
 //   1. Symmetric stage boundary validation (10,20,30 on 4x4090 & 20/20 on 2x3090).
 //   2. Distributed Per-GPU BF16 PLE bijection & per-GPU VRAM budgeting (1.0-1.5 GiB/GPU + ple_raw_dev).
-//   3. Live multi-GPU (2x RTX 3090) DistributedPleVramCache + ple_gather_hybrid_vram_uva_agx bitwise KL==0.0!
+//   3. Live multi-GPU (2x RTX 3090) DistributedPleVramCache + ple_gather_hybrid_vram_uva_agx bitwise KL==0.0.
 //   4. 310/310 multi-stage PEFT LoRA coverage + vision/MTP rejection + GDN V-head permutation.
-//   5. Live GPU static Q8_0/BF16 LoRA merge + exact lora_scale=0.0 vision bypass vs unmerged base (KL < 1e-5)!
+//   5. Live GPU static Q8_0/BF16 LoRA merge + exact lora_scale=0.0 vision bypass vs unmerged base (KL < 1e-5)
 //   6. TbwWriteGovernor pre-check & exponential backoff + CONV_DROP / SLOT_DROP IPC commands.
 //   7. PartialP2pMatrix + PinnedBounceRing non-P2P staged D2D parity + FP32 KL/checksum math.
 
@@ -102,7 +102,7 @@ void test_stage_boundaries() {
 }
 
 void test_ple_distributed_budget_and_bijection() {
-    // 4 GiB total distributed across 4 GPUs -> 1.0 GiB/GPU (never 4 GiB on CUDA0!)
+    // 4 GiB total distributed across 4 GPUs -> 1.0 GiB/GPU (never 4 GiB on CUDA0)
     const uint64_t per_4 = strata::agx::ple_vram_resolve_per_gpu_mib(4096, 0, 4, true);
     CHECK(per_4 >= 1024 && per_4 <= 1536, "4-GPU distributed PLE must be 1.0-1.5 GiB/GPU");
 
@@ -294,7 +294,7 @@ void test_nvme_3tier_persistence_and_guards() {
     gov.reset_for_tests();
     gov.set_force_ram_only_path("/nonexistent/force_ram_only_a9");
 
-    // 4. Read-only MerklePrefixRing BGEND lookup (zero observe() mutations!)
+    // 4. Read-only MerklePrefixRing BGEND lookup (zero observe() mutations)
     setenv("STRATA_MERKLE_CURSOR", "1", 1);
     strata::agx::reset_env_for_tests();
     auto& ring = strata::agx::conv_merkle_ring_agx();
@@ -336,7 +336,7 @@ void test_nvme_3tier_persistence_and_guards() {
     {
         strata::core::AsyncParkWorker w;
         w.set_write_queue_budget(1024, 512);
-        w.set_avail_ram_probe([]() -> uint64_t { return 256; });  // below floor!
+        w.set_avail_ram_probe([]() -> uint64_t { return 256; });  // below floor.
         CHECK(!w.enqueue_nvme_write("s1", 128, false, [] {}), "RAM below floor drops write non-blockingly");
         w.set_avail_ram_probe([]() -> uint64_t { return 4096; });
         CHECK(!w.enqueue_nvme_write("s1", 2048, false, [] {}), "write > queue byte cap dropped");
@@ -350,7 +350,7 @@ void test_nvme_3tier_persistence_and_guards() {
         CHECK(w.queued_write_bytes() == 0 && w.nvme_writes_completed() == 2, "flush_all drains all queued writes");
         w.stop();
     }
-    // Verify AsyncParkWorker::stop() exits immediately without draining remaining slow backlog!
+    // Verify AsyncParkWorker::stop() exits immediately without draining remaining slow backlog.
     {
         strata::core::AsyncParkWorker w;
         w.set_write_queue_budget(1ULL << 30, 0);
@@ -476,7 +476,7 @@ void test_nvme_3tier_persistence_and_guards() {
     strata::agx::conv_session_leases_agx().clear();
     strata::agx::conv_tier0_index_agx().clear();
 
-    // Set mtime back by 120s and confirm restore explicitly refreshes mtime under noatime!
+    // Set mtime back by 120s and confirm restore explicitly refreshes mtime under noatime.
     const std::string gdn_path = prefix + ".gdn.slots";
     const struct timespec old_ts[2] = {{1700000000, 0}, {1700000000, 0}};
     (void) ::utimensat(AT_FDCWD, gdn_path.c_str(), old_ts, 0);
@@ -494,7 +494,7 @@ void test_nvme_3tier_persistence_and_guards() {
     CHECK(::stat(gdn_path.c_str(), &st_after) == 0 && st_after.st_mtime > 1700000000,
           "restore explicitly bumped mtime on cache hit");
 
-    // Corrupt newest slot (Slot 0 holds commit_seq=2 because 2 & 1 == 0) payload and verify rollback to Slot 1 (commit_seq=1)!
+    // Corrupt newest slot (Slot 0 holds commit_seq=2 because 2 & 1 == 0) payload and verify rollback to Slot 1 (commit_seq=1)
     {
         int fd = ::open(gdn_path.c_str(), O_RDWR);
         CHECK(fd >= 0, "open gdn.slots to inject torn write");
@@ -552,7 +552,7 @@ void test_nvme_3tier_persistence_and_guards() {
         const auto cr1 = strata::core::nvme_delta_v2_commit(req1);
         CHECK(cr1.ok && cr1.slot_bytes_used == 16384, "resize test turn 1 ok");
 
-        // Turn 2 (commit_seq=2 -> Slot 0, larger 24 KiB GDN payload triggers atomic resize eff_slot_bytes > req.slot_bytes!)
+        // Turn 2 (commit_seq=2 -> Slot 0, larger 24 KiB GDN payload triggers atomic resize eff_slot_bytes > req.slot_bytes)
         const std::vector<const uint8_t*> ch2 = {rc2.data()};
         strata::core::DeltaV2CommitRequest req2 = req1;
         req2.commit_seq = 2;
@@ -568,7 +568,7 @@ void test_nvme_3tier_persistence_and_guards() {
         CHECK(cr2.ok && cr2.slot_bytes_used > req2.slot_bytes,
               "resize test turn 2 atomically resized .gdn.slots (eff_slot_bytes > req.slot_bytes)");
 
-        // Turn 3 (commit_seq=3 -> Slot 1, passes small req.slot_bytes != eff_slot_bytes, recovers running_qsa_crc from resized file!)
+        // Turn 3 (commit_seq=3 -> Slot 1, passes small req.slot_bytes != eff_slot_bytes, recovers running_qsa_crc from resized file)
         const std::vector<const uint8_t*> ch3 = {rc3.data()};
         strata::core::DeltaV2CommitRequest req3 = req1;
         req3.commit_seq = 3;
@@ -591,7 +591,7 @@ void test_nvme_3tier_persistence_and_guards() {
               rr3.qsa_chunks_flat[3 * chunk_sz] == 0x44,
               "resize test turn 3 restores all 4 QSA chunks with valid cumulative CRC32C");
 
-        // Fail closed when already_committed_chunks cannot match any prior slot header!
+        // Fail closed when already_committed_chunks cannot match any prior slot header.
         strata::core::DeltaV2CommitRequest req_bad_prev = req3;
         req_bad_prev.commit_seq = 4;
         req_bad_prev.already_committed_chunks = 99;
@@ -599,7 +599,7 @@ void test_nvme_3tier_persistence_and_guards() {
         const auto cr_bad_prev = strata::core::nvme_delta_v2_commit(req_bad_prev);
         CHECK(!cr_bad_prev.ok, "nvme_delta_v2_commit fails closed when prior qsa_crc32c is unrecoverable");
 
-        // Corrupt chunk #3 (belonging only to commit_seq=3) -> restore MUST roll back to commit_seq=2!
+        // Corrupt chunk #3 (belonging only to commit_seq=3) -> restore MUST roll back to commit_seq=2.
         const std::string rqsa_path = rprefix + ".qsa.delta";
         {
             int qfd = ::open(rqsa_path.c_str(), O_RDWR);
@@ -618,7 +618,7 @@ void test_nvme_3tier_persistence_and_guards() {
               rb_qsa_crc.gdn_payload == rg2,
               "restore rolls back cleanly to commit_seq=2 on QSA chunk CRC mismatch");
 
-        // Truncate .qsa.delta to 3 chunks -> restore MUST also roll back cleanly to commit_seq=2!
+        // Truncate .qsa.delta to 3 chunks -> restore MUST also roll back cleanly to commit_seq=2.
         CHECK(::truncate(rqsa_path.c_str(), static_cast<off_t>(strata::core::kDeltaV2SlotHeaderBytes + 3 * chunk_sz)) == 0,
               "truncate qsa.delta to 3 chunks");
         const auto rb_qsa_trunc = strata::core::nvme_delta_v2_restore(
@@ -718,7 +718,7 @@ void test_live_gpu_ple_and_lora_bypass() {
         std::string err;
         CHECK(cache.init(opts, err), ("DistributedPleVramCache::init failed: " + err).c_str());
         if (cache.active()) {
-            // Prewarm a subset of rows across all shards (even & odd row IDs -> GPU0 & GPU1!)
+            // Prewarm a subset of rows across all shards (even & odd row IDs -> GPU0 & GPU1)
             std::vector<uint32_t> test_ids = {0, 1, 2, 3, 17, 18, 1024, 1025, 30000, 30001, 65534, 65535};
             std::vector<uint32_t> prewarm_ids = {0, 1, 17, 18, 30000, 30001};  // half hits, half UVA misses
             (void) cache.prewarm_rows(prewarm_ids.data(), prewarm_ids.size(), nullptr);
@@ -803,7 +803,7 @@ void test_live_gpu_ple_and_lora_bypass() {
               "lora_static_merge_bf16_agx ok");
         (void) cudaDeviceSynchronize();
 
-        // Compute y_merged = x @ W_merged^T on host, upload to d_y, then apply vision bypass delta (-0.5f)!
+        // Compute y_merged = x @ W_merged^T on host, upload to d_y, then apply vision bypass delta (-0.5f)
         std::vector<uint16_t> w_merged_bf16(kOut * kIn);
         (void) cudaMemcpy(w_merged_bf16.data(), d_w, w_merged_bf16.size() * 2, cudaMemcpyDeviceToHost);
         std::vector<float> y_merged(kTok * kOut, 0.0f);
@@ -812,7 +812,7 @@ void test_live_gpu_ple_and_lora_bypass() {
                 for (int k = 0; k < kIn; ++k)
                     y_merged[t * kOut + o] += x[t * kIn + k] * strata::kernels::f32_from_bf16(w_merged_bf16[o * kIn + k]);
 
-        // Verify merged text output differs from base (LoRA really applied!)
+        // Verify merged text output differs from base (LoRA really applied)
         const auto kl_merged = strata::agx::compute_logit_kl_fp32(y_base.data(), y_merged.data(), y_base.size());
         CHECK(kl_merged.max_abs_diff > 1e-3, "static-merged text output must reflect LoRA");
 
@@ -870,7 +870,7 @@ void test_live_gpu_ple_and_lora_bypass() {
             (void) cudaSetDevice(1); (void) cudaFree(d1);
         };
         run_bounce_case(1u << 15, false, "128KiB");     // 128 KiB single-slice decode size
-        run_bounce_case(1u << 22, true,  "16MiB-pipe"); // 16 MiB double-buffered 4 MiB pipelined D2H||H2D!
+        run_bounce_case(1u << 22, true,  "16MiB-pipe"); // 16 MiB double-buffered 4 MiB pipelined D2H||H2D.
         strata::agx::global_pinned_bounce_ring().shutdown();
     }
 
@@ -1050,11 +1050,11 @@ void test_deferred_commit_and_graph_collapse() {
     strata::agx::verifier_collapse_bkey_agx(null_ext, k_single, 2, false, false, false);
     CHECK(k_single[0] == 0, "single-stage non-deferred collapses hbase -> 0");
 
-    std::vector<int> k_multi = {16, 1, 0, 1};        // multi-stage (has_handoff=true) MUST preserve hbase!
+    std::vector<int> k_multi = {16, 1, 0, 1};        // multi-stage (has_handoff=true) MUST preserve hbase.
     strata::agx::verifier_collapse_bkey_agx(null_ext, k_multi, 2, true, false, false);
     CHECK(k_multi[0] == 16, "multi-stage preserves hbase for handoff offset correctness");
 
-    std::vector<int> k_def = {16, 1, 0, 1};          // deferred commit MUST preserve hbase!
+    std::vector<int> k_def = {16, 1, 0, 1};          // deferred commit MUST preserve hbase.
     strata::agx::verifier_collapse_bkey_agx(null_ext, k_def, 2, false, true, false);
     CHECK(k_def[0] == 16, "deferred commit preserves hbase for dc arena offset correctness");
 
@@ -1131,7 +1131,7 @@ void test_badmit_binary_ipc_and_2pool_mtp() {
           strata::agx::GroupMtpStageState::resolve_remote_dev(plan, 3, 3) == 0,
           "standard 2-pool MTP resolves remote_dev=0 when last_dev=3");
 
-    // P0-7: --mtp-first placement (home_dev=0 != last_dev=3, peer_dev=3 == last_dev=3) MUST resolve remote_dev=0!
+    // P0-7: --mtp-first placement (home_dev=0 != last_dev=3, peer_dev=3 == last_dev=3) MUST resolve remote_dev=0.
     auto gdin_first = gdin;
     gdin_first.home_stage = 0;
     gdin_first.peer_stage = 3;
@@ -1148,12 +1148,12 @@ void test_badmit_binary_ipc_and_2pool_mtp() {
           strata::agx::GroupMtpStageState::resolve_remote_dev(inactive_plan, 3, 3) == -1,
           "single-pool resolve_remote_dev handles both --mtp-first (0) and standard (-1)");
 
-    // P0-9: wide_slot_read_cap strictly clamps wide group_cap by pm_drafter_rows()!
+    // P0-9: wide_slot_read_cap strictly clamps wide group_cap by pm_drafter_rows()
     CHECK(strata::program::piped_spec::wide_slot_read_cap(16, 8) == 8 &&
           strata::program::piped_spec::wide_slot_read_cap(32, 6) == 6 &&
           strata::program::piped_spec::wide_slot_read_cap(8, 8) == 8,
           "wide_slot_read_cap clamps STRATA_SLOT_READ_WIDE rows <= pm_drafter_rows()");
-    // Fail-closed guards: missing draft_vocab or disabled opt-in flag MUST fall back to single-GPU!
+    // Fail-closed guards: missing draft_vocab or disabled opt-in flag MUST fall back to single-GPU.
     auto gdin_no_vocab = gdin;
     gdin_no_vocab.draft_vocab_ok = false;
     const auto plan_no_vocab = strata::agx::plan_group_distributed_mtp(gdin_no_vocab);
@@ -1213,7 +1213,7 @@ void test_piped_mtp_wide_and_conc_prefill() {
     CHECK(strata::agx::piped_mtp_win_lim_agx(8, 32) == 8, "piped_mtp_wide default off (W=32) -> 8");
     CHECK(!strata::agx::conc_prefill_skip_staged_source_agx(true, {0, 1, 2}), "conc_prefill default off -> false");
 
-    // Opt-in ON (=1): raises 8 -> 16 on W=16 AND stays 16 on W=32 when T32/PIPED_MTP>=2/BUDGET>16/JETSPEC off!
+    // Opt-in ON (=1): raises 8 -> 16 on W=16 AND stays 16 on W=32 when T32/PIPED_MTP>=2/BUDGET>16/JETSPEC off.
     setenv("STRATA_PIPED_MTP_WIDE", "1", 1);
     setenv("STRATA_PIPED_MTP", "1", 1);
     setenv("STRATA_BADMIT_CONC_PREFILL", "1", 1);
@@ -1444,7 +1444,7 @@ void test_group_mtp_xdev_non_p2p_2gpu() {
     (void) cudaDeviceCanAccessPeer(&can_peer_10, last_dev, peer_dev);
 
     // 1. Verify GroupMtpStageState async pinned host-bounce (copy_group_residuals) +
-    //    sync bounce (stage_rows_for_device) across non-P2P GPU1 -> GPU0 with non-blocking stream!
+    //    sync bounce (stage_rows_for_device) across non-P2P GPU1 -> GPU0 with non-blocking stream.
     const int n_groups = 2;
     const int max_rows = 4;
     const int n_slots = 4;
@@ -1508,7 +1508,7 @@ void test_group_mtp_xdev_non_p2p_2gpu() {
     }
 
     // 2. Verify UVA cross-device cudaMemcpy(dst_gpu0, src_gpu1, ..., cudaMemcpyDeviceToDevice)
-    //    used by MtpDrafter::bind() when gathering dhead_ rows from head_dev -> peer_dev!
+    //    used by MtpDrafter::bind() when gathering dhead_ rows from head_dev -> peer_dev.
     {
         const strata::core::OnDevice on_peer(peer_dev);
         float* d_dhead_peer = nullptr;
@@ -1554,7 +1554,7 @@ void test_p2p_hop_mask_and_bounce_ring_policy() {
     CHECK(strata::agx::p2p_hop_policy_allows(0, true, &explicit_mask) && !explicit_mask,
           "unset mask honors legacy=true");
 
-    // 2. Explicit STRATA_P2P_HOP_MASK=0x0 forces ALL hops off (even when legacy=true!).
+    // 2. Explicit STRATA_P2P_HOP_MASK=0x0 forces ALL hops off (even when legacy=true).
     setenv("STRATA_P2P_HOP_MASK", "0x0", 1);
     strata::agx::reset_env_for_tests();
     CHECK(strata::agx::env().p2p_hop_mask_set && strata::agx::env().p2p_hop_mask == 0u, "mask 0x0 parsed");
@@ -1563,7 +1563,7 @@ void test_p2p_hop_mask_and_bounce_ring_policy() {
               "mask=0x0 forces hop to host-bounce");
     }
 
-    // 3. CPU-only 2-hop mask 0x3 enables hops 0->1 & 1->2 while keeping X570 hops 2->3 & GroupMtp off!
+    // 3. CPU-only 2-hop mask 0x3 enables hops 0->1 & 1->2 while keeping X570 hops 2->3 & GroupMtp off.
     setenv("STRATA_P2P_HOP_MASK", "0x3", 1);
     strata::agx::reset_env_for_tests();
     CHECK(strata::agx::p2p_hop_policy_allows(strata::agx::kP2pHopStage01, false, &explicit_mask) && explicit_mask,
@@ -1575,7 +1575,7 @@ void test_p2p_hop_mask_and_bounce_ring_policy() {
     CHECK(!strata::agx::p2p_hop_policy_allows(strata::agx::kP2pHopGroupMtp, true, &explicit_mask),
           "mask=0x3 blocks hop 3 (GroupMtp 3<->0 across X570)");
 
-    // 4. Full mask 0xF enables all 4 hops; STRATA_PEER_NO_P2P=1 still overrides fail-closed!
+    // 4. Full mask 0xF enables all 4 hops; STRATA_PEER_NO_P2P=1 still overrides fail-closed.
     setenv("STRATA_P2P_HOP_MASK", "0xF", 1);
     strata::agx::reset_env_for_tests();
     for (int h = 0; h < 4; ++h) {
@@ -1602,7 +1602,7 @@ void test_p2p_hop_mask_and_bounce_ring_policy() {
     CHECK(reg.pair_allowed_by_mask(0, 3, 0xFu) && reg.pair_allowed_by_mask(2, 3, 0x7u) &&
           !reg.pair_allowed_by_mask(0, 3, 0x7u),
           "mask=0x7 vs 0xF distinguishes Stage 2->3 from GroupMtp 3<->0");
-    // P1-4: unregistered device MUST fail CLOSED even when bit 0 or all bits are set!
+    // P1-4: unregistered device MUST fail CLOSED even when bit 0 or all bits are set.
     CHECK(!reg.pair_allowed_by_mask(0, 9, 0x3u) && !reg.pair_allowed_by_mask(9, 10, 0xFu),
           "StageHopRegistry fails closed on unregistered device");
     reg.reset();
@@ -1905,7 +1905,7 @@ void test_pp4_micro_chunk_and_w8a8_telemetry() {
     CHECK(prefill_resolve_pp4_micro_chunk_agx(null_ext, 34263, 4096, 4) == 4096,
           "STRATA_PP4_MICRO_CHUNK unset returns default_chunk");
 
-    // 2. Auto PP4 mode (=1): 4+ stages & n > 2048 & chunk >= 4096 -> 2048; short prompts n <= 2048 untouched!
+    // 2. Auto PP4 mode (=1): 4+ stages & n > 2048 & chunk >= 4096 -> 2048; short prompts n <= 2048 untouched.
     setenv("STRATA_PP4_MICRO_CHUNK", "1", 1);
     reset_env_for_tests();
     reset_prefill_env_for_tests();
@@ -1921,7 +1921,7 @@ void test_pp4_micro_chunk_and_w8a8_telemetry() {
           "PP4 auto mode requires >= 4 stages");
     CHECK(prefill_resolve_pp4_micro_chunk_agx(null_ext, 34263, 2048, 4) == 2048,
           "PP4 auto mode requires default_chunk >= 4096");
-    // Verify pipeline_chunk(34263, 2048, 4, 0.0) stays at 2048 (fixes live PF_32K 3840 bypass!)
+    // Verify pipeline_chunk(34263, 2048, 4, 0.0) stays at 2048 (fixes live PF_32K 3840 bypass)
     const int64_t pc = strata::prefill::Prefill::pipeline_chunk(34263, 2048, 4, 0.0);
     CHECK(pc == 2048, "pipeline_chunk(34263, cap=2048, 4, 0.0) produces 2048-token micro-chunks");
 
@@ -1967,7 +1967,7 @@ void test_pp4_micro_chunk_and_w8a8_telemetry() {
           t0.reserve_skipped == 0u && !t0.warned && !pf_w8a8_reserve_warned_agx(dev),
           "W8A8 cached entry recorded cleanly without false warning");
 
-    // Verify cap_active firing first does NOT silence the dedicated reserve_floor warning!
+    // Verify cap_active firing first does NOT silence the dedicated reserve_floor warning.
     pf_w8a8_note_cache_attempt_agx(false, true, true, 32ull << 20, 4096ull << 20, 1024ll << 20, 1, 32ll << 20);
     auto t_cap = pf_w8a8_get_cache_telemetry_agx(dev);
     CHECK(t_cap.capture_skipped == 1u && t_cap.warned && !pf_w8a8_reserve_warned_agx(dev),
@@ -2077,7 +2077,7 @@ void test_stage_arena_and_fused_dc_save_gpu() {
     CHECK(loop_plan.g0 == 0 && loop_plan.q0 == 0 && loop_plan.nG_alloc == gG + 12 && loop_plan.nQ_alloc == gQ + 4,
           "looped adapter preserves global layout with extra slots");
 
-    // 2. Real GPU test of stage-local verifier_try_fused_dc_save_agx for Stage 2 [20, 30) at WT=16 AND WT=32!
+    // 2. Real GPU test of stage-local verifier_try_fused_dc_save_agx for Stage 2 [20, 30) at WT=16 AND WT=32.
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
         (void) cudaGetLastError();
@@ -2096,7 +2096,7 @@ void test_stage_arena_and_fused_dc_save_gpu() {
     for (const int mt : {16, 32}) {
         const int dc_rows = mt * 2;
         const int hbase = mt / 2;
-        const int S = mt - 3;  // odd tail row count!
+        const int S = mt - 3;  // odd tail row count.
 
         const size_t n_qkv = static_cast<size_t>(plan2.nG_alloc) * static_cast<size_t>(mt) * static_cast<size_t>(C);
         const size_t n_gb  = static_cast<size_t>(plan2.nG_alloc) * static_cast<size_t>(mt) * static_cast<size_t>(HV);
@@ -2187,7 +2187,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
     real_ss.layer_lo = 10;
     real_ss.layer_hi = 20;
     real_ss.gdn_ord0 = 7;
-    real_ss.gdn_alloc = 7;   // ~14.7 MiB GDN -> exercises >3 ping-pong 4 MiB ring flips!
+    real_ss.gdn_alloc = 7;   // ~14.7 MiB GDN -> exercises >3 ping-pong 4 MiB ring flips.
     real_ss.qsa_ord0 = 2;
     real_ss.qsa_alloc = 3;
     real_ss.max_cells = 4096;
@@ -2304,7 +2304,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
     ExtPtr<PrefillExt> ext_last;
     prefill_on_init_agx(ext_last, 0, 30, 40, dummy_wt, 2048, err);
     CHECK(err.empty(), "init last stage ext");
-    // Link via handoff_begin with all flags 0 (verifies linking works even when handoff flags are OFF!)
+    // Link via handoff_begin with all flags 0 (verifies linking works even when handoff flags are OFF)
     CHECK(prefill_bf16_handoff_begin_agx(ext, ext_last, 0, 0, nullptr, 0, 0, cs, err) == 0, "stage link ok");
 
     int cb_calls = 0;
@@ -2317,7 +2317,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
         return done >= next_due ? (done + 1024) : 0;
     };
     auto on_stage = [&](int64_t done, std::string& e) -> bool {
-        // Deliberately delay before advancing next_due to prove chunk c+1 (< next_due) NEVER stalls on join_ckpt_locked!
+        // Deliberately delay before advancing next_due to prove chunk c+1 (< next_due) NEVER stalls on join_ckpt_locked.
         while (hold_worker.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -2331,20 +2331,20 @@ void test_async_ckpt_and_pinned_ring_gpu() {
         return prefill_save_stage_ckpt_pinned_agx(ext, async_ckpt, real_ss, g, 10, 20, done, e) == 1;
     };
 
-    // Non-checkpoint chunks (128..896) MUST return immediately with 0 callbacks!
+    // Non-checkpoint chunks (128..896) MUST return immediately with 0 callbacks.
     for (int64_t d = 128; d < 1024; d += 128) {
         CHECK(prefill_async_ckpt_submit_agx(ext, d, cs, on_stage, err, ckpt_due), "non-ckpt submit fast-returns");
         CHECK(prefill_async_ckpt_barrier_up_to_agx(ext_last, d, err, ckpt_due, cs), "non-ckpt barrier fast-returns");
     }
     CHECK(cb_calls == 0, "boundary gate skips 100% of non-checkpoint chunks");
 
-    // Checkpoint chunk at done=1024: submit asynchronously, then IMMEDIATELY overwrite work_ss!
+    // Checkpoint chunk at done=1024: submit asynchronously, then IMMEDIATELY overwrite work_ss.
     CHECK(prefill_async_ckpt_submit_agx(ext, 1024, cs, on_stage, err, ckpt_due), "ckpt submit at 1024 ok");
     CHECK(cudaMemsetAsync(work_ss.gdn_state, 0x5A, z.gdn, cs) == cudaSuccess, "overwrite work_ss immediately after submit");
     work_ss.ple_prev[0] = 777;
     work_ss.ple_prev[1] = 888;
 
-    // Submit chunk c+1 (done=1536 < 2048) while worker is STILL blocked before updating next_due -> MUST NOT stall!
+    // Submit chunk c+1 (done=1536 < 2048) while worker is STILL blocked before updating next_due -> MUST NOT stall.
     const auto t_c1 = std::chrono::steady_clock::now();
     CHECK(prefill_async_ckpt_submit_agx(ext, 1536, cs, on_stage, err, ckpt_due),
           "chunk c+1 (< pending next_due) returns immediately without stalling on stale part_next");
@@ -2360,7 +2360,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
           std::memcmp(async_ckpt.gdn.data(), ref_ckpt.gdn.data(), ref_ckpt.gdn.size()) == 0,
           "async checkpoint bytes match pre-overwrite state memcmp==0 despite immediate work_ss mutation");
 
-    // Stage-3 (shadow_active == false) pinned-ring save right after barrier_up_to MUST also match upstream memcmp==0!
+    // Stage-3 (shadow_active == false) pinned-ring save right after barrier_up_to MUST also match upstream memcmp==0.
     strata::core::ConversationCheckpoint stage3_ckpt;
     stage3_ckpt.ids.assign(1024, 42);
     stage3_ckpt.dev_tag = 99;
@@ -2380,7 +2380,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
           std::memcmp(stage3_ckpt.block_pos.data(), ref_ckpt.block_pos.data(), ref_ckpt.block_pos.size()) == 0,
           "Stage-3 (shadow_active==false) pinned-ring save memcmp==0 vs real upstream across all 5 vectors");
 
-    // Cancel/error drain (`commit_shadow=false`) MUST NOT flush 0x5A-corrupted work_ss into real_ss!
+    // Cancel/error drain (`commit_shadow=false`) MUST NOT flush 0x5A-corrupted work_ss into real_ss.
     prefill_set_drain_commit_agx(ext, false);
     CHECK(prefill_on_drain_agx(ext, &real_ss, &g, cs, err, false), "cancel drain ok");
     CHECK(prefill_on_drain_agx(ext_last, nullptr, &g, cs, err, false), "last stage cancel drain ok");
@@ -2390,7 +2390,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
           real_ss.ple_prev[0] != 777 && real_ss.ple_prev[1] != 888,
           "cancel drain (commit_shadow=false) preserves real_ss untouched");
 
-    // Clean run drain (`commit_shadow=true`) MUST flush final work_ss + ple_prev into real_ss!
+    // Clean run drain (`commit_shadow=true`) MUST flush final work_ss + ple_prev into real_ss.
     strata::core::SessionState& work_ss2 = prefill_working_session_agx(ext, real_ss, g, cs, true, true, false);
     CHECK(&work_ss2 != &real_ss, "re-arm shadow for clean commit test");
     CHECK(cudaMemsetAsync(work_ss2.gdn_state, 0x3C, z.gdn, cs) == cudaSuccess, "write new work_ss state");
@@ -2430,7 +2430,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
           "prefill_cap_draft_kv_batch_agx caps to min(m.T, n)/hc on 1024 ramp chunk");
     unsetenv("STRATA_PF_SPLIT_MTP_BATCH");
 
-    // 4b. K-S1.5 conditional shadow activation (ckpt_can_fire=false), Stage-3 sync-skip, ZC RAII guard & ScopedAsyncSfxBuild
+    // 4b. shadow-KV conditional shadow activation (ckpt_can_fire=false), Stage-3 sync-skip, ZC RAII guard & ScopedAsyncSfxBuild
     {
         setenv("STRATA_PF_ASYNC_CKPT", "2", 1);
         reset_prefill_env_for_tests();
@@ -2491,7 +2491,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
                   "S3-B solo_moe_trunc_active_len_agx tau=0 default is no-op");
             setenv("STRATA_VERIFY_MOE_TRUNC_TAU", "0.12", 1);
             reset_env_for_tests();
-            // cum probs: j=1: 0.90, j=2: 0.72, j=3: 0.36, j=4: 0.09 < 0.12 -> active_len == 4!
+            // cum probs: j=1: 0.90, j=2: 0.72, j=3: 0.36, j=4: 0.09 < 0.12 -> active_len == 4.
             CHECK(solo_moe_trunc_active_len_agx(8, p_test, true) == 4,
                   "S3-B solo_moe_trunc_active_len_agx cuts at exact first p_cum < 0.12 (active_len=4)");
             CHECK(solo_moe_trunc_active_len_agx(8, p_test, false) == 8,
@@ -2558,7 +2558,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
                 return prefill_assemble_final_stage_ckpt_agx(
                     part_mu, part_at, done, 2u,
                     [&](int64_t l_d, std::vector<strata::core::ConversationCheckpoint>* p_d) -> bool {
-                        // Prove part_mu was released before checkpoint_at_fn!
+                        // Prove part_mu was released before checkpoint_at_fn.
                         std::unique_lock<std::mutex> try_lk(part_mu, std::try_to_lock);
                         mu_unlocked_in_cb = try_lk.owns_lock();
                         ++assemble_calls;
@@ -2625,7 +2625,7 @@ void test_async_ckpt_and_pinned_ring_gpu() {
         CHECK(std::memcmp(h_src.data(), h_dst.data(), xfer_elems * sizeof(float)) == 0,
               "borrowed handoff 0-ULP memcmp==0 round-trip");
         chan.destroy();
-        // Verify borrowed pointers were NOT freed by chan.destroy(): still writable & cleanly freed by owner!
+        // Verify borrowed pointers were NOT freed by chan.destroy(): still writable & cleanly freed by owner.
         reinterpret_cast<uint8_t*>(hand[0])[0] = 0x33u;
         reinterpret_cast<uint8_t*>(hand[1])[0] = 0x44u;
         CHECK(reinterpret_cast<uint8_t*>(hand[0])[0] == 0x33u &&
@@ -2672,7 +2672,7 @@ void test_graph_collapse_dc_direct_and_moe_depth() {
           "save_bkey collapses distinct slot permutations sharing (hbase, S) into disjoint 'SAVE' key");
     CHECK(skey_a != dkey_a && skey_a != dkey_b, "collapsed save_bkey never collides with dcommit_bm_ dkey");
 
-    // 2. STRATA_DC_DIRECT_WRITE=1: bkey isolation (even with graph_collapse=0!), stage-local ptrs, & fused-save short-circuit
+    // 2. STRATA_DC_DIRECT_WRITE=1: bkey isolation (even with graph_collapse=0), stage-local ptrs, & fused-save short-circuit
     unsetenv("STRATA_GRAPH_KEY_COLLAPSE");
     setenv("STRATA_DC_DIRECT_WRITE", "1", 1);
     setenv("STRATA_DEC_ASYNC_BARRIER_OPT", "1", 1);
@@ -2689,7 +2689,7 @@ void test_graph_collapse_dc_direct_and_moe_depth() {
 
     strata::core::ModelGeometry g{};
     g.n_layers = 40;
-    g.qsa_interval = 4;  // layers 3,7,11,15,19,... are QSA -> [0,10): 2 QSA (3,7), 8 GDN!
+    g.qsa_interval = 4;  // layers 3,7,11,15,19,... are QSA -> [0,10): 2 QSA (3,7), 8 GDN.
     auto* const dummy_qkv  = reinterpret_cast<float*>(static_cast<uintptr_t>(0x10000000u));
     auto* const dummy_h    = reinterpret_cast<float*>(static_cast<uintptr_t>(0x20000000u));
     auto* const dummy_gate = reinterpret_cast<float*>(static_cast<uintptr_t>(0x30000000u));
@@ -2718,7 +2718,7 @@ void test_graph_collapse_dc_direct_and_moe_depth() {
     const auto ctx_nodef = verifier_make_dc_direct_ctx_agx(
         g, 10, 20, true, false, 128, 32, 18, dummy_qkv, dummy_h, dummy_gate, dummy_beta, dummy_idx, dummy_hist);
     CHECK(!ctx_oob.active && !ctx_nodef.active, "dc_direct fails closed on OOB or non-deferred");
-    // Short-circuit: returns true immediately with nullptr pointers (0 kernel launches, never clobbers dc_*)!
+    // Short-circuit: returns true immediately with nullptr pointers (0 kernel launches, never clobbers dc_*)
     CHECK(verifier_try_fused_dc_save_agx(null_ext, g, 10, 20, 128, 32, 32, 18, false,
                                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr),
@@ -2734,7 +2734,7 @@ void test_graph_collapse_dc_direct_and_moe_depth() {
     CHECK(s_c4_wt32.pm_drafts == 4, "WT=32 c=4 reaches adaptive pm_drafts=4 (T=5)");
 
     ps::AdaptiveDepthEmaState ema{};
-    // Ratio-of-sums proof: one 0/1 tail round after a 20/24 batch must NOT collapse ema_accept_rate!
+    // Ratio-of-sums proof: one 0/1 tail round after a 20/24 batch must NOT collapse ema_accept_rate.
     ema.observe_verdict(24, 20);
     const double after_batch = ema.ema_accept_rate;
     ema.observe_verdict(1, 0);
@@ -2743,7 +2743,7 @@ void test_graph_collapse_dc_direct_and_moe_depth() {
     ema.reset();
     const int k_c1_hi = ps::compute_calibrated_moe_pm_drafts(1, 1, 1, 1, 5, 32, 0.85, &ema);
     CHECK(k_c1_hi >= 4, "high-acceptance C1 selects deep drafting (>=4)");
-    // Single low round during <think> must NOT collapse C1 below floor=3 (hysteresis + C1 floor!)
+    // Single low round during <think> must NOT collapse C1 below floor=3 (hysteresis + C1 floor)
     const int k_c1_dip1 = ps::compute_calibrated_moe_pm_drafts(1, 1, 1, 1, 5, 32, 0.45, &ema);
     CHECK(k_c1_dip1 == k_c1_hi, "single dip round held steady by hysteresis (no graph thrash)");
     const int k_c1_dip2 = ps::compute_calibrated_moe_pm_drafts(1, 1, 1, 1, 5, 32, 0.45, &ema);
@@ -2861,7 +2861,7 @@ void test_green_ctx_pp4_separate_graph_gpu(bool quick_mode) {
 
     // 4. Separate-Graph CUDA Green Context Silicon Proof:
     //    Capture & replay a Decode GEMM CUDA Graph on the Decode Green Context concurrently while
-    //    heavy Prefill GEMM saturates the Prefill Green Context (0 hangs, memcmp==0)!
+    //    heavy Prefill GEMM saturates the Prefill Green Context (0 hangs, memcmp==0)
     //    `--quick` uses 512^3 x 6 for bounded compute-sanitizer racecheck/synccheck/initcheck runs.
     const int kDecM = 16, kDecN = quick_mode ? 512 : 2048, kDecK = quick_mode ? 512 : 2048;
     const int kPfM = quick_mode ? 512 : 2048, kPfN = quick_mode ? 512 : 2048, kPfK = quick_mode ? 512 : 2048;
@@ -2895,7 +2895,7 @@ void test_green_ctx_pp4_separate_graph_gpu(bool quick_mode) {
           cudaStreamCreateWithFlags(&pri_pf, cudaStreamNonBlocking) == cudaSuccess,
           "create primary-ctx comparison streams");
 
-    // Separate cuBLAS handles per context/stream (strictly zero cross-context handle sharing!)
+    // Separate cuBLAS handles per context/stream (strictly zero cross-context handle sharing)
     cublasHandle_t h_pri_dec = nullptr, h_pri_pf = nullptr, h_g_dec = nullptr, h_g_pf = nullptr;
     CHECK(cublasCreate(&h_pri_dec) == CUBLAS_STATUS_SUCCESS &&
           cublasCreate(&h_pri_pf) == CUBLAS_STATUS_SUCCESS &&
@@ -3007,7 +3007,7 @@ void test_green_ctx_pp4_separate_graph_gpu(bool quick_mode) {
         CHECK(prefill_leave_green_run_agx(pf_ext, out_cs) == static_cast<void*>(pri_pf),
               "green run exit restores default stream cleanly");
 
-        // 6. K-S30 3-Leak Isolation Verification:
+        // 6. admission-guard 3-Leak Isolation Verification:
         //    (a) MtpDrafter::set_green_ctx default-null + binding
         //    (b) Prefill::set_green_ctx + create_aux_prefill_stream (prefill green ctx + fallback + destroy)
         //    (c) Dynamic per-chunk share_blocked + prefill_sync_green_chunk_agx transitions (no stale lock)
@@ -3086,7 +3086,7 @@ void test_green_ctx_pp4_separate_graph_gpu(bool quick_mode) {
                   "sync_green_chunk leaves Green Context and restores full-GPU stream when decode finishes");
             CHECK(prefill_sync_green_chunk_agx(pf_ext, 2048, /*decode_active=*/false, static_cast<void*>(pri_pf), dyn_cs, dyn_side) == 0,
                   "sync_green_chunk steady-state primary returns 0 (zero redundant sync)");
-            // 7. K-S75B: externally-pinned green_pf_cs stays pinned + cross-GC event fence + #385732 capture reject
+            // 7. conc-green-ctx: externally-pinned green_pf_cs stays pinned + cross-GC event fence + #385732 capture reject
             CHECK(!prefill_enter_green_run_agx(pf_ext, 2048, /*decode_active=*/true, static_cast<void*>(pf_s), dyn_cs, dyn_side),
                   "prefill_enter_green_run_agx leaves externally-pinned green_pf_cs untouched");
             CHECK(prefill_sync_green_chunk_agx(pf_ext, 2048, /*decode_active=*/true, static_cast<void*>(pf_s), dyn_cs, dyn_side) == 0,
@@ -3095,13 +3095,13 @@ void test_green_ctx_pp4_separate_graph_gpu(bool quick_mode) {
                 const int f_devs[2] = {0, 0};
                 void* const f_streams[2] = {static_cast<void*>(pf_s), static_cast<void*>(dec_s)};
                 CHECK(!green_any_stream_capturing_agx(f_devs, f_streams, 2),
-                      "K-S75B: idle prefill_cs & dec_s report not capturing");
+                      "conc-green-ctx: idle prefill_cs & dec_s report not capturing");
                 CHECK(green_fence_streams_outside_capture_agx(0, 0, static_cast<void*>(pf_s), static_cast<void*>(pf_s)) ==
                           GreenCrossCtxFenceStatus::kSameStreamAlias,
-                      "K-S75B: cross-GC fence rejects same-stream alias");
+                      "conc-green-ctx: cross-GC fence rejects same-stream alias");
                 CHECK(green_fence_streams_outside_capture_agx(0, 0, nullptr, static_cast<void*>(dec_s)) ==
                           GreenCrossCtxFenceStatus::kInvalidArgs,
-                      "K-S75B: cross-GC fence rejects null stream");
+                      "conc-green-ctx: cross-GC fence rejects null stream");
 
                 // Real GPU 0-ULP visibility across prefill_cs -> decode_stream event fence
                 uint8_t* d_fence = nullptr;
@@ -3114,20 +3114,20 @@ void test_green_ctx_pp4_separate_graph_gpu(bool quick_mode) {
                       cudaStreamSynchronize(dec_s) == cudaSuccess &&
                       cudaStreamSynchronize(pf_s) == cudaSuccess &&
                       h_fence[0] == 0x5Bu && h_fence[63] == 0x5Bu,
-                      "K-S75B: cross-GC prefill_cs -> decode_stream event fence guarantees 0-ULP visibility");
+                      "conc-green-ctx: cross-GC prefill_cs -> decode_stream event fence guarantees 0-ULP visibility");
                 if (d_fence != nullptr) (void) cudaFree(d_fence);
 
-                // #385732 hard guard: active CUDA Graph capture on dec_s MUST be rejected with ZERO cross-GC edge!
+                // #385732 hard guard: active CUDA Graph capture on dec_s MUST be rejected with ZERO cross-GC edge.
                 cudaGraph_t cap_gr = nullptr;
                 CHECK(cudaStreamBeginCapture(dec_s, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
-                      "K-S75B: begin temporary capture on dec_s");
+                      "conc-green-ctx: begin temporary capture on dec_s");
                 CHECK(green_any_stream_capturing_agx(f_devs, f_streams, 2),
-                      "K-S75B: green_any_stream_capturing_agx detects active dec_s capture");
+                      "conc-green-ctx: green_any_stream_capturing_agx detects active dec_s capture");
                 CHECK(green_fence_streams_outside_capture_agx(0, 0, static_cast<void*>(pf_s), static_cast<void*>(dec_s)) ==
                           GreenCrossCtxFenceStatus::kCaptureActive,
-                      "K-S75B: cross-GC fence rejects active CUDA Graph capture (#385732 zero cross-GC edge)");
+                      "conc-green-ctx: cross-GC fence rejects active CUDA Graph capture (#385732 zero cross-GC edge)");
                 CHECK(cudaStreamEndCapture(dec_s, &cap_gr) == cudaSuccess,
-                      "K-S75B: end temporary capture on dec_s cleanly");
+                      "conc-green-ctx: end temporary capture on dec_s cleanly");
                 if (cap_gr != nullptr) (void) cudaGraphDestroy(cap_gr);
             }
             strata::prefill::Prefill::set_share_blocked(prev_blocked);
@@ -3221,7 +3221,7 @@ void test_jetspec_ema_and_moe_trunc() {
     CHECK(std::fabs(base_ms_tok - (10.0 / 13.0)) < 0.05 && base_tps > 1200.0,
           "Ratio-of-sums latency/throughput EMA tracks steady-state ms/tok & tok/s");
     // Inject a 150ms CUDA-graph-capture stall (>4x steady-state ms/tok) + 1-draft tail miss:
-    // latency outlier MUST be rejected, and 1-draft miss MUST NOT slam ratio-of-sums acceptance!
+    // latency outlier MUST be rejected, and 1-draft miss MUST NOT slam ratio-of-sums acceptance.
     ema.observe_verdict(/*drafted=*/1, /*accepted=*/0, /*step_ms=*/150.0, /*produced=*/1);
     CHECK(std::fabs(ema.ema_ms_per_tok - base_ms_tok) < 1e-9,
           "4x+ latency stall outlier strictly rejected from ms/tok ratio-of-sums EMA");
@@ -3279,7 +3279,7 @@ void test_c1_drafter_rows_and_shared_swarm_env() {
     CHECK(piped_adaptive_drafter_rows_agx(4, 4, 16) == 4, "Default OFF preserves stock drafter rows");
 
     // Solo C1 preservation under STRATA_INDIRECT_KNAPSACK=1 + STRATA_INDIRECT_KNAPSACK_MAX_D=1:
-    // Must keep solo C1 drafter rows >= 4 (3 drafts), NEVER shrinking globally to 1 + MAX_D (=2)!
+    // Must keep solo C1 drafter rows >= 4 (3 drafts), NEVER shrinking globally to 1 + MAX_D (=2)
     set_ev("STRATA_INDIRECT_KNAPSACK", "1");
     set_ev("STRATA_INDIRECT_KNAPSACK_MAX_D", "1");
     reset_env_for_tests();
@@ -3288,7 +3288,7 @@ void test_c1_drafter_rows_and_shared_swarm_env() {
     CHECK(piped_adaptive_drafter_rows_agx(2, 4, 16) == 4,
           "Solo C1 drafter rows stay >= 4 even when STRATA_INDIRECT_KNAPSACK_MAX_D=1");
 
-    // With adaptive MTP depth also ON, solo C1 keeps 1 + kAdaptiveMaxMtpDrafts == 6 rows!
+    // With adaptive MTP depth also ON, solo C1 keeps 1 + kAdaptiveMaxMtpDrafts == 6 rows.
     set_ev("STRATA_PIPED_MTP_ADAPTIVE_DEPTH", "1");
     reset_env_for_tests();
     CHECK(piped_adaptive_drafter_rows_agx(2, 6, 32) == 6,
@@ -3376,7 +3376,7 @@ void test_lazy_capture_policy_agx() {
     CHECK(verifier_lazy_count_contiguous_slots_agx(oob_slot, 1, 24) == 0,
           "Out-of-bounds slot ID fails closed (0)");
 
-    // 3. Full SUS24 (4x6) + 52 transient drain-tail simulation -> 60 shapes collapse to EXACTLY 4 captures!
+    // 3. Full 24-slot (4x6) + 52 transient drain-tail simulation -> 60 shapes collapse to 4 captures.
     std::map<std::vector<int>, uint32_t> hits;
     int captured_shapes = 0;
     for (int g = 0; g < 4; ++g) {
@@ -3392,7 +3392,7 @@ void test_lazy_capture_policy_agx() {
             /*staging_deferred=*/true, /*ar_on=*/true, /*prof_on=*/false,
             /*already_captured=*/false, /*registered_stages=*/4);
         CHECK(d.eligible && !d.run_eager && d.threshold == 1 && d.full_gs == 6,
-              "Full 6-slot SUS24 group captures immediately on Hit #1");
+              "Full 6-slot group captures immediately on Hit #1");
         if (!d.run_eager) ++captured_shapes;
     }
     int drain_eager = 0;
@@ -3406,7 +3406,7 @@ void test_lazy_capture_policy_agx() {
             rows[static_cast<size_t>(s * 3 + 2)] = sid;
         }
         std::vector<int> key = {sh + 1000, n_sl};
-        // Seen up to 5 times (< N=12) during drain/ramp -> MUST stay eager (0 captures!)
+        // Seen up to 5 times (< N=12) during drain/ramp -> MUST stay eager (0 captures)
         bool any_cap = false;
         for (int rep = 0; rep < 5; ++rep) {
             const auto d = verifier_lazy_decide_agx(
@@ -3418,7 +3418,7 @@ void test_lazy_capture_policy_agx() {
         if (any_cap) ++captured_shapes;
     }
     CHECK(captured_shapes == 4 && drain_eager == 52 * 5,
-          "SUS24 + 52 transient drain tails collapse 56->4 captured shapes (0 drain captures!)");
+          "24-slot + 52 transient drain tails collapse 56->4 captured shapes (0 drain captures)");
 
     // 4. Hit-threshold promotion: solo promotes at Hit #4 (min(12,4)); partial(3) promotes at Hit #12
     {

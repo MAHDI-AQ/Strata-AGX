@@ -1,9 +1,9 @@
-"""serve/agx/vision_stream_prefill.py - 3-GPU / 2-GPU Streaming ViT-to-LLM Prefill Overlap (`GENI_S`).
+"""serve/agx/vision_stream_prefill.py - 3-GPU / 2-GPU Streaming ViT-to-LLM Prefill Overlap.
 
 Opt-in (`STRATA_VISION_STREAM_PREFILL=1`, default OFF; requires `STRATA_VISION_SHM_IPC=1`):
   * Instead of blocking `server.py` until ALL N images finish ViT encoding before submitting
     `GENI`, reserves SHM ring slots upfront, dispatches all uncached images across all active
-    VisionPool GPU workers (e.g. `0,2,3` on 4x4090 with `CUDA1/3f` strictly excluded, or `0,1`
+    VisionPool GPU workers (e.g. `0,2,3` on 4x4090 with one GPU excluded, or `0,1`
     on 2x3090), waits ONLY for Wave 0 (`min(wave0, len(uncached))` images, ~0.25-0.40s!),
     verifies Wave 0's exact grid & `n_embd`, marks Wave 1..K slots `OWNER_STREAMING` with
     deterministic preview geometry, and returns immediately so LLM Stage-0 prefill starts on
@@ -58,6 +58,25 @@ def vision_stream_wave0_size(
         return max(1, min(16, int(str(raw).strip())))
     except ValueError:
         return default_w
+
+
+def vision_stream_min_workers(
+    *,
+    env: dict[str, str] | None = None,
+    cfg_env: dict[str, Any] | None = None,
+) -> int:
+    """Minimum active VisionPool GPU workers required to enable streaming ViT-to-LLM overlap (default: 2;
+    opt-in `STRATA_VISION_STREAM_MIN_WORKERS=1` unlocks 1-worker strict-FIFO streaming overlap)."""
+    raw = _env_lookup("STRATA_VISION_STREAM_MIN_WORKERS", env=env, cfg_env=cfg_env)
+    if raw is None or not str(raw).strip():
+        return 2
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return 2
+    if val < 1:
+        return 2
+    return max(1, min(16, val))
 
 
 def _cpp_round_half_away(x: float) -> int:
@@ -167,10 +186,13 @@ class _StreamingBatchHandle:
             futs = list(self._futures)
         # Signal cancel for any still-pending tasks and abort any slots that never reached READY.
         self._cancel_ev.set()
+        cancelled_allocs: list[_vshm.AllocatedSlot] = []
         for fut, alloc in futs:
             if not fut.done():
-                fut.cancel()
+                was_cancelled = fut.cancel()
                 self._ring.mark_streaming_aborted(alloc.slot_idx, alloc.generation)
+                if was_cancelled:
+                    cancelled_allocs.append(alloc)
         # Wait briefly for active worker threads to finish I/O before shutting down executor.
         for fut, _alloc in futs:
             if not fut.cancelled():
@@ -178,6 +200,8 @@ class _StreamingBatchHandle:
                     fut.result(timeout=5.0)
                 except Exception:  # noqa: BLE001
                     pass
+        for alloc in cancelled_allocs:
+            self._ring.release_aborted_write(alloc.slot_idx, alloc.generation)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def __del__(self) -> None:
@@ -193,7 +217,7 @@ def try_encode_all_streaming(
     *,
     cancel: threading.Event | None = None,
 ) -> list[tuple[Any, int]] | None:
-    """Attempt GENI_S streaming ViT-to-LLM overlap across `VisionPool`.
+    """Attempt streaming ViT-to-LLM overlap across `VisionPool`.
 
     Returns `list[(ShmSlotRef, n_tokens)]` as soon as Wave 0 finishes (while Waves 1..K continue
     encoding in parallel on GPUs `0,2,3` or `0,1`), OR returns `None` cleanly to fall back to
@@ -211,7 +235,8 @@ def try_encode_all_streaming(
     ring: _vshm.VisionShmRing | None = getattr(pool, "_shm_ring", None)
     if ring is None or not _vshm.vision_shm_ipc_enabled(env=eff_env):
         return None
-    if len(sources) < 2 or len(getattr(pool, "workers", ())) < 2:
+    min_workers = vision_stream_min_workers(env=eff_env)
+    if len(sources) < 2 or len(getattr(pool, "workers", ())) < min_workers:
         return None
 
     # 1. Normalize bytes, compute keys, check cache hits, and predict grids (< 0.5 ms total for 12 images).
@@ -270,11 +295,11 @@ def try_encode_all_streaming(
     allocs: dict[int, _vshm.AllocatedSlot] = {}
     held_cache_strs = {str(it["cached"][0]) for it in items if it["cached"] is not None}
     for u_idx in uncached_indices:
-        al = ring.allocate_slot(run_gc_on_full=True)
+        al = _vshm._allocate_slot_for_write(ring, run_gc_on_full=True)
         if al is None:
             with pool.cache_lock:
                 if _vshm._evict_one_idle_shm_locked(pool.cache, held_cache_strs):
-                    al = ring.allocate_slot(run_gc_on_full=True)
+                    al = _vshm._allocate_slot_for_write(ring, run_gc_on_full=True)
         if al is None:
             for prev_al in allocs.values():
                 ring.release_aborted_write(prev_al.slot_idx, prev_al.generation)
@@ -304,54 +329,74 @@ def try_encode_all_streaming(
 
         tried: set[int] = set()
         last_err: Exception | None = None
-        while True:
-            slot = pool._acquire_worker(tried, cancel=cancel)
-            if slot is None:
+        slot_pinned = False
+        try:
+            while True:
+                slot = pool._acquire_worker(tried, cancel=cancel)
+                if slot is None:
+                    raise (last_err or ValueError("the picture reader is not running"))
+                tried.add(slot.index)
+                tid = pool._next_temp_id()
+                img_name = f"{key}-w{slot.index}-{tid}.img"
+                worker_ok = True
+                try:
+                    n_tokens = int(slot.worker.encode_bytes_to(data, img_name, al.uri))
+                    meta = ring.verify_slot_ready(al.slot_idx, al.generation, verify_payload_crc=True)
+                    actual_grid = (int(meta["n_tokens"]), int(meta["nx"]), int(meta["ny"]))
+                    if not is_wave0:
+                        with mode_lock:
+                            enforce_strict = strict_streaming.is_set()
+                            if not enforce_strict:
+                                finished_tail_grids[u_idx] = actual_grid
+                        if enforce_strict and actual_grid != (pred_tok, pred_nx, pred_ny):
+                            raise ValueError(
+                                f"streaming grid mismatch: predicted {(pred_tok, pred_nx, pred_ny)}, "
+                                f"actual {actual_grid}"
+                            )
+                    if not _vshm._pin_cache_from_write(ring, al.slot_idx, al.generation):
+                        raise RuntimeError("vision shm slot lost before cache pin")
+                    slot_pinned = True
+                    try:
+                        ref = _vshm.ShmSlotRef(
+                            ring,
+                            al.slot_idx,
+                            al.generation,
+                            key,
+                            int(meta["payload_bytes"]),
+                            n_tokens,
+                        )
+                        with pool.cache_lock:
+                            old_entry = pool.cache.get(key)
+                            pool.cache[key] = (ref, n_tokens)
+                            pool._cache_misses += 1
+                    except BaseException:
+                        ring.unpin_cache(al.slot_idx, al.generation)
+                        raise
+                    if old_entry is not None:
+                        old_ref = old_entry[0]
+                        if old_ref is not ref and hasattr(old_ref, "unlink"):
+                            try:
+                                old_ref.unlink(missing_ok=True)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    return {"meta": meta, "ref": ref, "n_tokens": n_tokens}
+                except Exception as exc:  # noqa: BLE001
+                    if (
+                        pool._is_image_format_error(exc)
+                        or "streaming grid mismatch" in str(exc)
+                        or "vision shm slot lost before cache pin" in str(exc)
+                    ):
+                        raise
+                    worker_ok = False
+                    last_err = exc
+                    continue
+                finally:
+                    pool._release_worker(slot, healthy=worker_ok)
+        except BaseException:
+            if not slot_pinned:
                 ring.mark_streaming_aborted(al.slot_idx, al.generation)
                 ring.release_aborted_write(al.slot_idx, al.generation)
-                raise (last_err or ValueError("the picture reader is not running"))
-            tried.add(slot.index)
-            tid = pool._next_temp_id()
-            img_name = f"{key}-w{slot.index}-{tid}.img"
-            worker_ok = True
-            try:
-                n_tokens = int(slot.worker.encode_bytes_to(data, img_name, al.uri))
-                meta = ring.verify_slot_ready(al.slot_idx, al.generation, verify_payload_crc=True)
-                actual_grid = (int(meta["n_tokens"]), int(meta["nx"]), int(meta["ny"]))
-                if not is_wave0:
-                    with mode_lock:
-                        enforce_strict = strict_streaming.is_set()
-                        if not enforce_strict:
-                            finished_tail_grids[u_idx] = actual_grid
-                    if enforce_strict and actual_grid != (pred_tok, pred_nx, pred_ny):
-                        ring.mark_streaming_aborted(al.slot_idx, al.generation)
-                        raise ValueError(
-                            f"streaming grid mismatch: predicted {(pred_tok, pred_nx, pred_ny)}, "
-                            f"actual {actual_grid}"
-                        )
-                ring.pin_cache(al.slot_idx, al.generation)
-                ref = _vshm.ShmSlotRef(
-                    ring,
-                    al.slot_idx,
-                    al.generation,
-                    key,
-                    int(meta["payload_bytes"]),
-                    n_tokens,
-                )
-                with pool.cache_lock:
-                    pool.cache[key] = (ref, n_tokens)
-                    pool._cache_misses += 1
-                return {"meta": meta, "ref": ref, "n_tokens": n_tokens}
-            except Exception as exc:  # noqa: BLE001
-                if pool._is_image_format_error(exc) or "streaming grid mismatch" in str(exc):
-                    ring.mark_streaming_aborted(al.slot_idx, al.generation)
-                    ring.release_aborted_write(al.slot_idx, al.generation)
-                    raise
-                worker_ok = False
-                last_err = exc
-                continue
-            finally:
-                pool._release_worker(slot, healthy=worker_ok)
+            raise
 
     wave0_indices = uncached_indices[:wave0_n]
     tail_indices = uncached_indices[wave0_n:]
@@ -409,8 +454,8 @@ def try_encode_all_streaming(
                 grid_matched = False
     except Exception:
         handle.finish_and_cleanup()
-        if not pre_prepared_pbytes:
-            for u_idx in tail_indices:
+        for u_idx in tail_indices:
+            if u_idx not in futures or futures[u_idx].cancelled():
                 ring.release_aborted_write(allocs[u_idx].slot_idx, allocs[u_idx].generation)
         raise
 
@@ -497,7 +542,7 @@ def try_encode_all_streaming(
     except Exception:
         handle.finish_and_cleanup()
         for u_idx in tail_indices:
-            if u_idx not in futures:
+            if u_idx not in futures or futures[u_idx].cancelled():
                 ring.release_aborted_write(allocs[u_idx].slot_idx, allocs[u_idx].generation)
         raise
 
@@ -517,3 +562,4 @@ def _refresh_env_settings(cfg: dict[str, Any] | None = None) -> None:
 
 def install(server_ns: dict[str, Any]) -> None:
     server_ns["vision_stream_prefill_enabled"] = vision_stream_prefill_enabled
+    server_ns["vision_stream_min_workers"] = vision_stream_min_workers

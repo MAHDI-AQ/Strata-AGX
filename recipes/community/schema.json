@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/MAHDI-AQ/Strata-AGX/recipes/community/schema.json",
+  "$id": "https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/recipes/community/schema.json",
   "title": "Strata-AGX Community Recipe",
   "description": "Schema for drop-in Strata-AGX consumer multi-GPU serving recipes.",
   "type": "object",

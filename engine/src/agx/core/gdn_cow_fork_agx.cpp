@@ -263,7 +263,7 @@ bool GdnCowForkPool::execute_copy_stage_locked(int32_t device, const std::vector
     if (!backend_.clone_batch) return false;
 
     // Cross-stream GPU ordering: if any source block has a pending write on a DIFFERENT stream,
-    // enqueue a lightweight GPU-side cudaStreamWaitEvent (zero host sync stall!).
+    // enqueue a lightweight GPU-side cudaStreamWaitEvent (zero host sync stall).
     if (backend_.wait_event) {
         std::unordered_set<uint32_t> waited;
         for (const CopyOp& op : ops) {
@@ -338,7 +338,7 @@ bool GdnCowForkPool::plan_evacuate_block_locked(uint32_t target_bid, int32_t ski
     if (sharers.empty()) return true;
 
     // Fast path 1: exactly one other sharer whose own fixed home block is currently unreferenced.
-    // Materialize it directly into its own home buffer (0 extra snapshot VRAM!).
+    // Materialize it directly into its own home buffer (0 extra snapshot VRAM).
     if (sharers.size() == 1u) {
         SlotEntry* s = sharers[0];
         if (s->pinned_home && layer < static_cast<int32_t>(s->home_blocks.size())) {
@@ -501,7 +501,7 @@ bool GdnCowForkPool::fork_session(int32_t src_slot, int32_t dst_slot, void* stre
         ++stats_.replay_ssm_invalidations;
     }
 
-    // O(1) per-layer pointer/refcount bump (0 bytes copied, 0 GPU launches!).
+    // O(1) per-layer pointer/refcount bump (0 bytes copied, 0 GPU launches).
     // Increment src refcounts BEFORE decrementing dst refcounts to preserve ping-pong fork safety.
     for (int32_t l = 0; l < src.n_layers; ++l) {
         const uint32_t src_bid = src.layer_blocks[static_cast<size_t>(l)];
@@ -521,7 +521,7 @@ bool GdnCowForkPool::materialize_layers_locked(SlotEntry& slot, int32_t layer_be
     if (layer_begin < 0 || layer_end > slot.n_layers || layer_begin >= layer_end) return false;
 
     // Step 1: O(1) read-only check — if every requested layer is already exclusive (& resident in home if pinned),
-    // return immediately with ZERO copies and ZERO capture interference!
+    // return immediately with ZERO copies and ZERO capture interference.
     bool needs_work = false;
     for (int32_t l = layer_begin; l < layer_end; ++l) {
         const uint32_t cur_bid = slot.layer_blocks[static_cast<size_t>(l)];
@@ -541,7 +541,7 @@ bool GdnCowForkPool::materialize_layers_locked(SlotEntry& slot, int32_t layer_be
         return true;
     }
 
-    // Step 2: Strict CUDA Graph capture guard — NEVER allocate/mutate refcounts or launch COW copies inside capture!
+    // Step 2: Strict CUDA Graph capture guard — NEVER allocate/mutate refcounts or launch COW copies inside capture.
     if (backend_.is_capturing && backend_.is_capturing(stream)) {
         ++stats_.capture_blocked;
         return false;
@@ -554,6 +554,7 @@ bool GdnCowForkPool::materialize_layers_locked(SlotEntry& slot, int32_t layer_be
     std::vector<CopyOp> stage2_copies;
     std::vector<RebindOp> stage2_rebinds;
     std::vector<uint32_t> acquired_snaps;
+    std::vector<float*> stage1_replay_inval;
     std::vector<float*> replay_inval;
     uint64_t plan_promotions = 0;
     uint64_t plan_direct_evacs = 0;
@@ -573,7 +574,7 @@ bool GdnCowForkPool::materialize_layers_locked(SlotEntry& slot, int32_t layer_be
                 if (blocks_[home_bid].refcount <= 1u) continue;
                 // Parent holds its own home block while other children still share it: evacuate children first.
                 if (!plan_evacuate_block_locked(home_bid, slot.slot_id, l, slot.device, slot.layer_bytes,
-                                                stage1_copies, stage1_rebinds, acquired_snaps, replay_inval,
+                                                stage1_copies, stage1_rebinds, acquired_snaps, stage1_replay_inval,
                                                 plan_promotions, plan_direct_evacs)) {
                     rollback_snaps();
                     return false;
@@ -583,7 +584,7 @@ bool GdnCowForkPool::materialize_layers_locked(SlotEntry& slot, int32_t layer_be
                 // First evacuate any third party still referencing this slot's home_bid (rare transitive case).
                 if (blocks_[home_bid].refcount > 0u) {
                     if (!plan_evacuate_block_locked(home_bid, slot.slot_id, l, slot.device, slot.layer_bytes,
-                                                    stage1_copies, stage1_rebinds, acquired_snaps, replay_inval,
+                                                    stage1_copies, stage1_rebinds, acquired_snaps, stage1_replay_inval,
                                                     plan_promotions, plan_direct_evacs)) {
                         rollback_snaps();
                         return false;
@@ -626,6 +627,13 @@ bool GdnCowForkPool::materialize_layers_locked(SlotEntry& slot, int32_t layer_be
         if (!stage1_rebinds.empty()) {
             apply_rebinds_locked(stage1_rebinds);
         }
+        if (backend_.invalidate_replay_ssm && !stage1_replay_inval.empty()) {
+            std::unordered_set<float*> unique_s1(stage1_replay_inval.begin(), stage1_replay_inval.end());
+            for (float* base : unique_s1) {
+                backend_.invalidate_replay_ssm(base, stream);
+                ++stats_.replay_ssm_invalidations;
+            }
+        }
         // Return any unused snaps from stage 2 (refcount == 0).
         for (uint32_t sb : acquired_snaps) {
             if (blocks_[sb].refcount == 0u) return_snapshot_block_locked(sb);
@@ -638,8 +646,9 @@ bool GdnCowForkPool::materialize_layers_locked(SlotEntry& slot, int32_t layer_be
     if (!stage2_rebinds.empty()) apply_rebinds_locked(stage2_rebinds);
 
     // Step 6: Invalidate ReplaySSM rings on all slots whose physical state moved / reset.
-    if (backend_.invalidate_replay_ssm && (!replay_inval.empty() || detach_only)) {
-        std::unordered_set<float*> unique_bases(replay_inval.begin(), replay_inval.end());
+    if (backend_.invalidate_replay_ssm && (!stage1_replay_inval.empty() || !replay_inval.empty() || detach_only)) {
+        std::unordered_set<float*> unique_bases(stage1_replay_inval.begin(), stage1_replay_inval.end());
+        unique_bases.insert(replay_inval.begin(), replay_inval.end());
         if (detach_only && slot.home_base != nullptr) unique_bases.insert(slot.home_base);
         for (float* base : unique_bases) {
             backend_.invalidate_replay_ssm(base, stream);
@@ -706,25 +715,22 @@ bool GdnCowForkPool::unregister_slot(int32_t slot_id, void* stream) noexcept {
     if (it == slots_.end()) return false;
     SlotEntry& slot = it->second;
 
-    // Step 1: Release this slot's own logical references first.
-    for (int32_t l = 0; l < slot.n_layers; ++l) {
-        const uint32_t old_bid = slot.layer_blocks[static_cast<size_t>(l)];
-        slot.layer_blocks[static_cast<size_t>(l)] = 0u;
-        release_block_ref_locked(old_bid);
-    }
-
-    // Step 2: If this slot owns fixed home blocks whose VRAM is about to be freed by caller, evacuate
-    // EVERY remaining slot that still points into `slot.home_blocks[l]` before returning!
+    // Transactional evacuation: plan and execute evacuation of all OTHER slots pointing into
+    // `slot.home_blocks[l]` BEFORE mutating `slot.layer_blocks` or releasing `slot`'s own refs,
+    // so any planning/copy failure leaves `slot` 100% intact and returns false cleanly.
     bool evacuated_any = false;
+    std::vector<CopyOp> copies;
+    std::vector<RebindOp> rebinds;
+    std::vector<uint32_t> acquired_snaps;
+    std::vector<float*> stage1_replay_inval;
+    std::vector<float*> replay_inval;
+    uint64_t promos = 0, direct = 0;
     if (slot.pinned_home) {
-        std::vector<CopyOp> copies;
-        std::vector<RebindOp> rebinds;
-        std::vector<uint32_t> acquired_snaps;
-        std::vector<float*> replay_inval;
-        uint64_t promos = 0, direct = 0;
         for (int32_t l = 0; l < slot.n_layers; ++l) {
             const uint32_t hbid = slot.home_blocks[static_cast<size_t>(l)];
-            if (hbid != 0u && blocks_[hbid].refcount > 0u) {
+            if (hbid == 0u || hbid >= blocks_.size()) continue;
+            const uint32_t self_ref = (slot.layer_blocks[static_cast<size_t>(l)] == hbid) ? 1u : 0u;
+            if (blocks_[hbid].refcount > self_ref) {
                 if (!plan_evacuate_block_locked(hbid, slot.slot_id, l, slot.device, slot.layer_bytes,
                                                 copies, rebinds, acquired_snaps, replay_inval, promos, direct)) {
                     for (uint32_t sb : acquired_snaps) return_snapshot_block_locked(sb);
@@ -739,6 +745,16 @@ bool GdnCowForkPool::unregister_slot(int32_t slot_id, void* stream) noexcept {
             }
             evacuated_any = true;
         }
+    }
+
+    // Commit phase (infallible): release this slot's own logical references, apply rebinds, and tear down home blocks.
+    for (int32_t l = 0; l < slot.n_layers; ++l) {
+        const uint32_t old_bid = slot.layer_blocks[static_cast<size_t>(l)];
+        slot.layer_blocks[static_cast<size_t>(l)] = 0u;
+        release_block_ref_locked(old_bid);
+    }
+
+    if (slot.pinned_home) {
         if (!rebinds.empty()) {
             apply_rebinds_locked(rebinds);
         }
@@ -752,7 +768,7 @@ bool GdnCowForkPool::unregister_slot(int32_t slot_id, void* stream) noexcept {
         stats_.parent_promotions += promos;
         stats_.direct_evacuations += direct;
 
-        // Ensure all evacuation kernels finish reading `home_base` before caller invokes cudaFree!
+        // Ensure all evacuation kernels finish reading `home_base` before caller invokes cudaFree.
         if (evacuated_any && backend_.sync_stream) {
             (void) backend_.sync_stream(slot.device, stream);
         }
@@ -1052,7 +1068,7 @@ bool gdn_cow_try_checkpoint_copy_agx(const strata::core::SessionState& from,
         return strata::core::conversation_checkpoint_copy(from, to, ids, g, error, queued);
     }
 
-    // O(1) instant GPU COW fork for all GDN layers on the caller's active stream (0 bytes copied, < 0.01 ms!).
+    // O(1) instant GPU COW fork for all GDN layers on the caller's active stream (0 bytes copied, < 0.01 ms).
     if (!GdnCowForkPool::instance().fork_session(src_sid, dst_sid, stream)) {
         return strata::core::conversation_checkpoint_copy(from, to, ids, g, error, queued);
     }
@@ -1068,13 +1084,26 @@ bool gdn_cow_try_checkpoint_copy_agx(const strata::core::SessionState& from,
         if (ver_cs != meta_cs) {
             cudaEvent_t fence = nullptr;
             if (cudaEventCreateWithFlags(&fence, cudaEventDisableTiming) == cudaSuccess) {
-                if (cudaEventRecord(fence, ver_cs) == cudaSuccess) {
-                    (void) cudaStreamWaitEvent(meta_cs, fence, 0u);
+                bool wait_ok = false;
+                if (cudaEventRecord(fence, ver_cs) == cudaSuccess &&
+                    cudaStreamWaitEvent(meta_cs, fence, 0u) == cudaSuccess) {
+                    wait_ok = true;
+                } else {
+                    (void) cudaGetLastError();
                 }
                 (void) cudaEventDestroy(fence);
+                if (!wait_ok && cudaStreamSynchronize(ver_cs) != cudaSuccess) {
+                    error = std::string("gdn_cow_fork: fence sync failed: ") +
+                            cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
             } else {
                 (void) cudaGetLastError();
-                (void) cudaStreamSynchronize(ver_cs);
+                if (cudaStreamSynchronize(ver_cs) != cudaSuccess) {
+                    error = std::string("gdn_cow_fork: fallback sync failed: ") +
+                            cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
             }
         }
     }
@@ -1144,7 +1173,7 @@ bool session_gdn_cow_ensure_writable_layer_agx(float* gdn_state_base, int64_t lo
     const int32_t sid = GdnCowSessionRegistry::instance().find_slot(gdn_state_base);
     if (sid < 0) return true;
     // On first write to a pinned-home Strata session (e.g. layer 0 of Prefill), materialize ALL shared layers
-    // in ONE single-launch uint4 kernel so layers 1..29 hit the O(1) zero-copy fast path!
+    // in ONE single-launch uint4 kernel so layers 1..29 hit the O(1) zero-copy fast path.
     return GdnCowForkPool::instance().ensure_all_writable(sid, stream);
 }
 

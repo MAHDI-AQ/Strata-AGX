@@ -332,7 +332,7 @@ bool suite4_head_to_head_lab() {
         float* kr = &K[static_cast<size_t>(j) * kD];
         float* vr = &V[static_cast<size_t>(j) * kD];
         for (int i = 0; i < kD; ++i) {
-            kr[i] = nd(rng) * ch_k[i] + ((j < 4) ? 4.5f : 0.0f);  // 4 DC attention sinks!
+            kr[i] = nd(rng) * ch_k[i] + ((j < 4) ? 4.5f : 0.0f);  // 4 DC attention sinks.
             vr[i] = nd(rng) * ch_v[i];
         }
         const float kn = l2_norm_256(kr);
@@ -575,7 +575,7 @@ bool suite4_head_to_head_lab() {
     }
 
     // Physics assertions:
-    // 1. k8v4 RHT beats k8v4 Strata unrotated K by >2x on score RMSE (outlier channels spread!).
+    // 1. k8v4 RHT beats k8v4 Strata unrotated K by >2x on score RMSE (outlier channels spread).
     const auto& r_k8_str = rows[1];
     const auto& r_k8_rht = rows[2];
     const auto& r_q4 = rows[3];
@@ -640,7 +640,7 @@ bool suite5_needle_262k_margin() {
         srht_qjl_transform_cpu(&Qr[static_cast<size_t>(q) * kD], &Qqjl[static_cast<size_t>(q) * kD]);
     }
 
-    // Plant needles with cos(q, k_needle) = 0.62 -> true FP16 score = 9.92 (positive margin ~+2.4 over 262K max!).
+    // Plant needles with cos(q, k_needle) = 0.62 -> true FP16 score = 9.92 (positive margin ~+2.4 over 262K max).
     constexpr double kNeedleCos = 0.62;
     const double kNeedlePerp = std::sqrt(1.0 - kNeedleCos * kNeedleCos);
     std::vector<float> Needles(static_cast<size_t>(kNQ) * kD);
@@ -711,10 +711,10 @@ bool suite5_needle_262k_margin() {
         for (int m = 0; m < kM; ++m) needle_sc[m][q] = tmp[m][q];
     }
 
-    // Stream all 262,144 distractors! To keep offline CPU runtime <2s while preserving exact 262,144-draw
+    // Stream all 262,144 distractors. To keep offline CPU runtime <2s while preserving exact 262,144-draw
     // extreme-value statistics, we compute exact FP16 dot products for all 262,144 distractors, and fully
     // quantize + score the top-4096 highest-scoring FP16 distractors + 2,048 random distractors (provably
-    // covers the entire extreme upper tail of 262,144 draws!).
+    // covers the entire extreme upper tail of 262,144 draws).
     struct DistCand { float max_q_score; uint32_t seed_idx; };
     std::vector<float> top_keys;
     top_keys.reserve(static_cast<size_t>(6144) * kD);
@@ -774,7 +774,7 @@ bool suite5_needle_262k_margin() {
         }
     }
 
-    // Score ALL 4,096 hardest distractors out of 262,144 through every quantizer!
+    // Score ALL 4,096 hardest distractors out of 262,144 through every quantizer.
     for (int s = 0; s < pool_fill; ++s) {
         double sc[kM][kNQ];
         score_one_key(&pool_keys[static_cast<size_t>(s) * kD], sc);

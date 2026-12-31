@@ -1,21 +1,10 @@
-// src/agx/cuda/vulcan_sparsity_vit_fp8_vit.cu - AD102 (sm_89) Exclusive Native FP8 E4M3
-// Tensor-Core GEMM for Vision Transformer (`STRATA_VIT_FP8_TC=1|2`, default=0).
-//
-// NOTE: File ends with `*_vit.cu` (NOT `*_agx.cu`) so it does NOT auto-glob into `strata_kernels`;
-// attached cleanly to `strata_vit_own` + standalone sparsity GPU test inside `agx_vulcan_sparsity.cmake`.
-//
-// Dual Modes:
-//   - Mode 1 (`STRATA_VIT_FP8_TC=1`): cuBLASLt FP8 E4M3 TN (`CUDA_R_8F_E4M3 x E4M3 -> FP32`) with
-//     dynamic per-tensor activation scaling (`amax/448`), `cvt.rn.satfinite.e4m3x2.f32`, `FAST_ACCUM`
-//     (default 1 = 660.6 TF/s on AD102; `STRATA_VIT_FP8_FAST_ACCUM=0` tests 330.3 TF/s F32 accum),
-//     automatic `ceil16(M)` scratch pad (handles 1080p merger M=120 & odd 1337x777 M=1029 cleanly!).
-//   - Mode 2 (`STRATA_VIT_FP8_TC=2`): Custom 0-spill sm_89 `QMMA.16832.F32.E4M3.E4M3` per-row
-//     activation x per-channel weight GEMM (64x64x64 double-buffered cp.async.cg + bank-conflict-free
-//     XOR-swizzled ldmatrix.x4 + fused FP32 epilogue `acc * scale_x[m] * scale_w[n]` + exact odd-M/N
-//     bounds masking) — shields 1px 1440p micro-text OCR against per-tensor outlier clipping!
-//
-// Clean sm_86 Fallback: All e4m3/QMMA PTX is strictly fenced under `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)`
-// (0 spills on sm_86 & sm_89); runtime `cc < 89` returns false -> byte-identical K_HF cublasGemmEx.
+// src/agx/cuda/vulcan_sparsity_vit_fp8_vit.cu - sm_89 FP8 E4M3 Tensor-Core GEMM for ViT
+// (`STRATA_VIT_FP8_TC=1|2`, default 0). Named `*_vit.cu` so it attaches to `strata_vit_own`
+// via `agx_vulcan_sparsity.cmake` rather than `strata_kernels`.
+//   - Mode 1: cuBLASLt FP8 E4M3 TN with per-tensor dynamic scaling (`STRATA_VIT_FP8_FAST_ACCUM`,
+//     default 1; `0` uses FP32 accumulation) and `ceil16(M)` scratch padding for odd M.
+//   - Mode 2: 0 B ptxas reg-spill sm_89 `QMMA.16832.F32.E4M3.E4M3` per-row x per-channel GEMM.
+// Guarded by `__CUDA_ARCH__ >= 890`; `cc < 89` returns false and falls back to upstream FP16 cuBLAS.
 
 #ifndef STRATA_AGX_VULCAN_VIT_FP8
 #define STRATA_AGX_VULCAN_VIT_FP8 1
@@ -139,19 +128,25 @@ k_vit_fp8_amax_16_kernel(const uint16_t* __restrict__ src, size_t n, int dtype,
     }
 }
 
+[[maybe_unused]] __device__ __forceinline__ float vit_fp8_finite_scale(float s) {
+    return isfinite(s) ? s : 0.0f;
+}
+
 __global__ void __launch_bounds__(256, 4)
 k_vit_fp8_quant_pt_pad16_kernel(const uint16_t* __restrict__ src, int M, int M_pad, int K,
                                 int dtype, const float* __restrict__ d_amax,
                                 float* __restrict__ d_scale_out,
                                 uint8_t* __restrict__ dst) {
-    const float a = *d_amax;
+    const float a_raw = *d_amax;
+    const float a = (isfinite(a_raw) && a_raw > 1e-30f) ? a_raw : 0.0f;
     if (blockIdx.x == 0 && threadIdx.x == 0 && d_scale_out != nullptr) {
-        *d_scale_out = (a > 1e-30f) ? (a * (1.0f / kVulcanFp8E4M3Max)) : 1.0f;
+        *d_scale_out = (a > 0.0f) ? (a * (1.0f / kVulcanFp8E4M3Max)) : 1.0f;
     }
-    const float inv = (a > 1e-30f) ? (kVulcanFp8E4M3Max / a) : 0.0f;
+    const float inv = (a > 0.0f) ? (kVulcanFp8E4M3Max / a) : 0.0f;
     const size_t total8 = (static_cast<size_t>(M_pad) * static_cast<size_t>(K)) >> 3;
     const size_t valid8 = (static_cast<size_t>(M) * static_cast<size_t>(K)) >> 3;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const bool src_aligned16 = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u);
     const uint4* src8 = reinterpret_cast<const uint4*>(src);
     uint2* dst8 = reinterpret_cast<uint2*>(dst);
 
@@ -159,10 +154,22 @@ k_vit_fp8_quant_pt_pad16_kernel(const uint16_t* __restrict__ src, int M, int M_p
         if (idx >= valid8) {
             dst8[idx] = make_uint2(0u, 0u);
         } else {
-            const uint4 v = src8[idx];
             float f0, f1, f2, f3, f4, f5, f6, f7;
-            unpack_4src16(make_uint2(v.x, v.y), dtype, f0, f1, f2, f3);
-            unpack_4src16(make_uint2(v.z, v.w), dtype, f4, f5, f6, f7);
+            if (src_aligned16) {
+                const uint4 v = src8[idx];
+                unpack_4src16(make_uint2(v.x, v.y), dtype, f0, f1, f2, f3);
+                unpack_4src16(make_uint2(v.z, v.w), dtype, f4, f5, f6, f7);
+            } else {
+                const size_t base = idx << 3;
+                f0 = load_src16_as_f32(src + base + 0, dtype);
+                f1 = load_src16_as_f32(src + base + 1, dtype);
+                f2 = load_src16_as_f32(src + base + 2, dtype);
+                f3 = load_src16_as_f32(src + base + 3, dtype);
+                f4 = load_src16_as_f32(src + base + 4, dtype);
+                f5 = load_src16_as_f32(src + base + 5, dtype);
+                f6 = load_src16_as_f32(src + base + 6, dtype);
+                f7 = load_src16_as_f32(src + base + 7, dtype);
+            }
             const uint32_t q0 = cvt_4f32_to_e4m3x4_sat(f0 * inv, f1 * inv, f2 * inv, f3 * inv);
             const uint32_t q1 = cvt_4f32_to_e4m3x4_sat(f4 * inv, f5 * inv, f6 * inv, f7 * inv);
             dst8[idx] = make_uint2(q0, q1);
@@ -176,19 +183,28 @@ k_vit_fp8_widen_f16_to_f32_kernel(const uint16_t* __restrict__ src_f16,
                                   size_t n_elems) {
     const size_t n4 = n_elems >> 2;
     const uint2* src4 = reinterpret_cast<const uint2*>(src_f16);
+    const bool dst_aligned16 = ((reinterpret_cast<uintptr_t>(dst_f32) & 15u) == 0u);
     float4* dst4 = reinterpret_cast<float4*>(dst_f32);
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += stride) {
         const uint2 v = src4[i];
         const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
         const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
-        dst4[i] = make_float4(p0.x, p0.y, p1.x, p1.y);
+        if (dst_aligned16) {
+            dst4[i] = make_float4(p0.x, p0.y, p1.x, p1.y);
+        } else {
+            const size_t base = i << 2;
+            dst_f32[base + 0] = p0.x;
+            dst_f32[base + 1] = p0.y;
+            dst_f32[base + 2] = p1.x;
+            dst_f32[base + 3] = p1.y;
+        }
     }
 }
 
 // ---- Single-Pass Register-Cached Per-Row / Per-Channel Dynamic E4M3 Quantizer (Mode 2 QMMA) ----
-// 1 CTA (256 threads) per row `r`; caches <= 5 uint2s/thread (K <= 5120 -> ALL ViT shapes!) in
-// SSA scalar registers via compile-time unroll -> 0 spills, 2x less global memory traffic!
+// 1 CTA (256 threads) per row `r`; caches <= 5 uint2s/thread (K <= 5120 -> ALL ViT shapes) in
+// SSA scalar registers via compile-time unroll -> 0 B ptxas reg-spills, 2x less global memory traffic.
 __global__ void __launch_bounds__(256, 4)
 k_vit_fp8_quant_per_row_kernel(const uint16_t* __restrict__ src, int rows, int cols, int dtype,
                                uint8_t* __restrict__ dst_e4m3, float* __restrict__ dst_scale) {
@@ -278,10 +294,10 @@ k_vit_fp8_quant_per_row_kernel(const uint16_t* __restrict__ src, int rows, int c
 }
 
 // =================================================================================================
-// Mode 2: Custom 0-Spill AD102 sm_89 QMMA.16832.F32.E4M3.E4M3 Per-Row x Per-Channel GEMM
+// Mode 2: Custom 0-Reg-Spill AD102 sm_89 QMMA.16832.F32.E4M3.E4M3 Per-Row x Per-Channel GEMM
 // Tile: BM=128, BN=64, BK=64, 2-stage cp.async.cg (fast interior 16B + safe boundary), 24 KiB SMEM,
 // 0-way bank-conflict XOR swizzle (`sw_c = c ^ ((r >> 1) & 3)`), 256 threads (8 warps, each 32x32),
-// vectorized float2 epilogue (`STG.E.64`), arbitrary odd M/N!
+// vectorized float2 epilogue (`STG.E.64`), arbitrary odd M/N.
 // =================================================================================================
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
@@ -361,7 +377,7 @@ k_vit_fp8_qmma_per_row_kernel(const uint8_t* __restrict__ A_e4m3,
                               float* __restrict__ Y_f32,
                               int M, int N, int K) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    // 2 stages x (128x64 A + 64x64 W) = 24,576 B static SMEM -> 2x weight reuse, 3 CTAs/SM!
+    // 2 stages x (128x64 A + 64x64 W) = 24,576 B static SMEM -> 2x weight reuse, 3 CTAs/SM.
     __shared__ __align__(16) uint8_t sA[2][128][64];
     __shared__ __align__(16) uint8_t sW[2][64][64];
 
@@ -374,7 +390,7 @@ k_vit_fp8_qmma_per_row_kernel(const uint8_t* __restrict__ A_e4m3,
     const int wn = (warp & 1) * 32;   // 0, 32
 
     // Loader mapping: 256 threads -> ld_r in [0..63], ld_c in [0..3] (16B chunk in K=64).
-    // Note ((ld_r + 64) >> 1) & 3 == (ld_r >> 1) & 3 so sw_c is identical for both A halves & W!
+    // Note ((ld_r + 64) >> 1) & 3 == (ld_r >> 1) & 3 so sw_c is identical for both A halves & W.
     const int ld_r = tid >> 2;
     const int ld_c = tid & 3;
     const int sw_c = ld_c ^ ((ld_r >> 1) & 3);
@@ -423,7 +439,7 @@ k_vit_fp8_qmma_per_row_kernel(const uint8_t* __restrict__ A_e4m3,
                 qmma_ldmatrix_x4(b0[0], b0[1], b0[2], b0[3], &sW[cur][rW0][(c_chunk ^ ((rW0 >> 1) & 3)) << 4]);
                 qmma_ldmatrix_x4(b1[0], b1[1], b1[2], b1[3], &sW[cur][rW1][(c_chunk ^ ((rW1 >> 1) & 3)) << 4]);
             }
-            // ldmatrix.x4 for 16x32B B: {b[0], b[2]} = first n8 tile, {b[1], b[3]} = second n8 tile!
+            // ldmatrix.x4 for 16x32B B: {b[0], b[2]} = first n8 tile, {b[1], b[3]} = second n8 tile.
             qmma_m16n8k32_e4m3(acc[0][0][0], acc[0][0][1], acc[0][0][2], acc[0][0][3], a0[0], a0[1], a0[2], a0[3], b0[0], b0[2]);
             qmma_m16n8k32_e4m3(acc[0][1][0], acc[0][1][1], acc[0][1][2], acc[0][1][3], a0[0], a0[1], a0[2], a0[3], b0[1], b0[3]);
             qmma_m16n8k32_e4m3(acc[0][2][0], acc[0][2][1], acc[0][2][2], acc[0][2][3], a0[0], a0[1], a0[2], a0[3], b1[0], b1[2]);
@@ -437,22 +453,27 @@ k_vit_fp8_qmma_per_row_kernel(const uint8_t* __restrict__ A_e4m3,
         __syncthreads();
     }
 
-    // Fused per-row x per-channel FP32 dequantize epilogue (vectorized float2 STG.E.64, odd M safe!)
+    // Fused per-row x per-channel FP32 dequantize epilogue (vectorized float2 STG.E.64, odd M safe)
     const int gid = lane >> 2;
     const int tig = lane & 3;
     float2 sw_v[4];
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
         const int col0 = bn + wn + ni * 8 + (tig << 1);
-        sw_v[ni] = (col0 < N) ? *reinterpret_cast<const float2*>(scale_w + col0) : make_float2(0.0f, 0.0f);
+        if (col0 < N) {
+            const float2 raw = *reinterpret_cast<const float2*>(scale_w + col0);
+            sw_v[ni] = make_float2(vit_fp8_finite_scale(raw.x), vit_fp8_finite_scale(raw.y));
+        } else {
+            sw_v[ni] = make_float2(0.0f, 0.0f);
+        }
     }
 
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         const int r0 = bm + wm + mi * 16 + gid;
         const int r1 = r0 + 8;
-        const float sx0 = (r0 < M) ? scale_x[r0] : 0.0f;
-        const float sx1 = (r1 < M) ? scale_x[r1] : 0.0f;
+        const float sx0 = (r0 < M) ? vit_fp8_finite_scale(scale_x[r0]) : 0.0f;
+        const float sx1 = (r1 < M) ? vit_fp8_finite_scale(scale_x[r1]) : 0.0f;
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             const int col0 = bn + wn + ni * 8 + (tig << 1);
@@ -474,11 +495,11 @@ k_vit_fp8_qmma_per_row_kernel(const uint8_t* __restrict__ A_e4m3,
 }
 
 // =================================================================================================
-// Device Registry, cuBLASLt Plan Cache, and Non-Owning Weight Table (ZERO Double-Free!)
+// Device Registry, cuBLASLt Plan Cache, and Non-Owning Weight Table (ZERO Double-Free)
 // =================================================================================================
 
 struct Fp8WeightEntry {
-    const void* key_ptr = nullptr;     // Non-owning key (VitGpuImpl's DevW::p) — NEVER freed here!
+    const void* key_ptr = nullptr;     // Non-owning key (VitGpuImpl's DevW::p) — NEVER freed here.
     int rows = 0;
     int cols = 0;
     int src_dtype = kVulcanVitF16;
@@ -498,6 +519,51 @@ struct LtFp8Plan {
     cublasLtMatmulAlgo_t   algo{};
 };
 
+struct ScopedCudaDevice {
+    int prev = -1;
+    bool switched = false;
+    bool ok = false;
+
+    explicit ScopedCudaDevice(int target) noexcept {
+        if (target < 0) return;
+        const cudaError_t gd = cudaGetDevice(&prev);
+        if (gd == cudaErrorCudartUnloading || gd == cudaErrorContextIsDestroyed) return;
+        if (gd != cudaSuccess) {
+            prev = -1;
+            (void) cudaGetLastError();
+        }
+        if (prev == target) {
+            ok = true;
+            return;
+        }
+        if (cudaSetDevice(target) == cudaSuccess) {
+            switched = true;
+            ok = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+
+    ~ScopedCudaDevice() noexcept {
+        if (switched && prev >= 0) {
+            (void) cudaSetDevice(prev);
+            (void) cudaGetLastError();
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
+
+bool vit_fp8_stream_is_capturing(cudaStream_t st) noexcept {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail-closed: never cudaMalloc/cudaFree on capture query error
+    }
+    return cap_st != cudaStreamCaptureStatusNone;
+}
+
 struct VitFp8DevState {
     int cc = 0;
     cublasLtHandle_t lt = nullptr;
@@ -510,6 +576,7 @@ struct VitFp8DevState {
     size_t    c_pad_cap = 0;
     uint16_t* d_c_f16 = nullptr;          // [M_pad * N] when out_f16 == true (CUDA_R_16F + widen)
     size_t    c_f16_cap = 0;
+    uint64_t  scratch_epoch = 0;
     std::vector<Fp8WeightEntry> weights;
     std::map<std::tuple<int, int, int, int>, LtFp8Plan> lt_plans;
     VulcanVitFp8Stats stats{};
@@ -548,41 +615,67 @@ void destroy_lt_plan(LtFp8Plan& p) noexcept {
 }
 
 bool ensure_act_scratch_locked(VitFp8DevState& ds, size_t act_bytes, size_t rows_need,
-                               size_t c_pad_elems, size_t c_f16_elems = 0) noexcept {
-    if (ds.d_act_e4m3 == nullptr || ds.act_e4m3_cap < act_bytes) {
+                               size_t c_pad_elems, size_t c_f16_elems,
+                               bool capturing, cudaStream_t st) noexcept {
+    const size_t sc_need = std::max<size_t>(rows_need + 4u, 256u);
+    const bool need_act   = (ds.d_act_e4m3 == nullptr || ds.act_e4m3_cap < act_bytes);
+    const bool need_sc    = (ds.d_act_scale_vec == nullptr || ds.act_scale_cap < sc_need);
+    const bool need_cpad  = (c_pad_elems > 0 && (ds.d_c_pad == nullptr || ds.c_pad_cap < c_pad_elems));
+    const bool need_cf16  = (c_f16_elems > 0 && (ds.d_c_f16 == nullptr || ds.c_f16_cap < c_f16_elems));
+    if (!need_act && !need_sc && !need_cpad && !need_cf16) return true;
+    if (capturing) return false;
+
+    const bool freeing_old = (need_act && ds.d_act_e4m3 != nullptr) ||
+                             (need_sc && ds.d_act_scale_vec != nullptr) ||
+                             (need_cpad && ds.d_c_pad != nullptr) ||
+                             (need_cf16 && ds.d_c_f16 != nullptr);
+    if (freeing_old) {
+        (void) st;
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+
+    if (need_act) {
         const size_t cap = std::max(act_bytes, size_t(16) << 20);
         uint8_t* nb = nullptr;
         if (cudaMalloc(&nb, cap) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         if (ds.d_act_e4m3) (void) cudaFree(ds.d_act_e4m3);
         ds.d_act_e4m3 = nb;
         ds.act_e4m3_cap = cap;
+        ++ds.scratch_epoch;
     }
-    const size_t sc_need = std::max<size_t>(rows_need + 4u, 256u);
-    if (ds.d_act_scale_vec == nullptr || ds.act_scale_cap < sc_need) {
+    if (need_sc) {
         float* ns = nullptr;
         if (cudaMalloc(&ns, sc_need * sizeof(float)) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         if (ds.d_act_scale_vec) (void) cudaFree(ds.d_act_scale_vec);
         ds.d_act_scale_vec = ns;
         ds.act_scale_cap = sc_need;
+        ++ds.scratch_epoch;
     }
-    if (c_pad_elems > 0 && (ds.d_c_pad == nullptr || ds.c_pad_cap < c_pad_elems)) {
+    if (need_cpad) {
         float* nc = nullptr;
         if (cudaMalloc(&nc, c_pad_elems * sizeof(float)) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         if (ds.d_c_pad) (void) cudaFree(ds.d_c_pad);
         ds.d_c_pad = nc;
         ds.c_pad_cap = c_pad_elems;
+        ++ds.scratch_epoch;
     }
-    if (c_f16_elems > 0 && (ds.d_c_f16 == nullptr || ds.c_f16_cap < c_f16_elems)) {
+    if (need_cf16) {
         uint16_t* nh = nullptr;
         if (cudaMalloc(&nh, c_f16_elems * sizeof(uint16_t)) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         if (ds.d_c_f16) (void) cudaFree(ds.d_c_f16);
         ds.d_c_f16 = nh;
         ds.c_f16_cap = c_f16_elems;
+        ++ds.scratch_epoch;
     }
     return true;
 }
 
-bool ensure_lt_ready_locked(VitFp8DevState& ds) noexcept {
+bool ensure_lt_ready_locked(VitFp8DevState& ds, bool capturing) noexcept {
+    if (ds.lt != nullptr && ds.d_lt_ws != nullptr) return true;
+    if (capturing) return false;
     if (ds.lt == nullptr) {
         if (cublasLtCreate(&ds.lt) != CUBLAS_STATUS_SUCCESS) {
             ds.lt = nullptr;
@@ -599,9 +692,9 @@ bool ensure_lt_ready_locked(VitFp8DevState& ds) noexcept {
     return true;
 }
 
-bool ensure_weight_pt_locked(Fp8WeightEntry& e, cudaStream_t st) noexcept {
+bool ensure_weight_pt_locked(Fp8WeightEntry& e, cudaStream_t st, bool capturing) noexcept {
     if (e.d_w_pt != nullptr && e.d_scale_w_pt != nullptr) return true;
-    if (e.src_ptr == nullptr) return false;
+    if (capturing || e.src_ptr == nullptr || e.rows <= 0 || e.cols <= 0 || (e.cols % 8) != 0) return false;
     const size_t elems = static_cast<size_t>(e.rows) * static_cast<size_t>(e.cols);
     uint8_t* wbuf = nullptr;
     float* scbuf = nullptr;  // [0]=amax, [1]=scale_w
@@ -622,17 +715,19 @@ bool ensure_weight_pt_locked(Fp8WeightEntry& e, cudaStream_t st) noexcept {
     k_vit_fp8_quant_pt_pad16_kernel<<<b2, 256, 0, st>>>(
         static_cast<const uint16_t*>(e.src_ptr), e.rows, e.rows, e.cols, e.src_dtype, scbuf, scbuf + 1, wbuf);
     if (cudaGetLastError() != cudaSuccess) {
+        (void) cudaStreamSynchronize(st);
         (void) cudaFree(wbuf); (void) cudaFree(scbuf);
         return false;
     }
     e.d_w_pt = wbuf;
-    e.d_scale_w_pt = scbuf;  // scale lives at scbuf + 1!
+    e.d_scale_w_pt = scbuf;  // scale lives at scbuf + 1.
     return true;
 }
 
-bool ensure_weight_pc_locked(Fp8WeightEntry& e, cudaStream_t st) noexcept {
+bool ensure_weight_pc_locked(Fp8WeightEntry& e, cudaStream_t st, bool capturing) noexcept {
     if (e.d_w_pc != nullptr && e.d_scale_w_pc != nullptr) return true;
-    if (e.src_ptr == nullptr) return false;
+    if (capturing || e.src_ptr == nullptr || e.rows <= 0 || e.cols <= 0 || (e.cols % 4) != 0 ||
+        (reinterpret_cast<uintptr_t>(e.src_ptr) & 7u) != 0u) return false;
     const size_t elems = static_cast<size_t>(e.rows) * static_cast<size_t>(e.cols);
     uint8_t* wbuf = nullptr;
     float* scbuf = nullptr;
@@ -646,6 +741,7 @@ bool ensure_weight_pc_locked(Fp8WeightEntry& e, cudaStream_t st) noexcept {
     k_vit_fp8_quant_per_row_kernel<<<static_cast<unsigned>(e.rows), 256, 0, st>>>(
         static_cast<const uint16_t*>(e.src_ptr), e.rows, e.cols, e.src_dtype, wbuf, scbuf);
     if (cudaGetLastError() != cudaSuccess) {
+        (void) cudaStreamSynchronize(st);
         (void) cudaFree(wbuf); (void) cudaFree(scbuf);
         return false;
     }
@@ -690,10 +786,8 @@ LtFp8Plan& get_lt_plan_locked(VitFp8DevState& ds, int N, int M_pad, int K, bool 
         int got = 0;
         if (cublasLtMatmulAlgoGetHeuristic(ds.lt, p.op, p.layA, p.layB, p.layC, p.layC,
                                            pref, 8, res, &got) == CUBLAS_STATUS_SUCCESS) {
-            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
             const bool can_tune = (got > 1 && d_w_pt != nullptr && d_act_e4m3 != nullptr && d_c_tune != nullptr &&
-                                   cudaStreamIsCapturing(st, &cap_st) == cudaSuccess &&
-                                   cap_st == cudaStreamCaptureStatusNone);
+                                   !vit_fp8_stream_is_capturing(st));
             if (can_tune) {
                 cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                 const bool ev_ok = (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess);
@@ -795,25 +889,34 @@ bool vulcan_vit_fp8_register_weight(int device, const void* key_ptr, const void*
 
     std::lock_guard<std::mutex> lk(vit_fp8_global().mu);
     if (query_cc_locked(device) < 89) return false;
-    if (cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) return false;
 
     auto& ds = vit_fp8_global().dev[device];
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (vit_fp8_stream_is_capturing(st)) return false;
+    if (rows <= 0 || cols <= 0 || (cols % 8) != 0) return false;
+    if (mode == 2 && (reinterpret_cast<uintptr_t>(d_src_16) & 7u) != 0u) return false;
 
     for (auto& e : ds.weights) {
         if (e.key_ptr == key_ptr) {
-            // Caller may have freed and reallocated key_ptr with a new matrix/shape: flush cached FP8 copies!
-            if (st != nullptr) (void) cudaStreamSynchronize(st);
+            // Caller may have freed and reallocated key_ptr with a new matrix/shape: flush cached FP8 copies.
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
             if (e.d_w_pt)       { (void) cudaFree(e.d_w_pt);       e.d_w_pt = nullptr; }
             if (e.d_scale_w_pt) { (void) cudaFree(e.d_scale_w_pt); e.d_scale_w_pt = nullptr; }
             if (e.d_w_pc)       { (void) cudaFree(e.d_w_pc);       e.d_w_pc = nullptr; }
             if (e.d_scale_w_pc) { (void) cudaFree(e.d_scale_w_pc); e.d_scale_w_pc = nullptr; }
+            ++ds.scratch_epoch;
             (void) cudaGetLastError();
             e.rows = rows;
             e.cols = cols;
             e.src_dtype = src_dtype;
             e.src_ptr = d_src_16;
-            const bool ok = (mode == 2) ? ensure_weight_pc_locked(e, st) : ensure_weight_pt_locked(e, st);
+            const bool ok = (mode == 2) ? ensure_weight_pc_locked(e, st, /*capturing=*/false)
+                                        : ensure_weight_pt_locked(e, st, /*capturing=*/false);
             if (ok && st == nullptr) (void) cudaStreamSynchronize(nullptr);
             return ok;
         }
@@ -825,7 +928,8 @@ bool vulcan_vit_fp8_register_weight(int device, const void* key_ptr, const void*
     ne.cols = cols;
     ne.src_dtype = src_dtype;
     ne.src_ptr = d_src_16;
-    bool ok = (mode == 2) ? ensure_weight_pc_locked(ne, st) : ensure_weight_pt_locked(ne, st);
+    bool ok = (mode == 2) ? ensure_weight_pc_locked(ne, st, /*capturing=*/false)
+                          : ensure_weight_pt_locked(ne, st, /*capturing=*/false);
     if (!ok) return false;
     if (st == nullptr) (void) cudaStreamSynchronize(nullptr);
     ds.weights.push_back(ne);
@@ -850,9 +954,15 @@ bool vulcan_vit_fp8_gemm_explicit(int device, const void* key_ptr, const void* d
         return false;
     }
     if (a_dtype != kVulcanVitF16 && a_dtype != kVulcanVitBF16) return false;
+    if (mode == 2 && (((reinterpret_cast<uintptr_t>(d_a_16) & 7u) != 0u) ||
+                      ((reinterpret_cast<uintptr_t>(d_y_f32) & 7u) != 0u))) {
+        return false;
+    }
 
     std::lock_guard<std::mutex> lk(vit_fp8_global().mu);
     if (query_cc_locked(device) < 89) return false;
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) return false;
     auto& ds = vit_fp8_global().dev[device];
 
     Fp8WeightEntry* we = nullptr;
@@ -862,10 +972,11 @@ bool vulcan_vit_fp8_gemm_explicit(int device, const void* key_ptr, const void* d
     if (we == nullptr) return false;
 
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool capturing = vit_fp8_stream_is_capturing(st);
     if (mode == 2) {
-        if (!ensure_weight_pc_locked(*we, st)) { ++ds.stats.fallbacks; return false; }
+        if (!ensure_weight_pc_locked(*we, st, capturing)) { ++ds.stats.fallbacks; return false; }
         const size_t act_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
-        if (!ensure_act_scratch_locked(ds, act_bytes, static_cast<size_t>(M), 0u, 0u)) {
+        if (!ensure_act_scratch_locked(ds, act_bytes, static_cast<size_t>(M), 0u, 0u, capturing, st)) {
             ++ds.stats.fallbacks;
             return false;
         }
@@ -884,17 +995,21 @@ bool vulcan_vit_fp8_gemm_explicit(int device, const void* key_ptr, const void* d
         return true;
     }
 
-    // Mode 1: cuBLASLt FP8 E4M3 TN with automatic ceil16(M) scratch pad + optional CUDA_R_16F output!
-    if (!ensure_lt_ready_locked(ds) || !ensure_weight_pt_locked(*we, st)) {
+    // Mode 1: cuBLASLt FP8 E4M3 TN with automatic ceil16(M) scratch pad + optional CUDA_R_16F output.
+    const int M_pad = vulcan_vit_fp8_ceil16(M);
+    if (!out_f16 && M_pad == M && ((reinterpret_cast<uintptr_t>(d_y_f32) & 15u) != 0u)) {
         ++ds.stats.fallbacks;
         return false;
     }
-    const int M_pad = vulcan_vit_fp8_ceil16(M);
+    if (!ensure_lt_ready_locked(ds, capturing) || !ensure_weight_pt_locked(*we, st, capturing)) {
+        ++ds.stats.fallbacks;
+        return false;
+    }
     const size_t act_bytes = static_cast<size_t>(M_pad) * static_cast<size_t>(K);
     const size_t pad_out_elems = static_cast<size_t>(M_pad) * static_cast<size_t>(N);
     const size_t c_pad_elems = (!out_f16 && M_pad != M) ? pad_out_elems : 0u;
     const size_t c_f16_elems = out_f16 ? pad_out_elems : 0u;
-    if (!ensure_act_scratch_locked(ds, act_bytes, 4u, c_pad_elems, c_f16_elems)) {
+    if (!ensure_act_scratch_locked(ds, act_bytes, 4u, c_pad_elems, c_f16_elems, capturing, st)) {
         ++ds.stats.fallbacks;
         return false;
     }
@@ -923,7 +1038,7 @@ bool vulcan_vit_fp8_gemm_explicit(int device, const void* key_ptr, const void* d
                                          we->d_w_pt, ds.d_act_e4m3, c_out, st);
     if (!plan.ok) { ++ds.stats.fallbacks; return false; }
 
-    // Update scale pointers per call (different weight matrices have different d_w_scale!)
+    // Update scale pointers per call (different weight matrices have different d_w_scale)
     (void) cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_w_scale, sizeof(d_w_scale));
     (void) cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_a_scale, sizeof(d_a_scale));
 
@@ -962,8 +1077,13 @@ bool vulcan_vit_fp8_gemm_only_prequant(int device, const void* key_ptr, int M, i
         M <= 0 || N <= 0 || K <= 0 || (N % 16) != 0 || (K % 16) != 0) {
         return false;
     }
+    if (mode == 2 && ((reinterpret_cast<uintptr_t>(d_y_f32) & 7u) != 0u)) {
+        return false;
+    }
     std::lock_guard<std::mutex> lk(vit_fp8_global().mu);
     if (query_cc_locked(device) < 89) return false;
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) return false;
     auto& ds = vit_fp8_global().dev[device];
     if (ds.d_act_e4m3 == nullptr || ds.d_act_scale_vec == nullptr) return false;
 
@@ -975,6 +1095,8 @@ bool vulcan_vit_fp8_gemm_only_prequant(int device, const void* key_ptr, int M, i
 
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (mode == 2) {
+        const size_t act_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
+        if (ds.act_e4m3_cap < act_bytes || ds.act_scale_cap < static_cast<size_t>(M)) return false;
         if (we->d_w_pc == nullptr || we->d_scale_w_pc == nullptr) return false;
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 127) / 128));
         k_vit_fp8_qmma_per_row_kernel<<<grid, 256, 0, st>>>(
@@ -989,6 +1111,16 @@ bool vulcan_vit_fp8_gemm_only_prequant(int device, const void* key_ptr, int M, i
 
     if (we->d_w_pt == nullptr || we->d_scale_w_pt == nullptr || ds.lt == nullptr || ds.d_lt_ws == nullptr) return false;
     const int M_pad = vulcan_vit_fp8_ceil16(M);
+    const size_t act_bytes = static_cast<size_t>(M_pad) * static_cast<size_t>(K);
+    const size_t pad_out_elems = static_cast<size_t>(M_pad) * static_cast<size_t>(N);
+    if (ds.act_e4m3_cap < act_bytes || ds.act_scale_cap < 2u) return false;
+    if (out_f16) {
+        if (ds.d_c_f16 == nullptr || ds.c_f16_cap < pad_out_elems) return false;
+    } else if (M_pad != M) {
+        if (ds.d_c_pad == nullptr || ds.c_pad_cap < pad_out_elems) return false;
+    } else if ((reinterpret_cast<uintptr_t>(d_y_f32) & 15u) != 0u) {
+        return false;
+    }
     const float* const d_w_scale = we->d_scale_w_pt + 1;
     const float* const d_a_scale = ds.d_act_scale_vec + 1;
     void* const c_out = out_f16 ? static_cast<void*>(ds.d_c_f16)
@@ -1000,11 +1132,14 @@ bool vulcan_vit_fp8_gemm_only_prequant(int device, const void* key_ptr, int M, i
     (void) cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_w_scale, sizeof(d_w_scale));
     (void) cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_a_scale, sizeof(d_a_scale));
     const float alpha = 1.0f, beta = 0.0f;
-    return cublasLtMatmul(ds.lt, plan.op, &alpha,
-                          we->d_w_pt, plan.layA,
-                          ds.d_act_e4m3, plan.layB,
-                          &beta, c_out, plan.layC, c_out, plan.layC,
-                          &plan.algo, ds.d_lt_ws, kLtWsBytes, st) == CUBLAS_STATUS_SUCCESS;
+    if (cublasLtMatmul(ds.lt, plan.op, &alpha,
+                       we->d_w_pt, plan.layA,
+                       ds.d_act_e4m3, plan.layB,
+                       &beta, c_out, plan.layC, c_out, plan.layC,
+                       &plan.algo, ds.d_lt_ws, kLtWsBytes, st) != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    return true;
 }
 
 bool vulcan_vit_fp8_gemm(int device, const void* key_ptr, const void* d_a_16, int a_dtype,
@@ -1026,6 +1161,12 @@ bool vulcan_vit_fp8_gemm(int device, const void* key_ptr, const void* d_a_16, in
     return ok;
 }
 
+uint64_t vulcan_vit_fp8_scratch_epoch(int device) noexcept {
+    if (device < 0 || device >= kMaxDevs) return 0ull;
+    std::lock_guard<std::mutex> lk(vit_fp8_global().mu);
+    return vit_fp8_global().dev[device].scratch_epoch;
+}
+
 void vulcan_vit_fp8_release_device(int device) noexcept {
     if (device < 0 || device >= kMaxDevs) return;
 #if defined(STRATA_AGX_VIT_FP8_KGRP128)
@@ -1033,11 +1174,18 @@ void vulcan_vit_fp8_release_device(int device) noexcept {
 #else
     if (auto fn = kgrp128_bound_ops().release_device; fn != nullptr) fn(device);
 #endif
-    int cur_dev = 0;
-    if (cudaGetDevice(&cur_dev) == cudaErrorCudartUnloading) return;
     std::lock_guard<std::mutex> lk(vit_fp8_global().mu);
     auto& ds = vit_fp8_global().dev[device];
-    if (cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    const int cc_keep = ds.cc;
+    const uint64_t next_epoch = ds.scratch_epoch + 1ull;
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) {
+        ds = VitFp8DevState{};
+        ds.cc = cc_keep;
+        ds.scratch_epoch = next_epoch;
+        return;
+    }
+    (void) cudaDeviceSynchronize();
     for (auto& kv : ds.lt_plans) destroy_lt_plan(kv.second);
     ds.lt_plans.clear();
     for (auto& e : ds.weights) {
@@ -1053,9 +1201,9 @@ void vulcan_vit_fp8_release_device(int device) noexcept {
     if (ds.d_c_pad)         (void) cudaFree(ds.d_c_pad);
     if (ds.d_c_f16)         (void) cudaFree(ds.d_c_f16);
     if (ds.lt)              (void) cublasLtDestroy(ds.lt);
-    const int cc_keep = ds.cc;
     ds = VitFp8DevState{};
     ds.cc = cc_keep;
+    ds.scratch_epoch = next_epoch;
     (void) cudaGetLastError();
 }
 

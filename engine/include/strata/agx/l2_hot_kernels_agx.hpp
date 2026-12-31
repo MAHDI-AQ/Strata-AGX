@@ -5,7 +5,7 @@
 // All kernels emit sm_80+ `createpolicy.fractional.L2::evict_last.b64` (`UMOV UR*, 0x14f00000`) +
 // `ld.global.nc.L2::cache_hint` on static read-only weights ONLY (never `.nc` on peer-written RX
 // buffers, never policy hints on `cp.async.cg`), use host-guarded `uint32_t` inner-loop byte
-// offsets stripping `IMAD.WIDE`, compile with 0 STACK/LOCAL spills on sm_86 & sm_89, and preserve
+// offsets stripping `IMAD.WIDE`, compile with 0 B ptxas reg-spills on sm_86 & sm_89, and preserve
 // literal `memcmp == 0` (0.0-ULP) parity against their real upstream counterparts.
 
 #include <cstdint>

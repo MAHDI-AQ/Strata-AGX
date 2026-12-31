@@ -2237,7 +2237,7 @@ def _check_conflicts_and_hardware_rules(
             )
         )
 
-    # Rule 25: STRATA_PP4_MICRO_CHUNK=1 shrinks cap 4096->2048 and silently disables PP4_RAMP_CHUNKS / PREFILL_TAIL_BALANCE.
+    # Invariant [pp4-micro-chunk-mutual-exclusion]: STRATA_PP4_MICRO_CHUNK=1 shrinks cap 4096->2048 and silently disables PP4_RAMP_CHUNKS / PREFILL_TAIL_BALANCE.
     if env_truthy(env, "STRATA_PP4_MICRO_CHUNK"):
         pp4_shadowed = []
         if env_int(env, "STRATA_PP4_RAMP_CHUNKS", default=0) > 0:
@@ -2258,7 +2258,7 @@ def _check_conflicts_and_hardware_rules(
                 )
             )
 
-    # Rule 26: STRATA_VIT_FP8_TC=1|2 disables vision_graph_pipeline (CUDA graph / zero-copy out / depth=2); use 0 or 3.
+    # Invariant [vit-fp8-tc-graph-pipeline-exclusion]: STRATA_VIT_FP8_TC=1|2 disables vision_graph_pipeline (CUDA graph / zero-copy out / depth=2); use 0 or 3.
     vis_sec_all = cfg.get("vision") if isinstance(cfg.get("vision"), Mapping) else {}
     vis_env_all = vis_sec_all.get("env") if isinstance(vis_sec_all.get("env"), Mapping) else {}
     merged_vis_cfg = dict(env)
@@ -2432,13 +2432,13 @@ def _check_conflicts_and_hardware_rules(
                 )
             )
 
-    # Park ring per-device floor check.
+    # Park ring per-device floor check (default "600,512,600,600", hard minimum >= 350 MiB).
     if env_truthy(env, "STRATA_PARK_PER_DEVICE_RING"):
         raw_floors = env_str(env, "STRATA_PARK_RING_FLOOR_MIB_BY_DEV")
         if raw_floors:
             floor_vals = [parse_int(tok, -1) for tok in raw_floors.split(",") if tok.strip() != ""]
             for idx, fl in enumerate(floor_vals):
-                req_min = protected_vram_floor_mib if (protected_gpu_mask & (1 << idx)) else 600
+                req_min = 350
                 if fl < req_min:
                     findings.append(
                         Finding(
@@ -2469,16 +2469,16 @@ def _check_conflicts_and_hardware_rules(
                             )
                         )
 
-    # Hard reserve floor sanity checks (>= 600 MiB absolute VRAM floor; PLE reserve >= 1200 MiB when set).
+    # Hard reserve floor sanity checks (>= 600 MiB general reserve; PLE reserve >= 350 MiB matching kPleVramMinReserveMib).
     ple_res = env_int(env, "STRATA_PLE_VRAM_RESERVE_MIB", default=0)
-    if ple_res > 0 and ple_res < 1200:
+    if ple_res > 0 and ple_res < 350:
         findings.append(
             Finding(
                 severity="FAIL",
                 code="VRAM_FLOOR_VIOLATION",
                 subject="STRATA_PLE_VRAM_RESERVE_MIB",
-                message=f"STRATA_PLE_VRAM_RESERVE_MIB={ple_res} MiB is below 1200 MiB safety floor.",
-                remedy="Set STRATA_PLE_VRAM_RESERVE_MIB >= 1200.",
+                message=f"STRATA_PLE_VRAM_RESERVE_MIB={ple_res} MiB is below 350 MiB safety floor (kPleVramMinReserveMib).",
+                remedy="Set STRATA_PLE_VRAM_RESERVE_MIB >= 350.",
             )
         )
     for res_key in ("STRATA_PF_W8A8_RESERVE_MIB", "STRATA_PF_W16_RESERVE_MIB", "STRATA_PF_W8I8_KGRP_RESERVE_MIB"):

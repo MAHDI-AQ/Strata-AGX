@@ -764,6 +764,198 @@ class TestDynamicMicroBatchingAndCancellationSafety(unittest.TestCase):
             finally:
                 pool.shutdown()
 
+    def test_concurrent_2_worker_encb_small_4_slot_shm_ring_no_slot_theft_or_eviction_race(self):
+        """Deterministic 2-worker ENCB stress test on a 4-slot SHM ring (reproduces Race #1 & Race #2 before fix)."""
+        from serve.agx import vision_shm_ipc as vshm
+
+        item0_ready = threading.Event()
+        w1_entered_alloc = threading.Event()
+
+        class _ShmRaceEncbProc(_BatchPipeWorkerProc):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._rings: dict[str, vshm.VisionShmRing] = {}
+
+            def _encode_one(self, img_name: str, out_name: str) -> str:
+                raw = (self.work_dir / img_name).read_bytes()
+                dims = vbd.probe_image_dimensions(raw)
+                if dims is None:
+                    return f"ERR cannot read the image {img_name}"
+                w, h = dims
+                nx = (w + 31) // 32
+                ny = (h + 31) // 32
+                n_tok = nx * ny
+                flt = b"\x00\x00\x80\x3f" * (n_tok * 8)
+                if vshm.is_shm_uri(out_name):
+                    ring_spec, slot_idx, gen = vshm.parse_shm_uri(out_name)[0]
+                    ring = self._rings.get(ring_spec)
+                    if ring is None:
+                        ring = vshm.VisionShmRing.attach(ring_spec)
+                        self._rings[ring_spec] = ring
+                    ring.write_slot(slot_idx, gen, flt, n_tok, nx, ny, 8)
+                    return f"OK {n_tok} {nx} {ny} 8"
+                return super()._encode_one(img_name, out_name)
+
+            def write(self, line: str):
+                line = line.strip()
+                if line.startswith("ENCB "):
+                    parts = line.split()
+                    k = int(parts[1])
+                    pairs = [(parts[2 + 2 * i], parts[3 + 2 * i]) for i in range(k)]
+                    with self.tracker["lock"]:
+                        self.tracker["encb_batches"].append((self.device, k))
+                    replies = []
+                    for i, (img_n, out_n) in enumerate(pairs):
+                        replies.append(self._encode_one(img_n, out_n))
+                        # Deterministic Race #1 window: after item #0 transitions WRITING->READY,
+                        # hold while items #1..#3 encode so the peer worker allocates from the full 4-slot ring.
+                        if i == 0 and k >= 2 and vshm.is_shm_uri(out_n):
+                            item0_ready.set()
+                            w1_entered_alloc.wait(timeout=0.06)
+                            time.sleep(0.015)
+                    self._out_q.put(f"OKB {k}\n")
+                    for r in replies:
+                        self._out_q.put(r + "\n")
+                    return
+                super().write(line)
+
+            def close(self):
+                for r in self._rings.values():
+                    r.close(unlink=False)
+                self._rings.clear()
+
+        tracker = {"lock": threading.Lock(), "active": 0, "peak": 0, "encb_batches": [], "enc_calls": []}
+
+        def fake_popen(what, args, **kwargs):
+            env = kwargs.get("env") or {}
+            cwd = Path(kwargs["cwd"])
+            return _ShmRaceEncbProc(cwd, str(env.get("CUDA_VISIBLE_DEVICES", "0")), 0.005, tracker, support_encb=True)
+
+        base_env = {
+            "STRATA_VISION_ZERO_DOWNSCALE": "1",
+            "STRATA_VISION_DYNAMIC_BATCH": "1",
+            "STRATA_VISION_BATCH_WINDOW_MS": "12",
+            "STRATA_VISION_BATCH_MAX_IMAGES": "4",
+            "STRATA_VISION_BATCH_MAX_TOKENS": "16384",
+            "STRATA_VISION_PATCH_DELTA_CACHE": "0",
+            "STRATA_VISION_SHM_IPC": "1",
+            "STRATA_VISION_SHM_SLOTS": "4",
+            "STRATA_VISION_SHM_SLOT_MIB": "4",
+        }
+        vcfg = {
+            "exe": "strata-vision",
+            "mmproj": "mmproj.gguf",
+            "model": "model.gguf",
+            "gpu": True,
+            "elastic": False,
+            "max_tokens": 1024,
+            "cache_max": 64,
+        }
+        with mock.patch.dict(os.environ, base_env, clear=False), mock.patch.object(srv, "popen", side_effect=fake_popen):
+            pool = vis_mod.VisionPool(
+                vcfg,
+                [0, 2],
+                worker_factory=srv.Vision,
+                base_env=base_env,
+                lazy=False,
+                backend="cuda",
+                settle_s=0.0,
+                sleep_fn=lambda _: None,
+                cancel_exc_cls=srv.ClientGone,
+            )
+            try:
+                self.assertIsNotNone(pool._shm_ring)
+                self.assertEqual(pool._shm_ring.num_slots, 4)
+
+                # Wrap _alloc_shm_slot to signal when the second worker probes the full 4-slot ring.
+                orig_alloc = pool._agx_batch_delta._alloc_shm_slot
+
+                def _signaling_alloc(ring):
+                    res = orig_alloc(ring)
+                    if item0_ready.is_set():
+                        w1_entered_alloc.set()
+                    return res
+
+                pool._agx_batch_delta._alloc_shm_slot = _signaling_alloc
+
+                # Phase A (Race #1): Wave 0 fills all 4 SHM slots on worker 0; right as item #0 becomes READY,
+                # Wave 1 triggers worker 1 to allocate from the full 4-slot ring.
+                wave0_imgs = [_make_fast_png(128, 96, seed=1000 + i) for i in range(4)]
+                wave1_imgs = [_make_fast_png(128, 96, seed=2000 + i) for i in range(4)]
+                wave_out: dict[str, list[tuple[object, int]]] = {}
+                wave_err: list[BaseException] = []
+
+                def _run_wave(name: str, imgs: list[bytes], wait_for_item0: bool):
+                    try:
+                        if wait_for_item0:
+                            item0_ready.wait(timeout=2.0)
+                        encoded = pool.encode_all(imgs)
+                        # Exercise Race #2 window: brief pause before bind_slots() while peer worker allocates.
+                        time.sleep(0.01)
+                        total_sz = sum(srv.Path(p).stat().st_size for p, _ in encoded)
+                        comb = srv.combined_embeddings_path(pool.dir, total_sz)
+                        srv.write_temporary(comb, [p for p, _ in encoded])
+                        try:
+                            raw_bytes = comb.read_bytes()
+                            self.assertGreater(len(raw_bytes), 0)
+                        finally:
+                            srv.Path(comb).unlink(missing_ok=True)
+                        wave_out[name] = encoded
+                    except BaseException as exc:  # noqa: BLE001
+                        wave_err.append(exc)
+
+                t0 = threading.Thread(target=_run_wave, args=("w0", wave0_imgs, False), daemon=True)
+                t1 = threading.Thread(target=_run_wave, args=("w1", wave1_imgs, True), daemon=True)
+                t0.start()
+                t1.start()
+                t0.join(timeout=10.0)
+                t1.join(timeout=10.0)
+                self.assertFalse(t0.is_alive())
+                self.assertFalse(t1.is_alive())
+                self.assertEqual(wave_err, [], f"unexpected concurrent ENCB error: {wave_err!r}")
+                self.assertEqual(len(wave_out.get("w0", [])), 4)
+                self.assertEqual(len(wave_out.get("w1", [])), 4)
+
+                # Phase B (sustained multi-round 2-worker ENCB + bind_slots stress on the 4-slot ring):
+                stress_errs: list[BaseException] = []
+                barrier = threading.Barrier(2)
+
+                def _stress_worker(wid: int):
+                    try:
+                        barrier.wait(timeout=5.0)
+                        for rnd in range(3):
+                            imgs = [_make_fast_png(128, 96, seed=3000 + wid * 100 + rnd * 10 + j) for j in range(4)]
+                            encoded = pool.encode_all(imgs)
+                            self.assertEqual([tok for _p, tok in encoded], [12] * 4)
+                            time.sleep(0.005)
+                            total_sz = sum(srv.Path(p).stat().st_size for p, _ in encoded)
+                            comb = srv.combined_embeddings_path(pool.dir, total_sz)
+                            srv.write_temporary(comb, [p for p, _ in encoded])
+                            try:
+                                self.assertGreater(len(comb.read_bytes()), 0)
+                            finally:
+                                srv.Path(comb).unlink(missing_ok=True)
+                    except BaseException as exc:  # noqa: BLE001
+                        stress_errs.append(exc)
+
+                st0 = threading.Thread(target=_stress_worker, args=(0,), daemon=True)
+                st1 = threading.Thread(target=_stress_worker, args=(1,), daemon=True)
+                st0.start()
+                st1.start()
+                st0.join(timeout=15.0)
+                st1.join(timeout=15.0)
+                self.assertFalse(st0.is_alive())
+                self.assertFalse(st1.is_alive())
+                self.assertEqual(stress_errs, [], f"unexpected stress error: {stress_errs!r}")
+
+                # Zero leaked owner_leases across the ring once all requests have unbound!
+                for idx in range(pool._shm_ring.num_slots):
+                    st = pool._shm_ring.slot_state(idx)
+                    self.assertEqual(st["owner_leases"], 0, f"slot {idx} leaked owner_leases: {st}")
+                    self.assertEqual(st["readers_active"], 0, f"slot {idx} leaked readers_active: {st}")
+            finally:
+                pool.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

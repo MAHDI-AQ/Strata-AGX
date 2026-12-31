@@ -258,7 +258,8 @@ bool PfP2pPiecedDmaCeRouter::sync_device(int src_dev) noexcept {
 void PfP2pPiecedDmaCeRouter::shutdown() noexcept {
 #if STRATA_PF_P2P_PIECED_HAS_CUDA
     int cur_dev = -1;
-    if (cudaGetDevice(&cur_dev) == cudaErrorCudartUnloading) {
+    const cudaError_t probe = cudaGetDevice(&cur_dev);
+    if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
         return;
     }
     for (size_t d = 0u; d < kPfP2pPiecedMaxGpus; ++d) {

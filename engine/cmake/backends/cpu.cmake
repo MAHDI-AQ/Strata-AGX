@@ -20,6 +20,10 @@ macro(strata_cpu_kernels)
 add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/pack_bpe_codec.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
             src/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC include)
+# Shared C-ABI library for Zero-GIL Python plain-chunk BPE encoding (called strictly after special-token pre-splitting).
+add_library(strata_bpe SHARED src/spec/pack_bpe_codec.cpp)
+target_include_directories(strata_bpe PRIVATE include)
+target_compile_definitions(strata_bpe PRIVATE STRATA_BPE_BUILD_SHARED=1)
 if(STRATA_BUILD_TESTS)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)

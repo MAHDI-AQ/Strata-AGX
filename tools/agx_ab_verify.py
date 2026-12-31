@@ -93,7 +93,6 @@ VANILLA_SAFE_MINIMAL_ENV: dict[str, str] = {
     "STRATA_Q4_OPT": "0",
     "STRATA_RTX30_Q4": "0",
     "STRATA_DEFAULTS": "026",
-    "STRATA_CACHE_TELEMETRY": "1",
 }
 
 
@@ -136,12 +135,14 @@ def _run_arm(
         penv.update(env_override)
         penv["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
-        proc = subprocess.Popen(
-            [sys.executable, "terminal/serve/server.py", "--engine", "strata", "--port", str(port), "--config", str(cfg_path)],
-            env=penv,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        stderr_path = Path(tmp) / f"ab_{arm_name}.stderr.log"
+        with stderr_path.open("wb") as stderr_fh:
+            proc = subprocess.Popen(
+                [sys.executable, "terminal/serve/server.py", "--engine", "strata", "--port", str(port), "--config", str(cfg_path)],
+                env=penv,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_fh,
+            )
         try:
             _wait_ready(port, proc)
             for rnd in range(rounds):
@@ -263,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(plan, indent=2))
         else:
             print(f"A/B dry-run plan for {args.config}:")
-            print("  Arms     : vanilla (safe-minimal, zero leaked AGX flags) vs agx (config env)")
+            print("  Arms     : vanilla (STRATA_Q4_OPT=0, disables default-on CUDA q4_lite fast path) vs agx (config env)")
             print(f"  Engine   : --engine strata --port {args.port}")
             print(f"  Contexts : {contexts} | decode={args.decode_tokens} tok | rounds={args.rounds}")
         return 0
@@ -278,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         args.rounds,
         replace_env=True,
     )
-    agx = _run_arm(base_cfg, "agx", {}, args.port, contexts, args.decode_tokens, args.rounds)
+    agx = _run_arm(base_cfg, "agx", {"STRATA_Q4_OPT": "1"}, args.port, contexts, args.decode_tokens, args.rounds)
     if args.json:
         print(json.dumps({"vanilla": vanilla, "agx": agx, "parity_match": vanilla["greedy_prefix"] == agx["greedy_prefix"]}, indent=2))
     else:

@@ -68,7 +68,7 @@ void test_gpu_mtp_merged_q8_1_parity(cudaStream_t stream) {
         }
     }
 
-    // Chunked quantize parity at ncols = 24 and 32 (> MAX_NCOLS = 16 on WT=16 builds!)
+    // Chunked quantize parity at ncols = 24 and 32 (> MAX_NCOLS = 16 on WT=16 builds)
     constexpr int n_in = 2048;
     const size_t row_bytes = mtp_merged_q8_1_bytes(n_in, 1);
     std::mt19937 rng(172026u);
@@ -148,7 +148,7 @@ void test_gpu_sam_trie_parity_and_bench(int dev, cudaStream_t stream) {
     }
     CK(cudaStreamSynchronize(stream));
 
-    // Multi-round accepted verdict ingest + lookup across all 24 concurrent slots (CPU vs GPU bit-exact!)
+    // Multi-round accepted verdict ingest + lookup across all 24 concurrent slots (CPU vs GPU bit-exact)
     int32_t* d_acc = nullptr;
     CK(cudaMalloc(&d_acc, kGpuSamMaxSlots * 8u * sizeof(int32_t)));
     std::vector<int32_t> h_acc(kGpuSamMaxSlots * 8u, 0);
@@ -378,14 +378,14 @@ void test_gpu_gdn_tree_0ulp_parity_and_bench(cudaStream_t stream) {
         CK(cudaMemcpyAsync(h_conv_after.data(), d_conv_tree, kConvFloats * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
 
-        // Invariant: verify pass NEVER mutates persistent GDN state or conv history (0 B extra persistent GDN VRAM!)
+        // Invariant: verify pass NEVER mutates persistent GDN state or conv history (0 B extra persistent GDN VRAM)
         CHECK(std::memcmp(h_state_after.data(), h_state_init.data(), kStateFloats * sizeof(float)) == 0,
               "gdn_tree_wy_norm leaves persistent GDN state strictly untouched");
         CHECK(std::memcmp(h_conv_after.data(), h_conv_init.data(), kConvFloats * sizeof(float)) == 0,
               "gdn_conv_l2_tree leaves persistent conv history strictly untouched");
 
         // Enumerate EVERY leaf in the tree, reconstruct its exact root->leaf path, and compare
-        // bitwise (0-ULP!) against sequential linear `gdn_conv_l2_multi` + `gdn_step_norm_multi`!
+        // bitwise (0-ULP) against sequential linear `gdn_conv_l2_multi` + `gdn_step_norm_multi`!
         std::vector<int> leaves;
         for (int u = 0; u < W; ++u) {
             bool has_child = false;
@@ -456,7 +456,7 @@ void test_gpu_gdn_tree_0ulp_parity_and_bench(cudaStream_t stream) {
                 }
             }
 
-            // Also verify `gdn_tree_commit_layers` commits the winning path bit-identically (0-ULP)!
+            // Also verify `gdn_tree_commit_layers` commits the winning path bit-identically (0-ULP)
             std::vector<int32_t> h_tc(64, 0);
             h_tc[0] = L;
             h_tc[1] = 0;
@@ -528,7 +528,7 @@ void test_gpu_gdn_tree_0ulp_parity_and_bench(cudaStream_t stream) {
 void test_gpu_token_tree_rejection_sampler_parity_and_bench(cudaStream_t stream) {
     using namespace strata::agx;
 
-    // 4a. Direct normalized-support parity across ALL 5 modes x 200 seeds x 16 tree nodes = 16,000 cases!
+    // 4a. Direct normalized-support parity across ALL 5 modes x 200 seeds x 16 tree nodes = 16,000 cases.
     constexpr int T_probs = 16;
     std::vector<int32_t> h_ids(T_probs * kTokenTreeMaxSupport, 0);
     std::vector<double>  h_probs(T_probs * kTokenTreeMaxSupport, 0.0);
@@ -624,7 +624,7 @@ void test_gpu_token_tree_rejection_sampler_parity_and_bench(cudaStream_t stream)
     float ms_probs = 0.0f;
     CK(cudaEventElapsedTime(&ms_probs, ev0, ev1));
 
-    // 4b. Full-vocab Qwen4 (n_vocab = 248,320, W = 5, all 5 modes) parity + latency microbench!
+    // 4b. Full-vocab Qwen4 (n_vocab = 248,320, W = 5, all 5 modes) parity + latency microbench.
     constexpr int kVocab = 248320;
     constexpr int kW = 5;
     std::vector<float> h_logits(static_cast<size_t>(kW) * kVocab);
@@ -660,7 +660,7 @@ void test_gpu_token_tree_rejection_sampler_parity_and_bench(cudaStream_t stream)
     for (int u = 0; u < kW; ++u) {
         TokenTreeNodeDesc d{};
         d.depth = u;
-        d.mode = static_cast<TokenTreeRejectMode>(u);  // Covers all 5 modes simultaneously!
+        d.mode = static_cast<TokenTreeRejectMode>(u);  // Covers all 5 modes simultaneously.
         const int v0 = (u * 40000 + 7) % kVocab;
         const int v1 = (u * 40000 + 1020) % kVocab;
         const int v2 = (u * 40000 + 2033) % kVocab;

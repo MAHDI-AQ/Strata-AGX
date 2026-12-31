@@ -1,4 +1,4 @@
-"""Comprehensive Tier-1 verification suite for K-S14 Python Serving Plane & K-S35 #2 `libspng`.
+"""Comprehensive Tier-1 verification suite for the Python Serving Plane & `libspng` vision decode.
 
 Covers:
   - **S1:** 500-case randomized Qwen4 multi-turn template fuzz parity (pure-Python vs Jinja2)
@@ -19,7 +19,7 @@ Covers:
     + cached literal-tag regex exact equivalence.
   - **A5:** `PromptEncoder` compact `array('i')` storage, incremental CRC32 in `_set_slot_held`,
     and `tok_fast_marked` single-hash miss + `<= 4` default workers.
-  - **K-S35 #2:** `STRATA_VISION_LIBSPNG=1` probe, mocked C `libspng` path, Pillow/stdlib fallback,
+  - **`libspng`:** `STRATA_VISION_LIBSPNG=1` probe, mocked C `libspng` path, Pillow/stdlib fallback,
     and 12-image parallel batch decode `0-LSB` exact RGB8 parity.
 """
 from __future__ import annotations
@@ -704,8 +704,8 @@ class TestA1A2A3A4A5ServingAccelerators(unittest.TestCase):
             self.assertLessEqual(tok_fast_marked.fast_marked_workers(), 4)
 
 
-class TestKS35LibspngVisionDecode(unittest.TestCase):
-    """Tests K-S35 #2 `STRATA_VISION_LIBSPNG=1` fast PNG decode, fallback, and 12-image parallel batch."""
+class TestLibspngVisionDecode(unittest.TestCase):
+    """Tests `STRATA_VISION_LIBSPNG=1` fast PNG decode, fallback, and 12-image parallel batch."""
 
     def test_libspng_default_off_and_ihdr_probe(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -834,8 +834,8 @@ class TestKS35LibspngVisionDecode(unittest.TestCase):
             self.assertEqual(captured_envs[-1].get("STRATA_VISION_LIBSPNG"), "0")
 
 
-class TestKS89PromptEncoderScaleAndOrjson(unittest.TestCase):
-    """K-S89: PromptEncoder(keep=max(64, batch*2)), O(1) prefix boundary parity, and fail-closed orjson."""
+class TestPromptEncoderScaleAndOrjson(unittest.TestCase):
+    """PromptEncoder(keep=max(64, batch*2)), O(1) prefix boundary parity, and fail-closed orjson."""
 
     def test_resolve_prompt_encoder_keep_scales_with_batch(self):
         class _Eng:
@@ -908,6 +908,96 @@ class TestKS89PromptEncoderScaleAndOrjson(unittest.TestCase):
         non_str_obj = {1: "one", "two": 2}
         raw_fb = gil_perf.fast_json_dumps_bytes(non_str_obj)
         self.assertEqual(json.loads(raw_fb.decode("utf-8")), {"1": "one", "two": 2})
+
+    def test_repeat_coverage_fingerprint_keeps_refcnt_one_and_exact_parity(self):
+        """P0 fix: `_REPEAT_CACHE_TLS` stores detached fingerprint so `reasoning_text += ev.text` stays O(N)."""
+        fn = gil_perf._make_incremental_repeat_coverage(2048, 64, 30000)
+
+        # Short string (<= 64 chars): detached slice must NOT bump refcount of caller string.
+        short_buf = "alpha " + "beta"
+        rc_short = sys.getrefcount(short_buf)
+        _ = fn(short_buf)
+        self.assertFalse(hasattr(gil_perf._REPEAT_CACHE_TLS, "text"))
+        self.assertEqual(sys.getrefcount(short_buf), rc_short)
+
+        # Growing string (> 64 chars): refcount stays unchanged (zero extra refs held) and matches reference identically.
+        buf = "start " + " ".join(f"tok{i}" for i in range(40))
+        for step in range(25):
+            buf += f" step{step} alpha beta gamma delta"
+            rc_before = sys.getrefcount(buf)
+            got = fn(buf)
+            self.assertEqual(sys.getrefcount(buf), rc_before)
+            self.assertAlmostEqual(got, _ref_reasoning_repeat_coverage(buf), places=12)
+
+        # Sudden replacement with a fresh unrelated string resets tracker cleanly.
+        other = "completely different reasoning stream " * 80
+        rc_other = sys.getrefcount(other)
+        self.assertAlmostEqual(fn(other), _ref_reasoning_repeat_coverage(other), places=12)
+        self.assertEqual(sys.getrefcount(other), rc_other)
+
+    def test_guarded_parser_o1_fast_path_observes_guard_and_preserves_fenced_function(self):
+        """P0 parser rule: O(1) fast path still calls guard.observe(p) and preserves markdown-fenced <function=...>."""
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                },
+            }
+        ]
+        inner = OutputParser(thinking=True, tools=tools)
+        guard = think_tool_guard.ThinkToolBudgetGuard(enabled=True, has_schemas=True)
+        proxy = think_tool_guard.GuardedParserProxy(inner, guard)
+
+        observe_calls: list[str] = []
+        orig_observe = guard.observe
+
+        def _spy_observe(piece: str, *, is_special_think_end: bool = False):
+            observe_calls.append(piece)
+            return orig_observe(piece, is_special_think_end=is_special_think_end)
+
+        guard.observe = _spy_observe  # type: ignore[method-assign]
+
+        # Plain tokens in reasoning state MUST still call guard.observe(p) and keep _line in sync.
+        for tok in ("Checking ", "the ", "example ", "code"):
+            evs = proxy.feed_token(tok)
+            self.assertEqual([(e.kind, e.text) for e in evs], [("reasoning", tok)])
+        self.assertEqual(observe_calls, ["Checking ", "the ", "example ", "code"])
+        self.assertEqual(guard._line, "Checking the example code")
+        self.assertEqual(inner.line, "Checking the example code")
+
+        # Markdown-fenced `<function=read_file>` inside reasoning MUST stay literal reasoning (NOT a tool call!).
+        fenced_stream = (
+            "\n```xml\n"
+            "<tool_call>\n<function=read_file>\n<parameter=path>foo.py</parameter>\n</function>\n</tool_call>\n"
+            "```\n"
+            "Done thinking.\n"
+            "</think>\n"
+            "Here is the answer."
+        )
+        # Compare chunk-by-chunk through GuardedParserProxy vs fresh unguarded OutputParser.
+        ref_parser = OutputParser(thinking=True, tools=tools)
+        ref_evs = ref_parser.feed("Checking the example code" + fenced_stream) + ref_parser.finish("stop")
+
+        got_evs = [Event("reasoning", t) for t in ("Checking ", "the ", "example ", "code")]
+        for ch in fenced_stream:
+            got_evs.extend(proxy.feed_token(ch))
+        got_evs.extend(proxy.finish("stop"))
+
+        self.assertFalse(guard.ended_by_tool_call)
+        self.assertTrue(guard.ended_by_think_close)
+        ref_reasoning = "".join(e.text for e in ref_evs if e.kind == "reasoning")
+        got_reasoning = "".join(e.text for e in got_evs if e.kind == "reasoning")
+        ref_content = "".join(e.text for e in ref_evs if e.kind == "content")
+        got_content = "".join(e.text for e in got_evs if e.kind == "content")
+        ref_calls = [e for e in ref_evs if e.kind == "tool_call"]
+        got_calls = [e for e in got_evs if e.kind == "tool_call"]
+        self.assertEqual(got_reasoning, ref_reasoning)
+        self.assertEqual(got_content, ref_content)
+        self.assertEqual(got_calls, ref_calls)
+        self.assertEqual(got_calls, [])
 
 
 if __name__ == "__main__":

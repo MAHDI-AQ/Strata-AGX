@@ -63,8 +63,8 @@ bool contains_block_cells(const std::vector<int32_t>& ids, int32_t blk) {
 
 bool test_262k_5needle_recall_and_precision_matrix() {
     std::printf("[Test 1] 262K Context (65,536 blocks) 5-Needle Haystack + INT8 vs FP8 Precision Matrix...\n");
-    constexpr int64_t kNBid = 65536;          // 262,144 cells = 262K context!
-    constexpr int64_t kNKv  = kNBid * 4 + 2;  // 262,146 cells (w_tail = 2 -> tests 514-block partial cutoff!)
+    constexpr int64_t kNBid = 65536;          // 262,144 cells = 262K context.
+    constexpr int64_t kNKv  = kNBid * 4 + 2;  // 262,146 cells (w_tail = 2 -> tests 514-block partial cutoff)
 
     std::mt19937 rng(20261225u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -174,7 +174,7 @@ bool test_262k_5needle_recall_and_precision_matrix() {
         tot_mm_m1 += count_exact_mismatches(ref_ids, m1_ids);
         tot_mm_m2 += count_exact_mismatches(ref_ids, m2_ids);
 
-        // Verify strict ascending sorted output invariant across all 4 modes!
+        // Verify strict ascending sorted output invariant across all 4 modes.
         for (const auto* vec : {&m1_ids, &m2_ids, &m3_ids, &m4_ids}) {
             if (static_cast<int64_t>(vec->size()) != kQsaTcMaxWidth) return false;
             for (size_t i = 1; i < vec->size(); ++i) {
@@ -228,13 +228,13 @@ bool test_extreme_outlier_channel_comparison() {
     for (int64_t b = 0; b < kBlocks; ++b) {
         float* row = pooled.data() + static_cast<size_t>(b) * kQsaTcIdxDim;
         for (int d = 0; d < kQsaTcIdxDim; ++d) row[d] = nd(rng);
-        row[5] = 50.0f * ((b & 1) ? 1.0f : -1.0f);  // Massive 50x outlier in channel 5 (group 0 only!)
+        row[5] = 50.0f * ((b & 1) ? 1.0f : -1.0f);  // Massive 50x outlier in channel 5 (group 0 only)
     }
     std::vector<float> q(kQsaTcIdxHeads * kQsaTcIdxDim);
     for (int h = 0; h < kQsaTcIdxHeads; ++h) {
         float* qh = q.data() + static_cast<size_t>(h) * kQsaTcIdxDim;
         for (int d = 0; d < kQsaTcIdxDim; ++d) qh[d] = nd(rng);
-        qh[5] = 0.05f;  // Query suppresses outlier channel so non-outlier channels carry the true signal!
+        qh[5] = 0.05f;  // Query suppresses outlier channel so non-outlier channels carry the true signal.
     }
 
     int8_t  q_i8_32[kQsaTcIdxHeads * kQsaTcIdxDim];   float q_sc_32[kQsaTcIdxHeads * kQsaTcNumKGrps];
@@ -328,13 +328,13 @@ bool test_exact_tie_breaking_and_tail_boundaries() {
         }
     }
 
-    // 3c. Total tie torture: all 4,096 blocks have IDENTICAL keys (and negative dot products -> ReLU=0!)
-    // Exact tie-breaking MUST pick lowest block IDs [0 .. 512] + tail block n_bid!
+    // 3c. Total tie torture: all 4,096 blocks have IDENTICAL keys (and negative dot products -> ReLU=0)
+    // Exact tie-breaking MUST pick lowest block IDs [0 .. 512] + tail block n_bid.
     {
         constexpr int64_t kNBid = 4096;
         std::vector<float> pooled(static_cast<size_t>(kNBid) * kQsaTcIdxDim, -1.0f);
         std::vector<float> dead(kQsaTcIdxDim, -1.0f);
-        std::vector<float> q(kQsaTcIdxHeads * kQsaTcIdxDim, 1.0f);  // dot = -128 -> ReLU = 0.0f everywhere!
+        std::vector<float> q(kQsaTcIdxHeads * kQsaTcIdxDim, 1.0f);  // dot = -128 -> ReLU = 0.0f everywhere.
         for (int wt = 0; wt < 4; ++wt) {
             const int64_t n_kv = kNBid * 4 + wt;
             const auto ref = exact_fp32_topk_reference(pooled.data(), dead.data(), q.data(), n_kv);
@@ -357,7 +357,7 @@ bool test_exact_tie_breaking_and_tail_boundaries() {
         for (int64_t b = 0; b < kNBid; ++b) {
             float val = 0.25f;
             if (b % 13 == 0 && b < 3900) val = 5.0f;       // 300 strict winners
-            else if ((b & 1) == 0)       val = 1.0f;       // ~1,800 exact ties right at cutoff!
+            else if ((b & 1) == 0)       val = 1.0f;       // ~1,800 exact ties right at cutoff.
             pooled[static_cast<size_t>(b) * kQsaTcIdxDim] = val;
         }
         const auto ref = exact_fp32_topk_reference(pooled.data(), dead.data(), q.data(), kNBid * 4 + 1);
@@ -383,7 +383,7 @@ bool test_adversarial_single_cta_cluster_262k() {
     std::vector<float> q(kQsaTcIdxHeads * kQsaTcIdxDim, 0.0f);
     for (int h = 0; h < kQsaTcIdxHeads; ++h) q[static_cast<size_t>(h * kQsaTcIdxDim)] = 1.0f;
 
-    // Background scores in [0.1, 0.5]; plant ALL 514 top winners exclusively inside CTA gx=7's blocks!
+    // Background scores in [0.1, 0.5]; plant ALL 514 top winners exclusively inside CTA gx=7's blocks.
     int planted = 0;
     for (int64_t b = 0; b < kNBid; ++b) {
         const int owner_cta = static_cast<int>((b / 128) % kGx);
@@ -507,7 +507,7 @@ bool test_zero_shadow_inplace_v2_cpu_pipeline() {
         rec_m2 += compute_recall_at_k(ref, m2) / 5.0;
     }
 
-    // Exact tie-breaking on all-constant keys (all scores equal -> lowest block IDs + tail!)
+    // Exact tie-breaking on all-constant keys (all scores equal -> lowest block IDs + tail)
     std::vector<float> flat_k(4096 * kQsaTcIdxDim, 0.25f);
     std::vector<float> flat_q(kQsaTcIdxHeads * kQsaTcIdxDim, 0.5f);
     const auto tie_ref = exact_fp32_topk_reference(flat_k.data(), flat_k.data(), flat_q.data(), 4096 * 4 + 2);

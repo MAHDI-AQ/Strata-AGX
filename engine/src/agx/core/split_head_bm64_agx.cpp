@@ -23,6 +23,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -82,6 +83,10 @@ struct SplitHeadBm64State {
     bool is_planar_q6k = false;
     bool planar_attempted = false;
     bool flash_enabled = false;
+    bool step_use_flash = false;
+    bool step_flash_selected = false;
+    bool step_flash_forced_off = false;
+    bool step_planar_snapshot = false;
     bool last_flash_active = false;
     const void* planar_weights = nullptr;
     int planar_n_in = 0;
@@ -112,7 +117,7 @@ struct SplitHeadBm64State {
     float* m_ent_p1 = nullptr;    // device alias of h_ent_p1 (CUDA-Graph capture safe)
     size_t h_xq_cap = 0;
 
-    // ---- Fixed-address CUDA-Graph-safe Top-64 + Penalties + GPU Sampler buffers (TOPK64=1 alone!) ----
+    // ---- Fixed-address CUDA-Graph-safe Top-64 + Penalties + GPU Sampler buffers (TOPK64=1 alone) ----
     bool topk_bufs_ready = false;
     bool gmask_bufs_ready = false;
     bool mask_pen_armed = false;
@@ -152,7 +157,7 @@ struct SplitHeadBm64State {
 
     cuda::Topk64GrammarMaskTable* h_gmask_table0[2] = {nullptr, nullptr};  // double-buffered pinned host
     cuda::Topk64GrammarMaskTable* h_gmask_table1[2] = {nullptr, nullptr};  // double-buffered pinned host
-    uint32_t*                     h_gmask_slab[2] = {nullptr, nullptr};    // double-buffered pinned host (Default, NOT WriteCombined!)
+    uint32_t*                     h_gmask_slab[2] = {nullptr, nullptr};    // double-buffered pinned host (Default, NOT WriteCombined)
     int                           gmask_buf_idx = 0;
 
     bool has_diff_peer() const noexcept {
@@ -222,6 +227,10 @@ struct SplitHeadBm64State {
         samp_buf_idx = 0;
         flash_buf_idx = 0;
         flash_enabled = false;
+        step_use_flash = false;
+        step_flash_selected = false;
+        step_flash_forced_off = false;
+        step_planar_snapshot = false;
         last_flash_active = false;
         if (h_pen_overflow) { (void) cudaFreeHost(h_pen_overflow); h_pen_overflow = nullptr; }
         if (h_all_masked)   { (void) cudaFreeHost(h_all_masked);   h_all_masked = nullptr; }
@@ -233,6 +242,29 @@ struct SplitHeadBm64State {
     }
 
     void destroy() noexcept {
+        int probe_dev = -1;
+        const cudaError_t probe = cudaGetDevice(&probe_dev);
+        if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+            cand0 = cand1 = peer_cand = saved_xq = nullptr;
+            h_xq = h_cand1 = h_nf1 = nullptr;
+            if (h_ent_p1) {
+                entropy_draft_bind_head_top64_agx(nullptr, 0);
+                h_ent_p1 = nullptr;
+                m_ent_p1 = nullptr;
+            }
+            saved_xq_cap = 0;
+            last_zero_dram = false;
+            use_host_bounce = false;
+            p2p_rechecked = false;
+            peer_stream_saved = nullptr;
+            h_xq_cap = 0;
+            nb0 = nb1 = cap_t = full_n_vocab = split_rows0_saved = 0;
+            vocab_words = 0u;
+            vocab_stride_words = 0u;
+            is_split = false;
+            device = peer_device = -1;
+            return;
+        }
         destroy_topk_bufs();
         if (device >= 0) {
             const strata::core::OnDevice on0(device);
@@ -294,7 +326,7 @@ struct SplitHeadBm64State {
             }
         }
         if (ok) {
-            // Use cudaHostAllocDefault / Portable (NOT WriteCombined: CPU bitmask fill reads/clears bits!).
+            // Use cudaHostAllocDefault / Portable (NOT WriteCombined: CPU bitmask fill reads/clears bits).
             for (int i = 0; i < 2; ++i) {
                 ok = ok && cudaHostAlloc(&h_gmask_table0[i], sizeof(cuda::Topk64GrammarMaskTable), cudaHostAllocPortable) == cudaSuccess;
                 ok = ok && cudaHostAlloc(&h_gmask_table1[i], sizeof(cuda::Topk64GrammarMaskTable), cudaHostAllocPortable) == cudaSuccess;
@@ -327,7 +359,8 @@ struct SplitHeadBm64State {
         const size_t topk_val_bytes = static_cast<size_t>(cap_t) * static_cast<size_t>(cuda::kTopk64MaxK) * sizeof(float);
         const size_t allm_bytes = static_cast<size_t>(cap_t) * sizeof(uint32_t);
         const size_t samp_bytes = static_cast<size_t>(cap_t) * sizeof(cuda::Topk64SampleRowParams);
-        const bool want_flash = !is_split && (env().split_head_flash_sampling || env().split_head_flash_spec_verify);
+        const bool want_flash = !is_split && (env().split_head_planar_q6k || env().split_head_flash_sampling ||
+                                              env().split_head_flash_spec_verify);
 
         bool ok = true;
         {
@@ -390,6 +423,10 @@ struct SplitHeadBm64State {
         samp_buf_idx = 0;
         flash_buf_idx = 0;
         flash_enabled = want_flash;
+        step_use_flash = false;
+        step_flash_selected = false;
+        step_flash_forced_off = false;
+        step_planar_snapshot = false;
         last_flash_active = false;
         graph_sample_armed = false;
         last_graph_sample_active = false;
@@ -718,18 +755,28 @@ bool clear_staged_tables(SplitHeadBm64State* st, cudaStream_t cs0, cudaStream_t 
     (void) clear_graph_sample_params(st, cs0);
     if (st->last_pen_active) {
         const strata::core::OnDevice on0(st->device);
-        (void) cudaMemsetAsync(st->d_pen_table0, 0, 16, cs0);
+        if (cudaMemsetAsync(st->d_pen_table0, 0, 16, cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
         if (diff_peer) {
-            (void) clear_remote_header16(st->peer_device, st->device, st->d_pen_table1, st->peer_stream_saved);
+            if (!clear_remote_header16(st->peer_device, st->device, st->d_pen_table1, st->peer_stream_saved)) {
+                return false;
+            }
             peer_cleared = true;
         }
         st->last_pen_active = false;
     }
     if (st->last_gmask_active && st->gmask_bufs_ready) {
         const strata::core::OnDevice on0(st->device);
-        (void) cudaMemsetAsync(st->d_gmask_table0, 0, 16, cs0);
+        if (cudaMemsetAsync(st->d_gmask_table0, 0, 16, cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
         if (diff_peer) {
-            (void) clear_remote_header16(st->peer_device, st->device, st->d_gmask_table1, st->peer_stream_saved);
+            if (!clear_remote_header16(st->peer_device, st->device, st->d_gmask_table1, st->peer_stream_saved)) {
+                return false;
+            }
             peer_cleared = true;
         }
         st->last_gmask_active = false;
@@ -792,7 +839,7 @@ bool stage_gmask_rows_active_only(SplitHeadBm64State* st, int n_rows, int n_voca
         return true;
     }
 
-    // Active-row-only contiguous run upload: skips unconstrained (<think>) rows completely!
+    // Active-row-only contiguous run upload: skips unconstrained (<think>) rows completely.
     const bool can_half_split = diff_peer && st->split_rows0_saved > 0 && st->split_rows0_saved < n_vocab;
     const uint32_t w0_end = can_half_split
                                 ? std::min(copy_words, static_cast<uint32_t>((st->split_rows0_saved + 31) >> 5))
@@ -921,7 +968,7 @@ bool native_head_try_single_bm64_agx(const void* head_key, int device, int ggml_
         return false;
     }
 
-    // 4-Law Fail-Closed Single-GPU Planar Q6_K lazy repack (strictly post-bind, 0 raw readers!).
+    // 4-Law Fail-Closed Single-GPU Planar Q6_K lazy repack (strictly post-bind, 0 raw readers).
     // Works cleanly both eagerly and during first CUDA Graph capture via ScopedCaptureRelaxed + temp stream.
     if (env().split_head_planar_q6k && !st->planar_attempted) {
         st->planar_attempted = true;
@@ -979,7 +1026,9 @@ bool native_head_try_single_bm64_agx(const void* head_key, int device, int ggml_
                                                   ? st->d_gmask_table0
                                                   : nullptr;
     float* const ent_base = (env().entropy_draft_budget && st->m_ent_p1 != nullptr) ? st->m_ent_p1 : nullptr;
-    const bool use_flash = st->flash_enabled && st->d_pkt16 != nullptr && st->d_flash_params != nullptr;
+    const bool use_flash = st->step_use_flash && st->flash_enabled && st->d_pkt16 != nullptr &&
+                           st->d_flash_params != nullptr &&
+                           (planar_ready || (h0 + HT) <= kSplitHeadFlashAosMaxT);
 
     bool ok = true;
     for (int c0 = 0; c0 < HT && ok; c0 += cuda::kTopk64MaxT) {
@@ -1161,7 +1210,103 @@ bool split_head_flash_spec_verify_bypass_agx(const void* head_key, const strata:
             return false;
         }
     }
-    return split_head_flash_sampling_eligible(sp, /*flash_env_enabled=*/true);
+    return split_head_flash_sampling_eligible(sp, env().split_head_flash_sampling);
+}
+
+bool native_head_bm64_flash_step_active_agx(const void* head_key) noexcept {
+    if (!env().split_head_bm64_topk64 || head_key == nullptr || native_head_tp_is_active_agx(head_key)) {
+        return false;
+    }
+    SplitHeadBm64State* st = find_head_state(head_key);
+    return st != nullptr && st->step_use_flash && st->flash_enabled &&
+           st->d_pkt16 != nullptr && st->d_flash_params != nullptr && !st->has_diff_peer();
+}
+
+bool native_head_bm64_flash_capable_agx(const void* head_key) noexcept {
+    if (!env().split_head_bm64_topk64 || head_key == nullptr || native_head_tp_is_active_agx(head_key)) {
+        return false;
+    }
+    SplitHeadBm64State* st = find_head_state(head_key);
+    return st != nullptr && st->flash_enabled && st->d_pkt16 != nullptr &&
+           st->d_flash_params != nullptr && !st->has_diff_peer();
+}
+
+bool native_head_bm64_flash_t_allowed_agx(const void* head_key, int T) noexcept {
+    if (!native_head_bm64_flash_capable_agx(head_key) || T < 1) return false;
+    SplitHeadBm64State* st = find_head_state(head_key);
+    return st != nullptr && (st->is_planar_q6k || T <= kSplitHeadFlashAosMaxT);
+}
+
+void native_head_set_bm64_flash_step_agx(const void* head_key, bool on) noexcept {
+    if (head_key == nullptr || native_head_tp_is_active_agx(head_key)) return;
+    SplitHeadBm64State* st = find_head_state(head_key);
+    if (st == nullptr) return;
+    const bool cap = st->flash_enabled && st->d_pkt16 != nullptr &&
+                     st->d_flash_params != nullptr && !st->has_diff_peer();
+    st->step_use_flash = on && cap;
+    st->step_flash_selected = false;
+    st->step_flash_forced_off = false;
+    st->step_planar_snapshot = st->is_planar_q6k;
+}
+
+void native_head_force_bm64_topk64_step_agx(const void* head_key) noexcept {
+    if (head_key == nullptr || native_head_tp_is_active_agx(head_key)) return;
+    SplitHeadBm64State* st = find_head_state(head_key);
+    if (st == nullptr) return;
+    st->step_use_flash = false;
+    st->step_flash_selected = true;
+    st->step_flash_forced_off = true;
+    st->step_planar_snapshot = st->is_planar_q6k;
+}
+
+bool native_head_select_bm64_solo_flash_agx(const void* head_key, int T,
+                                            const uint32_t* host_tmask, int64_t tmask_words, int tmask_rows,
+                                            const strata::kernels::SamplerParams& sp,
+                                            bool need_spec_proposal, int64_t pos0, bool head_sampling) noexcept {
+    if (!env().split_head_bm64_topk64 || head_key == nullptr || native_head_tp_is_active_agx(head_key)) {
+        return false;
+    }
+    SplitHeadBm64State* st = find_head_state(head_key);
+    if (st == nullptr || !st->topk_bufs_ready || T < 1 || T > st->cap_t) return false;
+    const bool flash_alloc = st->flash_enabled && st->d_flash_params != nullptr &&
+                             st->d_pkt16 != nullptr && !st->has_diff_peer();
+    const bool gmask_requested = (host_tmask != nullptr && tmask_words > 0 && tmask_rows > 0);
+    const bool gmask_unavailable = gmask_requested && (!env().split_head_bm64_grammar_mask || !st->gmask_bufs_ready);
+    const bool want_flash = select_bm64_solo_flash_mode(
+        flash_alloc, st->is_planar_q6k, T, sp, env().split_head_flash_sampling,
+        head_sampling, gmask_requested, tmask_rows, gmask_unavailable, need_spec_proposal, pos0);
+    st->step_use_flash = want_flash;
+    st->step_flash_selected = true;
+    st->step_flash_forced_off = false;
+    st->step_planar_snapshot = st->is_planar_q6k;
+    return want_flash;
+}
+
+bool native_head_select_bm64_batch_flash_agx(const void* head_key, const int* rows, int S,
+                                             const std::vector<strata::kernels::SamplerParams>& slot_sp,
+                                             const int64_t* pos_b) noexcept {
+    if (!env().split_head_bm64_topk64 || head_key == nullptr || native_head_tp_is_active_agx(head_key)) {
+        return false;
+    }
+    SplitHeadBm64State* st = find_head_state(head_key);
+    if (st == nullptr || !st->topk_bufs_ready || rows == nullptr || S < 1 || S > st->cap_t || slot_sp.empty()) {
+        if (st != nullptr) {
+            st->step_use_flash = false;
+            st->step_flash_selected = false;
+            st->step_flash_forced_off = false;
+        }
+        return false;
+    }
+    const bool flash_alloc = st->flash_enabled && st->d_flash_params != nullptr &&
+                             st->d_pkt16 != nullptr && !st->has_diff_peer();
+    const bool want_flash = select_bm64_batch_flash_mode(
+        flash_alloc, st->is_planar_q6k, rows, S, slot_sp.data(),
+        static_cast<int>(slot_sp.size()), pos_b, env().split_head_flash_sampling, false);
+    st->step_use_flash = want_flash;
+    st->step_flash_selected = true;
+    st->step_flash_forced_off = false;
+    st->step_planar_snapshot = st->is_planar_q6k;
+    return want_flash;
 }
 
 void native_head_on_unload_agx(const void* head_key) noexcept {
@@ -1208,23 +1353,40 @@ bool native_head_stage_bm64_mask_agx(const void* head_key, int T, int n_vocab,
 
     const bool gmask_requested = (host_tmask != nullptr && tmask_words > 0 && tmask_rows > 0);
     const bool gmask_unavailable = gmask_requested && (!env().split_head_bm64_grammar_mask || !st->gmask_bufs_ready);
-    const bool use_flash = st->flash_enabled && st->d_flash_params != nullptr;
+    const bool flash_alloc = st->flash_enabled && st->d_flash_params != nullptr &&
+                             st->d_pkt16 != nullptr && !diff_peer;
+    const bool planar_snap = st->step_flash_selected ? st->step_planar_snapshot : st->is_planar_q6k;
+    const bool want_flash = st->step_flash_forced_off
+        ? false
+        : select_bm64_solo_flash_mode(
+              flash_alloc, planar_snap, T, sp, env().split_head_flash_sampling,
+              head_sampling, gmask_requested, tmask_rows, gmask_unavailable, need_spec_proposal, pos0);
+    const bool flash_mismatch = st->step_flash_selected && (want_flash != st->step_use_flash);
+    if (!st->step_flash_selected) {
+        st->step_use_flash = want_flash;
+    }
+    st->step_flash_selected = false;
+    st->step_flash_forced_off = false;
+    const bool use_flash = st->step_use_flash;
     const int n_samp = head_sampling ? T : (gmask_requested ? std::min(tmask_rows, T) : 0);
     const bool is_greedy_sp = sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature) || sp.top_k == 1;
     const bool bad_stochastic_pos = use_flash && (n_samp > 0) && !is_greedy_sp && (pos0 < 0);
     const bool eligible = (n_samp == 0)
                               ? true
-                              : (use_flash ? split_head_flash_sampling_eligible(sp, true)
+                              : (use_flash ? split_head_flash_sampling_eligible(sp, env().split_head_flash_sampling)
                                            : bm64_sampling_top64_exact_eligible(sp));
 
     // Fail-closed to full logits on spec proposal, logit_bias, ineligible sampling, negative stochastic pos, or disabled grammar mask.
-    if (need_spec_proposal || gmask_unavailable || !eligible || bad_stochastic_pos) {
+    if (need_spec_proposal || gmask_unavailable || flash_mismatch || !eligible || bad_stochastic_pos) {
         st->mask_pen_armed = false;
         (void) clear_staged_tables(st, cs0, ps);
-        if (use_flash && st->last_flash_active) {
+        if (st->last_flash_active && st->d_flash_params != nullptr) {
             const strata::core::OnDevice on0(st->device);
-            (void) cudaMemsetAsync(st->d_flash_params, 0, static_cast<size_t>(st->cap_t) * sizeof(cuda::Topk64FlashRowParams), cs0);
-            st->last_flash_active = false;
+            if (cudaMemsetAsync(st->d_flash_params, 0, static_cast<size_t>(st->cap_t) * sizeof(cuda::Topk64FlashRowParams), cs0) != cudaSuccess) {
+                (void) cudaGetLastError();
+            } else {
+                st->last_flash_active = false;
+            }
         }
         return false;
     }
@@ -1247,6 +1409,13 @@ bool native_head_stage_bm64_mask_agx(const void* head_key, int T, int n_vocab,
             return false;
         }
         st->last_flash_active = true;
+    } else if (st->last_flash_active && st->d_flash_params != nullptr) {
+        if (cudaMemsetAsync(st->d_flash_params, 0, static_cast<size_t>(st->cap_t) * sizeof(cuda::Topk64FlashRowParams), cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            st->mask_pen_armed = false;
+            return false;
+        }
+        st->last_flash_active = false;
     }
 
     // 1. Stage per-row penalties strictly for [0..n_samp) rows (preserving exact no-op fast path).
@@ -1402,19 +1571,19 @@ bool native_head_try_finish_bm64_mask_agx(const void* head_key, int T, int n_voc
         }
     }
 
-    if (st->flash_enabled && st->d_pkt16 != nullptr) {
+    if (st->step_use_flash && st->d_pkt16 != nullptr) {
         if (!head_sampling && !tmask_on) return true;
-        return split_head_flash_sampling_eligible(sp, true);
+        return split_head_flash_sampling_eligible(sp, env().split_head_flash_sampling);
     }
     if (!bm64_sampling_top64_exact_eligible(sp)) return false;
 
-    // Zero-Sync In-Graph BM64 Sampler: tokens were already sampled directly inside the Stage-3 CUDA Graph!
+    // Zero-Sync In-Graph BM64 Sampler: tokens were already sampled directly inside the Stage-3 CUDA Graph.
     if (st->graph_sample_armed && bm64_graph_sample_enabled_agx()) {
         return true;
     }
 
     // 2. Sampled rows: run exact GPU `sampled_tail_warp` on the already-penalized, already-grammar-masked
-    //    Top-64 list directly on GPU (0 DRAM logit materialization, 0 host glibc drift!).
+    //    Top-64 list directly on GPU (0 DRAM logit materialization, 0 host glibc drift).
     //    Greedy rows already have their exact argmax written to `h_out[t]` by `merge_final`.
     const bool sampled = !sp.greedy && !strata::kernels::sampler_temperature_greedy(sp.temperature);
     if (sampled && (head_sampling || tmask_on)) {
@@ -1469,14 +1638,14 @@ bool native_head_try_finish_bm64_pl_agx(const void* head_key, int T, int n_vocab
         return false;
     }
     if (st->h_pen_overflow != nullptr && *st->h_pen_overflow != 0u) return false;
-    if (st->flash_enabled && st->d_pkt16 != nullptr) {
-        return split_head_flash_sampling_eligible(sp, true);
+    if (st->step_use_flash && st->d_pkt16 != nullptr) {
+        return split_head_flash_sampling_eligible(sp, env().split_head_flash_sampling);
     }
     if (!bm64_sampling_top64_exact_eligible(sp)) return false;
     if (st->graph_sample_armed && bm64_graph_sample_enabled_agx()) return true;
 
     const bool sampled = !sp.greedy && !strata::kernels::sampler_temperature_greedy(sp.temperature);
-    if (!sampled) return true;   // Greedy/penalized argmax is already in m_out from merge_final!
+    if (!sampled) return true;   // Greedy/penalized argmax is already in m_out from merge_final.
 
     cuda::Topk64SampleRowParams row_p[kSplitHeadMaxT]{};
     for (int t = 0; t < T; ++t) {
@@ -1515,7 +1684,6 @@ bool native_head_stage_bm64_batch_agx(const void* head_key, const int* rows, int
     }
 
     const int n_slots = static_cast<int>(slot_sp.size());
-    const bool use_flash = st->flash_enabled && st->d_flash_params != nullptr;
     bool any_ineligible = false;
     bool any_slot_mask = false;
     int64_t max_mask_words = 0;
@@ -1524,12 +1692,28 @@ bool native_head_stage_bm64_batch_agx(const void* head_key, const int* rows, int
                                       row_mask_ptrs, any_slot_mask, max_mask_words)) {
         any_ineligible = true;
     }
+    const bool gmask_unavail = any_slot_mask && (!env().split_head_bm64_grammar_mask || !st->gmask_bufs_ready);
+    const bool flash_alloc = st->flash_enabled && st->d_flash_params != nullptr &&
+                             st->d_pkt16 != nullptr && !diff_peer;
+    const bool planar_snap = st->step_flash_selected ? st->step_planar_snapshot : st->is_planar_q6k;
+    const bool want_flash = !any_ineligible && select_bm64_batch_flash_mode(
+        flash_alloc, planar_snap, rows, S, slot_sp.data(), n_slots, pos_b,
+        env().split_head_flash_sampling, gmask_unavail);
+    if (st->step_flash_selected) {
+        if (want_flash != st->step_use_flash) {
+            any_ineligible = true;
+        }
+        st->step_flash_selected = false;
+    } else {
+        st->step_use_flash = want_flash;
+    }
+    const bool use_flash = st->step_use_flash;
     cuda::Topk64FlashRowParams frows[kSplitHeadMaxT]{};
     for (int t = 0; t < S && !any_ineligible; ++t) {
         const int s = rows[t];
         if (s < 0 || s >= n_slots) { any_ineligible = true; break; }
         const auto& sp = slot_sp[static_cast<size_t>(s)];
-        const bool ok_row = use_flash ? split_head_flash_sampling_eligible(sp, true)
+        const bool ok_row = use_flash ? split_head_flash_sampling_eligible(sp, env().split_head_flash_sampling)
                                       : bm64_sampling_top64_exact_eligible(sp);
         if (!ok_row) { any_ineligible = true; break; }
         if (use_flash) {
@@ -1542,13 +1726,16 @@ bool native_head_stage_bm64_batch_agx(const void* head_key, const int* rows, int
             frows[t] = make_single_flash_row_params(sp, ctr, true);
         }
     }
-    if (any_ineligible || (any_slot_mask && (!env().split_head_bm64_grammar_mask || !st->gmask_bufs_ready))) {
+    if (any_ineligible || gmask_unavail) {
         st->mask_pen_armed = false;
         (void) clear_staged_tables(st, cs0, ps);
-        if (use_flash && st->last_flash_active) {
+        if (st->last_flash_active && st->d_flash_params != nullptr) {
             const strata::core::OnDevice on0(st->device);
-            (void) cudaMemsetAsync(st->d_flash_params, 0, static_cast<size_t>(st->cap_t) * sizeof(cuda::Topk64FlashRowParams), cs0);
-            st->last_flash_active = false;
+            if (cudaMemsetAsync(st->d_flash_params, 0, static_cast<size_t>(st->cap_t) * sizeof(cuda::Topk64FlashRowParams), cs0) != cudaSuccess) {
+                (void) cudaGetLastError();
+            } else {
+                st->last_flash_active = false;
+            }
         }
         return false;
     }
@@ -1568,6 +1755,13 @@ bool native_head_stage_bm64_batch_agx(const void* head_key, const int* rows, int
             return false;
         }
         st->last_flash_active = true;
+    } else if (st->last_flash_active && st->d_flash_params != nullptr) {
+        if (cudaMemsetAsync(st->d_flash_params, 0, static_cast<size_t>(st->cap_t) * sizeof(cuda::Topk64FlashRowParams), cs0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            st->mask_pen_armed = false;
+            return false;
+        }
+        st->last_flash_active = false;
     }
 
     // 1. Stage per-slot XGrammar-2 bitmasks (or clear stale solo grammar mask when none active).
@@ -1631,12 +1825,17 @@ bool native_head_stage_bm64_batch_agx(const void* head_key, const int* rows, int
     if (!packed_ok) {
         st->mask_pen_armed = false;
         if (st->last_pen_active) {
-            (void) cudaMemsetAsync(st->d_pen_table0, 0, 16, cs0);
+            if (cudaMemsetAsync(st->d_pen_table0, 0, 16, cs0) != cudaSuccess) {
+                (void) cudaGetLastError();
+            } else {
+                st->last_pen_active = false;
+            }
             if (diff_peer) {
-                (void) clear_remote_header16(st->peer_device, st->device, st->d_pen_table1, st->peer_stream_saved);
+                if (!clear_remote_header16(st->peer_device, st->device, st->d_pen_table1, st->peer_stream_saved)) {
+                    st->last_pen_active = true;
+                }
                 peer_touched = true;
             }
-            st->last_pen_active = false;
         }
         if (peer_touched) (void) sync_peer_stage_to_cs0(st, cs0, ps);
         return false;
@@ -1721,16 +1920,16 @@ bool native_head_try_finish_bm64_batch_agx(const void* head_key, const int* rows
         return false;
     }
     if (st->h_pen_overflow != nullptr && *st->h_pen_overflow != 0u) return false;
-    if (st->flash_enabled && st->d_pkt16 != nullptr) {
+    if (st->step_use_flash && st->d_pkt16 != nullptr) {
         for (int t = 0; t < S; ++t) {
             const int s = rows[t];
             if (s < 0 || static_cast<size_t>(s) >= slot_sp.size()) return false;
-            if (!split_head_flash_sampling_eligible(slot_sp[static_cast<size_t>(s)], true)) return false;
+            if (!split_head_flash_sampling_eligible(slot_sp[static_cast<size_t>(s)], env().split_head_flash_sampling)) return false;
         }
         return true;
     }
 
-    // Zero-Sync In-Graph BM64 Sampler: exact per-row Top-64 sampling already ran inside Stage-3 CUDA Graph!
+    // Zero-Sync In-Graph BM64 Sampler: exact per-row Top-64 sampling already ran inside Stage-3 CUDA Graph.
     if (st->graph_sample_armed && bm64_graph_sample_enabled_agx()) {
         for (int t = 0; t < S; ++t) {
             const int s = rows[t];
@@ -1751,7 +1950,7 @@ bool native_head_try_finish_bm64_batch_agx(const void* head_key, const int* rows
         if (!is_greedy) any_sampled = true;
         row_p[t] = make_gpu_sample_row_params(sp, static_cast<uint64_t>(pos_b[t]), /*skip_row=*/is_greedy);
     }
-    if (!any_sampled) return true;   // Greedy/penalized argmax rows are already in h_out from merge_final!
+    if (!any_sampled) return true;   // Greedy/penalized argmax rows are already in h_out from merge_final.
 
     if (m_out != nullptr && stream0 != nullptr) {
         return launch_gpu_sample_rows(st, S, n_vocab, row_p, m_out, static_cast<cudaStream_t>(stream0));
@@ -2001,7 +2200,7 @@ bool native_head_try_materialize_bm64_agx(const void* head_key, int device, int 
                                           const void* weights, const void* peer_weights,
                                           int n_in, int n_out, int split_rows0, int split_rows1,
                                           void* peer_xq, float* peer_logits, float* head_logits_dev0, int T,
-                                          void* stream0, void* peer_stream, void* ev_in, void* ev_done) noexcept {
+                                          void* stream0, void* peer_stream, void* ev_in, void* ev_done) {
     if (native_head_tp_is_active_agx(head_key)) {
         return native_head_tp_try_materialize_agx(head_key, ggml_type, n_in, n_out, head_logits_dev0, T, stream0);
     }
@@ -2029,53 +2228,35 @@ bool native_head_try_materialize_bm64_agx(const void* head_key, int device, int 
         float* const pl_dst = peer_logits + static_cast<size_t>(m0) * static_cast<size_t>(split_rows1);
         float* const hl0_dst = head_logits_dev0 + static_cast<size_t>(m0) * static_cast<size_t>(split_rows0);
 
+        auto check_cu = [](cudaError_t ce, const char* op) {
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();
+                throw std::runtime_error(std::string("split-head materialize ") + op + ": " + cudaGetErrorString(ce));
+            }
+        };
         if (st->use_host_bounce) {
-            if (cudaMemcpyAsync(st->h_xq, xq_src, q8_bytes, cudaMemcpyDeviceToHost, cs0) != cudaSuccess ||
-                cudaEventRecord(static_cast<cudaEvent_t>(ev_in), cs0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
+            check_cu(cudaMemcpyAsync(st->h_xq, xq_src, q8_bytes, cudaMemcpyDeviceToHost, cs0), "xq D2H");
+            check_cu(cudaEventRecord(static_cast<cudaEvent_t>(ev_in), cs0), "ev_in record");
             {
                 const strata::core::OnDevice on1(peer_device);
-                if (cudaStreamWaitEvent(ps, static_cast<cudaEvent_t>(ev_in), 0) != cudaSuccess ||
-                    cudaMemcpyAsync(peer_xq, st->h_xq, q8_bytes, cudaMemcpyHostToDevice, ps) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    return false;
-                }
+                check_cu(cudaStreamWaitEvent(ps, static_cast<cudaEvent_t>(ev_in), 0), "peer wait ev_in");
+                check_cu(cudaMemcpyAsync(peer_xq, st->h_xq, q8_bytes, cudaMemcpyHostToDevice, ps), "xq H2D");
                 strata::kernels::native_mmvq(ggml_type, peer_weights, peer_xq, pl_dst, n_in, split_rows1, m_step, ps);
-                if (cudaEventRecord(static_cast<cudaEvent_t>(ev_done), ps) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    return false;
-                }
+                check_cu(cudaEventRecord(static_cast<cudaEvent_t>(ev_done), ps), "ev_done record");
             }
             strata::kernels::native_mmvq(ggml_type, weights, xq_src, hl0_dst, n_in, split_rows0, m_step, cs0);
-            if (cudaStreamWaitEvent(cs0, static_cast<cudaEvent_t>(ev_done), 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
+            check_cu(cudaStreamWaitEvent(cs0, static_cast<cudaEvent_t>(ev_done), 0), "wait ev_done");
         } else {
-            if (cudaEventRecord(static_cast<cudaEvent_t>(ev_in), cs0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
+            check_cu(cudaEventRecord(static_cast<cudaEvent_t>(ev_in), cs0), "ev_in record");
             {
                 const strata::core::OnDevice on1(peer_device);
-                if (cudaStreamWaitEvent(ps, static_cast<cudaEvent_t>(ev_in), 0) != cudaSuccess ||
-                    cudaMemcpyAsync(peer_xq, xq_src, q8_bytes, cudaMemcpyDefault, ps) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    return false;
-                }
+                check_cu(cudaStreamWaitEvent(ps, static_cast<cudaEvent_t>(ev_in), 0), "peer wait ev_in");
+                check_cu(cudaMemcpyAsync(peer_xq, xq_src, q8_bytes, cudaMemcpyDefault, ps), "xq P2P");
                 strata::kernels::native_mmvq(ggml_type, peer_weights, peer_xq, pl_dst, n_in, split_rows1, m_step, ps);
-                if (cudaEventRecord(static_cast<cudaEvent_t>(ev_done), ps) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    return false;
-                }
+                check_cu(cudaEventRecord(static_cast<cudaEvent_t>(ev_done), ps), "ev_done record");
             }
             strata::kernels::native_mmvq(ggml_type, weights, xq_src, hl0_dst, n_in, split_rows0, m_step, cs0);
-            if (cudaStreamWaitEvent(cs0, static_cast<cudaEvent_t>(ev_done), 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
+            check_cu(cudaStreamWaitEvent(cs0, static_cast<cudaEvent_t>(ev_done), 0), "wait ev_done");
         }
     }
     (void) device; (void) n_out;

@@ -41,14 +41,12 @@
 #include <exception>
 #include <atomic>
 #include <initializer_list>
-#ifdef STRATA_RTX30_CUDA
+#include <memory>
 #include <mutex>
-#endif  // STRATA_RTX30_CUDA
 #include <stdexcept>
 #include <thread>
-#ifdef STRATA_RTX30_CUDA
+#include <unordered_map>
 #include <vector>
-#endif  // STRATA_RTX30_CUDA
 
 namespace strata::core {
 namespace {
@@ -124,6 +122,134 @@ bool mapped(size_t bytes, void** h, void** d) {
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && defined(STRATA_AGX_EXT)
+// Event-guarded double-buffered 4 KiB pinned staging for live shortlist token ingestion.
+// Eliminates synchronous stream-0 cudaMemcpy stalls in shortlist_observe_tokens() and shortlist_reset_live()
+// at +0 B VRAM and exact +4 KiB pinned host RAM per active drafter (lazy-allocated only when shortlist is active).
+struct ShortlistAsyncStaging {
+    static constexpr int kSlots = 2;
+    static constexpr int kMaxIdsPerSlot = 511;
+    static constexpr int kWordsPerSlot = kMaxIdsPerSlot + 1;  // 512 int32s = 2 KiB/slot -> 4 KiB total
+    static_assert(kSlots * kWordsPerSlot * sizeof(int32_t) == 4096u, "shortlist staging must stay exact 4 KiB");
+
+    int32_t* h_pinned = nullptr;
+    cudaEvent_t ev[kSlots] = {nullptr, nullptr};
+    bool armed[kSlots] = {false, false};
+    int cur_slot = 0;
+    int device = -1;
+    bool init_attempted = false;
+
+    bool ensure(int dev) {
+        if (h_pinned != nullptr) return true;
+        if (init_attempted) return false;
+        init_attempted = true;
+        device = dev;
+        const OnDevice on_device(dev);
+        if (cudaHostAlloc(reinterpret_cast<void**>(&h_pinned),
+                          static_cast<size_t>(kSlots * kWordsPerSlot) * sizeof(int32_t),
+                          cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            h_pinned = nullptr;
+            return false;
+        }
+        for (int s = 0; s < kSlots; ++s) {
+            if (cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                destroy();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    int32_t* slot_ids(int s) const { return h_pinned + static_cast<size_t>(s) * kWordsPerSlot; }
+    int32_t* slot_count(int s) const { return h_pinned + static_cast<size_t>(s) * kWordsPerSlot + kMaxIdsPerSlot; }
+
+    int acquire_slot() {
+        const int s = cur_slot;
+        cur_slot ^= 1;
+        if (armed[s]) {
+            const cudaError_t q = cudaEventQuery(ev[s]);
+            if (q == cudaErrorNotReady) {
+                (void) cudaEventSynchronize(ev[s]);
+            } else if (q != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
+            armed[s] = false;
+        }
+        return s;
+    }
+
+    void mark_submitted(int s, cudaStream_t cs) {
+        if (ev[s] != nullptr && cudaEventRecord(ev[s], cs) == cudaSuccess) {
+            armed[s] = true;
+        } else {
+            (void) cudaGetLastError();
+            (void) cudaStreamSynchronize(cs);
+            armed[s] = false;
+        }
+    }
+
+    void destroy() {
+        if (device >= 0) {
+            const OnDevice on_device(device);
+            for (int s = 0; s < kSlots; ++s) {
+                if (ev[s] != nullptr) {
+                    if (armed[s]) (void) cudaEventSynchronize(ev[s]);
+                    (void) cudaEventDestroy(ev[s]);
+                    ev[s] = nullptr;
+                    armed[s] = false;
+                }
+            }
+        }
+        if (h_pinned != nullptr) {
+            (void) cudaFreeHost(h_pinned);
+            h_pinned = nullptr;
+        }
+        cur_slot = 0;
+    }
+
+    ~ShortlistAsyncStaging() { destroy(); }
+};
+
+struct ShortlistAsyncTable {
+    std::mutex mu;
+    std::unordered_map<const Dflash2Drafter*, std::unique_ptr<ShortlistAsyncStaging>> entries;
+};
+
+ShortlistAsyncTable& shortlist_async_table() {
+    // Heap-allocate intentionally so static destruction never calls CUDA APIs after driver teardown.
+    // Live drafters release their own staging entries in ~Dflash2Drafter() via shortlist_async_release().
+    static ShortlistAsyncTable* table = new ShortlistAsyncTable();
+    return *table;
+}
+
+ShortlistAsyncStaging* shortlist_async_get(const Dflash2Drafter* key, int dev) {
+    ShortlistAsyncStaging* stg = nullptr;
+    {
+        auto& tbl = shortlist_async_table();
+        std::lock_guard<std::mutex> lk(tbl.mu);
+        auto& up = tbl.entries[key];
+        if (!up) up = std::make_unique<ShortlistAsyncStaging>();
+        stg = up.get();
+    }
+    return stg->ensure(dev) ? stg : nullptr;
+}
+
+void shortlist_async_release(const Dflash2Drafter* key) {
+    std::unique_ptr<ShortlistAsyncStaging> owned;
+    {
+        auto& tbl = shortlist_async_table();
+        std::lock_guard<std::mutex> lk(tbl.mu);
+        auto it = tbl.entries.find(key);
+        if (it == tbl.entries.end()) return;
+        owned = std::move(it->second);
+        tbl.entries.erase(it);
+    }
+    if (owned) owned->destroy();
+}
+#endif
+
 constexpr int GGML_Q4_0 = 2;
 constexpr int GGML_Q8_0 = 8;
 
@@ -161,6 +287,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_ctx_meta_) cudaFreeHost(h_ctx_meta_);
 #endif
     if (cs_) cudaStreamSynchronize(cs_);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && defined(STRATA_AGX_EXT)
+    shortlist_async_release(this);
+#endif
     if (slot_graph_) cudaGraphExecDestroy(slot_graph_);
     for (cudaGraphExec_t& e : exec_)
         if (e) cudaGraphExecDestroy(e);
@@ -1114,7 +1243,7 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
     using namespace kernels;
     const int32_t* ep = epoch_dev != nullptr ? epoch_dev : (d_meta_ + 18);
     try {
-        if (kv_fuse_ && d_kv_desc_ != nullptr && n >= 1 && n <= kRows) {
+        if (kv_fuse_ && !sparse_kv_on_ && d_kv_desc_ != nullptr && n >= 1 && n <= kRows) {
             df2_record_kv_all(d_kv_desc_, L_, NKV_, xq, xd, pos, rt_ctx_, kRing, N_, n, eps_, kv_fuse_q4_, ring_bf16_, cs, tag_, ep);
             stamp("df2_record_kv_all");
             if (fork_) {
@@ -1245,16 +1374,17 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         }
         if (has_eagle_proj_ && fn_save_ != nullptr)
             cudaMemcpyAsync(fn_save_, fn_, (size_t) B * (size_t) N_ * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         // Opt-in STRATA_DF2_KV_FUSE=1: layer L_-1's df2_conv_rms_quant already planar-quantized rows 0..7 of fn_
-        // into xqp_/xdp_ bit-identically; reuse rows 1..ndraft_ at +N_ / +(N_/32) when xdp_ has >= 9 rows capacity.
+        // into xqp_/xdp_ bit-identically; reuse rows 1..ndraft_ at +N_ / +(N_/32) when both xqp_ and xdp_ cover 9 rows.
         const size_t block_width_q = std::max({(size_t) N_, (size_t) NH_ * (size_t) HD_, (size_t) I_});
         const bool reuse_fn_q = kv_fuse_ && !skip_part("small") &&
-                                ((size_t) (kRows + 1) * (size_t) (N_ / 32) <= (size_t) kRows * (block_width_q / 32) + 64);
+                                ((size_t) (kRows + 1) * (size_t) N_ <= (size_t) kRows * block_width_q + 4096u) &&
+                                ((size_t) (kRows + 1) * (size_t) (N_ / 32) <= (size_t) kRows * (block_width_q / 32) + 64u);
         const uint8_t* sel_xq = reuse_fn_q ? (xqp_ + N_) : xqp_;
         const float* sel_xd = reuse_fn_q ? (xdp_ + N_ / 32) : xdp_;
         if (!reuse_fn_q) df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
         if (split_head_ && !tree_mode_) {
+            native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..ndraft_, read by shared_head()/ensure_drafts()
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, sel_xq, sel_xd);
             return true;
         }
@@ -1276,6 +1406,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             }
 #endif
             if (!fused_short_done) {
+                native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..ndraft_, the head's format
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
                 if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
@@ -1939,6 +2070,18 @@ void Dflash2Drafter::shortlist_reset_live() {
     short_live_list_.clear();
     short_live_ = 0;
     const OnDevice on_device(device_);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && defined(STRATA_AGX_EXT)
+    if (cs_ != nullptr) {
+        if (ShortlistAsyncStaging* stg = shortlist_async_get(this, device_)) {
+            const int s = stg->acquire_slot();
+            int32_t* h_cnt = stg->slot_count(s);
+            *h_cnt = short_base_;
+            (void) cudaMemcpyAsync(short_n_dev_, h_cnt, sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+            stg->mark_submitted(s, cs_);
+            return;
+        }
+    }
+#endif
     (void) cudaMemcpy(short_n_dev_, &short_base_, sizeof(int32_t), cudaMemcpyHostToDevice);
 }
 
@@ -1968,10 +2111,58 @@ void Dflash2Drafter::shortlist_observe_tokens(const int32_t* toks, int64_t n) {
     short_live_ += n_add;
     const int new_total = short_base_ + short_live_;
     const OnDevice on_device(device_);
-    (void) cudaMemcpy(short_live_ids_dev_, add.data(), (size_t) n_add * sizeof(int32_t), cudaMemcpyHostToDevice);
+#ifdef STRATA_AGX_EXT
+    const bool use_split_agx = (full_head_w_ == nullptr && split_head_agx_ != nullptr);
+#else
+    constexpr bool use_split_agx = false;
+#endif
+#ifdef STRATA_AGX_EXT
+    if (ShortlistAsyncStaging* stg = (cs_ != nullptr) ? shortlist_async_get(this, device_) : nullptr) {
+        if (use_split_agx) {
+            for (int off = 0; off < n_add; off += ShortlistAsyncStaging::kMaxIdsPerSlot) {
+                const int chunk = std::min(n_add - off, ShortlistAsyncStaging::kMaxIdsPerSlot);
+                const int s = stg->acquire_slot();
+                int32_t* h_ids = stg->slot_ids(s);
+                std::memcpy(h_ids, add.data() + off, (size_t) chunk * sizeof(int32_t));
+                (void) cudaMemcpyAsync(short_vocab_ + dst_off + off, h_ids, (size_t) chunk * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, cs_);
+                stg->mark_submitted(s, cs_);
+            }
+            if (!observe_split_shortlist_agx(add.data(), n_add, dst_off)) { for (int32_t id : add) { if (id >= 0 && (size_t) id < short_in_live_.size()) short_in_live_[(size_t) id] = 0u; } if ((size_t) n_add <= short_live_list_.size()) short_live_list_.resize(short_live_list_.size() - (size_t) n_add); short_live_ -= n_add; return; }   // AGX-HOOK:df2-split-shortlist-repack
+            const int s = stg->acquire_slot();
+            int32_t* h_cnt = stg->slot_count(s);
+            *h_cnt = new_total;
+            (void) cudaMemcpyAsync(short_n_dev_, h_cnt, sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+            stg->mark_submitted(s, cs_);
+        } else {
+            for (int off = 0; off < n_add; off += ShortlistAsyncStaging::kMaxIdsPerSlot) {
+                const int chunk = std::min(n_add - off, ShortlistAsyncStaging::kMaxIdsPerSlot);
+                const int cur_dst = dst_off + off;
+                const int cur_total = cur_dst + chunk;
+                const int s = stg->acquire_slot();
+                int32_t* h_ids = stg->slot_ids(s);
+                int32_t* h_cnt = stg->slot_count(s);
+                std::memcpy(h_ids, add.data() + off, (size_t) chunk * sizeof(int32_t));
+                *h_cnt = cur_total;
+                (void) cudaMemcpyAsync(short_live_ids_dev_, h_ids, (size_t) chunk * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, cs_);
+                (void) cudaMemcpyAsync(short_vocab_ + cur_dst, h_ids, (size_t) chunk * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, cs_);
+                (void) kernels::df2_head_repack_i8(full_head_type_, full_head_w_, short_live_ids_dev_, chunk, N_,
+                                                   short_i8_ + (size_t) cur_dst * (size_t) N_, short_sc_ + cur_dst, cs_);
+                (void) cudaMemcpyAsync(short_n_dev_, h_cnt, sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+                stg->mark_submitted(s, cs_);
+            }
+        }
+        return;
+    }
+#endif
+    if (!use_split_agx) {
+        (void) cudaMemcpy(short_live_ids_dev_, add.data(), (size_t) n_add * sizeof(int32_t), cudaMemcpyHostToDevice);
+    }
     (void) cudaMemcpy(short_vocab_ + dst_off, add.data(), (size_t) n_add * sizeof(int32_t), cudaMemcpyHostToDevice);
 #ifdef STRATA_AGX_EXT
-    if (full_head_w_ == nullptr && split_head_agx_ != nullptr) observe_split_shortlist_agx(add.data(), n_add, dst_off);   // AGX-HOOK:df2-split-shortlist-repack
+    if (use_split_agx) { if (!observe_split_shortlist_agx(add.data(), n_add, dst_off)) { for (int32_t id : add) { if (id >= 0 && (size_t) id < short_in_live_.size()) short_in_live_[(size_t) id] = 0u; } if ((size_t) n_add <= short_live_list_.size()) short_live_list_.resize(short_live_list_.size() - (size_t) n_add); short_live_ -= n_add; return; } }   // AGX-HOOK:df2-split-shortlist-repack
     else
 #endif
     (void) kernels::df2_head_repack_i8(full_head_type_, full_head_w_, short_live_ids_dev_, n_add, N_,
@@ -2752,7 +2943,7 @@ bool Dflash2Drafter::joint_block(Dflash2Drafter** slots, std::string& err) {
                                      slot.rt_blk_, slot.qn_, slot.kblk_, rows, NH_, NKV_, eps_, cs_);
                     if (ring_bf16_)
                         df2_attention_bf16(slot.qn_, static_cast<const uint16_t*>(slot.kring_[layer]), static_cast<const uint16_t*>(slot.vring_[layer]),
-                            slot.kblk_, slot.v_, slot.d_meta_ + 17, kRing, window_, NH_, NKV_, slot.part_, slot.xqp_, slot.xdp_, cs_, slot.tag_, slot.d_meta_ + 18, true);
+                            slot.kblk_, slot.v_, slot.d_meta_ + 17, kRing, window_, NH_, NKV_, slot.part_, slot.xqp_, slot.xdp_, cs_, slot.tag_, slot.d_meta_ + 18, true, slot.attn_chunks_);
                     else
                         df2_attention(slot.qn_, static_cast<const float*>(slot.kring_[layer]), static_cast<const float*>(slot.vring_[layer]),
                             slot.kblk_, slot.v_, slot.d_meta_ + 17, kRing, window_, NH_, NKV_, slot.part_, slot.xqp_, slot.xdp_, cs_, slot.tag_, slot.d_meta_ + 18, true);

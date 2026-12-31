@@ -59,8 +59,34 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[open-pr] FAIL: {msg_t}", file=sys.stderr)
         return 1
 
+    boundary_cmd = [
+        sys.executable,
+        str(repo / "tools/agx/check_public_boundary.py"),
+        "--root",
+        str(repo),
+        "--branch",
+        branch,
+        "--pr-title",
+        args.title,
+    ]
+    if args.base:
+        r_base = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{args.base}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        )
+        if r_base.returncode != 0:
+            r_base = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--verify", f"origin/{args.base}^{{commit}}"],
+                capture_output=True,
+                text=True,
+            )
+        if r_base.returncode != 0:
+            print(f"[open-pr] FAIL: --base '{args.base}' does not resolve to a local commit", file=sys.stderr)
+            return 1
+        boundary_cmd.extend(["--mode", "push", "--strict", "--base", r_base.stdout.strip(), "--head", "HEAD"])
     r_b = subprocess.run(
-        [sys.executable, str(repo / "tools/agx/check_public_boundary.py"), "--root", str(repo), "--branch", branch, "--pr-title", args.title],
+        boundary_cmd,
         capture_output=True,
         text=True,
     )

@@ -20,8 +20,9 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping
 
-import numpy as np
 import pytest
+
+np = pytest.importorskip("numpy")
 
 TOOLS_AGX_DIR = Path(__file__).resolve().parent
 if str(TOOLS_AGX_DIR) not in sys.path:

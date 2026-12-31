@@ -29,15 +29,39 @@ import zlib
 
 from serve.agx import vision_shm_ipc as _vshm
 
-try:
-    import numpy as _np
-except Exception:  # noqa: BLE001 - optional accelerator
-    _np = None
+_LAZY_UNSET = object()
+_NP_CACHE: Any = _LAZY_UNSET
+_PIL_CACHE: Any = _LAZY_UNSET
 
-try:
-    from PIL import Image as _PILImage
-except Exception:  # noqa: BLE001 - optional lossless decoder
-    _PILImage = None
+
+def _get_np():
+    global _NP_CACHE
+    if _NP_CACHE is _LAZY_UNSET:
+        try:
+            import numpy as _np_mod
+            _NP_CACHE = _np_mod
+        except Exception:  # noqa: BLE001 - optional accelerator
+            _NP_CACHE = None
+    return _NP_CACHE
+
+
+def _get_pil():
+    global _PIL_CACHE
+    if _PIL_CACHE is _LAZY_UNSET:
+        try:
+            from PIL import Image as _pil_mod
+            _PIL_CACHE = _pil_mod
+        except Exception:  # noqa: BLE001 - optional lossless decoder
+            _PIL_CACHE = None
+    return _PIL_CACHE
+
+
+def __getattr__(name: str):
+    if name == "_np":
+        return _get_np()
+    if name == "_PILImage":
+        return _get_pil()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -277,10 +301,16 @@ def _decode_png_stdlib(data: bytes) -> tuple[int, int, bytes]:
         pos = cend + 4
     if w <= 0 or h <= 0 or bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 6):
         raise ValueError(f"unsupported stdlib PNG format (depth={bit_depth}, color={color_type}, interlace={interlace})")
+    if w > 32768 or h > 32768 or (w * h) > 89_478_485:
+        raise ValueError(f"PNG dimensions exceed decompression safety cap: {w}x{h}")
     bpp = {0: 1, 2: 3, 6: 4}[color_type]
-    raw = zlib.decompress(b"".join(idat_chunks))
     stride = w * bpp
-    if len(raw) < h * (1 + stride):
+    expected_raw = h * (1 + stride)
+    dobj = zlib.decompressobj()
+    raw = dobj.decompress(b"".join(idat_chunks), expected_raw + 1)
+    if dobj.unconsumed_tail or len(raw) > expected_raw:
+        raise ValueError("PNG IDAT exceeds expected decompressed scanline size (decompression bomb guard)")
+    if len(raw) < expected_raw:
         raise ValueError("truncated PNG scanlines")
     recon = bytearray(h * stride)
     prev = bytes(stride)
@@ -333,12 +363,18 @@ def decode_lossless_rgb_native(data: bytes, *, prefer_stdlib: bool = False) -> t
     """
     if not prefer_stdlib:
         from serve.agx import vision_libspng as _vspng
-        if _vspng.vision_libspng_enabled() and len(data) >= 8 and data[:8] == _vspng.PNG_MAGIC:
-            return _vspng.decode_png_rgb8(data, prefer_libspng=True)
-        if _PILImage is not None:
-            with _PILImage.open(io.BytesIO(data)) as im:
-                im.load()
+        if len(data) >= 8 and data[:8] == _vspng.PNG_MAGIC:
+            ihdr_info = _vspng.probe_png_ihdr(data)
+            if ihdr_info is not None:
+                _vspng._validate_png_dims(ihdr_info[0], ihdr_info[1])
+            if _vspng.vision_libspng_enabled():
+                return _vspng.decode_png_rgb8(data, prefer_libspng=True)
+        pil = _get_pil()
+        if pil is not None:
+            with pil.open(io.BytesIO(data)) as im:
                 w, h = im.size
+                _vspng._validate_png_dims(int(w), int(h))
+                im.load()
                 if im.mode != "RGB":
                     im = im.convert("RGB")
                 rgb = im.tobytes()
@@ -425,6 +461,7 @@ def fnv1a_64_bytes(data: bytes | bytearray | memoryview, seed: int = _FNV1A_OFFS
 
 def _xxh3_64_blocks_numpy(blocks_u8: Any, seed: int = 0) -> Any:
     """Vectorized NumPy XXH3-64 across [M, block_bytes] (block_bytes % 32 == 0, >= 32), bit-exact to C++."""
+    _np = _get_np()
     M, nbytes = blocks_u8.shape
     assert nbytes >= 32 and (nbytes % 32) == 0
     # View contiguous bytes as little-endian uint64 stripes [M, n_stripes, 4].
@@ -546,9 +583,10 @@ def _pad_rgb_exact_no_resample(src_rgb: bytes, sw: int, sh: int, tw: int, th: in
         return src_rgb
     left = pad_exact_offset(sw, tw)
     top = pad_exact_offset(sh, th)
-    if _np is not None:
-        src = _np.frombuffer(src_rgb, dtype=_np.uint8).reshape(sh, sw, 3)
-        dst = _np.zeros((th, tw, 3), dtype=_np.uint8)
+    np = _get_np()
+    if np is not None:
+        src = np.frombuffer(src_rgb, dtype=np.uint8).reshape(sh, sw, 3)
+        dst = np.zeros((th, tw, 3), dtype=np.uint8)
         dst[top : top + sh, left : left + sw, :] = src
         return dst.tobytes()
     out = bytearray(tw * th * 3)
@@ -591,11 +629,12 @@ def analyze_frame_32x32(
     sha.update(src_rgb)
     frame_sha = sha.hexdigest()
 
+    np = _get_np()
     padded = _pad_rgb_exact_no_resample(src_rgb, sw, sh, tw, th)
-    use_np = (_np is not None) and (hash_algo == "xxh3") and (align * align * 3 % 32 == 0) and (patch * patch * 3 % 32 == 0)
+    use_np = (np is not None) and (hash_algo == "xxh3") and (align * align * 3 % 32 == 0) and (patch * patch * 3 % 32 == 0)
 
     if use_np:
-        arr = _np.frombuffer(padded, dtype=_np.uint8).reshape(th, tw, 3)
+        arr = np.frombuffer(padded, dtype=np.uint8).reshape(th, tw, 3)
         # 32x32 contiguous tiles [ny, nx, align, align, 3] -> [ny*nx, align*align*3]
         blks = arr.reshape(ny, align, nx, align, 3).transpose(0, 2, 1, 3, 4).reshape(ny * nx, align * align * 3)
         b_h0 = _xxh3_64_blocks_numpy(blks, 0)
@@ -1055,11 +1094,17 @@ class DynamicVisionMicroBatcher:
                 if key in self.owner.cache:
                     self.owner.cache[key] = self.owner.cache.pop(key)
                     self.owner._cache_hits += 1
+                    hit_ref = self.owner.cache[key][0]
+                    if isinstance(hit_ref, _vshm.ShmSlotRef):
+                        hit_ref.touch()
                     return self.owner.cache[key]
             return None
         with self.owner.lock:
             if key in self.owner.cache:
                 self.owner.cache[key] = self.owner.cache.pop(key)
+                hit_ref = self.owner.cache[key][0]
+                if isinstance(hit_ref, _vshm.ShmSlotRef):
+                    hit_ref.touch()
                 return self.owner.cache[key]
         return None
 
@@ -1327,18 +1372,19 @@ class DynamicVisionMicroBatcher:
             if self._by_key.get(ent.key) is ent:
                 self._by_key.pop(ent.key, None)
             for wt in ent.waiters:
-                wt.result = result
-                wt.error = error
-                wt.done.set()
+                if not wt.done.is_set():
+                    wt.result = result
+                    wt.error = error
+                    wt.done.set()
 
     def _alloc_shm_slot(self, ring: _vshm.VisionShmRing) -> _vshm.AllocatedSlot | None:
-        alloc = ring.allocate_slot(run_gc_on_full=True)
+        alloc = _vshm._allocate_slot_for_write(ring, run_gc_on_full=True)
         if alloc is not None:
             return alloc
         cache_lk = self.owner.cache_lock if self._is_pool() else self.owner.lock
         with cache_lk:
             if _vshm._evict_one_idle_shm_locked(self.owner.cache, set()):
-                alloc = ring.allocate_slot(run_gc_on_full=True)
+                alloc = _vshm._allocate_slot_for_write(ring, run_gc_on_full=True)
         return alloc
 
     def _run_on_worker(
@@ -1360,12 +1406,6 @@ class DynamicVisionMicroBatcher:
         # (data, key, img_name, tmp_name, tmp_path, final_path, shm_alloc)
         prepared: list[tuple[bytes, str, str, str, Path, Path, _vshm.AllocatedSlot | None]] = []
         base_dir = self.owner.dir
-        for ent in batch:
-            tid = self.owner._next_temp_id() if self._is_pool() else int(time.monotonic_ns() & 0x7FFFFFFF)
-            img_name = f"{ent.key}-w{worker_idx}-{tid}.img"
-            tmp_name = f"{ent.key}-w{worker_idx}-{tid}.sve.tmp"
-            alloc = self._alloc_shm_slot(ring) if (use_shm and ring is not None) else None
-            prepared.append((ent.data, ent.key, img_name, tmp_name, base_dir / tmp_name, base_dir / f"{ent.key}.sve", alloc))
 
         def _release_allocs(items_list) -> None:
             if ring is None:
@@ -1374,6 +1414,17 @@ class DynamicVisionMicroBatcher:
                 al = item[6]
                 if al is not None:
                     ring.release_aborted_write(al.slot_idx, al.generation)
+
+        try:
+            for ent in batch:
+                tid = self.owner._next_temp_id() if self._is_pool() else int(time.monotonic_ns() & 0x7FFFFFFF)
+                img_name = f"{ent.key}-w{worker_idx}-{tid}.img"
+                tmp_name = f"{ent.key}-w{worker_idx}-{tid}.sve.tmp"
+                alloc = self._alloc_shm_slot(ring) if (use_shm and ring is not None) else None
+                prepared.append((ent.data, ent.key, img_name, tmp_name, base_dir / tmp_name, base_dir / f"{ent.key}.sve", alloc))
+        except BaseException:
+            _release_allocs(prepared)
+            raise
 
         def _finalize_item(
             d: bytes,
@@ -1395,7 +1446,7 @@ class DynamicVisionMicroBatcher:
                             if tmp_path.exists():
                                 os.replace(tmp_path, final_path)
                             else:
-                                final_path.touch(exist_ok=True)
+                                raise RuntimeError("vision worker did not produce output file")
                             return (final_path, int(tok2), None)
                         except Exception as exc2:  # noqa: BLE001
                             tmp_path.unlink(missing_ok=True)
@@ -1411,7 +1462,8 @@ class DynamicVisionMicroBatcher:
                     meta = ring.verify_slot_ready(
                         alloc.slot_idx, alloc.generation, verify_payload_crc=not skip_py_crc
                     )
-                    ring.pin_cache(alloc.slot_idx, alloc.generation)
+                    if not _vshm._pin_cache_from_write(ring, alloc.slot_idx, alloc.generation):
+                        raise RuntimeError("vision shm slot lost before cache pin")
                     ref = _vshm.ShmSlotRef(
                         ring,
                         alloc.slot_idx,
@@ -1430,7 +1482,7 @@ class DynamicVisionMicroBatcher:
             if tmp_path.exists():
                 os.replace(tmp_path, final_path)
             else:
-                final_path.touch(exist_ok=True)
+                raise RuntimeError("vision worker did not produce output file")
             return (final_path, int(tok), None)
 
         if use_encb and len(batch) >= 1:
@@ -1453,10 +1505,15 @@ class DynamicVisionMicroBatcher:
                     tmp_path.unlink(missing_ok=True)
                 _release_allocs(prepared)
                 # Re-allocate fresh SHM slots for the per-item ENC fallback path.
-                prepared = [
-                    (d, key, img_n, tmp_n, tp, fp, self._alloc_shm_slot(ring) if (use_shm and ring is not None) else None)
-                    for d, key, img_n, tmp_n, tp, fp, _al in prepared
-                ]
+                new_prepared = []
+                try:
+                    for d, key, img_n, tmp_n, tp, fp, _al in prepared:
+                        alloc = self._alloc_shm_slot(ring) if (use_shm and ring is not None) else None
+                        new_prepared.append((d, key, img_n, tmp_n, tp, fp, alloc))
+                except BaseException:
+                    _release_allocs(new_prepared)
+                    raise
+                prepared = new_prepared
             except BaseException:
                 for _d, _k, _in, _tn, tmp_path, _fp, _al in prepared:
                     tmp_path.unlink(missing_ok=True)
@@ -1487,6 +1544,9 @@ class DynamicVisionMicroBatcher:
                             exc = exc2
                 tmp_path.unlink(missing_ok=True)
                 if self._is_pool() and not self.owner._is_image_format_error(exc):
+                    for prev_out, _prev_tok, _prev_err in out:
+                        if isinstance(prev_out, _vshm.ShmSlotRef):
+                            prev_out.unlink(missing_ok=True)
                     _release_allocs(prepared[idx + 1 :])
                     raise
                 out.append((None, None, exc))
@@ -1506,20 +1566,31 @@ class DynamicVisionMicroBatcher:
         if not self._is_pool():
             try:
                 results = self._run_on_worker(self.owner, 0, batch, plan)
-                for ent, (final_out, tok, err) in zip(batch, results):
-                    if err is not None:
-                        self._finish_entry(ent, error=err)
-                    else:
-                        res = self._cache_store(ent.key, final_out, int(tok))
-                        self._finish_entry(ent, result=res)
             except BaseException as exc:  # noqa: BLE001
                 for ent in batch:
                     self._finish_entry(ent, error=exc)
+                return
+            for ent, (final_out, tok, err) in zip(batch, results):
+                if err is not None:
+                    self._finish_entry(ent, error=err)
+                else:
+                    try:
+                        res = self._cache_store(ent.key, final_out, int(tok))
+                    except BaseException as exc:  # noqa: BLE001
+                        if isinstance(final_out, _vshm.ShmSlotRef):
+                            try:
+                                final_out.unlink(missing_ok=True)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        self._finish_entry(ent, error=exc)
+                    else:
+                        self._finish_entry(ent, result=res)
             return
 
         # Multi-GPU VisionPool dispatch with transparent worker failover!
         tried: set[int] = set()
         last_err: Exception | None = None
+        results = None
         while True:
             slot = self.owner._acquire_worker(tried)
             if slot is None:
@@ -1531,19 +1602,28 @@ class DynamicVisionMicroBatcher:
             worker_ok = True
             try:
                 results = self._run_on_worker(slot.worker, slot.index, batch, plan)
-                for ent, (final_out, tok, err) in zip(batch, results):
-                    if err is not None:
-                        self._finish_entry(ent, error=err)
-                    else:
-                        res = self._cache_store(ent.key, final_out, int(tok))
-                        self._finish_entry(ent, result=res)
-                return
+                break
             except Exception as exc:  # noqa: BLE001
                 worker_ok = False
                 last_err = exc
                 continue
             finally:
                 self.owner._release_worker(slot, healthy=worker_ok)
+        for ent, (final_out, tok, err) in zip(batch, results):
+            if err is not None:
+                self._finish_entry(ent, error=err)
+            else:
+                try:
+                    res = self._cache_store(ent.key, final_out, int(tok))
+                except BaseException as exc:  # noqa: BLE001
+                    if isinstance(final_out, _vshm.ShmSlotRef):
+                        try:
+                            final_out.unlink(missing_ok=True)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self._finish_entry(ent, error=exc)
+                else:
+                    self._finish_entry(ent, result=res)
 
     def _dispatcher_loop(self, _idx: int) -> None:
         while True:
@@ -1644,7 +1724,11 @@ def _install_vision_encb_extension(server_ns: dict[str, Any]) -> None:
                     raise ValueError(f"vision batch count mismatch: expected {len(items)}, got {count}")
                 results: list[tuple[int | None, Exception | None]] = []
                 for idx in range(count):
-                    line = self._readline(vis_encode_s, "the image could not be read").strip()
+                    try:
+                        line = self._readline(vis_encode_s, "the image could not be read").strip()
+                    except RuntimeError as e:
+                        self.stopped = True
+                        raise ValueError(str(e)) from None
                     if line.startswith("OK"):
                         n_tokens = int(line.split()[1])
                         self.warn_if_over_limit(n_tokens)

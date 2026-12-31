@@ -713,7 +713,8 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
     static const bool register_first = [] {
         const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
         if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
-        return std::filesystem::exists("/dev/dxg");
+        std::error_code ec;
+        return std::filesystem::exists("/dev/dxg", ec);
     }();
     auto register_anon = [](uint64_t n) -> uint8_t* {
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -762,7 +763,8 @@ void kv_lazy_refresh_min_cells() {
 
 bool kv_host_lazy_env() {
 #if defined(__linux__)
-    if (std::filesystem::exists("/dev/dxg")) return false;   // AGX-HOOK:wsl2-kv-lazy-guard (WDDM dp != host_ptr)
+    std::error_code ec;
+    if (std::filesystem::exists("/dev/dxg", ec)) return false;   // AGX-HOOK:wsl2-kv-lazy-guard (WDDM dp != host_ptr)
 #endif
     const char* e = std::getenv("STRATA_KV_HOST_LAZY");
     if (e != nullptr && e[0] != '\0') {

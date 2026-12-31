@@ -116,7 +116,7 @@ ErrStats compare_outputs(const std::vector<float>& ref, const std::vector<float>
     return s;
 }
 
-// Read-only L2 eviction sweep (zero dirty writeback into DRAM after ev0!).
+// Read-only L2 eviction sweep (zero dirty writeback into DRAM after ev0).
 __global__ void l2_flush_readonly_kernel(const uint4* __restrict__ buf, size_t n_u4, uint32_t* sink) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;

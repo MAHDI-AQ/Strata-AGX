@@ -214,7 +214,7 @@ void test_fast_div_and_capacity_bijection() {
     check_cond(p_i4.capacity_vs_bf16 >= 3.51, "Int4-LUT total slot multiplier >= 3.51x (incl. tags)");
 
     // Single-GPU fail-closed local shard @ 514 MiB: BF16 fails 8-bit bijection (305 >= 255),
-    // while Q8_0 (162 < 255) and Int4-LUT (86 < 255) BOTH stay strictly bijective!
+    // while Q8_0 (162 < 255) and Int4-LUT (86 < 255) BOTH stay strictly bijective.
     const auto p_q8_1g = plan_ple_sharded_topology(devs4, 0, 0ull, 514ull, true, PleCompactMode::Q8_0, 128u, kQ4Rows, true, 0x0u, false, allow_all);
     const auto p_i4_1g = plan_ple_sharded_topology(devs4, 0, 0ull, 514ull, true, PleCompactMode::Int4Lut, 128u, kQ4Rows, true, 0x0u, false, allow_all);
     check_cond(p_q8_1g.n_shards == 1u && p_q8_1g.bijective_ok, "Q8_0 stays bijective on 1 GPU @ 514 MiB");
@@ -513,11 +513,11 @@ void test_4gpu_p2p_routing_and_fail_closed() {
     for (int s = 0; s < 4; ++s) check_cond(cnt4[s] > 29000u && cnt4[s] < 31000u, "4-shard load balanced within +-3%");
     for (int s = 0; s < 3; ++s) check_cond(cnt3[s] > 39000u && cnt3[s] < 41000u, "3-shard load balanced within +-3%");
 
-    // 7. End-to-end CPU gather emulation + poison-pointer non-P2P fail-closed check (zero Xid 31!).
+    // 7. End-to-end CPU gather emulation + poison-pointer non-P2P fail-closed check (zero Xid 31).
     for (PleCompactMode mode : {PleCompactMode::Q8_0, PleCompactMode::Int4Lut}) {
         constexpr uint32_t kTestRows = 1024u;
         constexpr uint32_t kHd = 128u;
-        constexpr uint32_t kSets = 67u;  // Deliberately non-power-of-two prime!
+        constexpr uint32_t kSets = 67u;  // Deliberately non-power-of-two prime.
         const uint32_t rb_dev = ple_compact_row_stride_dev(mode, kHd);
         const uint32_t rb_host = ple_host_row_stride(PleHostTableFormat::BF16, kHd);
 
@@ -531,7 +531,7 @@ void test_4gpu_p2p_routing_and_fail_closed() {
             }
         }
 
-        // 4 shards: shards 0,1,2 active P2P; shard 3 DISABLED with poison pointers!
+        // 4 shards: shards 0,1,2 active P2P; shard 3 DISABLED with poison pointers.
         std::array<PleCompactShardDir, 3> dirs;
         std::array<std::vector<uint8_t>, 3> pools;
         for (int s = 0; s < 3; ++s) {
@@ -577,18 +577,18 @@ void test_4gpu_p2p_routing_and_fail_closed() {
             desc.shards[s].device = s;
             desc.shards[s].p2p_readable = 1u;
         }
-        // Shard 3: non-P2P fail-closed with deliberate poison pointers (must NEVER be dereferenced!).
+        // Shard 3: non-P2P fail-closed with deliberate poison pointers (must NEVER be dereferenced).
         desc.shards[3].tag4 = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(0xDEADBEE0u));
         desc.shards[3].vram_pool = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0xDEADBEE0u));
         desc.shards[3].n_sets = kSets;
         desc.shards[3].device = 3;
         desc.shards[3].p2p_readable = 0u;
 
-        // Query hits on shards 0/1/2, misses on shards 0/1/2, non-P2P shard 3 rows, and OOB rows!
+        // Query hits on shards 0/1/2, misses on shards 0/1/2, non-P2P shard 3 rows, and OOB rows.
         std::vector<uint32_t> qids = {
             0u, 2u, 4u, 6u, 8u, 10u,        // hits on shards 0, 2
             1u, 5u, 9u,                     // misses on shard 1 -> UVA + miss_ring
-            3u, 7u, 11u, 15u, 1023u,        // shard 3 non-P2P -> fail-closed UVA, NO poison deref, NO miss_ring!
+            3u, 7u, 11u, 15u, 1023u,        // shard 3 non-P2P -> fail-closed UVA, NO poison deref, NO miss_ring.
             1024u, 999999u                  // OOB -> exact +0.0f
         };
         std::vector<float> out(qids.size() * kHd, -1.0f);
@@ -601,7 +601,7 @@ void test_4gpu_p2p_routing_and_fail_closed() {
         check_cond(st.oob_rows == 2u, "2 OOB rows zero-filled");
         check_cond(miss_head == 3u, "miss_ring records ONLY reachable shard misses (not non-P2P shard 3)");
 
-        // Bit-for-bit verification of every single output element!
+        // Bit-for-bit verification of every single output element.
         for (size_t qi = 0; qi < qids.size(); ++qi) {
             const uint32_t r = qids[qi];
             const float* got = out.data() + qi * kHd;
@@ -634,7 +634,7 @@ void test_4gpu_p2p_routing_and_fail_closed() {
 }
 
 // =================================================================================================
-// Suite 5: Zipf (s = 1.05..1.15) Hit-Rate Proof at Exact 2 GiB (2,056 MiB) Budget (> 95%!)
+// Suite 5: Zipf (s = 1.05..1.15) Hit-Rate Proof at Exact 2 GiB (2,056 MiB) Budget (> 95%)
 // =================================================================================================
 void test_zipf_hit_rate_2gib_proof() {
     using namespace strata::agx;

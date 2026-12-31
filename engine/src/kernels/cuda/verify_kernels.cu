@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <type_traits>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1878,6 +1879,181 @@ struct ArgRow {
     int i[kArgMaxBlocks];
 };
 
+#if !defined(__HIPCC__)
+// Opt-in multi-CTA float4 2x-ILP greedy argmax (STRATA_ARGMAX_MULTICTA_VEC4=1, default 0), adapted from
+// sampler_greedy_multicta_kernel using caller-owned ArgRow scratch (counter + pad[1..2]) to eliminate static BSS
+// cross-stream aliasing and preserve exact IEEE-754 parity with argmax_rows_kernel.
+constexpr int kArgMaxMcThreads = 256;
+constexpr int kArgMaxMcWarps = kArgMaxMcThreads / 32;
+constexpr int kArgMaxMcMaxRows = 64;
+constexpr int kArgMaxMcMaxCtasPerRow = 64;
+
+static_assert(offsetof(ArgRow, counter) == 0, "ArgRow::counter must be at offset 0");
+static_assert(offsetof(ArgRow, pad) == 4, "ArgRow::pad must be at offset 4");
+static_assert((sizeof(ArgRow) % 8u) == 0u, "ArgRow stride must preserve 8-byte alignment");
+
+__device__ __forceinline__ void arg_mc_take(float s, int v, float& bv, int& best) {
+    if (s > bv) { bv = s; best = v; }
+}
+
+__device__ __forceinline__ unsigned long long arg_mc_pack_key(float bv, int best, int n_vocab) {
+    if (best >= n_vocab) return 0ull;
+    const float norm = (bv == 0.0f) ? 0.0f : bv;
+    const unsigned int u = __float_as_uint(norm);
+    const unsigned int ord = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    const unsigned int inv_idx = 0xFFFFFFFFu - static_cast<unsigned int>(best);
+    return (static_cast<unsigned long long>(ord) << 32) | static_cast<unsigned long long>(inv_idx);
+}
+
+// grid (nb, n_rows), block kArgMaxMcThreads (256)
+__global__ void __launch_bounds__(kArgMaxMcThreads, 4)
+argmax_rows_multicta_vec4_kernel(const float* __restrict__ logits, int n_vocab, ArgRow* __restrict__ rows,
+                                 int32_t* __restrict__ out) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.x);
+    const int nb = static_cast<int>(gridDim.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* l = logits + static_cast<size_t>(row) * static_cast<size_t>(n_vocab);
+
+    float bv = __int_as_float(0xff800000);   // -inf; `n_vocab` is "no candidate"
+    int best = n_vocab;
+
+    const unsigned int mis = static_cast<unsigned int>(reinterpret_cast<uintptr_t>(l) & 15u);
+    int head = ((mis & 3u) == 0u) ? static_cast<int>(((16u - mis) & 15u) >> 2) : n_vocab;
+    if (head > n_vocab) head = n_vocab;
+
+    if (b == 0 && head > 0) {
+#pragma unroll 1
+        for (int v = tid; v < head; v += kArgMaxMcThreads) {
+            arg_mc_take(l[v], v, bv, best);
+        }
+    }
+
+    const int n_vec = (n_vocab - head) >> 2;
+    if (n_vec > 0) {
+        const int vec_per_blk = (n_vec + nb - 1) / nb;
+        const int v_lo = b * vec_per_blk;
+        int v_hi = v_lo + vec_per_blk;
+        if (v_hi > n_vec) v_hi = n_vec;
+        const float4* __restrict__ l4 = reinterpret_cast<const float4*>(l + head);
+        int vi = v_lo + tid;
+#pragma unroll 1
+        for (; vi + kArgMaxMcThreads < v_hi; vi += 2 * kArgMaxMcThreads) {
+            const float4 q0 = l4[vi];
+            const float4 q1 = l4[vi + kArgMaxMcThreads];
+            const int base0 = head + (vi << 2);
+            const int base1 = base0 + (kArgMaxMcThreads << 2);
+            arg_mc_take(q0.x, base0 + 0, bv, best);
+            arg_mc_take(q0.y, base0 + 1, bv, best);
+            arg_mc_take(q0.z, base0 + 2, bv, best);
+            arg_mc_take(q0.w, base0 + 3, bv, best);
+            arg_mc_take(q1.x, base1 + 0, bv, best);
+            arg_mc_take(q1.y, base1 + 1, bv, best);
+            arg_mc_take(q1.z, base1 + 2, bv, best);
+            arg_mc_take(q1.w, base1 + 3, bv, best);
+        }
+#pragma unroll 1
+        for (; vi < v_hi; vi += kArgMaxMcThreads) {
+            const float4 q0 = l4[vi];
+            const int base0 = head + (vi << 2);
+            arg_mc_take(q0.x, base0 + 0, bv, best);
+            arg_mc_take(q0.y, base0 + 1, bv, best);
+            arg_mc_take(q0.z, base0 + 2, bv, best);
+            arg_mc_take(q0.w, base0 + 3, bv, best);
+        }
+    }
+
+    const int tail_start = head + (n_vec << 2);
+    if (b == nb - 1 && tail_start < n_vocab) {
+#pragma unroll 1
+        for (int v = tail_start + tid; v < n_vocab; v += kArgMaxMcThreads) {
+            arg_mc_take(l[v], v, bv, best);
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+        arg_take(ov, oi, bv, best);
+    }
+
+    __shared__ float sv[kArgMaxMcWarps];
+    __shared__ int si[kArgMaxMcWarps];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = best;
+    }
+    __syncthreads();
+
+    if (warp != 0) return;
+
+    bv = (lane < kArgMaxMcWarps) ? sv[lane] : __int_as_float(0xff800000);
+    best = (lane < kArgMaxMcWarps) ? si[lane] : n_vocab;
+#pragma unroll
+    for (int off = kArgMaxMcWarps >> 1; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+        arg_take(ov, oi, bv, best);
+    }
+
+    if (lane != 0) return;
+
+    if (nb == 1) {
+        out[row] = (best < n_vocab) ? best : 0;
+        return;
+    }
+
+    unsigned long long* best_key = reinterpret_cast<unsigned long long*>(&rows[row].pad[1]);
+    unsigned int* counter = &rows[row].counter;
+    const unsigned long long key = arg_mc_pack_key(bv, best, n_vocab);
+    if (key != 0ull) {
+        atomicMax(best_key, key);
+    }
+    __threadfence();
+    if (atomicAdd(counter, 1u) == static_cast<unsigned int>(nb - 1)) {
+        __threadfence();
+        const unsigned long long win = atomicExch(best_key, 0ull);
+        atomicExch(counter, 0u);
+        out[row] = (win != 0ull)
+                       ? static_cast<int>(0xFFFFFFFFu - static_cast<unsigned int>(win & 0xFFFFFFFFull))
+                       : 0;
+    }
+}
+
+bool argmax_multicta_vec4_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ARGMAX_MULTICTA_VEC4");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+int argmax_mc_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    static std::mutex mu;
+    static std::atomic<int> ready[64]{};
+    static int sm_counts[64]{};
+    if (ready[dev].load(std::memory_order_acquire) == 0) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (ready[dev].load(std::memory_order_relaxed) == 0) {
+            int sm = 0;
+            const bool ok = cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
+            (void) cudaGetLastError();
+            sm_counts[dev] = ok ? sm : 0;
+            ready[dev].store(1, std::memory_order_release);
+        }
+    }
+    return sm_counts[dev];
+}
+#endif  // !__HIPCC__
+
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row
 __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
                                    ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
@@ -1968,6 +2144,23 @@ uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * size
 
 void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t* out, void* stream) {
     if (n_rows <= 0) return;
+#if !defined(__HIPCC__)
+    if (argmax_multicta_vec4_enabled() && n > 0 && n_rows <= kArgMaxMcMaxRows &&
+        scratch != nullptr && ((reinterpret_cast<uintptr_t>(scratch) & 7u) == 0u)) {
+        const int sm_count = argmax_mc_sm_count();
+        const int max_by_work = (n + 2047) / 2048;
+        const int target_grid = sm_count > 0 ? (sm_count * 2) : 128;
+        int nb = (target_grid + n_rows - 1) / n_rows;
+        if (nb > kArgMaxMcMaxCtasPerRow) nb = kArgMaxMcMaxCtasPerRow;
+        if (nb > max_by_work) nb = max_by_work;
+        if (nb < 1) nb = 1;
+        argmax_rows_multicta_vec4_kernel<<<dim3(static_cast<unsigned>(nb), static_cast<unsigned>(n_rows)),
+                                           kArgMaxMcThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, n, static_cast<ArgRow*>(scratch), out);
+        check("argmax_rows_multicta_vec4");
+        return;
+    }
+#endif
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
     argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(

@@ -1,4 +1,4 @@
-// src/agx/cuda/moe_sh9_w32_agx.cu - 2-launch 0.000000-ULP Q8_0 INT8 Tensor Core fused
+// src/agx/cuda/moe_sh9_w32_agx.cu - 2-launch 0-ULP Q8_0 INT8 Tensor Core fused
 // shared expert (Gate+Up+SwiGLU->Q8_1 + Down) for T=1..32 (STRATA_MOE_SH9_W32=1|2, default 0).
 //
 // Compiled WITHOUT --use_fast_math:
@@ -92,7 +92,7 @@ sh_gu_swiglu_q8_tc_w32_kernel(const uint8_t* __restrict__ w_gate,
     const int tig  = lane & 3;   // 0..3
     const int bs   = b8 ^ g;
 
-    // Static SMEM = 4,096 + 17,408 = 21,504 B (21.0 KiB -> fits 2 CTAs/SM under 48 KiB default!).
+    // Static SMEM = 4,096 + 17,408 = 21,504 B (21.0 KiB -> fits 2 CTAs/SM under 48 KiB default).
     __shared__ alignas(16) float s_res[kBN][64];
     __shared__ union {
         struct {
@@ -129,7 +129,7 @@ sh_gu_swiglu_q8_tc_w32_kernel(const uint8_t* __restrict__ w_gate,
     const int base_row = static_cast<int>(blockIdx.x) * 32;
 
     // 4 passes: gate[0..15], gate[16..31], up[0..15], up[16..31].
-    // Keeps acc[4][2][4] = 32 floats (<= 80 regs, 0 spills) while X stays 100% L1-hot across passes!
+    // Keeps acc[4][2][4] = 32 floats (<= 80 regs, 0 B ptxas reg-spills) while X stays 100% L1-hot across passes.
 #pragma unroll 1
     for (int pass = 0; pass < 4; ++pass) {
         const uint8_t* const w_mat = (pass < 2) ? w_gate : w_up;
@@ -168,7 +168,7 @@ sh_gu_swiglu_q8_tc_w32_kernel(const uint8_t* __restrict__ w_gate,
             stage_w(w + 4, 1);
             asm volatile("cp.async.commit_group;" ::: "memory");
 
-            // All 256 threads load 256 Q8_1 blocks (16 tokens * 8 blocks * 2 chunks) in 1 step!
+            // All 256 threads load 256 Q8_1 blocks (16 tokens * 8 blocks * 2 chunks) in 1 step.
             {
                 const int xslot = tid >> 7;      // 0 -> chunk w, 1 -> chunk w + 4
                 const int idx   = tid & 127;     // 0..127
@@ -325,7 +325,7 @@ sh_down_q8_tc_w32_kernel(const uint8_t* __restrict__ w_down,
     const int bs   = b8 ^ g;
     const int m0   = static_cast<int>(blockIdx.x) * 16;
 
-    // Static SMEM = 17,408 B (17.0 KiB -> fits 2 CTAs/SM under 48 KiB default!).
+    // Static SMEM = 17,408 B (17.0 KiB -> fits 2 CTAs/SM under 48 KiB default).
     __shared__ union {
         struct {
             alignas(16) uint8_t sw[2][16][272];    //  8,704 B
@@ -341,7 +341,7 @@ sh_down_q8_tc_w32_kernel(const uint8_t* __restrict__ w_down,
 
     const uint8_t* const w_tile = w_down + static_cast<size_t>(m0) * kRowB;
 
-    // Stage BOTH K=512 chunks (chunk 0 and chunk 1) in a single async burst!
+    // Stage BOTH K=512 chunks (chunk 0 and chunk 1) in a single async burst.
     {
         const int w_row = tid >> 4;
         const int w_seg = tid & 15;
@@ -360,7 +360,7 @@ sh_down_q8_tc_w32_kernel(const uint8_t* __restrict__ w_down,
         asm volatile("cp.async.commit_group;" ::: "memory");
     }
 
-    // All 256 threads load all 256 Q8_1 blocks (16 tokens * 16 blocks = 2 chunks) in 1 step!
+    // All 256 threads load all 256 Q8_1 blocks (16 tokens * 16 blocks = 2 chunks) in 1 step.
     {
         const int xslot = tid >> 7;   // 0 -> chunk 0, 1 -> chunk 1
         const int idx   = tid & 127;

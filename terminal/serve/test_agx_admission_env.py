@@ -18,9 +18,13 @@ import sys
 import threading
 import time
 import types
+import unittest
 from pathlib import Path
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures and raises)")
 
 SERVE_DIR = Path(__file__).resolve().parent
 if str(SERVE_DIR.parent) not in sys.path:

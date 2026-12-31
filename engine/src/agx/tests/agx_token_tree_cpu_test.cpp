@@ -100,7 +100,7 @@ void test_iso_budget_planner() {
     const float   p2_arr[] = {0.40f, 0.35f, 0.30f, 0.25f};
     const int32_t sam[] = {300, 301, 302, 303, 304, 305, 306};
 
-    // 2a. High-batch safety gate (batch_size=24): MUST force single-path linear even on low-p1/high-p2!
+    // 2a. High-batch safety gate (batch_size=24): MUST force single-path linear even on low-p1/high-p2.
     {
         TokenTreePlannerInput in{};
         in.budget_W = 5;
@@ -116,7 +116,7 @@ void test_iso_budget_planner() {
         CHECK(res.source == TokenTreePlanSource::LinearMtp && res.plan.T == 5,
               "batch=24 without confident SAM selects linear MTP of size W=5");
 
-        // With confident SAM (lcs=8, n=5) at batch=24 -> selects linear SAM!
+        // With confident SAM (lcs=8, n=5) at batch=24 -> selects linear SAM.
         in.sam_lcs = 8; in.sam_n = 5;
         const auto res_sam = build_iso_budget_token_tree(in);
         CHECK(!res_sam.forked && res_sam.source == TokenTreePlanSource::LinearSam &&
@@ -154,7 +154,7 @@ void test_iso_budget_planner() {
               "high-p1 MTP stays strictly linear (0.0% overhead vs linear)");
     }
 
-    // 2d. Low-batch low-p1 BUT p2 <= p1^(W-1) -> iso-W dominance rejects fork and stays linear!
+    // 2d. Low-batch low-p1 BUT p2 <= p1^(W-1) -> iso-W dominance rejects fork and stays linear.
     {
         TokenTreePlannerInput in{};
         in.budget_W = 4;
@@ -162,14 +162,14 @@ void test_iso_budget_planner() {
         in.fork_thresh = 0.60f;
         in.root_tok = 10;
         in.mtp_t1 = 100; in.mtp_p1 = 0.55f; in.mtp_chain1 = c1; in.mtp_chain1_n = 7;
-        // p1^(4-1) = 0.55^3 = 0.166375; p2 = 0.12 <= 0.166375 -> must NOT fork!
+        // p1^(4-1) = 0.55^3 = 0.166375; p2 = 0.12 <= 0.166375 -> must NOT fork.
         in.mtp_t2 = 200; in.mtp_p2 = 0.12f; in.mtp_chain2 = c2; in.mtp_chain2_n = 4;
         const auto res = build_iso_budget_token_tree(in);
         CHECK(!res.forked && res.source == TokenTreePlanSource::LinearMtp && res.dfs_peak_stack == 0,
               "p2 <= p1^(W-1) stays linear under iso-W dominance rule");
     }
 
-    // 2e. Low-batch low-p1 AND p2 > p1^(W-1) -> 2-branch root-forked tree at EXACT iso-W, kMaxStack == 1!
+    // 2e. Low-batch low-p1 AND p2 > p1^(W-1) -> 2-branch root-forked tree at EXACT iso-W, kMaxStack == 1.
     for (int W : {4, 5, 8}) {
         TokenTreePlannerInput in{};
         in.budget_W = W;
@@ -189,7 +189,7 @@ void test_iso_budget_planner() {
     }
 
     // 2f. Distinct moderate SAM (lcs=4, sam_toks[0] != t1) -> 2-branch dual-source fork;
-    //     identical SAM (sam_toks[0] == t1) -> deduplicated (no duplicate sibling!).
+    //     identical SAM (sam_toks[0] == t1) -> deduplicated (no duplicate sibling).
     {
         TokenTreePlannerInput in{};
         in.budget_W = 5;
@@ -255,7 +255,7 @@ void test_analytical_kl_zero_all_modes() {
             {0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
             {0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1},
             {0.25, 0.20, 0.15, 0.10, 0.10, 0.05, 0.05, 0.04, 0.03, 0.03},
-            {4, 7, 4, 9}  // includes deliberate duplicate 4 to verify dedup!
+            {4, 7, 4, 9}  // includes deliberate duplicate 4 to verify dedup.
         },
         {
             "exact_match_q_eq_p",
@@ -269,7 +269,7 @@ void test_analytical_kl_zero_all_modes() {
             {11, 22, 33, 44, 55, 66},
             {0.45, 0.35, 0.20, 0.0, 0.0, 0.0},
             {0.0, 0.10, 0.10, 0.40, 0.25, 0.15},
-            {55, 999, 22}  // includes out-of-support token 999 and 0-prob token 55!
+            {55, 999, 22}  // includes out-of-support token 999 and 0-prob token 55.
         },
     };
 
@@ -308,7 +308,7 @@ void test_analytical_kl_zero_all_modes() {
     }
 
     // Also test post-(penalties -> top_k -> top_p -> min_p -> temperature) target normalization
-    // combined with analytical KL == 0.0 across temperatures {0.2, 0.7, 1.0, 1.5} and Greedy T=0!
+    // combined with analytical KL == 0.0 across temperatures {0.2, 0.7, 1.0, 1.5} and Greedy T=0.
     std::mt19937 rng(20261225u);
     std::normal_distribution<float> nd(0.0f, 1.8f);
     std::vector<float> logits(256);
@@ -465,7 +465,7 @@ void test_monte_carlo_empirical_kl() {
 
             const auto r = sample_token_tree_node_host(ids, p, kN, desc, seed, pos);
             if (r.accepted) ++accepted_cnt;
-            // Verify rejected residual NEVER collides with any child token (guarantees exact tree walk!)
+            // Verify rejected residual NEVER collides with any child token (guarantees exact tree walk)
             if (!r.accepted) {
                 for (int k = 0; k < desc.n_children; ++k) {
                     if (r.token == desc.child_tok[k]) {

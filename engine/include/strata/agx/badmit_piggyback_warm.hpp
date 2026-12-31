@@ -1,7 +1,7 @@
 #pragma once
 // include/strata/agx/badmit_piggyback_warm.hpp - Opt-in Zero-Drain Piggybacked Warm-Delta Admission.
 //
-// Enforces the 6-clause D2D & recurrent-state recall safety contract (INV-1..INV-6) when admitting
+// Enforces the 6-clause D2D & recurrent-state recall safety contract when admitting
 // short warm delta turns (`<= 1024` tokens) alongside active decoding slots without draining the
 // 4-stage pipeline (`STRATA_BADMIT_PIGGYBACK_WARM=1`, default=0).
 //
@@ -15,7 +15,7 @@
 //   INV-4 (CRC32 & Strict Rewind Order): prefix hash validated before state mutation; checkpoint
 //         restore runs strictly stream-ordered on `vk.stream()` before `shared_kv_truncate` & read.
 //   INV-5 (Atomic Publication): slot becomes `active=true` only after async restore & drafter sync.
-//   INV-6 (Fail-Closed Fallback): any image, logprobs, pin, non-default lora_scale, SharedKvArena
+//   Clause 6 (Fail-Closed Fallback): any image, logprobs, pin, non-default lora_scale, SharedKvArena
 //         drain, lazy host upgrade, or ineligible `slot_read` falls back cleanly to `pipe_drain()`.
 
 #include "strata/agx/env.hpp"
@@ -90,7 +90,7 @@ inline bool token_equals(const char* s, size_t len, const char* lit) noexcept {
 }  // namespace detail
 
 /// Parse a `BGEN` / `BGENB` / `BGEND` command line header to determine target slot and whether
-/// `slot_read=1` / `piggyback=1` is requested without any INV-6 disqualifier options.
+/// `slot_read=1` / `piggyback=1` is requested without any fail-closed disqualifier options.
 inline WarmPiggybackParseResult parse_warm_piggyback_cmd_agx(const std::string& line, int n_slots) noexcept {
     WarmPiggybackParseResult out{};
     const char* p = line.c_str();
@@ -150,7 +150,7 @@ inline WarmPiggybackParseResult parse_warm_piggyback_cmd_agx(const std::string& 
     return out;
 }
 
-/// Evaluate INV-1..INV-6 fail-closed bypass eligibility before calling `pipe_drain()`.
+/// Evaluate fail-closed bypass eligibility before calling `pipe_drain()`.
 inline WarmPiggybackDecision evaluate_warm_piggyback_bypass_agx(const WarmPiggybackBypassInput& in) noexcept {
     WarmPiggybackDecision d{};
     d.slot = in.slot;

@@ -71,8 +71,8 @@ bool try_moe_prefill_iq_rot_quant_h_agx(const AgxMoeNativeArgs& args) noexcept;
 /// Returns true if handled, false to fall through.
 bool try_moe_prefill_dm16_native(const AgxMoeNativeArgs& args) noexcept;
 
-/// Direct dense prefill GEMM dispatch descriptor for KL-clean grouped INT8 TC (W8I8_KGRP=32/128,
-/// SHEXP_IMMA, HC_IMMA) on both sm_86 and sm_89 (solves #10804 coarse per-row W8A8 needle drop).
+/// Direct dense prefill GEMM dispatch descriptor for grouped INT8 TC (W8I8_KGRP=32/128,
+/// SHEXP_IMMA, HC_IMMA) on sm_86 and sm_89 (avoids coarse per-row W8A8 long-context needle drop).
 struct AgxW8I8KgrpArgs {
     int ggml_type = -1;                     // GGML type of W_blocks (e.g. Q8_0=8)
     const uint16_t* x_f16 = nullptr;        // [T, ldx] FP16 activations

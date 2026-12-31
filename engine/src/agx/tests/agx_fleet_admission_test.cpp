@@ -159,7 +159,7 @@ void test_slot_read_cold_nodrain_invariants() {
     EXPECT_TRUE(!strata::agx::serve_try_bypass_pipe_drain_warm_agx(
         cmd_ok, true, true, false, false, false, false, 2, bs, pg, commit_ready_true));
 
-    // Both SLOT_READ_COLD=1 and SLOT_READ_COLD_NODRAIN=1 (with PIGGYBACK_WARM=0) -> PASS when INV-1..INV-6 hold!
+    // Both SLOT_READ_COLD=1 and SLOT_READ_COLD_NODRAIN=1 (with PIGGYBACK_WARM=0) -> PASS when INV-1..INV-6 hold.
     set_env_var("STRATA_SLOT_READ_COLD", "1");
     strata::agx::reset_env_for_tests();
     EXPECT_TRUE(strata::agx::serve_try_bypass_pipe_drain_warm_agx(
@@ -258,7 +258,7 @@ void test_subcohort_wave_partitioning() {
     EXPECT_EQ(r_19[2].second, static_cast<size_t>(19));
 
     // Shared-KV fail-closed guard (`any_shared_kv == true`) -> MUST collapse to 1 wave [0, 24)
-    // so inter-wave `pump()` cannot invoke `evict_idle_shared_kv` against pending slots!
+    // so inter-wave `pump()` cannot invoke `evict_idle_shared_kv` against pending slots.
     auto r_skv = strata::agx::badmit_plan_subcohort_waves_agx(24u, true, 8, /*any_shared_kv=*/true);
     EXPECT_EQ(r_skv.size(), static_cast<size_t>(1));
     EXPECT_EQ(r_skv[0].first, static_cast<size_t>(0));
@@ -326,35 +326,35 @@ void test_vision_pack_fail_closed_mrope_guards() {
     }
     EXPECT_TRUE(!strata::agx::prefill_validate_vision_pack_segs_agx(vis_segs, err));
 
-    // Enable vision pack WITHOUT decoupled M-RoPE -> MUST still fail closed!
+    // Enable vision pack WITHOUT decoupled M-RoPE -> MUST still fail closed.
     set_env_var("STRATA_BADMIT_VISION_PACK", "1");
     strata::agx::reset_env_for_tests();
     EXPECT_TRUE(!strata::agx::prefill_validate_vision_pack_segs_agx(vis_segs, err));
 
-    // Enable BOTH vision pack + decoupled M-RoPE -> valid dedicated vision cohort PASSES!
+    // Enable BOTH vision pack + decoupled M-RoPE -> valid dedicated vision cohort PASSES.
     set_env_var("STRATA_MROPE_DECOUPLED_PREFILL", "1");
     strata::agx::reset_env_for_tests();
     EXPECT_TRUE(strata::agx::prefill_validate_vision_pack_segs_agx(vis_segs, err));
 
-    // Mixed text + vision cohort MUST fail closed!
+    // Mixed text + vision cohort MUST fail closed.
     auto mixed_segs = vis_segs;
     mixed_segs[1].embd_rows = nullptr;
     mixed_segs[1].mrope_table = nullptr;
     EXPECT_TRUE(!strata::agx::prefill_validate_vision_pack_segs_agx(mixed_segs, err));
 
-    // Missing M-RoPE table on a vision segment MUST fail closed!
+    // Missing M-RoPE table on a vision segment MUST fail closed.
     auto no_mrope = vis_segs;
     no_mrope[0].mrope_table = nullptr;
     EXPECT_TRUE(!strata::agx::prefill_validate_vision_pack_segs_agx(no_mrope, err));
 
-    // ScopedLmSegMropeAgx fails closed if d_mrope_pf is unregistered!
+    // ScopedLmSegMropeAgx fails closed if d_mrope_pf is unregistered.
     {
         strata::agx::ScopedLmSegMropeAgx g_unreg(mrope_host, 4, nullptr, err, 0);
         EXPECT_TRUE(!g_unreg.ok());
         EXPECT_TRUE(!strata::agx::mrope_decoupled_pf_is_active_agx());
     }
 
-    // Register per-device pf table -> ScopedLmSegMropeAgx uploads table & activates prefill scope!
+    // Register per-device pf table -> ScopedLmSegMropeAgx uploads table & activates prefill scope.
     strata::agx::mrope_decoupled_register_pf_table_agx(0, pf_dev_buf);
     {
         strata::agx::ScopedLmSegMropeAgx g_ok(mrope_host, 4, nullptr, err, 0);
@@ -391,13 +391,13 @@ void test_vision_pack_mtp_contract_and_strip_image_slot_reuse() {
     EXPECT_TRUE(p_text_cross.force_sync);
     EXPECT_TRUE(!p_text_cross.bind_3d_mrope);
 
-    //    - Vision pack on last_dev -> MUST force sync=true AND bind_3d_mrope=true (even when async=true!).
+    //    - Vision pack on last_dev -> MUST force sync=true AND bind_3d_mrope=true (even when async=true).
     const auto p_vis_same = strata::agx::badmit_plan_mtp_chunk_agx(true, 3, 3, true);
     EXPECT_TRUE(p_vis_same.allow_mtp_prefill);
     EXPECT_TRUE(p_vis_same.force_sync);
     EXPECT_TRUE(p_vis_same.bind_3d_mrope);
 
-    //    - Vision pack cross-device (sm_device != last_dev) -> MUST fail closed (allow_mtp_prefill=false)!
+    //    - Vision pack cross-device (sm_device != last_dev) -> MUST fail closed (allow_mtp_prefill=false)
     const auto p_vis_cross = strata::agx::badmit_plan_mtp_chunk_agx(true, 0, 3, true);
     EXPECT_TRUE(!p_vis_cross.allow_mtp_prefill);
     EXPECT_TRUE(p_vis_cross.force_sync);
@@ -405,7 +405,7 @@ void test_vision_pack_mtp_contract_and_strip_image_slot_reuse() {
 
     // 2. Fast-text -> strip-image (`vis_mrope_delta == 0`) slot reuse via `force_register=true`:
     //    MUST bypass the fast-text early return, re-register a newly allocated `idx_pooled` buffer,
-    //    and preserve solo global boundary isolation!
+    //    and preserve solo global boundary isolation.
     set_env_var("STRATA_MROPE_DECOUPLED_PREFILL", "1");
     strata::agx::reset_env_for_tests();
 
@@ -431,7 +431,7 @@ void test_vision_pack_mtp_contract_and_strip_image_slot_reuse() {
     EXPECT_TRUE(strata::agx::mrope_decoupled_slot_is_fast_text_agx(2));
     EXPECT_EQ(strata::agx::mrope_decoupled_pooled_slot_id_agx(buf_old), static_cast<uint8_t>(2));
 
-    // Set a distinct solo boundary to prove vision-pack bind does NOT clobber/inherit solo boundary!
+    // Set a distinct solo boundary to prove vision-pack bind does NOT clobber/inherit solo boundary.
     strata::agx::mrope_decoupled_set_solo_boundary_agx(96, 10, 20, 30);
 
     // Simulate elastic realloc producing a brand-new `idx_pooled` pointer `buf_new` on slot 2,
@@ -440,7 +440,7 @@ void test_vision_pack_mtp_contract_and_strip_image_slot_reuse() {
     // Without force_register, fast-text early-return skips registration:
     strata::agx::serve_mrope_decoupled_bind_slot_agx(bslot_ss, stages, 2, 0, 0, false, false);
     EXPECT_EQ(strata::agx::mrope_decoupled_pooled_slot_id_agx(buf_new), static_cast<uint8_t>(0xFF));
-    // With force_register=true (vision pack), `buf_new` MUST be registered and slot boundary stays cleared (-1)!
+    // With force_register=true (vision pack), `buf_new` MUST be registered and slot boundary stays cleared (-1)
     strata::agx::serve_mrope_decoupled_bind_slot_agx(bslot_ss, stages, 2, 0, 0, false, true);
     EXPECT_EQ(strata::agx::mrope_decoupled_pooled_slot_id_agx(buf_new), static_cast<uint8_t>(2));
     int32_t bc = 0, bt = 0, bh = 0, bw = 0;
@@ -482,7 +482,7 @@ void test_badmit_conc_green_gate_fallback_and_cross_gc_guards() {
     EXPECT_TRUE(strata::agx::badmit_lora_d2d_slabs_env_agx());
     set_env_var("STRATA_LORA_D2D_SLABS", nullptr);
 
-    // 2. Pre-pipe_drain gate: positive happy-path with all K-S30 + K-S75B invariants satisfied.
+    // 2. Pre-pipe_drain gate: positive happy-path with all admission-guard + conc-green-ctx invariants satisfied.
     auto make_valid_gate = []() {
         strata::agx::BadmitConcGreenGateInput in{};
         in.env_enabled            = true;
@@ -583,7 +583,7 @@ void test_badmit_conc_green_gate_fallback_and_cross_gc_guards() {
         EXPECT_EQ(std::string(d.reason), std::string("pipeline_busy_blocker"));
     }
     {
-        // #385732: active CUDA Graph capture on any prefill/decode stream MUST fail closed!
+        // #385732: active CUDA Graph capture on any prefill/decode stream MUST fail closed.
         auto in = make_valid_gate(); in.any_stream_capturing = true;
         auto d = strata::agx::evaluate_badmit_conc_green_gate_agx(in);
         EXPECT_TRUE(!d.allow_concurrent);
@@ -634,7 +634,7 @@ void test_badmit_conc_green_gate_fallback_and_cross_gc_guards() {
         EXPECT_EQ(std::string(d.reason), std::string("park_slot_sync"));
     }
     {
-        // K-S75B: non-blocking park (`park_slot_conc_green`) allows cold concurrent admission!
+        // conc-green-ctx: non-blocking park (`park_slot_conc_green`) allows cold concurrent admission.
         auto c = make_valid_cohort(); c.any_needs_park = true; c.park_nonblocking_ok = true;
         auto d = strata::agx::evaluate_badmit_conc_green_cohort_agx(c);
         EXPECT_TRUE(d.allow_concurrent);

@@ -1,17 +1,22 @@
-// src/agx/cuda/mtp_merged_pass_agx.cu - Zero-spill CUDA sidecar kernels for Merged
+// src/agx/cuda/mtp_merged_pass_agx.cu - Zero-reg-spill CUDA sidecar kernels for Merged
 // Single-Pass blk.40 MTP Verify Catch-Up + First Draft Step & Ephemeral Draft-KV LSE Merge.
 //
 // Compiled as standalone `-rdc=false` TU inside `strata_kernels` (WITHOUT `-use_fast_math`,
 // matching `qsa_decode_attn.cu`'s `__expf` merge precision while keeping strict IEEE division).
-// Zero STACK/LOCAL spills across sm_86 and sm_89; 100% CUDA-Graph capturable.
+// Zero ptxas reg-spills across sm_86 and sm_89; 100% CUDA-Graph capturable.
 
 #include "strata/agx/mtp_merged_pass.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 
 namespace strata::agx::cuda {
 namespace {
@@ -33,7 +38,7 @@ __device__ __forceinline__ float mtp_warp_max(float v) {
 }
 
 // Compact `n_slots` accepted rows (`acc_idx[s]`) from flat merged front outputs into contiguous
-// `[0..n_slots-1]` rest inputs. Disjoint src/dst buffers -> zero race, zero host sync, 0 spills.
+// `[0..n_slots-1]` rest inputs. Disjoint src/dst buffers -> zero race, zero host sync, 0 B ptxas reg-spills.
 __global__ void __launch_bounds__(256, 4)
 mtp_compact_accepted_rows_agx_kernel(const int32_t* __restrict__ acc_idx,
                                      const float* __restrict__ R_src,
@@ -142,7 +147,7 @@ mtp_draft_kv_store_agx_kernel(const float* __restrict__ kcur,
 
 // Exact FlashDecoding online log-sum-exp merge of `n_draft_kv` (`1..7`) ephemeral draft KV cells
 // into committed attention output `attn[n_q, n_head, head_dim]` using `(part_m, part_l)` left in
-// `scratch` by `qsa_decode_attn_{batch,slots,slots_indirect}`. Zero local arrays -> 0 spills.
+// `scratch` by `qsa_decode_attn_{batch,slots,slots_indirect}`. Zero local arrays -> 0 B ptxas reg-spills.
 __global__ void __launch_bounds__(256, 2)
 mtp_draft_kv_lse_merge_agx_kernel(const float* __restrict__ q,
                                   const float* __restrict__ draft_k,
@@ -272,6 +277,79 @@ mtp_draft_kv_lse_merge_agx_kernel(const float* __restrict__ q,
     }
 }
 
+// Exact mirror of `kv_q4.cu`'s `q4_group` & `q4_store` (WITHOUT `-use_fast_math`, 0.0-ULP / memcmp==0
+// parity against `kv_append_q4_steps` and `kv_append_q4_indirect`, 0 B ptxas reg-spills on sm_86 & sm_89).
+__device__ __forceinline__ uint16_t mtp_q4_group(float x, uint8_t& byte) {
+    float amax = fabsf(x), mval = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
+    }
+    const float d = mval / -8.0f;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    const int q = __float2int_rz(x * id + 8.5f);
+    const uint8_t qc = static_cast<uint8_t>(q < 0 ? 0 : (q > 15 ? 15 : q));
+    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    byte = static_cast<uint8_t>(qc | (qhi << 4));
+    return strata::kernels::f16_from_f32(d);
+}
+
+__device__ __forceinline__ void mtp_q4_store(uint8_t* pool, long long row, int b, int lane,
+                                             uint16_t d, uint8_t byte) {
+    strata::kernels::block_q4_0* blk =
+        reinterpret_cast<strata::kernels::block_q4_0*>(
+            pool + row * static_cast<long long>(sizeof(strata::kernels::block_q4_0)) * 8ll) + b;
+    if (lane == 0) blk->d = d;
+    if (lane < 16) blk->qs[lane] = byte;
+}
+
+// Single-launch indirect Q4_0 KV append across `n_tokens` front rows with optional device-mapped
+// host-mirror writes in identity logical layout `((pos / page_size) * kv_heads + h) * page_size + (pos % page_size)`.
+__global__ void kv_append_q4_indirect_host_agx_kernel(
+    const strata::kernels::QsaAttnPools* __restrict__ pools_d,
+    const MtpIndirectHostQ4* __restrict__ host_d,
+    const int32_t* __restrict__ steps, int step_stride,
+    const float* __restrict__ kcur, const float* __restrict__ vcur,
+    int cur_stride, int kv_heads, int head_dim, int page_size, int n_tokens) {
+    const int step_idx = static_cast<int>(blockIdx.z >> 1);
+    if (step_idx >= n_tokens) return;
+    const bool is_v = (blockIdx.z & 1u) != 0u;
+    const long long pos = static_cast<long long>(
+        __ldg(steps + static_cast<long long>(step_idx) * step_stride + strata::kernels::kStepPos));
+    if (pos < 0) return;
+
+    const strata::kernels::QsaAttnPools p = pools_d[step_idx];
+    const int h = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    const int t = static_cast<int>(threadIdx.x);
+    const long long step_off = static_cast<long long>(step_idx) * cur_stride;
+    const float x = (is_v ? vcur : kcur)[step_off + static_cast<long long>(h) * head_dim +
+                                         b * strata::kernels::QK4_0 + t];
+    uint8_t byte = 0;
+    const uint16_t d = mtp_q4_group(x, byte);
+
+    const long long page_idx = pos / page_size;
+    const long long page_off = pos % page_size;
+    const long long page = static_cast<long long>(p.page_table[page_idx]);
+    if (page >= 0) {
+        uint8_t* dst = const_cast<uint8_t*>(is_v ? p.v_q4 : p.k_q4);
+        if (dst != nullptr) {
+            mtp_q4_store(dst, (page * kv_heads + h) * page_size + page_off, b, t, d, byte);
+        }
+    }
+    if (host_d != nullptr) {
+        const MtpIndirectHostQ4 hp = host_d[step_idx];
+        if (hp.k_q4 != nullptr) {
+            uint8_t* hdst = is_v ? hp.v_q4 : hp.k_q4;
+            if (hdst != nullptr) {
+                mtp_q4_store(hdst, (page_idx * kv_heads + h) * page_size + page_off, b, t, d, byte);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void mtp_compact_accepted_rows_agx(const int32_t* acc_idx_d, int n_slots,
@@ -281,12 +359,20 @@ void mtp_compact_accepted_rows_agx(const int32_t* acc_idx_d, int n_slots,
                                    float* mixed_dst, uint8_t* xq_dst,
                                    int hcn, int hc, int n_embd, int q8_row_bytes,
                                    void* stream) noexcept {
-    if (acc_idx_d == nullptr || n_slots <= 0) return;
+    if (acc_idx_d == nullptr || n_slots <= 0 || n_slots > 65535 ||
+        hcn < 0 || hc < 0 || n_embd < 0 || q8_row_bytes < 0) {
+        return;
+    }
+    if ((reinterpret_cast<uintptr_t>(acc_idx_d) & 3u) != 0u) return;
     const dim3 grid(4u, static_cast<unsigned>(n_slots), 1u);
     mtp_compact_accepted_rows_agx_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         acc_idx_d, R_src, inj_src, mixed_src, xq_src,
         R_dst, inj_dst, mixed_dst, xq_dst,
         hcn, hc, n_embd, q8_row_bytes);
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+        std::fprintf(stderr, "[strata-agx] mtp_compact_accepted_rows_agx launch failed: %s\n",
+                     cudaGetErrorString(err));
+    }
 }
 
 void mtp_draft_kv_store_agx(const float* kcur, const float* vcur,
@@ -294,12 +380,17 @@ void mtp_draft_kv_store_agx(const float* kcur, const float* vcur,
                             int n_slots, int draft_step, int max_draft_kv,
                             int kv_row_floats, void* stream) noexcept {
     if (kcur == nullptr || vcur == nullptr || draft_k == nullptr || draft_v == nullptr ||
-        n_slots <= 0 || draft_step < 0 || draft_step >= max_draft_kv || kv_row_floats <= 0) {
+        n_slots <= 0 || n_slots > 65535 || draft_step < 0 || draft_step >= max_draft_kv ||
+        kv_row_floats <= 0) {
         return;
     }
     const dim3 grid(2u, static_cast<unsigned>(n_slots), 1u);
     mtp_draft_kv_store_agx_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         kcur, vcur, draft_k, draft_v, draft_step, max_draft_kv, kv_row_floats);
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+        std::fprintf(stderr, "[strata-agx] mtp_draft_kv_store_agx launch failed: %s\n",
+                     cudaGetErrorString(err));
+    }
 }
 
 void mtp_draft_kv_lse_merge_agx(const float* q, const float* draft_k, const float* draft_v,
@@ -309,12 +400,14 @@ void mtp_draft_kv_lse_merge_agx(const float* q, const float* draft_k, const floa
                                 int n_draft_kv, int max_draft_kv, int slot_offset,
                                 void* stream) noexcept {
     if (q == nullptr || draft_k == nullptr || draft_v == nullptr || scratch == nullptr ||
-        steps_c == nullptr || attn == nullptr || n_q <= 0 || n_head <= 0 || n_kv_heads <= 0 ||
-        n_head < n_kv_heads || (n_head % n_kv_heads) != 0 ||
-        head_dim <= 0 || head_dim > 256 || n_chunks <= 0 || n_draft_kv <= 0 ||
+        steps_c == nullptr || attn == nullptr || n_q <= 0 || n_q > 65535 ||
+        n_head <= 0 || n_kv_heads <= 0 || n_head < n_kv_heads || (n_head % n_kv_heads) != 0 ||
+        head_dim <= 0 || head_dim > 256 || n_chunks <= 0 || scratch_stride <= 0 ||
+        slot_offset < 0 || n_draft_kv <= 0 ||
         n_draft_kv > kMtpMergedMaxDraftKv || n_draft_kv > max_draft_kv) {
         return;
     }
+    if ((reinterpret_cast<uintptr_t>(steps_c) & 3u) != 0u) return;
     const float* part_m = scratch + static_cast<size_t>(n_chunks) * static_cast<size_t>(n_head) *
                                         static_cast<size_t>(head_dim);
     const float* part_l = part_m + static_cast<size_t>(n_chunks) * static_cast<size_t>(n_head);
@@ -324,6 +417,37 @@ void mtp_draft_kv_lse_merge_agx(const float* q, const float* draft_k, const floa
         q, draft_k, draft_v, part_m, part_l, steps_c, attn,
         n_head, n_kv_heads, head_dim, n_chunks, scratch_stride,
         n_draft_kv, max_draft_kv, slot_offset, scale);
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+        std::fprintf(stderr, "[strata-agx] mtp_draft_kv_lse_merge_agx launch failed: %s\n",
+                     cudaGetErrorString(err));
+    }
+}
+
+void kv_append_q4_indirect_host_agx(const strata::kernels::QsaAttnPools* pools_d,
+                                    const MtpIndirectHostQ4* host_d,
+                                    const int32_t* steps, int step_stride,
+                                    const float* kcur, const float* vcur,
+                                    int cur_stride, int n_tokens,
+                                    const strata::kernels::QsaShapes& s,
+                                    void* stream) noexcept {
+    if (n_tokens <= 0 || n_tokens > 32767 || pools_d == nullptr || steps == nullptr ||
+        kcur == nullptr || vcur == nullptr || step_stride <= 0 ||
+        s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0 ||
+        cur_stride < static_cast<int>(s.n_head_kv * s.head_dim)) {
+        return;
+    }
+    if ((reinterpret_cast<uintptr_t>(steps) & 3u) != 0u) return;
+    const dim3 grid(static_cast<unsigned>(s.n_head_kv),
+                    static_cast<unsigned>(s.head_dim / strata::kernels::QK4_0),
+                    static_cast<unsigned>(n_tokens * 2));
+    kv_append_q4_indirect_host_agx_kernel<<<grid, 32u, 0, static_cast<cudaStream_t>(stream)>>>(
+        pools_d, host_d, steps, step_stride, kcur, vcur, cur_stride,
+        static_cast<int>(s.n_head_kv), static_cast<int>(s.head_dim),
+        static_cast<int>(s.page_size), n_tokens);
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+        std::fprintf(stderr, "[strata-agx] kv_append_q4_indirect_host_agx launch failed: %s\n",
+                     cudaGetErrorString(err));
+    }
 }
 
 }  // namespace strata::agx::cuda

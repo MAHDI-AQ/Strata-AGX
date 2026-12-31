@@ -10,7 +10,7 @@
 //       |al_s * bh| <= (8 * 2^-10) * 32768 = 256.0 per element.
 //   - Summing BOTH cross terms `al_s * bh + ah * bl_s` over ONE `m16n8k16` (`k = 16`) step inside
 //     zero-initialized FP16 accumulators `d16[2]` satisfies:
-//       |d16| <= 2 * 16 * 256.0 = 8,192.0 <= 16,384.0 << 65,504.0 (0 FP16 overflow!).
+//       |d16| <= 2 * 16 * 256.0 = 8,192.0 <= 16,384.0 << 65,504.0 (0 FP16 overflow).
 //   - `d16[2]` is MANDATORILY folded into FP32 `c[0..3]` scaled by `2^+10 = 1024.0f` AFTER EVERY
 //     SINGLE `k16` STEP, while `ah * bh` remains in exact FP32 accumulation (`HMMA.16816.F32`).
 
@@ -192,7 +192,7 @@ inline void gdn_host_matmul_fp16_cross_ref(const float* A,
     }
 }
 
-// ---- Device Inline PTX Primitives (sm_80+, 0 FP64, 0 spills) ----
+// ---- Device Inline PTX Primitives (sm_80+, 0 FP64, 0 B ptxas reg-spills) ----
 #if defined(__CUDACC__)
 
 __device__ __forceinline__ float gdn_tc_ex2_ftz(float x) {
@@ -359,7 +359,7 @@ bool try_gdn_tc_prep_agx(const float* h,
                          float fqk_l2eps,
                          void* stream) noexcept;
 
-/// Opt-in (`STRATA_GDN_TC_FP16_CROSS=1`, `np in {2, 3}`) 8-col/warp split GDN TC scan kernel
+/// Opt-in (`STRATA_GDN_TC_FP16_CROSS=1`, `np in {2, 3}`, `cc >= 89`) 8-col/warp split GDN TC scan kernel
 /// using 2x-rate FP16-acc cross terms with mandatory per-k16 FP32 fold.
 bool try_gdn_tc_scan_8c_cross_agx(float* state,
                                   const float* h,
@@ -373,9 +373,10 @@ bool try_gdn_tc_scan_8c_cross_agx(float* state,
                                   int nch,
                                   int64_t T,
                                   int np,
-                                  void* stream) noexcept;
+                                  void* stream,
+                                  int ntl = 4) noexcept;
 
-/// Opt-in (`STRATA_GDN_TC_FP16_CROSS=1` + `STRATA_GDN_TC_TILES4_FUSE_NORM=1`, `np in {2, 3}`)
+/// Opt-in (`STRATA_GDN_TC_FP16_CROSS=1` + `STRATA_GDN_TC_TILES4_FUSE_NORM=1`, `np in {2, 3}`, `cc >= 89`)
 /// deadlock-free last-tile-wins fused-norm GDN TC scan with 2x-rate FP16-acc cross terms.
 bool try_gdn_tc_scan_8c_cross_fused_norm_agx(float* state,
                                              const float* h,
@@ -395,7 +396,8 @@ bool try_gdn_tc_scan_8c_cross_fused_norm_agx(float* state,
                                              int nch,
                                              int64_t T,
                                              int np,
-                                             void* stream) noexcept;
+                                             void* stream,
+                                             int ntl = 4) noexcept;
 
 /// Explicit test harnesses (bypassing env flags so GPU parity & ABBA tests can compare FP32-acc
 /// reference vs FP16-cross + Base-2 SFU head-to-head in one binary).

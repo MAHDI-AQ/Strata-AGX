@@ -13,7 +13,7 @@
 //       * Partial-frame delta (changed_blocks > 0) -> pre-attention 16x16 patch_embed conv reuse
 //         ONLY (with raw 768 B byte-equality verification: 0.0 ULP, zero collision risk), while
 //         keeping all 27 layers of global bidirectional ViT self-attention 100% exact on full-image
-//         tokens (NEVER splices stale cross-frame post-attention embeddings!).
+//         tokens (NEVER splices stale cross-frame post-attention embeddings).
 //       * Region-delta / ROI bounding box is emitted strictly as non-destructive telemetry.
 //
 // Pure C++17, zero CUDA or third-party dependencies.
@@ -625,7 +625,7 @@ public:
 
     const PatchEmbedCacheStats& stats() const noexcept { return stats_; }
 
-    // Lookup by 128-bit fingerprint + unconditional raw-byte equality check (0 collision risk!).
+    // Lookup by 128-bit fingerprint + unconditional raw-byte equality check (0 collision risk).
     const float* find_exact(const PatchFingerprint128& fp, const uint8_t* raw_rgb, size_t raw_bytes, int D) {
         ++stats_.lookups;
         auto it = index_.find(fp);

@@ -1,7 +1,7 @@
 # cmake/agx_cuda_tests.cmake - Standalone CUDA parity & sanitizer targets for Strata-AGX sidecars.
 # Included optionally from engine/cmake/agx_extensions.cmake when STRATA_AGX_EXT_ACTIVE is ON.
 
-if(STRATA_AGX_EXT_ACTIVE AND TARGET strata_kernels AND TARGET strata_core)
+if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE AND TARGET strata_kernels AND TARGET strata_core)
   # moe_prefill_{i8_2cta,iq_i8_2cta,dm16}_agx.cu are already compiled into strata_kernels;
   # only gemm_fp8_e4m3_agx.cu (owned by strata_prefill) is compiled directly here.
   add_executable(agx_cuda_parity_test

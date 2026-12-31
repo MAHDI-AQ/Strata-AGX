@@ -2,13 +2,13 @@
 // Dynamic Pow2-Scaled FP16 + Flush-Only Local-ULP INT8 Kahan Residual) & ReplaySSM v2 (L=32).
 //
 // Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels (strict IEEE FP32,
-// 0 STACK / 0 LOCAL spills on sm_86 and sm_89, <= 47.5 KiB static SMEM, CUDA-Graph-capture safe).
+// 0 B ptxas reg-spills on sm_86 and sm_89, <= 47.5 KiB static SMEM, CUDA-Graph-capture safe).
 //
 // Opt-in switches (default = 0 -> upstream FP32 untouched):
 //   STRATA_GDN_STATE_BF16=1    : Plain BF16 state storage (30 MiB/slot across 30 GDN layers) + FP32 compute.
 //   STRATA_GDN_STATE_BF16=2    : Per-head dynamic pow2-scaled FP16 (e5m10, 10-bit mantissa) + flush-only
 //                                Local-ULP INT8 Kahan residual (17-bit effective mantissa across ReplaySSM
-//                                flushes, zero RNE decay-stall through 262K tokens, 0 Kahan traffic on non-flush!).
+//                                flushes, zero RNE decay-stall through 262K tokens, 0 Kahan traffic on non-flush).
 //   STRATA_GDN_REPLAY_SSM_L=32 : ReplaySSM v2 L=32 multi-slot ring buffer (pre-allocated strictly outside
 //                                CUDA Graph capture; 0-copy 4-byte GPU ring-pointer commit & rollback).
 
@@ -235,7 +235,7 @@ __device__ __forceinline__ void dev_block_pow2_scale_512(
 }
 
 // =================================================================================================
-// 1. Init / Reset / Pack / Unpack Utility Kernels (0 Spills, CUDA-Graph-Capture Safe)
+// 1. Init / Reset / Pack / Unpack Utility Kernels (0 B ptxas reg-spills, CUDA-Graph-Capture Safe)
 // =================================================================================================
 
 __global__ void __launch_bounds__(256, 2)
@@ -617,7 +617,7 @@ gdn_state16_step_norm_kernel(
 // Matches gdn_groups_w64_agx.cu 512*G-CTA single-warp schedule (0 __syncthreads(), cp.async.cg
 // double-buffered CH=4 pipeline, st.global.cs streaming writeback) while reading/writing compressed
 // 16-bit (+ standalone Local-ULP INT8 Kahan) state.
-// - Pass 1 (512*G CTAs, 32 threads/CTA): reads state16_ready read-only (0 cross-CTA races!), runs
+// - Pass 1 (512*G CTAs, 32 threads/CTA): reads state16_ready read-only (0 cross-CTA races), runs
 //   exact FP32 recurrence for T=1..32, writes unnormalized oc to y[], stages ring->{u,k,gamma}.
 // - Pass 2 (h_v * max_ntok * G CTAs, 128 threads/CTA): fused RMSNorm + sigmoid(z) + optional Q8_1
 //   and stream-ordered ring metadata update (pending_T, Bf16 state16_ready).
@@ -721,7 +721,7 @@ gdn_state16_step_norm_w64_kernel(
         }
     }
 
-    // Warp-hoisted gate_log / expf(gate) / beta for all T <= 32 tokens (32x fewer SFU ops!).
+    // Warp-hoisted gate_log / expf(gate) / beta for all T <= 32 tokens (32x fewer SFU ops).
     float g_log_lane = 0.0f;
     float g_lane     = 0.0f;
     float b_lane     = 0.0f;
@@ -1062,7 +1062,7 @@ gdn_state16_commit_staged_kernel(
 // =================================================================================================
 // 3. Unified ReplaySSM v2 (L=32) Verify + Early-Flush + Neumaier-Kahan + Local-ULP INT8 Residual
 // =================================================================================================
-// Static SMEM budget (strictly <= 47.6 KiB < 48 KiB default limit -> 0 dynamic SMEM setup, 0 spills!):
+// Static SMEM budget (strictly <= 47.6 KiB < 48 KiB default limit -> 0 dynamic SMEM setup, 0 B ptxas reg-spills):
 //   s_hist_k_or_oq[32][128] = 16,384 B  (Steps 1-3: hist_k[0..31]; Step 4-5: oq[0..15] + red_k[16..19] + red_q[20..23])
 //   s_win_k[16][128]        =  8,192 B
 //   s_win_q[16][128]        =  8,192 B
@@ -1072,7 +1072,7 @@ gdn_state16_commit_staged_kernel(
 //   s_Khk[16][32]           =  2,048 B
 //   s_Qhk[16][32]           =  2,048 B
 //   scalars & reductions    =   ~440 B
-//   Total                   = 47,544 B <= 49,152 B (48 KiB)!
+//   Total                   = 47,544 B <= 49,152 B (48 KiB)
 
 template <GdnStateFormat FMT, bool GROUPED, bool Q8_OUT>
 __global__ void __launch_bounds__(kS * kRG, 1)
@@ -1192,7 +1192,7 @@ gdn_replay_ssm_v2_verify_kernel(
     }
 
     // Single coalesced load of checkpoint S_0 slice into registers (32 rows/thread).
-    // In ScaledFp16 mode, Local-ULP INT8 Kahan residual is ONLY loaded when do_flush == 1 (0 DRAM on non-flush!).
+    // In ScaledFp16 mode, Local-ULP INT8 Kahan residual is ONLY loaded when do_flush == 1 (0 DRAM on non-flush).
     float s[kRPG];
     float* const fp32_base = state + (static_cast<size_t>(rg * kRPG) * h_v + head) * kS + col;
     const size_t fp32_stride = static_cast<size_t>(h_v) * kS;
@@ -1234,7 +1234,7 @@ gdn_replay_ssm_v2_verify_kernel(
     }
     __syncthreads();
 
-    // 2a. Cold post-prefill ingest (was_ready == 0, FMT != Fp32): pack canonical FP32 -> 16-bit once!
+    // 2a. Cold post-prefill ingest (was_ready == 0, FMT != Fp32): pack canonical FP32 -> 16-bit once.
     int eff_h = raw_h;
     if constexpr (FMT != GdnStateFormat::Fp32) {
         if (was_ready == 0 && s16_base != nullptr) {
@@ -1283,13 +1283,13 @@ gdn_replay_ssm_v2_verify_kernel(
     }
 
     // 2b. Early flush one window ahead: fold ONLY committed [0..raw_h-1] with 2-register Neumaier-Kahan
-    //     summation while S_0 is already register-resident (zero extra S_0 DRAM read!).
+    //     summation while S_0 is already register-resident (zero extra S_0 DRAM read).
     if (do_flush) {
         const float exp_end = s_exp_h_end;
 #pragma unroll
         for (int r = 0; r < kRPG; ++r) s[r] *= exp_end;
 
-        // Stage suf_u[j][col] in dead s_win_u[0..15][col] in at most 2 chunks of 16 (coalesced 1x ring->u read!).
+        // Stage suf_u[j][col] in dead s_win_u[0..15][col] in at most 2 chunks of 16 (coalesced 1x ring->u read).
         for (int j0 = 0; j0 < raw_h; j0 += kWyMaxT) {
             const int chunk_len = (raw_h - j0 < kWyMaxT) ? (raw_h - j0) : kWyMaxT;
             for (int jj = rg; jj < chunk_len; jj += kRG) {
@@ -1508,7 +1508,7 @@ gdn_replay_ssm_v2_verify_kernel(
 }
 
 // =================================================================================================
-// 3b. ReplaySSM v2 Wide Window Verify (T = 17..32, <= 25 KiB Static SMEM, 0 Spills)
+// 3b. ReplaySSM v2 Wide Window Verify (T = 17..32, <= 25 KiB Static SMEM, 0 B ptxas reg-spills)
 // =================================================================================================
 // For T > 16 with ring_l <= 32, any non-empty ring (h > 0) always crosses h + 2*T > ring_l, so we
 // flush committed ring[0..h-1] once into checkpoint S_0 (with Neumaier-Kahan + Local-ULP INT8
@@ -2729,7 +2729,7 @@ bool verifier_try_gdn_state16_v2_verify_single_agx(
         local_l < ss.gdn_defer_layers &&
         ss.gdn_defer_heads > 0) {
         // Flush deferred updates directly via strata::kernels::gdn_deferred_flush (keeps libstrata_kernels
-        // decoupled from libstrata_engine while supporting live gdn_defer sessions!).
+        // decoupled from libstrata_engine while supporting live gdn_defer sessions).
         auto* d = static_cast<strata::kernels::GdnDeferredHead*>(ss.gdn_defer) +
                   static_cast<size_t>(local_l) * static_cast<size_t>(ss.gdn_defer_heads);
         strata::kernels::gdn_deferred_flush(
@@ -2762,7 +2762,7 @@ bool verifier_try_gdn_state16_v2_verify_groups_agx(
     int h_k, int h_v, bool keep_rows, int tb, void* xq_out,
     int device, void* stream, bool any_gdn_defer) noexcept {
     if (!gdn_state16_or_v2_active_agx()) return false;
-    (void) any_gdn_defer;
+    if (any_gdn_defer) return false;
     if (h_v <= 0 || h_v > 32 || tb != 0 || gg.n <= 0 || gg.n > strata::kernels::kGdnGroupsMax) return false;
     for (int i = 0; i < gg.n; ++i) {
         if (gg.state[i] == nullptr || gg.ntok[i] <= 0 || gg.ntok[i] > kMaxT) return false;

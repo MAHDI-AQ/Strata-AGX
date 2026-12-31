@@ -40,12 +40,28 @@ class CheckActiveFlagsTests(unittest.TestCase):
                     bool live_field = false;
                     int64_t dead_field = 0;
                     int64_t twoline_field = 0;
+                    int state_mode = 0;
+                    std::string ring_spec;
                 };
                 inline void load(F& f) {
                     f.live_field = env_on("STRATA_LIVE_FIELD");
                     f.dead_field = env_i64("STRATA_DEAD_FIELD", 0);
                     const int64_t tw = env_i64("STRATA_TWOLINE_LIVE", 0);
                     f.twoline_field = tw > 0 ? tw : 0;
+                    {
+                        const char* s16 = std::getenv("STRATA_BLOCK_MODE");
+                        if (s16 && s16[0] == '1') {
+                            f.state_mode = 1;
+                        } else {
+                            f.state_mode = 0;
+                        }
+                    }
+                    if (const char* m = std::getenv("STRATA_IF_INIT_STR"); m != nullptr && m[0] != '\0') {
+                        f.ring_spec = std::string(m);
+                    }
+                    const int64_t dead_local = env_i64("STRATA_DEAD_LOCAL_ADJACENT", 0);
+                    (void)dead_local;
+                    f.live_field = env_on("STRATA_LIVE_AFTER_DEAD");
                 }
                 """,
             )
@@ -58,6 +74,8 @@ class CheckActiveFlagsTests(unittest.TestCase):
                     if (decode_env::live_wrap()) {}
                     if (f.live_field) {}
                     if (f.twoline_field > 0) {}
+                    if (f.state_mode > 0) {}
+                    if (!f.ring_spec.empty()) {}
                     const char* a = std::getenv("STRATA_DIRECT_ATOI");
                     if (a && std::atoi(a) != 0) {}
                 }
@@ -84,6 +102,10 @@ class CheckActiveFlagsTests(unittest.TestCase):
                 "STRATA_LIVE_FIELD": "1",
                 "STRATA_DEAD_FIELD": "1024",
                 "STRATA_TWOLINE_LIVE": "2048",
+                "STRATA_BLOCK_MODE": "1",
+                "STRATA_IF_INIT_STR": "512,512",
+                "STRATA_DEAD_LOCAL_ADJACENT": "1",
+                "STRATA_LIVE_AFTER_DEAD": "1",
                 "STRATA_DIRECT_ATOI": "1",
                 "STRATA_COMMENTED_ONLY": "1",
                 "STRATA_MISSING": "1",
@@ -101,6 +123,10 @@ class CheckActiveFlagsTests(unittest.TestCase):
             self.assertEqual(res["STRATA_DEAD_FIELD"].predicate, "i64")
             self.assertEqual(res["STRATA_TWOLINE_LIVE"].status, "OK")
             self.assertEqual(res["STRATA_TWOLINE_LIVE"].predicate, "i64")
+            self.assertEqual(res["STRATA_BLOCK_MODE"].status, "OK")
+            self.assertEqual(res["STRATA_IF_INIT_STR"].status, "OK")
+            self.assertEqual(res["STRATA_DEAD_LOCAL_ADJACENT"].status, "ORPHAN_DEAD")
+            self.assertEqual(res["STRATA_LIVE_AFTER_DEAD"].status, "OK")
             self.assertEqual(res["STRATA_DIRECT_ATOI"].status, "OK")
             self.assertEqual(res["STRATA_DIRECT_ATOI"].predicate, "atoi")
             self.assertEqual(res["STRATA_COMMENTED_ONLY"].status, "NO_READER")
@@ -109,7 +135,7 @@ class CheckActiveFlagsTests(unittest.TestCase):
             self.assertEqual(res["STRATA_PY_TEST_ONLY"].status, "NO_READER")
             self.assertEqual(res["STRATA_PY_FLAG"].status, "TERMINAL_ONLY")
 
-    def test_banner_check_and_ruling4_violation(self) -> None:
+    def test_banner_check_and_unexpected_active_banner(self) -> None:
         good_log = "\n".join([
             "strata: STRATA_HC_SOA128=1: repacked 16 HC Q8_0 matrices",
             "strata verify: STRATA_QWEN4_GDN_PINGPONG=1 active on CUDA0",
@@ -134,6 +160,26 @@ class CheckActiveFlagsTests(unittest.TestCase):
         checks_bad, viol_bad = caf.check_runtime_banners(bad_log, cfg_env={"STRATA_HC_SOA128": "1"})
         self.assertEqual(checks_bad[0]["status"], "FAIL_MISSING")
         self.assertEqual(len(viol_bad), 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = self._write(Path(td), "bad.log", bad_log)
+            import io
+            from contextlib import redirect_stdout
+
+            buf_json = io.StringIO()
+            with redirect_stdout(buf_json):
+                rc_json = caf.main(["--log", str(log_path), "--json"])
+            self.assertEqual(rc_json, 1)
+            payload = json.loads(buf_json.getvalue())
+            self.assertEqual(len(payload["banners"]["unexpected_active_banners"]), 2)
+
+            buf_txt = io.StringIO()
+            with redirect_stdout(buf_txt):
+                rc_txt = caf.main(["--log", str(log_path)])
+            self.assertEqual(rc_txt, 1)
+            txt = buf_txt.getvalue()
+            self.assertIn("UNEXPECTED_ACTIVE_BANNERS=2", txt)
+            self.assertIn("[ARCH_BANNER_FAIL]", txt)
 
     def test_cli_json_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as td:

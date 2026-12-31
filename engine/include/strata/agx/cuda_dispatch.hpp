@@ -80,7 +80,7 @@ bool try_gdn_kgrp128_prefill(const void* q, const void* k, const void* v,
                              int n_tokens, int n_heads, int head_dim,
                              bool out_bf16, void* stream) noexcept;
 
-/// Restored K_GRP=128 single-head INT8 TC GEMM for GDN ssm_out / QSA attn_output (sm_86 + sm_89, 0 spills).
+/// Restored K_GRP=128 single-head INT8 TC GEMM for GDN ssm_out / QSA attn_output (sm_86 + sm_89, 0 B ptxas reg-spills).
 /// Supports FP16 or BF16 activations (`x_is_bf16`) and FP32 or BF16 output (`out_bf16`).
 bool gdn_kgrp128_imma_direct_agx(const uint16_t* x_16, bool x_is_bf16,
                                  const uint16_t* w_f16, void* y_out, bool out_bf16,
@@ -97,7 +97,7 @@ bool try_gdn_ssm_out_kgrp128_imma_agx(int ggml_type, const uint16_t* x_f16, cons
                                       void* scratch, size_t scratch_bytes, void* stream) noexcept;
 
 /// GDN output RMSNorm + sigmoid(z) -> FP16 (with NaN-preserving [-65504, 65504] clamp) or BF16 (when
-/// `out_bf16 && T >= 256`), leaving pad columns `[hv*S, ld16)` untouched. 0 spills on sm_86/sm_89.
+/// `out_bf16 && T >= 256`), leaving pad columns `[hv*S, ld16)` untouched. 0 B ptxas reg-spills on sm_86/sm_89.
 bool gdn_out_norm_bf16out_agx(const float* y_in, const float* z, const float* gamma,
                               float eps, uint16_t* y16, int64_t T, int hv, int head_dim,
                               int64_t ld16, bool out_bf16, void* stream) noexcept;
@@ -322,7 +322,7 @@ bool try_handoff_pack_pow2_fp16_prefill(const float* src_fp32, uint8_t* dst_pack
 bool try_handoff_unpack_pow2_fp16_prefill(const uint8_t* src_packed, float* dst_fp32,
                                           int64_t T, int64_t D, void* stream) noexcept;
 
-// Native BAR1-P2P direct-store + device-memory release/acquire semaphore primitives (sm_80+, 0 spills).
+// Native BAR1-P2P direct-store + device-memory release/acquire semaphore primitives (sm_80+, 0 B ptxas reg-spills).
 bool try_bar1_p2p_sem_wait_agx(const uint32_t* local_flag_ptr, uint32_t target_gen,
                                const uint32_t* d_abort, uint32_t* d_fault,
                                uint64_t timeout_ns, void* stream) noexcept;
@@ -406,7 +406,7 @@ bool try_handoff_publish_pow2_fp16_agx(void* hand_base, int64_t hb_floats, int64
                                        const float* inj2, uint32_t* counter, uint32_t* flag,
                                        const volatile uint32_t* drop, void* stream) noexcept;
 
-// Overlapped 0-ULP FP32 Direct BAR1-P2P Decode Handoff (`STRATA_DEC_P2P_DIRECT=1`, 0 spills sm_86/sm_89):
+// Overlapped 0-ULP FP32 Direct BAR1-P2P Decode Handoff (`STRATA_DEC_P2P_DIRECT=1`, 0 B ptxas reg-spills sm_86/sm_89):
 //   1. `try_dec_p2p_push_r_inj_agx`: <=8 CTAs side-stream 128-bit `st.global.cs.v4.u32` push of
 //      `R_` (80%) + `inj2_` (0.04%) overlapped with layer `le_-1` MoE GEMV + `.sys` fence.
 //   2. `try_dec_p2p_combine_epilogue_agx`: exact 0-ULP `native_moe.cu` combine (`combine_k_vec4` /
@@ -478,7 +478,7 @@ bool try_wddm_lockfree_pack_publish_fp32_agx(
     uint32_t* counter, uint32_t* flag, uint32_t publish_val,
     const volatile uint32_t* drop, void* stream) noexcept;
 
-/// Opt-in 0-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP W64_TC=10 exact GU kernels for IQ4_XS (23),
+/// Opt-in 0-reg-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP W64_TC=10 exact GU kernels for IQ4_XS (23),
 /// Q4_K (12), Q3_K (11), and Q2_K (10) on sm_86 & sm_89 (`STRATA_SM86_W64_EXACT_4CTA=1|2`).
 bool try_moe_w64_gu_exact_4cta_agx(int gu_type, unsigned gx, unsigned gy,
                                    const unsigned long long* grp_ptr, const int32_t* ent_tok,
@@ -486,7 +486,7 @@ bool try_moe_w64_gu_exact_4cta_agx(int gu_type, unsigned gx, unsigned gy,
                                    const void* X, int64_t n_ff, size_t up_off, size_t blob_bytes,
                                    void* hq, void* stream) noexcept;
 
-/// Opt-in 0-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP W64_TC=10 exact Down kernels for IQ4_XS (23)
+/// Opt-in 0-reg-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP W64_TC=10 exact Down kernels for IQ4_XS (23)
 /// and Q4_K (12) on sm_86 & sm_89 (`STRATA_SM86_W64_EXACT_4CTA=1|2`).
 bool try_moe_w64_down_exact_4cta_agx(int d_type, unsigned gx, unsigned gy,
                                      const unsigned long long* grp_ptr, const int32_t* ent_dst,
@@ -496,7 +496,7 @@ bool try_moe_w64_down_exact_4cta_agx(int d_type, unsigned gx, unsigned gy,
                                      float* out, void* stream) noexcept;
 
 /// Opt-in double-buffered pinned/WC Zero-D2D streaming prefill handoff primitives (`STRATA_SM86_PF_HANDOFF_WC=1|2`).
-/// 0 spills, 100% occupancy on sm_86 & sm_89; `STG.E.EF.128` + coherent `LDG.E.NA.128 desc[UR*]` (`CONSTANT=0`).
+/// 0 B ptxas reg-spills, 100% occupancy on sm_86 & sm_89; `STG.E.EF.128` + coherent `LDG.E.NA.128 desc[UR*]` (`CONSTANT=0`).
 bool sm86_pf_handoff_send_fp32_agx(const float* src_fp32, float* dst_mapped,
                                    int64_t n_floats, uint32_t* local_cta_ctr,
                                    uint32_t* slice_ready_sem, uint32_t gen,
@@ -750,9 +750,9 @@ bool split_head_topk64_sample_gpu(const int32_t* d_top_ids, const float* d_top_v
                                   int32_t* d_out_tokens, void* stream,
                                   int32_t fallback_token = 0) noexcept;
 
-/// Materialize full-vocab `[T, half_rows]` FP32 logits using the EXACT same BM=64 INT8 TC math
-/// as `split_head_bm64_topk64_mmvq` (0.000000 ULP bit-identical across T=1..64; used for 0-ULP
-/// oracle parity against upstream `sampler.cu` and optional fallback materialization).
+/// Materialize full-vocab `[T, half_rows]` FP32 logits using the same BM=64 INT8 TC math
+/// as `split_head_bm64_topk64_mmvq` (0-ULP FP parity across T=1..64; used for oracle parity
+/// against upstream `sampler.cu` and optional fallback materialization).
 bool split_head_bm64_materialize_logits(int ggml_type, const void* w, const void* xq,
                                         float* out_logits, int n_in, int half_rows,
                                         int T, void* stream) noexcept;
@@ -1007,9 +1007,9 @@ bool lora_static_merge_bf16_agx(void* d_bf16_weight, const float* d_a, const flo
 
 /// Exact low-rank runtime delta `y += delta_scale * (B_eff @ (A @ x))` on FP32/BF16 output `y`.
 /// Used for per-request `lora_scale` overrides:
-///   - On text turns at default scale (`delta_scale == 0.0f`): ZERO launches, 0% throughput tax!
+///   - On text turns at default scale (`delta_scale == 0.0f`): ZERO launches, 0% throughput tax.
 ///   - On multimodal vision turns (`req_scale == 0.0f`, `delta_scale == -1.0f` when weights are
-///     static-merged at default scale, OR exact unmerged base restore): cancels merged LoRA cleanly!
+///     static-merged at default scale, OR exact unmerged base restore): cancels merged LoRA cleanly.
 bool lora_apply_delta_agx(const float* d_x_fp32, float* d_y_fp32,
                           const float* d_a, const float* d_b_eff, float* d_mid_scratch,
                           int n_tokens, int in_dim, int out_dim, int rank,
@@ -1061,13 +1061,14 @@ bool try_kv_append_q4_groups_agx(const QsaQ4AppendBatchAgx& batch,
 /// L2-resident superblock token stride for deadlock-free TILES4 fused GDN TC norm (512 on sm_89, 256 on sm_86).
 int64_t gdn_tc_tiles4_step_agx(int dev) noexcept;
 
-/// Deadlock-free Last-Tile-Wins TILES4=1 GDN Tensor Core scan with fused gdn_out_norm (FP16 or BF16OUT).
+/// Deadlock-free Last-Tile-Wins NTL in {2,4,8} (default 4) GDN Tensor Core scan with fused gdn_out_norm.
 bool try_gdn_tc_scan_8c_fused_norm_agx(float* state, const float* h,
                                        const uint16_t* ti, const float* te, const void* sc_float4,
                                        const uint16_t* kq, const uint16_t* pi,
                                        float* y_l2_scratch, const float* z, const float* gamma, float eps,
                                        uint16_t* y16, int64_t ld16, bool out_bf16,
-                                       int64_t t0, int nch, int64_t T, int np, void* stream) noexcept;
+                                       int64_t t0, int nch, int64_t T, int np, void* stream,
+                                       int ntl = 4) noexcept;
 
 /// Cached K_GRP=128 single-head INT8 TC dispatch (accepts pre-quantized persistent W_i8 + sw from dev_cache).
 bool try_gdn_ssm_out_kgrp128_imma_prequant_agx(const uint16_t* x_f16, const uint16_t* x_bf16,
@@ -1143,7 +1144,7 @@ struct alignas(64) DeferredGpuEosState {
 };
 static_assert(sizeof(DeferredGpuEosState) == 128, "DeferredGpuEosState must be 2 cache lines (128 B)");
 
-/// Single-CTA 0-spill in-graph MoE routing truncation mask (`STRATA_VERIFY_MOE_TRUNC_TAU > 0`):
+/// Single-CTA 0-reg-spill in-graph MoE routing truncation mask (`STRATA_VERIFY_MOE_TRUNC_TAU > 0`):
 /// copies `expert_ids[active_len - 1][0..K-1]` onto cut rows `t >= active_len` (`active_len >= 2`),
 /// preserving 0-ULP bitwise identity on anchor & kept rows while letting resident_plan skip cut experts.
 /// Uses coherent `ld.global.cv` reads on mapped `m_desc` (zero `LDG.E.CONSTANT` stale L1 across graph replays).
@@ -1180,7 +1181,7 @@ bool try_mtp_qsa_sparse_reuse_append_agx(int32_t* steps,
                                          int32_t* floor_cell,
                                          void* stream) noexcept;
 
-/// Single-warp 0-spill GPU multi-EOS check (`STRATA_DEFERRED_GPU_EOS=1`): compares `d_out_toks[0..n_rows)`
+/// Single-warp 0-reg-spill GPU multi-EOS check (`STRATA_DEFERRED_GPU_EOS=1`): compares `d_out_toks[0..n_rows)`
 /// against `m_state->eos_ids[0..n_eos)` via coherent `ld.global.cv` and publishes `(armed_seq << 1) | any_eos`
 /// with `__threadfence_system()`.
 bool try_deferred_gpu_eos_check_agx(int32_t* d_out_toks,
@@ -1188,8 +1189,8 @@ bool try_deferred_gpu_eos_check_agx(int32_t* d_out_toks,
                                     DeferredGpuEosState* m_state,
                                     void* stream) noexcept;
 
-/// Single-warp 0-spill CUDA 12.4+ conditional graph gate (`STRATA_MTP_FULL_CHAIN_GRAPH=1`):
-/// coherently loads portable mapped `m_all_matched` via `ld.global.cv.u32` (0 `LDG.*CONSTANT`, 0 spills)
+/// Single-warp 0-reg-spill CUDA 12.4+ conditional graph gate (`STRATA_MTP_FULL_CHAIN_GRAPH=1`):
+/// coherently loads portable mapped `m_all_matched` via `ld.global.cv.u32` (0 `LDG.*CONSTANT`, 0 B ptxas reg-spills)
 /// and sets `cudaGraphSetConditional(cond_handle, all_matched == 0u ? 1u : 0u)`.
 bool mtp_full_chain_cond_graph_supported_agx() noexcept;
 bool try_mtp_full_chain_cond_gate_agx(const uint32_t* m_all_matched,
@@ -1212,7 +1213,7 @@ bool gdn_step_norm_groups_w64_cs_direct_agx(const strata::kernels::GdnGroups& gr
                                             int h_k, int h_v, bool commit, void* stream,
                                             bool state_only, void* xq_out) noexcept;
 
-/// 0-spill 9x LDG.E.128 + lop3.b32 Q4_0 QSA decode chunk kernels (`STRATA_QSA_DEC_Q4_VEC128=1`).
+/// 0-reg-spill 9x LDG.E.128 + lop3.b32 Q4_0 QSA decode chunk kernels (`STRATA_QSA_DEC_Q4_VEC128=1`).
 bool try_qsa_decode_chunk_q4_vec128_single_agx(const float* q, const strata::kernels::QsaAttnPools& pools,
                                                const int32_t* ids, const int32_t* steps, int64_t cap,
                                                const strata::kernels::QsaShapes& s, float* scratch,
@@ -1266,7 +1267,7 @@ bool qsa_fused_kv_norm_rope_fwht_direct_agx(float* kcur, float* vcur, const floa
                                             const strata::kernels::RopeScaling& rs, const int32_t* pos_k,
                                             bool kv_rot, bool kv_hybrid, void* stream) noexcept;
 
-/// Single-weight-read T=9..32 SoA128 wide Hyper-Connection kernels (`STRATA_HC_SOA128_WIDE=1`, 0 spills).
+/// Single-weight-read T=9..32 SoA128 wide Hyper-Connection kernels (`STRATA_HC_SOA128_WIDE=1`, 0 B ptxas reg-spills).
 bool hc_soa128_wide_enabled_agx() noexcept;
 bool try_hc_soa128_wide_agx(const strata::kernels::FusedGrArgs* a, int n_tok, float* xn_scratch,
                             void* stream, bool* used_q8) noexcept;
@@ -1347,13 +1348,13 @@ static_assert(sizeof(CommitMegaParamAgx) <= 3840, "CommitMegaParamAgx must fit C
 bool try_commit_mega_stage_agx(const CommitMegaParamAgx& param, void* stream) noexcept;
 bool commit_mega_stage_direct_agx(const CommitMegaParamAgx& param, void* stream) noexcept;
 
-/// Prefill 4-stream load-folded mHC RMSNorm-reorder (`STRATA_PF_MHC_RMSNORM_REORDER=1`, skips m.xn16!).
-bool try_pf_hc_rmsnorm_reorder_down_silu_inj_agx(const float* R, const float* grs, const float* w_norm,
+/// Prefill 4-stream load-folded mHC RMSNorm-reorder (`STRATA_PF_MHC_RMSNORM_REORDER=1`, skips m.xn16).
+bool try_pf_hc_rmsnorm_reorder_down_silu_inj_agx(const float* R, float* grs, const float* w_norm,
                                                  const uint16_t* w_down_bf16, const uint16_t* w_inj_bf16,
                                                  uint16_t* lo16, float* inj_out,
                                                  int64_t T, int64_t N, int64_t HC, int64_t LR,
                                                  float eps, bool need_grs, void* stream) noexcept;
-bool pf_hc_rmsnorm_reorder_down_silu_inj_direct_agx(const float* R, const float* grs, const float* w_norm,
+bool pf_hc_rmsnorm_reorder_down_silu_inj_direct_agx(const float* R, float* grs, const float* w_norm,
                                                     const uint16_t* w_down_bf16, const uint16_t* w_inj_bf16,
                                                     uint16_t* lo16, float* inj_out,
                                                     int64_t T, int64_t N, int64_t HC, int64_t LR,
@@ -1488,5 +1489,22 @@ bool try_pf_hc_strip_bf16_lt_agx(void*& state,
                                  int64_t strip_t,
                                  int64_t ldy,
                                  int64_t ldx) noexcept;
+
+/// Opt-in 0-ULP hyper-connection upmix (`STRATA_PF_HC_UPMIX_V2=1` 3-stage BM=128 XOR-swizzled
+/// 49,152 B / 2 CTAs/SM; `=2` 2-stage BM=64 XOR-swizzled 24,576 B / 4 CTAs/SM): direct-L2
+/// `__ldg(float2*)` R reads (no sR SMEM staging or 4x epilogue barriers) + finite-guarded
+/// `cvt.rn.bf16x2.f32`. Returns false immediately when unset/0 or unsupported.
+bool try_hc_upmix_direct_l2_agx(const uint16_t* lo16,
+                                const uint16_t* w_up,
+                                const void* R_raw,
+                                const float* rs,
+                                const float* w_norm,
+                                float* mixed,
+                                uint16_t* mixed16,
+                                uint16_t* mixed_h,
+                                int64_t T,
+                                void* stream,
+                                bool r16,
+                                bool act_f16) noexcept;
 
 }  // namespace strata::agx::cuda

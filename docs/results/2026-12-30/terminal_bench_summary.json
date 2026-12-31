@@ -1,0 +1,430 @@
+{
+  "schema_version": "strata-agx-terminal-bench-summary/v1",
+  "generated_at_utc": "2026-12-30T07:08:00Z",
+  "engine": "Strata-AGX v0.2.43-agx (0c68f9dc7)",
+  "rig": "4x-rtx4090-sm89",
+  "model": "Qwen4-35B-A3B",
+  "quant": "Q4_K_S",
+  "ple_quant": "BF16",
+  "ple_io": "ram",
+  "dataset": "terminal-bench@2.0",
+  "concurrency": 6,
+  "target_tasks": 30,
+  "completed_tasks": 30,
+  "passed": 20,
+  "failed": 10,
+  "pass_rate_pct": 66.67,
+  "exceptions": {
+    "AgentTimeoutError": 8,
+    "AgentTimeoutError_passed": 1,
+    "AgentTimeoutError_scored_failed_reward_0": 6,
+    "AgentTimeoutError_unscored_reward_null": 1,
+    "AgentTimeoutError_non_passing_total": 7,
+    "passed_at_timeout_tasks": [
+      "cobol-modernization"
+    ],
+    "scored_failed_timeout_tasks": [
+      "adaptive-rejection-sampler",
+      "build-cython-ext",
+      "chess-best-move",
+      "code-from-image",
+      "compile-compcert",
+      "extract-moves-from-video"
+    ],
+    "unscored_timeout_tasks": [
+      "caffe-cifar-10"
+    ],
+    "failed_without_timeout": 3,
+    "failed_without_timeout_tasks": [
+      "configure-git-webserver",
+      "dna-assembly",
+      "filter-js-from-html"
+    ]
+  },
+  "harbor_rc": 124,
+  "auto_stopped": true,
+  "wall_s": 4501,
+  "wall_cap_s": 4501,
+  "aggregate_agent_stats": {
+    "n_input_tokens": 20701882,
+    "n_cache_tokens": 19860852,
+    "kv_cache_hit_ratio": 0.9594,
+    "n_output_tokens": 1051117,
+    "n_episodes": 641,
+    "n_episodes_source": "Sum of Harbor per-trial agent_result.metadata.n_episodes across all 30 tasks."
+  },
+  "tasks": [
+    {
+      "task": "adaptive-rejection-sampler",
+      "reward": 0.0,
+      "exception": "AgentTimeoutError",
+      "started_at": "2026-12-30T05:51:43.238959Z",
+      "finished_at": "2026-12-30T06:07:24.333522Z",
+      "n_input_tokens": 690585,
+      "n_cache_tokens": 670297,
+      "n_output_tokens": 77509,
+      "n_episodes": 19
+    },
+    {
+      "task": "bn-fit-modify",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T05:51:43.278076Z",
+      "finished_at": "2026-12-30T06:00:27.315476Z",
+      "n_input_tokens": 95139,
+      "n_cache_tokens": 81580,
+      "n_output_tokens": 13672,
+      "n_episodes": 12
+    },
+    {
+      "task": "break-filter-js-from-html",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T05:51:43.290641Z",
+      "finished_at": "2026-12-30T05:56:28.861936Z",
+      "n_input_tokens": 134270,
+      "n_cache_tokens": 122703,
+      "n_output_tokens": 16374,
+      "n_episodes": 10
+    },
+    {
+      "task": "build-cython-ext",
+      "reward": 0.0,
+      "exception": "AgentTimeoutError",
+      "started_at": "2026-12-30T05:51:43.302000Z",
+      "finished_at": "2026-12-30T06:07:11.063199Z",
+      "n_input_tokens": 311815,
+      "n_cache_tokens": 292048,
+      "n_output_tokens": 12777,
+      "n_episodes": 23
+    },
+    {
+      "task": "build-pmars",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T05:51:43.313295Z",
+      "finished_at": "2026-12-30T05:57:04.262707Z",
+      "n_input_tokens": 157721,
+      "n_cache_tokens": 134767,
+      "n_output_tokens": 6459,
+      "n_episodes": 17
+    },
+    {
+      "task": "build-pov-ray",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T05:51:43.325667Z",
+      "finished_at": "2026-12-30T06:23:32.558463Z",
+      "n_input_tokens": 1185570,
+      "n_cache_tokens": 1151739,
+      "n_output_tokens": 22096,
+      "n_episodes": 44
+    },
+    {
+      "task": "caffe-cifar-10",
+      "reward": null,
+      "exception": "AgentTimeoutError",
+      "started_at": "2026-12-30T05:56:28.876629Z",
+      "finished_at": "2026-12-30T06:36:56.614520Z",
+      "n_input_tokens": 239031,
+      "n_cache_tokens": 232500,
+      "n_output_tokens": 10794,
+      "n_episodes": 25
+    },
+    {
+      "task": "cancel-async-tasks",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T05:57:04.278242Z",
+      "finished_at": "2026-12-30T06:00:18.423485Z",
+      "n_input_tokens": 68699,
+      "n_cache_tokens": 59705,
+      "n_output_tokens": 22017,
+      "n_episodes": 6
+    },
+    {
+      "task": "chess-best-move",
+      "reward": 0.0,
+      "exception": "AgentTimeoutError",
+      "started_at": "2026-12-30T06:00:18.435736Z",
+      "finished_at": "2026-12-30T06:15:49.957192Z",
+      "n_input_tokens": 963756,
+      "n_cache_tokens": 937691,
+      "n_output_tokens": 39106,
+      "n_episodes": 39
+    },
+    {
+      "task": "circuit-fibsqrt",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:00:27.331721Z",
+      "finished_at": "2026-12-30T06:17:55.994813Z",
+      "n_input_tokens": 2252704,
+      "n_cache_tokens": 2186462,
+      "n_output_tokens": 85228,
+      "n_episodes": 28
+    },
+    {
+      "task": "cobol-modernization",
+      "reward": 1.0,
+      "exception": "AgentTimeoutError",
+      "started_at": "2026-12-30T06:07:11.081551Z",
+      "finished_at": "2026-12-30T06:22:39.098672Z",
+      "n_input_tokens": 2170729,
+      "n_cache_tokens": 2118987,
+      "n_output_tokens": 76655,
+      "n_episodes": 41
+    },
+    {
+      "task": "code-from-image",
+      "reward": 0.0,
+      "exception": "AgentTimeoutError",
+      "started_at": "2026-12-30T06:07:24.346891Z",
+      "finished_at": "2026-12-30T06:27:52.813180Z",
+      "n_input_tokens": 2428852,
+      "n_cache_tokens": 2310099,
+      "n_output_tokens": 111275,
+      "n_episodes": 42
+    },
+    {
+      "task": "compile-compcert",
+      "reward": 0.0,
+      "exception": "AgentTimeoutError",
+      "started_at": "2026-12-30T06:15:49.972333Z",
+      "finished_at": "2026-12-30T06:56:28.106637Z",
+      "n_input_tokens": 1402046,
+      "n_cache_tokens": 1369544,
+      "n_output_tokens": 21954,
+      "n_episodes": 55
+    },
+    {
+      "task": "configure-git-webserver",
+      "reward": 0.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:17:56.010405Z",
+      "finished_at": "2026-12-30T06:22:47.452797Z",
+      "n_input_tokens": 164935,
+      "n_cache_tokens": 153803,
+      "n_output_tokens": 12871,
+      "n_episodes": 16
+    },
+    {
+      "task": "constraints-scheduling",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:22:39.114514Z",
+      "finished_at": "2026-12-30T06:23:31.036040Z",
+      "n_input_tokens": 32887,
+      "n_cache_tokens": 26939,
+      "n_output_tokens": 4634,
+      "n_episodes": 5
+    },
+    {
+      "task": "count-dataset-tokens",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:22:47.466515Z",
+      "finished_at": "2026-12-30T06:33:12.864987Z",
+      "n_input_tokens": 185343,
+      "n_cache_tokens": 173049,
+      "n_output_tokens": 11288,
+      "n_episodes": 17
+    },
+    {
+      "task": "crack-7z-hash",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:23:31.051894Z",
+      "finished_at": "2026-12-30T06:28:45.545810Z",
+      "n_input_tokens": 92820,
+      "n_cache_tokens": 85135,
+      "n_output_tokens": 5266,
+      "n_episodes": 14
+    },
+    {
+      "task": "custom-memory-heap-crash",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:23:32.578477Z",
+      "finished_at": "2026-12-30T06:44:58.025700Z",
+      "n_input_tokens": 927866,
+      "n_cache_tokens": 897763,
+      "n_output_tokens": 35205,
+      "n_episodes": 30
+    },
+    {
+      "task": "db-wal-recovery",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:27:52.829001Z",
+      "finished_at": "2026-12-30T06:29:05.290030Z",
+      "n_input_tokens": 60068,
+      "n_cache_tokens": 54866,
+      "n_output_tokens": 5862,
+      "n_episodes": 10
+    },
+    {
+      "task": "distribution-search",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:28:45.560207Z",
+      "finished_at": "2026-12-30T06:30:15.104943Z",
+      "n_input_tokens": 14657,
+      "n_cache_tokens": 10630,
+      "n_output_tokens": 14452,
+      "n_episodes": 4
+    },
+    {
+      "task": "dna-assembly",
+      "reward": 0.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:29:05.303215Z",
+      "finished_at": "2026-12-30T06:50:15.800424Z",
+      "n_input_tokens": 2417969,
+      "n_cache_tokens": 2340577,
+      "n_output_tokens": 131541,
+      "n_episodes": 24
+    },
+    {
+      "task": "dna-insert",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:30:15.118341Z",
+      "finished_at": "2026-12-30T06:41:44.434788Z",
+      "n_input_tokens": 420395,
+      "n_cache_tokens": 378163,
+      "n_output_tokens": 33566,
+      "n_episodes": 17
+    },
+    {
+      "task": "extract-elf",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:33:12.879336Z",
+      "finished_at": "2026-12-30T06:35:33.922973Z",
+      "n_input_tokens": 129655,
+      "n_cache_tokens": 106355,
+      "n_output_tokens": 21926,
+      "n_episodes": 8
+    },
+    {
+      "task": "extract-moves-from-video",
+      "reward": 0.0,
+      "exception": "AgentTimeoutError",
+      "started_at": "2026-12-30T06:35:33.936154Z",
+      "finished_at": "2026-12-30T07:06:31.336127Z",
+      "n_input_tokens": 926157,
+      "n_cache_tokens": 908413,
+      "n_output_tokens": 27530,
+      "n_episodes": 48
+    },
+    {
+      "task": "feal-differential-cryptanalysis",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:36:56.632253Z",
+      "finished_at": "2026-12-30T06:47:23.911735Z",
+      "n_input_tokens": 950172,
+      "n_cache_tokens": 934771,
+      "n_output_tokens": 80551,
+      "n_episodes": 14
+    },
+    {
+      "task": "feal-linear-cryptanalysis",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:41:44.448973Z",
+      "finished_at": "2026-12-30T06:55:16.256212Z",
+      "n_input_tokens": 1518958,
+      "n_cache_tokens": 1434784,
+      "n_output_tokens": 102827,
+      "n_episodes": 19
+    },
+    {
+      "task": "filter-js-from-html",
+      "reward": 0.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:44:58.041865Z",
+      "finished_at": "2026-12-30T06:51:52.752338Z",
+      "n_input_tokens": 381069,
+      "n_cache_tokens": 353706,
+      "n_output_tokens": 26069,
+      "n_episodes": 15
+    },
+    {
+      "task": "financial-document-processor",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:47:23.943181Z",
+      "finished_at": "2026-12-30T06:53:54.404612Z",
+      "n_input_tokens": 165580,
+      "n_cache_tokens": 145026,
+      "n_output_tokens": 10794,
+      "n_episodes": 18
+    },
+    {
+      "task": "fix-code-vulnerability",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:50:15.814749Z",
+      "finished_at": "2026-12-30T06:55:15.536153Z",
+      "n_input_tokens": 186923,
+      "n_cache_tokens": 169503,
+      "n_output_tokens": 8485,
+      "n_episodes": 15
+    },
+    {
+      "task": "fix-git",
+      "reward": 1.0,
+      "exception": null,
+      "started_at": "2026-12-30T06:51:52.768281Z",
+      "finished_at": "2026-12-30T06:52:59.243010Z",
+      "n_input_tokens": 25511,
+      "n_cache_tokens": 19247,
+      "n_output_tokens": 2334,
+      "n_episodes": 6
+    }
+  ],
+  "notes": [
+    "30/30 Terminal-Bench 2.0 Docker agentic tasks (alphabetical first 30 of 89, A-F: adaptive-rejection-sampler..fix-git) finished within the 4,501s stage wall-clock cap (auto_stopped=true, harbor_rc=124): 20 passed (reward=1.0), 9 scored failed (reward=0.0), and 1 timed out unscored (caffe-cifar-10, reward=null, verifier_result=null).",
+    "Intent-to-treat pass rate is 20/30 = 66.67% (Wilson 95% CI [48.78%, 80.77%]); scored-only pass rate excluding unscored caffe-cifar-10 is 20/29 = 68.97% (Wilson 95% CI [50.77%, 82.72%]).",
+    "8 tasks total raised AgentTimeoutError: 6 scored reward=0.0, 1 was unscored (caffe-cifar-10, reward=null after 2400s per-task timeout / 2,427.7s wall / 25 episodes), and 1 passed (cobol-modernization, reward=1.0 after completing its verified solution); 3 additional tasks failed without timeout (configure-git-webserver, dna-assembly, filter-js-from-html).",
+    "Total agent episodes across all 30 tasks = 641 (from Harbor agent_result.metadata.n_episodes); KV cache hit ratio = 95.94% (19,860,852 / 20,701,882 input tokens)."
+  ],
+  "scored_tasks": 29,
+  "scored_failed": 9,
+  "unscored_tasks": 1,
+  "unscored_task_names": [
+    "caffe-cifar-10"
+  ],
+  "pass_rate_intent_to_treat_pct": 66.67,
+  "pass_rate_scored_only_pct": 68.97,
+  "wilson_ci95_intent_to_treat_pct": [
+    48.78,
+    80.77
+  ],
+  "wilson_ci95_scored_only_pct": [
+    50.77,
+    82.72
+  ],
+  "tb2_stage_wall_min": 75.02,
+  "outer_campaign_elapsed_min": 128.33,
+  "elapsed_time_note": "wall_s=4501 (75.02 min) is the standalone Terminal-Bench 2.0 Harbor stage wall-clock (auto-stopped at the 4,500s cap, harbor_rc=124). outer_campaign_elapsed_min=128.33 is the cumulative elapsed time across the multi-stage benchmark run (04:58:13Z to 07:06:33Z).",
+  "sampling_config": {
+    "agent": "terminus-2 (harbor 0.27.0, parser=json)",
+    "agent_kwargs": {},
+    "temperature": "server_default (0.7)",
+    "top_p": "server_default (0.8)",
+    "min_p": "server_default (0.05)",
+    "enable_thinking": true,
+    "seed": null,
+    "n_attempts": 1,
+    "n_concurrent_trials": 6,
+    "agent_timeout_multiplier": 1.0,
+    "task_timeout_s": "per_task_dataset_default (900-2400s; override_timeout_sec=null)",
+    "outer_wall_cap_s": 4500
+  },
+  "engine_commit_disclosure": "Standalone non-paired Strata-AGX evaluation executed on commit 0c68f9dc7 (STRATA_WINDOW_MAX_T=32; strata SHA-256 be729c74f23d665bb90f2c68da38af77c086f22f1590e736dc6fad1bf0e300ab), whereas paired serving and Inspect10 runs executed on commit cdd77eb1f.",
+  "task_selection_disclosure": "Alphabetical first 30 of 89 Terminal-Bench 2.0 tasks (adaptive-rejection-sampler through fix-git; letters A-F), not a stratified random sample.",
+  "caffe_cifar10_timeout_note": "caffe-cifar-10 timed out unscored (reward=null) against its 2400s per-task timeout (2,427.7s wall clock from 05:56:28.88Z to 06:36:56.61Z; 25 episodes)."
+}

@@ -7,7 +7,7 @@
 //   (default)             Full odd-tail + dual-canary correctness & KL/cosine parity gate (0-error sanitizer safe)
 //   --runtime-only        Runtime prefill/decode + Weight-Once 0-ULP + Q4_K cancellation parity gate
 //   --parity-cell3        Focused Weight-Once 0-ULP + Q4_K subnormal/cancellation parity gate (fast sanitizer target)
-//   --bench               Cold-L2 CUDA-event microbenchmarks (TOPS / GB/s / % SOL vs 660.6 TOPS & 912 GB/s)
+//   --bench               Cold-L2 CUDA-event microbenchmarks (TOPS / GB/s / % SOL vs queried device limits)
 //   --bench-decode-cell3  Cold-L2 6-path head-to-head decode MoE benchmark on Zipfian T=12/18/24
 //   --ncu-short-mma       Single-launch Short-MMA Q3_K/IQ4_XS + Q2_K/Q4_K pass for NCU profiling
 //   --ncu-2cta            Single-launch 2-CTA Q4_K/Q4_K + Q5_K/Q5_K pass for NCU profiling
@@ -63,6 +63,19 @@ constexpr int T_IQ4_XS = static_cast<int>(strata::quant::Type::IQ4_XS);  // 23
         std::exit(2);                                                                 \
     }                                                                                 \
 } while (0)
+
+void set_env_portable(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+void unset_env_portable(const char* name) {
+    set_env_portable(name, nullptr);
+}
 
 const char* type_name(int t) {
     switch (t) {
@@ -414,7 +427,7 @@ bool test_marlin_gpu_parity() {
 
     // 1a. GPU repack bit-exactness vs CPU repack
     for (int qt : types) {
-        const int64_t N = 144;  // odd multiple of 16 (not multiple of 64/128!)
+        const int64_t N = 144;  // odd multiple of 16 (not multiple of 64/128)
         const int64_t K = 512;
         auto raw = make_random_raw_blocks(qt, N * (K / 256), 100u + static_cast<uint32_t>(qt));
         const size_t pay_b = marlin_v2_payload_bytes(qt, N, K);
@@ -691,9 +704,9 @@ bool test_short_mma_and_cold_ef_parity() {
         d_scr.alloc(scr_b);
         d_out.alloc(out_b);
 
-        setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
-        setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0", 1);
-        setenv("STRATA_DEC_COLD_EF_GEMV", c.cold_ef ? "1" : "0", 1);
+        set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
+        set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0");
+        set_env_portable("STRATA_DEC_COLD_EF_GEMV", c.cold_ef ? "1" : "0");
         reset_env_for_tests();
 
         const int32_t* d_cold_cnt = nullptr;
@@ -717,10 +730,10 @@ bool test_short_mma_and_cold_ef_parity() {
         const Metrics pm = compare_outputs(got_out.data(), ref_out.data(), n_ent, N);
 
         // Verify MIN_ENTRIES gate returns 0 immediately when cap_entries < MIN_ENTRIES
-        setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "256", 1);
+        set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "256");
         reset_env_for_tests();
         const int rc_gated = try_moe_decode_short_mma_agx(ma);
-        setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0", 1);
+        set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0");
         reset_env_for_tests();
 
         const bool pass = (rc == exp_rc) && (rc_gated == 0) &&
@@ -735,9 +748,9 @@ bool test_short_mma_and_cold_ef_parity() {
         all_ok = all_ok && pass;
     }
 
-    unsetenv("STRATA_DEC_SHORT_BATCH_MMA");
-    unsetenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES");
-    unsetenv("STRATA_DEC_COLD_EF_GEMV");
+    unset_env_portable("STRATA_DEC_SHORT_BATCH_MMA");
+    unset_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES");
+    unset_env_portable("STRATA_DEC_COLD_EF_GEMV");
     reset_env_for_tests();
     return all_ok;
 }
@@ -756,7 +769,7 @@ bool test_2cta_prefill_parity() {
     std::mt19937 rng(7777u);
     std::normal_distribution<float> nd(0.0f, 0.5f);
 
-    setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
+    set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
     reset_env_for_tests();
 
     for (const auto& c : cases) {
@@ -874,7 +887,7 @@ bool test_2cta_prefill_parity() {
         all_ok = all_ok && pass;
     }
 
-    unsetenv("STRATA_PF_MOE_I8_2CTA");
+    unset_env_portable("STRATA_PF_MOE_I8_2CTA");
     reset_env_for_tests();
     return all_ok;
 }
@@ -889,10 +902,16 @@ __global__ void flush_l2_kernel(uint32_t* buf, size_t n_u32) {
 }
 
 void run_benchmarks() {
-    // Hardware ceilings for RTX 4090 (sm_89): 660.6 TOPS INT8 TC, 912 GB/s P2 / 1008 GB/s spec DRAM.
-    constexpr double kPeakTops = 660.6;
-    constexpr double kDramP2GBs = 912.0;
-    constexpr double kDramSpecGBs = 1008.0;
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    int sm_cnt = 0, clk_khz = 0, mem_khz = 0, bus_bits = 0;
+    (void) cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev);
+    (void) cudaDeviceGetAttribute(&clk_khz, cudaDevAttrClockRate, dev);
+    (void) cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, dev);
+    (void) cudaDeviceGetAttribute(&bus_bits, cudaDevAttrMemoryBusWidth, dev);
+    const double kPeakTops = (sm_cnt > 0 && clk_khz > 0) ? (static_cast<double>(sm_cnt) * static_cast<double>(clk_khz) * 2.048e-6) : 1.0;
+    const double kDramSpecGBs = (mem_khz > 0 && bus_bits > 0) ? (static_cast<double>(mem_khz) * static_cast<double>(bus_bits) * 2.5e-7) : 1.0;
+    const double kDramP2GBs = kDramSpecGBs;
 
     // 96 MiB L2 flush buffer (> 72 MiB Ada L2)
     constexpr size_t kFlushBytes = 96u * 1024u * 1024u;
@@ -982,7 +1001,7 @@ void run_benchmarks() {
     };
 
     constexpr int kBenchExperts = 32;  // 32 distinct expert matrices (~40-44 MiB total weights -> << 1 GiB)
-    setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
+    set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
     reset_env_for_tests();
 
     for (const auto& b : pf_list) {
@@ -1005,7 +1024,7 @@ void run_benchmarks() {
         CK(cudaMalloc(&d_out, out_bytes_1 * kBenchExperts));
         CK(cudaDeviceSynchronize());
 
-        // Warmup Marlin (single batched grid.z=E launch — apples-to-apples vs 2-CTA!)
+        // Warmup Marlin (single batched grid.z=E launch — apples-to-apples vs 2-CTA)
         for (int w = 0; w < 3; ++w) {
             try_marlin_tc_gemm_prefill_batched_agx(b.qt, d_act, d_tiles, d_out,
                                                    b.M, b.N, b.K, kBenchExperts, nullptr, true);
@@ -1035,7 +1054,7 @@ void run_benchmarks() {
 
         CK(cudaFree(d_raw)); CK(cudaFree(d_tiles)); CK(cudaFree(d_act)); CK(cudaFree(d_out));
 
-        // Apples-to-apples 2-CTA stage benchmark (E=32 experts, M rows each!)
+        // Apples-to-apples 2-CTA stage benchmark (E=32 experts, M rows each)
         const size_t gu_rb = static_cast<size_t>(kEmbd / 256) * raw_block_bytes(b.qt);
         const size_t d_rb  = static_cast<size_t>(kFF / 256) * raw_block_bytes(b.qt);
         const size_t up_off = static_cast<size_t>(kFF) * gu_rb;
@@ -1116,9 +1135,9 @@ void run_benchmarks() {
         };
         constexpr int kKsE = 32;
         constexpr int kKsM = 128;
-        constexpr int64_t kKsRows = static_cast<int64_t>(kKsE) * kKsM;  // 4096 -> TR=128!
-        setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
-        unsetenv("STRATA_PF_MOE_HYBRID_DISPATCH");
+        constexpr int64_t kKsRows = static_cast<int64_t>(kKsE) * kKsM;  // 4096 -> TR=128.
+        set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
+        unset_env_portable("STRATA_PF_MOE_HYBRID_DISPATCH");
         reset_env_for_tests();
         reset_moe_kqp_marlin_env_for_tests();
         for (const auto& kb : ks_list) {
@@ -1302,8 +1321,8 @@ void run_benchmarks() {
         CK(cudaMemcpy(d_etok, h_etok.data(), n_ent * 4, cudaMemcpyHostToDevice));
         CK(cudaMemset(d_xq, 0x11, 16u * (kEmbd / 32) * 36u));
 
-        setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
-        setenv("STRATA_DEC_COLD_EF_GEMV", w.cold_ef ? "1" : "0", 1);
+        set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
+        set_env_portable("STRATA_DEC_COLD_EF_GEMV", w.cold_ef ? "1" : "0");
         reset_env_for_tests();
 
         const int32_t* d_cc = nullptr;
@@ -1352,7 +1371,7 @@ void run_benchmarks() {
             { 5, 36, 1, "T=5  --spec4 (36 exp x 1 = 36 ent)"},
             {16, 48, 3, "T=16 B=16    (48 exp x 3 =144 ent)"},
         };
-        setenv("STRATA_MARLIN_REPACK", "1", 1);
+        set_env_portable("STRATA_MARLIN_REPACK", "1");
         reset_env_for_tests();
         reset_moe_kqp_marlin_env_for_tests();
         const size_t raw_gu_rb = static_cast<size_t>(kEmbd / 256) * raw_block_bytes(T_Q4_K);
@@ -1437,13 +1456,13 @@ void run_benchmarks() {
             CK(cudaFree(d_xq)); CK(cudaFree(d_scr)); CK(cudaFree(d_out));
         }
         marlin_clear_runtime_for_tests_agx();
-        unsetenv("STRATA_MARLIN_REPACK");
+        unset_env_portable("STRATA_MARLIN_REPACK");
         reset_env_for_tests();
     }
 
-    unsetenv("STRATA_DEC_SHORT_BATCH_MMA");
-    unsetenv("STRATA_DEC_COLD_EF_GEMV");
-    unsetenv("STRATA_PF_MOE_I8_2CTA");
+    unset_env_portable("STRATA_DEC_SHORT_BATCH_MMA");
+    unset_env_portable("STRATA_DEC_COLD_EF_GEMV");
+    unset_env_portable("STRATA_PF_MOE_I8_2CTA");
     reset_env_for_tests();
     CK(cudaEventDestroy(ev0));
     CK(cudaEventDestroy(ev1));
@@ -1489,7 +1508,7 @@ void run_ncu_target(bool is_short_mma) {
             CK(cudaMemcpy(d_etok, h_etok.data(), n_ent * 4, cudaMemcpyHostToDevice));
             CK(cudaMemset(d_xq, 0x11, 16u * (kEmbd / 32) * 36u));
 
-            setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
+            set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
             reset_env_for_tests();
             const int32_t *d_cc = nullptr, *d_ci = nullptr;
             MoeDecodeShortMmaArgs ma{};
@@ -1530,7 +1549,7 @@ void run_ncu_target(bool is_short_mma) {
             CK(cudaMemset(d_xa, 0x11, static_cast<size_t>(M_e) * (kEmbd / 64) * 80u));
             CK(cudaMalloc(&d_ha, static_cast<size_t>(n_rows) * (kFF / 64) * 80u));
             CK(cudaMalloc(&d_dm, static_cast<size_t>(n_rows) * kEmbd * 4u));
-            setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
+            set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
             reset_env_for_tests();
             AgxMoeNativeArgs args{};
             args.e0 = 0; args.e1 = n_exp; args.blobs = bptrs.data();
@@ -1569,9 +1588,9 @@ bool test_marlin_ragged_prefill_parity() {
     std::mt19937 rng(424242u);
     std::normal_distribution<float> nd(0.0f, 0.55f);
 
-    setenv("STRATA_MARLIN_REPACK", "1", 1);
-    setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
-    setenv("STRATA_PF_DM16_MIN_T", "1", 1);
+    set_env_portable("STRATA_MARLIN_REPACK", "1");
+    set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
+    set_env_portable("STRATA_PF_DM16_MIN_T", "1");
     reset_env_for_tests();
     reset_prefill_env_for_tests();
 
@@ -1596,7 +1615,7 @@ bool test_marlin_ragged_prefill_parity() {
         const size_t m_dn_off = 2u * m_up_off;
         const size_t m_es = m_dn_off + marlin_v2_payload_bytes(c.d_t, kEmbd, kFF);
 
-        // Verify exact +49,152 B (+48 KiB) & 256-B alignment invariant on q4_lite!
+        // Verify exact +49,152 B (+48 KiB) & 256-B alignment invariant on q4_lite.
         const bool size_ok = ((m_es - raw_es) == 49152u) && ((m_es & 255u) == 0u);
 
         std::vector<uint8_t> h_raw_blobs(static_cast<size_t>(n_exp) * raw_es, 0u);
@@ -1764,10 +1783,10 @@ bool test_marlin_ragged_prefill_parity() {
                     c.tag, n_rows, dm16_used ? 1 : 0, pm.rel_rmse, pm.cos_sim, pm.kl_sym,
                     (d_ha.check_canaries() && d_dm.check_canaries()) ? 1 : 0, pass ? "PASS" : "FAIL");
 
-        // Also test P0-1 (STRATA_PF_MOE_I8_2CTA=0 + STRATA_MARLIN_REPACK=1 still enables Marlin prefill!)
-        // AND non-Marlin raw fallthrough while STRATA_MARLIN_REPACK=1 is live (d_raw is unregistered!).
+        // Also test P0-1 (STRATA_PF_MOE_I8_2CTA=0 + STRATA_MARLIN_REPACK=1 still enables Marlin prefill)
+        // AND non-Marlin raw fallthrough while STRATA_MARLIN_REPACK=1 is live (d_raw is unregistered).
         if (ci == 0) {
-            setenv("STRATA_PF_MOE_I8_2CTA", "0", 1);
+            set_env_portable("STRATA_PF_MOE_I8_2CTA", "0");
             reset_env_for_tests();
             const bool p01_sup_ok = moe_prefill_i8_2cta_native_supported(T_IQ4_XS, T_Q4_K) &&
                                     !moe_prefill_i8_2cta_native_supported(T_Q3_K, T_IQ4_XS);
@@ -1785,7 +1804,7 @@ bool test_marlin_ragged_prefill_parity() {
             std::printf("[Marlin Prefill P0-1 (2CTA=0 + MARLIN=1)  ] sup=%d rel_rmse=%.2e cos=%.6f -> %s\n",
                         p01_sup_ok ? 1 : 0, p01_m.rel_rmse, p01_m.cos_sim, p01_pass ? "PASS" : "FAIL");
             all_ok = all_ok && p01_pass;
-            setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
+            set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
             reset_env_for_tests();
 
             std::vector<const uint8_t*> raw_ptrs(n_exp);
@@ -1812,9 +1831,9 @@ bool test_marlin_ragged_prefill_parity() {
         all_ok = all_ok && pass;
     }
 
-    unsetenv("STRATA_MARLIN_REPACK");
-    unsetenv("STRATA_PF_MOE_I8_2CTA");
-    unsetenv("STRATA_PF_DM16_MIN_T");
+    unset_env_portable("STRATA_MARLIN_REPACK");
+    unset_env_portable("STRATA_PF_MOE_I8_2CTA");
+    unset_env_portable("STRATA_PF_DM16_MIN_T");
     reset_env_for_tests();
     reset_prefill_env_for_tests();
     return all_ok;
@@ -1823,7 +1842,7 @@ bool test_marlin_ragged_prefill_parity() {
 // =================================================================================================
 // 5. Live Ragged MoE Marlin Decode Parity via Production `native_expert_grouped(L, ...)`:
 //    T=1 Direct M=1 GEMV (0 bucket launch) + T=2..32 Mixed Cold(c=1) & Swap-AB Multi-Tile(c=2..25)
-//    + Live Raw `L.marlin=false` MTP Isolation + CUDA Graph Capture & Dynamic-Count Replay!
+//    + Live Raw `L.marlin=false` MTP Isolation + CUDA Graph Capture & Dynamic-Count Replay.
 // =================================================================================================
 bool test_marlin_ragged_decode_parity() {
     bool all_ok = true;
@@ -1849,7 +1868,7 @@ bool test_marlin_ragged_decode_parity() {
     std::mt19937 rng(515151u);
     std::normal_distribution<float> nd(0.0f, 0.5f);
 
-    setenv("STRATA_MARLIN_REPACK", "1", 1);
+    set_env_portable("STRATA_MARLIN_REPACK", "1");
     reset_env_for_tests();
 
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
@@ -1885,7 +1904,7 @@ bool test_marlin_ragged_decode_parity() {
         std::vector<HostQ81Block36> h_xq;
         quant_q8_1_36_host(h_x.data(), c.T, c.N, h_xq, h_xdq);
 
-        // Permuted ent_dst to verify indirect scatter indexing!
+        // Permuted ent_dst to verify indirect scatter indexing.
         std::vector<int32_t> h_edst(n_ent), h_etok(n_ent);
         for (int i = 0; i < n_ent; ++i) {
             h_edst[i] = n_ent - 1 - i;
@@ -1984,7 +2003,7 @@ bool test_marlin_ragged_decode_parity() {
         sp.on = true; sp.gu_type = c.gu_t; sp.d_type = c.d_t; sp.n_embd = c.N; sp.n_ff = c.F;
         marlin_set_layers_agx({sp});
 
-        // 5a. Call REAL production `native_expert_grouped` with L.marlin=true (Marlin) AND L.marlin=false (MTP raw isolation!)
+        // 5a. Call REAL production `native_expert_grouped` with L.marlin=true (Marlin) AND L.marlin=false (MTP raw isolation)
         strata::kernels::NativeExpertLayout L_raw = strata::kernels::native_expert_layout(c.gu_t, c.d_t, c.N, c.F);
         strata::kernels::NativeExpertLayout L_marlin = L_raw;
         L_marlin.marlin = true;
@@ -2014,7 +2033,7 @@ bool test_marlin_ragged_decode_parity() {
         const Metrics pm_raw = compare_outputs(got_m_all.data(), got_raw_all.data(), n_ent, c.N);
         bool graph_ok = true;
 
-        // 5b. Real CUDA Graph capture + dynamic-count replay verification (proves 100% graph safety!)
+        // 5b. Real CUDA Graph capture + dynamic-count replay verification (proves 100% graph safety)
         if (c.test_graph) {
             cudaStream_t gs_cap = nullptr;
             CK(cudaStreamCreateWithFlags(&gs_cap, cudaStreamNonBlocking));
@@ -2030,14 +2049,14 @@ bool test_marlin_ragged_decode_parity() {
             CK(cudaStreamEndCapture(gs_cap, &graph));
             CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 
-            // Replay #1: exact same inputs -> must be bit-identical to eager launch!
+            // Replay #1: exact same inputs -> must be bit-identical to eager launch.
             CK(cudaGraphLaunch(exec, gs_cap));
             CK(cudaStreamSynchronize(gs_cap));
             std::vector<float> got_g1(static_cast<size_t>(n_ent) * c.N);
             CK(cudaMemcpy(got_g1.data(), d_out_m.ptr(), out_b, cudaMemcpyDeviceToHost));
             const bool g1_exact = (std::memcmp(got_g1.data(), got_m_all.data(), out_b) == 0);
 
-            // Replay #2: dynamically reduce active n_groups on device (without recapturing!) -> must match eager!
+            // Replay #2: dynamically reduce active n_groups on device (without recapturing) -> must match eager.
             const int ng_dyn = std::max(1, n_exp - 2);
             const int ent_dyn = h_gs[ng_dyn];
             CK(cudaMemcpyAsync(d_ng, &ng_dyn, 4, cudaMemcpyHostToDevice, gs_cap));
@@ -2063,7 +2082,7 @@ bool test_marlin_ragged_decode_parity() {
             CK(cudaStreamDestroy(gs_cap));
         }
 
-        // 5c. P0-4 regression: cap_groups > 1024 (e.g. 1280) must clamp cleanly without fallback/OOB!
+        // 5c. P0-4 regression: cap_groups > 1024 (e.g. 1280) must clamp cleanly without fallback/OOB.
         bool cap_ok = true;
         if (ci == 3) {
             CK(cudaMemcpy(d_ng, &n_exp, 4, cudaMemcpyHostToDevice));
@@ -2097,7 +2116,7 @@ bool test_marlin_ragged_decode_parity() {
         all_ok = all_ok && pass;
     }
 
-    unsetenv("STRATA_MARLIN_REPACK");
+    unset_env_portable("STRATA_MARLIN_REPACK");
     reset_env_for_tests();
     return all_ok;
 }
@@ -2105,7 +2124,7 @@ bool test_marlin_ragged_decode_parity() {
 // =================================================================================================
 // 6. Real-Upstream MoE / KQP / Marlin Differential Parity Suite:
 //    6A: Marlin Decode vs REAL GPU `native_expert_grouped` using REAL GPU `quantize_q8_1_rows`
-//        (skewed activations where ds.y = fp16(sum(x)) != d8*sum(q), plus ds.y=+9999 poison guard!)
+//        (skewed activations where ds.y = fp16(sum(x)) != d8*sum(q), plus ds.y=+9999 poison guard)
 //        + realistic FP16 subnormal & negative d + T=5 (--spec 4 M1_direct) & T=16 (SwapAB min_cnt=3)
 //    6B: Marlin Prefill e0 > 0 (multi-expert offset + persistent loop) + subnormal/negative d vs kscalar
 //    6C: Upgraded kscalar v2 (TR=64 & TR=128) + subnormal/negative d + RO_EF memcmp==0 + Hybrid routing
@@ -2115,7 +2134,7 @@ std::vector<uint8_t> make_realistic_subnormal_blocks(int t, int64_t n_blocks, ui
     auto buf = make_random_raw_blocks(t, n_blocks, seed);
     const size_t bs = raw_block_bytes(t);
     std::mt19937 rng(seed ^ 0x9E3779B9u);
-    std::uniform_int_distribution<int> sub_man(168, 840);  // ±[1.0e-5, 5.1e-5] exact IEEE-754 FP16 subnormals!
+    std::uniform_int_distribution<int> sub_man(168, 840);  // ±[1.0e-5, 5.1e-5] exact IEEE-754 FP16 subnormals.
     std::uniform_int_distribution<int> coin(0, 1);
     for (int64_t b = 0; b < n_blocks; ++b) {
         if ((b & 1) != 0) continue;  // 50% subnormal/negative, 50% normal
@@ -2162,7 +2181,7 @@ bool test_moe_kqp_marlin_differential_parity() {
     int dev = 0;
     CK(cudaGetDevice(&dev));
     std::mt19937 rng(616161u);
-    std::normal_distribution<float> nd(0.35f, 0.70f);  // skewed non-zero mean -> stresses Q4_K sumq vs ds.y!
+    std::normal_distribution<float> nd(0.35f, 0.70f);  // skewed non-zero mean -> stresses Q4_K sumq vs ds.y.
 
     // ---- 6A. Marlin Decode vs REAL GPU `native_expert_grouped` with REAL GPU `quantize_q8_1_rows` ----
     {
@@ -2180,7 +2199,7 @@ bool test_moe_kqp_marlin_differential_parity() {
             {T_Q4_K,   T_IQ4_XS, 16, {1, 2, 3, 5, 8, 11, 15, 2, 1},       "T=16 SwapAB>=3 Q4K/IQ4"},
             {T_IQ4_XS, T_IQ4_XS, 16, {1, 2, 3, 6, 9, 14, 1, 2},           "T=16 SwapAB>=3 IQ4/IQ4"},
         };
-        setenv("STRATA_MARLIN_REPACK", "1", 1);
+        set_env_portable("STRATA_MARLIN_REPACK", "1");
         reset_env_for_tests();
         reset_moe_kqp_marlin_env_for_tests();
 
@@ -2215,7 +2234,7 @@ bool test_moe_kqp_marlin_differential_parity() {
             std::vector<float> h_xf(static_cast<size_t>(c.T) * kEmbd);
             for (size_t i = 0; i < h_xf.size(); ++i) {
                 const float v = nd(rng);
-                h_xf[i] = (v > 0.0f ? v : 0.08f * v) * ((i % 97u == 0u) ? 12.0f : 1.0f);  // SwiGLU-skewed!
+                h_xf[i] = (v > 0.0f ? v : 0.08f * v) * ((i % 97u == 0u) ? 12.0f : 1.0f);  // SwiGLU-skewed.
             }
             float* d_xf = nullptr;
             void* d_xq = nullptr;
@@ -2279,7 +2298,7 @@ bool test_moe_kqp_marlin_differential_parity() {
             const Metrics pm = compare_outputs(got_m.data(), got_r.data(), n_ent, kEmbd);
 
             // Poison ds.y = +9999.0f on all Q8_1 blocks for Q4_K/Q4_K (M1_direct & Swap-AB):
-            // guarantees Marlin Q4_K decode NEVER reads ds.y (literal memcmp == 0 vs unpoisoned!).
+            // guarantees Marlin Q4_K decode NEVER reads ds.y (literal memcmp == 0 vs unpoisoned).
             bool poison_exact = true;
             if (c.gu_t == T_Q4_K && c.d_t == T_Q4_K) {
                 const size_t n_q8_blk = static_cast<size_t>(c.T) * (kEmbd / 32);
@@ -2309,16 +2328,16 @@ bool test_moe_kqp_marlin_differential_parity() {
             CK(cudaFree(d_gr)); CK(cudaFree(d_gm)); CK(cudaFree(d_gs)); CK(cudaFree(d_ng));
             CK(cudaFree(d_edst)); CK(cudaFree(d_etok));
         }
-        unsetenv("STRATA_MARLIN_REPACK");
+        unset_env_portable("STRATA_MARLIN_REPACK");
         reset_env_for_tests();
     }
 
-    // ---- 6B. Marlin Prefill e0 > 0 (BADMIT multi-expert offset!) + Subnormal/Negative d vs kscalar ----
+    // ---- 6B. Marlin Prefill e0 > 0 (BADMIT multi-expert offset) + Subnormal/Negative d vs kscalar ----
     {
-        setenv("STRATA_MARLIN_REPACK", "1", 1);
-        setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
-        setenv("STRATA_PF_DM16_MIN_T", "1", 1);
-        unsetenv("STRATA_PF_MOE_HYBRID_DISPATCH");
+        set_env_portable("STRATA_MARLIN_REPACK", "1");
+        set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
+        set_env_portable("STRATA_PF_DM16_MIN_T", "1");
+        unset_env_portable("STRATA_PF_MOE_HYBRID_DISPATCH");
         reset_env_for_tests();
         reset_prefill_env_for_tests();
         reset_moe_kqp_marlin_env_for_tests();
@@ -2444,9 +2463,9 @@ bool test_moe_kqp_marlin_differential_parity() {
             marlin_clear_runtime_for_tests_agx();
             CK(cudaFree(d_raw)); CK(cudaFree(d_ms)); CK(cudaFree(d_off)); CK(cudaFree(d_src)); CK(cudaFree(d_xa));
         }
-        unsetenv("STRATA_MARLIN_REPACK");
-        unsetenv("STRATA_PF_MOE_I8_2CTA");
-        unsetenv("STRATA_PF_DM16_MIN_T");
+        unset_env_portable("STRATA_MARLIN_REPACK");
+        unset_env_portable("STRATA_PF_MOE_I8_2CTA");
+        unset_env_portable("STRATA_PF_DM16_MIN_T");
         reset_env_for_tests();
         reset_prefill_env_for_tests();
     }
@@ -2549,10 +2568,10 @@ bool test_moe_kqp_marlin_differential_parity() {
             return acc;
         };
 
-        setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
-        unsetenv("STRATA_PF_MOE_HYBRID_DISPATCH");
-        unsetenv("STRATA_MOE_RO_EVICT_FIRST");
-        unsetenv("STRATA_PF_MOE_TR64");
+        set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
+        unset_env_portable("STRATA_PF_MOE_HYBRID_DISPATCH");
+        unset_env_portable("STRATA_MOE_RO_EVICT_FIRST");
+        unset_env_portable("STRATA_PF_MOE_TR64");
         reset_env_for_tests();
         reset_moe_kqp_marlin_env_for_tests();
 
@@ -2575,7 +2594,7 @@ bool test_moe_kqp_marlin_differential_parity() {
             std::vector<int> chk;
             int T = 140;
             if (!kc.tr64) {
-                const int cnt_per_e = 140;  // 8 * 140 = 1120 -> exercises TR=128 kernel!
+                const int cnt_per_e = 140;  // 8 * 140 = 1120 -> exercises TR=128 kernel.
                 for (int e = 0; e <= n_exp; ++e) h_off[e] = e * cnt_per_e;
                 chk = {0, 63, 64, 127, 128, 139, 140, 279, 1119};
             } else {
@@ -2589,8 +2608,8 @@ bool test_moe_kqp_marlin_differential_parity() {
             std::vector<int32_t> h_src(n_rows);
             for (int i = 0; i < n_rows; ++i) h_src[i] = i % T;
 
-            if (kc.tr64) setenv("STRATA_PF_MOE_TR64", "1", 1);
-            else unsetenv("STRATA_PF_MOE_TR64");
+            if (kc.tr64) set_env_portable("STRATA_PF_MOE_TR64", "1");
+            else unset_env_portable("STRATA_PF_MOE_TR64");
             reset_prefill_env_for_tests();
 
             const size_t gu_rb = static_cast<size_t>(kEmbd / 256) * raw_block_bytes(kc.gu_t);
@@ -2677,12 +2696,12 @@ bool test_moe_kqp_marlin_differential_parity() {
             args.n_expert = n_exp; args.n_rows = n_rows; args.off = d_off; args.xa = d_xa; args.src = d_src;
             args.ha = d_ha.ptr(); args.dm = reinterpret_cast<float*>(d_dm0.ptr());
 
-            setenv("STRATA_MOE_RO_EVICT_FIRST", "0", 1);
+            set_env_portable("STRATA_MOE_RO_EVICT_FIRST", "0");
             reset_moe_kqp_marlin_env_for_tests();
             const bool ok0 = try_moe_prefill_i8_2cta_native(args);
             CK(cudaDeviceSynchronize());
 
-            setenv("STRATA_MOE_RO_EVICT_FIRST", "1", 1);
+            set_env_portable("STRATA_MOE_RO_EVICT_FIRST", "1");
             reset_moe_kqp_marlin_env_for_tests();
             args.dm = reinterpret_cast<float*>(d_dm1.ptr());
             const bool ok1 = try_moe_prefill_i8_2cta_native(args);
@@ -2716,20 +2735,20 @@ bool test_moe_kqp_marlin_differential_parity() {
                         kc.tag, pm.rel_rmse, pm.cos_sim, pm.kl_sym, exact_m.max_ulp, ef_exact ? 1 : 0, pass ? "PASS" : "FAIL");
             all_ok = all_ok && pass;
 
-            // Hybrid routing contract check on IQ4_XS/IQ4_XS (delegates at n_rows<=8192 iff KQP-fast active!) vs Q4_K/Q4_K
+            // Hybrid routing contract check on IQ4_XS/IQ4_XS (delegates at n_rows<=8192 iff KQP-fast active) vs Q4_K/Q4_K
             if (!kc.tr64 && kc.gu_t == T_IQ4_XS && kc.d_t == T_IQ4_XS) {
-                setenv("STRATA_PF_MOE_HYBRID_DISPATCH", "1", 1);
-                setenv("STRATA_PF_MOE_HYBRID_TR64_MAX_T", "1024", 1);
-                setenv("STRATA_KQP_CUDA", "1", 1);
-                setenv("STRATA_KQP_CUDA_FAST", "1", 1);
+                set_env_portable("STRATA_PF_MOE_HYBRID_DISPATCH", "1");
+                set_env_portable("STRATA_PF_MOE_HYBRID_TR64_MAX_T", "1024");
+                set_env_portable("STRATA_KQP_CUDA", "1");
+                set_env_portable("STRATA_KQP_CUDA_FAST", "1");
                 reset_moe_kqp_marlin_env_for_tests();
                 args.dm = reinterpret_cast<float*>(d_dm0.ptr());
-                args.n_rows = 4096;  // T=512 -> IQ4_XS delegates to KQP-fast (returns false!)
+                args.n_rows = n_rows;  // 1120 (T=140 <= 1024) stays within allocated d_ha/d_dm0/d_src bounds.
                 const bool hyb_small = try_moe_prefill_i8_2cta_native(args);
-                // Also verify explicit STRATA_PF_MOE_I8_2CTA=0 suppresses pf_dm16_e4m3 hijack!
-                unsetenv("STRATA_PF_MOE_HYBRID_DISPATCH");
-                setenv("STRATA_PF_MOE_I8_2CTA", "0", 1);
-                setenv("STRATA_PF_DM16_E4M3", "1", 1);
+                // Also verify explicit STRATA_PF_MOE_I8_2CTA=0 suppresses pf_dm16_e4m3 hijack.
+                unset_env_portable("STRATA_PF_MOE_HYBRID_DISPATCH");
+                set_env_portable("STRATA_PF_MOE_I8_2CTA", "0");
+                set_env_portable("STRATA_PF_DM16_E4M3", "1");
                 reset_env_for_tests();
                 reset_moe_kqp_marlin_env_for_tests();
                 args.dm16_want = true;
@@ -2739,18 +2758,18 @@ bool test_moe_kqp_marlin_differential_parity() {
                 std::printf("[6C Hybrid Routing IQ4XS T=512 + explicit=0] delegated=%d no_hijack=%d -> %s\n",
                             (!hyb_small) ? 1 : 0, no_hijack ? 1 : 0, hyb_ok ? "PASS" : "FAIL");
                 all_ok = all_ok && hyb_ok;
-                setenv("STRATA_PF_MOE_I8_2CTA", "1", 1);
-                unsetenv("STRATA_PF_DM16_E4M3");
-                unsetenv("STRATA_PF_MOE_HYBRID_TR64_MAX_T");
-                unsetenv("STRATA_KQP_CUDA");
-                unsetenv("STRATA_KQP_CUDA_FAST");
+                set_env_portable("STRATA_PF_MOE_I8_2CTA", "1");
+                unset_env_portable("STRATA_PF_DM16_E4M3");
+                unset_env_portable("STRATA_PF_MOE_HYBRID_TR64_MAX_T");
+                unset_env_portable("STRATA_KQP_CUDA");
+                unset_env_portable("STRATA_KQP_CUDA_FAST");
                 reset_env_for_tests();
                 reset_moe_kqp_marlin_env_for_tests();
             } else if (!kc.tr64 && kc.gu_t == T_Q4_K && kc.d_t == T_Q4_K) {
-                setenv("STRATA_PF_MOE_HYBRID_DISPATCH", "1", 1);
-                setenv("STRATA_PF_MOE_HYBRID_TR64_MAX_T", "1024", 1);
-                setenv("STRATA_KQP_CUDA", "1", 1);
-                setenv("STRATA_KQP_CUDA_FAST", "1", 1);
+                set_env_portable("STRATA_PF_MOE_HYBRID_DISPATCH", "1");
+                set_env_portable("STRATA_PF_MOE_HYBRID_TR64_MAX_T", "1024");
+                set_env_portable("STRATA_KQP_CUDA", "1");
+                set_env_portable("STRATA_KQP_CUDA_FAST", "1");
                 reset_moe_kqp_marlin_env_for_tests();
                 args.dm = reinterpret_cast<float*>(d_dm0.ptr());
                 const bool hyb_q4k = try_moe_prefill_i8_2cta_native(args);
@@ -2758,18 +2777,18 @@ bool test_moe_kqp_marlin_differential_parity() {
                 std::printf("[6C Hybrid Routing Q4_K  T<=1K (expect 2CTA)] ran_2cta=%d -> %s\n",
                             hyb_q4k ? 1 : 0, hyb_q4k ? "PASS" : "FAIL");
                 all_ok = all_ok && hyb_q4k;
-                unsetenv("STRATA_PF_MOE_HYBRID_DISPATCH");
-                unsetenv("STRATA_PF_MOE_HYBRID_TR64_MAX_T");
-                unsetenv("STRATA_KQP_CUDA");
-                unsetenv("STRATA_KQP_CUDA_FAST");
+                unset_env_portable("STRATA_PF_MOE_HYBRID_DISPATCH");
+                unset_env_portable("STRATA_PF_MOE_HYBRID_TR64_MAX_T");
+                unset_env_portable("STRATA_KQP_CUDA");
+                unset_env_portable("STRATA_KQP_CUDA_FAST");
                 reset_moe_kqp_marlin_env_for_tests();
             }
 
             CK(cudaFree(d_blobs)); CK(cudaFree(d_off)); CK(cudaFree(d_src)); CK(cudaFree(d_xa));
         }
-        unsetenv("STRATA_PF_MOE_I8_2CTA");
-        unsetenv("STRATA_PF_MOE_TR64");
-        unsetenv("STRATA_MOE_RO_EVICT_FIRST");
+        unset_env_portable("STRATA_PF_MOE_I8_2CTA");
+        unset_env_portable("STRATA_PF_MOE_TR64");
+        unset_env_portable("STRATA_MOE_RO_EVICT_FIRST");
         reset_env_for_tests();
         reset_prefill_env_for_tests();
         reset_moe_kqp_marlin_env_for_tests();
@@ -2777,9 +2796,9 @@ bool test_moe_kqp_marlin_differential_parity() {
 
     // ---- 6D. SH9 sm_80+ Widening (T=12 & T=16) + Decode RO_EF memcmp==0 ----
     {
-        setenv("STRATA_SH9_MAX_N", "16", 1);
-        unsetenv("STRATA_MOE_SH9");
-        unsetenv("STRATA_MOE_RO_EVICT_FIRST");
+        set_env_portable("STRATA_SH9_MAX_N", "16");
+        unset_env_portable("STRATA_MOE_SH9");
+        unset_env_portable("STRATA_MOE_RO_EVICT_FIRST");
         reset_moe_kqp_marlin_env_for_tests();
         strata::kernels::native_expert_set_mode(8, 0);  // bypass earlier Test 5 exp_mode() cache in same process
 
@@ -2861,12 +2880,12 @@ bool test_moe_kqp_marlin_differential_parity() {
                 d_scr_sh9.ptr(), reinterpret_cast<float*>(d_out_sh9.ptr()),
                 d_shg, d_shu, d_shd, d_sh_hq.ptr(), reinterpret_cast<float*>(d_sh_out.ptr()),
                 sc.sh_ntok, nullptr);
-            setenv("STRATA_MOE_RO_EVICT_FIRST", "0", 1);
+            set_env_portable("STRATA_MOE_RO_EVICT_FIRST", "0");
             reset_moe_kqp_marlin_env_for_tests();
             strata::kernels::native_expert_grouped(
                 L, d_gp, d_gs, d_ng, d_edst, d_etok, n_exp, n_ent, d_xq,
                 d_scr_ref.ptr(), reinterpret_cast<float*>(d_out_ref.ptr()), nullptr, 0);
-            setenv("STRATA_MOE_RO_EVICT_FIRST", "1", 1);
+            set_env_portable("STRATA_MOE_RO_EVICT_FIRST", "1");
             reset_moe_kqp_marlin_env_for_tests();
             strata::kernels::native_expert_grouped(
                 L, d_gp, d_gs, d_ng, d_edst, d_etok, n_exp, n_ent, d_xq,
@@ -2880,7 +2899,7 @@ bool test_moe_kqp_marlin_differential_parity() {
             CK(cudaMemcpy(got_ef.data(),     d_out_ef.ptr(),  out_b, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(got_sh.data(),     d_sh_out.ptr(),  got_sh.size() * 4, cudaMemcpyDeviceToHost));
 
-            // CPU FP64 check on shared expert token 0 and last token (sh_ntok - 1) -> verifies n > 8 tokens computed!
+            // CPU FP64 check on shared expert token 0 and last token (sh_ntok - 1) -> verifies n > 8 tokens computed.
             std::vector<HostQ81Block36> h_xq_back(static_cast<size_t>(sc.sh_ntok) * (kEmbd / 32));
             CK(cudaMemcpy(h_xq_back.data(), d_xq, h_xq_back.size() * 36u, cudaMemcpyDeviceToHost));
             const int sh_chk[2] = {0, sc.sh_ntok - 1};
@@ -2929,8 +2948,8 @@ bool test_moe_kqp_marlin_differential_parity() {
 
         CK(cudaFree(d_shg)); CK(cudaFree(d_shu)); CK(cudaFree(d_shd));
         strata::kernels::native_expert_set_mode(-1, 0);
-        unsetenv("STRATA_SH9_MAX_N");
-        unsetenv("STRATA_MOE_RO_EVICT_FIRST");
+        unset_env_portable("STRATA_SH9_MAX_N");
+        unset_env_portable("STRATA_MOE_RO_EVICT_FIRST");
         reset_moe_kqp_marlin_env_for_tests();
     }
 
@@ -2941,22 +2960,22 @@ bool test_moe_kqp_marlin_differential_parity() {
 // 7. Decode MoE Weight-Once 0-ULP vs R=1 Parity + Q4_K Subnormal/Cancellation (d8*sum(q_i8)) Gate
 // =================================================================================================
 void clear_decode_cell3_envs() {
-    unsetenv("STRATA_IQ3_SH9");
-    unsetenv("STRATA_GU_NT512");
-    unsetenv("STRATA_MOE_W64_TC");
-    unsetenv("STRATA_MOE_W64_TC_MIN_ENT");
-    unsetenv("STRATA_SM86_W64_EXACT_4CTA");
-    unsetenv("STRATA_KQP_PARALLEL_MOE_TC_MIN");
-    unsetenv("STRATA_MOE_W64_TRIPLE_PIPE");
-    unsetenv("STRATA_DEC_SHORT_BATCH_MMA");
-    unsetenv("STRATA_DEC_SHORT_BATCH_MMA_MIN");
-    unsetenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES");
-    unsetenv("STRATA_DEC_COLD_EF_GEMV");
-    unsetenv("STRATA_MARLIN_REPACK");
-    unsetenv("STRATA_MARLIN_DIRECT_MAX_ENTRIES");
-    unsetenv("STRATA_MARLIN_SWAPAB_MIN_CNT");
-    unsetenv("STRATA_MARLIN_M1_SPLITK2");
-    unsetenv("STRATA_MOE_RO_EVICT_FIRST");
+    unset_env_portable("STRATA_IQ3_SH9");
+    unset_env_portable("STRATA_GU_NT512");
+    unset_env_portable("STRATA_MOE_W64_TC");
+    unset_env_portable("STRATA_MOE_W64_TC_MIN_ENT");
+    unset_env_portable("STRATA_SM86_W64_EXACT_4CTA");
+    unset_env_portable("STRATA_KQP_PARALLEL_MOE_TC_MIN");
+    unset_env_portable("STRATA_MOE_W64_TRIPLE_PIPE");
+    unset_env_portable("STRATA_DEC_SHORT_BATCH_MMA");
+    unset_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN");
+    unset_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES");
+    unset_env_portable("STRATA_DEC_COLD_EF_GEMV");
+    unset_env_portable("STRATA_MARLIN_REPACK");
+    unset_env_portable("STRATA_MARLIN_DIRECT_MAX_ENTRIES");
+    unset_env_portable("STRATA_MARLIN_SWAPAB_MIN_CNT");
+    unset_env_portable("STRATA_MARLIN_M1_SPLITK2");
+    unset_env_portable("STRATA_MOE_RO_EVICT_FIRST");
     reset_env_for_tests();
     reset_prefill_env_for_tests();
     reset_moe_kqp_marlin_env_for_tests();
@@ -2993,7 +3012,7 @@ bool test_decode_weight_once_and_q4k_parity() {
             h_edst[i] = n_ent - 1 - i;
             h_etok[i] = (i * 5 + 3) % T;
         }
-        // Flattened R=1 descriptor: n_ent singleton groups of cnt == 1 pointing to identical expert blobs!
+        // Flattened R=1 descriptor: n_ent singleton groups of cnt == 1 pointing to identical expert blobs.
         std::vector<int32_t> h_gs_r1(n_ent + 1, 0);
         for (int i = 0; i <= n_ent; ++i) h_gs_r1[i] = i;
 
@@ -3138,9 +3157,9 @@ bool test_decode_weight_once_and_q4k_parity() {
             // 7A-1. Marlin 2-launch Unified Weight-Once (direct_max=256, splitk2=0 and splitk2=1)
             for (int sk2 = 0; sk2 <= 1; ++sk2) {
                 clear_decode_cell3_envs();
-                setenv("STRATA_MARLIN_REPACK", "1", 1);
-                setenv("STRATA_MARLIN_DIRECT_MAX_ENTRIES", "256", 1);
-                setenv("STRATA_MARLIN_M1_SPLITK2", sk2 ? "1" : "0", 1);
+                set_env_portable("STRATA_MARLIN_REPACK", "1");
+                set_env_portable("STRATA_MARLIN_DIRECT_MAX_ENTRIES", "256");
+                set_env_portable("STRATA_MARLIN_M1_SPLITK2", sk2 ? "1" : "0");
                 reset_env_for_tests();
                 reset_moe_kqp_marlin_env_for_tests();
 
@@ -3203,10 +3222,10 @@ bool test_decode_weight_once_and_q4k_parity() {
             // 7A-2. Marlin 5-launch Bucketized (direct_max=48, swapab_min_cnt=3, splitk2=1) on n_ent=52 > 48
             {
                 clear_decode_cell3_envs();
-                setenv("STRATA_MARLIN_REPACK", "1", 1);
-                setenv("STRATA_MARLIN_DIRECT_MAX_ENTRIES", "48", 1);
-                setenv("STRATA_MARLIN_SWAPAB_MIN_CNT", "3", 1);
-                setenv("STRATA_MARLIN_M1_SPLITK2", "1", 1);
+                set_env_portable("STRATA_MARLIN_REPACK", "1");
+                set_env_portable("STRATA_MARLIN_DIRECT_MAX_ENTRIES", "48");
+                set_env_portable("STRATA_MARLIN_SWAPAB_MIN_CNT", "3");
+                set_env_portable("STRATA_MARLIN_M1_SPLITK2", "1");
                 reset_env_for_tests();
                 reset_moe_kqp_marlin_env_for_tests();
 
@@ -3229,10 +3248,10 @@ bool test_decode_weight_once_and_q4k_parity() {
             // 7A-3. Short-MMA Cold-EF Weight-Once 0-ULP (memcmp==0, max_ulp==0) vs Flattened R=1 on cnt in {1,2,3,4,5,7}
             {
                 clear_decode_cell3_envs();
-                setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
-                setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN", "8", 1);
-                setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0", 1);
-                setenv("STRATA_DEC_COLD_EF_GEMV", "1", 1);
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN", "8");
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0");
+                set_env_portable("STRATA_DEC_COLD_EF_GEMV", "1");
                 reset_env_for_tests();
 
                 const size_t scr_cef_b = strata::kernels::native_expert_scratch_bytes(n_ent_cef, kFF);
@@ -3305,7 +3324,7 @@ bool test_decode_weight_once_and_q4k_parity() {
     // ---- 7B. Q4_K Subnormal + Large Opposite-Sign Cancellation Parity + ds.y=+9999 Poison Proof ----
     // Catches any Q4_K kernel that mistakenly uses block_q8_1::ds.y (fp16(sum(x))) instead of d8*sum(q_i8):
     // placing +80.0f / -79.5f cancelling pairs in every 32-elem block forces huge ds.y vs d8*sum(q_i8) divergence,
-    // and poisoning ds.y = +9999.0f proves literal memcmp==0 (zero reads of ds.y) in both Hot IMMA and Cold-EF!
+    // and poisoning ds.y = +9999.0f proves literal memcmp==0 (zero reads of ds.y) in both Hot IMMA and Cold-EF.
     {
         const std::pair<int, int> q4k_pairs[2] = {
             {T_Q4_K,   T_Q4_K},
@@ -3327,7 +3346,7 @@ bool test_decode_weight_once_and_q4k_parity() {
                 float* row = h_xf.data() + static_cast<size_t>(tok) * kEmbd + blk * 32;
                 const float big = ((tok + blk) & 1) ? 80.0f : 64.0f;
                 row[0] = big;
-                row[1] = -big + 0.5f;  // large opposite-sign cancellation inside one 32-elem Q8_1 block!
+                row[1] = -big + 0.5f;  // large opposite-sign cancellation inside one 32-elem Q8_1 block.
                 for (int j = 2; j < 32; ++j) {
                     const float r = nd(rng);
                     row[j] = (r > 0.0f ? 0.35f * r : -0.12f * r) + 0.25f;
@@ -3436,10 +3455,10 @@ bool test_decode_weight_once_and_q4k_parity() {
                 const int mc = (mode == 0) ? 1 : 4;
                 const bool cef = (mode == 1);
                 clear_decode_cell3_envs();
-                setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
-                setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN", mc == 1 ? "1" : "4", 1);
-                setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0", 1);
-                setenv("STRATA_DEC_COLD_EF_GEMV", cef ? "1" : "0", 1);
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN", mc == 1 ? "1" : "4");
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0");
+                set_env_portable("STRATA_DEC_COLD_EF_GEMV", cef ? "1" : "0");
                 reset_env_for_tests();
 
                 const int32_t *d_cc = nullptr, *d_ci = nullptr;
@@ -3485,10 +3504,10 @@ bool test_decode_weight_once_and_q4k_parity() {
             // Sub-case 3: Short-MMA Cold-EF Only (min_cnt=8, cold_ef=1, cnt=1..7) + ds.y=+9999 poison check
             {
                 clear_decode_cell3_envs();
-                setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
-                setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN", "8", 1);
-                setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0", 1);
-                setenv("STRATA_DEC_COLD_EF_GEMV", "1", 1);
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN", "8");
+                set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0");
+                set_env_portable("STRATA_DEC_COLD_EF_GEMV", "1");
                 reset_env_for_tests();
 
                 const int32_t *d_cc = nullptr, *d_ci = nullptr;
@@ -3628,12 +3647,18 @@ ZipfRoutingPlan build_zipf_routing_plan(int T) {
 
 void run_decode_cell3_benchmarks() {
     // CRITICAL: set STRATA_EXP_MODE=8 BEFORE the very first native_expert_grouped() call in this process,
-    // and keep native_expert_set_mode(-1, 0) so g_exp_mode < 0 allows Short-MMA & W64_TC dispatch!
-    setenv("STRATA_EXP_MODE", "8", 1);
+    // and keep native_expert_set_mode(-1, 0) so g_exp_mode < 0 allows Short-MMA & W64_TC dispatch.
+    set_env_portable("STRATA_EXP_MODE", "8");
     strata::kernels::native_expert_set_mode(-1, 0);
     clear_decode_cell3_envs();
 
-    constexpr double kDramP2GBs = 912.0;
+    int dev_c3 = 0;
+    (void) cudaGetDevice(&dev_c3);
+    int mem_khz_c3 = 0, bus_bits_c3 = 0;
+    (void) cudaDeviceGetAttribute(&mem_khz_c3, cudaDevAttrMemoryClockRate, dev_c3);
+    (void) cudaDeviceGetAttribute(&bus_bits_c3, cudaDevAttrMemoryBusWidth, dev_c3);
+    const double kDramP2GBs = (mem_khz_c3 > 0 && bus_bits_c3 > 0)
+        ? (static_cast<double>(mem_khz_c3) * static_cast<double>(bus_bits_c3) * 2.5e-7) : 1.0;
     constexpr size_t kFlushBytes = 96u * 1024u * 1024u;
     uint32_t* d_flush = nullptr;
     CK(cudaMalloc(&d_flush, kFlushBytes));
@@ -3794,28 +3819,28 @@ void run_decode_cell3_benchmarks() {
             for (size_t ai = 0; ai < sizeof(arms) / sizeof(arms[0]); ++ai) {
                 const auto& arm = arms[ai];
                 clear_decode_cell3_envs();
-                if (arm.iq3_sh9) setenv("STRATA_IQ3_SH9", "1", 1);
+                if (arm.iq3_sh9) set_env_portable("STRATA_IQ3_SH9", "1");
                 if (arm.w64_tc > 0) {
-                    setenv("STRATA_MOE_W64_TC", "10", 1);
-                    setenv("STRATA_MOE_W64_TC_MIN_ENT", "64", 1);
-                    setenv("STRATA_SM86_W64_EXACT_4CTA", arm.w64_4cta == 2 ? "2" : "1", 1);
+                    set_env_portable("STRATA_MOE_W64_TC", "10");
+                    set_env_portable("STRATA_MOE_W64_TC_MIN_ENT", "64");
+                    set_env_portable("STRATA_SM86_W64_EXACT_4CTA", arm.w64_4cta == 2 ? "2" : "1");
                 }
                 if (arm.short_mma) {
-                    setenv("STRATA_DEC_SHORT_BATCH_MMA", "1", 1);
-                    setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0", 1);
+                    set_env_portable("STRATA_DEC_SHORT_BATCH_MMA", "1");
+                    set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN_ENTRIES", "0");
                     char mbuf[8];
                     std::snprintf(mbuf, sizeof(mbuf), "%d", arm.short_min);
-                    setenv("STRATA_DEC_SHORT_BATCH_MMA_MIN", mbuf, 1);
-                    setenv("STRATA_DEC_COLD_EF_GEMV", arm.short_cef ? "1" : "0", 1);
+                    set_env_portable("STRATA_DEC_SHORT_BATCH_MMA_MIN", mbuf);
+                    set_env_portable("STRATA_DEC_COLD_EF_GEMV", arm.short_cef ? "1" : "0");
                 }
                 if (arm.use_marlin) {
-                    setenv("STRATA_MARLIN_REPACK", "1", 1);
+                    set_env_portable("STRATA_MARLIN_REPACK", "1");
                     char dbuf[16], sbuf[8];
                     std::snprintf(dbuf, sizeof(dbuf), "%d", arm.m_direct);
                     std::snprintf(sbuf, sizeof(sbuf), "%d", arm.m_swp_min);
-                    setenv("STRATA_MARLIN_DIRECT_MAX_ENTRIES", dbuf, 1);
-                    setenv("STRATA_MARLIN_SWAPAB_MIN_CNT", sbuf, 1);
-                    setenv("STRATA_MARLIN_M1_SPLITK2", arm.m_sk2 ? "1" : "0", 1);
+                    set_env_portable("STRATA_MARLIN_DIRECT_MAX_ENTRIES", dbuf);
+                    set_env_portable("STRATA_MARLIN_SWAPAB_MIN_CNT", sbuf);
+                    set_env_portable("STRATA_MARLIN_M1_SPLITK2", arm.m_sk2 ? "1" : "0");
                 }
                 reset_env_for_tests();
                 reset_prefill_env_for_tests();
@@ -3885,6 +3910,11 @@ void run_decode_cell3_benchmarks() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("agx_marlin_tc_cuda_test: skipped (no CUDA device)\n");
+        return 77;
+    }
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     std::printf("agx_marlin_tc_cuda_test: device=%s (sm_%d%d, %d SMs)\n",
@@ -3900,7 +3930,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (std::strcmp(argv[i], "--parity-cell3") == 0) {
-            if (std::getenv("STRATA_EXP_MODE") == nullptr) setenv("STRATA_EXP_MODE", "8", 1);
+            if (std::getenv("STRATA_EXP_MODE") == nullptr) set_env_portable("STRATA_EXP_MODE", "8");
             const bool ok_c3 = test_decode_weight_once_and_q4k_parity();
             if (!ok_c3) {
                 std::fprintf(stderr, "agx_marlin_tc_cuda_test (--parity-cell3): FAILED\n");

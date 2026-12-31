@@ -166,7 +166,7 @@ void test_vulcan_l2_split_policy() {
         CHECK(p.set_aside_bytes == 24u * static_cast<size_t>(kMiB), "honored smaller 24 MiB existing limit");
     }
     {
-        // Even if an external component set 4.5 MiB on GA102, Vulcan still caps its own window budget <= 2.8 MiB!
+        // Even if an external component set 4.5 MiB on GA102, Vulcan still caps its own window budget <= 2.8 MiB.
         VulcanL2PolicyInput in{};
         in.enabled = true;
         in.req_mib = 0;
@@ -200,7 +200,7 @@ void test_vulcan_constants_and_compensated_rope() {
         CHECK(unpacked == kVulcanIq4NlHost[i], "kVulcanIq4NlPackHost matches kvalues_iq4nl byte-for-byte");
     }
 
-    // 3. Pure-FP32 TwoProd turn-space RoPE angle precision vs FP64 up to pos = 262,144 (ZERO FP64 on device!)
+    // 3. Pure-FP32 TwoProd turn-space RoPE angle precision vs FP64 up to pos = 262,144 (ZERO FP64 on device)
     VulcanRopeConstConfig cfg{};
     cfg.n_rot = 64;
     cfg.freq_base = 1000000.0;

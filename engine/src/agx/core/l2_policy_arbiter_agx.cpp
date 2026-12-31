@@ -8,10 +8,12 @@
 
 #include "strata/agx/l2_policy_arbiter.hpp"
 
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/env_prefill.hpp"
 #include "strata/core/on_device.hpp"
 
+#include <algorithm>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -23,7 +25,7 @@
 namespace strata::agx {
 namespace {
 
-constexpr int kL2ArbiterMaxDevices = 32;
+constexpr int kL2ArbiterMaxDevices = kDeviceProfileMaxDevices;
 
 struct L2ArbiterDevState {
     bool           probed            = false;
@@ -51,7 +53,33 @@ std::mutex                 g_arb_mu;
 L2ArbiterDevState          g_arb_dev[kL2ArbiterMaxDevices];
 std::vector<MtpDenseEntry> g_mtp_dense_entries;
 
-thread_local int g_tls_mtp_pin_depth = 0;
+struct MtpPinDepthSlot {
+    int   device = -1;
+    void* stream = nullptr;
+    int   depth  = 0;
+};
+constexpr size_t kMaxTlsMtpPinSlots = 16u;
+thread_local MtpPinDepthSlot g_tls_mtp_pin_slots[kMaxTlsMtpPinSlots]{};
+
+MtpPinDepthSlot* find_or_alloc_tls_mtp_pin_slot(int device, void* stream) noexcept {
+    MtpPinDepthSlot* first_free = nullptr;
+    for (size_t i = 0; i < kMaxTlsMtpPinSlots; ++i) {
+        if (g_tls_mtp_pin_slots[i].depth > 0 &&
+            g_tls_mtp_pin_slots[i].device == device &&
+            g_tls_mtp_pin_slots[i].stream == stream) {
+            return &g_tls_mtp_pin_slots[i];
+        }
+        if (first_free == nullptr && g_tls_mtp_pin_slots[i].depth == 0) {
+            first_free = &g_tls_mtp_pin_slots[i];
+        }
+    }
+    if (first_free != nullptr) {
+        first_free->device = device;
+        first_free->stream = stream;
+        first_free->depth = 0;
+    }
+    return first_free;
+}
 
 bool has_active_mtp_dense_locked(int device) noexcept {
     for (const auto& e : g_mtp_dense_entries) {
@@ -107,22 +135,15 @@ L2ArbiterDevState& init_device_locked(int device, bool split_l2_enable, int64_t 
     const strata::core::OnDevice on(device);
     if (!st.probed) {
         st.probed = true;
-        int maj = 0, minr = 0, l2 = 0, max_p = 0, max_w = 0;
-        const bool ok =
-            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess &&
-            cudaDeviceGetAttribute(&max_p, cudaDevAttrMaxPersistingL2CacheSize, device) == cudaSuccess &&
-            cudaDeviceGetAttribute(&max_w, cudaDevAttrMaxAccessPolicyWindowSize, device) == cudaSuccess;
-        if (!ok) {
-            (void) cudaGetLastError();
+        const DeviceProfile prof = device_profile_agx(device);
+        if (!prof.is_initialized() || !prof.is_cuda()) {
             return st;
         }
-        st.cc_major          = maj;
-        st.cc_minor          = minr;
-        st.l2_cache_bytes    = static_cast<int64_t>(l2);
-        st.max_persist_bytes = static_cast<int64_t>(max_p);
-        st.max_window_bytes  = static_cast<int64_t>(max_w);
+        st.cc_major          = prof.cc_major();
+        st.cc_minor          = prof.cc_minor();
+        st.l2_cache_bytes    = static_cast<int64_t>(prof.l2_cache_bytes);
+        st.max_persist_bytes = prof.supports_l2_persist() ? static_cast<int64_t>(prof.max_persist_l2_bytes) : 0;
+        st.max_window_bytes  = prof.supports_l2_persist() ? static_cast<int64_t>(prof.max_access_policy_win_bytes) : 0;
     }
 
     size_t existing_lim = 0u;
@@ -428,24 +449,33 @@ void l2_arbiter_reset_for_tests_agx() noexcept {
 ScopedL2MtpDensePin::ScopedL2MtpDensePin(int device, void* stream, const void* dense_ptr) noexcept
     : device_(device), stream_(stream) {
     if (!env().l2_mtp_dense_pin) return;
-    if (g_tls_mtp_pin_depth > 0) {
+    MtpPinDepthSlot* slot = find_or_alloc_tls_mtp_pin_slot(device, stream);
+    if (slot != nullptr && slot->depth > 0) {
         nested_ = true;
-        ++g_tls_mtp_pin_depth;
+        ++slot->depth;
         return;
     }
     active_ = l2_arbiter_apply_mtp_dense_pin_agx(device, stream, dense_ptr);
-    if (active_) {
-        ++g_tls_mtp_pin_depth;
+    if (active_ && slot != nullptr) {
+        ++slot->depth;
     }
 }
 
 ScopedL2MtpDensePin::~ScopedL2MtpDensePin() noexcept {
+    if (!nested_ && !active_) return;
+    MtpPinDepthSlot* slot = find_or_alloc_tls_mtp_pin_slot(device_, stream_);
     if (nested_) {
-        --g_tls_mtp_pin_depth;
+        if (slot != nullptr && slot->depth > 0) {
+            --slot->depth;
+            if (slot->depth == 0) { slot->device = -1; slot->stream = nullptr; }
+        }
         return;
     }
     if (active_) {
-        --g_tls_mtp_pin_depth;
+        if (slot != nullptr && slot->depth > 0) {
+            --slot->depth;
+            if (slot->depth == 0) { slot->device = -1; slot->stream = nullptr; }
+        }
         l2_arbiter_reset_window_agx(device_, stream_);
     }
 }

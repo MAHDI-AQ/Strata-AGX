@@ -1,18 +1,10 @@
 #pragma once
-// include/strata/agx/shm_token_ring.hpp - Lock-free SPSC shared-memory token IPC ring.
+// include/strata/agx/shm_token_ring.hpp - SPSC shared-memory token IPC ring (`STRATA_SHM_TOKEN_RING=1`, default 0).
 //
-// Cacheline-isolated (64 B aligned head/tail atomics) single-producer single-consumer
-// shared-memory ring carrying compact 24 B fixed-size token records from `strata-host` C++
-// directly to Python `memoryview` / `struct.unpack_from` in batch.
-//
-// Features:
-//   - POSIX `shm_open` primary backing with Linux `memfd_create` fallback.
-//   - Zero pipe syscalls on the hot path; adaptive spin + `eventfd` / cross-process `futex`
-//     wake when consumer is idle (Dekker store-load ordering prevents lost wakeups).
-//   - Local cached head/tail cursors to eliminate cross-core cacheline bouncing.
-//   - Fail-closed fallback on Windows, unset env (`STRATA_SHM_TOKEN_RING=0` default), or
-//     header/ABI mismatch.
-//   - RAII + idempotent `unlink_shm()` + `atexit` cleanup guaranteeing zero `/dev/shm` leaks.
+// Cacheline-isolated 64 B head/tail atomics carry 24 B token records from C++ to Python
+// (`shm_open` primary, Linux `memfd_create` fallback, adaptive spin + eventfd/futex wake).
+// The SPSC ring data path is lock-free; attach/detach lifecycle is mutex-guarded. Falls back to
+// stdio on Windows, unset env, or ABI mismatch; cleans up `/dev/shm` on teardown.
 
 #include <atomic>
 #include <cstddef>
@@ -262,6 +254,8 @@ bool shm_token_ring_emit_bt_agx(int32_t slot_id,
                                 int32_t tok_id,
                                 uint32_t flags = kShmFlagToken,
                                 float logprob_f32 = 0.0f) noexcept;
+size_t shm_token_ring_emit_bt_batch_agx(const ShmTokenRecord* records,
+                                        size_t count) noexcept;
 void shm_token_ring_serve_shutdown_agx() noexcept;
 bool shm_token_ring_serve_active_agx() noexcept;
 

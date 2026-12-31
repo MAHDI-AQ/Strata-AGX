@@ -1,4 +1,4 @@
-// src/agx/cuda/qsa_decode_vec128_agx.cu - 0-spill vectorized Q4_0 QSA decode chunk kernels
+// src/agx/cuda/qsa_decode_vec128_agx.cu - 0-reg-spill vectorized Q4_0 QSA decode chunk kernels
 // (9x LDG.E.128 + lop3.b32 unpack + double-buffered cp.async.cg V-stage) and single-launch
 // fused QSA decode post-QKV RMSNorm + RoPE + FWHT256 kernels.
 //
@@ -61,10 +61,11 @@ constexpr int kThreads = 256;
 constexpr int kBytesPerHeadQ4 = (kHD / QK4_0) * static_cast<int>(sizeof(block_q4_0));
 static_assert(kBytesPerHeadQ4 == 144, "Q4_0 head row must be exactly 144 bytes (9 x uint4)");
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-#define STRATA_AGX_VEC_GRID_CONST const
-#else
+#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
 #define STRATA_AGX_VEC_GRID_CONST const __grid_constant__
+#else
+#define STRATA_AGX_VEC_GRID_CONST const
 #endif
 
 struct QsaQ4SlotDescAgx {
@@ -265,8 +266,10 @@ __device__ __forceinline__ void qsa_decode_chunk_q4_vec128_body(
         long long r = -1;
         if (t < n_here) {
             const int cell = ids[c0_blk + t];
-            const long long page = static_cast<long long>(page_table[cell / page_size]);
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (cell >= 0) {
+                const long long page = static_cast<long long>(page_table[cell / page_size]);
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            }
         }
         srow[t] = r;
     }
@@ -402,12 +405,13 @@ __device__ __forceinline__ void qsa_decode_chunk_q4_vec128_body(
 #pragma unroll
     for (int h = 0; h < kG; ++h) acc[h] = 0.0f;
 
-    const int vb         = t >> 5;
-    const int vrem       = t & 31;
-    const int v_byte_off = vb * 18 + 2 + (vrem & 15);
-    const int v_d_word   = (vb >> 1) * 9 + ((vb & 1) << 2);
-    const int v_d_shift  = (vb & 1) << 4;
-    const int v_hi_nib   = vrem >> 4;
+    const int vb               = t >> 5;
+    const int vrem             = t & 31;
+    const int v_byte_off       = vb * 18 + 2 + (vrem & 15);
+    const int v_word           = v_byte_off >> 2;
+    const uint32_t v_nib_shift = static_cast<uint32_t>(((v_byte_off & 3) << 3) | ((vrem >> 4) << 2));
+    const int v_d_word         = (vb >> 1) * 9 + ((vb & 1) << 2);
+    const int v_d_shift        = (vb & 1) << 4;
 
     stage_v8(0, 0);
     int v_cur = 0;
@@ -425,13 +429,19 @@ __device__ __forceinline__ void qsa_decode_chunk_q4_vec128_body(
             const int c = c_base + ci;
             if (srow[c] < 0) continue;
             const uint32_t* rw = &sv_raw[v_cur][ci][0];
-            const uint8_t*  rb = reinterpret_cast<const uint8_t*>(rw);
             const uint16_t d16 = static_cast<uint16_t>(rw[v_d_word] >> v_d_shift);
             const float dd     = __half2float(__ushort_as_half(d16));
-            const uint8_t byte = rb[v_byte_off];
-            const int nib      = v_hi_nib ? (static_cast<int>(byte >> 4) - 8)
-                                          : (static_cast<int>(byte & 0x0Fu) - 8);
-            const float v = static_cast<float>(nib) * dd;
+            // Aligned LDS.32 + unsigned-nibble IEEE-754 bias trick (0-ULP, zero quarter-rate I2F):
+            // 0x4B400000u | u == 12582912.0f + u for u in 0..15; subtracting 12582920.0f yields
+            // exact float(u) - 8.0f in [-8.0f, +7.0f] (including +0.0f for u == 8).
+            const uint32_t w_sh = rw[v_word] >> v_nib_shift;
+            uint32_t fbits;
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(fbits) : "r"(w_sh), "r"(0x0000000Fu), "r"(0x4B400000u));
+#else
+            fbits = (w_sh & 0x0000000Fu) | 0x4B400000u;
+#endif
+            const float v = __fmul_rn(__fsub_rn(__uint_as_float(fbits), 12582920.0f), dd);
             fold_cell_agx<kG>(acc, spt[c], v);
         }
         __syncthreads();
@@ -509,7 +519,7 @@ bool vec128_pool_q4_aligned(const QsaAttnPools& p) noexcept {
 }
 
 // =================================================================================================
-// Part B: Single-Launch Fused QSA Post-QKV RMSNorm + RoPE + FWHT256 (0-ULP, 0 SMEM, 0 spills)
+// Part B: Single-Launch Fused QSA Post-QKV RMSNorm + RoPE + FWHT256 (0-ULP, 0 SMEM, 0 B ptxas reg-spills)
 // =================================================================================================
 //
 // Upstream native_rope.cu is compiled with --use_fast_math (approximate quotient/rsqrt, ftz, fmad;

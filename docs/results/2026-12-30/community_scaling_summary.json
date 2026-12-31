@@ -1,0 +1,1601 @@
+{
+  "schema_version": "strata-agx-community-scaling/v1",
+  "generated_at_utc": "2026-12-30T11:30:00Z",
+  "model": "Qwen4-35B-A3B",
+  "quant": "Q4_K_S",
+  "ple_quant": "BF16",
+  "ple_io": "ram",
+  "kv_quant": "q4_0",
+  "nvml_power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power.",
+  "points": {
+    "1x-rtx3090-sm86": {
+      "strata_agx": {
+        "rig": "1x-rtx3090-sm86",
+        "gpu_count": 1,
+        "arch": "sm_86",
+        "arm": "strata_agx",
+        "engine": "Strata-AGX v0.2.43-agx (0c68f9dc7)",
+        "vram_tj_sensor": "N/A_WSL2_RTX3090",
+        "xid_delta": 0,
+        "blocks_per_token": 0.032987,
+        "prefill_ladder": {
+          "64K": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 64874,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 9822.35,
+            "ttft_p95_ms": 10000.54,
+            "wall_pf_tok_s_p50": 6634.0,
+            "eng_pf_tok_s_p50": null,
+            "avg_power_w_med": 249.19,
+            "tok_per_j_med": 26.11,
+            "max_core_temp_c": 33.0,
+            "min_free_mib": 1381.0
+          }
+        },
+        "decode_ladder": {
+          "c1": {
+            "concurrency": 1,
+            "max_tokens": 256,
+            "ok_count": 3,
+            "total_reps": 3,
+            "decode_tok_s_med": 236.0,
+            "ttft_p50_ms": 143.71,
+            "itl_p50_ms": 0.03,
+            "itl_p95_ms": 10.22,
+            "avg_power_w_med": 246.12,
+            "tok_per_j_med": 0.849,
+            "max_core_temp_c": 31.0,
+            "min_free_mib": 1414.0
+          },
+          "c2_b128": {
+            "label": "b2",
+            "concurrency": 2,
+            "max_tokens": 128,
+            "ok_all": true,
+            "agg_tok_s_med": 249.08,
+            "ttft_p50_ms": 201.69,
+            "ttft_p95_ms": 266.97,
+            "itl_p50_ms": 9.95,
+            "itl_p95_ms": 10.58,
+            "itl_p99_ms": 13.06,
+            "avg_power_w_med": 192.11,
+            "tok_per_j_med": 1.282,
+            "max_core_temp_c": 31.0,
+            "min_free_mib": 1395.0
+          }
+        },
+        "lora_enabled": false,
+        "vision_enabled": false
+      },
+      "vanilla_upstream": {
+        "rig": "1x-rtx3090-sm86",
+        "gpu_count": 1,
+        "arch": "sm_86",
+        "arm": "vanilla_upstream",
+        "engine": "Upstream Strata v0.2.42 (64056e7d7)",
+        "vram_tj_sensor": "N/A_WSL2_RTX3090",
+        "xid_delta": 0,
+        "blocks_per_token": 0.032982,
+        "prefill_ladder": {
+          "64K": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 64874,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 12217.8,
+            "ttft_p95_ms": 12239.94,
+            "wall_pf_tok_s_p50": 5323.2,
+            "eng_pf_tok_s_p50": null,
+            "avg_power_w_med": 262.03,
+            "tok_per_j_med": 20.12,
+            "max_core_temp_c": 33.0,
+            "min_free_mib": 1735.0
+          }
+        },
+        "decode_ladder": {
+          "c1": {
+            "concurrency": 1,
+            "max_tokens": 256,
+            "ok_count": 3,
+            "total_reps": 3,
+            "decode_tok_s_med": 213.6,
+            "ttft_p50_ms": 164.43,
+            "itl_p50_ms": 0.04,
+            "itl_p95_ms": 12.8,
+            "avg_power_w_med": 232.06,
+            "tok_per_j_med": 0.819,
+            "max_core_temp_c": 31.0,
+            "min_free_mib": 1735.0
+          },
+          "c2_b128": {
+            "label": "b2",
+            "concurrency": 2,
+            "max_tokens": 128,
+            "ok_all": true,
+            "agg_tok_s_med": 211.66,
+            "ttft_p50_ms": 238.0,
+            "ttft_p95_ms": 312.59,
+            "itl_p50_ms": 11.05,
+            "itl_p95_ms": 13.65,
+            "itl_p99_ms": 21.41,
+            "avg_power_w_med": 182.2,
+            "tok_per_j_med": 1.184,
+            "max_core_temp_c": 31.0,
+            "min_free_mib": 1703.0
+          }
+        },
+        "lora_enabled": false,
+        "vision_enabled": false
+      }
+    },
+    "2x-rtx3090-sm86": {
+      "strata_agx": {
+        "rig": "2x-rtx3090-sm86",
+        "gpu_count": 2,
+        "arch": "sm_86",
+        "arm": "strata_agx",
+        "engine": "Strata-AGX v0.2.43-agx (cdd77eb1f)",
+        "vram_tj_sensor": "N/A_WSL2_RTX3090",
+        "xid_delta": 0,
+        "blocks_per_token": 0.032998,
+        "prefill_ladder": {
+          "8K": {
+            "target_tokens": 8192,
+            "prompt_tokens_med": 8141,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 1152.32,
+            "ttft_p95_ms": 1164.44,
+            "wall_pf_tok_s_p50": 7253.2,
+            "eng_pf_tok_s_p50": 8294.6,
+            "avg_power_w_med": 375.26,
+            "tok_per_j_med": 18.91,
+            "max_core_temp_c": 42.0,
+            "min_free_mib": 2833.0
+          },
+          "16K": {
+            "target_tokens": 16384,
+            "prompt_tokens_med": 16242,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 1881.23,
+            "ttft_p95_ms": 1897.22,
+            "wall_pf_tok_s_p50": 8782.8,
+            "eng_pf_tok_s_p50": 9184.4,
+            "avg_power_w_med": 406.79,
+            "tok_per_j_med": 20.59,
+            "max_core_temp_c": 42.0,
+            "min_free_mib": 2833.0
+          },
+          "32K": {
+            "target_tokens": 32768,
+            "prompt_tokens_med": 32472,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 3510.99,
+            "ttft_p95_ms": 3536.25,
+            "wall_pf_tok_s_p50": 9335.6,
+            "eng_pf_tok_s_p50": 9637.3,
+            "avg_power_w_med": 424.43,
+            "tok_per_j_med": 21.29,
+            "max_core_temp_c": 42.0,
+            "min_free_mib": 2833.0
+          },
+          "64K": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 64902,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 6316.17,
+            "ttft_p95_ms": 6373.93,
+            "wall_pf_tok_s_p50": 10340.6,
+            "eng_pf_tok_s_p50": 10639.0,
+            "avg_power_w_med": 430.31,
+            "tok_per_j_med": 23.55,
+            "max_core_temp_c": 42.0,
+            "min_free_mib": 2833.0
+          },
+          "128K": {
+            "target_tokens": 131072,
+            "prompt_tokens_med": 129793,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 11289.04,
+            "ttft_p95_ms": 11300.9,
+            "wall_pf_tok_s_p50": 11551.2,
+            "eng_pf_tok_s_p50": 11763.7,
+            "avg_power_w_med": 475.21,
+            "tok_per_j_med": 24.01,
+            "max_core_temp_c": 43.0,
+            "min_free_mib": 2833.0
+          }
+        },
+        "decode_ladder": {
+          "c1": {
+            "concurrency": 1,
+            "max_tokens": 256,
+            "ok_count": 3,
+            "total_reps": 3,
+            "decode_tok_s_med": 231.58,
+            "decode_tok_s_reps": [
+              236.78,
+              229.71,
+              231.58
+            ],
+            "ttft_p50_ms": 113.98,
+            "itl_p50_ms": 0.02,
+            "itl_p95_ms": 10.91,
+            "avg_power_w_med": 355.3,
+            "tok_per_j_med": 0.591,
+            "max_core_temp_c": 38.0,
+            "min_free_mib": 2833.0,
+            "runs": [
+              {
+                "ok": true,
+                "http_status": 200,
+                "error": null,
+                "prompt_tokens": 76,
+                "cached_tokens": 0,
+                "completion_tokens": 256,
+                "chunks": 256,
+                "ttft_ms": 255.74,
+                "prompt_ms": 228.0,
+                "gen_ms": 1225.27,
+                "wall_ms": 1481.01,
+                "decode_tok_s": 208.12,
+                "itl_p50_ms": 6.86,
+                "itl_p95_ms": 10.9,
+                "itl_p99_ms": 14.01,
+                "finish_reason": "length",
+                "unclosed_think": 0,
+                "prefix_hit_ratio": 0.0,
+                "regime": "warmup",
+                "rep": 0,
+                "tok_per_j": 0.572,
+                "power_thermal": {
+                  "samples": 5,
+                  "wall_s": 1.481,
+                  "avg_total_power_w": 302.39,
+                  "peak_total_power_w": 360.63,
+                  "avg_per_gpu_power_w": {
+                    "0": 139.9,
+                    "1": 162.49
+                  },
+                  "energy_j": 447.93,
+                  "max_core_temp_c": 38.0,
+                  "avg_core_temp_c": 32.9,
+                  "max_vram_tj_c": null,
+                  "vram_tj_sensor": "N/A_WSL2_RTX3090",
+                  "min_free_mib": 2833.0,
+                  "max_used_mib": 21490.0,
+                  "sm_clk_med_mhz": 1740.0,
+                  "mem_clk_med_mhz": 10001.0
+                }
+              },
+              {
+                "ok": true,
+                "http_status": 200,
+                "error": null,
+                "prompt_tokens": 76,
+                "cached_tokens": 0,
+                "completion_tokens": 256,
+                "chunks": 256,
+                "ttft_ms": 113.98,
+                "prompt_ms": 88.4,
+                "gen_ms": 1076.95,
+                "wall_ms": 1190.94,
+                "decode_tok_s": 236.78,
+                "itl_p50_ms": 0.02,
+                "itl_p95_ms": 10.92,
+                "itl_p99_ms": 13.57,
+                "finish_reason": "length",
+                "unclosed_think": 0,
+                "prefix_hit_ratio": 0.0,
+                "regime": "warm",
+                "rep": 1,
+                "tok_per_j": 0.606,
+                "power_thermal": {
+                  "samples": 4,
+                  "wall_s": 1.191,
+                  "avg_total_power_w": 354.62,
+                  "peak_total_power_w": 359.66,
+                  "avg_per_gpu_power_w": {
+                    "0": 167.52,
+                    "1": 187.11
+                  },
+                  "energy_j": 422.44,
+                  "max_core_temp_c": 38.0,
+                  "avg_core_temp_c": 33.8,
+                  "max_vram_tj_c": null,
+                  "vram_tj_sensor": "N/A_WSL2_RTX3090",
+                  "min_free_mib": 2833.0,
+                  "max_used_mib": 21490.0,
+                  "sm_clk_med_mhz": 1740.0,
+                  "mem_clk_med_mhz": 10001.0
+                }
+              },
+              {
+                "ok": true,
+                "http_status": 200,
+                "error": null,
+                "prompt_tokens": 76,
+                "cached_tokens": 0,
+                "completion_tokens": 256,
+                "chunks": 256,
+                "ttft_ms": 111.11,
+                "prompt_ms": 85.3,
+                "gen_ms": 1110.07,
+                "wall_ms": 1221.18,
+                "decode_tok_s": 229.71,
+                "itl_p50_ms": 0.02,
+                "itl_p95_ms": 10.86,
+                "itl_p99_ms": 12.67,
+                "finish_reason": "length",
+                "unclosed_think": 0,
+                "prefix_hit_ratio": 0.0,
+                "regime": "warm",
+                "rep": 2,
+                "tok_per_j": 0.59,
+                "power_thermal": {
+                  "samples": 4,
+                  "wall_s": 1.221,
+                  "avg_total_power_w": 355.3,
+                  "peak_total_power_w": 358.99,
+                  "avg_per_gpu_power_w": {
+                    "0": 167.33,
+                    "1": 187.97
+                  },
+                  "energy_j": 433.96,
+                  "max_core_temp_c": 38.0,
+                  "avg_core_temp_c": 33.5,
+                  "max_vram_tj_c": null,
+                  "vram_tj_sensor": "N/A_WSL2_RTX3090",
+                  "min_free_mib": 2833.0,
+                  "max_used_mib": 21490.0,
+                  "sm_clk_med_mhz": 1740.0,
+                  "mem_clk_med_mhz": 10001.0
+                }
+              },
+              {
+                "ok": true,
+                "http_status": 200,
+                "error": null,
+                "prompt_tokens": 76,
+                "cached_tokens": 0,
+                "completion_tokens": 256,
+                "chunks": 254,
+                "ttft_ms": 116.99,
+                "prompt_ms": 90.9,
+                "gen_ms": 1101.11,
+                "wall_ms": 1218.1,
+                "decode_tok_s": 231.58,
+                "itl_p50_ms": 0.03,
+                "itl_p95_ms": 10.84,
+                "itl_p99_ms": 12.82,
+                "finish_reason": "length",
+                "unclosed_think": 0,
+                "prefix_hit_ratio": 0.0,
+                "regime": "warm",
+                "rep": 3,
+                "tok_per_j": 0.591,
+                "power_thermal": {
+                  "samples": 4,
+                  "wall_s": 1.218,
+                  "avg_total_power_w": 355.42,
+                  "peak_total_power_w": 359.98,
+                  "avg_per_gpu_power_w": {
+                    "0": 167.89,
+                    "1": 187.53
+                  },
+                  "energy_j": 433.01,
+                  "max_core_temp_c": 38.0,
+                  "avg_core_temp_c": 33.8,
+                  "max_vram_tj_c": null,
+                  "vram_tj_sensor": "N/A_WSL2_RTX3090",
+                  "min_free_mib": 2833.0,
+                  "max_used_mib": 21490.0,
+                  "sm_clk_med_mhz": 1740.0,
+                  "mem_clk_med_mhz": 10001.0
+                }
+              }
+            ]
+          },
+          "c4_b128": {
+            "label": "b4",
+            "concurrency": 4,
+            "max_tokens": 128,
+            "ok_all": true,
+            "agg_tok_s_med": 529.14,
+            "agg_tok_s_reps": [
+              526.86,
+              535.9,
+              529.14
+            ],
+            "ttft_p50_ms": 137.78,
+            "ttft_p95_ms": 142.31,
+            "itl_p50_ms": 9.87,
+            "itl_p95_ms": 14.19,
+            "itl_p99_ms": 20.28,
+            "avg_power_w_med": 355.23,
+            "tok_per_j_med": 1.508,
+            "max_core_temp_c": 38.0,
+            "min_free_mib": 2669.0
+          },
+          "c8_b128": {
+            "label": "b8",
+            "concurrency": 8,
+            "max_tokens": 128,
+            "ok_all": true,
+            "agg_tok_s_med": 751.25,
+            "agg_tok_s_reps": [
+              747.71,
+              757.57,
+              751.25
+            ],
+            "ttft_p50_ms": 191.48,
+            "ttft_p95_ms": 196.68,
+            "itl_p50_ms": 13.96,
+            "itl_p95_ms": 20.26,
+            "itl_p99_ms": 26.44,
+            "avg_power_w_med": 389.3,
+            "tok_per_j_med": 1.92,
+            "max_core_temp_c": 40.0,
+            "min_free_mib": 2389.0
+          },
+          "c12_b128": {
+            "label": "b12",
+            "concurrency": 12,
+            "max_tokens": 128,
+            "ok_all": true,
+            "agg_tok_s_med": 885.02,
+            "agg_tok_s_reps": [
+              885.02,
+              873.83,
+              897.18
+            ],
+            "ttft_p50_ms": 250.78,
+            "ttft_p95_ms": 254.24,
+            "itl_p50_ms": 18.04,
+            "itl_p95_ms": 22.72,
+            "itl_p99_ms": 28.33,
+            "avg_power_w_med": 408.34,
+            "tok_per_j_med": 2.18,
+            "max_core_temp_c": 41.0,
+            "min_free_mib": 2185.0
+          },
+          "s12_mt512": {
+            "label": "s12",
+            "concurrency": 12,
+            "max_tokens": 512,
+            "ok_all": true,
+            "agg_tok_s_med": 925.33,
+            "agg_tok_s_reps": [
+              881.07,
+              953.52,
+              925.33
+            ],
+            "ttft_p50_ms": 246.58,
+            "ttft_p95_ms": 249.61,
+            "itl_p50_ms": 19.11,
+            "itl_p95_ms": 23.18,
+            "itl_p99_ms": 29.3,
+            "avg_power_w_med": 479.54,
+            "tok_per_j_med": 1.926,
+            "max_core_temp_c": 42.0,
+            "min_free_mib": 1981.0
+          }
+        },
+        "lora_enabled": true,
+        "vision_enabled": false
+      },
+      "vanilla_upstream": {
+        "rig": "2x-rtx3090-sm86",
+        "gpu_count": 2,
+        "arch": "sm_86",
+        "arm": "vanilla_upstream",
+        "engine": "Upstream Strata v0.2.42 (64056e7d7)",
+        "vram_tj_sensor": "N/A_WSL2_RTX3090",
+        "xid_delta": 0,
+        "blocks_per_token": 0.032998,
+        "prefill_ladder": {
+          "8K": {
+            "target_tokens": 8192,
+            "prompt_tokens_med": 8140,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 1410.27,
+            "ttft_p95_ms": 1415.04,
+            "wall_pf_tok_s_p50": 5819.3,
+            "eng_pf_tok_s_p50": null,
+            "avg_power_w_med": 377.0,
+            "tok_per_j_med": 14.73,
+            "max_core_temp_c": 40.0,
+            "min_free_mib": 2955.0
+          },
+          "16K": {
+            "target_tokens": 16384,
+            "prompt_tokens_med": 16241,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 2424.92,
+            "ttft_p95_ms": 2446.86,
+            "wall_pf_tok_s_p50": 6737.9,
+            "eng_pf_tok_s_p50": null,
+            "avg_power_w_med": 397.79,
+            "tok_per_j_med": 16.49,
+            "max_core_temp_c": 41.0,
+            "min_free_mib": 2955.0
+          },
+          "32K": {
+            "target_tokens": 32768,
+            "prompt_tokens_med": 32471,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 4596.15,
+            "ttft_p95_ms": 4615.21,
+            "wall_pf_tok_s_p50": 7098.1,
+            "eng_pf_tok_s_p50": null,
+            "avg_power_w_med": 419.66,
+            "tok_per_j_med": 16.64,
+            "max_core_temp_c": 41.0,
+            "min_free_mib": 2955.0
+          },
+          "64K": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 64901,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 8291.01,
+            "ttft_p95_ms": 8311.89,
+            "wall_pf_tok_s_p50": 7857.5,
+            "eng_pf_tok_s_p50": null,
+            "avg_power_w_med": 434.53,
+            "tok_per_j_med": 17.88,
+            "max_core_temp_c": 42.0,
+            "min_free_mib": 2955.0
+          },
+          "128K": {
+            "target_tokens": 131072,
+            "prompt_tokens_med": 129792,
+            "prefix_hit_ratio_max": 0.0,
+            "ok_count": 3,
+            "total_reps": 3,
+            "ttft_p50_ms": 16267.58,
+            "ttft_p95_ms": 16342.03,
+            "wall_pf_tok_s_p50": 8005.1,
+            "eng_pf_tok_s_p50": null,
+            "avg_power_w_med": 470.6,
+            "tok_per_j_med": 16.84,
+            "max_core_temp_c": 43.0,
+            "min_free_mib": 2955.0
+          }
+        },
+        "decode_ladder": {
+          "c1": {
+            "concurrency": 1,
+            "max_tokens": 256,
+            "ok_count": 3,
+            "total_reps": 3,
+            "decode_tok_s_med": 233.95,
+            "decode_tok_s_reps": [
+              228.57,
+              233.95,
+              240.25
+            ],
+            "ttft_p50_ms": 129.92,
+            "itl_p50_ms": 0.06,
+            "itl_p95_ms": 11.16,
+            "avg_power_w_med": 354.77,
+            "tok_per_j_med": 0.591,
+            "max_core_temp_c": 38.0,
+            "min_free_mib": 2955.0,
+            "runs": [
+              {
+                "ok": true,
+                "http_status": 200,
+                "error": null,
+                "prompt_tokens": 75,
+                "cached_tokens": 0,
+                "completion_tokens": 256,
+                "chunks": 256,
+                "ttft_ms": 155.67,
+                "prompt_ms": 144.9,
+                "gen_ms": 1176.39,
+                "wall_ms": 1332.05,
+                "decode_tok_s": 216.77,
+                "itl_p50_ms": 0.13,
+                "itl_p95_ms": 11.48,
+                "itl_p99_ms": 14.56,
+                "finish_reason": "length",
+                "unclosed_think": 0,
+                "prefix_hit_ratio": 0.0,
+                "regime": "warmup",
+                "rep": 0,
+                "tok_per_j": 0.649,
+                "power_thermal": {
+                  "samples": 4,
+                  "wall_s": 1.332,
+                  "avg_total_power_w": 295.81,
+                  "peak_total_power_w": 337.67,
+                  "avg_per_gpu_power_w": {
+                    "0": 137.59,
+                    "1": 158.22
+                  },
+                  "energy_j": 394.17,
+                  "max_core_temp_c": 38.0,
+                  "avg_core_temp_c": 33.1,
+                  "max_vram_tj_c": null,
+                  "vram_tj_sensor": "N/A_WSL2_RTX3090",
+                  "min_free_mib": 2955.0,
+                  "max_used_mib": 21372.0,
+                  "sm_clk_med_mhz": 1740.0,
+                  "mem_clk_med_mhz": 10001.0
+                }
+              },
+              {
+                "ok": true,
+                "http_status": 200,
+                "error": null,
+                "prompt_tokens": 75,
+                "cached_tokens": 0,
+                "completion_tokens": 256,
+                "chunks": 256,
+                "ttft_ms": 129.92,
+                "prompt_ms": 121.6,
+                "gen_ms": 1115.63,
+                "wall_ms": 1245.55,
+                "decode_tok_s": 228.57,
+                "itl_p50_ms": 0.06,
+                "itl_p95_ms": 11.14,
+                "itl_p99_ms": 13.72,
+                "finish_reason": "length",
+                "unclosed_think": 0,
+                "prefix_hit_ratio": 0.0,
+                "regime": "warm",
+                "rep": 1,
+                "tok_per_j": 0.581,
+                "power_thermal": {
+                  "samples": 4,
+                  "wall_s": 1.246,
+                  "avg_total_power_w": 353.42,
+                  "peak_total_power_w": 356.71,
+                  "avg_per_gpu_power_w": {
+                    "0": 168.88,
+                    "1": 184.54
+                  },
+                  "energy_j": 440.28,
+                  "max_core_temp_c": 38.0,
+                  "avg_core_temp_c": 33.8,
+                  "max_vram_tj_c": null,
+                  "vram_tj_sensor": "N/A_WSL2_RTX3090",
+                  "min_free_mib": 2955.0,
+                  "max_used_mib": 21372.0,
+                  "sm_clk_med_mhz": 1740.0,
+                  "mem_clk_med_mhz": 10001.0
+                }
+              },
+              {
+                "ok": true,
+                "http_status": 200,
+                "error": null,
+                "prompt_tokens": 75,
+                "cached_tokens": 0,
+                "completion_tokens": 256,
+                "chunks": 256,
+                "ttft_ms": 130.27,
+                "prompt_ms": 121.7,
+                "gen_ms": 1089.99,
+                "wall_ms": 1220.26,
+                "decode_tok_s": 233.95,
+                "itl_p50_ms": 0.07,
+                "itl_p95_ms": 10.88,
+                "itl_p99_ms": 11.59,
+                "finish_reason": "length",
+                "unclosed_think": 0,
+                "prefix_hit_ratio": 0.0,
+                "regime": "warm",
+                "rep": 2,
+                "tok_per_j": 0.591,
+                "power_thermal": {
+                  "samples": 4,
+                  "wall_s": 1.221,
+                  "avg_total_power_w": 354.77,
+                  "peak_total_power_w": 356.94,
+                  "avg_per_gpu_power_w": {
+                    "0": 169.53,
+                    "1": 185.24
+                  },
+                  "energy_j": 433.31,
+                  "max_core_temp_c": 38.0,
+                  "avg_core_temp_c": 34.0,
+                  "max_vram_tj_c": null,
+                  "vram_tj_sensor": "N/A_WSL2_RTX3090",
+                  "min_free_mib": 2955.0,
+                  "max_used_mib": 21372.0,
+                  "sm_clk_med_mhz": 1740.0,
+                  "mem_clk_med_mhz": 10001.0
+                }
+              },
+              {
+                "ok": true,
+                "http_status": 200,
+                "error": null,
+                "prompt_tokens": 75,
+                "cached_tokens": 0,
+                "completion_tokens": 256,
+                "chunks": 255,
+                "ttft_ms": 129.03,
+                "prompt_ms": 120.9,
+                "gen_ms": 1061.38,
+                "wall_ms": 1190.41,
+                "decode_tok_s": 240.25,
+                "itl_p50_ms": 0.05,
+                "itl_p95_ms": 11.16,
+                "itl_p99_ms": 12.71,
+                "finish_reason": "length",
+                "unclosed_think": 0,
+                "prefix_hit_ratio": 0.0,
+                "regime": "warm",
+                "rep": 3,
+                "tok_per_j": 0.605,
+                "power_thermal": {
+                  "samples": 4,
+                  "wall_s": 1.191,
+                  "avg_total_power_w": 355.1,
+                  "peak_total_power_w": 362.48,
+                  "avg_per_gpu_power_w": {
+                    "0": 169.0,
+                    "1": 186.09
+                  },
+                  "energy_j": 422.83,
+                  "max_core_temp_c": 38.0,
+                  "avg_core_temp_c": 33.9,
+                  "max_vram_tj_c": null,
+                  "vram_tj_sensor": "N/A_WSL2_RTX3090",
+                  "min_free_mib": 2955.0,
+                  "max_used_mib": 21372.0,
+                  "sm_clk_med_mhz": 1740.0,
+                  "mem_clk_med_mhz": 10001.0
+                }
+              }
+            ]
+          },
+          "c4_b128": {
+            "label": "b4",
+            "concurrency": 4,
+            "max_tokens": 128,
+            "ok_all": true,
+            "agg_tok_s_med": 338.19,
+            "agg_tok_s_reps": [
+              338.53,
+              338.19,
+              337.76
+            ],
+            "ttft_p50_ms": 363.7,
+            "ttft_p95_ms": 541.48,
+            "itl_p50_ms": 7.4,
+            "itl_p95_ms": 8.3,
+            "itl_p99_ms": 14.36,
+            "avg_power_w_med": 355.12,
+            "tok_per_j_med": 0.952,
+            "max_core_temp_c": 41.0,
+            "min_free_mib": 2947.0
+          },
+          "c8_b128": {
+            "label": "b8",
+            "concurrency": 8,
+            "max_tokens": 128,
+            "ok_all": true,
+            "agg_tok_s_med": 442.0,
+            "agg_tok_s_reps": [
+              442.0,
+              442.96,
+              437.71
+            ],
+            "ttft_p50_ms": 653.24,
+            "ttft_p95_ms": 1088.41,
+            "itl_p50_ms": 9.01,
+            "itl_p95_ms": 10.93,
+            "itl_p99_ms": 17.88,
+            "avg_power_w_med": 354.59,
+            "tok_per_j_med": 1.249,
+            "max_core_temp_c": 40.0,
+            "min_free_mib": 2939.0
+          },
+          "c12_b128": {
+            "label": "b12",
+            "concurrency": 12,
+            "max_tokens": 128,
+            "ok_all": true,
+            "agg_tok_s_med": 477.58,
+            "agg_tok_s_reps": [
+              458.61,
+              485.29,
+              477.58
+            ],
+            "ttft_p50_ms": 902.37,
+            "ttft_p95_ms": 1559.62,
+            "itl_p50_ms": 11.88,
+            "itl_p95_ms": 13.75,
+            "itl_p99_ms": 23.1,
+            "avg_power_w_med": 381.0,
+            "tok_per_j_med": 1.263,
+            "max_core_temp_c": 42.0,
+            "min_free_mib": 2931.0
+          },
+          "s12_mt512": {
+            "label": "s12",
+            "concurrency": 12,
+            "max_tokens": 512,
+            "ok_all": true,
+            "agg_tok_s_med": 664.58,
+            "agg_tok_s_reps": [
+              656.16,
+              692.29,
+              664.58
+            ],
+            "ttft_p50_ms": 893.5,
+            "ttft_p95_ms": 1559.07,
+            "itl_p50_ms": 15.0,
+            "itl_p95_ms": 18.94,
+            "itl_p99_ms": 32.42,
+            "avg_power_w_med": 458.66,
+            "tok_per_j_med": 1.449,
+            "max_core_temp_c": 42.0,
+            "min_free_mib": 2931.0
+          }
+        },
+        "lora_enabled": false,
+        "vision_enabled": false
+      }
+    },
+    "1x-rtx4090-sm89": {
+      "strata_agx": {
+        "rig": "1x-rtx4090-sm89",
+        "gpu_count": 1,
+        "arch": "sm_89",
+        "arm": "strata_agx",
+        "engine": "Strata-AGX v0.2.43-agx (0c68f9dc7)",
+        "vision_enabled": false,
+        "prefill_ladder": {
+          "65536": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 65486,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 6515.31,
+            "ttft_p95_ms": 6653.29,
+            "prompt_ms_p50": 6462.0,
+            "prefill_tok_s_p50": 10124.3,
+            "prefill_tok_s_r0": 9927.1,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "decode_ladder": {
+          "1": {
+            "concurrency": 1,
+            "e2e_tok_s_med": 292.3,
+            "pure_tok_s_med": 355.4,
+            "ttft_p50_ms_med": 133.87,
+            "ttft_p95_ms_med": 133.87,
+            "itl_p50_ms_med": 0.02,
+            "itl_p95_ms_med": 7.24,
+            "itl_p99_ms_med": 7.57,
+            "draft_accept_rate_med": 0.6545,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          },
+          "2": {
+            "concurrency": 2,
+            "e2e_tok_s_med": 383.0,
+            "pure_tok_s_med": 425.4,
+            "ttft_p50_ms_med": 201.35,
+            "ttft_p95_ms_med": 270.0,
+            "itl_p50_ms_med": 7.09,
+            "itl_p95_ms_med": 7.55,
+            "itl_p99_ms_med": 7.99,
+            "draft_accept_rate_med": 0.7288,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "nvml_telemetry": {
+          "n_samples": 110,
+          "all_mem_mhz": [
+            10501
+          ],
+          "active_p2_mem_mhz": [
+            10501
+          ],
+          "active_gr_med_mhz": 2805.0,
+          "max_temp_c": 51,
+          "min_free_mib": 1176,
+          "max_used_mib": 22988,
+          "power_tok_per_j_omitted": true
+        },
+        "lora_enabled": false
+      },
+      "vanilla_upstream": {
+        "rig": "1x-rtx4090-sm89",
+        "gpu_count": 1,
+        "arch": "sm_89",
+        "arm": "vanilla_upstream",
+        "engine": "Upstream Strata v0.2.42 (64056e7d7)",
+        "vision_enabled": false,
+        "prefill_ladder": {
+          "65536": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 65481,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 7647.69,
+            "ttft_p95_ms": 7785.77,
+            "prompt_ms_p50": 7593.1,
+            "prefill_tok_s_p50": 8629.4,
+            "prefill_tok_s_r0": 8779.3,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "decode_ladder": {
+          "1": {
+            "concurrency": 1,
+            "e2e_tok_s_med": 236.7,
+            "pure_tok_s_med": 283.7,
+            "ttft_p50_ms_med": 181.79,
+            "ttft_p95_ms_med": 181.79,
+            "itl_p50_ms_med": 0.05,
+            "itl_p95_ms_med": 8.47,
+            "itl_p99_ms_med": 8.92,
+            "draft_accept_rate_med": 0.5868,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          },
+          "2": {
+            "concurrency": 2,
+            "e2e_tok_s_med": 298.1,
+            "pure_tok_s_med": 332.9,
+            "ttft_p50_ms_med": 271.2,
+            "ttft_p95_ms_med": 363.22,
+            "itl_p50_ms_med": 9.0,
+            "itl_p95_ms_med": 9.47,
+            "itl_p99_ms_med": 10.07,
+            "draft_accept_rate_med": 0.7552,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "nvml_telemetry": {
+          "n_samples": 130,
+          "all_mem_mhz": [
+            10501
+          ],
+          "active_p2_mem_mhz": [
+            10501
+          ],
+          "active_gr_med_mhz": 2805.0,
+          "max_temp_c": 50,
+          "min_free_mib": 1552,
+          "max_used_mib": 22612,
+          "power_tok_per_j_omitted": true
+        },
+        "lora_enabled": false
+      }
+    },
+    "2x-rtx4090-sm89": {
+      "strata_agx": {
+        "rig": "2x-rtx4090-sm89",
+        "gpu_count": 2,
+        "arch": "sm_89",
+        "arm": "strata_agx",
+        "engine": "Strata-AGX v0.2.43-agx (0c68f9dc7)",
+        "vision_enabled": false,
+        "prefill_ladder": {
+          "65536": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 65477,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 2442.14,
+            "ttft_p95_ms": 3988.81,
+            "prompt_ms_p50": 2397.7,
+            "prefill_tok_s_p50": 27300.3,
+            "prefill_tok_s_r0": 16610.1,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "decode_ladder": {
+          "1": {
+            "concurrency": 1,
+            "e2e_tok_s_med": 322.1,
+            "pure_tok_s_med": 342.8,
+            "ttft_p50_ms_med": 47.71,
+            "ttft_p95_ms_med": 47.71,
+            "itl_p50_ms_med": 0.02,
+            "itl_p95_ms_med": 7.39,
+            "itl_p99_ms_med": 8.67,
+            "draft_accept_rate_med": 0.6017,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          },
+          "12": {
+            "concurrency": 12,
+            "e2e_tok_s_med": 1485.1,
+            "pure_tok_s_med": 1589.3,
+            "ttft_p50_ms_med": 173.09,
+            "ttft_p95_ms_med": 176.25,
+            "itl_p50_ms_med": 10.97,
+            "itl_p95_ms_med": 15.36,
+            "itl_p99_ms_med": 20.16,
+            "draft_accept_rate_med": 0.6675,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "nvml_telemetry": {
+          "n_samples": 82,
+          "all_mem_mhz": [
+            10501
+          ],
+          "active_p2_mem_mhz": [
+            10501
+          ],
+          "active_gr_med_mhz": 2715.0,
+          "max_temp_c": 51,
+          "min_free_mib": 1146,
+          "max_used_mib": 23018,
+          "power_tok_per_j_omitted": true
+        },
+        "lora_enabled": false
+      },
+      "vanilla_upstream": {
+        "rig": "2x-rtx4090-sm89",
+        "gpu_count": 2,
+        "arch": "sm_89",
+        "arm": "vanilla_upstream",
+        "engine": "Upstream Strata v0.2.42 (64056e7d7)",
+        "vision_enabled": false,
+        "prefill_ladder": {
+          "65536": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 65490,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 4505.88,
+            "ttft_p95_ms": 4512.47,
+            "prompt_ms_p50": 4456.9,
+            "prefill_tok_s_p50": 14694.7,
+            "prefill_tok_s_r0": 15973.2,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "decode_ladder": {
+          "1": {
+            "concurrency": 1,
+            "e2e_tok_s_med": 311.8,
+            "pure_tok_s_med": 343.4,
+            "ttft_p50_ms_med": 66.2,
+            "ttft_p95_ms_med": 66.2,
+            "itl_p50_ms_med": 0.05,
+            "itl_p95_ms_med": 7.38,
+            "itl_p99_ms_med": 7.64,
+            "draft_accept_rate_med": 0.625,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          },
+          "12": {
+            "concurrency": 12,
+            "e2e_tok_s_med": 878.5,
+            "pure_tok_s_med": 910.3,
+            "ttft_p50_ms_med": 488.14,
+            "ttft_p95_ms_med": 789.45,
+            "itl_p50_ms_med": 10.26,
+            "itl_p95_ms_med": 20.12,
+            "itl_p99_ms_med": 21.31,
+            "draft_accept_rate_med": 0.0,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "nvml_telemetry": {
+          "n_samples": 109,
+          "all_mem_mhz": [
+            10501
+          ],
+          "active_p2_mem_mhz": [
+            10501
+          ],
+          "active_gr_med_mhz": 2730.0,
+          "max_temp_c": 48,
+          "min_free_mib": 2196,
+          "max_used_mib": 21968,
+          "power_tok_per_j_omitted": true
+        },
+        "lora_enabled": false
+      }
+    },
+    "3x-rtx4090-sm89": {
+      "strata_agx": {
+        "rig": "3x-rtx4090-sm89",
+        "gpu_count": 3,
+        "arch": "sm_89",
+        "arm": "strata_agx",
+        "engine": "Strata-AGX v0.2.43-agx (0c68f9dc7)",
+        "vision_enabled": false,
+        "prefill_ladder": {
+          "65536": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 65415,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 1838.96,
+            "ttft_p95_ms": 1839.97,
+            "prompt_ms_p50": 1794.0,
+            "prefill_tok_s_p50": 36472.1,
+            "prefill_tok_s_r0": 36436.7,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "decode_ladder": {
+          "1": {
+            "concurrency": 1,
+            "e2e_tok_s_med": 367.6,
+            "pure_tok_s_med": 394.2,
+            "ttft_p50_ms_med": 47.3,
+            "ttft_p95_ms_med": 47.3,
+            "itl_p50_ms_med": 0.02,
+            "itl_p95_ms_med": 7.25,
+            "itl_p99_ms_med": 8.6,
+            "draft_accept_rate_med": 0.6085,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          },
+          "18": {
+            "concurrency": 18,
+            "e2e_tok_s_med": 2228.7,
+            "pure_tok_s_med": 2477.5,
+            "ttft_p50_ms_med": 203.78,
+            "ttft_p95_ms_med": 207.29,
+            "itl_p50_ms_med": 0.03,
+            "itl_p95_ms_med": 14.7,
+            "itl_p99_ms_med": 16.96,
+            "draft_accept_rate_med": 0.6669,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "nvml_telemetry": {
+          "n_samples": 66,
+          "all_mem_mhz": [
+            10501
+          ],
+          "active_p2_mem_mhz": [
+            10501
+          ],
+          "active_gr_med_mhz": 2760.0,
+          "max_temp_c": 49,
+          "min_free_mib": 398,
+          "max_used_mib": 23766,
+          "power_tok_per_j_omitted": true
+        },
+        "lora_enabled": false
+      },
+      "vanilla_upstream": {
+        "rig": "3x-rtx4090-sm89",
+        "gpu_count": 3,
+        "arch": "sm_89",
+        "arm": "vanilla_upstream",
+        "engine": "Upstream Strata v0.2.42 (64056e7d7)",
+        "vision_enabled": false,
+        "prefill_ladder": {
+          "65536": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 65431,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 3704.86,
+            "ttft_p95_ms": 3730.57,
+            "prompt_ms_p50": 3655.2,
+            "prefill_tok_s_p50": 17896.1,
+            "prefill_tok_s_r0": 19674.4,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "decode_ladder": {
+          "1": {
+            "concurrency": 1,
+            "e2e_tok_s_med": 295.3,
+            "pure_tok_s_med": 348.0,
+            "ttft_p50_ms_med": 132.45,
+            "ttft_p95_ms_med": 132.45,
+            "itl_p50_ms_med": 0.04,
+            "itl_p95_ms_med": 7.87,
+            "itl_p99_ms_med": 8.44,
+            "draft_accept_rate_med": 0.6816,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          },
+          "18": {
+            "concurrency": 18,
+            "e2e_tok_s_med": 874.0,
+            "pure_tok_s_med": 915.9,
+            "ttft_p50_ms_med": 1261.19,
+            "ttft_p95_ms_med": 2151.72,
+            "itl_p50_ms_med": 11.72,
+            "itl_p95_ms_med": 23.22,
+            "itl_p99_ms_med": 345.06,
+            "draft_accept_rate_med": 0.0,
+            "power_note": "Short 16-30s scaling sweeps hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power."
+          }
+        },
+        "nvml_telemetry": {
+          "n_samples": 124,
+          "all_mem_mhz": [
+            10501
+          ],
+          "active_p2_mem_mhz": [
+            10501
+          ],
+          "active_gr_med_mhz": 2820.0,
+          "max_temp_c": 47,
+          "min_free_mib": 1852,
+          "max_used_mib": 22312,
+          "power_tok_per_j_omitted": true
+        },
+        "lora_enabled": false
+      }
+    },
+    "4x-rtx4090-sm89": {
+      "strata_agx": {
+        "rig": "4x-rtx4090-sm89",
+        "gpu_count": 4,
+        "arch": "sm_89",
+        "arm": "strata_agx",
+        "engine": "Strata-AGX v0.2.43-agx (cdd77eb1f)",
+        "vision_enabled": true,
+        "prefill_ladder": {
+          "8192": {
+            "target_tokens": 8192,
+            "prompt_tokens_med": 8212,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 307.48,
+            "ttft_p95_ms": 309.25,
+            "prompt_ms_p50": 284.2,
+            "prefill_tok_s_p50": 28926.8,
+            "prefill_tok_s_r0": 30782.8,
+            "mean_total_w_med": 524.88,
+            "tok_per_j_med": null,
+            "tok_per_j_med_raw_sub1s_nvml_lag": 54.67,
+            "nvml_sub_1s_lag_flagged": true,
+            "nvml_sub_1s_lag_note": "Burst duration is below NVML's ~1s power-averaging window; tok_per_j_med nulled to match dual_rig_showcase_summary.json (raw lagged reading preserved in tok_per_j_med_raw_sub1s_nvml_lag). Use 32K-131K for steady-state prefill tok/J."
+          },
+          "16384": {
+            "target_tokens": 16384,
+            "prompt_tokens_med": 16368,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 471.33,
+            "ttft_p95_ms": 475.76,
+            "prompt_ms_p50": 442.7,
+            "prefill_tok_s_p50": 36950.5,
+            "prefill_tok_s_r0": 36552.0,
+            "mean_total_w_med": 912.78,
+            "tok_per_j_med": null,
+            "tok_per_j_med_raw_sub1s_nvml_lag": 42.05,
+            "nvml_sub_1s_lag_flagged": true,
+            "nvml_sub_1s_lag_note": "Burst duration is below NVML's ~1s power-averaging window; tok_per_j_med nulled to match dual_rig_showcase_summary.json (raw lagged reading preserved in tok_per_j_med_raw_sub1s_nvml_lag). Use 32K-131K for steady-state prefill tok/J."
+          },
+          "32768": {
+            "target_tokens": 32768,
+            "prompt_tokens_med": 32744,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 777.87,
+            "ttft_p95_ms": 788.47,
+            "prompt_ms_p50": 740.8,
+            "prefill_tok_s_p50": 44168.2,
+            "prefill_tok_s_r0": 44168.2,
+            "mean_total_w_med": 1078.31,
+            "tok_per_j_med": 40.32
+          },
+          "65536": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 65484,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 1381.94,
+            "ttft_p95_ms": 1386.95,
+            "prompt_ms_p50": 1331.0,
+            "prefill_tok_s_p50": 49199.1,
+            "prefill_tok_s_r0": 49044.4,
+            "mean_total_w_med": 1245.25,
+            "tok_per_j_med": 39.53
+          },
+          "131072": {
+            "target_tokens": 131072,
+            "prompt_tokens_med": 130961,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 2626.4,
+            "ttft_p95_ms": 2628.92,
+            "prompt_ms_p50": 2542.3,
+            "prefill_tok_s_p50": 51512.8,
+            "prefill_tok_s_r0": 53248.6,
+            "mean_total_w_med": 1291.86,
+            "tok_per_j_med": 40.17
+          }
+        },
+        "decode_ladder": {
+          "1": {
+            "concurrency": 1,
+            "e2e_tok_s_med": 371.2,
+            "pure_tok_s_med": 386.2,
+            "ttft_p50_ms_med": 47.61,
+            "ttft_p95_ms_med": 47.61,
+            "itl_p50_ms_med": 0.02,
+            "itl_p95_ms_med": 7.54,
+            "itl_p99_ms_med": 8.87,
+            "mean_total_w_med": 519.79,
+            "e2e_tok_per_j_med": 0.714,
+            "pure_tok_per_j_med": 0.743,
+            "draft_accept_rate_med": 0.6099
+          },
+          "4": {
+            "concurrency": 4,
+            "e2e_tok_s_med": 909.3,
+            "pure_tok_s_med": 944.4,
+            "ttft_p50_ms_med": 77.46,
+            "ttft_p95_ms_med": 80.9,
+            "itl_p50_ms_med": 0.01,
+            "itl_p95_ms_med": 10.87,
+            "itl_p99_ms_med": 11.6,
+            "mean_total_w_med": 925.28,
+            "e2e_tok_per_j_med": 1.118,
+            "pure_tok_per_j_med": 1.163,
+            "draft_accept_rate_med": 0.5397
+          },
+          "8": {
+            "concurrency": 8,
+            "e2e_tok_s_med": 1629.7,
+            "pure_tok_s_med": 1706.5,
+            "ttft_p50_ms_med": 113.4,
+            "ttft_p95_ms_med": 115.86,
+            "itl_p50_ms_med": 0.02,
+            "itl_p95_ms_med": 10.05,
+            "itl_p99_ms_med": 11.69,
+            "mean_total_w_med": 1099.69,
+            "e2e_tok_per_j_med": 1.508,
+            "pure_tok_per_j_med": 1.583,
+            "draft_accept_rate_med": 0.6217
+          },
+          "16": {
+            "concurrency": 16,
+            "e2e_tok_s_med": 2415.7,
+            "pure_tok_s_med": 2563.8,
+            "ttft_p50_ms_med": 191.07,
+            "ttft_p95_ms_med": 196.37,
+            "itl_p50_ms_med": 0.02,
+            "itl_p95_ms_med": 13.28,
+            "itl_p99_ms_med": 13.89,
+            "mean_total_w_med": 1124.1,
+            "e2e_tok_per_j_med": 2.149,
+            "pure_tok_per_j_med": 2.281,
+            "draft_accept_rate_med": 0.6161
+          },
+          "24": {
+            "concurrency": 24,
+            "e2e_tok_s_med": 2848.8,
+            "pure_tok_s_med": 3120.8,
+            "ttft_p50_ms_med": 633.77,
+            "ttft_p95_ms_med": 643.65,
+            "itl_p50_ms_med": 11.95,
+            "itl_p95_ms_med": 13.14,
+            "itl_p99_ms_med": 16.71,
+            "mean_total_w_med": 1167.43,
+            "e2e_tok_per_j_med": 2.434,
+            "pure_tok_per_j_med": 2.693,
+            "draft_accept_rate_med": 0.7234
+          }
+        },
+        "nvml_overall": {
+          "n_samples": 853,
+          "mean_total_w": 1017.8,
+          "mean_total_w_inst": 1024.6,
+          "p95_total_w": 1296.53,
+          "p95_total_w_inst": 1302.81,
+          "max_total_w": 1448.48,
+          "max_total_w_inst": 1358.89,
+          "all_mem_mhz": [
+            10501
+          ],
+          "active_p2_mem_mhz": [
+            10501
+          ],
+          "active_gr_med_mhz": 2745.0,
+          "max_temp_c": 53,
+          "min_free_mib": 1780,
+          "max_used_mib": 22384
+        },
+        "lora_enabled": true
+      },
+      "vanilla_upstream": {
+        "rig": "4x-rtx4090-sm89",
+        "gpu_count": 4,
+        "arch": "sm_89",
+        "arm": "vanilla_upstream",
+        "engine": "Upstream Strata v0.2.42 (64056e7d7)",
+        "vision_enabled": true,
+        "prefill_ladder": {
+          "8192": {
+            "target_tokens": 8192,
+            "prompt_tokens_med": 8198,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 692.4,
+            "ttft_p95_ms": 700.04,
+            "prompt_ms_p50": 680.7,
+            "prefill_tok_s_p50": 11993.5,
+            "prefill_tok_s_r0": 13042.3,
+            "mean_total_w_med": 420.8,
+            "tok_per_j_med": null,
+            "tok_per_j_med_raw_sub1s_nvml_lag": 28.5,
+            "nvml_sub_1s_lag_flagged": true,
+            "nvml_sub_1s_lag_note": "Burst duration is below NVML's ~1s power-averaging window; tok_per_j_med nulled to match dual_rig_showcase_summary.json (raw lagged reading preserved in tok_per_j_med_raw_sub1s_nvml_lag). Use 32K-131K for steady-state prefill tok/J."
+          },
+          "16384": {
+            "target_tokens": 16384,
+            "prompt_tokens_med": 16365,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 997.65,
+            "ttft_p95_ms": 1000.9,
+            "prompt_ms_p50": 980.4,
+            "prefill_tok_s_p50": 16659.5,
+            "prefill_tok_s_r0": 16715.7,
+            "mean_total_w_med": 686.82,
+            "tok_per_j_med": null,
+            "tok_per_j_med_raw_sub1s_nvml_lag": 24.25,
+            "nvml_sub_1s_lag_flagged": true,
+            "nvml_sub_1s_lag_note": "Burst duration is below NVML's ~1s power-averaging window; tok_per_j_med nulled to match dual_rig_showcase_summary.json (raw lagged reading preserved in tok_per_j_med_raw_sub1s_nvml_lag). Use 32K-131K for steady-state prefill tok/J."
+          },
+          "32768": {
+            "target_tokens": 32768,
+            "prompt_tokens_med": 32680,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 1648.43,
+            "ttft_p95_ms": 1648.63,
+            "prompt_ms_p50": 1620.9,
+            "prefill_tok_s_p50": 20203.0,
+            "prefill_tok_s_r0": 21160.8,
+            "mean_total_w_med": 784.15,
+            "tok_per_j_med": 25.76
+          },
+          "65536": {
+            "target_tokens": 65536,
+            "prompt_tokens_med": 65485,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 2979.83,
+            "ttft_p95_ms": 2999.8,
+            "prompt_ms_p50": 2929.1,
+            "prefill_tok_s_p50": 22330.1,
+            "prefill_tok_s_r0": 23846.1,
+            "mean_total_w_med": 850.48,
+            "tok_per_j_med": 26.37
+          },
+          "131072": {
+            "target_tokens": 131072,
+            "prompt_tokens_med": 131008,
+            "prefix_hit_ratio_max": 0.0,
+            "ttft_p50_ms": 5784.84,
+            "ttft_p95_ms": 5810.54,
+            "prompt_ms_p50": 5691.2,
+            "prefill_tok_s_p50": 23022.9,
+            "prefill_tok_s_r0": 24459.4,
+            "mean_total_w_med": 893.34,
+            "tok_per_j_med": 25.92
+          }
+        },
+        "decode_ladder": {
+          "1": {
+            "concurrency": 1,
+            "e2e_tok_s_med": 376.6,
+            "pure_tok_s_med": 396.9,
+            "ttft_p50_ms_med": 66.36,
+            "ttft_p95_ms_med": 66.36,
+            "itl_p50_ms_med": 0.06,
+            "itl_p95_ms_med": 7.42,
+            "itl_p99_ms_med": 7.78,
+            "mean_total_w_med": 567.34,
+            "e2e_tok_per_j_med": 0.675,
+            "pure_tok_per_j_med": 0.711,
+            "draft_accept_rate_med": 0.6168
+          },
+          "4": {
+            "concurrency": 4,
+            "e2e_tok_s_med": 682.5,
+            "pure_tok_s_med": 705.3,
+            "ttft_p50_ms_med": 195.64,
+            "ttft_p95_ms_med": 305.51,
+            "itl_p50_ms_med": 5.24,
+            "itl_p95_ms_med": 10.34,
+            "itl_p99_ms_med": 10.84,
+            "mean_total_w_med": 925.04,
+            "e2e_tok_per_j_med": 0.741,
+            "pure_tok_per_j_med": 0.762,
+            "draft_accept_rate_med": 0.0
+          },
+          "8": {
+            "concurrency": 8,
+            "e2e_tok_s_med": 1084.0,
+            "pure_tok_s_med": 1110.3,
+            "ttft_p50_ms_med": 318.43,
+            "ttft_p95_ms_med": 574.93,
+            "itl_p50_ms_med": 6.24,
+            "itl_p95_ms_med": 12.26,
+            "itl_p99_ms_med": 12.88,
+            "mean_total_w_med": 941.66,
+            "e2e_tok_per_j_med": 1.151,
+            "pure_tok_per_j_med": 1.18,
+            "draft_accept_rate_med": 0.0
+          },
+          "16": {
+            "concurrency": 16,
+            "e2e_tok_s_med": 1542.1,
+            "pure_tok_s_med": 1583.3,
+            "ttft_p50_ms_med": 594.13,
+            "ttft_p95_ms_med": 1049.9,
+            "itl_p50_ms_med": 8.18,
+            "itl_p95_ms_med": 16.15,
+            "itl_p99_ms_med": 16.76,
+            "mean_total_w_med": 962.85,
+            "e2e_tok_per_j_med": 1.605,
+            "pure_tok_per_j_med": 1.644,
+            "draft_accept_rate_med": 0.0
+          },
+          "24": {
+            "concurrency": 24,
+            "e2e_tok_s_med": 1764.3,
+            "pure_tok_s_med": 1809.1,
+            "ttft_p50_ms_med": 860.96,
+            "ttft_p95_ms_med": 1602.08,
+            "itl_p50_ms_med": 10.36,
+            "itl_p95_ms_med": 20.47,
+            "itl_p99_ms_med": 21.34,
+            "mean_total_w_med": 960.2,
+            "e2e_tok_per_j_med": 1.836,
+            "pure_tok_per_j_med": 1.881,
+            "draft_accept_rate_med": 0.0
+          }
+        },
+        "nvml_overall": {
+          "n_samples": 2518,
+          "mean_total_w": 885.25,
+          "mean_total_w_inst": 882.89,
+          "p95_total_w": 1130.04,
+          "p95_total_w_inst": 1167.49,
+          "max_total_w": 1138.76,
+          "max_total_w_inst": 1334.14,
+          "all_mem_mhz": [
+            10501
+          ],
+          "active_p2_mem_mhz": [
+            10501
+          ],
+          "active_gr_med_mhz": 2760.0,
+          "max_temp_c": 55,
+          "min_free_mib": 2674,
+          "max_used_mib": 21490
+        },
+        "lora_enabled": false
+      }
+    }
+  },
+  "config_1x3090_documented": {
+    "quant": "Q4_K_S",
+    "ple": "BF16 RAM-locked (--ple-io ram)",
+    "kv": "q4_0",
+    "batch": 2,
+    "max_context": 131072,
+    "kv_resident": 65536,
+    "vram_reserve_mib": 900,
+    "power_limit_w": 285,
+    "mem_clock_mhz": 10001
+  },
+  "notes": [
+    "Mixed cohort disclosure: 1x3090 and 1x/2x/3x RTX 4090 ran commit 0c68f9dc7 without LoRA and without --vision; 4x4090 and 2x3090 ran daily-production commit cdd77eb1f with --lora :0.5 (4x4090 with --vision).",
+    "4x RTX 4090 8K and 16K prefill tok_per_j_med are nulled (raw lagged values preserved separately) because sub-1s bursts complete faster than NVML's ~1s power-averaging window, matching dual_rig_showcase_summary.json.",
+    "Short 16-30s scaling sweeps on 1x/2x/3x RTX 4090 hit driver 615.71.09 Average Power Draw refresh lag (idle-latched W). Latency/tok-s/VRAM are exact; tok/J omitted for scaling sweeps rather than reporting stale power.",
+    "Initial Vanilla 4x4090 NVML sweep latched idle power (~95.75W); use vanilla_live_power_resample for live W and tok/J.",
+    "1x3090 and 2x3090 sweeps retain full per-run NVML power/tok-per-J telemetry; GDDR6X Tj sensor reports N/A under WSL2 nvidia-smi."
+  ],
+  "cohort_disclosure": "Mixed cohort across GPU counts: 1x RTX 3090 and 1x/2x/3x RTX 4090 ran commit 0c68f9dc7 without LoRA and without Vision (lora_enabled=false, vision_enabled=false), whereas 4x RTX 4090 and 2x RTX 3090 ran daily-production commit cdd77eb1f with --lora :0.5 (4x4090 with Vision enabled, 2x3090 without Vision)."
+}

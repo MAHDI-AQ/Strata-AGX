@@ -1,18 +1,8 @@
-// src/agx/cuda/router_fused_wide_agx.cu - Single-launch 65-CTA 0.000000-ULP BF16 router GEMV + aux +
+// src/agx/cuda/router_fused_wide_agx.cu - Single-launch 65-CTA 0-ULP BF16 router GEMV + aux +
 // sm_80+ redux.sync Top-8 + deterministic O(1)-rank all-resident plan for n=1..32
-// (STRATA_ROUTER_FUSED_WIDE=1, default 0).
-//
-// Compiled WITHOUT --use_fast_math so both FAST_MATH=false (IEEE expf / __fdiv_rn) and FAST_MATH=true
-// (explicit PTX .ftz + __expf + div.full.ftz.f32) match verify_kernels.cu (router_gemv_and_plan_256x8
-// and native_router_topk_logits) to 0.0 ULP with 0 STACK/LOCAL spills:
-//   - Phase 1 (64 router CTAs R=4 + 1 optional aux CTA): preloads BF16 weights ONCE into registers and
-//     tiles over 8-token chunks (acc[4][8] = 32 floats -> <= 64 regs, 0 spills, 0 extra weight reads).
-//   - Inter-CTA barrier: __threadfence() + atomicAdd(ctr, 1) == gridDim.x - 1, self-resetting ctr=0.
-//   - Phase 2a: coherent __ldcg logits -> sm_80+ __reduce_max_sync / __reduce_min_sync Top-8 with exact
-//     -0.0f canonicalization, lowest-ID tie-break, and 0x00000000u post-select mask (< -INFINITY).
-//   - Phase 2b: optional device-side row_copy_from mask applied before deterministic planning.
-//   - Phase 2c: 100% deterministic s_mask[256][8] atomicOr + __popc + 8-warp prefix scan (ZERO atomicAdd,
-//     memcmp == 0 vs upstream router_gemv_and_plan_256x8 across n=1..32!).
+// (`STRATA_ROUTER_FUSED_WIDE=1`, default 0). Compiled without `--use_fast_math` (explicit PTX
+// .ftz path when FAST_MATH=true) for 0-ULP FP parity vs `router_gemv_and_plan_256x8`, 0 B ptxas
+// reg-spills, self-resetting inter-CTA barrier, and deterministic s_mask[256][8] prefix scan.
 
 #include "strata/agx/cuda/moe_wide_tc_agx.hpp"
 #include "strata/agx/cuda_dispatch.hpp"
@@ -191,7 +181,7 @@ router_gemv_and_plan_wide_agx_kernel(
     const int warp = t >> 5;
     const bool is_aux = (static_cast<int>(blockIdx.x) >= kRouterCtas);
 
-    // Phase 1: Single-read BF16 GEMV tiled across 8-token chunks (n_tok in [1..32], 0 spills!).
+    // Phase 1: Single-read BF16 GEMV tiled across 8-token chunks (n_tok in [1..32], 0 B ptxas reg-spills).
     {
         if (is_aux) {
             const uint32_t* const w2 = reinterpret_cast<const uint32_t*>(w_aux);
@@ -366,7 +356,7 @@ router_gemv_and_plan_wide_agx_kernel(
     __syncthreads();
 
     // Phase 2b: Optional on-GPU row_copy_from OR coherent VerifyMoeTruncDesc pad/tau mask
-    // applied directly before deterministic grouping (runs for BOTH PLAN=true and PLAN=false!).
+    // applied directly before deterministic grouping (runs for BOTH PLAN=true and PLAN=false).
     if (row_copy_from != nullptr) {
         int32_t masked_eid = (t < n_ent) ? smem.plan.s_ids[t] : -1;
         if (t < n_ent) {
@@ -392,9 +382,10 @@ router_gemv_and_plan_wide_agx_kernel(
         }
         __syncthreads();
         const float tau = smem.plan.s_trunc_tau;
+        const bool tau_pos = isfinite(tau) && (tau > 0.0f);
         const int n_slots = smem.plan.s_trunc_nslots;
         const int has_pad = smem.plan.s_trunc_has_pad;
-        if ((tau > 0.0f || has_pad != 0) && n_slots > 0) {
+        if ((tau_pos || has_pad != 0) && n_slots > 0) {
             if (t < cuda::kMoeTruncMaxRows) {
                 smem.plan.s_src_row[t] = -1;
             }
@@ -408,7 +399,7 @@ router_gemv_and_plan_wide_agx_kernel(
                                         ? raw_len
                                         : (cuda::kMoeTruncMaxRows - f);
                     int active_len = len;
-                    if (tau > 0.0f && len > 2) {
+                    if (tau_pos && len > 2) {
                         float p_cum = 1.0f;
                         for (int j = 1; j < len; ++j) {
                             const float raw_p = rfw_ld_cv_f32(&m_trunc->draft_prob[f + j]);
@@ -467,7 +458,7 @@ router_gemv_and_plan_wide_agx_kernel(
         return;
     } else {
         // Phase 2c: 100% deterministic O(1)-rank SMEM bitmask bucket plan (ZERO atomicAdd,
-        // memcmp == 0 vs upstream router_gemv_and_plan_256x8 across n=1..32!).
+        // memcmp == 0 vs upstream router_gemv_and_plan_256x8 across n=1..32).
         int32_t eid = -1;
         int32_t slot = -1;
         if (t < n_ent) {
@@ -592,7 +583,10 @@ void log_router_wide_once(int n_tok, bool want_plan, bool fast_math) noexcept {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         int dev = 0;
-        (void) cudaGetDevice(&dev);
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dev = -1;
+        }
         std::fprintf(stderr,
                      "[strata-agx] router_fused_wide: active (dev=%d, n=%d, plan=%d, fm=%d)\n",
                      dev, n_tok, want_plan ? 1 : 0, fast_math ? 1 : 0);
@@ -660,9 +654,15 @@ bool try_router_gemv_and_plan_wide_agx(
     int cta_rows) noexcept {
     if (!force_enable && !moe_kqp_marlin_env().router_fused_wide) return false;
     if (!x || !w_router || !logits || !ids || !weights || !ctr) return false;
-    if (n_tok < 1 || n_tok > 32 || ldx < 2048 || ldy < 256) return false;
-    if (w_aux != nullptr && y_aux == nullptr) return false;
+    if (n_tok < 1 || n_tok > 32 || ldx < 2048 || (ldx & 1) != 0 || ldy < 256) return false;
+    if (w_aux != nullptr && (y_aux == nullptr || ldy_aux < 0 || (n_tok > 1 && ldy_aux < 1))) return false;
     if (want_plan && (!res || !cache_base || !pl || capx < static_cast<long long>(n_tok) * 8ll)) return false;
+    if ((reinterpret_cast<uintptr_t>(x) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(w_router) & 3u) != 0u ||
+        (w_aux != nullptr && (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0u) ||
+        (want_plan && (reinterpret_cast<uintptr_t>(pl) & 7u) != 0u)) {
+        return false;
+    }
     if (!router_wide_hw_ok()) return false;
 
     log_router_wide_once(n_tok, want_plan, fast_math);

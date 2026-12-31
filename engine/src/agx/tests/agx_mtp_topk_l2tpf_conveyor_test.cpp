@@ -373,7 +373,7 @@ public:
                 std::lock_guard<std::mutex> lk(cb_mu);
                 lead_on_chunk_segs.push_back(cur.seg_idx);
             }
-            // P0-3 check: last stage has EMPTY local on_multi_chunk — relies on Stage-0 multi_cb propagated in tag!
+            // P0-3 check: last stage has EMPTY local on_multi_chunk — relies on Stage-0 multi_cb propagated in tag.
             strata::agx::PrefillMultiChunkCb empty_last_stage_cb;
             if (!strata::agx::prefill_conveyor_has_multi_cb_agx(ext_ptrs[static_cast<size_t>(st)], false) ||
                 !strata::agx::prefill_conveyor_fire_multi_chunk_agx(
@@ -487,7 +487,7 @@ void test_conveyor_pp4() {
     check(strata::agx::prefill_conveyor_sessions_collide_agx({{nullptr, &b}}, {nullptr, &d}),
           "Conveyor PP4: default main session conservatively collides");
 
-    // 24-prompt 4-stage multi-threaded conveyor test (zero inter-prompt drain bubbles!)
+    // 24-prompt 4-stage multi-threaded conveyor test (zero inter-prompt drain bubbles)
     {
         constexpr int kPrompts = 24;
         std::array<MockSession, 4> main_ss{};
@@ -533,7 +533,7 @@ void test_conveyor_pp4() {
                 pf.last_stage_cb_segs[static_cast<size_t>(i)] != static_cast<size_t>(i)) {
                 all_exact = false;
             }
-            if (slot_ss[i][0].ple.ready()) all_exact = false;  // PLE borrow must be restored!
+            if (slot_ss[i][0].ple.ready()) all_exact = false;  // PLE borrow must be restored.
             for (int st = 0; st < 4; ++st) {
                 total_races += slot_ss[i][st].race_count;
                 if (slot_ss[i][st].written_tokens.size() != 3u ||
@@ -558,7 +558,7 @@ void test_conveyor_pp4() {
         std::vector<MockSeg> segs(3);
         segs[0] = {t0.data(), 2, 0, {&slot0[0], &slot0[1], &slot0[2], &slot0[3]}, nullptr, nullptr};
         segs[1] = {t1.data(), 2, 0, {&slot1[0], &slot1[1], &slot1[2], &slot1[3]}, nullptr, nullptr};
-        segs[2] = {t2.data(), 2, 2, {&slot0[0], &slot0[1], &slot0[2], &slot0[3]}, nullptr, nullptr};  // collides with seg 0!
+        segs[2] = {t2.data(), 2, 2, {&slot0[0], &slot0[1], &slot0[2], &slot0[3]}, nullptr, nullptr};  // collides with seg 0.
 
         MockPp4Prefill pf;
         for (int st = 0; st < 4; ++st) pf.stage_ss[st] = &main_ss[st];
@@ -568,7 +568,7 @@ void test_conveyor_pp4() {
         check(slot0[0].race_count == 0 && slot0[3].race_count == 0 && slot0[3].written_tokens.size() == 4u,
               "Conveyor PP4 collision barrier prevented session races on reused slot0");
 
-        // Error injection on seg 1 -> Anti-Xid RAII ConveyorDrainGuard MUST drain downstream stages!
+        // Error injection on seg 1 -> Anti-Xid RAII ConveyorDrainGuard MUST drain downstream stages.
         MockPp4Prefill pf_err;
         for (int st = 0; st < 4; ++st) pf_err.stage_ss[st] = &main_ss[st];
         pf_err.fail_on_seg = 1;

@@ -3,6 +3,7 @@
 #include "strata/core/conversation_cache.hpp"
 #include "strata/agx/merkle_cursor.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -132,7 +133,7 @@ private:
 
 /// Background park assembly + async eviction worker with inflight_parks_ read-through map.
 /// Threading contract:
-/// - Main thread stages GPU D2H data (fenced by ev_stage_done before slot reuse!) and calls submit_park().
+/// - Main thread stages GPU D2H data (fenced by ev_stage_done before slot reuse) and calls submit_park().
 /// - Worker thread runs builder_fn() off the main thread, publishes completed SavedConversation to ready_parks_,
 ///   and destroys evicted SavedConversation shared_ptrs in free_queue_ (zero munmap stall on main thread).
 /// - Main thread calls drain_ready() / wait_and_drain_key() / wait_and_drain_prefix() before ConversationCache
@@ -239,6 +240,7 @@ public:
         uint64_t floor_bytes = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (stop_) return false;
             probe = avail_ram_fn_;
             floor_bytes = host_ram_floor_bytes_;
         }
@@ -250,6 +252,7 @@ public:
             }
         }
         std::unique_lock<std::mutex> lk(mu_);
+        if (stop_) return false;
         if (max_write_queue_bytes_ > 0 &&
             (est_bytes > max_write_queue_bytes_ ||
              queued_write_bytes_ > max_write_queue_bytes_ - est_bytes)) {
@@ -336,13 +339,14 @@ public:
         return running_;
     }
 
-    /// Submit a staged async park job. Registers immediately in inflight_parks_ before returning!
+    /// Submit a staged async park job. Registers immediately in inflight_parks_ before returning.
     uint64_t submit_park(std::string nvme_key,
                          std::vector<int32_t> ids,
                          int64_t turn_k_pos,
                          size_t held,
                          std::function<std::shared_ptr<SavedConversation>()> build_fn) {
         std::unique_lock<std::mutex> lk(mu_);
+        if (stop_) return 0;
         if (!running_) {
             stop_ = false;
             running_ = true;
@@ -376,7 +380,7 @@ public:
     void enqueue_drop(std::shared_ptr<SavedConversation> victim) {
         if (!victim) return;
         std::unique_lock<std::mutex> lk(mu_);
-        if (!running_) {
+        if (stop_ || !running_) {
             lk.unlock();
             victim.reset();
             return;
@@ -406,8 +410,10 @@ public:
     uint64_t read_through_hits() const noexcept { return read_through_hits_.load(std::memory_order_relaxed); }
 
     /// Non-blocking drain of all completed parks into main-thread ConversationCache via `commit_fn`.
+    /// Serialized under `commit_mu_` for single-flight commit safety across concurrent waiters.
     template <class CommitFn>
     size_t drain_ready(CommitFn&& commit_fn) {
+        std::lock_guard<std::mutex> clk(commit_mu_);
         std::deque<CompletedPark> local;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -421,26 +427,36 @@ public:
     }
 
     /// Read-through fence for nvme_key: if a matching park is in flight, wait ONLY until it finishes
-    /// and commit it immediately into ConversationCache so Phase C rehydrates never miss.
+    /// and commit it immediately into ConversationCache so rehydrates never miss.
+    /// Single-flight commit: concurrent callers serialize cleanly; returns false if `stop()` aborted
+    /// before all awaited jobs finished (never silently reports true while dropping an awaited entry).
     template <class CommitFn>
     bool wait_and_drain_key(const std::string& nvme_key, CommitFn&& commit_fn) {
         if (nvme_key.empty()) return false;
         bool matched = false;
+        bool aborted_on_stop = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            auto is_done = [&]() -> bool {
-                if (stop_) return true;
-                auto it = inflight_by_key_.find(nvme_key);
-                if (it == inflight_by_key_.end() || it->second.empty()) return true;
+            std::vector<uint64_t> wait_ids;
+            if (auto it = inflight_by_key_.find(nvme_key); it != inflight_by_key_.end() && !it->second.empty()) {
                 matched = true;
-                for (uint64_t jid : it->second) {
-                    auto eit = inflight_parks_.find(jid);
-                    if (eit != inflight_parks_.end() && !eit->second.done) return false;
+                wait_ids = it->second;
+            }
+            if (!wait_ids.empty()) {
+                auto all_done = [&]() -> bool {
+                    for (uint64_t jid : wait_ids) {
+                        auto eit = inflight_parks_.find(jid);
+                        if (eit != inflight_parks_.end() && !eit->second.done) return false;
+                    }
+                    return true;
+                };
+                done_cv_.wait(lk, [&]() { return stop_ || all_done(); });
+                if (stop_ && !all_done()) {
+                    aborted_on_stop = true;
                 }
-                return true;
-            };
-            done_cv_.wait(lk, is_done);
+            }
         }
+        if (aborted_on_stop) return false;
         if (matched) {
             read_through_hits_.fetch_add(1, std::memory_order_relaxed);
             drain_ready(std::forward<CommitFn>(commit_fn));
@@ -450,11 +466,13 @@ public:
 
     /// Read-through fence for prefix match: waits only if any in-flight park shares a non-trivial
     /// prefix (>= min_match_tokens) with `req_ids`, using AVX2 MerkleCursor exact comparison.
+    /// Returns false if `stop()` aborted before awaited jobs completed.
     template <class CommitFn>
     bool wait_and_drain_prefix(const int32_t* req_ids, size_t req_n,
                                size_t min_match_tokens, CommitFn&& commit_fn) {
         if (req_ids == nullptr || req_n == 0) return false;
         std::vector<uint64_t> wait_ids;
+        bool aborted_on_stop = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
             for (const auto& kv : inflight_parks_) {
@@ -467,16 +485,20 @@ public:
                 if (covers) wait_ids.push_back(kv.first);
             }
             if (!wait_ids.empty()) {
-                done_cv_.wait(lk, [&]() {
-                    if (stop_) return true;
+                auto all_done = [&]() -> bool {
                     for (uint64_t jid : wait_ids) {
                         auto it = inflight_parks_.find(jid);
                         if (it != inflight_parks_.end() && !it->second.done) return false;
                     }
                     return true;
-                });
+                };
+                done_cv_.wait(lk, [&]() { return stop_ || all_done(); });
+                if (stop_ && !all_done()) {
+                    aborted_on_stop = true;
+                }
             }
         }
+        if (aborted_on_stop) return false;
         if (!wait_ids.empty()) {
             read_through_hits_.fetch_add(1, std::memory_order_relaxed);
             drain_ready(std::forward<CommitFn>(commit_fn));
@@ -609,6 +631,7 @@ private:
         }
     }
 
+    mutable std::mutex commit_mu_;  // Lock order: commit_mu_ -> mu_ (single-flight commit serialization)
     mutable std::mutex mu_;
     std::condition_variable work_cv_;
     std::condition_variable done_cv_;

@@ -7,7 +7,7 @@
 //   4. Overlapped CUDA Graph fork/join (`p2p_stream` <=8-CTA R_+inj2_ push + `.sys` fence, concurrent
 //      compute on `cs`, `p2p_done_ev` join, fused `bo_` epilogue + `bar1_multi_cta_publish_gen`,
 //      consumer coalesced unpack with `bar1_sem_wait_local_u32` + post-wake reset) replayed 8x with
-//      mutating payloads on EVERY iteration -> memcmp == 0!
+//      mutating payloads on EVERY iteration -> memcmp == 0.
 //   5. `STRATA_VRAM_INTEGRITY_CANARY=1` local `bo_` mirror write verification.
 //   6. `STRATA_DEC_HANDOFF_BF16=1` precedence/mutual-exclusion & cyclic `!cyc` guard checks.
 
@@ -243,7 +243,7 @@ int main() {
             ca.weights = d_w;
             ca.shared = d_sh;
             ca.peer_bo_out = d_hout;
-            ca.local_bo_opt = d_bo_local;  // Also verifies STRATA_VRAM_INTEGRITY_CANARY=1 mirror!
+            ca.local_bo_opt = d_bo_local;  // Also verifies STRATA_VRAM_INTEGRITY_CANARY=1 mirror.
             ca.n_embd = kN;
             ca.k = kK;
             ca.n_tok = T;
@@ -353,7 +353,7 @@ int main() {
         }
 
         // 1d. Precedence regression: BOTH gated=true AND hits_in_combine=true -> MUST select gated
-        //     (matching verify.cpp:5504 `if (sg_gated_) ... else if (hits_in_combine)` bit-for-bit!)
+        //     (matching verify.cpp:5504 `if (sg_gated_) ... else if (hits_in_combine)` bit-for-bit)
         {
             check_cuda(cudaMemsetAsync(d_bo_ref, 0x55, s_b, cs), "zero ref 1d");
             check_cuda(cudaMemsetAsync(d_hout, 0xAA, s_b, cs), "zero hout 1d");
@@ -421,7 +421,7 @@ int main() {
         // Concurrent MoE work on main stream cs while p2p_s pushes R_ + inj2_
         dummy_moe_overlap_kernel<<<64, 256, 0, cs>>>(d_dummy, 65536);
 
-        // Trap B: join p2p_s into cs BEFORE fused bo_ epilogue publishes!
+        // Join p2p_s into cs before the fused bo_ epilogue publishes.
         check_cuda(cudaStreamWaitEvent(cs, ev_done, 0), "join done");
         strata::agx::cuda::DecP2pCombineArgs ca{};
         ca.parts = d_parts;
@@ -444,7 +444,7 @@ int main() {
             ++g_fail;
         }
 
-        // Fused 1-kernel doorbell wait + unpack + post-wake reset to 0!
+        // Fused 1-kernel doorbell wait + unpack + post-wake reset to 0.
         if (!strata::agx::cuda::try_dec_p2p_unpack_fp32_agx(
                 d_hout, T, kN, kHC, d_R_dst, d_bo_dst, d_inj_dst,
                 d_sem, 1u, /*reset_sem_after=*/true,
@@ -458,7 +458,7 @@ int main() {
         check_cuda(cudaStreamEndCapture(cs, &graph), "endCapture");
         check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
 
-        // Replay 8 times with DIFFERENT payloads on every iteration!
+        // Replay 8 times with DIFFERENT payloads on every iteration.
         for (int iter = 0; iter < 8; ++iter) {
             fill_f32(h_R, seed++, iter % 2 == 0);
             fill_f32(h_inj, seed++, iter % 2 == 1);
@@ -486,7 +486,7 @@ int main() {
             strata::kernels::copy_from_mapped(d_R_ref, d_hout_ref, static_cast<int64_t>(T) * kHC * kN, cs);
             strata::kernels::copy_from_mapped(d_inj_ref, d_hout_ref + static_cast<size_t>(T) * (kHC + 1) * kN, static_cast<int64_t>(T) * kHC, cs);
 
-            // Replay captured overlapped fork/join graph!
+            // Replay captured overlapped fork/join graph.
             check_cuda(cudaGraphLaunch(exec, cs), "graphLaunch");
             check_cuda(cudaStreamSynchronize(cs), "sync replay");
 
@@ -560,7 +560,7 @@ int main() {
             // Upstream reference
             strata::kernels::native_moe_combine_multi_hits_gated(d_parts, d_w, d_sh, d_sg, d_bo_ref, kN, kK, T, cs);
 
-            // Group 0: push R_[0..n0)+inj2_[0..n0), combine bo_[0..n0) WITH local mirror and NO flag publish!
+            // Group 0: push R_[0..n0)+inj2_[0..n0), combine bo_[0..n0) WITH local mirror and NO flag publish.
             check_cuda(cudaEventRecord(ev_fork, cs), "g2 fork0");
             check_cuda(cudaStreamWaitEvent(p2p_s, ev_fork, 0), "g2 wait0");
             if (!strata::agx::cuda::try_dec_p2p_push_r_inj_agx(d_hout, T, 0, n0, kN, kHC, d_R_src, d_inj_src, p2p_s)) {
@@ -576,8 +576,8 @@ int main() {
                 ca0.shared       = d_sh;
                 ca0.shared_gate  = d_sg;
                 ca0.peer_bo_out  = d_hout + static_cast<size_t>(T) * kHC * kN;
-                ca0.local_bo_opt = d_bo_local;  // Mandatory G==2 grp=0 local mirror!
-                ca0.local_cta_ctr = nullptr;    // NEVER publish flag on grp == 0!
+                ca0.local_bo_opt = d_bo_local;  // Mandatory G==2 grp=0 local mirror.
+                ca0.local_cta_ctr = nullptr;    // NEVER publish flag on grp == 0.
                 ca0.peer_flag_out = nullptr;
                 ca0.n_embd       = kN;
                 ca0.k            = kK;
@@ -597,12 +597,12 @@ int main() {
                 std::fprintf(stderr, "[FAIL] G==2 grp=0 prematurely published sem=%u T=%d!\n", sem_mid, T);
                 ++g_fail;
             }
-            // Verify grp=0 local mirror matches upstream rows [0..n0) bit-for-bit!
+            // Verify grp=0 local mirror matches upstream rows [0..n0) bit-for-bit.
             check_cuda(cudaMemcpy(got_ref.data(), d_bo_ref, static_cast<size_t>(n0) * kN * 4, cudaMemcpyDeviceToHost), "g2 ref0");
             check_cuda(cudaMemcpy(got_loc.data(), d_bo_local, static_cast<size_t>(n0) * kN * 4, cudaMemcpyDeviceToHost), "g2 loc0");
             bytes_equal(got_ref.data(), got_loc.data(), static_cast<size_t>(n0) * kN * 4, "g2_grp0_local_mirror");
 
-            // Group 1: push R_[n0..T)+inj2_[n0..T), combine bo_[n0..T) WITH final flag publish, then fused 1-K unpack!
+            // Group 1: push R_[n0..T)+inj2_[n0..T), combine bo_[n0..T) WITH final flag publish, then fused 1-K unpack.
             check_cuda(cudaEventRecord(ev_fork, cs), "g2 fork1");
             check_cuda(cudaStreamWaitEvent(p2p_s, ev_fork, 0), "g2 wait1");
             if (!strata::agx::cuda::try_dec_p2p_push_r_inj_agx(
@@ -700,7 +700,7 @@ int main() {
             ++g_fail;
         }
 
-        // 3b. STRATA_DEC_P2P_DIRECT=1 alone on local VRAM d_hout -> takes 0-ULP FP32 unpack path!
+        // 3b. STRATA_DEC_P2P_DIRECT=1 alone on local VRAM d_hout -> takes 0-ULP FP32 unpack path.
         set_env_var("STRATA_DEC_P2P_DIRECT", "1");
         set_env_var("STRATA_DEC_HANDOFF_BF16", nullptr);
         strata::agx::reset_env_for_tests();
@@ -728,11 +728,11 @@ int main() {
             bytes_equal(got_inj_ref.data(), got_inj_agx.data(), inj_b, "3b_p2p_unpack_inj");
         }
 
-        // 3c. BOTH STRATA_DEC_HANDOFF_BF16=1 AND STRATA_DEC_P2P_DIRECT=1 set -> BF16 pow2-FP16 MUST take precedence!
+        // 3c. BOTH STRATA_DEC_HANDOFF_BF16=1 AND STRATA_DEC_P2P_DIRECT=1 set -> BF16 pow2-FP16 MUST take precedence.
         set_env_var("STRATA_DEC_P2P_DIRECT", "1");
         set_env_var("STRATA_DEC_HANDOFF_BF16", "1");
         strata::agx::reset_env_for_tests();
-        // Pack d_hout using pow2-FP16, then unpack via verifier_try_unpack_handoff_agx(ext, ...) and compare to pow2-FP16 ref!
+        // Pack d_hout using pow2-FP16, then unpack via verifier_try_unpack_handoff_agx(ext, ...) and compare to pow2-FP16 ref.
         const bool ok_pack = strata::agx::verifier_try_pack_handoff_agx(
             ext, d_hout, static_cast<int64_t>(hb_floats), T, kN, kHC, d_R_src, d_bo_ref, d_inj_src, cs);
         check_cuda(cudaMemsetAsync(d_R_dst, 0xBB, r_b, cs), "poison R_dst 3c");
@@ -756,11 +756,11 @@ int main() {
             bytes_equal(got_ref.data(), got_agx.data(), bo_b, "3c_bf16_precedence_bo");
         }
 
-        // 3d. Verify verifier_try_dec_p2p_push_r_inj_agx & verifier_try_decode_epilogue_agx decline on BF16=1 and G==2!
+        // 3d. Verify verifier_try_dec_p2p_push_r_inj_agx & verifier_try_decode_epilogue_agx decline on BF16=1 and G==2.
         check_cuda(cudaMemsetAsync(d_hout, 0xDD, hand_floats * 4, cs), "poison hout 3d");
         strata::agx::verifier_try_dec_p2p_push_r_inj_agx(
             ext, d_hout, T, 0, T, kN, kHC, 0, false, false, false, false, d_R_src, d_inj_src, cs);
-        // Also test G==2 with P2P_DIRECT=1 alone: must fail closed!
+        // Also test G==2 with P2P_DIRECT=1 alone: must fail closed.
         set_env_var("STRATA_DEC_HANDOFF_BF16", nullptr);
         strata::agx::reset_env_for_tests();
         strata::agx::verifier_try_dec_p2p_push_r_inj_agx(
@@ -778,7 +778,7 @@ int main() {
 
         // 3e. Fresh VerifierExt initialized with STRATA_DEC_P2P_DIRECT=0 + STRATA_DEC_P2P_DIRECT_W32=1:
         //     verifies p2p_stream & d_unpack_sem_ctr init purely from W32, G==2 grp=1 fail-closed,
-        //     pack/publish partial-fallback state reset, and bit-exact T=32 local VRAM unpack!
+        //     pack/publish partial-fallback state reset, and bit-exact T=32 local VRAM unpack.
         set_env_var("STRATA_DEC_P2P_DIRECT", nullptr);
         set_env_var("STRATA_DEC_P2P_DIRECT_W32", "1");
         set_env_var("STRATA_DEC_HANDOFF_BF16", nullptr);

@@ -879,7 +879,7 @@ void test_odd_tails_and_ragged_windows() {
     std::printf("  [OK] Odd/tail global shapes N={1..513} (kernel vs FP64): worst max_abs_err=%.3e (<1e-3), min_cos=%.8f\n",
                 worst_err, worst_cos);
 
-    // 2. Ragged / windowed cu_seqlens (including empty window [17, 17) and non-multiple-of-64 windows!)
+    // 2. Ragged / windowed cu_seqlens (including empty window [17, 17) and non-multiple-of-64 windows)
     const std::vector<int> cu = {0, 17, 17, 81, 146, 300};
     const int N_rag = cu.back();
     const int H_rag = 4;
@@ -901,7 +901,7 @@ void test_odd_tails_and_ragged_windows() {
     CHECK(err_r.max_abs_err < 1e-3, "Ragged cu_seqlens FA2 kernel max_abs_err must be < 1e-3");
     CHECK(err_r.min_row_cosine > 0.999999, "Ragged cu_seqlens FA2 kernel min_row_cosine must be > 0.999999");
 
-    // Cross-window isolation canary: corrupt window 0's K/V and verify windows 2..4 remain bit-identical!
+    // Cross-window isolation canary: corrupt window 0's K/V and verify windows 2..4 remain bit-identical.
     auto kr16_mut = kr16;
     auto vr16_mut = vr16;
     for (int t = 0; t < 17; ++t) {
@@ -999,16 +999,16 @@ void test_precision_audit_fp16_bf16_int8() {
         row("[E2E vs FP64(FP32-in)] INT8 Q/K/V smooth", m_i8_full);
 
         // Hard gates for shipped primary kernel (AGX FA2 FP16->FP32):
-        // 1. Kernel-internal math parity vs FP64 on identical FP16 inputs: strictly < 1e-3 even with extreme outliers!
+        // 1. Kernel-internal math parity vs FP64 on identical FP16 inputs: strictly < 1e-3 even with extreme outliers.
         CHECK(m_fa2_f16_kern.max_abs_err < 1e-3, "AGX FA2 FP16->FP32 kernel error must be < 1e-3 vs FP64(FP16-in)");
         CHECK(m_fa2_f16_kern.min_row_cosine > 0.999999, "AGX FA2 FP16->FP32 kernel cosine must be > 0.999999");
-        // 2. End-to-end vs unquantized FP64: strictly better than upstream baseline multi-pass d_S!
+        // 2. End-to-end vs unquantized FP64: strictly better than upstream baseline multi-pass d_S.
         CHECK(m_fa2_f16.rmse < m_base.rmse, "AGX FA2 FP16->FP32 E2E RMSE must strictly beat baseline d_S");
         CHECK(m_fa2_f16.max_abs_err < m_base.max_abs_err, "AGX FA2 FP16->FP32 E2E max_abs must strictly beat baseline d_S");
         if (!s.with_outliers) {
             CHECK(m_fa2_f16.max_abs_err < 1e-3, "Standard 1px micro-text E2E max_abs_err must be < 1e-3");
         }
-        // 3. Prove INT8 Q/K/V degrades precision > 10x vs FP16->FP32 FA2 on 1px micro-text features!
+        // 3. Prove INT8 Q/K/V degrades precision > 10x vs FP16->FP32 FA2 on 1px micro-text features.
         CHECK(m_i8_full.max_abs_err > 10.0 * m_fa2_f16.max_abs_err || m_i8_full.max_abs_err > 1e-2,
               "INT8 full quantization must be confirmed to exceed 1e-2 on 1px micro-text features");
     }
@@ -1321,7 +1321,7 @@ std::vector<float> simulate_vit_fp8_fa2_hd72(
                             }
                         }
 
-                        // P @ V_T (exact 9 N-tiles, non-transposed ldmatrix layout!)
+                        // P @ V_T (exact 9 N-tiles, non-transposed ldmatrix layout)
                         for (int kp = 0; kp < 2; ++kp) {
                             for (int dt = 0; dt < 9; ++dt) {
                                 std::array<uint32_t, 32> vb0{}, vb1{};
@@ -1398,7 +1398,7 @@ void test_fp8_fa2_env_perm_and_accuracy() {
     set_env_var("STRATA_VIT_FP8_FA2_PROTECT_ENDS", nullptr);
     set_env_var("STRATA_VIT_FP8_PROTECT_ENDS", nullptr);
 
-    // 27-layer Qwen4 ViT endpoint protection (protect_ends=2 -> layers 0,1,25,26 stay in FP16 FA2!).
+    // 27-layer Qwen4 ViT endpoint protection (protect_ends=2 -> layers 0,1,25,26 stay in FP16 FA2).
     for (int l = 0; l < 27; ++l) {
         const bool want = (l >= 2 && l <= 24);
         CHECK(vit_fp8_fa2_layer_eligible(l, 27, 2) == want, "protect_ends=2 must protect {0,1,25,26}");
@@ -1409,7 +1409,7 @@ void test_fp8_fa2_env_perm_and_accuracy() {
     CHECK(vit_fa2_out_kind_from_mat(3) == kVitFa2OutF32, "K_BH -> OutF32");
     CHECK(vit_fa2_out_kind_from_mat(4) == kVitFa2OutHF, "K_HF -> OutHF");
 
-    // 2. Verify vit_fp8_fa2_perm16 is a strict bijection on [0..63] matching m16n8k32 C->A handoff!
+    // 2. Verify vit_fp8_fa2_perm16 is a strict bijection on [0..63] matching m16n8k32 C->A handoff.
     std::array<bool, 64> seen{};
     for (int k = 0; k < 64; ++k) {
         const int p = vit_fp8_fa2_perm16(k);
@@ -1443,7 +1443,7 @@ void test_fp8_fa2_env_perm_and_accuracy() {
         const int H = (N <= 129) ? 4 : 2;
         std::vector<float> q, k, v;
         make_microtext_vit_qkv(N, H, 8801ull + static_cast<uint64_t>(idx) * 53ull, false, q, k, v);
-        // Inject strong per-channel K & V DC biases (+7.5 K, +3.5/-1.25 V) to verify Smooth-K & Smooth-V!
+        // Inject strong per-channel K & V DC biases (+7.5 K, +3.5/-1.25 V) to verify Smooth-K & Smooth-V.
         for (int t = 0; t < N; ++t) {
             for (int d = 0; d < H * HD; ++d) {
                 const int hd = d % HD;
@@ -1472,7 +1472,7 @@ void test_fp8_fa2_env_perm_and_accuracy() {
         worst_err = std::max(worst_err, m.max_abs_err);
         CHECK(m.min_row_cosine > 0.9995, "FP8 FA2 odd-tail min_row_cosine must exceed 0.9995");
 
-        // Verify direct HF epilogue is 0-ULP bit-exact to FP32 output + clamped FP16 k_cast!
+        // Verify direct HF epilogue is 0-ULP bit-exact to FP32 output + clamped FP16 k_cast.
         bool exact_hf = true;
         for (size_t i = 0; i < got_f32.size(); ++i) {
             if (got_hf_bits[i] != clamp_f32_to_hf(got_f32[i])) {
@@ -1484,7 +1484,7 @@ void test_fp8_fa2_env_perm_and_accuracy() {
         (void) got_hf;
     }
 
-    // 4. Ragged cu_seqlens FP8 FA2 parity + extreme 45-logit outlier stress + zero cross-window leakage!
+    // 4. Ragged cu_seqlens FP8 FA2 parity + extreme 45-logit outlier stress + zero cross-window leakage.
     const std::vector<int> cu = {0, 17, 17, 81, 146, 300};
     const int N_rag = cu.back();
     const int H_rag = 4;

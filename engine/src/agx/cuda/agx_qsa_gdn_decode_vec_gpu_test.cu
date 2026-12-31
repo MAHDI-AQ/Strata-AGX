@@ -326,7 +326,7 @@ void run_suite1_gdn_groups(cudaStream_t st) {
         check_memcmp_zero(xq_ref.data(), xq_got.data(), xq_ref.size(),
                           (std::string("gdn_ro_q8_xq_") + cs.name).c_str());
 
-        // 1c. Commit state_only=true (y must remain untouched 0xCD!)
+        // 1c. Commit state_only=true (y must remain untouched 0xCD)
         reset_states();
         gdn_step_norm_groups(grp_ref, d_h.ptr, kConvC, d_gate.ptr, d_beta.ptr, d_z.ptr,
                              d_gamma.ptr, eps, d_y_ref.ptr, kHK, kHV, true, st, true);
@@ -452,7 +452,7 @@ void run_suite2_qsa_q4_vec128(cudaStream_t st) {
         d_v_pools[p].alloc(pool_bytes, static_cast<uint8_t>(0x38u + p));
         d_pt_pools[p].alloc(kPagesPerPool, static_cast<uint8_t>(0x40u + p));
 
-        // Populate all physical pages via upstream kv_append_q4, then mask page 3 (-1) to test srow < 0!
+        // Populate all physical pages via upstream kv_append_q4, then mask page 3 (-1) to test srow < 0.
         std::vector<int32_t> pt_init(kPagesPerPool);
         for (int pg = 0; pg < kPagesPerPool; ++pg) pt_init[pg] = (pg * 3 + p) % kPagesPerPool;
         d_pt_pools[p].upload(pt_init);
@@ -468,7 +468,7 @@ void run_suite2_qsa_q4_vec128(cudaStream_t st) {
                      d_kf.ptr, d_vf.ptr, shapes, st);
         CK(cudaStreamSynchronize(st));
 
-        // Mask page 3 as -1 (non-resident) so cells in [192..255] produce srow < 0!
+        // Mask page 3 as -1 (non-resident) so cells in [192..255] produce srow < 0.
         pt_init[3] = -1;
         d_pt_pools[p].upload(pt_init);
 
@@ -528,7 +528,7 @@ void run_suite2_qsa_q4_vec128(cudaStream_t st) {
                 h_steps[r * kStepCount + kStepPos]   = std::max(0, width - 1);
                 h_steps[r * kStepCount + kStepWidth] = width;
                 for (int j = 0; j < cap; ++j) {
-                    // Mix valid cells and masked page-3 cells ([192..255]); make chunk 1 (64..127) on r==2 all-masked!
+                    // Mix valid cells and masked page-3 cells ([192..255]); make chunk 1 (64..127) on r==2 all-masked.
                     if (r == 2 && j >= 64 && j < 128) {
                         h_ids[static_cast<size_t>(r) * cap + j] = 192 + (j & 63);
                     } else {
@@ -673,7 +673,7 @@ void run_suite2_qsa_q4_vec128(cudaStream_t st) {
                 }
                 CHECK(std::isfinite(max_err) && max_err < 1e-4f, "worksteal_t32 numerical parity failed");
 
-                // Gate epilogue compatibility: when STRATA_DEC_QSA_GATE_EPILOGUE=1 and worksteal master=0, yield!
+                // Gate epilogue compatibility: when STRATA_DEC_QSA_GATE_EPILOGUE=1 and worksteal master=0, yield.
                 set_env_var("STRATA_DEC_QSA_GATE_EPILOGUE", "1");
                 strata::agx::reset_env_for_tests();
                 CHECK(!strata::agx::try_qsa_decode_attn_worksteal_slots_agx(

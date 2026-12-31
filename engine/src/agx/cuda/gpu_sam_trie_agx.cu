@@ -3,7 +3,7 @@
 // and `STRATA_MTP_SAM_DIRECT_HANDOFF=1` CUDA 12.4+ CU_GRAPH_COND_TYPE_IF, all default=0).
 //
 // Self-contained -rdc=false CUDA sidecar TU compiled into `strata_kernels` (strict integer ops,
-// zero -use_fast_math, 0 STACK / 0 LOCAL spills across sm_86 and sm_89).
+// zero -use_fast_math, 0 B ptxas reg-spills across sm_86 and sm_89).
 
 #include "strata/agx/gpu_sam_trie.hpp"
 #include "strata/agx/cuda_capture_guard.hpp"
@@ -382,7 +382,7 @@ __global__ void gpu_sam_ingest_accepted_agx_kernel(GpuSamTrieDevView view,
         m.active = 1u;
     }
 
-    // Step 4 (Optional Tenant-Scoped Arctic Dual-Tree): Race-free disjoint CTA slice ingest into shared 1M ring!
+    // Step 4 (Optional Tenant-Scoped Arctic Dual-Tree): Race-free disjoint CTA slice ingest into shared 1M ring.
     // Each CTA claims its OWN disjoint [sh_base .. sh_base + pfx_len + n_acc) via atomicCAS, stamps
     // its OWN per-slot tenant key (`slot_ep`) into per-token `sh_ep[rp]`, and hashes STRICTLY inside its own
     // slice (0 inter-CTA RAW hazards, 0 cross-tenant bleed; fail-closed skip when `slot_ep == 0`).
@@ -394,7 +394,7 @@ __global__ void gpu_sam_ingest_accepted_agx_kernel(GpuSamTrieDevView view,
         const uint32_t total_claim = slice_n + 1u;  // +1 trailing slice-boundary sentinel (-1, ep=0)
         if (tid == 0) {
             GpuSamSharedMeta* sm = view.shared_meta_ptr();
-            // Lock-free atomicCAS wrap-reset at 24-bit position cap (matches HostRef, zero 16.7M wedge!).
+            // Lock-free atomicCAS wrap-reset at 24-bit position cap (matches HostRef, zero 16.7M wedge).
             uint32_t old_len = sm->total_len;
             uint32_t claimed = 0u;
             for (;;) {
@@ -447,7 +447,7 @@ __global__ void gpu_sam_ingest_accepted_agx_kernel(GpuSamTrieDevView view,
                 const uint32_t pos = sh_pos_begin + static_cast<uint32_t>(pi);
                 const int ord = gpu_sam::order_len(o);
                 uint32_t set_idx = 0xFFFFFFFFu, tag32 = 0u, way_hint = 0u;
-                // Strictly bounded >= sh_base -> NEVER reads outside this CTA's disjoint slice!
+                // Strictly bounded >= sh_base -> NEVER reads outside this CTA's disjoint slice.
                 if (pos >= sh_base + static_cast<uint32_t>(ord - 1) &&
                     gpu_sam::hash_ngram_ring_masked(sh_ring, pos, ord, kGpuSamArcticSharedMask,
                                                     kGpuSamSharedSlotId, ad_ep, static_cast<uint32_t>(o),
@@ -723,7 +723,7 @@ __device__ __forceinline__ void sam_lookup_core_device(
             }
 
             // Stage 2b: Tenant-Scoped Arctic Dual-Tree shared cross-agent fallback (local first -> shared
-            // ONLY if ad_ep != 0 && shared_lcs >= max(6, local_lcs + 1) AND per-token tenant key matches!)
+            // ONLY if ad_ep != 0 && shared_lcs >= max(6, local_lcs + 1) AND per-token tenant key matches)
             uint32_t sh_total = 0u;
             if (view.shared_active != 0u && batch.arctic_shared != 0u && can_probe_shared &&
                 ad_ep != kGpuSamNoTenantKey) {
@@ -920,7 +920,7 @@ __global__ void gpu_sam_lookup_drafts_indirect_cond_agx_kernel(GpuSamTrieDevView
                                                                unsigned long long cond_handle_raw) {
     if (d_batch == nullptr) return;
     // Coherently load CPU-mutated mapped GpuSamLookupBatch via ld.global.cv into SMEM so NVCC
-    // never emits non-coherent LDG.E.CONSTANT / stale L1 loads across replayed CUDA Graphs!
+    // never emits non-coherent LDG.E.CONSTANT / stale L1 loads across replayed CUDA Graphs.
     __shared__ GpuSamLookupBatch s_batch;
     const uint32_t* src_w = reinterpret_cast<const uint32_t*>(d_batch);
     uint32_t* dst_w = reinterpret_cast<uint32_t*>(&s_batch);
@@ -933,11 +933,10 @@ __global__ void gpu_sam_lookup_drafts_indirect_cond_agx_kernel(GpuSamTrieDevView
 }
 
 bool stream_is_capturing(cudaStream_t s) noexcept {
-    if (s == nullptr) return false;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &st) != cudaSuccess) {
         (void) cudaGetLastError();
-        return false;
+        return true;  // Fail closed on capture query error.
     }
     return st != cudaStreamCaptureStatusNone;
 }

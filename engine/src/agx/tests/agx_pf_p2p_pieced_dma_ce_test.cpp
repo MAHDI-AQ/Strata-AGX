@@ -61,7 +61,7 @@ void test_pieced_plan_partition_and_alignment() {
         CHECK(!p3.active, "32 KiB < 64 KiB crossover stays inline");
     }
 
-    // 2. Full 4096-token BF16 chunk (4096 x 8192 x 2 = 64 MiB): 4 exact 16 MiB pieces, early-queued!
+    // 2. Full 4096-token BF16 chunk (4096 x 8192 x 2 = 64 MiB): 4 exact 16 MiB pieces, early-queued.
     {
         const size_t row_bytes = 8192u * 2u;  // 16 KiB/row BF16
         const auto p = pf_p2p_compute_pieced_plan(true, true, false, 4096, row_bytes, 4, true);
@@ -82,7 +82,7 @@ void test_pieced_plan_partition_and_alignment() {
         CHECK(sum_rows == 4096 && sum_bytes == p.total_bytes, "exact coverage of 4096 rows");
     }
 
-    // 3. Odd prime token count (T=1337, BF16 16 KiB/row): exact partition with zero dropped/overlapping rows!
+    // 3. Odd prime token count (T=1337, BF16 16 KiB/row): exact partition with zero dropped/overlapping rows.
     {
         const size_t row_bytes = 16384u;
         const auto p = pf_p2p_compute_pieced_plan(true, true, false, 1337, row_bytes, 4, false);
@@ -102,14 +102,14 @@ void test_pieced_plan_partition_and_alignment() {
         CHECK(cur_row == 1337 && cur_off == 1337u * row_bytes, "odd-T exact full coverage");
     }
 
-    // 4. Medium token count below kPfP2pPiecedMinTokens (T=128, 16 KiB/row = 2 MiB): single piece!
+    // 4. Medium token count below kPfP2pPiecedMinTokens (T=128, 16 KiB/row = 2 MiB): single piece.
     {
         const auto p = pf_p2p_compute_pieced_plan(true, true, false, 128, 16384u, 4, true);
         CHECK(p.active && p.num_pieces == 1, "T=128 < 256 emits 1 contiguous piece");
         CHECK(p.pieces[0].row_begin == 0 && p.pieces[0].num_rows == 128, "T=128 exact range");
     }
 
-    // 5. Small per-row width causing piece-count halving (T=256, row_bytes=512 -> 128 KiB total -> 2 pieces of 64 KiB!)
+    // 5. Small per-row width causing piece-count halving (T=256, row_bytes=512 -> 128 KiB total -> 2 pieces of 64 KiB)
     {
         const auto p = pf_p2p_compute_pieced_plan(true, true, false, 256, 512u, 4, true);
         CHECK(p.active && p.num_pieces == 2, "128 KiB halves 4 -> 2 pieces to keep each >= 64 KiB");

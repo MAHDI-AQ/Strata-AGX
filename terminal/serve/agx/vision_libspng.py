@@ -1,4 +1,4 @@
-"""Strata-AGX Opt-In Fast PNG Decode (`K-S35 #2`: `STRATA_VISION_LIBSPNG=1`).
+"""Strata-AGX Opt-In Fast PNG Decode (`STRATA_VISION_LIBSPNG=1`).
 
 Provides:
   - Opt-in `STRATA_VISION_LIBSPNG=1` (strict `default=0`) C `libspng` (+ `libdeflate`) fast PNG
@@ -20,10 +20,25 @@ import struct
 import threading
 from typing import Any, Sequence
 
-try:
-    from PIL import Image as _PILImage
-except Exception:  # noqa: BLE001
-    _PILImage = None
+_PIL_UNSET = object()
+_PIL_CACHE: Any = _PIL_UNSET
+
+
+def _get_pil():
+    global _PIL_CACHE
+    if _PIL_CACHE is _PIL_UNSET:
+        try:
+            from PIL import Image as _pil_mod
+            _PIL_CACHE = _pil_mod
+        except Exception:  # noqa: BLE001
+            _PIL_CACHE = None
+    return _PIL_CACHE
+
+
+def __getattr__(name: str):
+    if name == "_PILImage":
+        return _get_pil()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -116,7 +131,10 @@ def _load_libspng(*, force_reload: bool = False) -> ctypes.CDLL | None:
         explicit = os.environ.get("STRATA_LIBSPNG_PATH", "").strip()
         if explicit:
             candidates.append(explicit)
-        found = ctypes.util.find_library("spng")
+        try:
+            found = ctypes.util.find_library("spng")
+        except (KeyError, OSError):
+            found = None
         if found:
             candidates.append(found)
         if os.name == "nt":
@@ -157,6 +175,15 @@ def probe_png_ihdr(data: bytes | bytearray | memoryview) -> tuple[int, int, int,
     return int(w), int(h), int(bit_depth), int(color_type), int(interlace)
 
 
+_MAX_PNG_SIDE = 32768
+_MAX_PNG_PIXELS = 89_478_485
+
+
+def _validate_png_dims(w: int, h: int) -> None:
+    if w <= 0 or h <= 0 or w > _MAX_PNG_SIDE or h > _MAX_PNG_SIDE or (w * h) > _MAX_PNG_PIXELS:
+        raise ValueError(f"PNG dimensions exceed decompression safety cap: {w}x{h}")
+
+
 def _decode_with_libspng(data: bytes | bytearray | memoryview) -> tuple[int, int, bytes] | None:
     """Attempt fast C `libspng` 8-bit RGB/RGBA -> RGB8 decode; return None to fail closed to Pillow/stdlib."""
     lib = _load_libspng()
@@ -165,12 +192,13 @@ def _decode_with_libspng(data: bytes | bytearray | memoryview) -> tuple[int, int
     ihdr_info = probe_png_ihdr(data)
     if ihdr_info is None:
         return None
-    _w, _h, bit_depth, color_type, interlace = ihdr_info
+    w, h, bit_depth, color_type, interlace = ihdr_info
+    _validate_png_dims(w, h)
     # Restrict fast path to exact 8-bit non-interlaced RGB/RGBA (guaranteed 0-LSB memcmp==0 vs stb_image & Pillow).
     if bit_depth != 8 or interlace != 0 or color_type not in (SPNG_COLOR_TYPE_TRUECOLOR, SPNG_COLOR_TYPE_TRUECOLOR_ALPHA):
         return None
 
-    raw_bytes = data if isinstance(data, (bytes, bytearray)) else bytes(data)
+    raw_bytes = data if isinstance(data, bytes) else bytes(data)
     ctx = lib.spng_ctx_new(0)
     if not ctx:
         return None
@@ -185,6 +213,7 @@ def _decode_with_libspng(data: bytes | bytearray | memoryview) -> tuple[int, int
         if lib.spng_decoded_image_size(ctx, SPNG_FMT_RGB8, ctypes.byref(out_size)) != 0:
             return None
         nbytes = int(out_size.value)
+        _validate_png_dims(int(ihdr.width), int(ihdr.height))
         expected = int(ihdr.width) * int(ihdr.height) * 3
         if nbytes != expected or nbytes <= 0:
             return None
@@ -207,16 +236,21 @@ def decode_png_rgb8(
     fails closed cleanly to Pillow (`PIL.Image`) or pure-stdlib PNG decoding if `libspng` is
     absent or declines the PNG format.
     """
+    ihdr_info = probe_png_ihdr(data)
+    if ihdr_info is not None:
+        _validate_png_dims(ihdr_info[0], ihdr_info[1])
     use_spng = vision_libspng_enabled() if prefer_libspng is None else bool(prefer_libspng)
     if use_spng:
         fast = _decode_with_libspng(data)
         if fast is not None:
             return fast
-    if _PILImage is not None:
+    pil = _get_pil()
+    if pil is not None:
         raw_b = data if isinstance(data, bytes) else bytes(data)
-        with _PILImage.open(io.BytesIO(raw_b)) as im:
-            im.load()
+        with pil.open(io.BytesIO(raw_b)) as im:
             w, h = im.size
+            _validate_png_dims(int(w), int(h))
+            im.load()
             if im.mode != "RGB":
                 im = im.convert("RGB")
             rgb = im.tobytes()
@@ -252,8 +286,20 @@ def decode_png_batch_parallel(
         return []
     if len(items) == 1:
         return [decode_png_rgb8(items[0], prefer_libspng=prefer_libspng)]
+    cap = max(1, int(max_workers))
+    if cap == 1:
+        return [decode_png_rgb8(raw, prefer_libspng=prefer_libspng) for raw in items]
     pool = _get_decode_pool()
-    futs = [pool.submit(decode_png_rgb8, raw, prefer_libspng=prefer_libspng) for raw in items]
+    if cap >= len(items):
+        futs = [pool.submit(decode_png_rgb8, raw, prefer_libspng=prefer_libspng) for raw in items]
+        return [f.result() for f in futs]
+    sem = threading.Semaphore(cap)
+
+    def _run_capped(raw: bytes | bytearray | memoryview) -> tuple[int, int, bytes]:
+        with sem:
+            return decode_png_rgb8(raw, prefer_libspng=prefer_libspng)
+
+    futs = [pool.submit(_run_capped, raw) for raw in items]
     return [f.result() for f in futs]
 
 

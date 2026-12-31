@@ -1,13 +1,15 @@
-// src/agx/env.cpp - Centralized Strata-AGX environment switch registry & Ruling 4 hook.
+// src/agx/env.cpp - Centralized Strata-AGX environment switch registry & NVIDIA defaults filter hook.
 #include "strata/agx/env.hpp"
 #include "strata/agx/marlin_runtime_agx.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -18,9 +20,23 @@ namespace {
 bool env_flag(const char* name, bool def = false) noexcept {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return def;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    return std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    size_t len = std::strlen(v);
+    while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t' || v[len - 1] == '\r' || v[len - 1] == '\n')) --len;
+    if (len == 0) return def;
+    auto eq_ci = [&](const char* lit) noexcept -> bool {
+        const size_t n = std::strlen(lit);
+        if (len != n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char c = static_cast<unsigned char>(v[i]);
+            if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+            if (c != static_cast<unsigned char>(lit[i])) return false;
+        }
+        return true;
+    };
+    if (eq_ci("0") || eq_ci("false") || eq_ci("off") || eq_ci("no")) return false;
+    if (eq_ci("1") || eq_ci("true") || eq_ci("on") || eq_ci("yes")) return true;
+    return def;
 }
 
 int env_int(const char* name, int def = 0) noexcept {
@@ -32,8 +48,14 @@ int env_int(const char* name, int def = 0) noexcept {
 uint64_t env_u64(const char* name, uint64_t def = 0) noexcept {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return def;
-    const long long x = std::atoll(v);
-    return x > 0 ? static_cast<uint64_t>(x) : 0ull;
+    while (*v == ' ' || *v == '\t') ++v;
+    if (*v == '\0') return def;
+    if (*v == '-') return 0ull;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long x = std::strtoull(v, &end, 10);
+    if (end == v || errno == ERANGE) return def;
+    return static_cast<uint64_t>(x);
 }
 
 float env_float(const char* name, float def, float lo, float hi) noexcept {
@@ -121,7 +143,7 @@ EnvFlags load_env_flags() noexcept {
     f.graph_lazy_capture_hits = std::clamp(env_int("STRATA_GRAPH_LAZY_CAPTURE_HITS", 0), 0, 1024);
     f.graph_coalesce         = env_flag("STRATA_GRAPH_COALESCE", false) || env_flag("STRATA_QWEN4_GRAPH_COALESCE", false);
     f.batch_graph_cap        = std::max(0, env_int("STRATA_BATCH_GRAPH_CAP", 0));
-    f.gdn_pingpong           = env_flag("STRATA_GDN_PINGPONG", false);
+    f.gdn_pingpong           = env_flag("STRATA_GDN_PINGPONG", false);  // deprecated 1-release compatibility no-op
     f.split_head_bm64_topk64 = env_flag("STRATA_SPLIT_HEAD_BM64_TOPK64", false);
     f.split_head_bm64_grammar_mask = env_flag("STRATA_SPLIT_HEAD_BM64_GRAMMAR_MASK", false);
     f.split_head_dist_topk   = env_flag("STRATA_SPLIT_HEAD_DIST_TOPK", false);
@@ -182,7 +204,7 @@ EnvFlags load_env_flags() noexcept {
     {
         const int t32_v = env_int("STRATA_T32_DENSE_EXACT", 0);
         f.t32_dense_exact_on = (t32_v >= 1 && t32_v <= 3) || env_flag("STRATA_T32_DENSE_EXACT", false) ||
-                               env_flag("STRATA_T32_DENSE_2CTA", false) || env_flag("STRATA_DENSE_Q6K_NOSPILL", false);
+                               env_flag("STRATA_T32_DENSE_2CTA", false);
         const char* pw = std::getenv("STRATA_PIPED_MTP_WIDE");
         if (pw == nullptr || pw[0] == '\0' || (pw[0] == '0' && pw[1] == '\0') ||
             std::strcmp(pw, "false") == 0 || std::strcmp(pw, "FALSE") == 0 ||
@@ -233,6 +255,8 @@ EnvFlags load_env_flags() noexcept {
     f.dc_direct_write        = env_flag("STRATA_DC_DIRECT_WRITE", false);
     f.qsa_smem_carveout      = env_flag("STRATA_QSA_SMEM_CARVEOUT", false);
     f.qsa_splitkv_worksteal  = env_flag("STRATA_QSA_SPLITKV_WORKSTEAL", false);
+    f.qsa_splitkv_worksteal_streamed_only = env_flag("STRATA_QSA_SPLITKV_WORKSTEAL_STREAMED_ONLY", false);
+    f.qsa_splitkv_worksteal_min_ctx       = std::max(0, env_int("STRATA_QSA_SPLITKV_WORKSTEAL_MIN_CTX", 0));
 
     f.batch_admit            = env_flag("STRATA_BATCH_ADMIT", false);
     f.batch_admit_max        = std::clamp(env_int("STRATA_BATCH_ADMIT_MAX", 8), 1, 64);
@@ -280,8 +304,19 @@ EnvFlags load_env_flags() noexcept {
     f.gdn_kgrp128            = env_flag("STRATA_GDN_KGRP128", false);
     f.gdn_flashqla           = env_flag("STRATA_GDN_FLASHQLA", false);
     {
-        const int v2 = env_int("STRATA_GDN_FLASHQLA_V2", 0);
-        f.gdn_flashqla_v2 = (v2 > 0) ? v2 : (env_flag("STRATA_GDN_FLASHQLA_V2", false) ? 1 : 0);
+        const char* v = std::getenv("STRATA_GDN_FLASHQLA_V2");
+        if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
+            f.gdn_flashqla_v2 = 0;
+        } else {
+            const int n = std::atoi(v);
+            if (n > 0) {
+                f.gdn_flashqla_v2 = n;
+            } else {
+                const bool b = (std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
+                                std::strcmp(v, "on") == 0);
+                f.gdn_flashqla_v2 = b ? 1 : 0;
+            }
+        }
     }
     {
         const char* rssm_v = std::getenv("STRATA_GDN_REPLAY_SSM");
@@ -311,9 +346,21 @@ EnvFlags load_env_flags() noexcept {
     f.pf_w8i8_kgrp           = env_int("STRATA_PF_W8I8_KGRP", 0);
     {
         const char* r = std::getenv("STRATA_PF_W8A8_RESERVE_MIB");
-        f.pf_w8a8_reserve_mib = (r != nullptr && r[0] != '\0') ? std::max<int64_t>(0, std::atoll(r)) : 3072ll;
+        int64_t parsed = 3072ll;
+        if (r != nullptr && r[0] != '\0') {
+            while (*r == ' ' || *r == '\t') ++r;
+            if (*r != '\0') {
+                char* end = nullptr;
+                errno = 0;
+                const long long v = std::strtoll(r, &end, 10);
+                if (end != r && errno != ERANGE) {
+                    while (*end == ' ' || *end == '\t') ++end;
+                    if (*end == '\0' && v >= 0) parsed = static_cast<int64_t>(v);
+                }
+            }
+        }
+        f.pf_w8a8_reserve_mib = parsed;
     }
-    f.pf_handoff_bf16        = env_flag("STRATA_PF_HANDOFF_BF16", false);
     {
         const int p2p_d = env_int("STRATA_PF_P2P_DIRECT", 0);
         f.pf_p2p_direct = (p2p_d == 2) ? 2 : ((p2p_d == 1) ? 1 : 0);
@@ -364,12 +411,11 @@ EnvFlags load_env_flags() noexcept {
     }
     f.kv_turboquant          = std::clamp(env_int("STRATA_KV_TURBOQUANT", 0), 0, 6);
 
-    f.qsa_idx_fp8            = env_flag("STRATA_QSA_IDX_FP8", false);
+    f.qsa_idx_fp8            = env_flag("STRATA_QSA_IDX_FP8", false);  // deprecated 1-release compatibility no-op
     f.qsa_indexer_tc         = std::clamp(env_int("STRATA_QSA_INDEXER_TC", 0), 0, 4);
     f.qsa_indexer_tc_zeroshadow = std::clamp(env_int("STRATA_QSA_INDEXER_TC_ZEROSHADOW", 0), 0, 2);
     f.qsa_zs_pf_tiled        = env_flag("STRATA_QSA_ZS_PF_TILED", false);
-    f.qsa_topk_gvr           = env_flag("STRATA_QSA_TOPK_GVR", false);
-    f.qsa_slot_resolve       = env_flag("STRATA_QSA_SLOT_RESOLVE", false);
+    f.qsa_topk_gvr           = env_flag("STRATA_QSA_TOPK_GVR", false);  // deprecated 1-release compatibility no-op
     f.hc_wide_fused          = env_flag("STRATA_HC_WIDE_FUSED", false);
     f.shm_token_ring         = env_flag("STRATA_SHM_TOKEN_RING", false);
     f.ruling4_filter         = env_flag("STRATA_AGX_RULING4", false);
@@ -448,6 +494,12 @@ EnvFlags load_env_flags() noexcept {
     f.vit_cuda_graph                  = env_flag("STRATA_VIT_CUDA_GRAPH", false);
     f.vision_zero_copy_out            = env_flag("STRATA_VISION_ZERO_COPY_OUT", false);
     f.vision_pipeline_depth           = std::clamp(env_int("STRATA_VISION_PIPELINE_DEPTH", 1), 1, 2);
+
+    f.park_async_pipeline             = env_flag("STRATA_PARK_ASYNC_PIPELINE", false);
+    f.park_spill_queue_depth          = std::clamp(env_int("STRATA_PARK_SPILL_QUEUE_DEPTH", 4), 1, 16);
+    f.park_host_slab_mib              = std::min<uint64_t>(env_u64("STRATA_PARK_HOST_SLAB_MIB", 0), 65536ULL);
+    f.park_host_nt_copy               = env_flag("STRATA_PARK_HOST_NT_COPY", false);
+    f.park_cold_spill_defer           = env_flag("STRATA_PARK_COLD_SPILL_DEFER", false);
     return f;
 }
 
@@ -477,7 +529,7 @@ void reset_env_for_tests() noexcept {
 void filter_nv_defaults(std::vector<std::pair<std::string, std::string>>& t, int major, int minor) {
     if (!env().ruling4_filter) return;
     if (major == 8 && minor == 9) {
-        // Strata-AGX Ruling 4 (sm_89): keep unset defaults clean so explicit serve recipes govern switches.
+        // Strata-AGX sm_89 policy: keep unset defaults clean so explicit serve recipes govern switches.
         t.clear();
         return;
     }
@@ -501,11 +553,26 @@ struct MarlinDeviceSlots {
     std::vector<std::pair<uintptr_t, int16_t>> sorted_slots;
 };
 
+// Wait-free read-mostly publication for Marlin runtime registry:
+// Hot decode/prefill readers perform a single acquire-load on immutable published snapshots with
+// ZERO mutexes and ZERO atomic RMW cache-line bouncing. Writers (boot / tests only) allocate a
+// new immutable snapshot, publish it via release-store, and retain prior snapshots until process
+// exit so concurrent readers never observe UAF and ASan reports 0 leaks.
 struct MarlinRuntimeState {
-    std::mutex mu;
+    std::mutex write_mu;
     std::atomic<bool> any_on{false};
-    std::vector<MarlinLayerSpec> layers;
-    MarlinDeviceSlots devs[64];
+    std::atomic<const std::vector<MarlinLayerSpec>*> layers_snap{nullptr};
+    std::atomic<const MarlinDeviceSlots*> dev_snaps[64]{};
+    std::vector<std::unique_ptr<std::vector<MarlinLayerSpec>>> owned_layers;
+    std::vector<std::unique_ptr<MarlinDeviceSlots>> owned_devs;
+
+    ~MarlinRuntimeState() noexcept {
+        any_on.store(false, std::memory_order_release);
+        layers_snap.store(nullptr, std::memory_order_release);
+        for (int d = 0; d < 64; ++d) {
+            dev_snaps[d].store(nullptr, std::memory_order_release);
+        }
+    }
 };
 
 MarlinRuntimeState& marlin_state() noexcept {
@@ -521,22 +588,26 @@ bool marlin_any_on_agx() noexcept {
 
 bool marlin_layer_on_agx(int64_t layer) noexcept {
     if (!marlin_any_on_agx() || layer < 0) return false;
-    const auto& st = marlin_state();
-    return static_cast<size_t>(layer) < st.layers.size() && st.layers[static_cast<size_t>(layer)].on;
+    const auto* snap = marlin_state().layers_snap.load(std::memory_order_acquire);
+    return snap != nullptr && static_cast<size_t>(layer) < snap->size() &&
+           (*snap)[static_cast<size_t>(layer)].on;
 }
 
 const MarlinLayerSpec& marlin_layer_spec_agx(int64_t layer) noexcept {
     static const MarlinLayerSpec kOff{};
     if (!marlin_any_on_agx() || layer < 0) return kOff;
-    const auto& st = marlin_state();
-    return (static_cast<size_t>(layer) < st.layers.size()) ? st.layers[static_cast<size_t>(layer)] : kOff;
+    const auto* snap = marlin_state().layers_snap.load(std::memory_order_acquire);
+    return (snap != nullptr && static_cast<size_t>(layer) < snap->size())
+               ? (*snap)[static_cast<size_t>(layer)]
+               : kOff;
 }
 
 uint64_t marlin_slot_bytes_agx(int64_t layer, uint64_t raw_bytes) noexcept {
     if (!marlin_any_on_agx() || layer < 0) return raw_bytes;
-    const auto& st = marlin_state();
-    if (static_cast<size_t>(layer) < st.layers.size() && st.layers[static_cast<size_t>(layer)].on) {
-        return st.layers[static_cast<size_t>(layer)].slot_bytes;
+    const auto* snap = marlin_state().layers_snap.load(std::memory_order_acquire);
+    if (snap != nullptr && static_cast<size_t>(layer) < snap->size() &&
+        (*snap)[static_cast<size_t>(layer)].on) {
+        return (*snap)[static_cast<size_t>(layer)].slot_bytes;
     }
     return raw_bytes;
 }
@@ -552,46 +623,59 @@ void marlin_guard_raw_agx(int64_t layer, const char* where) noexcept {
 
 int marlin_lookup_ptr_layer_agx(int dev, const void* ptr) noexcept {
     if (!marlin_any_on_agx() || dev < 0 || dev >= 64 || ptr == nullptr) return -1;
-    const auto& d = marlin_state().devs[dev];
+    const auto* d = marlin_state().dev_snaps[dev].load(std::memory_order_acquire);
+    if (d == nullptr) return -1;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-    if (addr < d.base || addr >= d.end || d.sorted_slots.empty()) return -1;
+    if (addr < d->base || addr >= d->end || d->sorted_slots.empty()) return -1;
     auto it = std::lower_bound(
-        d.sorted_slots.begin(), d.sorted_slots.end(), addr,
+        d->sorted_slots.begin(), d->sorted_slots.end(), addr,
         [](const std::pair<uintptr_t, int16_t>& kv, uintptr_t key) { return kv.first < key; });
-    if (it != d.sorted_slots.end() && it->first == addr) return static_cast<int>(it->second);
+    if (it != d->sorted_slots.end() && it->first == addr) return static_cast<int>(it->second);
     return -1;
 }
 
 void marlin_set_layers_agx(std::vector<MarlinLayerSpec> specs) noexcept {
-    auto& st = marlin_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    bool any = false;
-    for (const auto& s : specs) {
-        if (s.on) { any = true; break; }
+    try {
+        auto& st = marlin_state();
+        std::lock_guard<std::mutex> lk(st.write_mu);
+        bool any = false;
+        for (const auto& s : specs) {
+            if (s.on) { any = true; break; }
+        }
+        auto next = std::make_unique<std::vector<MarlinLayerSpec>>(std::move(specs));
+        const auto* raw = next.get();
+        st.owned_layers.push_back(std::move(next));
+        st.layers_snap.store(raw, std::memory_order_release);
+        st.any_on.store(any, std::memory_order_release);
+    } catch (...) {
+        marlin_state().any_on.store(false, std::memory_order_release);
     }
-    st.layers = std::move(specs);
-    st.any_on.store(any, std::memory_order_release);
 }
 
 void marlin_register_device_slots_agx(int dev, uintptr_t base, uintptr_t end,
                                       std::vector<std::pair<uintptr_t, int16_t>> sorted_slots) noexcept {
     if (dev < 0 || dev >= 64) return;
-    auto& st = marlin_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    st.devs[dev].base = base;
-    st.devs[dev].end = end;
-    st.devs[dev].sorted_slots = std::move(sorted_slots);
+    try {
+        auto& st = marlin_state();
+        std::lock_guard<std::mutex> lk(st.write_mu);
+        auto next = std::make_unique<MarlinDeviceSlots>();
+        next->base = base;
+        next->end = end;
+        next->sorted_slots = std::move(sorted_slots);
+        const auto* raw = next.get();
+        st.owned_devs.push_back(std::move(next));
+        st.dev_snaps[dev].store(raw, std::memory_order_release);
+    } catch (...) {
+    }
 }
 
 void marlin_clear_runtime_for_tests_agx() noexcept {
     auto& st = marlin_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    std::lock_guard<std::mutex> lk(st.write_mu);
     st.any_on.store(false, std::memory_order_release);
-    st.layers.clear();
+    st.layers_snap.store(nullptr, std::memory_order_release);
     for (int d = 0; d < 64; ++d) {
-        st.devs[d].base = 0u;
-        st.devs[d].end = 0u;
-        st.devs[d].sorted_slots.clear();
+        st.dev_snaps[d].store(nullptr, std::memory_order_release);
     }
 }
 

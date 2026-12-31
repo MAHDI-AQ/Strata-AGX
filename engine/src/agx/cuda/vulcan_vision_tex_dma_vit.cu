@@ -75,9 +75,45 @@ using FnNvjpegGetImageInfo = int (*)(NvjpegHandle handle, const unsigned char* d
 using FnNvjpegDecode = int (*)(NvjpegHandle handle, NvjpegState state, const unsigned char* data,
                                size_t length, int output_format, NvjpegImageAbi* dst, cudaStream_t stream);
 
+struct ScopedCudaDevice {
+    int prev = -1;
+    bool switched = false;
+    bool ok = false;
+
+    explicit ScopedCudaDevice(int target) noexcept {
+        if (target < 0) return;
+        const cudaError_t gd = cudaGetDevice(&prev);
+        if (gd == cudaErrorCudartUnloading || gd == cudaErrorContextIsDestroyed) return;
+        if (gd != cudaSuccess) {
+            prev = -1;
+            (void) cudaGetLastError();
+        }
+        if (prev == target) {
+            ok = true;
+            return;
+        }
+        if (cudaSetDevice(target) == cudaSuccess) {
+            switched = true;
+            ok = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+
+    ~ScopedCudaDevice() noexcept {
+        if (switched && prev >= 0) {
+            (void) cudaSetDevice(prev);
+            (void) cudaGetLastError();
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
+
 struct NvjpegDynLib {
+    std::once_flag load_once;
     void* lib_handle = nullptr;
-    bool probed = false;
     bool loaded = false;
     FnNvjpegCreateEx create_ex = nullptr;
     FnNvjpegDestroy destroy = nullptr;
@@ -86,10 +122,7 @@ struct NvjpegDynLib {
     FnNvjpegGetImageInfo get_image_info = nullptr;
     FnNvjpegDecode decode = nullptr;
 
-    bool ensure_loaded() noexcept {
-        if (probed) return loaded;
-        probed = true;
-
+    void load_impl() noexcept {
 #if !defined(_WIN32)
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
         static constexpr const char* kCandidates[] = {
@@ -111,7 +144,7 @@ struct NvjpegDynLib {
                 break;
             }
         }
-        if (lib_handle == nullptr) return false;
+        if (lib_handle == nullptr) return;
         auto sym = [&](const char* s) -> void* { return dlsym(lib_handle, s); };
 #else
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
@@ -126,7 +159,7 @@ struct NvjpegDynLib {
                 break;
             }
         }
-        if (lib_handle == nullptr) return false;
+        if (lib_handle == nullptr) return;
         auto sym = [&](const char* s) -> void* {
             return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib_handle), s));
         };
@@ -138,6 +171,10 @@ struct NvjpegDynLib {
         get_image_info = reinterpret_cast<FnNvjpegGetImageInfo>(sym("nvjpegGetImageInfo"));
         decode         = reinterpret_cast<FnNvjpegDecode>(sym("nvjpegDecode"));
         loaded = (create_ex && destroy && state_create && state_destroy && get_image_info && decode);
+    }
+
+    bool ensure_loaded() noexcept {
+        std::call_once(load_once, [this]() noexcept { load_impl(); });
         return loaded;
     }
 };
@@ -148,7 +185,7 @@ NvjpegDynLib& global_nvjpeg_lib() noexcept {
 }
 
 // =================================================================================================
-// 2. Fixed-Function TEX Patch-Gather Kernels (0 spills, real TEX.B.P in SASS)
+// 2. Fixed-Function TEX Patch-Gather Kernels (0 B ptxas reg-spills, real TEX.B.P in SASS)
 // =================================================================================================
 
 template <typename OutT>
@@ -282,7 +319,7 @@ vulcan_vision_tex_patch_prep_generic_kernel(
     }
 }
 
-/// Zero-spill GPU RGB24 (or GRAY8) -> uchar4 pack kernel for GPU-resident nvJPEG decode.
+/// Zero-reg-spill GPU RGB24 (or GRAY8) -> uchar4 pack kernel for GPU-resident nvJPEG decode.
 __global__ void __launch_bounds__(256, 4)
 vulcan_rgb24_to_uchar4_kernel(
     const uint8_t* __restrict__ src, size_t src_pitch,
@@ -426,12 +463,8 @@ struct VulcanVisionTexCtx {
 
     bool init(int dev) noexcept {
         device = dev;
-        int prev_dev = 0;
-        const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
-        if (cudaSetDevice(device) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
+        ScopedCudaDevice dev_guard(device);
+        if (!dev_guard.ok) return false;
         {
             ScopedCaptureRelaxed relaxed;
             int ae = 0;
@@ -454,10 +487,8 @@ struct VulcanVisionTexCtx {
             if (sync_ev != nullptr) { (void) cudaEventDestroy(sync_ev); sync_ev = nullptr; }
             if (vis_stream != nullptr) { (void) cudaStreamDestroy(vis_stream); vis_stream = nullptr; }
             (void) cudaGetLastError();
-            if (had_prev && prev_dev != device) (void) cudaSetDevice(prev_dev);
             return false;
         }
-        if (had_prev && prev_dev != device) (void) cudaSetDevice(prev_dev);
         return true;
     }
 
@@ -477,9 +508,33 @@ struct VulcanVisionTexCtx {
 
     void teardown() noexcept {
         std::lock_guard<std::mutex> lk(mu);
-        int prev_dev = 0;
-        const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
-        (void) cudaSetDevice(device);
+        int probe_dev = -1;
+        const cudaError_t gd = cudaGetDevice(&probe_dev);
+        if (gd == cudaErrorCudartUnloading || gd == cudaErrorContextIsDestroyed) {
+            for (TexSlot& s : cache) {
+                s.tex = 0;
+                s.arr = nullptr;
+                s.w = s.h = 0;
+                s.linear = false;
+                s.lru_tick = 0;
+            }
+            nvjpeg_state = nullptr;
+            nvjpeg_handle = nullptr;
+            d_jpeg_rgb = nullptr;
+            d_jpeg_rgb_cap = 0;
+            d_jpeg_rgba = nullptr;
+            d_jpeg_rgba_cap = 0;
+            h_pinned_rgba = nullptr;
+            h_pinned_rgba_cap = 0;
+            h_pinned_out = nullptr;
+            h_pinned_out_cap = 0;
+            pinned_rgba_ev = nullptr;
+            sync_ev = nullptr;
+            vis_stream = nullptr;
+            return;
+        }
+        ScopedCudaDevice dev_guard(device);
+        if (!dev_guard.ok) return;
 
         if (vis_stream != nullptr) {
             (void) cudaStreamSynchronize(vis_stream);
@@ -506,8 +561,6 @@ struct VulcanVisionTexCtx {
         if (sync_ev != nullptr) { (void) cudaEventDestroy(sync_ev); sync_ev = nullptr; }
         if (vis_stream != nullptr) { (void) cudaStreamDestroy(vis_stream); vis_stream = nullptr; }
         (void) cudaGetLastError();
-
-        if (had_prev && prev_dev != device) (void) cudaSetDevice(prev_dev);
     }
 
     TexSlot* acquire_tex_slot(int sw, int sh, bool use_linear, cudaStream_t st, std::string& err) noexcept {
@@ -813,9 +866,9 @@ bool vulcan_vision_tex_prepare_rgb8(
     }
     std::lock_guard<std::mutex> lk(ctx->mu);
     const cudaStream_t st = (stream != nullptr) ? static_cast<cudaStream_t>(stream) : ctx->vis_stream;
-    if (cudaSetDevice(ctx->device) != cudaSuccess) {
+    ScopedCudaDevice dev_guard(ctx->device);
+    if (!dev_guard.ok) {
         err = "vulcan_vision_tex_prepare_rgb8: cudaSetDevice failed";
-        (void) cudaGetLastError();
         return false;
     }
     if (stream_is_capturing(st)) {
@@ -850,9 +903,9 @@ bool vulcan_vision_tex_prepare_rgba8(
     }
     std::lock_guard<std::mutex> lk(ctx->mu);
     const cudaStream_t st = (stream != nullptr) ? static_cast<cudaStream_t>(stream) : ctx->vis_stream;
-    if (cudaSetDevice(ctx->device) != cudaSuccess) {
+    ScopedCudaDevice dev_guard(ctx->device);
+    if (!dev_guard.ok) {
         err = "vulcan_vision_tex_prepare_rgba8: cudaSetDevice failed";
-        (void) cudaGetLastError();
         return false;
     }
     if (stream_is_capturing(st)) {
@@ -863,7 +916,7 @@ bool vulcan_vision_tex_prepare_rgba8(
 
     const size_t rgba_bytes = static_cast<size_t>(plan.sw) * static_cast<size_t>(plan.sh) * 4u;
     // Check if caller already supplied pinned host memory; if pageable, stage via pinned slab so
-    // cudaMemcpy2DToArrayAsync never silently synchronizes!
+    // cudaMemcpy2DToArrayAsync never silently synchronizes.
     cudaPointerAttributes attr{};
     const cudaError_t pe = cudaPointerGetAttributes(&attr, src_rgba);
     if (pe != cudaSuccess) (void) cudaGetLastError();
@@ -901,8 +954,8 @@ bool vulcan_vision_tex_try_decode_jpeg_to_patches(
 
     std::lock_guard<std::mutex> lk(ctx->mu);
     const cudaStream_t st = (stream != nullptr) ? static_cast<cudaStream_t>(stream) : ctx->vis_stream;
-    if (cudaSetDevice(ctx->device) != cudaSuccess) {
-        (void) cudaGetLastError();
+    ScopedCudaDevice dev_guard(ctx->device);
+    if (!dev_guard.ok) {
         ++ctx->stats.jpeg_stbi_fallbacks;
         return false;
     }
@@ -977,7 +1030,7 @@ bool vulcan_vision_tex_try_decode_jpeg_to_patches(
         return false;
     }
 
-    // Pack RGB24 -> uchar4 on GPU (zero CPU round-trip) -> DMA swizzle D2D into cudaArray_t -> TEX.B.P!
+    // Pack RGB24 -> uchar4 on GPU (zero CPU round-trip) -> DMA swizzle D2D into cudaArray_t -> TEX.B.P.
     const dim3 blk(16u, 16u, 1u);
     const dim3 grd(static_cast<unsigned>((sw + 15) / 16), static_cast<unsigned>((sh + 15) / 16), 1u);
     vulcan_rgb24_to_uchar4_kernel<<<grd, blk, 0u, st>>>(
@@ -1035,9 +1088,9 @@ bool vulcan_vision_tex_copy_out_pinned_d2h(
     if (ctx == nullptr || dst_host == nullptr || d_src == nullptr || n_floats == 0u) return false;
     std::lock_guard<std::mutex> lk(ctx->mu);
     const cudaStream_t st = (stream != nullptr) ? static_cast<cudaStream_t>(stream) : ctx->vis_stream;
-    if (cudaSetDevice(ctx->device) != cudaSuccess) {
+    ScopedCudaDevice dev_guard(ctx->device);
+    if (!dev_guard.ok) {
         err = "vulcan_vision_tex_copy_out_pinned_d2h: cudaSetDevice failed";
-        (void) cudaGetLastError();
         return false;
     }
     if (!ctx->ensure_pinned_out(n_floats, st, err)) return false;
@@ -1079,9 +1132,9 @@ bool vulcan_vision_tex_fence_to_stream(
         return false;
     }
     std::lock_guard<std::mutex> lk(ctx->mu);
-    if (cudaSetDevice(ctx->device) != cudaSuccess) {
+    ScopedCudaDevice dev_guard(ctx->device);
+    if (!dev_guard.ok) {
         err = "vulcan_vision_tex_fence_to_stream: cudaSetDevice failed";
-        (void) cudaGetLastError();
         return false;
     }
     const cudaStream_t dst_st = static_cast<cudaStream_t>(consumer_stream);
@@ -1103,9 +1156,9 @@ bool vulcan_vision_tex_wait_from_stream(
         return false;
     }
     std::lock_guard<std::mutex> lk(ctx->mu);
-    if (cudaSetDevice(ctx->device) != cudaSuccess) {
+    ScopedCudaDevice dev_guard(ctx->device);
+    if (!dev_guard.ok) {
         err = "vulcan_vision_tex_wait_from_stream: cudaSetDevice failed";
-        (void) cudaGetLastError();
         return false;
     }
     const cudaStream_t src_st = static_cast<cudaStream_t>(producer_stream);

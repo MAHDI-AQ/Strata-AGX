@@ -6,6 +6,7 @@
 #include "strata/agx/env.hpp"
 #include "strata/core/on_device.hpp"
 
+#include <algorithm>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -153,7 +154,7 @@ Ad102L2AccessWindowGuard::Ad102L2AccessWindowGuard(
     attr.accessPolicyWindow.num_bytes = win_bytes;
     attr.accessPolicyWindow.hitRatio  = clamped_ratio;
     attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
-    // NEVER set missProp = cudaAccessPropertyStreaming: keep hot activations & GDN states warm in L2!
+    // NEVER set missProp = cudaAccessPropertyStreaming: keep hot activations & GDN states warm in L2.
     attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
 
     const cudaError_t e = cudaStreamSetAttribute(

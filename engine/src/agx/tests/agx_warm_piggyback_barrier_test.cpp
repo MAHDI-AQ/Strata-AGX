@@ -115,7 +115,7 @@ bool test_suite_2_cmd_parser_and_inv1_inv6_safety() {
     reset_env_for_tests();
     std::vector<FakeBSlot> bs(24);
     std::vector<FakePGroup> pg(4);
-    // Active decoding peers in groups 0..3 (slots 0..2, 6..8), target slot 5 is idle!
+    // Active decoding peers in groups 0..3 (slots 0..2, 6..8), target slot 5 is idle.
     bs[0].active = true;
     bs[1].active = true;
     pg[0].inflight = true;
@@ -137,7 +137,7 @@ bool test_suite_2_cmd_parser_and_inv1_inv6_safety() {
           "INV-1 rejects slot present in in-flight pipeline group");
     pg[1].inflight = false; pg[1].S = 0;
 
-    // INV-2: commit_pending MUST fail closed unless per-slot GPU commit events prove done!
+    // INV-2: commit_pending MUST fail closed unless per-slot GPU commit events prove done.
     bs[5].commit_pending = true;
     CHECK(!serve_try_bypass_pipe_drain_warm_agx(warm_cmd, true, true, false, false, false, false, 4, bs, pg),
           "INV-2 rejects slot with unconfirmed pending deferred commit");
@@ -171,30 +171,30 @@ bool test_suite_2_cmd_parser_and_inv1_inv6_safety() {
 
 bool test_suite_3_piggyback_rd_row_packing_and_boundaries() {
     // 1. 512 remaining tokens, 11 spare rows in group (e.g. 5 decode slots took 5 rows out of 16), cap 16:
-    //    Should snap down to compact bucket 8 (not arbitrary 11) to keep graph cardinality tiny!
+    //    Should snap down to compact bucket 8 (not arbitrary 11) to keep graph cardinality tiny.
     CHECK(compute_piggyback_rd_rows_agx(512, 65536, 0, false, 11, 16, 16) == 8,
           "snaps spare=11 to compact bucket 8 for graph cache health");
 
-    // 2. 512 remaining tokens, 16 spare rows, cap 16 -> takes full 16 (512 tok in 32 rounds vs 256!)
+    // 2. 512 remaining tokens, 16 spare rows, cap 16 -> takes full 16 (512 tok in 32 rounds vs 256)
     CHECK(compute_piggyback_rd_rows_agx(512, 65536, 0, false, 16, 16, 16) == 16,
           "allocates full 16 rows when spare=16");
 
-    // 3. Exact remaining tail (e.g. 7 tokens left, spare=12) -> takes exact 7 to finish in 1 round!
+    // 3. Exact remaining tail (e.g. 7 tokens left, spare=12) -> takes exact 7 to finish in 1 round.
     CHECK(compute_piggyback_rd_rows_agx(7, 65536, 0, false, 12, 16, 16) == 7,
           "drains exact remaining 7-token tail without extra round");
 
-    // 4. Turn-checkpoint boundary (`rd_ck - p1 = 5`, remaining = 100, spare = 16) -> MUST stop at exact 5!
+    // 4. Turn-checkpoint boundary (`rd_ck - p1 = 5`, remaining = 100, spare = 16) -> MUST stop at exact 5.
     CHECK(compute_piggyback_rd_rows_agx(100, 65536, 5, false, 16, 16, 16) == 5,
           "clamps strictly to turn checkpoint boundary rd_ck");
 
-    // 5. #4590 penalty isolation: 6 tokens remaining with penalty active -> takes at most 5 so final token runs solo!
+    // 5. #4590 penalty isolation: 6 tokens remaining with penalty active -> takes at most 5 so final token runs solo.
     CHECK(compute_piggyback_rd_rows_agx(6, 65536, 0, true, 16, 16, 16) == 5,
           "#4590 penalty isolation leaves final prompt token solo");
-    // Final 1 token remaining with penalty active -> runs 1!
+    // Final 1 token remaining with penalty active -> runs 1.
     CHECK(compute_piggyback_rd_rows_agx(1, 65536, 0, true, 16, 16, 16) == 1,
           "final 1 token with penalty runs cleanly");
 
-    // 6. Drafter buffer cap (`pm_drafter_rows() = 8`) strictly respected so slot_mtp_rows never overflows!
+    // 6. Drafter buffer cap (`pm_drafter_rows() = 8`) strictly respected so slot_mtp_rows never overflows.
     CHECK(compute_piggyback_rd_rows_agx(512, 65536, 0, false, 16, 16, 8) == 8,
           "respects pm_drafter_rows cap strictly");
 

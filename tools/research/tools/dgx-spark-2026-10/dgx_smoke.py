@@ -19,18 +19,21 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[4]
 PY = sys.executable
 WORK = Path(tempfile.mkdtemp(prefix="dgx-smoke-"))      # this run's own scratch folder (never a fixed /tmp name another run could share)
 
 
-def sh(cmd: str) -> tuple[int, str]:
-    p = subprocess.run(cmd, shell=True, cwd=str(ROOT), capture_output=True, text=True, timeout=3600)
+def sh(cmd: list[str] | str) -> tuple[int, str]:
+    import shlex
+    argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+    p = subprocess.run(argv, shell=False, cwd=str(ROOT), capture_output=True, text=True, timeout=3600)
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
 def check_setup(data_dir: str) -> tuple[bool, str]:
-    rc, out = sh(f"{PY} setup.py --check --yes --data-dir '{data_dir}' 2>&1 | head -8")
+    rc, out = sh([PY, "terminal/setup.py", "--check", "--yes", "--data-dir", data_dir])
+    out = "\n".join(out.splitlines()[:8])
     low = out.lower()
     ok = "unified memory" in low and "arm64" in low
     gpu = next((line.strip() for line in out.splitlines() if "GPU:" in line), "")
@@ -38,8 +41,8 @@ def check_setup(data_dir: str) -> tuple[bool, str]:
 
 
 def bench(config: str, cell: str, out_dir: str) -> dict | None:
-    rc, out = sh(f"{PY} tools/dgx_bench.py --config {config} --tag smoke --cells {cell} --rounds 1 --port 8093 "
-                 f"--out {out_dir} 2>&1")
+    rc, out = sh([PY, "terminal/tools/dgx_bench.py", "--config", config, "--tag", "smoke", "--cells", cell, "--rounds", "1", "--port", "8093",
+                  "--out", out_dir])
     m = re.search(r"prompt_n\s+(\d+)\s+prompt\s+([0-9.]+)\s+tok/s\s+decode\s+([0-9.]+)", out)
     if not m:
         return None
@@ -55,7 +58,7 @@ def identity(config: str) -> tuple[bool, str]:
     off["env"] = env
     off_path = WORK / "nofused.json"
     off_path.write_text(json.dumps(off, indent=1))
-    rc, out = sh(f"{PY} research/tools/dgx-spark-2026-10/dgx_quality.py {off_path} {config} {WORK / 'quality.json'} 2>&1")
+    rc, out = sh([PY, "tools/research/tools/dgx-spark-2026-10/dgx_quality.py", str(off_path), config, str(WORK / "quality.json")])
     m = re.search(r"(\d+) of (\d+) answers identical", out)
     if not m:
         return False, out.strip()[-200:]
@@ -63,7 +66,7 @@ def identity(config: str) -> tuple[bool, str]:
 
 
 def needle(config: str, tokens: int) -> tuple[bool, str]:
-    rc, out = sh(f"{PY} research/tools/dgx-spark-2026-10/dgx_needle.py --config {config} --tokens {tokens} --runs 2 2>&1")
+    rc, out = sh([PY, "tools/research/tools/dgx-spark-2026-10/dgx_needle.py", "--config", config, "--tokens", str(tokens), "--runs", "2"])
     m = re.search(r"(\d+) of (\d+) recalled", out)
     if not m:
         return False, out.strip()[-200:]

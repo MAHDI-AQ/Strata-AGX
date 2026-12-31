@@ -190,7 +190,7 @@ int test_suite2_exhaustive_odd_tails(bool slim) {
                          129, 161, 193, 225, 257};
         cnts.assign(c, c + sizeof(c) / sizeof(c[0]));
     } else {
-        // EVERY SINGLE odd tail nrows = 0..128 plus multi-tile remainders in all 4 buckets!
+        // EVERY SINGLE odd tail nrows = 0..128 plus multi-tile remainders in all 4 buckets.
         cnts.push_back(0);
         for (int n = 1; n <= 128; ++n) cnts.push_back(n);
         const int extra[] = {129, 144, 160, 161, 176, 192, 193, 208, 224, 225, 240, 256, 257, 320, 353};
@@ -251,7 +251,7 @@ int test_suite2_exhaustive_odd_tails(bool slim) {
         const size_t d_row  = static_cast<size_t>(kFF / 256) * bs;
         const size_t mat_gu = static_cast<size_t>(kFF) * gu_row;
         const size_t mat_d  = static_cast<size_t>(kEmbd) * d_row;
-        // Exercise BOTH 16B-aligned and minimum-legal non-16B alignment (edge fixup path!).
+        // Exercise BOTH 16B-aligned and minimum-legal non-16B alignment (edge fixup path).
         const size_t pad_off = (wt == static_cast<int>(strata::quant::Type::Q4_K)) ? 0u
                              : (wt == static_cast<int>(strata::quant::Type::IQ4_XS)) ? 8u
                              : (wt == static_cast<int>(strata::quant::Type::Q2_K)) ? 4u : 2u;
@@ -420,7 +420,7 @@ int test_suite3_env_graph_and_vram(bool slim) {
     std::vector<uint8_t> dm_ref(dm_bytes), dm_got(dm_bytes);
     CK_CUDA(cudaMemcpy(dm_ref.data(), d_dm_ref, dm_bytes, cudaMemcpyDeviceToHost));
 
-    // 2. Env = 2 (static) -> v2 fires, hits == 2, 0 B extra VRAM, memcmp == 0!
+    // 2. Env = 2 (static) -> v2 fires, hits == 2, 0 B extra VRAM, memcmp == 0.
     set_env_var("STRATA_PF_MOE_KSCALAR_V3_BN128", "2");
     strata::agx::reset_moe_kqp_marlin_env_for_tests();
     size_t free_before = 0, total_before = 0, free_after = 0, total_after = 0;
@@ -569,7 +569,7 @@ int test_suite4_cold_l2_bench() {
         const size_t mat_gu = static_cast<size_t>(kFF) * gu_row;
         const size_t mat_d  = static_cast<size_t>(kEmbd) * d_row;
         const size_t blob_bytes = 2u * mat_gu + mat_d;
-        // Allocate 64 distinct blobs (~100-115 MiB total > L2!) so weights are genuinely Cold-L2 HBM.
+        // Allocate 64 distinct blobs (~100-115 MiB total > L2) so weights are genuinely Cold-L2 HBM.
         constexpr int kUniqueBlobs = 64;
         const size_t stride_blob = (blob_bytes + 255u) & ~size_t(255u);
         uint8_t* d_blobs = nullptr;

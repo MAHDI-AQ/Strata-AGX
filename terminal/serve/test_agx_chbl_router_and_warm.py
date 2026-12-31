@@ -17,9 +17,13 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
 import time
+import unittest
 import urllib.request
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures and parametrize)")
 
 from serve import server
 from serve import session_router
@@ -707,14 +711,24 @@ def test_asgi_middleware_sticky_routing_warm_and_zero_502_failover():
         warm_calls.append(backend.node_id)
         return {"ok": True, "status_code": 200, "prompt_tokens": 4096}
 
-    mw = CHBLASGIMiddleware(_downstream_app, router, warm_fn=_warm_fn)
+    mw = CHBLASGIMiddleware(_downstream_app, router, warm_fn=_warm_fn, api_key="test-ctrl-key")
+    auth_hdrs = {"Authorization": "Bearer test-ctrl-key"}
 
-    # 1. /v1/cache/warm fans out 1 warm per healthy node.
+    # 0. Control endpoints are default-deny without valid API key!
+    st_unauth_s, _h, _b = _run_asgi_request(mw, "GET", "/v1/router/status", {})
+    assert st_unauth_s == 401
+    st_unauth_w, _h, _b = _run_asgi_request(
+        mw, "POST", "/v1/cache/warm", {}, {"messages": [{"role": "system", "content": "unauth"}]}
+    )
+    assert st_unauth_w == 401
+    assert warm_calls == []
+
+    # 1. /v1/cache/warm fans out 1 warm per healthy node when authorized.
     status_w, _hdrs_w, body_w = _run_asgi_request(
         mw,
         "POST",
         "/v1/cache/warm",
-        {},
+        auth_hdrs,
         {"messages": [{"role": "system", "content": "asgi shared prefix"}]},
     )
     assert status_w == 200
@@ -734,8 +748,8 @@ def test_asgi_middleware_sticky_routing_warm_and_zero_502_failover():
     assert hdrs_c["x-strata-routed-node"] == "ada-24"
     assert hdrs_c["x-strata-failover-from"] == "ampere-12"
 
-    # 3. GET /v1/router/status exposes topology & breaker telemetry.
-    status_s, _hdrs_s, body_s = _run_asgi_request(mw, "GET", "/v1/router/status", {})
+    # 3. GET /v1/router/status exposes topology & breaker telemetry when authorized.
+    status_s, _hdrs_s, body_s = _run_asgi_request(mw, "GET", "/v1/router/status", auth_hdrs)
     assert status_s == 200
     assert body_s["healthy_slots"] == 24
     assert body_s["nodes"]["ampere-12"]["health"] == "open"
@@ -1504,8 +1518,8 @@ def test_chbl_zero_wait_and_proportional_env_var_activation(monkeypatch):
     assert s_exp["cold_proportional_fill"] is False
 
 
-def test_ks89_live_health_bloom_cache_digest_routes_to_warm_tier_and_invalidates_evictions():
-    """K-S89: 256 B Bloom /health digest updates lock-free CacheSnapshot, steers returning 64K session to warm L2/L3 node, and honors evicted_keys."""
+def test_live_health_bloom_cache_digest_routes_to_warm_tier_and_invalidates_evictions():
+    """Verify 256 B Bloom /health digest updates lock-free CacheSnapshot, steers returning 64K session to warm L2/L3 node, and honors evicted_keys."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from serve.agx.chbl_router import CacheSnapshot
     from serve.agx import nvme_tier
@@ -1528,7 +1542,7 @@ def test_ks89_live_health_bloom_cache_digest_routes_to_warm_tier_and_invalidates
         "cache_tier_digests": {"l1": b_zero, "l2": b_l2, "l3": b_l3},
         "evicted_keys": ["evicted-sess-x"],
         "cache_epoch": 17,
-        "compat_key": "ckpt-s89",
+        "compat_key": "ckpt-bloom-test",
     }
 
     class _HealthHandler(BaseHTTPRequestHandler):
@@ -1559,7 +1573,7 @@ def test_ks89_live_health_bloom_cache_digest_routes_to_warm_tier_and_invalidates
         assert ok is True
         snap = router.get_backend("ampere-12").cache_snapshot
         assert isinstance(snap, CacheSnapshot)
-        assert snap.epoch == 17 and snap.compat_key == "ckpt-s89"
+        assert snap.epoch == 17 and snap.compat_key == "ckpt-bloom-test"
         assert router.backend_cache_tier("ampere-12", "hdr:returning-64k-sess") == "L2"
         assert router.backend_cache_tier("ampere-12", "hdr:nvme-64k-sess") == "L3"
         assert router.backend_cache_tier("ampere-12", "hdr:cold-unseen") == "COLD"

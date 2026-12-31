@@ -1,30 +1,9 @@
-// src/agx/cuda/agx_qsa_gdn_hc_gpu_test.cu - QSA/GDN/HC Real-Upstream GPU Parity,
-// 30-Layer Chained GDN Exactness, Multi-Graph Safety, 4 KiB Dual-Canary, and Cold-L2 Benchmark Suite.
-//
-// Covers QSA launch reduction, GDN TILES4 fused norm, and HC/K_GRP=128 kernels on real upstream oracles:
-//   Suite 1 (QSA/GDN Decode Launch Reduction, 0-ULP memcmp == 0):
-//     1a. try_kv_append_q4_groups_agx (by-value) vs real kv_append_q4_step & kv_append_q4_indirect
-//         across n_tokens in {1, 5, 7, 16, 24, 32} + odd positions + negative page + 2 alternating
-//         captured CUDA Graphs (proves 0 stale-pointer corruption across cached exec_bm_ graphs!).
-//     1b. verifier_try_gdn_step_norm_groups_q8_agx (G==2 group 1 tb > 0) vs real gdn_step_norm_groups
-//         + native_quantize_q8_1 (memcmp == 0 on y_ and xq_[0..n-1]!).
-//     1c. verifier_try_qsa_commit_chunk16_agx (c=24, ntok=1 & ntok=4) vs serial native_qsa_indexer_append
-//         (memcmp == 0 on idx_tail, idx_dead, idx_pooled, idx_block_pos!).
-//     1d. verifier_try_qsa_idx_snap_multi_agx (c=24 chunked copy_from_mapped_multi max 8/call) vs
-//         24x copy_from_mapped (memcmp == 0!).
-//   Suite 2 (GDN Prefill TILES4 Fused Norm + FUSE_QK + pf_alias_gdn_enabled):
-//     2a. pf_alias_gdn_enabled(true, false, true) == false & (true, false, false) == true.
-//     2b. 30-Layer Chained GDN Exactness Stress Test (T in {128, 512, 1024, 4096}, NP=2):
-//         gdn_conv_recurrence_fused (STRATA_GDN_FUSE_QK=1) + STRATA_GDN_TC_TILES4_FUSE_NORM=1
-//         (BOTH FP16 and STRATA_PF_GDN_BF16OUT=1) vs baseline STRATA_GDN_TC_TILES4_FUSE_NORM=0
-//         (state_rel <= 1e-6, 30L chained rel_y <= 1e-5, Cold-L2 speedup at T=4096!).
-//   Suite 3 (HC Down+SiLU BF16 TC + HC_IMMA Q8_0/BF16 + K_GRP=128 Pre-Quant Cache):
-//     3a. try_pf_hc_down_silu_bf16_direct_agx (T in {16, 63, 256, 513, 4096}, ldx=8192 & 8256)
-//         vs FP64 CPU oracle (<= 1 BF16 ULP, Cold-L2 speedup).
-//     3b. try_pf_hc_down_silu_q8_imma_direct_agx (W_LAYOUT=0 AoS Q8_0 & W_LAYOUT=2 BF16,
-//         T in {256, 513, 4096}, ldx=8192 & 8256) vs FP64 CPU oracle + Cold-L2 speedup.
-//     3c. gdn_kgrp128_quantize_w_f16_agx + try_gdn_ssm_out_kgrp128_imma_prequant_agx (FP16 & BF16 X)
-//         vs gdn_kgrp128_imma_direct_agx (memcmp == 0 bit-identical!).
+// src/agx/cuda/agx_qsa_gdn_hc_gpu_test.cu - QSA/GDN/HC GPU parity, 30-layer chained GDN stability,
+// multi-graph replay, dual-canary, and Cold-L2 benchmark suite.
+//   Suite 1: QSA/GDN decode launch reduction (0-ULP vs upstream kv_append_q4, gdn_step_norm_groups,
+//            native_qsa_indexer_append, and chunked idx_snap copy_from_mapped).
+//   Suite 2: GDN prefill TILES4 fused norm + FUSE_QK 30-layer chained stability (FP16 & BF16OUT).
+//   Suite 3: HC down+SiLU BF16 TC, HC_IMMA Q8_0/BF16, and K_GRP=128 pre-quant parity vs FP64 oracle.
 
 #include "strata/agx/core_hooks.hpp"
 #include "strata/agx/cuda_dispatch.hpp"
@@ -296,7 +275,7 @@ bool test_suite1_qsa_decode_batch() {
             ++cases_ok;
         }
 
-        // Alternating 2-graph capture test (Graph A targets slots 0..11, Graph B targets slots 12..23 -> ZERO cross-graph corruption!)
+        // Alternating 2-graph capture test (Graph A targets slots 0..11, Graph B targets slots 12..23 -> ZERO cross-graph corruption)
         constexpr int kG = 12;
         std::vector<float> h_kc(kG * kNKV * kHD), h_vc(kG * kNKV * kHD);
         for (auto& x : h_kc) x = nd(rng);
@@ -326,7 +305,7 @@ bool test_suite1_qsa_decode_batch() {
         CK(cudaGraphInstantiate(&eB, gB, nullptr, nullptr, 0));
 
         for (int sl = 0; sl < 24; ++sl) { k_got[sl].zero(); v_got[sl].zero(); k_ref[sl].zero(); v_ref[sl].zero(); }
-        // Replay B then A: verify slots 0..11 got A, slots 12..23 got B (no cross-graph overwrite!)
+        // Replay B then A: verify slots 0..11 got A, slots 12..23 got B (no cross-graph overwrite)
         CK(cudaGraphLaunch(eB, st));
         CK(cudaGraphLaunch(eA, st));
         for (int t = 0; t < kG; ++t) {
@@ -470,10 +449,10 @@ bool test_suite1_qsa_decode_batch() {
         std::printf("  1d. c=24 idx_snap chunked copy_from_mapped_multi: ran=%d memcmp0=%d -> %s\n",
                     int(snap_ran), int(snap_eq), snap_eq ? "PASS" : "FAIL");
 
-        // 1c: Commit chunk16 for c=24 with ntok=1 and ntok=3 (S=72 -> 24 slots > kMax=16!)
+        // 1c: Commit chunk16 for c=24 with ntok=1 and ntok=3 (S=72 -> 24 slots > kMax=16)
         std::vector<int> rows72;
         for (int sl = 0; sl < kC24; ++sl) {
-            const int nt = (sl % 3) + 1;  // ragged 1..3 tokens/slot!
+            const int nt = (sl % 3) + 1;  // ragged 1..3 tokens/slot.
             for (int u = 0; u < nt; ++u) rows72.push_back(sl);
         }
         const int S72 = static_cast<int>(rows72.size());
@@ -482,7 +461,7 @@ bool test_suite1_qsa_decode_batch() {
         for (auto& x : h_wikn) x = 0.9f + 0.1f * nd(rng);
         std::vector<int32_t> h_cb(kC24 * kCB, 0);
         for (int sl = 0; sl < kC24; ++sl) {
-            const int base_p = 10 + (sl % 7);  // crosses idx_block=4 boundary!
+            const int base_p = 10 + (sl % 7);  // crosses idx_block=4 boundary.
             for (int j = 0; j < 4; ++j) h_cb[sl * kCB + 2 + j] = base_p + j;
         }
         GuardedBuf4K<float> d_raw, d_wikn;
@@ -581,7 +560,7 @@ bool test_suite2_gdn_tiles4_fused(bool run_bench, bool fast_san) {
     std::normal_distribution<float> nd(0.0f, 0.7f);
 
     const std::vector<int64_t> t_list = fast_san
-        ? std::vector<int64_t>{128, 300}
+        ? std::vector<int64_t>{128, 545}
         : std::vector<int64_t>{128, 512, 1024, 4096};
     const int64_t kMaxT = t_list.back();
     constexpr size_t kStFloats = static_cast<size_t>(kS) * kHV * kS;
@@ -777,16 +756,82 @@ bool test_suite2_gdn_tiles4_fused(bool run_bench, bool fast_san) {
                     n_layers, (long long) T30, y_rel30, s_rel30, c30_ok ? "PASS" : "FAIL");
     }
 
-    // 2d: Cold-L2 Bench at T=4096 (unfused TILES4 vs fused TILES4 under FUSE_QK=1)
+    // 2e: STRATA_GDN_TC_STEP1024=1 contract (sm_89+ >=48 MiB L2 -> 1024; sm_86 strictly 256)
+    //     + strict 0-ULP memcmp==0 parity vs tc_step=512 across full & odd-tail T.
+    {
+        int dev = 0, maj = 0, minr = 0, l2 = 0;
+        CK(cudaGetDevice(&dev));
+        CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
+        CK(cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev));
+        CK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev));
+        const int cc = maj * 10 + minr;
+        const int64_t exp_off = (l2 >= (32 << 20)) ? 512 : 256;
+        const int64_t exp_on  = (cc >= 89 && l2 >= (48 << 20)) ? 1024 : exp_off;
+
+        set_env_flag("STRATA_GDN_TC_STEP1024", "0");
+        const int64_t got_off = gdn_tc_tiles4_step_agx(dev);
+        set_env_flag("STRATA_GDN_TC_STEP1024", "1");
+        const int64_t got_on  = gdn_tc_tiles4_step_agx(dev);
+        const bool step_ok = (got_off == exp_off) && (got_on == exp_on);
+        ok = ok && step_ok;
+        std::printf("  2e. gdn_tc_tiles4_step_agx(sm_%d%d, L2=%d MiB): off=%lld(exp %lld) on=%lld(exp %lld) -> %s\n",
+                    maj, minr, l2 >> 20, (long long) got_off, (long long) exp_off,
+                    (long long) got_on, (long long) exp_on, step_ok ? "PASS" : "FAIL");
+
+        const std::vector<int64_t> step_ts = fast_san
+            ? std::vector<int64_t>{545}
+            : std::vector<int64_t>{1057, 2048, 2049, 4096};
+        for (int64_t Ts : step_ts) {
+            d_qkv_r.upload(h_qkv); d_qkv_g.upload(h_qkv);
+            d_hist_r.upload(h_hist); d_hist_g.upload(h_hist);
+            d_st_r.zero(); d_st_g.zero();
+            d_y_r.zero();  d_y_g.zero();
+            d_y16_r.zero(); d_y16_g.zero();
+
+            set_env_flag("STRATA_GDN_TC_TILES4_FUSE_NORM", "1");
+            set_env_flag("STRATA_PF_GDN_BF16OUT", "0");
+            set_env_flag("STRATA_GDN_TC_STEP1024", "0");
+            bool ob_r = false;
+            const bool ran_r = strata::prefill::gdn_conv_recurrence_fused(
+                d_hist_r.ptr, d_qkv_r.ptr, d_cw.ptr, d_hbuf.ptr, d_st_r.ptr,
+                d_gate.ptr, d_beta.ptr, d_z.ptr, d_gam.ptr, 1e-6f, 1e-6f,
+                d_y_r.ptr, d_y16_r.ptr, Ts, st, 0, &ob_r);
+
+            set_env_flag("STRATA_GDN_TC_STEP1024", "1");
+            bool ob_g = false;
+            const bool ran_g = strata::prefill::gdn_conv_recurrence_fused(
+                d_hist_g.ptr, d_qkv_g.ptr, d_cw.ptr, d_hbuf.ptr, d_st_g.ptr,
+                d_gate.ptr, d_beta.ptr, d_z.ptr, d_gam.ptr, 1e-6f, 1e-6f,
+                d_y_g.ptr, d_y16_g.ptr, Ts, st, 0, &ob_g);
+            CK(cudaStreamSynchronize(st));
+
+            std::vector<float> sr, sg;
+            std::vector<uint16_t> yr, yg;
+            d_st_r.download(sr); d_st_g.download(sg);
+            d_y16_r.download(yr); d_y16_g.download(yg);
+            const size_t y_bytes = static_cast<size_t>(Ts) * kZV * sizeof(uint16_t);
+            const bool st_eq = (std::memcmp(sr.data(), sg.data(), sr.size() * sizeof(float)) == 0);
+            const bool y_eq  = (std::memcmp(yr.data(), yg.data(), y_bytes) == 0);
+            const bool p_s = ran_r && ran_g && st_eq && y_eq &&
+                             d_st_g.check_canaries("2e_st") && d_y16_g.check_canaries("2e_y16");
+            ok = ok && p_s;
+            std::printf("  2e. STEP1024=1 vs 0 (T=%4lld): st_memcmp0=%d y16_memcmp0=%d -> %s\n",
+                        (long long) Ts, int(st_eq), int(y_eq), p_s ? "PASS" : "FAIL");
+        }
+        set_env_flag("STRATA_GDN_TC_STEP1024", "0");
+    }
+
+    // 2d: Cold-L2 Bench at T=4096 (unfused TILES4 vs fused TILES4 step512/step1024 under FUSE_QK=1)
     if (run_bench && ok && kMaxT >= 4096) {
         constexpr size_t kFlushU4 = (96u << 20) / sizeof(uint4);
         uint4* d_flush = nullptr;
         CK(cudaMalloc(&d_flush, kFlushU4 * sizeof(uint4)));
         cudaEvent_t e0 = nullptr, e1 = nullptr;
         CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-        auto measure = [&](bool fused, bool bf16o) {
+        auto measure = [&](bool fused, bool bf16o, bool step1024) {
             set_env_flag("STRATA_GDN_TC_TILES4_FUSE_NORM", fused ? "1" : "0");
             set_env_flag("STRATA_PF_GDN_BF16OUT", bf16o ? "1" : "0");
+            set_env_flag("STRATA_GDN_TC_STEP1024", step1024 ? "1" : "0");
             bool ob = false;
             for (int w = 0; w < 2; ++w)
                 (void) strata::prefill::gdn_conv_recurrence_fused(
@@ -810,11 +855,13 @@ bool test_suite2_gdn_tiles4_fused(bool run_bench, bool fast_san) {
             std::sort(ts.begin(), ts.end());
             return ts[ts.size() / 2];
         };
-        const float unf_us  = measure(false, false);
-        const float fus_f16 = measure(true, false);
-        const float fus_bf  = measure(true, true);
-        std::printf("  2d. Cold-L2 T=4096 (FUSE_QK=1, NP=2, TILES4=1): unfused=%.1f us -> fused(FP16)=%.1f us (%.2fx, -%.1f us/L = -%.2f ms/30L) | fused(BF16)=%.1f us (%.2fx)\n",
+        const float unf_us   = measure(false, false, false);
+        const float fus_f16  = measure(true,  false, false);
+        const float fus_1024 = measure(true,  false, true);
+        const float fus_bf   = measure(true,  true,  false);
+        std::printf("  2d. Cold-L2 T=4096 (FUSE_QK=1, NP=2, TILES4=1): unfused=%.1f us -> fused512(FP16)=%.1f us (%.2fx, -%.1f us/L = -%.2f ms/30L) | fused1024(FP16)=%.1f us (%.2fx, %+.1f us vs 512) | fused(BF16)=%.1f us (%.2fx)\n",
                     unf_us, fus_f16, unf_us / fus_f16, unf_us - fus_f16, (unf_us - fus_f16) * 30.0f / 1000.0f,
+                    fus_1024, unf_us / fus_1024, fus_1024 - fus_f16,
                     fus_bf, unf_us / fus_bf);
         CK(cudaFree(d_flush));
         CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
@@ -822,6 +869,7 @@ bool test_suite2_gdn_tiles4_fused(bool run_bench, bool fast_san) {
 
     set_env_flag("STRATA_GDN_TC_TILES4_FUSE_NORM", "0");
     set_env_flag("STRATA_PF_GDN_BF16OUT", "0");
+    set_env_flag("STRATA_GDN_TC_STEP1024", "0");
     CK(cudaStreamDestroy(st));
     return ok;
 }
@@ -992,7 +1040,7 @@ bool test_suite3_hc_and_kgrp128(bool run_bench, bool fast_san) {
         }
     }
 
-    // --- 3c: K_GRP=128 Pre-Quant Cached Path vs Direct Path (memcmp == 0 for BOTH FP16 & BF16 X!) ---
+    // --- 3c: K_GRP=128 Pre-Quant Cached Path vs Direct Path (memcmp == 0 for BOTH FP16 & BF16 X) ---
     {
         constexpr int64_t T = 128, N = 512, K = 1024;
         std::vector<uint16_t> h_xf16(T * K), h_xbf16(T * K), h_wf16(N * K);
@@ -1042,7 +1090,7 @@ bool test_suite3_hc_and_kgrp128(bool run_bench, bool fast_san) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    // Configure upstream static GDN TC env flags BEFORE any strata::prefill::gdn_* call!
+    // Configure upstream static GDN TC env flags BEFORE any strata::prefill::gdn_* call.
     set_env_flag("STRATA_GDN_TC", "1");
     set_env_flag("STRATA_GDN_TC_TILES", "4");
     set_env_flag("STRATA_GDN_TC_NP", "2");

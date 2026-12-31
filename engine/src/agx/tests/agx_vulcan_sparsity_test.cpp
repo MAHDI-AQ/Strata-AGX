@@ -10,7 +10,7 @@
 //   4. All 4 host 2:4 packers (`INT8 K32`, `INT8 K64`, `W4A8 K32`, `BF16 K32`) exact identity on
 //      pre-2:4-zeroed matrices + post-prune scale re-fit SNR gain.
 //   5. QSA INT4 s4 72 B/blk split-plane 262K (65,536 blocks) 10-needle haystack + odd w_tail in {0,1,2,3}:
-//      Stage-1 s4 oversample (4x = 2048) -> Stage-2 exact FP32 achieves >= 99.9% recall@2051 & 10/10 needles!
+//      Stage-1 s4 oversample (4x = 2048) -> Stage-2 exact FP32 achieves >= 99.9% recall@2051 & 10/10 needles.
 //   6. ViT FP8 eligibility (patch_embd ALWAYS protected; optional blk.0/blk.26 shield) & ceil16(M) pad.
 
 #include "strata/agx/vulcan_sparsity_mtp24.hpp"
@@ -76,7 +76,7 @@ bool test_wanda_vs_magnitude_and_metadata() {
     std::mt19937 rng(20261226u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // Build realistic heavy-tailed channel RMS (transformer activation outliers: 10% channels 12x larger!)
+    // Build realistic heavy-tailed channel RMS (transformer activation outliers: 10% channels 12x larger)
     constexpr int kOut = 64, kIn = 256, kCols = 16;
     std::vector<float> x_rms(kIn, 1.0f);
     for (int j = 0; j < kIn; ++j) {

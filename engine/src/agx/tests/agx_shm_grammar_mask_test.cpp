@@ -58,7 +58,7 @@ void test_abi_geometry_and_env_defaults() {
     EXPECT_EQ(strata::agx::env().shm_grammar_mask_max_rows, 8);
     EXPECT_EQ(strata::agx::env().shm_grammar_mask_threads, 0);
 
-    // 248,320 vocab -> 7,760 uint32 words = 31,040 B (exact 485 x 64 B cacheline multiple!).
+    // 248,320 vocab -> 7,760 uint32 words = 31,040 B (exact 485 x 64 B cacheline multiple).
     EXPECT_EQ(strata::agx::ShmGrammarMaskPool::aligned_words_per_row(248320u), 7760u);
     EXPECT_EQ(strata::agx::ShmGrammarMaskPool::aligned_words_per_row(248320u) * 4u, 31040u);
     EXPECT_EQ(strata::agx::ShmGrammarMaskPool::aligned_words_per_row(64u), 16u);
@@ -136,7 +136,7 @@ void test_posix_shm_and_memfd_roundtrip() {
     std::string err;
     EXPECT_TRUE(srv.create_shm(shm_name, kSlots, kRows, kVocab, /*allow_memfd_fallback=*/false, err));
     EXPECT_TRUE(eng.attach_shm(shm_name, /*as_engine=*/true, err));
-    // Immediate unlink after both peers attached -> mappings remain valid, 0 /dev/shm leak!
+    // Immediate unlink after both peers attached -> mappings remain valid, 0 /dev/shm leak.
     EXPECT_TRUE(srv.unlink_shm());
 
     // 1. Engine writes speculative drafts into slot 0 CL1; server reads them, publishes 3 rows into buf 0.
@@ -156,12 +156,12 @@ void test_posix_shm_and_memfd_roundtrip() {
                                  pattern.data(), 3u, nullptr, 0u, seq1));
     EXPECT_EQ(seq1, 1ull);
 
-    // 2. Recycled-slot stale req_gen guard (MUST fail closed and bump stale_gen_drops!).
+    // 2. Recycled-slot stale req_gen guard (MUST fail closed and bump stale_gen_drops).
     strata::agx::ShmGrammarSlotView bad_view{};
     EXPECT_TRUE(!eng.acquire_published_slot(0u, 9999ull, seq1, bad_view, err));
     EXPECT_EQ(eng.header()->stale_gen_drops.load(), 1ull);
 
-    // 3. Exact req_gen & seq match -> bit-exact zero-copy read!
+    // 3. Exact req_gen & seq match -> bit-exact zero-copy read.
     strata::agx::ShmGrammarSlotView view1{};
     EXPECT_TRUE(eng.acquire_published_slot(0u, 1001ull, seq1, view1, err));
     EXPECT_EQ(view1.phase, strata::agx::kShmMaskPhaseMasked);
@@ -191,7 +191,7 @@ void test_posix_shm_and_memfd_roundtrip() {
                                  nullptr, 0u, nullptr, 0u, seq3));
     EXPECT_TRUE(!eng.acquire_published_slot(0u, 1003ull, seq3, bad_view, err));
 
-    // 6. Parallel multi-slot stress across all 8 slots x 64 ping-pong iterations (0 torn reads!).
+    // 6. Parallel multi-slot stress across all 8 slots x 64 ping-pong iterations (0 torn reads).
     std::vector<std::thread> workers;
     std::atomic<int> stress_errs{0};
     for (uint32_t s = 1; s < kSlots; ++s) {
@@ -223,7 +223,7 @@ void test_posix_shm_and_memfd_roundtrip() {
     eng.close();
     srv.close();
 
-    // 7. Linux memfd_create + open_from_env() round-trip!
+    // 7. Linux memfd_create + open_from_env() round-trip.
     strata::agx::ShmGrammarMaskPool msrv, meng;
     EXPECT_TRUE(msrv.create_memfd(4u, 4u, 1024u, /*inheritable_fd=*/false, err));
     const std::string fd_str = std::to_string(msrv.shm_fd());
@@ -325,7 +325,7 @@ void test_phase_b_batch_mqb_mkb_and_bm64_adapter() {
             EXPECT_EQ(bv.row_stride_words, static_cast<int64_t>(kWords));
         }
 
-        // Before ack, consumed_seq is still 0 (must stay 0 until H2D staging finishes!).
+        // Before ack, consumed_seq is still 0 (must stay 0 until H2D staging finishes).
         EXPECT_EQ(eng.slot_ctrl(0u)->consumed_seq.load(), 0ull);
         strata::agx::shm_grammar_mask_ack_batch_pool_agx(eng, results);
         for (uint32_t s = 0; s < kSlots; ++s) {
@@ -348,19 +348,12 @@ void test_phase_b_batch_mqb_mkb_and_bm64_adapter() {
         results, err));
     EXPECT_TRUE(!sent_bad);
 
-    // 3. Fail-closed: ping-pong overflow (published_seq > consumed_seq + 1) rejected.
+    // 3. Fail-closed: single-buffered CL0 metadata guard rejects overwrite while unconsumed
+    //    (published_seq > consumed_seq).
     uint64_t s_a = 0, s_b = 0;
     EXPECT_TRUE(srv.publish_slot(0u, 7001ull, strata::agx::kShmMaskPhaseFree, nullptr, 0u, nullptr, 0u, s_a));
-    EXPECT_TRUE(srv.publish_slot(0u, 7002ull, strata::agx::kShmMaskPhaseFree, nullptr, 0u, nullptr, 0u, s_b));
-    strata::agx::ShmBatchSlotQuery ovf_q{};
-    ovf_q.slot = 0u;
-    ovf_q.req_gen = 7003ull;
-    EXPECT_TRUE(!strata::agx::shm_grammar_mask_exchange_batch_pool_agx(
-        eng, 3u, &ovf_q, 1u,
-        [&](const std::string&) { return true; },
-        [&](std::string&) { return false; },
-        results, err));
-    eng.ack_consumed(0u, s_b);
+    EXPECT_TRUE(!srv.publish_slot(0u, 7002ull, strata::agx::kShmMaskPhaseFree, nullptr, 0u, nullptr, 0u, s_b));
+    eng.ack_consumed(0u, s_a);
 
     // 4. Fail-closed: stale req_gen published by peer rejected cleanly.
     strata::agx::ShmBatchSlotQuery stale_q{};

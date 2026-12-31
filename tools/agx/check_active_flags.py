@@ -48,7 +48,7 @@ ENV_DECL_BASENAMES = {
 }
 TEST_NAME_RE = re.compile(r"(?:(?:_test|_parity|_contract_test)\.(?:c|cc|cpp|cu|hpp|py)$|^test_.*\.py$)")
 
-# Ruling 4 sm_89 auto-default exclusions (must never appear on STRATA_SM89_PERF default line).
+# Architecture-gated sm_89 auto-default exclusions (must never appear on STRATA_SM89_PERF default line).
 SM89_DISALLOWED_DEFAULTS = ("VHEAD_BITPLANE", "B6_MMVQ_ROWS", "Q80_ROWS1")
 SM89_LINE_RE = re.compile(r"STRATA_SM89_PERF=0[^\n]*\):\s*(.+)$")
 
@@ -284,7 +284,37 @@ def _extract_env_decls(path: Path, rel: str, clean_text: str) -> List[FlagDecl]:
         # Pattern D: const <type> <var> = env_*("STRATA_FOO", ...);
         local_match = None
         if not field_match:
-            local_match = re.search(r"\b(?:const\s+)?(?:unsigned\s+)?(?:int64_t|uint64_t|long\s+long|int|bool|auto)\s+(\w+)\s*=", line)
+            local_match = re.search(
+                r"\b(?:const\s+)?(?:unsigned\s+)?(?:int64_t|uint64_t|long\s+long|int|bool|auto|char\s*\*|const\s+char\s*\*)\s*(\w+)\s*=",
+                line,
+            )
+
+        # Pattern E: if (const char* m = std::getenv("STRATA_FOO"); ...) { f.field = ... }
+        # or standalone block { const char* s = std::getenv("STRATA_FOO"); ... if (s...) f.field = ...; }
+        # Also supports multi-line ternary/alias reads referencing `lvar` directly after another STRATA_* decl.
+        fwd_fields: List[str] = []
+        if not field_match and local_match:
+            lvar = local_match.group(1)
+            lvar_re = re.compile(rf"\b{re.escape(lvar)}\b")
+            scope_depth = line.count("{") - line.count("}")
+            saw_lvar_branch = bool(re.search(r"\bif\s*\(", line) and lvar_re.search(line))
+            saw_other_strata = False
+            for j in range(i + 1, min(len(lines), i + 18)):
+                ln_j = lines[j]
+                if STRATA_RE.search(ln_j):
+                    saw_other_strata = True
+                    continue
+                if not saw_other_strata and re.search(r"\b(?:if|else\s+if|switch)\s*\(", ln_j) and lvar_re.search(ln_j):
+                    saw_lvar_branch = True
+                fm_j = re.search(r"\bf\.(\w+)\s*=", ln_j)
+                if fm_j:
+                    rhs_window = ln_j + " " + " ".join(lines[j + 1 : min(len(lines), j + 4)])
+                    if lvar_re.search(ln_j) or lvar_re.search(rhs_window.split(";")[0]) or (saw_lvar_branch and not saw_other_strata):
+                        if fm_j.group(1) not in fwd_fields:
+                            fwd_fields.append(fm_j.group(1))
+                scope_depth += ln_j.count("{") - ln_j.count("}")
+                if scope_depth < 0 or (scope_depth == 0 and "}" in ln_j and fwd_fields):
+                    break
 
         # Prefer explicit field assignment (f.field = ...) or local binding (mc -> f.field) over enclosing fn.
         for flag in flags:
@@ -294,6 +324,8 @@ def _extract_env_decls(path: Path, rel: str, clean_text: str) -> List[FlagDecl]:
                 decls.append(FlagDecl(flag=flag, symbol=field_match.group(1), kind="field", predicate=pred, location=loc))
             elif local_match:
                 locals_map[local_match.group(1)] = (flag, pred, loc)
+                for ff in fwd_fields:
+                    decls.append(FlagDecl(flag=flag, symbol=ff, kind="field", predicate=pred, location=loc))
             elif enclosing_fn:
                 decls.append(FlagDecl(flag=flag, symbol=enclosing_fn, kind="fn", predicate=pred, location=loc))
 
@@ -364,21 +396,42 @@ def scan_static_reachability(
             for d in decls_by_flag[fl]:
                 sym_to_flags.setdefault(d.symbol, []).append(d)
 
-    # Map alias wrappers inside env*.hpp (e.g. graph_key_collapse_env() -> graph_key_collapse()).
+    # Map alias/getter wrappers inside env*.hpp (both fn -> fn and multi-line fn -> env().field).
     alias_to_syms: Dict[str, Set[str]] = {}
     if sym_to_flags:
+        fn_sym_set = {s for s, dlist in sym_to_flags.items() if any(d.kind == "fn" for d in dlist)}
+        field_sym_set = {s for s, dlist in sym_to_flags.items() if any(d.kind == "field" for d in dlist)}
+        fn_sym_re = re.compile(rf"\b({'|'.join(re.escape(s) for s in sorted(fn_sym_set))})\s*\(") if fn_sym_set else None
+        fld_sym_re = re.compile(rf"(?:\.|->)({'|'.join(re.escape(s) for s in sorted(field_sym_set))})\b") if field_sym_set else None
         for rel, decl_f, _test_f, raw in raw_files:
             if not decl_f:
                 continue
             clean = strip_c_comments(raw)
+            cur_outer: Optional[str] = None
+            cur_depth = 0
             for line in clean.splitlines():
-                fn_m = re.search(r"\binline\s+[\w:<>]+\s+(\w+)\s*\(", line)
-                if not fn_m:
-                    continue
-                outer = fn_m.group(1)
-                for sym in sym_to_flags:
-                    if sym != outer and re.search(rf"\b{re.escape(sym)}\s*\(", line):
-                        alias_to_syms.setdefault(outer, set()).add(sym)
+                if cur_outer is None:
+                    fn_m = re.search(r"\binline\s+(?:constexpr\s+)?[\w:<>]+\s+(\w+)\s*\([^)]*\)\s*(?:noexcept\s*)?\{", line)
+                    if fn_m:
+                        cur_outer = fn_m.group(1)
+                        cur_depth = line.count("{") - line.count("}")
+                    else:
+                        continue
+                else:
+                    cur_depth += line.count("{") - line.count("}")
+                if fn_sym_re:
+                    for m in fn_sym_re.finditer(line):
+                        sym = m.group(1)
+                        if sym != cur_outer:
+                            alias_to_syms.setdefault(cur_outer, set()).add(sym)
+                if fld_sym_re:
+                    for m in fld_sym_re.finditer(line):
+                        sym = m.group(1)
+                        if sym != cur_outer:
+                            alias_to_syms.setdefault(cur_outer, set()).add(sym)
+                if cur_depth <= 0:
+                    cur_outer = None
+                    cur_depth = 0
 
     # Compile a single combined regex for all fn symbols and one for all field symbols.
     fn_token_to_decls: Dict[str, List[FlagDecl]] = {}
@@ -544,7 +597,7 @@ def check_runtime_banners(
     cfg_env: Optional[Dict[str, str]] = None,
     manifest: Optional[Dict[str, Dict[str, object]]] = None,
 ) -> Tuple[List[Dict[str, object]], List[str]]:
-    """Return (banner_checks, ruling4_violations)."""
+    """Return (banner_checks, unexpected_active_banners)."""
     used_manifest = manifest if manifest is not None else BANNER_MANIFEST
     checks: List[Dict[str, object]] = []
     for flag, spec in used_manifest.items():
@@ -591,7 +644,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--config", type=Path, help="Model config JSON containing an 'env' dict.")
     ap.add_argument("--src", type=Path, default=Path("engine"), help="Engine directory containing src/ and include/.")
     ap.add_argument("--terminal", type=Path, default=None, help="Optional terminal/ directory for Python server flags.")
-    ap.add_argument("--log", type=Path, help="Engine runtime log to verify active banners and sm_89 Ruling 4.")
+    ap.add_argument("--log", type=Path, help="Engine runtime log to verify active banners and sm_89 default exclusions.")
     ap.add_argument("--manifest", type=Path, help="Optional JSON banner manifest overriding the built-in manifest.")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report.")
     ap.add_argument("--fail-on-terminal-only", action="store_true", help="Fail if a flag is read only under terminal/.")
@@ -627,7 +680,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         dead_flags = [r for r in static_results if r.status in fail_statuses]
 
     banner_checks: List[Dict[str, object]] = []
-    ruling4_violations: List[str] = []
+    unexpected_active_banners: List[str] = []
     missing_banners: List[Dict[str, object]] = []
     if args.log is not None:
         if not args.log.is_file():
@@ -637,10 +690,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.manifest is not None:
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         log_text = args.log.read_text(encoding="utf-8", errors="replace")
-        banner_checks, ruling4_violations = check_runtime_banners(log_text, cfg_env=cfg_env, manifest=manifest)
+        banner_checks, unexpected_active_banners = check_runtime_banners(log_text, cfg_env=cfg_env, manifest=manifest)
         missing_banners = [c for c in banner_checks if c["status"] == "FAIL_MISSING"]
 
-    ok = (not dead_flags) and (not missing_banners) and (not ruling4_violations)
+    ok = (not dead_flags) and (not missing_banners) and (not unexpected_active_banners)
 
     if args.as_json:
         payload = {
@@ -666,7 +719,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "banners": {
                 "checks": banner_checks,
                 "missing_count": len(missing_banners),
-                "ruling4_violations": ruling4_violations,
+                "unexpected_active_banners": unexpected_active_banners,
             },
         }
         print(json.dumps(payload, indent=2))
@@ -688,13 +741,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  [{r.status}] {r.flag}={r.value} pred={r.predicate} ({detail})")
 
     if banner_checks:
-        print(f"BANNERS: {len(banner_checks)} checks | MISSING={len(missing_banners)} RULING4_VIOLATIONS={len(ruling4_violations)}")
+        print(f"BANNERS: {len(banner_checks)} checks | MISSING={len(missing_banners)} UNEXPECTED_ACTIVE_BANNERS={len(unexpected_active_banners)}")
         for c in banner_checks:
             st = c["status"]
             extra = c["matched"] if c["matched"] else c["note"]
             print(f"  [{st}] {c['flag']}: {extra}")
-        for v in ruling4_violations:
-            print(f"  [RULING4_FAIL] {v}")
+        for v in unexpected_active_banners:
+            print(f"  [ARCH_BANNER_FAIL] {v}")
 
     print(f"RESULT: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1

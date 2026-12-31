@@ -1,105 +1,113 @@
-# Strata-AGX: Ada Lovelace (`sm_89`) Architecture & Upstream Sync Protocol
+# Strata-AGX: Dual-Rig Ada (`sm_89`) & Ampere (`sm_86`) Sidecar Architecture
 
-Technical architecture, multi-GPU topology profiles, subsystem optimizations, verification gates, and upstream sync rules for `MAHDI-AQ/Strata-AGX` (`v0.2.29-agx`, zero-GGML runtime) targeting NVIDIA Ada Lovelace (`sm_89`) multi-GPU Linux servers.
-
----
-
-## 1. Fork Identity & Upstream Relationship
-
-- **Fork Repository:** `MAHDI-AQ/Strata-AGX`
-- **Upstream Base:** Selective port onto [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`v0.2.29`, zero-GGML modular layout: `engine/`, `terminal/`, `app/`).
-- **Unified Dual-Model Tree:** Compiles two Ada Lovelace (`sm_89`) binaries from the same source tree:
-  - `build-q4lite/strata` (`-DSTRATA_GEOMETRY=q4_lite`) for **`Qwen4-35B-A3B`** (`40`-layer hybrid linear-attention + sparse-attention MoE, `16×512K` serving profile).
-  - `build/strata` (`-DSTRATA_GEOMETRY=flash_next`) for **`Qwen3.8-Flash-Next`** (`48`-layer `125B` hybrid MoE, `8×512K` serving profile, preprocessor-identical to upstream).
-- **Opt-In Parity Invariant:** Every `sm_89` engine and serving optimization is gated behind opt-in switches documented in [SETTINGS.md](../SETTINGS.md) (`terminal/data/settings-register.json`). When opt-in switches are unset or `0`, execution stays byte-identical to upstream (`KL = 0.0`).
-- **Release Branch Discipline:** `main` and `green` remain synchronized at the latest verified commit. Every optimization develops on its own branch and promotes only after passing zero-spill checks, CUDA sanitizer and parity suites, interleaved live A/B benchmarks, behavioral and frontier evaluations, and CI checks.
+Technical architecture, sidecar code layout, multi-GPU topology profiles, verification gates, and upstream sync rules for `MAHDI-AQ/Strata-AGX` (`v0.2.43-agx`, pinned to [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7`; release binary links zero GGML, MIT; note upstream `Strata v0.2.45` shipped December 29, 2026) targeting NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090).
 
 ---
 
-## 2. Target Hardware, Toolchain & Memory Architecture
+## 0. Active `v0.2.43-agx` Kernels Guide
 
-- **Target Hardware:** `1×`, `2×`, or `4×` NVIDIA Ada Lovelace (`sm_89`) GPUs — e.g., RTX 4090 (`24 GiB` GDDR6X, `72 MiB` L2 cache per GPU) or L40S (`48 GiB` GDDR6) on Linux `x86_64` with PCIe Gen4 NVMe `O_DIRECT` session storage.
-- **Device Ordering & Build Toolchain:**
-  - Always set `CUDA_DEVICE_ORDER=PCI_BUS_ID` on multi-GPU hosts so CUDA device indices match physical PCI slots and thermal telemetry.
-  - Configure from repository root with `-DCMAKE_CUDA_ARCHITECTURES="86;89" -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_ENABLE_ADA_FP8=ON`. On modern Linux glibc hosts, pin CUDA 12.4 with `g++-13` to avoid header incompatibilities.
-- **Session, Prefix-Cache & Memory Architecture:**
-  - **Session-Leased Continuous KV & `O_DIRECT` NVMe Persistence:** Active conversations hold contiguous VRAM slot leases across pipeline stages, spill idle state into unpinned host RAM (`STRATA_KV_HOST_LAZY=1`, `STRATA_CONV_NO_MLOCK=1`, `STRATA_CONV_MADV_DONTNEED=1`, `STRATA_THP_DISABLE=1`), and stream cold checkpoints directly to NVMe (`STRATA_NVME_PERSIST=1`, `STRATA_NVME_REAPER=1`).
-  - **Opt-In Merkle Prefix Caching & Shared KV Pool:** Enabled via `STRATA_MERKLE_CACHE=1`, `STRATA_SHARED_KV_POOL=1`, and `STRATA_PREFIX_COW=1` while strictly respecting non-reversible gated-delta-network (`GDN`) recurrent state boundaries. Resumed prefix reads use read-only ring lookups (`merkle_ring->lookup()`) with `O(1)` (`<= 2`) speculative base captures per request, preventing quadratic snapshot storms on `400K`-token sessions.
-  - **Bounded Host & NVMe Write Backpressure:** The NVMe checkpoint writer enforces hard queue caps (`2048 MiB` base / `4096 MiB` session) plus a host RAM free-space floor and TBW governor, while the Tier-0 shared KV index stays strictly bounded (`STRATA_SHARED_KV_TIER0_MAX_MIB=1024`) with floor-triggered eviction (`conv_floor_evict()`).
-  - **KV Precision Policy:** Production profiles use `--kv q4_0` (or `q8_0`) rather than 2-bit KV quantization, paired with surgical Ada FP8 / INT8 Tensor Core prefill, FP16 Tensor Core attention, and Q8 stage handoffs.
-- **Thermal, VRAM & Swap Ceilings (`4× 24 GiB` Production):**
-  - Keep `--resident-experts-only` (`0.0 MB` runtime expert spills), `--prefill 4096`, `VmSwap = 0 kB`, cgroup `memory.high=max`, GPU temperatures `<= 75°C`, and `>= 600 MiB` free VRAM headroom on every GPU (current `Qwen4-35B-A3B` `16×512K` boot free VRAM is `[8030, 6459, 2550, 2478] MiB`, i.e., `2,478 MiB` minimum free across all four GPUs).
+`engine/src/agx/` holds both the active `v0.2.43-agx` production stack and archived/opt-in experiments (`=0` by default; see [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)). Reviewers auditing the live `v0.2.43-agx` fast path should start with these **24 active production files** (every path verified on disk):
 
----
-
-## 3. Multi-GPU Ada Lovelace (`sm_89`) Topology Profiles
-
-| Model | Topology | Profile | Slots | Max Context | Resident KV / Slot | Pipeline Split Flags | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **`Qwen4-35B-A3B`** (`IQ3_XXS`) | **4× 24 GiB** (`96 GiB`) | **`16×512K` Production** | `--batch 16` (`4` groups) | `524,288` | `524,288` | `--layer-split 11,22,32 --split-device 3,2,1` | `2,478 MiB` min boot free VRAM, `0 GiB` swap, `16 GiB` / `24`-slot conv cache |
-| **`Qwen4-35B-A3B`** (`IQ3_XXS`) | **2× 24 GiB** (`48 GiB`) | `8×256K` | `--batch 8` | `262,144` | `131,072` | `--layer-split 20 --split-device 1,0` | Balanced 2-GPU 40-layer split |
-| **`Qwen4-35B-A3B`** (`IQ3_XXS`) | **1× 24 GiB** (`24 GiB`) | `4×128K` | `--batch 4` | `131,072` | `65,536` | *(single GPU)* | Single-card 4-slot deployment |
-| **`Qwen3.8-Flash-Next`** (`IQ3_S`) | **4× 24 GiB** (`96 GiB`) | **`8×512K` Production** | `--batch 8` (`auto` groups) | `524,288` | `327,680` (or `294,912`) | `--layer-split 14,27,39 --split-device 3,2,1` | `>= 1,008 MiB` free VRAM, `14.5 GiB` idle RAM, YaRN `2.0` (`262K` base) |
-| **`Qwen3.8-Flash-Next`** (`IQ3_S`) | **4× 24 GiB** (`96 GiB`) | `4×1M` High-Context | `--batch 4` | `1,048,576` | `131,072` | `--layer-split 14,27,39 --split-device 3,2,1` | `--rope-scale 4.0 --yarn-orig-ctx 262144` |
-| **`Qwen3.8-Flash-Next`** (`IQ3_S`) | **2× 24 GiB** (`48 GiB`) | `4×256K` | `--batch 4` | `262,144` | `65,536` | `--layer-split 24 --split-device 1,0` | Balanced 2-GPU 48-layer split |
-
----
-
-## 4. Subsystem Optimization Map (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`)
-
-| Subsystem | Key Mechanism | Primary Opt-In Switches |
+| Subsystem | Active Production Files | Key Active Flags (`4×4090` / `2×3090`) |
 | --- | --- | --- |
-| **Prefill Tensor Cores & MoE Async Pipeline** | `W8I8` / FP8 per-token Tensor Core GEMM (`T>=256`), grouped MoE prefill with `TR=128` split-64 async stage overlap, FP16 Tensor Core prompt attention and fused combine+GR epilogue, and 32 KiB swizzled `gr_upmix_xn16` high-capacity LM upmix with dead-FP32 skip. | `STRATA_QWEN4_PF_W8I8=1`, `STRATA_QWEN4_PF_W8I8_T256=1`, `STRATA_QWEN4_GEMM_BOOT_INVARIANCE=1`, `STRATA_QWEN4_PF_MOE_GROUPED=1`, `STRATA_QWEN4_PF_MOE_ASYNC_PIPE=1`, `STRATA_QWEN4_PF_LM_HC_UPMIX=2`, `STRATA_QWEN4_PA_FP16_TC=1`, `STRATA_QWEN4_PA_F16TC_FAST=1`, `STRATA_QWEN4_PF_F16A_OPT=1`, `STRATA_QWEN4_PF_F16A_FAST=2`, `STRATA_QWEN4_PF_COMBINE_GR_FUSE=1`, `STRATA_PF_FP8_PER_TOKEN=1` |
-| **QSA Sparse Indexer & Paged Attention** | FP16 Tensor Core Pass-1 block scoring, paged QSA Tensor Core decode kernel, FP16/Q32 quantized indexer keys, shared prompt-attention KV staging, and non-split deep chunk attention (`>= 64` chunks). | `STRATA_QWEN4_QSA_TPSCORE_FP16_TC=1`, `STRATA_QWEN4_QSA_PAGED_TC=1`, `STRATA_QWEN4_QSA_IDX_Q32=1`, `STRATA_QSA_IDX_FP16=1`, `STRATA_QSA_ATTN_FAST=1`, `STRATA_ATTN_MERGE_V2=1`, `STRATA_ATTN_NOSPLIT_MIN_CHUNKS=64` |
-| **4-GPU Async Pipeline Ring & Checkpoints** | Double-buffered 4-stage pipeline ring (`2` windows) with non-blocking drain synchronization, Q8/BF16 inter-stage handoffs, `PP4` group balancing, and bounded `K=2` async GDN D2H checkpoint pool with token-ID and pending-flush guards. | `STRATA_QWEN4_PF_ASYNC_PP4=1`, `STRATA_QWEN4_PF_ASYNC_RING_WINS=2`, `STRATA_QWEN4_PF_NOBLOCK_SYNC=1`, `STRATA_QWEN4_PF_PIPELINE_OVERLAP=1`, `STRATA_QWEN4_PF_MICRO_CHUNK=2048`, `STRATA_QWEN4_HANDOFF_Q8=1`, `STRATA_QWEN4_PP4_GROUP_BALANCE=1`, `STRATA_QWEN4_PF_CKPT_ASYNC_D2H=1`, `STRATA_QWEN4_SHORT_CKPT_GATE=1` |
-| **Decode Kernels, 72 MiB L2 & CUDA Graphs** | Fused IQ grouped MoE decode, `NC8` down-projection, per-batch-group CUDA graphs with coalesced parallel launches, `72 MiB` L2 residency pinning, wide `sm_89` MMVQ, shared 4-bit MTP sidecar with `T=2` batched projections, and compact Q8 PLE rows. | `STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1`, `STRATA_QWEN4_MOE_NC8=1`, `STRATA_QWEN4_MOE_NC8_DOWN_ONLY=1`, `STRATA_QWEN4_BATCH_GROUP_GRAPHS=1`, `STRATA_QWEN4_GRAPH_COALESCE=1`, `STRATA_QWEN4_GRAPH_PARALLEL_LAUNCH=1`, `STRATA_QWEN4_PLE_COMPACT_Q8=1`, `STRATA_QWEN4_MTP_HC_Q8=1`, `STRATA_QWEN4_MTP_QUAD_FAST=1`, `STRATA_L2_PERSIST=1`, `STRATA_MMVQ_IL_89_WIDE=1`, `STRATA_MTP_Q4_SHARED=1`, `STRATA_MTP_PAIR_T2=1` |
-| **Interactive-First Scheduler & Cohort Admission** | Adaptive prefill-yield (`1024`-tok active micro-chunks), concurrent cold-burst cohort admission (`cap=16`, `budget=34,816`, `7/2.5/14 ms` coalescing), HRRN remaining-length priority, short-first interactive admission (`<= 2048` tok, `30 s` aging cap), and `70%` decode airtime over binary delta IPC. | `STRATA_QWEN4_ADAPTIVE_BYIELD=1`, `STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE=1024`, `STRATA_QWEN4_BADMIT_CONC_PREFILL=1`, `STRATA_QWEN4_BADMIT_COLD_CAP=16`, `STRATA_QWEN4_BADMIT_COLD_MAX_DELTA=8704`, `STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET=34816`, `STRATA_QWEN4_SCHED_HRRN_LREM=1`, `STRATA_ADMIT_SHORT_FIRST=2048`, `STRATA_BATCH_DECODE_SHARE=0.70`, `STRATA_ADMIT_MAX_WAIT_S=30`, `STRATA_BINARY_IPC=1`, `STRATA_IPC_DELTA=1` |
-| **Merkle Prefix Cache, Shared KV Pool & NVMe** | Opt-in Merkle prefix caching with read-only resume lookups and `O(1)` base captures, copy-on-write shared prefix cloning, bounded `1024 MiB` Tier-0 index, hard-capped NVMe write queue (`2048/4096 MiB`), lazy host KV, background NVMe reaper, and on-demand lazy vision encoder loading. | `STRATA_MERKLE_CACHE=1`, `STRATA_SHARED_KV_POOL=1`, `STRATA_PREFIX_COW=1`, `STRATA_SHARED_KV_TIER0_MAX_MIB=1024`, `STRATA_BASE_PREFIX_CLONE=1`, `STRATA_NVME_PERSIST=1`, `STRATA_NVME_HYDRATE_PUSH=1`, `STRATA_NVME_REAPER=1`, `STRATA_KV_HOST_LAZY=1`, `STRATA_CONV_NO_MLOCK=1`, `STRATA_THP_DISABLE=1`, `STRATA_VISION_LAZY=1`, `STRATA_VISION_IDLE_S=300` |
-
-### Evaluated & Permanently Disabled Switches (`KEEP OFF`)
-
-To prevent regressions, the following explored mechanisms are explicitly kept disabled or removed:
-- **Multi-stage / speculative pitfalls:** `STRATA_READ_WIN_MAX_T=1` (misaligns `turn_at` across multi-stage splits), `STRATA_EMBED_VRAM=1` (stale cached needle recall), `STRATA_SLOT_READ=1` (burst regression and stale recall), `STRATA_KV_COPY_RESIDENT=1` (long-context repetition collapse with lazy host KV).
-- **Flat or regressive kernels:** `STRATA_TOPK_SPLIT=1` (4-user regression), `STRATA_PREFILL_HELP=1` (mixed-load regression), `STRATA_GU_SWIGLU=1`, `STRATA_PIPED_SUFFIX=1`, `STRATA_QWEN4_PF_W8I8_AUTOTUNE=1` (within noise), `STRATA_QWEN4_PF_GDN_AB_FUSE=1` (logit divergence `KL > 0`), `STRATA_QWEN4_PF_LM_SLICE_PIPE=1` (within noise), `STRATA_QWEN4_PF_NO_ROUTER_D2H=1` (`+10%` burst wall-time regression), and `STRATA_QWEN4_PP4_DECODE_SPIN_SYNC=1` (flat steady decode).
-- **Aggressive burst coalescing (`20/8/40 ms`):** Although wider coalescing accelerates 16-user cold bursts further, it adds `+60 ms` solo TTFT and `+453 ms` 16-user decode TTFT; production keeps the default `7/2.5/14 ms` window.
+| **QSA Sparse Attention & Indexer** | [`engine/src/agx/cuda/qsa_prompt_attn_q4_v3_agx.cu`](../../engine/src/agx/cuda/qsa_prompt_attn_q4_v3_agx.cu) · [`engine/src/agx/cuda/qsa_indexer_tc_zeroshadow_agx.cu`](../../engine/src/agx/cuda/qsa_indexer_tc_zeroshadow_agx.cu) · [`engine/src/agx/cuda/qsa_decode_vec128_agx.cu`](../../engine/src/agx/cuda/qsa_decode_vec128_agx.cu) | `STRATA_PF_QSA_Q4_V3=1`, `STRATA_QSA_INDEXER_TC_ZEROSHADOW=1`, `STRATA_QSA_ZS_PF_TILED=1`, `STRATA_QSA_DEC_Q4_VEC128=1` (`0 B` reg-spill) |
+| **Gated DeltaNet (`GDN`) & Hyper-Connections (`HC=4`)** | [`engine/src/agx/cuda/gdn_tc_agx.cu`](../../engine/src/agx/cuda/gdn_tc_agx.cu) · [`engine/src/agx/cuda/gdn_inproj_cat2_agx.cu`](../../engine/src/agx/cuda/gdn_inproj_cat2_agx.cu) · [`engine/src/agx/cuda/gdn_decode_prep_fused_agx.cu`](../../engine/src/agx/cuda/gdn_decode_prep_fused_agx.cu) · [`engine/src/agx/cuda/hc_soa128_wide_agx.cu`](../../engine/src/agx/cuda/hc_soa128_wide_agx.cu) · [`engine/src/agx/cuda/hc_upmix_v2_agx.cu`](../../engine/src/agx/cuda/hc_upmix_v2_agx.cu) | `STRATA_GDN_TC=1`, `STRATA_GDN_TC_NP=2`, `STRATA_PF_GDN_QKVZ_CAT2=1`, `STRATA_GDN_DEC_FUSE_PREP=1`, `STRATA_HC_SOA128_WIDE=1`, `STRATA_PF_HC_UPMIX_V2=1` |
+| **MoE Prefill & Decode (`W64` / `SH9` / `K-Scalar`)** | [`engine/src/agx/cuda/moe_w64_tc_sm86_agx.cu`](../../engine/src/agx/cuda/moe_w64_tc_sm86_agx.cu) · [`engine/src/agx/cuda/moe_prefill_i8_2cta_agx.cu`](../../engine/src/agx/cuda/moe_prefill_i8_2cta_agx.cu) · [`engine/src/agx/cuda/moe_prefill_kscalar_v3_agx.cu`](../../engine/src/agx/cuda/moe_prefill_kscalar_v3_agx.cu) · [`engine/src/agx/cuda/moe_sh9_w32_agx.cu`](../../engine/src/agx/cuda/moe_sh9_w32_agx.cu) | `STRATA_MOE_W64_TC=10`, `STRATA_SM86_W64_EXACT_4CTA=2` (`sm_86`), `STRATA_PF_MOE_I8_2CTA=1`, `STRATA_PF_MOE_KSCALAR_V3=1`, `STRATA_MOE_SH9_W32=1` (`0 B` reg-spill) |
+| **Dense `Q6_K`/`Q8_0` & Split LM Head** | [`engine/src/agx/cuda/t32_dense_2cta_agx.cu`](../../engine/src/agx/cuda/t32_dense_2cta_agx.cu) · [`engine/src/agx/cuda/dense_q6k_exact_agx.cu`](../../engine/src/agx/cuda/dense_q6k_exact_agx.cu) · [`engine/src/agx/cuda/split_head_bm64_agx.cu`](../../engine/src/agx/cuda/split_head_bm64_agx.cu) · [`engine/src/agx/cuda/router_fused_wide_agx.cu`](../../engine/src/agx/cuda/router_fused_wide_agx.cu) | `STRATA_T32_DENSE_2CTA=1`, `STRATA_DENSE_Q6K_NOSPILL=1`, `STRATA_SPLIT_HEAD_BM64_TOPK64=1`, `STRATA_ROUTER_FUSED_WIDE=1` (`0-ULP` FP parity, `0 B` reg-spill) |
+| **Multi-GPU Pipeline, Speculative MTP, L2 & Async Park** | [`engine/src/agx/core/mtp_agx.cpp`](../../engine/src/agx/core/mtp_agx.cpp) · [`engine/src/agx/core/l2_hot_arena_agx.cpp`](../../engine/src/agx/core/l2_hot_arena_agx.cpp) · [`engine/src/agx/core/async_park_pipeline_agx.cpp`](../../engine/src/agx/core/async_park_pipeline_agx.cpp) · [`engine/src/agx/core/park_per_device_ring_agx.cpp`](../../engine/src/agx/core/park_per_device_ring_agx.cpp) | `STRATA_GROUP_DIST_MTP=3` (`4×4090`), `STRATA_PIPED_MTP=2`, `STRATA_L2_HOT_ARENA=1` (`sm_89`), `STRATA_PARK_ASYNC_PIPELINE=1`, `STRATA_PARK_PER_DEVICE_RING=1` |
+| **Static LoRA Merge & Native `FP8` ViT (`sm_89`)** | [`engine/src/agx/core/lora_agx.cpp`](../../engine/src/agx/core/lora_agx.cpp) · [`engine/src/agx/cuda/lora_static_agx.cu`](../../engine/src/agx/cuda/lora_static_agx.cu) · [`engine/src/agx/cuda/vit_fp8_kgrp128_vit.cu`](../../engine/src/agx/cuda/vit_fp8_kgrp128_vit.cu) · [`engine/src/agx/cuda/vit_fa2_hd72_agx.cu`](../../engine/src/agx/cuda/vit_fa2_hd72_agx.cu) | `STRATA_LORA_STATIC_MERGE_Q8=1`, `STRATA_VIT_FP8_TC=3`, `STRATA_VIT_FA2_HD72=1`, `STRATA_VIT_FP8_KGRP128_3STAGE=1` |
 
 ---
 
-## 5. Verification Gates & Benchmarking Discipline
+## 1. Sidecar File Map, Hook Scope & Default-Flag Boundary (`v0.2.43-agx`)
 
-Every optimization must pass all four offline and live qualification layers before promotion to `main` and `green`:
+Core Strata-AGX implementations live inside explicit `agx/` sidecar directories:
 
-1. **Zero CUDA Register Spills (`sm_89`):**
-   ```sh
+- **`engine/src/agx/` (`254` files total = `137` runtime + `117` tests):**
+  - `87` runtime `.cu` files under `engine/src/agx/cuda/` (plus `39` co-located `*_test.cu` unit tests = `126` files in `cuda/`),
+  - `45` runtime `.cpp` files under `engine/src/agx/core/`,
+  - `4` runtime files under `engine/src/agx/program/`,
+  - `1` flag-registry module (`engine/src/agx/env.cpp`),
+  - `78` standalone unit tests under `engine/src/agx/tests/` (`78 + 39 = 117` total AGX C++/CUDA tests).
+- **`engine/include/strata/agx/`:** `123` C++/CUDA headers.
+- **`terminal/serve/agx/`:** `25` Python serving sidecar modules (cohort batch admission, prefix/NVMe tiers, CHBL routing, zero-copy SHM IPC, fast SSE streaming, tool/LoRA/vision helpers).
+- **`tools/agx/`:** `36` verification, parity, hook-budget, and local CI mirror scripts/tests/manifests.
+
+### Upstream Hook Scope & Source-Origin Boundaries
+
+- **Upstream Hook Scope:** Wiring the sidecar into upstream `engine/` and `terminal/` touches `130+` non-AGX files. Every upstream file diff is audited and capped via [`tools/agx/check_agx_hooks.py`](../../tools/agx/check_agx_hooks.py) and [`tools/agx/hook_budget_baseline.json`](../../tools/agx/hook_budget_baseline.json), with **zero new CUDA entry-point kernels** permitted outside `engine/src/agx/`.
+- **Zero-GGML Release Binary Qualification:** The compiled release `strata` binary links zero GGML code. The repository preserves upstream's `64`-file vendored `engine/third_party/strata-ggml` test/layout oracle and `76` allowlist entries in [`tools/no_ggml_allowlist.txt`](../../tools/no_ggml_allowlist.txt) (gated in CI by `tools/check_no_ggml.py --sources`).
+- **Default-Flag Behavior:** Most AGX runtime switches default to off (`0`), with three explicit exceptions documented upfront:
+  1. Five flags in `engine/src/agx/env.cpp` default to `true`: `STRATA_CONTIG_SNAPSHOT_STREAM_ST`, `STRATA_PLE_VRAM_DISTRIBUTED`, `STRATA_LORA_STATIC_MERGE_Q8`, `STRATA_LORA_FAST_BF16`, and `STRATA_LORA_PROMOTE_Q8`.
+  2. `STRATA_VIT_FP8_FAST_ACCUM` defaults to `1` when `STRATA_VIT_FP8_TC=1` is active.
+  3. `STRATA_Q4_OPT` defaults to `1` on CUDA `q4_lite` builds (`engine/include/strata/core/q4_opt.hpp`); pass `STRATA_Q4_OPT=0` to disable `q4_lite` fast paths on the same binary, or build a **separate clean `v0.2.42 @ 64056e7d7` checkout binary** for strict clean-upstream A/B comparisons.
+
+---
+
+## 2. Dual-Rig Production Profiles (`v0.2.43-agx`, `Q4_K_S` + `BF16` PLE)
+
+| Production Node | Architecture & VRAM | Active Model & Quant | Static KV Pool (`--kv q4_0`) | Host PLE Policy | Key Hardware & Driver Notes |
+| --- | --- | --- | --- | --- | --- |
+| **`4× RTX 4090*`** | Ada `sm_89` (`96 GiB`, `72 MiB` L2/GPU) | `Qwen4-35B-A3B` `Q4_K_S` + `Pi-Agent-LoRA` (`0.5`) + Native `FP8` ViT | `24 × 262,144` (`6.3M` tok) + L2 Host-RAM Park (`park_per_device_ring`; spill configured, `from SSD = 0` on `150K` resume) | RAM-locked `BF16` PLE (`>= 64 GiB` min / `96 GiB+` rec, `2 MiB` THP) | Community-patched `BAR1-P2P` (`0xF`, `34.93 GB/s`) + `gpu_unlock`; `L2HotArena` (`120/120` shexp, `+0 MiB` VRAM); lazy LoRA (`delta_pairs=0`); `STRATA_Q8_PACKED=0`; `-DSTRATA_WINDOW_MAX_T=32`; stock `10,501 MHz` P2 clock |
+| **`2× RTX 3090`** | Ampere `sm_86` (`48 GiB`, `6 MiB` L2/GPU) | `Qwen4-35B-A3B` `Q4_K_S` + `Pi-Agent-LoRA` (`0.5`) | `12 × 262,144` max-ctx (`160K` res. benchmarked) + L2 Host-RAM Park (`park_per_device_ring`; spill configured) | RAM-locked `BF16` PLE (`>= 64 GiB` min / `96 GiB+` rec) | Windows + WSL2 (`WDDM`), PSU-safe `285 W`/GPU V/F curve, WDDM async ckpt stream fix (`0` errors), lazy LoRA (`delta_pairs=0`), `STRATA_Q8_PACKED=0`, `STRATA_L2_HOT_ARENA=0`, stock `10,001 MHz` P2 clock, `VRAM Tj: N/A` in WSL2 |
+
+Streamlined starter reference configs live at [`configs/qwen4-35b-a3b-q4ks-4x4090.json`](../../configs/qwen4-35b-a3b-q4ks-4x4090.json) and [`configs/qwen4-35b-a3b-q4ks-2x3090.json`](../../configs/qwen4-35b-a3b-q4ks-2x3090.json); the exact sanitized runtime configs benchmarked in `v0.2.43-agx` live under [`docs/results/2026-12-30/configs/`](../results/2026-12-30/configs/). Full hardware/stock-vs-modded details live in [HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md), flag lists in [OPERATOR-GUIDE.md](OPERATOR-GUIDE.md) and [SETTINGS.md](../SETTINGS.md) (`3,091` tracked entries), rejected levers in [NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md) (`42` numbered + `9` related), and planned Wave-2/3 renames in [NAMING-MIGRATION.md](NAMING-MIGRATION.md).
+
+---
+
+## 3. Build Toolchain, Memory & Pipeline Architecture
+
+- **Device Ordering & Build Command:** Always export `CUDA_DEVICE_ORDER=PCI_BUS_ID` on multi-GPU hosts so CUDA indices match physical PCI slots and thermal sensors. Build production `q4_lite` binaries with:
+  ```bash
+  cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES="86;89" -DCMAKE_CXX_COMPILER=g++-13 \
+    -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON \
+    -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON \
+    -DSTRATA_GEOMETRY=q4_lite -DSTRATA_WINDOW_MAX_T=32
+  cmake --build build-q4lite -j
+  ```
+- **Multi-GPU Pipeline & Canonical CUDA Graphs:** `4×4090*` splits the 40-layer hybrid GDN+QSA MoE trunk across 4 pipeline stages (`--layer-split 10,21,32 --split-device 3,2,1`); `2×3090` starter config uses an asymmetric 2-stage split (`--layer-split 20 --split-device 1`, `--vram-reserve-mib 2500` on the display GPU), whereas archived `agx_2x3090_daily_prod.json` ran `--layer-split 21` with `STRATA_PF_P2P_PIECED_DMA_CE=1`. Inter-stage handoffs use BF16 (`STRATA_DEC_HANDOFF_BF16=1`), with BAR1-P2P direct DMA enabled only on patched multi-GPU Ada hosts (`STRATA_PF_P2P_DIRECT=0` and `STRATA_PF_P2P_PIECED_DMA_CE=0` on stock drivers).
+- **3-Tier Prefix Cache & Async NVMe KV Offload:** Active slots hold static `--kv q4_0` KV pools (L1), park idle conversations asynchronously via `STRATA_PARK_ASYNC_PIPELINE=1` and per-device VRAM bounce rings (`park_per_device_ring`) into L2 host RAM (which served `100%` of the `150K` parked resume benchmark with `spilled=0, from SSD=0` on both arms), and offload cold checkpoints incrementally to L3 NVMe (`STRATA_NVME_PERSIST=1`, `STRATA_NVME_DELTA_V2=1`, `STRATA_NVME_REAPER=1`) under hard TBW and free-space governors when L2 capacity overflows.
+- **Thermal & Memory Safety Ceilings:** Target GPU core `<= 75 °C`, `0` new Xids, `VmSwap < 512 MiB` (cold host swap under `512 MiB` is benign; active swap thrashing invalidates latency), and `>= 600 MiB` free VRAM headroom per GPU in production.
+
+---
+
+## 4. Verification Gates & Branch Discipline
+
+Every change develops on a clean `feat/*`, `fix/*`, `perf/*`, `docs/*`, `chore/*`, or `release/*` branch against `main` (release tags use semantic `vX.Y.Z-agx` pointing only to merged `main` commits) and passes four verification layers before promotion:
+
+1. **Zero CUDA Register Spills (`sm_86;sm_89`):**
+   ```bash
    python3 tools/check_cuda_spills.py build-q4lite/libstrata_kernels.a build-q4lite/libstrata_core.a build-q4lite/libstrata_engine.a
    python3 -m unittest tools.test_check_cuda_spills
    ```
-   All production `sm_89` archives and parity binaries must report `0 not allowed`.
-2. **Offline Unit, Registry & Docs Gates:**
-   ```sh
-   python3 tools/check --only docs
+2. **Offline Docs, Registry, Hooks & Public-Boundary Gates:**
+   ```bash
+   python3 tools/check --only docs --strict
    python3 tools/settings_register.py --check
-   python3 -m unittest tools.test_settings_register
-   PYTHONPATH=terminal python3 -m unittest terminal/tests/benchmarks/test_publish_scorecard.py
+   python3 tools/agx/check_agx_hooks.py
+   python3 tools/agx/check_public_boundary.py --mode repo --strict
+   python3 tools/agx/local_ci_mirror.py --pre-push --linux-mirror --pr-title "[Engine] short summary"
    ```
-   After regenerating `docs/SETTINGS.md` with `python3 tools/settings_register.py --docs`, confirm the Terminal serve-side switch section (`STRATA_VISION_LAZY`, `STRATA_NVME_REAPER`, `STRATA_BINARY_IPC`, etc.) renders cleanly at the bottom of [SETTINGS.md](../SETTINGS.md).
-3. **Idle-GPU Parity & 4-Tool NVIDIA `compute-sanitizer`:**
-   Run affected `*_parity` and `*_test` binaries under `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`, `synccheck`) with `0` errors and `0` bit/token mismatches.
-4. **Live Interleaved `A1 / B / A2` & Behavioral / Frontier Qualification:**
-   - Gate serving speedups with interleaved `A1 / B / A2` measurements on quiet CPUs using fresh session IDs, uniform GPU clocks, and matched prompt/output lengths.
-   - Next-token logit parity (`KL = 0.0`, `30/30` top-1) is necessary but never sufficient on its own: every candidate stack must also pass long-context needle retrieval (`9/9` across `1K/32K/128K`), thinking/coding/tool smoke checks, and full multi-domain evaluation suites (`HumanEval+`, `LiveBench Reasoning`, `BFCL`, `MRCR 400K`) with `VmSwap = 0` and `0` GPU driver faults (`Xids`).
+3. **Idle-GPU Parity & 4-Tool NVIDIA `compute-sanitizer`:** Run `ctest --test-dir build-q4lite -R agx_` and targeted `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`, `synccheck`) with `0` errors and exact reference parity (`0-ULP` FP / exact integer match).
+4. **Live Paired A/B & 3-Tier Quality/Verbosity Gates:** Gate serving changes on clock-matched interleaved A/B runs (internal regression and `batch_mtp` parity `KL = 0.0`, `78/78` & `72/72` on `4×4090*`, `42/42` & `36/36` on `2×3090`; AGX no-LoRA vs. Upstream `v0.2.42` records `max_kl = 4.7095` / `1.4891` from opt-in BF16/IMMA speed flags), official `evalscope[bfcl,sandbox]` 12-benchmark dual-rig evaluations (`QUALITY-LIFT.md`, historical `Inspect9`/`Inspect10` retained in `inspect10_paired_summary.json`), and `0` Xids.
 
 ---
 
-## 6. Upstream Sync Protocol (`Niko1221/Strata`)
+## 5. Audited Upstream Sync Protocol (`Niko1221/Strata`)
 
-1. Inspect upstream divergence before rebasing or cherry-picking:
-   ```sh
-   git fetch upstream && git log HEAD..upstream/main --oneline
-   python3 terminal/tools/upstream_sync_audit.py --repo . --upstream-ref upstream/main --fetch
+1. Inspect the pinned upstream base commit in [`tools/agx/upstream_base.json`](../../tools/agx/upstream_base.json) and fetch upstream commits:
+   ```bash
+   git fetch upstream
+   git log "$(python3 -c 'import json; print(json.load(open("tools/agx/upstream_base.json"))["upstream_base_commit"])')..upstream/main" --oneline
    ```
-2. Stage integration on a dedicated branch off `main`, preserving `engine/include/strata/core/nv_defaults.hpp`, `--vanilla-defaults`, opt-in defaults (`default=0`), and the `STRATA_READ_WIN_MAX_T=0` multi-stage invariant.
-3. Keep the public repository free of host-specific IPs, private filesystem paths, or external lab infrastructure names, and verify `tools/check --only docs`, `check_cuda_spills.py`, sanitizer parity suites, live qualification, and all GitHub Actions CI workflows before advancing `main` and `green`.
+2. Stage integration on a dedicated branch off `main`, verify hook budgets (`python3 tools/agx/check_agx_hooks.py`), zero-GGML source checks (`python3 tools/check_no_ggml.py --sources`), and clean-snapshot Linux CI (`tools/agx/local_ci_mirror.py --pre-push --linux-mirror`), then update `tools/agx/upstream_base.json` in the same PR.
+
+---
+
+## 6. Historical Note (`v0.2.29-agx`, `2026-12-14`)
+
+Earlier `v0.2.29-agx` releases targeted `Qwen4-35B-A3B` (`IQ3_XXS`, `16×512K`) and `Qwen3.8-Flash-Next` (`125B IQ3_S`, `8×512K`, `-DSTRATA_GEOMETRY=flash_next`) using legacy `STRATA_QWEN4_*` environment switches. Those historical benchmark snapshots are preserved under `docs/results/2026-12-08/` through `docs/results/2026-12-22/` and summarized in the archival sections of [BENCHMARKS.md](BENCHMARKS.md), [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md), and [QUALITY-LIFT.md](QUALITY-LIFT.md); deprecated/removed early flags are no longer part of `v0.2.43-agx` production configs.
 
 ---
 

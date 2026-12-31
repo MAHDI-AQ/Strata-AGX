@@ -3,12 +3,13 @@
 //
 // Self-contained -rdc=false CUDA sidecar TU compiled into `strata_kernels` (strict IEEE FP32/FP16,
 // no -use_fast_math). Guarantees:
-//   - 0 STACK / 0 LOCAL spills across sm_86 and sm_89 (`check_cuda_spills.py` clean).
+//   - 0 B ptxas reg-spills across sm_86 and sm_89 (`check_cuda_spills.py` clean).
 //   - CUDA-Graph-capture safe gather kernels (`const __grid_constant__` descriptor, 0 alloc/sync).
 //   - Strict fail-closed non-P2P shard guard (never dereferences non-P2P remote pointers; zero Xid 31).
 //   - Strict Anti-Xid teardown (`OnDevice(d)` + `cudaDeviceSynchronize()` before every `cudaFree`).
 
 #include "strata/agx/cuda_capture_guard.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/env_prefill.hpp"
 #include "strata/agx/partial_p2p.hpp"
@@ -72,7 +73,7 @@ __device__ __forceinline__ void ple_fast_divmod32_dev(uint32_t x, uint32_t d, ui
 }
 
 // Coherent PTX memory ops for mutable row_ids, tag4, and VRAM-pool rows across local/BAR1-P2P shards
-// (NEVER __ldg / LDG.E.CONSTANT on dynamically promoted or evicted buffers!).
+// (NEVER __ldg / LDG.E.CONSTANT on dynamically promoted or evicted buffers).
 __device__ __forceinline__ uint32_t ple_cmp_ld_global_cv_u32(const uint32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t v = 0u;
@@ -142,7 +143,7 @@ __device__ __forceinline__ void ple_cmp_st_release_sys_u32(uint32_t* ptr, uint32
 }
 
 // Constant-index shard selector: avoids dynamic indexing into the kernel-param array so ptxas
-// keeps PleShardedDevDesc purely in constant bank (0 STACK / 0 LOCAL spills on sm_86 & sm_89).
+// keeps PleShardedDevDesc purely in constant bank (0 B ptxas reg-spills on sm_86 & sm_89).
 __device__ __forceinline__ void select_sharded_ple_desc(
     const PleShardedDevDesc& c, uint32_t shard,
     const uint32_t*& out_tag4, const uint8_t*& out_pool,
@@ -197,8 +198,11 @@ __device__ __forceinline__ void select_sharded_ple_desc(
 // or host UVA row on miss / non-P2P shard).
 __device__ __forceinline__ const uint8_t* ple_sharded_lookup_warp(
     const PleShardedDevDesc& c, uint32_t r, int lane, bool& is_hit_out) {
-    uintptr_t src_addr = 0u;
-    uint32_t hit_flag = 0u;
+    uintptr_t tag4_addr = 0u;
+    uintptr_t pool_addr = 0u;
+    uint32_t set_val = 0u;
+    uint32_t tag_val = 0u;
+    uint8_t p2p_val = 0u;
     if (lane == 0) {
         uint32_t shard = 0u;
         uint32_t local_r = r;
@@ -216,22 +220,38 @@ __device__ __forceinline__ const uint8_t* ple_sharded_lookup_warp(
         uint32_t n_sets = 0u;
         uint32_t div_mul = 0u;
         uint32_t div_sh = 0u;
-        uint8_t p2p = 0u;
-        select_sharded_ple_desc(c, shard, tag4_ptr, pool_ptr, n_sets, div_mul, div_sh, p2p);
+        select_sharded_ple_desc(c, shard, tag4_ptr, pool_ptr, n_sets, div_mul, div_sh, p2p_val);
 
-        if (p2p != 0u && tag4_ptr != nullptr && pool_ptr != nullptr && n_sets > 0u) {
+        if (p2p_val != 0u && tag4_ptr != nullptr && pool_ptr != nullptr && n_sets > 0u) {
             uint32_t q = 0u;
-            uint32_t set = 0u;
-            ple_fast_divmod32_dev(local_r, n_sets, div_mul, div_sh, q, set);
-            const uint32_t tag = q & 0xFFu;
-            const uint32_t t4 = ple_cmp_ld_acquire_sys_u32(tag4_ptr + set);
-            const uint32_t x = t4 ^ (tag * 0x01010101u);
+            ple_fast_divmod32_dev(local_r, n_sets, div_mul, div_sh, q, set_val);
+            tag_val = q & 0xFFu;
+            tag4_addr = reinterpret_cast<uintptr_t>(tag4_ptr + set_val);
+            pool_addr = reinterpret_cast<uintptr_t>(pool_ptr);
+        }
+    }
+    // Warp-wide ld.acquire.sys on tag4[set] so all 32 lanes establish a .sys acquire ordering edge
+    // before reading compressed row payloads (coalesced single 4B transaction across the warp).
+    const uint32_t t4_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(tag4_addr & 0xFFFFFFFFull), 0);
+    const uint32_t t4_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(tag4_addr >> 32u), 0);
+    const uintptr_t t4_addr_w = (static_cast<uintptr_t>(t4_hi) << 32u) | static_cast<uintptr_t>(t4_lo);
+    uint32_t t4 = 0u;
+    if (t4_addr_w != 0u) {
+        t4 = ple_cmp_ld_acquire_sys_u32(reinterpret_cast<const uint32_t*>(t4_addr_w));
+    }
+
+    uintptr_t src_addr = 0u;
+    uint32_t hit_flag = 0u;
+    if (lane == 0) {
+        if (tag4_addr != 0u) {
+            const uint32_t x = t4 ^ (tag_val * 0x01010101u);
             const uint32_t nz = ((x & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x;
             const uint32_t eq = ~nz & 0x80808080u;
             if (eq != 0u) {
                 const uint32_t way = static_cast<uint32_t>(__ffs(static_cast<int>(eq)) - 1) >> 3u;
-                const size_t slot = (static_cast<size_t>(set) << 2u) | static_cast<size_t>(way);
-                src_addr = reinterpret_cast<uintptr_t>(pool_ptr + slot * static_cast<size_t>(c.rb_dev));
+                const size_t slot = (static_cast<size_t>(set_val) << 2u) | static_cast<size_t>(way);
+                src_addr = reinterpret_cast<uintptr_t>(
+                    reinterpret_cast<const uint8_t*>(pool_addr) + slot * static_cast<size_t>(c.rb_dev));
                 hit_flag = 1u;
             }
         }
@@ -240,7 +260,7 @@ __device__ __forceinline__ const uint8_t* ple_sharded_lookup_warp(
             src_addr = reinterpret_cast<uintptr_t>(
                 c.host_uva_ple + static_cast<size_t>(r) * static_cast<size_t>(c.rb_host));
             // Only log promotion misses for reachable shards (avoid miss-ring storms on disabled peers).
-            if (p2p != 0u && c.miss_head != nullptr && c.miss_ring != nullptr) {
+            if (p2p_val != 0u && c.miss_head != nullptr && c.miss_ring != nullptr) {
                 const uint32_t pos = atomicAdd(c.miss_head, 1u) & kPleCompactMissRingMask;
                 c.miss_ring[pos] = r;
             }
@@ -325,7 +345,7 @@ __device__ __forceinline__ void ple_dequant_host_uva_warp(
 }
 
 // =================================================================================================
-// Vectorized 0-Spill Sharded Q8_0 Gather + Dequant Kernel (1.0625 B/elem -> 1.88x capacity)
+// Vectorized 0-Reg-Spill Sharded Q8_0 Gather + Dequant Kernel (1.0625 B/elem -> 1.88x capacity)
 // =================================================================================================
 // 1 warp (32 lanes) per PLE row -> 8 rows/CTA (256 threads).
 // For head_dim=128: each lane reads 1 coalesced uint32_t (4x int8_t = 128 B across warp) +
@@ -389,11 +409,11 @@ __global__ void ple_gather_q8_0_sharded_agx_kernel(
 }
 
 // =================================================================================================
-// Vectorized 0-Spill Sharded Int4-LUT (NF4) Gather + Dequant Kernel (0.5625 B/elem -> 3.56x capacity)
+// Vectorized 0-Reg-Spill Sharded Int4-LUT (NF4) Gather + Dequant Kernel (0.5625 B/elem -> 3.56x capacity)
 // =================================================================================================
 // 1 warp (32 lanes) per PLE row -> 8 rows/CTA (256 threads).
 // Uses warp-register-file LUT (`__shfl_sync(0xFFFFFFFFu, my_lut, nibble)`): 0 SMEM, 0 STACK,
-// 0 LOCAL spills, zero constant-bank replay serialization across divergent lanes!
+// 0 B ptxas reg-spills, zero constant-bank replay serialization across divergent lanes.
 // For head_dim=128: each lane reads 1 coalesced uint16_t (4 nibbles = 64 B across warp) +
 // lanes 0..3 load 4 signed fp16 block scales (8 B) -> 4x SHFL.IDX -> 4x FMUL -> 1x STG.E.128.
 __launch_bounds__(256, 4)
@@ -455,7 +475,7 @@ __global__ void ple_gather_int4_sharded_agx_kernel(
 }
 
 // =================================================================================================
-// Vectorized 0-Spill Compact Row Promoter Install Kernel (136 B Q8_0, 72 B Int4-LUT, any 4B-aligned)
+// Vectorized 0-Reg-Spill Compact Row Promoter Install Kernel (136 B Q8_0, 72 B Int4-LUT, any 4B-aligned)
 // =================================================================================================
 // All writing lanes emit __threadfence_system() BEFORE __syncwarp() + lane-0 st.release.sys on
 // `tag4[set]` so concurrent local and remote BAR1-P2P readers (`ld.acquire.sys`) never observe
@@ -505,23 +525,39 @@ __global__ void ple_install_promoted_compact_agx_kernel(
 void ple_gather_q8_0_sharded_agx(const uint32_t* row_ids, int64_t n_total_rows,
                                  const PleShardedDevDesc& cache, float* out_fp32, void* stream) noexcept {
     if (n_total_rows <= 0 || row_ids == nullptr || out_fp32 == nullptr || cache.host_uva_ple == nullptr ||
-        cache.head_dim == 0u || (cache.head_dim & 31u) != 0u) {
+        cache.head_dim == 0u || (cache.head_dim & 31u) != 0u || cache.n_rows == 0ull ||
+        cache.n_shards == 0u || cache.n_shards > kPleCompactMaxShards ||
+        cache.rb_dev == 0u || (cache.rb_dev & 3u) != 0u || cache.rb_host == 0u) {
         return;
     }
-    const unsigned blocks = static_cast<unsigned>((n_total_rows + 7) / 8);
-    ple_gather_q8_0_sharded_agx_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    if (((reinterpret_cast<uintptr_t>(row_ids) | reinterpret_cast<uintptr_t>(out_fp32)) & 3u) != 0u) return;
+    const int64_t blocks64 = (n_total_rows + 7) / 8;
+    if (blocks64 <= 0 || blocks64 > 0x7FFFFFFFll) return;
+    ple_gather_q8_0_sharded_agx_kernel<<<static_cast<unsigned>(blocks64), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         row_ids, n_total_rows, cache, out_fp32);
+    if (const cudaError_t err = cudaPeekAtLastError(); err != cudaSuccess) {
+        std::fprintf(stderr, "[strata-agx] ple_gather_q8_0_sharded_agx launch failed: %s\n",
+                     cudaGetErrorString(err));
+    }
 }
 
 void ple_gather_int4_sharded_agx(const uint32_t* row_ids, int64_t n_total_rows,
                                  const PleShardedDevDesc& cache, float* out_fp32, void* stream) noexcept {
     if (n_total_rows <= 0 || row_ids == nullptr || out_fp32 == nullptr || cache.host_uva_ple == nullptr ||
-        cache.head_dim == 0u || (cache.head_dim & 31u) != 0u) {
+        cache.head_dim == 0u || (cache.head_dim & 31u) != 0u || cache.n_rows == 0ull ||
+        cache.n_shards == 0u || cache.n_shards > kPleCompactMaxShards ||
+        cache.rb_dev == 0u || (cache.rb_dev & 3u) != 0u || cache.rb_host == 0u) {
         return;
     }
-    const unsigned blocks = static_cast<unsigned>((n_total_rows + 7) / 8);
-    ple_gather_int4_sharded_agx_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    if (((reinterpret_cast<uintptr_t>(row_ids) | reinterpret_cast<uintptr_t>(out_fp32)) & 3u) != 0u) return;
+    const int64_t blocks64 = (n_total_rows + 7) / 8;
+    if (blocks64 <= 0 || blocks64 > 0x7FFFFFFFll) return;
+    ple_gather_int4_sharded_agx_kernel<<<static_cast<unsigned>(blocks64), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         row_ids, n_total_rows, cache, out_fp32);
+    if (const cudaError_t err = cudaPeekAtLastError(); err != cudaSuccess) {
+        std::fprintf(stderr, "[strata-agx] ple_gather_int4_sharded_agx launch failed: %s\n",
+                     cudaGetErrorString(err));
+    }
 }
 
 void ple_gather_sharded_compressed_agx(const uint32_t* row_ids, int64_t n_total_rows,
@@ -538,12 +574,22 @@ void ple_install_promoted_compact_agx(const uint8_t* d_prom_rows, const uint32_t
                                       uint8_t* d_vram_pool, uint32_t* d_tag4,
                                       uint32_t rb_dev, uint32_t count, void* stream) noexcept {
     if (count == 0u || d_prom_rows == nullptr || d_prom_set == nullptr || d_prom_way == nullptr ||
-        d_prom_tag4 == nullptr || d_vram_pool == nullptr || d_tag4 == nullptr || (rb_dev & 3u) != 0u) {
+        d_prom_tag4 == nullptr || d_vram_pool == nullptr || d_tag4 == nullptr ||
+        rb_dev == 0u || (rb_dev & 3u) != 0u) {
+        return;
+    }
+    if (((reinterpret_cast<uintptr_t>(d_prom_rows) | reinterpret_cast<uintptr_t>(d_prom_set) |
+          reinterpret_cast<uintptr_t>(d_prom_tag4) | reinterpret_cast<uintptr_t>(d_vram_pool) |
+          reinterpret_cast<uintptr_t>(d_tag4)) & 3u) != 0u) {
         return;
     }
     const unsigned blocks = (count + 7u) / 8u;
     ple_install_promoted_compact_agx_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         d_prom_rows, d_prom_set, d_prom_way, d_prom_tag4, d_vram_pool, d_tag4, rb_dev, count);
+    if (const cudaError_t err = cudaPeekAtLastError(); err != cudaSuccess) {
+        std::fprintf(stderr, "[strata-agx] ple_install_promoted_compact_agx launch failed: %s\n",
+                     cudaGetErrorString(err));
+    }
 }
 
 }  // namespace strata::agx::cuda
@@ -800,6 +846,16 @@ struct ShardedCompressedPleCache::Impl {
             // so installs serialize strictly with primary_dev gathers. Remote shards use sa.install_stream
             // ordered after primary_sync_ev.
             cudaStream_t st = (sa.device == primary_dev) ? primary_stream : sa.install_stream;
+            auto record_or_sync_prom = [&]() {
+                if (sa.prom_copy_done != nullptr && cudaEventRecord(sa.prom_copy_done, st) == cudaSuccess) {
+                    sa.prom_copy_in_flight = true;
+                } else {
+                    (void) cudaGetLastError();
+                    (void) cudaStreamSynchronize(st);
+                    (void) cudaGetLastError();
+                    sa.prom_copy_in_flight = false;
+                }
+            };
             if (cudaMemcpyAsync(sa.d_prom_rows, sa.h_prom_rows, static_cast<size_t>(cnt) * rb_dev,
                                 cudaMemcpyHostToDevice, st) != cudaSuccess ||
                 cudaMemcpyAsync(sa.d_prom_set, sa.h_prom_set, static_cast<size_t>(cnt) * sizeof(uint32_t),
@@ -809,6 +865,7 @@ struct ShardedCompressedPleCache::Impl {
                 cudaMemcpyAsync(sa.d_prom_tag4, sa.h_prom_tag4, static_cast<size_t>(cnt) * sizeof(uint32_t),
                                 cudaMemcpyHostToDevice, st) != cudaSuccess) {
                 (void) cudaGetLastError();
+                record_or_sync_prom();
                 continue;
             }
             if (sa.device != primary_dev && primary_ev_recorded) {
@@ -822,9 +879,11 @@ struct ShardedCompressedPleCache::Impl {
             cuda::ple_install_promoted_compact_agx(
                 sa.d_prom_rows, sa.d_prom_set, sa.d_prom_way, sa.d_prom_tag4,
                 sa.d_vram_pool, sa.d_tag4, rb_dev, cnt, st);
-            if (sa.prom_copy_done != nullptr && cudaEventRecord(sa.prom_copy_done, st) == cudaSuccess) {
-                sa.prom_copy_in_flight = true;
+            if (cudaGetLastError() != cudaSuccess) {
+                record_or_sync_prom();
+                continue;
             }
+            record_or_sync_prom();
             if (sa.device != primary_dev) {
                 // Ensure remote shard install is visible across BAR1-P2P before primary GPU graphs execute.
                 (void) cudaStreamSynchronize(st);
@@ -835,7 +894,7 @@ struct ShardedCompressedPleCache::Impl {
     }
 
     // Strict Anti-Xid teardown: join promoter thread, sync primary_dev FIRST (even if dropped from
-    // shards!) so zero BAR1-P2P gather kernels read freed peer VRAM, then OnDevice(d) +
+    // shards) so zero BAR1-P2P gather kernels read freed peer VRAM, then OnDevice(d) +
     // cudaDeviceSynchronize() before destroying streams/events or freeing any device memory.
     void cleanup() {
         active = false;
@@ -970,7 +1029,7 @@ bool ShardedCompressedPleCache::init(const InitOptions& opts, std::string& err) 
     }
 
     // Strictly cap per-GPU VRAM budget to measured min(free_b - ple_raw_dev_bytes - min_free_headroom_bytes)
-    // so dropping a GPU never inflates remaining shards past the >= 600 MiB free headroom floor!
+    // so dropping a GPU never inflates remaining shards past the >= 600 MiB free headroom floor.
     const uint64_t max_safe_per_gpu_mib = min_avail_bytes / (1024ull * 1024ull);
     const uint64_t desired_per_gpu_mib = ple_compact_resolve_per_gpu_mib(
         opts.total_budget_mib, opts.explicit_per_gpu_mib,
@@ -1010,6 +1069,22 @@ bool ShardedCompressedPleCache::init(const InitOptions& opts, std::string& err) 
         (raw_addr + static_cast<uintptr_t>(impl_->table_bytes) + 4095u) & ~static_cast<uintptr_t>(4095u);
     const size_t reg_bytes = static_cast<size_t>(reg_end - reg_start);
     const size_t subpage_off = static_cast<size_t>(raw_addr - reg_start);
+
+    // WDDM / WSL2 (/dev/dxg): skip >64 MiB cudaHostRegister to prevent D3DKMTLock2 non-paged
+    // pool exhaustion on Windows/WSL2 systems (clean fallback to standard host PLE path).
+    const DeviceProfile ple_prof = device_profile_agx(opts.primary_ple_device);
+    const DevicePolicy ple_pol   = device_policy_agx(opts.primary_ple_device);
+    if (ple_prof.is_wddm() && ple_pol.wddm_max_host_register_bytes > 0ull &&
+        reg_bytes > ple_pol.wddm_max_host_register_bytes) {
+        impl_->cleanup();
+        char msg[256];
+        std::snprintf(msg, sizeof msg,
+                      "ple_sharded_compressed: skipping cudaHostRegister on WDDM/WSL2 (bytes=%.1f MiB > %.1f MiB cap)",
+                      static_cast<double>(reg_bytes) / 1048576.0,
+                      static_cast<double>(ple_pol.wddm_max_host_register_bytes) / 1048576.0);
+        err = msg;
+        return false;
+    }
 
     if (ple_vma_is_anon_private(reg_start)) {
         (void) ple_prepare_uva_writable_range(reg_start, reg_bytes);
@@ -1185,12 +1260,10 @@ uint64_t ShardedCompressedPleCache::per_gpu_vram_bytes(int device) const noexcep
 void ShardedCompressedPleCache::maybe_install_promoted(void* primary_stream) noexcept {
     if (!active()) return;
     cudaStream_t cs = static_cast<cudaStream_t>(primary_stream);
-    if (cs != nullptr) {
-        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cs, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
-            (void) cudaGetLastError();
-            return;
-        }
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
     }
     if (impl_->staged_ready.load(std::memory_order_acquire)) {
         std::vector<PleCompactPromoteItem> items;
@@ -1325,8 +1398,15 @@ bool ple_compact_gather_agx(const uint32_t* d_row_ids, int64_t n_total_rows,
                             float* d_ple_out, void* stream) noexcept {
     auto& cache = global_sharded_compact_ple_cache();
     if (!cache.active() || d_row_ids == nullptr || d_ple_out == nullptr || n_total_rows <= 0) return false;
-    cuda::ple_gather_sharded_compressed_agx(d_row_ids, n_total_rows, cache.dev_desc(), d_ple_out, stream);
-    return true;
+    if (((reinterpret_cast<uintptr_t>(d_row_ids) | reinterpret_cast<uintptr_t>(d_ple_out)) & 3u) != 0u) return false;
+    const auto& desc = cache.dev_desc();
+    if (desc.host_uva_ple == nullptr || desc.head_dim == 0u || (desc.head_dim & 31u) != 0u ||
+        desc.n_rows == 0ull || desc.n_shards == 0u || desc.n_shards > kPleCompactMaxShards ||
+        desc.rb_dev == 0u || (desc.rb_dev & 3u) != 0u || desc.rb_host == 0u || ((n_total_rows + 7) / 8) > 0x7FFFFFFFll) {
+        return false;
+    }
+    cuda::ple_gather_sharded_compressed_agx(d_row_ids, n_total_rows, desc, d_ple_out, stream);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 void ple_compact_maybe_install_agx(void* primary_stream) noexcept {

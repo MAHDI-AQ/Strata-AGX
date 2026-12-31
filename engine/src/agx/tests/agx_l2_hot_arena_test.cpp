@@ -1,4 +1,4 @@
-// src/agx/tests/agx_l2_hot_arena_test.cpp - Offline pure-CPU unit tests for K-S25:
+// src/agx/tests/agx_l2_hot_arena_test.cpp - Offline pure-CPU unit tests for L2-hot-arena:
 //   1. sm_89-only <= 48.000 MiB L2HotArena greedy admission planner (8L/10L/11L/12L, hitRatio=1.0,
 //      missProp=Normal, P1>P2>P3a>P3b, hc_{down,up} exclusion, sm_86/WDDM clean no-op, default=0).
 //   2. Dedicated STRATA_PF_MOE_WS=1 env isolation from STRATA_PF_MOE_KSCALAR_V3=1|2|3 (zero collision).
@@ -47,7 +47,7 @@ std::vector<strata::agx::L2HotCandidate> make_stage_candidates(int64_t lb, int64
     constexpr uint64_t kConv1d    = 131072ull;   // 128 KiB
     constexpr uint64_t kSsmAlpha  = 131072ull;   // 128 KiB
     constexpr uint64_t kSsmBeta   = 131072ull;   // 128 KiB
-    constexpr uint64_t kHcBig     = 8912896ull;  // ~8.5 MiB/layer (MUST be excluded!)
+    constexpr uint64_t kHcBig     = 8912896ull;  // ~8.5 MiB/layer (MUST be excluded)
 
     for (int64_t l = lb; l < le; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -149,6 +149,46 @@ void test_l2_hot_arena_env_and_arch_guards() {
         const auto p = plan_l2_hot_arena_admission(true, wddm89, 0, 10, c10);
         CHECK(!p.enabled && p.sm86_or_wddm_skipped && p.total_bytes == 0u,
               "WDDM max_persist==0 cleanly no-ops L2HotArena");
+    }
+
+    // 4. Explicit WDDM flag (even with positive persist) -> clean no-op
+    L2HotArchCaps wddm_flag{8, 9, int64_t(72) << 20, 51904512ll, 134213632ll, true, true};
+    {
+        const auto p = plan_l2_hot_arena_admission(true, wddm_flag, 0, 10, c10);
+        CHECK(!p.enabled && p.sm86_or_wddm_skipped && p.total_bytes == 0u,
+              "is_wddm=true cleanly no-ops L2HotArena");
+    }
+
+    // 5. <= 48 MiB L2 Ada/Blackwell (4070 TiS / 5070 Ti) -> clean no-op (L2 >= 64 MiB required)
+    L2HotArchCaps ad103_48m{8, 9, int64_t(48) << 20, int64_t(36) << 20, 134213632ll};
+    {
+        const auto p = plan_l2_hot_arena_admission(true, ad103_48m, 0, 10, c10);
+        CHECK(!p.enabled && p.sm86_or_wddm_skipped && p.total_bytes == 0u,
+              "48 MiB L2 GPU cleanly no-ops L2HotArena");
+    }
+
+    // 6. 64 MiB L2 (4080 / 5080) -> cap strictly <= 40.000 MiB (L2 - 24 MiB Normal L2 reserve)
+    L2HotArchCaps ada64m{8, 9, int64_t(64) << 20, int64_t(48) << 20, 134213632ll};
+    {
+        const auto p = plan_l2_hot_arena_admission(true, ada64m, 0, 10, c10);
+        CHECK(p.enabled && p.cap_bytes == (size_t(40) << 20) && p.total_bytes <= (size_t(40) << 20),
+              "64 MiB L2 caps L2HotArena at exact 40.000 MiB");
+    }
+
+    // 7. Blackwell sm_120 (RTX 5090 96 MiB L2, PRO 6000 128 MiB L2) -> unlocked at exact 48.000 MiB cap
+    L2HotArchCaps sm120_5090{12, 0, int64_t(96) << 20, int64_t(64) << 20, 134213632ll};
+    {
+        const auto p = plan_l2_hot_arena_admission(true, sm120_5090, 0, 10, c10);
+        verify_plan_invariants(p, "sm_120 5090 plan");
+        CHECK(p.cap_bytes == (size_t(48) << 20), "sm_120 5090 unlocks L2HotArena at exact 48.000 MiB cap");
+    }
+
+    // 8. Non-CUDA (AMD HIP gfx1200 cc 12.0 spoof) -> clean no-op
+    L2HotArchCaps amd_spoof{12, 0, int64_t(96) << 20, int64_t(64) << 20, 134213632ll, false, false};
+    {
+        const auto p = plan_l2_hot_arena_admission(true, amd_spoof, 0, 10, c10);
+        CHECK(!p.enabled && p.sm86_or_wddm_skipped && p.total_bytes == 0u,
+              "non-CUDA cc 12.0 spoof cleanly no-ops L2HotArena");
     }
 
     std::printf("[PASS] test_l2_hot_arena_env_and_arch_guards\n");

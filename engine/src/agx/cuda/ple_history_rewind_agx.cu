@@ -6,10 +6,10 @@
 // pure 32-bit `uint32_t`/`uint4` bit copies (preserving `+0.0f`, `-0.0f`, subnormals, and NaNs).
 //
 // Microarchitecture invariants (sm_86 & sm_89):
-//   - `__launch_bounds__(128, 8)` (4 warps/CTA, ~24-28 regs, 0 B STACK, 0 B LOCAL spills).
+//   - `__launch_bounds__(128, 8)` (4 warps/CTA, ~24-28 regs, 0 B STACK, 0 B ptxas local reg-spills).
 //   - `__shared__ alignas(16) uint32_t s_tile[128 * 9]` (4,608 B; 288 uint4s/CTA; gcd(9, 32) == 1
 //     -> 0 SMEM bank conflicts on channel shift AND new-row fill).
-//   - 8 explicit scalar registers `v0..v7` for in-SMEM left-shift (ZERO local array spills!).
+//   - 8 explicit scalar registers `v0..v7` for in-SMEM left-shift (ZERO local array spills).
 //   - Coherent `ld.global.cg.s32` + `ld.global.L1::no_allocate.{u32,v4.u32}` (ZERO `LDG.*CONSTANT`!).
 //   - In-place safe (`dst_hist == prev_hist`) via disjoint 128-ch CTA tiles + `__syncthreads()`.
 
@@ -109,7 +109,7 @@ ple_history_rewind_agx_kernel(
         }
         __syncthreads();
 
-        // Explicit 8-scalar-register shift (gcd(9, 32) == 1 -> 0 bank conflicts, 0 B STACK spill!).
+        // Explicit 8-scalar-register shift (gcd(9, 32) == 1 -> 0 bank conflicts, 0 B STACK spill).
         const int base = tid * 9;
         const uint32_t v0 = (0 + a < 9) ? s_tile[base + 0 + a] : 0u;
         const uint32_t v1 = (1 + a < 9) ? s_tile[base + 1 + a] : 0u;

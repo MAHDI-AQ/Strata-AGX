@@ -1,21 +1,21 @@
-// src/agx/cuda/moe_prefill_kscalar_v4_agx.cu - K-S52 Stage 1A: 3-Bucket Dynamic Work-Stealing
+// src/agx/cuda/moe_prefill_kscalar_v4_agx.cu - prefill-v4 Stage 1A: 3-Bucket Dynamic Work-Stealing
 // INT8 Tensor Core MoE Prefill Sidecar for ALL 40/40 layers (IQ4_XS, Q4_K, Q3_K, Q2_K) on sm_86 & sm_89
 // (`STRATA_PF_MOE_KSCALAR_V3=3` or `STRATA_PF_MOE_KSCALAR_V4=1`, default 0).
 //
-// S55 Red-Team-Verified Architecture (<= 45 KiB SMEM, 2 CTAs/SM, 0 B STACK/LOCAL spills on sm_86;sm_89,
+// Verified Architecture (<= 45 KiB SMEM, 2 CTAs/SM, 0 B ptxas reg-spills on sm_86;sm_89,
 // 0 .L2::cache_hint on cp.async, 0-ULP exact IMMA.16832.S8, CUDA-Graph safe via cudaMemsetAsync):
 //   - Dynamic 3-bucket heaviest-first schedule + atomic work-stealing (zero static straggler tail):
 //       * Bucket 0 (`cnt > 64`, `BM=64, BN=128`): unpacks `a[4]` ONCE, feeds 8x IMMA.16832 (2x hot-expert
-//         weight DRAM & dequant ALU cut!).
+//         weight DRAM & dequant ALU cut).
 //       * Bucket 1 (`33..64`, `BM=64, BN=64`): standard 4x IMMA.
 //       * Bucket 2 (`1..32`, `BM=64, BN=32` split-K over K=128): `4W x 2T` split across K_lo (j64=0,1) and
-//         K_hi (j64=2,3) inside each BK=256 superblock -> 0% idle warps, identical 18.4 KiB W_raw & kNFB!
+//         K_hi (j64=2,3) inside each BK=256 superblock -> 0% idle warps, identical 18.4 KiB W_raw & kNFB.
 //   - Split `LDGSTS` (`load_w_raw_sb_slice`) spread across `j64 = 0, 1, 2` (eliminates bursty 576x cp.async
 //     stall at `j64 == 0`) + hoisted superblock headers.
 //   - `a_cur`/`a_nxt[4]` double-buffered `LOP3+PRMT` triple-pipe pinned with `asm volatile` strictly for
-//     `WT == T_IQ4_XS` (single `a[4]` for Q4_K/Q3_K/Q2_K -> 0 B spills across sm_86;sm_89).
+//     `WT == T_IQ4_XS` (single `a[4]` for Q4_K/Q3_K/Q2_K -> 0 B ptxas reg-spills across sm_86;sm_89).
 //   - 2x64-token streamed Down epilogue (`ep_d[64][68] = 17,408 B`, never overlaps `pair_ps` even on Q2_K).
-//   - Stage 1B (`DOWN_RED_BO`) permanently omitted per S55 Red-Team Round 5 kill.
+//   - Stage 1B (`DOWN_RED_BO`) omitted (net-negative on roofline; Down writes directly).
 
 #include "strata/agx/cuda/moe_wide_tc_agx.hpp"
 #include "strata/agx/env_prefill.hpp"
@@ -46,7 +46,10 @@ constexpr int kBatchCap = 512;
 constexpr int kActBlockBytes = 80;
 constexpr int kMagicI = 0x4B400000;
 constexpr float kMagicF = 12582912.0f;
-constexpr int kWorkCtrRingSlots = 128;
+constexpr int      kKsv4MaxDevs    = 64;
+constexpr int      kKsv4MaxStreams = 16;
+constexpr uint32_t kWorkCtrRingSlots = 512u;
+constexpr uint32_t kWorkCtrRingMask  = kWorkCtrRingSlots - 1u;
 
 constexpr int T_Q2_K   = static_cast<int>(strata::quant::Type::Q2_K);    // 10
 constexpr int T_Q3_K   = static_cast<int>(strata::quant::Type::Q3_K);    // 11
@@ -107,7 +110,7 @@ __host__ __device__ constexpr size_t ksv4_smem_bytes() {
     constexpr size_t a_m_b   = 2u * 128u * ksv4_meta_elem_bytes<WT>(); //  2,048 B (IQ4/Q3) or 4,096 B (Q4/Q2)
     constexpr size_t ps_one  = (((kBatchCap + 1u) * sizeof(int32_t)) + 15u) & ~size_t(15u);  // 2,064 B
     constexpr size_t ps_b    = 3u * ps_one;                            //  6,192 B (ps0, ps1, ps2)
-    return w_raw_b + a_q_b + a_m_b + ps_b;                             // 43,056 / 45,104 / 43,056 / 38,960 B (<= 48 KiB!)
+    return w_raw_b + a_q_b + a_m_b + ps_b;                             // 43,056 / 45,104 / 43,056 / 38,960 B (<= 48 KiB)
 }
 
 static_assert(ksv4_smem_bytes<T_IQ4_XS>() <= 49152u &&
@@ -141,7 +144,7 @@ __device__ __forceinline__ uint32_t ksv4_lds_u32_al2(const uint8_t* p, bool al4)
     return ksv4_lds_u16(p) | (ksv4_lds_u16(p + 2) << 16);
 }
 
-// Strict Trap #2 compliance: ZERO .L2::cache_hint or .L1::no_allocate on cp.async!
+// Strictly plain cp.async.cg/ca: ZERO .L2::cache_hint or .L1::no_allocate modifiers on cp.async.
 __device__ __forceinline__ void ksv4_cp16_cg(void* dst_smem, const void* src_glob, int z_bytes) {
     const uint32_t sm = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
@@ -230,7 +233,7 @@ __device__ __forceinline__ void ksv4_iq4nl_lookup_pair(uint32_t q4, uint32_t& lo
     constexpr uint32_t kKv1 = 0xF6EADDCFu;
     constexpr uint32_t kKv2 = 0x26190D01u;
     constexpr uint32_t kKv3 = 0x71594535u;
-    // Mask bit 3 (sign-extend flag in PTX prmt.b32) on all 8 nibbles before indexing bytes 0..7!
+    // Mask bit 3 (sign-extend flag in PTX prmt.b32) on all 8 nibbles before indexing bytes 0..7.
     const uint32_t q4_m = q4 & 0x77777777u;
     const uint32_t sel  = ksv4_lop3_and_or(q4 >> 1, 0x44444444u, 0x32103210u);
     const uint32_t lo0  = __byte_perm(kKv0, kKv1, q4_m);
@@ -289,9 +292,16 @@ struct Ksv4HdrCache<T_Q2_K> {
 
 #endif  // __CUDA_ARCH__ >= 800
 
+#if !defined(__HIPCC__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
+#define STRATA_KSV3_GRID_CONSTANT const __grid_constant__
+#else
+#define STRATA_KSV3_GRID_CONSTANT const
+#endif
+
 template <int WT, bool GU, bool DM16 = false>
 __global__ void __launch_bounds__(256, 2)
-moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
+moe_prefill_kscalar_v4_kernel(STRATA_KSV3_GRID_CONSTANT Ksv4BlobBatch b,
                               Ksv4GeomParam g,
                               const int32_t* __restrict__ off,
                               const uint8_t* __restrict__ act_in,
@@ -339,7 +349,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
     const int tid0 = ksv4_fresh_tid();
 
     // Build exact heaviest-first 3-bucket prefix sums in SMEM (0 global atomics):
-    //   Bucket 0 (BN=128): n0 = (cnt + 63) >> 7   (covers 65..128 per tile, 2x weight reuse!)
+    //   Bucket 0 (BN=128): n0 = (cnt + 63) >> 7   (covers 65..128 per tile, 2x weight reuse)
     //   Bucket 1 (BN=64) : rem = cnt - (n0 << 7); n1 = (rem >= 33) ? 1 : 0  (33..64 tail)
     //   Bucket 2 (BN=32) : n2 = (rem >= 1 && rem <= 32) ? 1 : 0             (1..32 split-K tail)
     {
@@ -423,11 +433,11 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
     const int lm    = lane0 >> 3;  // 0..3
     const int l8    = lane0 & 7;   // 0..7
     const int sw8   = l8 >> 1;     // 0..3
-    // Base offset within a 16-row swizzled block (row stride = 64 B; +16 rows = +1024 B preserves swizzle!).
+    // Base offset within a 16-row swizzled block (row stride = 64 B; +16 rows = +1024 B preserves swizzle).
     uint32_t b_off_base = static_cast<uint32_t>((8 * (lm >> 1) + l8) * 64 + 16 * ((lm & 1) ^ sw8));
     asm("" : "+r"(b_off_base));
 
-    // Dynamic work-stealing loop (work_ctr pre-zeroed by cudaMemsetAsync graph node!).
+    // Dynamic work-stealing loop (work_ctr pre-zeroed by cudaMemsetAsync graph node).
     for (;;) {
         if (tid0 == 0) {
             s_work_shared = static_cast<int>(atomicAdd(work_ctr, 1u));
@@ -495,7 +505,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
             ? (GU ? __ldg(src + row0 + r_act_init + 64) : (row0 + r_act_init + 64))
             : -1;
 
-        // Split-slice 16B cp.async.cg weight loader (spreads LDGSTS across j64=0,1,2!).
+        // Split-slice 16B cp.async.cg weight loader (spreads LDGSTS across j64=0,1,2).
         auto load_w_raw_sb_slice = [&](int sb, int stage, int iter) {
             uint8_t (*sw)[kWRowStride] = reinterpret_cast<uint8_t (*)[kWRowStride]>(
                 w_raw_base + static_cast<size_t>(stage) * kWStageB);
@@ -688,7 +698,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
         Ksv4HdrCache<WT> hdr{};
 
         // Core compute body for ONE K=64 step (j64 in 0..3, superblock sb, active A slot `cur_slot`).
-        // Reused identically across Bucket 0 (8x IMMA), Bucket 1 (4x IMMA), and Bucket 2 (4x IMMA split-K)!
+        // Reused identically across Bucket 0 (8x IMMA), Bucket 1 (4x IMMA), and Bucket 2 (4x IMMA split-K)
         auto compute_step = [&](int sb, int j64, bool load_hdr, int w_cur, int cur_slot, bool is_b0) {
             const int ra_l = ww * 16 + g_m;
             const int rb_l = ra_l + 8;
@@ -702,7 +712,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
             const uint8_t* const Aq = a_q_base + static_cast<size_t>(cur_slot) * kAqStageB;
 
             if constexpr (WT == T_IQ4_XS) {
-                // Hoisted superblock header (loaded ONCE per BK=256 superblock!).
+                // Hoisted superblock header (loaded ONCE per BK=256 superblock).
                 if (load_hdr) {
                     const uint16_t* const ha16 = reinterpret_cast<const uint16_t*>(blk_a);
                     const uint16_t* const hb16 = reinterpret_cast<const uint16_t*>(blk_b);
@@ -715,7 +725,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
                 const float2* const Am = reinterpret_cast<const float2*>(
                     a_m_base + static_cast<size_t>(cur_slot) * kAmStageB);
 
-                // S55 Patch #1.2: a_cur/a_nxt[4] double-buffered LOP3+PRMT triple-pipe ONLY for WT == T_IQ4_XS!
+                // Double-buffered a_cur/a_nxt[4] LOP3+PRMT unpack pipeline strictly for WT == T_IQ4_XS.
                 const int js0 = 2 * j64;
                 const int js1 = js0 + 1;
                 uint32_t a_cur[4], a_nxt[4];
@@ -741,7 +751,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
                         ksv4_mma32_s8_s8(d0, a, bq0[0], bq0[1], magic_i);
                         ksv4_mma32_s8_s8(d1, a, bq0[2], bq0[3], magic_i);
                         if (do_unpack_mid) {
-                            // Overlap H=1 LOP3+PRMT unpack right inside H=0 IMMA latency shadow!
+                            // Overlap H=1 LOP3+PRMT unpack right inside H=0 IMMA latency shadow.
                             const uint32_t qa1_raw = *reinterpret_cast<const uint32_t*>(blk_a + 8 + js1 * 16 + 4 * tig_m);
                             ksv4_iq4nl_lookup_pair(qa1_raw, a_nxt[0], a_nxt[2]);
                             const uint32_t qb1_raw = *reinterpret_cast<const uint32_t*>(blk_b + 8 + js1 * 16 + 4 * tig_m);
@@ -932,7 +942,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
                     }
                 }
             } else {
-                // T_Q2_K: coalesced 16B cp.async + exact dp2a.lo min term (0-ULP vs v3, 0 B spills!).
+                // T_Q2_K: coalesced 16B cp.async + exact dp2a.lo min term (0-ULP vs v3, 0 B ptxas reg-spills).
                 if (load_hdr) {
                     hdr.ddm_a = *reinterpret_cast<const uint32_t*>(blk_a + 80);
                     hdr.ddm_b = *reinterpret_cast<const uint32_t*>(blk_b + 80);
@@ -1031,7 +1041,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
                 __syncthreads();
                 if (j64 == 0) fixup_w_raw_edge(sb, w_cur);
 
-                // Overlap A[s+1] + split-slice W[sb+1] right behind current IMMA compute!
+                // Overlap A[s+1] + split-slice W[sb+1] right behind current IMMA compute.
                 if (s + 1 < kNSteps) {
                     load_act_b01(s + 1, nxt_slot);
                 }
@@ -1047,7 +1057,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
             ksv4_cp_wait<0>();
             __syncthreads();
 
-            // ---- Epilogue for Buckets 0 & 1: 2x64 streamed passes (never overlaps pair_ps!) ----
+            // ---- Epilogue for Buckets 0 & 1: 2x64 streamed passes (never overlaps pair_ps) ----
             if constexpr (GU) {
                 float (*ep_h)[36] = reinterpret_cast<float (*)[36]>(w_raw_base);
                 constexpr size_t kHRowBytes = static_cast<size_t>(kFF / 64) * static_cast<size_t>(kActBlockBytes);
@@ -1116,7 +1126,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
                     __syncthreads();
                 }
             } else {
-                // S55 Patch #1.3: Stream Down epilogue in two 64-token passes (ep_d[64][68] = 17,408 B).
+                // Stream Down epilogue in two 64-token passes (ep_d[64][68] = 17,408 B).
                 float (*ep_d)[68] = reinterpret_cast<float (*)[68]>(w_raw_base);
                 const int col0 = ww * 16 + g_m;
                 const int col1 = col0 + 8;
@@ -1191,8 +1201,8 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
                 }
             }
         } else {
-            // ---- Bucket 2 (S55 Patch #1.1: BM=64, BN=32, 4W x 2T split-K over K=128 -> 0% idle warps!) ----
-            // tw=0 processes j64 = 0, 1 (K_lo); tw=1 processes j64 = 2, 3 (K_hi) on the SAME W_raw[w_cur]!
+            // ---- Bucket 2 (BM=64, BN=32, 4W x 2T split-K over K=128 -> 0% idle warps) ----
+            // tw=0 processes j64 = 0, 1 (K_lo); tw=1 processes j64 = 2, 3 (K_hi) on the SAME W_raw[w_cur]
             constexpr int kNStepsB2 = kNSteps / 2;  // 16 (GU) or 4 (Down)
             load_w_raw_sb_all(0, 0);
             load_act_b2_pair(0, 0, 0);
@@ -1232,7 +1242,7 @@ moe_prefill_kscalar_v4_kernel(const __grid_constant__ Ksv4BlobBatch b,
             ksv4_cp_wait<0>();
             __syncthreads();
 
-            // Reduce tw=0 (K_lo) + tw=1 (K_hi) via ep_b2[2][32][68] (17,408 B <= 32,768 B, never overlaps pair_ps!).
+            // Reduce tw=0 (K_lo) + tw=1 (K_hi) via ep_b2[2][32][68] (17,408 B <= 32,768 B, never overlaps pair_ps).
             float (*ep_b2)[32][68] = reinterpret_cast<float (*)[32][68]>(w_raw_base);
             if constexpr (GU) {
                 const int feat = ww * 8 + g_m;  // 0..31 (gate at feat, up at 32+feat)
@@ -1349,8 +1359,58 @@ struct Ksv4DevState {
     int occ_q4k = 0;
     int occ_q3k = 0;
     int occ_q2k = 0;
-    uint32_t* ctr_ring = nullptr;  // kWorkCtrRingSlots x 4 u32 (2 KiB/GPU, zeroed via cudaMemsetAsync!)
 };
+
+struct Ksv4WorkStreamRing {
+    uintptr_t   stream_key      = 0u;
+    uint32_t*   base            = nullptr;  // kWorkCtrRingSlots x 4 u32 (8 KiB/stream, 16B-stride slots)
+    uint32_t    cursor          = 0u;
+    uint64_t    last_use        = 0u;
+    cudaEvent_t done_ev         = nullptr;
+    int         active_launches = 0;        // prevents LRU recycling between acquire and event record
+    bool        pinned_capture  = false;
+};
+
+constexpr uint32_t kKsv4CapRingSlots = 1024u;
+constexpr uint32_t kKsv4CapRingMask  = kKsv4CapRingSlots - 1u;
+
+struct Ksv4WorkDevTable {
+    std::mutex         mu;
+    uint64_t           tick = 0u;
+    Ksv4WorkStreamRing slots[kKsv4MaxStreams]{};
+    // Pre-allocated capture-safe work-counter ring (1024 x 16B = 16 KiB/dev), disjoint from
+    // eager stream slots so CUDA Graph capture on a fresh stream succeeds with zero cudaMalloc,
+    // zero cudaEvent*, and zero aliasing against eager streams.
+    uint32_t*          cap_base   = nullptr;
+    uint32_t           cap_cursor = 0u;
+};
+
+Ksv4WorkDevTable& ksv4_work_dev_table(int dev) noexcept {
+    static Ksv4WorkDevTable tables[kKsv4MaxDevs];
+    return tables[dev];
+}
+
+void ensure_ksv4_cap_ring_locked(Ksv4WorkDevTable& tbl) noexcept {
+    if (tbl.cap_base != nullptr) return;
+    uint32_t* p = nullptr;
+    if (cudaMalloc(&p, static_cast<size_t>(kKsv4CapRingSlots) * 4u * sizeof(uint32_t)) == cudaSuccess &&
+        p != nullptr) {
+        tbl.cap_base = p;
+    } else {
+        (void) cudaGetLastError();
+    }
+}
+
+bool ksv4_stream_is_capturing(cudaStream_t s, bool& capturing_out) noexcept {
+    capturing_out = false;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;  // query error -> caller must fail closed
+    }
+    capturing_out = (cap_st != cudaStreamCaptureStatusNone);
+    return true;
+}
 
 int ksv4_occ_for(const Ksv4DevState& d, int wt) noexcept {
     switch (wt) {
@@ -1362,24 +1422,28 @@ int ksv4_occ_for(const Ksv4DevState& d, int wt) noexcept {
     }
 }
 
-Ksv4DevState& get_ksv4_dev_state_mut(int& dev_out) noexcept {
+Ksv4DevState& get_ksv4_dev_state_mut(int& dev_out, cudaStream_t s = nullptr) noexcept {
     static std::mutex mu;
-    static Ksv4DevState states[16];
+    static std::atomic<bool> inited[kKsv4MaxDevs]{};
+    static Ksv4DevState states[kKsv4MaxDevs];
     static Ksv4DevState kEmpty{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kKsv4MaxDevs) {
         (void) cudaGetLastError();
         dev_out = -1;
         return kEmpty;
     }
     dev_out = dev;
-    if (states[dev].inited) return states[dev];
+    if (inited[dev].load(std::memory_order_acquire)) return states[dev];
     std::lock_guard<std::mutex> lk(mu);
-    if (states[dev].inited) return states[dev];
+    if (inited[dev].load(std::memory_order_relaxed)) return states[dev];
+
+    bool cap = false;
+    if (!ksv4_stream_is_capturing(s, cap) || cap) {
+        return kEmpty;  // fail closed without caching during capture so post-capture init succeeds
+    }
 
     Ksv4DevState st{};
-    cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped_cap = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
         (prop.major * 10 + prop.minor) >= 80 && prop.multiProcessorCount > 0) {
@@ -1413,34 +1477,171 @@ Ksv4DevState& get_ksv4_dev_state_mut(int& dev_out) noexcept {
         st.occ_q4k = prep_wt(std::integral_constant<int, T_Q4_K>{});
         st.occ_q3k = prep_wt(std::integral_constant<int, T_Q3_K>{});
         st.occ_q2k = prep_wt(std::integral_constant<int, T_Q2_K>{});
-        uint32_t* ring = nullptr;
-        if (cudaMalloc(&ring, static_cast<size_t>(kWorkCtrRingSlots) * 4u * sizeof(uint32_t)) == cudaSuccess && ring) {
-            st.ctr_ring = ring;
-            st.sm80_ok = (st.occ_iq4 > 0 && st.occ_q4k > 0 && st.occ_q3k > 0 && st.occ_q2k > 0);
-        } else {
-            (void) cudaGetLastError();
+        st.sm80_ok = (st.occ_iq4 > 0 && st.occ_q4k > 0 && st.occ_q3k > 0 && st.occ_q2k > 0);
+        if (st.sm80_ok) {
+            Ksv4WorkDevTable& tbl = ksv4_work_dev_table(dev);
+            std::lock_guard<std::mutex> tbl_lk(tbl.mu);
+            ensure_ksv4_cap_ring_locked(tbl);
         }
     } else {
         (void) cudaGetLastError();
     }
-    if (swapped_cap) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
     st.inited = true;
     states[dev] = st;
+    inited[dev].store(true, std::memory_order_release);
     return states[dev];
 }
 
-uint32_t* next_ksv4_work_ctr(int dev, const Ksv4DevState& d, cudaStream_t s) noexcept {
-    static std::atomic<uint32_t> slot_seq[16];
-    if (dev < 0 || dev >= 16 || d.ctr_ring == nullptr) return nullptr;
-    const uint32_t idx = slot_seq[dev].fetch_add(1u, std::memory_order_relaxed) & static_cast<uint32_t>(kWorkCtrRingSlots - 1);
-    uint32_t* ctr = d.ctr_ring + static_cast<size_t>(idx) * 4u;
-    // S55 Patch #1.4: Always zero atomic work-stealer via cudaMemsetAsync (becomes a native CUDA Graph node!).
+uint32_t* next_ksv4_work_ctr(int dev, cudaStream_t s, int& slot_idx_out, bool& capturing_out) noexcept {
+    slot_idx_out  = -1;
+    capturing_out = false;
+    if (dev < 0 || dev >= kKsv4MaxDevs) return nullptr;
+    if (!ksv4_stream_is_capturing(s, capturing_out)) return nullptr;  // fail closed on query error
+
+    const uintptr_t key = reinterpret_cast<uintptr_t>(s) + 1u;
+    Ksv4WorkDevTable& tbl = ksv4_work_dev_table(dev);
+    std::lock_guard<std::mutex> lk(tbl.mu);
+
+    int found = -1;
+    for (int i = 0; i < kKsv4MaxStreams; ++i) {
+        if (tbl.slots[i].stream_key == key && tbl.slots[i].base != nullptr) {
+            found = i;
+            break;
+        }
+    }
+
+    if (found < 0) {
+        // During active CUDA Graph capture on a fresh stream, NEVER cudaMalloc or create/record events.
+        // Serve a disjoint slot from the pre-allocated capture-safe ring pool instead.
+        if (capturing_out) {
+            if (tbl.cap_base == nullptr) return nullptr;  // fail closed if pre-alloc unavailable
+            const uint32_t idx = (tbl.cap_cursor++) & kKsv4CapRingMask;
+            uint32_t* ctr = tbl.cap_base + static_cast<size_t>(idx) * 4u;
+            if (cudaMemsetAsync(ctr, 0, sizeof(uint32_t), s) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            // slot_idx_out remains -1 (capture-pool slot: never LRU-recycled, no done_ev).
+            return ctr;
+        }
+
+        int empty_idx = -1;
+        for (int i = 0; i < kKsv4MaxStreams; ++i) {
+            if (tbl.slots[i].stream_key == 0u) {
+                empty_idx = i;
+                break;
+            }
+        }
+
+        int prev_dev = -1;
+        const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        const bool restore_dev = had_prev && (prev_dev != dev);
+        if (restore_dev && cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        struct DevRestorer {
+            int prev = -1;
+            bool restore = false;
+            ~DevRestorer() noexcept { if (restore) (void) cudaSetDevice(prev); }
+        } dev_guard{prev_dev, restore_dev};
+
+        ensure_ksv4_cap_ring_locked(tbl);
+
+        if (empty_idx >= 0) {
+            auto& sl = tbl.slots[empty_idx];
+            if (sl.base == nullptr) {
+                uint32_t* p = nullptr;
+                if (cudaMalloc(&p, static_cast<size_t>(kWorkCtrRingSlots) * 4u * sizeof(uint32_t)) != cudaSuccess ||
+                    p == nullptr) {
+                    (void) cudaGetLastError();
+                    return nullptr;
+                }
+                sl.base = p;
+            }
+            if (sl.done_ev == nullptr) {
+                if (cudaEventCreateWithFlags(&sl.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    sl.done_ev = nullptr;
+                }
+            }
+            sl.stream_key     = key;
+            sl.cursor         = 0u;
+            sl.pinned_capture = false;
+            found             = empty_idx;
+        } else {
+            // Recycle LRU non-captured stream slot whose owned done_ev is idle.
+            int lru_idx = -1;
+            uint64_t lru_tick = ~uint64_t(0u);
+            for (int i = 0; i < kKsv4MaxStreams; ++i) {
+                const auto& sl = tbl.slots[i];
+                if (sl.base == nullptr || sl.pinned_capture || sl.active_launches > 0 || sl.done_ev == nullptr) continue;
+                const cudaError_t qe = cudaEventQuery(sl.done_ev);
+                if (qe == cudaSuccess) {
+                    if (sl.last_use < lru_tick) {
+                        lru_tick = sl.last_use;
+                        lru_idx  = i;
+                    }
+                } else if (qe != cudaErrorNotReady) {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (lru_idx < 0) return nullptr;  // all 16 streams busy or capture-pinned -> fail closed
+            auto& sl      = tbl.slots[lru_idx];
+            sl.stream_key = key;
+            sl.cursor     = 0u;
+            found         = lru_idx;
+        }
+    }
+
+    auto& sl = tbl.slots[found];
+    if (capturing_out) sl.pinned_capture = true;
+    sl.last_use = ++tbl.tick;
+    const uint32_t idx = (sl.cursor++) & kWorkCtrRingMask;
+    uint32_t* ctr = sl.base + static_cast<size_t>(idx) * 4u;
+    // Always zero atomic work-stealer via cudaMemsetAsync (native CUDA Graph node).
     if (cudaMemsetAsync(ctr, 0, sizeof(uint32_t), s) != cudaSuccess) {
         (void) cudaGetLastError();
         return nullptr;
     }
+    ++sl.active_launches;
+    slot_idx_out = found;
     return ctr;
 }
+
+void release_ksv4_work_ring_slot(int dev, int slot_idx, cudaStream_t s, bool capturing) noexcept {
+    if (dev < 0 || dev >= kKsv4MaxDevs ||
+        slot_idx < 0 || slot_idx >= kKsv4MaxStreams) {
+        return;
+    }
+    Ksv4WorkDevTable& tbl = ksv4_work_dev_table(dev);
+    std::lock_guard<std::mutex> lk(tbl.mu);
+    auto& sl = tbl.slots[slot_idx];
+    // Always record done_ev outside capture (cudaMemsetAsync already touched this slot even on launch error).
+    if (!capturing && sl.done_ev != nullptr) {
+        if (cudaEventRecord(sl.done_ev, s) != cudaSuccess) {
+            (void) cudaGetLastError();
+            // Never leave a stale signaled event that could allow premature LRU reclaim.
+            (void) cudaEventDestroy(sl.done_ev);
+            (void) cudaGetLastError();
+            sl.done_ev = nullptr;
+        }
+    }
+    if (sl.active_launches > 0) --sl.active_launches;
+}
+
+struct ScopedKsv4RingSlot {
+    int dev = -1;
+    int slot_idx = -1;
+    cudaStream_t stream = nullptr;
+    bool capturing = false;
+
+    ~ScopedKsv4RingSlot() noexcept {
+        if (slot_idx >= 0) {
+            release_ksv4_work_ring_slot(dev, slot_idx, stream, capturing);
+        }
+    }
+};
 
 void log_ksv4_active_once(const Ksv4DevState& d, int gu_type, int d_type, bool dm16) noexcept {
     static std::atomic<bool> logged{false};
@@ -1490,14 +1691,17 @@ bool try_moe_prefill_kscalar_v4_gu_stage_agx(const AgxMoeNativeArgs& args) noexc
                                 args.gu_row, args.d_row, args.up_off, args.down_off)) {
         return false;
     }
+    const cudaStream_t s = static_cast<cudaStream_t>(args.stream);
     int dev = -1;
-    const Ksv4DevState& d = get_ksv4_dev_state_mut(dev);
+    const Ksv4DevState& d = get_ksv4_dev_state_mut(dev, s);
     if (!d.sm80_ok) return false;
     log_ksv4_active_once(d, args.gu_type, args.d_type, args.dm16_want);
 
-    const cudaStream_t s = static_cast<cudaStream_t>(args.stream);
-    uint32_t* ctr = next_ksv4_work_ctr(dev, d, s);
+    int slot_idx = -1;
+    bool capturing = false;
+    uint32_t* ctr = next_ksv4_work_ctr(dev, s, slot_idx, capturing);
     if (!ctr) return false;
+    ScopedKsv4RingSlot slot_guard{dev, slot_idx, s, capturing};
 
     Ksv4BlobBatch b{};
     b.e0 = args.e0;
@@ -1538,7 +1742,8 @@ bool try_moe_prefill_kscalar_v4_gu_stage_agx(const AgxMoeNativeArgs& args) noexc
         default:
             return false;
     }
-    return cudaGetLastError() == cudaSuccess;
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return true;
 }
 
 bool try_moe_prefill_kscalar_v4_down_stage_agx(const AgxMoeNativeArgs& args, bool use_dm16) noexcept {
@@ -1550,16 +1755,19 @@ bool try_moe_prefill_kscalar_v4_down_stage_agx(const AgxMoeNativeArgs& args, boo
                                 args.gu_row, args.d_row, args.up_off, args.down_off)) {
         return false;
     }
+    const cudaStream_t s = static_cast<cudaStream_t>(args.stream);
     int dev = -1;
-    const Ksv4DevState& d = get_ksv4_dev_state_mut(dev);
+    const Ksv4DevState& d = get_ksv4_dev_state_mut(dev, s);
     if (!d.sm80_ok) return false;
-    // Hard trap: NEVER allow DM16 on sm_86!
+    // Guard: never allow DM16 on sm_86.
     const bool eff_dm16 = use_dm16 && (d.cc >= 89);
     log_ksv4_active_once(d, args.gu_type, args.d_type, eff_dm16);
 
-    const cudaStream_t s = static_cast<cudaStream_t>(args.stream);
-    uint32_t* ctr = next_ksv4_work_ctr(dev, d, s);
+    int slot_idx = -1;
+    bool capturing = false;
+    uint32_t* ctr = next_ksv4_work_ctr(dev, s, slot_idx, capturing);
     if (!ctr) return false;
+    ScopedKsv4RingSlot slot_guard{dev, slot_idx, s, capturing};
 
     Ksv4BlobBatch b{};
     b.e0 = args.e0;
@@ -1593,7 +1801,8 @@ bool try_moe_prefill_kscalar_v4_down_stage_agx(const AgxMoeNativeArgs& args, boo
         case T_Q2_K:   launch_down(std::integral_constant<int, T_Q2_K>{});   break;
         default:       return false;
     }
-    return cudaGetLastError() == cudaSuccess;
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return true;
 }
 
 bool try_moe_prefill_kscalar_v4_native_agx(const AgxMoeNativeArgs& args, bool force_enable) noexcept {
@@ -1610,7 +1819,7 @@ bool try_moe_prefill_kscalar_v4_native_agx(const AgxMoeNativeArgs& args, bool fo
     }
 
     int dev = -1;
-    const Ksv4DevState& d = get_ksv4_dev_state_mut(dev);
+    const Ksv4DevState& d = get_ksv4_dev_state_mut(dev, static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok) return false;
     const bool sm89_ok = (d.cc >= 89);
     const int64_t dm16_min_rows = prefill_env().pf_dm16_min_t *

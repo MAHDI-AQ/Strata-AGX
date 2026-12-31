@@ -327,7 +327,7 @@ bool run_suite1_parity() {
 }
 
 // =================================================================================================
-// Suite 2: 30-Layer Chained FP32 Recurrence Stability (Trap #3 Proof: 30 x 16 = 480 steps!)
+// Suite 2: 30-Layer Chained FP32 Recurrence Stability (30 x 16 = 480 steps)
 // =================================================================================================
 bool run_suite2_30layer_chain() {
     std::printf("\n[Suite 2] 30-Layer Chained FP32 Recurrence Stability (30 layers x T=16 = 480 steps)\n");
@@ -391,10 +391,10 @@ bool run_suite2_30layer_chain() {
 }
 
 // =================================================================================================
-// Suite 3: Grouped G=6 SUS24, commit_layers, commit_slots, commit_mega, single/native step & guards
+// Suite 3: Grouped G=6 (24-slot), commit_layers, commit_slots, commit_mega, single/native step & guards
 // =================================================================================================
 bool run_suite3_all_paths_and_guards() {
-    std::printf("\n[Suite 3] Grouped G=6 SUS24, commit_layers, commit_slots, commit_mega, single/native & fail-closed guards\n");
+    std::printf("\n[Suite 3] Grouped G=6 (24-slot), commit_layers, commit_slots, commit_mega, single/native & fail-closed guards\n");
     std::mt19937 rng(777888u);
     std::uniform_real_distribution<float> u_st(-0.12f, 0.12f);
     constexpr float kEps = 1e-6f;
@@ -404,7 +404,7 @@ bool run_suite3_all_paths_and_guards() {
     const bool guard_ok = (strata::agx::gdn_replay_ssm_effective_l_agx() == 0) &&
                           (!strata::agx::gdn_replay_ssm_or_state16_active_agx());
 
-    // 3B: Grouped G=6 verify + commit + Q8_1 (SUS24 ragged ntok={4,1,5,3,6,5}, total=24)
+    // 3B: Grouped G=6 verify + commit + Q8_1 (ragged ntok={4,1,5,3,6,5}, total=24)
     constexpr int G = 6;
     const int ntoks[G] = {4, 1, 5, 3, 6, 5};
     const int keeps[G] = {3, 1, 4, 2, 5, 3};
@@ -548,7 +548,7 @@ bool run_suite3_all_paths_and_guards() {
         cl_st_max = std::max(cl_st_max, es.max_abs);
     }
 
-    // commit_mega_stage_direct_agx transposed parity vs commit_layers (0-ULP bitwise equal!)
+    // commit_mega_stage_direct_agx transposed parity vs commit_layers (0-ULP bitwise equal)
     CanaryBuf d_cm_st, d_cm_rec;
     d_cm_st.alloc(cl_st.size() * sizeof(float));
     d_cm_rec.alloc(8 * sizeof(int32_t));
@@ -716,7 +716,7 @@ bool run_suite4_transpose_and_conv_file() {
 }
 
 // =================================================================================================
-// Suite 5: CUDA Graph Capture & Replay (x5 replays bit-identical vs eager!)
+// Suite 5: CUDA Graph Capture & Replay (x5 replays bit-identical vs eager)
 // =================================================================================================
 bool run_suite5_cuda_graph() {
     std::printf("\n[Suite 5] CUDA Graph Capture & 5x Replay Bit-Identical Check\n");
@@ -789,7 +789,7 @@ bool run_suite5_cuda_graph() {
 // Suite 6: Cold-L2 ABBA Microbenchmark (Legacy verify_kernels vs Transposed Zero-Barrier)
 // =================================================================================================
 void run_suite6_cold_l2_abba() {
-    std::printf("\n[Suite 6] Cold-L2 ABBA Microbenchmark (128 MiB L2 flush, C1 T=5 & SUS24 G=6 T=24)\n");
+    std::printf("\n[Suite 6] Cold-L2 ABBA Microbenchmark (128 MiB L2 flush, C1 T=5 & G=6 T=24)\n");
     constexpr size_t kFlushBytes = 128u * 1024u * 1024u;
     void* d_flush = nullptr;
     CK(cudaMalloc(&d_flush, kFlushBytes));

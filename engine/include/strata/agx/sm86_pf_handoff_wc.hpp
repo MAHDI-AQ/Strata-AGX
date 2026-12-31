@@ -90,7 +90,7 @@ inline constexpr size_t sm86_pf_handoff_row_bytes(Sm86PfHandoffWcMode mode, int6
     return (raw + 15u) & ~size_t(15u);
 }
 
-/// Separate NON-WriteCombined coherent pinned control page (never co-located in a WC allocation!).
+/// Separate NON-WriteCombined coherent pinned control page (never co-located in a WC allocation).
 /// Accessed via lock-free atomic acquire/release builtins on host and PTX `ld.acquire.sys` / `st.release.sys` on GPU.
 struct alignas(64) Sm86PfHandoffCtrlPage {
     alignas(64) uint32_t slice_ready[kSm86PfHandoffMaxSlots][kSm86PfHandoffMaxSlices] = {};
@@ -181,7 +181,7 @@ struct Sm86PfHandoffConfig {
 };
 
 /// Production-ready double-buffered ping-pong streaming prefill handoff channel.
-/// Implemented in `engine/src/agx/cuda/sm86_pf_handoff_wc_agx.cu` (0 spills, Anti-Xid safe teardown).
+/// Implemented in `engine/src/agx/cuda/sm86_pf_handoff_wc_agx.cu` (0 B ptxas reg-spills, Anti-Xid safe teardown).
 class Sm86PfHandoffWcChannel {
 public:
     Sm86PfHandoffWcChannel() noexcept = default;
@@ -211,6 +211,8 @@ public:
     /// Producer side: enqueue a chunk of `T` rows (`[T, D]` FP32 in `src_fp32`) into the next ping-pong slot.
     /// Switches active CUDA device to `prod_dev_` via RAII scope guard and records `prod_done_ev_`.
     /// Outputs the issued `(slot_out, gen_out)` ticket to pass to `enqueue_recv`.
+    /// On a `false` return from a mid-loop send error (`p > 0`), `signal_abort()` is armed and callers
+    /// must synchronize both producer and consumer streams and call `reset()` before reusing the channel.
     bool enqueue_send(const float* src_fp32, int64_t T, void* prod_stream,
                       int& slot_out, uint32_t& gen_out) noexcept;
 

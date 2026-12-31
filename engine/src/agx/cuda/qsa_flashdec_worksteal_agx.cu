@@ -1,7 +1,7 @@
 // src/agx/cuda/qsa_flashdec_worksteal_agx.cu - Skew-Resistant FlashDecoding Split-KV Dynamic
 // Work-Stealing Scheduler for heterogeneous B=12..24 x T=1..32 decode & verify workloads.
 //
-// Architecture (100% CUDA-Graph-capture safe, 0 STACK / 0 LOCAL spills on sm_86 & sm_89):
+// Architecture (100% CUDA-Graph-capture safe, 0 B ptxas reg-spills on sm_86 & sm_89):
 //   1. qsa_worksteal_plan_kernel (1 CTA, < 2 us): reads per-slot active KV lengths L_b on GPU,
 //      resets atomic work_cursor=0 on device, computes proportional split counts S_b weighted to
 //      saturate num_sms (128 on RTX 4090 / 82 on RTX 3090), sorts rows longest-slot-first (LPT),
@@ -18,12 +18,15 @@
 #include "strata/core/on_device.hpp"
 
 #include "strata/agx/cuda_capture_guard.hpp"
+#include "strata/agx/cuda_dispatch.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/vulcan_sfu_ldc_math.cuh"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -34,6 +37,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 
 namespace strata::agx {
@@ -62,11 +66,78 @@ static_assert(kHD == strata::core::kCompiledGeometry.head_dim,
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
 constexpr int kKvModeFp8 = 5;
+static_assert(kWorkstealMaxRows <= UINT16_MAX && kWorkstealMaxKvHeads <= UINT16_MAX &&
+                  kWorkstealMaxSplitsPerRow <= UINT16_MAX,
+              "qsa_flashdec_worksteal: uint16_t tile fields must stay <= 65535");
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-#define STRATA_WS_GRID_CONSTANT const
+// Cached opt-in toggle for STRATA_WS_Q4_VEC_EPILOGUE=1 (default 0 -> untouched baseline; zero env.hpp edits).
+std::atomic<int> g_ws_q4_vec_epilogue_cache{-1};
+
+inline bool ws_q4_vec_epilogue_enabled_impl() noexcept {
+    int v = g_ws_q4_vec_epilogue_cache.load(std::memory_order_acquire);
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_WS_Q4_VEC_EPILOGUE");
+        v = (e != nullptr && std::atoi(e) != 0) ? 1 : 0;
+        g_ws_q4_vec_epilogue_cache.store(v, std::memory_order_release);
+    }
+    return v != 0;
+}
+
+struct alignas(4) WsQ81BlockAgx {
+    __half2 ds;
+    int8_t  qs[32];
+};
+static_assert(sizeof(WsQ81BlockAgx) == 36 && alignof(WsQ81BlockAgx) == 4,
+              "WsQ81BlockAgx must match Q81Block");
+
+struct WsGateEpExtra {
+    bool write_fp32_attn = false;
+    bool allow_partial_chunks = true;
+};
+
+constexpr int kWsGateEpMaxDepth = 8;
+thread_local cuda::QsaDecGateEpiloguePrev g_ws_gate_ep_tls{};
+thread_local WsGateEpExtra g_ws_gate_ep_extra{};
+thread_local WsGateEpExtra g_ws_gate_ep_extra_stack[kWsGateEpMaxDepth]{};
+thread_local int g_ws_gate_ep_depth = 0;
+
+__device__ __forceinline__ uint16_t ws_ld_u16_cs(const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __ldcs(p);
 #else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ int8_t ws_ld_s8_cs(const int8_t* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return static_cast<int8_t>(__ldcs(reinterpret_cast<const signed char*>(p)));
+#else
+    return static_cast<int8_t>(__ldg(reinterpret_cast<const signed char*>(p)));
+#endif
+}
+
+__device__ __forceinline__ uint2 ws_ld_u2_cs(const uint2* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __ldcs(p);
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 ws_ld_u4_cs(const uint4* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __ldcs(p);
+#else
+    return __ldg(p);
+#endif
+}
+
+#if !defined(__HIPCC__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
 #define STRATA_WS_GRID_CONSTANT const __grid_constant__
+#else
+#define STRATA_WS_GRID_CONSTANT const
 #endif
 
 // Compact per-slot KV pointers packed by value (<= 2,568 B, safely under 4 KiB CUDA param cap).
@@ -111,10 +182,12 @@ __device__ __forceinline__ float ws_q8_code(int8_t c) {
     else return static_cast<float>(c);
 }
 
+template <bool VEC_OPT = false>
 __device__ __forceinline__ void ws_load8_f16(const uint16_t* k_pool, strata::memory::KvFormat storage,
                                              int64_t row, int d0, float* out) {
     const uint16_t* base = k_pool + row * kHD + d0;
-    const uint4 raw = *reinterpret_cast<const uint4*>(base);
+    const uint4 raw = VEC_OPT ? ws_ld_u4_cs(reinterpret_cast<const uint4*>(base))
+                              : *reinterpret_cast<const uint4*>(base);
     if (storage == strata::memory::KvFormat::Bf16) {
         out[0] = ws_read_bf16(static_cast<uint16_t>(raw.x));
         out[1] = ws_read_bf16(static_cast<uint16_t>(raw.x >> 16));
@@ -135,13 +208,15 @@ __device__ __forceinline__ void ws_load8_f16(const uint16_t* k_pool, strata::mem
     }
 }
 
-template <bool FP8>
+template <bool FP8, bool VEC_OPT = false>
 __device__ __forceinline__ void ws_load8_q8(const int8_t* k_q, const uint16_t* k_scale,
                                             int64_t row, int d0, float* out) {
     const int8_t* codes = k_q + row * kHD + d0;
-    const uint16_t sbits = k_scale[row * (kHD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
+    const uint16_t* sptr = k_scale + row * (kHD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP;
+    const uint16_t sbits = VEC_OPT ? ws_ld_u16_cs(sptr) : *sptr;
     const float sc = __half2float(__ushort_as_half(sbits));
-    const uint2 raw = *reinterpret_cast<const uint2*>(codes);
+    const uint2 raw = VEC_OPT ? ws_ld_u2_cs(reinterpret_cast<const uint2*>(codes))
+                              : *reinterpret_cast<const uint2*>(codes);
     if constexpr (FP8) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
         const uint16_t* pairs = reinterpret_cast<const uint16_t*>(&raw);
@@ -163,13 +238,40 @@ __device__ __forceinline__ void ws_load8_q8(const int8_t* k_q, const uint16_t* k
     }
 }
 
+template <bool VEC_OPT = false>
 __device__ __forceinline__ void ws_load8_q4(const uint8_t* k_q4, int64_t row, int d0, float* out) {
     constexpr int bytes_per_head = (kHD / QK4_0) * static_cast<int>(sizeof(block_q4_0));
     const int b = d0 / QK4_0;
     const int rem = d0 % QK4_0;
     const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
-    const float d = __half2float(__ushort_as_half(blk->d));
     const int j = (rem == 0 || rem == 16) ? 0 : 8;
+    if constexpr (VEC_OPT) {
+        // Strictly 4x uint16_t streaming loads (100% 2B-aligned for every block_q4_0 b in 0..7,
+        // sizeof(block_q4_0)==18; never unguarded u32 which misaligns at 2 mod 4 on odd b).
+        // Uses native 1-op I2FP.F32.S32 (avoiding standalone i2f bias emulation overhead).
+        const uint16_t dbits = ws_ld_u16_cs(&blk->d);
+        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + j);
+        const uint16_t w0 = ws_ld_u16_cs(q16 + 0);
+        const uint16_t w1 = ws_ld_u16_cs(q16 + 1);
+        const uint16_t w2 = ws_ld_u16_cs(q16 + 2);
+        const uint16_t w3 = ws_ld_u16_cs(q16 + 3);
+        const float d = __half2float(__ushort_as_half(dbits));
+        const uint32_t nib_sh = (rem < 16) ? 0u : 4u;
+        const uint32_t u0 = static_cast<uint32_t>(w0) >> nib_sh;
+        const uint32_t u1 = static_cast<uint32_t>(w1) >> nib_sh;
+        const uint32_t u2 = static_cast<uint32_t>(w2) >> nib_sh;
+        const uint32_t u3 = static_cast<uint32_t>(w3) >> nib_sh;
+        out[0] = static_cast<float>(static_cast<int>(u0 & 0x0Fu) - 8) * d;
+        out[1] = static_cast<float>(static_cast<int>((u0 >> 8) & 0x0Fu) - 8) * d;
+        out[2] = static_cast<float>(static_cast<int>(u1 & 0x0Fu) - 8) * d;
+        out[3] = static_cast<float>(static_cast<int>((u1 >> 8) & 0x0Fu) - 8) * d;
+        out[4] = static_cast<float>(static_cast<int>(u2 & 0x0Fu) - 8) * d;
+        out[5] = static_cast<float>(static_cast<int>((u2 >> 8) & 0x0Fu) - 8) * d;
+        out[6] = static_cast<float>(static_cast<int>(u3 & 0x0Fu) - 8) * d;
+        out[7] = static_cast<float>(static_cast<int>((u3 >> 8) & 0x0Fu) - 8) * d;
+        return;
+    }
+    const float d = __half2float(__ushort_as_half(blk->d));
     const uint8_t* bytes = blk->qs + j;
     if (rem < 16) {
 #pragma unroll
@@ -180,28 +282,31 @@ __device__ __forceinline__ void ws_load8_q4(const uint8_t* k_q4, int64_t row, in
     }
 }
 
-template <int KV_MODE>
+template <int KV_MODE, bool VEC_OPT = false>
 __device__ __forceinline__ void ws_load_k8(const WorkstealSlotPtrs& sp, strata::memory::KvFormat storage,
                                            int64_t row, int d0, float* out) {
     if constexpr (KV_MODE == 0) {
-        ws_load8_f16(static_cast<const uint16_t*>(sp.k), storage, row, d0, out);
+        ws_load8_f16<VEC_OPT>(static_cast<const uint16_t*>(sp.k), storage, row, d0, out);
     } else if constexpr (KV_MODE == 1 || KV_MODE == 3) {
-        ws_load8_q8<false>(static_cast<const int8_t*>(sp.k), sp.ks, row, d0, out);
+        ws_load8_q8<false, VEC_OPT>(static_cast<const int8_t*>(sp.k), sp.ks, row, d0, out);
     } else if constexpr (KV_MODE == kKvModeFp8) {
-        ws_load8_q8<true>(static_cast<const int8_t*>(sp.k), sp.ks, row, d0, out);
+        ws_load8_q8<true, VEC_OPT>(static_cast<const int8_t*>(sp.k), sp.ks, row, d0, out);
     } else {
-        ws_load8_q4(static_cast<const uint8_t*>(sp.k), row, d0, out);
+        ws_load8_q4<VEC_OPT>(static_cast<const uint8_t*>(sp.k), row, d0, out);
     }
 }
 
-template <int KV_MODE>
+template <int KV_MODE, bool VEC_OPT = false>
 __device__ __forceinline__ float ws_load_v1(const WorkstealSlotPtrs& sp, strata::memory::KvFormat storage,
                                             int64_t row, int d) {
     if constexpr (KV_MODE == 0) {
-        return ws_read_f16_or_bf16(static_cast<const uint16_t*>(sp.v)[row * kHD + d], storage);
+        const uint16_t* vp = static_cast<const uint16_t*>(sp.v) + row * kHD + d;
+        return ws_read_f16_or_bf16(VEC_OPT ? ws_ld_u16_cs(vp) : *vp, storage);
     } else if constexpr (KV_MODE == 1 || KV_MODE == kKvModeFp8) {
-        const float sc = __half2float(__ushort_as_half(sp.vs[row * (kHD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
-        return ws_q8_code<KV_MODE == kKvModeFp8>(static_cast<const int8_t*>(sp.v)[row * kHD + d]) * sc;
+        const uint16_t* vs_ptr = sp.vs + row * (kHD / KV_Q8_GROUP) + d / KV_Q8_GROUP;
+        const int8_t* vq_ptr = static_cast<const int8_t*>(sp.v) + row * kHD + d;
+        const float sc = __half2float(__ushort_as_half(VEC_OPT ? ws_ld_u16_cs(vs_ptr) : *vs_ptr));
+        return ws_q8_code<KV_MODE == kKvModeFp8>(VEC_OPT ? ws_ld_s8_cs(vq_ptr) : *vq_ptr) * sc;
     } else {
         // KV_MODE == 2 (Q4_0) and KV_MODE == 3 (K8V4): V is rotated Q4_0.
         constexpr int bytes_per_head = (kHD / QK4_0) * static_cast<int>(sizeof(block_q4_0));
@@ -209,6 +314,14 @@ __device__ __forceinline__ float ws_load_v1(const WorkstealSlotPtrs& sp, strata:
         const int rem = d % QK4_0;
         const block_q4_0* blk =
             reinterpret_cast<const block_q4_0*>(static_cast<const uint8_t*>(sp.v) + row * bytes_per_head) + b;
+        if constexpr (VEC_OPT) {
+            const float dd = __half2float(__ushort_as_half(ws_ld_u16_cs(&blk->d)));
+            const int j = rem & 15;
+            const uint16_t q16 = ws_ld_u16_cs(reinterpret_cast<const uint16_t*>(blk->qs) + (j >> 1));
+            const uint32_t shift = static_cast<uint32_t>(((j & 1) << 3) | ((rem >= 16) ? 4 : 0));
+            const int nibble = static_cast<int>((static_cast<uint32_t>(q16) >> shift) & 0x0Fu) - 8;
+            return static_cast<float>(nibble) * dd;
+        }
         const float dd = __half2float(__ushort_as_half(blk->d));
         const int j = rem < 16 ? rem : (rem - 16);
         const uint8_t byte = blk->qs[j];
@@ -241,7 +354,7 @@ __device__ __forceinline__ WorkstealSlotPtrs pack_from_indirect(const QsaAttnPoo
 }
 
 // =================================================================================================
-// Kernel 1: Single-CTA GPU LPT Work-Descriptor Planner (< 2 us, 0 STACK / 0 LOCAL spills)
+// Kernel 1: Single-CTA GPU LPT Work-Descriptor Planner (< 2 us, 0 B ptxas reg-spills)
 // =================================================================================================
 __global__ void __launch_bounds__(kThreads, 1)
 qsa_worksteal_plan_kernel(const int32_t* __restrict__ steps,
@@ -285,7 +398,7 @@ qsa_worksteal_plan_kernel(const int32_t* __restrict__ steps,
         int32_t max_sp = 0;
         compute_worksteal_chunk_and_splits(s_lens, n_q, n_kv, num_sms, max_tiles, max_splits_per_row,
                                            s_splits, chunk_kv, total_tiles, max_sp);
-        plan->work_cursor = 0;  // Graph-safe device-side queue reset on every replay!
+        plan->work_cursor = 0;  // Graph-safe device-side queue reset on every replay.
         plan->total_tiles = total_tiles;
         plan->chunk_kv = chunk_kv;
         plan->num_workers = num_workers;
@@ -329,6 +442,9 @@ qsa_worksteal_plan_kernel(const int32_t* __restrict__ steps,
     __syncthreads();
 
     // 5. Parallel emission of LPT-ordered 32B QsaWorkTile descriptors.
+    static_assert(kWorkstealMaxRows <= 65535 && kWorkstealMaxSplitsPerRow <= 65535 &&
+                      kWorkstealMaxKvHeads <= 65535,
+                  "QsaWorkTile uint16_t fields must remain <= 65535");
     for (int32_t rank = 0; rank < n_q; ++rank) {
         const int32_t r = s_order[rank];
         const int32_t sr = s_splits[r];
@@ -362,9 +478,9 @@ qsa_worksteal_plan_kernel(const int32_t* __restrict__ steps,
 }
 
 // =================================================================================================
-// Kernel 2: Persistent SM-Bound Dynamic Work-Stealing Worker (0 STACK / 0 LOCAL spills)
+// Kernel 2: Persistent SM-Bound Dynamic Work-Stealing Worker (0 B ptxas reg-spills)
 // =================================================================================================
-template <int KV_MODE, bool INDIRECT, bool Base2Sfu = false>
+template <int KV_MODE, bool INDIRECT, bool Base2Sfu = false, bool VEC_OPT = false>
 __global__ void __launch_bounds__(kThreads, 2)
 qsa_worksteal_worker_kernel(const float* __restrict__ q,
                             STRATA_WS_GRID_CONSTANT WorkstealSlotPtrs64 ps,
@@ -474,7 +590,7 @@ qsa_worksteal_worker_kernel(const float* __restrict__ q,
                     continue;
                 }
                 float k8[8];
-                ws_load_k8<KV_MODE>(pool, storage, rp, lane * 8, k8);
+                ws_load_k8<KV_MODE, VEC_OPT>(pool, storage, rp, lane * 8, k8);
 #pragma unroll
                 for (int h = 0; h < kG; ++h) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -520,13 +636,81 @@ qsa_worksteal_worker_kernel(const float* __restrict__ q,
 #pragma unroll
             for (int h = 0; h < kG; ++h) acc[h] *= s_alpha[h];
 
-            for (int c = 0; c < n_here; ++c) {
-                const int64_t rp = srow[c];
-                if (rp < 0) continue;
-                const float v = ws_load_v1<KV_MODE>(pool, storage, rp, t);
+            if constexpr (VEC_OPT) {
+                constexpr int kVC = 4;
+                int c = 0;
+                for (; c + kVC <= n_here; c += kVC) {
+                    uint32_t vmask = 0u;
+                    float vs[kVC];
+                    if constexpr (KV_MODE == 2 || KV_MODE == 3) {
+                        constexpr int bytes_per_head = (kHD / QK4_0) * static_cast<int>(sizeof(block_q4_0));
+                        const int b = t >> 5;
+                        const int rem = t & 31;
+                        const int j = rem & 15;
+                        const uint32_t shift = static_cast<uint32_t>(((j & 1) << 3) | ((rem >= 16) ? 4 : 0));
+                        const uint8_t* const v_base = static_cast<const uint8_t*>(pool.v);
+                        uint16_t d_raw[kVC];
+                        uint16_t q_raw[kVC];
 #pragma unroll
-                for (int h = 0; h < kG; ++h) {
-                    acc[h] = fmaf(sp[h][c], v, acc[h]);
+                        for (int u = 0; u < kVC; ++u) {
+                            const int64_t rp = srow[c + u];
+                            if (rp >= 0) {
+                                vmask |= (1u << u);
+                                const block_q4_0* blk =
+                                    reinterpret_cast<const block_q4_0*>(v_base + rp * bytes_per_head) + b;
+                                d_raw[u] = ws_ld_u16_cs(&blk->d);
+                                q_raw[u] = ws_ld_u16_cs(reinterpret_cast<const uint16_t*>(blk->qs) + (j >> 1));
+                            } else {
+                                d_raw[u] = 0u;
+                                q_raw[u] = 0u;
+                            }
+                        }
+#pragma unroll
+                        for (int u = 0; u < kVC; ++u) {
+                            const float dd = __half2float(__ushort_as_half(d_raw[u]));
+                            const int nibble = static_cast<int>((static_cast<uint32_t>(q_raw[u]) >> shift) & 0x0Fu) - 8;
+                            vs[u] = static_cast<float>(nibble) * dd;
+                        }
+                    } else {
+#pragma unroll
+                        for (int u = 0; u < kVC; ++u) {
+                            const int64_t rp = srow[c + u];
+                            if (rp >= 0) {
+                                vmask |= (1u << u);
+                                vs[u] = ws_load_v1<KV_MODE, true>(pool, storage, rp, t);
+                            } else {
+                                vs[u] = 0.0f;
+                            }
+                        }
+                    }
+                    // Strict ascending c order guarantees 0-ULP bit-exact parity with scalar V loop.
+#pragma unroll
+                    for (int u = 0; u < kVC; ++u) {
+                        if ((vmask & (1u << u)) == 0u) continue;
+#pragma unroll
+                        for (int h = 0; h < kG; ++h) {
+                            acc[h] = fmaf(sp[h][c + u], vs[u], acc[h]);
+                        }
+                    }
+                }
+                for (; c < n_here; ++c) {
+                    const int64_t rp = srow[c];
+                    if (rp < 0) continue;
+                    const float v = ws_load_v1<KV_MODE, true>(pool, storage, rp, t);
+#pragma unroll
+                    for (int h = 0; h < kG; ++h) {
+                        acc[h] = fmaf(sp[h][c], v, acc[h]);
+                    }
+                }
+            } else {
+                for (int c = 0; c < n_here; ++c) {
+                    const int64_t rp = srow[c];
+                    if (rp < 0) continue;
+                    const float v = ws_load_v1<KV_MODE, false>(pool, storage, rp, t);
+#pragma unroll
+                    for (int h = 0; h < kG; ++h) {
+                        acc[h] = fmaf(sp[h][c], v, acc[h]);
+                    }
                 }
             }
             __syncthreads();
@@ -546,7 +730,7 @@ qsa_worksteal_worker_kernel(const float* __restrict__ q,
 }
 
 // =================================================================================================
-// Kernel 3: Deterministic Row-Invariant FP32 LSE Merge (0 STACK / 0 LOCAL spills)
+// Kernel 3: Deterministic Row-Invariant FP32 LSE Merge (0 B ptxas reg-spills)
 // =================================================================================================
 constexpr int kMergeBatchU = 4;
 
@@ -640,6 +824,291 @@ lse_merge_agx_kernel(const float* __restrict__ part_acc,
 }
 
 // =================================================================================================
+// Kernel 3B: 0-ULP Fused LSE Merge + Optional FWHT256(ROT) + Exact Sigmoid Gate + Warp-32 Q8_1
+//            (compiled WITHOUT -use_fast_math; explicit PTX matches native_qsa.cu + native_mmvq.cu)
+// =================================================================================================
+
+__device__ __forceinline__ float qsa_gate_fastmath_exact(float val, float raw) {
+#if defined(__CUDA_ARCH__)
+    float t, e, denom, sig, out;
+    asm("mul.rn.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(raw));
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
+    asm("add.rn.ftz.f32 %0, %1, 0f3F800000;" : "=f"(denom) : "f"(e));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(sig) : "f"(denom));
+    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(out) : "f"(sig), "f"(val));
+    return out;
+#else
+    return val * (1.0f / (1.0f + expf(-raw)));
+#endif
+}
+
+__device__ __forceinline__ float q81_ftz_abs(float x) {
+    float r;
+    asm("abs.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ float q81_ftz_add(float a, float b) {
+    float r;
+    asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+__device__ __forceinline__ float q81_ftz_max(float a, float b) {
+    float r;
+    asm("max.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+__device__ __forceinline__ float q81_ftz_mul(float a, float b) {
+    float r;
+    asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+__device__ __forceinline__ float q81_ftz_rcp(float a) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
+    return r;
+}
+
+__device__ __forceinline__ float q81_ftz_finite(float v) {
+    return q81_ftz_abs(v) > strata::kernels::kHalfMax ? copysignf(strata::kernels::kHalfMax, v) : v;
+}
+
+__device__ __forceinline__ float q81_ftz_round(float x) {
+    const float half_s = copysignf(0.5f, x);
+    float shifted, r;
+    asm("add.rz.ftz.f32 %0, %1, %2;" : "=f"(shifted) : "f"(x), "f"(half_s));
+    asm("cvt.rzi.f32.f32 %0, %1;" : "=f"(r) : "f"(shifted));
+    return r;
+}
+
+template <bool ROT>
+struct FwhtSmemBox {
+    float buf[2][8][32];
+};
+
+template <>
+struct FwhtSmemBox<false> {
+    uint32_t unused_pad;
+};
+static_assert(sizeof(FwhtSmemBox<true>) == 2048, "FwhtSmemBox<true> must be 2,048 B SMEM");
+
+template <bool Base2Sfu, bool ROT, bool WRITE_FP32_ATTN>
+__global__ void __launch_bounds__(kHD, 2)
+lse_merge_epilogue_agx_kernel(const float* __restrict__ part_acc,
+                              const float* __restrict__ part_m,
+                              const float* __restrict__ part_l,
+                              const QsaWorkPlanHeader* __restrict__ plan,
+                              const float* __restrict__ q_full,
+                              WsQ81BlockAgx* __restrict__ out_q8,
+                              float* __restrict__ attn) {
+    const int h = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+
+    const size_t head_glob = static_cast<size_t>(r) * static_cast<size_t>(gridDim.x) + static_cast<size_t>(h);
+    const size_t out_idx = head_glob * static_cast<size_t>(kHD) + static_cast<size_t>(d);
+
+    const int32_t S_r = plan->row_num_splits[r];
+    float val = 0.0f;
+    if (S_r > 0) {
+        const int kvh = h / kG;
+        const int hl = h % kG;
+        const int32_t slot0 = plan->row_partial_base[r] + kvh * S_r;
+        if (S_r == 1) {
+            const size_t idx_ml = static_cast<size_t>(slot0) * kG + hl;
+            const float m = part_m[idx_ml];
+            const float l = part_l[idx_ml];
+            const float a = part_acc[idx_ml * kHD + d];
+            val = (m != -FLT_MAX && l > 0.0f) ? __fdiv_rn(a, l) : 0.0f;
+        } else {
+            // Pass 1: exact global max M in strict ascending split_idx order.
+            float M = -FLT_MAX;
+            int32_t s = 0;
+            for (; s + kMergeBatchU <= S_r; s += kMergeBatchU) {
+                float mm[kMergeBatchU];
+#pragma unroll
+                for (int u = 0; u < kMergeBatchU; ++u) {
+                    mm[u] = part_m[static_cast<size_t>(slot0 + s + u) * kG + hl];
+                }
+#pragma unroll
+                for (int u = 0; u < kMergeBatchU; ++u) {
+                    M = fmaxf(M, mm[u]);
+                }
+            }
+            for (; s < S_r; ++s) {
+                M = fmaxf(M, part_m[static_cast<size_t>(slot0 + s) * kG + hl]);
+            }
+
+            if (M != -FLT_MAX) {
+                // Pass 2: deterministic ascending split_idx = 0..S_r-1 LSE rescale & FMA (0-ULP order-invariant).
+                float L = 0.0f;
+                float acc = 0.0f;
+                s = 0;
+                for (; s + kMergeBatchU <= S_r; s += kMergeBatchU) {
+                    float mm[kMergeBatchU];
+                    float ll[kMergeBatchU];
+                    float aa[kMergeBatchU];
+#pragma unroll
+                    for (int u = 0; u < kMergeBatchU; ++u) {
+                        const size_t idx_ml = static_cast<size_t>(slot0 + s + u) * kG + hl;
+                        mm[u] = part_m[idx_ml];
+                        ll[u] = part_l[idx_ml];
+                        aa[u] = part_acc[idx_ml * kHD + d];
+                    }
+#pragma unroll
+                    for (int u = 0; u < kMergeBatchU; ++u) {
+                        const bool live = (mm[u] != -FLT_MAX);
+                        const float w = live ? (Base2Sfu ? vulcan_ex2_ftz(mm[u] - M) : expf(mm[u] - M)) : 0.0f;
+                        L = live ? fmaf(ll[u], w, L) : L;
+                        acc = live ? fmaf(aa[u], w, acc) : acc;
+                    }
+                }
+                for (; s < S_r; ++s) {
+                    const size_t idx_ml = static_cast<size_t>(slot0 + s) * kG + hl;
+                    const float m = part_m[idx_ml];
+                    if (m == -FLT_MAX) continue;
+                    const float w = Base2Sfu ? vulcan_ex2_ftz(m - M) : expf(m - M);
+                    L = fmaf(part_l[idx_ml], w, L);
+                    acc = fmaf(part_acc[idx_ml * kHD + d], w, acc);
+                }
+                val = (L > 0.0f) ? __fdiv_rn(acc, L) : 0.0f;
+            }
+        }
+    }
+
+    if constexpr (WRITE_FP32_ATTN) {
+        attn[out_idx] = val;
+    }
+
+    const int lane = d & 31;
+    const int warp = d >> 5;
+
+    // Exact in-CTA FWHT256 matching kv_q4.cu:26-70 bit-for-bit (0-way bank conflicts, 0 racecheck hazards).
+    if constexpr (ROT) {
+        __shared__ FwhtSmemBox<ROT> s_fwht;
+        float v = __fmul_rn(val, 0.0625f);
+#pragma unroll
+        for (int mask = 1; mask < 32; mask <<= 1) {
+            const float v2 = __shfl_xor_sync(0xffffffffu, v, mask, 32);
+            v = ((lane & mask) == 0) ? __fadd_rn(v, v2) : __fsub_rn(v2, v);
+        }
+        s_fwht.buf[0][warp][lane] = v;
+        __syncthreads();
+        {
+            const float p = s_fwht.buf[0][warp ^ 1][lane];
+            v = ((warp & 1) == 0) ? __fadd_rn(v, p) : __fsub_rn(p, v);
+        }
+        s_fwht.buf[1][warp][lane] = v;
+        __syncthreads();
+        {
+            const float p = s_fwht.buf[1][warp ^ 2][lane];
+            v = ((warp & 2) == 0) ? __fadd_rn(v, p) : __fsub_rn(p, v);
+        }
+        s_fwht.buf[0][warp][lane] = v;
+        __syncthreads();
+        {
+            const float p = s_fwht.buf[0][warp ^ 4][lane];
+            v = ((warp & 4) == 0) ? __fadd_rn(v, p) : __fsub_rn(p, v);
+        }
+        val = v;
+    }
+
+    // Exact native_qsa.cu:gate (--use_fast_math) sigmoid gate.
+    const float raw = __ldg(q_full + head_glob * static_cast<size_t>(2 * kHD) + static_cast<size_t>(kHD) + static_cast<size_t>(d));
+    const float xi  = qsa_gate_fastmath_exact(val, raw);
+
+    // Exact native_mmvq.cu:native_quantize_q8_1_kernel (--use_fast_math) warp-32 Q8_1 pack.
+    float amax = q81_ftz_abs(xi);
+    float sum  = xi;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = q81_ftz_max(amax, __shfl_xor_sync(0xffffffffu, amax, off, 32));
+        sum  = q81_ftz_add(sum,  __shfl_xor_sync(0xffffffffu, sum,  off, 32));
+    }
+    const float inv127 = __uint_as_float(0x3c010204u);   // 1.0f / 127.0f
+    const float sc     = q81_ftz_finite(q81_ftz_mul(amax, inv127));
+    int8_t qv = 0;
+    if (amax != 0.0f) {
+        const float scaled = q81_ftz_mul(xi, q81_ftz_rcp(sc));
+        const float qf     = q81_ftz_round(scaled);
+        const float qc     = (qf > 127.0f) ? 127.0f : ((qf < -127.0f) ? -127.0f : qf);
+        qv = static_cast<int8_t>(qc);
+    }
+    const size_t blk_idx = head_glob * static_cast<size_t>(kHD / 32) + static_cast<size_t>(warp);
+    out_q8[blk_idx].qs[lane] = qv;
+    if (lane == 0) {
+        out_q8[blk_idx].ds = make_half2(__float2half(q81_ftz_finite(sc)), __float2half(q81_ftz_finite(sum)));
+    }
+}
+
+bool try_launch_ws_lse_merge_epilogue(bool base2_sfu,
+                                      const float* part_acc, const float* part_m, const float* part_l,
+                                      const QsaWorkPlanHeader* d_plan, float* attn,
+                                      unsigned n_head, unsigned n_q, cudaStream_t st) noexcept {
+    auto& ctx = g_ws_gate_ep_tls;
+    if (!ctx.active || ctx.head_dim != kHD || static_cast<int>(n_head) != ctx.n_head ||
+        ctx.stream != static_cast<void*>(st) || attn == nullptr || attn < ctx.attn_base) {
+        return false;
+    }
+    const ptrdiff_t diff = attn - ctx.attn_base;
+    const ptrdiff_t row_floats = static_cast<ptrdiff_t>(ctx.n_head) * static_cast<ptrdiff_t>(kHD);
+    if (row_floats <= 0 || (diff % row_floats) != 0) return false;
+    const ptrdiff_t row_off = diff / row_floats;
+    if (row_off < 0 || row_off + static_cast<ptrdiff_t>(n_q) > static_cast<ptrdiff_t>(ctx.n_rows)) {
+        return false;
+    }
+
+    const bool full_window = (row_off == 0 && static_cast<int>(n_q) == ctx.n_rows);
+    const bool write_fp32 =
+        g_ws_gate_ep_extra.write_fp32_attn || (!g_ws_gate_ep_extra.allow_partial_chunks && !full_window);
+    const float* q_full_sub =
+        ctx.q_full + static_cast<size_t>(row_off) * static_cast<size_t>(ctx.n_head) * static_cast<size_t>(2 * kHD);
+    auto* xq_sub = reinterpret_cast<WsQ81BlockAgx*>(
+        static_cast<uint8_t*>(ctx.xq) +
+        static_cast<size_t>(row_off) * static_cast<size_t>(ctx.n_head) * static_cast<size_t>(kHD / 32) *
+            sizeof(WsQ81BlockAgx));
+
+    const dim3 grid(n_head, n_q);
+    const unsigned block = static_cast<unsigned>(kHD);
+#define STRATA_WS_LAUNCH_EP(B2, R, WF)                                                                     \
+    lse_merge_epilogue_agx_kernel<B2, R, WF><<<grid, block, 0, st>>>(                                      \
+        part_acc, part_m, part_l, d_plan, q_full_sub, xq_sub, attn)
+
+    if (base2_sfu) {
+        if (ctx.rot) {
+            if (write_fp32) STRATA_WS_LAUNCH_EP(true, true, true);
+            else STRATA_WS_LAUNCH_EP(true, true, false);
+        } else {
+            if (write_fp32) STRATA_WS_LAUNCH_EP(true, false, true);
+            else STRATA_WS_LAUNCH_EP(true, false, false);
+        }
+    } else {
+        if (ctx.rot) {
+            if (write_fp32) STRATA_WS_LAUNCH_EP(false, true, true);
+            else STRATA_WS_LAUNCH_EP(false, true, false);
+        } else {
+            if (write_fp32) STRATA_WS_LAUNCH_EP(false, false, true);
+            else STRATA_WS_LAUNCH_EP(false, false, false);
+        }
+    }
+#undef STRATA_WS_LAUNCH_EP
+
+    if (cudaPeekAtLastError() == cudaSuccess) {
+        ctx.rows_fused += static_cast<int>(n_q);
+        static std::atomic<bool> s_logged_ws_ep{false};
+        if (!s_logged_ws_ep.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[strata-agx] ws_q4_vec_epilogue: active (rot=%d, base2=%d, write_fp32=%d, n_q=%u)\n",
+                         int(ctx.rot), int(base2_sfu), int(write_fp32), n_q);
+        }
+    }
+    return true;
+}
+
+// =================================================================================================
 // Per-Device Capture-Safe Pre-Allocated Workspace Pool (16 stream slots x 132 KiB = 2.06 MiB / GPU)
 // =================================================================================================
 constexpr int kMaxDevices = 64;
@@ -647,12 +1116,17 @@ constexpr int kStreamSlotsPerDev = 16;
 
 struct DeviceWorkstealPool {
     std::mutex             mu;
+    std::mutex             slot_mu;
     std::atomic<bool>      ready{false};
     int                    num_sms = 0;
     int                    num_workers = 0;
     QsaWorkPlanHeader*     d_headers = nullptr;
     QsaWorkTile*           d_worklists = nullptr;
     std::atomic<uintptr_t> slot_streams[kStreamSlotsPerDev]{};
+    std::atomic<uint64_t>  slot_tick{0u};
+    std::atomic<uint64_t>  slot_last_use[kStreamSlotsPerDev]{};
+    cudaEvent_t            slot_done_ev[kStreamSlotsPerDev]{};
+    bool                   slot_in_capture[kStreamSlotsPerDev]{};
 };
 
 DeviceWorkstealPool& dev_pool(int dev) noexcept {
@@ -668,7 +1142,7 @@ bool ensure_device_pool_ready(int dev, cudaStream_t st, DeviceWorkstealPool*& ou
         return true;
     }
 
-    // Never allocate inside an active CUDA graph capture!
+    // Never allocate inside an active CUDA graph capture.
     if (st != nullptr) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
@@ -685,19 +1159,28 @@ bool ensure_device_pool_ready(int dev, cudaStream_t st, DeviceWorkstealPool*& ou
 
     const strata::core::OnDevice on(dev);
     ScopedCaptureRelaxed capture_guard;
-    int sms = 0;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
-        (void) cudaGetLastError();
-        return false;
+    const DeviceProfile prof = device_profile_agx(dev);
+    int sms = prof.is_initialized() ? prof.sm_count : 0;
+    if (sms <= 0) {
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
     }
 
-    int ctas_per_sm = 2;
+    const int occ_cap = std::clamp(
+        prof.qsa_worksteal_occ_cap > 0 ? static_cast<int>(prof.qsa_worksteal_occ_cap) : 2, 1, 2);
+    int ctas_per_sm = occ_cap;
     {
         int max_blocks = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &max_blocks, qsa_worksteal_worker_kernel<2, false, false>, kThreads, 0) == cudaSuccess &&
-            max_blocks > 0) {
-            ctas_per_sm = std::clamp(max_blocks, 1, 2);
+        const auto occ_err =
+            ws_q4_vec_epilogue_enabled_impl()
+                ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                      &max_blocks, qsa_worksteal_worker_kernel<2, false, false, true>, kThreads, 0)
+                : cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                      &max_blocks, qsa_worksteal_worker_kernel<2, false, false, false>, kThreads, 0);
+        if (occ_err == cudaSuccess && max_blocks > 0) {
+            ctas_per_sm = std::clamp(max_blocks, 1, occ_cap);
         } else {
             (void) cudaGetLastError();
         }
@@ -718,26 +1201,89 @@ bool ensure_device_pool_ready(int dev, cudaStream_t st, DeviceWorkstealPool*& ou
     }
 
     p.num_sms = sms;
-    p.num_workers = sms * ctas_per_sm;
+    p.num_workers = std::clamp(sms * ctas_per_sm, 1, kWorkstealMaxTiles);
     p.d_headers = headers;
     p.d_worklists = worklists;
-    for (int i = 0; i < kStreamSlotsPerDev; ++i) p.slot_streams[i].store(0u, std::memory_order_relaxed);
+    for (int i = 0; i < kStreamSlotsPerDev; ++i) {
+        p.slot_streams[i].store(0u, std::memory_order_relaxed);
+        p.slot_last_use[i].store(0u, std::memory_order_relaxed);
+        p.slot_in_capture[i] = false;
+        if (p.slot_done_ev[i] == nullptr) {
+            if (cudaEventCreateWithFlags(&p.slot_done_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                p.slot_done_ev[i] = nullptr;
+            }
+        }
+    }
     p.ready.store(true, std::memory_order_release);
     out_pool = &p;
     return true;
 }
 
-int pick_stream_slot(DeviceWorkstealPool& p, cudaStream_t st) noexcept {
+int pick_stream_slot(DeviceWorkstealPool& p, int dev, cudaStream_t st, bool capturing) noexcept {
     const uintptr_t key = reinterpret_cast<uintptr_t>(st) + 1u;
+    // Lock-free fast hit path.
     for (int i = 0; i < kStreamSlotsPerDev; ++i) {
-        if (p.slot_streams[i].load(std::memory_order_acquire) == key) return i;
+        if (p.slot_streams[i].load(std::memory_order_acquire) == key) {
+            p.slot_last_use[i].store(p.slot_tick.fetch_add(1u, std::memory_order_relaxed) + 1u,
+                                     std::memory_order_relaxed);
+            if (capturing) {
+                std::lock_guard<std::mutex> lk(p.slot_mu);
+                p.slot_in_capture[i] = true;
+            }
+            return i;
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(p.slot_mu);
+    for (int i = 0; i < kStreamSlotsPerDev; ++i) {
+        if (p.slot_streams[i].load(std::memory_order_relaxed) == key) {
+            p.slot_last_use[i].store(p.slot_tick.fetch_add(1u, std::memory_order_relaxed) + 1u,
+                                     std::memory_order_relaxed);
+            if (capturing) p.slot_in_capture[i] = true;
+            return i;
+        }
     }
     for (int i = 0; i < kStreamSlotsPerDev; ++i) {
-        uintptr_t expected = 0u;
-        if (p.slot_streams[i].compare_exchange_strong(expected, key, std::memory_order_acq_rel)) return i;
-        if (expected == key) return i;
+        if (p.slot_streams[i].load(std::memory_order_relaxed) == 0u) {
+            p.slot_in_capture[i] = capturing;
+            p.slot_last_use[i].store(p.slot_tick.fetch_add(1u, std::memory_order_relaxed) + 1u,
+                                     std::memory_order_relaxed);
+            p.slot_streams[i].store(key, std::memory_order_release);
+            return i;
+        }
     }
-    // Fail closed (fallback to upstream) rather than hash-colliding onto another active stream's scratch.
+
+    // All 16 slots occupied: idle-stream LRU recycle via owned cudaEvent_t (never touches destroyed
+    // stream handles, never evicts in-flight or graph-captured slots, prevents permanent disable
+    // after 17th transient/GreenCtx stream).
+    if (!capturing) {
+        const strata::core::OnDevice on(dev);
+        int lru_idx = -1;
+        uint64_t lru_tick = ~uint64_t(0u);
+        for (int i = 0; i < kStreamSlotsPerDev; ++i) {
+            if (p.slot_in_capture[i] || p.slot_done_ev[i] == nullptr) continue;
+            const cudaError_t qe = cudaEventQuery(p.slot_done_ev[i]);
+            if (qe == cudaSuccess) {
+                const uint64_t lu = p.slot_last_use[i].load(std::memory_order_relaxed);
+                if (lu < lru_tick) {
+                    lru_tick = lu;
+                    lru_idx  = i;
+                }
+            } else if (qe != cudaErrorNotReady) {
+                (void) cudaGetLastError();
+            }
+        }
+        if (lru_idx >= 0) {
+            p.slot_in_capture[lru_idx] = false;
+            p.slot_last_use[lru_idx].store(p.slot_tick.fetch_add(1u, std::memory_order_relaxed) + 1u,
+                                           std::memory_order_relaxed);
+            p.slot_streams[lru_idx].store(key, std::memory_order_release);
+            return lru_idx;
+        }
+    }
+
+    // Fail closed (fallback to upstream) rather than colliding onto an active stream's scratch.
     return -1;
 }
 
@@ -768,7 +1314,18 @@ bool launch_worksteal_pipeline(const float* q, const WorkstealSlotPtrs64& compac
     DeviceWorkstealPool* pool = nullptr;
     if (!ensure_device_pool_ready(dev, st, pool)) return false;
 
-    const int slot_id = pick_stream_slot(*pool, st);
+    bool capturing = false;
+    if (st != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess) {
+            capturing = (cap_st != cudaStreamCaptureStatusNone);
+        } else {
+            (void) cudaGetLastError();
+            capturing = true;
+        }
+    }
+
+    const int slot_id = pick_stream_slot(*pool, dev, st, capturing);
     if (slot_id < 0) return false;
     QsaWorkPlanHeader* d_plan = pool->d_headers + slot_id;
     QsaWorkTile* d_worklist = pool->d_worklists + static_cast<size_t>(slot_id) * kWorkstealMaxTiles;
@@ -795,19 +1352,32 @@ bool launch_worksteal_pipeline(const float* q, const WorkstealSlotPtrs64& compac
         steps, slot_map, n_q32, n_kv, cap32, pool->num_sms, pool->num_workers, max_tiles,
         kWorkstealMaxSplitsPerRow, d_plan, d_worklist);
 
-    // 2. Persistent SM-bound worker grid (constant grid size across all context lengths!).
+    // 2. Persistent SM-bound worker grid (constant grid size across all context lengths).
+    const bool ws_vec_ep = ws_q4_vec_epilogue_enabled_impl();
     const unsigned workers = static_cast<unsigned>(pool->num_workers);
-#define STRATA_WS_LAUNCH_WORKER(M, IND)                                                                          \
-    do {                                                                                                         \
-        if (base2_sfu) {                                                                                         \
-            qsa_worksteal_worker_kernel<M, IND, true><<<workers, static_cast<unsigned>(kThreads), 0, st>>>(      \
-                q, compact, pools_d, ids, d_plan, d_worklist, part_acc, part_m, part_l, n_kv, page_size, scale,  \
-                cap32);                                                                                          \
-        } else {                                                                                                 \
-            qsa_worksteal_worker_kernel<M, IND, false><<<workers, static_cast<unsigned>(kThreads), 0, st>>>(     \
-                q, compact, pools_d, ids, d_plan, d_worklist, part_acc, part_m, part_l, n_kv, page_size, scale,  \
-                cap32);                                                                                          \
-        }                                                                                                        \
+#define STRATA_WS_LAUNCH_WORKER(M, IND)                                                                                \
+    do {                                                                                                               \
+        if (ws_vec_ep) {                                                                                               \
+            if (base2_sfu) {                                                                                           \
+                qsa_worksteal_worker_kernel<M, IND, true, true><<<workers, static_cast<unsigned>(kThreads), 0, st>>>(  \
+                    q, compact, pools_d, ids, d_plan, d_worklist, part_acc, part_m, part_l, n_kv, page_size, scale,    \
+                    cap32);                                                                                            \
+            } else {                                                                                                   \
+                qsa_worksteal_worker_kernel<M, IND, false, true><<<workers, static_cast<unsigned>(kThreads), 0, st>>>( \
+                    q, compact, pools_d, ids, d_plan, d_worklist, part_acc, part_m, part_l, n_kv, page_size, scale,    \
+                    cap32);                                                                                            \
+            }                                                                                                          \
+        } else {                                                                                                       \
+            if (base2_sfu) {                                                                                           \
+                qsa_worksteal_worker_kernel<M, IND, true, false><<<workers, static_cast<unsigned>(kThreads), 0, st>>>( \
+                    q, compact, pools_d, ids, d_plan, d_worklist, part_acc, part_m, part_l, n_kv, page_size, scale,    \
+                    cap32);                                                                                            \
+            } else {                                                                                                   \
+                qsa_worksteal_worker_kernel<M, IND, false, false><<<workers, static_cast<unsigned>(kThreads), 0, st>>>(\
+                    q, compact, pools_d, ids, d_plan, d_worklist, part_acc, part_m, part_l, n_kv, page_size, scale,    \
+                    cap32);                                                                                            \
+            }                                                                                                          \
+        }                                                                                                              \
     } while (0)
 
     if (indirect) {
@@ -831,19 +1401,81 @@ bool launch_worksteal_pipeline(const float* q, const WorkstealSlotPtrs64& compac
     }
 #undef STRATA_WS_LAUNCH_WORKER
 
-    // 3. Deterministic row-invariant FP32 LSE reduction kernel (matches Base2Sfu scaling!).
-    if (base2_sfu) {
-        lse_merge_agx_kernel<true><<<dim3(static_cast<unsigned>(s.n_head), static_cast<unsigned>(n_q)),
-                                     static_cast<unsigned>(kHD), 0, st>>>(part_acc, part_m, part_l, d_plan, attn);
-    } else {
-        lse_merge_agx_kernel<false><<<dim3(static_cast<unsigned>(s.n_head), static_cast<unsigned>(n_q)),
-                                      static_cast<unsigned>(kHD), 0, st>>>(part_acc, part_m, part_l, d_plan, attn);
+    // 3. Deterministic row-invariant FP32 LSE reduction kernel (or fused FWHT256 + gate + Q8_1 epilogue).
+    const bool ep_launched =
+        ws_vec_ep && try_launch_ws_lse_merge_epilogue(
+                         base2_sfu, part_acc, part_m, part_l, d_plan, attn,
+                         static_cast<unsigned>(s.n_head), static_cast<unsigned>(n_q), st);
+    if (!ep_launched) {
+        if (base2_sfu) {
+            lse_merge_agx_kernel<true><<<dim3(static_cast<unsigned>(s.n_head), static_cast<unsigned>(n_q)),
+                                         static_cast<unsigned>(kHD), 0, st>>>(part_acc, part_m, part_l, d_plan, attn);
+        } else {
+            lse_merge_agx_kernel<false><<<dim3(static_cast<unsigned>(s.n_head), static_cast<unsigned>(n_q)),
+                                          static_cast<unsigned>(kHD), 0, st>>>(part_acc, part_m, part_l, d_plan, attn);
+        }
     }
 
-    return cudaGetLastError() == cudaSuccess;
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (!capturing && pool->slot_done_ev[slot_id] != nullptr) {
+        if (cudaEventRecord(pool->slot_done_ev[slot_id], st) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    }
+    return true;
 }
 
 }  // namespace
+
+bool qsa_ws_q4_vec_epilogue_enabled_agx() noexcept {
+    return ws_q4_vec_epilogue_enabled_impl();
+}
+
+void qsa_ws_q4_vec_epilogue_reset_for_tests_agx() noexcept {
+    g_ws_q4_vec_epilogue_cache.store(-1, std::memory_order_release);
+}
+
+cuda::QsaDecGateEpiloguePrev qsa_ws_gate_epilogue_push_agx(
+    const float* attn_base, const float* q_full, void* xq, void* stream,
+    int n_rows, int n_head, int head_dim, bool rot,
+    bool write_fp32_attn, bool allow_partial_chunks) noexcept {
+    const cuda::QsaDecGateEpiloguePrev prev = g_ws_gate_ep_tls;
+    if (g_ws_gate_ep_depth < kWsGateEpMaxDepth) {
+        g_ws_gate_ep_extra_stack[g_ws_gate_ep_depth] = g_ws_gate_ep_extra;
+    }
+    ++g_ws_gate_ep_depth;
+    cuda::QsaDecGateEpiloguePrev next{};
+    next.attn_base  = attn_base;
+    next.q_full     = q_full;
+    next.xq         = xq;
+    next.stream     = stream;
+    next.n_rows     = n_rows;
+    next.n_head     = n_head;
+    next.head_dim   = head_dim;
+    next.rows_fused = 0;
+    next.rot        = rot;
+    next.active     = true;
+    g_ws_gate_ep_tls = next;
+    g_ws_gate_ep_extra.write_fp32_attn = write_fp32_attn;
+    g_ws_gate_ep_extra.allow_partial_chunks = allow_partial_chunks;
+    return prev;
+}
+
+int qsa_ws_gate_epilogue_pop_agx(const cuda::QsaDecGateEpiloguePrev& prev) noexcept {
+    const int fused = g_ws_gate_ep_tls.rows_fused;
+    g_ws_gate_ep_tls = prev;
+    if (g_ws_gate_ep_depth > 0) {
+        --g_ws_gate_ep_depth;
+        if (g_ws_gate_ep_depth < kWsGateEpMaxDepth) {
+            g_ws_gate_ep_extra = g_ws_gate_ep_extra_stack[g_ws_gate_ep_depth];
+        } else {
+            g_ws_gate_ep_extra = WsGateEpExtra{};
+        }
+    } else {
+        g_ws_gate_ep_extra = WsGateEpExtra{};
+    }
+    return fused;
+}
 
 bool qsa_flashdec_worksteal_prepare_agx(int device) noexcept {
     if (!env().qsa_splitkv_worksteal && !env().qsa_worksteal_t32) return true;
@@ -874,12 +1506,23 @@ void qsa_flashdec_worksteal_release_agx(int device) noexcept {
         (void) cudaDeviceSynchronize();
         if (p.d_headers != nullptr) (void) cudaFree(p.d_headers);
         if (p.d_worklists != nullptr) (void) cudaFree(p.d_worklists);
+        for (int i = 0; i < kStreamSlotsPerDev; ++i) {
+            if (p.slot_done_ev[i] != nullptr) {
+                (void) cudaEventDestroy(p.slot_done_ev[i]);
+                p.slot_done_ev[i] = nullptr;
+            }
+        }
         (void) cudaGetLastError();
     }
     p.d_headers = nullptr;
     p.d_worklists = nullptr;
-    for (int i = 0; i < kStreamSlotsPerDev; ++i) {
-        p.slot_streams[i].store(0u, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> slk(p.slot_mu);
+        for (int i = 0; i < kStreamSlotsPerDev; ++i) {
+            p.slot_streams[i].store(0u, std::memory_order_release);
+            p.slot_last_use[i].store(0u, std::memory_order_relaxed);
+            p.slot_in_capture[i] = false;
+        }
     }
 }
 
@@ -887,8 +1530,10 @@ bool try_qsa_decode_attn_worksteal_slots_agx(const float* q, const QsaAttnSlotPo
                                              const int32_t* ids, const int32_t* steps, int64_t cap,
                                              const QsaShapes& s, float* scratch, float* attn,
                                              int64_t n_q, void* stream) noexcept {
+    const bool ws_vec_ep = qsa_ws_q4_vec_epilogue_enabled_agx();
     const bool ws_active =
-        env().qsa_splitkv_worksteal || (env().qsa_worksteal_t32 && n_q > 16 && !env().dec_qsa_gate_epilogue);
+        env().qsa_splitkv_worksteal ||
+        (env().qsa_worksteal_t32 && n_q > 16 && (!env().dec_qsa_gate_epilogue || ws_vec_ep));
     if (!ws_active || qsa_flashdec_worksteal_bypassed_agx()) return false;
     if (n_q <= 0 || n_q > kQsaAttnMaxSlots || cap <= 0 || cap > 0x3fffffffLL) return false;
     if (q == nullptr || steps == nullptr || scratch == nullptr || attn == nullptr) return false;
@@ -961,8 +1606,10 @@ bool try_qsa_decode_attn_worksteal_indirect_agx(const float* q, const QsaAttnPoo
                                                 const int32_t* steps, int64_t cap, const QsaShapes& s,
                                                 float* scratch, float* attn, int64_t n_q,
                                                 void* stream) noexcept {
+    const bool ws_vec_ep = qsa_ws_q4_vec_epilogue_enabled_agx();
     const bool ws_active =
-        env().qsa_splitkv_worksteal || (env().qsa_worksteal_t32 && n_q > 16 && !env().dec_qsa_gate_epilogue);
+        env().qsa_splitkv_worksteal ||
+        (env().qsa_worksteal_t32 && n_q > 16 && (!env().dec_qsa_gate_epilogue || ws_vec_ep));
     if (!ws_active || qsa_flashdec_worksteal_bypassed_agx()) return false;
     if (pools_d == nullptr || n_q <= 0 || n_q > kQsaAttnMaxSlots || cap <= 0 || cap > 0x3fffffffLL) return false;
     if (q == nullptr || steps == nullptr || scratch == nullptr || attn == nullptr) return false;
@@ -1003,8 +1650,10 @@ bool try_qsa_decode_attn_worksteal_rows_agx(const float* q, const QsaAttnPoolsRo
                                             const int32_t* ids, const int32_t* steps, int64_t cap,
                                             const QsaShapes& s, float* scratch, float* attn,
                                             int64_t n_q, void* stream) noexcept {
+    const bool ws_vec_ep = qsa_ws_q4_vec_epilogue_enabled_agx();
     const bool ws_active =
-        env().qsa_splitkv_worksteal || (env().qsa_worksteal_t32 && n_q > 16 && !env().dec_qsa_gate_epilogue);
+        env().qsa_splitkv_worksteal ||
+        (env().qsa_worksteal_t32 && n_q > 16 && (!env().dec_qsa_gate_epilogue || ws_vec_ep));
     if (!ws_active || qsa_flashdec_worksteal_bypassed_agx()) return false;
     constexpr int64_t kRowsCap = static_cast<int64_t>(sizeof(rows.p) / sizeof(rows.p[0]));
     const int64_t max_rows = env().qsa_worksteal_t32

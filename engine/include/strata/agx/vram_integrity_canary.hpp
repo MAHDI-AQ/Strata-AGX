@@ -116,7 +116,7 @@ uint32_t vram_crc32_finalize_raw_cpu(uint32_t raw_crc, uint64_t total_len) noexc
 /// Exact CPU simulation of the GPU uint4 tiled + warp-reduced CRC-32 algorithm (for offline bit-exact verification).
 uint32_t vram_crc32_gpu_algo_ref_cpu(const void* data, size_t len, const VramCrc32Tables& tables) noexcept;
 
-/// Analytical host computation of the expected IEEE-CRC32 for a 4-zone canary page (0 GPU readback needed!).
+/// Analytical host computation of the expected IEEE-CRC32 for a 4-zone canary page (0 GPU readback needed).
 uint32_t vram_canary_page_expected_crc32_cpu(uint32_t total_words, uint32_t seed_salt) noexcept;
 
 // =================================================================================================
@@ -218,7 +218,7 @@ std::string format_vram_corruption_report_json(const VramCorruptionReport& r);
 /// Atomically write `/run/strata-vram-corruption.json` (temp file in same dir + fsync + rename).
 bool write_vram_corruption_report_atomic(const std::string& path, const VramCorruptionReport& report, std::string& err);
 
-/// Normalize PCI BDF string to lowercase ("0000:3f:00.0").
+/// Normalize PCI BDF string to lowercase (e.g. "0000:01:00.0").
 std::string normalize_pci_bdf(const std::string& raw);
 
 // =================================================================================================
@@ -336,7 +336,7 @@ private:
 // =================================================================================================
 
 /// Quiescent idle wait wrapper around `in_cv.wait` in `generate.cpp::next_line`.
-/// Returns false immediately when `STRATA_VRAM_INTEGRITY_CANARY=0` (upstream-identical no-op!).
+/// Returns false immediately when `STRATA_VRAM_INTEGRITY_CANARY=0` (upstream-identical no-op).
 /// When enabled, sleeps until either a request arrives (`ready()`) or the quiescent interval fires,
 /// runs the `< 0.4 ms` sweep with the mutex unlocked, and returns true to continue waiting if still idle.
 template <typename Lock, typename CondVar, typename ReadyPred>

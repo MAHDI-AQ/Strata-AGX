@@ -41,9 +41,11 @@ void set_env_var(const char* name, const char* value) {
 
 void clear_test_env() {
     set_env_var("STRATA_PREFILL_TAIL_BALANCE", nullptr);
+    set_env_var("STRATA_PREFILL_STAGE_MICRO_CHUNK", nullptr);
     set_env_var("STRATA_PP4_RAMP_CHUNKS", nullptr);
     set_env_var("STRATA_PF_SKIP_UNREAD_L39", nullptr);
     set_env_var("STRATA_PF_CUDA_GRAPH", nullptr);
+    set_env_var("STRATA_PF_HC_STRIP", nullptr);
     set_env_var("STRATA_PP4_MICRO_CHUNK", nullptr);
     set_env_var("STRATA_PP4_DYNAMIC_SHRINK", nullptr);
     set_env_var("STRATA_PF_ASYNC_CKPT", nullptr);
@@ -125,7 +127,7 @@ void test_tail_balance_exact_vectors() {
         CHECK(p.size() == 3 && p[0] == 3072 && p[1] == 3072 && p[2] == 2851,
               "8995 plan is exact 3072+3072+2851");
     }
-    // 5. Non-runt 32k prompt: 32531 (4096x7 + 3859) -> untouched (bit-identical!).
+    // 5. Non-runt 32k prompt: 32531 (4096x7 + 3859) -> untouched (bit-identical).
     CHECK(resolve_tail_balanced_chunk_agx(32531, 4096, 1024) == 4096, "32531 non-runt untouched");
     // 6. Mid-context runt tail: 45500 (4096x11 + 444) -> 3840x11 + 3260.
     CHECK(resolve_tail_balanced_chunk_agx(45500, 4096, 1024) == 3840, "45500 resolves to 3840");
@@ -136,8 +138,10 @@ void test_tail_balance_exact_vectors() {
     }
     // 7. Exact multiples (131072 = 32 x 4096): untouched.
     CHECK(resolve_tail_balanced_chunk_agx(131072, 4096, 1024) == 4096, "131072 exact multiple untouched");
-    // 8. High min_floor (CPU share 3072): 8995 -> knee=3072 still permits 3072; floor=3584 refuses 3072.
-    CHECK(resolve_tail_balanced_chunk_agx(8995, 4096, 3072) == 3072, "min_floor=3072 permits 3072");
+    // 8. High min_floor (CPU share 3072): new_tail >= eff_floor rejects 8995 (2851 < 3072),
+    //    while permitting 45500 -> 3840x11 + 3260 (3260 >= 3072); floor=3584 refuses 3072.
+    CHECK(resolve_tail_balanced_chunk_agx(8995, 4096, 3072) == 4096, "min_floor=3072 refuses 8995 (new_tail 2851 < 3072)");
+    CHECK(resolve_tail_balanced_chunk_agx(45500, 4096, 3072) == 3840, "min_floor=3072 permits 45500 (new_tail 3260 >= 3072)");
     CHECK(resolve_tail_balanced_chunk_agx(8995, 4096, 3584) == 4096, "min_floor=3584 refuses 3072");
     // 9. pf_cuda_graph guard: 3072 is not a power-of-2 graph bucket, so fails closed to cap.
     CHECK(resolve_tail_balanced_chunk_agx(8995, 4096, 1024, 1) == 4096, "pf_cuda_graph=1 refuses 3072");
@@ -275,7 +279,7 @@ void test_pp4_ramp_chunks_and_exhaustive_sweep() {
     CHECK(prefill_plan_step_t_agx(2048, 3650, 4096, 4, false, 1024) == 1602,
           "env ramp dead-zone step 1 on n=3650 == 1602");
 
-    // Cycle-1 Prefill env flags: strict default OFF + mode parsing (ASYNC_CKPT=0/1/true/2, SPLIT_MTP_BATCH, LM_LATER_VRAM).
+    // Prefill env flags: default OFF + mode parsing (ASYNC_CKPT=0/1/true/2, SPLIT_MTP_BATCH, LM_LATER_VRAM).
     clear_test_env();
     CHECK(prefill_env().pf_async_ckpt_mode == 0 && !prefill_env().pf_async_ckpt,
           "STRATA_PF_ASYNC_CKPT default OFF (mode=0, bool=false)");
@@ -322,7 +326,7 @@ void test_skip_unread_l39_safety_and_cross_thread() {
     CHECK(prefill_skip_unread_l39_agx(pf_s3, 0, 4096, 40, 40, false, true, false, false, false, false, false, false),
           "unregistered !has_on_chunk safely skips unread layer 39");
 
-    // 2b. With on_chunk (serve mode), unregistered MUST fail closed!
+    // 2b. With on_chunk (serve mode), unregistered MUST fail closed.
     CHECK(!prefill_skip_unread_l39_agx(pf_s3, 0, 2048, 40, 40, false, true, true, false, false, false, false, false),
           "has_on_chunk without ScopedPrefillUnreadL39 fails closed");
 
@@ -343,7 +347,7 @@ void test_skip_unread_l39_safety_and_cross_thread() {
                     if (sk) ++skipped_chunks;
                 } else {
                     if (!sk) ++kept_chunks;
-                    if (p0 == 96256 && !sk) straddle_kept = true;  // [96256, 98304) straddles 98240!
+                    if (p0 == 96256 && !sk) straddle_kept = true;  // [96256, 98304) straddles 98240.
                 }
             }
         });

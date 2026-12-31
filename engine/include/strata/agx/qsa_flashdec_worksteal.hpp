@@ -425,6 +425,24 @@ struct ScopedDisableQsaWorkstealAgx {
     ScopedDisableQsaWorkstealAgx& operator=(const ScopedDisableQsaWorkstealAgx&) = delete;
 };
 
+/// Conditional RAII worksteal bypass scope used when caller-level gating (`MIN_CTX`,
+/// `STREAMED_ONLY`, `!batch_rec_`, `indirect_active`, or `!ws_pt_ok`) has disarmed worksteal,
+/// preventing inner `qsa_decode_attn.cu` hooks from re-entering worksteal on fallback.
+struct ScopedDisableQsaWorkstealIfAgx {
+    bool active;
+    explicit ScopedDisableQsaWorkstealIfAgx(bool disable) noexcept : active(disable) {
+        if (active) ++qsa_flashdec_worksteal_bypass_depth_tls();
+    }
+    ~ScopedDisableQsaWorkstealIfAgx() noexcept {
+        if (active) {
+            int& d = qsa_flashdec_worksteal_bypass_depth_tls();
+            if (d > 0) --d;
+        }
+    }
+    ScopedDisableQsaWorkstealIfAgx(const ScopedDisableQsaWorkstealIfAgx&) = delete;
+    ScopedDisableQsaWorkstealIfAgx& operator=(const ScopedDisableQsaWorkstealIfAgx&) = delete;
+};
+
 /// Pre-allocate per-device capture-safe planner/worklist workspace and cache SM/occupancy metadata
 /// strictly outside CUDA graph capture. Safe no-op when STRATA_QSA_SPLITKV_WORKSTEAL=0.
 bool qsa_flashdec_worksteal_prepare_agx(int device) noexcept;

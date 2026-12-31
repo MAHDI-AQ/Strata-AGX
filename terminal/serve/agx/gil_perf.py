@@ -1,4 +1,4 @@
-"""Strata-AGX Python GIL & Serving-Plane Optimizations (`K-S14`: S2, S4, A3, A4, A5).
+"""Strata-AGX Python GIL & Serving-Plane Optimizations.
 
 Installed via `serve.agx.install_agx_extensions(server_ns)` with ZERO upstream `server.py` hooks:
   - **S2 (`Service._note` / `_progress`):** Lock-free per-slot stats mutation on private `st`
@@ -32,6 +32,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
+import uuid
 
 try:
     import orjson as _orjson
@@ -204,27 +205,57 @@ class IncrementalRepeatTracker:
         return covered / (n_words - start)
 
 
+def _detach_str(s: str) -> str:
+    """Return a fresh `str` object that never aliases the caller's buffer (keeps `Py_REFCNT == 1`)."""
+    if not s:
+        return ""
+    return (" " + s)[1:]
+
+
+def _make_text_fingerprint(text: str) -> tuple[int, str, str, int, str]:
+    """O(1) non-aliasing `(len, head64, tail64, mid_off, mid32)` fingerprint for incremental repeat checks.
+
+    Never stores a strong reference to `text`, so CPython's `reasoning_text += ev.text` in
+    `server.py` keeps `Py_REFCNT(reasoning_text) == 1` and grows in-place (`O(N)` instead of `O(N^2)`).
+    """
+    n = len(text)
+    head64 = text[:64] if n > 64 else _detach_str(text)
+    tail64 = text[n - 64 :] if n > 64 else _detach_str(text)
+    mid_off = n >> 1
+    mid_end = mid_off + 32 if mid_off + 32 < n else n
+    mid32 = text[mid_off:mid_end] if (mid_end - mid_off) < n else _detach_str(text)
+    return (n, head64, tail64, mid_off, mid32)
+
+
 def _make_incremental_repeat_coverage(loop_tail_chars: int, loop_tail_period: int, loop_history_words: int):
     def _agx_reasoning_repeat_coverage(text: str) -> float:
         tail = text[-loop_tail_chars:].lower()
         if len(tail) == loop_tail_chars and any(tail[p:] == tail[:-p] for p in range(1, loop_tail_period + 1)):
             return 1.0
-        prev_text = getattr(_REPEAT_CACHE_TLS, "text", None)
+        fp = getattr(_REPEAT_CACHE_TLS, "fp", None)
         tracker: IncrementalRepeatTracker | None = getattr(_REPEAT_CACHE_TLS, "tracker", None)
-        if (
-            prev_text is not None
-            and tracker is not None
-            and len(text) >= len(prev_text)
-            and text.startswith(prev_text)
-        ):
-            if len(text) > len(prev_text):
-                tracker.feed(text[len(prev_text):])
-                _REPEAT_CACHE_TLS.text = text
-            return tracker.coverage()
+        cur_len = len(text)
+        if fp is not None and tracker is not None:
+            prev_len, prev_head, prev_tail, prev_mid_off, prev_mid = fp
+            if (
+                cur_len >= prev_len
+                and text[: prev_len if prev_len < 64 else 64] == prev_head
+                and text[prev_len - 64 if prev_len > 64 else 0 : prev_len] == prev_tail
+                and text[prev_mid_off : prev_mid_off + 32 if prev_mid_off + 32 < prev_len else prev_len] == prev_mid
+            ):
+                if cur_len > prev_len:
+                    tracker.feed(text[prev_len:])
+                    _REPEAT_CACHE_TLS.fp = _make_text_fingerprint(text)
+                return tracker.coverage()
         tracker = IncrementalRepeatTracker(loop_history_words)
         tracker.feed(text)
-        _REPEAT_CACHE_TLS.text = text
+        _REPEAT_CACHE_TLS.fp = _make_text_fingerprint(text)
         _REPEAT_CACHE_TLS.tracker = tracker
+        if hasattr(_REPEAT_CACHE_TLS, "text"):
+            try:
+                delattr(_REPEAT_CACHE_TLS, "text")
+            except Exception:
+                pass
         return tracker.coverage()
 
     return _agx_reasoning_repeat_coverage
@@ -984,6 +1015,8 @@ def install(server_ns: dict[str, Any]) -> None:
     _patch_prompt_encoder_compact()
 
     orig_make_handler = server_ns.get("make_handler")
+    v1_aliases = server_ns.get("V1_V1_ALIASES") or {}
+    anthropic_error_type = server_ns.get("anthropic_error_type")
     if callable(orig_make_handler):
         def _agx_orjson_make_handler(svc):
             BaseHandler = orig_make_handler(svc)
@@ -992,18 +1025,62 @@ def install(server_ns: dict[str, Any]) -> None:
                 def _json(self, code, obj, headers=None, retry_after=None):
                     if not orjson_http_enabled() or _orjson is None:
                         return super()._json(code, obj, headers=headers, retry_after=retry_after)
+                    raw_path = getattr(self, "path", "") or ""
+                    path = raw_path.split("?")[0].rstrip("/")
+                    rec = getattr(self, "record", None)
+                    if (
+                        code >= 400
+                        and isinstance(obj, dict)
+                        and isinstance(obj.get("error"), dict)
+                        and v1_aliases.get(path, path) in ("/v1/messages", "/v1/messages/count_tokens")
+                    ):
+                        request_id = "req_" + (rec["id"] if isinstance(rec, dict) and "id" in rec else uuid.uuid4().hex[:12])
+                        err_type = (
+                            anthropic_error_type(code, obj["error"].get("type"))
+                            if callable(anthropic_error_type)
+                            else obj["error"].get("type")
+                        )
+                        error = {**obj["error"], "type": err_type}
+                        obj = {"type": "error", **obj, "error": error, "request_id": request_id}
+                        headers = {**(headers or {}), "request-id": request_id}
                     try:
                         body = _orjson.dumps(obj)
                     except (TypeError, ValueError):
                         return super()._json(code, obj, headers=headers, retry_after=retry_after)
+                    if rec is not None:
+                        if len(body) > 1_048_576:
+                            raw_txt = body[:1_048_576].decode("utf-8", errors="replace")
+                            resp_text, resp_truncated = raw_txt[:262144], True
+                        elif hasattr(svc, "_bounded_pretty_json"):
+                            resp_text, resp_truncated = svc._bounded_pretty_json(obj)
+                        else:
+                            resp_text, resp_truncated = body.decode("utf-8", errors="replace"), False
+                        slock = getattr(svc, "status_lock", None)
+                        if slock is not None:
+                            with slock:
+                                rec["http_status"] = code
+                                rec.update(response=resp_text, response_truncated=resp_truncated)
+                                if isinstance(obj, dict):
+                                    for key in ("error", "usage", "timings"):
+                                        if key in obj:
+                                            rec[key] = obj[key]
+                        else:
+                            rec["http_status"] = code
+                            rec.update(response=resp_text, response_truncated=resp_truncated)
+                            if isinstance(obj, dict):
+                                for key in ("error", "usage", "timings"):
+                                    if key in obj:
+                                        rec[key] = obj[key]
                     self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    for k, v in (headers or {}).items():
+                        self.send_header(k, str(v))
                     if retry_after is not None:
                         self.send_header("Retry-After", str(retry_after))
-                    if headers:
-                        for k, v in headers.items():
-                            self.send_header(k, v)
+                    cors_fn = getattr(self, "_cors", None)
+                    if callable(cors_fn):
+                        cors_fn()
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
 

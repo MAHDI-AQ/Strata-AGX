@@ -31,7 +31,7 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
       strata_kernels strata_core ${_strata_gpu_runtime_target} Threads::Threads
     )
     add_test(NAME agx_gdn_tc_fp16_cross_gpu_test COMMAND agx_gdn_tc_fp16_cross_gpu_test)
-    set_tests_properties(agx_gdn_tc_fp16_cross_gpu_test PROPERTIES TIMEOUT 120)
+    set_tests_properties(agx_gdn_tc_fp16_cross_gpu_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_l2_policy_arbiter_test.cpp")
@@ -88,6 +88,7 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
       src/agx/cuda/vit_fp8_kgrp128_vit.cu
       src/agx/cuda/vulcan_sparsity_vit_fp8_vit.cu
     )
+    target_compile_definitions(agx_vit_fp8_kgrp128_gpu_test PRIVATE STRATA_AGX_VIT_FP8_KGRP128=1)
     target_include_directories(agx_vit_fp8_kgrp128_gpu_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include
       ${_strata_gpu_include_directories}
@@ -96,7 +97,7 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
       strata_core ${_strata_gpu_runtime_target} CUDA::cublas CUDA::cublasLt Threads::Threads
     )
     add_test(NAME agx_vit_fp8_kgrp128_gpu_test COMMAND agx_vit_fp8_kgrp128_gpu_test)
-    set_tests_properties(agx_vit_fp8_kgrp128_gpu_test PROPERTIES TIMEOUT 120)
+    set_tests_properties(agx_vit_fp8_kgrp128_gpu_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_vision_graph_pipeline_test.cpp")
@@ -140,7 +141,20 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
       strata_core ${_strata_gpu_runtime_target} CUDA::cublas Threads::Threads
     )
     add_test(NAME agx_vit_fa2_fp8_gpu_test COMMAND agx_vit_fa2_fp8_gpu_test)
-    set_tests_properties(agx_vit_fa2_fp8_gpu_test PROPERTIES TIMEOUT 180)
+    set_tests_properties(agx_vit_fa2_fp8_gpu_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  endif()
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_device_profile_test.cpp")
+    add_executable(agx_device_profile_test
+      src/agx/tests/agx_device_profile_test.cpp
+    )
+    target_include_directories(agx_device_profile_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(agx_device_profile_test PRIVATE cxx_std_17)
+    target_link_libraries(agx_device_profile_test PRIVATE
+      strata_core ${_strata_gpu_runtime_target} Threads::Threads
+    )
+    add_test(NAME agx_device_profile_test COMMAND agx_device_profile_test)
+    set_tests_properties(agx_device_profile_test PROPERTIES TIMEOUT 120)
   endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/agx/tests/agx_s52_prefill_cpu_test.cpp")

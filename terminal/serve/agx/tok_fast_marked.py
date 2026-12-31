@@ -1,7 +1,6 @@
 """100% Bit-Identical Fast `PromptEncoder.encode_marked` Sidecar (`STRATA_FAST_MARKED_TOK=1`, default=0).
 
-Eliminates three end-to-end tokenization latency thieves without touching `terminal/serve/server.py`
-(keeping the `4/4` upstream hook budget intact):
+Eliminates three end-to-end tokenization latency thieves without touching `terminal/serve/server.py`:
 
 1. **Multi-Thread `regex` GIL/Futex Convoy Shield (`114x-147x` cliff on concurrent bursts):**
    Serializes in-process C-extension `regex` calls behind a per-tokenizer lock AND wires
@@ -13,8 +12,8 @@ Eliminates three end-to-end tokenization latency thieves without touching `termi
    Runs the exact unmodified full-text `_special_re`/`_always_re` + `plain` span scan first,
    partitioning text into independent plain segments `S_k` separated by accepted special tokens.
    Caches `_encode_plain(S_k)` per tokenizer fingerprint `Phi(tok)` using compact `array('i')`
-   storage (`4 B/tok`) with exact string verification (`len <= 16,384`) or dual 256-bit
-   cryptographic hashes (`SHA-256 + BLAKE2b-256 + len + boundary slices`, `p_coll < 2^-512`).
+   storage (`4 B/tok`) with exact string verification (`len <= 16,384`) or a single 256-bit
+   cryptographic hash (`BLAKE2b-256`, `p_coll < 2^-256`) plus `len` and 64-char boundary slices.
    Cache survives mid-prompt edits, branching subagents, tool reordering, and `> keep` sessions.
 3. **Theorem 2 — Exact `\\n|[A-Za-z]` Sync-Barrier Intra-Segment Parallel Split:**
    For giant cold plain segments (`len >= split_min_chars`, e.g. `64K-262K` multi-file code
@@ -30,6 +29,7 @@ import atexit
 import collections
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+import ctypes
 import hashlib
 import multiprocessing
 import os
@@ -45,18 +45,319 @@ from serve.agx.ipc_zerocopy import to_i32_array
 
 _EXACT_TEXT_KEY_MAX_CHARS = 16384
 _SYNC_BARRIER_PRE_KINDS = frozenset(("qwen35", "qwen2", "o200k", "ling32"))
+_CPP_BPE_PRE_KINDS = frozenset(("qwen35", "qwen2"))
 _POOL_TASK_TIMEOUT_S = 30.0
 _POOL_START_TIMEOUT_S = 30.0
 
 _FAST_WORKER_TOK: Any = None
 _ACTIVE_POOLS: list[weakref.ref[ProcessPoolExecutor]] = []
 _ACTIVE_POOLS_LOCK = threading.Lock()
+_CPP_BPE_LIB_LOCK = threading.Lock()
+_CPP_BPE_LIB_CACHE: dict[str, ctypes.CDLL | None] = {}
+_HOST_UNI_RANGES_LOCK = threading.Lock()
+_HOST_UNI_RANGES_CACHE: tuple[array.array, array.array, array.array, array.array] | None = None
+
+
+def _host_regex_unicode_ranges() -> tuple[array.array, array.array, array.array, array.array] | None:
+    """Extract sorted non-ASCII [lo, hi] codepoint range pairs matching host Python `regex` once per process."""
+    global _HOST_UNI_RANGES_CACHE
+    with _HOST_UNI_RANGES_LOCK:
+        if _HOST_UNI_RANGES_CACHE is not None:
+            return _HOST_UNI_RANGES_CACHE
+        try:
+            import regex as _regex
+        except Exception:
+            return None
+        # Build two contiguous codepoint runs skipping UTF-16 surrogates (0xD800..0xDFFF).
+        s_lo = "".join(chr(cp) for cp in range(0x80, 0xD800))
+        s_hi = "".join(chr(cp) for cp in range(0xE000, 0x110000))
+
+        def _extract(pat: str) -> array.array:
+            cre = _regex.compile(pat)
+            out = array.array("I")
+            for base, chunk in ((0x80, s_lo), (0xE000, s_hi)):
+                for m in cre.finditer(chunk):
+                    lo = base + m.start()
+                    hi = base + m.end() - 1
+                    if out and out[-1] + 1 == lo:
+                        out[-1] = hi
+                    else:
+                        out.append(lo)
+                        out.append(hi)
+            return out
+
+        res = (
+            _extract(r"[\p{L}]+"),
+            _extract(r"[\p{M}]+"),
+            _extract(r"[\p{N}]+"),
+            _extract(r"[\s]+"),
+        )
+        _HOST_UNI_RANGES_CACHE = res
+        return res
 
 
 def fast_marked_tok_enabled() -> bool:
     """Return True iff `STRATA_FAST_MARKED_TOK=1` (opt-in, default OFF)."""
     raw = os.environ.get("STRATA_FAST_MARKED_TOK", "0").strip().lower()
     return raw in ("1", "true", "yes", "on")
+
+
+def fast_marked_cpp_enabled() -> bool:
+    """Return True when C++ `libstrata_bpe` plain-chunk acceleration is allowed (`STRATA_FAST_MARKED_TOK_CPP`, default ON when `STRATA_FAST_MARKED_TOK=1`)."""
+    raw = os.environ.get("STRATA_FAST_MARKED_TOK_CPP", "").strip().lower()
+    if not raw:
+        return True
+    return raw not in ("0", "false", "no", "off")
+
+
+def _find_strata_bpe_lib_path() -> str | None:
+    override = os.environ.get("STRATA_BPE_LIB", "").strip()
+    if override:
+        p = pathlib.Path(override)
+        return str(p) if p.is_file() else None
+    repo_root = pathlib.Path(__file__).resolve().parents[3]
+    names = ("strata_bpe.dll", "libstrata_bpe.dll") if sys.platform == "win32" else (
+        ("libstrata_bpe.dylib",) if sys.platform == "darwin" else ("libstrata_bpe.so",)
+    )
+    dirs = (
+        repo_root / "engine" / "build",
+        repo_root / "build",
+        pathlib.Path(__file__).resolve().parent,
+    )
+    for d in dirs:
+        for nm in names:
+            cand = d / nm
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
+def _load_strata_bpe_cdll(lib_path: str | None = None) -> ctypes.CDLL | None:
+    path = lib_path or _find_strata_bpe_lib_path()
+    if not path:
+        return None
+    with _CPP_BPE_LIB_LOCK:
+        if path in _CPP_BPE_LIB_CACHE:
+            return _CPP_BPE_LIB_CACHE[path]
+        try:
+            lib = ctypes.CDLL(path)
+            lib.strata_bpe_abi_version.argtypes = []
+            lib.strata_bpe_abi_version.restype = ctypes.c_int32
+            if int(lib.strata_bpe_abi_version()) != 1:
+                _CPP_BPE_LIB_CACHE[path] = None
+                return None
+            lib.strata_bpe_create_from_memory.argtypes = [
+                ctypes.POINTER(ctypes.c_char_p),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.strata_bpe_create_from_memory.restype = ctypes.c_void_p
+            lib.strata_bpe_destroy.argtypes = [ctypes.c_void_p]
+            lib.strata_bpe_destroy.restype = None
+            lib.strata_bpe_set_unicode_ranges.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+            ]
+            lib.strata_bpe_set_unicode_ranges.restype = ctypes.c_int32
+            lib.strata_bpe_encode_plain.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_size_t,
+            ]
+            lib.strata_bpe_encode_plain.restype = ctypes.c_int64
+            _CPP_BPE_LIB_CACHE[path] = lib
+            return lib
+        except Exception:
+            _CPP_BPE_LIB_CACHE[path] = None
+            return None
+
+
+def _destroy_cpp_bpe_handle(
+    lib: ctypes.CDLL,
+    handle_box: list[int],
+    state_cv: threading.Condition | None = None,
+) -> None:
+    if state_cv is None:
+        if handle_box and handle_box[0]:
+            h = handle_box[0]
+            handle_box[0] = 0
+            try:
+                lib.strata_bpe_destroy(ctypes.c_void_p(h))
+            except Exception:
+                pass
+        return
+    with state_cv:
+        if not handle_box or not handle_box[0]:
+            return
+        handle_box[2] = 1
+        while handle_box[1] > 0:
+            state_cv.wait()
+        h = handle_box[0]
+        handle_box[0] = 0
+    if h:
+        try:
+            lib.strata_bpe_destroy(ctypes.c_void_p(h))
+        except Exception:
+            pass
+
+
+class _CppPackBpeBackend:
+    """Zero-GIL C++ `PackBpeCodec` plain-chunk encoder (`libstrata_bpe.so`).
+
+    P0 TOKENIZER RULE:
+      - `PackBpeCodec` has ZERO `added_tokens`/`special_tokens` splitting.
+      - NEVER feed raw prompts here; ONLY call `encode_plain(seg)` on plain segments AFTER
+        `_partition_marked_text` has split out all special/control/user-defined tokens.
+      - Strictly fail-closed on `nfc=True`, unsupported pre-tokenizer rules, missing byte
+        tokens, or lone surrogates.
+    """
+
+    def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
+        self._lib = lib
+        self._handle = int(handle)
+        self._handle_box = [self._handle, 0, 0]  # [handle, in_flight, closing]
+        self._state_cv = threading.Condition()
+        self._finalizer = weakref.finalize(
+            self, _destroy_cpp_bpe_handle, lib, self._handle_box, self._state_cv
+        )
+
+    @classmethod
+    def try_create(cls, tok: Any, *, lib_path: str | None = None) -> "_CppPackBpeBackend | None":
+        # P0 fail-closed guard 1: PackBpeCodec does not run Unicode NFC normalization.
+        if getattr(tok, "nfc", False):
+            return None
+        # P0 fail-closed guard 2: only pre-tokenizer rules with exact C++ match_pre_at parity.
+        pre_kind = _pre_kind_of(tok)
+        if pre_kind not in _CPP_BPE_PRE_KINDS:
+            return None
+        lib = _load_strata_bpe_cdll(lib_path=lib_path)
+        if lib is None:
+            return None
+        tokens = getattr(tok, "tokens", None)
+        ids_map = getattr(tok, "ids", None)
+        ranks = getattr(tok, "ranks", None)
+        if not isinstance(tokens, (list, tuple)) or not isinstance(ids_map, dict) or not isinstance(ranks, dict):
+            return None
+        n_tokens = len(tokens)
+        if n_tokens <= 0 or n_tokens > (1 << 24):
+            return None
+        try:
+            tok_bytes = [str(t).encode("utf-8") for t in tokens]
+        except UnicodeEncodeError:
+            return None
+        tok_ptrs = (ctypes.c_char_p * n_tokens)(*tok_bytes)
+        tok_lens = (ctypes.c_uint32 * n_tokens)(*(len(b) for b in tok_bytes))
+
+        merge_quads_arr = array.array("I")
+        for (p0, p1), rank in ranks.items():
+            i0 = ids_map.get(p0)
+            i1 = ids_map.get(p1)
+            im = ids_map.get(p0 + p1)
+            if i0 is None or i1 is None or im is None or not (0 <= int(rank) < 0xFFFFFFFF):
+                return None
+            merge_quads_arr.append(int(i0))
+            merge_quads_arr.append(int(i1))
+            merge_quads_arr.append(int(rank))
+            merge_quads_arr.append(int(im))
+
+        n_merges = len(merge_quads_arr) // 4
+        if n_merges > 0:
+            q_ptr = (ctypes.c_uint32 * len(merge_quads_arr)).from_buffer(merge_quads_arr)
+        else:
+            q_ptr = ctypes.POINTER(ctypes.c_uint32)()
+
+        handle = lib.strata_bpe_create_from_memory(
+            tok_ptrs,
+            tok_lens,
+            n_tokens,
+            q_ptr,
+            n_merges,
+            1 if getattr(tok, "ignore_merges", False) else 0,
+            1 if pre_kind == "qwen35" else 0,
+        )
+        if not handle:
+            return None
+        uni = _host_regex_unicode_ranges()
+        if uni is not None:
+            arr_l, arr_m, arr_n, arr_s = uni
+
+            def _u32_ptr(arr: array.array):
+                if len(arr) == 0:
+                    return ctypes.POINTER(ctypes.c_uint32)()
+                return (ctypes.c_uint32 * len(arr)).from_buffer(arr)
+
+            ok_uni = int(
+                lib.strata_bpe_set_unicode_ranges(
+                    ctypes.c_void_p(int(handle)),
+                    _u32_ptr(arr_l),
+                    len(arr_l) // 2,
+                    _u32_ptr(arr_m),
+                    len(arr_m) // 2,
+                    _u32_ptr(arr_n),
+                    len(arr_n) // 2,
+                    _u32_ptr(arr_s),
+                    len(arr_s) // 2,
+                )
+            )
+            if ok_uni != 1:
+                lib.strata_bpe_destroy(ctypes.c_void_p(int(handle)))
+                return None
+        return cls(lib, int(handle))
+
+    def encode_plain(self, seg: str) -> array.array | None:
+        if not seg:
+            return array.array("i")
+        try:
+            raw = seg.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        with self._state_cv:
+            h = self._handle_box[0]
+            if not h or self._handle_box[2]:
+                return None
+            self._handle_box[1] += 1
+        try:
+            n_bytes = len(raw)
+            cap = n_bytes if n_bytes > 0 else 1
+            buf = bytearray(cap * 4)
+            out_ptr = (ctypes.c_int32 * cap).from_buffer(buf)
+            got = int(self._lib.strata_bpe_encode_plain(ctypes.c_void_p(h), raw, n_bytes, out_ptr, cap))
+            del out_ptr
+            if got < 0:
+                return None
+            if got > cap:
+                buf = bytearray(got * 4)
+                out_ptr = (ctypes.c_int32 * got).from_buffer(buf)
+                got2 = int(self._lib.strata_bpe_encode_plain(ctypes.c_void_p(h), raw, n_bytes, out_ptr, got))
+                del out_ptr
+                if got2 < 0 or got2 > got:
+                    return None
+                got = got2
+            res = array.array("i")
+            if got > 0:
+                res.frombytes(memoryview(buf)[: got * 4])
+            return res
+        finally:
+            with self._state_cv:
+                self._handle_box[1] -= 1
+                if self._handle_box[1] == 0 and self._handle_box[2]:
+                    self._state_cv.notify_all()
+
+    def close(self) -> None:
+        _destroy_cpp_bpe_handle(self._lib, self._handle_box, self._state_cv)
 
 
 def _int_env(name: str, default: int, lo: int, hi: int) -> int:
@@ -637,8 +938,17 @@ class FastMarkedTokenizerProxy:
         self._pool_start_method: str | None = None
         self._pool_box: list[ProcessPoolExecutor | None] = [None]
         self._finalizer = weakref.finalize(self, _finalize_pool, self._pool_box)
+        self._cpp_bpe: _CppPackBpeBackend | None = None
+        if self._supported and fast_marked_cpp_enabled():
+            self._cpp_bpe = _CppPackBpeBackend.try_create(tok)
 
-        want_workers = fast_marked_workers() if workers is None else max(0, min(64, int(workers)))
+        if workers is not None:
+            want_workers = max(0, min(64, int(workers)))
+        elif self._cpp_bpe is not None and not os.environ.get("STRATA_FAST_MARKED_TOK_WORKERS", "").strip():
+            # Zero-GIL C++ ctypes backend scales across threads in-process without ProcessPool IPC overhead.
+            want_workers = 0
+        else:
+            want_workers = fast_marked_workers()
         if self._supported and want_workers > 0:
             self._init_worker_pool(want_workers)
 
@@ -705,9 +1015,14 @@ class FastMarkedTokenizerProxy:
     def pool_timeout_s(self) -> float:
         return self._pool_timeout_s
 
+    @property
+    def cpp_bpe_active(self) -> bool:
+        return self._cpp_bpe is not None
+
     def cache_stats(self) -> dict[str, int]:
         st = self._seg_cache.stats()
         st["workers"] = self.worker_count
+        st["cpp_bpe"] = 1 if self._cpp_bpe is not None else 0
         return st
 
     def clear_caches(self) -> None:
@@ -730,17 +1045,29 @@ class FastMarkedTokenizerProxy:
 
     def close(self) -> None:
         self._teardown_pool(None, force_terminate=False)
+        cpp = self._cpp_bpe
+        self._cpp_bpe = None
+        if cpp is not None:
+            cpp.close()
 
     def _encode_plain_local(self, seg: str) -> array.array:
+        cpp = self._cpp_bpe
+        if cpp is not None:
+            # P0 TOKENIZER RULE: `seg` is strictly an already special-token-partitioned plain segment.
+            arr = cpp.encode_plain(seg)
+            if arr is not None:
+                return arr
         with self._regex_lock:
             ids = self._tok._encode_plain(seg)
         arr = to_i32_array(ids)
         return arr if arr is not None else array.array("i", ids)
 
     def _encode_missed_segments(self, missed: dict[int, str]) -> dict[int, array.array]:
-        """Encode all cache-missed plain segments, using bounded parallel offload when profitable."""
+        """Encode all cache-missed plain segments, using Zero-GIL C++ `PackBpeCodec` or bounded worker offload."""
         if not missed:
             return {}
+        if self._cpp_bpe is not None:
+            return {idx: self._encode_plain_local(seg) for idx, seg in missed.items()}
         with self._pool_lock:
             pool = self._pool
             n_workers = self._pool_workers
@@ -824,11 +1151,6 @@ class FastMarkedTokenizerProxy:
                     cursor += 1
                 out_map[idx] = merged
         return out_map
-
-    @property
-    def inflight_count(self) -> int:
-        with self._inflight_lock:
-            return self._inflight
 
     def _encode_core_array(
         self,
@@ -966,6 +1288,8 @@ def _refresh_env_settings(cfg: dict | None = None) -> None:
     if isinstance(cfg, dict) and isinstance(cfg.get("env"), dict):
         for k in (
             "STRATA_FAST_MARKED_TOK",
+            "STRATA_FAST_MARKED_TOK_CPP",
+            "STRATA_BPE_LIB",
             "STRATA_FAST_MARKED_TOK_CACHE_MAX",
             "STRATA_FAST_MARKED_TOK_CACHE_MIB",
             "STRATA_FAST_MARKED_TOK_SPLIT_CHARS",

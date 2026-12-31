@@ -9,7 +9,7 @@
 //     (R, bo, inj2) on pack/publish AND mutable mapped memory on unpack.
 // Bit-exact (`memcmp == 0`) to stock 3-copy FP32 layout `[R (T*HC*N), bo (T*N), inj2 (T*HC)]`
 // and bit-identical publish synchronization semantics (counter arrival + reset + drop check + flag=1).
-// Compiled into strata_kernels without -use_fast_math (0 spills on sm_86 & sm_89).
+// Compiled into strata_kernels without -use_fast_math (0 B ptxas reg-spills on sm_86 & sm_89).
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/sm86_l2_evict.cuh"
@@ -120,10 +120,10 @@ handoff_publish_fp32_fused_agx_kernel(
     copy_slice_stg_cs(hout + na + nb, inj2, nc, gid, stride, ef_pol);
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    // All writing lanes must fence their streaming payload stores at system scope BEFORE __syncthreads()
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
     __syncthreads();
     if (threadIdx.x == 0u) {
-        // Order all streaming payload stores at system scope before CTA arrival signal.
-        asm volatile("fence.acq_rel.sys;" ::: "memory");
         uint32_t prev = 0u;
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                      : "=r"(prev)
@@ -162,19 +162,24 @@ handoff_publish_fp32_fused_agx_kernel(
 #endif
 }
 
+// Note: `hb_floats` is the per-row handoff stride `Verifier::handoff_floats(g) >= (HC + 1) * N + HC`
+// (caller guarantees `n_rows * hb_floats` floats at `hand`, matching verify.cpp and handoff_bf16_agx.cu).
 inline bool fp32_handoff_args_valid(
     const void* hand, int64_t hb_floats, int n_rows, int64_t N, int64_t HC,
     const void* R, const void* bo, const void* inj2,
     int64_t& na, int64_t& nb, int64_t& nc) noexcept {
     if (hand == nullptr || R == nullptr || bo == nullptr || inj2 == nullptr ||
-        n_rows <= 0 || N <= 0 || HC <= 0) {
+        n_rows <= 0 || N <= 0 || HC <= 0 || hb_floats <= 0) {
         return false;
     }
+    if (HC > (INT64_MAX - 1ll) || (HC + 1ll) > (INT64_MAX - HC) / N) return false;
     const int64_t min_hb = (HC + 1ll) * N + HC;
     if (hb_floats < min_hb) return false;
-    na = static_cast<int64_t>(n_rows) * HC * N;
-    nb = static_cast<int64_t>(n_rows) * N;
-    nc = static_cast<int64_t>(n_rows) * HC;
+    const int64_t rows64 = static_cast<int64_t>(n_rows);
+    if (rows64 > INT64_MAX / min_hb) return false;
+    na = rows64 * HC * N;
+    nb = rows64 * N;
+    nc = rows64 * HC;
     return true;
 }
 

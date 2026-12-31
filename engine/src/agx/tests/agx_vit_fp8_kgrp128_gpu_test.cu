@@ -135,7 +135,7 @@ bool quick_san_enabled() noexcept {
     return (a != nullptr && a[0] != '\0' && a[0] != '0');
 }
 
-/// Exact CPU vs GPU K_GRP=128 parity on Prime-269 K=4304->4352 with odd M=29, N=64 (FP16 & BF16)!
+/// Exact CPU vs GPU K_GRP=128 parity on Prime-269 K=4304->4352 with odd M=29, N=64 (FP16 & BF16)
 bool run_exact_cpu_gpu_parity(cudaStream_t st, int src_dtype) {
     const bool is_bf16 = (src_dtype == kVitFp8SrcBF16);
     const char* tag = is_bf16 ? "BF16" : "FP16";
@@ -210,6 +210,12 @@ bool run_exact_cpu_gpu_parity(cudaStream_t st, int src_dtype) {
 }  // namespace
 
 int main() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "agx_vit_fp8_kgrp128_gpu_test: SKIP (no CUDA device available)\n");
+        return 77;
+    }
     CK(cudaSetDevice(0));
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
@@ -257,9 +263,9 @@ int main() {
     const Shape shapes[] = {
         {"1440p_qkv_512",       512,  3456, 1152, false},
         {"1440p_up_2048",       2048, 4304, 1152, false},
-        {"1440p_down_2048",     2048, 1152, 4304, true},   // Prime-269 K=4304->4352 + 50x post-GELU spikes!
+        {"1440p_down_2048",     2048, 1152, 4304, true},   // Prime-269 K=4304->4352 + 50x post-GELU spikes.
         {"odd_1337x777_M1029",  1029, 3456, 1152, false},  // Odd M + N=3456
-        {"odd_down_M1029_K4304",1029, 1152, 4304, true},   // Simultaneous odd M=1029 AND Prime-269 K=4304!
+        {"odd_down_M1029_K4304",1029, 1152, 4304, true},   // Simultaneous odd M=1029 AND Prime-269 K=4304.
         {"1080p_merger_M120",   120,  4608, 4608, false},
     };
 
@@ -380,7 +386,7 @@ int main() {
             return 1;
         }
 
-        // Verify CUDA-Graph capture + 3x bitwise-identical replay on odd Prime-269 shape!
+        // Verify CUDA-Graph capture + 3x bitwise-identical replay on odd Prime-269 shape.
         if (std::strcmp(s.name, "odd_down_M1029_K4304") == 0) {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;

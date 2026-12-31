@@ -168,7 +168,7 @@ void test_suite_1_fanout_and_dedup() {
     constexpr int64_t kSuffixPages = kSuffixTokens / 4;
     constexpr int64_t kMaxPages = kPrefixPages + kSuffixPages + 64;
     constexpr int kSlots24 = 24;
-    // Pool holds 1x shared prefix + 24x private suffixes + small headroom (would OOM 14x over if duplicated!).
+    // Pool holds 1x shared prefix + 24x private suffixes + small headroom (would OOM 14x over if duplicated).
     constexpr int64_t kPoolPages = kPrefixPages + kSlots24 * kSuffixPages + 256;
 
     SharedKvPageCore core;
@@ -197,7 +197,7 @@ void test_suite_1_fanout_and_dedup() {
           "S1: slot 0 commits all 8,192 prefix pages into radix registry");
     verify_inv(radix, core, "S1 after slot 0 commit");
 
-    // Slots 1..23 attach the exact same 32K prefix with ZERO physical allocations and ZERO copies!
+    // Slots 1..23 attach the exact same 32K prefix with ZERO physical allocations and ZERO copies.
     for (int s = 1; s < kSlots24; ++s) {
         auto m = radix.attach_prefix(core, pts[s].data(), kMaxPages, active[s],
                                      shared_prefix.data(), kPrefixTokens, ns);
@@ -251,7 +251,7 @@ void test_suite_1_fanout_and_dedup() {
     check(kv_ok, "S1: bitwise-exact KV readback across all 24 concurrent slots (shared prefix + private suffixes)");
     verify_inv(radix, core, "S1 after 24-slot suffixes");
 
-    // Release slots 12..23 -> verify 12-slot regime stays at refcount == 12 on all 8,192 prefix pages!
+    // Release slots 12..23 -> verify 12-slot regime stays at refcount == 12 on all 8,192 prefix pages.
     for (int s = 12; s < kSlots24; ++s) {
         radix.release_from(core, pts[s].data(), active[s], 0);
     }
@@ -261,7 +261,7 @@ void test_suite_1_fanout_and_dedup() {
           core.refcount[static_cast<size_t>(pts[0][kPrefixPages - 1])] == 12u,
           "S1: 12 remaining slots hold refcount == 12 on shared prefix");
 
-    // Release all remaining slots -> shared prefix enters LRU ring; private uncommitted suffixes freed!
+    // Release all remaining slots -> shared prefix enters LRU ring; private uncommitted suffixes freed.
     for (int s = 0; s < 12; ++s) {
         radix.release_from(core, pts[s].data(), active[s], 0);
     }
@@ -338,7 +338,7 @@ void test_suite_2_cow_isolation_and_subpage_slice() {
           "S2: slot 2 attaches 8 full pages (refcount==3 on pages 0..7)");
 
     // (a) Partial-tail divergence on Slot 1 at pos0=34 (34 % 4 == 2 < 4, logical page p=8 > 0):
-    //     Must copy ONLY 2 prefix cells (< page_tokens=4) per KV head AND preserve idx_pooled for p > 0!
+    //     Must copy ONLY 2 prefix cells (< page_tokens=4) per KV head AND preserve idx_pooled for p > 0.
     const int32_t shared_tail_phys = pt0[8];
     kv.idx_pooled[static_cast<size_t>(shared_tail_phys)] = 0xCAFEBABEu;
     auto d1 = radix.prepare_write(core, pt1.data(), kMaxPages, act1, 34, 2, err);
@@ -356,7 +356,7 @@ void test_suite_2_cow_isolation_and_subpage_slice() {
           "S2: sub-page CoW strictly skips copying cells [2, 3] past divergence point");
     kv.write_token(pt1.data(), 34, 9034);
     kv.write_token(pt1.data(), 35, 9035);
-    // Slot 0 keeps writing its OWN divergent tokens at 34, 35 on its now-exclusive page 8!
+    // Slot 0 keeps writing its OWN divergent tokens at 34, 35 on its now-exclusive page 8.
     auto d0 = radix.prepare_write(core, pt0.data(), kMaxPages, act0, 34, 2, err);
     check(d0.ok && d0.cow_copies.empty() && pt0[8] == shared_tail_phys,
           "S2: slot 0 now owns page 8 exclusively (refcount==1, 0 allocs, 0 copies)");
@@ -369,7 +369,7 @@ void test_suite_2_cow_isolation_and_subpage_slice() {
           "S2: slot 0 and slot 1 are bitwise isolated on page 8 while preserving shared cells [32, 33]");
 
     // (b) Mid-prefix rewind divergence on Slot 2 at pos0=13 (13 % 4 == 1), writing 7 tokens [13..19] (pages 3 & 4):
-    //     Page 3 -> sub-page CoW (copy_tokens==1); Page 4 -> aligned causal overwrite (0 bytes copied!).
+    //     Page 3 -> sub-page CoW (copy_tokens==1); Page 4 -> aligned causal overwrite (0 bytes copied).
     const int32_t old_p3 = pt2[3], old_p4 = pt2[4];
     auto d2 = radix.prepare_write(core, pt2.data(), kMaxPages, act2, 13, 7, err);
     check(d2.ok && d2.cow_copies.size() == 1 &&
@@ -388,7 +388,7 @@ void test_suite_2_cow_isolation_and_subpage_slice() {
     }
     check(iso_ok, "S2: slots 0 & 1 remain 100% bitwise intact after slot 2 diverges mid-prefix");
 
-    // (c) Exclusive owner (refcount == 1) mutating a radix-indexed page in place MUST detach stale hash!
+    // (c) Exclusive owner (refcount == 1) mutating a radix-indexed page in place MUST detach stale hash.
     radix.release_from(core, pt1.data(), act1, 0);
     radix.release_from(core, pt2.data(), act2, 0);
     check(core.refcount[static_cast<size_t>(pt0[0])] == 1u && radix.is_indexed(pt0[0]),
@@ -439,7 +439,7 @@ void test_suite_3_lora_and_format_isolation() {
     check(radix.commit_prefix(core, ptA.data(), kMaxPages, actA, toks.data(), kTokens, ns_lora1).registered_pages == 16,
           "S3: commit 16 pages under lora_epoch=100 INT8");
 
-    // Cross-namespace probes MUST return 0 hits!
+    // Cross-namespace probes MUST return 0 hits.
     check(radix.probe_prefix(toks.data(), kTokens, ns_vision_bypass).matched_pages == 0,
           "S3: vision lora_scale=0.0 (epoch=0) NEVER aliases lora_epoch=100 KV");
     check(radix.probe_prefix(toks.data(), kTokens, ns_lora2).matched_pages == 0,
@@ -461,14 +461,14 @@ void test_suite_3_lora_and_format_isolation() {
     check(radix.prepare_write(core, ptB.data(), kMaxPages, actB, 0, kTokens, err).ok, "S3: alloc slot B");
     check(radix.commit_prefix(core, ptB.data(), kMaxPages, actB, toks2.data(), kTokens, ns_lora1).registered_pages == 16,
           "S3: commit second epoch=100 branch");
-    radix.release_from(core, ptB.data(), actB, 0);  // 16 unreferenced cached pages in epoch=100!
+    radix.release_from(core, ptB.data(), actB, 0);  // 16 unreferenced cached pages in epoch=100.
 
     check(radix.prepare_write(core, ptC.data(), kMaxPages, actC, 0, kTokens, err).ok, "S3: alloc slot C");
     check(radix.commit_prefix(core, ptC.data(), kMaxPages, actC, toks.data(), kTokens, ns_lora2).registered_pages == 16,
           "S3: commit epoch=200 branch");
-    radix.release_from(core, ptC.data(), actC, 0);  // 16 unreferenced cached pages in epoch=200!
+    radix.release_from(core, ptC.data(), actC, 0);  // 16 unreferenced cached pages in epoch=200.
 
-    // Invalidate lora_epoch=100 while slot A is still active on epoch=100!
+    // Invalidate lora_epoch=100 while slot A is still active on epoch=100.
     const int64_t inv = radix.invalidate_lora_epoch(core, 100u);
     check(inv == 32 && radix.cached_unreferenced_pages() == 16,
           "S3: invalidate_lora_epoch(100) frees 16 unreferenced epoch=100 pages and detaches 16 active pages");
@@ -477,7 +477,7 @@ void test_suite_3_lora_and_format_isolation() {
           radix.probe_prefix(toks.data(), kTokens, ns_lora2).matched_pages == 16,
           "S3: epoch=100 fully unindexed while epoch=200 stays 100% cached");
 
-    // Slot A finishes and releases -> its 16 detached pages return directly to free_list (not LRU!).
+    // Slot A finishes and releases -> its 16 detached pages return directly to free_list (not LRU).
     radix.release_from(core, ptA.data(), actA, 0);
     check(radix.cached_unreferenced_pages() == 16 && core.free_pages() == kPoolPages - 16,
           "S3: releasing invalidated active slot returns pages straight to free_list");
@@ -503,7 +503,7 @@ void test_suite_4_lru_eviction_and_atomic_oom() {
     int64_t actA = 0, actB = 0, actC = 0;
     std::string err;
 
-    // Commit a 16-page linear prefix [0..15] then release -> enters leaf-first LRU ring!
+    // Commit a 16-page linear prefix [0..15] then release -> enters leaf-first LRU ring.
     std::vector<int32_t> prefX(64);
     for (int i = 0; i < 64; ++i) prefX[static_cast<size_t>(i)] = 100 + i;
     check(radix.prepare_write(core, ptA.data(), kMaxPages, actA, 0, 64, err).ok, "S4: alloc prefX");
@@ -515,7 +515,7 @@ void test_suite_4_lru_eviction_and_atomic_oom() {
           "S4: 16 pages in LRU ring, 16 free, 32 total reclaimable");
     verify_inv(radix, core, "S4 after release prefX");
 
-    // Leaf-first eviction: evicting 6 pages MUST evict deepest tail [10..15] and preserve root [0..9]!
+    // Leaf-first eviction: evicting 6 pages MUST evict deepest tail [10..15] and preserve root [0..9]
     check(radix.evict_lru_unreferenced(core, 6) == 6, "S4: evict 6 unreferenced pages");
     verify_inv(radix, core, "S4 after evicting 6 leaves");
     auto res_m = radix.attach_prefix(core, ptB.data(), kMaxPages, actB, prefX.data(), 64, ns);
@@ -533,14 +533,14 @@ void test_suite_4_lru_eviction_and_atomic_oom() {
     radix.release_from(core, ptC.data(), actC, 0);
     check(radix.cached_unreferenced_pages() == 28 && core.free_pages() == 4, "S4: 28 cached, 4 free");
 
-    // Demand 24 pages in prepare_write -> only 4 free, MUST auto-evict 20 LRU pages before allocating!
+    // Demand 24 pages in prepare_write -> only 4 free, MUST auto-evict 20 LRU pages before allocating.
     auto big_p = radix.prepare_write(core, ptA.data(), kMaxPages, actA, 0, 96, err);
     check(big_p.ok && big_p.evicted_pages == 20 && actA == 24 &&
           radix.cached_unreferenced_pages() == 8 && core.free_pages() == 0,
           "S4: prepare_write auto-evicts 20 LRU pages under pressure without OOM!");
     verify_inv(radix, core, "S4 after auto-evict");
 
-    // Now 24 active + 8 cached = 32 total. Request 9 more pages on ptB -> MUST fail atomically with 0 leaks!
+    // Now 24 active + 8 cached = 32 total. Request 9 more pages on ptB -> MUST fail atomically with 0 leaks.
     const int64_t cached_before = radix.cached_unreferenced_pages();
     const int64_t used_before = core.used_pages;
     const int64_t free_before = core.free_pages();
@@ -550,7 +550,7 @@ void test_suite_4_lru_eviction_and_atomic_oom() {
           core.used_pages == used_before && core.free_pages() == free_before && actB == 0,
           "S4: atomic OOM leaves LRU ring, free_list, and page_table completely untouched");
 
-    // Requesting 8 pages (exact remaining LRU capacity) succeeds!
+    // Requesting 8 pages (exact remaining LRU capacity) succeeds.
     auto exact_p = radix.prepare_write(core, ptB.data(), kMaxPages, actB, 0, 32, err);
     check(exact_p.ok && exact_p.evicted_pages == 8 && core.used_pages == 32 &&
           radix.cached_unreferenced_pages() == 0,
@@ -602,7 +602,7 @@ void test_suite_5_chaos_fuzz_24_slots() {
         const int action = static_cast<int>(rng() % 100);
 
         if (action < 25) {
-            // Fresh request with shared prefix + random suffix: attach_prefix then append!
+            // Fresh request with shared prefix + random suffix: attach_prefix then append.
             const uint64_t ep = (rng() % 3 == 0) ? 2u : 1u;
             const RadixNamespace ns{ep, strata::kernels::kKvInt8, false, true};
             const auto& base = base_prefixes[rng() % 3];
@@ -634,7 +634,7 @@ void test_suite_5_chaos_fuzz_24_slots() {
                 }
             }
         } else if (action < 50 && !sl.toks.empty()) {
-            // Diverge / decode append (including non-aligned partial-tail writes!).
+            // Diverge / decode append (including non-aligned partial-tail writes).
             const int64_t cur = static_cast<int64_t>(sl.toks.size());
             const int64_t diverge_at = (rng() % 3 == 0 && cur > 5) ? static_cast<int64_t>(rng() % static_cast<size_t>(cur)) : cur;
             const int64_t add = 1 + static_cast<int64_t>(rng() % 7);
@@ -688,7 +688,7 @@ void test_suite_5_chaos_fuzz_24_slots() {
             (void) radix.invalidate_lora_epoch(core, (rng() % 2 == 0) ? 1u : 2u);
         }
 
-        // Verify bitwise KV integrity on the touched slot + full structural invariants every step!
+        // Verify bitwise KV integrity on the touched slot + full structural invariants every step.
         for (size_t i = 0; i < sl.toks.size(); ++i) {
             if (!kv.verify_token(sl.pt.data(), static_cast<int64_t>(i), sl.toks[i], static_cast<uint32_t>(sl.epoch))) {
                 std::fprintf(stderr, "  [FAIL] S5 step=%d slot=%d pos=%zu KV mismatch!\n", step, s, i);
@@ -700,7 +700,7 @@ void test_suite_5_chaos_fuzz_24_slots() {
         ++ops_ok;
     }
 
-    // Abort/drop all 24 slots and clear LRU -> MUST recover 100% of physical pages with 0 leaks!
+    // Abort/drop all 24 slots and clear LRU -> MUST recover 100% of physical pages with 0 leaks.
     for (auto& sl : slots) {
         radix.release_from(core, sl.pt.data(), sl.active, 0);
         sl.toks.clear();
@@ -736,7 +736,7 @@ void test_suite_6_gdn_boundary_alignment() {
     check(radix.commit_prefix(core, pt0.data(), kMaxPages, act0, toks.data(), 128, ns).registered_pages == 32,
           "S6: commit 32 pages (128 tokens)");
 
-    // Suppose last reversible GDN checkpoint sits at token 64 (not 128): attach_prefix MUST stop at 64!
+    // Suppose last reversible GDN checkpoint sits at token 64 (not 128): attach_prefix MUST stop at 64.
     auto m = radix.attach_prefix(core, pt1.data(), kMaxPages, act1, toks.data(), 128, ns, /*max_align_tokens=*/64);
     check(m.matched_pages == 16 && m.matched_tokens == 64 && act1 == 16,
           "S6: max_align_tokens=64 caps QSA attach cleanly to GDN checkpoint boundary");
@@ -797,7 +797,7 @@ void test_suite_7_vram_savings_analytics() {
 // Suite 8: Opt-In Gate STRATA_KV_RADIX_COW (default=0 Untouched vs =1 Active) & Runtime Hooks
 // =================================================================================================
 void test_suite_8_env_gate_and_arena_hooks() {
-    // (a) Default OFF (unset and =0): completely untouched!
+    // (a) Default OFF (unset and =0): completely untouched.
     set_env_var("STRATA_KV_RADIX_COW", nullptr);
     reset_env_for_tests();
     check(!kv_radix_cow_enabled_agx(), "S8: STRATA_KV_RADIX_COW defaults to OFF when unset");
@@ -823,7 +823,7 @@ void test_suite_8_env_gate_and_arena_hooks() {
     reset_env_for_tests();
     check(!kv_radix_cow_enabled_agx(), "S8: STRATA_KV_RADIX_COW=0 stays OFF");
 
-    // (b) Explicit opt-in STRATA_KV_RADIX_COW=1: full SharedKvArenaExt runtime hooks on CPU!
+    // (b) Explicit opt-in STRATA_KV_RADIX_COW=1: full SharedKvArenaExt runtime hooks on CPU.
     set_env_var("STRATA_KV_RADIX_COW", "1");
     reset_env_for_tests();
     check(kv_radix_cow_enabled_agx(), "S8: STRATA_KV_RADIX_COW=1 activates cleanly");
@@ -921,7 +921,7 @@ void test_suite_9_hardening_regressions() {
         check(shared_kv_radix_commit_prefix_agx(b1, toksB.data(), 32, 1u, nullptr, cm1, err) && cm1.registered_pages == 8,
               "S9: b1 commit 8 pages");
 
-        // Now clone b0 -> b1: b1's 8 previously committed pages MUST move cleanly to LRU, 0 invariant violations!
+        // Now clone b0 -> b1: b1's 8 previously committed pages MUST move cleanly to LRU, 0 invariant violations.
         check(shared_kv_radix_clone_prefix_agx(b0, b1, 32, nullptr, err) && b1.active_pages == 8,
               "S9: shared_kv_radix_clone_prefix_agx succeeds");
         verify_inv(*radix, arena->core, "S9 after clone_prefix");
@@ -935,7 +935,7 @@ void test_suite_9_hardening_regressions() {
         }
         check(all_disjoint, "S9: cloned target holds disjoint exclusive physical pages");
 
-        // (b) session_on_release_shared_kv_agx bumps prefix/pt epoch cleanly!
+        // (b) session_on_release_shared_kv_agx bumps prefix/pt epoch cleanly.
         const uint64_t ep_before = shared_kv_effective_epoch_agx(b0.agx_, 0u);
         session_on_release_shared_kv_agx(b0);
         const uint64_t ep_after = shared_kv_effective_epoch_agx(b0.agx_, 0u);
@@ -981,7 +981,7 @@ void test_suite_9_hardening_regressions() {
         check(all_pinned, "S9c: every duplicate phys page retains refcount==1 mid-flight");
         verify_inv(radix, core, "S9c mid-flight before H2D upload completes");
 
-        // Now simulate H2D upload completion and finalize deferred frees!
+        // Now simulate H2D upload completion and finalize deferred frees.
         const int64_t freed = radix.finalize_deferred_frees(core, c1.deferred_free_pages);
         check(freed == 16 && c1.deferred_free_pages.empty() && core.used_pages == 16 && core.free_pages() == kPoolPages - 16,
               "S9c: finalize_deferred_frees returns all 16 duplicates to free_list post-upload");
@@ -993,7 +993,7 @@ void test_suite_9_hardening_regressions() {
         check(core.used_pages == 0, "S9c: 0 leaked pages");
     }
 
-    // (d) Capture-guard fail-closed: exclusive unindexed write passes; shared/unmapped/commit/share fail closed!
+    // (d) Capture-guard fail-closed: exclusive unindexed write passes; shared/unmapped/commit/share fail closed.
     {
         constexpr int64_t kPoolPages = 32;
         constexpr int64_t kMaxPages = 16;
@@ -1016,10 +1016,10 @@ void test_suite_9_hardening_regressions() {
         check(shared_kv_radix_prepare_write_agx(b0, 0, 16, nullptr, err), "S9d: pre-allocate b0 pages");
 
         shared_kv_radix_set_test_capturing_agx(true);
-        // Exclusive unindexed pages in b0 MUST succeed inside capture (O(1) zero-mutation fast path)!
+        // Exclusive unindexed pages in b0 MUST succeed inside capture (O(1) zero-mutation fast path)
         check(shared_kv_radix_prepare_write_agx(b0, 0, 16, nullptr, err),
               "S9d: exclusive unindexed prepare_write succeeds inside CUDA graph capture");
-        // Unmapped pages in b1, share_prefix, clone_prefix, attach_prefix, commit_prefix MUST fail closed!
+        // Unmapped pages in b1, share_prefix, clone_prefix, attach_prefix, commit_prefix MUST fail closed.
         check(!shared_kv_radix_prepare_write_agx(b1, 0, 16, nullptr, err),
               "S9d: mutating prepare_write fails closed during capture");
         check(!shared_kv_radix_share_prefix_agx(b0, b1, 16, nullptr, err),
@@ -1041,7 +1041,7 @@ void test_suite_9_hardening_regressions() {
         check(arena->core.used_pages == 0, "S9d: 0 leaks");
     }
 
-    // (e) Ascending free-list locality: scrambled frees/evictions compact into strictly ascending physical runs!
+    // (e) Ascending free-list locality: scrambled frees/evictions compact into strictly ascending physical runs.
     {
         constexpr int64_t kPoolPages = 64;
         constexpr int64_t kMaxPages = 64;
@@ -1058,7 +1058,7 @@ void test_suite_9_hardening_regressions() {
         // Scramble released pages by alternating release order.
         std::shuffle(ptA.begin(), ptA.begin() + 32, rng);
         radix.release_from(core, ptA.data(), actA, 0);
-        // Next bulk prepare_write MUST sort free_list descending so popped pages are strictly ascending!
+        // Next bulk prepare_write MUST sort free_list descending so popped pages are strictly ascending.
         check(radix.prepare_write(core, ptB.data(), kMaxPages, actB, 0, 128, err).ok, "S9e: re-alloc 32 pages");
         std::vector<SharedKvPageRun> runs;
         check(shared_kv_coalesce_runs(ptB.data(), 32, runs, err) && runs.size() == 1u &&

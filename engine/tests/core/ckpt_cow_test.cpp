@@ -162,11 +162,163 @@ static void test_recursive_stage_parts() {
     CHECK(ckpt_gdn(merged[0].stage_parts[1])[0] == 0x77);
 }
 
+static void test_join_before_freeze_ordering_and_no_zombie() {
+    // Simulate a 4-stage pipeline checkpoint (stage 0 + 3 stage_parts) with in-flight D2H copies.
+    // Every stage's join MUST execute strictly BEFORE ckpt_freeze_shared moves its vectors into
+    // shared_payload, so async D2H bytes written up to join completion land in the immutable payload.
+    ConversationCheckpoint root = make_ckpt(0x10, 512);
+    root.stage_parts.push_back(make_ckpt(0x20, 256));
+    root.stage_parts.push_back(make_ckpt(0x30, 256));
+    root.stage_parts.push_back(make_ckpt(0x40, 256));
+
+    const uint8_t* ptrs[4] = {
+        root.gdn.data(),
+        root.stage_parts[0].gdn.data(),
+        root.stage_parts[1].gdn.data(),
+        root.stage_parts[2].gdn.data(),
+    };
+    std::vector<const uint8_t*> joined_ptrs;
+
+    // 1. Simulate park_ring multi-stage join strictly before ckpt_join_and_freeze_shared.
+    std::vector<const uint8_t*> ring_joined_ptrs;
+    auto fake_park_ring_join = [&](ConversationCheckpoint& ck) {
+        CHECK(!ck.shared_payload);
+        CHECK(!ck.gdn.empty());
+        ring_joined_ptrs.push_back(ck.gdn.data());
+        ck.gdn[0] = 0xE0;   // final async D2H byte landing on ring join
+        for (size_t i = 0; i < ck.stage_parts.size(); ++i) {
+            auto& p = ck.stage_parts[i];
+            CHECK(!p.shared_payload);
+            CHECK(!p.gdn.empty());
+            ring_joined_ptrs.push_back(p.gdn.data());
+            p.gdn[0] = (uint8_t) (0xE1 + i);
+        }
+    };
+    fake_park_ring_join(root);
+
+    // 2. Join upstream async D2H and freeze strictly afterward.
+    strata::core::ckpt_join_and_freeze_shared(root, [&](ConversationCheckpoint& part) {
+        CHECK(!part.shared_payload);
+        CHECK(!part.gdn.empty());
+        joined_ptrs.push_back(part.gdn.data());
+        part.gdn[1] = 0xFE;   // byte finalized during conversation_checkpoint_join
+    });
+
+    CHECK(ring_joined_ptrs.size() == 4);
+    CHECK(joined_ptrs.size() == 4);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(ring_joined_ptrs[(size_t) i] == ptrs[i]);
+        CHECK(joined_ptrs[(size_t) i] == ptrs[i]);
+    }
+    CHECK(ckpt_is_shared(root));
+    CHECK(ckpt_gdn(root).data() == ptrs[0]);
+    CHECK(ckpt_gdn(root)[0] == 0xE0 && ckpt_gdn(root)[1] == 0xFE);
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(ckpt_is_shared(root.stage_parts[i]));
+        CHECK(ckpt_gdn(root.stage_parts[i]).data() == ptrs[i + 1]);
+        CHECK(ckpt_gdn(root.stage_parts[i])[0] == (uint8_t) (0xE1 + i));
+        CHECK(ckpt_gdn(root.stage_parts[i])[1] == 0xFE);
+    }
+
+    // 3. O(1) copy into slot checks leaves NO moved-from zombie in main `checks`.
+    std::vector<ConversationCheckpoint> main_checks;
+    main_checks.push_back(root);
+    std::vector<ConversationCheckpoint> slot_checks;
+    slot_checks.push_back(main_checks[0]);
+    CHECK(!main_checks[0].ids.empty());
+    CHECK(main_checks[0].ids == slot_checks[0].ids);
+    CHECK(ckpt_gdn(main_checks[0]).data() == ptrs[0]);
+    CHECK(ckpt_gdn(slot_checks[0]).data() == ptrs[0]);
+    CHECK(main_checks[0].shared_payload.use_count() == 3);   // root + main_checks[0] + slot_checks[0]
+
+    // 4. Second call on already-frozen checkpoint does NOT re-join already-frozen stages.
+    size_t extra_joins = 0;
+    strata::core::ckpt_join_and_freeze_shared(main_checks[0], [&](ConversationCheckpoint&) {
+        ++extra_joins;
+    });
+    CHECK(extra_joins == 0);
+}
+
+static void test_self_prefix_park_elision_predicate() {
+    struct FakeSlot {
+        bool active = false;
+        bool cached = true;
+        bool tainted = false;
+        bool img = false;
+        bool cvec = true;
+        std::vector<int32_t> ids;
+    };
+
+    const std::vector<int32_t> target = {1, 2, 3, 4, 5, 6};
+    auto no_richer = [](const FakeSlot&) { return false; };
+    auto has_richer = [](const FakeSlot&) { return true; };
+
+    FakeSlot sl;
+    sl.ids = {1, 2, 3, 4};
+    CHECK(strata::core::ckpt_can_elide_self_prefix_park(sl, target, false, true, no_richer));
+
+    // Exact-length match is also a valid self-prefix.
+    FakeSlot exact = sl;
+    exact.ids = target;
+    CHECK(strata::core::ckpt_can_elide_self_prefix_park(exact, target, false, true, no_richer));
+
+    // Every negative guard MUST disable elision.
+    { FakeSlot s = sl; s.active = true; CHECK(!strata::core::ckpt_can_elide_self_prefix_park(s, target, false, true, no_richer)); }
+    { FakeSlot s = sl; s.cached = false; CHECK(!strata::core::ckpt_can_elide_self_prefix_park(s, target, false, true, no_richer)); }
+    { FakeSlot s = sl; s.tainted = true; CHECK(!strata::core::ckpt_can_elide_self_prefix_park(s, target, false, true, no_richer)); }
+    { FakeSlot s = sl; s.img = true; CHECK(!strata::core::ckpt_can_elide_self_prefix_park(s, target, false, true, no_richer)); }
+    CHECK(!strata::core::ckpt_can_elide_self_prefix_park(sl, target, true, true, no_richer));
+    CHECK(!strata::core::ckpt_can_elide_self_prefix_park(sl, target, false, false, no_richer));
+    { FakeSlot s = sl; s.ids.clear(); CHECK(!strata::core::ckpt_can_elide_self_prefix_park(s, target, false, true, no_richer)); }
+    { FakeSlot s = sl; s.ids = {1, 2, 3, 4, 5, 6, 7}; CHECK(!strata::core::ckpt_can_elide_self_prefix_park(s, target, false, true, no_richer)); }
+    { FakeSlot s = sl; s.ids = {1, 2, 99, 4}; CHECK(!strata::core::ckpt_can_elide_self_prefix_park(s, target, false, true, no_richer)); }
+    CHECK(!strata::core::ckpt_can_elide_self_prefix_park(sl, target, false, true, has_richer));
+}
+
+static void test_decompress_l2_gdn_preserves_cow_fields() {
+#ifdef STRATA_AGX_EXT
+    strata::core::SavedConversation img;
+    ConversationCheckpoint orig = make_ckpt(0x42, 4096);
+    const std::vector<uint8_t> expected_gdn = orig.gdn;
+    const std::vector<uint8_t> expected_ple = orig.ple;
+    const std::vector<uint8_t> expected_tails = orig.tails;
+    const std::vector<uint8_t> expected_dead = orig.dead;
+    const std::vector<uint8_t> expected_bpos = orig.block_pos;
+
+    std::vector<uint8_t> comp;
+    std::string err;
+    CHECK(strata::core::gdn_l2_compress_raw_bytes(
+        orig.gdn.data(), orig.gdn.size(), comp, err, 1));
+    orig.gdn = std::move(comp);
+    orig.gdn_l2_compressed = true;
+    orig.gdn_uncompressed_bytes = expected_gdn.size();
+    ckpt_freeze_shared(orig);
+    CHECK(ckpt_is_shared(orig));
+    CHECK(orig.ple.empty() && orig.tails.empty() && orig.dead.empty() && orig.block_pos.empty());
+
+    img.live = orig;
+    CHECK(strata::core::decompress_l2_gdn_fail_closed(img, err));
+    CHECK(!img.live.gdn_l2_compressed);
+    CHECK(!ckpt_is_shared(img.live));
+    CHECK(img.live.gdn == expected_gdn);
+    CHECK(img.live.ple == expected_ple);
+    CHECK(img.live.tails == expected_tails);
+    CHECK(img.live.dead == expected_dead);
+    CHECK(img.live.block_pos == expected_bpos);
+    // Original frozen sibling must remain untouched.
+    CHECK(ckpt_is_shared(orig));
+    CHECK(ckpt_ple(orig) == expected_ple);
+#endif
+}
+
 int main() {
     test_strict_env_parser();
     test_default_off_unfrozen_identity();
     test_freeze_zero_copy_and_immutability();
     test_recursive_stage_parts();
+    test_join_before_freeze_ordering_and_no_zombie();
+    test_self_prefix_park_elision_predicate();
+    test_decompress_l2_gdn_preserves_cow_fields();
     std::printf("ckpt_cow_test: ALL PASS\n");
     return 0;
 }

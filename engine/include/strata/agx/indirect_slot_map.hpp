@@ -1,23 +1,9 @@
 #pragma once
-// include/strata/agx/indirect_slot_map.hpp - Stream-Ordered IndirectSlotMapDesc[kMaxGroups]
-// Single-Graph Heterogeneous Knapsack & Rank 5A Shared-Indexer TileB R=2 Contract.
-//
-// Opt-in via STRATA_INDIRECT_KNAPSACK=1 (default 0 -> byte-identical upstream path).
-// Eliminates combinatorial per-slot-partition CUDA graph explosions by reading per-launch
-// slot/run/TileB-pair topology from device VRAM via cached __ldg loads (staged from double-buffered
-// pinned host h_indirect_desc[gid][0..1] via one stream-ordered 320-byte H2D cudaMemcpyAsync into
-// d_indirect_desc[gid] outside graph capture) and resolving static per-slot VRAM pointers from an
-// L2-resident IndirectSlotTableDev validated in O(1) via monotonic epoch + exact pointer identity.
-//
-// Stream-serialization & host double-buffering invariant:
-//   Each pipeline group `g in [0..kIndirectMaxGroups)` has <= 1 pending launch in flight and runs
-//   `H2D(h[g][buf] -> d[g]) -> exec_bm_ -> save_bm_ -> dcommit_bm_` strictly in FIFO order on the
-//   same per-stage stream `cs_`. Thus `d[g]` and `d_row_pools[g]` collapse to 1 slot per `gid`
-//   (2x fewer CUDA graphs), while pinned host `h[g][0..1]` stays double-buffered so CPU staging for
-//   round `r+1` never races round `r`'s H2D DMA.
-//
-// Covers ALL 14 per-slot baked-pointer consumers in Verifier (record_window + capture_deferred)
-// AND keys collapsed bkey on `keep_rows` (`6x1` never aliases `3x2`). Full sm_86 & sm_89 compat.
+// include/strata/agx/indirect_slot_map.hpp - Stream-ordered `IndirectSlotMapDesc[kMaxGroups]`
+// single-graph heterogeneous knapsack and TileB R=2 contract (`STRATA_INDIRECT_KNAPSACK=1`, default 0).
+// Stages per-launch slot/run topology from double-buffered pinned host memory into `d_indirect_desc[gid]`
+// via 320 B H2D outside graph capture and resolves per-slot VRAM pointers via epoch-validated
+// `IndirectSlotTableDev`, collapsing per-slot-partition CUDA graphs across sm_86 and sm_89.
 
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -40,7 +26,7 @@ inline constexpr int kIndirectMaxBufs     = 2;
 inline constexpr int kIndirectMaxT        = 32;  // Fixed 32-row descriptor cap (supports STRATA_VERIFY_MAX_T=8/16/32)
 inline constexpr int kIndirectMaxSlots    = 64;
 inline constexpr int kIndirectMaxRuns     = 32;
-inline constexpr int kIndirectMaxPairs    = 32;  // Rank 5A TileB R=2 same-slot query pairs
+inline constexpr int kIndirectMaxPairs    = 32;  // TileB R=2 same-slot query pairs
 inline constexpr int kIndirectMaxQsaStage = 16;  // Covers PP4 (2-4 QSA/stage) & single-GPU (10 QSA)
 inline constexpr int kIndirectCommitMaxQsa = 16;
 
@@ -68,16 +54,16 @@ inline void indirect_slot_table_bump_epoch_agx() noexcept {
 struct alignas(64) IndirectSlotMapDesc {
     int32_t  S;                             ///< [1..32] active rows in window
     int32_t  n_runs;                        ///< [1..32] unique contiguous slot runs
-    int32_t  n_idx_pairs;                   ///< [1..32] Rank 5A TileB R=2 same-slot query pairs
+    int32_t  n_idx_pairs;                   ///< [1..32] TileB R=2 same-slot query pairs
     uint32_t gen_seq;                       ///< monotonic launch stamp (debug / dual-canary verify)
     int8_t   row_slot[kIndirectMaxT];       ///< row t -> physical slot ID b in [0..n_slots-1]
     int8_t   row_run[kIndirectMaxT];        ///< row t -> run index r in [0..n_runs-1]
     int8_t   run_slot[kIndirectMaxRuns];    ///< run r -> physical slot ID b
     int8_t   run_first[kIndirectMaxRuns];   ///< run r -> first row index in [0..S-1]
     int8_t   run_ntok[kIndirectMaxRuns];    ///< run r -> row count in [1..S]
-    int8_t   pair_slot[kIndirectMaxPairs];  ///< Rank 5A: pair p -> physical slot ID b
-    int8_t   pair_q0[kIndirectMaxPairs];    ///< Rank 5A: pair p -> first query row in [0..S-1]
-    int8_t   pair_q1[kIndirectMaxPairs];    ///< Rank 5A: pair p -> second query row in [0..S-1] or -1
+    int8_t   pair_slot[kIndirectMaxPairs];  ///< TileB R=2: pair p -> physical slot ID b
+    int8_t   pair_q0[kIndirectMaxPairs];    ///< TileB R=2: pair p -> first query row in [0..S-1]
+    int8_t   pair_q1[kIndirectMaxPairs];    ///< TileB R=2: pair p -> second query row in [0..S-1] or -1
     int8_t   _pad[48];                      ///< exact 320 B (5 x 64 B cache lines)
 };
 static_assert(sizeof(IndirectSlotMapDesc) == 320, "IndirectSlotMapDesc must be 320 bytes (<= 512 B)");
@@ -93,7 +79,7 @@ static_assert(offsetof(IndirectSlotMapDesc, pair_q1)   % 4 == 0, "4-byte alignme
 /// Per-stage-local QSA layer static slot pointer table (indexed by physical slot ID `b`).
 struct IndirectQsaLayerSlotsDev {
     float*                        idx_tail[kIndirectMaxSlots]      = {};
-    const float*                  idx_dead[kIndirectMaxSlots]      = {};
+    float*                        idx_dead[kIndirectMaxSlots]      = {};
     float*                        idx_pooled[kIndirectMaxSlots]    = {};  ///< FP32 or Zero-Shadow in-place
     int32_t*                      idx_block_pos[kIndirectMaxSlots] = {};
     const int32_t*                page_table[kIndirectMaxSlots]    = {};  ///< non-null iff idx_pooled_shared
@@ -169,7 +155,7 @@ struct alignas(16) IndirectCommitMegaParamAgx {
 };
 static_assert(sizeof(IndirectCommitMegaParamAgx) <= 512, "IndirectCommitMegaParamAgx must be compact");
 
-/// Pure host helper: populate `IndirectSlotMapDesc` from `rows[0..S-1]` including Rank 5A TileB `R=2`
+/// Pure host helper: populate `IndirectSlotMapDesc` from `rows[0..S-1]` including TileB `R=2`
 /// same-slot query pairing. Fails closed (returns false) on out-of-range slots or non-contiguous repeats.
 inline bool populate_indirect_slot_map_desc(IndirectSlotMapDesc& dst, const int* rows, int S,
                                             int n_slots_cap, uint32_t gen_seq) noexcept {
@@ -207,7 +193,7 @@ inline bool populate_indirect_slot_map_desc(IndirectSlotMapDesc& dst, const int*
         tmp.run_ntok[n_runs]  = static_cast<int8_t>(ntok);
         ++n_runs;
 
-        // Rank 5A TileB R=2 pairing: adjacent queries of the same slot share 1 pooled-key read!
+        // TileB R=2 pairing: adjacent queries of the same slot share 1 pooled-key read.
         for (int off = 0; off < ntok; off += 2) {
             if (n_pairs >= kIndirectMaxPairs) return false;
             tmp.pair_slot[n_pairs] = static_cast<int8_t>(b);
@@ -230,13 +216,24 @@ inline bool populate_indirect_slot_map_desc(IndirectSlotMapDesc& dst, const int*
 // =================================================================================================
 
 struct KnapsackSlotInput {
-    bool  active      = false;
-    bool  stop        = false;
-    bool  sam_hit     = false;
-    int   room        = 0;      ///< max additional drafts respecting context & max_new
-    int   sam_n       = 0;      ///< available confident SAM draft tokens
-    int   mtp_avail   = 0;      ///< available real MTP draft tokens (raw_avail or sl.n_drafts)
-    float mtp_p[8]    = {};     ///< per-step draft probabilities [0..mtp_avail-1]
+    bool  active         = false;
+    bool  stop           = false;
+    bool  sam_hit        = false;
+    bool  mtp_calibrated = false; ///< true when alpha_mtp reflects observed ratio-of-sums verdicts
+    int   room           = 0;     ///< max additional drafts respecting context & max_new
+    int   sam_n          = 0;     ///< available confident SAM draft tokens
+    int   mtp_avail      = 0;     ///< available real MTP draft tokens (raw_avail or sl.n_drafts)
+    float alpha_mtp      = 0.0f;  ///< per-slot 15/16 ratio-of-sums MTP acceptance rate (0 -> default)
+    float alpha_sam      = 0.0f;  ///< per-slot 15/16 ratio-of-sums SAM acceptance rate (0 -> 0.94f)
+    float mtp_p[8]       = {};    ///< per-step draft probabilities [0..mtp_avail-1]
+};
+
+struct KnapsackCostConfig {
+    bool  cost_aware        = false; ///< STRATA_INDIRECT_KNAPSACK_COST_AWARE (default 0 -> legacy)
+    float t_fixed           = 5.0f;  ///< fixed per-step overhead (attn/GDN/PLE/launch) in ms-equiv
+    float c_moe             = 0.078f;///< per-unique-expert MoE HBM cost in ms-equiv (4090 Qwen4-35B)
+    float hysteresis_margin = 0.03f; ///< min relative score gain required to switch bucket target_S
+    int   prev_target_S     = 0;     ///< previous round's bucket target_S (0 = unset)
 };
 
 struct KnapsackSlotDecision {
@@ -247,21 +244,32 @@ struct KnapsackSlotDecision {
 struct KnapsackGroupPlan {
     KnapsackSlotDecision slots[kIndirectMaxRuns]{};
     int total_rows = 0;
+    int target_S   = 0;         ///< chosen coarse bucket target in {6,8,12,16} (or max_reachable < 6)
 };
+
+/// Expected unique routed experts per layer for S tokens under Qwen4-35B-A3B (E=256, k=8):
+///   U(S) = 256 * (1 - (31/32)^S).
+inline float moe_union_expected_experts(int S) noexcept {
+    if (S <= 0) return 0.0f;
+    float p_miss = 1.0f;
+    const int n = (std::min)(S, kIndirectMaxT);
+    for (int i = 0; i < n; ++i) p_miss *= (31.0f / 32.0f);
+    return 256.0f * (1.0f - p_miss);
+}
 
 /// Exact greedy marginal-utility heterogeneous knapsack over `n_slots` slots in a group:
 ///   - Starts every active slot at 1 anchor row (`d=0`).
-///   - Locks `target_S` onto the coarse single-graph bucket ladder `{16, 12, 8, 6}` (falling back to
-///     `max_reachable` only when `< 6`) so steady-state `SUS24` runs 1 single `S=16` graph with ZERO
-///     pad rows and ZERO capture thrashing.
-///   - Pass 1: greedily awards drafts by descending `cum_q` down to `min_q = (total >= 12) ? 0.435f : 0.35f`
-///     up to `target_S` (stealing rows from `<think>` slots for high-confidence / SAM siblings first).
-///   - Pass 2: tops up `total < target_S` greedily by descending `cum_q[i][cur_d] > 0.0f` using real
-///     drafts only (zero artificial inflation past `max_reachable`).
+///   - Legacy (`cost_cfg == nullptr || !cost_cfg->cost_aware`): locks `target_S` onto the largest
+///     feasible bucket in `{16, 12, 8, 6}` (or `max_reachable < 6`) and runs Pass 1 + Pass 2 top-up.
+///   - Cost-aware (`cost_cfg->cost_aware`): calibrates per-slot MTP/SAM survival probabilities from
+///     ratio-of-sums `alpha_mtp`/`alpha_sam` and picks `target_S in {6, 8, 12, 16}` maximizing
+///     `E[accepted(S)] / (t_fixed + c_moe * U_expected(S))` with hysteresis against `prev_target_S`.
 inline KnapsackGroupPlan plan_indirect_knapsack_group(const KnapsackSlotInput* in, int n_slots,
-                                                      int t_cap, int max_slot_rows) noexcept {
+                                                      int t_cap, int max_slot_rows,
+                                                      const KnapsackCostConfig* cost_cfg = nullptr) noexcept {
     KnapsackGroupPlan out{};
     if (in == nullptr || n_slots <= 0) return out;
+    const bool cost_aware = (cost_cfg != nullptr && cost_cfg->cost_aware);
     const int n = (std::min)(n_slots, kIndirectMaxRuns);
     const int slot_max_d = (std::max)(0, max_slot_rows - 1);
 
@@ -279,17 +287,33 @@ inline KnapsackGroupPlan plan_indirect_knapsack_group(const KnapsackSlotInput* i
         if (in[i].sam_hit && in[i].sam_n > 0) {
             is_sam[i] = true;
             max_d[i] = (std::min)({in[i].room, in[i].sam_n, slot_max_d, 7});
-            // Confident SAM hits yield ~0.92..0.95 per token; gentle monotonic tie-break prefers earlier steps.
-            for (int j = 0; j < max_d[i]; ++j) {
-                cum_q[i][j] = 0.94f - 0.01f * static_cast<float>(j);
+            if (cost_aware && in[i].alpha_sam > 0.0f) {
+                const float a_sam = (std::max)(0.05f, (std::min)(0.99f, in[i].alpha_sam));
+                float pc = 1.0f;
+                for (int j = 0; j < max_d[i]; ++j) {
+                    pc *= a_sam;
+                    cum_q[i][j] = pc;
+                }
+            } else {
+                // Confident SAM hits yield ~0.92..0.95 per token; gentle monotonic tie-break prefers earlier steps.
+                for (int j = 0; j < max_d[i]; ++j) {
+                    cum_q[i][j] = 0.94f - 0.01f * static_cast<float>(j);
+                }
             }
         } else if (in[i].mtp_avail > 0) {
             is_sam[i] = false;
             max_d[i] = (std::min)({in[i].room, in[i].mtp_avail, slot_max_d, 7});
+            const float a_fallback = (cost_aware && in[i].alpha_mtp > 0.0f)
+                                         ? (std::max)(0.05f, (std::min)(0.99f, in[i].alpha_mtp))
+                                         : 0.68f;
+            const float a_cap = (cost_aware && in[i].mtp_calibrated && in[i].alpha_mtp > 0.0f)
+                                    ? (std::max)(0.05f, (std::min)(0.99f, in[i].alpha_mtp * 1.15f))
+                                    : 1.0f;
             float pc = 1.0f;
             for (int j = 0; j < max_d[i]; ++j) {
                 const float raw = in[i].mtp_p[j];
-                const float pj = (raw > 0.0f && raw <= 1.0f) ? raw : 0.68f;
+                float pj = (raw > 0.0f && raw <= 1.0f) ? raw : a_fallback;
+                if (pj > a_cap) pj = a_cap;
                 pc *= pj;
                 cum_q[i][j] = pc;
             }
@@ -302,16 +326,68 @@ inline KnapsackGroupPlan plan_indirect_knapsack_group(const KnapsackSlotInput* i
     max_reachable = (std::min)(max_reachable, eff_cap);
 
     int target_S = max_reachable;
-    if (eff_cap >= 16 && max_reachable >= 16) {
-        target_S = 16;
-    } else if (eff_cap >= 12 && max_reachable >= 12) {
-        target_S = 12;
-    } else if (eff_cap >= 8 && max_reachable >= 8) {
-        target_S = 8;
-    } else if (eff_cap >= 6 && max_reachable >= 6) {
-        target_S = 6;
+    if (cost_aware) {
+        // Collect all candidate draft survival probabilities in descending order for exact concave E[accepted(S)].
+        float all_q[kIndirectMaxRuns * 7]{};
+        int n_q = 0;
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < max_d[i]; ++j) {
+                if (cum_q[i][j] > 0.0f && n_q < kIndirectMaxRuns * 7) all_q[n_q++] = cum_q[i][j];
+            }
+        }
+        std::sort(all_q, all_q + n_q, [](float a, float b) { return a > b; });
+
+        static constexpr int kBuckets[4] = {6, 8, 12, 16};
+        const float tf = (std::max)(0.01f, cost_cfg->t_fixed);
+        const float cm = (std::max)(0.0f, cost_cfg->c_moe);
+        const float margin = (std::max)(0.0f, cost_cfg->hysteresis_margin);
+
+        auto score_for_S = [&](int S) noexcept -> float {
+            const int take = (std::max)(0, (std::min)(n_q, S - active_anchors));
+            float ea = static_cast<float>(active_anchors);
+            for (int k = 0; k < take; ++k) ea += all_q[k];
+            return ea / (tf + cm * moe_union_expected_experts(S));
+        };
+
+        int best_S = -1;
+        float best_score = -1.0f;
+        int prev_S = -1;
+        float prev_score = -1.0f;
+        for (int bi = 0; bi < 4; ++bi) {
+            const int cand = kBuckets[bi];
+            if (cand < active_anchors || cand > max_reachable || cand > eff_cap) continue;
+            const float sc = score_for_S(cand);
+            if (cand == cost_cfg->prev_target_S) {
+                prev_S = cand;
+                prev_score = sc;
+            }
+            if (best_S < 0 || sc > best_score) {
+                best_S = cand;
+                best_score = sc;
+            }
+        }
+        if (best_S >= 0) {
+            if (prev_S >= 0 && best_S != prev_S && best_score <= prev_score * (1.0f + margin)) {
+                target_S = prev_S;
+            } else {
+                target_S = best_S;
+            }
+        } else {
+            target_S = (std::max)(active_anchors, max_reachable);
+        }
+    } else {
+        if (eff_cap >= 16 && max_reachable >= 16) {
+            target_S = 16;
+        } else if (eff_cap >= 12 && max_reachable >= 12) {
+            target_S = 12;
+        } else if (eff_cap >= 8 && max_reachable >= 8) {
+            target_S = 8;
+        } else if (eff_cap >= 6 && max_reachable >= 6) {
+            target_S = 6;
+        }
+        target_S = (std::max)(active_anchors, target_S);
     }
-    target_S = (std::max)(active_anchors, target_S);
+    out.target_S = target_S;
 
     // Pass 1: greedy marginal-utility stealing down to min_q (0.35 below 12, 0.435 at >= 12).
     while (total < target_S) {
@@ -358,14 +434,14 @@ inline KnapsackGroupPlan plan_indirect_knapsack_group(const KnapsackSlotInput* i
 }
 
 // =================================================================================================
-// CUDA Indirect Consumer Kernel Entry Points (0 spills, sm_86 & sm_89 compatible, 0-ULP exact)
+// CUDA Indirect Consumer Kernel Entry Points (0 B ptxas reg-spills, sm_86 & sm_89 compatible, 0-ULP exact)
 // =================================================================================================
 
 namespace cuda {
 
 /// Sites #11 & #12 helper: materialize per-row QsaAttnPools[n_qsa_stage][S] on GPU from
 /// `d_tbl->qsa[qi_l].attn_pools[d_desc->row_slot[t]]` in 1 tiny launch so `qsa_decode_attn_slots_indirect`
-/// (and worksteal + q4_vec128) runs unchanged at 100% peak speed!
+/// (and worksteal + q4_vec128) runs unchanged at 100% peak speed.
 bool materialize_indirect_qsa_pools_agx(
     const IndirectSlotMapDesc* d_desc, const IndirectSlotTableDev* d_tbl,
     strata::kernels::QsaAttnPools* d_row_pools, int n_qsa_stage, int S, void* stream) noexcept;
@@ -375,7 +451,7 @@ bool qsa_idx_snap_indirect_agx(
     const IndirectSlotMapDesc* d_desc, const IndirectSlotTableDev* d_tbl,
     int qi_l, int64_t nQall, int64_t TS, float* tail_snap_b, int max_runs, void* stream) noexcept;
 
-/// Site #9 (+ Rank 5A TileB R=2): indirect FP32 exact QSA block scoring reading each slot's
+/// Site #9 (+ TileB R=2): indirect FP32 exact QSA block scoring reading each slot's
 /// `idx_pooled`/`idx_dead` ONCE per TileB R=2 query pair (`2x` BW cut, 0-ULP).
 bool qsa_block_scores_indirect_tileb_agx(
     const IndirectSlotMapDesc* d_desc, const IndirectSlotTableDev* d_tbl,
@@ -450,7 +526,7 @@ bool try_qsa_zs_commit_indirect_agx(
     const strata::kernels::QsaShapes& s, const strata::kernels::RopeScaling& scaling,
     void* stream) noexcept;
 
-/// Site #8 (+ Rank 5A TileB R=2): indirect Zero-Shadow TC select (`qsa_indexer_tc_zeroshadow_agx.cu`).
+/// Site #8 (+ TileB R=2): indirect Zero-Shadow TC select (`qsa_indexer_tc_zeroshadow_agx.cu`).
 bool try_qsa_zs_select_indirect_agx(
     const IndirectSlotMapDesc* d_desc, const IndirectSlotTableDev* d_tbl,
     int qi_l, int zs_mode, const float* q_idx, const int32_t* steps,

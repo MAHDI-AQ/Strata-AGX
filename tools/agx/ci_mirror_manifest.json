@@ -75,13 +75,24 @@
     }
   },
   "pytest_targets": [
-    "tools/agx/test_check_public_boundary.py",
+    "tools/agx/test_agx_eval_harnesses.py",
+    "tools/agx/test_ampere_host_affinity.py",
     "tools/agx/test_check_active_flags.py",
+    "tools/agx/test_check_public_boundary.py",
+    "tools/agx/test_check_results_consistency.py",
     "tools/agx/test_local_ci_mirror.py",
+    "tools/agx/test_lora_vision_svd_audit.py",
+    "tools/agx/test_pareto_leaderboard.py",
+    "tools/agx/test_pcie_topology_roi_model.py",
+    "tools/agx/test_quant_pareto_matrix.py",
+    "tools/agx/test_verify_active_kernels.py",
     "tools/test_agx_wizard.py",
     "tools/test_settings_register.py",
-    "tests/test_community_recipes.py"
+    "tests/test_agx_profiles_wizard.py",
+    "tests/test_community_recipes.py",
+    "terminal/serve/test_agx_*.py",
+    "terminal/serve/tests/test_agx_bgen_byield.py",
+    "terminal/serve/tests/test_agx_byield_costgate_cohort_bal.py"
   ],
-  "pytest_hook_target": "tools/agx/test_check_agx_hooks.py",
-  "pytest_hook_filter": "not test_repo_live_hook_budget"
+  "pytest_hook_target": "tools/agx/test_check_agx_hooks.py"
 }

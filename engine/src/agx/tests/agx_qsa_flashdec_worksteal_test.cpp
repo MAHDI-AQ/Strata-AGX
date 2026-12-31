@@ -12,7 +12,7 @@
 //   3. Exact deterministic FP32 online-softmax + 2-pass LSE merge parity across Q4_0, K8V4, FP16,
 //      INT8, and non-resident masked pages:
 //      - max_abs_err < 1e-6 vs FP64 single-pass reference softmax
-//      - 0.0f bit-exact permutation invariance across 64 random tile-execution orders!
+//      - 0.0f bit-exact permutation invariance across 64 random tile-execution orders.
 //   4. default=0 env contract: STRATA_QSA_SPLITKV_WORKSTEAL defaults OFF (untouched upstream path).
 
 #include "strata/agx/env.hpp"
@@ -109,7 +109,7 @@ void test_extreme_skew_210k_vs_4k() {
     constexpr int32_t B = 24;
     constexpr int32_t n_kv = 2;
     constexpr int32_t cap = 262144;
-    // Place the 210K slot in the MIDDLE (slot 13) to prove LPT sorting moves it to tick 0!
+    // Place the 210K slot in the MIDDLE (slot 13) to prove LPT sorting moves it to tick 0.
     int32_t lens[B];
     uint8_t slot_b[B];
     uint8_t row_t[B];
@@ -127,7 +127,7 @@ void test_extreme_skew_210k_vs_4k() {
                                 kWorkstealMaxTiles, kWorkstealMaxSplitsPerRow, hdr, wl);
         verify_worklist_invariants(hdr, wl, lens, B, n_kv, kWorkstealMaxTiles, "4090_210k_skew");
 
-        // Tick-0 LPT invariant: the 210K slot (slot 13) MUST be scheduled first across dozens of SMs!
+        // Tick-0 LPT invariant: the 210K slot (slot 13) MUST be scheduled first across dozens of SMs.
         check(!wl.empty() && wl[0].slot_b == 13 && wl[0].row_idx == 13, "4090 LPT tick-0 must start 210K slot");
         check(hdr.row_num_splits[13] >= 128, "4090 210K slot must fan out across >= 128 splits");
 
@@ -344,7 +344,7 @@ void test_deterministic_lse_merge_parity_and_permutation_invariance() {
     constexpr int32_t G = n_head / n_kv;
     constexpr int32_t HD = 256;
     constexpr int32_t n_q = 6;
-    // Skewed lengths including masked cells, odd tails, and multi-split rows (up to 4096 cells -> ~160 splits!)
+    // Skewed lengths including masked cells, odd tails, and multi-split rows (up to 4096 cells -> ~160 splits)
     const int32_t lens[n_q] = {4096, 2051, 513, 65, 19, 0};
     constexpr int32_t cap = 4096;
     const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
@@ -376,7 +376,7 @@ void test_deterministic_lse_merge_parity_and_permutation_invariance() {
             for (int c = 0; c < L; ++c) {
                 // Inject periodic non-resident masked cells to stress masked online-softmax path.
                 if (L > 64 && (c % 97 == 13)) valid_cell[r][c] = 0;
-                // Inject occasional high-logit needle spikes so softmax dynamic range is wide!
+                // Inject occasional high-logit needle spikes so softmax dynamic range is wide.
                 const float boost = (c == L / 3 || c == (2 * L) / 3) ? 2.8f : 0.6f;
                 for (int kvh = 0; kvh < n_kv; ++kvh) {
                     for (int d = 0; d < HD; ++d) {
@@ -468,7 +468,7 @@ void test_deterministic_lse_merge_parity_and_permutation_invariance() {
                     l_run[hl] = 0.0f;
                 }
 
-                // Exact 64-cell sub-tile online softmax matching qsa_worksteal_worker_kernel!
+                // Exact 64-cell sub-tile online softmax matching qsa_worksteal_worker_kernel.
                 for (int c0 = tile.kv_start; c0 < kv_end; c0 += kWorkstealSubChunk) {
                     const int n_here = std::min(kWorkstealSubChunk, kv_end - c0);
                     for (int hl = 0; hl < G; ++hl) {
@@ -532,7 +532,7 @@ void test_deterministic_lse_merge_parity_and_permutation_invariance() {
             max_abs_err = std::max(max_abs_err, std::fabs(static_cast<double>(canon_out[i]) - ref_attn[i]));
         }
 
-        // Verify exact bit-for-bit permutation invariance across 64 random SM work-stealing orders!
+        // Verify exact bit-for-bit permutation invariance across 64 random SM work-stealing orders.
         uint64_t bit_mismatches = 0;
         std::vector<size_t> perm = canon_order;
         std::vector<float> perm_out;

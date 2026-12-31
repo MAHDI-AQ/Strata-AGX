@@ -4,10 +4,10 @@
 // Self-contained -rdc=false CUDA sidecar TU compiled into strata_kernels:
 // - lora_static_merge_q8_agx / lora_static_merge_bf16_agx: 0.00 MiB static in-place boot merge.
 // - lora_apply_delta_agx: exact FP32 low-rank delta `y += delta_scale * (B_eff @ (A @ x))`:
-//     * delta_scale == 0.0f (default text turn): ZERO kernel launches, 0% throughput overhead!
+//     * delta_scale == 0.0f (default text turn): ZERO kernel launches, 0% throughput overhead.
 //     * delta_scale == -1.0f (vision/multimodal lora_scale=0.0 turn): exact subtraction canceling
-//       the statically merged default LoRA, restoring unperturbed base forward pass!
-// Zero STACK/LOCAL spills on both sm_86 and sm_89.
+//       the statically merged default LoRA, restoring unperturbed base forward pass.
+// Zero ptxas reg-spills on both sm_86 and sm_89.
 
 #include "strata/agx/cuda_dispatch.hpp"
 
@@ -200,7 +200,9 @@ bool lora_apply_delta_agx(const float* d_x_fp32, float* d_y_fp32,
                           const float* d_a, const float* d_b_eff, float* d_mid_scratch,
                           int n_tokens, int in_dim, int out_dim, int rank,
                           float delta_scale, void* stream) noexcept {
-    if (delta_scale == 0.0f || n_tokens <= 0) return true;  // Zero launches on default text turns!
+    if (!std::isfinite(delta_scale)) return false;
+    if (delta_scale == 0.0f || n_tokens <= 0) return true;  // Zero launches on default text turns.
+    if (n_tokens > 65535) return false;
     if (d_x_fp32 == nullptr || d_y_fp32 == nullptr || d_a == nullptr || d_b_eff == nullptr ||
         d_mid_scratch == nullptr) return false;
     if (in_dim <= 0 || out_dim <= 0 || rank <= 0 || rank > kLoraMaxRank) return false;
@@ -208,6 +210,7 @@ bool lora_apply_delta_agx(const float* d_x_fp32, float* d_y_fp32,
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const dim3 grid_a(static_cast<unsigned>(rank), static_cast<unsigned>(n_tokens));
     lora_delta_proj_a_kernel<<<grid_a, 256u, 0, s>>>(d_x_fp32, d_a, d_mid_scratch, in_dim, rank);
+    if (cudaGetLastError() != cudaSuccess) return false;
     const dim3 grid_b(static_cast<unsigned>((out_dim + 255) / 256), static_cast<unsigned>(n_tokens));
     lora_delta_proj_b_add_kernel<<<grid_b, 256u, 0, s>>>(d_mid_scratch, d_b_eff, d_y_fp32, out_dim, rank, delta_scale);
     return cudaGetLastError() == cudaSuccess;

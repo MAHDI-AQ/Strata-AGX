@@ -144,7 +144,7 @@ void test_pow2_prefill_dynamic_range_and_hc_residual_parity() {
     // 2. Correlated HyperConnection residual subtraction benchmark (simulating Layer-20 H_pre * R):
     //    4 correlated streams R_c = base + delta_c where H_pre = [+1.25, -1.20, +0.95, -0.90]
     //    amplifies quantization noise by kappa ~ 6x. Asymptotic 10-bit FP16 vs 7-bit BF16 MSE ratio
-    //    is (2^3)^2 = 64x; verify >= 55x over T_hc=256 tokens with per-stream dynamic outliers!
+    //    is (2^3)^2 = 64x; verify >= 55x over T_hc=256 tokens with per-stream dynamic outliers.
     const int64_t T_hc = 256;
     std::vector<float> hc_src(static_cast<size_t>(T_hc * D));
     std::vector<uint8_t> hc_pack(static_cast<size_t>(T_hc * lay.row_bytes), 0u);
@@ -663,7 +663,7 @@ void test_sm86_green_ctx_planner() {
         CHECK(green_resolve_prefill_sms_from_spec_agx(0, "999,16", 128, 8, 9) == 0, "overflow spec -> 0");
         CHECK(green_resolve_prefill_sms_from_spec_agx(0, "80,2", 82, 8, 6) == 0, "below min partition -> 0");
         CHECK(green_resolve_prefill_sms_from_spec_agx(0, "60,8", 68, 7, 5) == 0, "sm_75 unsupported -> 0");
-        // Verify STRATA_SM86_GREEN_CTX="96,32" & "112,16" map cleanly to prefill_sms=32 & 16 on sm_89 (NEVER 96 PF!)
+        // Verify STRATA_SM86_GREEN_CTX="96,32" & "112,16" map cleanly to prefill_sms=32 & 16 on sm_89 (NEVER 96 PF)
         CHECK(green_resolve_prefill_sms_from_spec_agx(0, "96,32", 128, 8, 9) == 32 &&
               green_resolve_prefill_sms_from_spec_agx(0, "96,32", 128, 8, 9) != 96,
               "sm_89 96,32 assigns 32 PF + 96 DEC (not 96 PF)");
@@ -722,13 +722,13 @@ void test_sm86_w64_4cta_buckets_and_pf_handoff_wc_cpu() {
     // 4. Double-buffer ping-pong & per-slice credit tracker (incl. varying T=1 -> T=4096 & UINT32_MAX wrap)
     {
         Sm86PfHandoffSlotTracker tr{};
-        const auto t1 = tr.acquire_send(1);  // T=1 on slot 0: only slice 0 active!
+        const auto t1 = tr.acquire_send(1);  // T=1 on slot 0: only slice 0 active.
         CHECK(t1.slot == 0 && t1.gen == 1u && t1.wait_free_gen[0] == 0u && t1.wait_free_gen[1] == 0u,
               "first send on slot 0 waits on nothing");
         const auto t2 = tr.acquire_send(4);  // T=4096 on slot 1
         CHECK(t2.slot == 1 && t2.gen == 2u && t2.wait_free_gen[0] == 0u && t2.wait_free_gen[3] == 0u,
               "first send on slot 1 waits on nothing");
-        const auto t3 = tr.acquire_send(4);  // T=4096 back on slot 0: slice 0 waits on gen=1, slices 1..3 wait on 0!
+        const auto t3 = tr.acquire_send(4);  // T=4096 back on slot 0: slice 0 waits on gen=1, slices 1..3 wait on 0.
         CHECK(t3.slot == 0 && t3.gen == 3u && t3.wait_free_gen[0] == 1u &&
               t3.wait_free_gen[1] == 0u && t3.wait_free_gen[2] == 0u && t3.wait_free_gen[3] == 0u,
               "varying T=1 -> T=4096 on slot 0 only waits on previously active slice 0 (zero deadlock)");
@@ -784,7 +784,7 @@ void test_wddm_lockfree_ctrl_and_tracker() {
     CHECK(t2.slot == 1 && t2.gen == 2u && t2.wait_free_gen == 0u, "slot 1 first send idle");
     const auto t3 = tr.acquire_send();
     CHECK(t3.slot == 0 && t3.gen == 3u && t3.wait_free_gen == 1u, "slot 0 second send waits on prior gen 1");
-    tr.mark_consumed(1, 999u);  // mismatched gen must NOT clear in-flight!
+    tr.mark_consumed(1, 999u);  // mismatched gen must NOT clear in-flight.
     const auto t4 = tr.acquire_send();
     CHECK(t4.slot == 1 && t4.gen == 4u && t4.wait_free_gen == 2u, "mismatched mark_consumed keeps in-flight armed");
     tr.mark_consumed(0, 3u);

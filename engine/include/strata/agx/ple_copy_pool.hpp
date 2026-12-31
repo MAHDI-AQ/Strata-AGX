@@ -305,6 +305,10 @@ public:
             if (use_nt) nt_dispatches_.fetch_add(1u, std::memory_order_relaxed);
             return 1u;
         }
+        struct BusyGuard {
+            std::atomic<bool>& flag;
+            ~BusyGuard() noexcept { flag.store(false, std::memory_order_release); }
+        } busy_guard{busy_};
 
         const unsigned need_helpers = n_thr - 1u;
         {

@@ -544,6 +544,154 @@ class TestVisionShmIpc(unittest.TestCase):
             with self.assertRaises(ValueError):
                 vshm.parse_shm_uri(bad)
 
+    def test_race1_fresh_ready_slot_not_stolen_by_gc_before_pin(self) -> None:
+        """Race #1: freshly published SLOT_READY must not be stolen by concurrent GC before pin_cache()."""
+        with tempfile.TemporaryDirectory() as td:
+            ring = vshm.VisionShmRing(num_slots=4, slot_stride_bytes=128 << 10, fallback_dir=Path(td))
+            try:
+                allocs = [ring.allocate_slot(run_gc_on_full=True) for _ in range(4)]
+                self.assertTrue(all(a is not None for a in allocs))
+                flt = _make_deterministic_fp32_bytes(4, 32, seed=71)
+                # Worker 0 finishes item #0 (SLOT_READY) while items #1..#3 are still SLOT_WRITING.
+                ring.write_slot(allocs[0].slot_idx, allocs[0].generation, flt, 4, 2, 2, 32)
+
+                # Worker 1 attempts to allocate from the full 4-slot ring -> triggers gc_stale_slots().
+                stolen = ring.allocate_slot(run_gc_on_full=True)
+                self.assertIsNone(stolen, "GC must not steal a freshly published unpinned SLOT_READY slot")
+
+                # Worker 0 verifies and pins item #0 after the batch completes -> must succeed!
+                meta = ring.verify_slot_ready(allocs[0].slot_idx, allocs[0].generation)
+                self.assertEqual(meta["n_tokens"], 4)
+                self.assertTrue(ring.pin_cache(allocs[0].slot_idx, allocs[0].generation))
+
+                # Cleanup all 4 slots.
+                ring.unpin_cache(allocs[0].slot_idx, allocs[0].generation)
+                for a in allocs[1:]:
+                    ring.release_aborted_write(a.slot_idx, a.generation)
+                for idx in range(ring.num_slots):
+                    self.assertEqual(ring.slot_state(idx)["state"], vshm.SLOT_FREE)
+            finally:
+                ring.close(unlink=True)
+
+    def test_race2_freshly_pinned_slot_protected_from_eviction_until_idle_grace(self) -> None:
+        """Race #2: freshly pinned unleased slot must survive eviction window before bind_slots()."""
+        with tempfile.TemporaryDirectory() as td:
+            ring = vshm.VisionShmRing(num_slots=4, slot_stride_bytes=128 << 10, fallback_dir=Path(td))
+            try:
+                a = ring.allocate_slot(run_gc_on_full=True)
+                self.assertIsNotNone(a)
+                flt = _make_deterministic_fp32_bytes(4, 32, seed=72)
+                pbytes = ring.write_slot(a.slot_idx, a.generation, flt, 4, 2, 2, 32)
+                self.assertTrue(ring.pin_cache(a.slot_idx, a.generation))
+                ref = vshm.ShmSlotRef(ring, a.slot_idx, a.generation, "k_fresh", pbytes, 4)
+                cache = {"k_fresh": (ref, 4)}
+
+                # Another worker tries to evict an idle slot immediately (empty keep set) before bind_slots().
+                evicted = vshm._evict_one_idle_shm_locked(cache, set())
+                self.assertFalse(evicted, "freshly pinned slot must not be evicted within idle grace window")
+                self.assertIn("k_fresh", cache)
+                self.assertTrue(ref.exists())
+
+                # Caller binds the slot to a request descriptor -> must succeed cleanly.
+                desc = vshm.ShmBatchDescriptor(Path(td), pbytes, srv.combined_embeddings_path, srv.write_temporary)
+                desc.bind_slots([ref])
+                self.assertEqual(ring.slot_state(ref.slot_idx)["owner_leases"], 1)
+                desc.unlink(missing_ok=True)
+                self.assertEqual(ring.slot_state(ref.slot_idx)["owner_leases"], 0)
+
+                # Once aged past the idle grace window, the unleased slot MUST be evictable cleanly.
+                old_ns = time.monotonic_ns() - (vshm.EVICT_IDLE_GRACE_NS + 500_000_000)  # past grace window
+                ref.last_touch_ns = old_ns
+                if hasattr(ring, "_slot_touch_ns"):
+                    ring._slot_touch_ns[(ref.slot_idx, ref.generation)] = old_ns
+                evicted_after_grace = vshm._evict_one_idle_shm_locked(cache, set())
+                self.assertTrue(evicted_after_grace, "idle slot aged past grace window must be evicted")
+                self.assertNotIn("k_fresh", cache)
+                self.assertEqual(ring.slot_state(ref.slot_idx)["state"], vshm.SLOT_FREE)
+            finally:
+                ring.close(unlink=True)
+
+    def test_write_handoff_lease_lifecycle_pin_transfer_and_abort_cleanup(self) -> None:
+        """allocate_slot(hold_write_lease=True) protects WRITING->READY even at ready_grace_ns=0."""
+        with tempfile.TemporaryDirectory() as td:
+            ring = vshm.VisionShmRing(num_slots=4, slot_stride_bytes=128 << 10, fallback_dir=Path(td))
+            try:
+                # 1. Allocate with write-handoff lease -> owner_leases == 1 across WRITING->READY.
+                a1 = ring.allocate_slot(hold_write_lease=True)
+                self.assertIsNotNone(a1)
+                self.assertTrue(a1.write_lease_held)
+                self.assertEqual(ring.slot_state(a1.slot_idx)["owner_leases"], 1)
+
+                flt = _make_deterministic_fp32_bytes(4, 32, seed=73)
+                ring.write_slot(a1.slot_idx, a1.generation, flt, 4, 2, 2, 32)
+                self.assertEqual(ring.slot_state(a1.slot_idx)["state"], vshm.SLOT_READY)
+                self.assertEqual(ring.slot_state(a1.slot_idx)["owner_leases"], 1)
+
+                # Even with ready_grace_ns=0, GC MUST NOT steal a write-leased READY slot!
+                self.assertEqual(ring.gc_stale_slots(ready_grace_ns=0), 0)
+                self.assertEqual(ring.slot_state(a1.slot_idx)["generation"], a1.generation)
+
+                # pin_cache atomically sets OWNER_CACHE_PINNED and transfers/releases the write lease to 0.
+                self.assertTrue(ring.pin_cache(a1.slot_idx, a1.generation, release_write_lease=True))
+                st1 = ring.slot_state(a1.slot_idx)
+                self.assertTrue(bool(st1["owner_flags"] & vshm.OWNER_CACHE_PINNED))
+                self.assertEqual(st1["owner_leases"], 0)
+
+                # Second pin (e.g. clone_for_key) does not underflow owner_leases; unpin cleans up cleanly.
+                self.assertTrue(ring.pin_cache(a1.slot_idx, a1.generation))
+                self.assertEqual(ring.cache_pin_count(a1.slot_idx, a1.generation), 2)
+                self.assertFalse(ring.unpin_cache(a1.slot_idx, a1.generation))
+                self.assertTrue(ring.unpin_cache(a1.slot_idx, a1.generation))
+                self.assertEqual(ring.slot_state(a1.slot_idx)["state"], vshm.SLOT_FREE)
+
+                # 2. Aborted write with hold_write_lease=True releases the write lease cleanly to SLOT_FREE.
+                a2 = ring.allocate_slot(hold_write_lease=True)
+                self.assertIsNotNone(a2)
+                self.assertEqual(ring.slot_state(a2.slot_idx)["owner_leases"], 1)
+                self.assertTrue(ring.release_aborted_write(a2.slot_idx, a2.generation))
+                self.assertEqual(ring.slot_state(a2.slot_idx)["state"], vshm.SLOT_FREE)
+                self.assertEqual(ring.slot_state(a2.slot_idx)["owner_leases"], 0)
+
+                # 3. Aborted write while an extra external lease is also held (oleases == 2 -> 1) MUST NOT free slot.
+                a3 = ring.allocate_slot(hold_write_lease=True)
+                self.assertIsNotNone(a3)
+                ring.write_slot(a3.slot_idx, a3.generation, flt, 4, 2, 2, 32)
+                self.assertTrue(ring.acquire_request_lease(a3.slot_idx, a3.generation))
+                self.assertEqual(ring.slot_state(a3.slot_idx)["owner_leases"], 2)
+                self.assertFalse(ring.release_aborted_write(a3.slot_idx, a3.generation))
+                self.assertEqual(ring.slot_state(a3.slot_idx)["state"], vshm.SLOT_READY)
+                self.assertEqual(ring.slot_state(a3.slot_idx)["owner_leases"], 1)
+                # Releasing the external request lease then reclaims to SLOT_FREE.
+                self.assertTrue(ring.release_request_lease(a3.slot_idx, a3.generation))
+                self.assertEqual(ring.slot_state(a3.slot_idx)["state"], vshm.SLOT_FREE)
+
+                # 4. pin_cache(release_write_lease=False) must NOT consume writer lease;
+                #    pin_cache(release_write_lease=True) on a request-leased slot must NOT drop request lease.
+                a4 = ring.allocate_slot(hold_write_lease=True)
+                self.assertIsNotNone(a4)
+                ring.write_slot(a4.slot_idx, a4.generation, flt, 4, 2, 2, 32)
+                self.assertTrue(ring.pin_cache(a4.slot_idx, a4.generation, release_write_lease=False))
+                self.assertEqual(ring.slot_state(a4.slot_idx)["owner_leases"], 1)
+                self.assertTrue(ring.release_aborted_write(a4.slot_idx, a4.generation))
+                self.assertEqual(ring.slot_state(a4.slot_idx)["owner_leases"], 0)
+                self.assertEqual(ring.slot_state(a4.slot_idx)["state"], vshm.SLOT_FREE)
+
+                a5 = ring.allocate_slot(hold_write_lease=False)
+                self.assertIsNotNone(a5)
+                ring.write_slot(a5.slot_idx, a5.generation, flt, 4, 2, 2, 32)
+                self.assertTrue(ring.acquire_request_lease(a5.slot_idx, a5.generation))
+                self.assertEqual(ring.slot_state(a5.slot_idx)["owner_leases"], 1)
+                self.assertTrue(ring.pin_cache(a5.slot_idx, a5.generation, release_write_lease=True))
+                self.assertEqual(ring.slot_state(a5.slot_idx)["owner_leases"], 1)
+                self.assertFalse(ring.release_aborted_write(a5.slot_idx, a5.generation, release_write_lease=True))
+                self.assertEqual(ring.slot_state(a5.slot_idx)["owner_leases"], 1)
+                self.assertFalse(ring.unpin_cache(a5.slot_idx, a5.generation))
+                self.assertTrue(ring.release_request_lease(a5.slot_idx, a5.generation))
+                self.assertEqual(ring.slot_state(a5.slot_idx)["state"], vshm.SLOT_FREE)
+                self.assertEqual(vshm.EVICT_IDLE_GRACE_NS, 2_000_000_000)
+            finally:
+                ring.close(unlink=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,8 +5,8 @@
 // NOTE: Ends with `*_vit.cu` so it does NOT auto-glob into `strata_kernels`; attached cleanly
 // to `strata_vit_own` (`agx_vit_fa2.cmake`) and GPU parity tests (`agx_arch_perf_tests.cmake`).
 //
-// Zero-Spill Microarchitecture (`sm_86` & `sm_89`: 0 B STACK / 0 B LOCAL, 0 `.L2::cache_hint`):
-//   - Supports FP16, BF16, AND compact Q8_0 weights (including row-unaligned `K=4304` Q8_0 blocks!)
+// Zero-Reg-Spill Microarchitecture (`sm_86` & `sm_89`: 0 B STACK / 0 B LOCAL, 0 `.L2::cache_hint`):
+//   - Supports FP16, BF16, AND compact Q8_0 weights (including row-unaligned `K=4304` Q8_0 blocks)
 //     with exact Prime-269 zero-padding (`K=4304 -> K_pad=4352 = 34 * 128`).
 //   - 1-warp = 128-elem zero-SMEM activation quantizer (`amax / 127.0f`, symmetric `[-127, 127]`).
 //   - Dual IMMA tiles:
@@ -91,6 +91,10 @@ __device__ __forceinline__ uint32_t i8_pack_4f32_sat(float a0, float a1, float a
            (static_cast<uint32_t>(i8_cvt_f32_sat_byte(a3)) << 24);
 }
 
+__device__ __forceinline__ float i8_finite_scale(float s) {
+    return isfinite(s) ? s : 0.0f;
+}
+
 __device__ __forceinline__ float i8_warp_max(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -117,7 +121,7 @@ k_vit_int8_quant_16_kgrp128_kernel(const uint16_t* __restrict__ src,
     uint32_t* drow4 = reinterpret_cast<uint32_t*>(dst_i8 + static_cast<size_t>(r) * K_pad);
 
     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
-    if (k + 4 <= K) {
+    if (k + 4 <= K && ((reinterpret_cast<uintptr_t>(srow + k) & 7u) == 0u)) {
         const uint2 s4 = *reinterpret_cast<const uint2*>(srow + k);
         i8_unpack_4src16(s4, dtype, f0, f1, f2, f3);
     } else if (k < K) {
@@ -169,7 +173,11 @@ k_vit_int8_quant_q8_0_kgrp128_kernel(const uint8_t* __restrict__ src_q8,
     if (k + 2 < K) f2 = i8_load_q8_0_elem(src_q8, row_base + static_cast<size_t>(k + 2));
     if (k + 3 < K) f3 = i8_load_q8_0_elem(src_q8, row_base + static_cast<size_t>(k + 3));
 
-    float mx = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+    float mx = 0.0f;
+    if (isfinite(f0)) mx = fmaxf(mx, fabsf(f0));
+    if (isfinite(f1)) mx = fmaxf(mx, fabsf(f1));
+    if (isfinite(f2)) mx = fmaxf(mx, fabsf(f2));
+    if (isfinite(f3)) mx = fmaxf(mx, fabsf(f3));
     mx = i8_warp_max(mx);
 
     const float sc  = (mx > 1e-30f) ? (mx * (1.0f / kVitInt8Max)) : 0.0f;
@@ -187,7 +195,7 @@ k_vit_int8_quant_q8_0_kgrp128_kernel(const uint8_t* __restrict__ src_q8,
 }
 
 // =================================================================================================
-// sm_80+ (`sm_86` / `sm_89`) IMMA.16832.S8.S8 Primitives (0 `.L2::cache_hint` -> Trap #2 = 0)
+// sm_80+ (`sm_86` / `sm_89`) IMMA.16832.S8.S8 Primitives (zero `.L2::cache_hint` on cp.async)
 // =================================================================================================
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -252,7 +260,7 @@ __device__ __forceinline__ void i8_stage_tile(int8_t (&sA)[2][TileDim][64],
 
 #endif
 
-// Kernel 2A: 64x64x64 8-warp (256T, 16 KiB SMEM, 0 B spills on sm_86;sm_89) for small/odd shapes.
+// Kernel 2A: 64x64x64 8-warp (256T, 16 KiB SMEM, 0 B ptxas reg-spills on sm_86;sm_89) for small/odd shapes.
 __global__ void __launch_bounds__(256, 2)
 k_vit_int8_imma_kgrp128_64x64_kernel(const int8_t* __restrict__ A_i8,
                                      const float* __restrict__ scale_x,
@@ -331,15 +339,18 @@ k_vit_int8_imma_kgrp128_64x64_kernel(const int8_t* __restrict__ A_i8,
 
         const size_t sx_off = static_cast<size_t>(g) * static_cast<size_t>(M);
         const size_t sw_off = static_cast<size_t>(g) * static_cast<size_t>(N);
-        const float sx0 = (r0 < M) ? scale_x[sx_off + r0] : 0.0f;
-        const float sx1 = (r1 < M) ? scale_x[sx_off + r1] : 0.0f;
+        const float sx0 = (r0 < M) ? i8_finite_scale(scale_x[sx_off + r0]) : 0.0f;
+        const float sx1 = (r1 < M) ? i8_finite_scale(scale_x[sx_off + r1]) : 0.0f;
         float2 sw_v[4];
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             const int col0 = bn + wn + ni * 8 + (tig << 1);
-            sw_v[ni] = (col0 < N)
-                ? *reinterpret_cast<const float2*>(scale_w + sw_off + col0)
-                : make_float2(0.0f, 0.0f);
+            if (col0 < N) {
+                const float2 raw = *reinterpret_cast<const float2*>(scale_w + sw_off + col0);
+                sw_v[ni] = make_float2(i8_finite_scale(raw.x), i8_finite_scale(raw.y));
+            } else {
+                sw_v[ni] = make_float2(0.0f, 0.0f);
+            }
         }
 
 #pragma unroll
@@ -387,7 +398,7 @@ k_vit_int8_imma_kgrp128_64x64_kernel(const int8_t* __restrict__ A_i8,
 #endif
 }
 
-// Kernel 2B: 128x128x64 16-warp (512T, 32 KiB SMEM, 0 B spills on sm_86;sm_89, 2x L2 reuse!).
+// Kernel 2B: 128x128x64 16-warp (512T, 32 KiB SMEM, 0 B ptxas reg-spills on sm_86;sm_89, 2x L2 reuse).
 // 4x4 warp grid (32x32/warp = 2 M-tiles x 4 N-tiles = 32 outputs/thread -> ~104 regs/thread <= 128).
 __global__ void __launch_bounds__(512, 1)
 k_vit_int8_imma_kgrp128_128x128_kernel(const int8_t* __restrict__ A_i8,
@@ -408,7 +419,7 @@ k_vit_int8_imma_kgrp128_128x128_kernel(const int8_t* __restrict__ A_i8,
     const int wm   = (warp >> 2) * 32; // 0, 32, 64, 96
     const int wn   = (warp & 3) * 32;  // 0, 32, 64, 96
 
-    const int ld_r = tid >> 2;         // 0..127 (exact 1:1 with 512 threads!)
+    const int ld_r = tid >> 2;         // 0..127 (exact 1:1 with 512 threads)
     const int ld_c = tid & 3;          // 0..3
     const int sw_c = ld_c ^ ((ld_r >> 1) & 3);
     const bool full_mn = (bm + 128 <= M) && (bn + 128 <= N);
@@ -497,16 +508,19 @@ k_vit_int8_imma_kgrp128_128x128_kernel(const int8_t* __restrict__ A_i8,
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             const int col0 = bn + wn + ni * 8 + (tig << 1);
-            sw_v[ni] = (col0 < N)
-                ? *reinterpret_cast<const float2*>(scale_w + sw_off + col0)
-                : make_float2(0.0f, 0.0f);
+            if (col0 < N) {
+                const float2 raw = *reinterpret_cast<const float2*>(scale_w + sw_off + col0);
+                sw_v[ni] = make_float2(i8_finite_scale(raw.x), i8_finite_scale(raw.y));
+            } else {
+                sw_v[ni] = make_float2(0.0f, 0.0f);
+            }
         }
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
             const int r0 = bm + wm + mi * 16 + gid;
             const int r1 = r0 + 8;
-            const float sx0 = (r0 < M) ? scale_x[sx_off + r0] : 0.0f;
-            const float sx1 = (r1 < M) ? scale_x[sx_off + r1] : 0.0f;
+            const float sx0 = (r0 < M) ? i8_finite_scale(scale_x[sx_off + r0]) : 0.0f;
+            const float sx1 = (r1 < M) ? i8_finite_scale(scale_x[sx_off + r1]) : 0.0f;
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 total_acc[mi][ni][0] = fmaf(static_cast<float>(grp_acc[mi][ni][0]) * sx0, sw_v[ni].x, total_acc[mi][ni][0]);
@@ -556,12 +570,58 @@ struct Int8WeightEntry {
     float*      d_w_sc  = nullptr;
 };
 
+struct ScopedCudaDevice {
+    int prev = -1;
+    bool switched = false;
+    bool ok = false;
+
+    explicit ScopedCudaDevice(int target) noexcept {
+        if (target < 0) return;
+        const cudaError_t gd = cudaGetDevice(&prev);
+        if (gd == cudaErrorCudartUnloading || gd == cudaErrorContextIsDestroyed) return;
+        if (gd != cudaSuccess) {
+            prev = -1;
+            (void) cudaGetLastError();
+        }
+        if (prev == target) {
+            ok = true;
+            return;
+        }
+        if (cudaSetDevice(target) == cudaSuccess) {
+            switched = true;
+            ok = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+
+    ~ScopedCudaDevice() noexcept {
+        if (switched && prev >= 0) {
+            (void) cudaSetDevice(prev);
+            (void) cudaGetLastError();
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
+
+bool i8_stream_is_capturing(cudaStream_t st) noexcept {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail-closed: never cudaMalloc/cudaFree on capture query error
+    }
+    return cap_st != cudaStreamCaptureStatusNone;
+}
+
 struct Int8DevState {
     int       cc            = 0;
     int8_t*   d_act_i8      = nullptr;
     size_t    act_i8_cap    = 0;
     float*    d_act_scale   = nullptr;
     size_t    act_scale_cap = 0;
+    uint64_t  scratch_epoch = 0;
     std::vector<Int8WeightEntry> weights;
     VitInt8ImmaStats stats{};
 };
@@ -591,11 +651,19 @@ int i8_query_cc_locked(int dev) noexcept {
 }
 
 bool i8_ensure_scratch_locked(Int8DevState& ds, size_t act_bytes, size_t scale_elems,
-                              bool capturing) noexcept {
+                              bool capturing, cudaStream_t st) noexcept {
     const bool need_act = (ds.d_act_i8 == nullptr || ds.act_i8_cap < act_bytes);
     const bool need_sc  = (ds.d_act_scale == nullptr || ds.act_scale_cap < scale_elems);
     if (!need_act && !need_sc) return true;
     if (capturing) return false;
+    const bool freeing_old = (need_act && ds.d_act_i8 != nullptr) || (need_sc && ds.d_act_scale != nullptr);
+    if (freeing_old) {
+        (void) st;
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
     if (need_act) {
         const size_t cap = std::max(act_bytes, kInitActI8Bytes);
         int8_t* nb = nullptr;
@@ -603,6 +671,7 @@ bool i8_ensure_scratch_locked(Int8DevState& ds, size_t act_bytes, size_t scale_e
         if (ds.d_act_i8 != nullptr) (void) cudaFree(ds.d_act_i8);
         ds.d_act_i8 = nb;
         ds.act_i8_cap = cap;
+        ++ds.scratch_epoch;
     }
     if (need_sc) {
         const size_t cap = std::max(scale_elems, kInitActScaleElems);
@@ -611,6 +680,7 @@ bool i8_ensure_scratch_locked(Int8DevState& ds, size_t act_bytes, size_t scale_e
         if (ds.d_act_scale != nullptr) (void) cudaFree(ds.d_act_scale);
         ds.d_act_scale = ns;
         ds.act_scale_cap = cap;
+        ++ds.scratch_epoch;
     }
     return true;
 }
@@ -662,6 +732,7 @@ bool vit_int8_imma_sm86_register_weight(int device, const void* key_ptr, const v
                                         int src_dtype, int rows, int cols, const char* name,
                                         void* stream) noexcept {
     if (device < 0 || device >= kMaxDevs || key_ptr == nullptr || d_src == nullptr) return false;
+    if (rows <= 0 || cols <= 0 || (cols % 4) != 0) return false;
     if (src_dtype != kVitInt8SrcF16 && src_dtype != kVitInt8SrcBF16 && src_dtype != kVitInt8SrcQ8_0) {
         return false;
     }
@@ -674,19 +745,23 @@ bool vit_int8_imma_sm86_register_weight(int device, const void* key_ptr, const v
     std::lock_guard<std::mutex> lk(i8_global().mu);
     const int cc = i8_query_cc_locked(device);
     if (cc < 80) return false;
-    if (cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) return false;
 
     auto& ds = i8_global().dev[device];
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    (void) i8_ensure_scratch_locked(ds, kInitActI8Bytes, kInitActScaleElems, /*capturing=*/false);
+    if (i8_stream_is_capturing(st)) return false;
+    (void) i8_ensure_scratch_locked(ds, kInitActI8Bytes, kInitActScaleElems, /*capturing=*/false, st);
 
     const int k_pad = vit_fp8_ceil128(cols);
     const int n_grp = k_pad / kVitInt8KGrpSize;
 
     for (auto it = ds.weights.begin(); it != ds.weights.end(); ++it) {
         if (it->key_ptr == key_ptr) {
-            if (st != nullptr) (void) cudaStreamSynchronize(st);
-            else               (void) cudaStreamSynchronize(nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
             const size_t old_i8 = static_cast<size_t>(it->rows) * static_cast<size_t>(it->k_pad);
             const size_t old_sc = static_cast<size_t>(it->n_grp) * static_cast<size_t>(it->rows) * sizeof(float);
             if (it->d_w_i8) { (void) cudaFree(it->d_w_i8); it->d_w_i8 = nullptr; if (ds.stats.weight_i8_bytes >= old_i8) ds.stats.weight_i8_bytes -= old_i8; }
@@ -738,6 +813,8 @@ bool vit_int8_imma_sm86_gemm(int device, const void* key_ptr, const void* d_a_16
     std::lock_guard<std::mutex> lk(i8_global().mu);
     const int cc = i8_query_cc_locked(device);
     if (cc < 80) return false;
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) return false;
     auto& ds = i8_global().dev[device];
 
     const Int8WeightEntry* we = nullptr;
@@ -747,17 +824,11 @@ bool vit_int8_imma_sm86_gemm(int device, const void* key_ptr, const void* d_a_16
     if (we == nullptr || we->d_w_i8 == nullptr || we->d_w_sc == nullptr) return false;
 
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    bool capturing = true;
-    if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess) {
-        capturing = (cap_st != cudaStreamCaptureStatusNone);
-    } else {
-        (void) cudaGetLastError();
-    }
+    const bool capturing = i8_stream_is_capturing(st);
 
     const size_t act_bytes   = static_cast<size_t>(M) * static_cast<size_t>(we->k_pad);
     const size_t scale_elems = static_cast<size_t>(we->n_grp) * static_cast<size_t>(M);
-    if (!i8_ensure_scratch_locked(ds, act_bytes, scale_elems, capturing)) {
+    if (!i8_ensure_scratch_locked(ds, act_bytes, scale_elems, capturing, st)) {
         ++ds.stats.fallbacks;
         return false;
     }
@@ -789,14 +860,26 @@ bool vit_int8_imma_sm86_gemm(int device, const void* key_ptr, const void* d_a_16
     return true;
 }
 
+uint64_t vit_int8_imma_sm86_scratch_epoch(int device) noexcept {
+    if (device < 0 || device >= kMaxDevs) return 0ull;
+    std::lock_guard<std::mutex> lk(i8_global().mu);
+    return i8_global().dev[device].scratch_epoch;
+}
+
 void vit_int8_imma_sm86_release_device(int device) noexcept {
     if (device < 0 || device >= kMaxDevs) return;
-    int cur_dev = -1;
-    const cudaError_t gd = cudaGetDevice(&cur_dev);
-    if (gd == cudaErrorCudartUnloading) return;
     std::lock_guard<std::mutex> lk(i8_global().mu);
     auto& ds = i8_global().dev[device];
-    if (cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    const int cc_keep = ds.cc;
+    const uint64_t next_epoch = ds.scratch_epoch + 1ull;
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok) {
+        ds = Int8DevState{};
+        ds.cc = cc_keep;
+        ds.scratch_epoch = next_epoch;
+        return;
+    }
+    (void) cudaDeviceSynchronize();
     for (auto& e : ds.weights) {
         if (e.d_w_i8) (void) cudaFree(e.d_w_i8);
         if (e.d_w_sc) (void) cudaFree(e.d_w_sc);
@@ -804,12 +887,9 @@ void vit_int8_imma_sm86_release_device(int device) noexcept {
     ds.weights.clear();
     if (ds.d_act_i8)    (void) cudaFree(ds.d_act_i8);
     if (ds.d_act_scale) (void) cudaFree(ds.d_act_scale);
-    const int cc_keep = ds.cc;
     ds = Int8DevState{};
     ds.cc = cc_keep;
-    if (gd == cudaSuccess && cur_dev >= 0 && cur_dev != device) {
-        (void) cudaSetDevice(cur_dev);
-    }
+    ds.scratch_epoch = next_epoch;
     (void) cudaGetLastError();
 }
 

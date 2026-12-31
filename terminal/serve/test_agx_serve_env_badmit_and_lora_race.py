@@ -2,7 +2,7 @@
   1. `cfg["env"]` `STRATA_*` propagation into all Python sidecars without shell export.
   2. `STRATA_BADMIT_*` / `STRATA_QWEN4_BADMIT_*` alias harmonization & 24-request `AdmitTicket` coalescing.
   3. Per-request `_agx_has_vision` isolation (zero race on shared `self.embeddings`).
-  4. Red-Team #34 `exclusive_solo` non-terminal finish guard in `badmit.py`.
+  4. Regression guard for `exclusive_solo` non-terminal finish handling in `badmit.py`.
 """
 from __future__ import annotations
 

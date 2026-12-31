@@ -606,6 +606,7 @@ def test_mock_end_to_end_evaluation_and_cli_receipts(tmp_path: Path):
         lora_transport=lora_transport,
         vision_runner=vision_runner,
         stream_transport=stream_transport,
+        allow_unsafe_exec=True,
     )
 
     assert all(rp == (1.0, 1.0) for rp in seen_rp)

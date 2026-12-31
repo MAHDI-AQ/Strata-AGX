@@ -34,10 +34,25 @@ import threading
 import weakref
 from typing import Any, Callable, Mapping, Sequence
 
-try:
-    import numpy as _np  # type: ignore[import-not-found]
-except Exception:
-    _np = None
+_NP_SENTINEL = object()
+_NP_CACHE: Any = _NP_SENTINEL
+
+
+def _get_np():
+    global _NP_CACHE
+    if _NP_CACHE is _NP_SENTINEL:
+        try:
+            import numpy as _np_mod  # type: ignore[import-not-found]
+            _NP_CACHE = _np_mod
+        except Exception:
+            _NP_CACHE = None
+    return _NP_CACHE
+
+
+def __getattr__(name: str):
+    if name == "_np":
+        return _get_np()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SHM_GRAMMAR_MASK_MAGIC = 0x4B534D57  # "WMSK" little-endian
 SHM_GRAMMAR_MASK_VERSION = 1
@@ -377,9 +392,10 @@ class ShmGrammarMaskPool:
 
         # Pre-slice zero-copy NumPy int32 row views (or raw memoryview fallback when numpy unavailable).
         self._mv = memoryview(self._buf)
-        if _np is not None:
+        np = _get_np()
+        if np is not None:
             slab_mv = self._mv[self.slab_offset : self.total_bytes]
-            self._np_slab = _np.frombuffer(slab_mv, dtype=_np.int32).reshape(
+            self._np_slab = np.frombuffer(slab_mv, dtype=np.int32).reshape(
                 self.max_slots, 2, self.max_rows_per_slot, self.words_per_row
             )
         else:
@@ -772,8 +788,9 @@ class ParallelGrammarMaskDispatcher:
         cols = self.pool.words_per_row
         buf = self._t1_scratch
         if buf is None or buf.shape[0] < need or buf.shape[1] != cols:
+            np = _get_np()
             cap = max(need, 8)
-            buf = _np.zeros((cap, cols), dtype=_np.int32)
+            buf = np.zeros((cap, cols), dtype=np.int32)
             self._t1_scratch = buf
             self.t1_scratch_allocs += 1
         view = buf[:need]
@@ -842,7 +859,7 @@ class ParallelGrammarMaskDispatcher:
                 and getattr(ctrl, "schema_active", False)
                 and not eff_drafts
                 and matcher is not None
-                and _np is not None
+                and _get_np() is not None
             ):
                 buf_idx, views = self.pool.begin_slot_write(slot, 1)
                 tier1_items.append((slot, req_gen, ctrl, buf_idx, views[0]))

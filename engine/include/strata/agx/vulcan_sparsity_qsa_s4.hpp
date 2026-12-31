@@ -5,17 +5,17 @@
 //
 // Microarchitecture & Coherency Invariants:
 //   - Split-Plane 72 B/blk storage (<= 80 B/blk cap; -50.0% vs 144 B/blk INT8, -85.9% vs FP32):
-//       * `codes_s4[max_blocks][64 B]`  (16B-aligned; 2 blocks = 128B L2 sector; append-time [tid][grp] transpose!)
+//       * `codes_s4[max_blocks][64 B]`  (16B-aligned; 2 blocks = 128B L2 sector; append-time [tid][grp] transpose)
 //       * `scales_f16[max_blocks][8 B]` (4x IEEE FP16 per-K_GRP=32 scales = amax/7.0f)
 //   - Symmetric [-7, +7] 4-bit quantization (avoids -8 asymmetry).
 //   - ZERO SMEM & ZERO ldmatrix for keys in Stage-1: 32 warp lanes issue ONE 100%-coalesced
 //     `uint4` load (`ld.global.L1::evict_first.L2::cache_hint.v4.u32` — STRICTLY NO `.nc` / `__ldg`
-//     on mutable pooled KV buffers!) reading 8 blocks x 64B = 512B (4 contiguous 128B sectors)
+//     on mutable pooled KV buffers) reading 8 blocks x 64B = 512B (4 contiguous 128B sectors)
 //     directly into `{a_g0, a_g1, a_g2, a_g3}` matching `IMMA.8832.S4.S4`!
 //   - Configurable oversampling (`STRATA_QSA_COARSE_S4_OVERSAMPLE`, 2..8, default 4 -> 2,048 coarse
 //     candidates) feeding exact Stage-2 FP32 rescoring (bit-exact `block_scores_kernel` math +
 //     exact `dead + 1e9f` tail) -> >= 99.9% top-K recall, 100% 128K/262K needle retention,
-//     0 B STACK/LOCAL spills on sm_86 & sm_89, 100% CUDA-Graph-capture safe.
+//     0 B ptxas reg-spills on sm_86 & sm_89, 100% CUDA-Graph-capture safe.
 
 #include "strata/agx/qsa_indexer_tc.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"

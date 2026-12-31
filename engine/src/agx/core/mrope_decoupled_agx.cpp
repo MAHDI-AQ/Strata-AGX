@@ -28,7 +28,7 @@ struct MropeDecoupledState {
     std::atomic<bool> force_global_table{false};
     std::array<std::atomic<int32_t>, kMropeMaxSlots> slot_deltas{};
     std::atomic<int32_t> solo_delta{0};
-    // Lock-free pure-text fast-path masks: 0 mutex locks and 0 H2D copies when no vision slot is active!
+    // Lock-free pure-text fast-path masks: 0 mutex locks and 0 H2D copies when no vision slot is active.
     std::atomic<uint64_t> active_vision_bits{0};
     std::atomic<bool>     solo_vision_active{false};
     std::atomic<uint64_t> slot_reg_bits{0};
@@ -41,7 +41,7 @@ struct MropeDecoupledState {
     };
     std::array<Boundary3D, kMropeMaxSlots + 1> boundaries{};  // [0..63]=slot, [64]=solo
 
-    // Lock-free fixed MTP pointer -> slot table (written under `mu` only at init/teardown; read lock-free!).
+    // Lock-free fixed MTP pointer -> slot table (written under `mu` only at init/teardown; read lock-free).
     struct MtpSlotEntry {
         std::atomic<const void*> ptr{nullptr};
         std::atomic<int32_t>     slot{-2};
@@ -55,7 +55,7 @@ struct MropeDecoupledState {
 
 #ifndef STRATA_MROPE_DECOUPLED_CPU_STANDALONE
     // Per-device LOCAL GPU VRAM slot-record slabs (`2,080 B`/GPU = 65 * 32 B) + pinned host mirror.
-    // Eliminates uncached PCIe `cudaHostAllocMapped` reads during decode (100% L2-resident ~20 ns!).
+    // Eliminates uncached PCIe `cudaHostAllocMapped` reads during decode (100% L2-resident ~20 ns).
     // Intentionally leak-safe on process exit (Anti-Xid static-dtor invariant).
     int32_t* h_slot_deltas = nullptr;
     std::array<std::atomic<int32_t*>, kMropeMaxDevices> d_dev_slot_deltas{};
@@ -170,7 +170,7 @@ int32_t* ensure_dev_deltas_locked(MropeDecoupledState& st, int dev) noexcept {
         return nullptr;
     }
     // Sync on dedicated non-blocking upload stream so initial `{0, -1, ...}` table is globally
-    // visible to every `cudaStreamNonBlocking` decode stream before first capture/launch!
+    // visible to every `cudaStreamNonBlocking` decode stream before first capture/launch.
     if (cudaMemcpyAsync(dptr, st.h_slot_deltas, MropeDecoupledState::kSlabBytes,
                         cudaMemcpyHostToDevice, ustream) != cudaSuccess ||
         cudaStreamSynchronize(ustream) != cudaSuccess) {
@@ -187,7 +187,7 @@ void publish_record_to_devices_locked(MropeDecoupledState& st, int idx, int32_t 
                                       const MropeDecoupledState::Boundary3D& b) noexcept {
     if (idx < 0 || idx > kMropeMaxSlots) return;
     if (st.h_slot_deltas == nullptr) return;
-    if (host_record_equals(st.h_slot_deltas, idx, delta, b)) return;  // dirty-skip no-op!
+    if (host_record_equals(st.h_slot_deltas, idx, delta, b)) return;  // dirty-skip no-op.
     fill_host_record(st.h_slot_deltas, idx, delta, b);
     const size_t elem_off = static_cast<size_t>(idx) * static_cast<size_t>(kMropeSlotStride);
     constexpr size_t kRecBytes = static_cast<size_t>(kMropeSlotStride) * sizeof(int32_t);
@@ -427,7 +427,7 @@ bool mrope_decoupled_upload_pf_agx(int dev,
     }
     const strata::core::OnDevice on(dev);
     const size_t bytes = static_cast<size_t>(upload_cells) * 3u * sizeof(int32_t);
-    // Sync ONLY the dedicated mrope upload stream (NEVER cudaDeviceSynchronize across active decode!).
+    // Sync ONLY the dedicated mrope upload stream (NEVER cudaDeviceSynchronize across active decode).
     if (cudaMemcpyAsync(d_mrope_pf, mrope_host, bytes, cudaMemcpyHostToDevice, ustream) != cudaSuccess ||
         cudaStreamSynchronize(ustream) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -495,7 +495,7 @@ const int32_t* mrope_decoupled_delta_base_dev_ptr_agx(int dev) noexcept {
         }
     }
     if (dev < 0 || dev >= kMropeMaxDevices) return nullptr;
-    // Lock-free fast path (safe under `cudaStreamCaptureModeGlobal`, 0 mutex locks!).
+    // Lock-free fast path (safe under `cudaStreamCaptureModeGlobal`, 0 mutex locks).
     if (int32_t* fast = st.d_dev_slot_deltas[static_cast<size_t>(dev)].load(std::memory_order_acquire)) {
         return fast;
     }
@@ -574,7 +574,7 @@ void mrope_decoupled_set_slot_delta_agx(int slot, int32_t delta) noexcept {
     if (slot < 0 || slot >= kMropeMaxSlots) return;
     auto& st = state();
     const uint64_t bit = uint64_t{1} << static_cast<unsigned>(slot);
-    // Lock-free pure-text dirty-skip: 0 mutexes & 0 H2D copies when slot is already clean text!
+    // Lock-free pure-text dirty-skip: 0 mutexes & 0 H2D copies when slot is already clean text.
     if (delta == 0 && (st.active_vision_bits.load(std::memory_order_acquire) & bit) == 0ULL) {
         return;
     }
@@ -689,7 +689,7 @@ void mrope_decoupled_slot_boundary_agx(int slot, int32_t& boundary_cell, int32_t
 int32_t mrope_decoupled_mtp_delta_agx(const void* mtp_ptr) noexcept {
     if (!env().mrope_decoupled_prefill || mtp_ptr == nullptr) return 0;
     auto& st = state();
-    // 1-instruction lock-free pure-text fast path: 0 mutexes, 0 scans on 100% pure-text decode!
+    // 1-instruction lock-free pure-text fast path: 0 mutexes, 0 scans on 100% pure-text decode.
     if (st.active_vision_bits.load(std::memory_order_acquire) == 0ULL &&
         !st.solo_vision_active.load(std::memory_order_acquire)) {
         return 0;

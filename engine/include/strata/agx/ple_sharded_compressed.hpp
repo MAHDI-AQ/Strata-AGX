@@ -146,7 +146,7 @@ inline constexpr uint32_t ple_compact_scale_bytes(PleCompactMode mode, uint32_t 
 ///   - `head_dim = 128`: BF16 = 256 B (2.0000 B/e), Q8_0 = 136 B (1.0625 B/e), Int4-LUT = 72 B (0.5625 B/e).
 ///   - `head_dim = 160`: BF16 = 320 B (2.0000 B/e), Q8_0 = 172 B (1.0750 B/e), Int4-LUT = 92 B (0.5750 B/e).
 inline constexpr uint32_t ple_compact_row_stride_dev(PleCompactMode mode, uint32_t head_dim) noexcept {
-    return ple_compact_qs_bytes(mode, head_dim) + ple_compact_scale_bytes(mode, head_dim);
+    return ple_compact_align4(ple_compact_qs_bytes(mode, head_dim) + ple_compact_scale_bytes(mode, head_dim));
 }
 
 inline constexpr uint32_t ple_host_row_stride(PleHostTableFormat fmt, uint32_t head_dim) noexcept {
@@ -196,7 +196,7 @@ inline constexpr PleFastDiv32 ple_make_fast_div32(uint32_t d) noexcept {
         ++l;
     }
     if ((d & (d - 1u)) == 0u) {
-        // Power of two: d == 2^l (l >= 1). Formula (0 + (x >> 1)) >> (l - 1) == x >> l!
+        // Power of two: d == 2^l (l >= 1). Formula (0 + (x >> 1)) >> (l - 1) == x >> l.
         fd.m = 0u;
         fd.sh = l - 1u;
         return fd;
@@ -229,7 +229,7 @@ inline constexpr bool ple_compact_bijective_ok(uint64_t local_n_rows, uint32_t n
 }
 
 /// Select the maximum number of 4-way sets fitting strictly inside `budget_bytes` (including BOTH
-/// `4 * rb_dev` data slots AND `4 B` `tag4` directory per set!) while guaranteeing 8-bit tag bijection.
+/// `4 * rb_dev` data slots AND `4 B` `tag4` directory per set) while guaranteeing 8-bit tag bijection.
 inline uint32_t ple_compact_select_n_sets(uint64_t budget_bytes, PleCompactMode mode,
                                           uint32_t head_dim, uint64_t local_n_rows) noexcept {
     if (budget_bytes == 0ull || head_dim == 0u || (head_dim & 31u) != 0u || local_n_rows == 0ull) return 0u;
@@ -277,7 +277,7 @@ inline uint64_t ple_compact_resolve_per_gpu_mib(uint64_t total_cache_mib, uint64
 ///   - Exact 0.0 (code 7)
 ///   - 8 positive quantiles (codes 8..15)
 /// Pairing with a signed fp16 block scale `d` (choosing +d vs -d per 32-element block at promotion
-/// time) unlocks both 7-neg/8-pos and 8-neg/7-pos asymmetry at zero extra metadata bytes!
+/// time) unlocks both 7-neg/8-pos and 8-neg/7-pos asymmetry at zero extra metadata bytes.
 inline constexpr float kPleInt4Lut[16] = {
     -1.00000000f, -0.69619280f, -0.52507305f, -0.39491749f,
     -0.28444138f, -0.18477343f, -0.09105004f,  0.00000000f,
@@ -564,7 +564,7 @@ inline void ple_decode_host_row_f32(const uint8_t* host_row, PleHostTableFormat 
         }
         return;
     }
-    // GGML_IQ4_NL (split-half nibble order: j and j + 16!)
+    // GGML_IQ4_NL (split-half nibble order: j and j + 16)
     for (uint32_t b = 0u; b < nblk; ++b) {
         const uint8_t* blk = host_row + static_cast<size_t>(b) * 18u;
         uint16_t d_h = 0u;
@@ -859,7 +859,7 @@ public:
         const int empty_way = ple_compact_find_way(cur_t4, kPleCompactEmptyTag);
         // Only apply TinyLFU Bloom admission gate when the 4-way set is full (eviction protection).
         // Empty ways fill immediately with clock=0 (first victim if hotter rows arrive) so cold VRAM
-        // slots are never left idle while warming up!
+        // slots are never left idle while warming up.
         if (empty_way < 0 && !force_admit && !is_hot_bigram && !bloom_test_and_set(local_row)) {
             return false;
         }
@@ -978,11 +978,11 @@ struct PleShardedDevDesc {
     PleShardedShardDev shards[kPleCompactMaxShards] = {};
 };
 
-/// Vectorized 0-spill Q8_0 sharded gather + dequant kernel dispatch (CUDA-Graph-capture safe).
+/// Vectorized 0-reg-spill Q8_0 sharded gather + dequant kernel dispatch (CUDA-Graph-capture safe).
 void ple_gather_q8_0_sharded_agx(const uint32_t* row_ids, int64_t n_total_rows,
                                  const PleShardedDevDesc& cache, float* out_fp32, void* stream) noexcept;
 
-/// Vectorized 0-spill Int4-LUT (NF4) sharded gather + dequant kernel dispatch (CUDA-Graph-capture safe).
+/// Vectorized 0-reg-spill Int4-LUT (NF4) sharded gather + dequant kernel dispatch (CUDA-Graph-capture safe).
 void ple_gather_int4_sharded_agx(const uint32_t* row_ids, int64_t n_total_rows,
                                  const PleShardedDevDesc& cache, float* out_fp32, void* stream) noexcept;
 
@@ -1001,7 +1001,7 @@ void ple_install_promoted_compact_agx(const uint8_t* d_prom_rows, const uint32_t
 
 /// Exact host-side CPU emulation of `ple_gather_{q8_0,int4}_sharded_agx_kernel`:
 /// verifies routing, SWAR quotient lookup, non-P2P fail-closed fallback (never touching non-P2P shard
-/// pointers!), OOB zero-fill, and 0-ULP dequant parity offline without GPUs.
+/// pointers), OOB zero-fill, and 0-ULP dequant parity offline without GPUs.
 struct PleShardedCpuGatherStats {
     uint64_t vram_hits          = 0ull;
     uint64_t uva_misses         = 0ull;

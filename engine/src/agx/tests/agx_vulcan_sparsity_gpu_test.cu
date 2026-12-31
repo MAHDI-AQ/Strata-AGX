@@ -160,11 +160,12 @@ __global__ void l2_scrub_kernel(uint4* __restrict__ buf, size_t n, uint32_t seed
 void flush_l2(uint4* d_scrub, size_t n_u4, uint32_t seed, cudaStream_t st) {
     const unsigned blk = static_cast<unsigned>(std::min<size_t>((n_u4 + 255) / 256, 65535));
     l2_scrub_kernel<<<blk, 256, 0, st>>>(d_scrub, n_u4, seed);
+    CK(cudaGetLastError());
 }
 
 #ifdef VULCAN_STANDALONE_NVCC
 // Fast standalone reference kernels matching upstream Q8_0 MMVQ and FP32 QSA block_scores for quick
-// 15-second direct-nvcc iteration (full CMake build links directly to real upstream strata_kernels!).
+// 15-second direct-nvcc iteration (full CMake build links directly to real upstream strata_kernels).
 __global__ void standalone_q8_0_mmvq_kernel(const uint8_t* __restrict__ w_q8,
                                             const uint8_t* __restrict__ x_q8_1,
                                             float* __restrict__ y,
@@ -227,6 +228,7 @@ static void ref_q8_0_mmvq_dispatch(const void* w, const void* x, float* y, int n
     const dim3 grid(static_cast<unsigned>((n_out + 3) / 4), static_cast<unsigned>(ncols));
     standalone_q8_0_mmvq_kernel<<<grid, 128, 0, st>>>(
         static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(x), y, n_in, n_out, ncols);
+    CK(cudaGetLastError());
 }
 
 static void ref_qsa_fp32_select_dispatch(const float* d_pooled, const float* d_dead, const float* d_q,
@@ -235,6 +237,7 @@ static void ref_qsa_fp32_select_dispatch(const float* d_pooled, const float* d_d
                                          float* d_scores, int32_t* d_ids, cudaStream_t st, bool compute_ids) {
     const dim3 grid(static_cast<unsigned>((max_blocks + 7) / 8), static_cast<unsigned>(nq));
     standalone_qsa_fp32_scores_kernel<<<grid, 256, 0, st>>>(d_pooled, d_dead, d_q, d_steps, max_blocks, d_scores);
+    CK(cudaGetLastError());
     if (!compute_ids) return;
     CK(cudaStreamSynchronize(st));
     std::vector<float> hs(static_cast<size_t>(nq) * max_blocks);
@@ -295,7 +298,7 @@ bool run_test0_silicon_identity(cudaStream_t st) {
         X[i] = static_cast<float>(xdist(rng));
         X_bf16[i] = vulcan_host_f32_to_bf16(X[i]);
     }
-    // Unit-scale Q8_1 blocks (d=1.0) so integer arithmetic is 100.00% bit-exact (max_abs_err == 0.0f)!
+    // Unit-scale Q8_1 blocks (d=1.0) so integer arithmetic is 100.00% bit-exact (max_abs_err == 0.0f)
     std::vector<Q8_1Blk> xq(kN * 2);
     for (int c = 0; c < kN; ++c) {
         for (int b = 0; b < 2; ++b) {
@@ -321,7 +324,7 @@ bool run_test0_silicon_identity(cudaStream_t st) {
         }
     }
 
-    // Pack all 1,000 tiles (as one 16,000 x 64 matrix!) and compare GPU vs exact CPU reference!
+    // Pack all 1,000 tiles (as one 16,000 x 64 matrix) and compare GPU vs exact CPU reference.
     constexpr int kOutAll = kTrials * kM;
     std::vector<VulcanSpInt8K32Tile> pk32;
     std::vector<VulcanSpInt8K64Tile> pk64;
@@ -341,7 +344,7 @@ bool run_test0_silicon_identity(cudaStream_t st) {
     vulcan_ref_gemm_w4a8_24_k32(pw4.data(), xq.data(), ref_w4.data(), kOutAll, kK, kN);
     vulcan_ref_gemm_bf16_24_k32(pbf.data(), X_bf16.data(), ref_bf.data(), kOutAll, kK, kN);
 
-    // Also compute exact dense FP32 reference for W_all * X^T (since W_all is ALREADY pre-2:4-zeroed with integers in [-7,+7]!)
+    // Also compute exact dense FP32 reference for W_all * X^T (since W_all is ALREADY pre-2:4-zeroed with integers in [-7,+7])
     std::vector<float> ref_exact(kN * kOutAll, 0.0f);
     for (int c = 0; c < kN; ++c) {
         for (int r = 0; r < kOutAll; ++r) {
@@ -387,7 +390,7 @@ bool run_test0_silicon_identity(cudaStream_t st) {
     d_y.zero();
     if (!launch_vulcan_bf16_24_k32_gemm(d_bf.ptr, d_xbf.ptr, d_y.ptr, kOutAll, kK, kN, st)) return false;
     CK(cudaStreamSynchronize(st));
-    // Pre-2:4-zeroed exact integers in BF16 have ZERO quantization error -> EXACT 0.000000 vs dense FP32!
+    // Pre-2:4-zeroed exact integers in BF16 have ZERO quantization error -> EXACT 0.000000 vs dense FP32.
     if (!check_err("HMMA.SP.16832.BF16 (0-ULP)", ref_exact, 0.0f)) return false;
 
     return true;
@@ -402,7 +405,7 @@ bool run_suite1_mtp24(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
     std::mt19937 rng(404040u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // 1. Odd-tail dual-canary across ncols in {1, 3, 7, 13, 24} and GPU compressor parity!
+    // 1. Odd-tail dual-canary across ncols in {1, 3, 7, 13, 24} and GPU compressor parity.
     constexpr int kOut = 2048, kIn = 2048;
     std::vector<float> W(static_cast<size_t>(kOut) * kIn);
     for (float& w : W) w = nd(rng);
@@ -434,7 +437,7 @@ bool run_suite1_mtp24(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
         GuardedBuf<Q8_1Blk> d_xq; d_xq.alloc(xq.size()); d_xq.upload(xq);
         GuardedBuf<float> d_y; d_y.alloc(static_cast<size_t>(nc) * kOut);
 
-        // Unregistered dummy pointer MUST return false immediately (0.000000 trunk KL invariant!)
+        // Unregistered dummy pointer MUST return false immediately (0.000000 trunk KL invariant)
         if (try_vulcan_mtp24_mmvq(8, d_xr.ptr, d_xq.ptr, d_y.ptr, kIn, kOut, nc, st)) {
             std::fprintf(stderr, "FAIL: unregistered ptr intercepted!\n");
             return false;
@@ -486,13 +489,13 @@ bool run_suite1_mtp24(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
             std::fprintf(stderr, "FAIL Suite 1d: register calib collector failed\n");
             return false;
         }
-        // Mode-5 collector MUST return false so upstream dense native_mmvq executes bit-identically!
+        // Mode-5 collector MUST return false so upstream dense native_mmvq executes bit-identically.
         if (try_vulcan_mtp24_mmvq(8, d_q8.ptr, d_xq_cal.ptr, d_y_cal.ptr, kIn, kOut, kCalCols, st)) {
             std::fprintf(stderr, "FAIL Suite 1d: mode=5 collector must return false (dense passthrough)!\n");
             return false;
         }
         CK(cudaStreamSynchronize(st));
-        // Teardown triggers automatic W24C flush (same call site as MtpDrafter::~MtpDrafter()!)
+        // Teardown triggers automatic W24C flush (same call site as MtpDrafter::~MtpDrafter())
         vulcan_mtp24_release_device(0);
 
         VulcanWandaCalibTable loaded;
@@ -528,7 +531,7 @@ bool run_suite1_mtp24(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
                     rel_err);
     }
 
-    // 2. Cold-L2 ABBA microbenchmark on realistic blk.40 q_proj [8192, 2048] at T=1 and T=8!
+    // 2. Cold-L2 ABBA microbenchmark on realistic blk.40 q_proj [8192, 2048] at T=1 and T=8.
     constexpr int kQOut = 8192, kQIn = 2048;
     std::vector<float> Wq(static_cast<size_t>(kQOut) * kQIn);
     for (float& v : Wq) v = nd(rng);
@@ -551,7 +554,8 @@ bool run_suite1_mtp24(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
         cudaEvent_t ev0, ev1;
         CK(cudaEventCreate(&ev0)); CK(cudaEventCreate(&ev1));
         auto time_cold = [&](auto fn) -> double {
-            const bool qsan = (std::getenv("VULCAN_TEST_QUICK_SAN") != nullptr);
+            const char* qsan_env = std::getenv("VULCAN_TEST_QUICK_SAN");
+    const bool qsan = (qsan_env != nullptr && std::atoi(qsan_env) != 0);
             const int n_it = qsan ? 1 : 12;
             const int skip = qsan ? 0 : 2;
             std::vector<float> ms_list;
@@ -636,7 +640,7 @@ bool run_suite2_qsa_s4(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
                 h_q[(q * 4 + h) * 128 + d] = align * nk[d] + (1.0f - align) * nd(rng);
             }
         }
-        // Test all w_tail in {0, 1, 2, 3} AND short-context identity (q=9 has n_kv=1500 <= 2051!)
+        // Test all w_tail in {0, 1, 2, 3} AND short-context identity (q=9 has n_kv=1500 <= 2051)
         const int64_t n_kv = (q == 9) ? 1500 : (kNBid * 4 + (q % 4));
         int32_t* s = h_steps.data() + q * strata::kernels::kStepCount;
         s[0] = static_cast<int32_t>(n_kv - 1);
@@ -717,12 +721,17 @@ bool run_suite2_qsa_s4(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
                 needles_hit, min_rec);
     if (needles_hit != 9 || min_rec < 99.9) return false;
 
-    // 4. CUDA-Graph Capture & 3x Replay Bitwise Determinism Test (Self-Zeroing Histogram!)
+    // 4. CUDA-Graph Capture & 3x Replay Bitwise Determinism Test (Self-Zeroing Histogram)
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     if (!vulcan_qsa_s4_select_direct(d_pooled.ptr, d_codes.ptr, d_scales.ptr, d_dead.ptr, d_q.ptr,
                                      d_steps.ptr, kNQ, kMaxBlks, kCap, 4, d_ids_s4.ptr, st)) {
+        cudaGraph_t abandon = nullptr;
+        if (cudaStreamEndCapture(st, &abandon) == cudaSuccess && abandon != nullptr) {
+            (void) cudaGraphDestroy(abandon);
+        }
+        (void) cudaGetLastError();
         return false;
     }
     CK(cudaStreamEndCapture(st, &graph));
@@ -742,17 +751,17 @@ bool run_suite2_qsa_s4(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
     CK(cudaGraphDestroy(graph));
     std::printf("  CUDA-Graph capture + 3x replay bitwise determinism: PASS\n");
 
-    // 4b. Suite 2b: Adversarial Determinism & Tie-Break Gauntlet (#853 P0 #2)!
+    // 4b. Suite 2b: Adversarial Determinism & Tie-Break Gauntlet (#853 P0 #2)
     //   - q=0,1: Clustered cut_bin (~1,800 blocks packed in 1 coarse bin -> admit_all_cut=1 + exact rescore)
-    //   - q=2,3: Degenerate 65,536-block ALL-ZERO ReLU tie (w_tail=0 & w_tail=3 -> !admit_all_cut + n_tie_raw=4096>1024!)
-    //   - 8x repeated launches MUST be 100% bitwise identical (memcmp == 0) AND match exact lowest-ID oracle!
+    //   - q=2,3: Degenerate 65,536-block ALL-ZERO ReLU tie (w_tail=0 & w_tail=3 -> !admit_all_cut + n_tie_raw=4096>1024)
+    //   - 8x repeated launches MUST be 100% bitwise identical (memcmp == 0) AND match exact lowest-ID oracle.
     {
         constexpr int kAdvNQ = 4;
         std::vector<float> h_p_adv(static_cast<size_t>(kNBid) * 128, 0.0f);
         for (int64_t b = 0; b < kNBid; ++b) {
             float* row = h_p_adv.data() + b * 128;
             // All keys have positive dim-0 so negative q_adv produces exact 0.0f ReLU everywhere,
-            // while positive q_adv produces a massive tight cluster in dims 1..3!
+            // while positive q_adv produces a massive tight cluster in dims 1..3.
             row[0] = 1.0f;
             if (b < 200) {
                 row[1] = 2.0f + 1e-4f * static_cast<float>(b);
@@ -770,7 +779,7 @@ bool run_suite2_qsa_s4(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
         for (int q = 0; q < 2; ++q) {
             for (int h = 0; h < 4; ++h) h_q_adv[(q * 4 + h) * 128 + 1] = 1.0f;
         }
-        // q=2,3: negative alignment on dim 0 -> ALL 65,536 blocks have exact ReLU score 0.0f!
+        // q=2,3: negative alignment on dim 0 -> ALL 65,536 blocks have exact ReLU score 0.0f.
         for (int q = 2; q < 4; ++q) {
             for (int h = 0; h < 4; ++h) h_q_adv[(q * 4 + h) * 128 + 0] = -1.0f;
         }
@@ -811,7 +820,7 @@ bool run_suite2_qsa_s4(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
                 return false;
             }
         }
-        // Verify exact lowest-ID tie-break on q=2 (all-zero w_tail=0 -> 0..2047) & q=3 (w_tail=3 -> 0..2047 + tail!)
+        // Verify exact lowest-ID tie-break on q=2 (all-zero w_tail=0 -> 0..2047) & q=3 (w_tail=3 -> 0..2047 + tail)
         for (int i = 0; i < 2048; ++i) {
             if (first_run[2 * kCap + i] != i) {
                 std::fprintf(stderr, "FAIL Suite 2b: all-zero w_tail=0 mismatch at %d (got %d exp %d)\n",
@@ -864,7 +873,8 @@ bool run_suite2_qsa_s4(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
     cudaEvent_t ev0, ev1;
     CK(cudaEventCreate(&ev0)); CK(cudaEventCreate(&ev1));
     auto time_cold = [&](auto fn) -> double {
-        const bool qsan = (std::getenv("VULCAN_TEST_QUICK_SAN") != nullptr);
+        const char* qsan_env = std::getenv("VULCAN_TEST_QUICK_SAN");
+    const bool qsan = (qsan_env != nullptr && std::atoi(qsan_env) != 0);
         const int n_it = qsan ? 1 : 10;
         const int skip = qsan ? 0 : 2;
         std::vector<float> ms_list;
@@ -913,7 +923,7 @@ bool run_suite2_qsa_s4(cudaStream_t st, uint4* d_scrub, size_t scrub_u4) {
 }
 
 // =================================================================================================
-// SUITE 3: STRATA_VIT_FP8_TC (1440p, 1080p M=120, Odd 1337x777 M=1029, Mode 1 vs Mode 2, TFLOPS!)
+// SUITE 3: STRATA_VIT_FP8_TC (1440p, 1080p M=120, Odd 1337x777 M=1029, Mode 1 vs Mode 2, TFLOPS)
 // =================================================================================================
 
 bool run_suite3_vit_fp8(cudaStream_t st) {
@@ -942,9 +952,9 @@ bool run_suite3_vit_fp8(cudaStream_t st) {
         {"1440p_up_2048",     2048, 4304, 1152, false},
         {"1440p_down_2048",   2048, 1152, 4304, false},
         {"1440p_merger_mm0",  512,  4608, 4608, false},
-        {"1080p_merger_M120", 120,  4608, 4608, false},  // M % 16 == 8! (exercises ceil16 scratch pad)
-        {"odd_1337x777_M1029",1029, 1152, 1152, true},   // Odd M + 25x high-contrast 1px micro-text outlier rows!
-        {"odd_down_M1029_K4304", 1029, 1152, 4304, true}, // Both M%16=5 AND K%64=16 simultaneously!
+        {"1080p_merger_M120", 120,  4608, 4608, false},  // M % 16 == 8. (exercises ceil16 scratch pad)
+        {"odd_1337x777_M1029",1029, 1152, 1152, true},   // Odd M + 25x high-contrast 1px micro-text outlier rows.
+        {"odd_down_M1029_K4304", 1029, 1152, 4304, true}, // Both M%16=5 AND K%64=16 simultaneously.
     };
 
     cudaEvent_t ev0, ev1;
@@ -954,7 +964,7 @@ bool run_suite3_vit_fp8(cudaStream_t st) {
         std::vector<uint16_t> hA(static_cast<size_t>(s.M) * s.K);
         std::vector<uint16_t> hW(static_cast<size_t>(s.N) * s.K);
         for (int m = 0; m < s.M; ++m) {
-            // Simulate 1px high-contrast IDE text edge patches (25x larger than dark canvas!)
+            // Simulate 1px high-contrast IDE text edge patches (25x larger than dark canvas)
             const float row_gain = (s.outlier_rows && (m % 29 == 0)) ? 25.0f : 1.0f;
             for (int k = 0; k < s.K; ++k) {
                 hA[static_cast<size_t>(m) * s.K + k] = vulcan_host_f32_to_f16(nd(rng) * row_gain);
@@ -969,7 +979,7 @@ bool run_suite3_vit_fp8(cudaStream_t st) {
         GuardedBuf<float> dY_m1_f16; dY_m1_f16.alloc(static_cast<size_t>(s.M) * s.N);
         GuardedBuf<float> dY_m2;     dY_m2.alloc(static_cast<size_t>(s.M) * s.N);
 
-        // Reference FP16 -> FP32 cublasGemmEx (same call as vit_gpu.cu!)
+        // Reference FP16 -> FP32 cublasGemmEx (same call as vit_gpu.cu)
         const float alpha = 1.0f, beta = 0.0f;
         if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, s.N, s.M, s.K, &alpha,
                          dW.ptr, CUDA_R_16F, s.K, dA.ptr, CUDA_R_16F, s.K, &beta,
@@ -1030,9 +1040,10 @@ bool run_suite3_vit_fp8(cudaStream_t st) {
         const double err_m1f16 = rel_l2(hM1f16, s.outlier_rows);
         const double err_m2    = rel_l2(hM2, s.outlier_rows);
 
-        // Benchmark BOTH E2E (quant+GEMM[+widen]) AND pure GEMM-only TFLOPS!
+        // Benchmark BOTH E2E (quant+GEMM[+widen]) AND pure GEMM-only TFLOPS.
         auto bench_tflops = [&](auto fn) -> double {
-            const bool qsan = (std::getenv("VULCAN_TEST_QUICK_SAN") != nullptr);
+            const char* qsan_env = std::getenv("VULCAN_TEST_QUICK_SAN");
+    const bool qsan = (qsan_env != nullptr && std::atoi(qsan_env) != 0);
             const int n_w = qsan ? 0 : 3;
             const int kReps = qsan ? 1 : 12;
             for (int w = 0; w < n_w; ++w) fn();

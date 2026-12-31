@@ -176,15 +176,15 @@ void test_lm_prefill_sidecars() {
         constexpr uint64_t kFloorPeer = 600ull << 20;
         constexpr size_t kSlab111Mib = 111ull << 20;
 
-        // Borrowed slab MUST be rejected!
+        // Borrowed slab MUST be rejected.
         const auto r_borrow = cache.acquire(2, 1024, kSlab111Mib, /*dev_borrowed=*/true, kFloorPeer, true);
         CHECK(r_borrow.ptr == nullptr && cache.borrowed_rejects() == 1u && alloc_cnt == 0);
 
-        // S > 2048 MUST be rejected!
+        // S > 2048 MUST be rejected.
         const auto r_big = cache.acquire(2, 4096, 222ull << 20, false, kFloorPeer, true);
         CHECK(r_big.ptr == nullptr && cache.cap_rejects() == 1u && alloc_cnt == 0);
 
-        // Protected GPU1 floor check: 1250 MiB free < 111 MiB + 1200 MiB floor -> declined!
+        // Protected GPU1 floor check: 1250 MiB free < 111 MiB + 1200 MiB floor -> declined.
         const auto r_floor = cache.acquire(1, 2048, kSlab111Mib, false, kFloorDev1, true);
         CHECK(r_floor.ptr == nullptr && cache.floor_declines() == 1u && alloc_cnt == 0);
 
@@ -214,7 +214,7 @@ void test_bm64_zero_sync_and_tp4_mask_0xd() {
     const auto skip = bm64_make_skip_sample_row_params();
     CHECK(skip.greedy == 1u && skip.skip_row == 1u);
 
-    // TP4 MASK=0xD (3-way: stage 0, stage 2, stage 3; stage 1 completely excluded!).
+    // TP4 MASK=0xD (3-way: stage 0, stage 2, stage 3; stage 1 completely excluded).
     const int stage_devs[4] = {0, 1, 2, 3};
     const uint64_t stage_free[4] = {4096ull << 20, 1200ull << 20, 4096ull << 20, 4096ull << 20};
     const auto tp = plan_split_head_tp_topology(
@@ -225,7 +225,7 @@ void test_bm64_zero_sync_and_tp4_mask_0xd() {
     CHECK(tp.n_shards == 3);
     int total_rows = 0;
     for (int i = 0; i < tp.n_shards; ++i) {
-        CHECK(tp.shards[i].device != 1);  // Stage 1 must be 100% excluded under MASK=0xD!
+        CHECK(tp.shards[i].device != 1);  // Stage 1 must be 100% excluded under MASK=0xD.
         CHECK((tp.shards[i].vocab_rows % 64) == 0);
         CHECK(tp.shards[i].vocab_offset == total_rows);
         total_rows += tp.shards[i].vocab_rows;

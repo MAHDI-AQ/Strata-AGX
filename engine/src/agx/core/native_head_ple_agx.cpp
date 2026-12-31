@@ -6,6 +6,7 @@
 
 #include "strata/agx/core_hooks.hpp"
 #include "strata/agx/cuda_capture_guard.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/partial_p2p.hpp"
 #include "strata/agx/ple_vram_cache.hpp"
 #include "strata/core/on_device.hpp"
@@ -51,7 +52,7 @@ struct DistributedPleVramCache::Impl {
         uint64_t tag_bytes = 0;
         uint32_t* d_tag4 = nullptr;
         uint8_t*  d_vram_pool = nullptr;
-        // Double-buffered [2] packed contiguous host + device staging (1x cudaMemcpyAsync per shard!)
+        // Double-buffered [2] packed contiguous host + device staging (1x cudaMemcpyAsync per shard)
         size_t    prom_pack_cap = 0;
         uint8_t*  d_prom_pack[2] = {nullptr, nullptr};
         uint8_t*  h_prom_pack[2] = {nullptr, nullptr};
@@ -255,7 +256,7 @@ struct DistributedPleVramCache::Impl {
         }
     }
 
-    // Non-blocking reclaim of any kSlotInFlight slot via cudaEventQuery (0 ns stall!).
+    // Non-blocking reclaim of any kSlotInFlight slot via cudaEventQuery (0 ns stall).
     bool try_reclaim_inflight_slots() noexcept {
         bool any_free = false;
         for (int s = 0; s < 2; ++s) {
@@ -299,9 +300,9 @@ struct DistributedPleVramCache::Impl {
     //     so prior in-flight BAR1 gathers NEVER see torn evicted rows (`KL == 0.0`).
     //   - Fail-closed: if `any_peer_work` cannot record `ev_pre_install`, returns `false` BEFORE touching
     //     any shard so the caller keeps slot `b` Ready and preserves strict FIFO directory/tag4 parity.
-    //   - 1 contiguous cudaMemcpyAsync per shard (zero CPU memcpy on main thread!)
+    //   - 1 contiguous cudaMemcpyAsync per shard (zero CPU memcpy on main thread)
     //   - Peer shards use non-blocking cudaEventRecord(prom_install_done) + cudaStreamWaitEvent(primary_stream)
-    //     (ZERO blocking cudaStreamSynchronize / cudaEventSynchronize on hot path!).
+    //     (ZERO blocking cudaStreamSynchronize / cudaEventSynchronize on hot path).
     bool launch_packed_slot(int b, cudaStream_t primary_stream) noexcept {
         if (!active) return false;
         bool peer_installed[cuda::kPleVramMaxShards] = {};
@@ -336,7 +337,7 @@ struct DistributedPleVramCache::Impl {
             const bool is_peer = (sa.device != primary_dev);
             const strata::core::OnDevice on(sa.device);
             // Always serialize local primary_dev installs on primary_stream (including stream 0 when nullptr)
-            // so local gathers on stream 0 never race against non-blocking sa.install_stream!
+            // so local gathers on stream 0 never race against non-blocking sa.install_stream.
             cudaStream_t st = is_peer ? sa.install_stream : primary_stream;
             if (cudaMemcpyAsync(sa.d_prom_pack[b], sa.h_prom_pack[b], sl.total_bytes,
                                 cudaMemcpyHostToDevice, st) != cudaSuccess) {
@@ -344,7 +345,7 @@ struct DistributedPleVramCache::Impl {
                 continue;
             }
             if (is_peer) {
-                // Wait strictly for prior primary_stream gathers to finish before overwriting evicted VRAM rows!
+                // Wait strictly for prior primary_stream gathers to finish before overwriting evicted VRAM rows.
                 if (cudaStreamWaitEvent(st, ev_pre_install, 0) != cudaSuccess) {
                     (void) cudaGetLastError();
                     if (sa.prom_copy_done[b] != nullptr && cudaEventRecord(sa.prom_copy_done[b], st) == cudaSuccess) {
@@ -359,7 +360,7 @@ struct DistributedPleVramCache::Impl {
             const uint8_t*  d_way  = sa.d_prom_pack[b] + sl.off_way;
             cuda::ple_install_promoted_agx(d_rows, d_set, d_way, d_tag4,
                                            sa.d_vram_pool, sa.d_tag4, rb_dev, sl.cnt, st);
-            // Record slot-reclaim event AFTER ple_install_promoted_agx so d_prom_pack[b] is never reused early!
+            // Record slot-reclaim event AFTER ple_install_promoted_agx so d_prom_pack[b] is never reused early.
             if (sa.prom_copy_done[b] != nullptr && cudaEventRecord(sa.prom_copy_done[b], st) == cudaSuccess) {
                 sa.prom_copy_in_flight[b] = true;
             }
@@ -408,7 +409,7 @@ struct DistributedPleVramCache::Impl {
             if (stop_promoter.load(std::memory_order_acquire)) break;
 
             // Strict FIFO double-buffer fill: NEVER skip ahead to `1 - next_fill_slot` so batch k+1
-            // (whose `new_tag4` snapshots depend on batch k) can never install out of order!
+            // (whose `new_tag4` snapshots depend on batch k) can never install out of order.
             int b = -1;
             {
                 uint8_t exp = kSlotFree;
@@ -468,7 +469,7 @@ struct DistributedPleVramCache::Impl {
                 }
             }
             if (!batch.empty()) {
-                // Pack host_raw rows & metadata into pinned slot `b` strictly OFF the main thread!
+                // Pack host_raw rows & metadata into pinned slot `b` strictly OFF the main thread.
                 pack_items_into_slot(b, batch);
                 slot_state[b].store(kSlotReady, std::memory_order_release);
                 staged_ready.store(true, std::memory_order_release);
@@ -525,6 +526,26 @@ struct DistributedPleVramCache::Impl {
         stop_promoter.store(true, std::memory_order_release);
         cv.notify_all();
         if (promoter.joinable()) promoter.join();
+
+        int probe_dev = -1;
+        const cudaError_t probe = cudaGetDevice(&probe_dev);
+        if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+            shards.clear();
+            slot_state[0].store(kSlotFree, std::memory_order_relaxed);
+            slot_state[1].store(kSlotFree, std::memory_order_relaxed);
+            staged_ready.store(false, std::memory_order_relaxed);
+            reclaim_req.store(false, std::memory_order_relaxed);
+            ev_pre_install = nullptr;
+            d_miss_head = nullptr;
+            weighted_plan = {};
+            h_miss_ring = nullptr;
+            m_miss_ring = nullptr;
+            h_miss_head = nullptr;
+            uva_reg_ptrs.clear();
+            dev_desc = {};
+            active = false;
+            return;
+        }
 
         for (auto& sa : shards) {
             if (sa.device < 0) continue;
@@ -627,7 +648,7 @@ bool DistributedPleVramCache::init(const InitOptions& opts, std::string& err) {
     std::vector<int> candidate_devs = opts.stage_devices;
     if (candidate_devs.empty()) candidate_devs.push_back(opts.primary_ple_device);
 
-    // Pair each logical stage GPU with its requested cap or `auto:<reserve>` spec (explicit 0 skips cleanly!).
+    // Pair each logical stage GPU with its requested cap or `auto:<reserve>` spec (explicit 0 skips cleanly).
     std::vector<DevReq> raw_reqs;
     raw_reqs.reserve(candidate_devs.size());
     for (size_t i = 0; i < candidate_devs.size(); ++i) {
@@ -676,7 +697,7 @@ bool DistributedPleVramCache::init(const InitOptions& opts, std::string& err) {
     if (ordered_reqs.size() > cuda::kPleVramMaxShards) ordered_reqs.resize(cuda::kPleVramMaxShards);
 
     // Filter peer shards to those that are either local OR P2P-reachable from primary_ple_device
-    // (safe under X570 chipset / strict IOMMU where non-P2P GPUs cannot serve direct pointer loads!).
+    // (safe under X570 chipset / strict IOMMU where non-P2P GPUs cannot serve direct pointer loads).
     std::vector<DevReq> active_reqs;
     for (const auto& r : ordered_reqs) {
         if (r.dev == opts.primary_ple_device) {
@@ -704,7 +725,7 @@ bool DistributedPleVramCache::init(const InitOptions& opts, std::string& err) {
     const uint32_t rb_d = ple_vram_row_stride_dev(opts.fmt, opts.head_dim);
 
     // Query free VRAM independently per GPU and compute capped per-GPU budget
-    // (`auto:<reserve>` takes `free - max(reserve, 1200 MiB) - ple_raw_dev`; explicit takes `min(req, free - reserve)`).
+    // (`auto:<reserve>` takes `free - max(reserve, floor) - ple_raw_dev`; explicit takes `min(req, free - reserve)`).
     std::vector<DevReq> fitted_reqs;
     for (auto r : active_reqs) {
         const strata::core::OnDevice on(r.dev);
@@ -786,6 +807,22 @@ bool DistributedPleVramCache::init(const InitOptions& opts, std::string& err) {
         (raw_addr + static_cast<uintptr_t>(impl_->table_bytes) + 4095u) & ~static_cast<uintptr_t>(4095u);
     const size_t reg_bytes = static_cast<size_t>(reg_end - reg_start);
     const size_t subpage_off = static_cast<size_t>(raw_addr - reg_start);
+
+    // WDDM / WSL2 (/dev/dxg): skip >64 MiB cudaHostRegister to prevent D3DKMTLock2 non-paged
+    // pool exhaustion on Windows/WSL2 systems (clean fallback to standard host PLE path).
+    const DeviceProfile ple_prof = device_profile_agx(opts.primary_ple_device);
+    const DevicePolicy ple_pol   = device_policy_agx(opts.primary_ple_device);
+    if (ple_prof.is_wddm() && ple_pol.wddm_max_host_register_bytes > 0ull &&
+        reg_bytes > ple_pol.wddm_max_host_register_bytes) {
+        impl_->cleanup();
+        char msg[256];
+        std::snprintf(msg, sizeof msg,
+                      "ple_vram_cache: skipping cudaHostRegister on WDDM/WSL2 (bytes=%.1f MiB > %.1f MiB cap)",
+                      static_cast<double>(reg_bytes) / 1048576.0,
+                      static_cast<double>(ple_pol.wddm_max_host_register_bytes) / 1048576.0);
+        err = msg;
+        return false;
+    }
 
     // Proactively ensure an anonymous private mapping is PROT_READ|PROT_WRITE before
     // cudaHostRegister so Linux pin_user_pages(FOLL_WRITE) succeeds on the first attempt
@@ -1004,7 +1041,7 @@ uint64_t DistributedPleVramCache::per_gpu_vram_bytes(int device) const noexcept 
 
 void DistributedPleVramCache::maybe_install_promoted(void* primary_stream) noexcept {
     if (!active()) return;
-    // Lock-free 0-sync hot-path fast exit: 0 cudaStreamIsCapturing, 0 mutex, 0 CV on non-install steps!
+    // Lock-free 0-sync hot-path fast exit: 0 cudaStreamIsCapturing, 0 mutex, 0 CV on non-install steps.
     const bool ready   = impl_->staged_ready.load(std::memory_order_acquire);
     const bool reclaim = impl_->reclaim_req.load(std::memory_order_acquire);
     if (!ready && !reclaim) return;
@@ -1018,14 +1055,14 @@ void DistributedPleVramCache::maybe_install_promoted(void* primary_stream) noexc
         }
     }
 
-    // Reclaim any finished in-flight slots via non-blocking cudaEventQuery (0 ns stall!).
+    // Reclaim any finished in-flight slots via non-blocking cudaEventQuery (0 ns stall).
     if (impl_->try_reclaim_inflight_slots()) {
         impl_->reclaim_req.store(false, std::memory_order_release);
     }
 
     if (!ready) return;
 
-    // Strict FIFO consumption: ONLY consume `next_consume_slot` so batch k+1 can never overtake batch k!
+    // Strict FIFO consumption: ONLY consume `next_consume_slot` so batch k+1 can never overtake batch k.
     const int b = impl_->next_consume_slot;
     if (impl_->slot_state[b].load(std::memory_order_acquire) != Impl::kSlotReady) {
         impl_->staged_ready.store(false, std::memory_order_release);

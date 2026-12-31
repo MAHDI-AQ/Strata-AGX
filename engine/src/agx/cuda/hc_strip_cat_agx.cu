@@ -2,7 +2,7 @@
 // fused Cat-SiLU-Split, bitwise 0-ULP GPU parity comparator, and fused stage-exit gr_write + BF16 pack.
 //
 // Compiled into strata_kernels WITHOUT -use_fast_math so all FP32 divisions, expf, and BF16 round-to-nearest-even
-// match prefill/kernels.cu and handoff_bf16_agx.cu bit-for-bit (0-ULP, 0 B spills on sm_86 & sm_89).
+// match prefill/kernels.cu and handoff_bf16_agx.cu bit-for-bit (0-ULP, 0 B ptxas reg-spills on sm_86 & sm_89).
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env_prefill.hpp"
@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -202,7 +203,7 @@ pf_hc_cat_compare_0ulp_kernel(const float* __restrict__ cat_out,
     }
 }
 
-// 0-ULP fused stage-exit gr_write + BF16 pack for standard N=2048, HC=4 (1 CTA/token, reads bo 1x!).
+// 0-ULP fused stage-exit gr_write + BF16 pack for standard N=2048, HC=4 (1 CTA/token, reads bo 1x).
 __global__ void __launch_bounds__(256, 4)
 gr_write_and_pack_bf16_2048x4_kernel(float* __restrict__ R,
                                      const float* __restrict__ bo,
@@ -335,12 +336,11 @@ void clear_dev_cat_locked(int dev, DevCatState& st) noexcept {
 }
 
 bool stream_is_capturing(cudaStream_t cs) noexcept {
-    if (cs == nullptr) return false;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     const cudaError_t err = cudaStreamIsCapturing(cs, &st);
     if (err != cudaSuccess) {
         (void) cudaGetLastError();
-        return true;
+        return true;  // fail closed on capture-status query error
     }
     return st != cudaStreamCaptureStatusNone;
 }
@@ -358,7 +358,9 @@ bool pf_hc_cat_wdwi_build_direct_agx(const uint16_t* wd_bf16,
         LR <= 0 || HC <= 0 || D <= 0) {
         return false;
     }
+    if (LR > INT64_MAX - HC - 7) return false;
     const int64_t total_rows = ((LR + HC + 7) & ~int64_t(7));
+    if (total_rows <= 0 || D > INT64_MAX / total_rows) return false;
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool aligned16 =
         ((D & 7) == 0) &&
@@ -412,7 +414,7 @@ const uint16_t* pf_hc_cat_wdwi_get_cached_agx(const uint16_t* wd_bf16,
 
     for (const auto& e : st.entries) {
         if (e.wd == wd_bf16 && e.wi == wi_bf16 && e.lr == LR && e.hc == HC && e.D == D) {
-            if (e.build_ev != nullptr && e.build_stream != cs && cs != nullptr) {
+            if (e.build_ev != nullptr && e.build_stream != cs) {
                 if (cudaStreamWaitEvent(cs, e.build_ev, 0) != cudaSuccess) {
                     (void) cudaGetLastError();
                     return nullptr;
@@ -423,8 +425,12 @@ const uint16_t* pf_hc_cat_wdwi_get_cached_agx(const uint16_t* wd_bf16,
     }
 
     if (stream_is_capturing(cs)) return nullptr;
-
+    if (LR > INT64_MAX - HC - 7) return nullptr;
     const int64_t total_rows = ((LR + HC + 7) & ~int64_t(7));
+    if (total_rows <= 0 || D > INT64_MAX / total_rows ||
+        static_cast<uint64_t>(total_rows) * static_cast<uint64_t>(D) > SIZE_MAX / sizeof(uint16_t)) {
+        return nullptr;
+    }
     const size_t need_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(D) * sizeof(uint16_t);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
@@ -452,15 +458,14 @@ const uint16_t* pf_hc_cat_wdwi_get_cached_agx(const uint16_t* wd_bf16,
         return nullptr;
     }
     cudaEvent_t bev = nullptr;
-    if (cudaEventCreateWithFlags(&bev, cudaEventDisableTiming) == cudaSuccess) {
-        if (cudaEventRecord(bev, cs) != cudaSuccess) {
-            (void) cudaGetLastError();
-            (void) cudaEventDestroy(bev);
-            bev = nullptr;
-        }
-    } else {
+    if (cudaEventCreateWithFlags(&bev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventRecord(bev, cs) != cudaSuccess) {
         (void) cudaGetLastError();
-        bev = nullptr;
+        if (bev != nullptr) (void) cudaEventDestroy(bev);
+        (void) cudaStreamSynchronize(cs);
+        (void) cudaFree(d_cat);
+        (void) cudaGetLastError();
+        return nullptr;
     }
     st.entries.push_back(CatWeightEntry{wd_bf16, wi_bf16, LR, HC, D, d_cat, cs, bev});
     return d_cat;
@@ -495,7 +500,8 @@ bool pf_hc_cat_compare_0ulp_agx(const float* cat_out,
                                 void* stream) noexcept {
     out_diffs = 0u;
     if (cat_out == nullptr || lo_ref == nullptr || inj_ref == nullptr ||
-        T <= 0 || LR <= 0 || HC <= 0 || cat_ld < (LR + HC)) {
+        T <= 0 || LR <= 0 || HC <= 0 || LR > INT64_MAX - HC || cat_ld < (LR + HC) ||
+        T > INT64_MAX / (LR + HC)) {
         return false;
     }
     int dev = 0;
@@ -507,17 +513,14 @@ bool pf_hc_cat_compare_0ulp_agx(const float* cat_out,
     if (stream_is_capturing(cs)) return false;
 
     DevCatState& st = dev_cat_state(dev);
-    uint32_t* d_diff = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(st.mu);
-        if (st.d_diff == nullptr) {
-            if (cudaMalloc(reinterpret_cast<void**>(&st.d_diff), sizeof(uint32_t)) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.d_diff == nullptr) {
+        if (cudaMalloc(reinterpret_cast<void**>(&st.d_diff), sizeof(uint32_t)) != cudaSuccess || st.d_diff == nullptr) {
+            (void) cudaGetLastError();
+            return false;
         }
-        d_diff = st.d_diff;
     }
+    uint32_t* const d_diff = st.d_diff;
 
     if (cudaMemsetAsync(d_diff, 0, sizeof(uint32_t), cs) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -525,6 +528,7 @@ bool pf_hc_cat_compare_0ulp_agx(const float* cat_out,
     }
     const int64_t total = T * (LR + HC);
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>((total + 255) / 256, 1024));
+    if (grid == 0) return false;
     pf_hc_cat_compare_0ulp_kernel<<<grid, 256, 0, cs>>>(
         cat_out, cat_ld, lo_ref, inj_ref, T, LR, HC, d_diff);
     uint32_t h_diff = 0u;
@@ -587,12 +591,14 @@ bool try_pf_hc_cat_silu_split_agx(const float* cat_out,
                                   int64_t HC,
                                   void* stream) noexcept {
     if (cat_out == nullptr || lo16 == nullptr || inj_out == nullptr ||
-        T <= 0 || LR <= 0 || HC <= 0 || cat_ld < (LR + HC) || inj_ld < HC) {
+        T <= 0 || LR <= 0 || HC <= 0 || LR > INT64_MAX - HC ||
+        cat_ld < (LR + HC) || inj_ld < HC || T > INT64_MAX / (LR + HC)) {
         return false;
     }
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool fast_256x4 =
         (LR == 256) && (HC == 4) && ((cat_ld & 3) == 0) &&
+        (T <= (int64_t(1) << 30)) &&
         ((reinterpret_cast<uintptr_t>(cat_out) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(lo16) & 7u) == 0u);
     if (fast_256x4) {
@@ -602,6 +608,7 @@ bool try_pf_hc_cat_silu_split_agx(const float* cat_out,
     } else {
         const int64_t total = T * (LR + HC);
         const unsigned grid = static_cast<unsigned>(std::min<int64_t>((total + 255) / 256, 2048));
+        if (grid == 0) return false;
         pf_hc_cat_silu_split_generic_kernel<<<grid, 256, 0, cs>>>(
             cat_out, cat_ld, lo16, inj_out, inj_ld, T, LR, HC);
     }
@@ -622,12 +629,14 @@ bool try_gr_write_and_pack_bf16_agx(float* R,
                                     int64_t HC,
                                     void* stream) noexcept {
     if (R == nullptr || bo == nullptr || inj == nullptr || dst_bf16 == nullptr ||
-        T <= 0 || N <= 0 || HC <= 0 || inj_ld < HC) {
+        T <= 0 || N <= 0 || HC <= 0 || inj_ld < HC ||
+        N > INT64_MAX / HC || T > INT64_MAX / (N * HC)) {
         return false;
     }
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool fast_2048x4 =
         (N == 2048) && (HC == 4) &&
+        (T <= (int64_t(1) << 30)) &&
         ((reinterpret_cast<uintptr_t>(R) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(bo) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(dst_bf16) & 7u) == 0u);
@@ -637,6 +646,7 @@ bool try_gr_write_and_pack_bf16_agx(float* R,
     } else {
         const int64_t total = T * N * HC;
         const unsigned grid = static_cast<unsigned>(std::min<int64_t>((total + 255) / 256, 4096));
+        if (grid == 0) return false;
         gr_write_and_pack_bf16_generic_kernel<<<grid, 256, 0, cs>>>(
             R, bo, inj, inj_ld, dst_bf16, T, N, HC);
     }

@@ -271,7 +271,7 @@ bool suite_1_t32_reg_zero_ulp() {
     CK(cudaMemcpyAsync(ref_arg.data(), d_arg_buf + kGuardInts, T_max * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
 
-    // Compare T=16 (`t16`), T=17, 24, 31, 32 (`t32_reg`) literally bit-for-bit against `wide` (T=36)!
+    // Compare T=16 (`t16`), T=17, 24, 31, 32 (`t32_reg`) literally bit-for-bit against `wide` (T=36)
     const int test_ts[] = {16, 17, 24, 31, 32};
     for (int t_cur : test_ts) {
         ok = ok && split_head_bm64_topk64_mmvq(T_Q6_K, d_w, d_xq, d_c, d_nf, n_in, V, 0, t_cur, kTopk64MaxK,
@@ -314,7 +314,7 @@ bool suite_1_t32_reg_zero_ulp() {
 //   - Mode A (`kFlashSample_16B`): TP1==TP2==TP3==TP4 & B=1==B=36 bit-exact, Greedy + Gumbel-Max,
 //     host-reference parity, penalties + XGrammar bitmask + all-masked + per-shard NaN/Inf `nf` OR-reduce
 //   - Mode B (`kTopk64_576B`): `memcmp == 0` vs full-vocab materialized logits + REAL `sampler.cu`
-//     (greedy, top_k=20, top_k=64 + Gumbel), cross-shard ties & -0.0f/+0.0f canonicalization!
+//     (greedy, top_k=20, top_k=64 + Gumbel), cross-shard ties & -0.0f/+0.0f canonicalization.
 // =================================================================================================
 bool run_tp_all_topologies_case(int ht, int n_in, int V, int T, const ShardTopology* topos, int n_topos,
                                 uint32_t seed, const char* label) {
@@ -332,7 +332,7 @@ bool run_tp_all_topologies_case(int ht, int n_in, int V, int T, const ShardTopol
     for (float& v : h_x) v = nd(rng);
     quant_q8_1_host(h_x.data(), T, n_in, h_xq);
 
-    // Inject cross-shard exact ties (copy row 0 weights onto rows near every shard boundary) + -0.0f/+0.0f test!
+    // Inject cross-shard exact ties (copy row 0 weights onto rows near every shard boundary) + -0.0f/+0.0f test.
     for (int ti = 0; ti < n_topos; ++ti) {
         int off = 0;
         for (int s = 0; s < topos[ti].n_shards; ++s) {
@@ -344,7 +344,7 @@ bool run_tp_all_topologies_case(int ht, int n_in, int V, int T, const ShardTopol
         }
     }
 
-    // Heterogeneous rows: unconstrained+pen, sparse JSON, JSON+pen, all-masked!
+    // Heterogeneous rows: unconstrained+pen, sparse JSON, JSON+pen, all-masked.
     std::vector<uint32_t> h_slab(static_cast<size_t>(T) * stride_words, 0u);
     std::vector<Bm64GrammarPhase> phases(T, Bm64GrammarPhase::kUnconstrained);
     std::vector<int32_t> h_hist(static_cast<size_t>(T) * kHistLen, -1);
@@ -450,7 +450,7 @@ bool run_tp_all_topologies_case(int ht, int n_in, int V, int T, const ShardTopol
         h_frp[t].seed = 0xCAFEBABE12345678ull;
         h_frp[t].counter = 100ull + static_cast<uint64_t>(t);
         h_frp[t].domain_salt = kSplitHeadFlashDomainSalt;
-        h_frp[t].mode = ((t & 1) == 0) ? 0u : 1u;  // Mix greedy (even rows) & Gumbel-Max (odd rows)!
+        h_frp[t].mode = ((t & 1) == 0) ? 0u : 1u;  // Mix greedy (even rows) & Gumbel-Max (odd rows)
         h_frp[t].inv_temp = (h_frp[t].mode == 1u) ? (1.0f / 0.8f) : 0.0f;
     }
     CK(cudaMemcpyAsync(d_frp, h_frp.data(), h_frp.size() * sizeof(Topk64FlashRowParams), cudaMemcpyHostToDevice, st[0]));
@@ -559,7 +559,7 @@ bool run_tp_all_topologies_case(int ht, int n_in, int V, int T, const ShardTopol
 
     std::vector<int32_t> tp1_flash_tok;
 
-    // Run EVERY topology (including TP1 baseline!) through BOTH Mode A (Flash16) & Mode B (Topk64-576)!
+    // Run EVERY topology (including TP1 baseline) through BOTH Mode A (Flash16) & Mode B (Topk64-576)
     for (int ti = 0; ti < n_topos && ok; ++ti) {
         const auto& topo = topos[ti];
         int off = 0;
@@ -602,7 +602,7 @@ bool run_tp_all_topologies_case(int ht, int n_in, int V, int T, const ShardTopol
                 ok = false;
             }
             // Note: host vs CUDA `logf`/`log1pf` agree to <=1 ULP; greedy rows MUST be 100% identical to host ref,
-            // and Gumbel-Max rows MUST be 100% identical across all TP1/TP2/TP3/TP4 topologies (and B=1 vs B=T)!
+            // and Gumbel-Max rows MUST be 100% identical across all TP1/TP2/TP3/TP4 topologies (and B=1 vs B=T)
             if (h_frp[t].mode == 0u && got_ftok[t] != exp_flash_tok[t]) {
                 std::fprintf(stderr, "[FAIL] %s/%s Flash16 greedy row=%d got=%d exp=%d\n",
                              label, topo.name, t, got_ftok[t], exp_flash_tok[t]);
@@ -663,7 +663,7 @@ bool run_tp_all_topologies_case(int ht, int n_in, int V, int T, const ShardTopol
         }
     }
 
-    // Batch-invariance check (B=1 vs B=T in FlashSampling Gumbel-Max mode on row 1!).
+    // Batch-invariance check (B=1 vs B=T in FlashSampling Gumbel-Max mode on row 1).
     if (ok && T >= 2) {
         const size_t q8_row_b = static_cast<size_t>(n_in / 32) * 36u;
         const uint8_t* xq_r1 = static_cast<const uint8_t*>(d_xq) + q8_row_b;
@@ -753,7 +753,7 @@ bool suite_4_graph_replay_host_bounce_and_nf() {
 
     bool ok = split_head_bm64_topk64_prepare(T_Q6_K, n_in, V, T);
 
-    // Capture a REAL multi-stream CUDA Graph across 3 distinct non-blocking streams + cross-stream events!
+    // Capture a REAL multi-stream CUDA Graph across 3 distinct non-blocking streams + cross-stream events.
     // (Single-GPU verification orders peer0 -> peer1 -> master via events to avoid single-device scratch contention.)
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
@@ -778,7 +778,7 @@ bool suite_4_graph_replay_host_bounce_and_nf() {
     CK(cudaStreamEndCapture(st[2], &graph));
     CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 
-    // Replay the EXACT SAME CUDA Graph 5 times while mutating xq + mode (0 <-> 1) + counter (pos0)!
+    // Replay the EXACT SAME CUDA Graph 5 times while mutating xq + mode (0 <-> 1) + counter (pos0)
     for (int rep = 0; rep < 5 && ok; ++rep) {
         std::vector<float> h_x(static_cast<size_t>(T) * n_in);
         for (float& v : h_x) v = nd(rng);
@@ -801,7 +801,7 @@ bool suite_4_graph_replay_host_bounce_and_nf() {
         CK(cudaMemcpyAsync(got_g.data(), d_out_g, T * 4, cudaMemcpyDeviceToHost, st[2]));
         CK(cudaStreamSynchronize(st[2]));
 
-        // Compare against fresh non-graphed COHERENT HOST-BOUNCE (`cudaHostAllocDefault`) execution!
+        // Compare against fresh non-graphed COHERENT HOST-BOUNCE (`cudaHostAllocDefault`) execution.
         CK(cudaEventRecord(ev_xq, st[2]));
         for (int s = 0; s < 2; ++s) {
             CK(cudaStreamWaitEvent(st[s], (s == 0) ? ev_xq : ev_done[0], 0));
@@ -834,7 +834,7 @@ bool suite_4_graph_replay_host_bounce_and_nf() {
         }
     }
 
-    // Per-shard NaN injection test on shard 1 (middle shard!) -> master `nf_out` MUST flag row 0!
+    // Per-shard NaN injection test on shard 1 (middle shard) -> master `nf_out` MUST flag row 0.
     if (ok) {
         uint16_t nan_f16 = 0x7E00u;
         CK(cudaMemcpyAsync(static_cast<uint8_t*>(d_w) + static_cast<size_t>(shard_off[1] + 5) * row_b + 208,
@@ -1007,7 +1007,7 @@ bool suite_6_cold_l2_248k_bench() {
         h_frp[t].seed = 0xABCDEF1234567890ull;
         h_frp[t].counter = static_cast<uint64_t>(t);
         h_frp[t].domain_salt = kSplitHeadFlashDomainSalt;
-        h_frp[t].mode = 1u;  // Full Gumbel-Max FlashSampling!
+        h_frp[t].mode = 1u;  // Full Gumbel-Max FlashSampling.
         h_frp[t].inv_temp = 1.0f / 0.8f;
     }
     CK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice, st));
@@ -1055,7 +1055,7 @@ bool suite_6_cold_l2_248k_bench() {
                     M, us_nat, us_t64, us_fl, us_nat / us_t64, us_nat / us_fl);
     }
 
-    // Per-shard critical-path Cold-L2 latency across TP2 (124,160), TP3-Asym-910M (100,352), TP3-Sym (82,816), TP4 (62,080)!
+    // Per-shard critical-path Cold-L2 latency across TP2 (124,160), TP3-Asym-910M (100,352), TP3-Sym (82,816), TP4 (62,080)
     std::printf("\n=== Cold-L2 Critical-Path Shard Latency (K=2048 Q6_K: TP1 vs TP2 vs TP3-Asym vs TP3-Sym vs TP4) ===\n");
     std::printf("| Topology (max shard rows) | M=1 Flash16 | M=1 Topk64 | M=16 Flash16 | M=16 Topk64 | M=32 Topk64 (t32_reg) |\n");
     const struct { const char* name; int rows; } shards[] = {
@@ -1105,7 +1105,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--no-bench") == 0) { bench = false; }
     }
 
-    // Small-scale 5-topology geometry (all 64-row aligned, sums == 12,288) for fast sanitizer + full 5-way check!
+    // Small-scale 5-topology geometry (all 64-row aligned, sums == 12,288) for fast sanitizer + full 5-way check.
     const ShardTopology small_topos[] = {
         {"TP1",           1, {12288, 0, 0, 0}},
         {"TP2_0x9",       2, {6144, 6144, 0, 0}},
@@ -1125,7 +1125,7 @@ int main(int argc, char** argv) {
     ok = suite_5_materialize_and_gather_rows() && ok;
 
     if (!quick) {
-        // Real 248,320 full-vocab 5-topology 0-ULP verification (K=256 so <= 100 MiB VRAM)!
+        // Real 248,320 full-vocab 5-topology 0-ULP verification (K=256 so <= 100 MiB VRAM)
         const ShardTopology full248k_topos[] = {
             {"TP1_248K",           1, {248320, 0, 0, 0}},
             {"TP2_0x9_248K",       2, {124160, 124160, 0, 0}},

@@ -1,5 +1,5 @@
 #pragma once
-// include/strata/agx/prefill_s28_agx.hpp - Standalone K-S28 Prefill Overhaul CUDA & Host Sidecar API.
+// include/strata/agx/prefill_s28_agx.hpp - Standalone prefill-opt Prefill Overhaul CUDA & Host Sidecar API.
 //
 // Self-contained header keeping cuda_dispatch.hpp & env.hpp 100% untouched (zero decode/verify TU rebuilds):
 //   - Part B: Fused per-row W8A8 -> BF16 IMMA GEMM (kills 25.38 GB/L R_32I round-trip on m.qkv/m.z),
@@ -27,23 +27,25 @@ bool try_gemm_w8a8_bf16_out_agx(const int8_t* x_i8, const float* x_sc,
                                 uint16_t* y_bf16, int64_t T, int64_t N, int64_t K,
                                 void* stream) noexcept;
 
-/// Deadlock-free Last-Tile-Wins TILES4=1 GDN Tensor Core scan with BF16 gate `z_bf16` (strict FP32 state S).
+/// Deadlock-free Last-Tile-Wins NTL in {2,4,8} (default 4) GDN Tensor Core scan with BF16 gate `z_bf16`.
 bool try_gdn_tc_scan_8c_fused_norm_zbf16_agx(float* state, const float* h,
                                              const uint16_t* ti, const float* te, const void* sc_float4,
                                              const uint16_t* kq, const uint16_t* pi,
                                              float* y_l2_scratch, const uint16_t* z_bf16,
                                              const float* gamma, float eps,
                                              uint16_t* y16, int64_t ld16, bool out_bf16,
-                                             int64_t t0, int nch, int64_t T, int np, void* stream) noexcept;
+                                             int64_t t0, int nch, int64_t T, int np, void* stream,
+                                             int ntl = 4) noexcept;
 
-/// FP16-cross TILES4=1 GDN Tensor Core scan with BF16 gate `z_bf16` (strict FP32 state S).
+/// FP16-cross NTL in {2,4,8} (default 4) GDN Tensor Core scan with BF16 gate `z_bf16` (sm_89+ only).
 bool try_gdn_tc_scan_8c_cross_fused_norm_zbf16_agx(float* state, const float* h,
                                                    const uint16_t* ti, const float* te, const void* sc_float4,
                                                    const uint16_t* kq, const uint16_t* pi,
                                                    float* y_l2_scratch, const uint16_t* z_bf16,
                                                    const float* gamma, float eps,
                                                    uint16_t* y16, int64_t ld16, bool out_bf16,
-                                                   int64_t t0, int nch, int64_t T, int np, void* stream) noexcept;
+                                                   int64_t t0, int nch, int64_t T, int np, void* stream,
+                                                   int ntl = 4) noexcept;
 
 /// Standalone GDN output RMSNorm + sigmoid(z) supporting BF16 `z_bf16` (strictly FP32 math -> FP16/BF16 y16).
 bool gdn_out_norm_zbf16_agx(const float* y_in, const uint16_t* z_bf16, const float* gamma,
@@ -67,7 +69,7 @@ struct PfHcK256Stats {
 };
 
 /// Boot-time stage pre-quantizer (called once from `prefill_on_init_agx`, < 250 MiB/GPU cap,
-/// >= 1,200 MiB free VRAM safety floor). Pre-quantizes `[lb, le)` `hc_{attn,ffn}_{down,up}` (K_GRP=256)
+/// configured free VRAM safety floor). Pre-quantizes `[lb, le)` `hc_{attn,ffn}_{down,up}` (K_GRP=256)
 /// and `ssm_out`/`attn_output` (K_GRP=128) on `device`.
 void pf_hc_k256_prequant_init_stage_agx(int device, int64_t lb, int64_t le,
                                         const strata::core::WeightTable& wt) noexcept;
@@ -93,7 +95,7 @@ bool pf_hc_k256_register_hc_pair_q8_agx(const void* wd_key, const void* wd_q8,
 bool pf_hc_k256_register_k128_out_agx(int dev, const void* w_blocks, int ggml_type,
                                       int64_t N, int64_t K, void* stream) noexcept;
 
-/// Red-Team r3 eligibility gate for CUDA `STRATA_PF_GDN_QKVZ_BF16=1`: requires `fuse_qk`, `!tc_off`,
+/// eligibility-review eligibility gate for CUDA `STRATA_PF_GDN_QKVZ_BF16=1`: requires `fuse_qk`, `!tc_off`,
 /// `!serial_conv`, `!serial_rec`, `!gdn_probe`, `!runtime_lora`, `T >= 256`, `ld_y == 0`, valid weights.
 bool prefill_gdn_qkvz_bf16_eligible_agx(int64_t T, int64_t C, int64_t ZV, int64_t N,
                                         bool f16_io, bool kva_state_only, bool loop_on,
@@ -252,7 +254,7 @@ bool try_pf_hc_k256_full_half_agx(const float* R, float* grs, const float* w_nor
                                   int64_t T, int64_t N, int64_t HC, int64_t LR,
                                   float eps, bool compute_rs, void* stream) noexcept;
 
-/// K-S52 Stage 3: Single-pass fused `hc_write` (+ optional deferred MoE combine) -> exact FP32 `R` + `grs` +
+/// prefill-v4 Stage 3: Single-pass fused `hc_write` (+ optional deferred MoE combine) -> exact FP32 `R` + `grs` +
 /// L2-hot K_GRP=256 `xn_i8`/`xn_sc` stamped into `DevS28Table` (with optional `FUSE_INJ` when `wi_next` & `inj_alt` non-null).
 bool try_pf_hc_k256_write_norm_i8_agx(float* R, const float* bo, const float* inj, int64_t inj_ld,
                                       const float* w_norm_next, const uint16_t* wi_next_bf16,
@@ -274,14 +276,14 @@ void pf_hc_k256_invalidate_xn_agx(void* stream = nullptr) noexcept;
 /// Query whether a valid `xn_i8` writer-stamp currently matches `(R, w_norm, T, stream)` (for unit/parity tests).
 bool pf_hc_k256_has_xn_stamp_agx(const float* R, const float* w_norm, int64_t T, void* stream) noexcept;
 
-/// Direct K_GRP=128 pre-quantized-X + pre-quantized-W IMMA GEMM (supports 128x128 48 KiB 3-stage tile on sm_89!).
+/// Direct K_GRP=128 pre-quantized-X + pre-quantized-W IMMA GEMM (supports 128x128 48 KiB 3-stage tile on sm_89).
 bool gdn_kgrp128_imma_x_w_prequant_agx(const int8_t* x_i8, const float* sx,
                                        const int8_t* w_i8, const float* sw,
                                        float* y_f32, int64_t T, int64_t N, int64_t K,
                                        int64_t ldy, float beta, void* stream) noexcept;
 
 /// Per-device K_GRP=128 pre-quantized GDN output side-table (producer: GDN Last-Tile-Wins norm epilogue,
-/// consumer: `ssm_out` K_GRP=128 GEMM; kills `-11.3 GB` separate `per_kgrp128_quantize_i8` pass!).
+/// consumer: `ssm_out` K_GRP=128 GEMM; kills `-11.3 GB` separate `per_kgrp128_quantize_i8` pass).
 bool pf_gdn_kgrp128_alloc_x_slot_agx(int dev, const uint16_t* y16_key, int64_t T, int64_t K,
                                      void* stream, int8_t*& x_i8_out, float*& sx_out) noexcept;
 void pf_gdn_kgrp128_commit_x_slot_agx(int dev, const uint16_t* y16_key, int64_t T, int64_t K,

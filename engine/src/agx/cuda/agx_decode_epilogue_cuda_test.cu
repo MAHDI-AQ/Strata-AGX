@@ -6,7 +6,7 @@
 // `fused_gr.cu:8115-8660`) and `strata::kernels::native_moe_combine_multi*` directly on GPU and
 // asserts BITWISE IDENTITY (`memcmp == 0`, `max_diff == 0.0f`) on `R_out`, `rs_out`, `lo_out`,
 // `inject_out`, `mixed_out`, and `q8_mixed_36` across `T = 9, 12, 16, 17, 24, 32` for BOTH
-// `apply = false` AND `apply = true` (Kernel 2) AND K1+K3+K3b+K4 (all 3 combine modes)!
+// `apply = false` AND `apply = true` (Kernel 2) AND K1+K3+K3b+K4 (all 3 combine modes)
 
 #include "strata/agx/decode_epilogue_fused.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -180,9 +180,9 @@ void build_upstream_gr_args(
 
 // =================================================================================================
 // Suite 1: REAL Upstream `strata::kernels::fused_gr_read_multi` Oracle vs K2+K3+K3b+K4
-// Tests BOTH `apply = false` AND `apply = true` (Kernel 2!), `bf16_inj` / `q8_inj` / `no_inj` (head),
+// Tests BOTH `apply = false` AND `apply = true` (Kernel 2), `bf16_inj` / `q8_inj` / `no_inj` (head),
 // realistic 2000.0f HC outlier channels, CUDA Graph capture & replay, and dual 256B canaries.
-// Asserts LITERAL BITWISE IDENTITY (`memcmp == 0`, `max_diff == 0.0f`) on ALL output tensors!
+// Asserts LITERAL BITWISE IDENTITY (`memcmp == 0`, `max_diff == 0.0f`) on ALL output tensors.
 // =================================================================================================
 bool test_oracle_hc_read_vs_upstream(int T, bool apply, int inj_mode, cudaStream_t stream) {
     // inj_mode: 0 = bf16_inject (real Qwen4), 1 = q8_inject, 2 = nullptr (output_hc head)
@@ -203,7 +203,7 @@ bool test_oracle_hc_read_vs_upstream(int T, bool apply, int inj_mode, cudaStream
     for (float& v : h_bo) v = nd(rng);
     for (float& v : h_inj_prev) v = nd(rng) * 2.0f;
     for (float& v : h_wn) v = 0.85f + 0.15f * nd(rng);
-    // Inject realistic sparse Qwen4 HC outlier channels up to 2000.0f!
+    // Inject realistic sparse Qwen4 HC outlier channels up to 2000.0f.
     for (int t = 0; t < T; ++t) {
         h_R[static_cast<size_t>(t) * D + 3]             =  2000.0f;
         h_R[static_cast<size_t>(t) * D + 2048 + 77]     = -1850.0f;
@@ -273,7 +273,7 @@ bool test_oracle_hc_read_vs_upstream(int T, bool apply, int inj_mode, cudaStream
     const bool ref_q8 = strata::kernels::fused_gr_read_multi(fa.data(), T, d_xn_ref.ptr, stream);
     CK(cudaStreamSynchronize(stream));
 
-    // 2. Run AGX K2+K3+K3b+K4 strictly inside CUDA Graph capture & replay!
+    // 2. Run AGX K2+K3+K3b+K4 strictly inside CUDA Graph capture & replay.
     DecodeHcFusedArgs ha{};
     ha.R_in        = d_R_agx.ptr;
     ha.R_out       = d_R_agx.ptr;
@@ -353,9 +353,9 @@ bool test_oracle_hc_read_vs_upstream(int T, bool apply, int inj_mode, cudaStream
 
 // =================================================================================================
 // Suite 2: REAL Upstream `native_moe_combine_multi*` + `fused_gr_read_multi(apply=true)` Oracle
-//          vs Fused Epilogue K1 + K3 + K3b + K4 (`pre_normed = true`, ZERO `bo_` DRAM!)
+//          vs Fused Epilogue K1 + K3 + K3b + K4 (`pre_normed = true`, ZERO `bo_` DRAM)
 // Tests ALL 3 combine modes (ungated, gated+zadd, partial-hits) across T = 9, 12, 16, 17, 24, 32.
-// Asserts LITERAL BITWISE IDENTITY (`memcmp == 0`, `max_diff == 0.0f`) on ALL output tensors!
+// Asserts LITERAL BITWISE IDENTITY (`memcmp == 0`, `max_diff == 0.0f`) on ALL output tensors.
 // =================================================================================================
 bool test_oracle_full_epilogue_vs_upstream(int T, int mode, bool use_bf16_inj, cudaStream_t stream) {
     // mode: 0 = ungated all-resident, 1 = gated (zadd=true), 2 = partial hits (hits_added)
@@ -476,7 +476,7 @@ bool test_oracle_full_epilogue_vs_upstream(int T, int mode, bool use_bf16_inj, c
     const bool ref_q8 = strata::kernels::fused_gr_read_multi(fa.data(), T, d_xn_ref.ptr, stream);
     CK(cudaStreamSynchronize(stream));
 
-    // 2. Run AGX K1 + K3 + K3b + K4 (`pre_normed = true`, zero `bo_` DRAM!) inside CUDA Graph!
+    // 2. Run AGX K1 + K3 + K3b + K4 (`pre_normed = true`, zero `bo_` DRAM) inside CUDA Graph.
     DecodeEpilogueCombineArgs ca{};
     ca.parts       = d_parts.ptr;
     ca.hits        = partial_hits ? d_hits.ptr : nullptr;
@@ -739,7 +739,7 @@ bool test_chunked_head_9lane_bcast_vs_upstream(cudaStream_t stream) {
     }
 
     // Negative host guard checks: h0 + n_tok > 64, n_sem > 3, and n_sem > 0 with null d_done_cnt
-    // MUST fail closed BEFORE Stage 0/1/2 launch (zero mutation to lo/rs/xn!).
+    // MUST fail closed BEFORE Stage 0/1/2 launch (zero mutation to lo/rs/xn).
     {
         CK(cudaMemsetAsync(d_lo_agx.ptr, 0xA5, static_cast<size_t>(kFullT) * LR * sizeof(float), stream));
         CK(cudaMemsetAsync(d_rs_agx.ptr, 0xA5, static_cast<size_t>(kFullT) * HC * sizeof(float), stream));
@@ -800,8 +800,8 @@ bool test_chunked_head_9lane_bcast_vs_upstream(cudaStream_t stream) {
 }
 
 // =================================================================================================
-// Suite 3: 40-Layer Chained Outlier Drift Test (T=16, 2000.0f HC outliers) vs REAL Upstream!
-// Proves LITERAL `memcmp == 0` (`0-ULP`) after 40 consecutive chained layers!
+// Suite 3: 40-Layer Chained Outlier Drift Test (T=16, 2000.0f HC outliers) vs REAL Upstream.
+// Proves LITERAL `memcmp == 0` (`0-ULP`) after 40 consecutive chained layers.
 // =================================================================================================
 bool test_40_layer_chained_vs_upstream(cudaStream_t stream) {
     constexpr int T  = 16;
@@ -890,7 +890,7 @@ bool test_40_layer_chained_vs_upstream(cudaStream_t stream) {
     d_q8_b.alloc(static_cast<size_t>(T) * (N / 32));
 
     for (int layer = 0; layer < kLayers; ++layer) {
-        // Ping-pong inj_prev / inject_out (matches verify.cpp `inj_`/`inj2_` & fused_gr.hpp non-aliasing contract!).
+        // Ping-pong inj_prev / inject_out (matches verify.cpp `inj_`/`inj2_` & fused_gr.hpp non-aliasing contract).
         float* inj_a_prev = (layer & 1) ? d_inj_a1.ptr : d_inj_a0.ptr;
         float* inj_a_out  = (layer & 1) ? d_inj_a0.ptr : d_inj_a1.ptr;
         float* inj_b_prev = (layer & 1) ? d_inj_b1.ptr : d_inj_b0.ptr;
@@ -955,7 +955,7 @@ bool test_40_layer_chained_vs_upstream(cudaStream_t stream) {
     std::vector<DecodeQ81Block36> q8a, q8b;
     d_R_a.download(Ra);     d_R_b.download(Rb);
     d_mix_a.download(ma);   d_mix_b.download(mb);
-    // Final layer = 39 (odd) -> last inject_out was written to a0 / b0!
+    // Final layer = 39 (odd) -> last inject_out was written to a0 / b0.
     d_inj_a0.download(ia);  d_inj_b0.download(ib);
     d_q8_a.download(q8a);   d_q8_b.download(q8b);
 
@@ -1183,8 +1183,8 @@ bool test_soa128_unified_epilogue_vs_upstream(const std::vector<int>& test_ts, c
 
 // =================================================================================================
 // Suite 4: Cold-L2 ABBA Latency Microbenchmark (`--bench`)
-// Flushes >96 MiB L2 cache before every timed call (handles both 6 MiB 3090 and 72 MiB 4090!).
-// Compares REAL upstream `native_moe_combine_multi_hits_gated` + `fused_gr_read_multi` vs Fused K1-K4!
+// Flushes >96 MiB L2 cache before every timed call (handles both 6 MiB 3090 and 72 MiB 4090).
+// Compares REAL upstream `native_moe_combine_multi_hits_gated` + `fused_gr_read_multi` vs Fused K1-K4.
 // =================================================================================================
 void run_cold_l2_bench(cudaStream_t stream) {
     constexpr int N  = kDecodeEpilogueN;
@@ -1194,7 +1194,7 @@ void run_cold_l2_bench(cudaStream_t stream) {
     constexpr int D  = HC * N;
     constexpr int kMaxT = 32;
     constexpr float kEps = 1e-6f;
-    constexpr size_t kFlushBytes = 96u * 1024u * 1024u;  // >72 MiB Ada L2 & >6 MiB Ampere L2!
+    constexpr size_t kFlushBytes = 96u * 1024u * 1024u;  // >72 MiB Ada L2 & >6 MiB Ampere L2.
 
     std::mt19937 rng(424242u);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -1345,7 +1345,7 @@ void run_cold_l2_bench(cudaStream_t stream) {
                     up_hc, agx_hc, (up_hc - agx_hc) * 100.0 / up_hc, up_hc / agx_hc);
     }
 
-    // (C) SoA128 Head-to-Head: Old 8-tok SoA128 slices vs Standalone SoA128 Wide vs NEW Unified K1(EMIT_NORM=0)+SoA128 Wide!
+    // (C) SoA128 Head-to-Head: Old 8-tok SoA128 slices vs Standalone SoA128 Wide vs NEW Unified K1(EMIT_NORM=0)+SoA128 Wide.
     GuardedBuf<uint8_t> d_soa_down, d_soa_up;
     d_soa_down.alloc(h_q8_down.size()); d_soa_down.upload(h_q8_down);
     d_soa_up.alloc(h_q8_up.size());     d_soa_up.upload(h_q8_up);
@@ -1458,10 +1458,10 @@ int main(int argc, char** argv) {
         if (T <= strata::kernels::kFusedGrWideT) test_ts.push_back(T);
     }
 
-    // Suite 1: Standalone K2+K3+K3b+K4 vs REAL upstream `fused_gr_read_multi` (apply=false AND apply=true!)
+    // Suite 1: Standalone K2+K3+K3b+K4 vs REAL upstream `fused_gr_read_multi` (apply=false AND apply=true)
     for (int T : test_ts) {
         ok &= test_oracle_hc_read_vs_upstream(T, false, 0, stream);  // apply=false, bf16_inject
-        ok &= test_oracle_hc_read_vs_upstream(T, true,  0, stream);  // apply=true (Kernel 2!), bf16_inject
+        ok &= test_oracle_hc_read_vs_upstream(T, true,  0, stream);  // apply=true (Kernel 2), bf16_inject
         ok &= test_oracle_hc_read_vs_upstream(T, true,  1, stream);  // apply=true, q8_inject
         ok &= test_oracle_hc_read_vs_upstream(T, false, 2, stream);  // apply=false, output_hc head (no inject)
     }
@@ -1476,7 +1476,7 @@ int main(int argc, char** argv) {
     // Suite 2b: Chunked output_hc (T=1,3,8,17,23,31,32; h0=0,16) + 9-Lane BAR1 Bcast
     ok &= test_chunked_head_9lane_bcast_vs_upstream(stream);
 
-    // Suite 3: 40-Layer Chained Outlier Drift vs REAL Upstream (`memcmp == 0` after 40 layers!)
+    // Suite 3: 40-Layer Chained Outlier Drift vs REAL Upstream (`memcmp == 0` after 40 layers)
     if (!quick) {
         ok &= test_40_layer_chained_vs_upstream(stream);
     }

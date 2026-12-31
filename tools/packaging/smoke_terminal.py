@@ -43,10 +43,15 @@ def free_port() -> int:
 def extract(archive: Path, dest: Path) -> Path:
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as zf:
+            _base = dest.resolve()
+            for _m in zf.infolist():
+                _p = _m.filename.replace("\\", "/")
+                if _p.startswith("/") or ".." in _p.split("/") or ":" in _p.split("/")[0] or ((_m.external_attr >> 16) & 0o170000) == 0o120000 or not ((_base / _p).resolve() == _base or _base in (_base / _p).resolve().parents):
+                    raise ValueError(f"Unsafe zip member path: {_m.filename}")
             zf.extractall(dest)
     else:
         with tarfile.open(archive) as tf:
-            tf.extractall(dest)
+            tf.extractall(dest, filter="data")
     roots = [p for p in dest.iterdir() if p.is_dir()]
     if len(roots) != 1:
         raise SystemExit(f"expected one folder in the archive, found {[p.name for p in roots]}")

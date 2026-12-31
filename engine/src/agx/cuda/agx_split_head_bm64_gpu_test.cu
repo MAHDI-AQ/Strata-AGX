@@ -1,12 +1,12 @@
 // src/agx/cuda/agx_split_head_bm64_gpu_test.cu - Real GPU CUDA 0-ULP Oracle, Compute-Sanitizer &
-// Cold-L2 Speedup Suite for Zero-DRAM Single-GPU + Split-Head BM=64 Top-64 + Penalties + WS-20 XGrammar-2.
+// Cold-L2 Speedup Suite for Zero-DRAM Single-GPU + Split-Head BM=64 Top-64 + Penalties + XGrammar-2.
 //
 // Verifies actual compiled `split_head_bm64_agx.cu` kernels on real GPU silicon (`sm_86`/`sm_89`):
 //   1. `split_head_bm64_pack_penalties_device` GPU packer parity (128-unique exact + 129-unique overflow).
 //   2. 0-ULP (`memcmp == 0`) self-consistency across `t16` (T=1..16) and single-pass `wide` (T=17..36).
 //   3. 0-ULP (`memcmp == 0`) oracle parity vs full-vocab `BM64` FP32 logits + REAL upstream `sampler.cu`
 //      (`strata::kernels::sample_tokens`) across Q6_K, Q5_K, Q8_0, single-GPU (`nb1=0`) + 2-half split +
-//      odd non-32-aligned split, simultaneous `repeat!=1, freq!=0, present!=0, count>1`, WS-20 36-concurrent
+//      odd non-32-aligned split, simultaneous `repeat!=1, freq!=0, present!=0, count>1`, XGrammar-2 36-concurrent
 //      128B-padded bitmasks (stride 7,776 u32), 95% sparse JSON, TagDispatch mixed rows, unaligned offsets,
 //      all-masked zero-NaN guard, GPU `split_head_topk64_sample_gpu` (Philox + Gumbel), & dual 4 KiB canaries.
 //   4. Real upstream `strata::kernels::native_q6_k_mmvq` + `sample_tokens` accuracy (`top1=100%`,
@@ -209,7 +209,7 @@ bool test_gpu_penalty_packer() {
 
 // Verifies 0-ULP (memcmp == 0) Top-64 IDs/float-bits + argmax + GPU sampler vs REAL upstream `sampler.cu`
 // running on full-vocab BM=64 FP32 logits, for both single-GPU (`rows1 == 0`) and 2-half split (`rows1 > 0`),
-// across `t16` (T <= 16) and single-pass `wide` (T = 17..36), with WS-20 128B-padded bitmasks + penalties!
+// across `t16` (T <= 16) and single-pass `wide` (T = 17..36), with XGrammar-2 128B-padded bitmasks + penalties.
 bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uint32_t seed, const char* label) {
     const int full_v = rows0 + rows1;
     const bool is_split = (rows1 > 0);
@@ -237,7 +237,7 @@ bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uin
         std::max(0, full_v - 64), std::max(0, full_v - 32),
         std::max(0, full_v - 2), full_v - 1};
 
-    // 128B-padded bitmask slab + GPU history table [T, hist_len] for REAL upstream sampler.cu!
+    // 128B-padded bitmask slab + GPU history table [T, hist_len] for REAL upstream sampler.cu.
     constexpr int kHistLen = 64;
     std::vector<uint32_t> h_slab(static_cast<size_t>(T) * stride_words, 0u);
     std::vector<Bm64GrammarPhase> phases(static_cast<size_t>(T), Bm64GrammarPhase::kUnconstrained);
@@ -249,7 +249,7 @@ bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uin
         uint32_t* mrow = h_slab.data() + static_cast<size_t>(t) * stride_words;
         int32_t* hrow = h_hist.data() + static_cast<size_t>(t) * kHistLen;
 
-        // Build per-row history with duplicates (count > 1) hitting top & edge tokens!
+        // Build per-row history with duplicates (count > 1) hitting top & edge tokens.
         int hpos = 0;
         auto push_hist = [&](int32_t tok) {
             if (hpos < kHistLen && tok >= 0 && tok < full_v) hrow[kHistLen - 1 - hpos++] = tok;
@@ -289,7 +289,7 @@ bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uin
             }
             std::memcpy(mrow, tmp.data(), static_cast<size_t>(n_words) * sizeof(uint32_t));
         } else {
-            phases[static_cast<size_t>(t)] = Bm64GrammarPhase::kPostThinkMask;  // all-masked row (zero-NaN!)
+            phases[static_cast<size_t>(t)] = Bm64GrammarPhase::kPostThinkMask;  // all-masked row (zero-NaN)
             gmask_active_bits |= (1ull << t);
         }
     }
@@ -372,7 +372,7 @@ bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uin
                check_canaries(reinterpret_cast<const uint32_t*>(d_arg_buf), static_cast<size_t>(T)) &&
                check_canaries(d_allm_buf, static_cast<size_t>(T));
 
-    // Materialize full-vocab FP32 logits with exact BM64 math (for 0-ULP memcmp==0 + real sampler.cu oracle!).
+    // Materialize full-vocab FP32 logits with exact BM64 math (for 0-ULP memcmp==0 + real sampler.cu oracle).
     if (!is_split) {
         ok = ok && split_head_bm64_materialize_logits(ht, d_w0, d_xq, d_ref_logits, n_in, rows0, T, nullptr);
     } else {
@@ -393,7 +393,7 @@ bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uin
     }
     CK(cudaDeviceSynchronize());
 
-    // Read back GPU Top-64 outputs + full materialized logits to check 0-ULP memcmp == 0!
+    // Read back GPU Top-64 outputs + full materialized logits to check 0-ULP memcmp == 0.
     std::vector<int32_t> got_ids(out_n), got_arg(static_cast<size_t>(T));
     std::vector<float> got_vals(out_n), ref_logits(static_cast<size_t>(T) * full_v);
     std::vector<uint32_t> got_allm(static_cast<size_t>(T));
@@ -425,7 +425,7 @@ bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uin
             }
             continue;
         }
-        // Apply exact penalties on materialized FP32 logits and verify bit-exact Top-64 memcmp == 0!
+        // Apply exact penalties on materialized FP32 logits and verify bit-exact Top-64 memcmp == 0.
         float* rr = ref_logits.data() + static_cast<size_t>(t) * full_v;
         if ((h_pt.active_mask >> t) & 1ull) {
             const auto& pr = h_pt.rows[t];
@@ -480,10 +480,10 @@ bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uin
             sp.greedy = false; sp.temperature = 0.85f; sp.top_k = 64; sp.top_p = 0.95f; sp.min_p = 0.02f; sp.gumbel = true;
         }
 
-        // REAL upstream `sampler.cu` on full-vocab `[T, full_v]` FP32 logits + device history!
+        // REAL upstream `sampler.cu` on full-vocab `[T, full_v]` FP32 logits + device history.
         strata::kernels::sample_tokens(d_ref_logits, T, full_v, d_hist, kHistLen, sp, d_samp_ref, nullptr);
 
-        // GPU `split_head_topk64_sample_gpu` on Zero-DRAM `[T, 64]` Top-64!
+        // GPU `split_head_topk64_sample_gpu` on Zero-DRAM `[T, 64]` Top-64.
         std::vector<Topk64SampleRowParams> h_srp(static_cast<size_t>(T));
         for (int t = 0; t < T; ++t) {
             h_srp[t].seed = sp.seed;
@@ -539,7 +539,7 @@ bool run_zero_ulp_oracle_case(int ht, int n_in, int rows0, int rows1, int T, uin
     return ok;
 }
 
-// Verify T=1..36 self-consistency (`t16` vs `wide` produce literally memcmp==0 identical Top-64!)
+// Verify T=1..36 self-consistency (`t16` vs `wide` produce literally memcmp==0 identical Top-64)
 bool test_t16_vs_wide_self_consistency() {
     constexpr int n_in = 2048;
     constexpr int V = 16384;
@@ -600,7 +600,7 @@ bool test_t16_vs_wide_self_consistency() {
 }
 
 // Real-scale V=248,320, K=2048 Q6_K (397.85 MiB) accuracy vs REAL upstream `native_q6_k_mmvq` +
-// Cold-L2 latency benchmark (128 MiB L2 flush) proving we BEAT `native_mmvq + sampler.cu` across M=1..36!
+// Cold-L2 latency benchmark (128 MiB L2 flush) proving we BEAT `native_mmvq + sampler.cu` across M=1..36.
 bool test_full_248k_native_parity_and_cold_l2_bench(bool run_bench) {
     constexpr int n_in = 2048;
     constexpr int V = 248320;
@@ -690,7 +690,7 @@ bool test_full_248k_native_parity_and_cold_l2_bench(bool run_bench) {
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
 
-    // 1. Accuracy check vs REAL upstream `native_mmvq` at M=36 (single-pass wide kernel!).
+    // 1. Accuracy check vs REAL upstream `native_mmvq` at M=36 (single-pass wide kernel).
     strata::kernels::native_mmvq(T_Q6_K, d_w, d_xq, d_logits, n_in, V, T_max, st);
     ok = ok && split_head_bm64_topk64_mmvq(T_Q6_K, d_w, d_xq, d_c, nullptr, n_in, V, 0, T_max, kTopk64MaxK, st, V) &&
          split_head_topk64_merge_final(d_c, nb, nullptr, 0, T_max, kTopk64MaxK, V, d_ids, d_vals, d_arg, st);
@@ -729,7 +729,7 @@ bool test_full_248k_native_parity_and_cold_l2_bench(bool run_bench) {
                     top1_match, T_max, max_abs);
     }
 
-    // 2. Cold-L2 Speedup Benchmark across M = {1, 4, 8, 16, 32, 36} (128 MiB L2 flush per iter!).
+    // 2. Cold-L2 Speedup Benchmark across M = {1, 4, 8, 16, 32, 36} (128 MiB L2 flush per iter).
     if (run_bench && ok) {
         cudaEvent_t ev0, ev1;
         CK(cudaEventCreate(&ev0));
@@ -752,7 +752,7 @@ bool test_full_248k_native_parity_and_cold_l2_bench(bool run_bench) {
         };
 
         std::printf("\n=== Cold-L2 Benchmark (V=248,320, K=2048, Q6_K 397.85 MiB, 1-GPU) ===\n");
-        std::printf("| M  | nat+samp_pen (us) | bm64 plain (us) | bm64+pen+WS20+samp (us) | Speedup | Logit DRAM Saved (MiB) |\n");
+        std::printf("| M  | nat+samp_pen (us) | bm64 plain (us) | bm64+pen+ws+samp (us) | Speedup | Logit DRAM Saved (MiB) |\n");
         const int bench_ms[] = {1, 4, 8, 16, 32, 36};
         for (int M : bench_ms) {
             const float us_nat = measure_us([&]() {
@@ -803,7 +803,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     ok = test_gpu_penalty_packer() && ok;
     ok = test_t16_vs_wide_self_consistency() && ok;
-    // Odd non-32-aligned split + single-GPU + t16 + single-pass wide (T=17, 32, 36) across Q6_K/Q5_K/Q8_0!
+    // Odd non-32-aligned split + single-GPU + t16 + single-pass wide (T=17, 32, 36) across Q6_K/Q5_K/Q8_0.
     ok = run_zero_ulp_oracle_case(T_Q6_K, 2048, 4205, 4187, 8,  202601u, "Q6_K_odd_split_T8") && ok;
     ok = run_zero_ulp_oracle_case(T_Q6_K, 2048, 4205, 4187, 16, 202602u, "Q6_K_odd_split_T16") && ok;
     ok = run_zero_ulp_oracle_case(T_Q6_K, 2048, 8392, 0,    36, 202603u, "Q6_K_single_gpu_wide_T36") && ok;
@@ -821,6 +821,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "agx_split_head_bm64_gpu_test: FAILED\n");
         return 1;
     }
-    std::printf("ALL GPU ZERO-DRAM BM=64 0-ULP + REAL SAMPLER.CU + WS-20 TESTS PASSED\n");
+    std::printf("ALL GPU ZERO-DRAM BM=64 0-ULP + REAL SAMPLER.CU + XGRAMMAR-2 TESTS PASSED\n");
     return 0;
 }

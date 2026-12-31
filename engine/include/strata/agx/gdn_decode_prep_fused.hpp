@@ -6,7 +6,7 @@
 //
 // Core architectural guarantees:
 //   1. ONE CUDA-Graph-capturable kernel launch per GDN layer (zero host syncs, zero allocations, 16 KiB static SMEM,
-//      0 stack/local spills on sm_86 & sm_89) covering both single-slot speculative windows (T=1..32, arbitrary t_begin)
+//      0 B ptxas reg-spills on sm_86 & sm_89) covering both single-slot speculative windows (T=1..32, arbitrary t_begin)
 //      and batched multi-slot verify_groups (B=1..24+, mixed ragged ntok[g] summing to <= kVerifyMaxT).
 //   2. Eliminates redundant conv_w reads (1x per channel vs Tx) and redundant qkv reads (1x per token via register
 //      shift pipeline vs 4x) plus eliminates the separate gdn_ab_multi launch across all 30/40 GDN layers.

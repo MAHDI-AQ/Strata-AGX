@@ -12,6 +12,13 @@
 //           KL audit using real kv_turboquant_agx.cu kernels comparing TQ3_prod, TQ3_mse, TQ4_prod, Q4_0 vs FP16
 //           and TQ3_prod vs Q4_0.
 
+#if defined(__CUDACC__) && defined(__GNUC__) && !defined(__clang__)
+// nvcc 12.4 EDG front-end lacks GCC 13 AMX-TILE builtins pulled transitively via <immintrin.h>.
+#ifndef _AMXTILEINTRIN_H_INCLUDED
+#define _AMXTILEINTRIN_H_INCLUDED
+#endif
+#endif
+
 #include "strata/agx/core_hooks.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/gdn_cow_fork.hpp"
@@ -192,7 +199,7 @@ __global__ void fp16_roundtrip_kernel(const float* __restrict__ src, float* __re
 }
 
 // Exact Strata Q4_0 KV quantization (FWHT-256 rotation + 8 groups of 32 with FP16 scale) -> dequantized FP32.
-// 1 warp (32 lanes) owns 1 head (256 dims): lane `lane` handles element `lane` inside each of the 8 blocks of 32!
+// 1 warp (32 lanes) owns 1 head (256 dims): lane `lane` handles element `lane` inside each of the 8 blocks of 32.
 __global__ void q4_0_rot_roundtrip_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows) {
     const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
     if (r >= n_rows) return;
@@ -206,7 +213,7 @@ __global__ void q4_0_rot_roundtrip_kernel(const float* __restrict__ src, float* 
     for (int i = 0; i < 8; ++i) reg[i] = rsrc[i * 32 + lane];
     warp_fwht256_t(reg, lane);
 
-    // 2. Each block b in [0..7] has 32 elements held across the 32 lanes in reg[b]!
+    // 2. Each block b in [0..7] has 32 elements held across the 32 lanes in reg[b]
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
         const float v = reg[b];
@@ -431,8 +438,8 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
     check_cond(arena->core.used_pages == kPrefixPages, "T1: 24 slots sharing 32K occupy strictly 1x physical pages");
     check_cond(!g_check_timing || wf_per_slot_ms < 1.0, "T1: 32K warm fork latency < 1.0 ms/slot");
 
-    // ---- Subtest 1B: Batched GPU Sub-Page CoW vs Old Per-Page cudaMemcpy2DAsync Loop (p==0 AND p>0!) ----
-    // Diverge all 24 slots on BOTH p==0 (pos0=2, keep=2) and p==8191 (pos0=32766, keep=2) -> 48 partial-page CoW splits!
+    // ---- Subtest 1B: Batched GPU Sub-Page CoW vs Old Per-Page cudaMemcpy2DAsync Loop (p==0 AND p>0) ----
+    // Diverge all 24 slots on BOTH p==0 (pos0=2, keep=2) and p==8191 (pos0=32766, keep=2) -> 48 partial-page CoW splits.
     // First poison destination physical pages with 0xA5 so we prove trailing cells past copy_tokens are untouched.
     const int64_t poison_start = kPrefixPages;
     const int64_t poison_pages = 128;
@@ -449,7 +456,7 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
     std::vector<RadixCowCopy> bench_copies;
     bench_copies.reserve(24);
     for (int s = 1; s < kSlots; ++s) {
-        const int64_t split_pos = (s % 2 == 0) ? 2 : (kPrefixTokens - 2);  // alternates p==0 and p==8191 > 0!
+        const int64_t split_pos = (s % 2 == 0) ? 2 : (kPrefixTokens - 2);  // alternates p==0 and p==8191 > 0.
         const int64_t split_page = split_pos / 4;
         const int32_t old_phys = binds[s]->host_page_table[split_page];
         check_cond(shared_kv_radix_prepare_write_agx(*binds[s], split_pos, 2, stream, err), "T1: subpage CoW prepare_write");
@@ -460,7 +467,7 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
     if (!cuda_ok(cudaStreamSynchronize(stream), "T1 subpage CoW sync")) return false;
 
     // Bitwise verify BOTH p==0 AND p==8191 (>0): prefix cells [0..1] + idx_pooled MUST match slot 0,
-    // trailing cells [2..3] MUST stay 0xA5 poison!
+    // trailing cells [2..3] MUST stay 0xA5 poison.
     const size_t head_stride = q4_page_bytes / static_cast<size_t>(kHeadsKv);  // 576 B
     const size_t cell_bytes = head_stride / static_cast<size_t>(kPageSize);   // 144 B
     const size_t keep_bytes = 2u * cell_bytes;                                // 288 B
@@ -491,7 +498,7 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
     }
     check_cond(subpage_exact, "T1: 100% bitwise-exact sub-page KV + idx_pooled isolation on BOTH p==0 AND p>0 splits");
 
-    // Time old per-page cudaMemcpy2DAsync loop vs new single-launch radix_cow_copy_subpage_batch_cuda for 23 splits x 10L!
+    // Time old per-page cudaMemcpy2DAsync loop vs new single-launch radix_cow_copy_subpage_batch_cuda for 23 splits x 10L.
     RadixCowSubpageBatchDesc sdesc{};
     sdesc.n_planes = static_cast<int32_t>(kQsaLayers * 3);
     sdesc.n_copies = static_cast<int32_t>(bench_copies.size());
@@ -525,8 +532,7 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
     }
 
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
+    bool events_ok = cuda_ok(cudaEventCreate(&ev0), "T1 ev0") && cuda_ok(cudaEventCreate(&ev1), "T1 ev1");
 
     // Warmup + measure old per-page cudaMemcpy2DAsync loop (23 splits x 10L x (2 K/V + 1 idx) = 690 API calls).
     auto run_old_subpage = [&]() {
@@ -535,40 +541,47 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
                 uint8_t* kb = arena->layers[static_cast<size_t>(l)].k_q4;
                 uint8_t* vb = arena->layers[static_cast<size_t>(l)].v_q4;
                 uint8_t* ib = reinterpret_cast<uint8_t*>(arena->idx_pooled[static_cast<size_t>(l)]);
-                cudaMemcpy2DAsync(kb + static_cast<size_t>(cc.dst_phys) * q4_page_bytes, head_stride,
-                                  kb + static_cast<size_t>(cc.src_phys) * q4_page_bytes, head_stride,
-                                  keep_bytes, kHeadsKv, cudaMemcpyDeviceToDevice, stream);
-                cudaMemcpy2DAsync(vb + static_cast<size_t>(cc.dst_phys) * q4_page_bytes, head_stride,
-                                  vb + static_cast<size_t>(cc.src_phys) * q4_page_bytes, head_stride,
-                                  keep_bytes, kHeadsKv, cudaMemcpyDeviceToDevice, stream);
-                cudaMemcpyAsync(ib + static_cast<size_t>(cc.dst_phys) * idx_page_bytes,
-                                ib + static_cast<size_t>(cc.src_phys) * idx_page_bytes,
-                                idx_page_bytes, cudaMemcpyDeviceToDevice, stream);
+                cuda_ok(cudaMemcpy2DAsync(kb + static_cast<size_t>(cc.dst_phys) * q4_page_bytes, head_stride,
+                                          kb + static_cast<size_t>(cc.src_phys) * q4_page_bytes, head_stride,
+                                          keep_bytes, kHeadsKv, cudaMemcpyDeviceToDevice, stream),
+                        "T1 old_subpage k_q4");
+                cuda_ok(cudaMemcpy2DAsync(vb + static_cast<size_t>(cc.dst_phys) * q4_page_bytes, head_stride,
+                                          vb + static_cast<size_t>(cc.src_phys) * q4_page_bytes, head_stride,
+                                          keep_bytes, kHeadsKv, cudaMemcpyDeviceToDevice, stream),
+                        "T1 old_subpage v_q4");
+                cuda_ok(cudaMemcpyAsync(ib + static_cast<size_t>(cc.dst_phys) * idx_page_bytes,
+                                        ib + static_cast<size_t>(cc.src_phys) * idx_page_bytes,
+                                        idx_page_bytes, cudaMemcpyDeviceToDevice, stream),
+                        "T1 old_subpage idx_pooled");
             }
         }
     };
-    run_old_subpage();
-    cudaStreamSynchronize(stream);
-    cudaEventRecord(ev0, stream);
-    for (int it = 0; it < 5; ++it) run_old_subpage();
-    cudaEventRecord(ev1, stream);
-    cudaEventSynchronize(ev1);
     float old_subpage_ms = 0.0f;
-    cudaEventElapsedTime(&old_subpage_ms, ev0, ev1);
-    old_subpage_ms /= 5.0f;
-
-    // Warmup + measure new single-launch radix_cow_copy_subpage_batch_cuda.
-    cuda::radix_cow_copy_subpage_batch_cuda(sdesc, stream);
-    cudaStreamSynchronize(stream);
-    cudaEventRecord(ev0, stream);
-    for (int it = 0; it < 20; ++it) cuda::radix_cow_copy_subpage_batch_cuda(sdesc, stream);
-    cudaEventRecord(ev1, stream);
-    cudaEventSynchronize(ev1);
     float new_subpage_ms = 0.0f;
-    cudaEventElapsedTime(&new_subpage_ms, ev0, ev1);
-    new_subpage_ms /= 20.0f;
+    if (events_ok) {
+        run_old_subpage();
+        cuda_ok(cudaStreamSynchronize(stream), "T1 old_subpage warmup sync");
+        cuda_ok(cudaEventRecord(ev0, stream), "T1 old_subpage ev0");
+        for (int it = 0; it < 5; ++it) run_old_subpage();
+        cuda_ok(cudaEventRecord(ev1, stream), "T1 old_subpage ev1");
+        cuda_ok(cudaEventSynchronize(ev1), "T1 old_subpage ev1 sync");
+        cuda_ok(cudaEventElapsedTime(&old_subpage_ms, ev0, ev1), "T1 old_subpage elapsed");
+        old_subpage_ms /= 5.0f;
 
-    // ---- Subtest 1C: Fragmented 32K (8,192 1-Page Runs!) Scattered Clone & Pack/Unpack Benchmark + Parity ----
+        // Warmup + measure new single-launch radix_cow_copy_subpage_batch_cuda.
+        check_cond(cuda::radix_cow_copy_subpage_batch_cuda(sdesc, stream), "T1: subpage batch warmup");
+        cuda_ok(cudaStreamSynchronize(stream), "T1 new_subpage warmup sync");
+        cuda_ok(cudaEventRecord(ev0, stream), "T1 new_subpage ev0");
+        for (int it = 0; it < 20; ++it) {
+            check_cond(cuda::radix_cow_copy_subpage_batch_cuda(sdesc, stream), "T1: subpage batch iter");
+        }
+        cuda_ok(cudaEventRecord(ev1, stream), "T1 new_subpage ev1");
+        cuda_ok(cudaEventSynchronize(ev1), "T1 new_subpage ev1 sync");
+        cuda_ok(cudaEventElapsedTime(&new_subpage_ms, ev0, ev1), "T1 new_subpage elapsed");
+        new_subpage_ms /= 20.0f;
+    }
+
+    // ---- Subtest 1C: Fragmented 32K (8,192 1-Page Runs) Scattered Clone & Pack/Unpack Benchmark + Parity ----
     std::vector<int32_t> h_frag_src(static_cast<size_t>(kPrefixPages));
     std::vector<int32_t> h_frag_dst(static_cast<size_t>(kPrefixPages));
     // Deterministic permutation guaranteeing worst-case fragmentation (~8,192 single-page runs).
@@ -580,14 +593,36 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
     int32_t* d_frag_dst = nullptr;
     uint8_t* d_flat = nullptr;
     unsigned long long* d_mis = nullptr;
-    if (!cuda_ok(cudaMalloc(reinterpret_cast<void**>(&d_frag_src), static_cast<size_t>(kPrefixPages) * sizeof(int32_t)), "T1 d_frag_src") ||
+    auto cleanup_t1 = [&]() {
+        for (int s = 0; s < kSlots; ++s) {
+            if (binds[s]) {
+                session_on_release_shared_kv_agx(*binds[s]);
+                binds[s].reset();
+            }
+            if (d_pts[s]) { cudaFree(d_pts[s]); d_pts[s] = nullptr; }
+        }
+        arena.reset();
+        if (d_frag_src) { cudaFree(d_frag_src); d_frag_src = nullptr; }
+        if (d_frag_dst) { cudaFree(d_frag_dst); d_frag_dst = nullptr; }
+        if (d_flat) { cudaFree(d_flat); d_flat = nullptr; }
+        if (d_mis) { cudaFree(d_mis); d_mis = nullptr; }
+        if (ev0) { cudaEventDestroy(ev0); ev0 = nullptr; }
+        if (ev1) { cudaEventDestroy(ev1); ev1 = nullptr; }
+        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        set_env_var("STRATA_KV_RADIX_COW", nullptr);
+        set_env_var("STRATA_SHARED_KV_PREFIX_EPOCH", nullptr);
+        reset_env_for_tests();
+    };
+    if (!events_ok ||
+        !cuda_ok(cudaMalloc(reinterpret_cast<void**>(&d_frag_src), static_cast<size_t>(kPrefixPages) * sizeof(int32_t)), "T1 d_frag_src") ||
         !cuda_ok(cudaMalloc(reinterpret_cast<void**>(&d_frag_dst), static_cast<size_t>(kPrefixPages) * sizeof(int32_t)), "T1 d_frag_dst") ||
         !cuda_ok(cudaMalloc(reinterpret_cast<void**>(&d_flat), static_cast<size_t>(single_32k_bytes)), "T1 d_flat 220MiB") ||
         !cuda_ok(cudaMalloc(reinterpret_cast<void**>(&d_mis), sizeof(unsigned long long)), "T1 d_mis")) {
+        cleanup_t1();
         return false;
     }
-    cudaMemcpyAsync(d_frag_src, h_frag_src.data(), static_cast<size_t>(kPrefixPages) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_frag_dst, h_frag_dst.data(), static_cast<size_t>(kPrefixPages) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cuda_ok(cudaMemcpyAsync(d_frag_src, h_frag_src.data(), static_cast<size_t>(kPrefixPages) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "T1 h2d frag_src");
+    cuda_ok(cudaMemcpyAsync(d_frag_dst, h_frag_dst.data(), static_cast<size_t>(kPrefixPages) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "T1 h2d frag_dst");
 
     RadixKvPlaneTable ptab{};
     ptab.n_planes = static_cast<int32_t>(kQsaLayers * 3);
@@ -613,89 +648,98 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
     // 1C-i: Time new single-launch radix_kv_clone_pages_cuda across ALL 10 layers (220 MiB read + 220 MiB write).
     check_cond(cuda::radix_kv_clone_pages_cuda(ptab, d_frag_src, d_frag_dst, static_cast<int32_t>(kPrefixPages), stream),
                "T1: radix_kv_clone_pages_cuda warmup");
-    cudaStreamSynchronize(stream);
-    cudaEventRecord(ev0, stream);
+    cuda_ok(cudaStreamSynchronize(stream), "T1 clone warmup sync");
+    cuda_ok(cudaEventRecord(ev0, stream), "T1 clone ev0");
     for (int it = 0; it < 10; ++it) {
-        cuda::radix_kv_clone_pages_cuda(ptab, d_frag_src, d_frag_dst, static_cast<int32_t>(kPrefixPages), stream);
+        check_cond(cuda::radix_kv_clone_pages_cuda(ptab, d_frag_src, d_frag_dst, static_cast<int32_t>(kPrefixPages), stream),
+                   "T1: radix_kv_clone_pages_cuda iter");
     }
-    cudaEventRecord(ev1, stream);
-    cudaEventSynchronize(ev1);
+    cuda_ok(cudaEventRecord(ev1, stream), "T1 clone ev1");
+    cuda_ok(cudaEventSynchronize(ev1), "T1 clone ev1 sync");
     float new_clone_ms = 0.0f;
-    cudaEventElapsedTime(&new_clone_ms, ev0, ev1);
+    cuda_ok(cudaEventElapsedTime(&new_clone_ms, ev0, ev1), "T1 clone elapsed");
     new_clone_ms /= 10.0f;
 
-    // Verify 0 mismatches across ALL 10 layers (30 planes, 230,686,720 bytes)!
-    cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream);
+    // Verify 0 mismatches across ALL 10 layers (30 planes, 230,686,720 bytes)
+    cuda_ok(cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream), "T1 clone d_mis zero");
     for (int32_t pi = 0; pi < ptab.n_planes; ++pi) {
         count_scattered_mismatch_kernel<<<256, 256, 0, stream>>>(
             static_cast<const uint8_t*>(ptab.pool_base[pi]), ptab.page_bytes[pi],
             d_frag_src, d_frag_dst, static_cast<int32_t>(kPrefixPages), d_mis);
     }
+    cuda_ok(cudaGetLastError(), "T1 clone mismatch kernel");
     unsigned long long clone_mis = 1;
-    cudaMemcpyAsync(&clone_mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaMemcpyAsync(&clone_mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream), "T1 clone d2h mis");
+    cuda_ok(cudaStreamSynchronize(stream), "T1 clone verify sync");
     check_cond(clone_mis == 0ull, "T1: 32K fragmented scattered clone 100% bitwise exact across 230.7 MB (0 mismatches)");
 
     // Measure old fragmented per-run cudaMemcpyAsync loop on 1,024 fragmented pages x 3 planes (layer 0) and scale to 8,192 x 10L.
     constexpr int32_t kOldSamplePages = 1024;
-    cudaEventRecord(ev0, stream);
+    cuda_ok(cudaEventRecord(ev0, stream), "T1 old clone ev0");
     for (int32_t p = 0; p < kOldSamplePages; ++p) {
         const int32_t sp = h_frag_src[static_cast<size_t>(p)];
         const int32_t dp = h_frag_dst[static_cast<size_t>(p)];
         for (int32_t pi = 0; pi < 3; ++pi) {
             uint8_t* base = static_cast<uint8_t*>(ptab.pool_base[pi]);
             const size_t pb = ptab.page_bytes[pi];
-            cudaMemcpyAsync(base + static_cast<size_t>(dp) * pb, base + static_cast<size_t>(sp) * pb,
-                            pb, cudaMemcpyDeviceToDevice, stream);
+            cuda_ok(cudaMemcpyAsync(base + static_cast<size_t>(dp) * pb, base + static_cast<size_t>(sp) * pb,
+                                    pb, cudaMemcpyDeviceToDevice, stream),
+                    "T1 old clone memcpy");
         }
     }
-    cudaEventRecord(ev1, stream);
-    cudaEventSynchronize(ev1);
+    cuda_ok(cudaEventRecord(ev1, stream), "T1 old clone ev1");
+    cuda_ok(cudaEventSynchronize(ev1), "T1 old clone ev1 sync");
     float old_clone_sample_ms = 0.0f;
-    cudaEventElapsedTime(&old_clone_sample_ms, ev0, ev1);
+    cuda_ok(cudaEventElapsedTime(&old_clone_sample_ms, ev0, ev1), "T1 old clone elapsed");
     const double old_clone_32k_10l_est_ms = static_cast<double>(old_clone_sample_ms) *
                                             (static_cast<double>(kPrefixPages) / kOldSamplePages) *
                                             static_cast<double>(kQsaLayers);
 
-    // 1C-ii: Time new single-launch GPU gather (pack) + scatter (unpack) across ALL 10 layers (220 MiB each)!
+    // 1C-ii: Time new single-launch GPU gather (pack) + scatter (unpack) across ALL 10 layers (220 MiB each)
     check_cond(cuda::radix_kv_pack_unpack_cuda(ptab, d_frag_src, static_cast<int32_t>(kPrefixPages), false, stream),
                "T1: radix_kv_pack_unpack_cuda gather warmup");
-    cudaStreamSynchronize(stream);
-    cudaEventRecord(ev0, stream);
+    cuda_ok(cudaStreamSynchronize(stream), "T1 pack warmup sync");
+    cuda_ok(cudaEventRecord(ev0, stream), "T1 pack ev0");
     for (int it = 0; it < 10; ++it) {
-        cuda::radix_kv_pack_unpack_cuda(ptab, d_frag_src, static_cast<int32_t>(kPrefixPages), false, stream);
+        check_cond(cuda::radix_kv_pack_unpack_cuda(ptab, d_frag_src, static_cast<int32_t>(kPrefixPages), false, stream),
+                   "T1: radix_kv_pack_unpack_cuda gather iter");
     }
-    cudaEventRecord(ev1, stream);
-    cudaEventSynchronize(ev1);
+    cuda_ok(cudaEventRecord(ev1, stream), "T1 pack ev1");
+    cuda_ok(cudaEventSynchronize(ev1), "T1 pack ev1 sync");
     float new_pack_ms = 0.0f;
-    cudaEventElapsedTime(&new_pack_ms, ev0, ev1);
+    cuda_ok(cudaEventElapsedTime(&new_pack_ms, ev0, ev1), "T1 pack elapsed");
     new_pack_ms /= 10.0f;
 
-    // Clear destination pages then scatter (unpack) from d_flat -> d_frag_dst and verify 0 mismatches!
+    // Clear destination pages then scatter (unpack) from d_flat -> d_frag_dst and verify 0 mismatches.
     for (int64_t l = 0; l < kQsaLayers; ++l) {
-        cudaMemsetAsync(arena->layers[static_cast<size_t>(l)].k_q4 + static_cast<size_t>(kPrefixPages) * q4_page_bytes,
-                        0, static_cast<size_t>(kPrefixPages) * q4_page_bytes, stream);
-        cudaMemsetAsync(arena->layers[static_cast<size_t>(l)].v_q4 + static_cast<size_t>(kPrefixPages) * q4_page_bytes,
-                        0, static_cast<size_t>(kPrefixPages) * q4_page_bytes, stream);
-        cudaMemsetAsync(reinterpret_cast<uint8_t*>(arena->idx_pooled[static_cast<size_t>(l)]) + static_cast<size_t>(kPrefixPages) * idx_page_bytes,
-                        0, static_cast<size_t>(kPrefixPages) * idx_page_bytes, stream);
+        cuda_ok(cudaMemsetAsync(arena->layers[static_cast<size_t>(l)].k_q4 + static_cast<size_t>(kPrefixPages) * q4_page_bytes,
+                                0, static_cast<size_t>(kPrefixPages) * q4_page_bytes, stream),
+                "T1 clear dst k_q4");
+        cuda_ok(cudaMemsetAsync(arena->layers[static_cast<size_t>(l)].v_q4 + static_cast<size_t>(kPrefixPages) * q4_page_bytes,
+                                0, static_cast<size_t>(kPrefixPages) * q4_page_bytes, stream),
+                "T1 clear dst v_q4");
+        cuda_ok(cudaMemsetAsync(reinterpret_cast<uint8_t*>(arena->idx_pooled[static_cast<size_t>(l)]) + static_cast<size_t>(kPrefixPages) * idx_page_bytes,
+                                0, static_cast<size_t>(kPrefixPages) * idx_page_bytes, stream),
+                "T1 clear dst idx_pooled");
     }
-    cudaEventRecord(ev0, stream);
-    cuda::radix_kv_pack_unpack_cuda(ptab, d_frag_dst, static_cast<int32_t>(kPrefixPages), true, stream);
-    cudaEventRecord(ev1, stream);
-    cudaEventSynchronize(ev1);
+    cuda_ok(cudaEventRecord(ev0, stream), "T1 unpack ev0");
+    check_cond(cuda::radix_kv_pack_unpack_cuda(ptab, d_frag_dst, static_cast<int32_t>(kPrefixPages), true, stream),
+               "T1: radix_kv_pack_unpack_cuda scatter");
+    cuda_ok(cudaEventRecord(ev1, stream), "T1 unpack ev1");
+    cuda_ok(cudaEventSynchronize(ev1), "T1 unpack ev1 sync");
     float new_unpack_ms = 0.0f;
-    cudaEventElapsedTime(&new_unpack_ms, ev0, ev1);
+    cuda_ok(cudaEventElapsedTime(&new_unpack_ms, ev0, ev1), "T1 unpack elapsed");
 
-    cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream);
+    cuda_ok(cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream), "T1 pack d_mis zero");
     for (int32_t pi = 0; pi < ptab.n_planes; ++pi) {
         count_scattered_mismatch_kernel<<<256, 256, 0, stream>>>(
             static_cast<const uint8_t*>(ptab.pool_base[pi]), ptab.page_bytes[pi],
             d_frag_src, d_frag_dst, static_cast<int32_t>(kPrefixPages), d_mis);
     }
+    cuda_ok(cudaGetLastError(), "T1 pack mismatch kernel");
     unsigned long long pack_mis = 1;
-    cudaMemcpyAsync(&pack_mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaMemcpyAsync(&pack_mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream), "T1 pack d2h mis");
+    cuda_ok(cudaStreamSynchronize(stream), "T1 pack verify sync");
     check_cond(pack_mis == 0ull, "T1: 32K fragmented gather->scatter roundtrip 100% bitwise exact (0 mismatches)");
 
     // Measure old per-run synchronous cudaMemcpyAsync + cudaStreamSynchronize loop (512 runs on GPU).
@@ -705,10 +749,11 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
         const int32_t sp = h_frag_src[static_cast<size_t>(p)];
         uint8_t* base = static_cast<uint8_t*>(ptab.pool_base[0]);
         uint8_t* dstf = static_cast<uint8_t*>(ptab.flat_base[0]);
-        cudaMemcpyAsync(dstf + static_cast<size_t>(p) * q4_page_bytes,
-                        base + static_cast<size_t>(sp) * q4_page_bytes,
-                        q4_page_bytes, cudaMemcpyDeviceToDevice, stream);
-        cudaStreamSynchronize(stream);
+        cuda_ok(cudaMemcpyAsync(dstf + static_cast<size_t>(p) * q4_page_bytes,
+                                base + static_cast<size_t>(sp) * q4_page_bytes,
+                                q4_page_bytes, cudaMemcpyDeviceToDevice, stream),
+                "T1 old sync memcpy");
+        cuda_ok(cudaStreamSynchronize(stream), "T1 old sync wait");
     }
     const auto sync_t1 = std::chrono::steady_clock::now();
     const double old_sync_sample_ms = std::chrono::duration<double, std::milli>(sync_t1 - sync_t0).count();
@@ -736,6 +781,7 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
         session_on_release_shared_kv_agx(*binds[s]);
         binds[s].reset();
         cudaFree(d_pts[s]);
+        d_pts[s] = nullptr;
     }
     if (RadixCowKvPool* rp = shared_kv_arena_radix_pool_agx(*arena)) {
         rp->clear_all_unreferenced(arena->core);
@@ -743,17 +789,7 @@ bool run_test_1_radix_cow_32k_bench_and_parity() {
         check_cond(rp->verify_invariants(arena->core, &inv_why) && arena->core.used_pages == 0,
                    "T1: 0 leaked pages and clean radix invariants on teardown");
     }
-    arena.reset();
-    cudaFree(d_frag_src);
-    cudaFree(d_frag_dst);
-    cudaFree(d_flat);
-    cudaFree(d_mis);
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
-    cudaStreamDestroy(stream);
-    set_env_var("STRATA_KV_RADIX_COW", nullptr);
-    set_env_var("STRATA_SHARED_KV_PREFIX_EPOCH", nullptr);
-    reset_env_for_tests();
+    cleanup_t1();
     return g_failures == 0;
 }
 
@@ -768,8 +804,12 @@ bool run_test_2_hybrid_cow_gpu_stress() {
     cudaStream_t stream = nullptr;
     if (!cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "T2 stream")) return false;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
+    if (!cuda_ok(cudaEventCreate(&ev0), "T2 ev0") || !cuda_ok(cudaEventCreate(&ev1), "T2 ev1")) {
+        if (ev0) cudaEventDestroy(ev0);
+        if (ev1) cudaEventDestroy(ev1);
+        cudaStreamDestroy(stream);
+        return false;
+    }
 
     // ---- Subtest 2A: Real Full-Scale 30-Layer (65.86 MB) Single-Launch GDN Clone Silicon Benchmark ----
     {
@@ -782,10 +822,17 @@ bool run_test_2_hybrid_cow_gpu_stress() {
         if (!cuda_ok(cudaMalloc(&d_a, static_cast<size_t>(kFullSlotBytes)), "T2A d_a") ||
             !cuda_ok(cudaMalloc(&d_b, static_cast<size_t>(kFullSlotBytes)), "T2A d_b") ||
             !cuda_ok(cudaMalloc(&d_mis, sizeof(unsigned long long)), "T2A d_mis")) {
+            if (d_a) cudaFree(d_a);
+            if (d_b) cudaFree(d_b);
+            if (d_mis) cudaFree(d_mis);
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+            cudaStreamDestroy(stream);
             return false;
         }
         fill_float_pattern_kernel<<<512, 256, 0, stream>>>(d_a, kFullSlotBytes / sizeof(float), 77u);
-        cudaMemsetAsync(d_b, 0, static_cast<size_t>(kFullSlotBytes), stream);
+        cuda_ok(cudaGetLastError(), "T2A fill_float_pattern_kernel");
+        cuda_ok(cudaMemsetAsync(d_b, 0, static_cast<size_t>(kFullSlotBytes), stream), "T2A zero d_b");
 
         GdnCowCloneBatch batch{};
         batch.n = kFullGdnLayers;
@@ -795,21 +842,24 @@ bool run_test_2_hybrid_cow_gpu_stress() {
             batch.bytes[l] = kFullLayerBytes;
         }
         check_cond(cuda::gdn_cow_clone_all_layers(batch, stream), "T2A: full 30L GDN clone warmup");
-        cudaStreamSynchronize(stream);
-        cudaEventRecord(ev0, stream);
-        for (int it = 0; it < 20; ++it) cuda::gdn_cow_clone_all_layers(batch, stream);
-        cudaEventRecord(ev1, stream);
-        cudaEventSynchronize(ev1);
+        cuda_ok(cudaStreamSynchronize(stream), "T2A warmup sync");
+        cuda_ok(cudaEventRecord(ev0, stream), "T2A ev0");
+        for (int it = 0; it < 20; ++it) {
+            check_cond(cuda::gdn_cow_clone_all_layers(batch, stream), "T2A: full 30L GDN clone iter");
+        }
+        cuda_ok(cudaEventRecord(ev1, stream), "T2A ev1");
+        cuda_ok(cudaEventSynchronize(ev1), "T2A ev1 sync");
         float full_gdn_ms = 0.0f;
-        cudaEventElapsedTime(&full_gdn_ms, ev0, ev1);
+        cuda_ok(cudaEventElapsedTime(&full_gdn_ms, ev0, ev1), "T2A elapsed");
         full_gdn_ms /= 20.0f;
 
-        cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream);
+        cuda_ok(cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream), "T2A d_mis zero");
         count_u8_mismatch_kernel<<<512, 256, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(d_a), reinterpret_cast<const uint8_t*>(d_b), kFullSlotBytes, d_mis);
+        cuda_ok(cudaGetLastError(), "T2A mismatch kernel");
         unsigned long long mis = 1;
-        cudaMemcpyAsync(&mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
+        cuda_ok(cudaMemcpyAsync(&mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream), "T2A d2h mis");
+        cuda_ok(cudaStreamSynchronize(stream), "T2A verify sync");
         const double bw_gbs = (2.0 * static_cast<double>(kFullSlotBytes) / 1e9) / (static_cast<double>(full_gdn_ms) / 1e3);
         std::printf("  [T2A Full 30L GDN]  65.86 MB (131.7 MB R+W) 1-launch uint4 clone: %.4f ms (%.1f GB/s), mis=%llu\n",
                     full_gdn_ms, bw_gbs, mis);
@@ -873,7 +923,7 @@ bool run_test_2_hybrid_cow_gpu_stress() {
     shared_kv_arena_on_init_agx(*arena);
     RadixCowKvPool* kv_radix = shared_kv_arena_radix_pool_agx(*arena);
 
-    // Real GPU GdnCowForkPool with the new 64 MiB default cap & live 700 MiB headroom guard!
+    // Real GPU GdnCowForkPool with the new 64 MiB default cap & live 700 MiB headroom guard.
     GdnCowForkPool gdn_pool(make_default_gdn_cow_backend(), kGdnCowDefaultSnapshotCapBytes);
     check_cond(gdn_pool.snapshot_cap_bytes() == (64ull << 20), "T2B: default GDN snapshot cap is 64 MiB");
     HybridCowCoordinator coord(&gdn_pool, kv_radix, &arena->core, arena.get());
@@ -901,7 +951,7 @@ bool run_test_2_hybrid_cow_gpu_stress() {
         check_cond(coord.register_slot(sb, err), "T2B: coord.register_slot");
     }
 
-    // Slot 0 populates 514 tokens (128 full pages + 2-token partial page 128) + GDN pattern + reference copy!
+    // Slot 0 populates 514 tokens (128 full pages + 2-token partial page 128) + GDN pattern + reference copy.
     float* d_gdn_ref = nullptr;
     unsigned long long* d_mis = nullptr;
     if (!cuda_ok(cudaMalloc(&d_gdn_ref, static_cast<size_t>(kGdnSlotBytes)), "T2B d_gdn_ref") ||
@@ -933,7 +983,7 @@ bool run_test_2_hybrid_cow_gpu_stress() {
                "T2B: slot 0 joint_commit_prefix");
     cudaStreamSynchronize(stream);
 
-    // 1. Joint 24-slot full-state fork (30 GDN layers + 10 QSA layers) -> measure exact latency (< 1.0 ms!).
+    // 1. Joint 24-slot full-state fork (30 GDN layers + 10 QSA layers) -> measure exact latency (< 1.0 ms).
     const auto jf_t0 = std::chrono::steady_clock::now();
     for (int s = 1; s < kSlots; ++s) {
         HybridForkResult fr{};
@@ -950,34 +1000,34 @@ bool run_test_2_hybrid_cow_gpu_stress() {
     const double jf_per_slot_ms = jf_total_ms / static_cast<double>(kSlots - 1);
     check_cond(!g_check_timing || jf_per_slot_ms < 1.0, "T2B: full-state 30G+10Q joint fork < 1.0 ms/slot");
 
-    // 2. Child partial-page writes (both p==0 and p==128 > 0) + Parent mutation under 64 MiB cap!
+    // 2. Child partial-page writes (both p==0 and p==128 > 0) + Parent mutation under 64 MiB cap.
     for (int s : {1, 5, 13, 19}) {
         const int64_t pos0 = (s < 12) ? 2 : (kPrefixTokens + 2);
         HybridWriteResult wr{};
         check_cond(coord.joint_prepare_write(s, pos0, 2, stream, wr, err) && wr.gdn_materialized,
                    "T2B: child joint_prepare_write materializes GDN + sub-page KV");
     }
-    // Mutate parent (slot 0) while 19 children still share slot 0's home GDN blocks -> promotes into <= 64 MiB pool!
+    // Mutate parent (slot 0) while 19 children still share slot 0's home GDN blocks -> promotes into <= 64 MiB pool.
     {
         HybridWriteResult wrp{};
         check_cond(coord.joint_prepare_write(0, kPrefixTokens + 2, 2, stream, wrp, err) &&
                    gdn_pool.allocated_snapshot_bytes() <= (64ull << 20),
                    "T2B: parent mutation promotes cleanly within 64 MiB snapshot cap");
-        // Overwrite parent GDN home completely with a different pattern!
+        // Overwrite parent GDN home completely with a different pattern.
         fill_float_pattern_kernel<<<256, 256, 0, stream>>>(gdn_homes[0], kGdnSlotBytes / sizeof(float), 999u);
     }
     cudaStreamSynchronize(stream);
 
-    // 3. Real CUDA Graph capture safety check on GPU stream!
+    // 3. Real CUDA Graph capture safety check on GPU stream.
     {
         cudaGraph_t graph = nullptr;
         check_cond(cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "T2B begin capture"),
                    "T2B: begin real CUDA graph capture");
-        // Slot 1 is already materialized & exclusive on KV page 0 -> MUST succeed inside capture!
+        // Slot 1 is already materialized & exclusive on KV page 0 -> MUST succeed inside capture.
         HybridWriteResult wr_ok{};
         check_cond(coord.joint_prepare_write(1, 0, 4, stream, wr_ok, err),
                    "T2B: exclusive slot joint_prepare_write succeeds inside real CUDA graph capture");
-        // Slot 2 is STILL shared -> MUST fail closed without mutating or crashing capture!
+        // Slot 2 is STILL shared -> MUST fail closed without mutating or crashing capture.
         HybridWriteResult wr_blk{};
         check_cond(!coord.joint_prepare_write(2, 0, 4, stream, wr_blk, err),
                    "T2B: shared slot joint_prepare_write fails closed inside real CUDA graph capture");
@@ -985,8 +1035,8 @@ bool run_test_2_hybrid_cow_gpu_stress() {
         if (graph != nullptr) cudaGraphDestroy(graph);
     }
 
-    // 4. Verify bitwise-exact GDN (0.0 max diff, KL=0.000000) across ALL 23 children after parent overwrite!
-    cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream);
+    // 4. Verify bitwise-exact GDN (0.0 max diff, KL=0.000000) across ALL 23 children after parent overwrite.
+    cuda_ok(cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream), "T2B d_mis zero 1");
     for (int s = 1; s < kSlots; ++s) {
         for (int32_t l = 0; l < kGdnLayers; ++l) {
             const uint8_t* p_child = static_cast<const uint8_t*>(gdn_pool.resolve_layer_ptr(s, l));
@@ -994,19 +1044,20 @@ bool run_test_2_hybrid_cow_gpu_stress() {
             count_u8_mismatch_kernel<<<32, 256, 0, stream>>>(p_child, p_ref, kGdnLayerBytes, d_mis);
         }
     }
+    cuda_ok(cudaGetLastError(), "T2B child mismatch kernel 1");
     unsigned long long gdn_mis = 1;
-    cudaMemcpyAsync(&gdn_mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaMemcpyAsync(&gdn_mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream), "T2B d2h mis 1");
+    cuda_ok(cudaStreamSynchronize(stream), "T2B verify sync 1");
     check_cond(gdn_mis == 0ull, "T2B: 0.0 max diff (KL=0.000000) across all 23 children x 30 GDN layers");
 
-    // 5. Unregister parent slot 0 while children live, poison & free slot 0 VRAM, verify children stay bitwise exact!
+    // 5. Unregister parent slot 0 while children live, poison & free slot 0 VRAM, verify children stay bitwise exact.
     check_cond(coord.joint_unregister_slot(0, stream), "T2B: parent joint_unregister_slot(0)");
-    cudaMemsetAsync(gdn_homes[0], 0xEE, static_cast<size_t>(kGdnSlotBytes), stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaMemsetAsync(gdn_homes[0], 0xEE, static_cast<size_t>(kGdnSlotBytes), stream), "T2B poison slot0");
+    cuda_ok(cudaStreamSynchronize(stream), "T2B poison sync");
     cudaFree(gdn_homes[0]);
     gdn_homes[0] = nullptr;
 
-    cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream);
+    cuda_ok(cudaMemsetAsync(d_mis, 0, sizeof(unsigned long long), stream), "T2B d_mis zero 2");
     for (int s = 1; s < kSlots; ++s) {
         for (int32_t l = 0; l < kGdnLayers; ++l) {
             const uint8_t* p_child = static_cast<const uint8_t*>(gdn_pool.resolve_layer_ptr(s, l));
@@ -1014,11 +1065,13 @@ bool run_test_2_hybrid_cow_gpu_stress() {
             count_u8_mismatch_kernel<<<32, 256, 0, stream>>>(p_child, p_ref, kGdnLayerBytes, d_mis);
         }
     }
-    cudaMemcpyAsync(&gdn_mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaGetLastError(), "T2B child mismatch kernel 2");
+    gdn_mis = 1;
+    cuda_ok(cudaMemcpyAsync(&gdn_mis, d_mis, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream), "T2B d2h mis 2");
+    cuda_ok(cudaStreamSynchronize(stream), "T2B verify sync 2");
     check_cond(gdn_mis == 0ull, "T2B: all 23 children remain bitwise exact after parent VRAM poisoned & freed");
 
-    // 6. Release aborted slots (1..11), unregister all remaining slots (1..23), verify 0 dangling refs!
+    // 6. Release aborted slots (1..11), unregister all remaining slots (1..23), verify 0 dangling refs.
     for (int s = 1; s < 12; ++s) check_cond(coord.joint_release_slot(s, stream), "T2B: joint_release_slot");
     for (int s = 1; s < kSlots; ++s) check_cond(coord.joint_unregister_slot(s, stream), "T2B: joint_unregister_slot");
     kv_radix->clear_all_unreferenced(arena->core);
@@ -1145,7 +1198,7 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
     }
     for (int tr = 1; tr < kTracks; ++tr) hidden[tr] = hidden[0];
 
-    // Allocate compact GPU buffers for 1 layer at a time (reused across all 10 layers -> ~18 MiB total!).
+    // Allocate compact GPU buffers for 1 layer at a time (reused across all 10 layers -> ~18 MiB total).
     float *d_k_raw = nullptr, *d_v_raw = nullptr;
     float *d_k_f16 = nullptr, *d_v_f16 = nullptr;
     float *d_k_q4 = nullptr, *d_v_q4 = nullptr;
@@ -1215,15 +1268,16 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
             }
         }
 
-        cudaMemcpyAsync(d_k_raw, h_k.data(), kv_f32_bytes, cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_v_raw, h_v.data(), kv_f32_bytes, cudaMemcpyHostToDevice, stream);
+        cuda_ok(cudaMemcpyAsync(d_k_raw, h_k.data(), kv_f32_bytes, cudaMemcpyHostToDevice, stream), "T3A h2d k");
+        cuda_ok(cudaMemcpyAsync(d_v_raw, h_v.data(), kv_f32_bytes, cudaMemcpyHostToDevice, stream), "T3A h2d v");
 
-        // Quantize K/V on GPU using REAL kernels for all 5 formats!
+        // Quantize K/V on GPU using REAL kernels for all 5 formats.
         const int n_kv_elems = kKvRows * kHeadDim;
         fp16_roundtrip_kernel<<<256, 256, 0, stream>>>(d_k_raw, d_k_f16, n_kv_elems);
         fp16_roundtrip_kernel<<<256, 256, 0, stream>>>(d_v_raw, d_v_f16, n_kv_elems);
         q4_0_rot_roundtrip_kernel<<<dim3((kKvRows + 3) / 4), dim3(32, 4), 0, stream>>>(d_k_raw, d_k_q4, kKvRows);
         q4_0_rot_roundtrip_kernel<<<dim3((kKvRows + 3) / 4), dim3(32, 4), 0, stream>>>(d_v_raw, d_v_q4, kKvRows);
+        cuda_ok(cudaGetLastError(), "T3A quant ref kernels");
 
         check_cond(cuda::tq_quantize_4prod_cuda(d_k_raw, d_k_tq4p, kKvRows, true, stream), "T3: tq_quantize_4prod_cuda");
         check_cond(cuda::tq_quantize_4mse_cuda(d_v_raw, d_v_tq4m, kKvRows, true, stream), "T3: tq_quantize_4mse_cuda");
@@ -1241,7 +1295,7 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
 
         for (int tr = 0; tr < kTracks; ++tr) {
             // Project each batch item's current residual hidden[tr] into 16 query heads (aligned with anchor prototypes
-            // + live residual so quantization error compounds naturally across layers 0..9!).
+            // + live residual so quantization error compounds naturally across layers 0..9).
             for (int b = 0; b < kBatch; ++b) {
                 const float* hb = hidden[tr].data() + static_cast<size_t>(b) * kHeadDim;
                 const float* anc = anchors.data() + static_cast<size_t>((b + layer) % 32) * kHeadDim;
@@ -1255,15 +1309,17 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
                     }
                 }
             }
-            cudaMemcpyAsync(d_q, h_q.data(), q_f32_bytes, cudaMemcpyHostToDevice, stream);
+            cuda_ok(cudaMemcpyAsync(d_q, h_q.data(), q_f32_bytes, cudaMemcpyHostToDevice, stream), "T3A h2d q");
 
             const dim3 grid(static_cast<unsigned>(kHeads), static_cast<unsigned>(kBatch));
             if (tr == 0) {
                 dense_decode_attn_kernel<<<grid, 32u, 0, stream>>>(
                     d_q, d_k_f16, d_v_f16, d_topk_idx, d_out, kBatch, kHeads, kKvHeads, kTopk, 1.0f / 16.0f);
+                cuda_ok(cudaGetLastError(), "T3A dense_decode_attn FP16");
             } else if (tr == 1) {
                 dense_decode_attn_kernel<<<grid, 32u, 0, stream>>>(
                     d_q, d_k_q4, d_v_q4, d_topk_idx, d_out, kBatch, kHeads, kKvHeads, kTopk, 1.0f / 16.0f);
+                cuda_ok(cudaGetLastError(), "T3A dense_decode_attn Q4_0");
             } else if (tr == 2) {
                 check_cond(cuda::tq_decode_attn_cuda(TqMode::kTq4Prod, d_q, d_k_tq4p, d_v_tq4m, d_topk_idx, d_out,
                                                      kBatch, kHeads, kKvHeads, kTopk, stream),
@@ -1277,12 +1333,12 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
                                                      kBatch, kHeads, kKvHeads, kTopk, stream),
                            "T3: tq_decode_attn_cuda TQ3_prod");
             }
-            cudaMemcpyAsync(h_out.data(), d_out, q_f32_bytes, cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
+            cuda_ok(cudaMemcpyAsync(h_out.data(), d_out, q_f32_bytes, cudaMemcpyDeviceToHost, stream), "T3A d2h out");
+            cuda_ok(cudaStreamSynchronize(stream), "T3A track sync");
 
             if (layer == kLayers - 1) attn_10l[tr] = h_out;
 
-            // Residual update + RMSNorm (chaining layer l -> layer l+1!).
+            // Residual update + RMSNorm (chaining layer l -> layer l+1).
             for (int b = 0; b < kBatch; ++b) {
                 float* hb = hidden[tr].data() + static_cast<size_t>(b) * kHeadDim;
                 for (int d = 0; d < kHeadDim; ++d) {
@@ -1339,7 +1395,7 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
     std::printf("    %-18s | %12.6e | %12.6e | %7.2f%% | %7.2f%% | %10.5f | %9.6f\n",
                 "TQ3_prod vs Q4_0", kl1_tq3_q4, kl10_tq3_q4, t1_tq3_q4, t10_tq3_q4, rl2_tq3_q4, cs_tq3_q4);
 
-    // Free Part 3A buffers before Part 3B (keeps peak VRAM <= 450 MiB << 1.0 GiB!).
+    // Free Part 3A buffers before Part 3B (keeps peak VRAM <= 450 MiB << 1.0 GiB).
     cudaFree(d_k_raw); cudaFree(d_v_raw);
     cudaFree(d_k_f16); cudaFree(d_v_f16);
     cudaFree(d_k_q4);  cudaFree(d_v_q4);
@@ -1381,11 +1437,11 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
     for (int q = 0; q < kNeedleQ; ++q) {
         float* qr = h_nq.data() + static_cast<size_t>(q) * kHeadDim;
         for (int d = 0; d < kHeadDim; ++d) qr[d] = norm01(rng);
-        rmsnorm_inplace(qr, kHeadDim);  // ||q||_2 = 16 -> <q, k>/16 has std = 1.0 on unit-var distractors!
+        rmsnorm_inplace(qr, kHeadDim);  // ||q||_2 = 16 -> <q, k>/16 has std = 1.0 on unit-var distractors.
         const int32_t pos = 120000 + q * 4123;
         needle_pos[q] = pos;
         float* nr = h_nk.data() + static_cast<size_t>(pos) * kHeadDim;
-        // Plant needle: <q, nr>/16 = 0.44 * 16 = 7.04 vs max(262,143 N(0,1)) ~ 4.9 -> ~2.1 FP16 margin!
+        // Plant needle: <q, nr>/16 = 0.44 * 16 = 7.04 vs max(262,143 N(0,1)) ~ 4.9 -> ~2.1 FP16 margin.
         for (int d = 0; d < kHeadDim; ++d) nr[d] = 0.44f * qr[d] + 0.90f * norm01(rng);
     }
 
@@ -1451,16 +1507,18 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
     // 1. FP16 exact
     fp16_roundtrip_kernel<<<512, 256, 0, stream>>>(d_nk_raw, d_nk_cmp, static_cast<int64_t>(kCtx262k) * kHeadDim);
     dense_score_keys_kernel<<<sgrid, sblk, 0, stream>>>(d_nq_raw, d_nk_cmp, d_scores, kNeedleQ, kCtx262k, 1.0f / 16.0f);
-    cudaMemcpyAsync(h_scores_fp16.data(), d_scores, h_scores_fp16.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaGetLastError(), "T3B FP16 kernels");
+    cuda_ok(cudaMemcpyAsync(h_scores_fp16.data(), d_scores, h_scores_fp16.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "T3B d2h fp16");
+    cuda_ok(cudaStreamSynchronize(stream), "T3B fp16 sync");
     double dummy_kl = 0.0;
     analyze_262k("FP16_ref", h_scores_fp16, nullptr, nullptr, dummy_kl);
 
     // 2. Q4_0_rot exact (Strata production Q4_0 KV floor)
     q4_0_rot_roundtrip_kernel<<<dim3((kCtx262k + 3) / 4), dim3(32, 4), 0, stream>>>(d_nk_raw, d_nk_cmp, kCtx262k);
     dense_score_keys_kernel<<<sgrid, sblk, 0, stream>>>(d_nq_raw, d_nk_cmp, d_scores, kNeedleQ, kCtx262k, 1.0f / 16.0f);
-    cudaMemcpyAsync(h_scores_q4.data(), d_scores, h_scores_q4.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaGetLastError(), "T3B Q4_0 kernels");
+    cuda_ok(cudaMemcpyAsync(h_scores_q4.data(), d_scores, h_scores_q4.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "T3B d2h q4");
+    cuda_ok(cudaStreamSynchronize(stream), "T3B q4 sync");
     double kl262_q4 = 0.0;
     analyze_262k("Q4_0_rot", h_scores_q4, &h_scores_fp16, nullptr, kl262_q4);
 
@@ -1469,8 +1527,8 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
     check_cond(cuda::tq_score_prod_cuda(TqMode::kTq4Prod, d_nq_rot, d_nq_qjl, d_nk_packed, d_all_idx,
                                         d_scores, kNeedleQ, 1, kCtx262k, 1.0f / 16.0f, stream),
                "T3B tq4p score");
-    cudaMemcpyAsync(h_scores_cur.data(), d_scores, h_scores_cur.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaMemcpyAsync(h_scores_cur.data(), d_scores, h_scores_cur.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "T3B d2h tq4p");
+    cuda_ok(cudaStreamSynchronize(stream), "T3B tq4p sync");
     double kl262_tq4p = 0.0;
     analyze_262k("TQ4_prod", h_scores_cur, &h_scores_fp16, &h_scores_q4, kl262_tq4p);
 
@@ -1479,8 +1537,8 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
     check_cond(cuda::tq_score_prod_cuda(TqMode::kTq3Mse, d_nq_rot, nullptr, d_nk_packed, d_all_idx,
                                         d_scores, kNeedleQ, 1, kCtx262k, 1.0f / 16.0f, stream),
                "T3B tq3m score");
-    cudaMemcpyAsync(h_scores_cur.data(), d_scores, h_scores_cur.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaMemcpyAsync(h_scores_cur.data(), d_scores, h_scores_cur.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "T3B d2h tq3m");
+    cuda_ok(cudaStreamSynchronize(stream), "T3B tq3m sync");
     double kl262_tq3m = 0.0;
     analyze_262k("TQ3_mse", h_scores_cur, &h_scores_fp16, &h_scores_q4, kl262_tq3m);
 
@@ -1489,8 +1547,8 @@ bool run_test_3_turboquant_10l_and_262k_kl_audit() {
     check_cond(cuda::tq_score_prod_cuda(TqMode::kTq3Prod, d_nq_rot, d_nq_qjl, d_nk_packed, d_all_idx,
                                         d_scores, kNeedleQ, 1, kCtx262k, 1.0f / 16.0f, stream),
                "T3B tq3p score");
-    cudaMemcpyAsync(h_scores_cur.data(), d_scores, h_scores_cur.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cuda_ok(cudaMemcpyAsync(h_scores_cur.data(), d_scores, h_scores_cur.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "T3B d2h tq3p");
+    cuda_ok(cudaStreamSynchronize(stream), "T3B tq3p sync");
     double kl262_tq3p = 0.0;
     analyze_262k("TQ3_prod", h_scores_cur, &h_scores_fp16, &h_scores_q4, kl262_tq3p);
 
@@ -1530,20 +1588,25 @@ int main(int argc, char** argv) {
     }
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
-        std::fprintf(stderr, "agx_cow_radix_cuda_test: no CUDA device available\n");
-        return 1;
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "agx_cow_radix_cuda_test: SKIP (no CUDA device available)\n");
+        return 77;
     }
     cudaDeviceProp prop{};
-    cudaGetDeviceProperties(&prop, 0);
+    if (!cuda_ok(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties")) {
+        return 1;
+    }
     std::printf("=== agx_cow_radix_cuda_test on %s (sm_%d%d, %.1f GiB VRAM) ===\n",
                 prop.name, prop.major, prop.minor,
                 static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0));
 
-    run_test_1_radix_cow_32k_bench_and_parity();
-    run_test_2_hybrid_cow_gpu_stress();
-    run_test_3_turboquant_10l_and_262k_kl_audit();
+    bool all_ok = true;
+    all_ok = run_test_1_radix_cow_32k_bench_and_parity() && all_ok;
+    all_ok = run_test_2_hybrid_cow_gpu_stress() && all_ok;
+    all_ok = run_test_3_turboquant_10l_and_262k_kl_audit() && all_ok;
 
+    const bool passed = all_ok && (g_failures == 0);
     std::printf("\n=== agx_cow_radix_cuda_test: %s (failures=%d) ===\n",
-                g_failures == 0 ? "ALL PASS" : "FAILED", g_failures);
-    return g_failures == 0 ? 0 : 1;
+                passed ? "ALL PASS" : "FAILED", g_failures);
+    return passed ? 0 : 1;
 }

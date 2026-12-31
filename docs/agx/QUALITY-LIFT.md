@@ -1,102 +1,88 @@
-# Strata-AGX Quality-Lift Study (`PLE` Precision × `LoRA` × Quantization)
+# Strata-AGX Quality Parity & Factorized Evaluation Study (`v0.2.43-agx`)
 
-Empirical Pareto analysis of **`IQ3_XXS` vs. `Q3_K_XXS`** crossed with **`Q8_0` vs. `BF16` Per-Layer Embeddings (`PLE`)** and **`jamesarslan` Apache-2.0 Pi-Agent LoRA** — plus transparent scorer disclosures, token-efficiency anatomy, and external `BF16` / Western historical peer context.
+Paired 12-benchmark official **`evalscope[bfcl,sandbox]`** evaluation (`temperature=0.0, seed=42`, `</think>` stripped, Docker sandbox on `humaneval_plus`), factorized 0-LoRA vs. `+LoRA :0.5` breakdown, `bfcl_v4` multi-turn + live AST sub-scores, and bit-exact KL scope separation for **`ukisai/Swift-Qwen4-35B-A3B` `Q4_K_S` + RAM-locked `BF16` PLE**.
 
----
-
-## 1. Community LoRA Pre-Screen (`549` Items, Same Rig)
-
-Three Apache-2.0 community LoRAs targeting only dense projections (`QSA`, `GDN`, `shared_expert` — zero routed MoE experts modified) were screened identically on `4× RTX 4090`:
-
-| LoRA Adapter (Apache-2.0) | Pooled Accuracy (`n=549`) | Macro Accuracy | Selection |
-| --- | ---: | ---: | --- |
-| **`jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA`** | **74.32% (`408/549`)** | **74.33%** | **Winner (used in all `+ LoRA` arms)** |
-| `wolfiesch/Qwen4-35B-A3B-omp-v3-lora` | 73.59% (`404/549`) | 73.59% | Runner-up |
-| `dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA` | 73.59% (`404/549`) | 72.64% | Runner-up |
+> **Archival 3-Bit (`2026-12-22`) Study:** Earlier `v0.2.37` `3-bit` (`IQ3_XXS` / `Q3_K_XXS`) PLE × LoRA Pareto tables are archived separately in [archive/ARCHIVAL-3BIT-STUDY-2026-12.md](archive/ARCHIVAL-3BIT-STUDY-2026-12.md).
 
 ---
 
-## 2. Ada `4× RTX 4090` `2 × 4` Pareto Matrix
+## 1. Provenance, KL Scope & Confound Disclosures
 
-All 8 Strata-AGX configurations were evaluated identically on `4× RTX 4090` (`96 GiB`, `512K` resident KV, `VmSwap = 0 MiB`):
+- **Exact Stack Provenance:** All arms ran identical base weights (**`ukisai/Swift-Qwen4-35B-A3B`** `Q4_K_S` via **IST-DASLab GSQ-RCO**, `47b07532...`, Apache-2.0) + RAM-locked **`Qwen4-35B-A3B-ngram-BF16.gguf`** (`7acac59c...`, `--ple-io anon` on `4×4090`, `ram` on `2×3090`) + **`mmproj-Qwen4-35B-A3B-BF16.gguf`** (`93d26db1...`). Daily-prod arms (`R3` / `agx_lora05_bmtp1`) load unmodified **`jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA` v5.0** (`c1c600c2...`) at scale `0.5` (`+0 MiB` VRAM via `STRATA_LORA_STATIC_MERGE_Q8=1`; omit `--lora` to run pure 0-LoRA `R2` / `agx_0l_bmtp1`).
+- **KL Scope Separation (Dual-Rig Verified):**
+  - **Internal `batch_mtp=1 vs 0` & all-slot `>2K` M-RoPE parity:** bit-exact **`KL = 0.0`** on both rigs — `4×4090*`: `78/78` top-1 (`6/6` greedy32) for `bmtp=1 vs 0` and `72/72` across all `24` slots for `>2K` M-RoPE vs. `c=1`; `2×3090`: `42/42` (`6/6` greedy32) and `36/36` across all `12` slots.
+  - **0-LoRA AGX vs. Clean Upstream `v0.2.42` (`64056e7d7`):** `57/78` top-1 (`max_kl = 4.7095`, `mean_kl = 0.5969`, `2/6` greedy32) on `4×4090*` and `38/42` (`max_kl = 1.4891`, `mean_kl = 0.3134`, `4/6` greedy32) on `2×3090` from opt-in BF16/IMMA speed flags.
+- **Vision SHM Multi-Worker Slot Fix:** Tightening Vision SHM write-lease ownership with a 2 s grace window resolved concurrent `ocr_bench` HTTP 400 / slot-mismatch races (`R2 = 79.00%`, `R3 = 81.00%`, `0` HTTP 400s, `0` slot mismatches).
+- **`2×3090` Vanilla Gaps (Disclosed, Not Fabricated):** On `2×3090`, `vanilla_0l/bfcl_v4` terminated with `APITimeoutError` after `1,690.5 s` (`rc=1`), whereas AGX completed `bfcl_v4` cleanly (`401.9 s` / `377.9 s`). Vanilla `2×3090` also lacked the `strata-vision` binary, so vision suites (`ocr_bench`, `docvqa`, `real_world_qa`) ran on AGX arms only.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/fig4_quality_pareto_and_honesty_dark.png">
-  <img src="../assets/fig4_quality_pareto_and_honesty_light.png" alt="Quality-Lift Pareto Frontier and Matched Same-Quant Paired Deltas">
+  <img src="../assets/fig4_quality_pareto_and_honesty_light.png" alt="4-Row Official aiperf and evalscope Factorized Ablation and 12-Benchmark Paired Deltas">
 </picture>
 
-| Configuration (`4× RTX 4090`) | Quant | PLE | LoRA | Pooled Acc. | Macro Acc. | `16`-User `512`-tok Decode | Host RSS (GiB) | Boot Min Free VRAM (MiB) |
-| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **Strata-AGX (`IQ3_XXS`, `Q8_0 PLE`)** | `IQ3_XXS` | `Q8_0` | None | 73.59% | 72.39% | **2,537.4 tok/s** | **34.53** | 3,066 |
-| Strata-AGX (`IQ3_XXS`, `Q8_0 PLE` + LoRA) | `IQ3_XXS` | `Q8_0` | `jamesarslan` | 74.13% | 72.73% | 1,852.6 tok/s | 34.57 | 3,048 |
-| Strata-AGX (`IQ3_XXS`, `BF16 PLE`) | `IQ3_XXS` | `BF16` | None | 73.59% | 72.43% | 2,376.8 tok/s | 52.32 | 3,066 |
-| **Strata-AGX (`IQ3_XXS`, `BF16 PLE` + LoRA)** | `IQ3_XXS` | `BF16` | `jamesarslan` | **76.32%** | **73.91%** | 1,824.2 tok/s | 52.45 | 3,048 |
-| **Strata-AGX (`Q3_K_XXS`, `Q8_0 PLE`)** | `Q3_K_XXS` | `Q8_0` | None | **74.50%** | **72.73%** | **2,262.0 tok/s** | 42.43 | 2,308 |
-| Strata-AGX (`Q3_K_XXS`, `Q8_0 PLE` + LoRA) | `Q3_K_XXS` | `Q8_0` | `jamesarslan` | 73.22% | 71.33% | 1,392.8 tok/s | 34.52 | 3,366 |
-| Strata-AGX (`Q3_K_XXS`, `BF16 PLE`) | `Q3_K_XXS` | `BF16` | None | 70.86% | 69.42% | 2,234.4 tok/s | 52.39 | 3,376 |
-| Strata-AGX (`Q3_K_XXS`, `BF16 PLE` + LoRA) | `Q3_K_XXS` | `BF16` | `jamesarslan` | 71.40% | 69.38% | 1,387.8 tok/s | 52.43 | 3,366 |
+---
 
-### Key Tradeoff Findings
-1. **Unfused LoRA Throughput Tax:** Adding `jamesarslan` LoRA reduces `16`-user decode throughput by **`-28.1%`** on `IQ3_XXS` (`2,537 → 1,824 tok/s`) and **`-38.4%`** on `Q3_K_XXS` (`2,262 → 1,393 tok/s`), because dynamic LoRA adapters are applied outside the fused MoE/attention paths.
-2. **`BF16 PLE` Host RAM Cost:** Switching `PLE` from `Q8_0` to `BF16` adds **`+17.9 GiB`** resident host RAM (`34.5 → 52.5 GiB`, `91.2%` `2 MiB` THP on Ada), leaving zero swap on `91.9 GiB` RAM servers while tightening budgets on `64 GiB` workstations.
-3. **Why `Q3_K_XXS` (`Q8_0 PLE`) Won Its Quant Track:** Adding `BF16 PLE` and/or LoRA on `Q3_K_XXS` did not improve Pareto screen macro accuracy (`72.73% → 69.38%–71.33%`), making base `Q3_K_XXS + Q8_0 PLE` both fastest and highest-scoring in that quant family (`2.057 tok/J` at `16` users).
+## 2. Official `evalscope[bfcl,sandbox]` 12-Benchmark Paired Breakdown
+
+Source: [`docs/results/2026-12-30/official_oss_eval_summary.json`](../results/2026-12-30/official_oss_eval_summary.json) (`temperature=0.0, seed=42`, `remove_until="</think>"`, Docker sandbox for `humaneval_plus`).
+
+| Official `evalscope` Benchmark (`n`) | Metric | `4090` R0 Vanilla | `4090` R2 AGX `0L` | `4090` R3 AGX `+LoRA` | `4090` R2−R0 | `4090` R3−R0 | `4090` R3−R2 (LoRA) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `aime25` (`30`) | accuracy | `80.00%` (`24/30`) | `80.00%` (`24/30`) | `73.33%` (`22/30`) | `0.00 pp` | `-6.67 pp` | `-6.67 pp` |
+| `gpqa_diamond` (`50`) | accuracy | `84.00%` (`42/50`) | **`88.00%`** (`44/50`) | `86.00%` (`43/50`) | **`+4.00 pp`** | `+2.00 pp` | `-2.00 pp` |
+| `math_500` (`60`) | accuracy | `98.33%` (`59/60`) | `98.33%` (`59/60`) | `98.33%` (`59/60`) | `0.00 pp` | `0.00 pp` | `0.00 pp` |
+| `mmlu_pro` (`98`) | accuracy | **`84.69%`** (`83/98`) | `83.67%` (`82/98`) | `83.67%` (`82/98`) | `-1.02 pp` | `-1.02 pp` | `0.00 pp` |
+| `ifeval` (`99` prompt / `160` inst) | prompt strict | `85.86%` (`90.62%` inst) | `83.84%` (`88.75%` inst) | `85.86%` (`90.62%` inst) | `-2.02 pp` | `0.00 pp` | `+2.02 pp` |
+| `humaneval_plus` (`164`, Docker) | accuracy | `90.24%` (`148/164`) | `90.24%` (`148/164`) | **`93.29%`** (`153/164`) | `0.00 pp` | **`+3.05 pp`** | **`+3.05 pp`** |
+| `live_code_bench` (`40`, latest) | accuracy | `87.50%` (`35/40`) | `82.50%` (`33/40`) | **`95.00%`** (`38/40`) | `-5.00 pp` | **`+7.50 pp`** | **`+12.50 pp`** |
+| `bfcl_v4` (`141`, 6 subsets) | accuracy | `55.32%` (`78/141`) | **`59.57%`** (`84/141`) | `55.32%` (`78/141`) | **`+4.25 pp`** | `0.00 pp` | `-4.25 pp` |
+| `ocr_bench` (`100`) | accuracy | `81.00%` (`81/100`) | `79.00%` (`79/100`) | `81.00%` (`81/100`) | `-2.00 pp` | `0.00 pp` | `+2.00 pp` |
+| `docvqa` (`50`) | ANLS | `97.21%` | `97.21%` | `97.16%` | `0.00 pp` | `-0.05 pp` | `-0.05 pp` |
+| `real_world_qa` (`50`) | accuracy | `88.00%` (`44/50`) | `86.00%` (`43/50`) | **`90.00%`** (`45/50`) | `-2.00 pp` | `+2.00 pp` | `+4.00 pp` |
+| `openai_mrcr` (`16`, `32K–131K`) | mrcr_score | `100.00%` | `100.00%` | `99.99%` | `0.00 pp` | `-0.01 pp` | `-0.01 pp` |
+| **12-Benchmark Macro** | mean | `86.01%` | `85.70%` | **`86.58%`** | `-0.31 pp` | **`+0.57 pp`** | **`+0.88 pp`** |
+
+### Honest `R2` (0-LoRA) vs. `R3` (`+LoRA :0.5`) Tradeoff Summary
+
+- **When to keep `--lora :0.5` (`R3`):** Coding and agentic instruction-following workloads — `R3` improves `LiveCodeBench` **`+12.50 pp`** (`95.00%` vs. `82.50%`), Docker-sandboxed `HumanEval+` **`+3.05 pp`** (`93.29%` vs. `90.24%`), `RealWorldQA` `+4.00 pp`, `IFEval` `+2.02 pp`, and `OCRBench` `+2.00 pp`, yielding the highest 12-bench macro (`86.58%`).
+- **When to omit `--lora` (`R2`, pure 0-LoRA):** Pure competition math and multi-turn `BFCL-v4` function-calling — `R2` holds `80.00%` on `AIME 2025` (vs. `73.33%` on `R3` across both rigs) and leads `BFCL-v4` at **`59.57%`** (vs. `55.32%` on `R0` and `R3`).
 
 ---
 
-## 3. Full Certification Results (`4× RTX 4090`, Same-Quant Paired McNemar)
+## 3. Official `BFCL-v4` Real Multi-Turn & Live AST Subset Breakdown (`n=141`)
 
-Every delta compares **exact matching quantizations** (`IQ3_XXS` vs. Vanilla `IQ3_XXS`; `Q3_K_XXS` vs. Vanilla `Q3_K_XXS`) with committed `EVAL-1` (BFCL irrelevance polarity) and `EVAL-2` (GPQA markdown heading regex) scorer fixes (visualized alongside the Pareto screen in Figure 4 above):
+Unlike earlier single-turn schema checks that saturated at `100%`, official `evalscope[bfcl]` (`bfcl-eval==2026.3.23`) executes real multi-turn state transitions and AST function-call grading across 6 subsets (`limit=25`/subset):
 
-| Benchmark | Vanilla `IQ3_XXS` | Strata-AGX `IQ3_XXS` | Strata-AGX `IQ3_XXS + BF16 PLE + LoRA` | Vanilla `Q3_K_XXS` | Strata-AGX `Q3_K_XXS` |
+| `BFCL-v4` Subset (`n`) | `4090` R0 Vanilla | `4090` R2 AGX `0L` | `4090` R3 AGX `+LoRA` | `3090` AGX `0L` | `3090` AGX `+LoRA` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **GPQA-Diamond (`t=0`, `n=198`)** | 78.79% (`156/198`) | 81.31% (`161/198`) | 79.80% (`158/198`) | 81.31% (`161/198`) | **82.83% (`164/198`)** |
-| **GPQA-Diamond (`avg@3`, `n=594`)** | 78.96% (`469/594`) | 80.98% (`481/594`) | 81.14% (`482/594`) | **82.83% (`492/594`)** | 79.97% (`475/594`) |
-| **MMLU-Pro (`n=1,000`)** | 71.30% (`713/1,000`) | 71.80% (`718/1,000`) | **73.40% (`734/1,000`)** | 71.90% (`719/1,000`) | 70.60% (`706/1,000`) |
-| **LiveBench Reasoning (`avg@3`, `n=600`)** | **87.67% (`526/600`)** | 86.00% (`516/600`) | 84.67% (`508/600`) | 85.00% (`510/600`) | 87.33% (`524/600`) |
-| **AIME 2025 (`t=0`, `n=30`)** | 80.00% (`24/30`) | 80.00% (`24/30`) | 80.00% (`24/30`) | **83.33% (`25/30`)** | 63.33% (`19/30`) |
-| **AIME 2025 (`avg@3`, `n=90`)** | **86.67% (`78/90`)** | 77.78% (`70/90`) | 81.11% (`73/90`) | 81.11% (`73/90`) | 76.67% (`69/90`) |
-| **HMMT Feb 2025 (`t=0`, `n=30`)** | 46.67% (`14/30`) | **60.00% (`18/30`)** | 46.67% (`14/30`) | 46.67% (`14/30`) | 50.00% (`15/30`) |
-| **HMMT Feb 2025 (`avg@3`, `n=90`)** | 47.78% (`43/90`) | 48.89% (`44/90`) | **53.33% (`48/90`)** | 47.78% (`43/90`) | 47.78% (`43/90`) |
-| **HumanEval+ (`avg@3`, `n=492`)** | 78.05% (`384/492`) | **82.52% (`406/492`)** | 79.88% (`393/492`) | 80.89% (`398/492`) | **75.20% (`370/492`)*** |
-| **LiveCodeBench (`16K`, `n=400`)** | 64.75% (`259/400`) | **66.00% (`264/400`)** | 62.50% (`250/400`) | 63.00% (`252/400`) | 61.75% (`247/400`) |
-| **Aider Polyglot (`n=60`)** | **36.67% (`22/60`)** | 30.00% (`18/60`) | 31.67% (`19/60`) | 33.33% (`20/60`) | 31.67% (`19/60`) |
-| **LoCoDiff (`n=60`, `4K` cap†)** | 20.00% (`12/60`) | **26.67% (`16/60`)** | 23.33% (`14/60`) | 23.33% (`14/60`) | 18.33% (`11/60`) |
-| **BFCL Schema (`n=5,051`, corrected)** | 76.38% (`3,858/5,051`) | 76.88% (`3,883/5,051`) | **80.12% (`4,047/5,051`)*** | 77.65% (`3,922/5,051`) | **78.92% (`3,986/5,051`)*** |
-| — *Valid Tool Calls (`n=3,929`)* | 95.24% | 95.09% | 94.99% | 95.24% | **95.93%*** |
-| — *Irrelevance Refusal (`n=1,122`)* | 10.34% | 13.10% | **28.07%*** | 16.04% | **19.34%*** |
-| **BFCL Multi-Turn (`n=150`)** | **98.00% (`147/150`)** | 97.33% (`146/150`) | 96.00% (`144/150`) | **98.00% (`147/150`)** | 96.67% (`145/150`) |
-| **MRCR (`avg@3`, `n=288`)** | 69.44% (`200/288`) | **83.33% (`240/288`)*** | **84.72% (`244/288`)*** | 67.71% (`195/288`) | **89.24% (`257/288`)*** |
-| **RULER (Within-Ceiling / Raw `54`)** | 100.0% / 55.6% | **100.0% / 88.9%*** | **100.0% / 88.9%*** | 100.0% / 55.6% | **100.0% / 88.9%*** |
-| **Terminal-Bench 2.0 (`n=30`)** | 63.33% (`19/30`) | **73.33% (`22/30`)** | 63.33% (`19/30`) | 70.00% (`21/30`) | **73.33% (`22/30`)** |
+| `live_multiple` (`25`) | `80.00%` | **`88.00%`** | `84.00%` | `76.00%` | **`88.00%`** |
+| `live_parallel` (`16`) | `81.25%` | `75.00%` | `75.00%` | **`81.25%`** | `75.00%` |
+| `live_irrelevance` (`25`) | `76.00%` | `76.00%` | `84.00%` | `76.00%` | **`88.00%`** |
+| `multi_turn_base` (`25`) | `60.00%` | **`68.00%`** | `52.00%` | `64.00%` | `56.00%` |
+| `multi_turn_miss_func` (`25`) | `24.00%` | **`28.00%`** | `20.00%` | `20.00%` | `8.00%` |
+| `multi_turn_miss_param` (`25`) | `20.00%` | **`28.00%`** | `24.00%` | `24.00%` | `20.00%` |
+| **Overall Accuracy (`141`)** | `55.32%` (`78/141`) | **`59.57%`** (`84/141`) | `55.32%` (`78/141`) | `55.32%` (`78/141`) | `54.61%` (`77/141`) |
 
-<sub>`*` Statistically significant vs. same-quant Upstream Vanilla (`BH-FDR q < 0.05`). Only ONE regression reached significance: `Q3_K_XXS` `HumanEval+` (`-5.69 pp`, `p = 0.0026, q = 0.0126`). †`LoCoDiff` `4,096`-token completion cap hit on `68.3%` (`41/60`) of prompts across all Ada arms.</sub>
+Notice the crisp LoRA pattern across both rigs: `--lora :0.5` boosts live irrelevance detection (`+8` to `+12 pp`) and `live_multiple`, while pure 0-LoRA (`R2` / `3090 AGX 0L`) consistently outperforms `+LoRA :0.5` on `multi_turn_base` (`+8` to `+16 pp`) and `multi_turn_miss_func` (`+8` to `+12 pp`).
 
 ---
 
-## 4. Published External Reference Context (Different Harnesses — Do Not Splice)
+## 4. `2× RTX 3090` Official `evalscope` Parity & Standalone Agentic Suites
 
-To situate local 3-bit `Qwen4-35B-A3B` performance honestly in history and against full-precision weights, the table below lists **independently published upstream scores** (clearly labeled as separate harnesses/sampling protocols — never directly compared in paired tests):
+| Official `evalscope` Benchmark (`n`) | `3090` Vanilla `0L` | `3090` AGX `0L` | `3090` AGX `+LoRA :0.5` |
+| --- | ---: | ---: | ---: |
+| `aime25` (`30`) | **`83.33%`** | `80.00%` | `73.33%` |
+| `gpqa_diamond` (`50`) | `88.00%` | `88.00%` | **`92.00%`** |
+| `math_500` (`60`) | `98.33%` | `98.33%` | `98.33%` |
+| `mmlu_pro` (`98`) | **`85.71%`** | `82.65%` | `84.69%` |
+| `ifeval` (`99` prompt strict) | `77.78%` | **`83.84%`** | `79.80%` |
+| `humaneval_plus` (`164`, Docker) | **`92.07%`** | `91.46%` | `91.46%` |
+| `live_code_bench` (`40`) | `92.50%` | `87.50%` | `92.50%` |
+| `openai_mrcr` (`16`, `32K–131K`) | `100.00%` | `100.00%` | `100.00%` |
+| `bfcl_v4` (`141`) | *TIMEOUT (`1,690.5 s`)* | **`55.32%`** | `54.61%` |
+| `ocr_bench` (`100`) / `docvqa` (`50`) / `real_world_qa` (`50`) | *N/A (no `strata-vision`)* | `81.00%` / `97.21%` / **`92.00%`** | `80.00%` / `97.21%` / `90.00%` |
+| **8-Common Macro** / **12-Bench Macro** | **`89.72%`** / *N/A* | `88.97%` / **`86.44%`** | `89.01%` / `86.16%` |
 
-| Model / Reference | Release Era | Precision / Type | GPQA-Diamond | AIME 2025 | MMLU-Pro | Terminal-Bench 2.0 | Source |
-| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Alibaba `Qwen4-35B-A3B`** | Late 2026 | Full `BF16` (35B / 3B active) | ~86.9%–87.1% | — *(94.0% AIME 26)* | ~84.9% | — | Official model card / repro logs |
-| **ISTA-DASLab `IQ3_XXS`** | Late 2026 | GSQ-RCO `3.25 bpw` | ~100.2% task-avg retention vs. `BF16` | — | — | — | Hugging Face model card |
-| **ISTA-DASLab `Q3_K_XXS`** | Late 2026 | GSQ-RCO `3.00 bpw` | ~96.9% task-avg retention vs. `BF16` | — | — | — | Hugging Face model card |
-| **`Claude Sonnet 4`** (Ext. Thinking) | Mid-2025 | Closed API | 75.5%–78% | ~74% | — | — | Anthropic / Artificial Analysis |
-| **`Claude Opus 4`** | Mid-2025 | Closed API | 74.9% | — | — | — | Anthropic launch disclosure |
-| **`OpenAI o3` / `Gemini 2.5 Pro`** | Mid-2025 | Closed API | ~84%–86.4% | ~84%–88.0% | — | — | Published model reports |
-| **`Claude Opus 4.6`** *(6–9 mo prior)* | Feb 2026 | Closed API | ~91.3% | — | — | ~65.4% | Anthropic / Terminal-Bench leaderboard |
-| **`Claude Opus 4.8`** *(6–9 mo prior)* | May 2026 | Closed API | ~92.0%–93.6% | — | — | ~74.6% *(Terminal-Bench 2.1)* | Published leaderboard reports |
-
-**Honest Positioning:** On a single `4× RTX 4090` box running 3-bit weights, `Strata-AGX (Qwen4-35B-A3B)` matches or exceeds **mid-2025 Western frontier APIs** (`Sonnet 4` / `Opus 4`) on graduate science (`81.0%–82.8%` GPQA), competition math (`80.0%` AIME 2025 `t=0`), and agentic terminal tasks (`73.3%` Terminal-Bench 2.0), while trailing **6–9 month old Western flagships** (`Opus 4.6` / `Opus 4.8`) by roughly `~9–11 pp` on graduate science (`GPQA-Diamond`) — at a fraction of the operating cost (see [docs/BENCHMARKS.md](BENCHMARKS.md#5-dec-2026-open-rivals-western-frontier-context--energy-roi)).
-
----
-
-## 5. Which Configuration Should You Run? (4-Profile Guide)
-
-| Goal | Recommended Config | Hardware | Key Strength |
-| --- | --- | --- | --- |
-| **Max Multi-Agent Throughput** | `configs/qwen4-35b-iq3xxs-4x4090.json` (`Q8_0 PLE`, no LoRA) | `4× RTX 4090` | **52.4K tok/s** prefill, **2,537 tok/s** `16`-user decode, `34.5 GiB` RAM |
-| **Best Tool-Refusal / Strict Agentic** | `IQ3_XXS + BF16 PLE + jamesarslan LoRA` | `4× RTX 4090` (`>= 96 GiB` RAM) | **76.32%** Pareto screen pooled, **`+17.7 pp`** BFCL irrelevance refusal |
-| **Best Energy / High-Precision Dense** | `configs/qwen4-35b-q3kxxs-4x4090.json` (`Q8_0 PLE`, no LoRA) | `4× RTX 4090` | **2.057 tok/J** (`135 Wh/1M`), **89.24%** MRCR, **73.33%** Terminal-Bench 2.0 |
-| **Consumer Desktop Workstation** | `configs/qwen4-35b-q3kxxs-2x3090-asym.json` (or `iq3xxs`) | `2× RTX 3090` (`300 W`/GPU cap) | **`4 × 512K`**, `2.5 GiB` display reserve, **`79.8 tpm`** async chaos |
+- **Standalone Official `harbor` `Terminal-Bench 2.0` (`4×4090*`, `n=30` alphabetical `A..F`, `c=6`, `4,501 s` cap):** **`20/30` (`66.67%` ITT)** / **`20/29` (`68.97%` scored-only**, excluding unscored `caffe-cifar-10` after `2,400 s` timeout), `641` episodes, `95.94%` KV hit (`20.70M` input tokens).
+- **Standalone `AIME 2026` (`4×4090*`, `n=30`):** `1×` `25/30` (`83.33%`) · `maj@3` `26/30` (`86.67%`) · 3-peer teamwork `29/30` (`96.67%`, `4.73×` output tokens, McNemar `p = 0.125`, non-significant at `α = 0.05`).
+- **Historical Paired `Inspect9`/`Inspect10` Receipt:** Retained intact in [`inspect10_paired_summary.json`](../results/2026-12-30/inspect10_paired_summary.json) (`4×4090*` micro `394/507` vs. `384/507`, `-31.6%` `kJ/solve`, McNemar `p = 0.212`).

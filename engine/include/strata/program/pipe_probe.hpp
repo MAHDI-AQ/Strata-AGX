@@ -46,6 +46,7 @@ public:
     bool on() const { return timing_ || trace_ != nullptr; }
     bool timing() const { return timing_; }
     Time now() const { return on() ? Clock::now() : Time{}; }
+    Time timing_now() const { return timing_ ? Clock::now() : Time{}; }
 
     /// The pump's cost: constructed at the top of `pump`, adds its life to the per-tick figure.
     struct PumpScope {
@@ -90,7 +91,7 @@ public:
     void launched(int k, int group, Time before) {
         if (!on() || k < 0 || k >= n_) return;
         const Time t = Clock::now();
-        launch_ms_ += ms(t - before);
+        launch_ms_[k] += ms(t - before);
         at_[k] = t;
         launched_[k] = true;
         if (group >= 0 && group < kMaxGroups) left_[group] = t;
@@ -100,6 +101,15 @@ public:
             if (done_at_[k] != Time{}) gap_ms_[k] += ms(t - done_at_[k]);
             last_launch_[k] = t;
         }
+    }
+    /// Sub-buckets of pmtp_verdict: [0]=copy, [1]=commit, [2]=emit, [3]=draft. Zero-cost when timing is off.
+    void pmtp_buckets(Time t0, Time t1, Time t2, Time t3, Time t4, bool finish_win = true) {
+        if (!timing_) return;
+        if (t0 != Time{} && t1 != Time{}) pmtp_ms_[0] += ms(t1 - t0);
+        if (t1 != Time{} && t2 != Time{}) pmtp_ms_[1] += ms(t2 - t1);
+        if (t2 != Time{} && t3 != Time{}) pmtp_ms_[2] += ms(t3 - t2);
+        if (t3 != Time{} && t4 != Time{}) pmtp_ms_[3] += ms(t4 - t3);
+        if (finish_win) ++pmtp_n_;
     }
     /// Print and reset (the batch summary line calls it when the loop goes idle).
     void flush() {
@@ -111,17 +121,23 @@ public:
             const double n = win_n_[k] ? (double) win_n_[k] : 1.0;
             std::fprintf(stderr, "strata p4:   s%d windows %lld  win %.2f ms  cycle %.2f ms  gap %.2f ms  busy %.0f%%  launch %.2f ms\n",
                          k, win_n_[k], win_ms_[k] / n, cycle_ms_[k] / n, gap_ms_[k] / n,
-                         100.0 * win_ms_[k] / std::max(1e-9, span_ms_), launch_ms_ / n);
+                         100.0 * win_ms_[k] / std::max(1e-9, span_ms_), launch_ms_[k] / n);
         }
         std::fprintf(stderr, "strata p4:   verdict work %.2f ms/window; inflight groups avg %.2f of %zu\n",
                      verdict_ms_ / std::max(1.0, (double) verdict_n_), inflight_ / ticks, n_groups_);
+        if (pmtp_n_ > 0) {
+            const double pn = (double) pmtp_n_;
+            std::fprintf(stderr, "strata p4:   pmtp verdict (%lld wins): copy %.3f ms  commit %.3f ms  emit %.3f ms  draft %.3f ms\n",
+                         pmtp_n_, pmtp_ms_[0] / pn, pmtp_ms_[1] / pn, pmtp_ms_[2] / pn, pmtp_ms_[3] / pn);
+        }
         for (int k = 1; k < n_; ++k)
             std::fprintf(stderr, "strata p4:   s%d free ticks: with a group waiting %lld, starved %lld\n", k, starve_idle_[k],
                          starve_none_[k]);
-        pump_ms_ = poll_ms_ = launch_ms_ = verdict_ms_ = busy_ = inflight_ = q_wait_ = 0;
-        ticks_ = verdict_n_ = q_n_ = 0;
+        pump_ms_ = poll_ms_ = verdict_ms_ = busy_ = inflight_ = q_wait_ = 0;
+        ticks_ = verdict_n_ = q_n_ = pmtp_n_ = 0;
+        for (int i = 0; i < 4; ++i) pmtp_ms_[i] = 0;
         for (int k = 0; k < kMaxStages; ++k) {
-            win_ms_[k] = cycle_ms_[k] = gap_ms_[k] = 0;
+            win_ms_[k] = cycle_ms_[k] = gap_ms_[k] = launch_ms_[k] = 0; launched_[k] = false; at_[k] = last_launch_[k] = done_at_[k] = Time{}; if (k == 0) std::fill_n(left_, kMaxGroups, Time{});
             win_n_[k] = starve_idle_[k] = starve_none_[k] = 0;
         }
         span_ms_ = 0;
@@ -135,9 +151,10 @@ private:
     size_t n_groups_ = 0;
     bool timing_ = false;
     std::FILE* trace_ = nullptr;
-    double pump_ms_ = 0, poll_ms_ = 0, launch_ms_ = 0, verdict_ms_ = 0, busy_ = 0, inflight_ = 0, q_wait_ = 0, span_ms_ = 0;
-    long long ticks_ = 0, verdict_n_ = 0, q_n_ = 0;
-    double win_ms_[kMaxStages] = {}, cycle_ms_[kMaxStages] = {}, gap_ms_[kMaxStages] = {};
+    double pump_ms_ = 0, poll_ms_ = 0, verdict_ms_ = 0, busy_ = 0, inflight_ = 0, q_wait_ = 0, span_ms_ = 0;
+    long long ticks_ = 0, verdict_n_ = 0, q_n_ = 0, pmtp_n_ = 0;
+    double pmtp_ms_[4] = {};
+    double win_ms_[kMaxStages] = {}, cycle_ms_[kMaxStages] = {}, gap_ms_[kMaxStages] = {}, launch_ms_[kMaxStages] = {};
     long long win_n_[kMaxStages] = {}, starve_idle_[kMaxStages] = {}, starve_none_[kMaxStages] = {};
     Time at_[kMaxStages] = {}, last_launch_[kMaxStages] = {}, done_at_[kMaxStages] = {};
     bool launched_[kMaxStages] = {};

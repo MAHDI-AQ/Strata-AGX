@@ -143,9 +143,11 @@ GroupDistMtpPlan mtp_dist_plan_compute_multi_agx(int requested_pools, int num_st
                                                  int home_stage, int home_dev,
                                                  bool draft_vocab_ok,
                                                  const GroupDistMtpPeerCandidate* peer_specs,
-                                                 int n_peers) {
+                                                 int n_peers,
+                                                 bool all_stage0_single_pool) {
     GroupDistMtpMultiInputs in{};
     in.requested_pools = requested_pools;
+    in.all_stage0_single_pool = all_stage0_single_pool;
     in.num_stages = num_stages;
     in.batch_size = batch_size;
     in.batch_groups = batch_groups;
@@ -179,7 +181,20 @@ GroupDistMtpPlan mtp_dist_plan_compute_multi_agx(int requested_pools, int num_st
     }
 
     const GroupDistMtpPlan plan = plan_group_distributed_mtp_multi(in);
-    if (plan.active) {
+    if (plan.active && plan.n_pools == 1) {
+        std::fprintf(stderr,
+                     "strata-agx mtp: 1-pool all-stage0 MTP active (%d groups x %d slots, "
+                     "floor >= %llu MiB, exclude_mask=0x%x, bounce_kick=%d): "
+                     "P0=CUDA%d(%s,%d slots,post-free=%.0fMiB)\n",
+                     plan.n_groups, plan.group_size,
+                     static_cast<unsigned long long>(kGroupDistMtpPostAllocFloorMib),
+                     in.protected_dev_mask,
+                     mtp_bounce_kick_enabled_agx() ? 1 : 0,
+                     plan.pool_devs[0],
+                     (plan.pool_devs[0] == home_dev) ? "home-stage0" : "peer-stage0",
+                     plan.slots_for_pool(0),
+                     static_cast<double>(plan.pool_free_est_bytes[0]) / (1024.0 * 1024.0));
+    } else if (plan.active) {
         std::string map_str;
         for (int p = 0; p < plan.n_pools; ++p) {
             if (p > 0) map_str += ", ";
@@ -203,6 +218,12 @@ GroupDistMtpPlan mtp_dist_plan_compute_multi_agx(int requested_pools, int num_st
                      static_cast<unsigned long long>(kGroupDistMtpPostAllocFloorMib),
                      in.protected_dev_mask,
                      map_str.c_str());
+    } else if (all_stage0_single_pool && plan.fallback_reason != nullptr) {
+        std::fprintf(stderr,
+                     "strata-agx mtp: STRATA_PP2_MTP_ALL_STAGE0=1 fail-closed fallback to home CUDA%d (%s; "
+                     "post-alloc floor %llu MiB)\n",
+                     home_dev, plan.fallback_reason,
+                     static_cast<unsigned long long>(kGroupDistMtpPostAllocFloorMib));
     } else if (requested_pools >= 2 && plan.fallback_reason != nullptr) {
         std::fprintf(stderr,
                      "strata-agx mtp: STRATA_GROUP_DIST_MTP=%d fail-closed fallback to 1-pool CUDA%d (%s; "
@@ -244,6 +265,71 @@ bool mtp_dist_plan_log_agx(int num_stages, int batch_size, int batch_groups,
 }
 
 // =================================================================================================
+// Opt-in Tier 0 (phi) stream priority for GDIST=3 / GPU-SAM / bounce streams (STRATA_MTP_AGX_STREAM_PRIO=1, default=0).
+// =================================================================================================
+
+static bool mtp_agx_stream_prio_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_AGX_STREAM_PRIO");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+static int mtp_agx_stream_prio_level(int* out_plo = nullptr) noexcept {
+    if (out_plo != nullptr) *out_plo = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!mtp_agx_stream_prio_enabled()) return 0;
+    int plo = 0, phi = 0;
+    if (cudaDeviceGetStreamPriorityRange(&plo, &phi) == cudaSuccess && plo != phi) {
+        if (out_plo != nullptr) *out_plo = plo;
+        return phi;
+    }
+    (void) cudaGetLastError();
+#endif
+    return 0;
+}
+
+static void mtp_agx_log_stream_prio(std::atomic<bool>& once_flag, const char* tag,
+                                    cudaStream_t s, int phi, int plo) noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!once_flag.exchange(true, std::memory_order_relaxed)) {
+        int got = 0;
+        if (cudaStreamGetPriority(s, &got) != cudaSuccess) {
+            (void) cudaGetLastError();
+            got = phi;
+        }
+        std::fprintf(stderr,
+                     "strata-agx mtp: STRATA_MTP_AGX_STREAM_PRIO=1: %s prio=%d (phi=%d, plo=%d)\n",
+                     tag, got, phi, plo);
+    }
+#else
+    (void) once_flag; (void) tag; (void) s; (void) phi; (void) plo;
+#endif
+}
+
+static cudaError_t mtp_agx_create_stream(cudaStream_t* out, std::atomic<bool>* once_flag = nullptr,
+                                         const char* tag = "") noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (mtp_agx_stream_prio_enabled()) {
+        int plo = 0;
+        const int phi = mtp_agx_stream_prio_level(&plo);
+        if (phi != 0) {
+            const cudaError_t rc = cudaStreamCreateWithPriority(out, cudaStreamNonBlocking, phi);
+            if (rc == cudaSuccess) {
+                if (once_flag != nullptr) mtp_agx_log_stream_prio(*once_flag, tag, *out, phi, plo);
+                return rc;
+            }
+            (void) cudaGetLastError();
+        }
+    }
+#else
+    (void) once_flag; (void) tag;
+#endif
+    return cudaStreamCreateWithFlags(out, cudaStreamNonBlocking);
+}
+
+// =================================================================================================
 // GroupMtpStageState::Impl — Per-Group Residual Staging + Async 4-Pool WideLaunchBundle Workers
 // =================================================================================================
 
@@ -252,6 +338,7 @@ struct GroupMtpStageState::Impl {
 
     bool is_active = false;
     bool wide_on = false;
+    bool bounce_kick_on = false;
     int n_groups = 0;
     int max_group_rows = 0;
     int n_slots = 0;
@@ -269,8 +356,8 @@ struct GroupMtpStageState::Impl {
     std::array<int, kMaxPools> pool_leader_slot{};
     std::array<uint8_t, kMaxPools> pool_use_p2p{};
     std::array<GroupResidualTransferKind, kMaxPools> pool_xfer_kind{};
-    std::array<cudaStream_t, kMaxPools> d2h_stream{};  ///< on `last_dev` (1 per bounce pool -> no HOL blocking)
-    std::array<cudaStream_t, kMaxPools> h2d_stream{};  ///< on `pool_dev[p]` (1 per bounce pool)
+    std::vector<cudaStream_t> d2h_stream;  ///< on `last_dev` (1 per bounce group `gi` -> zero cross-group HOL blocking)
+    std::vector<cudaStream_t> h2d_stream;  ///< on `grp_dev[gi]` (1 per bounce group `gi` -> zero cross-group DMA serialization)
 
     // Per-group residual destination buffers (on `grp_dev[gi]`) and completion events
     // (`ev_copied_dev[gi]` and `ev_wide_dev[gi]` track exact owning devices for Anti-Xid teardown).
@@ -307,6 +394,19 @@ struct GroupMtpStageState::Impl {
     std::vector<std::chrono::steady_clock::time_point> grp_stall_since;
     std::vector<uint8_t> grp_stall_armed;
 
+    // Per-slot 15/16 ratio-of-sums calibration & group knapsack bucket hysteresis (0 B VRAM)
+    struct SlotSpecCalib {
+        uint64_t req_gen = 0;
+        float mtp_num = 0.0f;
+        float mtp_den = 0.0f;
+        float sam_num = 0.0f;
+        float sam_den = 0.0f;
+        int   sam_skip_steps = 0;
+        bool  sam_retry_armed = false;
+    };
+    std::vector<SlotSpecCalib> slot_calib;
+    std::vector<int> grp_knap_target_s;
+
     // Cross-device X570-safe async pinned host-bounce resources (per bounce group)
     std::vector<float*> grp_src_R;    ///< on `last_dev`
     std::vector<float*> grp_host_R;   ///< pinned host memory (`cudaHostAllocPortable`)
@@ -322,7 +422,7 @@ struct GroupMtpStageState::Impl {
     std::array<int, kMaxPools> sync_peer_dev{};
 
     // Persistent non-static per-pool 2-slot event-fenced ring for `BADMIT` async MTP catchup
-    // (owned by `serve()`'s `GroupMtpStageState` — NEVER static destructor! Zero per-BADMIT
+    // (owned by `serve()`'s `GroupMtpStageState` — NEVER static destructor. Zero per-BADMIT
     // cudaMalloc/cudaFree churn, supports same-dev D2D AND direct BAR1-P2P across all 3+ pools).
     static constexpr int kBadmitRingSlots = 2;
     struct BadmitPoolRing {
@@ -453,8 +553,6 @@ struct GroupMtpStageState::Impl {
         pool_leader_slot.fill(-1);
         pool_use_p2p.fill(0);
         pool_xfer_kind.fill(GroupResidualTransferKind::SameDeviceSingleD2D);
-        d2h_stream.fill(nullptr);
-        h2d_stream.fill(nullptr);
         sync_peer_R.fill(nullptr);
         sync_peer_cap_rows.fill(0);
         sync_peer_dev.fill(-1);
@@ -510,27 +608,29 @@ struct GroupMtpStageState::Impl {
 
     void drain_wide_event_group(int gi) noexcept {
         if (gi < 0 || gi >= static_cast<int>(ev_wide.size())) return;
-        bool need_sync = false;
+        bool need_wide_sync = false;
+        bool need_sam_sync = false;
         {
             std::lock_guard<std::mutex> lk(done_mu);
             if (ev_wide_recorded[static_cast<size_t>(gi)] != 0) {
                 ev_wide_recorded[static_cast<size_t>(gi)] = 0;
-                need_sync = true;
+                need_wide_sync = true;
+            }
+            if (gi < static_cast<int>(grp_wide_async_pending.size())) {
+                grp_wide_async_pending[static_cast<size_t>(gi)] = 0;
+            }
+            if (gi < static_cast<int>(sam_cond_recorded.size()) && sam_cond_recorded[static_cast<size_t>(gi)] != 0) {
+                sam_cond_recorded[static_cast<size_t>(gi)] = 0;
+                need_sam_sync = true;
             }
         }
-        if (need_sync && ev_wide[static_cast<size_t>(gi)] != nullptr) {
+        if (need_wide_sync && ev_wide[static_cast<size_t>(gi)] != nullptr) {
             const strata::core::OnDevice on_w(ev_wide_dev[static_cast<size_t>(gi)]);
             (void) cudaEventSynchronize(ev_wide[static_cast<size_t>(gi)]);
         }
-        if (gi < static_cast<int>(grp_wide_async_pending.size())) {
-            grp_wide_async_pending[static_cast<size_t>(gi)] = 0;
-        }
-        if (gi < static_cast<int>(sam_cond_recorded.size()) && sam_cond_recorded[static_cast<size_t>(gi)] != 0) {
-            sam_cond_recorded[static_cast<size_t>(gi)] = 0;
-            if (gi < static_cast<int>(sam_done_ev.size()) && sam_done_ev[static_cast<size_t>(gi)] != nullptr) {
-                const strata::core::OnDevice on_s(gpu_sam_pool.device());
-                (void) cudaEventSynchronize(sam_done_ev[static_cast<size_t>(gi)]);
-            }
+        if (need_sam_sync && gi < static_cast<int>(sam_done_ev.size()) && sam_done_ev[static_cast<size_t>(gi)] != nullptr) {
+            const strata::core::OnDevice on_s(gpu_sam_pool.device());
+            (void) cudaEventSynchronize(sam_done_ev[static_cast<size_t>(gi)]);
         }
     }
 
@@ -567,7 +667,7 @@ struct GroupMtpStageState::Impl {
     }
 
     // Non-blocking GPU-side ordering replacing CPU `wait_group_idle(gi)` before overwriting `grp_R[gi]`
-    // or `grp_qsa_sel[gi]`: orders `copy_st` behind all prior MTP readers via `cudaStreamWaitEvent` (0 CPU sync!).
+    // or `grp_qsa_sel[gi]`: orders `copy_st` behind all prior MTP readers via `cudaStreamWaitEvent` (0 CPU sync).
     bool stream_wait_group_prev_events(int gi, int copy_dev, cudaStream_t copy_st) noexcept {
         if (gi < 0 || gi >= n_groups || copy_st == nullptr) return true;
         {
@@ -744,7 +844,7 @@ struct GroupMtpStageState::Impl {
         // Anti-Xid teardown (zero device reset):
         //   1. Join all PoolWorker[0..3] threads.
         //   2. Drain all wide, KV-skip, and fallback-chain events on their owning devices.
-        //   3. Synchronize every per-pool d2h_stream[p] (on last_dev) and h2d_stream[p] (on pool_dev[p]).
+        //   3. Synchronize every per-group d2h_stream[gi] (on last_dev) and h2d_stream[gi] (on grp_dev[gi]).
         //   4. Synchronize every touched CUDA device BEFORE destroying any event, stream, or buffer.
         stop_workers();
         for (int gi = 0; gi < static_cast<int>(ev_wide.size()); ++gi) {
@@ -756,14 +856,16 @@ struct GroupMtpStageState::Impl {
         for (int gi = 0; gi < static_cast<int>(grp_chain_slots.size()); ++gi) {
             drain_fallback_chain_group(gi);
         }
-        for (int p = 0; p < kMaxPools; ++p) {
-            if (d2h_stream[static_cast<size_t>(p)] != nullptr) {
+        for (size_t gi = 0; gi < d2h_stream.size(); ++gi) {
+            if (d2h_stream[gi] != nullptr) {
                 const strata::core::OnDevice on_last(last_dev);
-                (void) cudaStreamSynchronize(d2h_stream[static_cast<size_t>(p)]);
+                (void) cudaStreamSynchronize(d2h_stream[gi]);
             }
-            if (h2d_stream[static_cast<size_t>(p)] != nullptr && pool_dev[static_cast<size_t>(p)] >= 0) {
-                const strata::core::OnDevice on_p(pool_dev[static_cast<size_t>(p)]);
-                (void) cudaStreamSynchronize(h2d_stream[static_cast<size_t>(p)]);
+        }
+        for (size_t gi = 0; gi < h2d_stream.size(); ++gi) {
+            if (h2d_stream[gi] != nullptr && gi < grp_dev.size() && grp_dev[gi] >= 0) {
+                const strata::core::OnDevice on_g(grp_dev[gi]);
+                (void) cudaStreamSynchronize(h2d_stream[gi]);
             }
         }
         std::vector<int> touched_devs;
@@ -864,27 +966,29 @@ struct GroupMtpStageState::Impl {
             for (auto*& p : grp_src_R) { if (p) { (void) cudaFree(p); p = nullptr; } }
             for (auto& e : ev_s3) { if (e) { (void) cudaEventDestroy(e); e = nullptr; } }
             for (auto& e : ev_d2h) { if (e) { (void) cudaEventDestroy(e); e = nullptr; } }
-            for (int p = 0; p < kMaxPools; ++p) {
-                if (d2h_stream[static_cast<size_t>(p)] != nullptr) {
-                    (void) cudaStreamDestroy(d2h_stream[static_cast<size_t>(p)]);
-                    d2h_stream[static_cast<size_t>(p)] = nullptr;
+            for (auto& s : d2h_stream) {
+                if (s != nullptr) {
+                    (void) cudaStreamDestroy(s);
+                    s = nullptr;
                 }
             }
         }
         for (auto*& p : grp_host_R) { if (p) { (void) cudaFreeHost(p); p = nullptr; } }
         for (auto*& p : grp_wide_out_drafts) { if (p) { (void) cudaFreeHost(p); p = nullptr; } }
-        for (auto*& p : grp_wide_out_probs) { if (p) { (void) cudaFreeHost(p); p = nullptr; } }
+        for (auto*& p : grp_wide_out_probs) { p = nullptr; }
         pool_last_wide_ev.fill(nullptr);
         pool_last_wide_dev.fill(-1);
         leader_last_wide_ev.clear();
         grp_qsa_sel.clear();
         grp_qsa_sel_slots = 0;
-        for (int p = 0; p < kMaxPools; ++p) {
-            if (h2d_stream[static_cast<size_t>(p)] != nullptr && pool_dev[static_cast<size_t>(p)] >= 0) {
-                const strata::core::OnDevice on_p(pool_dev[static_cast<size_t>(p)]);
-                (void) cudaStreamDestroy(h2d_stream[static_cast<size_t>(p)]);
-                h2d_stream[static_cast<size_t>(p)] = nullptr;
+        for (size_t gi = 0; gi < h2d_stream.size(); ++gi) {
+            if (h2d_stream[gi] != nullptr && gi < grp_dev.size() && grp_dev[gi] >= 0) {
+                const strata::core::OnDevice on_g(grp_dev[gi]);
+                (void) cudaStreamDestroy(h2d_stream[gi]);
+                h2d_stream[gi] = nullptr;
             }
+        }
+        for (int p = 0; p < kMaxPools; ++p) {
             if (sync_peer_R[static_cast<size_t>(p)] != nullptr && sync_peer_dev[static_cast<size_t>(p)] >= 0) {
                 const strata::core::OnDevice on_sp(sync_peer_dev[static_cast<size_t>(p)]);
                 (void) cudaFree(sync_peer_R[static_cast<size_t>(p)]);
@@ -963,7 +1067,7 @@ bool GroupMtpStageState::init(int n_groups, int max_group_rows, int n_slots, int
     const GroupMtpResourceOwnership policy_res = plan_group_mtp_resources(
         plan, last_dev, default_mtp_dev, env().p2p_hop_mask_set, env().p2p_hop_mask, peer_no_p2p, nullptr);
 
-    // Pass 2: hardware BAR1-P2P probing ONLY for policy-authorized cross-device pairs (strict IOMMU fail-closed!).
+    // Pass 2: hardware BAR1-P2P probing ONLY for policy-authorized cross-device pairs (strict IOMMU fail-closed).
     bool hw_ok[GroupDistMtpPlan::kMaxPools]{};
     for (int p = 0; p < policy_res.n_pools; ++p) {
         if (!policy_res.pool_policy_allows_p2p[p] || policy_res.pool_dev[p] == last_dev) {
@@ -997,6 +1101,7 @@ bool GroupMtpStageState::init(int n_groups, int max_group_rows, int n_slots, int
     st->row_floats = row_bytes / sizeof(float);
     st->plan = plan;
     st->wide_on = want_wide || env().mtp_merged_catchup_draft || env().mtp_full_chain_graph;
+    st->bounce_kick_on = mtp_bounce_kick_enabled_agx();
 
     for (int p = 0; p < res.n_pools && p < Impl::kMaxPools; ++p) {
         st->pool_dev[static_cast<size_t>(p)] = res.pool_dev[p];
@@ -1026,6 +1131,8 @@ bool GroupMtpStageState::init(int n_groups, int max_group_rows, int n_slots, int
     st->grp_last_verdict_valid.resize(static_cast<size_t>(n_groups), 0);
     st->grp_stall_since.resize(static_cast<size_t>(n_groups));
     st->grp_stall_armed.resize(static_cast<size_t>(n_groups), 0);
+    st->slot_calib.assign(static_cast<size_t>(n_slots), Impl::SlotSpecCalib{});
+    st->grp_knap_target_s.assign(static_cast<size_t>(n_groups), 0);
     st->grp_inflight.resize(static_cast<size_t>(n_groups), 0);
     st->grp_kv_skip_slots.resize(static_cast<size_t>(n_groups));
     st->grp_chain_slots.resize(static_cast<size_t>(n_groups));
@@ -1051,22 +1158,31 @@ bool GroupMtpStageState::init(int n_groups, int max_group_rows, int n_slots, int
         }
     }
 
-    // Create independent per-pool bounce streams (d2h_stream[p] on last_dev, h2d_stream[p] on pool_dev[p]).
+    // Create independent per-group bounce streams (d2h_stream[gi] on last_dev, h2d_stream[gi] on grp_dev[gi])
+    // so sibling groups sharing a pool (e.g. G0 & G1 on Stage 0) NEVER serialize DMAs on one FIFO stream.
+    static std::atomic<bool> s_log_d2h_prio{false};
+    static std::atomic<bool> s_log_h2d_prio{false};
+    st->d2h_stream.resize(static_cast<size_t>(n_groups), nullptr);
+    st->h2d_stream.resize(static_cast<size_t>(n_groups), nullptr);
     bool any_bounce = false;
-    for (int p = 0; p < res.n_pools; ++p) {
-        if (res.pool_needs_d2h_stream[p]) {
+    for (int gi = 0; gi < n_groups; ++gi) {
+        const int gp = plan.active ? plan.pool_for_group(gi) : 0;
+        if (gp < 0 || gp >= res.n_pools) continue;
+        if (res.pool_needs_d2h_stream[gp]) {
             any_bounce = true;
             const strata::core::OnDevice on_last(last_dev);
-            if (cudaStreamCreateWithFlags(&st->d2h_stream[static_cast<size_t>(p)], cudaStreamNonBlocking) != cudaSuccess) {
-                err = "group mtp init: d2h_stream creation failed for pool " + std::to_string(p);
+            if (mtp_agx_create_stream(&st->d2h_stream[static_cast<size_t>(gi)], &s_log_d2h_prio, "d2h_stream") != cudaSuccess) {
+                err = "group mtp init: d2h_stream creation failed for group " + std::to_string(gi);
                 st->cleanup();
                 return false;
             }
         }
-        if (res.pool_needs_h2d_stream[p]) {
-            const strata::core::OnDevice on_p(res.pool_dev[p]);
-            if (cudaStreamCreateWithFlags(&st->h2d_stream[static_cast<size_t>(p)], cudaStreamNonBlocking) != cudaSuccess) {
-                err = "group mtp init: h2d_stream creation failed for pool " + std::to_string(p);
+        if (res.pool_needs_h2d_stream[gp]) {
+            const int gd = res.pool_dev[gp];
+            st->grp_dev[static_cast<size_t>(gi)] = gd;
+            const strata::core::OnDevice on_g(gd);
+            if (mtp_agx_create_stream(&st->h2d_stream[static_cast<size_t>(gi)], &s_log_h2d_prio, "h2d_stream") != cudaSuccess) {
+                err = "group mtp init: h2d_stream creation failed for group " + std::to_string(gi);
                 st->cleanup();
                 return false;
             }
@@ -1092,18 +1208,23 @@ bool GroupMtpStageState::init(int n_groups, int max_group_rows, int n_slots, int
             if (cudaMalloc(reinterpret_cast<void**>(&st->grp_R[static_cast<size_t>(gi)]), grp_bytes) != cudaSuccess ||
                 cudaEventCreateWithFlags(&st->ev_wide[static_cast<size_t>(gi)], cudaEventDisableTiming) != cudaSuccess ||
                 cudaHostAlloc(reinterpret_cast<void**>(&st->grp_wide_out_drafts[static_cast<size_t>(gi)]),
-                              Impl::kWideOutMaxElems * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&st->grp_wide_out_probs[static_cast<size_t>(gi)]),
-                              Impl::kWideOutMaxElems * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+                              2u * Impl::kWideOutMaxElems * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
                 err = std::string("group mtp init: ") + cudaGetErrorString(cudaGetLastError());
                 st->cleanup();
                 return false;
             }
+            // Contiguous `[out_ids(kWideOutMaxElems)][out_probs(kWideOutMaxElems)]` enables 1 packed D2H.
+            st->grp_wide_out_probs[static_cast<size_t>(gi)] =
+                reinterpret_cast<float*>(st->grp_wide_out_drafts[static_cast<size_t>(gi)] + Impl::kWideOutMaxElems);
             if (env().mtp_reuse_qsa_index) {
                 const size_t qsa_bytes = static_cast<size_t>(st->grp_qsa_sel_slots) *
                                          static_cast<size_t>(cuda::kMtpQsaReuseHalfInts) * sizeof(int32_t);
                 if (cudaMalloc(reinterpret_cast<void**>(&st->grp_qsa_sel[static_cast<size_t>(gi)]), qsa_bytes) == cudaSuccess) {
-                    (void) cudaMemset(st->grp_qsa_sel[static_cast<size_t>(gi)], 0xff, qsa_bytes);
+                    if (cudaMemset(st->grp_qsa_sel[static_cast<size_t>(gi)], 0xff, qsa_bytes) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) cudaFree(st->grp_qsa_sel[static_cast<size_t>(gi)]);
+                        st->grp_qsa_sel[static_cast<size_t>(gi)] = nullptr;
+                    }
                 } else {
                     (void) cudaGetLastError();
                     st->grp_qsa_sel[static_cast<size_t>(gi)] = nullptr;
@@ -1147,8 +1268,19 @@ bool GroupMtpStageState::init(int n_groups, int max_group_rows, int n_slots, int
     // Optional GPU-Resident Rolling N-Gram Hash-Trie (`STRATA_GPU_SAM_TRIE=1`, default=0).
     // Strictly placed on `last_dev` with fail-closed >= 750 MiB remaining free VRAM headroom after
     // allocating the 26.003 MiB arena (0.00 MiB allocated on any other GPU or when headroom is short).
-    if ((env().gpu_sam_trie || env().gpu_sam_arctic_shared || shared_swarm_on ||
-         env().mtp_sam_direct_handoff || env().mtp_full_chain_graph) && last_dev >= 0) {
+    // Under `STRATA_MTP_FAST_STAGE=1`, bare `mtp_full_chain_graph=1` does NOT implicitly enable GPU SAM.
+    const bool fast_stage = mtp_fast_stage_enabled_agx();
+    const bool explicit_sam_want =
+        env().gpu_sam_trie || env().gpu_sam_arctic_shared || shared_swarm_on || env().mtp_sam_direct_handoff;
+    if (fast_stage && env().mtp_full_chain_graph && !explicit_sam_want && last_dev >= 0) {
+        std::fprintf(stderr,
+                     "strata-agx gpu-sam: STRATA_MTP_FULL_CHAIN_GRAPH=1 requested without explicit SAM flags "
+                     "(STRATA_GPU_SAM_TRIE/STRATA_GPU_SAM_ARCTIC_SHARED/STRATA_MTP_SAM_DIRECT_HANDOFF); "
+                     "fail-closed off under STRATA_MTP_FAST_STAGE=1 (0.00 MiB GPU SAM VRAM)\n");
+    }
+    if (mtp_gpu_sam_init_requested_agx(fast_stage, env().gpu_sam_trie, env().gpu_sam_arctic_shared,
+                                       shared_swarm_on, env().mtp_sam_direct_handoff,
+                                       env().mtp_full_chain_graph) && last_dev >= 0) {
         const strata::core::OnDevice on_last(last_dev);
         size_t free_b = 0, total_b = 0;
         const bool want_arctic = env().gpu_sam_arctic_shared || shared_swarm_on;
@@ -1166,16 +1298,24 @@ bool GroupMtpStageState::init(int n_groups, int max_group_rows, int n_slots, int
             st->sam_async_slot_ids.resize(static_cast<size_t>(n_groups));
             st->sam_async_active_map.resize(static_cast<size_t>(n_groups));
             auto make_sam_stream = [&]() noexcept -> bool {
+                static std::atomic<bool> s_log_sam_green_prio{false};
+                static std::atomic<bool> s_log_sam_prio{false};
                 if (green_pool != nullptr && green_pool->active()) {
                     if (const auto* gp = green_pool->partition_for_device(last_dev)) {
-                        if (gp->create_decode_stream(&st->gpu_sam_stream, 0) && st->gpu_sam_stream != nullptr) {
+                        int sam_plo = 0;
+                        const int sam_prio = mtp_agx_stream_prio_level(&sam_plo);
+                        if (gp->create_decode_stream(&st->gpu_sam_stream, sam_prio) && st->gpu_sam_stream != nullptr) {
+                            if (sam_prio != 0) {
+                                mtp_agx_log_stream_prio(s_log_sam_green_prio, "gpu_sam_stream(green)",
+                                                        st->gpu_sam_stream, sam_prio, sam_plo);
+                            }
                             return true;
                         }
                         st->gpu_sam_stream = nullptr;
                         (void) cudaGetLastError();
                     }
                 }
-                return cudaStreamCreateWithFlags(&st->gpu_sam_stream, cudaStreamNonBlocking) == cudaSuccess;
+                return mtp_agx_create_stream(&st->gpu_sam_stream, &s_log_sam_prio, "gpu_sam_stream") == cudaSuccess;
             };
             bool ok_sam =
                 make_sam_stream() &&
@@ -1458,7 +1598,7 @@ bool GroupMtpStageState::copy_group_residuals(int gi, int dst_dev, const float* 
         return true;
     }
     if (tp.kind == GroupResidualTransferKind::DirectPeerD2D) {
-        // Direct BAR1-P2P (authorized per-pair by STRATA_P2P_HOP_MASK): GPU-ordered prev wait + single async peer copy on s3!
+        // Direct BAR1-P2P (authorized per-pair by STRATA_P2P_HOP_MASK): GPU-ordered prev wait + single async peer copy on s3.
         if (!impl_->stream_wait_group_prev_events(gi, impl_->last_dev, s3)) {
             err = "group mtp direct-p2p prev wait failed";
             return false;
@@ -1473,16 +1613,21 @@ bool GroupMtpStageState::copy_group_residuals(int gi, int dst_dev, const float* 
         return true;
     }
 
-    // Cross-device X570-safe async pinned host-bounce (3-stage pipelined DMA on per-pool independent streams):
+    // Cross-device async pinned host-bounce (3-stage pipelined DMA on per-group independent streams):
     //   1) last_dev s3:              wait(ev_d2h_prev) -> D2D -> grp_src_R[gi] + ev_s3[gi]
-    //   2) last_dev d2h_stream[gp]:  wait(ev_copied_prev, ev_s3) -> D2H -> grp_host_R[gi] + ev_d2h[gi]
-    //   3) dst_dev  h2d_stream[gp]:  wait(ev_d2h) -> H2D -> grp_R[gi] + ev_copied[gi]
-    cudaStream_t pool_d2h = (gp >= 0 && gp < Impl::kMaxPools) ? impl_->d2h_stream[static_cast<size_t>(gp)] : nullptr;
-    cudaStream_t pool_h2d = (gp >= 0 && gp < Impl::kMaxPools) ? impl_->h2d_stream[static_cast<size_t>(gp)] : nullptr;
-    if (pool_d2h == nullptr || pool_h2d == nullptr || dst_dev != impl_->pool_dev[static_cast<size_t>(gp)]) {
-        err = "group mtp: async host-bounce per-pool stream mismatch";
+    //   2) last_dev d2h_stream[gi]:  wait(ev_copied_prev, ev_s3) -> D2H -> grp_host_R[gi] + ev_d2h[gi]
+    //   3) dst_dev  h2d_stream[gi]:  wait(ev_d2h) -> H2D -> grp_R[gi] + ev_copied[gi]
+    cudaStream_t grp_d2h = (static_cast<size_t>(gi) < impl_->d2h_stream.size())
+                               ? impl_->d2h_stream[static_cast<size_t>(gi)]
+                               : nullptr;
+    cudaStream_t grp_h2d = (static_cast<size_t>(gi) < impl_->h2d_stream.size())
+                               ? impl_->h2d_stream[static_cast<size_t>(gi)]
+                               : nullptr;
+    if (grp_d2h == nullptr || grp_h2d == nullptr || dst_dev != impl_->grp_dev[static_cast<size_t>(gi)]) {
+        err = "group mtp: async host-bounce per-group stream mismatch";
         return false;
     }
+    const bool bounce_kick = impl_->bounce_kick_on;
     {
         const strata::core::OnDevice on_last(impl_->last_dev);
         if (impl_->h2d_recorded[static_cast<size_t>(gi)] &&
@@ -1496,33 +1641,42 @@ bool GroupMtpStageState::copy_group_residuals(int gi, int dst_dev, const float* 
             err = "group mtp: S3 residual capture failed";
             return false;
         }
+        if (bounce_kick) {
+            (void) cudaStreamQuery(s3);
+        }
         if (impl_->h2d_recorded[static_cast<size_t>(gi)] &&
-            cudaStreamWaitEvent(pool_d2h, impl_->ev_copied[static_cast<size_t>(gi)], 0) != cudaSuccess) {
+            cudaStreamWaitEvent(grp_d2h, impl_->ev_copied[static_cast<size_t>(gi)], 0) != cudaSuccess) {
             err = "group mtp: D2H bounce reuse wait failed";
             return false;
         }
-        if (cudaStreamWaitEvent(pool_d2h, impl_->ev_s3[static_cast<size_t>(gi)], 0) != cudaSuccess ||
+        if (cudaStreamWaitEvent(grp_d2h, impl_->ev_s3[static_cast<size_t>(gi)], 0) != cudaSuccess ||
             cudaMemcpyAsync(impl_->grp_host_R[static_cast<size_t>(gi)],
                             impl_->grp_src_R[static_cast<size_t>(gi)], tp.copy_bytes,
-                            cudaMemcpyDeviceToHost, pool_d2h) != cudaSuccess ||
-            cudaEventRecord(impl_->ev_d2h[static_cast<size_t>(gi)], pool_d2h) != cudaSuccess) {
+                            cudaMemcpyDeviceToHost, grp_d2h) != cudaSuccess ||
+            cudaEventRecord(impl_->ev_d2h[static_cast<size_t>(gi)], grp_d2h) != cudaSuccess) {
             err = "group mtp: async pinned host-bounce D2H failed";
             return false;
         }
+        if (bounce_kick) {
+            (void) cudaStreamQuery(grp_d2h);
+        }
     }
     {
-        if (!impl_->stream_wait_group_prev_events(gi, dst_dev, pool_h2d)) {
+        if (!impl_->stream_wait_group_prev_events(gi, dst_dev, grp_h2d)) {
             err = "group mtp: async host-bounce prev wait failed";
             return false;
         }
         const strata::core::OnDevice on_peer(dst_dev);
-        if (cudaStreamWaitEvent(pool_h2d, impl_->ev_d2h[static_cast<size_t>(gi)], 0) != cudaSuccess ||
+        if (cudaStreamWaitEvent(grp_h2d, impl_->ev_d2h[static_cast<size_t>(gi)], 0) != cudaSuccess ||
             cudaMemcpyAsync(impl_->grp_R[static_cast<size_t>(gi)],
                             impl_->grp_host_R[static_cast<size_t>(gi)], tp.copy_bytes,
-                            cudaMemcpyHostToDevice, pool_h2d) != cudaSuccess ||
-            cudaEventRecord(impl_->ev_copied[static_cast<size_t>(gi)], pool_h2d) != cudaSuccess) {
+                            cudaMemcpyHostToDevice, grp_h2d) != cudaSuccess ||
+            cudaEventRecord(impl_->ev_copied[static_cast<size_t>(gi)], grp_h2d) != cudaSuccess) {
             err = "group mtp: async pinned host-bounce H2D failed";
             return false;
+        }
+        if (bounce_kick) {
+            (void) cudaStreamQuery(grp_h2d);
         }
     }
     impl_->h2d_recorded[static_cast<size_t>(gi)] = 1;
@@ -1774,8 +1928,9 @@ const float* GroupMtpStageState::badmit_async_stage_rows(int dst_dev, int last_d
     }
 
     const strata::core::OnDevice on_dst(dst_dev);
+    static std::atomic<bool> s_log_brcopy_prio{false};
     if (br.copy_s == nullptr &&
-        cudaStreamCreateWithFlags(&br.copy_s, cudaStreamNonBlocking) != cudaSuccess) {
+        mtp_agx_create_stream(&br.copy_s, &s_log_brcopy_prio, "br.copy_s") != cudaSuccess) {
         (void) cudaGetLastError();
         return nullptr;
     }
@@ -1809,7 +1964,7 @@ const float* GroupMtpStageState::badmit_async_stage_rows(int dst_dev, int last_d
         (void) cudaStreamSynchronize(br.copy_s);
         if (br.dev_buf[s] != nullptr) { (void) cudaFree(br.dev_buf[s]); br.dev_buf[s] = nullptr; }
         br.cap_bytes[s] = 0;
-        // Grow on demand with a modest 4 MiB floor (eliminates 256 MiB per-BADMIT alloc spikes!).
+        // Grow on demand with a modest 4 MiB floor (eliminates 256 MiB per-BADMIT alloc spikes).
         const size_t alloc_b = (std::max)(bytes, static_cast<size_t>(4u) << 20);
         if (cudaMalloc(reinterpret_cast<void**>(&br.dev_buf[s]), alloc_b) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -1832,7 +1987,7 @@ const float* GroupMtpStageState::badmit_async_stage_rows(int dst_dev, int last_d
             return nullptr;
         }
         // Wait strictly for the fast D2D/P2P copy off `m.R` so Prefill can reuse `m.R` safely
-        // while `sm->prefill` executes asynchronously on `mtp_s` across all 3 pools!
+        // while `sm->prefill` executes asynchronously on `mtp_s` across all 3 pools.
         if (cudaEventSynchronize(br.copy_done[s]) != cudaSuccess) {
             (void) cudaGetLastError();
             return nullptr;
@@ -1884,7 +2039,7 @@ bool GroupMtpStageState::submit_wide_group(int gi, int pool_idx, strata::core::M
                                            const MtpWideSlotJob* jobs, int n_jobs, int n_drafts,
                                            std::string& err) {
     err.clear();
-    // Strict C1 regression guard: solo n_jobs < 2 NEVER enters WideLaunchBundle / PoolWorker!
+    // Strict C1 regression guard: solo n_jobs < 2 NEVER enters WideLaunchBundle / PoolWorker.
     if (!impl_ || !impl_->is_active || !impl_->wide_on || pool_leader == nullptr ||
         jobs == nullptr || n_jobs < 2 || n_jobs > MtpWideLaunchBundle::kMaxSlots ||
         n_drafts < 1 || n_drafts > 5 ||
@@ -1898,38 +2053,47 @@ bool GroupMtpStageState::submit_wide_group(int gi, int pool_idx, strata::core::M
     }
     // Non-blocking GPU-side ordering for slots inside `jobs[]` AND for this pool's leader slot
     // (if another group on the same pool recently launched an async KV-skip prefill or fallback chain
-    // on `pool_leader`'s own stream!).
+    // on `pool_leader`'s own stream).
     const int leader_dev = pool_leader->device();
     const int leader_slot = (static_cast<size_t>(gi) < impl_->grp_leader_slot.size() &&
                              impl_->grp_leader_slot[static_cast<size_t>(gi)] >= 0)
                                 ? impl_->grp_leader_slot[static_cast<size_t>(gi)]
                                 : impl_->pool_leader_slot[static_cast<size_t>(pool_idx)];
     {
-        std::vector<int> wait_kv_slots;
-        std::vector<int> wait_chain_slots;
+        constexpr int kWaitStackCap = MtpWideLaunchBundle::kMaxSlots + 4;
+        int wait_kv_slots[kWaitStackCap]{};
+        int n_wait_kv = 0;
+        int wait_chain_slots[kWaitStackCap]{};
+        int n_wait_chain = 0;
+        auto push_unique = [](int* arr, int& n, int v) noexcept {
+            for (int k = 0; k < n; ++k) {
+                if (arr[k] == v) return;
+            }
+            if (n < kWaitStackCap) arr[n++] = v;
+        };
         {
             std::lock_guard<std::mutex> lk(impl_->done_mu);
-            auto collect_for_jobs = [&](std::vector<int>& vec, std::vector<int>& out, bool own_group) {
+            auto collect_for_jobs = [&](std::vector<int>& vec, int* out, int& n_out, bool own_group) {
                 if (own_group) {
                     vec.erase(std::remove_if(vec.begin(), vec.end(), [&](int sidx) {
                         for (int i = 0; i < n_jobs; ++i) {
                             if (jobs[i].slot_idx == sidx) {
-                                if (std::find(out.begin(), out.end(), sidx) == out.end()) out.push_back(sidx);
+                                push_unique(out, n_out, sidx);
                                 return true;
                             }
                         }
                         if (leader_slot >= 0 && sidx == leader_slot) {
-                            if (std::find(out.begin(), out.end(), sidx) == out.end()) out.push_back(sidx);
+                            push_unique(out, n_out, sidx);
                             return false;  // Keep barrier in vec for wait_group_idle(gi) when not inside jobs[]
                         }
                         return false;
                     }), vec.end());
                 } else if (leader_slot >= 0) {
                     // Sibling group `g != gi` sharing the SAME leader slot: inspect read-only so `g`'s
-                    // barrier protecting `grp_R[g]` is NEVER erased!
+                    // barrier protecting `grp_R[g]` is NEVER erased.
                     for (int sidx : vec) {
-                        if (sidx == leader_slot && std::find(out.begin(), out.end(), sidx) == out.end()) {
-                            out.push_back(sidx);
+                        if (sidx == leader_slot) {
+                            push_unique(out, n_out, sidx);
                             break;
                         }
                     }
@@ -1937,25 +2101,27 @@ bool GroupMtpStageState::submit_wide_group(int gi, int pool_idx, strata::core::M
             };
             for (int g = 0; g < impl_->n_groups; ++g) {
                 if (g == gi) {
-                    collect_for_jobs(impl_->grp_kv_skip_slots[static_cast<size_t>(g)], wait_kv_slots, true);
-                    collect_for_jobs(impl_->grp_chain_slots[static_cast<size_t>(g)], wait_chain_slots, true);
+                    collect_for_jobs(impl_->grp_kv_skip_slots[static_cast<size_t>(g)], wait_kv_slots, n_wait_kv, true);
+                    collect_for_jobs(impl_->grp_chain_slots[static_cast<size_t>(g)], wait_chain_slots, n_wait_chain, true);
                 } else if (leader_slot >= 0 && impl_->grp_pool[static_cast<size_t>(g)] == pool_idx &&
                            static_cast<size_t>(g) < impl_->grp_leader_slot.size() &&
                            impl_->grp_leader_slot[static_cast<size_t>(g)] == leader_slot) {
-                    collect_for_jobs(impl_->grp_kv_skip_slots[static_cast<size_t>(g)], wait_kv_slots, false);
-                    collect_for_jobs(impl_->grp_chain_slots[static_cast<size_t>(g)], wait_chain_slots, false);
+                    collect_for_jobs(impl_->grp_kv_skip_slots[static_cast<size_t>(g)], wait_kv_slots, n_wait_kv, false);
+                    collect_for_jobs(impl_->grp_chain_slots[static_cast<size_t>(g)], wait_chain_slots, n_wait_chain, false);
                 }
             }
         }
-        if (!wait_kv_slots.empty() || !wait_chain_slots.empty()) {
+        if (n_wait_kv > 0 || n_wait_chain > 0) {
             const strata::core::OnDevice on_ld(leader_dev);
-            for (int sidx : wait_kv_slots) {
+            for (int k = 0; k < n_wait_kv; ++k) {
+                const int sidx = wait_kv_slots[k];
                 if (sidx >= 0 && sidx < static_cast<int>(impl_->slot_kv_skip_ev.size()) &&
                     impl_->slot_kv_skip_ev[static_cast<size_t>(sidx)] != nullptr) {
                     (void) cudaStreamWaitEvent(pool_leader->stream(), impl_->slot_kv_skip_ev[static_cast<size_t>(sidx)], 0);
                 }
             }
-            for (int sidx : wait_chain_slots) {
+            for (int k = 0; k < n_wait_chain; ++k) {
+                const int sidx = wait_chain_slots[k];
                 if (sidx >= 0 && sidx < static_cast<int>(impl_->slot_chain_ev.size()) &&
                     impl_->slot_chain_ev[static_cast<size_t>(sidx)] != nullptr) {
                     (void) cudaStreamWaitEvent(pool_leader->stream(), impl_->slot_chain_ev[static_cast<size_t>(sidx)], 0);
@@ -1986,7 +2152,7 @@ bool GroupMtpStageState::submit_wide_group(int gi, int pool_idx, strata::core::M
     }
 
     // Fast path: direct non-blocking async graph launch on `pool_leader->stream()` (ZERO thread wakeup,
-    // ZERO blocking `cudaStreamSynchronize`, per-pool event guard prevents any input/output buffer race!).
+    // ZERO blocking `cudaStreamSynchronize`, per-pool event guard prevents any input/output buffer race).
     if (impl_->ev_wide[static_cast<size_t>(gi)] != nullptr &&
         impl_->grp_wide_out_drafts[static_cast<size_t>(gi)] != nullptr &&
         impl_->grp_wide_out_probs[static_cast<size_t>(gi)] != nullptr) {
@@ -2030,7 +2196,8 @@ bool GroupMtpStageState::submit_wide_group(int gi, int pool_idx, strata::core::M
             static_cast<void*>(impl_->ev_wide[static_cast<size_t>(gi)]),
             impl_->grp_wide_out_drafts[static_cast<size_t>(gi)],
             impl_->grp_wide_out_probs[static_cast<size_t>(gi)],
-            ranks, out_stride, err);
+            ranks, out_stride, err,
+            /*skip_can_draft_check=*/mtp_fast_stage_enabled_agx());
         if (ar == 1) {
             std::lock_guard<std::mutex> lk(impl_->done_mu);
             impl_->ev_wide_recorded[static_cast<size_t>(gi)] = 1;
@@ -2138,31 +2305,40 @@ bool GroupMtpStageState::submit_full_chain_cond_group(int gi, int pool_idx, stra
     // Order `pool_leader->stream()` behind any prior per-slot KV-skip / fallback-chain events on these slots
     // and on `leader_slot` across sibling groups sharing this exact leader.
     {
-        std::vector<int> wait_kv_slots;
-        std::vector<int> wait_chain_slots;
+        constexpr int kWaitStackCap = MtpWideLaunchBundle::kMaxSlots + 4;
+        int wait_kv_slots[kWaitStackCap]{};
+        int n_wait_kv = 0;
+        int wait_chain_slots[kWaitStackCap]{};
+        int n_wait_chain = 0;
+        auto push_unique = [](int* arr, int& n, int v) noexcept {
+            for (int k = 0; k < n; ++k) {
+                if (arr[k] == v) return;
+            }
+            if (n < kWaitStackCap) arr[n++] = v;
+        };
         {
             std::lock_guard<std::mutex> lk(impl_->done_mu);
-            auto collect_for_jobs = [&](std::vector<int>& vec, std::vector<int>& out, bool own_group) {
+            auto collect_for_jobs = [&](std::vector<int>& vec, int* out, int& n_out, bool own_group) {
                 if (own_group) {
                     vec.erase(std::remove_if(vec.begin(), vec.end(), [&](int sidx) {
                         for (int i = 0; i < n_jobs; ++i) {
                             if (jobs[i].slot_idx == sidx) {
-                                if (std::find(out.begin(), out.end(), sidx) == out.end()) out.push_back(sidx);
+                                push_unique(out, n_out, sidx);
                                 return true;
                             }
                         }
                         if (leader_slot >= 0 && sidx == leader_slot) {
-                            if (std::find(out.begin(), out.end(), sidx) == out.end()) out.push_back(sidx);
+                            push_unique(out, n_out, sidx);
                             return false;  // Keep barrier in vec for wait_group_idle(gi) when not inside jobs[]
                         }
                         return false;
                     }), vec.end());
                 } else if (leader_slot >= 0) {
                     // Sibling group `g != gi` sharing the SAME leader slot: inspect strictly read-only so `g`'s
-                    // `wait_group_idle(g)` barrier protecting `grp_R[g]` is NEVER erased!
+                    // `wait_group_idle(g)` barrier protecting `grp_R[g]` is NEVER erased.
                     for (int sidx : vec) {
-                        if (sidx == leader_slot && std::find(out.begin(), out.end(), sidx) == out.end()) {
-                            out.push_back(sidx);
+                        if (sidx == leader_slot) {
+                            push_unique(out, n_out, sidx);
                             break;
                         }
                     }
@@ -2170,25 +2346,27 @@ bool GroupMtpStageState::submit_full_chain_cond_group(int gi, int pool_idx, stra
             };
             for (int g = 0; g < impl_->n_groups; ++g) {
                 if (g == gi) {
-                    collect_for_jobs(impl_->grp_kv_skip_slots[static_cast<size_t>(g)], wait_kv_slots, true);
-                    collect_for_jobs(impl_->grp_chain_slots[static_cast<size_t>(g)], wait_chain_slots, true);
+                    collect_for_jobs(impl_->grp_kv_skip_slots[static_cast<size_t>(g)], wait_kv_slots, n_wait_kv, true);
+                    collect_for_jobs(impl_->grp_chain_slots[static_cast<size_t>(g)], wait_chain_slots, n_wait_chain, true);
                 } else if (leader_slot >= 0 && impl_->grp_pool[static_cast<size_t>(g)] == pool_idx &&
                            static_cast<size_t>(g) < impl_->grp_leader_slot.size() &&
                            impl_->grp_leader_slot[static_cast<size_t>(g)] == leader_slot) {
-                    collect_for_jobs(impl_->grp_kv_skip_slots[static_cast<size_t>(g)], wait_kv_slots, false);
-                    collect_for_jobs(impl_->grp_chain_slots[static_cast<size_t>(g)], wait_chain_slots, false);
+                    collect_for_jobs(impl_->grp_kv_skip_slots[static_cast<size_t>(g)], wait_kv_slots, n_wait_kv, false);
+                    collect_for_jobs(impl_->grp_chain_slots[static_cast<size_t>(g)], wait_chain_slots, n_wait_chain, false);
                 }
             }
         }
-        if (!wait_kv_slots.empty() || !wait_chain_slots.empty()) {
+        if (n_wait_kv > 0 || n_wait_chain > 0) {
             const strata::core::OnDevice on_ld(leader_dev);
-            for (int sidx : wait_kv_slots) {
+            for (int k = 0; k < n_wait_kv; ++k) {
+                const int sidx = wait_kv_slots[k];
                 if (sidx >= 0 && sidx < static_cast<int>(impl_->slot_kv_skip_ev.size()) &&
                     impl_->slot_kv_skip_ev[static_cast<size_t>(sidx)] != nullptr) {
                     (void) cudaStreamWaitEvent(pool_leader->stream(), impl_->slot_kv_skip_ev[static_cast<size_t>(sidx)], 0);
                 }
             }
-            for (int sidx : wait_chain_slots) {
+            for (int k = 0; k < n_wait_chain; ++k) {
+                const int sidx = wait_chain_slots[k];
                 if (sidx >= 0 && sidx < static_cast<int>(impl_->slot_chain_ev.size()) &&
                     impl_->slot_chain_ev[static_cast<size_t>(sidx)] != nullptr) {
                     (void) cudaStreamWaitEvent(pool_leader->stream(), impl_->slot_chain_ev[static_cast<size_t>(sidx)], 0);
@@ -2219,7 +2397,7 @@ bool GroupMtpStageState::submit_full_chain_cond_group(int gi, int pool_idx, stra
         return false;
     }
 
-    // Resolve portable mapped `h_sam_grp + gi` on `leader_dev` (supports Home Pool 0 AND Peer Pools 1/2!).
+    // Resolve portable mapped `h_sam_grp + gi` on `leader_dev` (supports Home Pool 0 AND Peer Pools 1/2).
     GpuSamGroupFlag* m_grp_leader = nullptr;
     {
         const strata::core::OnDevice on_ld(leader_dev);
@@ -2271,7 +2449,8 @@ bool GroupMtpStageState::submit_full_chain_cond_group(int gi, int pool_idx, stra
         static_cast<void*>(impl_->ev_wide[static_cast<size_t>(gi)]),
         impl_->grp_wide_out_drafts[static_cast<size_t>(gi)],
         impl_->grp_wide_out_probs[static_cast<size_t>(gi)],
-        ranks, out_stride, err);
+        ranks, out_stride, err,
+        /*skip_can_draft_check=*/mtp_fast_stage_enabled_agx());
     if (rc != 1) {
         if (rc < 0) err.clear();
         return false;
@@ -2637,6 +2816,29 @@ bool GroupMtpStageState::gpu_sam_launch_group_async(int gi,
     const strata::core::OnDevice on_dev(impl_->gpu_sam_pool.device());
     cudaStream_t cs = (stream != nullptr) ? static_cast<cudaStream_t>(stream) : impl_->gpu_sam_stream;
 
+    // Guard on `sam_async_pending[gi] == 0` via non-blocking `cudaEventQuery` drain/skip so
+    // non-blocking `gpu_sam_try_harvest_group(gi, /*wait=*/false)` `NotReady` never races on
+    // `m_sam_out` / `m_sam_grp[gi]` / `sam_done_ev[gi]`.
+    {
+        uint8_t& pending_st = impl_->sam_async_pending[static_cast<size_t>(gi)];
+        int ev_ready = 1;
+        if (pending_st == 1u) {
+            cudaEvent_t prev_ev = impl_->sam_done_ev[static_cast<size_t>(gi)];
+            if (prev_ev != nullptr) {
+                const cudaError_t q = cudaEventQuery(prev_ev);
+                if (q == cudaErrorNotReady) {
+                    ev_ready = 0;
+                } else if (q != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ev_ready = -1;
+                }
+            }
+        }
+        if (!mtp_sam_try_acquire_group_slot_agx(pending_st, ev_ready)) {
+            return false;
+        }
+    }
+
     bool any_ingest = false;
     for (int i = 0; i < n_slots; ++i) {
         const int sid = slot_ids[i];
@@ -2729,13 +2931,13 @@ bool GroupMtpStageState::gpu_sam_launch_group_async(int gi,
     impl_->sam_async_n_slots[static_cast<size_t>(gi)] = n_slots;
     impl_->sam_async_lb_n[static_cast<size_t>(gi)] = lb.n_slots;
     // Fast zero-sync miss: if 0 slots pass prefilter, OR if any 1 of n_slots misses while per-slot skip is
-    // disabled (so `all_matched` is provably 0 on CPU), skip the GPU SAM lookup & blocking `sam_done_ev` sync!
+    // disabled (so `all_matched` is provably 0 on CPU), skip the GPU SAM lookup & blocking `sam_done_ev` sync.
     if (lb.n_slots <= 0 || (lb.n_slots < n_slots && !env().gpu_sam_per_slot_skip)) {
         impl_->sam_async_pending[static_cast<size_t>(gi)] = 2;
         return true;
     }
 
-    // Direct zero-D2H write to mapped pinned host memory (`m_sam_out` / per-group `m_sam_grp + gi`) + non-blocking event!
+    // Direct zero-D2H write to mapped pinned host memory (`m_sam_out` / per-group `m_sam_grp + gi`) + non-blocking event.
     GpuSamTrieDevView mview = impl_->gpu_sam_pool.view();
     mview.out = impl_->m_sam_out;
     mview.group_flag = impl_->m_sam_grp + static_cast<size_t>(gi);
@@ -2762,7 +2964,7 @@ int GroupMtpStageState::gpu_sam_try_harvest_group(int gi, bool wait,
     const int n_slots = impl_->sam_async_n_slots[static_cast<size_t>(gi)];
     const int lb_n = impl_->sam_async_lb_n[static_cast<size_t>(gi)];
     if (state == 2) {
-        // Fast-path C1 pre-filter miss or 0-slot lookup: ZERO GPU sync!
+        // Fast-path C1 pre-filter miss or 0-slot lookup: ZERO GPU sync.
         impl_->sam_async_pending[static_cast<size_t>(gi)] = 0;
         if (out_results != nullptr) {
             for (int i = 0; i < n_slots; ++i) {
@@ -2893,6 +3095,21 @@ bool GroupMtpStageState::gpu_sam_try_launch_cond_handoff(int gi,
             if (gidx < im->sam_cond_recorded.size()) im->sam_cond_recorded[gidx] = 0;
         }
         c->sam_lk.lock();
+        if (gidx < im->sam_async_pending.size() && im->sam_async_pending[gidx] != 0u) {
+            if (im->sam_async_pending[gidx] == 1u && gidx < im->sam_done_ev.size() &&
+                im->sam_done_ev[gidx] != nullptr) {
+                cudaEvent_t pending_ev = im->sam_done_ev[gidx];
+                const cudaError_t pq = cudaEventQuery(pending_ev);
+                if (pq == cudaErrorNotReady) {
+                    c->sam_lk.unlock();
+                    (void) cudaEventSynchronize(pending_ev);
+                    c->sam_lk.lock();
+                } else if (pq != cudaSuccess) {
+                    (void) cudaGetLastError();
+                }
+            }
+            im->sam_async_pending[gidx] = 0u;
+        }
         const int ring_slot = im->acquire_sam_acc_ring_slot(c->sam_lk);
         // Cross-stream fence (0 host sync): wait for any prior `gpu_sam_stream` or peer-stream SAM op.
         if (!im->fence_sam_stream_in(cs)) {
@@ -2929,7 +3146,7 @@ bool GroupMtpStageState::gpu_sam_try_launch_cond_handoff(int gi,
         }
         im->sam_h2d_rec[static_cast<size_t>(ring_slot)] = 1;
 
-        // Stage mapped GpuSamLookupBatch (read coherently via ld.global.cv inside conditional graph!).
+        // Stage mapped GpuSamLookupBatch (read coherently via ld.global.cv inside conditional graph).
         GpuSamLookupBatch& lb = im->h_sam_cond_lb[gidx];
         lb = GpuSamLookupBatch{};
         lb.n_slots = 1;
@@ -3176,6 +3393,80 @@ void GroupMtpStageState::clear_grace_stall(int gi) noexcept {
     impl_->grp_stall_armed[static_cast<size_t>(gi)] = 0;
 }
 
+void GroupMtpStageState::observe_slot_spec_verdict(int b, uint64_t req_gen, bool is_sam,
+                                                   int trials, int accepted) noexcept {
+    if (!impl_ || b < 0 || b >= static_cast<int>(impl_->slot_calib.size()) || trials <= 0) return;
+    auto& st = impl_->slot_calib[static_cast<size_t>(b)];
+    if (req_gen != 0 && st.req_gen != req_gen) {
+        st = Impl::SlotSpecCalib{};
+        st.req_gen = req_gen;
+    }
+    constexpr float kDecay = 15.0f / 16.0f;
+    const float tr = static_cast<float>(trials);
+    const float ac = static_cast<float>((std::max)(0, (std::min)(accepted, trials)));
+    if (is_sam) {
+        st.sam_num = st.sam_num * kDecay + ac;
+        st.sam_den = st.sam_den * kDecay + tr;
+        st.sam_retry_armed = false;
+        st.sam_skip_steps = 0;
+    } else {
+        st.mtp_num = st.mtp_num * kDecay + ac;
+        st.mtp_den = st.mtp_den * kDecay + tr;
+    }
+}
+
+float GroupMtpStageState::slot_alpha_mtp(int b, uint64_t req_gen, bool& out_calibrated) const noexcept {
+    constexpr float kPriorNum = 0.68f * 2.0f;
+    constexpr float kPriorDen = 2.0f;
+    out_calibrated = false;
+    if (!impl_ || b < 0 || b >= static_cast<int>(impl_->slot_calib.size())) return 0.68f;
+    const auto& st = impl_->slot_calib[static_cast<size_t>(b)];
+    if (req_gen != 0 && st.req_gen != req_gen) return 0.68f;
+    out_calibrated = (st.mtp_den >= 2.0f);
+    return (kPriorNum + st.mtp_num) / (kPriorDen + st.mtp_den);
+}
+
+float GroupMtpStageState::slot_alpha_sam(int b, uint64_t req_gen) const noexcept {
+    constexpr float kPriorNum = 0.94f * 4.0f;
+    constexpr float kPriorDen = 4.0f;
+    if (!impl_ || b < 0 || b >= static_cast<int>(impl_->slot_calib.size())) return 0.94f;
+    const auto& st = impl_->slot_calib[static_cast<size_t>(b)];
+    if (req_gen != 0 && st.req_gen != req_gen) return 0.94f;
+    return (kPriorNum + st.sam_num) / (kPriorDen + st.sam_den);
+}
+
+bool GroupMtpStageState::slot_sam_gated(int b, uint64_t req_gen, bool advance_retry) noexcept {
+    constexpr float kSamGateThresh = 0.45f;
+    constexpr int kSamRetryInterval = 16;
+    if (!impl_ || b < 0 || b >= static_cast<int>(impl_->slot_calib.size())) return false;
+    auto& st = impl_->slot_calib[static_cast<size_t>(b)];
+    if (req_gen != 0 && st.req_gen != req_gen) return false;
+    constexpr float kPriorNum = 0.94f * 4.0f;
+    constexpr float kPriorDen = 4.0f;
+    const float alpha_sam = (kPriorNum + st.sam_num) / (kPriorDen + st.sam_den);
+    if (alpha_sam >= kSamGateThresh) return false;
+    if (st.sam_retry_armed) return false;
+    if (advance_retry) {
+        ++st.sam_skip_steps;
+        if (st.sam_skip_steps >= kSamRetryInterval) {
+            st.sam_skip_steps = 0;
+            st.sam_retry_armed = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+int GroupMtpStageState::group_knapsack_target_s(int gi) const noexcept {
+    if (!impl_ || gi < 0 || gi >= static_cast<int>(impl_->grp_knap_target_s.size())) return 0;
+    return impl_->grp_knap_target_s[static_cast<size_t>(gi)];
+}
+
+void GroupMtpStageState::record_group_knapsack_target_s(int gi, int target_s) noexcept {
+    if (!impl_ || gi < 0 || gi >= static_cast<int>(impl_->grp_knap_target_s.size())) return;
+    impl_->grp_knap_target_s[static_cast<size_t>(gi)] = target_s;
+}
+
 // =================================================================================================
 // Sparse QSA Indexer Selection Reuse Across MTP Draft Chains (`STRATA_MTP_REUSE_QSA_INDEX=1`)
 // =================================================================================================
@@ -3189,20 +3480,26 @@ void mtp_stage_qsa_reuse_agx(int32_t* d_qsa_sel, int32_t* h_qsa_floor, const int
     if (!env().mtp_reuse_qsa_index || d_qsa_sel == nullptr || h_qsa_floor == nullptr) return;
     *h_qsa_floor = floor_val;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    cudaError_t ce = cudaSuccess;
     if (qsa_sel_row != nullptr && qsa_sel_cap > 0) {
         const int cp_n = std::min(qsa_sel_cap, 2051);
-        (void) cudaMemcpyAsync(d_qsa_sel, qsa_sel_row, static_cast<size_t>(cp_n) * sizeof(int32_t),
-                               cudaMemcpyDeviceToDevice, cs);
-        if (cp_n < cuda::kMtpQsaReuseHalfInts) {
-            (void) cudaMemsetAsync(d_qsa_sel + cp_n, 0xff,
-                                   static_cast<size_t>(cuda::kMtpQsaReuseHalfInts - cp_n) * sizeof(int32_t), cs);
+        ce = cudaMemcpyAsync(d_qsa_sel, qsa_sel_row, static_cast<size_t>(cp_n) * sizeof(int32_t),
+                             cudaMemcpyDeviceToDevice, cs);
+        if (ce == cudaSuccess && cp_n < cuda::kMtpQsaReuseHalfInts) {
+            ce = cudaMemsetAsync(d_qsa_sel + cp_n, 0xff,
+                                 static_cast<size_t>(cuda::kMtpQsaReuseHalfInts - cp_n) * sizeof(int32_t), cs);
         }
         // Reset mutable cache count sentinel at [4127] without touching immutable input half [0..2063].
-        (void) cudaMemsetAsync(d_qsa_sel + cuda::kMtpQsaReuseCountIdx, 0xff, sizeof(int32_t), cs);
+        if (ce == cudaSuccess) {
+            ce = cudaMemsetAsync(d_qsa_sel + cuda::kMtpQsaReuseCountIdx, 0xff, sizeof(int32_t), cs);
+        }
     } else {
         // Fill both halves with -1 (`kMtpQsaReuseDenseSentinel`) so step 0 preserves exact recent dense window.
-        (void) cudaMemsetAsync(d_qsa_sel, 0xff,
-                               static_cast<size_t>(cuda::kMtpQsaReuseTotalInts) * sizeof(int32_t), cs);
+        ce = cudaMemsetAsync(d_qsa_sel, 0xff,
+                             static_cast<size_t>(cuda::kMtpQsaReuseTotalInts) * sizeof(int32_t), cs);
+    }
+    if (ce != cudaSuccess) {
+        (void) cudaGetLastError();
     }
 }
 

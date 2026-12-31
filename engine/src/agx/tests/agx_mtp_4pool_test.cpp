@@ -42,10 +42,19 @@ void check_impl(bool cond, const char* msg, int line) {
 
 #define CHECK(cond, msg) check_impl((cond), (msg), __LINE__)
 
+void set_env_var(const char* name, const char* val) {
+#if defined(_WIN32)
+    (void) _putenv_s(name, val != nullptr ? val : "");
+#else
+    if (val != nullptr) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
 void clear_mtp_env() {
-    unsetenv("STRATA_GROUP_DIST_MTP");
-    unsetenv("STRATA_GROUP_DISTRIBUTED_MTP");
-    unsetenv("STRATA_GROUP_DIST_MTP_POOLS");
+    set_env_var("STRATA_GROUP_DIST_MTP", nullptr);
+    set_env_var("STRATA_GROUP_DISTRIBUTED_MTP", nullptr);
+    set_env_var("STRATA_GROUP_DIST_MTP_POOLS", nullptr);
     strata::agx::reset_env_for_tests();
 }
 
@@ -95,44 +104,44 @@ void test_env_opt_in_and_default_zero() {
     CHECK(!env().group_dist_mtp, "default=0: env().group_dist_mtp == false");
     CHECK(group_dist_mtp_requested_pools_agx() == 0, "default=0: requested_pools == 0 when unset");
 
-    setenv("STRATA_GROUP_DIST_MTP", "0", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "0");
     reset_env_for_tests();
     CHECK(group_dist_mtp_requested_pools_agx() == 0, "STRATA_GROUP_DIST_MTP=0 -> 0 pools");
 
-    setenv("STRATA_GROUP_DIST_MTP", "1", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "1");
     reset_env_for_tests();
     CHECK(group_dist_mtp_requested_pools_agx() == 2, "STRATA_GROUP_DIST_MTP=1 -> 2 pools (backward-compatible)");
 
-    setenv("STRATA_GROUP_DIST_MTP", "2", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "2");
     CHECK(group_dist_mtp_requested_pools_agx() == 2, "STRATA_GROUP_DIST_MTP=2 -> 2 pools");
 
-    setenv("STRATA_GROUP_DIST_MTP", "3", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "3");
     CHECK(group_dist_mtp_requested_pools_agx() == 3, "STRATA_GROUP_DIST_MTP=3 -> 3 pools");
 
-    setenv("STRATA_GROUP_DIST_MTP", "4", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "4");
     CHECK(group_dist_mtp_requested_pools_agx() == 4, "STRATA_GROUP_DIST_MTP=4 -> 4 pools");
 
-    setenv("STRATA_GROUP_DIST_MTP", "9", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "9");
     CHECK(group_dist_mtp_requested_pools_agx() == 4, "STRATA_GROUP_DIST_MTP=9 clamps to kMaxPools=4");
 
     clear_mtp_env();
-    setenv("STRATA_GROUP_DIST_MTP_POOLS", "4", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP_POOLS", "4");
     CHECK(group_dist_mtp_requested_pools_agx() == 4, "STRATA_GROUP_DIST_MTP_POOLS=4 alone -> 4 pools");
 
-    setenv("STRATA_GROUP_DIST_MTP", "1", 1);
-    setenv("STRATA_GROUP_DIST_MTP_POOLS", "3", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "1");
+    set_env_var("STRATA_GROUP_DIST_MTP_POOLS", "3");
     CHECK(group_dist_mtp_requested_pools_agx() == 3, "STRATA_GROUP_DIST_MTP=1 + POOLS=3 -> 3 pools");
 
-    setenv("STRATA_GROUP_DIST_MTP", "0", 1);
-    setenv("STRATA_GROUP_DIST_MTP_POOLS", "4", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "0");
+    set_env_var("STRATA_GROUP_DIST_MTP_POOLS", "4");
     CHECK(group_dist_mtp_requested_pools_agx() == 0, "explicit STRATA_GROUP_DIST_MTP=0 overrides POOLS=4");
 
-    setenv("STRATA_GROUP_DIST_MTP", "4", 1);
-    setenv("STRATA_GROUP_DIST_MTP_POOLS", "1", 1);
+    set_env_var("STRATA_GROUP_DIST_MTP", "4");
+    set_env_var("STRATA_GROUP_DIST_MTP_POOLS", "1");
     CHECK(group_dist_mtp_requested_pools_agx() == 0, "explicit STRATA_GROUP_DIST_MTP_POOLS=1 disables multi-pool");
 
     clear_mtp_env();
-    setenv("STRATA_GROUP_DISTRIBUTED_MTP", "4", 1);
+    set_env_var("STRATA_GROUP_DISTRIBUTED_MTP", "4");
     CHECK(group_dist_mtp_requested_pools_agx() == 4, "legacy alias STRATA_GROUP_DISTRIBUTED_MTP=4 -> 4 pools");
 
     clear_mtp_env();
@@ -143,7 +152,7 @@ void test_env_opt_in_and_default_zero() {
 void test_4pool_assignment_g0_to_g3() {
     using namespace strata::agx;
     // Healthy 4x RTX 4090: total peer cost for 6 slots = 1200+128+256+1024+200+5*40 = 3008 MiB.
-    // Give each peer 5000 MiB free -> 1992 MiB post-alloc free >= 600 MiB!
+    // Give each peer 5000 MiB free -> 1992 MiB post-alloc free >= 600 MiB.
     const auto in = make_pp4_inputs(4, 5000, 5000, 5000, /*mtp_first=*/false);
     const auto plan = plan_group_distributed_mtp_multi(in);
 
@@ -222,7 +231,7 @@ void test_4pool_assignment_g0_to_g3() {
 void test_vram_headroom_graceful_degradation() {
     using namespace strata::agx;
     // Per-peer overhead for 6 slots = 1200 + 128 + 256 + 1024 + 200 + 5*40 = 3008 MiB.
-    // For 3-pool (G1+G3 -> P1 = 12 slots): P1 needs 3248 MiB (+240 MiB), so 3848 MiB gives exact 600 MiB free!
+    // For 3-pool (G1+G3 -> P1 = 12 slots): P1 needs 3248 MiB (+240 MiB), so 3848 MiB gives exact 600 MiB free.
     {
         auto in = make_pp4_inputs(4, 3848, 3608, 3608);
         const auto p_ok = plan_group_distributed_mtp_multi(in);
@@ -230,7 +239,7 @@ void test_vram_headroom_graceful_degradation() {
               p_ok.pool_free_est_bytes[3] == mib(600),
               "exact 600 MiB boundary passes -> 4-Pool active");
 
-        // Subtract 1 single byte from CUDA2 -> MUST fail closed and degrade 4 -> 3!
+        // Subtract 1 single byte from CUDA2 -> MUST fail closed and degrade 4 -> 3.
         in.peers[2].free_now_bytes -= 1ull;
         const auto p_sub1 = plan_group_distributed_mtp_multi(in);
         CHECK(p_sub1.active && p_sub1.degraded && p_sub1.n_pools == 3 &&
@@ -257,7 +266,7 @@ void test_vram_headroom_graceful_degradation() {
     }
 
     // 4 -> 2 when BOTH intermediate GPUs (CUDA1 & CUDA2) are tight, CUDA0 has room for 12 slots:
-    // At 12 slots on CUDA0: cost = 1200+128+256+1024+200 + 11*40 = 3248 MiB. Give CUDA0 4500 MiB -> 1252 MiB free!
+    // At 12 slots on CUDA0: cost = 1200+128+256+1024+200 + 11*40 = 3248 MiB. Give CUDA0 4500 MiB -> 1252 MiB free.
     {
         const auto in = make_pp4_inputs(4, 4500, 3200, 3100);
         const auto p = plan_group_distributed_mtp_multi(in);
@@ -272,7 +281,7 @@ void test_vram_headroom_graceful_degradation() {
 
     // Cascading fixed-point degradation (4 -> 2 -> 1):
     // CUDA0 has 3728 MiB free: passes 4-pool (6 slots -> 720 MiB >= 600 MiB),
-    // BUT when CUDA1 & CUDA2 fail, CUDA0 inherits 12 slots (+240 MiB -> 480 MiB < 600 MiB) -> degrades to 1-Pool!
+    // BUT when CUDA1 & CUDA2 fail, CUDA0 inherits 12 slots (+240 MiB -> 480 MiB < 600 MiB) -> degrades to 1-Pool.
     {
         const auto in = make_pp4_inputs(4, 3728, 3200, 3100);
         const auto p = plan_group_distributed_mtp_multi(in);
@@ -383,7 +392,7 @@ void test_draft_vocab_propagation_and_vram_guard() {
         CHECK(mtp_validate_peer_bind_head_vram_agx(d, head_dev, true, mib(1024), mib(1224), err) && err.empty(),
               "peer leader with materialized local dhead_ passes vram_bytes() guard");
 
-        // Silent no-subset bind (e.g. STRATA_MTP_FULL_HEAD=1): vram did NOT grow -> FAIL CLOSED (no Xid 31!).
+        // Silent no-subset bind (e.g. STRATA_MTP_FULL_HEAD=1): vram did NOT grow -> FAIL CLOSED (no Xid 31).
         err.clear();
         const bool bad_ok = mtp_validate_peer_bind_head_vram_agx(d, head_dev, true, mib(1024), mib(1024), err);
         CHECK(!bad_ok && !err.empty() && err.find("CUDA" + std::to_string(d)) != std::string::npos,
@@ -419,7 +428,7 @@ void test_p2p_hop_mask_routing_and_event_ownership() {
     CHECK(group_mtp_required_p2p_mask(4, 3, 1) == 0x6u, "3->1 requires bits 1&2 (0x6)");
     CHECK(group_mtp_required_p2p_mask(4, 3, 0) == 0x8u, "3->0 requires wrap bit 3 (0x8)");
 
-    // 1) Mask unset -> ALL cross-device pools stay X570-safe AsyncPinnedHostBounce!
+    // 1) Mask unset -> ALL cross-device pools stay X570-safe AsyncPinnedHostBounce.
     {
         const auto r = plan_group_mtp_resources(plan, 3, 3, /*mask_set=*/false, 0xFu, /*peer_no_p2p=*/false);
         CHECK(r.n_pools == 4 &&
@@ -459,7 +468,7 @@ void test_p2p_hop_mask_routing_and_event_ownership() {
               "mask=0x3 blocks ALL cross-chipset P2P from CUDA3 (zero Xid 31 on X570)");
     }
 
-    // 4) STRATA_P2P_HOP_MASK=0x7 (0->1->2->3 enabled, wrap 3<->0 bit 3 OFF -> mixed DirectPeerD2D + Bounce!):
+    // 4) STRATA_P2P_HOP_MASK=0x7 (0->1->2->3 enabled, wrap 3<->0 bit 3 OFF -> mixed DirectPeerD2D + Bounce):
     {
         const auto r = plan_group_mtp_resources(plan, 3, 3, true, 0x7u, false);
         CHECK(r.pool_transfer_kind[0] == GroupResidualTransferKind::SameDeviceSingleD2D &&
@@ -529,7 +538,7 @@ void test_p2p_hop_mask_routing_and_event_ownership() {
 
 void test_mtp_first_4pool_compatibility() {
     using namespace strata::agx;
-    // `--mtp-first`: home is stage 0 (CUDA0), verifier final residuals still live on last_dev = CUDA3 (stage 3)!
+    // `--mtp-first`: home is stage 0 (CUDA0), verifier final residuals still live on last_dev = CUDA3 (stage 3)
     const auto in = make_pp4_inputs(4, 5000, 5000, 5000, /*mtp_first=*/true);
     const auto plan = plan_group_distributed_mtp_multi(in);
 
@@ -545,7 +554,7 @@ void test_mtp_first_4pool_compatibility() {
           "--mtp-first resolves remote_dev=CUDA0 and 3 remote pools");
 
     // Verify per-pool transfer routing under `--mtp-first` (last_dev=3, last_stage=3):
-    // Pool 1 (CUDA3) is SameDeviceSingleD2D under EVERY mask!
+    // Pool 1 (CUDA3) is SameDeviceSingleD2D under EVERY mask.
     {
         const auto r0 = plan_group_mtp_resources(plan, 3, 0, true, 0x0u, false);
         CHECK(r0.pool_transfer_kind[0] == GroupResidualTransferKind::AsyncPinnedHostBounce &&
@@ -649,8 +658,8 @@ void test_wide_depth5_coupled_and_c1_guards() {
     using namespace strata::agx;
 
     // 1. Strict default=0 upstream parity
-    unsetenv("STRATA_MTP_CHAIN_WIDE");
-    unsetenv("STRATA_MTP_MERGED_CATCHUP_DRAFT");
+    set_env_var("STRATA_MTP_CHAIN_WIDE", nullptr);
+    set_env_var("STRATA_MTP_MERGED_CATCHUP_DRAFT", nullptr);
     reset_env_for_tests();
     CHECK(mtp_wide_max_drafts_agx() == 3, "default=0 keeps max_drafts == 3");
     CHECK(mtp_wide_max_keep_agx() == 4, "default=0 keeps max_keep == 4");
@@ -659,7 +668,7 @@ void test_wide_depth5_coupled_and_c1_guards() {
     CHECK(!mtp_wide_chunk_graph_ok_agx(6, 12), "default=0 keeps non-pow2 chunk=6 off");
 
     // 2. Opt-in STRATA_MTP_CHAIN_WIDE=1 lifts n_drafts=1..5, keep=1..6, bm_depth=6, coupled=true, chunk=2..bm_max_t
-    setenv("STRATA_MTP_CHAIN_WIDE", "1", 1);
+    set_env_var("STRATA_MTP_CHAIN_WIDE", "1");
     reset_env_for_tests();
     CHECK(mtp_wide_max_drafts_agx() == 5, "STRATA_MTP_CHAIN_WIDE=1 raises max_drafts -> 5");
     CHECK(mtp_wide_max_keep_agx() == 6, "STRATA_MTP_CHAIN_WIDE=1 raises max_keep -> 6");
@@ -684,8 +693,8 @@ void test_wide_depth5_coupled_and_c1_guards() {
     // 4. Strict C1 guard: chunk_graph_ok rejects solo chunk=1
     CHECK(!mtp_wide_chunk_graph_ok_agx(1, 12), "C1 guard: chunk=1 rejected from wide graph");
 
-    unsetenv("STRATA_MTP_CHAIN_WIDE");
-    unsetenv("STRATA_MTP_MERGED_CATCHUP_DRAFT");
+    set_env_var("STRATA_MTP_CHAIN_WIDE", nullptr);
+    set_env_var("STRATA_MTP_MERGED_CATCHUP_DRAFT", nullptr);
     reset_env_for_tests();
     std::printf("[PASS] Suite 8: Wide n_drafts=1..5, keep=1..6, chunk=6 graph, coupled & C1 guards\n");
 }
@@ -694,41 +703,41 @@ void test_wt32_piped_wide_and_moe_cliff_immunity() {
     using namespace strata::agx;
     namespace ps = strata::program::piped_spec;
 
-    unsetenv("STRATA_PIPED_MTP_WIDE");
-    unsetenv("STRATA_T32_DENSE_EXACT");
-    unsetenv("STRATA_PIPED_MTP");
-    unsetenv("STRATA_SPEC_ROW_BUDGET");
-    unsetenv("STRATA_JETSPEC_BUDGET");
+    set_env_var("STRATA_PIPED_MTP_WIDE", nullptr);
+    set_env_var("STRATA_T32_DENSE_EXACT", nullptr);
+    set_env_var("STRATA_PIPED_MTP", nullptr);
+    set_env_var("STRATA_SPEC_ROW_BUDGET", nullptr);
+    set_env_var("STRATA_JETSPEC_BUDGET", nullptr);
     reset_env_for_tests();
 
     // STRATA_PIPED_MTP_WIDE=1 on max_t=32 stays 16 when T32=0, PIPED_MTP=1, BUDGET=0, JETSPEC=0.
-    setenv("STRATA_PIPED_MTP_WIDE", "1", 1);
-    setenv("STRATA_PIPED_MTP", "1", 1);
+    set_env_var("STRATA_PIPED_MTP_WIDE", "1");
+    set_env_var("STRATA_PIPED_MTP", "1");
     reset_env_for_tests();
     CHECK(piped_mtp_win_lim_agx(8, 32) == 16, "WIDE=1 on WT=32 stays 16 without T32/PIPED_MTP>=2/BUDGET>16/JETSPEC");
     CHECK(piped_mtp_win_lim_agx(8, 16) == 16, "WIDE=1 on WT=16 stays 16");
 
     // Unlocks 32 with STRATA_T32_DENSE_EXACT=1, STRATA_PIPED_MTP_WIDE=32, STRATA_PIPED_MTP=2, STRATA_JETSPEC_BUDGET=1, or BUDGET>16.
-    setenv("STRATA_T32_DENSE_EXACT", "1", 1);
+    set_env_var("STRATA_T32_DENSE_EXACT", "1");
     reset_env_for_tests();
     CHECK(piped_mtp_win_lim_agx(8, 32) == 32 && env().t32_dense_exact_on, "WIDE=1 + T32=1 unlocks 32");
-    unsetenv("STRATA_T32_DENSE_EXACT");
-    setenv("STRATA_PIPED_MTP", "2", 1);
+    set_env_var("STRATA_T32_DENSE_EXACT", nullptr);
+    set_env_var("STRATA_PIPED_MTP", "2");
     reset_env_for_tests();
     CHECK(piped_mtp_win_lim_agx(8, 32) == 32, "WIDE=1 + PIPED_MTP=2 unlocks 32");
-    setenv("STRATA_PIPED_MTP", "1", 1);
-    setenv("STRATA_JETSPEC_BUDGET", "1", 1);
+    set_env_var("STRATA_PIPED_MTP", "1");
+    set_env_var("STRATA_JETSPEC_BUDGET", "1");
     reset_env_for_tests();
     CHECK(piped_mtp_win_lim_agx(8, 32) == 32, "WIDE=1 + JETSPEC=1 unlocks 32");
-    unsetenv("STRATA_JETSPEC_BUDGET");
-    setenv("STRATA_SPEC_ROW_BUDGET", "24", 1);
+    set_env_var("STRATA_JETSPEC_BUDGET", nullptr);
+    set_env_var("STRATA_SPEC_ROW_BUDGET", "24");
     reset_env_for_tests();
     CHECK(piped_mtp_win_lim_agx(8, 32) == 32, "WIDE=1 + SPEC_ROW_BUDGET=24 unlocks 32");
-    unsetenv("STRATA_SPEC_ROW_BUDGET");
-    setenv("STRATA_PIPED_MTP_WIDE", "32", 1);
+    set_env_var("STRATA_SPEC_ROW_BUDGET", nullptr);
+    set_env_var("STRATA_PIPED_MTP_WIDE", "32");
     reset_env_for_tests();
     CHECK(piped_mtp_win_lim_agx(8, 32) == 32, "WIDE=32 unlocks 32 explicitly");
-    setenv("STRATA_PIPED_MTP_WIDE", "2", 1);
+    set_env_var("STRATA_PIPED_MTP_WIDE", "2");
     reset_env_for_tests();
     CHECK(piped_mtp_win_lim_agx(8, 32) == 32, "WIDE=2 unlocks 32 explicitly");
 
@@ -747,10 +756,10 @@ void test_wt32_piped_wide_and_moe_cliff_immunity() {
           "g_act=6, grp=4 promotes to k=2 when both mtp_chain_wide and t32_dense_exact_on");
 
     // STRATA_PIPED_MTP_ADAPTIVE_EMA default OFF + high-concurrency T<=16 knee immunity vs C1..C4 WT=32 unlock.
-    unsetenv("STRATA_PIPED_MTP_ADAPTIVE_EMA");
+    set_env_var("STRATA_PIPED_MTP_ADAPTIVE_EMA", nullptr);
     reset_env_for_tests();
     CHECK(!env().piped_mtp_adaptive_ema, "STRATA_PIPED_MTP_ADAPTIVE_EMA defaults OFF");
-    setenv("STRATA_PIPED_MTP_ADAPTIVE_EMA", "1", 1);
+    set_env_var("STRATA_PIPED_MTP_ADAPTIVE_EMA", "1");
     reset_env_for_tests();
     CHECK(env().piped_mtp_adaptive_ema, "STRATA_PIPED_MTP_ADAPTIVE_EMA=1 parses true");
 
@@ -788,12 +797,12 @@ void test_wt32_piped_wide_and_moe_cliff_immunity() {
     CHECK(s1_on.pm_drafts >= 3 && s1_on.pm_drafts <= 5 && s4_on.pm_drafts >= 3 && s4_on.pm_drafts <= 5,
           "ema_adaptive_on=true preserves C1..C4 WT=32 depths (3..5)");
 
-    unsetenv("STRATA_PIPED_MTP_WIDE");
-    unsetenv("STRATA_T32_DENSE_EXACT");
-    unsetenv("STRATA_PIPED_MTP");
-    unsetenv("STRATA_PIPED_MTP_ADAPTIVE_EMA");
-    unsetenv("STRATA_SPEC_ROW_BUDGET");
-    unsetenv("STRATA_JETSPEC_BUDGET");
+    set_env_var("STRATA_PIPED_MTP_WIDE", nullptr);
+    set_env_var("STRATA_T32_DENSE_EXACT", nullptr);
+    set_env_var("STRATA_PIPED_MTP", nullptr);
+    set_env_var("STRATA_PIPED_MTP_ADAPTIVE_EMA", nullptr);
+    set_env_var("STRATA_SPEC_ROW_BUDGET", nullptr);
+    set_env_var("STRATA_JETSPEC_BUDGET", nullptr);
     reset_env_for_tests();
     std::printf("[PASS] Suite 9: WT=32 STRATA_PIPED_MTP_WIDE (1->16 / 32->32), ADAPTIVE_EMA & MoE cliff immunity\n");
 }
@@ -816,7 +825,7 @@ void test_pool0_leader_isolation_and_capture_fallback() {
     FakeDrafter slot18{0, true, false};
     FakeDrafter* slots[4] = {&slot0, &slot6, &slot12, &slot18};
 
-    // 1) Active 2-Pool plan where pool_leaders[0] is properly isolated to slot0 (never &home!).
+    // 1) Active 2-Pool plan where pool_leaders[0] is properly isolated to slot0 (never &home).
     {
         GroupDistMtpPlan plan{};
         plan.active = true;
@@ -833,7 +842,7 @@ void test_pool0_leader_isolation_and_capture_fallback() {
     }
 
     // 2) Active 2-Pool plan where stale caller accidentally bound plan_leaders[0] = &home:
-    //    selector MUST reject &home and resolve isolated slot0 on CUDA3!
+    //    selector MUST reject &home and resolve isolated slot0 on CUDA3.
     {
         GroupDistMtpPlan plan{};
         plan.active = true;
@@ -846,7 +855,7 @@ void test_pool0_leader_isolation_and_capture_fallback() {
     }
 
     // 3) Single-pool (!plan.active, e.g. STRATA_GROUP_DIST_MTP=0 + STRATA_PIPED_CONCURRENT=1):
-    //    MUST STILL select isolated slot0 on home_dev and NEVER return &home!
+    //    MUST STILL select isolated slot0 on home_dev and NEVER return &home.
     {
         GroupDistMtpPlan plan{};
         plan.active = false;
@@ -868,7 +877,7 @@ void test_pool0_leader_isolation_and_capture_fallback() {
     }
 
     // 5) Capture fallback classifier: covers ALL 9 real CUDA 900-908 stream-capture error strings,
-    //    while strictly denying OOM / SharedKvPool / illegal access / Xid / hardware faults!
+    //    while strictly denying OOM / SharedKvPool / illegal access / Xid / hardware faults.
     const char* const kCudaCaptureErrs[] = {
         "mtp merged: operation not permitted when stream is capturing",                                // 900
         "mtp merged rest overlay: native MMVQ launch: operation failed due to a previous error during capture", // 901
@@ -914,11 +923,11 @@ void test_s11_3pool_deserialization_and_pmtp_launch_first() {
           GroupDistMtpPlan::map_group_to_pool(1, 3, 4) == 1 &&
           GroupDistMtpPlan::map_group_to_pool(2, 3, 4) == 2 &&
           GroupDistMtpPlan::map_group_to_pool(3, 3, 4) == 1,
-          "S11 3-pool/4-group map_group_to_pool == {0, 1, 2, 1}");
+          "3-pool/4-group map_group_to_pool == {0, 1, 2, 1}");
     CHECK(GroupDistMtpPlan::count_groups_for_pool(0, 3, 4) == 1 &&
           GroupDistMtpPlan::count_groups_for_pool(1, 3, 4) == 2 &&
           GroupDistMtpPlan::count_groups_for_pool(2, 3, 4) == 1,
-          "S11 3-pool/4-group count_groups_for_pool == {1, 2, 1}");
+          "3-pool/4-group count_groups_for_pool == {1, 2, 1}");
     // 2-pool and 4-pool remain unchanged.
     CHECK(GroupDistMtpPlan::map_group_to_pool(0, 2, 4) == 0 &&
           GroupDistMtpPlan::map_group_to_pool(1, 2, 4) == 1 &&
@@ -988,7 +997,7 @@ void test_s11_3pool_deserialization_and_pmtp_launch_first() {
         }
     }
 
-    std::printf("[PASS] Suite 11: S11 3-pool deserialization, per-group leaders, exclude_mask=0x2 & PmtpDeferredVerdictAgx\n");
+    std::printf("[PASS] Suite 11: 3-pool deserialization, per-group leaders, exclude_mask=0x2 & PmtpDeferredVerdictAgx\n");
 }
 
 }  // namespace

@@ -1,6 +1,6 @@
 // src/agx/cuda/qsa_decode_attn_agx.cu - QSA Sparse Decode Attention Sidecar with Slot-Table Resolution,
 // Multi-Format KV Decode (FP32, FP16, Q4_0, K8V4), and 0-ULP Fused Decode Merge + FWHT256(ROT) +
-// Exact Sigmoid Gate + Warp-32 Q8_1 Epilogue for sm_86 & sm_89 (0 spills, compiled without -use_fast_math).
+// Exact Sigmoid Gate + Warp-32 Q8_1 Epilogue for sm_86 & sm_89 (0 B ptxas reg-spills, compiled without -use_fast_math).
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env.hpp"
@@ -166,7 +166,7 @@ qsa_decode_attn_agx_kernel(const float* __restrict__ q,
 //   - Merge matches qsa_decode_attn.cu (`attn_merge_v2_kernel` / `attn_merge_kernel`, no fast-math).
 //   - FWHT256(ROT) matches kv_q4.cu (`fwht256_kernel`, no fast-math, exact scale 1/16, exact butterfly).
 //   - Sigmoid gate & warp-32 Q8_1 quantize use explicit PTX matching the exact --use_fast_math SASS
-//     emitted by native_qsa.cu:gate and native_mmvq.cu:native_quantize_q8_1_kernel (memcmp == 0!).
+//     emitted by native_qsa.cu:gate and native_mmvq.cu:native_quantize_q8_1_kernel (memcmp == 0).
 // =================================================================================================
 
 template <int U, bool TAIL>
@@ -417,6 +417,7 @@ kv_append_q4_groups_agx_kernel(QsaQ4AppendBatchAgx batch,
     uint8_t* const dst = is_v ? batch.v_q4[step_idx] : batch.k_q4[step_idx];
     const long long pos = static_cast<long long>(__ldg(steps + static_cast<long long>(step_idx) * step_stride +
                                                        strata::kernels::kStepPos));
+    if (pos < 0) return;
     const int h = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     const int t = static_cast<int>(threadIdx.x);
@@ -449,12 +450,13 @@ kv_append_q4_indirect_agx_kernel(const IndirectSlotMapDesc* __restrict__ d_desc,
     const bool is_v = (blockIdx.z & 1u) != 0u;
     if (step_idx >= n_tokens) return;
     const int slot_id = kv4_ind_ld_i8(d_desc->row_slot, step_idx);
-    if (slot_id < 0 || slot_id >= d_tbl->n_slots) return;
+    if (qi_l < 0 || qi_l >= d_tbl->n_qsa_stage || slot_id < 0 || slot_id >= d_tbl->n_slots) return;
     const int32_t* const pt = d_tbl->qsa[qi_l].kv_page_table[slot_id];
     uint8_t* const dst = is_v ? d_tbl->qsa[qi_l].v_q4[slot_id] : d_tbl->qsa[qi_l].k_q4[slot_id];
     if (pt == nullptr || dst == nullptr) return;
     const long long pos = static_cast<long long>(__ldg(steps + static_cast<long long>(step_idx) * step_stride +
                                                        strata::kernels::kStepPos));
+    if (pos < 0) return;
     const int h = static_cast<int>(blockIdx.x);
     const int b = static_cast<int>(blockIdx.y);
     const int t = static_cast<int>(threadIdx.x);

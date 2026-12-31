@@ -2,7 +2,7 @@
 // Marlin Pre-Swizzled Tensor-Core Weights (`STRATA_MARLIN_REPACK=1`, default OFF) on sm_86 & sm_89.
 //
 // Self-contained -rdc=false CUDA sidecar TU compiled into `strata_kernels` WITHOUT `-use_fast_math`
-// (strict IEEE-754 / L431-safe contraction order, 0 B STACK / 0 B LOCAL spills on sm_86 & sm_89,
+// (strict IEEE-754 / exact FP32 contraction order, 0 B ptxas reg-spills on sm_86 & sm_89,
 // 0 global atomics, 0 extra persistent VRAM, 100% CUDA-Graph safe):
 //   1. Prefill Ragged MoE GU + Fused SwiGLU -> Canonical 80 B Q8_1 `ha[]` (`BM=64` 4-CTA/SM &
 //      `BM=128` 2-CTA/SM, direct-to-register uint4 L2::evict_first, 0 weight SMEM, 6.4x less epilogue DRAM).
@@ -44,7 +44,7 @@ constexpr float kMagicF = 12582912.0f;
 constexpr int kSwapAbBN = 8;
 
 struct alignas(4) MarlinDecQ81Block {
-    __half2 ds;       // low = d = amax / 127, high = s = fp16(sum(x)) (NOT d*sum(q) — Q4_K computes sum(q) directly!)
+    __half2 ds;       // low = d = amax / 127, high = s = fp16(sum(x)) (NOT d*sum(q) — Q4_K computes sum(q) directly)
     int8_t  qs[32];
 };
 static_assert(sizeof(MarlinDecQ81Block) == 36, "MarlinDecQ81Block must match llama.cpp block_q8_1 (36 B)");
@@ -450,7 +450,7 @@ marlin_moe_prefill_gu_swiglu_kernel(const MarlinBlobBatch b,
 
         auto load_act_slot = [&](int s, int slot) {
             const int t_la = rt_fresh_tid();
-            const int dr = t_la >> 2;      // 0..BM-1 (1 row per 4 threads!)
+            const int dr = t_la >> 2;      // 0..BM-1 (1 row per 4 threads)
             const int dq = t_la & 3;
             const uint32_t sm_b = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
             const uint32_t q_base = sm_b + static_cast<uint32_t>(slot * ACT_STAGE);
@@ -486,7 +486,7 @@ marlin_moe_prefill_gu_swiglu_kernel(const MarlinBlobBatch b,
             return reinterpret_cast<const TileT*>(base) + nt_l * static_cast<size_t>(K_TILES) + sb_idx;
         };
 
-        // Prime Gate stage-0 weight tile into registers before entering K-loop (hides DRAM latency!).
+        // Prime Gate stage-0 weight tile into registers before entering K-loop (hides DRAM latency).
         uint4 w0_cur = rt_ld_ef_u128(get_tile_ptr(0, 0)->qs[0][rt_fresh_tid() & 31], rt_l2_ef_policy());
 
         float acc[MI_TILES][4][4];
@@ -660,7 +660,7 @@ marlin_moe_prefill_gu_swiglu_kernel(const MarlinBlobBatch b,
             uint4 w1_cur;
             {
                 stage_scales(0);
-                // Prefetch Up weight w1 BEFORE Gate MMAs so 100% of w1 DRAM latency hides behind Gate TCs!
+                // Prefetch Up weight w1 BEFORE Gate MMAs so 100% of w1 DRAM latency hides behind Gate TCs.
                 w1_cur = rt_ld_ef_u128(get_tile_ptr(1, s >> 2)->qs[s & 3][rt_fresh_tid() & 31], rt_l2_ef_policy());
                 run_np_half(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, w0_cur);
                 __syncwarp();
@@ -669,7 +669,7 @@ marlin_moe_prefill_gu_swiglu_kernel(const MarlinBlobBatch b,
             }
             {
                 stage_scales(1);
-                // Prefetch next-step Gate weight w0_nxt BEFORE Up MMAs!
+                // Prefetch next-step Gate weight w0_nxt BEFORE Up MMAs.
                 uint4 w0_nxt{};
                 if (s + 1 < ns) {
                     const int sn = s + 1;
@@ -839,7 +839,7 @@ marlin_moe_prefill_down_kernel(const MarlinBlobBatch b,
 
         auto load_act_slot = [&](int s, int slot) {
             const int t_la = rt_fresh_tid();
-            const int dr = t_la >> 2;      // 0..BM-1 (1 row per 4 threads!)
+            const int dr = t_la >> 2;      // 0..BM-1 (1 row per 4 threads)
             const int dq = t_la & 3;
             const uint32_t sm_b = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
             const int row0_la = rt_lds_s32(sm_b + OFF_WM + 12u);
@@ -1072,7 +1072,7 @@ marlin_moe_prefill_down_kernel(const MarlinBlobBatch b,
 
         rt_cp_wait<0>();
 
-        // Direct coalesced STG.64 (FP32) or STG.32 (__half2 DM16) epilogue (0 epilogue SMEM!).
+        // Direct coalesced STG.64 (FP32) or STG.32 (__half2 DM16) epilogue (0 epilogue SMEM).
         const int ep_tid = rt_fresh_tid();
         const int ep_warp = ep_tid >> 5;
         const int ep_lane = ep_tid & 31;
@@ -1136,7 +1136,7 @@ marlin_moe_prefill_down_kernel(const MarlinBlobBatch b,
 }
 
 // =================================================================================================
-// 3. Decode Bucket Builder + `M=1` Split-K GEMV (`36 B block_q8_1`, 0 weight SMEM, 0 spills)
+// 3. Decode Bucket Builder + `M=1` Split-K GEMV (`36 B block_q8_1`, 0 weight SMEM, 0 B ptxas reg-spills)
 // =================================================================================================
 
 __global__ void __launch_bounds__(512)
@@ -1255,7 +1255,7 @@ marlin_dec_build_buckets_kernel(const int32_t* __restrict__ grp_start,
 
 // Accumulate 1 Marlin super-tile (16 neurons: g and g+8) for 1 K=64 step against two 36 B block_q8_1 blocks.
 // Q4_K strictly matches upstream vec_dot_q4_K_q8_1_impl_vmmq: `d8 * (sc * dot - mn * sum(q_i8))`
-// (NEVER uses fp16 ds.y = sum(x), which breaks 7.5x L431 cancellation!).
+// (NEVER uses fp16 ds.y = sum(x), which breaks FP32 cancellation).
 // Preloads scales right before dp4a so scale LDGs overlap 100% with dp4a + warp reductions.
 template <int WT>
 __device__ __forceinline__ void rt_m1_accum_tile_q8_36(
@@ -1372,7 +1372,7 @@ struct alignas(16) MarlinWarpXStage {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-// Parallel warp-group staging of R <= 8 tokens' Q8_1 slice into per-warp private SMEM (0 __syncthreads()!).
+// Parallel warp-group staging of R <= 8 tokens' Q8_1 slice into per-warp private SMEM (0 __syncthreads()).
 // Group g (0..R-1) of 4 lanes t (0..3) loads token g in parallel; all 32 lanes run uniform mask 0xFFFFFFFFu shuffles.
 template <int WT, int R, int MAX_R>
 __device__ __forceinline__ void rt_stage_warp_x_r(
@@ -1834,7 +1834,7 @@ marlin_moe_dec_m1_gu_splitk2_kernel(const unsigned long long* __restrict__ grp_p
 }
 
 // Weight-Once (R=1,2,4,8) Down GEMV on 36 B block_q8_1 `hq[]` -> coalesced float4 scatter to `out[]`.
-// Covers ALL cnt=1..8 in a single DRAM pass over weights with 0 K-loop __syncthreads() and 0-ULP parity!
+// Covers ALL cnt=1..8 in a single DRAM pass over weights with 0 K-loop __syncthreads() and 0-ULP parity.
 template <int WT>
 __global__ void __launch_bounds__(128, 8)
 marlin_moe_dec_m1_down_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -2069,7 +2069,7 @@ marlin_moe_dec_swapab_gu_swiglu_kernel(const unsigned long long* __restrict__ gr
         struct {
             alignas(16) uint8_t aq[2][kSwapAbBN * 64];     // 1,024 B (2-stage swizzled Q8_1 qs)
             alignas(16) float   d8[2][kSwapAbBN][2];       //   128 B (2-stage FP32 d8 per token x 2 halves)
-            alignas(16) float   sq[2][kSwapAbBN][2];       //   128 B (2-stage exact FP32 sum(q_i8) for Q4_K!)
+            alignas(16) float   sq[2][kSwapAbBN][2];       //   128 B (2-stage exact FP32 sum(q_i8) for Q4_K)
         } pipe;
         alignas(16) float s_out[kSwapAbBN][68];            // 2,176 B (cols 0..31 = Gate, 32..63 = Up)
     } u;
@@ -2488,17 +2488,25 @@ struct MarlinRtDevState {
 std::mutex g_marlin_rt_mu;
 MarlinRtDevState g_marlin_rt_dev[64];
 
-const MarlinRtDevState& get_marlin_rt_dev_state() noexcept {
+const MarlinRtDevState& get_marlin_rt_dev_state(cudaStream_t s = nullptr) noexcept {
     static const MarlinRtDevState kEmpty{};
+    static std::atomic<bool> g_marlin_rt_probed[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return kEmpty;
     }
     MarlinRtDevState& d = g_marlin_rt_dev[dev];
-    if (d.probed) return d;
+    if (g_marlin_rt_probed[dev].load(std::memory_order_acquire)) return d;
     std::lock_guard<std::mutex> lk(g_marlin_rt_mu);
-    if (d.probed) return d;
+    if (g_marlin_rt_probed[dev].load(std::memory_order_relaxed)) return d;
+
+    // Never call cudaFuncSetAttribute during active CUDA Graph capture (fail closed without caching).
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return kEmpty;
+    }
 
     int maj = 0, sms = 0;
     cudaFuncAttributes fa{};
@@ -2544,6 +2552,7 @@ const MarlinRtDevState& get_marlin_rt_dev_state() noexcept {
         (void) cudaGetLastError();
     }
     d.probed = true;
+    g_marlin_rt_probed[dev].store(true, std::memory_order_release);
     return d;
 }
 
@@ -2629,7 +2638,7 @@ bool try_moe_prefill_marlin_native_agx(const AgxMoeNativeArgs& args, bool force_
         return fail_closed("null prefill tensor argument");
     }
 
-    const MarlinRtDevState& d = get_marlin_rt_dev_state();
+    const MarlinRtDevState& d = get_marlin_rt_dev_state(static_cast<cudaStream_t>(args.stream));
     if (!d.sm80_ok) return fail_closed("sm_80+ Marlin kernels unavailable");
 
     const size_t marlin_up_off = marlin_v2_payload_bytes(args.gu_type, kFF, kEmbd);
@@ -2754,7 +2763,7 @@ bool try_moe_decode_marlin_agx(const MoeDecodeShortMmaArgs& a, bool force_enable
         return false;
     }
     if ((reinterpret_cast<uintptr_t>(a.out) & 15u) != 0u) return false;
-    if (!get_marlin_rt_dev_state().sm80_ok) return false;
+    if (!get_marlin_rt_dev_state(static_cast<cudaStream_t>(a.stream)).sm80_ok) return false;
 
     const size_t marlin_up_off = marlin_v2_payload_bytes(a.gu_type, a.n_ff, a.n_embd);
     const size_t marlin_down_off = 2u * marlin_up_off;
@@ -2769,7 +2778,7 @@ bool try_moe_decode_marlin_agx(const MoeDecodeShortMmaArgs& a, bool force_enable
     const cudaStream_t s = static_cast<cudaStream_t>(a.stream);
 
     const auto& km = moe_kqp_marlin_env();
-    // Direct M=1 path for low-T / --spec 4 (default cap_entries <= 48): 2 launches, 0 bucketizer cascade!
+    // Direct M=1 path for low-T / --spec 4 (default cap_entries <= 48): 2 launches, 0 bucketizer cascade.
     if (a.cap_entries <= km.marlin_direct_max_entries) {
         const unsigned gy = static_cast<unsigned>(eff_cap_groups < 128 ? eff_cap_groups : 128);
         const dim3 grid_gu(static_cast<unsigned>(a.n_ff >> 5), gy);

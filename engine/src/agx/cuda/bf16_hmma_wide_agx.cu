@@ -2,14 +2,14 @@
 //
 // Standalone -rdc=false CUDA sidecar TU compiled into `strata_kernels` without `-use_fast_math`.
 // Computes `Y[T, n_out] (stride ldy) = X_f32[T, n_in] (stride ldx) * W_bf16[n_out, n_in]^T`
-// using pipelined `cp.async.cg` weight streaming (`L2::evict_first` for large matrices >= 1024 rows)
+// using pipelined `cp.async.cg.shared.global.L2::128B` weight streaming (no `.L2::cache_hint`)
 // + 2-stage XOR-swizzled 3-term exact FP32 activation decomposition (`x = x_hi + x_mid + x_lo`,
 // full 24-bit FP32 significand precision, zero extra weight reads) + `ldmatrix.{x4,x2}` +
 // `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` with separate `acc_hi`/`acc_cor` accumulators.
 //
 // Microarchitecture invariants (sm_86 & sm_89):
-//   - Zero STACK/LOCAL spills (`SASS STL=0, LDL=0`), zero `atomicAdd`, zero dynamic allocations.
-//   - <= 42 KiB static SMEM everywhere (zero `cudaFuncSetAttribute`, 100% CUDA Graph capture-safe).
+//   - Zero ptxas local-memory register spills (`SASS STL=0, LDL=0`), zero `atomicAdd`, zero dynamic allocations.
+//   - <= 42 KiB static SMEM everywhere (zero `cudaFuncSetAttribute`, CUDA Graph capture-safe).
 //   - Zero-bank-conflict XOR swizzle (`c ^ (r & 7)`) for both `cp.async.cg` and `ldmatrix`.
 //   - Hardware zero-fill (`src-size = 0`) + clamped pointer for odd/tail `n_out` safety.
 
@@ -21,26 +21,12 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <type_traits>
 
 namespace strata::agx::cuda {
 namespace {
 
-template <typename T, typename = void>
-struct HasBf16HmmaWideFlag : std::false_type {};
-
-template <typename T>
-struct HasBf16HmmaWideFlag<T, std::void_t<decltype(std::declval<const T&>().bf16_hmma_wide)>>
-    : std::true_type {};
-
 inline bool bf16_hmma_wide_env_on() noexcept {
-    if constexpr (HasBf16HmmaWideFlag<strata::agx::EnvFlags>::value) {
-        return strata::agx::env().bf16_hmma_wide;
-    } else {
-        const char* v = std::getenv("STRATA_BF16_HMMA_WIDE");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }
+    return strata::agx::env().bf16_hmma_wide;
 }
 
 inline bool bf16_hmma_device_sm80_ok() noexcept {
@@ -63,16 +49,10 @@ inline bool bf16_hmma_device_sm80_ok() noexcept {
     return st > 0;
 }
 
-__device__ __forceinline__ uint64_t l2_evict_first_policy_hmma() {
-    return 0ull;
-}
-
-template <bool USE_EF>
+// `cp.async.cg` with L2::128B prefetch (omits `.L2::cache_hint` on `cp.async.cg` for sm_86/sm_89 safety).
 __device__ __forceinline__ void cp_async_cg_16_z_hmma(
-    uint32_t sm_addr, uintptr_t g_addr, int src_bytes, uint64_t ef_pol) {
-    (void) ef_pol;
+    uint32_t sm_addr, uintptr_t g_addr, int src_bytes) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    // Dossier Trap #2: NEVER emit .L2::cache_hint on cp.async.cg (triggers CUDA 715 illegal instruction on sm_89).
     asm volatile(
         "cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;"
         :: "r"(sm_addr), "l"(g_addr), "r"(src_bytes) : "memory");
@@ -171,11 +151,11 @@ union Bf16HmmaSharedBuf {
     alignas(16) float out[K_WARPS][MAX_T][BN];
 };
 
-template <int BN, int BK, int NTHREADS, bool USE_EF>
+template <int BN, int BK, int NTHREADS>
 __device__ __forceinline__ void issue_w_stage_hmma(
     uint16_t (*s_w_stage)[BK],
     const uint16_t* __restrict__ w,
-    int r_base, int n_in, int n_out, int k0, int tid, uint64_t ef_pol) {
+    int r_base, int n_in, int n_out, int k0, int tid) {
     constexpr int CHUNKS_PER_ROW = BK / 8;
     constexpr int kTotalWChunks = BN * CHUNKS_PER_ROW;
 #pragma unroll
@@ -191,7 +171,7 @@ __device__ __forceinline__ void issue_w_stage_hmma(
         const uintptr_t g_addr = reinterpret_cast<uintptr_t>(
             w + static_cast<size_t>(r_safe) * static_cast<size_t>(n_in) +
             static_cast<size_t>(k0 + c * 8));
-        cp_async_cg_16_z_hmma<USE_EF>(sm_addr, g_addr, valid ? 16 : 0, ef_pol);
+        cp_async_cg_16_z_hmma(sm_addr, g_addr, valid ? 16 : 0);
     }
     cp_async_commit_hmma();
 }
@@ -230,7 +210,7 @@ __device__ __forceinline__ void load_x_stage_hmma(
     }
 }
 
-template <int N_WARPS, int K_WARPS, int BK, int NTILES, bool USE_EF, int MIN_CTA>
+template <int N_WARPS, int K_WARPS, int BK, int NTILES, int MIN_CTA>
 __global__ void __launch_bounds__(N_WARPS * K_WARPS * 32, MIN_CTA)
 bf16_hmma_wide_kernel(
     const float* __restrict__ x, int64_t ldx,
@@ -267,7 +247,6 @@ bf16_hmma_wide_kernel(
 
     __shared__ Bf16HmmaSharedBuf<STAGES_W, BN, BK, K_WARPS, MAX_T> smem;
 
-    const uint64_t ef_pol = USE_EF ? l2_evict_first_policy_hmma() : 0ull;
     const int k_tiles = n_in / BK;
 
     float acc_hi[NTILES][4];
@@ -279,10 +258,10 @@ bf16_hmma_wide_kernel(
     }
 
     // Prologue: 3-stage keeps 2 weight tiles in flight; 2-stage keeps 1 tile in flight.
-    issue_w_stage_hmma<BN, BK, NTHREADS, USE_EF>(smem.pipe.w[0], w, r_base, n_in, n_out, 0, tid, ef_pol);
+    issue_w_stage_hmma<BN, BK, NTHREADS>(smem.pipe.w[0], w, r_base, n_in, n_out, 0, tid);
     if constexpr (STAGES_W == 3) {
         if (k_tiles > 1) {
-            issue_w_stage_hmma<BN, BK, NTHREADS, USE_EF>(smem.pipe.w[1], w, r_base, n_in, n_out, BK, tid, ef_pol);
+            issue_w_stage_hmma<BN, BK, NTHREADS>(smem.pipe.w[1], w, r_base, n_in, n_out, BK, tid);
         }
     }
     load_x_stage_hmma<BK, MAX_T, NTHREADS>(smem.pipe.x[0], x, ldx, t_base, T, 0, tid);
@@ -308,13 +287,13 @@ bf16_hmma_wide_kernel(
         const int x_nxt = x_cur ^ 1;
         if constexpr (STAGES_W == 3) {
             if (kt + 2 < k_tiles) {
-                issue_w_stage_hmma<BN, BK, NTHREADS, USE_EF>(
-                    smem.pipe.w[w_pf], w, r_base, n_in, n_out, (kt + 2) * BK, tid, ef_pol);
+                issue_w_stage_hmma<BN, BK, NTHREADS>(
+                    smem.pipe.w[w_pf], w, r_base, n_in, n_out, (kt + 2) * BK, tid);
             }
         } else {
             if (kt + 1 < k_tiles) {
-                issue_w_stage_hmma<BN, BK, NTHREADS, USE_EF>(
-                    smem.pipe.w[w_pf], w, r_base, n_in, n_out, (kt + 1) * BK, tid, ef_pol);
+                issue_w_stage_hmma<BN, BK, NTHREADS>(
+                    smem.pipe.w[w_pf], w, r_base, n_in, n_out, (kt + 1) * BK, tid);
             }
         }
         if (kt + 1 < k_tiles) {
@@ -406,7 +385,7 @@ bf16_hmma_wide_kernel(
 #endif
 }
 
-template <int N_WARPS, int K_WARPS, int BK, bool USE_EF, int MIN_CTA>
+template <int N_WARPS, int K_WARPS, int BK, int MIN_CTA>
 bool launch_bf16_hmma_chunk(
     const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
     int n_in, int n_out, int nt, cudaStream_t st) noexcept {
@@ -415,16 +394,16 @@ bool launch_bf16_hmma_chunk(
     const unsigned gx = static_cast<unsigned>((n_out + BN - 1) / BN);
     const dim3 grid(gx, 1u, 1u);
     if (nt <= 8) {
-        bf16_hmma_wide_kernel<N_WARPS, K_WARPS, BK, 1, USE_EF, MIN_CTA>
+        bf16_hmma_wide_kernel<N_WARPS, K_WARPS, BK, 1, MIN_CTA>
             <<<grid, NTHREADS, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, nt);
     } else if (nt <= 16) {
-        bf16_hmma_wide_kernel<N_WARPS, K_WARPS, BK, 2, USE_EF, MIN_CTA>
+        bf16_hmma_wide_kernel<N_WARPS, K_WARPS, BK, 2, MIN_CTA>
             <<<grid, NTHREADS, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, nt);
     } else if (nt <= 24) {
-        bf16_hmma_wide_kernel<N_WARPS, K_WARPS, BK, 3, USE_EF, MIN_CTA>
+        bf16_hmma_wide_kernel<N_WARPS, K_WARPS, BK, 3, MIN_CTA>
             <<<grid, NTHREADS, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, nt);
     } else {
-        bf16_hmma_wide_kernel<N_WARPS, K_WARPS, BK, 4, USE_EF, MIN_CTA>
+        bf16_hmma_wide_kernel<N_WARPS, K_WARPS, BK, 4, MIN_CTA>
             <<<grid, NTHREADS, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, nt);
     }
     return cudaGetLastError() == cudaSuccess;
@@ -460,17 +439,17 @@ bool bf16_hmma_wide_direct_agx(
         const unsigned gy = static_cast<unsigned>((n_tok + 7) / 8);
         const dim3 grid(gx, gy, 1u);
         if ((ni & 127) == 0) {
-            bf16_hmma_wide_kernel<1, 8, 128, 1, false, 2>
+            bf16_hmma_wide_kernel<1, 8, 128, 1, 2>
                 <<<grid, 256u, 0, st>>>(x, ldx, w, y, ldy, ni, no, n_tok);
         } else {
-            bf16_hmma_wide_kernel<1, 4, 64, 1, false, 4>
+            bf16_hmma_wide_kernel<1, 4, 64, 1, 4>
                 <<<grid, 128u, 0, st>>>(x, ldx, w, y, ldy, ni, no, n_tok);
         }
         return cudaGetLastError() == cudaSuccess;
     }
 
     // Large streaming matrices (PLE key=8192, PLE val=2048, general n_out>=1024):
-    // 1.0x weight read with L2::evict_first; tile >32 tokens in 32-row chunks.
+    // 1.0x weight read with cp.async.cg L2::128B prefetch; tile >32 tokens in 32-row chunks.
     const int use_bn = (bn_override == 16 || bn_override == 32 || bn_override == 64)
         ? bn_override
         : ((no >= 2048) ? 64 : 16);
@@ -481,11 +460,11 @@ bool bf16_hmma_wide_direct_agx(
         float* yp = y + static_cast<size_t>(t0) * static_cast<size_t>(ldy);
         bool ok = false;
         if (use_bn == 64) {
-            ok = launch_bf16_hmma_chunk<4, 2, 64, true, 2>(xp, ldx, w, yp, ldy, ni, no, nt, st);
+            ok = launch_bf16_hmma_chunk<4, 2, 64, 2>(xp, ldx, w, yp, ldy, ni, no, nt, st);
         } else if (use_bn == 32) {
-            ok = launch_bf16_hmma_chunk<2, 2, 64, true, 3>(xp, ldx, w, yp, ldy, ni, no, nt, st);
+            ok = launch_bf16_hmma_chunk<2, 2, 64, 3>(xp, ldx, w, yp, ldy, ni, no, nt, st);
         } else {
-            ok = launch_bf16_hmma_chunk<1, 4, 64, true, 4>(xp, ldx, w, yp, ldy, ni, no, nt, st);
+            ok = launch_bf16_hmma_chunk<1, 4, 64, 4>(xp, ldx, w, yp, ldy, ni, no, nt, st);
         }
         if (!ok) return false;
     }

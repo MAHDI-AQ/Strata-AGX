@@ -1,4 +1,4 @@
-// src/agx/cuda/dec_async_barrier_agx.cu - Zero-spill fused deferred-commit row snapshot & mapped completion sentinel.
+// src/agx/cuda/dec_async_barrier_agx.cu - Zero-reg-spill fused deferred-commit row snapshot & mapped completion sentinel.
 //
 // Strictly standalone -rdc=false CUDA sidecar TU compiled for sm_86;sm_89.
 // All kernel arguments are passed as scalars (zero dynamic local arrays, zero pointer escapes) to

@@ -9,6 +9,7 @@
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/kernels/sampler.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -135,7 +136,7 @@ inline bool resolve_bm64_batch_row_masks(
             any_mask_out = true;
             if (v.words_per_row > max_copy_words_out) max_copy_words_out = v.words_per_row;
         } else if (slot_tmasks != nullptr && slot_tmask_words > 0 && slot_tmasks[s] != nullptr) {
-            // Legacy single-row slot_tmasks[s] covers only occurrence 0; fail closed on multi-row masked slot!
+            // Legacy single-row slot_tmasks[s] covers only occurrence 0; fail closed on multi-row masked slot.
             if (occ >= 1) return false;
             row_mask_ptrs_out[t] = slot_tmasks[s];
             any_mask_out = true;
@@ -383,9 +384,15 @@ inline void pack_bm64_grammar_row_mask(cuda::Topk64GrammarMaskTable& table, int 
                                        uint32_t mask_words) noexcept {
     if (row < 0 || row >= cuda::kTopk64MaxMaskRows) return;
     if (phase == Bm64GrammarPhase::kPostThinkMask && bitmask_ptr != nullptr && mask_words > 0u) {
+        if (table.mask_words == 0u) {
+            table.mask_words = mask_words;
+        } else if (mask_words != table.mask_words) {
+            table.row_bitmask[row] = nullptr;
+            table.active_mask &= ~(1ull << row);
+            return;
+        }
         table.row_bitmask[row] = bitmask_ptr;
         table.active_mask |= (1ull << row);
-        if (table.mask_words == 0u) table.mask_words = mask_words;
     } else {
         table.row_bitmask[row] = nullptr;
         table.active_mask &= ~(1ull << row);

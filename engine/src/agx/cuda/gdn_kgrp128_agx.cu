@@ -1,18 +1,18 @@
 // src/agx/cuda/gdn_kgrp128_agx.cu - Single-Head K_GRP=128 INT8 TC + GDN BF16OUT Sidecar.
-// GDN K_GRP=128 ssm_out IMMA + GDN BF16OUT + Register-Lean 0-Spill Sidecar.
+// GDN K_GRP=128 ssm_out IMMA + GDN BF16OUT + Register-Lean 0-Reg-Spill Sidecar.
 //
-// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 STACK/LOCAL spills on sm_86 & sm_89).
+// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 B ptxas reg-spills on sm_86 & sm_89).
 // Implements:
 //   1. f16_or_bf16_per_kgrp128_quantize_i8_agx_kernel: 16 lanes / 128-elem group (exact 1 GDN head S=128),
-//      supports both FP16 and BF16 inputs (GDN BF16OUT), 0 SMEM, 0 spills.
+//      supports both FP16 and BF16 inputs (GDN BF16OUT), 0 SMEM, 0 B ptxas reg-spills.
 //   2. i8_gemm_kgrp128_fused_epilogue_agx_kernel: cp.async + XOR-swizzled ldmatrix + mma.m16n8k32
 //      INT8 TC GEMM with per-K_GRP=128 single-head FP32 rescaling (4x fewer rescales than K_GRP=32),
-//      optional BF16 output packing, 0 spills on BOTH sm_86 and sm_89.
+//      optional BF16 output packing, 0 B ptxas reg-spills on BOTH sm_86 and sm_89.
 //   3. gdn_out_norm_bf16out_warp4_agx_kernel: 1 warp/head, 4 warps/CTA output RMSNorm + sigmoid(z) ->
 //      FP16 (with NaN-preserving [-65504, 65504] clamp) or BF16 (when out_bf16 && T >= 256),
 //      preserving pad columns [hv*S, ld16) untouched.
 //   4. try_gdn_ssm_out_kgrp128_imma_agx: opt-in STRATA_GDN_KGRP128=1 / STRATA_PF_W8I8_KGRP=2|128
-//      hooked cleanly from gemm_fp8_e4m3_agx.cu -> gemm.cu (zero extra upstream hunks!).
+//      hooked cleanly from gemm_fp8_e4m3_agx.cu -> gemm.cu (zero extra upstream hunks).
 //   5. try_gdn_kgrp128_prefill: retained backwards-compatible entrypoint for agx_cuda_parity_test.
 
 #include "strata/agx/cuda_dispatch.hpp"
@@ -110,7 +110,7 @@ __device__ __forceinline__ uint2 pack8_16_to_i8(uint4 v_vec, float inv) {
 }
 
 // =================================================================================================
-// 1. Per-K_GRP=128 Single-Head Symmetric INT8 Quantizer (FP16 or BF16 input, 0 SMEM, 0 Spills)
+// 1. Per-K_GRP=128 Single-Head Symmetric INT8 Quantizer (FP16 or BF16 input, 0 SMEM, 0 B ptxas reg-spills)
 // =================================================================================================
 template <bool IS_BF16>
 __global__ void __launch_bounds__(256)
@@ -177,8 +177,9 @@ per_kgrp128_quantize_i8_agx_kernel(const uint16_t* __restrict__ src,
     gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 8));
 
     if (!active) return;
-    const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
-    if (sub == 0) d_scale[g * R + r] = gmax * (1.0f / 127.0f);
+    const bool valid_scale = (gmax > 1e-30f) && isfinite(gmax);
+    const float inv = valid_scale ? (127.0f / gmax) : 0.0f;
+    if (sub == 0) d_scale[g * R + r] = valid_scale ? (gmax * (1.0f / 127.0f)) : 0.0f;
     if (can_vec) {
         reinterpret_cast<uint2*>(grp_out)[sub] = pack8_16_to_i8<IS_BF16>(v_vec, inv);
     } else {
@@ -190,7 +191,7 @@ per_kgrp128_quantize_i8_agx_kernel(const uint16_t* __restrict__ src,
 }
 
 // =================================================================================================
-// 2. K_GRP=128 Single-Head INT8 TC GEMM (sm_86 + sm_89, 0 Spills)
+// 2. K_GRP=128 Single-Head INT8 TC GEMM (sm_86 + sm_89, 0 B ptxas reg-spills)
 //    cp.async + XOR-swizzled ldmatrix + mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
 //    1 FP32 rescale per 2 BK=64 stages (= 128 elements = exact 1 GDN head S=128).
 //    Supports FP32 or BF16 output (`OUT_BF16`).
@@ -277,7 +278,7 @@ i8_gemm_kgrp128_fused_epilogue_agx_kernel(
             const int src_bytes = (gm < T32) ? 16 : 0;
             const int8_t* src = X + static_cast<int64_t>(gm < T32 ? gm : 0) * K + gk;
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                         : : "r"(dst), "l"(src), "r"(src_bytes));
+                         : : "r"(dst), "l"(src), "r"(src_bytes) : "memory");
         }
 #pragma unroll
         for (int it = 0; it < B_ITERS; ++it) {
@@ -287,7 +288,7 @@ i8_gemm_kgrp128_fused_epilogue_agx_kernel(
             const int src_bytes = (gn < N32) ? 16 : 0;
             const int8_t* src = W + static_cast<int64_t>(gn < N32 ? gn : 0) * K + gk;
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                         : : "r"(dst), "l"(src), "r"(src_bytes));
+                         : : "r"(dst), "l"(src), "r"(src_bytes) : "memory");
         }
         // Stage per-K_GRP=128 scales on odd kb stages (kb & 1) == 1 when STAGE_SCALES is active.
         if constexpr (STAGE_SCALES) {
@@ -301,7 +302,7 @@ i8_gemm_kgrp128_fused_epilogue_agx_kernel(
                     const int sb = (gm < T32) ? 4 : 0;
                     const float* src = d_sx_grp + static_cast<int64_t>(g) * T + (gm < T32 ? gm : 0);
                     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
-                                 : : "r"(dst), "l"(src), "r"(sb));
+                                 : : "r"(dst), "l"(src), "r"(sb) : "memory");
                 } else if (tid < BM + BN) {
                     const int rn = tid - BM;
                     const int gn = n0 + rn;
@@ -309,11 +310,11 @@ i8_gemm_kgrp128_fused_epilogue_agx_kernel(
                     const int sb = (gn < N32) ? 4 : 0;
                     const float* src = d_sw_grp + static_cast<int64_t>(g) * N + (gn < N32 ? gn : 0);
                     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
-                                 : : "r"(dst), "l"(src), "r"(sb));
+                                 : : "r"(dst), "l"(src), "r"(sb) : "memory");
                 }
             }
         }
-        asm volatile("cp.async.commit_group;\n");
+        asm volatile("cp.async.commit_group;\n" : : : "memory");
     };
 
     const int preload = (kbt < (STAGES - 1)) ? kbt : (STAGES - 1);
@@ -331,9 +332,9 @@ i8_gemm_kgrp128_fused_epilogue_agx_kernel(
         if (next_kb < kbt) issue_stage(next_kb, next_kb % STAGES);
 
         const int pending = (next_kb < kbt) ? (STAGES - 1) : ((kbt - 1) - kb);
-        if (pending == 0) asm volatile("cp.async.wait_group 0;\n");
-        else if (pending == 1) asm volatile("cp.async.wait_group 1;\n");
-        else asm volatile("cp.async.wait_group 2;\n");
+        if (pending == 0) asm volatile("cp.async.wait_group 0;\n" : : : "memory");
+        else if (pending == 1) asm volatile("cp.async.wait_group 1;\n" : : : "memory");
+        else asm volatile("cp.async.wait_group 2;\n" : : : "memory");
         __syncthreads();
 
         const int stage = kb % STAGES;
@@ -381,7 +382,7 @@ i8_gemm_kgrp128_fused_epilogue_agx_kernel(
             }
         }
 
-        // Rescale once every 128 elements (end of odd kb stage): 4x fewer FP32 rescales than K_GRP=32!
+        // Rescale once every 128 elements (end of odd kb stage): 4x fewer FP32 rescales than K_GRP=32.
         if ((kb & 1) != 0) {
             const int g = kb >> 1;
             float sx0[WM_TILES], sx1[WM_TILES];
@@ -470,6 +471,15 @@ i8_gemm_kgrp128_fused_epilogue_agx_kernel(
 #endif
 }
 
+bool k128_stream_is_capturing(cudaStream_t s) noexcept {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail closed on capture-status query error
+    }
+    return cap_st != cudaStreamCaptureStatusNone;
+}
+
 template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA, bool OUT_BF16, bool STAGE_SCALES = true>
 bool launch_kgrp128_tile(const int8_t* X, const int8_t* W, const float* sx, const float* sw,
                          void* Y_raw, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s) {
@@ -483,23 +493,31 @@ bool launch_kgrp128_tile(const int8_t* X, const int8_t* W, const float* sx, cons
         if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
             const uint64_t bit = uint64_t(1) << cur_dev;
             if ((attr_mask.load(std::memory_order_acquire) & bit) == 0u) {
-                cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
-                const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+                if (k128_stream_is_capturing(s)) {
+                    return false;
+                }
+                bool attr_ok = true;
                 if constexpr (smem > 49152u) {
                     if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
-                        return false;
+                        attr_ok = false;
                     }
                 }
-                if constexpr (smem * static_cast<size_t>(MIN_CTA) > 65536u) {
-                    (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                                cudaSharedmemCarveoutMaxShared);
-                    (void) cudaGetLastError();
+                if (attr_ok && (smem * static_cast<size_t>(MIN_CTA) > 65536u)) {
+                    if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                             cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+                        attr_ok = false;
+                    }
                 }
-                if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
-                attr_mask.fetch_or(bit, std::memory_order_release);
+                if (!attr_ok) {
+                    (void) cudaGetLastError();
+                    if constexpr (smem > 49152u) return false;
+                } else {
+                    attr_mask.fetch_or(bit, std::memory_order_release);
+                }
             }
+        } else {
+            (void) cudaGetLastError();
+            if constexpr (smem > 49152u) return false;
         }
     }
     const unsigned grid = static_cast<unsigned>(((T + BM - 1) / BM) * ((N + BN - 1) / BN));
@@ -510,9 +528,11 @@ bool launch_kgrp128_tile(const int8_t* X, const int8_t* W, const float* sx, cons
 bool dispatch_kgrp128_imma(const int8_t* X, const int8_t* W, const float* sx, const float* sw,
                            void* Y_raw, bool out_bf16, int64_t T, int64_t N, int64_t K,
                            int64_t ldy, float beta, cudaStream_t s) {
+    if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(W)) & 15u) != 0u) return false;
+    if (((reinterpret_cast<uintptr_t>(sx) | reinterpret_cast<uintptr_t>(sw)) & 3u) != 0u) return false;
     const bool hb = (beta != 0.0f);
     // High-throughput 128x128x64 3-stage 48 KiB 16-warp (512-thread) tile for large prefill chunks:
-    // ~92 GPRs (0 spills), 48 KiB SMEM, 4.0 full waves on 128 SMs at T=4096, N=2048.
+    // ~92 GPRs (0 B ptxas reg-spills), 48 KiB SMEM, 4.0 full waves on 128 SMs at T=4096, N=2048.
     if (!out_bf16 && T >= 128 && N >= 128) {
         return hb ? launch_kgrp128_tile<128, 128, 4, 4, 3, 1, true, false, false>(X, W, sx, sw, Y_raw, T, N, K, ldy, beta, s)
                   : launch_kgrp128_tile<128, 128, 4, 4, 3, 1, false, false, false>(X, W, sx, sw, Y_raw, T, N, K, ldy, beta, s);
@@ -534,7 +554,7 @@ bool dispatch_kgrp128_imma(const int8_t* X, const int8_t* W, const float* sx, co
 }
 
 // =================================================================================================
-// 3. GDN Output RMSNorm + sigmoid(z) -> FP16 (NaN-Preserving Clamped) or BF16OUT (0 SMEM, 0 Spills)
+// 3. GDN Output RMSNorm + sigmoid(z) -> FP16 (NaN-Preserving Clamped) or BF16OUT (0 SMEM, 0 B ptxas reg-spills)
 //    Supports both FP32 and BF16 `z` (`Z_BF16`) + optional fused K_GRP=128 i8 side-table output.
 // =================================================================================================
 __device__ __forceinline__ float norm_warp_sum(float v) {
@@ -620,7 +640,7 @@ gdn_out_norm_bf16out_warp4_agx_kernel(const float* __restrict__ y_in,
     }
 }
 
-// Per-device reusable K_GRP=128 GDN-output activation slot (eliminates separate quantize kernel!).
+// Per-device reusable K_GRP=128 GDN-output activation slot (eliminates separate quantize kernel).
 struct GdnK128XSlot {
     std::mutex mu;
     uint8_t* buf = nullptr;
@@ -630,6 +650,7 @@ struct GdnK128XSlot {
     int64_t T = 0;
     int64_t K = 0;
     void* stream = nullptr;
+    bool has_stream = false;
     bool valid = false;
 };
 
@@ -654,7 +675,8 @@ gdn_kgrp128_prefill_kernel(const float* __restrict__ q,
                            int n_tokens, int n_heads, int head_dim) {
     const int h = static_cast<int>(blockIdx.x);
     const int d = static_cast<int>(threadIdx.x);
-    if (h >= n_heads || d >= head_dim) return;
+    if (h >= n_heads) return;
+    const bool active = (d < head_dim);
 
     extern __shared__ float smem[];
     float* s_q = smem;
@@ -665,33 +687,37 @@ gdn_kgrp128_prefill_kernel(const float* __restrict__ q,
 
     for (int t = 0; t < n_tokens; ++t) {
         const size_t tok_h_off = static_cast<size_t>(t) * row_stride + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
-        s_q[d] = q[tok_h_off + d];
-        s_k[d] = k[tok_h_off + d];
+        if (active) {
+            s_q[d] = q[tok_h_off + d];
+            s_k[d] = k[tok_h_off + d];
+        }
         __syncthreads();
 
-        const float decay = (g != nullptr) ? expf(g[static_cast<size_t>(t) * n_heads + h]) : 1.0f;
-        const float b_val = (beta != nullptr) ? beta[static_cast<size_t>(t) * n_heads + h] : 1.0f;
-        const float v_val = v[tok_h_off + d];
+        if (active) {
+            const float decay = (g != nullptr) ? expf(g[static_cast<size_t>(t) * n_heads + h]) : 1.0f;
+            const float b_val = (beta != nullptr) ? beta[static_cast<size_t>(t) * n_heads + h] : 1.0f;
+            const float v_val = v[tok_h_off + d];
 
-        float v_pred = 0.0f;
-        for (int ki = 0; ki < head_dim; ++ki) {
-            const float s_old = S_h[static_cast<size_t>(ki) * head_dim + d] * decay;
-            v_pred = fmaf(s_old, s_k[ki], v_pred);
-        }
-        const float delta = b_val * (v_val - v_pred);
+            float v_pred = 0.0f;
+            for (int ki = 0; ki < head_dim; ++ki) {
+                const float s_old = S_h[static_cast<size_t>(ki) * head_dim + d] * decay;
+                v_pred = fmaf(s_old, s_k[ki], v_pred);
+            }
+            const float delta = b_val * (v_val - v_pred);
 
-        float o_val = 0.0f;
-        for (int ki = 0; ki < head_dim; ++ki) {
-            const size_t idx = static_cast<size_t>(ki) * head_dim + d;
-            const float s_new = fmaf(s_k[ki], delta, S_h[idx] * decay);
-            S_h[idx] = s_new;
-            o_val = fmaf(s_new, s_q[ki], o_val);
-        }
+            float o_val = 0.0f;
+            for (int ki = 0; ki < head_dim; ++ki) {
+                const size_t idx = static_cast<size_t>(ki) * head_dim + d;
+                const float s_new = fmaf(s_k[ki], delta, S_h[idx] * decay);
+                S_h[idx] = s_new;
+                o_val = fmaf(s_new, s_q[ki], o_val);
+            }
 
-        if constexpr (OUT_BF16) {
-            static_cast<uint16_t*>(out_raw)[tok_h_off + d] = f32_to_bf16_bits(o_val);
-        } else {
-            static_cast<float*>(out_raw)[tok_h_off + d] = o_val;
+            if constexpr (OUT_BF16) {
+                static_cast<uint16_t*>(out_raw)[tok_h_off + d] = f32_to_bf16_bits(o_val);
+            } else {
+                static_cast<float*>(out_raw)[tok_h_off + d] = o_val;
+            }
         }
         __syncthreads();
     }
@@ -729,6 +755,7 @@ bool gdn_kgrp128_imma_direct_agx(const uint16_t* x_16, bool x_is_bf16,
                                  int64_t ldx, int64_t ldy, float beta,
                                  void* scratch, size_t scratch_bytes, void* stream) noexcept {
     if (!x_16 || !w_f16 || !y_out || !scratch) return false;
+    if ((reinterpret_cast<uintptr_t>(scratch) & 15u) != 0u) return false;
     if (T <= 0 || N <= 0 || K < 128 || (K & 127) != 0 || (N & 1) != 0) return false;
     const int64_t eff_ldx = (ldx > 0) ? ldx : K;
     const int64_t eff_ldy = (ldy > 0) ? ldy : N;
@@ -764,6 +791,7 @@ bool try_gdn_ssm_out_kgrp128_imma_agx(int ggml_type, const uint16_t* x_f16, cons
                                       int64_t ldx, int64_t ldy, float beta,
                                       void* scratch, size_t scratch_bytes, void* stream) noexcept {
     if (!w_blocks || !y_f32 || !scratch) return false;
+    if ((reinterpret_cast<uintptr_t>(scratch) & 15u) != 0u) return false;
     const bool use_bf16_x = (x_bf16 != nullptr);
     const uint16_t* x_ptr = use_bf16_x ? x_bf16 : x_f16;
     if (!x_ptr) return false;
@@ -781,6 +809,7 @@ bool try_gdn_ssm_out_kgrp128_imma_agx(int ggml_type, const uint16_t* x_f16, cons
     uint8_t* p = static_cast<uint8_t*>(scratch);
     uint16_t* w_f16 = reinterpret_cast<uint16_t*>(p);
     strata::kernels::dequant_f16(ggml_type, w_blocks, 0, N, K, w_f16, stream);
+    if (cudaGetLastError() != cudaSuccess) return false;
     return gdn_kgrp128_imma_direct_agx(
         x_ptr, use_bf16_x, w_f16, y_f32, false, T, N, K, ldx, ldy, beta,
         p + wf16_b, scratch_bytes - wf16_b, stream);
@@ -801,6 +830,8 @@ bool try_gdn_ssm_out_kgrp128_imma_prequant_agx(const uint16_t* x_f16, const uint
                                                int64_t ldx, int64_t ldy, float beta,
                                                void* scratch, size_t scratch_bytes, void* stream) noexcept {
     if (!w_i8 || !sw || !y_f32 || !scratch) return false;
+    if (((reinterpret_cast<uintptr_t>(w_i8) | reinterpret_cast<uintptr_t>(scratch)) & 15u) != 0u) return false;
+    if ((reinterpret_cast<uintptr_t>(sw) & 3u) != 0u) return false;
     const bool use_bf16_x = (x_bf16 != nullptr);
     const uint16_t* x_ptr = use_bf16_x ? x_bf16 : x_f16;
     if (!x_ptr) return false;
@@ -831,6 +862,8 @@ bool gdn_kgrp128_imma_x_w_prequant_agx(const int8_t* x_i8, const float* sx,
                                        float* y_f32, int64_t T, int64_t N, int64_t K,
                                        int64_t ldy, float beta, void* stream) noexcept {
     if (!x_i8 || !sx || !w_i8 || !sw || !y_f32) return false;
+    if (((reinterpret_cast<uintptr_t>(x_i8) | reinterpret_cast<uintptr_t>(w_i8)) & 15u) != 0u) return false;
+    if (((reinterpret_cast<uintptr_t>(sx) | reinterpret_cast<uintptr_t>(sw)) & 3u) != 0u) return false;
     if (T <= 0 || N <= 0 || K < 128 || (K & 127) != 0 || (N & 1) != 0) return false;
     const int64_t eff_ldy = (ldy > 0) ? ldy : N;
     return dispatch_kgrp128_imma(x_i8, w_i8, sx, sw, y_f32, false, T, N, K, eff_ldy, beta,
@@ -850,13 +883,12 @@ bool pf_gdn_kgrp128_alloc_x_slot_agx(int dev, const uint16_t* y16_key, int64_t T
     constexpr size_t kMinFreeBytes = 600ull << 20;
     if (need > kMaxSlotBytes) return false;
 
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     auto& sl = k128_x_slot_for(dev);
     std::lock_guard<std::mutex> lk(sl.mu);
     sl.valid = false;
     if (need > sl.cap) {
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap_st) == cudaSuccess &&
-            cap_st != cudaStreamCaptureStatusNone) {
+        if (k128_stream_is_capturing(cs)) {
             return false;
         }
         size_t fb = 0, tb = 0;
@@ -866,10 +898,18 @@ bool pf_gdn_kgrp128_alloc_x_slot_agx(int dev, const uint16_t* y16_key, int64_t T
             return false;
         }
         if (sl.buf != nullptr) {
-            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+            const cudaError_t se = (sl.has_stream && sl.stream != stream)
+                ? cudaDeviceSynchronize()
+                : cudaStreamSynchronize(cs);
+            if (se != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
             (void) cudaFree(sl.buf);
             sl.buf = nullptr;
             sl.cap = 0;
+            sl.stream = nullptr;
+            sl.has_stream = false;
         }
         if (cudaMalloc(&sl.buf, alloc) != cudaSuccess || sl.buf == nullptr) {
             (void) cudaGetLastError();
@@ -878,12 +918,21 @@ bool pf_gdn_kgrp128_alloc_x_slot_agx(int dev, const uint16_t* y16_key, int64_t T
             return false;
         }
         sl.cap = alloc;
+    } else if (sl.buf != nullptr && sl.has_stream && sl.stream != stream) {
+        if (k128_stream_is_capturing(cs)) {
+            return false;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
     }
     sl.sx_off = xi8_b;
     sl.key = y16_key;
     sl.T = T;
     sl.K = K;
     sl.stream = stream;
+    sl.has_stream = true;
     x_i8_out = reinterpret_cast<int8_t*>(sl.buf);
     sx_out = reinterpret_cast<float*>(sl.buf + xi8_b);
     return true;
@@ -894,7 +943,8 @@ void pf_gdn_kgrp128_commit_x_slot_agx(int dev, const uint16_t* y16_key, int64_t 
     if (dev < 0 || dev >= kK128SlotMaxDevs) return;
     auto& sl = k128_x_slot_for(dev);
     std::lock_guard<std::mutex> lk(sl.mu);
-    if (sl.buf != nullptr && sl.key == y16_key && sl.T == T && sl.K == K && sl.stream == stream) {
+    if (sl.buf != nullptr && sl.key == y16_key && sl.T == T && sl.K == K &&
+        sl.has_stream && sl.stream == stream) {
         sl.valid = true;
     }
 }
@@ -906,7 +956,8 @@ bool pf_gdn_kgrp128_consume_x_slot_agx(int dev, const uint16_t* y16_key, int64_t
     if (dev < 0 || dev >= kK128SlotMaxDevs || !y16_key) return false;
     auto& sl = k128_x_slot_for(dev);
     std::lock_guard<std::mutex> lk(sl.mu);
-    if (!sl.valid || sl.buf == nullptr || sl.key != y16_key || sl.T != T || sl.K != K || sl.stream != stream) {
+    if (!sl.valid || sl.buf == nullptr || sl.key != y16_key || sl.T != T || sl.K != K ||
+        !sl.has_stream || sl.stream != stream) {
         return false;
     }
     sl.valid = false;
@@ -923,7 +974,7 @@ void pf_gdn_kgrp128_invalidate_x_slot_agx(void* stream) noexcept {
     }
     auto& sl = k128_x_slot_for(dev);
     std::lock_guard<std::mutex> lk(sl.mu);
-    if (sl.stream == stream || stream == nullptr) sl.valid = false;
+    if ((sl.has_stream && sl.stream == stream) || stream == nullptr) sl.valid = false;
 }
 
 template <bool Z_BF16>

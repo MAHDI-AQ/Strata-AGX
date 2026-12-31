@@ -1,15 +1,15 @@
 // src/agx/cuda/marlin_tc_gemm_agx.cu - Marlin-style direct-to-register Tensor-Core GEMM &
 // load-time GPU repacker (`STRATA_MARLIN_REPACK=1`, default OFF) for NVIDIA sm_86 & sm_89.
 //
-// Self-contained -rdc=false CUDA sidecar TU compiled into `strata_kernels` (0 B STACK/LOCAL spills).
+// Self-contained -rdc=false CUDA sidecar TU compiled into `strata_kernels` (0 B ptxas reg-spills).
 // Consumes `pack-trunk40 v2` pre-swizzled super-tiles (`MarlinTileQ4K`, `MarlinTileIQ4XS`,
 // `MarlinTileIQ3S`) directly into `mma.sync.aligned.m16n8k32` B-operand registers:
 //   - 0 bytes of weight SMEM, 0 weight STS/LDS/LDSM, 0 SMEM bank conflicts, 0 weight barriers.
 //   - 3-stage circular cp.async activation SMEM ring (AST=3, <= 30 KiB total SMEM -> 2+ CTAs/SM).
 //   - Q4_K: 100% lop3.b32-only B-operand unpack (`0 SHF`, `0 PRMT`) via `mma.s32.s8.u8.s32` +
-//     exact power-of-2 `h=1` scale fold (`d * 0.0625f`) + L431-safe FP32 contraction order.
+//     exact power-of-2 `h=1` scale fold (`d * 0.0625f`) + exact FP32 contraction order.
 //   - IQ4_XS: 128-bit aligned `uint4` loads (`L2::evict_first`) with pre-gathered nibble quads
-//     (`0` byte-gather shifts!) + register-resident `kvalues_iq4nl` PRMT LUT.
+//     (`0` byte-gather shifts) + register-resident `kvalues_iq4nl` PRMT LUT.
 //   - IQ3_S: 128-bit aligned `uint4` loads (`L2::evict_first`) with pre-packed 9-bit grid + 4-bit
 //     signs + 2 KiB SMEM `iq3s_grid` + branchless `signed4` negation.
 //   - Both Prefill (`BM=128, BN=128, BK=64`, 32 IMMAs/warp/step = apples-to-apples vs
@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 namespace strata::agx::cuda {
@@ -208,7 +209,7 @@ __device__ __forceinline__ void marlin_mma32_s8_s8(int (&d)[4], const uint32_t (
 }
 
 // Pre-swizzled IQ4_XS direct-to-register B-fragment decoder:
-// bits[15:0] = 4 nibbles for b0, bits[31:16] = 4 nibbles for b1 (ZERO byte-gather shifts!).
+// bits[15:0] = 4 nibbles for b0, bits[31:16] = 4 nibbles for b1 (ZERO byte-gather shifts).
 __device__ __forceinline__ void marlin_iq4xs_unpack_b(uint32_t w, uint32_t& b0, uint32_t& b1) {
     constexpr uint32_t kKv0 = 0xBFAD9881u;  // {-127, -104, -83, -65}
     constexpr uint32_t kKv1 = 0xF6EADDCFu;  // { -49,  -35, -22, -10}
@@ -243,7 +244,7 @@ __device__ __forceinline__ void marlin_iq3s_unpack_b(uint32_t w, const uint32_t*
 #endif  // __CUDA_ARCH__ >= 800
 
 // =================================================================================================
-// 1. Load-Time GPU Repack Kernels (1 warp = 1 N=16 x K=256 super-tile, 0 SMEM, 0 spills)
+// 1. Load-Time GPU Repack Kernels (1 warp = 1 N=16 x K=256 super-tile, 0 SMEM, 0 B ptxas reg-spills)
 // =================================================================================================
 
 __device__ __forceinline__ uint32_t dev_ld16(const uint8_t* p) {
@@ -442,7 +443,7 @@ marlin_repack_iq3s_kernel(const uint8_t* __restrict__ src_iq3s,
 // =================================================================================================
 // 2. Prefill Marlin Direct-to-Register Tensor-Core GEMM Kernel (BM=128, BN=128, BK=64, AST=3)
 //    Apples-to-apples tile & compute work (32 IMMA.16832 / warp / K=64 step) vs
-//    `moe_prefill_i8_2cta_agx.cu`, with 0 B weight SMEM, 0 weight LDS/STS/BAR, 0 spills!
+//    `moe_prefill_i8_2cta_agx.cu`, with 0 B weight SMEM, 0 weight LDS/STS/BAR, 0 B ptxas reg-spills.
 // =================================================================================================
 
 template <int WT>
@@ -576,7 +577,7 @@ marlin_tc_gemm_prefill_kernel(const uint8_t* __restrict__ act_u8,
         // ONCE per NP into a bank-conflict-free 2,048 B SMEM scratchpad at OFF_GRID:
         //   layout: s_q4_sc[warp * 16 + (H * 2 + ni) * 4 + tt] (float4 = {sa, sb, ma, mb}).
         // Prevents nvcc 12.4/13.3 from CSE-hoisting dm/sm & marlin_half_at across H=0/H=1 ->
-        // 0 STACK / 0 LOCAL spills, 0 bank conflicts (tt in 0..3 -> banks 0..15, broadcast over g_m).
+        // 0 B ptxas reg-spills, 0 bank conflicts (tt in 0..3 -> banks 0..15, broadcast over g_m).
         auto stage_q4k_scales = [&](int np_idx) {
             if constexpr (WT == kMarlinTypeQ4K) {
                 const int t_s = marlin_fresh_tid();
@@ -780,7 +781,7 @@ marlin_tc_gemm_prefill_kernel(const uint8_t* __restrict__ act_u8,
 
     marlin_cp_wait<0>();
 
-    // Coalesced float2 (STG.64) epilogue directly from MMA accumulator layout (0 epilogue SMEM!).
+    // Coalesced float2 (STG.64) epilogue directly from MMA accumulator layout (0 epilogue SMEM).
     const int ep_tid = marlin_fresh_tid();
     const int ep_warp = ep_tid >> 5;
     const int ep_lane = ep_tid & 31;
@@ -817,7 +818,7 @@ marlin_tc_gemm_prefill_kernel(const uint8_t* __restrict__ act_u8,
 
 // =================================================================================================
 // 2b. Prefill BM=64 Marlin Direct-to-Register TC GEMM (BM=64, BN=128, BK=64, 4 warps = 128T,
-//     4 CTAs/SM, ~16 KiB SMEM, 0 weight SMEM, 0 spills) for Q4_K & IQ4_XS at M <= 64.
+//     4 CTAs/SM, ~16 KiB SMEM, 0 weight SMEM, 0 B ptxas reg-spills) for Q4_K & IQ4_XS at M <= 64.
 // =================================================================================================
 
 template <int WT>
@@ -1149,7 +1150,7 @@ marlin_tc_gemm_prefill_bm64_kernel(const uint8_t* __restrict__ act_u8,
 
 // =================================================================================================
 // 3. Short-Batch Decode Marlin TC GEMM Kernel (BM=16, BN=64, BK=64, 4 warps = 128 threads, 4 CTA/SM)
-//    Reuses the exact same `pack-trunk40 v2` binary tiles with ~4 KiB SMEM & 0 spills!
+//    Reuses the exact same `pack-trunk40 v2` binary tiles with ~4 KiB SMEM & 0 B ptxas reg-spills.
 // =================================================================================================
 
 template <int WT>
@@ -1375,9 +1376,9 @@ marlin_tc_gemm_decode_kernel(const uint8_t* __restrict__ act_u8,
 
 // =================================================================================================
 // 3b. Swap-AB Short-Batch Decode Marlin TC GEMM (M in 2..8: BN_T=8, BM_N=64, BK=64, 4 warps = 128T,
-//     6 CTAs/SM, 0 weight SMEM, ~2.1 KiB union SMEM, 0 spills):
+//     6 CTAs/SM, 0 weight SMEM, ~2.1 KiB union SMEM, 0 B ptxas reg-spills):
 //     Maps N_out -> MMA_M=16, M <= 8 -> MMA_N=8 (zero wasted M-lanes, 2x fewer MMAs than BM=16).
-//     Consumes `pack-trunk40 v2` `MarlinTile*::qs` directly as MMA A-operand with 0 shuffles!
+//     Consumes `pack-trunk40 v2` `MarlinTile*::qs` directly as MMA A-operand with 0 shuffles.
 // =================================================================================================
 
 template <int WT>
@@ -1605,7 +1606,7 @@ marlin_tc_gemm_decode_swapab_kernel(const uint8_t* __restrict__ act_u8,
 // =================================================================================================
 // 3c. M=1 Coalesced uint4 L2::evict_first Split-K GEMV (N_TILE=16/CTA, 4 warps = 128T striding
 //     K=64 steps by 4 -> 128 CTAs at N=2048 = 100% SM saturation, 0 global atomics, 256 B SMEM
-//     final 4-warp FP32 reduction, 0 weight SMEM, 0 spills) for Q4_K & IQ4_XS.
+//     final 4-warp FP32 reduction, 0 weight SMEM, 0 B ptxas reg-spills) for Q4_K & IQ4_XS.
 // =================================================================================================
 
 template <int WT>
@@ -1756,37 +1757,48 @@ marlin_gemv_m1_kernel(const uint8_t* __restrict__ act_u8,
 #endif
 }
 
-bool marlin_sm80_ok() noexcept {
+bool marlin_sm80_ok(cudaStream_t s = nullptr) noexcept {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
+    static std::mutex mu;
     static std::atomic<int> cap[64]{};
     int v = cap[dev].load(std::memory_order_acquire);
     if (v == 0) {
-        int maj = 0;
-        cudaFuncAttributes fa{};
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        maj >= 8 &&
-                        cudaFuncGetAttributes(&fa, marlin_tc_gemm_prefill_kernel<kMarlinTypeQ4K>) == cudaSuccess &&
-                        fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
-        if (ok) {
-            (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_kernel<kMarlinTypeQ4K>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_kernel<kMarlinTypeIQ4XS>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_kernel<kMarlinTypeIQ3S>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_bm64_kernel<kMarlinTypeQ4K>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-            (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_bm64_kernel<kMarlinTypeIQ4XS>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-        } else {
-            (void) cudaGetLastError();
+        std::lock_guard<std::mutex> lk(mu);
+        v = cap[dev].load(std::memory_order_relaxed);
+        if (v == 0) {
+            // Never call cudaFuncSetAttribute during active CUDA Graph capture (fail closed without caching).
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            int maj = 0;
+            cudaFuncAttributes fa{};
+            const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            maj >= 8 &&
+                            cudaFuncGetAttributes(&fa, marlin_tc_gemm_prefill_kernel<kMarlinTypeQ4K>) == cudaSuccess &&
+                            fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+            if (ok) {
+                (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_kernel<kMarlinTypeQ4K>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_kernel<kMarlinTypeIQ4XS>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_kernel<kMarlinTypeIQ3S>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_bm64_kernel<kMarlinTypeQ4K>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                (void) cudaFuncSetAttribute(marlin_tc_gemm_prefill_bm64_kernel<kMarlinTypeIQ4XS>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            } else {
+                (void) cudaGetLastError();
+            }
+            v = ok ? 1 : -1;
+            cap[dev].store(v, std::memory_order_release);
         }
-        v = ok ? 1 : -1;
-        cap[dev].store(v, std::memory_order_release);
     }
     return v > 0;
 }
@@ -1836,20 +1848,20 @@ bool try_marlin_tc_gemm_prefill_batched_agx(int quant_type, const void* d_act_q8
     if (!marlin_v2_type_supported(quant_type) || !d_act_q8_1 || !d_marlin_tiles || !d_out_f32) return false;
     if (!marlin_aligned16(d_act_q8_1) || !marlin_aligned16(d_marlin_tiles) || !marlin_aligned8(d_out_f32)) return false;
     if (M <= 0 || N <= 0 || K <= 0 || n_experts <= 0 || n_experts > 65535 || (N % 128) != 0 || (K % 256) != 0) return false;
-    if (!marlin_sm80_ok()) return false;
-
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!marlin_sm80_ok(s)) return false;
+
     const unsigned gz = static_cast<unsigned>(n_experts);
     if (M <= 64 && quant_type != kMarlinTypeIQ3S) {
         const dim3 grid(static_cast<unsigned>(N / 128), static_cast<unsigned>((M + 63) / 64), gz);
         if (quant_type == kMarlinTypeQ4K) {
-            constexpr size_t smem = 3u * 64u * 64u + 3u * 64u * 16u + 1024u;  // 16,384 B (4 CTAs/SM!)
+            constexpr size_t smem = 3u * 64u * 64u + 3u * 64u * 16u + 1024u;  // 16,384 B (4 CTAs/SM)
             marlin_tc_gemm_prefill_bm64_kernel<kMarlinTypeQ4K><<<grid, 128u, smem, s>>>(
                 static_cast<const uint8_t*>(d_act_q8_1),
                 static_cast<const MarlinTileQ4K*>(d_marlin_tiles),
                 d_out_f32, static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
         } else {
-            constexpr size_t smem = 3u * 64u * 64u + 3u * 64u * 8u;           // 13,824 B (4 CTAs/SM!)
+            constexpr size_t smem = 3u * 64u * 64u + 3u * 64u * 8u;           // 13,824 B (4 CTAs/SM)
             marlin_tc_gemm_prefill_bm64_kernel<kMarlinTypeIQ4XS><<<grid, 128u, smem, s>>>(
                 static_cast<const uint8_t*>(d_act_q8_1),
                 static_cast<const MarlinTileIQ4XS*>(d_marlin_tiles),
@@ -1860,7 +1872,7 @@ bool try_marlin_tc_gemm_prefill_batched_agx(int quant_type, const void* d_act_q8
 
     const dim3 grid(static_cast<unsigned>(N / 128), static_cast<unsigned>((M + 127) / 128), gz);
     if (quant_type == kMarlinTypeQ4K) {
-        constexpr size_t smem = 3u * 128u * 64u + 3u * 128u * 16u + 2048u;  // 32,768 B (2 CTAs/SM, 0 spills!)
+        constexpr size_t smem = 3u * 128u * 64u + 3u * 128u * 16u + 2048u;  // 32,768 B (2 CTAs/SM, 0 B ptxas reg-spills)
         marlin_tc_gemm_prefill_kernel<kMarlinTypeQ4K><<<grid, 256u, smem, s>>>(
             static_cast<const uint8_t*>(d_act_q8_1),
             static_cast<const MarlinTileQ4K*>(d_marlin_tiles),
@@ -1903,9 +1915,9 @@ bool try_marlin_tc_gemm_decode_batched_agx(int quant_type, const void* d_act_q8_
     } else {
         if ((N % 64) != 0) return false;
     }
-    if (!marlin_sm80_ok()) return false;
-
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (!marlin_sm80_ok(s)) return false;
+
     const unsigned gz = static_cast<unsigned>(n_experts);
     if (M == 1) {
         const dim3 grid(static_cast<unsigned>(N / 16), 1u, gz);

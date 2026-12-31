@@ -257,12 +257,12 @@ public:
 
     /// Pipelined zero-bounce GPU-to-GPU staged transfer across non-P2P links (`x16 <-> x4` / X570).
     /// - Single-slice (`bytes <= slice_bytes`): queues D2H on `src_stream` -> GPU event -> H2D on
-    ///   `dst_stream` using 1 portable pinned slab with ZERO mid-transfer host syncs!
+    ///   `dst_stream` using 1 portable pinned slab with ZERO mid-transfer host syncs.
     /// - Multi-slice (`bytes > slice_bytes`, `slab_count >= 2` and not chipset-serialized): acquires
     ///   2 slabs and double-buffers GPU-event-chained D2H(slice k+1) || H2D(slice k) so fast x16 D2H
     ///   overlaps completely behind slower x4 H2D with zero intermediate `cudaStreamSynchronize`!
     /// - When both `src_stream` and `dst_stream` are non-null, slab release is deferred via the
-    ///   slab's consumer `done_ev` (0 host sync on the hot path!). When either stream is null
+    ///   slab's consumer `done_ev` (0 host sync on the hot path). When either stream is null
     ///   (synchronous callers/tests), synchronizes `s_dst` before returning.
     bool copy_d2d_staged(int src_dev, const void* src_ptr, int dst_dev, void* dst_ptr, size_t bytes,
                          cudaStream_t src_stream, cudaStream_t dst_stream, std::string& error) {
@@ -332,7 +332,7 @@ public:
                     break;
                 }
             }
-            // 2. Consumer H2D on dst_dev (waits on D2H GPU event -> overlaps with next slice's D2H!).
+            // 2. Consumer H2D on dst_dev (waits on D2H GPU event -> overlaps with next slice's D2H).
             {
                 ScopedDev sd_dst(dst_dev);
                 if (!sd_dst.ok) { ok = false; error = "pinned bounce ring dst cudaSetDevice failed"; break; }
@@ -360,7 +360,7 @@ public:
         }
 
         // Synchronize consumer stream when caller expects blocking completion; otherwise attach the
-        // consumer H2D completion event to each used slab so the next `acquire_slab` syncs lazily!
+        // consumer H2D completion event to each used slab so the next `acquire_slab` syncs lazily.
         if (ok && sync_return) {
             ScopedDev sd_dst(dst_dev);
             const cudaError_t se = cudaStreamSynchronize(s_dst);
@@ -389,6 +389,27 @@ public:
 
     void shutdown() {
         std::lock_guard<std::mutex> lk(init_mu_);
+        int probe_dev = -1;
+        const cudaError_t probe = cudaGetDevice(&probe_dev);
+        if (probe == cudaErrorCudartUnloading || probe == cudaErrorInitializationError) {
+            {
+                std::lock_guard<std::mutex> slk(slab_mu_);
+                slabs_.clear();
+            }
+            for (size_t d = 0; d < kMaxGpus; ++d) {
+                GpuState& g = gpus_[d];
+                g.park_stream = nullptr;
+                g.xfer_done = nullptr;
+                std::lock_guard<std::mutex> flk(g.fence_mu);
+                for (size_t s = 0; s < kMaxSlots; ++s) {
+                    for (size_t k = 0; k < kComputeKinds; ++k) {
+                        g.retire_ev[s][k] = nullptr;
+                        g.retire_recorded[s][k] = false;
+                    }
+                }
+            }
+            return;
+        }
         // Synchronize any async-released slabs before destroying events or freeing pinned slabs.
         {
             std::lock_guard<std::mutex> slk(slab_mu_);
@@ -593,7 +614,13 @@ private:
                 if (se != cudaSuccess) {
                     (void) cudaGetLastError();
                     error = std::string("pinned bounce ring slab recycle sync failed: ") + cudaGetErrorString(se);
-                    for (int j = 0; j < got_bufs; ++j) release_slab(out_idx[j]);
+                    for (int j = 0; j < got_bufs; ++j) {
+                        if (j > k && wait_ev[j] != nullptr && wait_dev[j] >= 0) {
+                            release_slab_async(out_idx[j], wait_dev[j], wait_ev[j]);
+                        } else {
+                            release_slab(out_idx[j]);
+                        }
+                    }
                     out_idx[0] = SIZE_MAX;
                     out_idx[1] = SIZE_MAX;
                     got_bufs = 0;

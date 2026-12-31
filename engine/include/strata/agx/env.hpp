@@ -27,11 +27,11 @@ struct EnvFlags {
     int  graph_collapse_mode = 0;          // STRATA_GRAPH_KEY_COLLAPSE / STRATA_GRAPH_COLLAPSE (0=off, 1=collapse, 2=canonical uniform-width + MoE pad masking + cap=128)
     bool graph_collapse = false;           // true when graph_collapse_mode >= 1
     bool indirect_knapsack = false;        // STRATA_INDIRECT_KNAPSACK (opt-in double-buffered IndirectSlotMapDesc single-graph T<=16 knapsack, default 0)
-    bool dynamic_pgroup = false;           // STRATA_DYNAMIC_PGROUP (opt-in S75A dynamic PGroup re-partitioner harvesting idle GPUs, default 0)
+    bool dynamic_pgroup = false;           // STRATA_DYNAMIC_PGROUP (opt-in dynamic PGroup re-partitioner harvesting idle GPUs, default 0)
     int  graph_lazy_capture_hits = 0;      // STRATA_GRAPH_LAZY_CAPTURE_HITS (0=off default, rec 12: run unseen partial-group deferred batch shapes eagerly until N hits)
     bool graph_coalesce = false;           // STRATA_GRAPH_COALESCE / STRATA_QWEN4_GRAPH_COALESCE
     int  batch_graph_cap = 0;              // STRATA_BATCH_GRAPH_CAP (0=default; raises Verifier batch LRU cap)
-    bool gdn_pingpong = false;             // STRATA_GDN_PINGPONG
+    bool gdn_pingpong = false;             // STRATA_GDN_PINGPONG (deprecated 1-release compatibility no-op)
     bool split_head_bm64_topk64 = false;   // STRATA_SPLIT_HEAD_BM64_TOPK64 (zero-DRAM fused BM=64 Top-64 + in-CTA penalty bitmap)
     bool split_head_bm64_grammar_mask = false; // STRATA_SPLIT_HEAD_BM64_GRAMMAR_MASK (in-CTA per-row penalties + post-</think> XGrammar bitmask)
     bool split_head_dist_topk = false;     // STRATA_SPLIT_HEAD_DIST_TOPK
@@ -84,6 +84,8 @@ struct EnvFlags {
     bool dc_direct_write = false;          // STRATA_DC_DIRECT_WRITE (0-ULP direct writes into dc_* in record_window, eliminating save_bm_ capture/launch, default 0)
     bool qsa_smem_carveout = false;        // STRATA_QSA_SMEM_CARVEOUT (100 KiB SMEM carveout on sm_80+ QSA decode attention)
     bool qsa_splitkv_worksteal = false;    // STRATA_QSA_SPLITKV_WORKSTEAL (LPT skew-resistant FlashDecoding Split-KV work-stealing)
+    bool qsa_splitkv_worksteal_streamed_only = false; // STRATA_QSA_SPLITKV_WORKSTEAL_STREAMED_ONLY (0=all eligible paths, 1=streamed kv_mode==1 rg.ng>0 only)
+    int  qsa_splitkv_worksteal_min_ctx = 0;           // STRATA_QSA_SPLITKV_WORKSTEAL_MIN_CTX (0=off, >0=require window max_pos >= N with 1-bit ws_long graph key)
 
     // ---- Prefill / Micro-Batch / BADMIT ----
     bool batch_admit = false;              // STRATA_BATCH_ADMIT (coalesced BADMIT/BGBD cohort admission)
@@ -125,7 +127,6 @@ struct EnvFlags {
     bool gdn_dec_fuse_prep = false;        // STRATA_GDN_DEC_FUSE_PREP (fused GDN decode conv1d+SiLU+max-L2+ab+gate/beta, default 0)
     int  pf_w8i8_kgrp = 0;                 // STRATA_PF_W8I8_KGRP (0=off, 32/64/128)
     int64_t pf_w8a8_reserve_mib = 3072;    // STRATA_PF_W8A8_RESERVE_MIB (default 3072 MiB; upstream-identical)
-    bool pf_handoff_bf16 = false;          // STRATA_PF_HANDOFF_BF16 (opt-in BF16 prefill stage handoffs)
     int  pf_p2p_direct = 0;                // STRATA_PF_P2P_DIRECT (0=off, 1=async p2p_stream BAR1 direct-store+sem, 2=zero-copy direct pack-push)
     int64_t bar1_p2p_sem_timeout_ms = 5000;// STRATA_BAR1_P2P_SEM_TIMEOUT_MS (watchdog timeout ms for BAR1-P2P semaphore waits)
     bool pf_async_ckpt = false;            // STRATA_PF_ASYNC_CKPT (opt-in async non-blocking periodic checkpoints)
@@ -163,14 +164,13 @@ struct EnvFlags {
     int  kv_turboquant = 0;                // STRATA_KV_TURBOQUANT (0=off, 1=TQ4_prod, 2=TQ4_mse, 3=TQ35_prod, 4=TQ3_prod, 5=TQ4_qjl, 6=TQ3_mse)
 
     // ---- Decode Kernels (GDN / QSA / HC) ----
-    bool qsa_idx_fp8 = false;              // STRATA_QSA_IDX_FP8
+    bool qsa_idx_fp8 = false;              // STRATA_QSA_IDX_FP8 (deprecated 1-release compatibility no-op)
     int  qsa_indexer_tc = 0;               // STRATA_QSA_INDEXER_TC (0=off, 1=INT8 TC+Bitonic+ExactRescore, 2=sm_89 FP8 E4M3 TC+Bitonic+ExactRescore, 3=INT8 TC+Bitonic fast, 4=FP8 E4M3 TC+Bitonic fast)
     int  qsa_indexer_tc_zeroshadow = 0;    // STRATA_QSA_INDEXER_TC_ZEROSHADOW (0=off, 1=in-place INT8 K_GRP=32 144B/blk, 2=in-place FP16 256B/blk)
     bool qsa_zs_pf_tiled = false;          // STRATA_QSA_ZS_PF_TILED (QM=32 tiled Zero-Shadow INT8/FP16 prefill block scorer with 16x key reuse, default 0)
-    bool qsa_topk_gvr = false;             // STRATA_QSA_TOPK_GVR
-    bool qsa_slot_resolve = false;         // STRATA_QSA_SLOT_RESOLVE
+    bool qsa_topk_gvr = false;             // STRATA_QSA_TOPK_GVR (deprecated 1-release compatibility no-op)
     bool hc_wide_fused = false;            // STRATA_HC_WIDE_FUSED
-    bool shm_token_ring = false;           // STRATA_SHM_TOKEN_RING (lock-free SPSC SHM token ring, default 0)
+    bool shm_token_ring = false;           // STRATA_SHM_TOKEN_RING (atomic SPSC SHM token ring with mutex-guarded lifecycle, default 0)
     bool ruling4_filter = false;           // STRATA_AGX_RULING4 (explicit opt-in; keeps upstream nv_defaults_test intact)
 
     // ---- Vision Zero-Copy Shared-Memory & CUDA IPC Transport ----
@@ -200,7 +200,7 @@ struct EnvFlags {
     int         vit_fp8_protect_ends = 0;            // STRATA_VIT_FP8_PROTECT_ENDS (0=off, 1=blk.0+26, 2=blk.0+26+mm.0+mm.2, 3=blk.0+1+25+26+mm.0+mm.2)
     bool        vulcan_base2_ex2_sfu = false;        // STRATA_BASE2_EX2_SFU (base-2 MUFU.EX2 + audited MUFU.TANH SFU offload)
     bool        vulcan_const_ldc_lut = false;        // STRATA_CONST_LDC_LUT (warp-uniform __constant__ LDC 1-cycle LUT broadcasts)
-    bool        vulcan_triple_pipe = false;          // STRATA_VULCAN_TRIPLE_PIPE (3-stage LOP3+PRMT || IMMA/HMMA || LDGSTS overlap)
+    bool        vulcan_triple_pipe = false;          // STRATA_VULCAN_TRIPLE_PIPE (2-stage sw[2] / 3-stage sw[3] LOP3+PRMT || IMMA || LDGSTS overlap)
     bool        vulcan_l2_persist = false;           // STRATA_VULCAN_L2_PERSIST (partition-aware GA102 <=2.8 MiB / AD102 48-54 MiB L2)
     int         vulcan_l2_persist_mib = 0;           // STRATA_VULCAN_L2_PERSIST_MIB (0=arch auto ceiling, >0 explicit MiB clamped to arch cap)
     bool        vulcan_vision_tex_hw = false;        // STRATA_VISION_TEX_HW (NVDEC nvJPEG + TEX cudaTextureObject_t zero-SM 1440p prep)
@@ -217,18 +217,18 @@ struct EnvFlags {
     bool        pf_mhc_rmsnorm_reorder = false;      // STRATA_PF_MHC_RMSNORM_REORDER (4-stream load-folded BF16 TC down+inj skipping xn16 DRAM traffic)
     bool        gdn_y_f16_norm_i8 = false;           // STRATA_GDN_Y_F16_NORM_I8 (fused GDN out-norm -> W8A8 X_i8/X_sc + clamped FP16 y reader)
     bool        pf_producer_epilogue_i8 = false;     // STRATA_PF_PRODUCER_EPILOGUE_I8 (producer-epilogue activation INT8 quantization side-table)
-    bool        qsa_dec_q4_vec128 = false;           // STRATA_QSA_DEC_Q4_VEC128 (0-spill 9x LDG.E.128 + lop3.b32 Q4_0 decode attention chunk kernel)
+    bool        qsa_dec_q4_vec128 = false;           // STRATA_QSA_DEC_Q4_VEC128 (0 B ptxas reg-spill 9x LDG.E.128 + lop3.b32 Q4_0 decode attention chunk kernel)
     bool        qsa_worksteal_t32 = false;           // STRATA_QSA_WORKSTEAL_T32 (lift wide QSA rows & worksteal row limit from 16 to 32)
     bool        qsa_fuse_post_qkv = false;           // STRATA_QSA_FUSE_POST_QKV (single-launch Q/KV RMSNorm + RoPE + FWHT256 post-QKV fusion)
     bool        gdn_groups_w64_cs = false;           // STRATA_GDN_GROUPS_W64_CS (0-barrier 512*G-CTA grouped GDN decode with st.global.cs.f32 commit)
-    bool        hc_soa128_wide = false;              // STRATA_HC_SOA128_WIDE (single-weight-read T=9..32 SoA128 wide HC up/down kernels, 0 spills)
-    bool        bf16_hmma_wide = false;              // STRATA_BF16_HMMA_WIDE (single-pass 2-term FP32-accurate BF16 HMMA.16816 for T=5..32 PLE/QSA/GDN/Router, default 0)
+    bool        hc_soa128_wide = false;              // STRATA_HC_SOA128_WIDE (single-weight-read T=9..32 SoA128 wide HC up/down kernels, 0 B reg-spill)
+    bool        bf16_hmma_wide = false;              // STRATA_BF16_HMMA_WIDE (single-pass 3-term FP32-accurate BF16 HMMA.16816 for T=5..32 PLE/QSA/GDN/Router, default 0)
     bool        fuse_commit_mega = false;            // STRATA_FUSE_COMMIT_MEGA (single-launch per-GPU heterogeneous stage commit mega-kernel)
 
     // ---- Zero-Stall Cohort Admission, MTP Ring & Vision Pack (opt-in default=0) ----
     bool        badmit_subcohort_stream = false;    // STRATA_BADMIT_SUBCOHORT_STREAM (stream-release BADM per sub-wave + pump interleave, default 0)
     int         badmit_subcohort_size = 8;          // STRATA_BADMIT_SUBCOHORT_SIZE (slots per streamed sub-wave, default 8, clamped 1..64)
-    bool        slot_read_cold_nodrain = false;     // STRATA_SLOT_READ_COLD_NODRAIN (exempt cold short slot_read=1 from pipe_drain under INV-1..INV-6, default 0)
+    bool        slot_read_cold_nodrain = false;     // STRATA_SLOT_READ_COLD_NODRAIN (exempt cold short slot_read=1 from pipe_drain under strict invariants, default 0)
     bool        badmit_mtp_ring_async = false;      // STRATA_BADMIT_MTP_RING_ASYNC (2-slot event-fenced async MTP bounce ring during BADMIT, default 0)
     bool        contig_snapshot_mtp = false;        // STRATA_CONTIG_SNAPSHOT_MTP (snapshot & multicast blk.40 MTP KV alongside trunk prefix, default 0)
     bool        bgeni_binary_ipc = false;           // STRATA_BGENI_BINARY_IPC (binary int32 LE BGENIB framing for vision requests, default 0)
@@ -243,6 +243,13 @@ struct EnvFlags {
     bool        vit_cuda_graph = false;              // STRATA_VIT_CUDA_GRAPH (fixed-res ViT CUDA Graph capture + ULDC freq LUT, default 0)
     bool        vision_zero_copy_out = false;        // STRATA_VISION_ZERO_COPY_OUT (CUDA-IPC-only + pinned SHM D2H zero-copy ViT output, default 0)
     int         vision_pipeline_depth = 1;           // STRATA_VISION_PIPELINE_DEPTH (1=serial default, 2=double-buffered decode/TEX || ViT overlap)
+
+    // ---- Async Decoupled Park / Evict / L3 NVMe KV Offload Pipeline (opt-in default=0) ----
+    bool        park_async_pipeline = false;         // STRATA_PARK_ASYNC_PIPELINE (decoupled async park/evict/NVMe KV offload pipeline, default 0)
+    int         park_spill_queue_depth = 4;          // STRATA_PARK_SPILL_QUEUE_DEPTH (bounded async L2->L3 NVMe KV offload queue depth, 1..16, default 4)
+    uint64_t    park_host_slab_mib = 0;              // STRATA_PARK_HOST_SLAB_MIB (pre-touched cross-platform host slab pool MiB, default 0)
+    bool        park_host_nt_copy = false;           // STRATA_PARK_HOST_NT_COPY (runtime-gated AVX2 non-temporal host copy >=256 KiB, default 0)
+    bool        park_cold_spill_defer = false;       // STRATA_PARK_COLD_SPILL_DEFER (defer eager L3 NVMe KV offload for cold 1-token prompts, default 0)
 };
 
 /// Process-lifetime cached AGX flags (initialized on first call; reloadable in unit tests via reset_env()).
@@ -251,7 +258,7 @@ const EnvFlags& env() noexcept;
 /// Force re-reading environment variables (intended for unit tests only).
 void reset_env_for_tests() noexcept;
 
-/// Ruling 4 filter seam called via 1-line hook in src/core/nv_defaults.cpp.
+/// NVIDIA default-override filter seam called via 1-line hook in src/core/nv_defaults.cpp.
 /// Only active when STRATA_AGX_RULING4=1 is set so upstream nv_defaults_test stays green.
 void filter_nv_defaults(std::vector<std::pair<std::string, std::string>>& t, int major, int minor);
 

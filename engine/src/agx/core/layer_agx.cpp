@@ -74,6 +74,28 @@ template <> void ExtDeleter<SessionExt>::operator()(SessionExt* p) const noexcep
 template <> void ExtDeleter<QsaStateExt>::operator()(QsaStateExt* p) const noexcept { delete p; }
 template <> void ExtDeleter<NativeHeadExt>::operator()(NativeHeadExt* p) const noexcept { delete p; }
 
+bool native_dense_will_lora_promote_q8_agx(const std::string& tensor_name, int ggml_type,
+                                           int in_dim, int out_dim) noexcept {
+    if (!env().lora_promote_q8 || !LoraRuntime::instance().loaded() ||
+        !LoraRuntime::instance().static_merged_enabled()) {
+        return false;
+    }
+    if (ggml_type == 30 || in_dim <= 0 || out_dim <= 0 || (in_dim % 32) != 0) return false;
+    int blk_elems = 0, blk_bytes = 0;
+    if (!lora_promote_type_geometry(ggml_type, blk_elems, blk_bytes) ||
+        blk_elems <= 0 || (in_dim % blk_elems) != 0) {
+        return false;
+    }
+    int64_t layer = -1;
+    strata::kernels::LoopTarget tgt = strata::kernels::LoopTarget::kCount;
+    if (!parse_lora_dense_target(tensor_name, layer, tgt)) return false;
+
+    const float* a = nullptr;
+    const float* b_eff = nullptr;
+    int rank = 0;
+    return LoraRuntime::instance().host_matrix_view(layer, tgt, in_dim, out_dim, &a, &b_eff, &rank);
+}
+
 bool native_dense_try_lora_promote_q8_agx(const std::string& tensor_name, int ggml_type,
                                           const void* src_host, int in_dim, int out_dim,
                                           int device, std::vector<uint8_t>& out_q8_0,
@@ -97,7 +119,7 @@ bool native_dense_try_lora_promote_q8_agx(const std::string& tensor_name, int gg
 
     std::vector<uint8_t> base_q8;
     if (ggml_type == 8) {
-        // Original tensor is already Q8_0: keep bitwise-exact copy for zero-drift vision bypass!
+        // Original tensor is already Q8_0: keep bitwise-exact copy for zero-drift vision bypass.
         base_q8.resize(out_q8_0.size());
         std::memcpy(base_q8.data(), src_host, out_q8_0.size());
     } else {
@@ -106,6 +128,15 @@ bool native_dense_try_lora_promote_q8_agx(const std::string& tensor_name, int gg
     LoraRuntime::instance().mark_premerged_with_swap(device, layer_out, tgt_out,
                                                      std::move(base_q8), out_q8_0);
     return true;
+}
+
+bool lora_q8_packed_vram_ok_agx(uint64_t need_bytes) noexcept {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return lora_q8_packed_headroom_ok(static_cast<uint64_t>(free_b), need_bytes);
 }
 
 void qsa_indexer_tc_release_pooled_agx(const float* pooled) noexcept {

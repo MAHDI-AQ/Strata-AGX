@@ -212,7 +212,7 @@ bool test_4_outward_enclosure_soundness() {
 
     constexpr int kNIn = 2048;
     constexpr int kNsb = kNIn / 256;
-    constexpr int kRows = 67;  // Includes full 16-row tiles + 3 odd tail rows!
+    constexpr int kRows = 67;  // Includes full 16-row tiles + 3 odd tail rows.
     constexpr size_t kRowBytes = static_cast<size_t>(kNsb) * 210u;
 
     std::vector<uint8_t> weights(static_cast<size_t>(kRows) * kRowBytes);
@@ -248,7 +248,7 @@ bool test_4_outward_enclosure_soundness() {
             dx_blk[static_cast<size_t>(b)] = planar_q6k_fp16_to_f32(dh);
             for (int j = 0; j < 32; ++j) {
                 int q = 0;
-                if (trial == 5)      q = ((j & 1) ? 127 : -128);  // Adversarial int8_t(-128) in xq_i8!
+                if (trial == 5)      q = ((j & 1) ? 127 : -128);  // Adversarial int8_t(-128) in xq_i8.
                 else if (trial != 7) q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(fdist(rng) * 80.0f))));
                 xq_i8[static_cast<size_t>(b * 32 + j)] = static_cast<int8_t>(q);
             }
@@ -278,7 +278,7 @@ bool test_5_flash_sampling_trap1_and_batch_mask_views() {
     using namespace strata::agx;
     using strata::kernels::SamplerParams;
 
-    // Trap #1: Non-finite temperatures MUST fail closed in split_head_flash_sampling_eligible!
+    // Case 1: Non-finite temperatures must fail closed in split_head_flash_sampling_eligible.
     {
         SamplerParams sp{};
         sp.greedy = false;
@@ -324,7 +324,7 @@ bool test_5_flash_sampling_trap1_and_batch_mask_views() {
         CHECK(split_head_flash_sampling_eligible(sp, false), "top_k==1 greedy must be eligible");
     }
 
-    // Trap #3: Multi-row batch slot grammar mask resolution (`Bm64BatchSlotMaskView`).
+    // Case 3: Multi-row batch slot grammar mask resolution (`Bm64BatchSlotMaskView`).
     {
         uint32_t m0[4] = {1, 2, 3, 4};
         uint32_t m1[4] = {5, 6, 7, 8};
@@ -341,7 +341,7 @@ bool test_5_flash_sampling_trap1_and_batch_mask_views() {
         CHECK(any_mask && max_words == 4 && out_ptrs[0] == m0 && out_ptrs[1] == nullptr && out_ptrs[2] == m1,
               "legacy row pointers mismatch");
 
-        // 2. Multi-row same slot with legacy slot_tmasks[0] != nullptr and NO views -> FAIL CLOSED!
+        // 2. Multi-row same slot with legacy slot_tmasks[0] != nullptr and NO views -> FAIL CLOSED.
         const int rows_dup[3] = {0, 1, 0};
         CHECK(!resolve_bm64_batch_row_masks(rows_dup, 3, 3, legacy, 4, nullptr, out_ptrs, any_mask, max_words),
               "multi-row slot without Bm64BatchSlotMaskView must fail closed");
@@ -353,7 +353,7 @@ bool test_5_flash_sampling_trap1_and_batch_mask_views() {
         CHECK(any_mask && max_words == 4 && out_ptrs[0] == nullptr && out_ptrs[1] == m1 && out_ptrs[2] == nullptr,
               "mixed unconstrained multi-row pointers mismatch");
 
-        // 4. Multi-row same slot WITH Bm64BatchSlotMaskView -> exact per-occurrence pointers!
+        // 4. Multi-row same slot WITH Bm64BatchSlotMaskView -> exact per-occurrence pointers.
         Bm64BatchSlotMaskView views[3]{};
         views[0] = Bm64BatchSlotMaskView{m_multi, 3, 4, 4};   // 3 rows for slot 0
         views[1] = Bm64BatchSlotMaskView{nullptr, 0, 0, 0};   // unconstrained (<think>)
@@ -369,7 +369,7 @@ bool test_5_flash_sampling_trap1_and_batch_mask_views() {
         CHECK(out_ptrs[4] == nullptr,     "slot 1 occ 1 must be null");
         CHECK(out_ptrs[5] == m_multi + 8, "slot 0 occ 2 pointer mismatch");
 
-        // 5. Overflow: 4th occurrence for slot 0 when num_rows == 3 -> FAIL CLOSED!
+        // 5. Overflow: 4th occurrence for slot 0 when num_rows == 3 -> FAIL CLOSED.
         const int rows_overflow[4] = {0, 0, 0, 0};
         CHECK(!resolve_bm64_batch_row_masks(rows_overflow, 4, 3, nullptr, 0, views, out_ptrs, any_mask, max_words),
               "occ >= num_rows must fail closed");

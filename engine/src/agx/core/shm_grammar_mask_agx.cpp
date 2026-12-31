@@ -1,4 +1,4 @@
-// src/agx/core/shm_grammar_mask_agx.cpp - Lock-free zero-copy shared-memory grammar bitmask pool.
+// src/agx/core/shm_grammar_mask_agx.cpp - Atomic shared-memory grammar bitmask pool (mutex-guarded attach/detach lifecycle).
 
 #include "strata/agx/shm_grammar_mask.hpp"
 #include "strata/agx/env.hpp"
@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #if !defined(_WIN32)
 #include <cerrno>
@@ -78,10 +80,33 @@ bool parse_u64_strict(const char* s, const char* end, uint64_t& out) noexcept {
 }
 
 struct ServeShmGrammarMaskState {
+    std::mutex            lifecycle_mu;
     std::atomic<bool>     active{false};
     std::atomic<bool>     atexit_registered{false};
+    std::atomic<uint32_t> active_callers{0};
     std::atomic<uint64_t> solo_req_gen{0};
     ShmGrammarMaskPool    pool;
+
+    struct CallerGuard {
+        ServeShmGrammarMaskState& st;
+        bool acquired = false;
+        explicit CallerGuard(ServeShmGrammarMaskState& s) noexcept : st(s) {
+            if (!st.active.load(std::memory_order_acquire)) return;
+            // Full Dekker seq_cst pair against shm_grammar_mask_serve_shutdown_agx():
+            // prevents x86-TSO / ARM64 StoreLoad reordering from letting munmap() race an active caller.
+            st.active_callers.fetch_add(1u, std::memory_order_seq_cst);
+            if (!st.active.load(std::memory_order_seq_cst)) {
+                st.active_callers.fetch_sub(1u, std::memory_order_acq_rel);
+                return;
+            }
+            acquired = true;
+        }
+        ~CallerGuard() noexcept {
+            if (acquired) {
+                st.active_callers.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        }
+    };
 };
 
 ServeShmGrammarMaskState& serve_mask_state() noexcept {
@@ -237,7 +262,12 @@ bool ShmGrammarMaskPool::map_and_validate(int fd,
     size_t total_bytes = 0;
     uint32_t eff_slots = sanitize_max_slots(max_slots);
     uint32_t eff_rows = sanitize_max_rows(max_rows);
+    constexpr uint32_t kMaxVocabCap = 4194304u;
     uint32_t eff_vocab = (vocab_size > 0u) ? vocab_size : kShmGrammarMaskDefaultVocab;
+    if (initialize && (eff_vocab == 0u || eff_vocab > kMaxVocabCap)) {
+        err = "shm grammar mask invalid vocab_size";
+        return false;
+    }
     uint32_t eff_words = aligned_words_per_row(eff_vocab);
     uint32_t eff_stride = eff_words * static_cast<uint32_t>(sizeof(uint32_t));
     uint64_t eff_slab_off = compute_slab_offset(eff_slots);
@@ -298,7 +328,7 @@ bool ShmGrammarMaskPool::map_and_validate(int fd,
         for (uint32_t s = 0; s < eff_slots; ++s) {
             ctrls[s].published_seq.store(0u, std::memory_order_relaxed);
             ctrls[s].consumed_seq.store(0u, std::memory_order_relaxed);
-            ctrls[s].active_buf = 1u;  // First publish toggles 1 -> 0!
+            ctrls[s].active_buf = 1u;  // First publish toggles 1 -> 0.
         }
         std::atomic_thread_fence(std::memory_order_release);
     } else {
@@ -313,9 +343,11 @@ bool ShmGrammarMaskPool::map_and_validate(int fd,
             err = "shm grammar mask header version mismatch";
             return false;
         }
+        constexpr uint32_t kMaxVocabCap = 4194304u;
         if (hdr->max_slots < 1u || hdr->max_slots > kShmGrammarMaskMaxSlotsCap ||
             hdr->max_rows_per_slot < 1u || hdr->max_rows_per_slot > kShmGrammarMaskMaxRowsCap ||
-            hdr->vocab_size == 0u || hdr->slot_ctrl_offset != kShmGrammarMaskHeaderBytes) {
+            hdr->vocab_size == 0u || hdr->vocab_size > kMaxVocabCap ||
+            hdr->slot_ctrl_offset != kShmGrammarMaskHeaderBytes) {
             ::munmap(ptr, total_bytes);
             err = "shm grammar mask invalid pool geometry";
             return false;
@@ -381,7 +413,7 @@ bool ShmGrammarMaskPool::create_shm(const std::string& shm_name,
         err = "invalid POSIX shm name";
         return false;
     }
-    int fd = ::shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    int fd = ::shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
         const std::string shm_err = errno_str("shm_open");
         if (allow_memfd_fallback) {
@@ -454,7 +486,7 @@ bool ShmGrammarMaskPool::attach_shm(const std::string& shm_name, bool as_engine,
         err = "invalid POSIX shm name";
         return false;
     }
-    int fd = ::shm_open(shm_name.c_str(), O_RDWR, 0600);
+    int fd = ::shm_open(shm_name.c_str(), O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
         err = errno_str("shm_open(attach)");
         return false;
@@ -589,9 +621,9 @@ bool ShmGrammarMaskPool::publish_slot(uint32_t slot,
     if (n_cut_ids > kShmGrammarMaskMaxCutIds) return false;
     const uint64_t prev_seq = c->published_seq.load(std::memory_order_relaxed);
     const uint64_t cons_seq = c->consumed_seq.load(std::memory_order_acquire);
-    // Double-buffered ping-pong safety: at most 1 unconsumed buffer may be in flight;
-    // refuse to clobber if > 1 unconsumed publishes are stacked.
-    if (prev_seq > cons_seq + 1u) {
+    // Single-buffered CL0 metadata safety: refuse to overwrite req_gen/phase/num_rows/active_buf/cut_ids
+    // while a previously published sequence has not yet been consumed.
+    if (prev_seq > cons_seq) {
         hdr_->server_errors.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
@@ -616,7 +648,7 @@ bool ShmGrammarMaskPool::publish_slot(uint32_t slot,
         c->cut_ids[i] = 0;
     }
     const uint64_t next_seq = prev_seq + 1u;
-    // Publish LAST with release semantics so every bitmask word & metadata field happens-before acquire!
+    // Publish LAST with release semantics so every bitmask word & metadata field happens-before acquire.
     c->published_seq.store(next_seq, std::memory_order_release);
     hdr_->server_exchanges.fetch_add(1u, std::memory_order_relaxed);
     out_seq = next_seq;
@@ -896,7 +928,9 @@ bool shm_grammar_mask_serve_init_agx(int64_t model_vocab_size) noexcept {
             std::fflush(stdout);
         }
     }
+    try {
     auto& st = serve_mask_state();
+    std::lock_guard<std::mutex> lk(st.lifecycle_mu);
     if (!env().shm_grammar_mask) {
         st.active.store(false, std::memory_order_release);
         return false;
@@ -914,7 +948,7 @@ bool shm_grammar_mask_serve_init_agx(int64_t model_vocab_size) noexcept {
     if (!st.atexit_registered.exchange(true, std::memory_order_acq_rel)) {
         std::atexit(serve_mask_atexit_handler);
     }
-    st.active.store(true, std::memory_order_release);
+    st.active.store(true, std::memory_order_seq_cst);
     const char* backend_name = (st.pool.backend() == ShmGrammarMaskBackend::Memfd) ? "memfd" : "posix_shm";
     std::printf("INFO shm_grammar_mask=1 slots=%u rows=%u vocab=%u backend=%s\n",
                 st.pool.max_slots(),
@@ -928,6 +962,10 @@ bool shm_grammar_mask_serve_init_agx(int64_t model_vocab_size) noexcept {
                  st.pool.max_rows_per_slot(),
                  st.pool.vocab_size());
     return true;
+    } catch (...) {
+        serve_mask_state().active.store(false, std::memory_order_release);
+        return false;
+    }
 }
 
 bool shm_grammar_mask_serve_active_agx() noexcept {
@@ -936,9 +974,12 @@ bool shm_grammar_mask_serve_active_agx() noexcept {
 
 void shm_grammar_mask_serve_shutdown_agx() noexcept {
     auto& st = serve_mask_state();
-    if (st.active.exchange(false, std::memory_order_acq_rel)) {
-        st.pool.close();
+    std::lock_guard<std::mutex> lk(st.lifecycle_mu);
+    st.active.store(false, std::memory_order_seq_cst);
+    while (st.active_callers.load(std::memory_order_seq_cst) != 0u) {
+        std::this_thread::yield();
     }
+    st.pool.close();
 }
 
 bool shm_grammar_mask_exchange_solo_agx(
@@ -954,8 +995,10 @@ bool shm_grammar_mask_exchange_solo_agx(
     bool& cancelled,
     int& mq_asked) noexcept {
     cancelled = false;
+    try {
     auto& st = serve_mask_state();
-    if (!st.active.load(std::memory_order_acquire) || !st.pool.is_open()) {
+    ServeShmGrammarMaskState::CallerGuard cg(st);
+    if (!cg.acquired || !st.pool.is_open()) {
         return false;
     }
     const uint64_t req_gen = st.solo_req_gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
@@ -1027,6 +1070,11 @@ bool shm_grammar_mask_exchange_solo_agx(
         T = gm_rows;
     }
     return true;
+    } catch (...) {
+        finish = "cancel";
+        cancelled = true;
+        return false;
+    }
 }
 
 bool shm_grammar_mask_exchange_batch_pool_agx(
@@ -1038,6 +1086,7 @@ bool shm_grammar_mask_exchange_batch_pool_agx(
     const std::function<bool(std::string&)>& next_line,
     std::vector<ShmBatchSlotMaskResult>& results,
     std::string& err) noexcept {
+    try {
     results.clear();
     err.clear();
     if (!pool.is_open() || queries == nullptr || n_queries == 0u || n_queries > pool.max_slots()) {
@@ -1155,6 +1204,10 @@ bool shm_grammar_mask_exchange_batch_pool_agx(
         results.push_back(r);
     }
     return true;
+    } catch (...) {
+        results.clear();
+        return false;
+    }
 }
 
 bool shm_grammar_mask_exchange_batch_agx(
@@ -1164,9 +1217,11 @@ bool shm_grammar_mask_exchange_batch_agx(
     const std::function<bool(std::string&)>& next_line,
     std::vector<ShmBatchSlotMaskResult>& results,
     std::string& err) noexcept {
+    try {
     results.clear();
     auto& st = serve_mask_state();
-    if (!st.active.load(std::memory_order_acquire) || !st.pool.is_open()) {
+    ServeShmGrammarMaskState::CallerGuard cg(st);
+    if (!cg.acquired || !st.pool.is_open()) {
         err = "shm grammar mask pool inactive";
         return false;
     }
@@ -1176,6 +1231,10 @@ bool shm_grammar_mask_exchange_batch_agx(
     };
     return shm_grammar_mask_exchange_batch_pool_agx(
         st.pool, gid, queries, n_queries, send_stdout, next_line, results, err);
+    } catch (...) {
+        results.clear();
+        return false;
+    }
 }
 
 void shm_grammar_mask_ack_batch_pool_agx(
@@ -1190,7 +1249,8 @@ void shm_grammar_mask_ack_batch_pool_agx(
 void shm_grammar_mask_ack_batch_agx(
     const std::vector<ShmBatchSlotMaskResult>& results) noexcept {
     auto& st = serve_mask_state();
-    if (!st.active.load(std::memory_order_acquire) || !st.pool.is_open()) return;
+    ServeShmGrammarMaskState::CallerGuard cg(st);
+    if (!cg.acquired || !st.pool.is_open()) return;
     shm_grammar_mask_ack_batch_pool_agx(st.pool, results);
 }
 

@@ -3,11 +3,11 @@
 //
 // Proves why single-layer cosine checks miss cumulative 30-layer drift (flush/reset, local alloc, ScaledFp16, SASS WAR)
 // and enforces a strict 30-layer cumulative error bound (<= 1e-5) across T = 48..4096:
-//   Suite 1: 30-Layer Chained Fixed FlashQLA v2 (BT=64 FP16-split, BUG 9-1 SASS WAR fix) across
+//   Suite 1: 30-Layer Chained Fixed FlashQLA v2 (BT=64 FP16-split, sm_89 SASS WAR fix) across
 //            T in {48, 80, 192, 512, 1024, 4096} vs exact FP32 sequential GPU oracle (max err <= 1e-5).
 //   Suite 2: 30-Layer Chained Pure-FP32 ReplaySSM (L=8 compact & L=16) with speculative accept/reject,
 //            early-flush crossings, and conversation_state flush/reset cycles (max err <= 1e-5), plus
-//            ScaledFp16+Kahan (BUG 8-3 fix) & Negative Control BF16 (STATE_BF16=1 MUST fail 1e-5 gate!).
+//            ScaledFp16+Kahan (16-bit commit accuracy) & Negative Control BF16 (STATE_BF16=1 MUST fail 1e-5 gate).
 //   Suite 3: Cold-L2 Microbenchmarks on solo GPU (--no-bench skips for fast compute-sanitizer):
 //            (3A) 30-Layer Speculative Verify + Commit: ReplaySSM L=8 & L=16 vs Upstream FP32 commit
 //                 at c=1 and batched c=24 (T=1, 2, 5) — proves >= +15% speedup & local-layer VRAM.
@@ -97,7 +97,7 @@ struct GuardedBuf {
 // Deterministic GPU inter-layer residual & projection chain:
 // Converts layer l's output y [T, 4096] + residual x [T, 4096] into layer l+1's residual x,
 // raw qkv [T, 8192], ab [T, 64], and z [T, 4096] so any tiny precision error in layer l
-// propagates nonlinearly through all 30 GDN layers (identical coupling physics to Qwen4!).
+// propagates nonlinearly through all 30 GDN layers (identical coupling physics to Qwen4).
 __global__ void chain_project_prefill_kernel(float* __restrict__ x_res,
                                              const float* __restrict__ y_prev,
                                              float* __restrict__ qkv_out,
@@ -137,7 +137,7 @@ __global__ void chain_project_prefill_kernel(float* __restrict__ x_res,
         const float u = xr[(tid * 127 + layer * 31) & (kZV - 1)];
         const float v = xr[(tid * 193 + layer * 47 + 7) & (kZV - 1)];
         float* const ab = ab_out + static_cast<size_t>(t) * (2 * kHV);
-        // alpha (slow heads have very negative alpha -> softplus small -> g near 0!)
+        // alpha (slow heads have very negative alpha -> softplus small -> g near 0)
         ab[tid]       = ((tid & 3) == 0) ? (-6.5f + 0.25f * u) : (-1.2f + 0.35f * u);
         // beta_raw -> sigmoid in [0.25, 0.75]
         ab[kHV + tid] = -0.35f + 0.50f * v;
@@ -145,7 +145,7 @@ __global__ void chain_project_prefill_kernel(float* __restrict__ x_res,
 }
 
 // Deterministic decode-chain step: turns x_res [T, 4096] (+ prev y) into L2-normalized hbuf [T, 8192],
-// gate [T, 32], beta [T, 32], and z [T, 4096] for exact 30-layer decode recurrence stress!
+// gate [T, 32], beta [T, 32], and z [T, 4096] for exact 30-layer decode recurrence stress.
 __global__ void chain_project_decode_kernel(float* __restrict__ x_res,
                                             const float* __restrict__ y_prev,
                                             float* __restrict__ hbuf_out,
@@ -181,7 +181,7 @@ __global__ void chain_project_decode_kernel(float* __restrict__ x_res,
     }
     __syncthreads();
 
-    // L2-normalize all 32 Q/K heads (16 Q + 16 K, each 128 floats) exactly as GDN conv+L2 produces!
+    // L2-normalize all 32 Q/K heads (16 Q + 16 K, each 128 floats) exactly as GDN conv+L2 produces.
     if (tid < 32) {
         // 32 heads x 128 dims handled sequentially per warp-lane? No: use 256 threads = 8 threads/head?
         // Simpler: let 32 heads be normalized one by one across 128 threads or per-head loop.
@@ -207,7 +207,7 @@ __global__ void chain_project_decode_kernel(float* __restrict__ x_res,
     if (tid < kHV) {
         const float u = xr[(tid * 127 + layer * 31) & (kZV - 1)];
         const float v = xr[(tid * 193 + layer * 47 + 7) & (kZV - 1)];
-        // Include ultra-slow decay heads (g = -0.0005 -> exp(g) = 0.9995, hits BF16 RNE decay-stall!)
+        // Include ultra-slow decay heads (g = -0.0005 -> exp(g) = 0.9995, hits BF16 RNE decay-stall)
         const float g_val = ((tid & 3) == 0)
             ? (-0.0005f - 0.0004f * fabsf(u))
             : (-0.05f - 0.08f * fabsf(u));
@@ -267,12 +267,12 @@ void diff_stats(const std::vector<float>& ref, const std::vector<float>& got,
 }
 
 // =================================================================================================
-// Suite 1: 30-Layer Chained FlashQLA v2 (BUG 9-1 Fix Proof across T = 48, 80, 192, 512, 1024, 4096)
+// Suite 1: 30-Layer Chained FlashQLA v2 (Fix Proof across T = 48, 80, 192, 512, 1024, 4096)
 // =================================================================================================
 
 bool test_suite1_30layer_flashqla_v2() {
     using namespace strata::agx;
-    std::printf("\n[Suite 1] 30-Layer Chained FlashQLA v2 (BUG 9-1 sm_89 SASS WAR Fix) across T=48..4096\n");
+    std::printf("\n[Suite 1] 30-Layer Chained FlashQLA v2 (sm_89 SASS WAR Fix) across T=48..4096\n");
     std::printf("  Geometry: %d GDN layers, hk=%d, hv=%d, S=%d (exact Qwen4)\n", kLayers, kHK, kHV, kS);
 
     const int test_Ts[] = {48, 80, 192, 512, 1024, 4096};
@@ -329,7 +329,7 @@ bool test_suite1_30layer_flashqla_v2() {
         d_keep.upload(h_ktbl);
     }
 
-    // Initial non-zero state across all 30 layers so S_0 != 0 exercises inter-chunk & K@S paths!
+    // Initial non-zero state across all 30 layers so S_0 != 0 exercises inter-chunk & K@S paths.
     std::vector<float> h_init_s(static_cast<size_t>(kLayers) * kStateLayerFloats);
     for (size_t i = 0; i < h_init_s.size(); ++i) {
         h_init_s[i] = 0.04f * std::sin(static_cast<float>(i % 997) * 0.13f + static_cast<float>(i / kStateLayerFloats));
@@ -426,12 +426,12 @@ bool test_suite1_30layer_flashqla_v2() {
 bool test_suite2_30layer_replay_ssm_and_neg_control() {
     using namespace strata::agx;
     std::printf("\n[Suite 2] 30-Layer Chained Decode Recurrence: Pure-FP32 ReplaySSM (L=8 & L=16),\n"
-                "          ScaledFp16+Kahan (BUG 8-3 Fix), & BF16 Negative Control (STATE_BF16=1)\n");
+                "          ScaledFp16+Kahan, & BF16 Negative Control (STATE_BF16=1)\n");
 
     constexpr int kSteps = 24;
     constexpr int kMaxT  = 5;
     // Varying speculative windows + accepts/rejects (incl. keep=0, early flushes across L=8 & L=16,
-    // and mid-run conversation_state flush+reset at steps 7 & 15 simulating BUG 8-1!)
+    // and mid-run conversation_state flush+reset at steps 7 & 15)
     const int win_T[kSteps]    = {4, 5, 2, 4, 5, 1, 3, 4, 5, 2, 4, 5, 3, 2, 4, 5, 1, 4, 5, 2, 3, 5, 4, 2};
     const int win_keep[kSteps] = {3, 4, 2, 0, 5, 1, 2, 3, 4, 1, 4, 2, 3, 0, 3, 5, 1, 2, 4, 2, 3, 4, 3, 2};
 
@@ -561,7 +561,7 @@ bool test_suite2_30layer_replay_ssm_and_neg_control() {
         }
         if (!cuda::gdn_replay_ssm_commit_layers(d_ring_l16, kHV, kLayers, d_keep.ptr, stream)) return false;
 
-        // 4. ScaledFp16 + Kahan (BUG 8-3 fix, standalone 16-bit commit)
+        // 4. ScaledFp16 + Kahan (standalone 16-bit commit)
         for (int l = 0; l < kLayers; ++l) {
             chain_project_decode_kernel<<<T, 256, 0, stream>>>(
                 d_x_sf16.ptr, d_y_sf16.ptr, d_hb.ptr, d_g.ptr, d_b.ptr, d_z.ptr, T, l, st, l > 0 ? 1 : 0);
@@ -589,7 +589,7 @@ bool test_suite2_30layer_replay_ssm_and_neg_control() {
                                              d_ring_bf16, kHV, kLayers, d_keep.ptr,
                                              GdnStateFormat::Bf16, stream)) return false;
 
-        // Mid-run conversation_state save/restore flush+reset cycle (validates BUG 8-1 fix!)
+        // Mid-run conversation_state save/restore flush+reset cycle
         if (st == 7 || st == 15) {
             if (!cuda::gdn_replay_ssm_flush_layers_l8(d_s_l8.ptr, static_cast<int64_t>(kStateLayerFloats),
                                                       d_ring_l8, kHV, kLayers, stream)) return false;
@@ -641,7 +641,7 @@ bool test_suite2_30layer_replay_ssm_and_neg_control() {
     diff_stats(hs_ref, hs_sf16, max_s_sf16, r_tmp, nf); nf_tot += nf;
     diff_stats(hs_ref, hs_bf16, max_s_bf16, r_tmp, nf); nf_tot += nf;
 
-    // Local-layer VRAM footprint check (BUG 8-2 fixed: PP4 GPU1 = 7 local GDN layers, 25 slots)
+    // Local-layer VRAM footprint check (PP4 GPU1 = 7 local GDN layers, 25 slots)
     const double l8_vram_gpu1_mib  = (25.0 * 7.0 * kHV * sizeof(GdnReplayRingHeadL8)) / (1024.0 * 1024.0);
     const double l16_vram_gpu1_mib = (25.0 * 7.0 * kHV * sizeof(GdnReplayRingHead))   / (1024.0 * 1024.0);
 
@@ -649,7 +649,7 @@ bool test_suite2_30layer_replay_ssm_and_neg_control() {
                 l8_vram_gpu1_mib, max_y_l8, rel_y_l8, max_s_l8);
     std::printf("  Pure-FP32 ReplaySSM L=16 (24 wins, 30L, +%.1f MiB on 7L GPU1): max_y=%.3e (rel=%.2e) | max_S=%.3e\n",
                 l16_vram_gpu1_mib, max_y_l16, rel_y_l16, max_s_l16);
-    std::printf("  ScaledFp16+Kahan (BUG 8-3 fixed, 30L)                         : max_y=%.3e (rel=%.2e) | max_S=%.3e\n",
+    std::printf("  ScaledFp16+Kahan (30L)                                        : max_y=%.3e (rel=%.2e) | max_S=%.3e\n",
                 max_y_sf16, rel_y_sf16, max_s_sf16);
     std::printf("  [Neg-Ctrl] Plain BF16 (STATE_BF16=1, MUST exceed 1e-5!)       : max_y=%.3e (rel=%.2e) | max_S=%.3e\n",
                 max_y_bf16, rel_y_bf16, max_s_bf16);
@@ -673,7 +673,7 @@ bool test_suite2_30layer_replay_ssm_and_neg_control() {
 }
 
 // =================================================================================================
-// Suite 3: Standalone Cold-L2 Microbenchmarks on Solo GPU (RTX 4090: 912 GB/s P2 / 1,008 GB/s Spec)
+// Suite 3: Standalone Cold-L2 Microbenchmarks on Solo GPU
 // =================================================================================================
 
 bool run_suite3_cold_l2_microbenchmarks() {
@@ -753,14 +753,14 @@ bool run_suite3_cold_l2_microbenchmarks() {
         return tot_ms / iters;
     };
 
-    std::printf("\n  --- 3A. Speculative GDN Verify + Commit (Cold-L2, 912 GB/s P2 / 1,008 GB/s Spec) ---\n");
+    std::printf("\n  --- 3A. Speculative GDN Verify + Commit (Cold-L2) ---\n");
     double min_rssm_speedup = 1e9;
     for (int T : {2, 5}) {
         const int32_t keep_v = (T == 2) ? 2 : 3;
         std::fill(h_keeps.begin(), h_keeps.end(), keep_v);
         CK(cudaMemcpy(d_keep, h_keeps.data(), kBenchSlots * sizeof(int32_t), cudaMemcpyHostToDevice));
 
-        // Upstream c=1 30-layer verify (non-committing, 60 MiB read) + commit_layers (60 MiB R + 60 MiB W = 180 MiB total!)
+        // Upstream c=1 30-layer verify (non-committing, 60 MiB read) + commit_layers (60 MiB R + 60 MiB W = 180 MiB total)
         const double up_c1 = bench_ms([&](int) {
             for (int l = 0; l < kLayers; ++l) {
                 strata::kernels::gdn_step_norm_multi(
@@ -781,7 +781,7 @@ bool run_suite3_cold_l2_microbenchmarks() {
             }
         }, 2, 12);
 
-        // ReplaySSM L=8 c=1 30-layer verify + 0-copy commit (amortized over 12 consecutive windows!)
+        // ReplaySSM L=8 c=1 30-layer verify + 0-copy commit (amortized over 12 consecutive windows)
         CK(cudaMemset(d_r8_c1, 0, static_cast<size_t>(kLayers) * kHV * sizeof(GdnReplayRingHeadL8)));
         const double r8_c1 = bench_ms([&](int) {
             for (int l = 0; l < kLayers; ++l) {
@@ -796,7 +796,7 @@ bool run_suite3_cold_l2_microbenchmarks() {
             (void) cuda::gdn_replay_ssm_commit_layers_l8(d_r8_c1, kHV, kLayers, d_keep, stream);
         }, 2, 16);
 
-        // ReplaySSM L=16 c=1 30-layer verify + 0-copy commit (amortized over 16 consecutive windows!)
+        // ReplaySSM L=16 c=1 30-layer verify + 0-copy commit (amortized over 16 consecutive windows)
         CK(cudaMemset(d_r16_c1, 0, static_cast<size_t>(kLayers) * kHV * sizeof(GdnReplayRingHead)));
         const double r16_c1 = bench_ms([&](int) {
             for (int l = 0; l < kLayers; ++l) {
@@ -821,7 +821,7 @@ bool run_suite3_cold_l2_microbenchmarks() {
                     r8_c1, spd8, (spd8 - 1.0) * 100.0,
                     r16_c1, spd16, (spd16 - 1.0) * 100.0, bw_r16);
 
-        // Batched c=24 across GPU1's 7 local GDN layers (336 MiB working state -> 1,008 MiB upstream vs ~380 MiB ReplaySSM!)
+        // Batched c=24 across GPU1's 7 local GDN layers (336 MiB working state -> 1,008 MiB upstream vs ~380 MiB ReplaySSM)
         strata::kernels::GdnGroups up_grp{};
         GdnReplayGroupsL8 r8_grp{};
         GdnReplayGroups   r16_grp{};

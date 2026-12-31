@@ -1,5 +1,5 @@
 // src/agx/cuda/agx_ws_moe_l2arena_test.cu - Standalone CUDA Parity, Occupancy, Sanitizer,
-// Dual-Canary & CUDA-Graph Replay Suite for K-S25 r4 (Slices 2 & 3):
+// Dual-Canary & CUDA-Graph Replay Suite for L2-hot-arena (Slices 2 & 3):
 //   - Suite 1 (Slice 3): 2P/8C (320T) Warp-Specialized MoE Prefill (`STRATA_PF_MOE_WS=1`)
 //       * Default-OFF check & fail-closed occ >= 2 check across ALL 4 quants (IQ4_XS, Q4_K, Q3_K, Q2_K)
 //       * Bit-exact 0-ULP (memcmp == 0) parity vs kscalar_v3 across all 4 quant types,
@@ -201,7 +201,7 @@ void run_ws_vs_ksv3_case(int gu_type, int d_type, int T, int n_exp, bool dm16,
     std::vector<MarlinActQ81Block64> h_xa(static_cast<size_t>(T) * static_cast<size_t>(kEmbd / 64));
     CHECK(marlin_quantize_act_f32_to_q8_1_cpu(h_x_f32.data(), h_xa.data(), T, kEmbd), "quantize_act failed");
 
-    // Ragged routing with empty experts, tiny tails (1..32), and multi-tile (>64) experts!
+    // Ragged routing with empty experts, tiny tails (1..32), and multi-tile (>64) experts.
     const int top_k = 4;
     const int64_t n_rows = static_cast<int64_t>(T) * top_k;
     std::vector<std::vector<int32_t>> exp_rows(static_cast<size_t>(n_exp));
@@ -296,7 +296,7 @@ void run_ws_vs_ksv3_case(int gu_type, int d_type, int T, int n_exp, bool dm16,
     CK(cudaMemcpy(h_dm_ref.data(), d_dm_ref.ptr(), dm_bytes, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h_dm_ws.data(),  d_dm_ws.ptr(),  dm_bytes, cudaMemcpyDeviceToHost));
 
-    // Exact 0-ULP memcmp == 0 on BOTH GU (Q8_1 ha[]) AND Down (FP32 / DM16 dm[])!
+    // Exact 0-ULP memcmp == 0 on BOTH GU (Q8_1 ha[]) AND Down (FP32 / DM16 dm[])
     const bool ha_exact = (std::memcmp(h_ha_ref.data(), h_ha_ws.data(), ha_bytes) == 0);
     const bool dm_exact = (std::memcmp(h_dm_ref.data(), h_dm_ws.data(), dm_bytes) == 0);
     uint32_t max_ulp = 0u;
@@ -471,7 +471,7 @@ void suite_2_l2_hot_arena(int dev, cudaStream_t stream) {
     CHECK(reinterpret_cast<uintptr_t>(p_rtr) >= lo && reinterpret_cast<uintptr_t>(p_rtr) + 1048576ull <= hi,
           "router inside contiguous L2HotArena");
 
-    // Arm unified L2 arbiter outside capture and assert live hitRatio==1.0, hitProp==Persisting, missProp==Normal!
+    // Arm unified L2 arbiter outside capture and assert live hitRatio==1.0, hitProp==Persisting, missProp==Normal.
     l2_arbiter_teardown_device_agx(dev);
     const size_t armed_sa = l2_arbiter_init_device_agx(dev, /*split_l2_enable=*/true, /*split_l2_req_mib=*/48);
     CHECK(armed_sa >= bytes && armed_sa <= kL2ArbiterAd102CapBytes, "arbiter armed >= slab bytes and <= 49.5 MiB");
@@ -486,7 +486,7 @@ void suite_2_l2_hot_arena(int dev, cudaStream_t stream) {
     CHECK(live_attr.accessPolicyWindow.missProp == cudaAccessPropertyNormal, "window missProp == Normal (never Streaming)");
     l2_arbiter_reset_window_agx(dev, stream);
 
-    // CUDA Graph capture + 3x replay with L2HotArena window active inside capture!
+    // CUDA Graph capture + 3x replay with L2HotArena window active inside capture.
     CK(cudaMemsetAsync(const_cast<void*>(base), 0x3Cu, bytes, stream));
     uint32_t* d_sum_ref = nullptr;
     uint32_t* d_sum_grp = nullptr;

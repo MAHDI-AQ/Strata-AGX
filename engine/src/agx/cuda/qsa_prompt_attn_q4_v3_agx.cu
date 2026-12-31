@@ -1,23 +1,8 @@
-// src/agx/cuda/qsa_prompt_attn_q4_v3_agx.cu - Warp-Per-Query Q4_0 Tensor-Core QSA Prompt Attention
-// (`STRATA_PF_QSA_Q4_V3=1` Ozaki 0-ULP bit-exact / `=2` 1-pass FP16, default 0) on sm_86 & sm_89.
-//
-// Self-contained -rdc=false CUDA sidecar TU compiled into `strata_kernels` WITHOUT `-use_fast_math`
-// (strict IEEE-754, 0 B STACK / 0 B LOCAL spills on sm_86 & sm_89, 0 extra VRAM, CUDA-Graph safe):
-//   - 4 warps/CTA (128 threads = 4 independent queries/CTA, ZERO __syncthreads() in K/V loop!).
-//   - CH=32 chunking across a 3-slot x 16-row warp-private raw Q4_0 SMEM ring (`9 x 16B cp.async.ca`,
-//     L1+L2 cached for cross-query KV page reuse):
-//       * mode=1 (Ozaki exact): 45,056 B static SMEM (44.0 KiB <= 48 KiB, 2 CTAs/SM on sm_86/sm_89)
-//         matching upstream `qsa_prompt_attn_batch<4>` + `fwht256` + `gate_attn` BIT-FOR-BIT
-//         (0-ULP `memcmp == 0` -> guaranteed `Suite A KL = 0.0`!):
-//           - Identical CH=32 online softmax rescale cadence & exact left-to-right 4-cell + xor{1,2,4}
-//             sum reduction order in registers (`q4v3_upstream_sum32`).
-//           - Identical 32-cell per-block `vmax` scale folding (`V0` + `V1` simultaneously resident
-//             in slots `s2` and `s0` while `K0_next` prefetches into `s1`), accumulating both halves
-//             into one `tmp` and updating `acc` with a single fused `fmaf(acc, a, __fmul_rn(tmp, vdown))`.
-//       * mode=2 (1-pass FP16): 28,672 B static SMEM (28.0 KiB, 3 CTAs/SM on sm_86/sm_89).
-//   - 0%-padded transposed mma.sync.aligned.m16n8k16 (16 KV cells x G=8 query heads), 3-op bitwise
-//     Q4_0 -> FP16x2 in-register unpack, exact per-32-dim block scale folding, and fused in-register
-//     orthonormal FWHT-256 + exact IEEE sigmoid attention gate directly into FP16 o16.
+// src/agx/cuda/qsa_prompt_attn_q4_v3_agx.cu - Warp-per-query Q4_0 Tensor-Core QSA prompt attention
+// (`STRATA_PF_QSA_Q4_V3=1` Ozaki 0-ULP / `=2` 1-pass FP16, default 0) on sm_86 and sm_89.
+// Compiled without `-use_fast_math` (0 B ptxas reg-spills, CUDA-Graph safe): 4 independent warps/CTA
+// (zero `__syncthreads()` in K/V loop), CH=32 3-slot `cp.async.ca` Q4_0 SMEM ring, transposed
+// `mma.m16n8k16` with `lop3.b32` Q4_0 unpack, and fused in-register FWHT-256 + sigmoid gate.
 
 #include "strata/agx/env.hpp"
 #include "strata/agx/ext_prefill.hpp"
@@ -41,9 +26,9 @@ constexpr int kV3G       = static_cast<int>(strata::core::kCompiledGeometry.n_he
                                             strata::core::kCompiledGeometry.n_head_kv);
 constexpr int kV3Warps   = 4;
 constexpr int kV3Threads = kV3Warps * 32;  // 128
-constexpr int kV3Half    = 16;             // 16 KV cells per SMEM slot (matches m16n8k16 M=16!)
-constexpr int kV3Chunk   = 32;             // 32 KV cells per softmax/V-scale chunk (matches upstream CH=32!)
-constexpr int kV3Slots   = 3;              // 3-slot warp-private ring: V0+V1 resident while K0_next streams!
+constexpr int kV3Half    = 16;             // 16 KV cells per SMEM slot (matches m16n8k16 M=16)
+constexpr int kV3Chunk   = 32;             // 32 KV cells per softmax/V-scale chunk (matches upstream CH=32)
+constexpr int kV3Slots   = 3;              // 3-slot warp-private ring: V0+V1 resident while K0_next streams.
 constexpr int kV3Q4Blks  = kV3HD / strata::kernels::QK4_0;  // 8
 constexpr int kV3RowB    = kV3Q4Blks * static_cast<int>(sizeof(strata::kernels::block_q4_0));  // 144 B
 constexpr int kV3Segs16  = kV3RowB / 16;   // 9 x 16B per 144B Q4_0 row
@@ -77,23 +62,30 @@ __device__ __forceinline__ void q4v3_mma16816(float (&c)[4], const uint32_t (&a)
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// 3-op exact conversion of two low 4-bit nibbles in u16 (lo byte, hi byte) -> half2(n0 - 8, n1 - 8).
-__device__ __forceinline__ uint32_t q4v3_u16_lo_to_h2(uint32_t u16) {
-    const uint32_t y = ((u16 & 0x000Fu) | ((u16 & 0x0F00u) << 8)) | 0x64006400u;
+__device__ __forceinline__ uint32_t q4v3_movm_trans_b16(uint32_t x) {
+    uint32_t y;
+    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(y) : "r"(x));
+    return y;
+}
+
+// 2-op CUTLASS/Marlin exact conversion of two half2-spaced bytes (byte 0, byte 2 of x) ->
+// half2(lo_nib(b0) - 8, lo_nib(b1) - 8). Exact 0-ULP for all nibbles n in 0..15.
+__device__ __forceinline__ uint32_t q4v3_h2bytes_lo_to_h2(uint32_t x) {
+    uint32_t y;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(y) : "r"(x), "r"(0x000F000Fu), "r"(0x64006400u));
     const uint32_t k1032 = 0x64086408u;  // half2(1032.0h, 1032.0h)
     const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&y),
                               *reinterpret_cast<const __half2*>(&k1032));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// 3-op exact conversion of two high 4-bit nibbles in u16 -> half2(n0 - 8, n1 - 8).
-__device__ __forceinline__ uint32_t q4v3_u16_hi_to_h2(uint32_t u16) {
-    const uint32_t s = u16 >> 4;
-    const uint32_t y = ((s & 0x000Fu) | ((s & 0x0F00u) << 8)) | 0x64006400u;
-    const uint32_t k1032 = 0x64086408u;
-    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&y),
-                              *reinterpret_cast<const __half2*>(&k1032));
-    return *reinterpret_cast<const uint32_t*>(&h);
+// 2-op CUTLASS/Marlin exact conversion of two half2-spaced bytes (byte 0, byte 2 of x) ->
+// half2(hi_nib(b0) - 8, hi_nib(b1) - 8). Exact 0-ULP for all nibbles n in 0..15.
+__device__ __forceinline__ uint32_t q4v3_h2bytes_hi_to_h2(uint32_t x) {
+    uint32_t y, h;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(y) : "r"(x), "r"(0x00F000F0u), "r"(0x64006400u));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;\n"   : "=r"(h) : "r"(y), "r"(0x2C002C00u), "r"(0xD480D480u));
+    return h;
 }
 
 __device__ __forceinline__ float q4v3_half_bits_to_f32(uint16_t bits) {
@@ -103,6 +95,88 @@ __device__ __forceinline__ float q4v3_half_bits_to_f32(uint16_t bits) {
 __device__ __forceinline__ uint32_t q4v3_pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// 5-word (even b, boff+2 == 2 mod 4) / 4-word (odd b, boff+2 == 0 mod 4) aligned LDS.32 +
+// movmatrix.m8n8.trans.b16 transpose of one 16-cell x 16-byte Q4_0 V-tile (0-way bank conflicts).
+// Produces half2-spaced transposed byte registers for lane (gid = lane >> 2, tig = lane & 3):
+//   d_top      bytes (0, 2) = (B[2*tig][2*gid],       B[2*tig + 1][2*gid])
+//   d_top >> 8 bytes (0, 2) = (B[2*tig][2*gid + 1],   B[2*tig + 1][2*gid + 1])
+//   d_bot      bytes (0, 2) = (B[2*tig + 8][2*gid],   B[2*tig + 9][2*gid])
+//   d_bot >> 8 bytes (0, 2) = (B[2*tig + 8][2*gid+1], B[2*tig + 9][2*gid + 1])
+// MMA output M-rows therefore map to dims d0 = dt*16 + 2*gid and d1 = d0 + 1 (0-ULP exact).
+template <bool EVEN_B>
+__device__ __forceinline__ void q4v3_load_v_trans(const uint8_t* v_slot, int boff,
+                                                  int gid, int tig,
+                                                  uint32_t& d_top, uint32_t& d_bot) {
+    uint32_t a_top, a_bot;
+    if constexpr (EVEN_B) {
+        const uint32_t* const rw_top = reinterpret_cast<const uint32_t*>(v_slot + gid * kV3RowB + boff);
+        const uint32_t* const rw_bot = reinterpret_cast<const uint32_t*>(v_slot + (gid + 8) * kV3RowB + boff);
+        const uint32_t t0 = rw_top[tig];
+        const uint32_t t1 = rw_top[tig + 1];
+        const uint32_t b0 = rw_bot[tig];
+        const uint32_t b1 = rw_bot[tig + 1];
+        a_top = __funnelshift_r(t0, t1, 16);
+        a_bot = __funnelshift_r(b0, b1, 16);
+    } else {
+        const uint32_t* const rw_top = reinterpret_cast<const uint32_t*>(v_slot + gid * kV3RowB + boff + 2);
+        const uint32_t* const rw_bot = reinterpret_cast<const uint32_t*>(v_slot + (gid + 8) * kV3RowB + boff + 2);
+        a_top = rw_top[tig];
+        a_bot = rw_bot[tig];
+    }
+    d_top = q4v3_movm_trans_b16(a_top);
+    d_bot = q4v3_movm_trans_b16(a_bot);
+}
+
+// Accumulate one 16-cell V half-tile for block `b` into `tmp_lo` (dims 0..15) and `tmp_hi` (16..31).
+template <bool OZAKI, bool EVEN_B>
+__device__ __forceinline__ void q4v3_accum_v_half(const uint8_t* v_slot, int boff,
+                                                  int gid, int tig,
+                                                  float dv0, float dv1, float vup,
+                                                  float p00, float p01, float p10, float p11,
+                                                  float (&tmp_lo)[4], float (&tmp_hi)[4]) {
+    const float w0 = __fmul_rn(dv0, vup);
+    const float w1 = __fmul_rn(dv1, vup);
+    const float ps00 = __fmul_rn(p00, w0), ps01 = __fmul_rn(p01, w0);
+    const float ps10 = __fmul_rn(p10, w1), ps11 = __fmul_rn(p11, w1);
+    const uint32_t rh0  = q4v3_pack_h2(ps00, ps01);
+    const uint32_t rh1  = q4v3_pack_h2(ps10, ps11);
+    const uint32_t pbh0 = q4v3_movm_trans_b16(rh0);
+    const uint32_t pbh1 = q4v3_movm_trans_b16(rh1);
+    uint32_t pbl0 = 0u, pbl1 = 0u;
+    if constexpr (OZAKI) {
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rh0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rh1));
+        const uint32_t rl0 = q4v3_pack_h2(ps00 - f0.x, ps01 - f0.y);
+        const uint32_t rl1 = q4v3_pack_h2(ps10 - f1.x, ps11 - f1.y);
+        pbl0 = q4v3_movm_trans_b16(rl0);
+        pbl1 = q4v3_movm_trans_b16(rl1);
+    }
+
+    uint32_t d_top, d_bot;
+    q4v3_load_v_trans<EVEN_B>(v_slot, boff, gid, tig, d_top, d_bot);
+    const uint32_t d_top_s8 = d_top >> 8;
+    const uint32_t d_bot_s8 = d_bot >> 8;
+
+    {
+        uint32_t va[4];
+        va[0] = q4v3_h2bytes_lo_to_h2(d_top);
+        va[1] = q4v3_h2bytes_lo_to_h2(d_top_s8);
+        va[2] = q4v3_h2bytes_lo_to_h2(d_bot);
+        va[3] = q4v3_h2bytes_lo_to_h2(d_bot_s8);
+        q4v3_mma16816(tmp_lo, va, pbh0, pbh1);
+        if constexpr (OZAKI) q4v3_mma16816(tmp_lo, va, pbl0, pbl1);
+    }
+    {
+        uint32_t va[4];
+        va[0] = q4v3_h2bytes_hi_to_h2(d_top);
+        va[1] = q4v3_h2bytes_hi_to_h2(d_top_s8);
+        va[2] = q4v3_h2bytes_hi_to_h2(d_bot);
+        va[3] = q4v3_h2bytes_hi_to_h2(d_bot_s8);
+        q4v3_mma16816(tmp_hi, va, pbh0, pbh1);
+        if constexpr (OZAKI) q4v3_mma16816(tmp_hi, va, pbl0, pbl1);
+    }
 }
 
 // Bit-exact match to upstream `qsa_prompt_attn.cu` CH=32 softmax sum reduction:
@@ -319,14 +393,18 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
                     const uint32_t u1 = *reinterpret_cast<const uint16_t*>(kr1 + boff + 2 + 2 * tig);
                     const uint32_t u2 = *reinterpret_cast<const uint16_t*>(kr0 + boff + 10 + 2 * tig);
                     const uint32_t u3 = *reinterpret_cast<const uint16_t*>(kr1 + boff + 10 + 2 * tig);
+                    const uint32_t x0 = __byte_perm(u0, 0u, 0x4140u);
+                    const uint32_t x1 = __byte_perm(u1, 0u, 0x4140u);
+                    const uint32_t x2 = __byte_perm(u2, 0u, 0x4140u);
+                    const uint32_t x3 = __byte_perm(u3, 0u, 0x4140u);
 
                     float tg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     {
                         uint32_t ka[4];
-                        ka[0] = q4v3_u16_lo_to_h2(u0);
-                        ka[1] = q4v3_u16_lo_to_h2(u1);
-                        ka[2] = q4v3_u16_lo_to_h2(u2);
-                        ka[3] = q4v3_u16_lo_to_h2(u3);
+                        ka[0] = q4v3_h2bytes_lo_to_h2(x0);
+                        ka[1] = q4v3_h2bytes_lo_to_h2(x1);
+                        ka[2] = q4v3_h2bytes_lo_to_h2(x2);
+                        ka[3] = q4v3_h2bytes_lo_to_h2(x3);
                         const int ch0 = 2 * b;
                         q4v3_mma16816(tg, ka, qh_reg[2 * ch0], qh_reg[2 * ch0 + 1]);
                         if constexpr (OZAKI) {
@@ -337,10 +415,10 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
                     }
                     {
                         uint32_t ka[4];
-                        ka[0] = q4v3_u16_hi_to_h2(u0);
-                        ka[1] = q4v3_u16_hi_to_h2(u1);
-                        ka[2] = q4v3_u16_hi_to_h2(u2);
-                        ka[3] = q4v3_u16_hi_to_h2(u3);
+                        ka[0] = q4v3_h2bytes_hi_to_h2(x0);
+                        ka[1] = q4v3_h2bytes_hi_to_h2(x1);
+                        ka[2] = q4v3_h2bytes_hi_to_h2(x2);
+                        ka[3] = q4v3_h2bytes_hi_to_h2(x3);
                         const int ch1 = 2 * b + 1;
                         q4v3_mma16816(tg, ka, qh_reg[2 * ch1], qh_reg[2 * ch1 + 1]);
                         if constexpr (OZAKI) {
@@ -353,68 +431,6 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
                     sc[1] = fmaf(tg[1], dk0, sc[1]);
                     sc[2] = fmaf(tg[2], dk1, sc[2]);
                     sc[3] = fmaf(tg[3], dk1, sc[3]);
-                }
-            };
-
-            const int src0 = (tig << 3) | (gid >> 1);
-            const int src1 = src0 | 4;
-            const uint32_t prmt_sel = (gid & 1) ? 0x7632u : 0x5410u;
-
-            // Accumulate one 16-cell V half-tile for block `b` into `tmp_lo` (dims 0..15) and `tmp_hi` (16..31).
-            auto accum_v_half = [&](const uint8_t* v_slot, int boff,
-                                    float dv0, float dv1, float vup,
-                                    float p00, float p01, float p10, float p11,
-                                    float (&tmp_lo)[4], float (&tmp_hi)[4]) {
-                const float w0 = __fmul_rn(dv0, vup);
-                const float w1 = __fmul_rn(dv1, vup);
-                const float ps00 = __fmul_rn(p00, w0), ps01 = __fmul_rn(p01, w0);
-                const float ps10 = __fmul_rn(p10, w1), ps11 = __fmul_rn(p11, w1);
-                const uint32_t rh0 = q4v3_pack_h2(ps00, ps01);
-                const uint32_t rh1 = q4v3_pack_h2(ps10, ps11);
-                const uint32_t pbh0 = __byte_perm(__shfl_sync(0xffffffffu, rh0, src0),
-                                                  __shfl_sync(0xffffffffu, rh0, src1), prmt_sel);
-                const uint32_t pbh1 = __byte_perm(__shfl_sync(0xffffffffu, rh1, src0),
-                                                  __shfl_sync(0xffffffffu, rh1, src1), prmt_sel);
-                uint32_t pbl0 = 0u, pbl1 = 0u;
-                if constexpr (OZAKI) {
-                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rh0));
-                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rh1));
-                    const uint32_t rl0 = q4v3_pack_h2(ps00 - f0.x, ps01 - f0.y);
-                    const uint32_t rl1 = q4v3_pack_h2(ps10 - f1.x, ps11 - f1.y);
-                    pbl0 = __byte_perm(__shfl_sync(0xffffffffu, rl0, src0),
-                                       __shfl_sync(0xffffffffu, rl0, src1), prmt_sel);
-                    pbl1 = __byte_perm(__shfl_sync(0xffffffffu, rl1, src0),
-                                       __shfl_sync(0xffffffffu, rl1, src1), prmt_sel);
-                }
-
-                const uint8_t* const vr_a0 = v_slot + (2 * tig) * kV3RowB;
-                const uint8_t* const vr_a1 = v_slot + (2 * tig + 1) * kV3RowB;
-                const uint8_t* const vr_b0 = v_slot + (2 * tig + 8) * kV3RowB;
-                const uint8_t* const vr_b1 = v_slot + (2 * tig + 9) * kV3RowB;
-                const int qoff0 = boff + 2 + gid;
-                const int qoff1 = qoff0 + 8;
-                const uint32_t u0 = static_cast<uint32_t>(vr_a0[qoff0]) | (static_cast<uint32_t>(vr_a1[qoff0]) << 8);
-                const uint32_t u1 = static_cast<uint32_t>(vr_a0[qoff1]) | (static_cast<uint32_t>(vr_a1[qoff1]) << 8);
-                const uint32_t u2 = static_cast<uint32_t>(vr_b0[qoff0]) | (static_cast<uint32_t>(vr_b1[qoff0]) << 8);
-                const uint32_t u3 = static_cast<uint32_t>(vr_b0[qoff1]) | (static_cast<uint32_t>(vr_b1[qoff1]) << 8);
-
-                {
-                    uint32_t va[4];
-                    va[0] = q4v3_u16_lo_to_h2(u0);
-                    va[1] = q4v3_u16_lo_to_h2(u1);
-                    va[2] = q4v3_u16_lo_to_h2(u2);
-                    va[3] = q4v3_u16_lo_to_h2(u3);
-                    q4v3_mma16816(tmp_lo, va, pbh0, pbh1);
-                    if constexpr (OZAKI) q4v3_mma16816(tmp_lo, va, pbl0, pbl1);
-                }
-                {
-                    uint32_t va[4];
-                    va[0] = q4v3_u16_hi_to_h2(u0);
-                    va[1] = q4v3_u16_hi_to_h2(u1);
-                    va[2] = q4v3_u16_hi_to_h2(u2);
-                    va[3] = q4v3_u16_hi_to_h2(u3);
-                    q4v3_mma16816(tmp_hi, va, pbh0, pbh1);
-                    if constexpr (OZAKI) q4v3_mma16816(tmp_hi, va, pbl0, pbl1);
                 }
             };
 
@@ -437,12 +453,12 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
 
                 // ---- Step 2: Wait K1 (slot 1) while V0 (slot 2) streams; compute sc1; issue V1 -> slot 0 ----
                 q4v3_cp_wait<1>();
-                __syncwarp();  // Also guarantees all lanes finished reading slot 0 (K0) in Step 1!
+                __syncwarp();  // Also guarantees all lanes finished reading slot 0 (K0) in Step 1.
                 float sc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (valid_h1 != 0u) score_q4_half(ring_base_ptr + off1, sc1);
                 issue_q4_half(p.v_q4, ring_base_sm + off0, kV3Half, valid_h1);  // Queue: [V0(s2), V1(s0)]
 
-                // ---- Step 3: Exact CH=32 Online Softmax in registers (overlaps V0 & V1 cp.async!) ----
+                // ---- Step 3: Exact CH=32 Online Softmax in registers (overlaps V0 & V1 cp.async) ----
                 const bool v0_0 = ((valid_h0 >> gid) & 1u) != 0u;
                 const bool v1_0 = ((valid_h0 >> (gid + 8)) & 1u) != 0u;
                 const bool v0_1 = ((valid_h1 >> gid) & 1u) != 0u;
@@ -495,8 +511,8 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
                 l_sum0 = fmaf(l_sum0, a0, sum0);
                 l_sum1 = fmaf(l_sum1, a1, sum1);
 
-                // ---- Step 4: Pre-issue K0_next -> slot 1 BEFORE waiting on V0(s2) & V1(s0)! ----
-                __syncwarp();  // Ensures all lanes finished reading slot 1 (K1) & S.row before overwrite!
+                // ---- Step 4: Pre-issue K0_next -> slot 1 BEFORE waiting on V0(s2) & V1(s0). ----
+                __syncwarp();  // Ensures all lanes finished reading slot 1 (K1) & S.row before overwrite.
                 const bool has_next = (c0 + kV3Chunk) < n;
                 uint32_t valid_next = 0u;
                 if (has_next) {
@@ -506,7 +522,7 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
                     q4v3_cp_commit();  // Queue: [V0(s2), V1(s0), empty]
                 }
 
-                // ---- Step 5: Wait for BOTH V0(s2) & V1(s0) while K0_next(s1) streams in! ----
+                // ---- Step 5: Wait for BOTH V0(s2) & V1(s0) while K0_next(s1) streams in. ----
                 q4v3_cp_wait<1>();
                 __syncwarp();
 
@@ -537,10 +553,22 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
                     float tmp_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     float tmp_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     if (valid_h0 != 0u) {
-                        accum_v_half(v0_ptr, boff, dv0_0, dv1_0, vup, p00_0, p01_0, p10_0, p11_0, tmp_lo, tmp_hi);
+                        if ((b & 1) == 0) {
+                            q4v3_accum_v_half<OZAKI, true>(v0_ptr, boff, gid, tig, dv0_0, dv1_0, vup,
+                                                           p00_0, p01_0, p10_0, p11_0, tmp_lo, tmp_hi);
+                        } else {
+                            q4v3_accum_v_half<OZAKI, false>(v0_ptr, boff, gid, tig, dv0_0, dv1_0, vup,
+                                                            p00_0, p01_0, p10_0, p11_0, tmp_lo, tmp_hi);
+                        }
                     }
                     if (valid_h1 != 0u) {
-                        accum_v_half(v1_ptr, boff, dv0_1, dv1_1, vup, p00_1, p01_1, p10_1, p11_1, tmp_lo, tmp_hi);
+                        if ((b & 1) == 0) {
+                            q4v3_accum_v_half<OZAKI, true>(v1_ptr, boff, gid, tig, dv0_1, dv1_1, vup,
+                                                           p00_1, p01_1, p10_1, p11_1, tmp_lo, tmp_hi);
+                        } else {
+                            q4v3_accum_v_half<OZAKI, false>(v1_ptr, boff, gid, tig, dv0_1, dv1_1, vup,
+                                                            p00_1, p01_1, p10_1, p11_1, tmp_lo, tmp_hi);
+                        }
                     }
 
                     // Single fused FMA per CH=32 chunk — bit-identical to upstream `qsa_prompt_attn.cu:527`!
@@ -556,7 +584,7 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
                     acc[dt1][3] = fmaf(acc[dt1][3], a1, __fmul_rn(tmp_hi[3], vdown));
                 }
 
-                // ---- Step 6: Done reading V0(s2) & V1(s0): issue K1_next -> s2 and rotate slots! ----
+                // ---- Step 6: Done reading V0(s2) & V1(s0): issue K1_next -> s2 and rotate slots. ----
                 __syncwarp();
                 if (has_next) {
                     issue_q4_half(p.k_q4, ring_base_sm + off2, kV3Half, valid_next >> 16);  // Queue: [K0_next(s1), K1_next(s2)]
@@ -594,8 +622,8 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
                 const int h1 = h0 + 1;
 #pragma unroll
                 for (int dt = 0; dt < kV3HD / 16; ++dt) {
-                    const int d0 = dt * 16 + gid;
-                    const int d1 = d0 + 8;
+                    const int d0 = dt * 16 + 2 * gid;
+                    const int d1 = d0 + 1;
                     ep[h0][d0] = acc[dt][0] * inv0;
                     ep[h1][d0] = acc[dt][1] * inv1;
                     ep[h0][d1] = acc[dt][2] * inv0;
@@ -657,21 +685,25 @@ qsa_prompt_attn_q4_v3_agx_kernel(const float* __restrict__ q,
 #endif
 }
 
-int cached_q4_v3_cc() noexcept {
+int cached_q4_v3_cc(cudaStream_t st) noexcept {
     static std::mutex mu;
-    static int cc_dev[64]{};
+    static std::atomic<int> cc_dev[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return 0;
     }
-    if (cc_dev[dev] != 0) return cc_dev[dev];
+    int c = cc_dev[dev].load(std::memory_order_acquire);
+    if (c != 0) return c;
     std::lock_guard<std::mutex> lk(mu);
-    if (cc_dev[dev] != 0) return cc_dev[dev];
-    cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+    c = cc_dev[dev].load(std::memory_order_relaxed);
+    if (c != 0) return c;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return 0;  // fail closed without caching during capture so post-capture init succeeds
+    }
     int maj = 0, minr = 0;
-    int c = 0;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
         c = maj * 10 + minr;
@@ -689,8 +721,7 @@ int cached_q4_v3_cc() noexcept {
     } else {
         (void) cudaGetLastError();
     }
-    if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
-    cc_dev[dev] = c;
+    cc_dev[dev].store(c, std::memory_order_release);
     return c;
 }
 
@@ -742,9 +773,9 @@ bool try_qsa_prompt_attn_q4_v3_agx(const float* q,
           reinterpret_cast<uintptr_t>(pools.v_q4)) & 15u) != 0u) {
         return false;
     }
-    if (cached_q4_v3_cc() < 80) return false;
-
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (cached_q4_v3_cc(st) < 80) return false;
+
     const bool ozaki = (mode == 1 || mode == 3);
     if (rot_out) {
         return ozaki

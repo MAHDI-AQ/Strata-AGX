@@ -306,7 +306,7 @@ inline std::optional<uint64_t> probe_available_host_ram_bytes() noexcept {
 }  // namespace anchor_detail
 
 // =================================================================================================
-// 1. Chunk-Boundary Snapping Helpers (K_anchor = 4096, NEVER split a chunk mid-way!)
+// 1. Chunk-Boundary Snapping Helpers (K_anchor = 4096, NEVER split a chunk mid-way)
 // =================================================================================================
 
 inline int64_t sparse_gdn_anchor_align_stride(int64_t stride,
@@ -351,7 +351,7 @@ inline bool sparse_gdn_anchor_has_boundary_in_range(int64_t pos0, int64_t n,
 }
 
 // =================================================================================================
-// 2. Opt-In Environment Configuration (Default OFF, ZERO env.hpp edits!)
+// 2. Opt-In Environment Configuration (Default OFF, ZERO env.hpp edits)
 // =================================================================================================
 
 inline bool sparse_gdn_anchors_enabled_env() noexcept {
@@ -371,7 +371,9 @@ inline size_t sparse_gdn_anchor_max_bytes_env() noexcept {
     if (const char* v = std::getenv("STRATA_GDN_ANCHOR_MAX_MIB"); v != nullptr && *v != '\0') {
         const long long mib = std::atoll(v);
         if (mib <= 0) return 0u;
-        return static_cast<size_t>(mib) << 20;
+        constexpr uint64_t kMaxMib = static_cast<uint64_t>(SIZE_MAX >> 20);
+        const uint64_t clamped = std::min<uint64_t>(static_cast<uint64_t>(mib), kMaxMib);
+        return static_cast<size_t>(clamped) << 20;
     }
     // Conservative low-RAM default (1024 MiB) for <=96 GiB hosts (e.g., 80 GiB WSL2);
     // 8192 MiB for high-RAM multi-GPU servers (>96 GiB).
@@ -384,7 +386,9 @@ inline size_t sparse_gdn_anchor_host_ram_floor_bytes_env() noexcept {
     if (const char* v = std::getenv("STRATA_GDN_ANCHOR_HOST_RAM_FLOOR_MIB"); v != nullptr && *v != '\0') {
         const long long mib = std::atoll(v);
         if (mib <= 0) return 0u;
-        return static_cast<size_t>(mib) << 20;
+        constexpr uint64_t kMaxMib = static_cast<uint64_t>(SIZE_MAX >> 20);
+        const uint64_t clamped = std::min<uint64_t>(static_cast<uint64_t>(mib), kMaxMib);
+        return static_cast<size_t>(clamped) << 20;
     }
     const auto tot = anchor_detail::probe_total_host_ram_bytes();
     if (tot && *tot > (96ULL << 30)) return size_t(8192) << 20;
@@ -627,8 +631,9 @@ inline bool sparse_anchor_parse_gdn_header(const uint8_t* blob, size_t blob_byte
             error = "sparse_gdn_anchor: malformed GDNA stripe descriptor";
             return false;
         }
-        if (d.raw_offset != raw_cursor || d.raw_bytes == 0ULL || (d.raw_bytes % sizeof(float)) != 0ULL) {
-            error = "sparse_gdn_anchor: non-contiguous GDNA stripe range";
+        if (d.raw_offset != raw_cursor || d.raw_bytes == 0ULL || (d.raw_bytes % sizeof(float)) != 0ULL ||
+            d.raw_bytes > (total_raw - raw_cursor)) {
+            error = "sparse_gdn_anchor: non-contiguous or out-of-range GDNA stripe range";
             return false;
         }
         if (d.stored_offset > blob_bytes || d.stored_bytes > (blob_bytes - d.stored_offset)) {
@@ -1084,7 +1089,7 @@ public:
                 payload.gdn_compressed = true;
             }
         } else if (payload.gdn_compressed) {
-            // Strict guard: verify any pre-compressed blob is strictly lossless mode=2!
+            // Strict guard: verify any pre-compressed blob is strictly lossless mode=2.
             std::vector<SparseGdnStripeDesc> check_stripes;
             std::string verr;
             uint32_t magic = 0u;
@@ -1482,7 +1487,7 @@ private:
 /// Given a list of packed slices (each having `.seg_idx`, `.pos0`, `.n`), computes the last slice
 /// index for each distinct `seg_idx` and invokes `cb(slice_index, seg_idx, done_tokens)` ONLY for
 /// segments whose final slice in this super-batch lands on an exact natural anchor boundary
-/// (`done_tokens % stride == 0`, multiple of `idx_block=4` & `chunk=2048` — NEVER mid-chunk!).
+/// (`done_tokens % stride == 0`, multiple of `idx_block=4` & `chunk=2048` — NEVER mid-chunk).
 template <typename SliceVecT, typename FnT>
 inline bool sparse_gdn_anchor_dispatch_packed_slices(
     const SliceVecT& slices,

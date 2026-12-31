@@ -21,7 +21,7 @@ for arm, tar, script in (("before", before, "packaging/package_terminal.py"), ("
     src = os.path.join(work, arm, "src")
     os.makedirs(src)
     with tarfile.open(tar) as tf:
-        tf.extractall(src)
+        tf.extractall(src, filter="data")
     out = os.path.join(work, arm, "out")
     cmd = [sys.executable, os.path.join(src, script), "--out", out, "--target", target, "--skip-deps", "--version", "0.0.0-map0216",
            "--commit", "0" * 40]

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Single-Source-of-Truth Local & GitHub Actions CI Mirror for Strata-AGX.
 
-Mirrors 100% of active public GitHub Actions workflows locally against a clean
-`git archive` snapshot (defaulting to Linux ext4 + Python 3.12 + Node 22 parity
-via Docker or WSL2 on Windows) so commits fail locally instead of publicly.
+Mirrors the 4 active public CI workflows listed in `tools/agx/ci_mirror_manifest.json`
+(`agx-ci.yml`, `docs.yml`, `title-area.yml`, `scripts-test.yml`) locally against a clean
+`git archive` snapshot (defaulting to Linux ext4 + Python 3.12 + Node 22 parity via Docker
+or WSL2 on Windows) so commits fail locally instead of publicly. The remaining 10 upstream
+workflows (`backends.yml`, `check.yml`, `docker-images.yml`, `intake.yml`, `intel-runner.yml`,
+`metal-build.yml`, `reopen.yml`, `snapshot.yml`, `terminal-minimal-server.yml`,
+`terminal-portable-monitor.yml`) are NOT mirrored by this script.
 
 Examples:
     # Fast working-tree check during development (~8s)
@@ -219,21 +223,30 @@ def run_deterministic_fixes(root: Path, py_exe: str) -> list[dict[str, Any]]:
 
 
 def check_py312_syntax(root: Path) -> tuple[bool, str]:
-    """Ensure AGX/CI Python files parse strictly under Python 3.12 grammar (catches 3.13/3.14-only syntax)."""
+    """Ensure AGX/CI/terminal/scripts Python files parse strictly under Python 3.12 grammar."""
     files: list[Path] = []
-    for rel in ("tools/agx", "tools/agx_wizard.py", "tools/test_agx_wizard.py", "tests/test_community_recipes.py"):
+    for rel in (
+        "tools/agx",
+        "tools/agx_wizard.py",
+        "tools/test_agx_wizard.py",
+        "tests/test_community_recipes.py",
+        "terminal",
+        "scripts",
+    ):
         p = root / rel
         if p.is_dir():
-            files.extend(sorted(p.glob("*.py")))
+            files.extend(sorted(p.rglob("*.py")))
         elif p.is_file():
             files.append(p)
     errors: list[str] = []
     for f in files:
         try:
-            src = f.read_text(encoding="utf-8")
+            src = f.read_text(encoding="utf-8-sig")
             ast.parse(src, filename=str(f), feature_version=(3, 12))
-        except SyntaxError as exc:
-            errors.append(f"{f.relative_to(root).as_posix()}:{exc.lineno}: PY312_SYNTAX_ERROR: {exc.msg}")
+        except (SyntaxError, UnicodeDecodeError) as exc:
+            lineno = getattr(exc, "lineno", "?")
+            msg = getattr(exc, "msg", str(exc))
+            errors.append(f"{f.relative_to(root).as_posix()}:{lineno}: PY312_SYNTAX_ERROR: {msg}")
     if errors:
         return False, "\n".join(errors)
     return True, f"parsed {len(files)} Python files under strict Python 3.12 AST grammar"
@@ -321,12 +334,15 @@ def run_steps_in_tree(
     mode: str = "ci",
     only: list[str] | None = None,
     skip_git_history_in_boundary: bool = False,
+    denylist: str = "",
+    strict: bool = False,
 ) -> tuple[bool, list[dict[str, Any]]]:
     manifest = load_manifest(root)
     steps = steps_for_profile(profile, only=only)
     results: list[dict[str, Any]] = []
     node_exe = shutil.which("node")
     node_min = int(manifest.get("node_min_major", 22))
+    eff_denylist = denylist or os.environ.get("PRIVACY_DENYLIST_PATH", "")
 
     for step in steps:
         t0 = time.monotonic()
@@ -346,12 +362,18 @@ def run_steps_in_tree(
             continue
 
         if step == "boundary":
-            cmd = [py_exe, "tools/agx/check_public_boundary.py", "--root", str(root), "--mode", mode, "--strict"]
+            cmd = [py_exe, "tools/agx/check_public_boundary.py", "--root", str(root), "--mode", mode]
+            if strict or mode in ("ci", "push"):
+                cmd.append("--strict")
+            if eff_denylist:
+                cmd.extend(["--denylist", eff_denylist])
             if branch:
                 cmd.extend(["--branch", branch])
             if pr_title:
                 cmd.extend(["--pr-title", pr_title])
-            if not skip_git_history_in_boundary and base and head:
+            if skip_git_history_in_boundary:
+                cmd.append("--skip-git-history")
+            elif base and head:
                 cmd.extend(["--base", base, "--head", head])
                 if git_dir is not None:
                     cmd.extend(["--git-dir", str(git_dir)])
@@ -415,13 +437,32 @@ def run_steps_in_tree(
             continue
 
         if step == "agx-pytest":
-            # Fail closed if pytest or pytest-timeout is missing
-            probe = _run_step(step, [py_exe, "-c", "import pytest, pytest_timeout"], cwd=root, timeout=20)
+            # Fail closed if pytest, pytest-timeout, or serving test deps are missing
+            probe = _run_step(step, [py_exe, "-c", "import pytest, pytest_timeout, jinja2, regex, numpy, PIL"], cwd=root, timeout=20)
             if not probe["ok"]:
-                probe["output"] = "FAIL-CLOSED: pytest and pytest-timeout are required (" + probe["output"] + ")"
+                probe["output"] = "FAIL-CLOSED: pytest, pytest-timeout, jinja2, regex, numpy, and pillow are required (" + probe["output"] + ")"
                 results.append(probe)
                 continue
-            targets = list(manifest.get("pytest_targets") or [])
+            raw_targets = list(manifest.get("pytest_targets") or [])
+            targets: list[str] = []
+            for t in raw_targets:
+                if any(ch in t for ch in ("*", "?", "[")):
+                    matches = sorted(p.relative_to(root).as_posix() for p in root.glob(t) if p.is_file())
+                    if not matches:
+                        results.append({
+                            "step": step,
+                            "ok": False,
+                            "rc": 1,
+                            "seconds": round(time.monotonic() - t0, 2),
+                            "output": f"FAIL-CLOSED: pytest_targets pattern matched 0 files: {t}",
+                        })
+                        targets = []
+                        break
+                    targets.extend(matches)
+                else:
+                    targets.append(t)
+            if not targets and raw_targets:
+                continue
             r1 = _run_step(step, [py_exe, "-m", "pytest", "--timeout=30", "-q", *targets], cwd=root, timeout=180)
             hook_target = str(manifest.get("pytest_hook_target") or "")
             hook_filter = str(manifest.get("pytest_hook_filter") or "")
@@ -483,7 +524,7 @@ def _wsl_linux_ready(distro: str = "Ubuntu") -> tuple[bool, str]:
         '"$HOME/.local/share/strata-ci-venv/bin/python" "$HOME/.local/bin/python3.12" '
         '$(command -v python3.12 2>/dev/null || true); do '
         'if [ -n "$cand" ] && [ -x "$cand" ]; then '
-        'if "$cand" -c "import sys, pytest, pytest_timeout; assert sys.version_info[:2] == (3, 12)" 2>/dev/null; then '
+        'if "$cand" -c "import sys, pytest, pytest_timeout, jinja2, regex, numpy, PIL; assert sys.version_info[:2] == (3, 12)" 2>/dev/null; then '
         'echo "$cand"; exit 0; fi; fi; done; exit 1'
     )
     b64 = base64.b64encode(probe.encode("utf-8")).decode("ascii")
@@ -516,8 +557,8 @@ def detect_backend(requested: str, *, require_linux: bool) -> tuple[str, str]:
         if ok:
             return "wsl", py
         raise RuntimeError(
-            "WSL2 Ubuntu Python 3.12 + pytest-timeout venv not ready. Provision once with:\n"
-            "  wsl -d Ubuntu -- bash -lc 'python3.12 -m venv /opt/agx-ci-venv && /opt/agx-ci-venv/bin/pip install pytest pytest-timeout'"
+            "WSL2 Ubuntu Python 3.12 + pytest test deps venv not ready. Provision once with:\n"
+            "  wsl -d Ubuntu -- bash -lc 'python3.12 -m venv /opt/agx-ci-venv && /opt/agx-ci-venv/bin/pip install pytest pytest-timeout jinja2 regex numpy pillow'"
         )
     if requested == "native":
         if require_linux and not is_linux:
@@ -538,7 +579,7 @@ def detect_backend(requested: str, *, require_linux: bool) -> tuple[str, str]:
         raise RuntimeError(
             "FAIL-CLOSED (--require-linux): Neither Docker image "
             f"'{DEFAULT_DOCKER_IMAGE}' nor WSL2 Python 3.12 CI venv is ready.\n"
-            "Bootstrap WSL2 once: wsl -d Ubuntu -- bash -lc 'python3.12 -m venv /opt/agx-ci-venv && /opt/agx-ci-venv/bin/pip install pytest pytest-timeout'\n"
+            "Bootstrap WSL2 once: wsl -d Ubuntu -- bash -lc 'python3.12 -m venv /opt/agx-ci-venv && /opt/agx-ci-venv/bin/pip install pytest pytest-timeout jinja2 regex numpy pillow'\n"
             f"Or Docker once: docker build -t {DEFAULT_DOCKER_IMAGE} -f tools/agx/ci_mirror.Dockerfile tools/agx/"
         )
     return "native-host", sys.executable
@@ -554,7 +595,16 @@ def _run_clean_snapshot_linux(
     branch: str,
     pr_title: str,
     only: list[str] | None,
+    denylist: str = "",
+    strict: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
+    eff_denylist = denylist or os.environ.get("PRIVACY_DENYLIST_PATH", "")
+    host_denylist: Path | None = None
+    if eff_denylist:
+        host_denylist = Path(eff_denylist).expanduser().resolve()
+        if not host_denylist.is_file():
+            return False, {"ok": False, "error": f"Explicit denylist not found: {host_denylist}", "results": []}
+
     inner_args = [
         "tools/agx/local_ci_mirror.py",
         "--live",
@@ -565,6 +615,8 @@ def _run_clean_snapshot_linux(
         "--skip-git-history",
         "--json",
     ]
+    if strict:
+        inner_args.append("--strict")
     if branch:
         inner_args.extend(["--branch", branch])
     if pr_title:
@@ -583,6 +635,14 @@ def _run_clean_snapshot_linux(
             f"{shlex.quote(py_bin)} {joined_args}\n"
         )
         b64 = base64.b64encode(bash_script.encode("utf-8")).decode("ascii")
+        docker_extra: list[str] = []
+        if host_denylist is not None:
+            docker_extra.extend([
+                "-v",
+                f"{host_denylist}:/etc/agx-privacy-denylist.txt:ro",
+                "-e",
+                "PRIVACY_DENYLIST_PATH=/etc/agx-privacy-denylist.txt",
+            ])
         runner_cmd = [
             "docker",
             "run",
@@ -591,6 +651,7 @@ def _run_clean_snapshot_linux(
             "--network=none",
             "--tmpfs",
             "/work:rw,exec,size=1g",
+            *docker_extra,
             "--entrypoint",
             "/bin/bash",
             detail,
@@ -599,11 +660,20 @@ def _run_clean_snapshot_linux(
         ]
     elif backend == "wsl":
         py_bin = detail
+        wsl_deny_line = ""
+        if host_denylist is not None:
+            deny_b64 = base64.b64encode(host_denylist.read_bytes()).decode("ascii")
+            wsl_deny_line = (
+                'dl=$(mktemp /tmp/agx-deny-XXXXXX)\n'
+                'trap \'rm -rf "$d" "$dl"\' EXIT\n'
+                f'printf %s {deny_b64} | base64 -d > "$dl"\n'
+                'export PRIVACY_DENYLIST_PATH="$dl"\n'
+            )
         bash_script = (
             "set -euo pipefail\n"
             'd=$(mktemp -d /tmp/agx-ci-XXXXXX)\n'
-            'trap \'rm -rf "$d"\' EXIT\n'
-            'tar -x -C "$d"\n'
+            + (wsl_deny_line if wsl_deny_line else 'trap \'rm -rf "$d"\' EXIT\n')
+            + 'tar -x -C "$d"\n'
             'cd "$d"\n'
             f"{shlex.quote(py_bin)} {joined_args}\n"
         )
@@ -668,6 +738,8 @@ def _run_clean_snapshot_local(
     base: str,
     head: str,
     only: list[str] | None,
+    denylist: str = "",
+    strict: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     gdir = git_common_dir(repo)
     with tempfile.TemporaryDirectory(prefix="agx-ci-snap-") as td:
@@ -693,6 +765,8 @@ def _run_clean_snapshot_local(
             git_dir=gdir,
             mode="push",
             only=only,
+            denylist=denylist,
+            strict=strict,
         )
         return ok, {
             "ok": ok,
@@ -760,6 +834,11 @@ def verify_receipt(
         return False, "receipt commit/tree SHA mismatch"
     if data.get("profile") != "push":
         return False, f"receipt profile is '{data.get('profile')}', need 'push'"
+    required_steps = set(steps_for_profile("push"))
+    passed_steps = set(data.get("steps_passed") or ())
+    missing_steps = sorted(required_steps - passed_steps)
+    if missing_steps:
+        return False, f"receipt missing required push steps: {', '.join(missing_steps)}"
     if require_linux and data.get("backend") not in ("docker", "wsl", "native-linux"):
         return False, f"receipt backend '{data.get('backend')}' is not a Linux parity backend"
     cur_mirror = blob_sha256(repo, commit_sha, "tools/agx/local_ci_mirror.py")
@@ -799,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pre-push", action="store_true", help="Shorthand for clean-snapshot --profile push + dirty check + receipt.")
     ap.add_argument("--linux-mirror", "--require-linux", dest="require_linux", action="store_true", help="Fail closed unless executed on Linux parity backend (docker/wsl/native-linux).")
     ap.add_argument("--backend", choices=("auto", "docker", "wsl", "native"), default="auto")
-    ap.add_argument("--mode", choices=("ci", "push", "repo"), default="ci")
+    ap.add_argument("--mode", choices=("", "ci", "push", "repo"), default="")
     ap.add_argument("--branch", default="", help="Target branch name for public boundary check.")
     ap.add_argument("--pr-title", default="", help="Pull request title to validate against title-area.yml & boundary.")
     ap.add_argument("--check-pr-title", default="", help="Validate a PR title only and exit.")
@@ -807,10 +886,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--head", default="", help="Head commit SHA for commit/diff leak scanning.")
     ap.add_argument("--only", default="", help="Comma-separated subset of steps to run.")
     ap.add_argument("--fix", action="store_true", help="Run deterministic autofixes before checks (live working tree only).")
-    ap.add_argument("--write-receipt", action="store_true", help="Write signed commit receipt on green --profile push.")
+    ap.add_argument("--write-receipt", action="store_true", help="Write local commit receipt on green --profile push.")
     ap.add_argument("--check-receipt", action="store_true", help="Check cached commit receipt for --ref and exit.")
+    ap.add_argument("--denylist", default=os.environ.get("PRIVACY_DENYLIST_PATH", ""), help="Optional external privacy denylist path (forwarded to boundary gate and Linux backends).")
     ap.add_argument("--skip-git-history", action="store_true", help="Internal flag when running inside a .git-less clean archive.")
-    ap.add_argument("--strict", action="store_true", help="Fail closed on missing tools or warnings.")
+    ap.add_argument("--strict", action="store_true", help="Fail closed on missing tools, denylist, or diff ranges.")
     ap.add_argument("--json", dest="as_json", action="store_true", help="Emit single-line JSON report to stdout.")
     args = ap.parse_args(argv)
 
@@ -821,7 +901,15 @@ def main(argv: list[str] | None = None) -> int:
         ok_t, msg_t = check_title_area(args.check_pr_title)
         r_b = _run_step(
             "boundary-title",
-            [sys.executable, str(repo / "tools/agx/check_public_boundary.py"), "--root", str(repo), "--pr-title", args.check_pr_title],
+            [
+                sys.executable,
+                str(repo / "tools/agx/check_public_boundary.py"),
+                "--root",
+                str(repo),
+                *(["--denylist", args.denylist] if args.denylist else []),
+                "--pr-title",
+                args.check_pr_title,
+            ],
             cwd=repo,
             timeout=30,
         )
@@ -835,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     profile = "push" if args.pre_push else args.profile
-    mode = "push" if (args.pre_push or profile == "push") else args.mode
+    mode = args.mode or ("push" if (args.pre_push or profile == "push") else ("ci" if profile == "ci" else "repo"))
     write_rec = args.write_receipt or args.pre_push
     only_list = [s.strip() for s in args.only.split(",") if s.strip()] if args.only else None
     branch = args.branch or current_branch(repo)
@@ -869,6 +957,8 @@ def main(argv: list[str] | None = None) -> int:
             mode=mode,
             only=only_list,
             skip_git_history_in_boundary=args.skip_git_history,
+            denylist=args.denylist,
+            strict=args.strict,
         )
         payload = {
             "ok": ok,
@@ -892,6 +982,9 @@ def main(argv: list[str] | None = None) -> int:
         r_mb = _git(repo, "merge-base", "origin/main", commit_sha)
         if r_mb.returncode == 0 and r_mb.stdout.strip() and r_mb.stdout.strip() != commit_sha:
             base_sha = r_mb.stdout.strip()
+        else:
+            r_p = _git(repo, "rev-parse", "--verify", f"{commit_sha}~1")
+            base_sha = r_p.stdout.strip() if (r_p.returncode == 0 and r_p.stdout.strip()) else ("0" * 40)
 
     try:
         backend, detail = detect_backend(args.backend, require_linux=args.require_linux)
@@ -909,6 +1002,8 @@ def main(argv: list[str] | None = None) -> int:
             branch=branch,
             pr_title=args.pr_title,
             only=only_list,
+            denylist=args.denylist,
+            strict=args.strict,
         )
         # Also run host git-blob hygiene (case collisions, raw CRLF, +x) & git-history boundary scan
         if not only_list or "blob-hygiene" in only_list:
@@ -923,7 +1018,9 @@ def main(argv: list[str] | None = None) -> int:
             })
             ok = ok and ok_bh
             payload["ok"] = ok
-        if base_sha and not args.skip_git_history:
+        if base_sha and not args.skip_git_history and (
+            not only_list or "boundary" in only_list or "boundary-history" in only_list
+        ):
             gdir = git_common_dir(repo)
             hist_res = _run_step(
                 "boundary-history",
@@ -937,6 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
                     "--mode",
                     "push",
                     "--strict",
+                    *(["--denylist", args.denylist] if args.denylist else []),
                     "--branch",
                     branch,
                     "--base",
@@ -961,6 +1059,8 @@ def main(argv: list[str] | None = None) -> int:
             base=base_sha,
             head=commit_sha,
             only=only_list,
+            denylist=args.denylist,
+            strict=args.strict,
         )
         if not only_list or "blob-hygiene" in only_list:
             t_bh = time.monotonic()
@@ -997,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[agx-ci-mirror] ERROR: {payload['error']}", file=sys.stderr)
         _print_report(payload.get("results", []), backend=backend, profile=profile, total_s=time.monotonic() - t0)
         if ok and payload.get("receipt"):
-            print(f"[agx-ci-mirror] SIGNED RECEIPT: {payload['receipt']}")
+            print(f"[agx-ci-mirror] RECEIPT: {payload['receipt']}")
     return 0 if ok else 1
 
 

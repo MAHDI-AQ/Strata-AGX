@@ -456,8 +456,18 @@ inline bool load_safetensors_f32(const std::string& path, std::map<std::string, 
             return false;
         }
         const std::string& dtype = it_dt->second.str;
-        const uint64_t off0 = static_cast<uint64_t>(it_of->second.arr[0].num);
-        const uint64_t off1 = static_cast<uint64_t>(it_of->second.arr[1].num);
+        const auto& j_off0 = it_of->second.arr[0];
+        const auto& j_off1 = it_of->second.arr[1];
+        constexpr double kMaxExactIntDouble = 9007199254740992.0;  // 2^53
+        if (j_off0.type != JsonVal::kNum || j_off1.type != JsonVal::kNum ||
+            !std::isfinite(j_off0.num) || !std::isfinite(j_off1.num) ||
+            j_off0.num < 0.0 || j_off1.num < 0.0 ||
+            j_off0.num > kMaxExactIntDouble || j_off1.num > kMaxExactIntDouble) {
+            err = "lora: non-finite or out-of-range tensor offsets for " + name;
+            return false;
+        }
+        const uint64_t off0 = static_cast<uint64_t>(j_off0.num);
+        const uint64_t off1 = static_cast<uint64_t>(j_off1.num);
         if (off1 < off0 || data_base > file_size || off1 > file_size - data_base) {
             err = "lora: tensor offsets invalid for " + name;
             return false;
@@ -468,6 +478,11 @@ inline bool load_safetensors_f32(const std::string& path, std::map<std::string, 
         HostTensor ht;
         uint64_t nelem = 1;
         for (const auto& d : it_sh->second.arr) {
+            if (d.type != JsonVal::kNum || !std::isfinite(d.num) ||
+                d.num < 0.0 || d.num > kMaxExactIntDouble) {
+                err = "lora: non-finite or out-of-range shape dimension for " + name;
+                return false;
+            }
             const int64_t dim = static_cast<int64_t>(d.num);
             if (dim < 0 || (dim > 0 && nelem > (nbytes / elem_bytes) / static_cast<uint64_t>(dim))) {
                 err = "lora: invalid shape for " + name;
@@ -607,13 +622,16 @@ inline bool load_peft_lora_host(const std::string& path, float user_scale, int64
             err = "lora: invalid shapes at layer " + std::to_string(layer) + " (" + pair.mod_suffix + ")";
             return false;
         }
-        const int rank = static_cast<int>(ta.shape[0]);
-        const int in_dim = static_cast<int>(ta.shape[1]);
-        const int out_dim = static_cast<int>(tb.shape[0]);
-        if (rank <= 0 || rank > max_rank || in_dim <= 0 || out_dim <= 0) {
+        constexpr int64_t kMaxIntDim = static_cast<int64_t>(std::numeric_limits<int>::max());
+        if (ta.shape[0] <= 0 || ta.shape[0] > static_cast<int64_t>(max_rank) ||
+            ta.shape[1] <= 0 || ta.shape[1] > kMaxIntDim ||
+            tb.shape[0] <= 0 || tb.shape[0] > kMaxIntDim) {
             err = "lora: unsupported dimensions at layer " + std::to_string(layer);
             return false;
         }
+        const int rank = static_cast<int>(ta.shape[0]);
+        const int in_dim = static_cast<int>(ta.shape[1]);
+        const int out_dim = static_cast<int>(tb.shape[0]);
         if (geo != nullptr && geo->validate_geometry) {
             const int64_t exp_in = geo->expected_in[static_cast<int>(tgt)];
             const int64_t exp_out = geo->expected_out[static_cast<int>(tgt)];

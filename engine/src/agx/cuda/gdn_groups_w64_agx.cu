@@ -34,10 +34,11 @@ constexpr int kRG = 4;
 constexpr int kRPG = kS / kRG;  // 32
 constexpr int kCols8 = 8;
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
-#define STRATA_AGX_GDN_GRID_CONST const
-#else
+#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
 #define STRATA_AGX_GDN_GRID_CONST const __grid_constant__
+#else
+#define STRATA_AGX_GDN_GRID_CONST const
 #endif
 
 struct GdnQ81Agx {
@@ -102,7 +103,7 @@ __device__ __forceinline__ int32_t gdn_w64_ind_ld_i8(const int8_t* base, int idx
 #endif
 }
 
-// Pass 1: 512*groups.n CTAs (WARPS=1, 0 __syncthreads(), 0 spills on sm_86/sm_89).
+// Pass 1: 512*groups.n CTAs (WARPS=1, 0 __syncthreads(), 0 B ptxas reg-spills on sm_86/sm_89).
 // - CH=1: single-token fast path (1 KiB SMEM if OUT, 512 B if !OUT).
 // - CH=4: double-buffered cp.async.cg 4-token pipeline (8 KiB SMEM if OUT, 4 KiB if !OUT).
 // - RO_STATE=true (verify): __ldg state loads (stays warm in L2 for imminent commit), no state write.

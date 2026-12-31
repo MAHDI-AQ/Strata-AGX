@@ -17,7 +17,7 @@ import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
-from serve.frontend import CALL_START, THINK_END
+from serve.frontend import CALL_START, Event, OutputParser, THINK_END
 
 # Default tool-call openers by model family / dialect.
 FAMILY_TOOL_OPENERS: dict[str, tuple[str, ...]] = {
@@ -232,7 +232,7 @@ class ThinkToolBudgetGuard:
         if (ticks + line.count("`")) % 2 == 1:
             return True
         after = buf[pos + len(self.think_end):]
-        # S63/S66: paired literal `<think>...</think>` prose reference on current line
+        # Paired literal `<think>...</think>` prose reference on current line
         open_pos = line.rfind("<think>")
         if open_pos >= 0 and open_pos > line.rfind(self.think_end) and line[:open_pos].strip():
             if after and after[0] not in "\r\n":
@@ -445,9 +445,55 @@ class GuardedParserProxy:
                 if not getattr(inner, "pending", None):
                     guard.in_thinking = False
 
+    def _try_fast_plain_feed(self, inner: Any, guard: ThinkToolBudgetGuard, piece: str) -> list[Any] | None:
+        """Guarded O(1) plain-token fast path for `OutputParser` inside `GuardedParserProxy`.
+
+        Strictly enforces the P0 parser guardrails:
+          - Fires ONLY when `type(inner) is OutputParser`, `not _held`, `not buf`, `not pending`,
+            `state in ('content', 'reasoning')`, and `piece` contains none of `'<'`, `'\\n'`, or ``'`'``.
+          - ALWAYS invokes `guard.observe(piece)` so `<think>` / `answer_room` tracking never drifts.
+        """
+        if (
+            type(inner) is not OutputParser
+            or not piece
+            or "<" in piece
+            or "\n" in piece
+            or "`" in piece
+            or inner._held
+            or inner.buf
+            or inner.pending
+            or guard.ended_by_tool_call
+            or guard.pending_opener
+            or guard._tail
+            or not guard._all_lt_markers
+        ):
+            return None
+        st = inner.state
+        if st == "reasoning":
+            guard.has_schemas = bool(inner.schemas)
+            if not guard.ended_by_think_close and not guard.in_thinking:
+                guard.in_thinking = True
+                guard.think_budget_terminated = False
+            guard.observe(piece, is_special_think_end=False)
+            return [Event("reasoning", inner._track(piece))]
+        if (
+            st == "content"
+            and not guard.in_thinking
+            and not getattr(inner, "_strip_glued_think", False)
+            and not inner.lead
+            and (not (inner.recover and inner.schemas) or bool(piece.strip(" \t")))
+        ):
+            guard.has_schemas = bool(inner.schemas)
+            guard.observe(piece, is_special_think_end=False)
+            return [Event("content", inner._track(piece))]
+        return None
+
     def feed(self, delta: str):
         inner = object.__getattribute__(self, "_inner")
         guard = object.__getattribute__(self, "_guard")
+        fast = self._try_fast_plain_feed(inner, guard, delta)
+        if fast is not None:
+            return fast
         was_dyn = self._prepare_guard_before_feed(inner, guard, delta, is_special_think_end=False)
         events = inner.feed(delta)
         self._reconcile_guard_after_feed(inner, guard, was_dyn)
@@ -456,6 +502,10 @@ class GuardedParserProxy:
     def feed_token(self, piece: str, *, is_special: bool = False):
         inner = object.__getattribute__(self, "_inner")
         guard = object.__getattribute__(self, "_guard")
+        if not is_special:
+            fast = self._try_fast_plain_feed(inner, guard, piece)
+            if fast is not None:
+                return fast
         is_te = bool(is_special and guard.think_end in piece)
         was_dyn = self._prepare_guard_before_feed(inner, guard, piece, is_special_think_end=is_te)
         fn = getattr(inner, "feed_token", None)

@@ -1,28 +1,9 @@
 #pragma once
-// include/strata/agx/vit_fp8_kgrp128.hpp - Ada (sm_89) K_GRP=128 Block-Scaled FP8 E4M3
-// Tensor-Core GEMM (`QMMA.16832.F32.E4M3.E4M3`) & Multi-Level Endpoint Protection for Vision
-// Transformer (`STRATA_VIT_FP8_TC=3`, `STRATA_VIT_FP8_PROTECT_ENDS=0..3`, default=0).
-//
-// Pure C++17 header: safe to include from standalone `strata_vit_own` (`terminal/tools/vision/own/`)
-// and host CPU unit tests WITHOUT linking `strata_core` or CUDA headers.
-//
-// Key Architectural Invariants:
-//   - Group-wise K_GRP=128 FP8 E4M3 quantization (1 FP32 scale per 128 K-elements) isolates
-//     post-GELU activation outliers (e.g. ffn_down K=4304) within local 128-channel tiles instead
-//     of collapsing an entire 4,304-channel row under one per-row scale.
-//   - Prime-269 zero-padding: `4304 = 16 * 269` (`4304 % 128 == 80`) is zero-padded to
-//     `K_pad = ceil128(K) = 4352 = 34 * 128` in BOTH offline weight packing and runtime
-//     1-warp=128-elem zero-SMEM activation quantization (`k < K ? val : 0.0f`), eliminating OOB
-//     reads, NaNs, and inner-loop tail predicates.
-//   - Group-major scale tables (`scale_x[n_grp, M]`, `scale_w[n_grp, N]`) guarantee 100% coalesced
-//     scale loads inside the `QMMA` K-loop.
-//   - Multi-level endpoint protection (`STRATA_VIT_FP8_PROTECT_ENDS`):
-//       * 0: Patch embedding (`patch_embd`) always protected in FP32/FP16.
-//       * 1: Also protect `blk.0.*` and `blk.26.*` in FP16.
-//       * 2: Also protect spatial merger `mm.0.*` and `mm.2.*` (only ~1.8% of ViT FLOPs).
-//       * 3: Also protect `blk.1.*` and `blk.25.*` in FP16.
-//   - Clean sm_86 fallback: all `e4m3`/`QMMA` PTX is fenced under `__CUDA_ARCH__ >= 890`; runtime
-//     `cc < 89` returns `false` so callers run exact FP16 `cublasGemmEx`.
+// include/strata/agx/vit_fp8_kgrp128.hpp - sm_89 K_GRP=128 block-scaled FP8 E4M3 Tensor-Core GEMM
+// (`STRATA_VIT_FP8_TC=3`, `STRATA_VIT_FP8_PROTECT_ENDS=0..3`, default 0) for ViT.
+// Pure C++17 header (no `strata_core` or CUDA header dependency). Zero-pads K to ceil128(K)
+// (e.g. 4304 -> 4352), stores group-major scales (`scale_x[n_grp, M]`, `scale_w[n_grp, N]`),
+// protects patch_embd and optional endpoint layers in FP16, and falls back to cuBLAS FP16 on cc < 89.
 
 #include <algorithm>
 #include <cmath>

@@ -676,6 +676,7 @@ struct Out {
     }
     bool read_failed = false;
     std::string read_error;
+    std::string serialize_error;
 };
 
 void put_kv_header(Out& o, int format, int64_t cells, int64_t heads, int64_t head_dim, int64_t page_size,
@@ -684,6 +685,7 @@ void put_kv_header(Out& o, int format, int64_t cells, int64_t heads, int64_t hea
 }
 
 void put_checkpoint(Out& o, const ConversationCheckpoint& c, const std::array<int64_t, 18>* geom = nullptr) {
+    if (!o.ok) return;
     o.vec(c.ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
@@ -693,9 +695,12 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c, const std::array<in
 #ifdef STRATA_AGX_EXT
     if (c.gdn_l2_compressed) {
         std::string derr;
-        if (gdn_l2_decompress_raw_bytes(gdn_src->data(), gdn_src->size(), c.gdn_uncompressed_bytes, gdn_l2_raw, derr)) {
-            gdn_src = &gdn_l2_raw;
+        if (!gdn_l2_decompress_raw_bytes(gdn_src->data(), gdn_src->size(), c.gdn_uncompressed_bytes, gdn_l2_raw, derr)) {
+            o.ok = false;
+            o.serialize_error = derr.empty() ? "gdn L2 decompress failed" : ("gdn L2 decompress: " + derr);
+            return;
         }
+        gdn_src = &gdn_l2_raw;
     }
 #endif
     o.vec(geom ? STRATA_AGX_OR(strata::agx::gdn_conv_file_save_view_agx(*gdn_src, *geom, gdn_tr), *gdn_src) : *gdn_src); o.vec(ckpt_ple(c)); o.vec(ckpt_tails(c)); o.vec(ckpt_dead(c)); o.vec(ckpt_block_pos(c));
@@ -1127,6 +1132,10 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     Out sizing;
     put_payload(sizing, image, sources);
+    if (!sizing.ok && !sizing.overflow) {
+        error = "session file: " + (sizing.serialize_error.empty() ? std::string("failed to serialize conversation state") : sizing.serialize_error);
+        return false;
+    }
     if (sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||
         sizing.n + kHeader + kTrailer > (uint64_t) std::numeric_limits<size_t>::max()) {
         error = "session file: the state is too large for this build";
@@ -1178,9 +1187,14 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     ok = f.finish(opt.durable) && ok;
     std::string why;
     if (!ok) {
-        why = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
-                              : f.error();
-        st.error = out.read_failed ? SessionError::io : f.kind();
+        if (!out.serialize_error.empty()) {
+            why = out.serialize_error;
+            st.error = SessionError::invalid;
+        } else {
+            why = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
+                                  : f.error();
+            st.error = out.read_failed ? SessionError::io : f.kind();
+        }
     } else {
         if (opt.phase) opt.phase("publish", total);
         if (pub.publish(why, opt.durable, st, fault)) {

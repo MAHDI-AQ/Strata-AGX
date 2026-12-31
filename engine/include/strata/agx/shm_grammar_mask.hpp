@@ -1,30 +1,11 @@
 #pragma once
-// include/strata/agx/shm_grammar_mask.hpp - Lock-free zero-copy shared-memory grammar bitmask pool.
+// include/strata/agx/shm_grammar_mask.hpp - Shared-memory grammar bitmask pool (`STRATA_SHM_GRAMMAR_MASK=1`, default 0).
 //
-// Eliminates per-step base64 encoding/decoding and multi-megabyte ASCII pipe traffic during
-// constrained decoding (`STRATA_SHM_GRAMMAR_MASK=1`, default 0 = byte-identical stdio `MQ`/`MK`/`MKN`).
-//
-// Binary ABI (shared bit-for-bit with `terminal/serve/agx/shm_grammar_mask.py`):
-//   - Global header (`256 B`, 4 x 64 B cachelines, `magic = 0x4B534D57u`):
-//       CL0 [0..63]   : immutable pool geometry (`max_slots`, `max_rows_per_slot`, `vocab_size`,
-//                       `words_per_row`, `row_stride_bytes`, `slot_ctrl_offset`, `slab_offset`,
-//                       `total_bytes`, `server_pid`, `engine_pid`, `flags`)
-//       CL1 [64..127] : server-owned lifecycle & telemetry atomics
-//       CL2 [128..191]: engine-owned lifecycle & telemetry atomics
-//       CL3 [192..255]: reserved
-//   - Per-slot cacheline-split control block (`128 B`, 2 x 64 B cachelines, `ShmGrammarSlotCtrl[max_slots]`):
-//       CL0 [0..63]   : server-owned (`published_seq` release-stored LAST, `req_gen`, `phase`,
-//                       `num_rows`, `active_buf`, `n_cut_ids`, `cut_ids[8]`)
-//       CL1 [64..127] : engine-owned (`consumed_seq` release-stored after copy/H2D stage,
-//                       `engine_req_gen`, `draft_count`, `engine_flags`, `draft_ids[10]`)
-//   - Double-buffered (`buf in {0, 1}`) bitmask slab at `slab_offset`:
-//       Each row is `words_per_row * 4 B` (rounded to a 64 B cacheline multiple; e.g., 248,320 vocab ->
-//       7,760 uint32 words = 31,040 B = 485 x 64 B). Every row starts on a 64 B boundary.
-//
-// Safety invariants:
-//   - Strict `req_gen` validation on every consume prevents recycled-slot mask leakage.
-//   - POSIX `shm_open` (`0600`) + immediate `shm_unlink()` once peer attaches (+ Linux `memfd_create`
-//     fallback); fail-closed on Windows or ABI mismatch -> byte-identical stdio fallback.
+// Replaces per-step base64 stdio grammar mask traffic with a cacheline-isolated double-buffered
+// SHM pool (lock-free atomic slot publish/consume; mutex-guarded pool attach/detach lifecycle).
+// Binary ABI (256 B header `magic = 0x4B534D57u`, 128 B per-slot ctrl, 64 B-aligned bitmask slab)
+// matches `terminal/serve/agx/shm_grammar_mask.py`; validates `req_gen` per consume and falls back
+// to stdio on Windows or ABI mismatch.
 
 #include <atomic>
 #include <cstddef>

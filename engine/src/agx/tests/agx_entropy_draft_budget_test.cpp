@@ -267,7 +267,7 @@ void test_suite3_hysteresis_anti_oscillation_and_phase_transitions() {
         CHECK(ctrl.slot_state(2).tier_transitions <= 8, "total tier transitions tightly bounded (<= 8 across 4 phases)");
     }
 
-    // 3d. Acceptance-only mode (no Top-64 logits): 3 consecutive rejections -> skip, periodic probe wakes up!
+    // 3d. Acceptance-only mode (no Top-64 logits): 3 consecutive rejections -> skip, periodic probe wakes up.
     {
         EntropyDraftBudgetController ctrl{};
         for (int i = 0; i < 3; ++i) ctrl.observe_verdict(4, 1, 1, 0, false);
@@ -370,8 +370,8 @@ void test_suite4_laminar_knapsack_optimality_and_cross_group_reallocation() {
             in[b].room = 3;
             in[b].avail_drafts = -1;
         }
-        // Budget = 30 rows total (naive 30/2 = 15/group would starve Group 0 to d=1.5!).
-        // Global laminar knapsack gives Group 0 all 24 rows (6x4) and Group 1 6 rows (6x1, 100% skip)!
+        // Budget = 30 rows total (naive 30/2 = 15/group would starve Group 0 to d=1.5).
+        // Global laminar knapsack gives Group 0 all 24 rows (6x4) and Group 1 6 rows (6x1, 100% skip)
         const auto alloc = ctrl.allocate_batch(in, 12, 30, 32, 3, false);
         CHECK(alloc.total_batch_rows == 30, "cross-group uses exact 30 rows");
         CHECK(alloc.group_rows[0] == 24 && alloc.group_rows[1] == 6,
@@ -411,7 +411,7 @@ void test_suite5_zero_graph_key_explosion_stress() {
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     std::normal_distribution<float> jitter(0.0f, 0.12f);
 
-    // 24 slots across 4 groups x 6 slots with dynamic regime switches across 2,000 steps!
+    // 24 slots across 4 groups x 6 slots with dynamic regime switches across 2,000 steps.
     // Mode: 0 = <think>, 1 = prose, 2 = deterministic code
     int mode[24]{};
     uint64_t req_gen[24]{};
@@ -813,7 +813,7 @@ void test_suite8_d0_to_d6_sam_and_cliff_guard() {
     using namespace strata::agx;
     namespace ps = strata::program::piped_spec;
 
-    // 8a. Hard constants: kAdaptiveMaxMtpDrafts == 5 (NOT 4!) and SAM span ceiling == 6 (T=7 <= 8)
+    // 8a. Hard constants: kAdaptiveMaxMtpDrafts == 5 (NOT 4) and SAM span ceiling == 6 (T=7 <= 8)
     CHECK(ps::kAdaptiveMaxMtpDrafts == 5, "kAdaptiveMaxMtpDrafts MUST equal 5 (not 4)");
     CHECK(kEntropyMaxMtpDrafts == 5, "kEntropyMaxMtpDrafts MUST equal 5 (matches kAdaptiveMaxMtpDrafts)");
     CHECK(kEntropyMaxSamDrafts == 6, "kEntropyMaxSamDrafts MUST equal 6 (D=6 SAM spans)");
@@ -864,7 +864,7 @@ void test_suite8_d0_to_d6_sam_and_cliff_guard() {
                 hc_ctrl.observe_verdict(b, 200 + b, 3, 3, true, 0.95f, 0.15f);
             }
         }
-        // Case 1: All 6 slots have confident D=6 SAM spans; t32_dense_exact_on=false -> strictly <= 12 rows!
+        // Case 1: All 6 slots have confident D=6 SAM spans; t32_dense_exact_on=false -> strictly <= 12 rows.
         EntropySlotInput g6_sam[6]{};
         for (int b = 0; b < 6; ++b) {
             g6_sam[b].slot_id = b; g6_sam[b].group_id = 0; g6_sam[b].active = true;
@@ -878,7 +878,7 @@ void test_suite8_d0_to_d6_sam_and_cliff_guard() {
               "HC g=6 (!t32_dense_exact_on) strictly guards D>3 at <= 12 rows (never crosses T=12->18 cliff)");
         CHECK(a_tight.cliff_capped_slots > 0, "Cliff guard reports capped slots when 6x D=6 exceeds T=12");
 
-        // Case 2: Same 6 slots with t32_dense_exact_on=true, wide_hc_unlock=false -> strictly <= 16 (< T=18 cliff!)
+        // Case 2: Same 6 slots with t32_dense_exact_on=true, wide_hc_unlock=false -> strictly <= 16 (< T=18 cliff)
         EntropyCliffGuardContext c_hc_16 = c_hc_tight;
         c_hc_16.t32_dense_exact_on = true;
         const auto a_16 = hc_ctrl.allocate_batch_guarded(g6_sam, 6, 96, 32, c_hc_16, false);
@@ -886,7 +886,7 @@ void test_suite8_d0_to_d6_sam_and_cliff_guard() {
               "HC g=6 (t32_dense_exact_on=true, !wide_hc_unlock) strictly guards <= 16 (< T=18 cliff)");
         CHECK(a_16.cliff_capped_slots > 0, "Cliff guard caps 6x D=6 strictly below T=18");
 
-        // Case 3: Pure MTP coding slots at HC (c_active=24, g_active=6) MUST stay D <= 3 even with wide_hc_unlock!
+        // Case 3: Pure MTP coding slots at HC (c_active=24, g_active=6) MUST stay D <= 3 even with wide_hc_unlock.
         EntropySlotInput g6_mtp[6]{};
         for (int b = 0; b < 6; ++b) {
             g6_mtp[b].slot_id = b; g6_mtp[b].group_id = 0; g6_mtp[b].active = true;
@@ -900,7 +900,7 @@ void test_suite8_d0_to_d6_sam_and_cliff_guard() {
         }
 
         // Case 4: Mixed 6-slot group (4x <think> H>=1.8 D=0 + 1x prose + 1x confident SAM D=6):
-        // Freed <think> rows allow the SAM sibling to reach full D=6 inside T<=12 (tight) & T<=16!
+        // Freed <think> rows allow the SAM sibling to reach full D=6 inside T<=12 (tight) & T<=16.
         EntropyDraftBudgetController mix_ctrl{};
         for (int r = 0; r < 6; ++r) {
             for (int b = 0; b < 4; ++b) mix_ctrl.observe_verdict(b, 300 + b, 1, 0, true, 0.28f, 2.20f);

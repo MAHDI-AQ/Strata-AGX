@@ -11,6 +11,7 @@
 //   immutability and 0-ULP numerical identity.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -101,6 +102,38 @@ template <class Checkpoint>
 inline void ckpt_reset_shared(Checkpoint& c) {
     c.shared_payload.reset();
     for (auto& part : c.stage_parts) ckpt_reset_shared(part);
+}
+
+/// Join all in-flight async D2H copies for stage 0 and every `stage_parts` entry strictly BEFORE
+/// moving local byte vectors into an immutable shared payload. Guarantees no async D2H writer can
+/// race an immutable `CheckpointSharedPayload`.
+template <class Checkpoint, class JoinStageFn>
+inline void ckpt_join_and_freeze_shared(Checkpoint& c, JoinStageFn&& join_stage) {
+    if (!c.shared_payload) {
+        join_stage(c);
+    }
+    for (auto& part : c.stage_parts) {
+        if (!part.shared_payload) {
+            join_stage(part);
+        }
+    }
+    ckpt_freeze_shared(c);
+}
+
+/// Predicate for self-prefix `park_slot` elision when `STRATA_CKPT_COW=1`:
+/// true when an inactive, clean, text-only cached slot already holds a prefix of `target`
+/// with matching control-vector state and no richer parked chain would be superseded.
+template <class Slot, class SupersedesFn>
+inline bool ckpt_can_elide_self_prefix_park(
+    const Slot& sl,
+    const std::vector<int32_t>& target,
+    bool target_has_imgs,
+    bool cvec_cached,
+    SupersedesFn&& supersedes_richer) {
+    return !sl.active && sl.cached && !sl.tainted && !sl.img && !target_has_imgs &&
+           sl.cvec == cvec_cached && !sl.ids.empty() && sl.ids.size() <= target.size() &&
+           std::equal(sl.ids.begin(), sl.ids.end(), target.begin()) &&
+           !supersedes_richer(sl);
 }
 
 }  // namespace strata::core

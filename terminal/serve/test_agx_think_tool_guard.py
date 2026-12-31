@@ -1052,8 +1052,8 @@ class TestDefaultOffAndGuardLatchRegressions(unittest.TestCase):
         self.assertIsInstance(fallback_ctrl.mask_provider, JsonRootMaskProvider)
 
 
-class TestS63S66FrontendIntelligenceFixes(unittest.TestCase):
-    """Regression & parity suite for all 5 S63/S66 `frontend.py` serving-intelligence fixes."""
+class TestFrontendParserIntelligenceFixes(unittest.TestCase):
+    """Regression & parity suite for all 5 `frontend.py` serving-intelligence fixes."""
 
     TOOLS = [
         {
@@ -1090,7 +1090,7 @@ class TestS63S66FrontendIntelligenceFixes(unittest.TestCase):
             self.assertEqual((r, c, tcs), base, f"chunk-split drift at step={step}")
         return base
 
-    def test_s63_midline_glued_think_transition_stripped_across_all_splits(self):
+    def test_midline_glued_think_transition_stripped_across_all_splits(self):
         """Mid-line `</think><think>` and boundary `</think><think>` must never leak into content."""
         # Case 1: mid-line glued `</think><think>` inside answer
         text1 = "First plan.</think>Checking.</think><think>Final answer."
@@ -1138,7 +1138,7 @@ class TestS63S66FrontendIntelligenceFixes(unittest.TestCase):
             _rp, cp, _ = self._run_splits("Plan.\n</think>\n\n" + prose)
             self.assertEqual(cp, prose)
 
-    def test_s63_prose_think_pair_and_special_token_edge_cases(self):
+    def test_prose_think_pair_and_special_token_edge_cases(self):
         """Unquoted prose `<think>...</think>,` inside reasoning must stay reasoning even on special token 248069;
         backtick edge cases (`x</think>`, `draft `foo</think>`) must close cleanly."""
         from serve.frontend import OutputParser
@@ -1176,7 +1176,7 @@ class TestS63S66FrontendIntelligenceFixes(unittest.TestCase):
             r_bt, c_bt, _ = self._run_splits(sample)
             self.assertEqual((r_bt, c_bt), (want_r, want_c), sample)
 
-    def test_s63_json_tool_call_accepts_tool_key_only_when_declared_and_name_absent(self):
+    def test_json_tool_call_accepts_tool_key_only_when_declared_and_name_absent(self):
         from serve.frontend import json_tool_call
 
         schemas = {"git_diff_stat": self.TOOLS[0]}
@@ -1197,7 +1197,7 @@ class TestS63S66FrontendIntelligenceFixes(unittest.TestCase):
         self.assertIsNotNone(tc2)
         self.assertEqual(tc2.name, "git_diff_stat")
 
-    def test_s66_enable_thinking_string_false_and_qwen4_override(self):
+    def test_enable_thinking_string_false_and_qwen4_override(self):
         import serve.frontend as fe
 
         prev_family = fe._FAMILY

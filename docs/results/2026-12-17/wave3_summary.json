@@ -1,8 +1,8 @@
 {
-  "schema_version": "agx-wave3-closure-summary/v1",
+  "schema_version": "agx-milestone3-closure-summary/v1",
   "generated_at": "2026-12-17",
   "git_sha": "da462267f",
-  "wave3_engine_sha": "a177cac45",
+  "milestone3_engine_sha": "a177cac45",
   "vanilla_git_sha": "c6957016d",
   "hardware": {
     "gpus": "4x NVIDIA RTX 4090 (24 GiB GDDR6X, Ada Lovelace sm_89)",
@@ -409,28 +409,28 @@
     "humaneval_plus": {
       "agx_pct": 80.49,
       "agx_correct": 132,
-      "agx_pre_wave3_pct": 79.27,
+      "agx_pre_milestone3_pct": 79.27,
       "n": 164,
       "agx_git_sha": "a177cac45"
     },
     "livebench_reasoning": {
       "agx_pct": 87.0,
       "agx_correct": 174,
-      "agx_pre_wave3_pct": 86.5,
+      "agx_pre_milestone3_pct": 86.5,
       "n": 200,
       "agx_git_sha": "a177cac45"
     },
     "mrcr_400k": {
       "agx_pct": 86.46,
       "agx_correct": 83,
-      "agx_pre_wave3_pct": 87.5,
+      "agx_pre_milestone3_pct": 87.5,
       "n": 96,
       "agx_git_sha": "da462267f"
     },
     "bfcl_full": {
       "agx_pct": 83.51,
       "agx_correct": 4218,
-      "agx_pre_wave3_pct": 84.08,
+      "agx_pre_milestone3_pct": 84.08,
       "n": 5051,
       "agx_git_sha": "a177cac45"
     },

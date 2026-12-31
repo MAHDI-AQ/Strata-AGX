@@ -512,7 +512,7 @@ private:
     bool short_live_on_ = false;
 #ifdef STRATA_AGX_EXT
     void init_split_shortlist_agx(const NativeHead* head, const std::vector<int32_t>& vocab);
-    void observe_split_shortlist_agx(const int32_t* add, int n_add, int dst_off);
+    bool observe_split_shortlist_agx(const int32_t* add, int n_add, int dst_off);
     const NativeHead* split_head_agx_ = nullptr;
 #endif
     std::vector<uint8_t> short_in_base_;

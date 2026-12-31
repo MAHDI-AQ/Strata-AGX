@@ -1,23 +1,8 @@
-// src/agx/cuda/moe_prefill_ws_agx.cu - 2P/8C (320T, BM=64, BN=64, BK=256) Warp-Specialized
-// INT8 Tensor Core MoE Prefill Sidecar for ALL 40/40 layers (IQ4_XS, Q4_K, Q3_K, Q2_K) on
-// sm_86 & sm_89 (`STRATA_PF_MOE_WS=1`, default 0 = OFF).
-//
-// Forked strictly from `moe_prefill_kscalar_v3_agx.cu` (never reuses kscalar_v3 mode 2/3):
-//   - 320 threads = 2 Producer warps (Warps 0..1, 64T) + 8 Consumer warps (Warps 2..9, 4W x 2T):
-//       * Producers execute 16B coalesced plain cp.async.cg/ca (ZERO .L2::cache_hint!) into
-//         1-stage W_raw[1][64][kWRowStride] + 3-stage XOR-swizzled A_q[3][64][64] & A_m[3][64],
-//         run optional non-16B boundary fixup, unpack weights into 3-stage XOR-swizzled
-//         W_u8[3][64][64] + compact 8B W_meta[3][64] (0.0-ULP lossless), and compute Q2_K s16[4].
-//       * Consumers run pure zero-conflict ldmatrix.x4 + back-to-back IMMA.16832 + exact 0-ULP FMA
-//         using kscalar_v3's 16-reg acc[4][4] & epilogue (ZERO __syncthreads() inside K-loop!).
-//   - Exact SMEM <= 42.5 KiB (0 static SMEM, guaranteed >= 2 CTAs/SM on sm_89 & sm_86, fail-closed):
-//       * IQ4_XS: 40,992 B | Q4_K: 42,528 B | Q3_K: 40,992 B | Q2_K: 39,456 B
-//   - Deadlock-free Named Barriers (bar 0..7) across persistent work tiles:
-//       * bar 0: __syncthreads() ONLY for prefix-sum init and epilogue union.
-//       * bar 1..3 (FULL[0..2],  320T): Producers bar.arrive, Consumers bar.sync.
-//       * bar 4..6 (EMPTY[0..2], 320T): Consumers predicate-fenced bar.arrive ONLY when s+3 < kNSteps;
-//         Producers bar.sync ONLY when next_s >= 3 (exact 1:1 count per tile, 0 dangling arrivals!).
-//       * bar 7 (PROD_ONLY, 64T): syncs Producer Warps 0..1 around 1-stage W_raw[0].
+// src/agx/cuda/moe_prefill_ws_agx.cu - 2P/8C (320T, BM=64, BN=64, BK=256) warp-specialized
+// INT8 Tensor Core MoE prefill sidecar (`STRATA_PF_MOE_WS=1`, default 0) for IQ4_XS, Q4_K, Q3_K, Q2_K
+// on sm_86 and sm_89. Two producer warps stage plain `cp.async.cg/ca` and unpack weights into 3-stage
+// XOR-swizzled SMEM (<= 42.5 KiB, >= 2 CTAs/SM); eight consumer warps run `ldmatrix.x4` + `IMMA.16832`
+// synchronized via named barriers `bar 1..7`.
 
 #include "strata/agx/cuda/moe_wide_tc_agx.hpp"
 #include "strata/agx/env_prefill.hpp"
@@ -148,7 +133,7 @@ __device__ __forceinline__ uint32_t ws_lds_u32_al2(const uint8_t* p, bool al4) {
     return ws_lds_u16(p) | (ws_lds_u16(p + 2) << 16);
 }
 
-// Plain cp.async without cache_hint (avoids Trap #2 CUDA 715 illegal instruction).
+// Plain cp.async without cache_hint (avoids illegal instruction on sm_86/sm_89).
 __device__ __forceinline__ void ws_cp16_cg(void* dst_smem, const void* src_glob, int z_bytes) {
     const uint32_t sm = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
@@ -366,7 +351,7 @@ moe_prefill_ws_kernel(const __grid_constant__ WsBlobBatch b,
     constexpr size_t kWRowLoadB  = ws_w_row_load_bytes<WT>();        // 144 / 144 / 128 / 96 B
     constexpr size_t kWRowStride = ws_w_row_stride<WT>();            // 144 / 144 / 144 / 96 B
     constexpr int kWSegs         = static_cast<int>(kWRowLoadB / 16u);  // 9 / 9 / 8 / 6
-    constexpr size_t kWRawB      = 1u * 64u * kWRowStride;           // 1-stage W_raw!
+    constexpr size_t kWRawB      = 1u * 64u * kWRowStride;           // 1-stage W_raw.
     constexpr size_t kWu8StageB  = 64u * 64u;                        // 4,096 B
     constexpr size_t kWu8B       = 3u * kWu8StageB;                  // 12,288 B
     constexpr size_t kAqStageB   = 64u * 64u;                        // 4,096 B
@@ -535,7 +520,7 @@ moe_prefill_ws_kernel(const __grid_constant__ WsBlobBatch b,
             const uintptr_t safe_mat_lo = GU ? blob_u : (blob_u + g.down_off);
             const uintptr_t safe16 = (safe_mat_lo + 15u) & ~uintptr_t(15);
 
-            // Cache 4 activation source row IDs in scalar registers (0 src[] LDGs, 0 stack frame!).
+            // Cache 4 activation source row IDs in scalar registers (0 src[] LDGs, 0 stack frame).
             const int r_act0 = p_tid >> 2;   // 0..15
             const int c_act  = p_tid & 3;    // 0..3
             auto fetch_arow = [&](int r) -> int {
@@ -562,7 +547,7 @@ moe_prefill_ws_kernel(const __grid_constant__ WsBlobBatch b,
 
             auto load_w_raw_sb = [&](int sb) {
                 // Exact 64 * kWSegs chunks across 64 threads -> kWSegs passes, coalesced 16B cp.async.cg.
-                // #pragma unroll 1 keeps Producer peak registers well below 96 -> 0 B spills on sm_86/sm_89!
+                // #pragma unroll 1 keeps Producer peak registers well below 96 -> 0 B ptxas reg-spills on sm_86/sm_89.
 #pragma unroll 1
                 for (int iter = 0; iter < kWSegs; ++iter) {
                     const int idx = p_tid + iter * kWsProdThreads;
@@ -694,14 +679,14 @@ moe_prefill_ws_kernel(const __grid_constant__ WsBlobBatch b,
                     if (sb == 0) {
                         ws_cp_wait<0>();
                     } else {
-                        // W_raw(sb) was committed before A(s); keep A(s) in flight while unpacking!
+                        // W_raw(sb) was committed before A(s); keep A(s) in flight while unpacking.
                         ws_cp_wait<1>();
                     }
                     ws_bar_sync_prod();
                     fixup_w_raw_edge(sb);
                 }
 
-                // Unpack W_raw(sb), j64 -> W_u8[slot][p_tid] + W_meta[slot][p_tid] (overlaps A(s) DMA!).
+                // Unpack W_raw(sb), j64 -> W_u8[slot][p_tid] + W_meta[slot][p_tid] (overlaps A(s) DMA).
                 {
                     const int off_sr = (WT == kWsT_Q4_K) ? 0
                         : static_cast<int>((rp_sr + static_cast<size_t>(sb) * kBS) & 15u);
@@ -827,18 +812,18 @@ moe_prefill_ws_kernel(const __grid_constant__ WsBlobBatch b,
                     }
                 }
 
-                // At j64==3, W_raw(sb) is fully consumed -> issue W_raw(sb+1) immediately while waiting on A(s)!
+                // At j64==3, W_raw(sb) is fully consumed -> issue W_raw(sb+1) immediately while waiting on A(s)
                 if (j64 == 3 && (sb + 1) < kNSB) {
                     ws_bar_sync_prod();
                     load_w_raw_sb(sb + 1);
                     ws_cp_commit();
-                    ws_cp_wait<1>();  // Lands A(s); keeps W_raw(sb+1) in flight!
+                    ws_cp_wait<1>();  // Lands A(s); keeps W_raw(sb+1) in flight.
                 } else if (s > 0) {
                     ws_cp_wait<0>();  // Lands A(s) (s==0 already landed above)
                 }
 
                 // For kWsT_Q2_K, compute exact 16-elem signed code sums from A_q[slot] into A_m[slot] + 8
-                // using the exact same (r, c_act) thread ownership as load_act_step (0 extra barrier!).
+                // using the exact same (r, c_act) thread ownership as load_act_step (0 extra barrier).
                 if constexpr (WT == kWsT_Q2_K) {
                     const uint8_t* const aq_slot = smem + kOffAq + static_cast<size_t>(slot) * kAqStageB;
                     uint8_t* const am_slot       = smem + kOffAm + static_cast<size_t>(slot) * kAmStageB;
@@ -885,7 +870,7 @@ moe_prefill_ws_kernel(const __grid_constant__ WsBlobBatch b,
             // CONSUMER WARPS (Warps 2..9, 256 threads = 4W x 2T):
             //   - Pure zero-conflict ldmatrix.x4 (W_u8 + A_q) + back-to-back IMMA.16832
             //   - 0-ULP identical FMA contraction order to kscalar_v3
-            //   - ZERO __syncthreads() inside K-loop!
+            //   - ZERO __syncthreads() inside K-loop.
             // =========================================================================
             const int ra = ww * 16 + g_m;
             const int rb = ra + 8;
@@ -1143,7 +1128,7 @@ moe_prefill_ws_kernel(const __grid_constant__ WsBlobBatch b,
                     dep_mask = __ballot_sync(0xFFFFFFFFu, (mix & 1u) != 0u);
                 }
 
-                // Persistent-loop deadlock guard: ONLY retire slot when Producers will actually wait on it!
+                // Persistent-loop deadlock guard: ONLY retire slot when Producers will actually wait on it.
                 if (s + 3 < kNSteps) {
                     ws_bar_arrive_empty_retire(slot, dep_mask);
                 }
@@ -1278,22 +1263,34 @@ int ws_occ_for(const WsDevState& d, int wt) noexcept {
     }
 }
 
-const WsDevState& get_ws_dev_state() noexcept {
-    static std::mutex mu;
-    static WsDevState states[16];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+bool ws_stream_is_capturing_fail_closed(cudaStream_t s) noexcept {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess) {
         (void) cudaGetLastError();
-        static const WsDevState kEmpty{};
+        return true;  // fail closed on capture-status query error
+    }
+    return cap_st != cudaStreamCaptureStatusNone;
+}
+
+const WsDevState& get_ws_dev_state(cudaStream_t s = nullptr) noexcept {
+    constexpr int kWsMaxDevs = 64;
+    static std::mutex mu;
+    static std::atomic<bool> inited[kWsMaxDevs]{};
+    static WsDevState states[kWsMaxDevs];
+    static const WsDevState kEmpty{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kWsMaxDevs) {
+        (void) cudaGetLastError();
         return kEmpty;
     }
-    if (states[dev].inited) return states[dev];
+    if (inited[dev].load(std::memory_order_acquire)) return states[dev];
     std::lock_guard<std::mutex> lk(mu);
-    if (states[dev].inited) return states[dev];
+    if (inited[dev].load(std::memory_order_relaxed)) return states[dev];
+
+    // Never call cudaFuncSetAttribute during active CUDA Graph capture (fail closed without caching).
+    if (ws_stream_is_capturing_fail_closed(s)) return kEmpty;
 
     WsDevState st{};
-    cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped_cap = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
         (prop.major * 10 + prop.minor) >= 80 && prop.multiProcessorCount > 0) {
@@ -1331,9 +1328,9 @@ const WsDevState& get_ws_dev_state() noexcept {
     } else {
         (void) cudaGetLastError();
     }
-    if (swapped_cap) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
     st.inited = true;
     states[dev] = st;
+    inited[dev].store(true, std::memory_order_release);
     return states[dev];
 }
 
@@ -1407,7 +1404,8 @@ bool try_moe_prefill_ws_gu_stage_agx(const AgxMoeNativeArgs& args) noexcept {
                               args.gu_row, args.d_row, args.up_off, args.down_off)) {
         return false;
     }
-    const WsDevState& d = get_ws_dev_state();
+    const cudaStream_t s = static_cast<cudaStream_t>(args.stream);
+    const WsDevState& d = get_ws_dev_state(s);
     const int occ = ws_occ_for(d, args.gu_type);
     if (!d.sm80_ok || occ < 2) return false;
     log_ws_active_once(d, args.gu_type, args.d_type, args.dm16_want);
@@ -1421,7 +1419,6 @@ bool try_moe_prefill_ws_gu_stage_agx(const AgxMoeNativeArgs& args) noexcept {
     const unsigned grid = static_cast<unsigned>(
         std::min<int64_t>(pair_tiles * (kWsFF / 32), static_cast<int64_t>(d.sms) * occ));
     if (grid == 0) return false;
-    const cudaStream_t s = static_cast<cudaStream_t>(args.stream);
     switch (args.gu_type) {
         case kWsT_IQ4_XS:
             moe_prefill_ws_kernel<kWsT_IQ4_XS, true, false>
@@ -1458,7 +1455,8 @@ bool try_moe_prefill_ws_down_stage_agx(const AgxMoeNativeArgs& args, bool use_dm
                               args.gu_row, args.d_row, args.up_off, args.down_off)) {
         return false;
     }
-    const WsDevState& d = get_ws_dev_state();
+    const cudaStream_t s = static_cast<cudaStream_t>(args.stream);
+    const WsDevState& d = get_ws_dev_state(s);
     const int occ = ws_occ_for(d, args.d_type);
     if (!d.sm80_ok || occ < 2) return false;
     log_ws_active_once(d, args.gu_type, args.d_type, use_dm16);
@@ -1472,7 +1470,6 @@ bool try_moe_prefill_ws_down_stage_agx(const AgxMoeNativeArgs& args, bool use_dm
     const unsigned grid = static_cast<unsigned>(
         std::min<int64_t>(pair_tiles * (kWsEmbd / 64), static_cast<int64_t>(d.sms) * occ));
     if (grid == 0) return false;
-    const cudaStream_t s = static_cast<cudaStream_t>(args.stream);
     auto launch_down = [&](auto tag) {
         constexpr int WT = decltype(tag)::value;
         if (use_dm16) {

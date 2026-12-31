@@ -3,7 +3,7 @@
 // `STRATA_BAR1_P2P_SEM_TIMEOUT_MS`).
 //
 // Runs strictly offline on CPU (ZERO GPU required) to verify:
-//   1. Monotonic generation counter & reverse `in_buf_free` credit state machine (including 32-bit wrap!).
+//   1. Monotonic generation counter & reverse `in_buf_free` credit state machine (including 32-bit wrap).
 //   2. Fail-closed direct-mode policy matrix (STRATA_PEER_NO_P2P, strict IOMMU, disabled hop, same-GPU, default=0).
 //   3. Watchdog timeout clamping & cache-line control block layout invariants.
 //   4. Env flag parsing (`STRATA_PF_P2P_DIRECT` default=0 / 1 / 2, `STRATA_BAR1_P2P_SEM_TIMEOUT_MS` default=5000).
@@ -41,7 +41,7 @@ bool test_generation_and_credit_ring() {
     const uint32_t g2 = ch.begin_send(wait_free);
     if (g2 != 2u || wait_free != 1u || !ch.in_buf_busy) return false;
 
-    // Consumer completes chunk 2 -> buffer becomes idle!
+    // Consumer completes chunk 2 -> buffer becomes idle.
     ch.note_consumed(2u);
     if (ch.in_buf_busy || ch.last_freed_gen != 2u) return false;
 
@@ -49,7 +49,7 @@ bool test_generation_and_credit_ring() {
     const uint32_t g3 = ch.begin_send(wait_free);
     if (g3 != 3u || wait_free != 0u) return false;
 
-    // Wrap-around across UINT32_MAX -> 1 (skipping 0!) and modular comparison.
+    // Wrap-around across UINT32_MAX -> 1 (skipping 0) and modular comparison.
     ch.next_ready_gen = 0xFFFFFFFEu;
     ch.last_sent_gen = 0xFFFFFFFDu;
     ch.in_buf_busy = true;

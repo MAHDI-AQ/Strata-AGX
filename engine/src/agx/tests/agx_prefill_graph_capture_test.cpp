@@ -209,7 +209,7 @@ bool test_suite_1_desc_pod_and_qsa_step_parity() {
 
 bool test_suite_2_key_canonicalization() {
     PrefillGraphKey c0{}, c1{};
-    // When lora_loaded == false, arbitrary lora_epoch canonicalizes to 0!
+    // When lora_loaded == false, arbitrary lora_epoch canonicalizes to 0.
     CHECK(canonicalize_prefill_graph_key(make_key(0, 2048, 0, 99ull, true, 7u), /*lora_loaded=*/false, c0),
           "canonicalize valid key without LoRA");
     CHECK(canonicalize_prefill_graph_key(make_key(0, 2048, 0, 1ull, true, 7u), /*lora_loaded=*/false, c1),
@@ -328,13 +328,13 @@ bool test_suite_4_warmup_capture_replay_and_flags() {
     CHECK(cache.stats().captures == 1 && mock.begin_calls == 1 && mock.end_calls == 1 && mock.launch_calls == 1,
           "captured and launched graph");
 
-    // Call 3: cache hit -> body NOT re-executed, captured flags (0x1u) restored automatically!
+    // Call 3: cache hit -> body NOT re-executed, captured flags (0x1u) restored automatically.
     flags = 0u;
     CHECK(cache.execute_or_capture(key, true, elig, fake_stream, body, flags, replayed, err), "replay hit succeeds");
     CHECK(body_runs == 2 && replayed && flags == 0x1u, "replay skipped body and restored dm16_used flag");
     CHECK(cache.stats().hits == 1 && mock.launch_calls == 2, "hit counter and launch count incremented");
 
-    // Odd tail chunk (T=311) fails closed directly to eager without polluting cache!
+    // Odd tail chunk (T=311) fails closed directly to eager without polluting cache.
     const auto tail_key = make_key(0, 311, 0, 1ull, false, make_prefill_segment_id(4, PrefillSegmentKind::kMoeFusedFull));
     const auto tail_elig = make_elig(0, 311, 0);
     flags = 0u;
@@ -374,7 +374,7 @@ bool test_suite_5_lora_epoch_invalidation_and_active_swap_guard() {
           "active swap runs eager");
     CHECK(!replayed && cache.stats().eager_fallbacks == 1, "active swap bypassed graph replay");
 
-    // Vision turn completes swap -> epoch advances 10 -> 11! Both epoch-10 graphs MUST be purged!
+    // Vision turn completes swap -> epoch advances 10 -> 11. Both epoch-10 graphs MUST be purged.
     const auto k_ep2_a = make_key(0, 2048, 0, 11ull, false, make_prefill_segment_id(0, PrefillSegmentKind::kGdnAttention));
     CHECK(cache.execute_or_capture(k_ep2_a, true, make_elig(0, 2048), fake_stream, body, flags, replayed, err),
           "epoch 11 triggers invalidation + fresh capture");
@@ -385,7 +385,7 @@ bool test_suite_5_lora_epoch_invalidation_and_active_swap_guard() {
     CHECK(cache.size() == 1 && !cache.contains(k_ep1_a) && !cache.contains(k_ep1_b) && cache.contains(k_ep2_a),
           "only epoch 11 graph remains cached");
 
-    // Next call at epoch 11 hits!
+    // Next call at epoch 11 hits.
     CHECK(cache.execute_or_capture(k_ep2_a, true, make_elig(0, 2048), fake_stream, body, flags, replayed, err),
           "epoch 11 second call hits");
     CHECK(replayed && cache.stats().hits == 1, "epoch 11 replay hit");
@@ -421,7 +421,7 @@ bool test_suite_6_lru_eviction_order() {
         CHECK(ord.size() == 3 && ord[0] == kC && ord[1] == kB && ord[2] == kA, "order [C, B, A]");
     }
 
-    // Touch A -> promotes A to MRU -> order becomes [A, C, B] (B is now LRU!).
+    // Touch A -> promotes A to MRU -> order becomes [A, C, B] (B is now LRU).
     CHECK(cache.execute_or_capture(kA, true, make_elig(0, 2048), fake_stream, body, flags, replayed, err), "hit A");
     CHECK(replayed, "A was cache hit");
     {
@@ -429,7 +429,7 @@ bool test_suite_6_lru_eviction_order() {
         CHECK(ord.size() == 3 && ord[0] == kA && ord[1] == kC && ord[2] == kB, "order promoted to [A, C, B]");
     }
 
-    // Insert D -> MUST evict B (handle 0x1001), leaving [D, A, C]!
+    // Insert D -> MUST evict B (handle 0x1001), leaving [D, A, C]
     CHECK(cache.execute_or_capture(kD, true, make_elig(1, 2048), fake_stream, body, flags, replayed, err), "insert D");
     CHECK(!replayed && cache.stats().evictions == 1 && mock.destroy_calls == 1, "exactly 1 LRU eviction");
     CHECK(!mock.destroy_called_during_capture, "eviction destroyed strictly outside capture");
@@ -459,7 +459,7 @@ bool test_suite_7_capture_error_fallback_and_anti_xid_deferred_destroy() {
     bool replayed = false;
     std::string err;
 
-    // Simulate capture instantiation error -> MUST fall back cleanly to eager and blacklist key!
+    // Simulate capture instantiation error -> MUST fall back cleanly to eager and blacklist key.
     mock.fail_end_instantiate = true;
     const auto k_bad = make_key(0, 1024, 0, 1ull, false, 9u);
     CHECK(cache.execute_or_capture(k_bad, true, make_elig(0, 1024), fake_stream, body, flags, replayed, err),
@@ -468,21 +468,21 @@ bool test_suite_7_capture_error_fallback_and_anti_xid_deferred_destroy() {
     CHECK(!replayed && body_runs == 2 && cache.stats().capture_failures == 1 && cache.blacklisted_count() == 1,
           "capture failure recorded, key blacklisted, eager executed");
 
-    // Subsequent call to blacklisted key skips capture immediately (no repeated begin_capture overhead!).
+    // Subsequent call to blacklisted key skips capture immediately (no repeated begin_capture overhead).
     const int prev_begin = mock.begin_calls;
     CHECK(cache.execute_or_capture(k_bad, true, make_elig(0, 1024), fake_stream, body, flags, replayed, err),
           "blacklisted key runs eager directly");
     CHECK(!replayed && mock.begin_calls == prev_begin && body_runs == 3,
           "sticky blacklist prevents repeated capture retries");
 
-    // Now test Anti-Xid deferred destroy: capture a valid graph, then invalidate while stream is capturing!
+    // Now test Anti-Xid deferred destroy: capture a valid graph, then invalidate while stream is capturing.
     mock.fail_end_instantiate = false;
     const auto k_ok = make_key(0, 2048, 0, 1ull, false, 10u);
     CHECK(cache.execute_or_capture(k_ok, true, make_elig(0, 2048), fake_stream, body, flags, replayed, err),
           "capture valid graph k_ok");
     CHECK(cache.size() == 1, "k_ok cached");
 
-    // Simulate an active outer stream capture during invalidation -> destroy MUST be deferred!
+    // Simulate an active outer stream capture during invalidation -> destroy MUST be deferred.
     mock.stream_capturing = true;
     const int destroys_before = mock.destroy_calls;
     (void) cache.invalidate_if_epoch_changed(2ull, fake_stream);
@@ -491,7 +491,7 @@ bool test_suite_7_capture_error_fallback_and_anti_xid_deferred_destroy() {
     CHECK(cache.deferred_destroy_count() == 1 && cache.stats().deferred_destroys == 1,
           "exec safely queued in deferred_destroy_");
 
-    // End capture -> drain_deferred_destroys safely destroys the queued exec!
+    // End capture -> drain_deferred_destroys safely destroys the queued exec.
     mock.stream_capturing = false;
     const size_t drained = cache.drain_deferred_destroys(fake_stream);
     CHECK(drained == 1 && cache.deferred_destroy_count() == 0 && mock.destroy_calls == destroys_before + 1,
@@ -512,7 +512,7 @@ bool test_suite_8_default_zero_untouched_behavior() {
     reset_prefill_env_for_tests();
     CHECK(prefill_env().pf_cuda_graph == 0, "STRATA_PF_CUDA_GRAPH=0 keeps feature OFF");
 
-    // 3. PrefillGraphStageState with default=0 performs ZERO CUDA calls, ZERO allocations, 100% eager!
+    // 3. PrefillGraphStageState with default=0 performs ZERO CUDA calls, ZERO allocations, 100% eager.
     PrefillGraphStageState* st = prefill_graph_stage_create_agx(0);
     CHECK(st != nullptr, "stage state allocated");
     prefill_graph_stage_begin_chunk_agx(
@@ -564,7 +564,7 @@ bool test_suite_9_40l_segment_plan_physics() {
     const int32_t saved_2048 = p2048.baseline_launches_est - p2048.graphed_launches_est;
     CHECK(saved_2048 > 1000, "C=2048 resident eliminates >1000 kernel launches per chunk");
 
-    // 2. Short-turn C=512 (below stream_all_min=1024): clean segment split around dynamic MoE!
+    // 2. Short-turn C=512 (below stream_all_min=1024): clean segment split around dynamic MoE.
     const auto p512 = prefill_graph_plan_40l_segments(512, /*all_moe_resident=*/true);
     CHECK(p512.chunk_eligible, "C=512 eligible for dense/GDN/QSA-proj/shared-expert segments");
     CHECK(p512.captured_moe_fused_segs == 0 && p512.eager_dynamic_moe_segs == 40,
@@ -600,7 +600,7 @@ bool test_suite_10_vram_cap_session_split_and_uaf_guard() {
     auto elig512 = make_elig(1, 512);
     uint32_t fl = 0; bool rep = false; std::string err;
     int runs = 0;
-    // Warmup + capture attempt under low free VRAM -> must skip capture (fail-closed eager) with 0 captures!
+    // Warmup + capture attempt under low free VRAM -> must skip capture (fail-closed eager) with 0 captures.
     CHECK(cache.execute_or_capture(k_gdn, false, elig512, nullptr, [&] { ++runs; return true; }, fl, rep, err), "warmup under low vram");
     CHECK(cache.execute_or_capture(k_gdn, false, elig512, nullptr, [&] { ++runs; return true; }, fl, rep, err), "fail-closed eager under low vram");
     CHECK(cache.stats().captures == 0 && cache.stats().vram_budget_skips == 1 && runs == 2,
@@ -614,7 +614,7 @@ bool test_suite_10_vram_cap_session_split_and_uaf_guard() {
     CHECK(cache.execute_or_capture(k_moe, false, elig512, nullptr, [&] { ++runs; return true; }, fl, rep, err), "capture MoE");
     CHECK(cache.size() == 2 && cache.contains(k_gdn) && cache.contains(k_moe), "both segments cached");
 
-    // 3. invalidate_session_dependent() MUST purge GDN while preserving MoE across set_session()!
+    // 3. invalidate_session_dependent() MUST purge GDN while preserving MoE across set_session()
     CHECK(is_prefill_segment_session_dependent(k_gdn.segment_id), "GDN is session-dependent");
     CHECK(!is_prefill_segment_session_dependent(k_moe.segment_id), "MoE preamble is session-independent");
     const size_t purged_s = cache.invalidate_session_dependent(nullptr);
@@ -622,7 +622,7 @@ bool test_suite_10_vram_cap_session_split_and_uaf_guard() {
           "session invalidation purges only session-dependent segment and keeps MoE warm");
     CHECK(mb.trim_calls >= 1, "trim_graph_mem invoked after eviction/invalidation");
 
-    // 4. High-water chunk_T growth (512 -> 1024 -> 2048) MUST invalidate smaller-T execs (anti-UAF)!
+    // 4. High-water chunk_T growth (512 -> 1024 -> 2048) MUST invalidate smaller-T execs (anti-UAF)
     auto k_moe_1024 = make_key(1, 1024, 0, 0ull, true, make_prefill_segment_id(10, PrefillSegmentKind::kMoeDensePreamble));
     auto elig1024 = make_elig(1, 1024);
     CHECK(cache.execute_or_capture(k_moe_1024, false, elig1024, nullptr, [&] { ++runs; return true; }, fl, rep, err), "warmup 1024 triggers 512 purge");

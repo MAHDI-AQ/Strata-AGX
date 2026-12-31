@@ -1,9 +1,10 @@
 # cmake/agx_vit_fa2.cmake - Optional Strata-AGX head_dim=72 ViT FlashAttention-2 CUDA sidecar.
 # Included optionally (1-line hook) from terminal/tools/vision/own/CMakeLists.txt under CUDA builds.
 
+option(STRATA_AGX_EXT "Enable Strata-AGX sidecar extensions" ON)
 option(STRATA_AGX_VIT_FA2 "Compile Strata-AGX fused head_dim=72 ViT FlashAttention-2 CUDA sidecar (opt-in at runtime via STRATA_VIT_FA2_HD72=1)" ON)
 
-if(STRATA_AGX_VIT_FA2 AND TARGET strata_vit_own)
+if(STRATA_AGX_EXT AND STRATA_AGX_VIT_FA2 AND TARGET strata_vit_own)
   set(_agx_vit_fa2_root "${CMAKE_CURRENT_LIST_DIR}/..")
   set(_agx_vit_fa2_src "${_agx_vit_fa2_root}/src/agx/cuda/vit_fa2_hd72_agx.cu")
   if(EXISTS "${_agx_vit_fa2_src}")

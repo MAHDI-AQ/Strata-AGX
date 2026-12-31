@@ -94,7 +94,74 @@ class TestCheckAgxHooks(unittest.TestCase):
         )
         self.assertEqual(cah.audit_changes(cah.parse_unified_diff(good_diff)), [])
 
+    def test_dot_prefix_github_workflow_exemption_and_baseline_caps(self):
+        # Regression: .github/workflows/agx-*.yml must stay exempt (no lstrip('.') corruption),
+        # while non-AGX workflows and unbaselined upstream bloat must NOT be exempt.
+        self.assertTrue(cah.is_agx_exempt(".github/workflows/agx-ci.yml"))
+        self.assertTrue(cah.is_agx_exempt("./.github/workflows/agx-ci.yml"))
+        self.assertFalse(cah.is_agx_exempt(".github/workflows/docs.yml"))
+
+        bl = {
+            "file_budgets": {"engine/src/core/foo.cpp": {"max_hunks": 1, "max_hunk_lines": 6}},
+            "legacy_global_allowlist": [
+                {"file": "engine/src/kernels/cuda/foo.cu", "line_text": "__global__ void legacy_k() {}"}
+            ],
+        }
+        # Unbaselined upstream file > 5 lines MUST still fail even with baseline loaded
+        unbaselined = "\n".join(
+            [
+                "diff --git a/engine/src/core/new_touch.cpp b/engine/src/core/new_touch.cpp",
+                "--- a/engine/src/core/new_touch.cpp",
+                "+++ b/engine/src/core/new_touch.cpp",
+                "@@ -1,0 +2,6 @@",
+                "+a",
+                "+b",
+                "+c",
+                "+d",
+                "+e",
+                "+f",
+            ]
+        )
+        self.assertTrue(cah.audit_changes(cah.parse_unified_diff(unbaselined), baseline=bl))
+
+        # Duplicating an allowlisted legacy __global__ line MUST fail (1-for-1 Counter budget)
+        dup_global = "\n".join(
+            [
+                "diff --git a/engine/src/kernels/cuda/foo.cu b/engine/src/kernels/cuda/foo.cu",
+                "--- a/engine/src/kernels/cuda/foo.cu",
+                "+++ b/engine/src/kernels/cuda/foo.cu",
+                "@@ -1,0 +2,2 @@",
+                "+__global__ void legacy_k() {}",
+                "+__global__ void legacy_k() {}",
+            ]
+        )
+        errs_dup = cah.audit_changes(cah.parse_unified_diff(dup_global), baseline=bl)
+        self.assertEqual(len(errs_dup), 1, errs_dup)
+        self.assertIn("__global__", errs_dup[0])
+
+    def test_plus_plus_and_minus_minus_inside_hunk_do_not_hijack_file(self):
+        diff = "\n".join(
+            [
+                "diff --git a/engine/src/kernels/cuda/foo.cu b/engine/src/kernels/cuda/foo.cu",
+                "--- a/engine/src/kernels/cuda/foo.cu",
+                "+++ b/engine/src/kernels/cuda/foo.cu",
+                "@@ -10,1 +10,3 @@",
+                "---x;",
+                "+++ x;",
+                "+__global__ void smuggled_kernel() {}",
+                "+x = 1;",
+            ]
+        )
+        fds = cah.parse_unified_diff(diff)
+        self.assertEqual([f.path for f in fds], ["engine/src/kernels/cuda/foo.cu"])
+        self.assertEqual(fds[0].hunks[0].removed_lines, ["--x;"])
+        self.assertEqual(fds[0].hunks[0].added_lines, ["++ x;", "__global__ void smuggled_kernel() {}", "x = 1;"])
+        errs = cah.audit_changes(fds)
+        self.assertTrue(any("__global__" in e and "foo.cu" in e for e in errs), errs)
+
     def test_repo_live_hook_budget(self):
+        if not (ROOT / ".git").exists():
+            self.skipTest("Skipping live git diff hook budget check outside a git checkout")
         ok, _, errs, _ = cah.run_check(ROOT)
         self.assertTrue(ok, f"Unexpected hook budget violations: {errs}")
 

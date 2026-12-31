@@ -367,14 +367,106 @@ __device__ __forceinline__ void gtc_update_state(float (&s)[16][4], const float 
 // P differ from gdn_chunk_prep_kernel's by that.
 constexpr size_t kTcPrepSmem = (size_t) 4 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;   // the images, then k_t.k_i and q_t.k_i
 static_assert(VPK * GCH * GTP * 4 <= 4 * GCH * GTC_KP * 2, "gdn_tc_prep_kernel: A fits where the images were");
-template <bool FUSE_QK, int NP_PREP = 3, bool QKV_BF16 = false>
+// opt-in 8-warp prep path (default off; byte-identical when unset or 0)
+inline bool gdn_tc_prep_8warp_enabled() noexcept {
+    auto parse = []() noexcept -> bool {
+        const char* v = std::getenv("STRATA_GDN_PREP_8WARP");
+        if (v == nullptr || v[0] == '\0') return false;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        return std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0;
+    };
+#if defined(_GLIBCXX_ATOMIC) || defined(_LIBCPP_ATOMIC) || defined(_ATOMIC_)
+    static std::atomic<int> cached{-1};
+    int val = cached.load(std::memory_order_acquire);
+    if (val < 0) {
+        val = parse() ? 1 : 0;
+        if (cached.exchange(val, std::memory_order_acq_rel) < 0 && val != 0) {
+            std::fprintf(stderr, "[strata-agx] gdn_tc_prep: 8-warp cooperative tail active (STRATA_GDN_PREP_8WARP=1)\n");
+        }
+    }
+    return val != 0;
+#else
+    static const bool on = [&]() noexcept {
+        const bool enabled = parse();
+        if (enabled) {
+            std::fprintf(stderr, "[strata-agx] gdn_tc_prep: 8-warp cooperative tail active (STRATA_GDN_PREP_8WARP=1)\n");
+        }
+        return enabled;
+    }();
+    return on;
+#endif
+}
+
+inline bool gdn_tc_prep_base2_sfu_enabled() noexcept {
+    const char* v = std::getenv("STRATA_GDN_TC_BASE2_EX2");
+    if (v == nullptr || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    return std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0;
+}
+
+constexpr float kGtcLog2E = 1.44269504088896340736f;
+constexpr float kGtcLn2   = 0.69314718055994530942f;
+
+__device__ __forceinline__ float gtc_ex2_ftz(float x) {
+#if STRATA_GDN_TC_SM80
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
+
+__device__ __forceinline__ float gtc_lg2_ftz(float x) {
+#if STRATA_GDN_TC_SM80
+    float y;
+    asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return log2f(x);
+#endif
+}
+
+__device__ __forceinline__ float gtc_rcp_ftz(float x) {
+#if STRATA_GDN_TC_SM80
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return 1.0f / x;
+#endif
+}
+
+__device__ __forceinline__ float gtc_softplus_base2_sfu(float v) {
+    if (v > 20.0f) return v;
+    const float e = gtc_ex2_ftz(v * kGtcLog2E);
+    if (v < -16.0f) return e;
+    return gtc_lg2_ftz(1.0f + e) * kGtcLn2;
+}
+
+__device__ __forceinline__ float gtc_sigmoid_base2_sfu(float x) {
+    return gtc_rcp_ftz(1.0f + gtc_ex2_ftz(-x * kGtcLog2E));
+}
+
+// Direct 16B STG.128 store for GCH==32 (ti/pi are 16B-aligned by cudaMalloc + cp.async 16B scratch contract)
+__device__ __forceinline__ void gtc_store8_u16_stg128(uint16_t* dst, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    *reinterpret_cast<uint4*>(dst) = make_uint4(w0, w1, w2, w3);
+}
+
+template <bool FUSE_QK, int NP_PREP = 3, bool QKV_BF16 = false, bool BASE2_SFU = false>
 __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __restrict__ h,
                                                  const float* __restrict__ gate, const float* __restrict__ beta,
                                                  uint16_t* __restrict__ ti, float* __restrict__ te,
                                                  float4* __restrict__ sc, uint16_t* __restrict__ kq,
                                                  uint16_t* __restrict__ pi, int64_t t0, int64_t T,
                                                  const float* __restrict__ qkv, const float* __restrict__ conv_w,
-                                                 const float* __restrict__ hist, float l2eps) {
+                                                 const float* __restrict__ hist, float l2eps,
+                                                 bool prep_8warp = false,
+                                                 const float* __restrict__ ab = nullptr,
+                                                 const float* __restrict__ dt = nullptr,
+                                                 const float* __restrict__ ssm_a = nullptr) {
     uint16_t* im = reinterpret_cast<uint16_t*>(gsm);   // [4][GCH][GTC_KP]  k hi, k lo, q hi, q lo (x 2^8)
     float* skk = gsm + 4 * GCH * GTC_KP / 2;           // [GCH][GTP]  k_t.k_i
     float* sqk = skk + GCH * GTP;                      // [GCH][GTP]  q_t.k_i
@@ -385,11 +477,30 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
     const int n = (int) min((int64_t) GCH, T - tb);
     // after the Gram: warps j and VPK + j take value head j (lane i: token i), the first A, the solve and T, the
     // second P and the token scalars; their beta and gate (past the end: gate 0, beta 0, no effect on S) are loaded
-    // now so that they are in by then
+    // now (or computed inline from ab/dt/ssm_a when STRATA_GDN_PREP_INLINE_GATES=1) so that they are in by then.
     const int j = warp % VPK, vh = qh + j * HK, i = lane;
-    const bool pv = warp < 2 * VPK && i < n;
-    const float b = pv ? beta[(tb + i) * HV + vh] : 0.0f;
-    float gam = pv ? gate[(tb + i) * HV + vh] : 0.0f;
+    const bool pv = (((VPK == 2 && GCH == 32) && prep_8warp) || (warp < 2 * VPK)) && (i < n);
+    float b = 0.0f;
+    float gam = 0.0f;
+    if (pv) {
+        if (ab != nullptr) {
+            const int64_t ab_row = (tb + i) * (int64_t) (2 * HV);
+            const float a_raw = ab[ab_row + vh];
+            const float b_raw = ab[ab_row + HV + vh];
+            const float v = a_raw + dt[vh];
+            if constexpr (BASE2_SFU) {
+                gam = (gtc_softplus_base2_sfu(v) * ssm_a[vh]) * kGtcLog2E;
+                b = gtc_sigmoid_base2_sfu(b_raw);
+            } else {
+                gam = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[vh];
+                b = 1.0f / (1.0f + __expf(-b_raw));
+            }
+        } else {
+            b = beta[(tb + i) * HV + vh];
+            const float g_in = gate[(tb + i) * HV + vh];
+            gam = BASE2_SFU ? (g_in * kGtcLog2E) : g_in;
+        }
+    }
     uint16_t* img = kq + ((size_t) ch * HK + qh) * 4 * GCH * S;
     if constexpr (FUSE_QK) {
         (void) h;
@@ -439,7 +550,11 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
 #pragma unroll
                 for (int ii = 0; ii < 4; ++ii) {
                     const float sv = a0[ii] * wr[ii][0] + a1[ii] * wr[ii][1] + a2[ii] * wr[ii][2] + xv[ii] * wr[ii][3];
-                    o[ii] = sv / (1.0f + __expf(-sv));
+                    if constexpr (BASE2_SFU) {
+                        o[ii] = sv * gtc_sigmoid_base2_sfu(sv);
+                    } else {
+                        o[ii] = sv / (1.0f + __expf(-sv));
+                    }
                     sq = fmaf(o[ii], o[ii], sq);
                 }
 #pragma unroll
@@ -521,6 +636,261 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
             }
     }
     __syncthreads();
+    if constexpr (VPK == 2 && GCH == 32) {
+        if (prep_8warp) {
+            // 8-warp cooperative tail (VPK=2, GCH=32; +0 B SMEM, +0 B VRAM, 0-ULP bit-exact):
+            //   role 0 (warps 0,1): A rows 0..15, FP32 16x16 T_00, phase-2 T_10 rows 16..23, Th/Tl rows 0..7 + te
+            //   role 1 (warps 2,3): sc, P rows 0..7 (pre-barrier) & 24..31 (post-barrier) via STG.128, Th/Tl rows 8..15
+            //   role 2 (warps 4,5): A rows 16..31, FP32 16x16 T_11, phase-2 T_10 rows 24..31, Th/Tl rows 16..23
+            //   role 3 (warps 6,7): P rows 8..15 (pre-barrier) & 16..23 (post-barrier) via STG.128, Th/Tl rows 24..31
+            static_assert(2 * (VPK * GCH * GTP) + 2 * VPK <= 4 * GCH * GTC_KP / 2,
+                          "gdn_tc_prep_body: 8-warp scratch fits inside dead image SMEM");
+            static_assert((kTcTiBytes & 15u) == 0u && (kTcTeBytes & 15u) == 0u &&
+                          (kTcScBytes & 15u) == 0u && (kTcKqBytes & 15u) == 0u,
+                          "gdn_tc_prep_body: ti/pi scratch offsets must be 16B-aligned for STG.128");
+            float* st = sa + VPK * GCH * GTP;       // [VPK][GCH][GTP] FP32 T
+            float* smax_t = st + VPK * GCH * GTP;   // [VPK][2] per-half max |T|
+            const int role = warp >> 1;             // 0..3
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const float u = __shfl_up_sync(0xffffffffu, gam, o);
+                if (lane >= o) gam += u;
+            }
+            uint16_t* Ph = pi + ((int64_t) ch * HV + vh) * 2 * GCH * GCH;
+            uint16_t* Pl = Ph + GCH * GCH;
+            auto write_p_rows8 = [&](int t_base) {
+                const int t = t_base + (lane >> 2);
+                const int c0 = (lane & 3) * 8;
+                const float gt = __shfl_sync(0xffffffffu, gam, t);
+                float pv8[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int c = c0 + k;
+                    const float gc = __shfl_sync(0xffffffffu, gam, c);
+                    const float decay = BASE2_SFU ? gtc_ex2_ftz(gt - gc) : expf(gt - gc);
+                    pv8[k] = (c <= t ? decay * sqk[t * GTP + c] : 0.0f) * 256.0f;
+                }
+                if constexpr (NP_PREP == 3) {
+                    uint32_t h0, l0, h1, l1, h2, l2, h3, l3;
+                    gtc_split_f16x2(pv8[0], pv8[1], h0, l0);
+                    gtc_split_f16x2(pv8[2], pv8[3], h1, l1);
+                    gtc_split_f16x2(pv8[4], pv8[5], h2, l2);
+                    gtc_split_f16x2(pv8[6], pv8[7], h3, l3);
+                    gtc_store8_u16_stg128(Ph + t * GCH + c0, h0, h1, h2, h3);
+                    gtc_store8_u16_stg128(Pl + t * GCH + c0, l0, l1, l2, l3);
+                } else {
+                    const __half2 hh0 = __floats2half2_rn(pv8[0], pv8[1]);
+                    const __half2 hh1 = __floats2half2_rn(pv8[2], pv8[3]);
+                    const __half2 hh2 = __floats2half2_rn(pv8[4], pv8[5]);
+                    const __half2 hh3 = __floats2half2_rn(pv8[6], pv8[7]);
+                    gtc_store8_u16_stg128(Ph + t * GCH + c0,
+                                          *reinterpret_cast<const uint32_t*>(&hh0),
+                                          *reinterpret_cast<const uint32_t*>(&hh1),
+                                          *reinterpret_cast<const uint32_t*>(&hh2),
+                                          *reinterpret_cast<const uint32_t*>(&hh3));
+                }
+            };
+
+            float* a = sa + j * GCH * GTP;
+            float* st_j = st + j * GCH * GTP;
+            float tv[16];
+            float mt4[4] = {};
+
+            if (role == 0) {
+#pragma unroll
+                for (int t = 0; t < 16; ++t) {
+                    const float gt = __shfl_sync(0xffffffffu, gam, t), bt = __shfl_sync(0xffffffffu, b, t);
+                    const float decay = BASE2_SFU ? gtc_ex2_ftz(gt - gam) : expf(gt - gam);
+                    a[t * GTP + i] = i < t ? bt * decay * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
+                }
+                __syncwarp();
+                tv[0] = i == 0 ? 1.0f : 0.0f;
+#pragma unroll
+                for (int t = 1; t < 16; ++t) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < t; ++k) v = fmaf(-a[t * GTP + k], tv[k], v);
+                    tv[t] = i < t ? v : (i == t ? 1.0f : 0.0f);
+                }
+                if (lane < 16) {
+#pragma unroll
+                    for (int t = 0; t < 16; ++t) {
+                        mt4[t & 3] = fmaxf(mt4[t & 3], fabsf(tv[t]));
+                        st_j[t * GTP + lane] = tv[t];
+                    }
+                }
+            } else if (role == 2) {
+#pragma unroll
+                for (int t = 16; t < 32; ++t) {
+                    const float gt = __shfl_sync(0xffffffffu, gam, t), bt = __shfl_sync(0xffffffffu, b, t);
+                    const float decay = BASE2_SFU ? gtc_ex2_ftz(gt - gam) : expf(gt - gam);
+                    a[t * GTP + i] = i < t ? bt * decay * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
+                }
+                __syncwarp();
+                float tv_hi[16];
+                tv_hi[0] = i == 16 ? 1.0f : 0.0f;
+#pragma unroll
+                for (int t = 1; t < 16; ++t) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < t; ++k) v = fmaf(-a[(16 + t) * GTP + (16 + k)], tv_hi[k], v);
+                    tv_hi[t] = i < 16 + t ? v : (i == 16 + t ? 1.0f : 0.0f);
+                }
+                if (lane >= 16) {
+#pragma unroll
+                    for (int t = 0; t < 16; ++t) {
+                        st_j[t * GTP + lane] = 0.0f;
+                        mt4[t & 3] = fmaxf(mt4[t & 3], fabsf(tv_hi[t]));
+                        st_j[(16 + t) * GTP + lane] = tv_hi[t];
+                    }
+                }
+            } else if (role == 1) {
+                const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
+                const float eg = BASE2_SFU ? gtc_ex2_ftz(gam) : expf(gam);
+                const float ef = BASE2_SFU ? gtc_ex2_ftz(gL - gam) : expf(gL - gam);
+                const float gw = BASE2_SFU ? (gam * kGtcLn2) : gam;
+                sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, eg, ef, gw);
+                write_p_rows8(0);
+            } else {
+                write_p_rows8(8);
+            }
+
+            __syncthreads();
+
+            if (role == 0) {
+                // Balanced phase 2: role 0 solves exact FP32 T_10 rows 16..23 (even/odd half-warp avoids bank conflicts)
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    const float t_lo = __shfl_sync(0xffffffffu, tv[k], lane & 15);
+                    if (lane >= 16) tv[k] = t_lo;
+                }
+                const int half = lane >> 4;
+                float vp[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int t = 16 + 2 * r + half;
+                    float v = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) v = fmaf(-a[t * GTP + k], tv[k], v);
+                    vp[r] = v;
+                }
+                float tv_mid[8];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float v_hi = __shfl_xor_sync(0xffffffffu, vp[r], 16);
+                    tv_mid[2 * r] = vp[r];
+                    tv_mid[2 * r + 1] = v_hi;
+                }
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    float v = tv_mid[r];
+#pragma unroll
+                    for (int k = 0; k < r; ++k) v = fmaf(-a[(16 + r) * GTP + (16 + k)], tv_mid[k], v);
+                    tv_mid[r] = lane < 16 ? v : 0.0f;
+                }
+                if (lane < 16) {
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        mt4[r & 3] = fmaxf(mt4[r & 3], fabsf(tv_mid[r]));
+                        st_j[(16 + r) * GTP + lane] = tv_mid[r];
+                    }
+                }
+                asm volatile("bar.sync %0, 64;" :: "r"(1 + j) : "memory");
+                const float m_lo = gtc_warp_max(fmaxf(fmaxf(mt4[0], mt4[1]), fmaxf(mt4[2], mt4[3])));
+                if (lane == 0) smax_t[j * 2 + 0] = m_lo;
+            } else if (role == 2) {
+                // Balanced phase 2: role 2 computes B for rows 24..31 in parallel with role 0, then finishes rows 24..31
+                const int col = lane & 15;
+                const int half = lane >> 4;
+                float t00[16];
+#pragma unroll
+                for (int k = 0; k < 16; ++k) t00[k] = st_j[k * GTP + col];
+                float vp[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int t = 24 + 2 * r + half;
+                    float v = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) v = fmaf(-a[t * GTP + k], t00[k], v);
+                    vp[r] = v;
+                }
+                asm volatile("bar.sync %0, 64;" :: "r"(1 + j) : "memory");
+                float t_mid[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) t_mid[k] = st_j[(16 + k) * GTP + col];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int t = 24 + 2 * r + half;
+                    float v = vp[r];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) v = fmaf(-a[t * GTP + (16 + k)], t_mid[k], v);
+                    vp[r] = v;
+                }
+                float tv_bot[8];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float v_hi = __shfl_xor_sync(0xffffffffu, vp[r], 16);
+                    tv_bot[2 * r] = vp[r];
+                    tv_bot[2 * r + 1] = v_hi;
+                }
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    float v = tv_bot[r];
+#pragma unroll
+                    for (int k = 0; k < r; ++k) v = fmaf(-a[(24 + r) * GTP + (24 + k)], tv_bot[k], v);
+                    tv_bot[r] = lane < 16 ? v : 0.0f;
+                }
+                if (lane < 16) {
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        mt4[r & 3] = fmaxf(mt4[r & 3], fabsf(tv_bot[r]));
+                        st_j[(24 + r) * GTP + lane] = tv_bot[r];
+                    }
+                }
+                const float m_hi = gtc_warp_max(fmaxf(fmaxf(mt4[0], mt4[1]), fmaxf(mt4[2], mt4[3])));
+                if (lane == 0) smax_t[j * 2 + 1] = m_hi;
+            } else if (role == 1) {
+                write_p_rows8(24);
+            } else if (role == 3) {
+                write_p_rows8(16);
+            }
+
+            __syncthreads();
+
+            // All 8 warps write Th / Tl (8 rows per warp -> 1 alignment-guarded STG.128 per matrix)
+            const int et = gtc_scale_exp(fmaxf(smax_t[j * 2 + 0], smax_t[j * 2 + 1]));
+            const float sT = gtc_pow2(et);
+            uint16_t* Th = ti + ((int64_t) ch * HV + vh) * 2 * GCH * GCH;
+            uint16_t* Tl = Th + GCH * GCH;
+            const int t_out = role * 8 + (lane >> 2);
+            const int c0_out = (lane & 3) * 8;
+            const float* st_row = st_j + t_out * GTP + c0_out;
+            float tv8[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) tv8[k] = st_row[k] * sT;
+            if constexpr (NP_PREP >= 2) {
+                uint32_t h0, l0, h1, l1, h2, l2, h3, l3;
+                gtc_split_f16x2(tv8[0], tv8[1], h0, l0);
+                gtc_split_f16x2(tv8[2], tv8[3], h1, l1);
+                gtc_split_f16x2(tv8[4], tv8[5], h2, l2);
+                gtc_split_f16x2(tv8[6], tv8[7], h3, l3);
+                gtc_store8_u16_stg128(Th + t_out * GCH + c0_out, h0, h1, h2, h3);
+                gtc_store8_u16_stg128(Tl + t_out * GCH + c0_out, l0, l1, l2, l3);
+            } else {
+                const __half2 hh0 = __floats2half2_rn(tv8[0], tv8[1]);
+                const __half2 hh1 = __floats2half2_rn(tv8[2], tv8[3]);
+                const __half2 hh2 = __floats2half2_rn(tv8[4], tv8[5]);
+                const __half2 hh3 = __floats2half2_rn(tv8[6], tv8[7]);
+                gtc_store8_u16_stg128(Th + t_out * GCH + c0_out,
+                                      *reinterpret_cast<const uint32_t*>(&hh0),
+                                      *reinterpret_cast<const uint32_t*>(&hh1),
+                                      *reinterpret_cast<const uint32_t*>(&hh2),
+                                      *reinterpret_cast<const uint32_t*>(&hh3));
+            }
+            if (role == 0 && lane == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
+            return;
+        }
+    }
     if (warp >= 2 * VPK) return;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -533,20 +903,25 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
 #pragma unroll
         for (int t = 0; t < GCH; ++t) {
             const float gt = __shfl_sync(0xffffffffu, gam, t);
-            const float p = (i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f) * 256.0f;
+            const float decay = BASE2_SFU ? gtc_ex2_ftz(gt - gam) : expf(gt - gam);
+            const float p = (i <= t ? decay * sqk[t * GTP + i] : 0.0f) * 256.0f;
             const __half hi = __float2half_rn(p);
             Ph[t * GCH + i] = __half_as_ushort(hi);
             if constexpr (NP_PREP == 3) Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
         }
         const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
-        sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
+        const float eg = BASE2_SFU ? gtc_ex2_ftz(gam) : expf(gam);
+        const float ef = BASE2_SFU ? gtc_ex2_ftz(gL - gam) : expf(gL - gam);
+        const float gw = BASE2_SFU ? (gam * kGtcLn2) : gam;
+        sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, eg, ef, gw);
         return;
     }
     float* a = sa + j * GCH * GTP;
 #pragma unroll
     for (int t = 0; t < GCH; ++t) {
         const float gt = __shfl_sync(0xffffffffu, gam, t), bt = __shfl_sync(0xffffffffu, b, t);
-        a[t * GTP + i] = i < t ? bt * expf(gt - gam) * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
+        const float decay = BASE2_SFU ? gtc_ex2_ftz(gt - gam) : expf(gt - gam);
+        a[t * GTP + i] = i < t ? bt * decay * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
     }
     __syncwarp();
     // T = (I + A)^-1 by forward substitution, row by row: T[t][i] = -sum_{k < t} A[t][k] T[k][i] over the finished
@@ -585,12 +960,13 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
                                                           const float* __restrict__ beta, uint16_t* __restrict__ ti,
                                                           float* __restrict__ te, float4* __restrict__ sc,
                                                           uint16_t* __restrict__ kq, uint16_t* __restrict__ pi,
-                                                          int64_t t0, int64_t T) {
+                                                          int64_t t0, int64_t T,
+                                                          bool prep_8warp = gdn_tc_prep_8warp_enabled()) {
     extern __shared__ __align__(16) float gsm[];
-    gdn_tc_prep_body<false, NP_PREP>(gsm, h, gate, beta, ti, te, sc, kq, pi, t0, T, nullptr, nullptr, nullptr, 1e-6f);
+    gdn_tc_prep_body<false, NP_PREP>(gsm, h, gate, beta, ti, te, sc, kq, pi, t0, T, nullptr, nullptr, nullptr, 1e-6f, prep_8warp);
 }
 
-template <int NP_PREP = 3, bool QKV_BF16 = false>
+template <int NP_PREP = 3, bool QKV_BF16 = false, bool BASE2_SFU = false>
 __global__ void __launch_bounds__(256) gdn_tc_prep_fused_qk_kernel(const float* __restrict__ gate,
                                                                    const float* __restrict__ beta,
                                                                    uint16_t* __restrict__ ti, float* __restrict__ te,
@@ -598,9 +974,14 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_fused_qk_kernel(const float* 
                                                                    uint16_t* __restrict__ pi, int64_t t0, int64_t T,
                                                                    const float* __restrict__ qkv,
                                                                    const float* __restrict__ conv_w,
-                                                                   const float* __restrict__ hist, float l2eps) {
+                                                                   const float* __restrict__ hist, float l2eps,
+                                                                   bool prep_8warp = gdn_tc_prep_8warp_enabled(),
+                                                                   const float* __restrict__ ab = nullptr,
+                                                                   const float* __restrict__ dt = nullptr,
+                                                                   const float* __restrict__ ssm_a = nullptr) {
     extern __shared__ __align__(16) float gsm[];
-    gdn_tc_prep_body<true, NP_PREP, QKV_BF16>(gsm, nullptr, gate, beta, ti, te, sc, kq, pi, t0, T, qkv, conv_w, hist, l2eps);
+    gdn_tc_prep_body<true, NP_PREP, QKV_BF16, BASE2_SFU>(
+        gsm, nullptr, gate, beta, ti, te, sc, kq, pi, t0, T, qkv, conv_w, hist, l2eps, prep_8warp, ab, dt, ssm_a);
 }
 
 // ---- the scan: a block per value head (48 blocks, one wave on 48 of the CMP 170HX's 70 SMs), 8 consumer warps of 16

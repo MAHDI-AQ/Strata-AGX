@@ -6,7 +6,7 @@
   "openAiCustomModelInfo": {
     "maxTokens": 16384,
     "contextWindow": 262144,
-    "supportsImages": true,
+    "supportsImages": false,
     "supportsPromptCache": true
   },
   "openAiHeaders": {

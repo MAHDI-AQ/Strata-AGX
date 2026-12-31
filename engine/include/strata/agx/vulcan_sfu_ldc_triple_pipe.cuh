@@ -1,12 +1,12 @@
 #pragma once
 // include/strata/agx/vulcan_sfu_ldc_triple_pipe.cuh - Intra-Quadrant Triple-Pipe SASS Overlap
 // (`INT32 ALU [LOP3+PRMT]` || `Tensor Core [IMMA.16832]` || `LD/ST+LDGSTS [cp.async.cg]`)
-// for IQ4_XS (136 B, unaligned-safe!) and Q4_K (144 B) Short-Batch Decode GEMM (`sm_86;sm_89`).
+// for IQ4_XS (136 B, unaligned-safe) and Q4_K (144 B) Short-Batch Decode GEMM (`sm_86;sm_89`).
 //
 // Silicon & Safety Invariants:
 //   - Self-contained sidecar header with zero modifications to upstream `moe_tc_kq_w64.cuh`.
-//   - STRICT <= 128 registers/thread, 0 B STACK / 0 B LOCAL spills across sm_86 & sm_89
-//     (enforced via `#pragma unroll 1` — NEVER 8x unroll spill explosion!).
+//   - STRICT <= 128 registers/thread, 0 B ptxas reg-spills across sm_86 & sm_89
+//     (enforced via `#pragma unroll 1` — NEVER 8x unroll spill explosion).
 //   - IQ4_XS 136 B misalignment-proof `cp.async.cg`: every 16 B `LDGSTS` source address is
 //     rounded down via `base16 = raw & ~uintptr_t(15)` into `SB_S = 160 B` SMEM stride
 //     (`kSegs = 10`), with blob-boundary clamp + edge fixup on `kb == 0 || kb == nb256 - 1`.
@@ -64,7 +64,7 @@ __device__ __forceinline__ uint32_t vulcan_lop3_or_and(uint32_t a, uint32_t b, u
 }
 
 // 16-entry signed-int8 `kvalues_iq4nl` decode via `LOP3 + PRMT` consuming 4 uniform words
-// (`kv0..kv3`) broadcast ONCE from `__constant__ c_vulcan_iq4nl_pack[0..3]` (0 divergent LDC!).
+// (`kv0..kv3`) broadcast ONCE from `__constant__ c_vulcan_iq4nl_pack[0..3]` (0 divergent LDC).
 __device__ __forceinline__ int2 vulcan_iq4nl_unpack_8_ur(uint32_t q4,
                                                          uint32_t kv0, uint32_t kv1,
                                                          uint32_t kv2, uint32_t kv3) noexcept {
@@ -122,7 +122,7 @@ __device__ __forceinline__ void vulcan_pipe_fence_u32x4(uint32_t& r0, uint32_t& 
 
 // Never-taken out-of-line trap + `%clock` basic-block split (NathenFernandes `sm_order_point`)
 // to stop `ptxas` from sinking `LDGSTS` (`cp.async.cg`) past `IMMA` when needed.
-__device__ __noinline__ void vulcan_sm_never_trap() noexcept {
+static __device__ __noinline__ void vulcan_sm_never_trap() noexcept {
     asm volatile("trap;");
 }
 
@@ -141,7 +141,7 @@ namespace cuda {
 /// Launch Triple-Pipe Short-Batch Gate+Up GEMM (`IQ4_XS` or `Q4_K`) writing exact FP32
 /// `[r_cnt, n_ff]` gate & up outputs (or fused SwiGLU output when `out_swiglu != nullptr`).
 /// Single-expert tile driver supporting arbitrary odd `r_cnt in [1..8]`, odd `m_tiles`,
-/// odd `nb256`, and arbitrary non-16B-aligned weight blob boundaries (memcheck-clean!).
+/// odd `nb256`, and arbitrary non-16B-aligned weight blob boundaries (memcheck-clean).
 bool vulcan_triple_pipe_gu_agx(int ggml_type, VulcanTriplePipeVariant variant,
                                const uint8_t* w_blob, size_t blob_bytes,
                                size_t gu_row_bytes, size_t up_off,

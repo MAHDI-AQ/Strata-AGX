@@ -3,11 +3,14 @@
 // and persistent worker pool for in-memory BF16/Q8_0 PLE table gathers.
 // Strata-AGX hugepage PLE RAM pool sidecar.
 
+#include "strata/agx/ple_vram_cache.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <fstream>
 #include <limits>
@@ -23,21 +26,8 @@
 
 namespace strata::agx {
 
-inline constexpr uint64_t ple_align_up_u64(uint64_t v, uint64_t align) noexcept {
-    if (align == 0) return v;
-    const uint64_t rem = v % align;
-    if (rem == 0) return v;
-    if (v > (std::numeric_limits<uint64_t>::max)() - (align - rem)) return 0;
-    return v + (align - rem);
-}
-
-struct PleAnonHugeMapping {
-    void* base = nullptr;
-    size_t map_len = 0;
-    bool is_hugetlb = false;
-    uint64_t huge_bytes = 0;
-    const char* tier = "none";
-};
+// Canonical `ple_align_up_u64`, `PleAnonHugeMapping`, and `ple_try_alloc_hugepage_anon` live in
+// `strata/agx/ple_vram_cache.hpp` (single ODR definition across all translation units).
 
 inline uint64_t ple_measure_smaps_hugepage_bytes(const void* base, size_t len) {
 #if defined(__linux__)
@@ -69,81 +59,6 @@ inline uint64_t ple_measure_smaps_hugepage_bytes(const void* base, size_t len) {
     (void) len;
     return 0;
 #endif
-}
-
-/// Allocate anonymous hugepage-backed RAM for a PLE table.
-/// When `allow_hugetlb == false` (required when `cudaHostRegister` UVA mapping will follow,
-/// since Linux nvidia.ko rejects VM_HUGETLB with EINVAL), selects 2 MiB-aligned anonymous RAM
-/// with `MADV_HUGEPAGE` (2 MiB THP).
-inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out, bool allow_hugetlb) {
-    out = PleAnonHugeMapping{};
-    if (need == 0) return false;
-#if !defined(_WIN32)
-    constexpr uint64_t k2MiB = uint64_t(2) << 20;
-    constexpr uint64_t k1GiB = uint64_t(1) << 30;
-#if defined(__linux__) && defined(MAP_HUGETLB)
-#ifdef MAP_HUGE_1GB
-    if (allow_hugetlb && need >= (uint64_t(512) << 20)) {
-        const uint64_t len1g = ple_align_up_u64(need, k1GiB);
-        if (len1g != 0 && len1g <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
-            void* p = ::mmap(nullptr, static_cast<size_t>(len1g), PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB, -1, 0);
-            if (p != MAP_FAILED) {
-                out.base = p;
-                out.map_len = static_cast<size_t>(len1g);
-                out.is_hugetlb = true;
-                out.tier = "1 GiB hugetlb";
-                return true;
-            }
-        }
-    }
-#endif
-#ifdef MAP_HUGE_2MB
-    if (allow_hugetlb && need >= k2MiB) {
-        const uint64_t len2m = ple_align_up_u64(need, k2MiB);
-        if (len2m != 0 && len2m <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
-            void* p = ::mmap(nullptr, static_cast<size_t>(len2m), PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
-            if (p != MAP_FAILED) {
-                out.base = p;
-                out.map_len = static_cast<size_t>(len2m);
-                out.is_hugetlb = true;
-                out.tier = "2 MiB hugetlb";
-                return true;
-            }
-        }
-    }
-#endif
-#else
-    (void) allow_hugetlb;
-#endif
-    // 2 MiB-aligned anonymous RAM + MADV_HUGEPAGE (UVA cudaHostRegister compatible).
-    const uint64_t len2m = ple_align_up_u64(need, k2MiB);
-    if (len2m != 0 && len2m <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) - k2MiB) {
-        const size_t map_len = static_cast<size_t>(len2m);
-        const size_t reserve_len = map_len + static_cast<size_t>(k2MiB);
-        void* raw = ::mmap(nullptr, reserve_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (raw != MAP_FAILED) {
-            const uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
-            const uintptr_t aligned = (addr + static_cast<uintptr_t>(k2MiB - 1u)) & ~static_cast<uintptr_t>(k2MiB - 1u);
-            const size_t lead = static_cast<size_t>(aligned - addr);
-            const size_t tail = reserve_len - lead - map_len;
-            if (lead > 0) (void) ::munmap(raw, lead);
-            if (tail > 0) (void) ::munmap(reinterpret_cast<void*>(aligned + map_len), tail);
-#ifdef MADV_HUGEPAGE
-            (void) ::madvise(reinterpret_cast<void*>(aligned), map_len, MADV_HUGEPAGE);
-#endif
-            out.base = reinterpret_cast<void*>(aligned);
-            out.map_len = map_len;
-            out.is_hugetlb = false;
-            out.tier = "2 MiB THP";
-            return true;
-        }
-    }
-#else
-    (void) allow_hugetlb;
-#endif
-    return false;
 }
 
 inline void ple_free_hugepage_anon(PleAnonHugeMapping& m, bool was_locked) noexcept {
@@ -187,18 +102,48 @@ public:
             return;
         }
         dispatches_.fetch_add(1u, std::memory_order_relaxed);
+        std::exception_ptr first_exc;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [this] { return !busy_; });
+            busy_ = true;
+            first_exc_ = nullptr;
             task_ = &fn;
             active_total_ = tot;
             remaining_.store(tot - 1u, std::memory_order_release);
             ++gen_;
         }
+        struct RunGuard {
+            PleGatherPool* self;
+            std::exception_ptr* out_exc;
+            bool finished = false;
+            ~RunGuard() noexcept {
+                if (!finished) finish();
+            }
+            void finish() noexcept {
+                finished = true;
+                std::unique_lock<std::mutex> lk(self->mu_);
+                self->cv_done_.wait(lk, [this] {
+                    return self->remaining_.load(std::memory_order_acquire) == 0u;
+                });
+                if (*out_exc == nullptr && self->first_exc_ != nullptr) {
+                    *out_exc = self->first_exc_;
+                }
+                self->first_exc_ = nullptr;
+                self->task_ = nullptr;
+                self->busy_ = false;
+                self->cv_done_.notify_all();
+            }
+        } guard{this, &first_exc};
         cv_work_.notify_all();
-        fn(0u, tot);
-        if (remaining_.load(std::memory_order_acquire) != 0u) {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_done_.wait(lk, [this] { return remaining_.load(std::memory_order_acquire) == 0u; });
+        try {
+            fn(0u, tot);
+        } catch (...) {
+            first_exc = std::current_exception();
+        }
+        guard.finish();
+        if (first_exc != nullptr) {
+            std::rethrow_exception(first_exc);
         }
     }
 
@@ -231,10 +176,19 @@ private:
                 fn = task_;
                 tot = active_total_;
             }
-            if (fn != nullptr) (*fn)(w + 1u, tot);
+            if (fn != nullptr) {
+                try {
+                    (*fn)(w + 1u, tot);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (first_exc_ == nullptr) {
+                        first_exc_ = std::current_exception();
+                    }
+                }
+            }
             if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
                 std::lock_guard<std::mutex> lk(mu_);
-                cv_done_.notify_one();
+                cv_done_.notify_all();
             }
         }
     }
@@ -244,10 +198,12 @@ private:
     std::condition_variable cv_done_;
     std::vector<std::thread> workers_;
     const std::function<void(unsigned, unsigned)>* task_ = nullptr;
+    std::exception_ptr first_exc_;
     unsigned active_total_ = 1u;
     uint64_t gen_ = 0;
     std::atomic<unsigned> remaining_{0u};
     std::atomic<uint64_t> dispatches_{0u};
+    bool busy_ = false;
     bool stop_ = false;
 };
 

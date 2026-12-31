@@ -114,6 +114,26 @@ class RetryableUpstreamError(RuntimeError):
         self.node_id = node_id
 
 
+_MAX_WARM_PREFIXES_PER_BACKEND = 4096
+_MAX_HTTP_RESPONSE_BYTES = 1_048_576
+
+
+def _record_warm_prefix(backend: RouterBackend, prefix_key: str, now: float, ttl_s: float) -> None:
+    """Record a warm prefix timestamp on `backend` with TTL sweep and bounded capacity."""
+    wp = backend.warm_prefixes
+    wp.pop(prefix_key, None)
+    wp[prefix_key] = now
+    if len(wp) > _MAX_WARM_PREFIXES_PER_BACKEND:
+        if ttl_s > 0.0:
+            cutoff = now - ttl_s
+            stale = [k for k, ts in wp.items() if ts < cutoff]
+            for k in stale:
+                wp.pop(k, None)
+        while len(wp) > _MAX_WARM_PREFIXES_PER_BACKEND:
+            oldest_k = next(iter(wp))
+            wp.pop(oldest_k, None)
+
+
 def _canonical_json_bytes(obj: Any) -> bytes:
     if _orjson is not None:
         try:
@@ -1234,7 +1254,7 @@ class CHBLRouter:
                     status_ok = 200 <= int(resp.status) < 400
                     if status_ok:
                         try:
-                            raw = resp.read()
+                            raw = resp.read(_MAX_HTTP_RESPONSE_BYTES)
                             if raw:
                                 parsed = json.loads(raw.decode("utf-8", errors="replace"))
                                 if isinstance(parsed, Mapping):
@@ -1960,6 +1980,8 @@ class CHBLRouter:
                     allow_over_cold_cap=True,
                     cold_proportional=use_cold_prop,
                     fast_reason=fast_reason,
+                    prefix_sha256=sk.prefix_sha256,
+                    estimated_tokens=est_tok,
                 )
                 if chosen is None:
                     raise NoHealthyBackendError("no healthy backend nodes available in CHBLRouter")
@@ -2176,6 +2198,8 @@ class CHBLRouter:
                 exclude=excl,
                 prefer_fast_prefill=False,
                 allow_over_cold_cap=True,
+                prefix_sha256=sk.prefix_sha256,
+                estimated_tokens=est_tok,
             )
             if chosen is None:
                 raise NoHealthyBackendError("no healthy backend nodes available in CHBLRouter")
@@ -2421,7 +2445,7 @@ class CHBLRouter:
             err = str(resp.get("error", "")) if isinstance(resp, Mapping) else ""
             if ok:
                 with self._lock:
-                    backend.warm_prefixes[prefix_key] = self._clock()
+                    _record_warm_prefix(backend, prefix_key, self._clock(), ttl_s)
                 self.record_success(backend.node_id)
                 self._inc_stat("warm_leader_executions")
             else:
@@ -2485,7 +2509,7 @@ class CHBLRouter:
             )
             try:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                    data = json.loads(resp.read(_MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace") or "{}")
                     return {
                         "ok": 200 <= int(resp.status) < 300,
                         "status_code": int(resp.status),
@@ -2602,7 +2626,7 @@ class CHBLRouter:
             err = str(resp.get("error", "")) if isinstance(resp, Mapping) else ""
             if ok:
                 with self._lock:
-                    backend.warm_prefixes[prefix_key] = self._clock()
+                    _record_warm_prefix(backend, prefix_key, self._clock(), ttl_s)
                 self.record_success(backend.node_id)
                 self._inc_stat("warm_leader_executions")
             else:

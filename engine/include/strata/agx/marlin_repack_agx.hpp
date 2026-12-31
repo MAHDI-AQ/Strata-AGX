@@ -1,24 +1,9 @@
 #pragma once
 // include/strata/agx/marlin_repack_agx.hpp - Marlin-style pre-swizzled Tensor-Core weight repack
-// (`pack-trunk40 v2`, opt-in `STRATA_MARLIN_REPACK=1`, default OFF) for NVIDIA sm_86 & sm_89.
-//
-// Designs a bit-exact, 100% invertible load-time / offline pre-swizzle layout for GGUF Q4_K,
-// IQ4_XS, and IQ3_S weights mapped directly to the B-operand register fragment layout of
-// `mma.sync.aligned.m16n8k32.row.col.s32.s8.{u8,s8}.s32`:
-//   - Super-tile geometry: N_TILE = 16 output rows x K_TILE = 256 elements (4 x K=64 steps).
-//   - Each warp lane l = 4*g + t (g in 0..7, t in 0..3) loads ONE 128-bit aligned `uint4`
-//     (16 B/lane = 512 B/warp = 4 cache lines) per K=64 step directly into registers via
-//     L2::evict_first -- ZERO weight SMEM, ZERO SMEM bank conflicts, ZERO weight barriers.
-//   - Q4_K uses a zero-shift nibble-paired layout (`h=0` low nibbles, `h=1` high nibbles)
-//     fed to `mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32` with `h=1` bytes = `16*q` in
-//     [0..240] and exact power-of-2 scale fold `d_h1 = d * 0.0625f`:
-//     unpacks 32 weights per lane with ONLY 8x `lop3.b32` (ZERO `SHF`, ZERO `PRMT`, 0 ULP).
-//   - IQ4_XS pre-gathers each lane's 4 `b0` nibbles into bits [15:0] and 4 `b1` nibbles into
-//     bits [31:16] with 64B-aligned tile strides (eliminating 136B misalignment & byte-gather shifts).
-//   - IQ3_S pre-packs each lane's two 9-bit `iq3s_grid` indices + 8 sign bits into a single
-//     aligned 32-bit word per (ni, h) (eliminating 110B misalignment & `qh`/`signs` scatter).
-//
-// Pure C++ header (opaque `void* stream`): safe for host-only TUs and offline CPU unit tests.
+// (`STRATA_MARLIN_REPACK=1`, default 0) for NVIDIA sm_86 & sm_89.
+// Invertible load-time layout for Q4_K, IQ4_XS, and IQ3_S mapped directly to
+// `mma.sync.aligned.m16n8k32.row.col.s32.s8.{u8,s8}.s32` (16x256 super-tiles, 128-bit lane loads
+// with L2::evict_first, no weight SMEM staging). Host-safe header with opaque `void* stream`.
 
 #include <cstddef>
 #include <cstdint>
@@ -76,7 +61,7 @@ struct alignas(64) MarlinTileQ4K {
     //   qs[j64][l][1] = raw_blk[n0 + g].qs[32*j64 + 16 + 4*t .. +3] (ni=0, k=16..31 / 48..63)
     //   qs[j64][l][2] = raw_blk[n0+8+g].qs[32*j64 + 4*t .. +3]      (ni=1, k=0..15 / 32..47)
     //   qs[j64][l][3] = raw_blk[n0+8+g].qs[32*j64 + 16 + 4*t .. +3] (ni=1, k=16..31 / 48..63)
-    // Low nibbles = h=0 (`& 0x0F0F0F0F`), high nibbles = h=1 (`& 0xF0F0F0F0` = 16*q in u8!).
+    // Low nibbles = h=0 (`& 0x0F0F0F0F`), high nibbles = h=1 (`& 0xF0F0F0F0` = 16*q in u8).
     uint32_t qs[4][32][4];            // 2048 B (offset  320)
 };
 static_assert(sizeof(MarlinTileQ4K) == 2368, "MarlinTileQ4K must be 2,368 B (37 cache lines)");
@@ -219,7 +204,7 @@ bool pack_trunk40_v2_decode(const void* blob, size_t blob_bytes, std::vector<uin
 bool marlin_quantize_act_f32_to_q8_1_cpu(const float* x_f32, MarlinActQ81Block64* dst_q8,
                                          int64_t M, int64_t K) noexcept;
 
-/// Exact raw-quant x canonical-Q8_1 CPU reference GEMM (exact integer dot + L431-safe contraction).
+/// Exact raw-quant x canonical-Q8_1 CPU reference GEMM (exact integer dot + non-contracted FMA order).
 bool marlin_raw_quant_gemm_q8_1_cpu_ref(int quant_type, const MarlinActQ81Block64* act_q8,
                                         const void* raw_weights, float* out_f32,
                                         int64_t M, int64_t N, int64_t K) noexcept;
@@ -243,7 +228,7 @@ bool marlin_repack_gpu_agx(int quant_type, const void* d_src_raw, void* d_dst_ti
                            bool force_enable = false) noexcept;
 
 /// Prefill Tensor-Core GEMM (`BM=64` 4-warp 4-CTA/SM for M<=64 on Q4_K/IQ4_XS, `BM=128` 8-warp
-/// 2-CTA/SM for M>64 and IQ3_S; AST=3, 0 weight SMEM, 0 spills on sm_86/sm_89).
+/// 2-CTA/SM for M>64 and IQ3_S; AST=3, 0 weight SMEM, 0 B ptxas reg-spills on sm_86/sm_89).
 /// Computes Y[M, N] = Act_Q8_1[M, K] * MarlinTiles[N, K]^T.
 bool try_marlin_tc_gemm_prefill_agx(int quant_type, const void* d_act_q8_1, const void* d_marlin_tiles,
                                     float* d_out_f32, int64_t M, int64_t N, int64_t K,
@@ -255,7 +240,7 @@ bool try_marlin_tc_gemm_prefill_batched_agx(int quant_type, const void* d_act_q8
                                             float* d_out_f32, int64_t M, int64_t N, int64_t K,
                                             int64_t n_experts, void* stream, bool force_enable = false) noexcept;
 
-/// Decode Marlin GEMV & Tensor-Core GEMM (0 weight SMEM, 0 spills on sm_86/sm_89):
+/// Decode Marlin GEMV & Tensor-Core GEMM (0 weight SMEM, 0 B ptxas reg-spills on sm_86/sm_89):
 ///   - M == 1: coalesced uint4 L2::evict_first split-K GEMV (N % 16 == 0, 256 B SMEM, 0 atomics).
 ///   - M in [2..8]: Swap-AB Tensor-Core GEMM (`BN_T=8, BM_N=64, BK=64`, 0 wasted M-lanes).
 ///   - M > 8: short-batch Tensor-Core GEMM (`BM=16, BN=64, BK=64`, N % 64 == 0).

@@ -304,6 +304,70 @@ inline bool split_head_flash_sampling_eligible(const strata::kernels::SamplerPar
            (sp.top_k <= 0) && (sp.top_p >= 1.0f) && (sp.min_p <= 0.0f) && !sp.gumbel;
 }
 
+/// Non-planar AoS Flash16 cap (`T <= 16`): avoids `flash16_wide_kernel` (`T = 17..32`), which
+/// dequantizes Q6_K twice per chunk with extra barriers and regresses against `topk64_t32_reg`.
+inline constexpr int kSplitHeadFlashAosMaxT = 16;
+
+/// Stage-3 batch graph-key discriminator separating Flash16 from TopK64 graphs (`'FL16'`).
+inline constexpr int kSplitHeadFlash16BkeyTag = 0x464C3136;
+
+/// Idempotently append `'FL16'` to a Verifier batch graph key when `flash_step` is true.
+inline void append_split_head_flash16_bkey_tag(std::vector<int>& key, bool flash_step) noexcept {
+    if (flash_step && !key.empty() && key.back() != kSplitHeadFlash16BkeyTag) {
+        key.push_back(kSplitHeadFlash16BkeyTag);
+    }
+}
+
+/// Pure per-window Flash16 vs TopK64 selector for single-GPU solo windows (`T` rows, shared `sp`).
+inline bool select_bm64_solo_flash_mode(bool flash_allocated,
+                                        bool planar_ready,
+                                        int T,
+                                        const strata::kernels::SamplerParams& sp,
+                                        bool flash_env_enabled,
+                                        bool head_sampling,
+                                        bool gmask_requested,
+                                        int tmask_rows,
+                                        bool gmask_unavailable,
+                                        bool need_spec_proposal,
+                                        int64_t pos0) noexcept {
+    if (!flash_allocated || T < 1) return false;
+    if (!planar_ready && T > kSplitHeadFlashAosMaxT) return false;
+    if (need_spec_proposal || gmask_unavailable) return false;
+    const int n_samp = head_sampling ? T : (gmask_requested ? std::min(tmask_rows, T) : 0);
+    if (n_samp == 0) return true;
+    const bool is_greedy_sp =
+        sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature) || sp.top_k == 1;
+    if (!is_greedy_sp && pos0 < 0) return false;
+    return split_head_flash_sampling_eligible(sp, flash_env_enabled);
+}
+
+/// Pure per-window Flash16 vs TopK64 selector for single-GPU batch windows (`S` rows across `slot_sp`).
+/// Must be evaluated BEFORE batch graph-key construction and capture so Flash16 and TopK64 graphs
+/// never alias and never read a stale previous step's `step_use_flash`.
+inline bool select_bm64_batch_flash_mode(bool flash_allocated,
+                                         bool planar_ready,
+                                         const int* rows,
+                                         int S,
+                                         const strata::kernels::SamplerParams* slot_sp,
+                                         int n_slots,
+                                         const int64_t* pos_b,
+                                         bool flash_env_enabled,
+                                         bool has_unavailable_gmask = false) noexcept {
+    if (!flash_allocated || rows == nullptr || slot_sp == nullptr || S < 1 || n_slots < 1) return false;
+    if (!planar_ready && S > kSplitHeadFlashAosMaxT) return false;
+    if (has_unavailable_gmask) return false;
+    for (int t = 0; t < S; ++t) {
+        const int s = rows[t];
+        if (s < 0 || s >= n_slots) return false;
+        const auto& sp = slot_sp[s];
+        if (!split_head_flash_sampling_eligible(sp, flash_env_enabled)) return false;
+        const bool is_greedy_row =
+            sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature) || sp.top_k == 1;
+        if (!is_greedy_row && (pos_b == nullptr || pos_b[t] < 0)) return false;
+    }
+    return true;
+}
+
 /// Bit-exact host mirror of GPU 4-lane Philox4x32_10 keyed on `(seed, counter, global_tok_id >> 2, salt)`.
 inline uint32_t split_head_tp_host_philox_u32(uint64_t seed, uint64_t counter,
                                               uint32_t global_tok_id,

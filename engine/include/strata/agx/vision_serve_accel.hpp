@@ -1,5 +1,5 @@
 #pragma once
-// include/strata/agx/vision_serve_accel.hpp - Opt-in K-S68 Vision Serve Acceleration & K-S59
+// include/strata/agx/vision_serve_accel.hpp - Opt-in vision-accel Vision Serve Acceleration & per-dev-ring
 // Multi-Stage Checkpoint Join Helpers (ZERO env.hpp edits, all opt-in flags default=0).
 //
 // Provides:
@@ -9,7 +9,7 @@
 //   2. `STRATA_VISION_PREALLOC_SLOTS` (default 0) + `STRATA_VISION_PREALLOC_CELLS` (default 8192):
 //      pre-touches host KV pages & ensures elastic slot mappings at boot for the first N batch
 //      slots (covers FHD 2,040, 2K 3,600, and 4K 8,160 visual tokens) to eliminate cold first-copy
-//      page faults (~383.5 ms across 5 cold slots -> 3-9 ms warm) with ZERO extra VRAM!
+//      page faults (~383.5 ms across 5 cold slots -> 3-9 ms warm) with ZERO extra VRAM.
 //   3. `STRATA_VISION_PREWARM_FHD` (default 0): opt-in 1920x1088 (8,160 patches / 2,040 tokens)
 //      pre-warm in `own_reader.cpp` alongside the standard warm-up (LRU=4 caches FHD + 2K + 4K).
 //   4. `serve_join_checkpoint_all_stages_agx`: joins async `park_ring` GDN D2H across stage 0 and
@@ -136,8 +136,8 @@ inline size_t vision_qsa_kv_bytes_per_cell_agx(int64_t n_head_kv, int64_t head_d
 }
 
 /// Boot-time slot pre-warming (`STRATA_VISION_PREALLOC_SLOTS=N`, default=0):
-/// Pre-maps elastic VMM GDN + KV chunks (guarded by per-device VRAM safety floor so `0000:3f:00.0`
-/// NEVER dips below its `>= 1,200 MiB` floor!) AND faults host KV backing pages (`kv_mode != 0`)
+/// Pre-maps elastic VMM GDN + KV chunks (guarded by per-device VRAM safety floor so no GPU
+/// dips below its configured free-VRAM floor) AND faults host KV backing pages (`kv_mode != 0`)
 /// for the first `N` batch slots across all stages up to `STRATA_VISION_PREALLOC_CELLS` (default
 /// 8192 = covers FHD 2040, 2K 3600 & 4K 8160), eliminating cold ~77 ms first-copy faults.
 template <typename BSlotSsT, typename StagesT, typename GeomT>
@@ -236,7 +236,7 @@ inline size_t serve_prealloc_vision_slots_agx(const BSlotSsT& bslot_ss,
 
 /// Join in-flight per-device `park_ring` GDN D2H copies for stage 0 AND all `stage_parts` BEFORE
 /// copying `src_c` into a batch slot's `checks` vector (prevents host memcpy racing active D2H
-/// AND drains peer-stage D2H cleanly before entering the batch capture loop!).
+/// AND drains peer-stage D2H cleanly before entering the batch capture loop).
 template <typename CkptT>
 inline void serve_join_checkpoint_all_stages_agx(const CkptT& src_c) noexcept {
     if (!src_c.gdn.empty()) {

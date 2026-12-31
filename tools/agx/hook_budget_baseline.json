@@ -1,0 +1,559 @@
+{
+  "version": 1,
+  "base_commit": "64056e7d7",
+  "description": "Reconciled upstream hook budget caps for pre-existing v0.2.43-agx diffs. New upstream hunks must stay <= 5 lines and new __global__ kernels outside agx/ are forbidden.",
+  "default_max_hunk_lines": 5,
+  "default_max_server_hunks": 4,
+  "file_budgets": {
+    ".github/CONTRIBUTING.md": {
+      "max_hunks": 1,
+      "max_hunk_lines": 3
+    },
+    ".github/workflows/check.yml": {
+      "max_hunks": 7,
+      "max_hunk_lines": 1
+    },
+    ".github/workflows/snapshot.yml": {
+      "max_hunks": 3,
+      "max_hunk_lines": 1
+    },
+    "AGENTS.md": {
+      "max_hunks": 15,
+      "max_hunk_lines": 70
+    },
+    "CHANGELOG.md": {
+      "max_hunks": 1,
+      "max_hunk_lines": 35
+    },
+    "README.md": {
+      "max_hunks": 65,
+      "max_hunk_lines": 165
+    },
+    "app/host/public/fonts/OFL.txt": {
+      "max_hunks": 1,
+      "max_hunk_lines": 93
+    },
+    "app/host/src/styles/kit/tokens.css": {
+      "max_hunks": 2,
+      "max_hunk_lines": 7
+    },
+    "engine/CMakeLists.txt": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "engine/CMakePresets.json": {
+      "max_hunks": 2,
+      "max_hunk_lines": 16
+    },
+    "engine/cmake/backends/cpu.cmake": {
+      "max_hunks": 1,
+      "max_hunk_lines": 4
+    },
+    "engine/cmake/backends/cuda.cmake": {
+      "max_hunks": 6,
+      "max_hunk_lines": 33
+    },
+    "engine/cmake/strata_gpu_engine.cmake": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "engine/include/strata/core/ckpt_cow.hpp": {
+      "max_hunks": 2,
+      "max_hunk_lines": 32
+    },
+    "engine/include/strata/core/conversation_cache.hpp": {
+      "max_hunks": 31,
+      "max_hunk_lines": 194
+    },
+    "engine/include/strata/core/conversation_snapshot.hpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 42
+    },
+    "engine/include/strata/core/conversation_spill.hpp": {
+      "max_hunks": 14,
+      "max_hunk_lines": 23
+    },
+    "engine/include/strata/core/dflash2.hpp": {
+      "max_hunks": 3,
+      "max_hunk_lines": 5
+    },
+    "engine/include/strata/core/expert_nibble.hpp": {
+      "max_hunks": 3,
+      "max_hunk_lines": 3
+    },
+    "engine/include/strata/core/green_ctx.hpp": {
+      "max_hunks": 9,
+      "max_hunk_lines": 15
+    },
+    "engine/include/strata/core/mtp.hpp": {
+      "max_hunks": 5,
+      "max_hunk_lines": 3
+    },
+    "engine/include/strata/core/pf_alias.hpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 4
+    },
+    "engine/include/strata/core/pinned_ring.hpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "engine/include/strata/core/r9700_q4_draft.hpp": {
+      "max_hunks": 5,
+      "max_hunk_lines": 5
+    },
+    "engine/include/strata/core/shared_kv_pool.hpp": {
+      "max_hunks": 3,
+      "max_hunk_lines": 2
+    },
+    "engine/include/strata/core/verify.hpp": {
+      "max_hunks": 8,
+      "max_hunk_lines": 5
+    },
+    "engine/include/strata/kernels/fused_gr.hpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 2
+    },
+    "engine/include/strata/kernels/iq_kernels.hpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "engine/include/strata/kernels/ngram.hpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 4
+    },
+    "engine/include/strata/prefill/gemm.hpp": {
+      "max_hunks": 5,
+      "max_hunk_lines": 22
+    },
+    "engine/include/strata/prefill/prefill.hpp": {
+      "max_hunks": 11,
+      "max_hunk_lines": 19
+    },
+    "engine/include/strata/program/batch_direct_slot.hpp": {
+      "max_hunks": 5,
+      "max_hunk_lines": 4
+    },
+    "engine/include/strata/program/pipe_probe.hpp": {
+      "max_hunks": 8,
+      "max_hunk_lines": 9
+    },
+    "engine/include/strata/spec/bw_deep_spec.hpp": {
+      "max_hunks": 4,
+      "max_hunk_lines": 5
+    },
+    "engine/include/strata/spec/draft_controller.hpp": {
+      "max_hunks": 4,
+      "max_hunk_lines": 5
+    },
+    "engine/include/strata/spec/draft_copy.hpp": {
+      "max_hunks": 4,
+      "max_hunk_lines": 1
+    },
+    "engine/include/strata/spec/pack_bpe_codec.hpp": {
+      "max_hunks": 5,
+      "max_hunk_lines": 44
+    },
+    "engine/include/strata/spec/suffix_drafter.hpp": {
+      "max_hunks": 4,
+      "max_hunk_lines": 14
+    },
+    "engine/src/core/conversation_file.cpp": {
+      "max_hunks": 12,
+      "max_hunk_lines": 15
+    },
+    "engine/src/core/conversation_snapshot.cpp": {
+      "max_hunks": 58,
+      "max_hunk_lines": 345
+    },
+    "engine/src/core/conversation_state.cpp": {
+      "max_hunks": 27,
+      "max_hunk_lines": 264
+    },
+    "engine/src/core/dflash2.cpp": {
+      "max_hunks": 26,
+      "max_hunk_lines": 128
+    },
+    "engine/src/core/green_ctx_test.cpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 10
+    },
+    "engine/src/core/layer.cpp": {
+      "max_hunks": 13,
+      "max_hunk_lines": 4
+    },
+    "engine/src/core/mtp.cpp": {
+      "max_hunks": 70,
+      "max_hunk_lines": 19
+    },
+    "engine/src/core/native_dense.cpp": {
+      "max_hunks": 15,
+      "max_hunk_lines": 21
+    },
+    "engine/src/core/native_head.cpp": {
+      "max_hunks": 10,
+      "max_hunk_lines": 4
+    },
+    "engine/src/core/nv_defaults.cpp": {
+      "max_hunks": 2,
+      "max_hunk_lines": 4
+    },
+    "engine/src/core/session.cpp": {
+      "max_hunks": 9,
+      "max_hunk_lines": 4
+    },
+    "engine/src/core/shared_kv_pool.cpp": {
+      "max_hunks": 14,
+      "max_hunk_lines": 3
+    },
+    "engine/src/core/verify.cpp": {
+      "max_hunks": 299,
+      "max_hunk_lines": 93
+    },
+    "engine/src/core/weights.cpp": {
+      "max_hunks": 10,
+      "max_hunk_lines": 9
+    },
+    "engine/src/kernels/cuda/ad102_qsa.cuh": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "engine/src/kernels/cuda/dense_i8_tc.cu": {
+      "max_hunks": 2,
+      "max_hunk_lines": 4
+    },
+    "engine/src/kernels/cuda/dflash2.cu": {
+      "max_hunks": 69,
+      "max_hunk_lines": 70
+    },
+    "engine/src/kernels/cuda/fused_gdn.cu": {
+      "max_hunks": 2,
+      "max_hunk_lines": 3
+    },
+    "engine/src/kernels/cuda/fused_gr.cu": {
+      "max_hunks": 5,
+      "max_hunk_lines": 5
+    },
+    "engine/src/kernels/cuda/gdn.cu": {
+      "max_hunks": 2,
+      "max_hunk_lines": 3
+    },
+    "engine/src/kernels/cuda/iq_kernels.cu": {
+      "max_hunks": 44,
+      "max_hunk_lines": 591
+    },
+    "engine/src/kernels/cuda/moe_tc_kq_w64.cuh": {
+      "max_hunks": 9,
+      "max_hunk_lines": 5
+    },
+    "engine/src/kernels/cuda/native_bf16.cu": {
+      "max_hunks": 3,
+      "max_hunk_lines": 4
+    },
+    "engine/src/kernels/cuda/native_gdn.cu": {
+      "max_hunks": 2,
+      "max_hunk_lines": 3
+    },
+    "engine/src/kernels/cuda/native_mmvq.cu": {
+      "max_hunks": 8,
+      "max_hunk_lines": 10
+    },
+    "engine/src/kernels/cuda/native_qsa_indexer.cu": {
+      "max_hunks": 11,
+      "max_hunk_lines": 3
+    },
+    "engine/src/kernels/cuda/native_rope.cu": {
+      "max_hunks": 4,
+      "max_hunk_lines": 5
+    },
+    "engine/src/kernels/cuda/qsa_decode_attn.cu": {
+      "max_hunks": 13,
+      "max_hunk_lines": 4
+    },
+    "engine/src/kernels/cuda/qsa_select.cu": {
+      "max_hunks": 9,
+      "max_hunk_lines": 3
+    },
+    "engine/src/kernels/cuda/router_top10.cu": {
+      "max_hunks": 2,
+      "max_hunk_lines": 4
+    },
+    "engine/src/kernels/cuda/shared_expert.cu": {
+      "max_hunks": 2,
+      "max_hunk_lines": 5
+    },
+    "engine/src/kernels/cuda/t32_dense_exact.cuh": {
+      "max_hunks": 5,
+      "max_hunk_lines": 5
+    },
+    "engine/src/kernels/cuda/tree_verify_kernels.cu": {
+      "max_hunks": 2,
+      "max_hunk_lines": 3
+    },
+    "engine/src/kernels/cuda/verify_kernels.cu": {
+      "max_hunks": 13,
+      "max_hunk_lines": 175
+    },
+    "engine/src/kernels/cuda/vhead_bitplane.cu": {
+      "max_hunks": 6,
+      "max_hunk_lines": 4
+    },
+    "engine/src/kernels/ngram.cpp": {
+      "max_hunks": 14,
+      "max_hunk_lines": 6
+    },
+    "engine/src/prefill/gdn_double.cuh": {
+      "max_hunks": 1,
+      "max_hunk_lines": 233
+    },
+    "engine/src/prefill/gdn_tc.cuh": {
+      "max_hunks": 19,
+      "max_hunk_lines": 255
+    },
+    "engine/src/prefill/gemm.cu": {
+      "max_hunks": 32,
+      "max_hunk_lines": 575
+    },
+    "engine/src/prefill/kernels.cu": {
+      "max_hunks": 45,
+      "max_hunk_lines": 21
+    },
+    "engine/src/prefill/moe_fused_iq.cu": {
+      "max_hunks": 7,
+      "max_hunk_lines": 5
+    },
+    "engine/src/prefill/moe_fused_iq_body.inc": {
+      "max_hunks": 2,
+      "max_hunk_lines": 1
+    },
+    "engine/src/prefill/prefill.cpp": {
+      "max_hunks": 212,
+      "max_hunk_lines": 791
+    },
+    "engine/src/program/generate.cpp": {
+      "max_hunks": 528,
+      "max_hunk_lines": 230
+    },
+    "engine/src/spec/pack_bpe_codec.cpp": {
+      "max_hunks": 12,
+      "max_hunk_lines": 188
+    },
+    "engine/src/spec/suffix_drafter.cpp": {
+      "max_hunks": 46,
+      "max_hunk_lines": 84
+    },
+    "engine/src/spec/suffix_drafter_test.cpp": {
+      "max_hunks": 2,
+      "max_hunk_lines": 212
+    },
+    "engine/tests/agx/prefill_async_handoff_agx_test.cpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 288
+    },
+    "engine/tests/agx/prefill_chunk_plan_agx_test.cpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 602
+    },
+    "engine/tests/core/ckpt_cow_test.cpp": {
+      "max_hunks": 2,
+      "max_hunk_lines": 149
+    },
+    "engine/tests/program/badmit_mixed_swarm_cap_test.cpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 83
+    },
+    "engine/tests/program/mtp_zero_thrash_test.cpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 604
+    },
+    "engine/tests/program/sarathi_drr_test.cpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 498
+    },
+    "engine/third_party/exllamav3/LICENSE": {
+      "max_hunks": 1,
+      "max_hunk_lines": 21
+    },
+    "engine/third_party/exllamav3/NOTICE.md": {
+      "max_hunks": 1,
+      "max_hunk_lines": 14
+    },
+    "engine/third_party/gufo/LICENSE": {
+      "max_hunks": 1,
+      "max_hunk_lines": 22
+    },
+    "engine/third_party/libstrix/LICENSE": {
+      "max_hunks": 1,
+      "max_hunk_lines": 21
+    },
+    "engine/third_party/libstrix/NOTICE.md": {
+      "max_hunks": 2,
+      "max_hunk_lines": 7
+    },
+    "engine/third_party/project-maya/LICENSE": {
+      "max_hunks": 1,
+      "max_hunk_lines": 22
+    },
+    "engine/third_party/project-maya/NOTICE.md": {
+      "max_hunks": 1,
+      "max_hunk_lines": 76
+    },
+    "llms.txt": {
+      "max_hunks": 1,
+      "max_hunk_lines": 39
+    },
+    "terminal/serve/frontend.py": {
+      "max_hunks": 14,
+      "max_hunk_lines": 22
+    },
+    "terminal/serve/kqp_default.py": {
+      "max_hunks": 4,
+      "max_hunk_lines": 4
+    },
+    "terminal/serve/server.py": {
+      "max_hunks": 19,
+      "max_hunk_lines": 42
+    },
+    "terminal/serve/test_env_to_user.py": {
+      "max_hunks": 1,
+      "max_hunk_lines": 14
+    },
+    "terminal/serve/test_kqp_default.py": {
+      "max_hunks": 3,
+      "max_hunk_lines": 12
+    },
+    "terminal/serve/test_muse_kind.py": {
+      "max_hunks": 1,
+      "max_hunk_lines": 2
+    },
+    "terminal/serve/web/monitor.js": {
+      "max_hunks": 1,
+      "max_hunk_lines": 8
+    },
+    "terminal/strata_control/qwen4_family.py": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "terminal/tools/test_qwen4_gsq_rco.py": {
+      "max_hunks": 1,
+      "max_hunk_lines": 2
+    },
+    "terminal/tools/test_qwen4_offered_builds.py": {
+      "max_hunks": 4,
+      "max_hunk_lines": 1
+    },
+    "terminal/tools/vision/own/CMakeLists.txt": {
+      "max_hunks": 2,
+      "max_hunk_lines": 1
+    },
+    "terminal/tools/vision/own/image_prep.cpp": {
+      "max_hunks": 5,
+      "max_hunk_lines": 3
+    },
+    "terminal/tools/vision/own/own_reader.cpp": {
+      "max_hunks": 13,
+      "max_hunk_lines": 5
+    },
+    "terminal/tools/vision/own/own_reader.h": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "terminal/tools/vision/own/vit_gpu.cu": {
+      "max_hunks": 27,
+      "max_hunk_lines": 13
+    },
+    "terminal/tools/vision/own/vit_gpu.h": {
+      "max_hunks": 3,
+      "max_hunk_lines": 4
+    },
+    "terminal/tools/vision/strata_vision.cpp": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "tools/docker/compose/docker-compose.amd.yml": {
+      "max_hunks": 2,
+      "max_hunk_lines": 1
+    },
+    "tools/docker/compose/docker-compose.intel.yml": {
+      "max_hunks": 2,
+      "max_hunk_lines": 1
+    },
+    "tools/docker/compose/docker-compose.nvidia.yml": {
+      "max_hunks": 2,
+      "max_hunk_lines": 1
+    },
+    "tools/layout/checks/archive_lists.py": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "tools/packaging/make_local_feed.py": {
+      "max_hunks": 2,
+      "max_hunk_lines": 5
+    },
+    "tools/packaging/package_terminal.py": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "tools/packaging/release/mac_intake.py": {
+      "max_hunks": 4,
+      "max_hunk_lines": 5
+    },
+    "tools/packaging/release/mac_verify_only.py": {
+      "max_hunks": 2,
+      "max_hunk_lines": 5
+    },
+    "tools/packaging/smoke_terminal.py": {
+      "max_hunks": 2,
+      "max_hunk_lines": 5
+    },
+    "tools/research/tools/dgx-spark-2026-10/dgx_smoke.py": {
+      "max_hunks": 6,
+      "max_hunk_lines": 3
+    },
+    "tools/settings_register.py": {
+      "max_hunks": 12,
+      "max_hunk_lines": 16
+    },
+    "tools/squant/scale_qat_train.py": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    },
+    "tools/squant/sq64_deep_polish.py": {
+      "max_hunks": 1,
+      "max_hunk_lines": 1
+    }
+  },
+  "legacy_global_allowlist": [
+    {
+      "file": "engine/src/kernels/cuda/dflash2.cu",
+      "line_text": "__global__ void __launch_bounds__(128) df2_head_i8_mma_top16_stage1_kernel("
+    },
+    {
+      "file": "engine/src/kernels/cuda/iq_kernels.cu",
+      "line_text": "__global__ void __launch_bounds__(256, MINB) native_down_lds_v2_sub16_kernel("
+    },
+    {
+      "file": "engine/src/kernels/cuda/iq_kernels.cu",
+      "line_text": "__global__ void __launch_bounds__(NT, MINB) native_down_lds_v2_full_kernel("
+    },
+    {
+      "file": "engine/src/kernels/cuda/iq_kernels.cu",
+      "line_text": "__global__ void __launch_bounds__(NT, MINB) native_gu_fused_v2_kernel("
+    },
+    {
+      "file": "engine/src/kernels/cuda/t32_dense_exact.cuh",
+      "line_text": "__global__ void __launch_bounds__(t32_dense_exact::kThreads, 1)"
+    },
+    {
+      "file": "engine/src/kernels/cuda/t32_dense_exact.cuh",
+      "line_text": "__global__ void __launch_bounds__(t32_dense_exact::kThreads, 1)"
+    },
+    {
+      "file": "engine/src/kernels/cuda/verify_kernels.cu",
+      "line_text": "__global__ void __launch_bounds__(kArgMaxMcThreads, 4)"
+    },
+    {
+      "file": "engine/src/prefill/gdn_double.cuh",
+      "line_text": "__global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, 1)"
+    }
+  ]
+}

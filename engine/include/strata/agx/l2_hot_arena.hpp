@@ -17,19 +17,23 @@
 //     admitted shexp tensors are omitted from DenseArena / per-matrix cudaMalloc, landing directly
 //     in the single contiguous 256B-aligned L2HotArena allocation (0.0-ULP byte-identical).
 
+#include "strata/agx/device_profile.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::agx {
 
 inline constexpr size_t kL2HotArenaHardCapBytes   = size_t(48) << 20;  // 50,331,648 B = 48.000 MiB
 inline constexpr size_t kL2HotArenaAlignBytes     = 256u;
-inline constexpr size_t kL2HotArenaAd102MinL2     = size_t(48) << 20;  // 48 MiB unified L2 floor
+inline constexpr size_t kL2HotArenaAd102MinL2     = size_t(64) << 20;  // >= 64 MiB unified L2 floor (L2-24M >= 40M)
+inline constexpr size_t kL2HotArenaNormalReserveB = size_t(24) << 20;  // Keep >= 24 MiB Normal L2 for GDN TC
 inline constexpr size_t kL2HotArenaReqPersistMib  = 48u;
 
 enum class L2HotSourceKind : uint8_t {
@@ -52,6 +56,8 @@ struct L2HotArchCaps {
     int64_t l2_cache_bytes    = 0;
     int64_t max_persist_bytes = 0;
     int64_t max_window_bytes  = 0;
+    bool    is_cuda           = true;
+    bool    is_wddm           = false;
 };
 
 struct L2HotCandidate {
@@ -100,13 +106,24 @@ inline constexpr size_t l2_hot_arena_align_down(size_t bytes) noexcept {
     return bytes & ~(kL2HotArenaAlignBytes - 1u);
 }
 
+inline size_t l2_hot_arena_effective_cap_bytes(const L2HotArchCaps& caps,
+                                               size_t max_cap_bytes = kL2HotArenaHardCapBytes) noexcept {
+    if (!caps.is_cuda || caps.is_wddm) return 0u;
+    const int cc = caps.cc_major * 10 + caps.cc_minor;
+    if (cc < 89) return 0u;
+    if (caps.l2_cache_bytes < static_cast<int64_t>(kL2HotArenaAd102MinL2)) return 0u;
+    if (caps.max_persist_bytes <= 0 || caps.max_window_bytes <= 0) return 0u;
+    size_t cap = std::min(max_cap_bytes, kL2HotArenaHardCapBytes);
+    const size_t l2_headroom = static_cast<size_t>(caps.l2_cache_bytes) - kL2HotArenaNormalReserveB;
+    cap = std::min(cap, l2_headroom);
+    cap = std::min(cap, static_cast<size_t>(caps.max_persist_bytes));
+    cap = std::min(cap, static_cast<size_t>(caps.max_window_bytes));
+    return l2_hot_arena_align_down(cap);
+}
+
 inline bool l2_hot_arena_arch_supported(const L2HotArchCaps& caps) noexcept {
-    // Strictly sm_89 (Ada AD102 unified 72 MiB L2) ONLY; clean no-op on sm_86 and WDDM.
-    if (caps.cc_major != 8 || caps.cc_minor != 9) return false;
-    if (caps.l2_cache_bytes < static_cast<int64_t>(kL2HotArenaAd102MinL2)) return false;
-    if (caps.max_persist_bytes < static_cast<int64_t>(kL2HotArenaHardCapBytes)) return false;
-    if (caps.max_window_bytes < static_cast<int64_t>(kL2HotArenaHardCapBytes)) return false;
-    return true;
+    // Requires CUDA sm_89+ (Ada/Blackwell), >= 64 MiB unified L2, non-WDDM, and positive L2 persist limits.
+    return l2_hot_arena_effective_cap_bytes(caps) > 0u;
 }
 
 inline L2HotPriority classify_l2_hot_tensor(const std::string& name,
@@ -124,7 +141,7 @@ inline L2HotPriority classify_l2_hot_tensor(const std::string& name,
         layer = layer * 10 + (ch - '0');
     }
     layer_out = layer;
-    const std::string suffix = name.substr(dot + 1);
+    const std::string_view suffix(name.data() + dot + 1, name.size() - (dot + 1));
 
     // Explicit exclusions: large hyper-connection projections (~85 MiB), PLE, full attention, routed experts.
     if (suffix == "hc_attn_down.weight" || suffix == "hc_attn_up.weight" ||
@@ -167,19 +184,22 @@ inline L2HotArenaPlan plan_l2_hot_arena_admission(bool env_enabled,
                                                   int64_t lb,
                                                   int64_t le,
                                                   const std::vector<L2HotCandidate>& candidates,
-                                                  size_t max_cap_bytes = kL2HotArenaHardCapBytes) noexcept {
+                                                  size_t max_cap_bytes = kL2HotArenaHardCapBytes) {
     L2HotArenaPlan plan{};
     plan.miss_prop_normal = true;
-    const size_t effective_cap = l2_hot_arena_align_down(std::min(max_cap_bytes, kL2HotArenaHardCapBytes));
-    plan.cap_bytes = effective_cap;
+    const size_t requested_cap = l2_hot_arena_align_down(std::min(max_cap_bytes, kL2HotArenaHardCapBytes));
+    plan.cap_bytes = requested_cap;
 
-    if (!env_enabled || effective_cap == 0u) {
+    if (!env_enabled || requested_cap == 0u) {
         return plan;
     }
-    if (!l2_hot_arena_arch_supported(caps)) {
+    const size_t effective_cap = l2_hot_arena_effective_cap_bytes(caps, requested_cap);
+    if (effective_cap == 0u) {
         plan.sm86_or_wddm_skipped = true;
+        plan.cap_bytes = 0u;
         return plan;
     }
+    plan.cap_bytes = effective_cap;
 
     struct Ranked {
         L2HotCandidate cand;

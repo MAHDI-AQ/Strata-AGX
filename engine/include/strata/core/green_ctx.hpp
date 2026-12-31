@@ -176,7 +176,17 @@ public:
 
         CUdevResource res_pf{}, rem{};
         unsigned int nb = 1;
-        if (api_.split(&res_pf, &nb, &full_sm, &rem, 0, (unsigned int) plan.prefill_sms) != CUDA_SUCCESS || nb < 1) {
+        // CUDA 12.5+ (12050): pass CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING (1u) so
+        // 12-SM GPC GPUs (AD103 RTX 4080, GB203 RTX 5080) split cleanly without returning
+        // CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION on co-scheduled GPC boundaries.
+        unsigned int split_flags = (driver_version >= 12050) ? 1u : 0u;
+        CUresult r_pf = api_.split(&res_pf, &nb, &full_sm, &rem, split_flags, (unsigned int) plan.prefill_sms);
+        if (r_pf == CUDA_ERROR_INVALID_VALUE && split_flags != 0u) {
+            split_flags = 0u;
+            nb = 1;
+            r_pf = api_.split(&res_pf, &nb, &full_sm, &rem, 0u, (unsigned int) plan.prefill_sms);
+        }
+        if (r_pf != CUDA_SUCCESS || nb < 1) {
             err = "cuDevSmResourceSplitByCount(prefill) failed";
             if (had_prev) (void) cudaSetDevice(prev_dev);
             return false;
@@ -200,10 +210,25 @@ public:
             CUdevResource res_dec2{}, rem2{};
             unsigned int nb2 = 1;
             if (aligned_dec >= (unsigned int) align &&
-                api_.split(&res_dec2, &nb2, &rem, &rem2, 0, aligned_dec) == CUDA_SUCCESS && nb2 >= 1 &&
+                api_.split(&res_dec2, &nb2, &rem, &rem2, split_flags, aligned_dec) == CUDA_SUCCESS && nb2 >= 1 &&
                 api_.gen_desc(&desc_dec, &res_dec2, 1) == CUDA_SUCCESS &&
                 api_.create(&g_dec, desc_dec, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS) {
                 dec_ok = true;
+            }
+        }
+        if (!dec_ok) {
+            // Multi-group split for 12-SM GPCs (AD103/GB203) & non-8-mult SM counts:
+            // partition `rem` into up to 64 aligned groups and combine into one descriptor.
+            CUdevResource grps[64]{};
+            CUdevResource rem3{};
+            unsigned int nb_grps = 64u;
+            if (api_.split(grps, &nb_grps, &rem, &rem3, split_flags, (unsigned int) align) == CUDA_SUCCESS &&
+                nb_grps >= 1u) {
+                if (nb_grps > 64u) nb_grps = 64u;
+                if (api_.gen_desc(&desc_dec, grps, nb_grps) == CUDA_SUCCESS &&
+                    api_.create(&g_dec, desc_dec, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS) {
+                    dec_ok = true;
+                }
             }
         }
         if (!dec_ok) {
@@ -291,7 +316,6 @@ private:
         if (api_loaded_) return true;
 #if defined(_WIN32)
         HMODULE h = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!h) h = LoadLibraryA("nvcuda.dll");
         if (!h) return false;
         auto load_sym = [&](auto& dst, const char* name) {
             using Fn = std::decay_t<decltype(dst)>;

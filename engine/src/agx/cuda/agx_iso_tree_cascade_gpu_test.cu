@@ -384,7 +384,7 @@ void test_suite2_moe_trunc_gpu(cudaStream_t stream) {
         for (int u = 0; u < kRows; ++u) {
             const int src = iso_tree_compute_live_src_row(*h_desc, u);
             if (src >= 0) {
-                // Verify zero cross-branch contamination: pruned node's src MUST be root or same branch!
+                // Verify zero cross-branch contamination: pruned node's src MUST be root or same branch.
                 CHECK(src == 0 || plan.branch_id[src] == plan.branch_id[u],
                       "zero cross-branch contamination (src is root or same branch)");
             }
@@ -601,7 +601,7 @@ void test_suite3_reject_sample_parity(cudaStream_t stream) {
         d.support_prob[0][0] = kPosInf;
         h_descs.push_back(d);
     }
-    // Case 10: Non-finite +Inf support guard (n==3 stochastic: +Inf zeroed, finite tokens preserved!)
+    // Case 10: Non-finite +Inf support guard (n==3 stochastic: +Inf zeroed, finite tokens preserved)
     {
         const float kPosInf = std::numeric_limits<float>::infinity();
         const auto plan = make_mtp2_plan(4);
@@ -617,7 +617,7 @@ void test_suite3_reject_sample_parity(cudaStream_t stream) {
         d.support_prob[0][2] = 0.0f;
         h_descs.push_back(d);
     }
-    // Case 11: Non-finite +Inf greedy argmax guard (n==3 greedy: finite max strictly beats +Inf!)
+    // Case 11: Non-finite +Inf greedy argmax guard (n==3 greedy: finite max strictly beats +Inf)
     {
         const float kPosInf = std::numeric_limits<float>::infinity();
         const auto plan = make_mtp2_plan(4);

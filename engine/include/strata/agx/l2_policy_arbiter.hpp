@@ -1,24 +1,9 @@
 #pragma once
-// include/strata/agx/l2_policy_arbiter.hpp - Process-wide Unified L2 Cache Persistence Arbiter
-// and Contiguous MTP Dense Weight L2 Pinning (`STRATA_L2_MTP_DENSE_PIN=1`, default=0).
-//
-// Hardware invariants enforced across sm_80+ devices:
-//   - Single `cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, ...)` owner per device: eliminates
-//     cross-subsystem set-limit conflicts between explicit `STRATA_L2_PERSIST_MIB`, contiguous MTP
-//     dense pinning (`STRATA_L2_MTP_DENSE_PIN`), small-L2 policy (`STRATA_SM86_L2_PERSIST_MIB`), and
-//     partition-aware split-L2 persistence.
-//   - Architecture-aware hard ceilings:
-//       * Ada AD102 (sm_89, 72 MiB unified L2): <= min(persistingL2CacheMaxSize, 49.5 MiB = 51,904,512 B).
-//       * Ampere GA102 (sm_86 or L2 <= 8 MiB, 2 x 3 MiB split L2): <= min(persistingL2CacheMaxSize,
-//         2.80 MiB = 2,935,936 B) to avoid cross-partition crossbar thrashing.
-//       * WDDM / unsupported (`persistingL2CacheMaxSize == 0` or `cc < 8.0`): clean zero-error no-op.
-//   - Stream-ordered window discipline:
-//       * ALWAYS sets `hitProp = cudaAccessPropertyPersisting` and
-//         `missProp = cudaAccessPropertyNormal` (NEVER `cudaAccessPropertyStreaming`, so hot
-//         activations, KV cache, and GDN states outside the pinned range stay L2-resident).
-//       * Window teardown ALWAYS uses stream-ordered `num_bytes = 0` via `cudaStreamSetAttribute`,
-//         and NEVER invokes context-global `cudaCtxResetPersistingL2Cache()` mid-flight.
-//       * `cudaDeviceSetLimit` is strictly forbidden while a stream is under CUDA Graph capture.
+// include/strata/agx/l2_policy_arbiter.hpp - Process-wide L2 cache persistence arbiter and
+// contiguous MTP dense weight L2 pinning (`STRATA_L2_MTP_DENSE_PIN=1`, default 0).
+// Single `cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, ...)` owner per device with arch caps
+// (AD102 <= 49.5 MiB, GA102 <= 2.80 MiB, WDDM/cc<8.0 no-op), stream-ordered window teardown
+// (`hitProp=Persisting`, `missProp=Normal`), and stream-capture guards.
 
 #include <algorithm>
 #include <cstddef>

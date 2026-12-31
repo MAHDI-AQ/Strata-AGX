@@ -137,7 +137,7 @@ bool HybridCowCoordinator::joint_attach_and_fork(int32_t src_slot,
     SlotRecord& src = src_it->second;
     SlotRecord& dst = dst_it->second;
 
-    // Enforce strict GDN checkpoint alignment: NEVER attach KV past non-reversible GDN boundary!
+    // Enforce strict GDN checkpoint alignment: NEVER attach KV past non-reversible GDN boundary.
     int64_t max_align = n_tokens;
     if (gdn_checkpoint_tokens >= 0 && gdn_checkpoint_tokens < max_align) {
         max_align = gdn_checkpoint_tokens;
@@ -160,8 +160,14 @@ bool HybridCowCoordinator::joint_attach_and_fork(int32_t src_slot,
                     return false;
                 }
             } else {
-                mr = kv_radix_->attach_prefix(*kv_core_, dst.host_pt(), dst.max_pages(), dst.active_pages(),
-                                              tokens, n_tokens, ns, max_align);
+                if (kv_arena_ != nullptr) {
+                    std::lock_guard<std::mutex> alk(kv_arena_->mu);
+                    mr = kv_radix_->attach_prefix(*kv_core_, dst.host_pt(), dst.max_pages(), dst.active_pages(),
+                                                  tokens, n_tokens, ns, max_align);
+                } else {
+                    mr = kv_radix_->attach_prefix(*kv_core_, dst.host_pt(), dst.max_pages(), dst.active_pages(),
+                                                  tokens, n_tokens, ns, max_align);
+                }
                 if (mr.matched_pages > 0 && callbacks_.upload_kv_pt) {
                     if (!callbacks_.upload_kv_pt(dst_slot, 0, mr.matched_pages - 1, stream, err)) {
                         release_kv_locked(dst);
@@ -181,7 +187,7 @@ bool HybridCowCoordinator::joint_attach_and_fork(int32_t src_slot,
         }
 
         // Fall back to zero-copy explicit share_prefix from src_slot when a partial tail or uncommitted
-        // pages exist up to `max_align` (still 0 KV bytes copied!).
+        // pages exist up to `max_align` (still 0 KV bytes copied).
         if (!kv_attached) {
             int64_t n_shared = 0;
             if (src.kv_binding != nullptr && dst.kv_binding != nullptr && kv_arena_ != nullptr) {
@@ -192,9 +198,18 @@ bool HybridCowCoordinator::joint_attach_and_fork(int32_t src_slot,
                 }
                 n_shared = dst.kv_binding->active_pages;
             } else {
-                if (!kv_radix_->share_prefix(*kv_core_, src.host_pt(), src.max_pages(),
-                                             dst.host_pt(), dst.max_pages(), dst.active_pages(),
-                                             max_align, n_shared, err)) {
+                bool shared_ok = false;
+                if (kv_arena_ != nullptr) {
+                    std::lock_guard<std::mutex> alk(kv_arena_->mu);
+                    shared_ok = kv_radix_->share_prefix(*kv_core_, src.host_pt(), src.max_pages(),
+                                                        dst.host_pt(), dst.max_pages(), dst.active_pages(),
+                                                        max_align, n_shared, err);
+                } else {
+                    shared_ok = kv_radix_->share_prefix(*kv_core_, src.host_pt(), src.max_pages(),
+                                                        dst.host_pt(), dst.max_pages(), dst.active_pages(),
+                                                        max_align, n_shared, err);
+                }
+                if (!shared_ok) {
                     release_kv_locked(dst);
                     ++stats_.joint_forks_rolled_back;
                     return false;
@@ -218,7 +233,7 @@ bool HybridCowCoordinator::joint_attach_and_fork(int32_t src_slot,
     }
 
     // Step 2: O(1) GPU Copy-on-Write GDN fork (0 bytes copied).
-    // On ANY failure, atomically roll back dst's KV pages so ZERO dangling refs survive!
+    // On ANY failure, atomically roll back dst's KV pages so ZERO dangling refs survive.
     if (!gdn_pool_->fork_session(src_slot, dst_slot, stream)) {
         release_kv_locked(dst);
         ++stats_.joint_forks_rolled_back;
@@ -265,7 +280,7 @@ bool HybridCowCoordinator::joint_prepare_write(int32_t slot_id,
         }
     }
 
-    // Capture guard: fast O(1) pass if BOTH GDN and KV are already exclusive; fail closed before mutating either!
+    // Capture guard: fast O(1) pass if BOTH GDN and KV are already exclusive; fail closed before mutating either.
     if ((gdn_shared || kv_needs_mut) && check_capturing(stream)) {
         kv_radix_->note_capture_blocked();
         ++stats_.joint_prepare_writes_blocked;
@@ -290,8 +305,15 @@ bool HybridCowCoordinator::joint_prepare_write(int32_t slot_id,
             }
             out.kv_mutated = kv_needs_mut;
         } else {
-            RadixCowPrepareResult pr = kv_radix_->prepare_write(
-                *kv_core_, sl.host_pt(), sl.max_pages(), sl.active_pages(), pos0, n_tokens, err, false);
+            RadixCowPrepareResult pr{};
+            if (kv_arena_ != nullptr) {
+                std::lock_guard<std::mutex> alk(kv_arena_->mu);
+                pr = kv_radix_->prepare_write(
+                    *kv_core_, sl.host_pt(), sl.max_pages(), sl.active_pages(), pos0, n_tokens, err, false);
+            } else {
+                pr = kv_radix_->prepare_write(
+                    *kv_core_, sl.host_pt(), sl.max_pages(), sl.active_pages(), pos0, n_tokens, err, false);
+            }
             if (!pr.ok) {
                 ++stats_.joint_prepare_writes_blocked;
                 return false;
@@ -352,16 +374,24 @@ bool HybridCowCoordinator::joint_commit_prefix(int32_t slot_id,
             return false;
         }
     } else {
+        std::unique_lock<std::mutex> alk;
+        if (kv_arena_ != nullptr) alk = std::unique_lock<std::mutex>(kv_arena_->mu);
         out = kv_radix_->commit_prefix(*kv_core_, sl.host_pt(), sl.max_pages(), sl.active_pages_const(),
                                        tokens, n_tokens, ns, /*defer_duplicate_frees=*/true);
+        if (alk.owns_lock()) alk.unlock();
         if (out.dirty_hi >= out.dirty_lo && callbacks_.upload_kv_pt) {
             if (!callbacks_.upload_kv_pt(slot_id, out.dirty_lo, out.dirty_hi, stream, err)) {
-                (void) kv_radix_->finalize_deferred_frees(*kv_core_, out.deferred_free_pages);
+                // Keep deferred duplicate pages pinned: GPU page tables were not updated, so freeing now risks GPU UAF.
                 return false;
             }
         }
         if (!out.deferred_free_pages.empty()) {
-            out.freed_duplicate_pages += kv_radix_->finalize_deferred_frees(*kv_core_, out.deferred_free_pages);
+            if (kv_arena_ != nullptr) {
+                std::lock_guard<std::mutex> alk2(kv_arena_->mu);
+                out.freed_duplicate_pages += kv_radix_->finalize_deferred_frees(*kv_core_, out.deferred_free_pages);
+            } else {
+                out.freed_duplicate_pages += kv_radix_->finalize_deferred_frees(*kv_core_, out.deferred_free_pages);
+            }
         }
     }
 

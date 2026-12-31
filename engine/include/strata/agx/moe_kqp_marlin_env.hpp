@@ -5,6 +5,8 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -28,11 +30,13 @@ struct MoeKqpMarlinEnv {
     bool pf_moe_ws = false;                   // STRATA_PF_MOE_WS=1 (default 0 = off; 2P/8C 320T warp-specialized kscalar_v3 fork)
     int moe_sh9_w32 = 0;                      // STRATA_MOE_SH9_W32=1|2 (default 0 = off; fused Q8_0 TC shared expert T<=32)
     bool router_fused_wide = false;           // STRATA_ROUTER_FUSED_WIDE=1 (default 0 = off; 256-expert fused router n=1..32)
-    bool dense_q6k_nospill = false;           // STRATA_DENSE_Q6K_NOSPILL=1 (default 0 = off; 0-spill Q6_K/Q8_0 exact dense)
+    bool dense_q6k_nospill = false;           // STRATA_DENSE_Q6K_NOSPILL=1 (default 0 = off; 0-reg-spill Q6_K/Q8_0 exact dense)
     bool t32_dense_2cta = false;              // STRATA_T32_DENSE_2CTA=1 (default 0 = off; 2-CTA/SM 512t T=17..32 Q8_0/Q6_K)
     bool marlin_m1_splitk2 = false;           // STRATA_MARLIN_M1_SPLITK2=1 (default 0 = off; Marlin M=1 GU split-K=2)
     bool pf_moe_kscalar_v3_bn128 = false;     // STRATA_PF_MOE_KSCALAR_V3_BN128=1 (default 0 = off; 2-stage <=48 KiB 2-CTA/SM BN=128 for cnt > 64)
     bool pf_moe_dm_cs = false;                // STRATA_PF_MOE_DM_CS=1 (default 0 = off; st.global.cs streaming stores on m.Dm)
+    bool moe_dec_mlp_v2 = false;              // STRATA_MOE_DEC_MLP_V2=1 (default 0 = off; sm_89+ vectorized IQ4_XS uint2 + 0-LDC LUT + 2x2 Down/GU prefetch)
+    bool moe_dec_ro_ef = false;               // STRATA_MOE_DEC_RO_EF=1 (default 0 = off; opt-in L2::evict_first on sm_89 V2 IQ4_XS/Q4_K, decoupled from prefill)
 };
 
 namespace detail {
@@ -56,9 +60,13 @@ inline int64_t parse_env_i64_km(const char* name, int64_t def) noexcept {
 inline uint32_t parse_env_u32_km(const char* name, uint32_t def) noexcept {
     const char* v = std::getenv(name);
     if (!v || !v[0]) return def;
+    while (*v == ' ' || *v == '\t') ++v;
+    if (*v == '-' || *v == '\0') return def;
     char* end = nullptr;
+    errno = 0;
     const unsigned long long val = std::strtoull(v, &end, 0);
-    return (end != v) ? static_cast<uint32_t>(val) : def;
+    if (end == v || errno == ERANGE || val > UINT32_MAX) return def;
+    return static_cast<uint32_t>(val);
 }
 
 inline MoeKqpMarlinEnv load_moe_kqp_marlin_env() noexcept {
@@ -124,6 +132,8 @@ inline MoeKqpMarlinEnv load_moe_kqp_marlin_env() noexcept {
     e.marlin_m1_splitk2 = parse_env_bool_km("STRATA_MARLIN_M1_SPLITK2", false);
     e.pf_moe_kscalar_v3_bn128 = parse_env_bool_km("STRATA_PF_MOE_KSCALAR_V3_BN128", false);
     e.pf_moe_dm_cs = parse_env_bool_km("STRATA_PF_MOE_DM_CS", false);
+    e.moe_dec_mlp_v2 = parse_env_bool_km("STRATA_MOE_DEC_MLP_V2", false);
+    e.moe_dec_ro_ef = parse_env_bool_km("STRATA_MOE_DEC_RO_EF", false);
     return e;
 }
 
@@ -175,6 +185,16 @@ inline bool sh9_agx_sm80_opt_in() noexcept {
 
 inline bool moe_ro_evict_first_enabled() noexcept {
     return moe_kqp_marlin_env().moe_ro_evict_first;
+}
+
+inline bool moe_dec_mlp_v2_enabled() noexcept {
+    return moe_kqp_marlin_env().moe_dec_mlp_v2;
+}
+
+// Decode-V2 opt-in RO_EVICT_FIRST policy (default 0 so hot Zipf experts stay in L2 during concurrent decode).
+// Cleanly decoupled from prefill moe_kscalar_pf_l2_allowed() so decode streaming loads never disable prefill L2 prefetch.
+inline bool moe_dec_ro_ef_enabled() noexcept {
+    return moe_kqp_marlin_env().moe_dec_ro_ef;
 }
 
 inline bool moe_kscalar_pf_l2_allowed() noexcept {
@@ -247,15 +267,18 @@ inline std::atomic<int>* agx_ro_ef_synced_dev_arr() noexcept {
     static std::atomic<int> synced_dev[64]{};  // 0 = unset/normal, 1 = synced normal, 2 = synced evict_first
     return synced_dev;
 }
-}  // namespace detail
 
-// Host-side one-time (per device, stream-async & graph-capture-safe) sync of a TU-local __constant__ uint64_t policy.
 template <typename SymTag>
-inline void agx_sync_ro_ef_const_symbol(const uint64_t& dev_sym, cudaStream_t stream = nullptr) noexcept {
+inline std::mutex& agx_ro_ef_sync_mu() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
+template <typename SymTag>
+inline void agx_sync_pol_const_symbol(const uint64_t& dev_sym, int want, cudaStream_t stream = nullptr) noexcept {
     static constexpr uint64_t kPols[2] = { kAgxL2EvictNormalPol, kAgxL2EvictFirstPol };
-    const int want = moe_ro_evict_first_enabled() ? 1 : 0;
-    const uint64_t* pol_ptr = &kPols[want];
-    std::atomic<int>* synced_dev = detail::agx_ro_ef_synced_dev_arr<SymTag>();
+    const uint64_t* pol_ptr = &kPols[want ? 1 : 0];
+    std::atomic<int>* synced_dev = agx_ro_ef_synced_dev_arr<SymTag>();
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
@@ -275,25 +298,25 @@ inline void agx_sync_ro_ef_const_symbol(const uint64_t& dev_sym, cudaStream_t st
             return;
         }
     }
+    std::lock_guard<std::mutex> lk(agx_ro_ef_sync_mu<SymTag>());
+    const int cur2 = synced_dev[dev].load(std::memory_order_acquire);
+    if (cur2 == target_state || (cur2 == 0 && want == 0)) return;
     (void) cudaGetLastError();
     const cudaError_t err = stream
         ? cudaMemcpyToSymbolAsync(dev_sym, pol_ptr, sizeof(uint64_t), 0, cudaMemcpyHostToDevice, stream)
         : cudaMemcpyToSymbol(dev_sym, pol_ptr, sizeof(uint64_t), 0, cudaMemcpyHostToDevice);
     if (err == cudaSuccess) {
-        if (stream == nullptr) (void) cudaStreamSynchronize(nullptr);
         synced_dev[dev].store(target_state, std::memory_order_release);
     } else {
         (void) cudaGetLastError();
     }
 }
 
-// Multi-GPU pre-capture sync across all visible CUDA devices (PP4 safe: ensures GPUs 1..N-1 are synced
-// before their first native_expert_grouped call happens inside cudaStreamBeginCapture!).
 template <typename SymTag>
-inline void agx_sync_ro_ef_all_devices(const uint64_t& dev_sym) noexcept {
-    const int want = moe_ro_evict_first_enabled() ? 1 : 0;
-    const uint64_t pol = want ? kAgxL2EvictFirstPol : kAgxL2EvictNormalPol;
-    std::atomic<int>* synced_dev = detail::agx_ro_ef_synced_dev_arr<SymTag>();
+inline void agx_sync_pol_all_devices(const uint64_t& dev_sym, int want) noexcept {
+    static constexpr uint64_t kPols[2] = { kAgxL2EvictNormalPol, kAgxL2EvictFirstPol };
+    const uint64_t* pol_ptr = &kPols[want ? 1 : 0];
+    std::atomic<int>* synced_dev = agx_ro_ef_synced_dev_arr<SymTag>();
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
         (void) cudaGetLastError();
@@ -310,6 +333,7 @@ inline void agx_sync_ro_ef_all_devices(const uint64_t& dev_sym) noexcept {
         }
     }
     if (!need_any) return;
+    std::lock_guard<std::mutex> lk(agx_ro_ef_sync_mu<SymTag>());
     int prev_dev = 0;
     const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
     (void) cudaGetLastError();
@@ -317,8 +341,7 @@ inline void agx_sync_ro_ef_all_devices(const uint64_t& dev_sym) noexcept {
         const int cur = synced_dev[d].load(std::memory_order_acquire);
         if (cur == target_state || (cur == 0 && want == 0)) continue;
         if (cudaSetDevice(d) == cudaSuccess) {
-            if (cudaMemcpyToSymbol(dev_sym, &pol, sizeof(uint64_t), 0, cudaMemcpyHostToDevice) == cudaSuccess) {
-                (void) cudaStreamSynchronize(nullptr);
+            if (cudaMemcpyToSymbol(dev_sym, pol_ptr, sizeof(uint64_t), 0, cudaMemcpyHostToDevice) == cudaSuccess) {
                 synced_dev[d].store(target_state, std::memory_order_release);
             } else {
                 (void) cudaGetLastError();
@@ -332,10 +355,35 @@ inline void agx_sync_ro_ef_all_devices(const uint64_t& dev_sym) noexcept {
         (void) cudaGetLastError();
     }
 }
+}  // namespace detail
+
+// Host-side one-time (per device, stream-async & graph-capture-safe) sync of a TU-local __constant__ uint64_t policy.
+template <typename SymTag>
+inline void agx_sync_ro_ef_const_symbol(const uint64_t& dev_sym, cudaStream_t stream = nullptr) noexcept {
+    detail::agx_sync_pol_const_symbol<SymTag>(dev_sym, moe_ro_evict_first_enabled() ? 1 : 0, stream);
+}
+
+// Multi-GPU pre-capture sync across all visible CUDA devices (PP4 safe: ensures GPUs 1..N-1 are synced
+// before their first native_expert_grouped call happens inside cudaStreamBeginCapture).
+template <typename SymTag>
+inline void agx_sync_ro_ef_all_devices(const uint64_t& dev_sym) noexcept {
+    detail::agx_sync_pol_all_devices<SymTag>(dev_sym, moe_ro_evict_first_enabled() ? 1 : 0);
+}
+
+// Decode-V2-only sync driven exclusively by opt-in STRATA_MOE_DEC_RO_EF (default 0, decoupled from prefill).
+template <typename SymTag>
+inline void agx_sync_dec_v2_ro_ef_const_symbol(const uint64_t& dev_sym, cudaStream_t stream = nullptr) noexcept {
+    detail::agx_sync_pol_const_symbol<SymTag>(dev_sym, moe_dec_ro_ef_enabled() ? 1 : 0, stream);
+}
+
+template <typename SymTag>
+inline void agx_sync_dec_v2_ro_ef_all_devices(const uint64_t& dev_sym) noexcept {
+    detail::agx_sync_pol_all_devices<SymTag>(dev_sym, moe_dec_ro_ef_enabled() ? 1 : 0);
+}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-// On sm_80..sm_89, pass the verified constant-bank policy directly (ULDC.64 UR*, 0 branches, 0 spills).
+// On sm_80..sm_89, pass the verified constant-bank policy directly (ULDC.64 UR*, 0 branches, 0 B ptxas reg-spills).
 // On sm_90+ (Hopper/Blackwell forward-compat), materialize the policy via official createpolicy PTX.
 __device__ __forceinline__ uint64_t agx_resolve_ro_ef_pol(uint64_t pol) {
 #if __CUDA_ARCH__ < 900
@@ -348,6 +396,8 @@ __device__ __forceinline__ uint64_t agx_resolve_ro_ef_pol(uint64_t pol) {
 #endif
 }
 
+// Plain 16-byte `cp.async.cg.shared.global` copy into SMEM (does NOT emit `.L2::cache_hint` or
+// `L2::evict_first`; `pol` is ignored and retained solely for call-site signature compatibility).
 __device__ __forceinline__ void agx_cp16_ro_ef(void* dst, const void* src, uint64_t pol) {
     (void) pol;
     const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(dst));
@@ -355,25 +405,106 @@ __device__ __forceinline__ void agx_cp16_ro_ef(void* dst, const void* src, uint6
                  :: "r"(sm), "l"(src) : "memory");
 }
 
+template <bool L1_NA = false, bool L2_HINT = true>
 __device__ __forceinline__ int agx_ld_ro_ef_b4(const void* x, int i32, uint64_t pol) {
     const int* p = reinterpret_cast<const int*>(x) + i32;
-    const uint64_t p_eff = agx_resolve_ro_ef_pol(pol);
     uint32_t v;
-    asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;\n"
-        : "=r"(v) : "l"(p), "l"(p_eff));
+    if constexpr (L2_HINT) {
+        const uint64_t p_eff = agx_resolve_ro_ef_pol(pol);
+        if constexpr (L1_NA) {
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;\n"
+                : "=r"(v) : "l"(p), "l"(p_eff));
+        } else {
+            asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;\n"
+                : "=r"(v) : "l"(p), "l"(p_eff));
+        }
+    } else {
+        (void) pol;
+        asm("ld.global.nc.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+    }
     return static_cast<int>(v);
 }
 
-template <int OFF_B>
+template <int OFF_B, bool L1_NA = false, bool L2_HINT = true>
 __device__ __forceinline__ int agx_ld_ro_ef_b4_at(const void* base, uint64_t pol) {
-    const uint64_t p_eff = agx_resolve_ro_ef_pol(pol);
     uint32_t v;
-    if constexpr (OFF_B == 0) {
-        asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;\n" : "=r"(v) : "l"(base), "l"(p_eff));
+    if constexpr (L2_HINT) {
+        const uint64_t p_eff = agx_resolve_ro_ef_pol(pol);
+        if constexpr (L1_NA) {
+            if constexpr (OFF_B == 0) {
+                asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;\n" : "=r"(v) : "l"(base), "l"(p_eff));
+            } else {
+                asm("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1+%3], %2;\n" : "=r"(v) : "l"(base), "l"(p_eff), "n"(OFF_B));
+            }
+        } else {
+            if constexpr (OFF_B == 0) {
+                asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;\n" : "=r"(v) : "l"(base), "l"(p_eff));
+            } else {
+                asm("ld.global.nc.L2::cache_hint.u32 %0, [%1+%3], %2;\n" : "=r"(v) : "l"(base), "l"(p_eff), "n"(OFF_B));
+            }
+        }
     } else {
-        asm("ld.global.nc.L2::cache_hint.u32 %0, [%1+%3], %2;\n" : "=r"(v) : "l"(base), "l"(p_eff), "n"(OFF_B));
+        (void) pol;
+        if constexpr (OFF_B == 0) {
+            asm("ld.global.nc.u32 %0, [%1];\n" : "=r"(v) : "l"(base));
+        } else {
+            asm("ld.global.nc.u32 %0, [%1+%2];\n" : "=r"(v) : "l"(base), "n"(OFF_B));
+        }
     }
     return static_cast<int>(v);
+}
+
+template <bool L1_NA = false, bool L2_HINT = true>
+__device__ __forceinline__ uint2 agx_ld_ro_ef_b8(const void* x, int i64, uint64_t pol) {
+    const uint2* p = reinterpret_cast<const uint2*>(x) + i64;
+    uint32_t v0, v1;
+    if constexpr (L2_HINT) {
+        const uint64_t p_eff = agx_resolve_ro_ef_pol(pol);
+        if constexpr (L1_NA) {
+            asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                : "=r"(v0), "=r"(v1) : "l"(p), "l"(p_eff));
+        } else {
+            asm("ld.global.nc.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                : "=r"(v0), "=r"(v1) : "l"(p), "l"(p_eff));
+        }
+    } else {
+        (void) pol;
+        asm("ld.global.nc.v2.u32 {%0, %1}, [%2];\n" : "=r"(v0), "=r"(v1) : "l"(p));
+    }
+    return make_uint2(v0, v1);
+}
+
+template <int OFF_B, bool L1_NA = false, bool L2_HINT = true>
+__device__ __forceinline__ uint2 agx_ld_ro_ef_b8_at(const void* base, uint64_t pol) {
+    uint32_t v0, v1;
+    if constexpr (L2_HINT) {
+        const uint64_t p_eff = agx_resolve_ro_ef_pol(pol);
+        if constexpr (L1_NA) {
+            if constexpr (OFF_B == 0) {
+                asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                    : "=r"(v0), "=r"(v1) : "l"(base), "l"(p_eff));
+            } else {
+                asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2+%4], %3;\n"
+                    : "=r"(v0), "=r"(v1) : "l"(base), "l"(p_eff), "n"(OFF_B));
+            }
+        } else {
+            if constexpr (OFF_B == 0) {
+                asm("ld.global.nc.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                    : "=r"(v0), "=r"(v1) : "l"(base), "l"(p_eff));
+            } else {
+                asm("ld.global.nc.L2::cache_hint.v2.u32 {%0, %1}, [%2+%4], %3;\n"
+                    : "=r"(v0), "=r"(v1) : "l"(base), "l"(p_eff), "n"(OFF_B));
+            }
+        }
+    } else {
+        (void) pol;
+        if constexpr (OFF_B == 0) {
+            asm("ld.global.nc.v2.u32 {%0, %1}, [%2];\n" : "=r"(v0), "=r"(v1) : "l"(base));
+        } else {
+            asm("ld.global.nc.v2.u32 {%0, %1}, [%2+%3];\n" : "=r"(v0), "=r"(v1) : "l"(base), "n"(OFF_B));
+        }
+    }
+    return make_uint2(v0, v1);
 }
 
 __device__ __forceinline__ int agx_ld_ro_ef_b2(const void* x, int i32, uint64_t pol) {
@@ -388,35 +519,80 @@ __device__ __forceinline__ int agx_ld_ro_ef_b2(const void* x, int i32, uint64_t 
 }
 
 __device__ __forceinline__ int agx_ld_ro_ef_b2_or_b4(const void* x, int i32, uint64_t pol) {
-    if ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) return agx_ld_ro_ef_b4(x, i32, pol);
+    if ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) return agx_ld_ro_ef_b4<false, true>(x, i32, pol);
     return agx_ld_ro_ef_b2(x, i32, pol);
 }
 
 #else
 
+template <bool L1_NA = false, bool L2_HINT = true>
 __device__ __forceinline__ int agx_ld_ro_ef_b4(const void* x, int i32, uint64_t) {
     return reinterpret_cast<const int*>(x)[i32];
 }
-template <int OFF_B>
+template <int OFF_B, bool L1_NA = false, bool L2_HINT = true>
 __device__ __forceinline__ int agx_ld_ro_ef_b4_at(const void* base, uint64_t) {
     return reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(base) + OFF_B)[0];
+}
+template <bool L1_NA = false, bool L2_HINT = true>
+__device__ __forceinline__ uint2 agx_ld_ro_ef_b8(const void* x, int i64, uint64_t) {
+    return reinterpret_cast<const uint2*>(x)[i64];
+}
+template <int OFF_B, bool L1_NA = false, bool L2_HINT = true>
+__device__ __forceinline__ uint2 agx_ld_ro_ef_b8_at(const void* base, uint64_t) {
+    return *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(base) + OFF_B);
 }
 __device__ __forceinline__ int agx_ld_ro_ef_b2(const void* x, int i32, uint64_t) {
     const uint16_t* x16 = reinterpret_cast<const uint16_t*>(x) + 2 * i32;
     return static_cast<int>(static_cast<uint32_t>(x16[0]) | (static_cast<uint32_t>(x16[1]) << 16));
 }
 __device__ __forceinline__ int agx_ld_ro_ef_b2_or_b4(const void* x, int i32, uint64_t) {
-    return ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) ? agx_ld_ro_ef_b4(x, i32, 0ULL) : agx_ld_ro_ef_b2(x, i32, 0ULL);
+    return ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) ? agx_ld_ro_ef_b4<false, true>(x, i32, 0ULL) : agx_ld_ro_ef_b2(x, i32, 0ULL);
 }
 
 #endif  // __CUDA_ARCH__ >= 800
 
+// V2.1 arch-gated decode loads strictly for IQ4_XS (23) and Q4_K (12):
+// - sm_89+ (__CUDA_ARCH__ >= 890): L1-cached ld.global.nc.L2::cache_hint when STRATA_MOE_DEC_RO_EF=0
+//   (evict_normal); L1::no_allocate + L2::evict_first when STRATA_MOE_DEC_RO_EF=1.
+// - sm_86 and older (__CUDA_ARCH__ < 890): L1-cached ld.global.nc (L1_NA=false, no L2::evict_first).
+__device__ __forceinline__ int agx_ld_dec_v2_b4(const void* x, int i32, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if (pol == kAgxL2EvictFirstPol) return agx_ld_ro_ef_b4<true, true>(x, i32, pol);
+    return agx_ld_ro_ef_b4<false, true>(x, i32, pol);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return agx_ld_ro_ef_b4<false, false>(x, i32, pol);
+#else
+    (void) pol;
+    return reinterpret_cast<const int*>(x)[i32];
+#endif
+}
+
+template <int OFF_B>
+__device__ __forceinline__ uint2 agx_ld_dec_v2_b8_at(const void* base, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if (pol == kAgxL2EvictFirstPol) return agx_ld_ro_ef_b8_at<OFF_B, true, true>(base, pol);
+    return agx_ld_ro_ef_b8_at<OFF_B, false, true>(base, pol);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return agx_ld_ro_ef_b8_at<OFF_B, false, false>(base, pol);
+#else
+    (void) pol;
+    return *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(base) + OFF_B);
+#endif
+}
+
+// TU-local anonymous namespace prevents ODR / duplicate-symbol collisions if expanded in >1 .cu TU.
 #define STRATA_AGX_DEF_DEC_RO_EF()                                                                                 \
+    namespace {                                                                                                    \
     __device__ __constant__ uint64_t g_agx_dec_ro_ef = strata::agx::kAgxL2EvictNormalPol;                          \
     struct AgxDecRoEfTag {};                                                                                       \
-    __device__ __forceinline__ int ld_ro_ef_b4(const void* x, int i) { return strata::agx::agx_ld_ro_ef_b4(x, i, g_agx_dec_ro_ef); } \
-    template<int O> __device__ __forceinline__ int ld_ro_ef_b4_at(const void* x) { return strata::agx::agx_ld_ro_ef_b4_at<O>(x, g_agx_dec_ro_ef); } \
-    __device__ __forceinline__ int ld_ro_ef_b24(const void* x, int i) { return strata::agx::agx_ld_ro_ef_b2_or_b4(x, i, g_agx_dec_ro_ef); }
+    __device__ __constant__ uint64_t g_agx_dec_v2_ro_ef = strata::agx::kAgxL2EvictNormalPol;                       \
+    struct AgxDecV2RoEfTag {};                                                                                     \
+    [[maybe_unused]] __device__ __forceinline__ int ld_ro_ef_b4(const void* x, int i) { return strata::agx::agx_ld_ro_ef_b4<false, true>(x, i, g_agx_dec_ro_ef); } \
+    template<int O> [[maybe_unused]] __device__ __forceinline__ int ld_ro_ef_b4_at(const void* x) { return strata::agx::agx_ld_ro_ef_b4_at<O, false, true>(x, g_agx_dec_ro_ef); } \
+    [[maybe_unused]] __device__ __forceinline__ int ld_ro_ef_b24(const void* x, int i) { return strata::agx::agx_ld_ro_ef_b2_or_b4(x, i, g_agx_dec_ro_ef); } \
+    [[maybe_unused]] __device__ __forceinline__ int ld_dec_v2_b4(const void* x, int i) { return strata::agx::agx_ld_dec_v2_b4(x, i, g_agx_dec_v2_ro_ef); } \
+    template<int O> [[maybe_unused]] __device__ __forceinline__ uint2 ld_dec_v2_b8_at(const void* x) { return strata::agx::agx_ld_dec_v2_b8_at<O>(x, g_agx_dec_v2_ro_ef); } \
+    }
 
 #else
 
@@ -424,6 +600,10 @@ template <typename SymTag>
 inline void agx_sync_ro_ef_const_symbol(const uint64_t&, void* = nullptr) noexcept {}
 template <typename SymTag>
 inline void agx_sync_ro_ef_all_devices(const uint64_t&) noexcept {}
+template <typename SymTag>
+inline void agx_sync_dec_v2_ro_ef_const_symbol(const uint64_t&, void* = nullptr) noexcept {}
+template <typename SymTag>
+inline void agx_sync_dec_v2_ro_ef_all_devices(const uint64_t&) noexcept {}
 
 #endif  // __CUDACC__ && !__HIPCC__
 

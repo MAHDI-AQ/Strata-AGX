@@ -1,11 +1,11 @@
 #pragma once
 // include/strata/agx/lm_prefill_agx.hpp - Layer-Major Prefill Acceleration Sidecars:
 //   1. `STRATA_PF_LM_BATCH_DENSE=1` (default 0): strip-tiled dense projection planner (`B <= m.T`,
-//      requiring `lb.r_dev == true` and `!lora_active` to guarantee 0-OOB safety!).
+//      requiring `lb.r_dev == true` and `!lora_active` to guarantee 0-OOB safety).
 //   2. `STRATA_PF_LM_PP4_MICRO=1` (default 0): exact 0-ULP FP32 2-slot inter-stage P2P ring
-//      (`R_in[2]`, NO BF16 P2P truncation!) with explicit non-static `release()`.
+//      (`R_in[2]`, NO BF16 P2P truncation) with explicit non-static `release()`.
 //   3. `STRATA_PF_LM_PERSIST=1` (default 0): non-borrowed persistent `LmBufs` slab cache capped at
-//      `S_persist <= 2048` (~111 MiB/GPU), guarded by per-device free VRAM floors (`1,200 MiB` on
+//      `S_persist <= 2048` (~111 MiB/GPU), guarded by per-device free VRAM floors (`park_ring_floor_bytes_for_dev_agx`
 //      protected GPU1, `600 MiB` on peer stages), released on OOM & exit (Anti-Xid).
 //
 // Zero `env.hpp` edits (inline static env helpers, all default OFF).
@@ -41,7 +41,7 @@ inline bool pf_lm_persist_enabled_agx() noexcept {
 }
 
 // =================================================================================================
-// 1. `STRATA_PF_LM_BATCH_DENSE=1` — Strip-Tiled Dense Projection Planner (`B <= m.T` OOB-Proof!)
+// 1. `STRATA_PF_LM_BATCH_DENSE=1` — Strip-Tiled Dense Projection Planner (`B <= m.T` OOB-Proof)
 // =================================================================================================
 
 struct LmDenseStrip {
@@ -123,7 +123,7 @@ inline std::vector<LmPp4MicroChunk> plan_lm_pp4_micro_chunks_agx(
 }
 
 /// Exact 0-ULP FP32 2-slot inter-stage handoff ring (`R_in[2]`).
-/// Strictly FP32 (`sizeof(float)` per element — ZERO BF16 truncation!), non-static lifetime,
+/// Strictly FP32 (`sizeof(float)` per element — ZERO BF16 truncation), non-static lifetime,
 /// explicit `release()` teardown (Anti-Xid compliant).
 class LmPp4MicroFp32Ring {
 public:
@@ -160,13 +160,16 @@ public:
     void release() noexcept;
 
 private:
-    int src_dev_ = -1;
+    int ev_src_dev_[kLmPp4MicroRingSlots] = {-1, -1};
     int dst_dev_ = -1;
     size_t cap_bytes_ = 0;
     float* d_in_[kLmPp4MicroRingSlots] = {nullptr, nullptr};
     float* h_bounce_[kLmPp4MicroRingSlots] = {nullptr, nullptr};
+    void*  dst_h2d_stream_ = nullptr;
     void*  ev_src_ready_[kLmPp4MicroRingSlots] = {nullptr, nullptr};
+    void*  ev_tx_src_[kLmPp4MicroRingSlots] = {nullptr, nullptr};
     void*  ev_tx_done_[kLmPp4MicroRingSlots] = {nullptr, nullptr};
+    void*  ev_tx_active_[kLmPp4MicroRingSlots] = {nullptr, nullptr};
     void*  ev_rx_done_[kLmPp4MicroRingSlots] = {nullptr, nullptr};
     bool   rx_pending_[kLmPp4MicroRingSlots] = {false, false};
 };
@@ -190,10 +193,10 @@ struct LmPersistAcquireResult {
 
 /// Non-static per-device persistent slab cache for `LmBufs` allocations.
 /// Enforces every VRAM-safety guardrail:
-///   1. NEVER caches `dev_borrowed == true` (protects resident expert slabs!).
+///   1. NEVER caches `dev_borrowed == true` (protects resident expert slabs).
 ///   2. Caps persistent caching strictly to `s_use <= kLmPersistMaxTokens` (`2048` tokens, ~111 MiB/GPU).
-///   3. Enforces per-device free VRAM floor (`free_b >= bytes + floor_b`, where `floor_b` is
-///      `1,200 MiB` on protected GPU1 and `600 MiB` on peer GPUs via `park_ring_floor_bytes_for_dev_agx`).
+///   3. Enforces per-device free VRAM floor (`free_b >= bytes + floor_b`, resolved per device
+///      via `park_ring_floor_bytes_for_dev_agx`).
 ///   4. Explicit `release_dev(dev)` and `release_all()` for OOM recovery & Anti-Xid teardown.
 class LmPersistSlabCache {
 public:
@@ -217,7 +220,7 @@ public:
     /// Return a slab to the cache when done (no-op if not owned by cache; never accepts borrowed ptrs).
     void checkin(int dev, void* ptr, bool dev_borrowed) noexcept;
 
-    /// Free cached slab on `dev` (call on OOM before retrying allocation!).
+    /// Free cached slab on `dev` (call on OOM before retrying allocation).
     size_t release_dev(int dev) noexcept;
 
     /// Free all cached slabs across all devices (explicit Anti-Xid exit hook).

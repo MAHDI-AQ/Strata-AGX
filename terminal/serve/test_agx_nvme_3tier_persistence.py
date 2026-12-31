@@ -7,9 +7,13 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 
-import pytest
+try:
+    import pytest
+except ImportError:  # the minimal serving runtime check runs unittest with the runtime requirements only
+    raise unittest.SkipTest("needs pytest (fixtures)")
 
 SERVE_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVE_ROOT) not in sys.path:
@@ -287,6 +291,12 @@ def test_nvme_cache_status_parses_bloom_digest_epoch_and_health_piggyback(monkey
         def has_vision(self):
             return True
 
+        draining = False
+        admission_reserved = 0
+
+        def is_thermal_draining(self):
+            return False
+
         def loaded(self):
             return True
 
@@ -331,7 +341,7 @@ def test_nvme_cache_status_parses_bloom_digest_epoch_and_health_piggyback(monkey
 
 
 def test_r2_health_digest_env_propagation_and_digest_without_nvme_persist(monkeypatch):
-    """K-S89 r2: cfg['env'] propagates STRATA_HEALTH_CACHE_DIGEST & L2/PLE flags, and nvme_cache_status works when digest is ON."""
+    """cfg['env'] propagates STRATA_HEALTH_CACHE_DIGEST & L2/PLE flags, and nvme_cache_status works when digest is ON."""
     for k in ("STRATA_NVME_PERSIST", "STRATA_HEALTH_CACHE_DIGEST", "STRATA_L2_GDN_COMPRESS", "STRATA_L2_PARK_MIN_TOKENS"):
         monkeypatch.delenv(k, raising=False)
     _, FakeEngine, _ = _install_fake_server(monkeypatch)

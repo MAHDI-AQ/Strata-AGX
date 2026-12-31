@@ -3,13 +3,14 @@
 // Prep (`STRATA_GDN_TC_BASE2_EX2=1`), compiled into `strata_kernels` WITHOUT `-use_fast_math`.
 //
 // Invariants:
-//   - 0 STACK/LOCAL spills on sm_86 and sm_89.
+//   - 0 B ptxas reg-spills on sm_86 and sm_89.
 //   - 0 accidental FP64 instructions in device code.
 //   - Exact IEEE FP16 subnormal preservation (no `-use_fast_math`, no `.ftz` on HMUL2).
 //   - Mandatory per-k16 FP32 fold of cross-term FP16 accumulators (`|d16| <= 8,192 << 65,504`).
 //   - Preserves exact base-e `gate` & `sc.w` ABI across all GDN fallback and fused paths.
 
 #include "strata/agx/gdn_tc_fp16_cross.hpp"
+#include "strata/agx/device_profile.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/env_prefill.hpp"
 #include "strata/agx/prefill_s28_agx.hpp"
@@ -37,33 +38,38 @@ constexpr int kC      = static_cast<int>(strata::core::kCompiledGeometry.ssm_con
 constexpr int kVPK    = kHV / kHK;                                                           // 2
 constexpr int kGCH    = 32;
 constexpr int kGTP    = kGCH + 1;                                                            // 33
-constexpr int kNTL    = 4;
-constexpr int kMaxNch = 16;                                                                  // step <= 512 for fused-norm
+constexpr int kMaxNch = 32;                                                                  // step <= 1024 for fused-norm (lockstep with gdn_tc_agx.cu)
 constexpr int kKP     = kS + 8;                                                              // 136
 constexpr int kPP     = kGCH + 8;                                                            // 40
-constexpr int kVP     = kS / kNTL + 8;                                                       // 40
 constexpr int kCW8    = kS / 8;                                                              // 16
-constexpr int kNW     = kCW8 / kNTL;                                                         // 4 warps = 128 threads
-constexpr int kNT     = kNW * 32;                                                            // 128
 
-static_assert(kS == 128 && kHK == 16 && kHV == 32 && (kHV % 4) == 0,
-              "gdn_tc_fp16_cross_agx requires q4_lite GDN geometry (S=128, HK=16, HV=32)");
+static_assert(kS == 128 && kHK == 16 && kHV == 32 && (kHV % 4) == 0 && kMaxNch * kGCH == 1024,
+              "gdn_tc_fp16_cross_agx requires q4_lite GDN geometry (S=128, HK=16, HV=32, max_step=1024)");
+
+template <int NTL>
+constexpr int kCrossVp = kS / NTL + 8;
+
+template <int NTL>
+constexpr int kCrossNw = kCW8 / NTL;
+
+template <int NTL>
+constexpr int kCrossNt = kCrossNw<NTL> * 32;
 
 constexpr size_t kPrepSmemBytes =
     static_cast<size_t>(4) * kGCH * kKP * 2u + static_cast<size_t>(2) * kGCH * kGTP * 4u;
 static_assert(kVPK * kGCH * kGTP * 4 <= 4 * kGCH * kKP * 2,
               "gdn_tc_fp16_cross_agx: A buffer must fit inside shared image region");
 
-// Compact SMEM plan per NP (NP=2 drops unused ql/pl planes -> 66,176 B; NP=3 -> 86,144 B).
-template <int NP>
+// Compact SMEM plan per (NP, NTL in {2, 4, 8}): NP=2 drops unused ql/pl planes (66,176 B at NTL=4); NP=3 -> 86,144 B.
+template <int NP, int NTL = 4>
 constexpr size_t kScan8cCrossSmemBytes =
     (NP == 2)
-        ? (2u * (3u * kGCH * kKP * 2u + kGCH * 16u) + kGCH * kVP * 4u + 3u * kGCH * kPP * 2u + 16u +
-           2u * 3u * kNW * 4u + 16u)
-        : (2u * (4u * kGCH * kKP * 2u + kGCH * 16u) + kGCH * kVP * 4u + 4u * kGCH * kPP * 2u + 16u +
-           2u * 3u * kNW * 4u + 16u);
+        ? (2u * (3u * kGCH * kKP * 2u + kGCH * 16u) + kGCH * kCrossVp<NTL> * 4u + 3u * kGCH * kPP * 2u + 16u +
+           2u * 3u * kCrossNw<NTL> * 4u + 16u)
+        : (2u * (4u * kGCH * kKP * 2u + kGCH * 16u) + kGCH * kCrossVp<NTL> * 4u + 4u * kGCH * kPP * 2u + 16u +
+           2u * 3u * kCrossNw<NTL> * 4u + 16u);
 
-static_assert(kScan8cCrossSmemBytes<2> == 66176u && kScan8cCrossSmemBytes<3> == 86144u,
+static_assert(kScan8cCrossSmemBytes<2, 4> == 66176u && kScan8cCrossSmemBytes<3, 4> == 86144u,
               "gdn_tc_fp16_cross_agx SMEM size check");
 
 __device__ __forceinline__ void gcross_cp16(void* dst, const void* src) {
@@ -292,7 +298,7 @@ gdn_tc_prep_cross_agx_kernel(const float* __restrict__ h,
     const int i  = lane;
     const bool pv = (warp < 2 * kVPK) && (i < n);
     const float b = pv ? beta[(tb + i) * kHV + vh] : 0.0f;
-    // Hoist LOG2E pre-multiply ONCE on load (outside all 32-element P and A loops!).
+    // Hoist LOG2E pre-multiply ONCE on load (outside all 32-element P and A loops).
     float gam = pv ? (BASE2_EX2 ? (gate[(tb + i) * kHV + vh] * kGdnLog2E) : gate[(tb + i) * kHV + vh]) : 0.0f;
     uint16_t* img = kq + (static_cast<size_t>(ch) * kHK + qh) * 4 * kGCH * kS;
 
@@ -648,8 +654,8 @@ __device__ __forceinline__ void gcross_update_state_8c(float (&s)[8][4],
 }
 
 // ---- Kernel 3: 8-Col/Warp Split GDN TC Scan (Standalone + Optional Last-Tile-Wins Fused Norm) ----
-template <int NP, bool FP16_CROSS, bool FUSED_NORM, bool OUT_BF16, bool BASE2_SIGM, bool Z_BF16 = false>
-__global__ void __launch_bounds__(kNT, 1)
+template <int NP, bool FP16_CROSS, bool FUSED_NORM, bool OUT_BF16, bool BASE2_SIGM, bool Z_BF16 = false, int NTL = 4>
+__global__ void __launch_bounds__(kCrossNt<NTL>, 1)
 gdn_tc_scan_8c_cross_agx_kernel(float* __restrict__ state,
                                 const float* __restrict__ h,
                                 const uint16_t* __restrict__ tig_,
@@ -671,6 +677,11 @@ gdn_tc_scan_8c_cross_agx_kernel(float* __restrict__ state,
                                 float* __restrict__ k128_sx) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(NP == 2 || NP == 3, "gdn_tc_scan_8c_cross_agx_kernel supports NP in {2, 3}");
+    static_assert(NTL == 2 || NTL == 4 || NTL == 8,
+                  "gdn_tc_scan_8c_cross_agx_kernel: NTL must be in {2, 4, 8} ({3, 5, 6} banned)");
+    constexpr int kVP = kCrossVp<NTL>;
+    constexpr int kNW = kCrossNw<NTL>;
+    constexpr int kNT = kCrossNt<NTL>;
     extern __shared__ __align__(16) unsigned char sm[];
 
     uint16_t* kh = reinterpret_cast<uint16_t*>(sm);
@@ -687,9 +698,9 @@ gdn_tc_scan_8c_cross_agx_kernel(float* __restrict__ state,
     float* smax  = ste + 4;
     unsigned int* s_arr = reinterpret_cast<unsigned int*>(smax + 2 * 3 * kNW);
 
-    const int vh = blockIdx.x / kNTL;
+    const int vh = blockIdx.x / NTL;
     const int qhd = vh % kHK;
-    const int cb = (blockIdx.x % kNTL) * (kS / kNTL);
+    const int cb = (blockIdx.x % NTL) * (kS / NTL);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -728,15 +739,14 @@ gdn_tc_scan_8c_cross_agx_kernel(float* __restrict__ state,
         }
         if (parts & 2) {
 #pragma unroll
-            for (int m = 0; m < kGCH * (kS / kNTL) / 4 / kNT; ++m) {
-                const int p = tid + kNT * m, t = p / (kS / kNTL / 4), r = (p % (kS / kNTL / 4)) * 4;
+            for (int m = 0; m < kGCH * (kS / NTL) / 4 / kNT; ++m) {
+                const int p = tid + kNT * m, t = p / (kS / NTL / 4), r = (p % (kS / NTL / 4)) * 4;
                 float* dst = sv + t * kVP + r;
                 if (t < n) gcross_cp16(dst, h + (c_t0 + t) * kC + 2 * kHK * kS + vh * kS + cb + r);
                 else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
 #pragma unroll
-            for (int m = 0; m < 2 * kGCH * kGCH / 8 / kNT; ++m) {
-                const int pc = tid + kNT * m;
+            for (int pc = tid; pc < 2 * kGCH * kGCH / 8; pc += kNT) {
                 const int im = pc / (kGCH * kGCH / 8);
                 const int t  = (pc % (kGCH * kGCH / 8)) / (kGCH / 8);
                 const int ii = (pc % (kGCH / 8)) * 8;
@@ -867,14 +877,23 @@ gdn_tc_scan_8c_cross_agx_kernel(float* __restrict__ state,
             const int ch_vh = ch * kHV + vh;
             __threadfence();
             __syncthreads();
-            if (tid == 0) *s_arr = atomicAdd(&arrived[ch_vh], 1u);
+            if (tid == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                uint32_t prev = 0u;
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                             : "=r"(prev) : "l"(&arrived[ch_vh]) : "memory");
+                *s_arr = prev;
+#else
+                *s_arr = atomicAdd(&arrived[ch_vh], 1u);
+#endif
+            }
             __syncthreads();
-            if (*s_arr == 3u) {
+            if (*s_arr == static_cast<uint32_t>(NTL - 1)) {
                 const float g0 = __ldg(&gamma[lane + 0]);
                 const float g1 = __ldg(&gamma[lane + 32]);
                 const float g2 = __ldg(&gamma[lane + 64]);
                 const float g3 = __ldg(&gamma[lane + 96]);
-                for (int t = warp; t < n; t += 4) {
+                for (int t = warp; t < n; t += kNW) {
                     const size_t y_base = (static_cast<size_t>(ch) * kGCH + t) * rs + static_cast<size_t>(vh) * kS + lane;
                     const float o0 = __ldcg(&oc_out[y_base + 0]);
                     const float o1 = __ldcg(&oc_out[y_base + 32]);
@@ -926,7 +945,7 @@ gdn_tc_scan_8c_cross_agx_kernel(float* __restrict__ state,
                         y16[o16 + 96] = gcross_f32_to_f16(f3);
                     }
                     if (k128_x_i8 != nullptr && k128_sx != nullptr) {
-                        // Exact 1-head = 128-elem K_GRP=128 quantization fused right in warp registers (0 SMEM!).
+                        // Exact 1-head = 128-elem K_GRP=128 quantization fused right in warp registers (0 SMEM).
                         const float am = gcross_warp_max(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))));
                         const float inv = (am > 1e-30f && isfinite(am)) ? (127.0f / am) : 0.0f;
                         const size_t x_off = static_cast<size_t>(c_t0 + t) * rs + static_cast<size_t>(vh) * kS + lane;
@@ -1001,11 +1020,11 @@ gdn_tc_scan_8c_cross_agx_kernel(float* __restrict__ state,
 }
 
 // ---- Per-Device Dynamic SMEM Attribute & Arrival Scratch Management ----
-constexpr int kMaxDevs = 64;
+constexpr int kMaxDevs = strata::agx::kDeviceProfileMaxDevices;  // 64
 std::mutex    g_gdn_cross_mu;
-bool          g_scan_attrs_set[kMaxDevs] = {};
-int           g_scan_cc[kMaxDevs]        = {};
-unsigned int* g_arrived_dev[kMaxDevs]    = {};
+bool          g_scan_attrs_set[kMaxDevs][3] = {};
+int           g_scan_cc[kMaxDevs]           = {};
+unsigned int* g_arrived_dev[kMaxDevs]       = {};
 std::atomic<bool> g_logged_base2_ex2{false};
 std::atomic<bool> g_logged_fp16_cross{false};
 
@@ -1019,52 +1038,169 @@ bool stream_capturing(cudaStream_t cs) noexcept {
     return st != cudaStreamCaptureStatusNone;
 }
 
-bool ensure_scan_attrs_and_sm80(int dev, cudaStream_t cs) noexcept {
-    if (dev < 0 || dev >= kMaxDevs) return false;
-    std::lock_guard<std::mutex> lk(g_gdn_cross_mu);
-    if (g_scan_attrs_set[dev]) return true;
-    if (stream_capturing(cs)) return false;
-    int maj = 0, min = 0, smem = 0;
-    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-        maj < 8 || static_cast<size_t>(smem) < kScan8cCrossSmemBytes<3>) {
+template <typename Fn>
+bool ensure_kernel_smem_attr(Fn fn, size_t bytes, int block_threads) noexcept {
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess || fa.binaryVersion < 80 || fa.ptxVersion < 80) {
         (void) cudaGetLastError();
         return false;
     }
-    auto set_fn = [](const void* fn, size_t bytes) -> bool {
-        cudaFuncAttributes fa{};
-        if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess || fa.binaryVersion < 80 || fa.ptxVersion < 80) {
+    if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    // Live driver occupancy query enforces the real +1,024 B/CTA driver SMEM carveout.
+    int occ = 0;
+    const cudaError_t oe = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fn, block_threads, bytes);
+    (void) cudaGetLastError();
+    return (oe == cudaSuccess && occ >= 1);
+}
+
+template <int NTL>
+bool configure_cross_ntl_attrs(size_t smem_optin_bytes) noexcept {
+    if (smem_optin_bytes < kScan8cCrossSmemBytes<3, NTL>) return false;
+    constexpr int kT = kCrossNt<NTL>;
+    return ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  false, false, false, false, NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  false, false, false, false, NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, false, false, false, false, false, NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, false, false, false, false, false, NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  true,  false, false, false, NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  true,  false, false, false, NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  true,  true,  false, false, NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  true,  true,  false, false, NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  true,  false, true,  false, NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  true,  false, true,  false, NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  true,  true,  true,  false, NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  true,  true,  true,  false, NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  true,  false, false, true,  NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  true,  false, false, true,  NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  true,  true,  false, true,  NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  true,  true,  false, true,  NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  true,  false, true,  true,  NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  true,  false, true,  true,  NTL>, kScan8cCrossSmemBytes<2, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<3, true,  true,  true,  true,  true,  NTL>, kScan8cCrossSmemBytes<3, NTL>, kT) &&
+           ensure_kernel_smem_attr(gdn_tc_scan_8c_cross_agx_kernel<2, true,  true,  true,  true,  true,  NTL>, kScan8cCrossSmemBytes<2, NTL>, kT);
+}
+
+bool ensure_scan_attrs_and_sm80(int dev, int ntl, cudaStream_t cs) noexcept {
+    if (dev < 0 || dev >= kMaxDevs) return false;
+    if (ntl != 2 && ntl != 4 && ntl != 8) return false;
+    const int ntl_idx = (ntl == 2) ? 0 : ((ntl == 4) ? 1 : 2);
+    std::lock_guard<std::mutex> lk(g_gdn_cross_mu);
+    if (g_scan_attrs_set[dev][ntl_idx]) return true;
+    if (stream_capturing(cs)) return false;
+    const strata::agx::DeviceProfile prof = strata::agx::device_profile_agx(dev);
+    int maj = prof.is_initialized() ? prof.cc_major() : 0;
+    int min = prof.is_initialized() ? prof.cc_minor() : 0;
+    int smem = prof.is_initialized() ? prof.max_smem_optin_bytes : 0;
+    if (maj <= 0 || smem <= 0) {
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
             return false;
         }
-        return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)) == cudaSuccess;
-    };
+    }
+    if (maj < 8 || smem <= 0) return false;
+    const size_t optin_b = static_cast<size_t>(smem);
     const bool ok =
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, false, false, false>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, false, false, false>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, false, false, false, false>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, false, false, false, false>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, false>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, false>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, false>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, false>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, true>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, true>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, true, false>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, true, false>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, false, true>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, false, true>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, false, true>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, false, true>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, true, true>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, true, true>, kScan8cCrossSmemBytes<2>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, true, true>, kScan8cCrossSmemBytes<3>) &&
-        set_fn((const void*) gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, true, true>, kScan8cCrossSmemBytes<2>);
+        (ntl == 2) ? configure_cross_ntl_attrs<2>(optin_b)
+                   : ((ntl == 4) ? configure_cross_ntl_attrs<4>(optin_b)
+                                 : configure_cross_ntl_attrs<8>(optin_b));
     (void) cudaGetLastError();
     if (!ok) return false;
     g_scan_cc[dev] = maj * 10 + min;
-    g_scan_attrs_set[dev] = true;
+    g_scan_attrs_set[dev][ntl_idx] = true;
     return true;
+}
+
+bool current_device_supports_fp16_cross_sm89() noexcept {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const strata::agx::DeviceProfile prof = strata::agx::device_profile_agx(dev);
+    if (prof.is_initialized()) {
+        return prof.is_cuda() && prof.cc >= 89;
+    }
+    int maj = 0, min = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return (maj * 10 + min) >= 89;
+}
+
+template <bool Z_BF16, int NTL>
+void launch_cross_fused_norm_ntl(
+    float* state, const float* h, const uint16_t* ti, const float* te, const float4* sc4,
+    const uint16_t* kq, const uint16_t* pi, float* y_l2_scratch, const void* z_raw,
+    const float* gamma, float eps, uint16_t* y16, int64_t eff_ld16, unsigned int* arrived,
+    int64_t t0, int nch, int64_t T, int np, bool out_bf16, bool base2_sigm,
+    int8_t* k128_x, float* k128_sx, cudaStream_t cs) noexcept {
+    constexpr unsigned kGrid = static_cast<unsigned>(kHV * NTL);
+    constexpr unsigned kT    = static_cast<unsigned>(kCrossNt<NTL>);
+    if (np == 2) {
+        constexpr size_t kSm = kScan8cCrossSmemBytes<2, NTL>;
+        if (out_bf16 && base2_sigm) {
+            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, true, Z_BF16, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_raw, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
+        } else if (out_bf16) {
+            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, false, Z_BF16, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_raw, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
+        } else if (base2_sigm) {
+            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, true, Z_BF16, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_raw, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
+        } else {
+            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, false, Z_BF16, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_raw, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
+        }
+    } else {
+        constexpr size_t kSm = kScan8cCrossSmemBytes<3, NTL>;
+        if (out_bf16 && base2_sigm) {
+            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, true, Z_BF16, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_raw, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
+        } else if (out_bf16) {
+            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, false, Z_BF16, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_raw, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
+        } else if (base2_sigm) {
+            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, true, Z_BF16, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_raw, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
+        } else {
+            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, false, Z_BF16, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_raw, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
+        }
+    }
+}
+
+template <int NTL>
+void launch_cross_scan_only_ntl(
+    float* state, const float* h, const uint16_t* ti, const float* te, const float4* sc4,
+    const uint16_t* kq, const uint16_t* pi, float* oc_out, int64_t t0, int nch, int64_t T,
+    int np, bool fp16_cross, cudaStream_t cs) noexcept {
+    constexpr unsigned kGrid = static_cast<unsigned>(kHV * NTL);
+    constexpr unsigned kT    = static_cast<unsigned>(kCrossNt<NTL>);
+    if (np == 2) {
+        constexpr size_t kSm = kScan8cCrossSmemBytes<2, NTL>;
+        if (fp16_cross) {
+            gdn_tc_scan_8c_cross_agx_kernel<2, true, false, false, false, false, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, oc_out, nullptr, nullptr, 0.0f, nullptr, 0, nullptr, t0, nch, T, nullptr, nullptr);
+        } else {
+            gdn_tc_scan_8c_cross_agx_kernel<2, false, false, false, false, false, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, oc_out, nullptr, nullptr, 0.0f, nullptr, 0, nullptr, t0, nch, T, nullptr, nullptr);
+        }
+    } else {
+        constexpr size_t kSm = kScan8cCrossSmemBytes<3, NTL>;
+        if (fp16_cross) {
+            gdn_tc_scan_8c_cross_agx_kernel<3, true, false, false, false, false, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, oc_out, nullptr, nullptr, 0.0f, nullptr, 0, nullptr, t0, nch, T, nullptr, nullptr);
+        } else {
+            gdn_tc_scan_8c_cross_agx_kernel<3, false, false, false, false, false, NTL><<<kGrid, kT, kSm, cs>>>(
+                state, h, ti, te, sc4, kq, pi, oc_out, nullptr, nullptr, 0.0f, nullptr, 0, nullptr, t0, nch, T, nullptr, nullptr);
+        }
+    }
 }
 
 unsigned int* ensure_arrived_scratch(int dev, cudaStream_t cs) noexcept {
@@ -1161,7 +1297,7 @@ bool try_gdn_tc_prep_agx(const float* h,
                          float fqk_l2eps,
                          void* stream) noexcept {
     const bool b2 = env().gdn_tc_base2_ex2;
-    const bool fc = env().gdn_tc_fp16_cross;
+    const bool fc = env().gdn_tc_fp16_cross && current_device_supports_fp16_cross_sm89();
     if ((!b2 && !fc) || nch <= 0 || T <= 0) return false;
 
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
@@ -1189,12 +1325,38 @@ bool try_gdn_tc_scan_8c_cross_agx(float* state,
                                   int nch,
                                   int64_t T,
                                   int np,
-                                  void* stream) noexcept {
-    if (!env().gdn_tc_fp16_cross || np < 2 || nch <= 0 || T <= 0) return false;
-    const bool ok = run_gdn_tc_scan_8c_agx_for_test(state, h, ti, te, sc, kq, pi, oc_out, t0, nch, T, np, /*fp16_cross=*/true, stream);
-    if (ok && !stream_capturing(static_cast<cudaStream_t>(stream)) &&
+                                  void* stream,
+                                  int ntl) noexcept {
+    // r3 guard: FP16_CROSS is strictly cc >= 89 (hard-banned on sm_86 due to KL=1.032).
+    if (!env().gdn_tc_fp16_cross || !current_device_supports_fp16_cross_sm89() ||
+        np < 2 || nch <= 0 || T <= 0 || t0 < 0 || t0 >= T ||
+        !strata::agx::is_valid_gdn_tc_tiles_per_head(ntl)) {
+        return false;
+    }
+    if (state == nullptr || h == nullptr || ti == nullptr || te == nullptr ||
+        sc == nullptr || kq == nullptr || pi == nullptr || oc_out == nullptr) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(oc_out) & 7u) != 0u) return false;
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || !ensure_scan_attrs_and_sm80(dev, ntl, cs)) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const float4* sc4 = reinterpret_cast<const float4*>(sc);
+    if (ntl == 4) {
+        launch_cross_scan_only_ntl<4>(state, h, ti, te, sc4, kq, pi, oc_out, t0, nch, T, np, true, cs);
+    } else if (ntl == 2) {
+        launch_cross_scan_only_ntl<2>(state, h, ti, te, sc4, kq, pi, oc_out, t0, nch, T, np, true, cs);
+    } else {
+        launch_cross_scan_only_ntl<8>(state, h, ti, te, sc4, kq, pi, oc_out, t0, nch, T, np, true, cs);
+    }
+    const bool ok = (cudaGetLastError() == cudaSuccess);
+    if (ok && !stream_capturing(cs) &&
         !g_logged_fp16_cross.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "[strata-agx] gdn_tc_fp16_cross: active (2x-rate FP16-acc cross-terms, 2^-10 per-k16 fold, np=%d)\n", np);
+        std::fprintf(stderr, "[strata-agx] gdn_tc_fp16_cross: active (2x-rate FP16-acc cross-terms, 2^-10 per-k16 fold, np=%d, ntl=%d)\n",
+                     np, ntl);
     }
     return ok;
 }
@@ -1217,15 +1379,19 @@ bool try_gdn_tc_scan_8c_cross_fused_norm_zbf16_agx(float* state,
                                                    int nch,
                                                    int64_t T,
                                                    int np,
-                                                   void* stream) noexcept {
-    if (!env().gdn_tc_fp16_cross) return false;
-    if (np < 2 || nch <= 0 || nch > kMaxNch || T <= 0) return false;
-    if (y_l2_scratch == nullptr || z_bf16 == nullptr || gamma == nullptr || y16 == nullptr) return false;
+                                                   void* stream,
+                                                   int ntl) noexcept {
+    if (!env().gdn_tc_fp16_cross || !current_device_supports_fp16_cross_sm89()) return false;
+    if (np < 2 || nch <= 0 || nch > kMaxNch || T <= 0 || t0 < 0 || t0 >= T ||
+        !strata::agx::is_valid_gdn_tc_tiles_per_head(ntl)) return false;
+    if (state == nullptr || h == nullptr || ti == nullptr || te == nullptr ||
+        sc == nullptr || kq == nullptr || pi == nullptr ||
+        y_l2_scratch == nullptr || z_bf16 == nullptr || gamma == nullptr || y16 == nullptr) return false;
     if ((reinterpret_cast<uintptr_t>(y_l2_scratch) & 7u) != 0u) return false;
 
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || !ensure_scan_attrs_and_sm80(dev, cs)) {
+    if (cudaGetDevice(&dev) != cudaSuccess || !ensure_scan_attrs_and_sm80(dev, ntl, cs)) {
         (void) cudaGetLastError();
         return false;
     }
@@ -1238,40 +1404,23 @@ bool try_gdn_tc_scan_8c_cross_fused_norm_zbf16_agx(float* state,
 
     int8_t* k128_x = nullptr;
     float* k128_sx = nullptr;
-    if (strata::agx::prefill_env().pf_kgrp128_out_sm89 && g_scan_cc[dev] >= 89 && T >= 16) {
+    if (strata::agx::prefill_env().pf_kgrp128_out_sm89 &&
+        strata::agx::device_profile_agx(dev).cc >= 89 && T >= 16) {
         (void) pf_gdn_kgrp128_alloc_x_slot_agx(dev, y16, T, static_cast<int64_t>(kHV) * kS, stream, k128_x, k128_sx);
     }
 
-    if (np == 2) {
-        constexpr size_t kSm = kScan8cCrossSmemBytes<2>;
-        if (out_bf16 && base2_sigm) {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, true, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else if (out_bf16) {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, false, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else if (base2_sigm) {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, true, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, false, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        }
+    if (ntl == 4) {
+        launch_cross_fused_norm_ntl<true, 4>(
+            state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16,
+            arrived, t0, nch, T, np, out_bf16, base2_sigm, k128_x, k128_sx, cs);
+    } else if (ntl == 2) {
+        launch_cross_fused_norm_ntl<true, 2>(
+            state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16,
+            arrived, t0, nch, T, np, out_bf16, base2_sigm, k128_x, k128_sx, cs);
     } else {
-        constexpr size_t kSm = kScan8cCrossSmemBytes<3>;
-        if (out_bf16 && base2_sigm) {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, true, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else if (out_bf16) {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, false, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else if (base2_sigm) {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, true, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, false, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        }
+        launch_cross_fused_norm_ntl<true, 8>(
+            state, h, ti, te, sc4, kq, pi, y_l2_scratch, z_bf16, gamma, eps, y16, eff_ld16,
+            arrived, t0, nch, T, np, out_bf16, base2_sigm, k128_x, k128_sx, cs);
     }
     if (cudaGetLastError() != cudaSuccess) return false;
     if (k128_x != nullptr && (t0 + static_cast<int64_t>(nch) * kGCH) >= T) {
@@ -1298,17 +1447,59 @@ bool try_gdn_tc_scan_8c_cross_fused_norm_agx(float* state,
                                              int nch,
                                              int64_t T,
                                              int np,
-                                             void* stream) noexcept {
-    if (!env().gdn_tc_fp16_cross) return false;
-    const bool b2 = env().gdn_tc_base2_ex2;
-    const bool ok = run_gdn_tc_scan_8c_fused_norm_agx_for_test(
-        state, h, ti, te, sc, kq, pi, y_l2_scratch, z, gamma, eps, y16, ld16, out_bf16, b2, t0, nch, T, np, stream);
-    if (ok && !stream_capturing(static_cast<cudaStream_t>(stream)) &&
-        !g_logged_fp16_cross.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "[strata-agx] gdn_tc_fp16_cross: active (fused-norm, 2x-rate FP16-acc cross-terms, np=%d, bf16=%d, base2=%d)\n",
-                     np, out_bf16 ? 1 : 0, b2 ? 1 : 0);
+                                             void* stream,
+                                             int ntl) noexcept {
+    if (!env().gdn_tc_fp16_cross || !current_device_supports_fp16_cross_sm89()) return false;
+    if (np < 2 || nch <= 0 || nch > kMaxNch || T <= 0 || t0 < 0 || t0 >= T ||
+        !strata::agx::is_valid_gdn_tc_tiles_per_head(ntl)) return false;
+    if (state == nullptr || h == nullptr || ti == nullptr || te == nullptr ||
+        sc == nullptr || kq == nullptr || pi == nullptr ||
+        y_l2_scratch == nullptr || z == nullptr || gamma == nullptr || y16 == nullptr) return false;
+    if ((reinterpret_cast<uintptr_t>(y_l2_scratch) & 7u) != 0u) return false;
+
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || !ensure_scan_attrs_and_sm80(dev, ntl, cs)) {
+        (void) cudaGetLastError();
+        return false;
     }
-    return ok;
+    unsigned int* arrived = ensure_arrived_scratch(dev, cs);
+    if (arrived == nullptr) return false;
+
+    const int64_t eff_ld16 = (ld16 > 0) ? ld16 : static_cast<int64_t>(kHV) * kS;
+    const float4* sc4 = reinterpret_cast<const float4*>(sc);
+    const bool b2 = env().gdn_tc_base2_ex2;
+
+    int8_t* k128_x = nullptr;
+    float* k128_sx = nullptr;
+    if (strata::agx::prefill_env().pf_kgrp128_out_sm89 &&
+        strata::agx::device_profile_agx(dev).cc >= 89 && T >= 16) {
+        (void) pf_gdn_kgrp128_alloc_x_slot_agx(dev, y16, T, static_cast<int64_t>(kHV) * kS, stream, k128_x, k128_sx);
+    }
+
+    if (ntl == 4) {
+        launch_cross_fused_norm_ntl<false, 4>(
+            state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16,
+            arrived, t0, nch, T, np, out_bf16, b2, k128_x, k128_sx, cs);
+    } else if (ntl == 2) {
+        launch_cross_fused_norm_ntl<false, 2>(
+            state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16,
+            arrived, t0, nch, T, np, out_bf16, b2, k128_x, k128_sx, cs);
+    } else {
+        launch_cross_fused_norm_ntl<false, 8>(
+            state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16,
+            arrived, t0, nch, T, np, out_bf16, b2, k128_x, k128_sx, cs);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (k128_x != nullptr && (t0 + static_cast<int64_t>(nch) * kGCH) >= T) {
+        pf_gdn_kgrp128_commit_x_slot_agx(dev, y16, T, static_cast<int64_t>(kHV) * kS, stream);
+    }
+    if (!stream_capturing(cs) &&
+        !g_logged_fp16_cross.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "[strata-agx] gdn_tc_fp16_cross: active (fused-norm, 2x-rate FP16-acc cross-terms, np=%d, ntl=%d, bf16=%d, base2=%d)\n",
+                     np, ntl, out_bf16 ? 1 : 0, b2 ? 1 : 0);
+    }
+    return true;
 }
 
 bool run_gdn_tc_scan_8c_fused_norm_agx_for_test(float* state,
@@ -1331,13 +1522,15 @@ bool run_gdn_tc_scan_8c_fused_norm_agx_for_test(float* state,
                                                 int64_t T,
                                                 int np,
                                                 void* stream) noexcept {
-    if (np < 2 || nch <= 0 || nch > kMaxNch || T <= 0) return false;
-    if (y_l2_scratch == nullptr || z == nullptr || gamma == nullptr || y16 == nullptr) return false;
+    if (np < 2 || nch <= 0 || nch > kMaxNch || T <= 0 || t0 < 0 || t0 >= T) return false;
+    if (state == nullptr || h == nullptr || ti == nullptr || te == nullptr ||
+        sc == nullptr || kq == nullptr || pi == nullptr ||
+        y_l2_scratch == nullptr || z == nullptr || gamma == nullptr || y16 == nullptr) return false;
     if ((reinterpret_cast<uintptr_t>(y_l2_scratch) & 7u) != 0u) return false;
 
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || !ensure_scan_attrs_and_sm80(dev, cs)) {
+    if (cudaGetDevice(&dev) != cudaSuccess || !ensure_scan_attrs_and_sm80(dev, 4, cs)) {
         (void) cudaGetLastError();
         return false;
     }
@@ -1350,41 +1543,14 @@ bool run_gdn_tc_scan_8c_fused_norm_agx_for_test(float* state,
 
     int8_t* k128_x = nullptr;
     float* k128_sx = nullptr;
-    if (strata::agx::prefill_env().pf_kgrp128_out_sm89 && g_scan_cc[dev] >= 89 && T >= 16) {
+    if (strata::agx::prefill_env().pf_kgrp128_out_sm89 &&
+        strata::agx::device_profile_agx(dev).cc >= 89 && T >= 16) {
         (void) pf_gdn_kgrp128_alloc_x_slot_agx(dev, y16, T, static_cast<int64_t>(kHV) * kS, stream, k128_x, k128_sx);
     }
 
-    if (np == 2) {
-        constexpr size_t kSm = kScan8cCrossSmemBytes<2>;
-        if (out_bf16 && base2_sigm) {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else if (out_bf16) {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, true, false><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else if (base2_sigm) {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, true, false, false><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        }
-    } else {
-        constexpr size_t kSm = kScan8cCrossSmemBytes<3>;
-        if (out_bf16 && base2_sigm) {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else if (out_bf16) {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, true, false><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else if (base2_sigm) {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, true><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        } else {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, true, false, false><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16, arrived, t0, nch, T, k128_x, k128_sx);
-        }
-    }
+    launch_cross_fused_norm_ntl<false, 4>(
+        state, h, ti, te, sc4, kq, pi, y_l2_scratch, z, gamma, eps, y16, eff_ld16,
+        arrived, t0, nch, T, np, out_bf16, base2_sigm, k128_x, k128_sx, cs);
     if (cudaGetLastError() != cudaSuccess) return false;
     if (k128_x != nullptr && (t0 + static_cast<int64_t>(nch) * kGCH) >= T) {
         pf_gdn_kgrp128_commit_x_slot_agx(dev, y16, T, static_cast<int64_t>(kHV) * kS, stream);
@@ -1465,30 +1631,12 @@ bool run_gdn_tc_scan_8c_agx_for_test(float* state,
     if ((reinterpret_cast<uintptr_t>(oc_out) & 7u) != 0u) return false;
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || !ensure_scan_attrs_and_sm80(dev, cs)) {
+    if (cudaGetDevice(&dev) != cudaSuccess || !ensure_scan_attrs_and_sm80(dev, 4, cs)) {
         (void) cudaGetLastError();
         return false;
     }
     const float4* sc4 = reinterpret_cast<const float4*>(sc);
-    if (np == 2) {
-        constexpr size_t kSm = kScan8cCrossSmemBytes<2>;
-        if (fp16_cross) {
-            gdn_tc_scan_8c_cross_agx_kernel<2, true, false, false, false><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, oc_out, nullptr, nullptr, 0.0f, nullptr, 0, nullptr, t0, nch, T, nullptr, nullptr);
-        } else {
-            gdn_tc_scan_8c_cross_agx_kernel<2, false, false, false, false><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, oc_out, nullptr, nullptr, 0.0f, nullptr, 0, nullptr, t0, nch, T, nullptr, nullptr);
-        }
-    } else {
-        constexpr size_t kSm = kScan8cCrossSmemBytes<3>;
-        if (fp16_cross) {
-            gdn_tc_scan_8c_cross_agx_kernel<3, true, false, false, false><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, oc_out, nullptr, nullptr, 0.0f, nullptr, 0, nullptr, t0, nch, T, nullptr, nullptr);
-        } else {
-            gdn_tc_scan_8c_cross_agx_kernel<3, false, false, false, false><<<kHV * kNTL, kNT, kSm, cs>>>(
-                state, h, ti, te, sc4, kq, pi, oc_out, nullptr, nullptr, 0.0f, nullptr, 0, nullptr, t0, nch, T, nullptr, nullptr);
-        }
-    }
+    launch_cross_scan_only_ntl<4>(state, h, ti, te, sc4, kq, pi, oc_out, t0, nch, T, np, fp16_cross, cs);
     return cudaGetLastError() == cudaSuccess;
 }
 

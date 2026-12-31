@@ -305,30 +305,94 @@ def deepseek_shared_start(messages: list[dict] | None) -> int:
     return shared_system_start(messages)
 
 
-def _strip_cache_control(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        if "cache_control" in obj:
-            return {k: _strip_cache_control(v) for k, v in obj.items() if k != "cache_control"}
-        needs = False
-        for v in obj.values():
-            if isinstance(v, (dict, list)):
-                sv = _strip_cache_control(v)
-                if sv is not v:
-                    needs = True
-                    break
-        if not needs:
-            return obj
-        return {k: _strip_cache_control(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        out_list = None
-        for idx_l, elem in enumerate(obj):
-            se = _strip_cache_control(elem)
-            if se is not elem:
-                if out_list is None:
-                    out_list = list(obj)
-                out_list[idx_l] = se
-        return out_list if out_list is not None else obj
-    return obj
+_MAX_STRIP_CACHE_CONTROL_DEPTH = 64
+
+
+def _strip_cache_control_rec(
+    obj: Any,
+    depth: int,
+    active: set[int],
+    memo: dict[int, Any],
+) -> tuple[Any, bool]:
+    if not isinstance(obj, (dict, list, tuple)):
+        return obj, False
+    oid = id(obj)
+    if oid in memo:
+        return memo[oid], False
+    if depth >= _MAX_STRIP_CACHE_CONTROL_DEPTH or oid in active:
+        return obj, True
+    active.add(oid)
+    hit_cap = False
+    try:
+        if isinstance(obj, dict):
+            out_dict: dict[Any, Any] | None = None
+            for k, v in obj.items():
+                if k == "cache_control":
+                    if out_dict is None:
+                        out_dict = {}
+                        for pk, pv in obj.items():
+                            if pk == k:
+                                break
+                            out_dict[pk] = pv
+                    continue
+                if isinstance(v, (dict, list, tuple)):
+                    sv, child_cap = _strip_cache_control_rec(v, depth + 1, active, memo)
+                    if child_cap:
+                        hit_cap = True
+                else:
+                    sv = v
+                if out_dict is not None:
+                    out_dict[k] = sv
+                elif sv is not v:
+                    out_dict = {}
+                    for pk, pv in obj.items():
+                        if pk == k:
+                            break
+                        out_dict[pk] = pv
+                    out_dict[k] = sv
+            res = out_dict if out_dict is not None else obj
+        elif isinstance(obj, list):
+            out_list: list[Any] | None = None
+            for idx_l, elem in enumerate(obj):
+                if isinstance(elem, (dict, list, tuple)):
+                    se, child_cap = _strip_cache_control_rec(elem, depth + 1, active, memo)
+                    if child_cap:
+                        hit_cap = True
+                else:
+                    se = elem
+                if out_list is not None:
+                    out_list.append(se)
+                elif se is not elem:
+                    out_list = list(obj[:idx_l])
+                    out_list.append(se)
+            res = out_list if out_list is not None else obj
+        else:
+            out_tup: list[Any] | None = None
+            for idx_t, elem in enumerate(obj):
+                if isinstance(elem, (dict, list, tuple)):
+                    se, child_cap = _strip_cache_control_rec(elem, depth + 1, active, memo)
+                    if child_cap:
+                        hit_cap = True
+                else:
+                    se = elem
+                if out_tup is not None:
+                    out_tup.append(se)
+                elif se is not elem:
+                    out_tup = list(obj[:idx_t])
+                    out_tup.append(se)
+            res = tuple(out_tup) if out_tup is not None else obj
+    finally:
+        active.discard(oid)
+    if not hit_cap:
+        memo[oid] = res
+    return res, hit_cap
+
+
+def _strip_cache_control(obj: Any, _depth: int = 0) -> Any:
+    if not isinstance(obj, (dict, list, tuple)):
+        return obj
+    res, _ = _strip_cache_control_rec(obj, _depth, set(), {})
+    return res
 
 
 def _fast_dumps_bytes(obj: Any, *, fast_v2: bool) -> bytes:
@@ -562,7 +626,10 @@ def encode_prompt_msg_cache(
                             self._msg_prefix_cache.move_to_end(cum_hashes[len(filtered)])
                             while len(self._msg_prefix_cache) > 128:
                                 self._msg_prefix_cache.popitem(last=False)
-                    gen_ids, _ = encode_marked_i32(self.tok, new_tail + gen_tail, parse_special=True)
+                    gen_plain = tuple(
+                        (max(0, s_i - d_c), e_i - d_c) for s_i, e_i in tail_plain if e_i > d_c
+                    )
+                    gen_ids, _ = encode_marked_i32(self.tok, new_tail + gen_tail, parse_special=True, plain=gen_plain)
                     out_ids = concat_i32_prefix(new_hist_ids, new_cut_tok, gen_ids)
                     if new_hint is not None and hasattr(self, "_prep_hint_tls"):
                         self._prep_hint_tls.hint = (new_hint[0], new_hint[1], new_hint[2], len(out_ids))
@@ -660,7 +727,10 @@ def encode_prompt_msg_cache(
         while len(self._msg_prefix_cache) > 128:
             self._msg_prefix_cache.popitem(last=False)
     gen_tail = full_str[len(hist_str):]
-    gen_ids, _ = encode_marked_i32(self.tok, tail_str + gen_tail, parse_special=True)
+    gen_plain = tuple(
+        (max(0, s_i - c_c), e_i - c_c) for s_i, e_i in hist_plain if e_i > c_c
+    )
+    gen_ids, _ = encode_marked_i32(self.tok, tail_str + gen_tail, parse_special=True, plain=gen_plain)
     out_ids = concat_i32_prefix(hist_ids, c_n, gen_ids)
     if fast_prompt_prep_enabled() and hasattr(self, "_prep_hint_tls"):
         self._prep_hint_tls.hint = (hist_str, hist_plain, h_marks_tup, len(out_ids))

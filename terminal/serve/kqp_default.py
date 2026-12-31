@@ -88,11 +88,12 @@ SINGLE_ONLY = {"nvidia": False}
 #: NVIDIA cards the switches were measured on and the engine's header lists (kqp_cuda.hpp)
 CUDA_ARCHS = ("sm_86", "sm_89", "sm_120")
 #: The NVIDIA default PER CARD CLASS (the "arch" of engine_component.cuda_cards_present(): sm_120 = RTX 50 / RTX PRO 6000, sm_89 = RTX 40, sm_86 = RTX 30 / RTX A-series), and the
-#: smallest card of the class it is on for (the total memory the driver reports, MiB: a 12 GB card reports about 12 282, so "12 GB and up" is 11 * 1024).  A class that is False,
-#: or a card under its floor, gets no KQP switch; a single chat on it still gets the lookup window of 12 (NV_OFF_CLASS_LOOKUP12, lookup_args).  One line per class to flip
-#: (X5: NV-STAB's 4090 / 3060 12 GB / 3090 runs decide them).  A class missing here is off.
+#: smallest card of the class it is on for (the total memory the driver reports, MiB: a 12 GB card reports about 12 227-12 282, so "12 GB and up" is 11 * 1024 = 11 264;
+#: cards under 11 264 MiB such as 8 GB GPUs are skipped for both KQP defaults and the NV_OFF_CLASS_LOOKUP12 fallback).  A class that is False,
+#: or a card under its floor, gets no KQP switch.  A class missing here is off.
+NV_KQP_HARD_MIN_MIB = 11 * 1024
 NV_KQP_DEFAULT_ON = {"sm_120": True, "sm_89": True, "sm_86": True}
-NV_KQP_MIN_MIB = {"sm_120": 0, "sm_89": 0, "sm_86": 0}
+NV_KQP_MIN_MIB = {"sm_120": NV_KQP_HARD_MIN_MIB, "sm_89": NV_KQP_HARD_MIN_MIB, "sm_86": NV_KQP_HARD_MIN_MIB}
 #: True: a single chat on a class switched off above (or a card under its floor) still gets --lookup-max-t 12 (the 0.2.33 speed of the 8-row build's lookup window), with KQP off.
 #: NOTE: on the X4/X5 engines, W=128 with KQP off is NOT the 0.2.33 output (RTX 5070 controls, 2026-12-17: ids differ at 2/42/1); only KQP on + the 12 is.  Off here is "no KQP",
 #: not "the 0.2.33 numbers" - that needs the engine fix (a KQP-off narrow window on the 8-row path) or a W=8 package.
@@ -500,8 +501,9 @@ def lookup_args(cfg: dict | None, args, env: dict | None = None, *, window=_READ
             ok = dec is not None and dec.family == "nvidia"
             if not ok and NV_OFF_CLASS_LOOKUP12:
                 # the card class is switched off (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB) and everything else says yes: no KQP, but the 12-token window
+                # for cards at or above the hard 12 GB floor (NV_KQP_HARD_MIN_MIB = 11264; 8 GB cards are skipped cleanly).
                 off = decide(cfg, have, args=a, window=window, classes=False, **given)
-                if off is not None and off.family == "nvidia":
+                if off is not None and off.family == "nvidia" and off.vram_mib >= NV_KQP_HARD_MIN_MIB:
                     if announce:
                         print(f"[strata] Qwen4-35B-A3B: {LOOKUP_NOTE_OFF.format(flag=LOOKUP_FLAG, value=LOOKUP_VALUE)}", flush=True)
                     return [LOOKUP_FLAG, LOOKUP_VALUE]

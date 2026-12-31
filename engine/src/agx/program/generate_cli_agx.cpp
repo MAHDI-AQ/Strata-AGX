@@ -123,13 +123,14 @@ void serve_apply_req_lora_scale_agx(bool has_override, float req_lora_scale, boo
 ScopedLoraScaleGuard::ScopedLoraScaleGuard(bool has_override, float req_lora_scale, bool is_vision_req) noexcept {
     auto& rt = LoraRuntime::instance();
     if (!rt.loaded()) return;
+    saved_scale = rt.request_scale();
     serve_apply_req_lora_scale_agx(has_override, req_lora_scale, is_vision_req);
-    needs_restore = std::fabs(rt.request_scale() - rt.default_scale()) > 1e-6f;
+    needs_restore = std::fabs(rt.request_scale() - saved_scale) > 1e-6f;
 }
 
 ScopedLoraScaleGuard::~ScopedLoraScaleGuard() noexcept {
     if (needs_restore && LoraRuntime::instance().loaded()) {
-        LoraRuntime::instance().reset_request_scale();
+        LoraRuntime::instance().set_request_scale(saved_scale);
     }
 }
 

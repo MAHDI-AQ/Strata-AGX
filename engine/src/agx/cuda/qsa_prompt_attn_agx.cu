@@ -1,6 +1,6 @@
-// src/agx/cuda/qsa_prompt_attn_agx.cu - QSA Prompt Attention Sidecar (sm_86 & sm_89, 0 spills).
+// src/agx/cuda/qsa_prompt_attn_agx.cu - QSA Prompt Attention Sidecar (sm_86 & sm_89, 0 B ptxas reg-spills).
 //
-// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 STACK/LOCAL spills):
+// Self-contained -rdc=false CUDA TU compiled into strata_kernels (0 B ptxas reg-spills):
 //   1. try_qsa_prompt_attn_agx: standalone dense FP32 GQA online-softmax top-K attention (parity suite).
 //   2. try_qsa_prompt_attn_gated_agx (STRATA_PF_QSA_GATE_EPILOGUE=1, opt-in):
 //      - Shared-KV SMEM union (<21 KiB on G=8 -> 4 CTAs/SM; <31 KiB on G=12 -> 3 CTAs/SM) for
@@ -163,8 +163,8 @@ __device__ __forceinline__ uint32_t pa_pack_h2(float lo_k, float hi_k) {
 #endif  // __CUDA_ARCH__ >= 800
 
 // Shared-KV SMEM layout: K is read only during Q*K^T and V is read only during P*V, so they share
-// one union buffer! Saves 8.7 KiB on q4_0/k8v4/int8 (20.6 KiB on G=8 -> 4 CTAs/SM; 30.2 KiB on G=12
-// -> 3 CTAs/SM) and 16.9 KiB on fp16 (28.8 KiB on G=8 -> 3 CTAs/SM)!
+// one union buffer. Saves 8.7 KiB on q4_0/k8v4/int8 (20.6 KiB on G=8 -> 4 CTAs/SM; 30.2 KiB on G=12
+// -> 3 CTAs/SM) and 16.9 KiB on fp16 (28.8 KiB on G=8 -> 3 CTAs/SM)
 template <int KV_MODE>
 struct PaGatedSmem {
     static constexpr bool kFp16KV = (KV_MODE == 0);
@@ -409,7 +409,7 @@ qsa_prompt_attn_gated_agx_kernel(const float* __restrict__ q,
         __syncthreads();  // scores done reading S.kv.k AND done writing S.s
 
         // Phase 3: Gather V over shared S.kv.v + S.vs AND compute online softmax on disjoint S.s
-        // under a SINGLE barrier pair (zero extra __syncthreads()!).
+        // under a SINGLE barrier pair (zero extra __syncthreads()).
         if constexpr (KV_MODE == 4 || KV_MODE == 3) {
             gather_q4_plane(p.v_q4, S.kv.v, S.vs);
         } else if constexpr (KV_MODE == 1) {
@@ -576,7 +576,7 @@ qsa_prompt_attn_gated_agx_kernel(const float* __restrict__ q,
     }
 
     // Epilogue: normalize -> stage float[G][256] inside dead S -> optional bit-identical FWHT-256
-    // un-rotation -> fused sigmoid(gate) -> coalesced FP16 writeout to o16!
+    // un-rotation -> fused sigmoid(gate) -> coalesced FP16 writeout to o16.
     const float l0 = S.lsum[gid];
     const float i0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     [[maybe_unused]] float i1 = 0.0f;

@@ -662,9 +662,9 @@ class TestVerifyActiveKernels(unittest.TestCase):
         self.assertFalse(rep_vis.ok)
         self.assertTrue(any(f.code == "PROTECTED_GPU_WEAR" for f in rep_vis.findings))
 
-        # 4. Park ring floor below 1200 MiB on protected GPU1.
+        # 4. Park ring floor below 350 MiB hard minimum.
         cfg_pr = _good_ada_config()
-        cfg_pr["env"]["STRATA_PARK_RING_FLOOR_MIB_BY_DEV"] = "1200,600,1200,1200"
+        cfg_pr["env"]["STRATA_PARK_RING_FLOOR_MIB_BY_DEV"] = "600,256,600,600"
         rep_pr = vak.verify_active_kernels(
             config=cfg_pr,
             engine_log=_good_ada_engine_log(),
@@ -1443,7 +1443,7 @@ class TestVerifyActiveKernels(unittest.TestCase):
         self.assertFalse(rep_gkc2.ok)
         self.assertTrue(any(f.code == "GRAPH_COLLAPSE_MODE_MISMATCH" for f in rep_gkc2.findings))
 
-        # Rule 25: PP4_MICRO_CHUNK=1 shadows PP4_RAMP_CHUNKS / PREFILL_TAIL_BALANCE.
+        # Invariant [pp4-micro-chunk-mutual-exclusion]: PP4_MICRO_CHUNK=1 shadows PP4_RAMP_CHUNKS / PREFILL_TAIL_BALANCE.
         cfg_r25 = copy.deepcopy(_good_ada_config())
         cfg_r25["env"]["STRATA_PP4_MICRO_CHUNK"] = "1"
         cfg_r25["env"]["STRATA_PP4_RAMP_CHUNKS"] = "1"
@@ -1458,7 +1458,7 @@ class TestVerifyActiveKernels(unittest.TestCase):
         self.assertFalse(rep_r25.ok)
         self.assertTrue(any(f.code == "MUTUAL_EXCLUSION" and f.subject == "STRATA_PP4_MICRO_CHUNK" for f in rep_r25.findings))
 
-        # Rule 26: VIT_FP8_TC=2 silently disables vision_graph_pipeline (CUDA graph / depth=2 / zero-copy out).
+        # Invariant [vit-fp8-tc-graph-pipeline-exclusion]: VIT_FP8_TC=2 silently disables vision_graph_pipeline (CUDA graph / depth=2 / zero-copy out).
         cfg_r26 = copy.deepcopy(_good_ada_config())
         cfg_r26["vision"]["env"]["STRATA_VIT_FP8_TC"] = "2"
         cfg_r26["vision"]["env"]["STRATA_VIT_CUDA_GRAPH"] = "1"
@@ -1585,7 +1585,7 @@ class TestVerifyActiveKernels(unittest.TestCase):
         self.assertFalse(rep_swap.ok)
         self.assertTrue(any(f.code == "VMSWAP_NONZERO" for f in rep_swap.findings))
 
-        # 6. Negative control (Rule 27): STRATA_PF_P2P_PIECED_DMA_CE=1 silently shadows generic DMA CE flags.
+        # 6. Negative control [pf-p2p-pieced-dma-ce-exclusion]: STRATA_PF_P2P_PIECED_DMA_CE=1 silently shadows generic DMA CE flags.
         ada_dma_cfg = copy.deepcopy(ada_cfg)
         ada_dma_cfg["env"]["STRATA_PF_P2P_PIECED_DMA_CE"] = "1"
         ada_dma_cfg["env"]["STRATA_PF_DMA_CE"] = "1"

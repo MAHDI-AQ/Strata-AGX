@@ -1,19 +1,19 @@
-"""Strata-AGX `frontend.py` S63/S66 Intelligence Fixes + K-S14 A2/A4 Hot-Path Sidecar.
+"""Strata-AGX `frontend.py` Think/Tool Intelligence Fixes + Hot-Path Parser Sidecar.
 
 Keeps upstream `terminal/serve/frontend.py` diff hunks strictly `<= 5` lines (`check_agx_hooks.py`)
 while delivering:
-  - **S63/S66 Fix 1:** Strip mid-line glued `</think><think>` and `</think><tool_call>` transitions
+  - **Fix 1:** Strip mid-line glued `</think><think>` and `</think><tool_call>` transitions
     outside code/quotes/literal-pairs (while preserving #4077 line-start stripping AND mid-sentence
     prose mentions like `Write </think> to end the thinking.`), with chunk-split invariance.
-  - **S63/S66 Fix 2:** Recognize unquoted literal `<think>...</think>` prose references on the same
+  - **Fix 2:** Recognize unquoted literal `<think>...</think>` prose references on the same
     line in `_quoted_think_end()` and stop unconditionally bypassing `_quoted_think_end()` on
     `is_special_end` (only `self._force_think_end` bypasses it).
-  - **S63/S66 Fix 3:** `json_tool_call()` safely accepts `obj["tool"]` when `"name"` is absent and
+  - **Fix 3:** `json_tool_call()` safely accepts `obj["tool"]` when `"name"` is absent and
     `obj["tool"] in schemas`.
-  - **S63/S66 Fix 4 & 5:** `_flag(v)` for string `"false"`/`"0"` in `enable_thinking` + Qwen4
+  - **Fix 4 & 5:** `_flag(v)` for string `"false"`/`"0"` in `enable_thinking` + Qwen4
     `enable_thinking=True` override over `reasoning_effort="off"`.
-  - **K-S14 A2:** `'<' not in delta` O(1) fast path in `OutputParser.feed()`.
-  - **K-S14 A4:** Pre-compiled single-pass cached `tag_re` / `mark_re` for `_mark`, `_has_tag`,
+  - **Fast-path scan:** `'<' not in delta` O(1) fast path in `OutputParser.feed()`.
+  - **Pre-compiled regex:** Single-pass cached `tag_re` / `mark_re` for `_mark`, `_has_tag`,
     and `unmark_think_literals`.
 """
 from __future__ import annotations
@@ -98,16 +98,20 @@ def prose_think_pair_quoted(parser: Any, head: str, after: str) -> tuple[bool, b
 
 
 def _odd_unescaped_quotes(text: str) -> bool:
+    n = len(text)
     for qch in ('"', "'"):
         if qch not in text:
             continue
         total = 0
         bs = 0
-        for c in text:
+        for i, c in enumerate(text):
             if c == "\\":
                 bs += 1
                 continue
             if c == qch and bs % 2 == 0:
+                if qch == "'" and i > 0 and i + 1 < n and text[i - 1].isalnum() and text[i + 1].isalnum():
+                    bs = 0
+                    continue
                 total += 1
             bs = 0
         if total % 2 == 1:
@@ -234,7 +238,7 @@ def _compiled_tag_tools(tags: dict[str, str], literal_tags: dict[str, str], thin
 
 def install(fe_ns: dict[str, Any]) -> None:
     """Install cached literal-tag regexes & fast `OutputParser.feed()` onto `serve.frontend`."""
-    if fe_ns.get("_agx_fe_s63_installed"):
+    if fe_ns.get("_agx_fe_parser_patch_installed"):
         return
 
     LITERAL_TAGS = fe_ns["LITERAL_TAGS"]
@@ -297,30 +301,42 @@ def install(fe_ns: dict[str, Any]) -> None:
 
     orig_init = OutputParser.__init__
     orig_feed = OutputParser.feed
+    orig_feed_token = getattr(OutputParser, "feed_token", None)
 
     def _agx_op_init(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
         self._strip_glued_think = False
 
     def _agx_op_feed(self, delta: str) -> list[Any]:
-        if not self._held and not self.buf and delta and "<" not in delta:
+        # Hardened O(1) plain-token fast path: ONLY fires when no buffered/held/pending state exists
+        # and delta contains no tag opener ('<'), newline ('\n'), or markdown backtick ('`').
+        if (
+            not self._held
+            and not self.buf
+            and not self.pending
+            and delta
+            and "<" not in delta
+            and "\n" not in delta
+            and "`" not in delta
+        ):
             st = self.state
-            if st == "reasoning" and not self.pending:
+            if st == "reasoning":
                 return [Event("reasoning", self._track(delta))]
             if (
                 st == "content"
                 and not getattr(self, "_strip_glued_think", False)
                 and not self.lead
-                and "\n" not in delta
                 and (not (self.recover and self.schemas) or bool(delta.strip(" \t")))
             ):
                 return [Event("content", self._track(delta))]
         return orig_feed(self, delta)
 
     def _agx_op_feed_token(self, piece: str, *, is_special: bool = False) -> list[Any]:
+        if is_special and THINK_END in piece and callable(orig_feed_token):
+            return orig_feed_token(self, piece, is_special=True)
         return self.feed(piece)
 
     OutputParser.__init__ = _agx_op_init
     OutputParser.feed = _agx_op_feed
     OutputParser.feed_token = _agx_op_feed_token
-    fe_ns["_agx_fe_s63_installed"] = True
+    fe_ns["_agx_fe_parser_patch_installed"] = True

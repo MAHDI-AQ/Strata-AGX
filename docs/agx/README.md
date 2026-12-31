@@ -1,26 +1,31 @@
-# Strata-AGX Documentation Hub (`v0.2.42-agx`)
+# Strata-AGX Documentation Hub (`v0.2.43-agx`)
 
-Welcome to the dedicated documentation namespace for **Strata-AGX** — the opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata).
+Documentation namespace for **Strata-AGX** — the opt-in multi-GPU NVIDIA Ada Lovelace (`sm_89` / RTX 4090) and Ampere (`sm_86` / RTX 3090) CUDA & serving sidecar fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (baseline pinned to `v0.2.42 @ 64056e7d7`; upstream `v0.2.45` shipped Dec 29; release binary links zero GGML, MIT).
 
 ## Core Engineering Guides
 
 | Guide | What It Covers |
 | --- | --- |
-| **[ARCHITECTURE.md](ARCHITECTURE.md)** | `sm_89` / `sm_86` sidecar architecture, hook boundary (`engine/src/agx/`, `terminal/serve/agx/`, `tools/agx/`), and audited upstream cherry-pick workflow |
-| **[BENCHMARKS.md](BENCHMARKS.md)** | Full matched head-to-head tables, confidence intervals, McNemar / BH-FDR significance tests, energy per solve, and methodology disclosures |
-| **[AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md)** | Dual `RTX 3090 (sm_86)` workstation tuning, `6 MiB` L2 considerations, WSL2/Linux serving profiles, and VRAM budgeting |
-| **[QUALITY-LIFT.md](QUALITY-LIFT.md)** | Paired intelligence benchmarks (`MRCR`, `RULER`, `Terminal-Bench 2.0`, `GPQA`, `AIME`, `LiveCodeBench`, `BFCL`), reasoning failure tax, and anti-yapping LoRA analysis |
-| **[COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md)** | Turnkey `1×3090`, `2×3090`, `1×4090`, `2×4090`, `3×4090`, and `4×4090` community recipes (`recipes/community/`) |
+| **[RELEASE-NOTES-v0.2.43-agx.md](RELEASE-NOTES-v0.2.43-agx.md)** | Curated `v0.2.43-agx` release summary, verified `Q4_K_S` dual-rig tables, agentic TTFT scenarios, caveats, and verification commands |
+| **[ARCHITECTURE.md](ARCHITECTURE.md)** | `sm_89` / `sm_86` sidecar architecture (`137` runtime / `117` tests = `254`), hook boundary (`tools/agx/check_agx_hooks.py`), and audited upstream cherry-pick workflow |
+| **[BENCHMARKS.md](BENCHMARKS.md)** | Verified `v0.2.43-agx` `Q4_K_S` head-to-head tables (`2026-12-30`), archival `IQ3_XXS` / `Q3_K_XXS` study (`2026-12-22`), statistical parity, and methodology disclosures |
+| **[AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md)** | Dual `RTX 3090 (sm_86)` workstation tuning (`285 W`/GPU V/F curve, WSL2/WDDM reserve, `6 MiB` L2 considerations, and `Q4_K_S` receipts; archival 3-bit study in [archive/ARCHIVAL-3BIT-STUDY-2026-12.md](archive/ARCHIVAL-3BIT-STUDY-2026-12.md)) |
+| **[HARDWARE-AND-REPRODUCIBILITY.md](HARDWARE-AND-REPRODUCIBILITY.md)** | Stock vs. modded hardware matrix (`BAR1-P2P`, `gpu_unlock`, `285 W` V/F curve, `10,501`/`10,001 MHz` P2 clocks, `2 MiB` THP `BF16` PLE), `STRATA_Q4_OPT` & clean-upstream checkout A/B isolation, and 1-command verification matrix |
+| **[AGENTIC-ENGINEERING.md](AGENTIC-ENGINEERING.md)** | Dual-plane research/execution workflow, pre-silicon CPU warp/TSan simulation, 3-tier quality & verbosity gates, local pre-push CI parity, and negative-results discipline |
+| **[NEGATIVE-RESULTS.md](NEGATIVE-RESULTS.md)** | `42` numbered campaigns + `9` related single-knob/spec-depth rejections (`51` total) bucketed by physical root cause (`Register-Spill`, `>= 88% SOL`, `L2/SMEM/PCIe`, `KL > 0`, `Launch Tax`, `Batched/Spec Regressions`) |
+| **[NAMING-MIGRATION.md](NAMING-MIGRATION.md)** | Wave-1 zero-breakage flag & kernel naming migration map (`v0.2.43-agx` frozen binary -> `v0.2.44+` industry-standard names with 1-release dual-read aliases) |
+| **[QUALITY-LIFT.md](QUALITY-LIFT.md)** | `v0.2.43-agx` official `evalscope[bfcl,sandbox]` 12-benchmark dual-rig quality parity, `BFCL-v4` 6-subset breakdown, `AIME 2026` 3-peer teamwork, `Terminal-Bench 2.0`, and archival Quant/PLE/LoRA Pareto analysis |
+| **[COMMUNITY-RECIPES.md](COMMUNITY-RECIPES.md)** & **[Static Explorer](../explorer/index.html)** | Hardware-verified `1×3090..4×4090` recipes (`recipes/community/`), pre-silicon `12–96 GiB` GPU catalog (explicitly skipping `8 GiB` cards), and `< 25 KiB` zero-dependency static HTML explorer |
 | **[OPERATOR-GUIDE.md](OPERATOR-GUIDE.md)** | Multi-GPU deployment, `2 MiB` THP setup, RAM-locked `BF16` PLE, prefix caching, and production verification |
 | **[CONTRIBUTING-CI.md](CONTRIBUTING-CI.md)** | Local-first CI mirror (`tools/agx/local_ci_mirror.py`), Linux Python 3.12 parity setup, and failure remediation workbook |
-| **[TEAM-PROXY.md](TEAM-PROXY.md)** | Equal-peer teamwork proxy (`clients/`) and OpenAI-compatible multi-agent gateway integration |
-| **[ATTRIBUTION.md](ATTRIBUTION.md)** & **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** | Upstream `Niko1221/Strata` credit, cleanroom guarantees, and MIT / third-party license notices |
+| **[TEAM-PROXY.md](TEAM-PROXY.md)** | TLS reverse proxy and client-side OpenAI-compatible 3-peer equal-teamwork guide (`clients/`) |
+| **[ATTRIBUTION.md](ATTRIBUTION.md)**, **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**, & **[SUPPORTERS.md](../../SUPPORTERS.md)** | Upstream `Niko1221/Strata` credit, zero-GGML source-origin policy, MIT / third-party license notices, and project supporters |
 
-## Preserved Showcase Figures (`docs/assets/`)
+## Showcase Figures (`docs/assets/`, `17` PNGs)
 
-All `12` dual-theme (`light` + `dark`) editorial figures and the `1280×640` social preview are preserved under `docs/assets/`:
+All `8` dual-theme (`light` + `dark`) Option-B Silicon Monograph plates and the `1280×640` social preview (`17` PNGs total, verified in [`docs/assets/showcase_manifest.json`](../assets/showcase_manifest.json)) render directly from `docs/results/2026-12-30/`:
 
-- **Hero Figures (embedded in root [README.md](../../README.md)):** `fig10` (1×3090–4×4090 Scaling), `fig8` (Engine Pipeline Architecture), `fig1` (4×4090 Serving Scaling), `fig3` (2×3090 Workstation), `fig4` (Quality Pareto & Honesty), `fig9` (Local vs. 2026 Western Frontier).
-- **Deep-Dive Figures (embedded in [BENCHMARKS.md](BENCHMARKS.md) & [QUALITY-LIFT.md](QUALITY-LIFT.md) and expandable in root README):** `fig2` (Multi-Agent Stability & Latency), `fig5` (Reasoning Failure Tax & Energy), `fig6` (Terminal-Bench Trajectories), `fig7` (`Qwen4` vs. `Qwen3.8` Head-to-Head), `fig11` (Tokens-to-Answer Pareto), `fig12` (Frontier Teamwork Scaling).
+- **Inline in root [README.md](../../README.md) (`3` figures):** `fig4` (4-Row Factorized Ablation & Paired McNemar/Newcombe CIs), `fig10` (`1×3090`–`4×4090*` Uniform HTTP Wall Scaling), `fig8` (Multi-GPU Engine Pipeline Architecture).
+- **Deep-Dive Plates in [BENCHMARKS.md](BENCHMARKS.md), [QUALITY-LIFT.md](QUALITY-LIFT.md) & [AMPERE-DUAL-3090.md](AMPERE-DUAL-3090.md) (`5` figures):** `fig1` (`4×4090*` Serving Scaling), `fig2` (Multi-Agent Stability & Heavy Agentic TTFT), `fig3` (`2×3090` Workstation & Paired Parity), `fig5` (Live NVML Energy `tok/J` & `kJ/solve`), `fig6` (`Terminal-Bench 2.0` Trajectories).
 
 For upstream multi-vendor Strata documentation (AMD HIP, Intel Arc, Apple Silicon Metal, desktop app), see [docs/README.md](../README.md).

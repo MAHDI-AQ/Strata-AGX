@@ -9,6 +9,7 @@
 #endif
 
 #include <cstring>
+#include <limits>
 
 namespace strata::agx {
 
@@ -40,6 +41,12 @@ bool LmPp4MicroFp32Ring::ensure(int dst_dev, size_t max_rows, size_t row_floats,
         err = "lm_pp4_micro: invalid geometry";
         return false;
     }
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    if (max_rows > kMaxSz / sizeof(float) ||
+        row_floats > (kMaxSz / sizeof(float)) / max_rows) {
+        err = "lm_pp4_micro: geometry byte size overflow";
+        return false;
+    }
     const size_t need_bytes = max_rows * row_floats * sizeof(float);
     if (dst_dev_ == dst_dev && cap_bytes_ >= need_bytes &&
         d_in_[0] != nullptr && d_in_[1] != nullptr) {
@@ -55,13 +62,26 @@ bool LmPp4MicroFp32Ring::ensure(int dst_dev, size_t max_rows, size_t row_floats,
         err = "lm_pp4_micro: cudaMemGetInfo failed";
         return false;
     }
+    if (need_bytes > kMaxSz / static_cast<size_t>(kLmPp4MicroRingSlots)) {
+        err = "lm_pp4_micro: ring byte size overflow";
+        return false;
+    }
     const size_t alloc_total = static_cast<size_t>(kLmPp4MicroRingSlots) * need_bytes;
-    if (free_b < alloc_total + static_cast<size_t>(floor_bytes)) {
+    if (static_cast<uint64_t>(free_b) <= floor_bytes ||
+        (static_cast<uint64_t>(free_b) - floor_bytes) < static_cast<uint64_t>(alloc_total)) {
         err = "lm_pp4_micro: free VRAM below safety floor";
         return false;
     }
     release();
     dst_dev_ = dst_dev;
+    cudaStream_t dst_st = nullptr;
+    if (cudaStreamCreateWithFlags(&dst_st, cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        release();
+        err = "lm_pp4_micro: dst H2D stream creation failed";
+        return false;
+    }
+    dst_h2d_stream_ = static_cast<void*>(dst_st);
     for (int s = 0; s < kLmPp4MicroRingSlots; ++s) {
         cudaEvent_t ev_tx = nullptr, ev_rx = nullptr;
         if (cudaMalloc(reinterpret_cast<void**>(&d_in_[s]), need_bytes) != cudaSuccess ||
@@ -75,6 +95,7 @@ bool LmPp4MicroFp32Ring::ensure(int dst_dev, size_t max_rows, size_t row_floats,
             return false;
         }
         ev_tx_done_[s] = static_cast<void*>(ev_tx);
+        ev_tx_active_[s] = ev_tx_done_[s];
         ev_rx_done_[s] = static_cast<void*>(ev_rx);
         rx_pending_[s] = false;
     }
@@ -95,6 +116,12 @@ bool LmPp4MicroFp32Ring::send_fp32_slot(int slot, int src_dev, const float* src_
     if (slot < 0 || slot >= kLmPp4MicroRingSlots || dst_dev_ < 0 || src_dev < 0 ||
         d_in_[slot] == nullptr || src_on_src_dev == nullptr || rows == 0u || row_floats == 0u) {
         err = "lm_pp4_micro: invalid FP32 send arguments";
+        return false;
+    }
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    if (rows > kMaxSz / sizeof(float) ||
+        row_floats > (kMaxSz / sizeof(float)) / rows) {
+        err = "lm_pp4_micro: FP32 send byte size overflow";
         return false;
     }
     const size_t bytes = rows * row_floats * sizeof(float);
@@ -121,15 +148,23 @@ bool LmPp4MicroFp32Ring::send_fp32_slot(int slot, int src_dev, const float* src_
     // Order copy stream after producer compute stream on `src_dev` using persistent `ev_src_ready_[slot]`.
     {
         const strata::core::OnDevice on_src(src_dev);
-        if (src_dev_ >= 0 && src_dev_ != src_dev) {
-            const strata::core::OnDevice on_old(src_dev_);
-            for (int s = 0; s < kLmPp4MicroRingSlots; ++s) {
-                if (ev_src_ready_[s]) {
-                    (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_src_ready_[s]));
-                    ev_src_ready_[s] = nullptr;
-                }
+        if (ev_src_dev_[slot] >= 0 && ev_src_dev_[slot] != src_dev) {
+            // Only retire this slot's source events so sibling in-flight slots keep valid handles.
+            const strata::core::OnDevice on_old(ev_src_dev_[slot]);
+            if (ev_src_ready_[slot]) {
+                (void) cudaEventSynchronize(static_cast<cudaEvent_t>(ev_src_ready_[slot]));
+                (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_src_ready_[slot]));
+                ev_src_ready_[slot] = nullptr;
             }
-            src_dev_ = -1;
+            if (ev_tx_src_[slot]) {
+                if (ev_tx_active_[slot] == ev_tx_src_[slot]) {
+                    ev_tx_active_[slot] = nullptr;
+                }
+                (void) cudaEventSynchronize(static_cast<cudaEvent_t>(ev_tx_src_[slot]));
+                (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_tx_src_[slot]));
+                ev_tx_src_[slot] = nullptr;
+            }
+            ev_src_dev_[slot] = -1;
         }
         if (ev_src_ready_[slot] == nullptr) {
             cudaEvent_t ev_sr = nullptr;
@@ -139,7 +174,17 @@ bool LmPp4MicroFp32Ring::send_fp32_slot(int slot, int src_dev, const float* src_
                 return false;
             }
             ev_src_ready_[slot] = static_cast<void*>(ev_sr);
-            src_dev_ = src_dev;
+            ev_src_dev_[slot] = src_dev;
+        }
+        if (src_dev != dst_dev_ && ev_tx_src_[slot] == nullptr) {
+            cudaEvent_t ev_ts = nullptr;
+            if (cudaEventCreateWithFlags(&ev_ts, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "lm_pp4_micro: producer tx event create failed";
+                return false;
+            }
+            ev_tx_src_[slot] = static_cast<void*>(ev_ts);
+            ev_src_dev_[slot] = src_dev;
         }
         auto ev_sr = static_cast<cudaEvent_t>(ev_src_ready_[slot]);
         if (cudaEventRecord(ev_sr, src_cs) != cudaSuccess ||
@@ -150,7 +195,7 @@ bool LmPp4MicroFp32Ring::send_fp32_slot(int slot, int src_dev, const float* src_
         }
     }
 
-    // Exact 0-ULP FP32 copy (ZERO BF16 conversion!).
+    // Exact 0-ULP FP32 copy (ZERO BF16 conversion).
     if (src_dev == dst_dev_) {
         const strata::core::OnDevice on_dst(dst_dev_);
         if (cudaMemcpyAsync(d_in_[slot], src_on_src_dev, bytes, cudaMemcpyDeviceToDevice, cp_s) != cudaSuccess ||
@@ -159,20 +204,23 @@ bool LmPp4MicroFp32Ring::send_fp32_slot(int slot, int src_dev, const float* src_
             err = "lm_pp4_micro: same-device FP32 D2D failed";
             return false;
         }
+        ev_tx_active_[slot] = ev_tx_done_[slot];
         return true;
     }
     if (p2p_ok) {
         const strata::core::OnDevice on_src(src_dev);
+        auto ev_ts = static_cast<cudaEvent_t>(ev_tx_src_[slot]);
         if (cudaMemcpyPeerAsync(d_in_[slot], dst_dev_, src_on_src_dev, src_dev, bytes, cp_s) != cudaSuccess ||
-            cudaEventRecord(ev_tx, cp_s) != cudaSuccess) {
+            cudaEventRecord(ev_ts, cp_s) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "lm_pp4_micro: direct BAR1-P2P FP32 cudaMemcpyPeerAsync failed";
             return false;
         }
+        ev_tx_active_[slot] = ev_tx_src_[slot];
         return true;
     }
 
-    // Non-P2P fallback: exact FP32 pinned host bounce.
+    // Non-P2P fallback: exact FP32 pinned host bounce using dst_dev_'s own H2D stream.
     if (h_bounce_[slot] == nullptr) {
         if (cudaHostAlloc(reinterpret_cast<void**>(&h_bounce_[slot]), cap_bytes_, cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -191,12 +239,14 @@ bool LmPp4MicroFp32Ring::send_fp32_slot(int slot, int src_dev, const float* src_
     }
     {
         const strata::core::OnDevice on_dst(dst_dev_);
-        if (cudaMemcpyAsync(d_in_[slot], h_bounce_[slot], bytes, cudaMemcpyHostToDevice, cp_s) != cudaSuccess ||
-            cudaEventRecord(ev_tx, cp_s) != cudaSuccess) {
+        auto dst_cp = static_cast<cudaStream_t>(dst_h2d_stream_);
+        if (cudaMemcpyAsync(d_in_[slot], h_bounce_[slot], bytes, cudaMemcpyHostToDevice, dst_cp) != cudaSuccess ||
+            cudaEventRecord(ev_tx, dst_cp) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "lm_pp4_micro: non-P2P FP32 H2D failed";
             return false;
         }
+        ev_tx_active_[slot] = ev_tx_done_[slot];
     }
     return true;
 #endif
@@ -208,13 +258,16 @@ bool LmPp4MicroFp32Ring::wait_rx_slot(int slot, void* dst_compute_stream, std::s
     err = "lm_pp4_micro: standalone CPU build";
     return false;
 #else
-    if (slot < 0 || slot >= kLmPp4MicroRingSlots || dst_dev_ < 0 || ev_tx_done_[slot] == nullptr) {
+    void* ev_wait = (slot >= 0 && slot < kLmPp4MicroRingSlots)
+                        ? (ev_tx_active_[slot] != nullptr ? ev_tx_active_[slot] : ev_tx_done_[slot])
+                        : nullptr;
+    if (slot < 0 || slot >= kLmPp4MicroRingSlots || dst_dev_ < 0 || ev_wait == nullptr) {
         err = "lm_pp4_micro: wait_rx_slot invalid state";
         return false;
     }
     const strata::core::OnDevice on(dst_dev_);
     if (cudaStreamWaitEvent(static_cast<cudaStream_t>(dst_compute_stream),
-                            static_cast<cudaEvent_t>(ev_tx_done_[slot]), 0) != cudaSuccess) {
+                            static_cast<cudaEvent_t>(ev_wait), 0) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "lm_pp4_micro: wait_rx_slot cudaStreamWaitEvent failed";
         return false;
@@ -248,30 +301,48 @@ bool LmPp4MicroFp32Ring::mark_rx_done(int slot, void* dst_compute_stream, std::s
 void LmPp4MicroFp32Ring::release() noexcept {
 #ifndef STRATA_LM_PREFILL_CPU_STANDALONE
     if (dst_dev_ < 0 || cuda_unloading()) {
-        src_dev_ = -1;
         dst_dev_ = -1;
         cap_bytes_ = 0;
+        dst_h2d_stream_ = nullptr;
         for (int s = 0; s < kLmPp4MicroRingSlots; ++s) {
             d_in_[s] = nullptr;
             h_bounce_[s] = nullptr;
             ev_src_ready_[s] = nullptr;
+            ev_tx_src_[s] = nullptr;
             ev_tx_done_[s] = nullptr;
+            ev_tx_active_[s] = nullptr;
             ev_rx_done_[s] = nullptr;
             rx_pending_[s] = false;
+            ev_src_dev_[s] = -1;
         }
         return;
     }
-    if (src_dev_ >= 0) {
-        const strata::core::OnDevice on_s(src_dev_);
-        for (int s = 0; s < kLmPp4MicroRingSlots; ++s) {
+    for (int s = 0; s < kLmPp4MicroRingSlots; ++s) {
+        if (ev_src_dev_[s] >= 0) {
+            const strata::core::OnDevice on_s(ev_src_dev_[s]);
             if (ev_src_ready_[s]) {
+                (void) cudaEventSynchronize(static_cast<cudaEvent_t>(ev_src_ready_[s]));
                 (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_src_ready_[s]));
                 ev_src_ready_[s] = nullptr;
             }
+            if (ev_tx_src_[s]) {
+                (void) cudaEventSynchronize(static_cast<cudaEvent_t>(ev_tx_src_[s]));
+                (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_tx_src_[s]));
+                ev_tx_src_[s] = nullptr;
+            }
+            ev_src_dev_[s] = -1;
         }
     }
     const strata::core::OnDevice on(dst_dev_);
+    if (dst_h2d_stream_) {
+        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(dst_h2d_stream_));
+        (void) cudaStreamDestroy(static_cast<cudaStream_t>(dst_h2d_stream_));
+        dst_h2d_stream_ = nullptr;
+    }
     for (int s = 0; s < kLmPp4MicroRingSlots; ++s) {
+        if (ev_tx_done_[s]) (void) cudaEventSynchronize(static_cast<cudaEvent_t>(ev_tx_done_[s]));
+        if (ev_rx_done_[s]) (void) cudaEventSynchronize(static_cast<cudaEvent_t>(ev_rx_done_[s]));
+        ev_tx_active_[s] = nullptr;
         if (ev_tx_done_[s])   { (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_tx_done_[s]));   ev_tx_done_[s] = nullptr; }
         if (ev_rx_done_[s])   { (void) cudaEventDestroy(static_cast<cudaEvent_t>(ev_rx_done_[s]));   ev_rx_done_[s] = nullptr; }
         if (d_in_[s])         { (void) cudaFree(d_in_[s]); d_in_[s] = nullptr; }
@@ -280,7 +351,7 @@ void LmPp4MicroFp32Ring::release() noexcept {
     }
     (void) cudaGetLastError();
 #endif
-    src_dev_ = -1;
+    for (int s = 0; s < kLmPp4MicroRingSlots; ++s) ev_src_dev_[s] = -1;
     dst_dev_ = -1;
     cap_bytes_ = 0;
 }
@@ -334,7 +405,9 @@ LmPersistAcquireResult LmPersistSlabCache::acquire(int dev,
         if (!mem_ok) (void) cudaGetLastError();
 #endif
     }
-    if (!mem_ok || free_b < need_bytes + static_cast<size_t>(floor_bytes)) {
+    if (!mem_ok ||
+        static_cast<uint64_t>(free_b) <= floor_bytes ||
+        (static_cast<uint64_t>(free_b) - floor_bytes) < static_cast<uint64_t>(need_bytes)) {
         ++floor_declines_;
         return res;
     }
