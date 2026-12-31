@@ -28,9 +28,11 @@
   <a href="#consumer-gpu-scaling"><b>3. 1×–4× Scaling</b></a> ·
   <a href="#architecture"><b>4. Architecture</b></a> ·
   <a href="#quickstart"><b>5. Quickstart</b></a> ·
-  <a href="https://mahdi-aq.github.io/Strata-AGX/"><b>Full-Screen Gallery ↗</b></a> ·
-  <a href="https://mahdi-aq.github.io/Strata-AGX/explorer/"><b>Interactive Explorer ↗</b></a> ·
   <a href="docs/agx/README.md"><b>AGX Docs</b></a>
+</p>
+
+<p align="center">
+  <a href="https://mahdi-aq.github.io/Strata-AGX/"><b>🔍 Open Full-Screen Benchmark Gallery (2400px graphs, benchmarks, scaling curves &amp; dual-rig charts) ↗</b></a>
 </p>
 
 ---
@@ -482,7 +484,7 @@ evalscope eval --model "$MODEL_ID" --api-url "$STRATA_URL/v1" --api-key "$API_KE
 
 ### Documentation Index (`17` Showcase PNGs in `docs/assets/`)
 
-- **Live Web Views:** [Full-Screen 8-Plate Gallery (Live)](https://mahdi-aq.github.io/Strata-AGX/) · [Interactive Explorer (Live)](https://mahdi-aq.github.io/Strata-AGX/explorer/) · [Static Explorer (Local)](docs/explorer/index.html)
+- **Live Web Views:** [Full-Screen 8-Plate Benchmark Gallery (Live)](https://mahdi-aq.github.io/Strata-AGX/) · [Interactive Explorer — Searchable 51 Negative Results &amp; Scaling Tables (Live)](https://mahdi-aq.github.io/Strata-AGX/explorer/) · [Static Explorer (Local)](docs/explorer/index.html)
 - **Benchmarks &amp; Dual-Rig Plates (`fig1, fig2, fig3, fig5, fig6, fig10`):** [BENCHMARKS.md](docs/agx/BENCHMARKS.md) · [AMPERE-DUAL-3090.md](docs/agx/AMPERE-DUAL-3090.md) · [ARCHIVAL-3BIT-STUDY-2026-12.md](docs/agx/archive/ARCHIVAL-3BIT-STUDY-2026-12.md)
 - **Quality Parity &amp; Factorized Ablation (`fig4`):** [QUALITY-LIFT.md](docs/agx/QUALITY-LIFT.md)
 - **Active Kernels Guide &amp; Naming Migration (`fig8`):** [ARCHITECTURE.md](docs/agx/ARCHITECTURE.md) · [NAMING-MIGRATION.md](docs/agx/NAMING-MIGRATION.md)
