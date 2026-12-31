@@ -45,6 +45,7 @@ import threading
 import time
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -74,6 +75,14 @@ DEFAULT_WARM_WAIT_MIN_TOKENS = 0
 DEFAULT_COLD_PROPORTIONAL_FILL = False
 DEFAULT_COLD_PROPORTIONAL_MAX_TOKENS = 8192
 DEFAULT_VISION_FAST_TIER = False
+DEFAULT_VISION_RESERVE_SLOTS = 0
+DEFAULT_ECT_ENABLED = False
+DEFAULT_ECT_ALPHA = 0.2
+DEFAULT_ECT_MIGRATION_PENALTY_MS = 250.0
+DEFAULT_ECT_HOL_WEIGHT = 0.08
+DEFAULT_ECT_HOL_CAP_MS = 1500.0
+DEFAULT_FAST_QUEUE_FRACTION = 0.15
+DEFAULT_OUT_TOKENS = 512
 DEFAULT_PIN_TTL_S = 1800.0
 DEFAULT_PIN_MAX_ENTRIES = 8192
 DEFAULT_VNODE_SCALE = 8
@@ -90,6 +99,105 @@ BLOOM256_BYTES = 256
 BLOOM256_BITS = 2048
 BLOOM256_PROBES = 4
 FAILOVER_HTTP_STATUSES = frozenset((502, 503, 504))
+
+PRIORITY_HEADERS: tuple[str, ...] = (
+    "X-Strata-Priority",
+    "X-Priority",
+    "X-Request-Priority",
+)
+BACKGROUND_PRIORITY_VALUES: frozenset[str] = frozenset(
+    ("background", "batch", "low", "bulk", "auxiliary")
+)
+
+_PROFILE_CACHE_LOCK = threading.Lock()
+_PROFILE_LKG_CACHE: dict[str, tuple[tuple[int, int], int, dict[str, Any]]] = {}
+
+
+def _normalize_match_url(url: str) -> str:
+    s = (url or "").strip().rstrip("/")
+    if not s:
+        return ""
+    try:
+        p = urllib.parse.urlsplit(s)
+        if p.scheme and p.netloc:
+            return f"{p.scheme.lower()}://{p.netloc.lower()}"
+    except Exception:
+        pass
+    return s.lower()
+
+
+def load_chbl_profile(path: str | None = None) -> tuple[dict[str, Any], int]:
+    """Load and validate an external JSON router profile with Last-Known-Good (mtime, size) caching.
+
+    Returns ``(profile_dict, generation)``. Malformed JSON logs a warning and preserves the
+    last-known-good snapshot so transient file edits never disrupt live routing.
+    """
+    eff_path = (path if path is not None else os.environ.get("STRATA_CHBL_PROFILE_PATH", "")).strip()
+    if not eff_path:
+        return {}, 0
+    try:
+        st = os.stat(eff_path)
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        with _PROFILE_CACHE_LOCK:
+            cached = _PROFILE_LKG_CACHE.get(eff_path)
+            return (cached[2], cached[1]) if cached is not None else ({}, 0)
+
+    with _PROFILE_CACHE_LOCK:
+        cached = _PROFILE_LKG_CACHE.get(eff_path)
+        if cached is not None and cached[0] == sig:
+            return cached[2], cached[1]
+        prev_gen = cached[1] if cached is not None else 0
+
+    try:
+        with open(eff_path, "rb") as f:
+            raw = f.read()
+        data = _orjson.loads(raw) if _orjson is not None else json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            raise ValueError("router profile root must be a JSON object")
+        gen = prev_gen + 1
+        with _PROFILE_CACHE_LOCK:
+            _PROFILE_LKG_CACHE[eff_path] = (sig, gen, data)
+        return data, gen
+    except Exception as exc:
+        logger.warning("CHBL profile load failed for %s (%s); keeping last-known-good profile", eff_path, exc)
+        with _PROFILE_CACHE_LOCK:
+            cached = _PROFILE_LKG_CACHE.get(eff_path)
+            return (cached[2], cached[1]) if cached is not None else ({}, 0)
+
+
+def match_backend_profile(
+    profile: Mapping[str, Any] | None,
+    *,
+    node_id: str = "",
+    url: str = "",
+    target_kind: str = "",
+) -> tuple[dict[str, Any], str]:
+    """Match per-backend profile overrides by precedence: ``node_id`` > ``match_url`` > ``match_kind``."""
+    if not isinstance(profile, Mapping):
+        return {}, "none"
+    entries = profile.get("backends")
+    if not isinstance(entries, list):
+        return {}, "none"
+    nid_norm = (node_id or "").strip()
+    url_norm = _normalize_match_url(url)
+    kind_norm = (target_kind or "").strip().lower()
+
+    for entry in entries:
+        if isinstance(entry, Mapping) and nid_norm and str(entry.get("node_id") or "").strip() == nid_norm:
+            return dict(entry), "node_id"
+    if url_norm:
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            murl = _normalize_match_url(str(entry.get("match_url") or entry.get("url") or ""))
+            if murl and murl == url_norm:
+                return dict(entry), "match_url"
+    if kind_norm:
+        for entry in entries:
+            if isinstance(entry, Mapping) and str(entry.get("match_kind") or "").strip().lower() == kind_norm:
+                return dict(entry), "match_kind"
+    return {}, "none"
 
 
 class NodeHealthState(str, Enum):
@@ -556,6 +664,95 @@ _EMPTY_CACHE_SNAPSHOT = CacheSnapshot()
 
 
 @dataclass
+class NodePerfState:
+    """Live EWMA performance state per backend node for Roofline-ECT cost routing."""
+
+    pf_tok_s: float = 10000.0
+    dec_tok_s_agg: float = 600.0
+    dec_tok_s_c1: float = 100.0
+    slots: int = 12
+    vit_ms_per_img: float = 400.0
+    queue_wait_ms: float = 0.0
+    samples: int = 0
+
+    def update_ewma(
+        self,
+        *,
+        alpha: float = DEFAULT_ECT_ALPHA,
+        pf_tok_s: float | None = None,
+        dec_tok_s_agg: float | None = None,
+        dec_tok_s_c1: float | None = None,
+        vit_ms_per_img: float | None = None,
+        queue_wait_ms: float | None = None,
+    ) -> None:
+        a = min(1.0, max(0.01, float(alpha)))
+        updated = False
+
+        def _winsor(raw_v: float, cur_v: float, lo: float, hi: float) -> float:
+            v = min(hi, max(lo, float(raw_v)))
+            if self.samples >= 2 and cur_v > 0.0:
+                v = min(cur_v * 4.0, max(cur_v * 0.25, v))
+            return v
+
+        if pf_tok_s is not None and math.isfinite(pf_tok_s) and pf_tok_s > 0.0:
+            val = _winsor(pf_tok_s, self.pf_tok_s, 200.0, 250000.0)
+            self.pf_tok_s = (1.0 - a) * self.pf_tok_s + a * val
+            updated = True
+        if dec_tok_s_agg is not None and math.isfinite(dec_tok_s_agg) and dec_tok_s_agg > 0.0:
+            val = _winsor(dec_tok_s_agg, self.dec_tok_s_agg, 10.0, 50000.0)
+            self.dec_tok_s_agg = (1.0 - a) * self.dec_tok_s_agg + a * val
+            updated = True
+        if dec_tok_s_c1 is not None and math.isfinite(dec_tok_s_c1) and dec_tok_s_c1 > 0.0:
+            val = _winsor(dec_tok_s_c1, self.dec_tok_s_c1, 5.0, 2000.0)
+            if self.dec_tok_s_c1 > 0.0:
+                self.dec_tok_s_c1 = (1.0 - a) * self.dec_tok_s_c1 + a * val
+            else:
+                self.dec_tok_s_c1 = val
+            updated = True
+        if self.dec_tok_s_c1 > 0.0 and self.dec_tok_s_agg < self.dec_tok_s_c1:
+            self.dec_tok_s_agg = self.dec_tok_s_c1
+        if vit_ms_per_img is not None and math.isfinite(vit_ms_per_img) and vit_ms_per_img >= 0.0:
+            val = min(60000.0, max(0.0, float(vit_ms_per_img)))
+            self.vit_ms_per_img = (1.0 - a) * self.vit_ms_per_img + a * val
+            updated = True
+        if queue_wait_ms is not None and math.isfinite(queue_wait_ms) and queue_wait_ms >= 0.0:
+            self.queue_wait_ms = (1.0 - a) * self.queue_wait_ms + a * float(queue_wait_ms)
+            updated = True
+        if updated:
+            self.samples += 1
+
+    def dec_slot_rate(self, active_slots: int) -> float:
+        """2-anchor Hockney-Jesshope Roofline saturation decode rate (tok/s/slot).
+
+        Matches memory-bandwidth ceiling ``dec_tok_s_c1`` at ``k=1`` and saturated
+        throughput ``dec_tok_s_agg / slots`` at ``k=slots``, with ``b <= 4*slots``
+        so near-equal anchors never flatten into load-blind pileups.
+        """
+        k = float(max(1, int(active_slots)))
+        agg = max(1e-3, float(self.dec_tok_s_agg))
+        c1 = float(self.dec_tok_s_c1 or 0.0)
+        s = float(max(1, int(self.slots or 1)))
+        if c1 <= 0.0 or s <= 1.0:
+            return max(1e-3, agg / k)
+        r_s = agg / s
+        if c1 <= r_s + 1e-6:
+            return max(1e-3, min(c1, agg / k))
+        b = max(0.0, min(4.0 * s, (agg - c1) / (c1 - r_s)))
+        d_inf = c1 * (1.0 + b)
+        return max(1e-3, d_inf / (k + b))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pf_tok_s": round(self.pf_tok_s, 1),
+            "dec_tok_s_agg": round(self.dec_tok_s_agg, 1),
+            "dec_tok_s_c1": round(self.dec_tok_s_c1, 1),
+            "vit_ms_per_img": round(self.vit_ms_per_img, 1),
+            "queue_wait_ms": round(self.queue_wait_ms, 2),
+            "samples": self.samples,
+        }
+
+
+@dataclass
 class RouterBackend:
     """Descriptor and live mutable health/load state for one serving backend node."""
 
@@ -566,9 +763,18 @@ class RouterBackend:
     prefill_speed_factor: float = 1.0
     vnode_scale: int = DEFAULT_VNODE_SCALE
     max_inflight: int | None = None
+    queue_cap: int | None = None
+    pf_tok_s: float | None = None
+    dec_tok_s_agg: float | None = None
+    dec_tok_s_c1: float | None = None
+    vit_ms_per_img: float | None = None
+    vram_resident_tokens: int = 0
+    profile_matched_by: str = "none"
+    queue_wait_ms: float = 0.0
     health_path: str = "/health"
     warm_path: str = "/v1/cache/warm"
     target_kind: str = "http"
+    supports_vision: bool = True
     target_meta: dict[str, Any] = field(default_factory=dict)
 
     # Mutable runtime state protected by CHBLRouter._lock.
@@ -585,6 +791,7 @@ class RouterBackend:
     total_failovers_in: int = 0
     warm_prefixes: dict[str, float] = field(default_factory=dict)
     cache_snapshot: CacheSnapshot = field(default_factory=lambda: _EMPTY_CACHE_SNAPSHOT)
+    perf: NodePerfState = field(init=False)
 
     def __post_init__(self) -> None:
         if self.slots <= 0:
@@ -597,9 +804,34 @@ class RouterBackend:
             self.max_inflight = int(self.slots)
         elif self.max_inflight <= 0:
             raise ValueError(f"RouterBackend({self.node_id!r}): max_inflight must be > 0, got {self.max_inflight}")
+        if self.queue_cap is not None and self.queue_cap < 0:
+            raise ValueError(f"RouterBackend({self.node_id!r}): queue_cap must be >= 0, got {self.queue_cap}")
         if self.prefill_speed_factor <= 0.0:
             raise ValueError(f"RouterBackend({self.node_id!r}): prefill_speed_factor must be > 0")
         self.url = self.url.rstrip("/")
+        # Hardware-agnostic neutral priors (smooth in slots S and prefill_speed_factor f; zero hardcoded rig constants).
+        f = max(0.1, float(self.prefill_speed_factor))
+        s_f = float(max(1, int(self.slots)))
+        eff_pf = float(self.pf_tok_s) if self.pf_tok_s is not None else (10000.0 * f)
+        if self.dec_tok_s_agg is not None:
+            eff_dec = max(1.0, float(self.dec_tok_s_agg))
+            if self.dec_tok_s_c1 is not None:
+                eff_c1 = min(eff_dec, max(0.0, float(self.dec_tok_s_c1)))
+            else:
+                eff_c1 = 0.0
+        else:
+            neutral_c1 = 100.0 * math.sqrt(f)
+            eff_c1 = float(self.dec_tok_s_c1) if self.dec_tok_s_c1 is not None else neutral_c1
+            eff_dec = max(eff_c1, eff_c1 * (1.0 + 0.45 * max(0.0, s_f - 1.0)))
+        eff_vit = float(self.vit_ms_per_img) if self.vit_ms_per_img is not None else (400.0 / math.sqrt(f))
+        self.perf = NodePerfState(
+            pf_tok_s=eff_pf,
+            dec_tok_s_agg=eff_dec,
+            dec_tok_s_c1=eff_c1,
+            slots=int(self.slots),
+            vit_ms_per_img=eff_vit,
+            queue_wait_ms=max(0.0, float(self.queue_wait_ms)),
+        )
 
     @property
     def is_routable(self) -> bool:
@@ -783,7 +1015,15 @@ class CHBLRouter:
         cold_proportional_fill: bool | None = None,
         cold_proportional_max_tokens: int | None = None,
         vision_fast_tier: bool | None = None,
-        pin_ttl_s: float = DEFAULT_PIN_TTL_S,
+        vision_reserve_slots: int | None = None,
+        ect_enabled: bool | None = None,
+        ect_alpha: float | None = None,
+        ect_migration_penalty_ms: float | None = None,
+        ect_hol_weight: float | None = None,
+        ect_hol_cap_ms: float | None = None,
+        fast_queue_fraction: float | None = None,
+        default_out_tokens: int | None = None,
+        pin_ttl_s: float | None = None,
         pin_max_entries: int = DEFAULT_PIN_MAX_ENTRIES,
         failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
         recovery_successes: int = DEFAULT_RECOVERY_SUCCESSES,
@@ -846,7 +1086,56 @@ class CHBLRouter:
                 _emit_flag_banner_once("STRATA_CHBL_VISION_FAST_TIER")
             except Exception:
                 pass
-        self.pin_ttl_s = float(pin_ttl_s)
+        self.vision_reserve_slots = (
+            _env_int("STRATA_CHBL_VISION_RESERVE_SLOTS", DEFAULT_VISION_RESERVE_SLOTS, minimum=0)
+            if vision_reserve_slots is None
+            else max(0, int(vision_reserve_slots))
+        )
+        self.ect_enabled = (
+            _env_bool("STRATA_CHBL_ECT_ENABLED", DEFAULT_ECT_ENABLED)
+            if ect_enabled is None
+            else bool(ect_enabled)
+        )
+        raw_alpha = (
+            float(os.environ.get("STRATA_CHBL_ECT_ALPHA", str(DEFAULT_ECT_ALPHA)))
+            if ect_alpha is None
+            else float(ect_alpha)
+        )
+        self.ect_alpha = min(1.0, max(0.01, raw_alpha))
+        raw_mig = (
+            float(os.environ.get("STRATA_CHBL_ECT_MIGRATION_PENALTY_MS", str(DEFAULT_ECT_MIGRATION_PENALTY_MS)))
+            if ect_migration_penalty_ms is None
+            else float(ect_migration_penalty_ms)
+        )
+        self.ect_migration_penalty_ms = max(0.0, raw_mig)
+        raw_hol_w = (
+            float(os.environ.get("STRATA_CHBL_ECT_HOL_WEIGHT", str(DEFAULT_ECT_HOL_WEIGHT)))
+            if ect_hol_weight is None
+            else float(ect_hol_weight)
+        )
+        self.ect_hol_weight = max(0.0, raw_hol_w)
+        raw_hol_c = (
+            float(os.environ.get("STRATA_CHBL_ECT_HOL_CAP_MS", str(DEFAULT_ECT_HOL_CAP_MS)))
+            if ect_hol_cap_ms is None
+            else float(ect_hol_cap_ms)
+        )
+        self.ect_hol_cap_ms = max(0.0, raw_hol_c)
+        raw_fq = (
+            float(os.environ.get("STRATA_CHBL_FAST_QUEUE_FRACTION", str(DEFAULT_FAST_QUEUE_FRACTION)))
+            if fast_queue_fraction is None
+            else float(fast_queue_fraction)
+        )
+        self.fast_queue_fraction = max(0.0, raw_fq)
+        self.default_out_tokens = (
+            _env_int("STRATA_CHBL_DEFAULT_OUT_TOKENS", DEFAULT_OUT_TOKENS, minimum=1)
+            if default_out_tokens is None
+            else max(1, int(default_out_tokens))
+        )
+        self.pin_ttl_s = (
+            float(os.environ.get("STRATA_CHBL_PIN_TTL_S", str(DEFAULT_PIN_TTL_S)))
+            if pin_ttl_s is None
+            else float(pin_ttl_s)
+        )
         self.pin_max_entries = max(16, int(pin_max_entries))
         self.failure_threshold = max(1, int(failure_threshold))
         self.recovery_successes = max(1, int(recovery_successes))
@@ -919,7 +1208,11 @@ class CHBLRouter:
                     "inflight": b.inflight,
                     "waiting_warm": b.waiting_warm,
                     "health": b.health.value,
+                    "supports_vision": bool(b.supports_vision),
                     "prefill_speed_factor": b.prefill_speed_factor,
+                    "vram_resident_tokens": int(b.vram_resident_tokens or 0),
+                    "profile_matched_by": b.profile_matched_by,
+                    "perf": b.perf.to_dict(),
                     "consecutive_failures": b.consecutive_failures,
                     "consecutive_successes": b.consecutive_successes,
                     "total_routed": b.total_routed,
@@ -946,6 +1239,15 @@ class CHBLRouter:
             "cold_proportional_fill": self.cold_proportional_fill,
             "cold_proportional_max_tokens": self.cold_proportional_max_tokens,
             "vision_fast_tier": self.vision_fast_tier,
+            "vision_reserve_slots": self.vision_reserve_slots,
+            "ect_enabled": self.ect_enabled,
+            "ect_alpha": self.ect_alpha,
+            "ect_migration_penalty_ms": self.ect_migration_penalty_ms,
+            "ect_hol_weight": self.ect_hol_weight,
+            "ect_hol_cap_ms": self.ect_hol_cap_ms,
+            "fast_queue_fraction": self.fast_queue_fraction,
+            "default_out_tokens": self.default_out_tokens,
+            "pin_ttl_s": self.pin_ttl_s,
             "counters": counters,
             "nodes": nodes,
         }
@@ -1433,6 +1735,136 @@ class CHBLRouter:
             max_age_s=DEFAULT_CACHE_SNAPSHOT_TTL_S,
         )
 
+    def record_perf(
+        self,
+        node_id: str,
+        *,
+        pf_tok_s: float | None = None,
+        dec_tok_s_agg: float | None = None,
+        dec_tok_s_c1: float | None = None,
+        vit_ms_per_img: float | None = None,
+        queue_wait_ms: float | None = None,
+        alpha: float | None = None,
+    ) -> NodePerfState | None:
+        """Update live EWMA telemetry for ``node_id`` under router lock."""
+        with self._lock:
+            b = self._backends.get(node_id)
+            if b is None:
+                return None
+            b.perf.update_ewma(
+                alpha=self.ect_alpha if alpha is None else alpha,
+                pf_tok_s=pf_tok_s,
+                dec_tok_s_agg=dec_tok_s_agg,
+                dec_tok_s_c1=dec_tok_s_c1,
+                vit_ms_per_img=vit_ms_per_img,
+                queue_wait_ms=queue_wait_ms,
+            )
+            return NodePerfState(**b.perf.__dict__)
+
+    def observe_lease_perf(
+        self,
+        lease: RouteLease,
+        *,
+        ok: bool = True,
+        t_start: float,
+        t_first: float | None = None,
+        t_end: float | None = None,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
+        active_slots: float = 1.0,
+        has_vision: bool = False,
+        image_count: int = 0,
+    ) -> NodePerfState | None:
+        """Dual-anchor Roofline EWMA update from completed request timings with cold-only prefill gating."""
+        if not ok:
+            return None
+        now = self._clock() if t_end is None else float(t_end)
+        ttft_s = max(0.0, float(t_first) - float(t_start)) if t_first is not None else max(0.0, now - float(t_start))
+        dec_s = max(0.0, now - float(t_first)) if t_first is not None else 0.0
+        pf_obs: float | None = None
+        dec_agg_obs: float | None = None
+        dec_c1_obs: float | None = None
+        vit_obs: float | None = None
+
+        route_reason = str(getattr(lease.decision, "reason", "") or "")
+        is_warm_reason = route_reason.startswith("pinned_warm") or route_reason.startswith("ect_cache_") or route_reason.startswith("cache_digest_")
+        cold_delta = max(0, int(prompt_tokens) - max(0, int(cached_tokens)))
+        if has_vision and image_count >= 1 and ttft_s >= 0.02:
+            vit_obs = min(60000.0, max(5.0, (ttft_s * 1000.0) / float(image_count)))
+        elif (
+            t_first is not None
+            and not is_warm_reason
+            and cold_delta >= 4096
+            and (prompt_tokens <= 0 or cached_tokens <= 0.10 * prompt_tokens)
+            and ttft_s >= 0.05
+        ):
+            pf_obs = min(250000.0, max(200.0, float(cold_delta) / ttft_s))
+
+        slots_f = float(max(1, int(lease.backend.slots or 1)))
+        eff_slots_f = max(1.0, min(slots_f, float(active_slots or 1.0)))
+        if completion_tokens >= 32 and dec_s >= 0.15 and eff_slots_f <= 1.5:
+            dec_c1_obs = min(2000.0, max(5.0, float(completion_tokens) / dec_s))
+        min_sat_slots = max(min(4.0, slots_f), 0.60 * slots_f)
+        if completion_tokens >= 32 and dec_s >= 0.10 and eff_slots_f >= min_sat_slots:
+            dec_agg_obs = min(50000.0, max(10.0, (float(completion_tokens) / dec_s) * eff_slots_f))
+
+        if pf_obs is None and dec_agg_obs is None and dec_c1_obs is None and vit_obs is None:
+            return None
+        return self.record_perf(
+            lease.backend.node_id,
+            pf_tok_s=pf_obs,
+            dec_tok_s_agg=dec_agg_obs,
+            dec_tok_s_c1=dec_c1_obs,
+            vit_ms_per_img=vit_obs,
+        )
+
+    def _has_free_physical_peer_locked(self, node_id: str, *, exclude: set[str] | None = None) -> bool:
+        excl = exclude or set()
+        return any(
+            b.is_routable
+            and b.node_id != node_id
+            and b.node_id not in excl
+            and b.inflight < int(b.max_inflight or b.slots)
+            for b in self._backends.values()
+        )
+
+    def _vision_reserve_for_locked(
+        self,
+        backend: RouterBackend,
+        healthy: Sequence[RouterBackend],
+        *,
+        has_vision: bool,
+        exclude: set[str] | None = None,
+    ) -> int:
+        """Soft-degrading vision reserve on the fast tier; yields to 0 once peers saturate."""
+        if has_vision or self.vision_reserve_slots <= 0 or not self.vision_fast_tier or not backend.supports_vision:
+            return 0
+        phys = int(backend.max_inflight or backend.slots)
+        if phys <= self.vision_reserve_slots or len(healthy) < 2:
+            return 0
+        max_speed = max(b.prefill_speed_factor for b in healthy)
+        min_speed = min(b.prefill_speed_factor for b in healthy)
+        is_fast = backend.prefill_speed_factor >= max_speed - 1e-6 and (
+            max_speed > min_speed + 1e-6
+            or any(not b.supports_vision for b in healthy if b.node_id != backend.node_id)
+        )
+        if not is_fast or not self._has_free_physical_peer_locked(backend.node_id, exclude=exclude):
+            return 0
+        return min(self.vision_reserve_slots, phys - 1)
+
+    def _placement_cap_locked(
+        self,
+        backend: RouterBackend,
+        healthy: Sequence[RouterBackend],
+        *,
+        has_vision: bool = False,
+        exclude: set[str] | None = None,
+    ) -> int:
+        phys = int(backend.max_inflight or backend.slots)
+        reserve = self._vision_reserve_for_locked(backend, healthy, has_vision=has_vision, exclude=exclude)
+        return max(1, phys - reserve)
+
     def _tiered_restore_cost_ms(
         self,
         backend: RouterBackend,
@@ -1440,7 +1872,7 @@ class CHBLRouter:
         estimated_tokens: int,
     ) -> float:
         toks = max(0, int(estimated_tokens))
-        est_pf_tok_s = 42000.0 if backend.prefill_speed_factor >= 3.0 else max(1000.0, 11200.0 * backend.prefill_speed_factor)
+        est_pf_tok_s = max(1.0, float(backend.perf.pf_tok_s))
         cold_pf_ms = 1000.0 * (toks / est_pf_tok_s)
         if tier == "L1":
             return 0.0
@@ -1449,6 +1881,74 @@ class CHBLRouter:
         if tier == "L3":
             return min(cold_pf_ms, DEFAULT_ECT_L3_BASE_MS + toks * DEFAULT_ECT_L3_MS_PER_TOK)
         return cold_pf_ms
+
+    def _ect_cost_ms_locked(
+        self,
+        backend: RouterBackend,
+        *,
+        cold_tokens: int,
+        out_tokens: int,
+        image_count: int,
+        is_unpinned: bool,
+        prefix_sha256: str,
+        now: float,
+        sticky_key: str = "",
+    ) -> float:
+        p = backend.perf
+        toks = max(0, int(cold_tokens))
+        tier = backend.cache_snapshot.classify_tier(
+            _probe_keys_for_request(sticky_key, prefix_sha256),
+            now=now,
+            max_age_s=DEFAULT_CACHE_SNAPSHOT_TTL_S,
+        )
+        pf_ms = self._tiered_restore_cost_ms(backend, tier, toks)
+        cache_hit = tier != "COLD"
+        vit_ms = max(0, int(image_count)) * max(0.0, p.vit_ms_per_img)
+        dec_rate = p.dec_slot_rate(backend.inflight + 1)
+        if backend.vram_resident_tokens > 0 and toks > backend.vram_resident_tokens:
+            vram_frac = float(backend.vram_resident_tokens) / float(toks)
+            dec_rate = max(1e-3, dec_rate * max(0.25, vram_frac * vram_frac))
+        dec_ms = 1000.0 * (max(0, int(out_tokens)) / dec_rate)
+        warm_hit = False
+        if prefix_sha256:
+            ts = backend.warm_prefixes.get(prefix_sha256)
+            if ts is not None and (now - ts) < self.warm_cache_ttl_s:
+                warm_hit = True
+        mig_ms = self.ect_migration_penalty_ms if (is_unpinned and not warm_hit and not cache_hit) else 0.0
+        hol_tax_ms = 0.0
+        if self.ect_hol_weight > 0.0 and self.ect_hol_cap_ms > 0.0 and backend.inflight > 0:
+            admit_ms = pf_ms + vit_ms
+            if admit_ms > 0.0:
+                hol_tax_ms = min(self.ect_hol_cap_ms, self.ect_hol_weight * float(backend.inflight) * admit_ms)
+        return max(0.0, p.queue_wait_ms) + pf_ms + vit_ms + dec_ms + mig_ms + hol_tax_ms
+
+    def ect_cost_ms(
+        self,
+        node_id: str,
+        *,
+        cold_tokens: int,
+        out_tokens: int | None = None,
+        image_count: int = 0,
+        is_unpinned: bool = True,
+        prefix_sha256: str = "",
+        sticky_key: str = "",
+    ) -> float:
+        """Public thread-safe Roofline-ECT cost estimate in milliseconds for ``node_id``."""
+        with self._lock:
+            b = self._backends.get(node_id)
+            if b is None:
+                raise KeyError(f"unknown backend node_id: {node_id!r}")
+            eff_out = self.default_out_tokens if out_tokens is None else max(0, int(out_tokens))
+            return self._ect_cost_ms_locked(
+                b,
+                cold_tokens=cold_tokens,
+                out_tokens=eff_out,
+                image_count=image_count,
+                is_unpinned=is_unpinned,
+                prefix_sha256=prefix_sha256,
+                now=self._clock(),
+                sticky_key=sticky_key,
+            )
 
     def _pick_alternate_locked(
         self,
@@ -1461,8 +1961,13 @@ class CHBLRouter:
         fast_reason: str = "cold_prefill_fast_tier",
         prefix_sha256: str = "",
         estimated_tokens: int = 0,
+        out_tokens: int | None = None,
+        has_vision: bool = False,
+        image_count: int = 0,
+        use_ect: bool = False,
+        is_background: bool = False,
     ) -> tuple[RouterBackend | None, str]:
-        """Select the best healthy alternate node respecting live L1/L2/L3 cache digests, CHBL bounded load & fast-prefill."""
+        """Select the best healthy alternate node respecting live L1/L2/L3 cache digests, priority lanes, Roofline-ECT, and CHBL."""
         healthy = [b for b in self._backends.values() if b.is_routable and b.node_id not in exclude]
         if not healthy:
             return None, ""
@@ -1471,9 +1976,9 @@ class CHBLRouter:
         now_sel = self._clock()
         probe_keys = _probe_keys_for_request(sticky_key, prefix_sha256)
         cache_hits: list[tuple[float, int, RouterBackend, str]] = []
-        if fast_reason != "vision_fast_tier":
+        if fast_reason != "vision_fast_tier" and not has_vision:
             for cand in healthy:
-                if cand.inflight >= (cand.max_inflight or cand.slots):
+                if cand.inflight >= self._placement_cap_locked(cand, all_healthy, has_vision=False, exclude=exclude):
                     continue
                 tier = cand.cache_snapshot.classify_tier(
                     probe_keys, now=now_sel, max_age_s=DEFAULT_CACHE_SNAPSHOT_TTL_S
@@ -1481,12 +1986,26 @@ class CHBLRouter:
                 if tier != "COLD":
                     cost = self._tiered_restore_cost_ms(cand, tier, estimated_tokens)
                     cache_hits.append((cost, cand.inflight, cand, tier))
-        if cache_hits:
+        if cache_hits and not (use_ect and self.ect_enabled):
             cache_hits.sort(key=lambda item: (item[0], item[1], item[2].node_id))
             best_cand, best_tier = cache_hits[0][2], cache_hits[0][3]
             return best_cand, f"cache_digest_{best_tier.lower()}"
 
-        if prefer_fast_prefill:
+        if is_background and not has_vision and not prefer_fast_prefill and not cache_hits and len(healthy) >= 2:
+            max_speed = max(b.prefill_speed_factor for b in healthy)
+            min_speed = min(b.prefill_speed_factor for b in healthy)
+            if max_speed > min_speed + 1e-6:
+                sec_cands = [
+                    b
+                    for b in healthy
+                    if b.prefill_speed_factor < max_speed - 1e-6
+                    and b.inflight < self._placement_cap_locked(b, all_healthy, has_vision=False, exclude=exclude)
+                ]
+                if sec_cands:
+                    best_sec = min(sec_cands, key=lambda b: (b.inflight / float(b.max_inflight or b.slots), b.inflight, b.node_id))
+                    return best_sec, "background_secondary_tier"
+
+        if prefer_fast_prefill and not (cache_hits and use_ect and self.ect_enabled):
             fast_sorted = sorted(
                 healthy,
                 key=lambda b: (-b.prefill_speed_factor, b.inflight / float(b.max_inflight or b.slots), b.node_id),
@@ -1497,18 +2016,48 @@ class CHBLRouter:
             if tier_healthy:
                 fast_tier = [b for b in fast_sorted if b.prefill_speed_factor >= top_speed - 1e-6]
                 for cand in fast_tier:
-                    if cand.inflight < (cand.max_inflight or cand.slots):
+                    if cand.inflight < self._placement_cap_locked(cand, all_healthy, has_vision=has_vision or fast_reason == "vision_fast_tier", exclude=exclude):
                         return cand, fast_reason
 
         ring_order = self._ring_preference_order_locked(sticky_key, exclude=exclude)
         if not ring_order:
             ring_order = healthy
 
+        if use_ect and self.ect_enabled:
+            eff_out = self.default_out_tokens if out_tokens is None else max(0, int(out_tokens))
+            phys_avail = [
+                (idx, cand)
+                for idx, cand in enumerate(ring_order)
+                if cand.inflight < self._placement_cap_locked(cand, all_healthy, has_vision=has_vision, exclude=exclude)
+            ]
+            pool = phys_avail if phys_avail else list(enumerate(ring_order))
+            _, best = min(
+                pool,
+                key=lambda item: (
+                    self._ect_cost_ms_locked(
+                        item[1],
+                        cold_tokens=estimated_tokens,
+                        out_tokens=eff_out,
+                        image_count=image_count,
+                        is_unpinned=True,
+                        prefix_sha256=prefix_sha256,
+                        now=now_sel,
+                        sticky_key=sticky_key,
+                    ),
+                    item[0],
+                    item[1].node_id,
+                ),
+            )
+            hit_tier = best.cache_snapshot.classify_tier(probe_keys, now=now_sel, max_age_s=DEFAULT_CACHE_SNAPSHOT_TTL_S)
+            if hit_tier != "COLD":
+                return best, f"ect_cache_{hit_tier.lower()}"
+            return best, "ect_primary"
+
         if cold_proportional:
             free_cands = [
                 (idx, cand)
                 for idx, cand in enumerate(ring_order)
-                if cand.inflight < (cand.max_inflight or cand.slots)
+                if cand.inflight < self._placement_cap_locked(cand, all_healthy, has_vision=has_vision, exclude=exclude)
             ]
             if free_cands:
                 _, best = min(
@@ -1523,7 +2072,10 @@ class CHBLRouter:
 
         # Pass 1: Respect Google CHBL bounded load cap.
         for idx, cand in enumerate(ring_order):
-            cap = self._cold_cap_locked(cand, all_healthy)
+            cap = min(
+                self._cold_cap_locked(cand, all_healthy),
+                self._placement_cap_locked(cand, all_healthy, has_vision=has_vision, exclude=exclude),
+            )
             if cand.inflight < cap:
                 reason = "chbl_primary" if idx == 0 else "chbl_bounded_overflow"
                 return cand, reason
@@ -1533,7 +2085,7 @@ class CHBLRouter:
 
         # Pass 2: Any backend with a free physical slot (preferring clockwise ring order).
         for idx, cand in enumerate(ring_order):
-            if cand.inflight < (cand.max_inflight or cand.slots):
+            if cand.inflight < self._placement_cap_locked(cand, all_healthy, has_vision=has_vision, exclude=exclude):
                 reason = "chbl_primary" if idx == 0 else "chbl_bounded_overflow"
                 return cand, reason
 
@@ -1551,10 +2103,13 @@ class CHBLRouter:
         failover_from: str | None = None,
         estimated_tokens: int | None = None,
         has_vision: bool | None = None,
+        image_count: int = 0,
+        output_tokens: int | None = None,
     ) -> RouteLease:
         """Select a backend node and acquire a tracked slot lease (sync, thread-safe)."""
         sk = extract_sticky_routing_key(headers, body)
         est_tok = estimate_prompt_tokens(body, headers) if estimated_tokens is None else max(0, int(estimated_tokens))
+        is_background = _header_lookup(headers, PRIORITY_HEADERS).lower() in BACKGROUND_PRIORITY_VALUES
         excl = set(exclude_nodes or ())
         base_wait = self.warm_wait_s if warm_wait_s is None else max(0.0, float(warm_wait_s))
         is_large_cold = est_tok > self.cold_prefill_token_threshold
@@ -1779,10 +2334,15 @@ class CHBLRouter:
                     failover_from = failover_from or pin.node_id
 
             # Case 2: Failover re-pin for previously pinned unhealthy/excluded session, or fresh cold session.
+            if is_vision_req:
+                for b in self._backends.values():
+                    if not b.supports_vision:
+                        excl.add(b.node_id)
             prefer_fast = bool((is_large_cold or is_vision_fast) and pin is None)
             fast_reason = "vision_fast_tier" if is_vision_fast else "cold_prefill_fast_tier"
             use_cold_prop = bool(
                 self.cold_proportional_fill
+                and not self.ect_enabled
                 and pin is None
                 and not prefer_fast
                 and est_tok < self.cold_proportional_max_tokens
@@ -1796,6 +2356,11 @@ class CHBLRouter:
                 fast_reason=fast_reason,
                 prefix_sha256=sk.prefix_sha256,
                 estimated_tokens=est_tok,
+                out_tokens=output_tokens,
+                has_vision=is_vision_req,
+                image_count=max(int(image_count), 1 if is_vision_req else 0),
+                use_ect=bool(pin is None and self.ect_enabled),
+                is_background=bool(pin is None and is_background),
             )
             if chosen is None:
                 raise NoHealthyBackendError("no healthy backend nodes available in CHBLRouter")
@@ -1822,6 +2387,10 @@ class CHBLRouter:
                 pin_ver = new_pin.pin_version
                 if reason == "vision_fast_tier":
                     self._inc_stat("vision_fast_tier_routes")
+                elif reason == "background_secondary_tier":
+                    self._inc_stat("background_tier_routes")
+                elif reason in ("ect_primary", "ect_cache_l1", "ect_cache_l2", "ect_cache_l3"):
+                    self._inc_stat("ect_routes")
                 elif reason == "cold_prefill_fast_tier":
                     self._inc_stat("cold_prefill_fast_tier_routes")
                 elif reason == "chbl_cold_proportional":
@@ -1857,11 +2426,14 @@ class CHBLRouter:
         failover_from: str | None = None,
         estimated_tokens: int | None = None,
         has_vision: bool | None = None,
+        image_count: int = 0,
+        output_tokens: int | None = None,
     ) -> RouteLease:
         """Zero-bounce async acquisition: inline on fast paths (zero `asyncio.to_thread`), native
         `asyncio.Event` wakeup on warm-slot waits without blocking the event loop."""
         sk = extract_sticky_routing_key(headers, body)
         est_tok = estimate_prompt_tokens(body, headers) if estimated_tokens is None else max(0, int(estimated_tokens))
+        is_background = _header_lookup(headers, PRIORITY_HEADERS).lower() in BACKGROUND_PRIORITY_VALUES
         excl = set(exclude_nodes or ())
         base_wait = self.warm_wait_s if warm_wait_s is None else max(0.0, float(warm_wait_s))
         eff_wait = base_wait
@@ -1965,10 +2537,15 @@ class CHBLRouter:
 
             # Fast Path 2: Cold session or unhealthy-pin failover (zero await, zero thread bounce).
             if pinned_wait_node is None:
+                if is_vision_req:
+                    for b in self._backends.values():
+                        if not b.supports_vision:
+                            excl.add(b.node_id)
                 prefer_fast = bool((is_large_cold or is_vision_fast) and pin is None)
                 fast_reason = "vision_fast_tier" if is_vision_fast else "cold_prefill_fast_tier"
                 use_cold_prop = bool(
                     self.cold_proportional_fill
+                    and not self.ect_enabled
                     and pin is None
                     and not prefer_fast
                     and est_tok < self.cold_proportional_max_tokens
@@ -1982,6 +2559,11 @@ class CHBLRouter:
                     fast_reason=fast_reason,
                     prefix_sha256=sk.prefix_sha256,
                     estimated_tokens=est_tok,
+                    out_tokens=output_tokens,
+                    has_vision=is_vision_req,
+                    image_count=max(int(image_count), 1 if is_vision_req else 0),
+                    use_ect=bool(pin is None and self.ect_enabled),
+                    is_background=bool(pin is None and is_background),
                 )
                 if chosen is None:
                     raise NoHealthyBackendError("no healthy backend nodes available in CHBLRouter")
@@ -2727,50 +3309,86 @@ def build_heterogeneous_router(
     cold_proportional_fill: bool | None = None,
     cold_proportional_max_tokens: int | None = None,
     vision_fast_tier: bool | None = None,
+    vision_reserve_slots: int | None = None,
+    ect_enabled: bool | None = None,
+    ect_alpha: float | None = None,
+    ect_migration_penalty_ms: float | None = None,
+    ect_hol_weight: float | None = None,
+    ect_hol_cap_ms: float | None = None,
+    fast_queue_fraction: float | None = None,
+    default_out_tokens: int | None = None,
+    pin_ttl_s: float | None = None,
+    profile_path: str | None = None,
 ) -> CHBLRouter:
-    """Convenience constructor for a standard 24:12 heterogeneous primary+secondary fleet."""
-    c_val = (
-        float(os.environ.get("STRATA_CHBL_BOUNDED_LOAD", str(DEFAULT_BOUNDED_LOAD_FACTOR)))
-        if bounded_load_factor is None
-        else float(bounded_load_factor)
-    )
-    wait_val = (
-        float(os.environ.get("STRATA_CHBL_WARM_WAIT_S", str(DEFAULT_WARM_WAIT_S)))
-        if warm_wait_s is None
-        else float(warm_wait_s)
-    )
-    pf_val = (
-        int(os.environ.get("STRATA_CHBL_COLD_PREFILL_TOKENS", str(DEFAULT_COLD_PREFILL_TOKENS)))
-        if cold_prefill_token_threshold is None
-        else int(cold_prefill_token_threshold)
-    )
-    nodes = [
-        RouterBackend(
-            node_id="primary",
-            url=primary_url,
-            slots=primary_slots,
-            prefill_speed_factor=primary_prefill_factor,
+    """Construct a heterogeneous primary+secondary router, optionally configured from a JSON profile."""
+    prof, _ = load_chbl_profile(profile_path)
+    rcfg = prof.get("router") if isinstance(prof.get("router"), Mapping) else {}
+
+    def _rf(key: str, explicit: Any, env_key: str, default: float) -> float:
+        if explicit is not None:
+            return float(explicit)
+        if key in rcfg and rcfg[key] is not None:
+            return float(rcfg[key])
+        return float(os.environ.get(env_key, str(default)))
+
+    def _ri(key: str, explicit: Any, env_key: str, default: int) -> int:
+        if explicit is not None:
+            return int(explicit)
+        if key in rcfg and rcfg[key] is not None:
+            return int(rcfg[key])
+        return int(os.environ.get(env_key, str(default)))
+
+    def _rb(key: str, explicit: bool | None) -> bool | None:
+        if explicit is not None:
+            return bool(explicit)
+        if key in rcfg and rcfg[key] is not None:
+            return bool(rcfg[key])
+        return None
+
+    c_val = _rf("bounded_load_factor", bounded_load_factor, "STRATA_CHBL_BOUNDED_LOAD", DEFAULT_BOUNDED_LOAD_FACTOR)
+    wait_val = _rf("warm_wait_s", warm_wait_s, "STRATA_CHBL_WARM_WAIT_S", DEFAULT_WARM_WAIT_S)
+    pf_val = _ri("cold_prefill_token_threshold", cold_prefill_token_threshold, "STRATA_CHBL_COLD_PREFILL_TOKENS", DEFAULT_COLD_PREFILL_TOKENS)
+
+    def _mk_node(nid: str, url: str, slots: int, pf_factor: float, kind: str) -> RouterBackend:
+        bp, matched_by = match_backend_profile(prof, node_id=nid, url=url, target_kind=kind)
+        return RouterBackend(
+            node_id=nid,
+            url=url,
+            slots=int(bp.get("slots") or slots),
+            weight=int(bp["weight"]) if bp.get("weight") is not None else None,
+            prefill_speed_factor=float(bp.get("prefill_speed_factor") or pf_factor),
+            pf_tok_s=bp.get("pf_tok_s"),
+            dec_tok_s_agg=bp.get("dec_tok_s_agg"),
+            dec_tok_s_c1=bp.get("dec_tok_s_c1"),
+            vit_ms_per_img=bp.get("vit_ms_per_img"),
+            vram_resident_tokens=int(bp.get("vram_resident_tokens") or 0),
+            profile_matched_by=matched_by,
+            supports_vision=bool(bp.get("supports_vision", True)),
+            target_kind=kind,
         )
-    ]
+
+    nodes = [_mk_node("primary", primary_url, primary_slots, primary_prefill_factor, "local_model")]
     if secondary_url:
-        nodes.append(
-            RouterBackend(
-                node_id="secondary",
-                url=secondary_url,
-                slots=secondary_slots,
-                prefill_speed_factor=secondary_prefill_factor,
-            )
-        )
+        nodes.append(_mk_node("secondary", secondary_url, secondary_slots, secondary_prefill_factor, "external_provider"))
     return CHBLRouter(
         nodes,
         bounded_load_factor=c_val,
         warm_wait_s=wait_val,
         cold_prefill_token_threshold=pf_val,
-        shared_prefix_zero_wait=shared_prefix_zero_wait,
-        warm_wait_min_tokens=warm_wait_min_tokens,
-        cold_proportional_fill=cold_proportional_fill,
-        cold_proportional_max_tokens=cold_proportional_max_tokens,
-        vision_fast_tier=vision_fast_tier,
+        shared_prefix_zero_wait=_rb("shared_prefix_zero_wait", shared_prefix_zero_wait),
+        warm_wait_min_tokens=int(rcfg["warm_wait_min_tokens"]) if (warm_wait_min_tokens is None and "warm_wait_min_tokens" in rcfg) else warm_wait_min_tokens,
+        cold_proportional_fill=_rb("cold_proportional_fill", cold_proportional_fill),
+        cold_proportional_max_tokens=int(rcfg["cold_proportional_max_tokens"]) if (cold_proportional_max_tokens is None and "cold_proportional_max_tokens" in rcfg) else cold_proportional_max_tokens,
+        vision_fast_tier=_rb("vision_fast_tier", vision_fast_tier),
+        vision_reserve_slots=int(rcfg["vision_reserve_slots"]) if (vision_reserve_slots is None and "vision_reserve_slots" in rcfg) else vision_reserve_slots,
+        ect_enabled=_rb("ect_enabled", ect_enabled),
+        ect_alpha=float(rcfg["ect_alpha"]) if (ect_alpha is None and "ect_alpha" in rcfg) else ect_alpha,
+        ect_migration_penalty_ms=float(rcfg["ect_migration_penalty_ms"]) if (ect_migration_penalty_ms is None and "ect_migration_penalty_ms" in rcfg) else ect_migration_penalty_ms,
+        ect_hol_weight=float(rcfg["ect_hol_weight"]) if (ect_hol_weight is None and "ect_hol_weight" in rcfg) else ect_hol_weight,
+        ect_hol_cap_ms=float(rcfg["ect_hol_cap_ms"]) if (ect_hol_cap_ms is None and "ect_hol_cap_ms" in rcfg) else ect_hol_cap_ms,
+        fast_queue_fraction=float(rcfg["fast_queue_fraction"]) if (fast_queue_fraction is None and "fast_queue_fraction" in rcfg) else fast_queue_fraction,
+        default_out_tokens=int(rcfg["default_out_tokens"]) if (default_out_tokens is None and "default_out_tokens" in rcfg) else default_out_tokens,
+        pin_ttl_s=float(rcfg["pin_ttl_s"]) if (pin_ttl_s is None and "pin_ttl_s" in rcfg) else pin_ttl_s,
     )
 
 
@@ -2788,14 +3406,24 @@ __all__ = [
     "DEFAULT_COLD_PREFILL_TOKENS",
     "DEFAULT_COLD_PROPORTIONAL_FILL",
     "DEFAULT_COLD_PROPORTIONAL_MAX_TOKENS",
+    "DEFAULT_ECT_ALPHA",
+    "DEFAULT_ECT_ENABLED",
+    "DEFAULT_ECT_HOL_CAP_MS",
+    "DEFAULT_ECT_HOL_WEIGHT",
+    "DEFAULT_ECT_MIGRATION_PENALTY_MS",
+    "DEFAULT_FAST_QUEUE_FRACTION",
+    "DEFAULT_OUT_TOKENS",
     "DEFAULT_SHARED_PREFIX_ZERO_WAIT",
     "DEFAULT_VISION_FAST_TIER",
+    "DEFAULT_VISION_RESERVE_SLOTS",
     "DEFAULT_WARM_WAIT_MIN_TOKENS",
     "DEFAULT_WARM_WAIT_S",
     "FAILOVER_HTTP_STATUSES",
     "FleetWarmReceipt",
     "NoHealthyBackendError",
     "NodeHealthState",
+    "NodePerfState",
+    "PRIORITY_HEADERS",
     "RetryableUpstreamError",
     "RouteDecision",
     "RouteLease",
@@ -2809,4 +3437,6 @@ __all__ = [
     "detect_vision_payload",
     "estimate_prompt_tokens",
     "extract_sticky_routing_key",
+    "load_chbl_profile",
+    "match_backend_profile",
 ]
