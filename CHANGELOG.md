@@ -2,6 +2,8 @@
 
 All notable Strata-AGX releases are documented here. Upstream multi-vendor release notes remain under `docs/release-notes-*.md`.
 
+> **Fork versioning:** `v0.2.43-agx` and `v0.2.44-agx` are Strata-AGX sidecar increments pinned to upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` (not rebases onto upstream `v0.2.43–v0.2.47`).
+
 ## `v0.2.44-agx` (2026-12-31) — Waves 2–3 Naming Cleanup & 1-Release Dual-Read `STRATA_*` Aliases
 
 `0-ULP` naming/alias release layered cleanly on top of `v0.2.43-agx` with zero behavioral changes and 1-release backward compatibility.
@@ -19,13 +21,13 @@ All notable Strata-AGX releases are documented here. Upstream multi-vendor relea
 
 ## `v0.2.43-agx` (2026-12-30) — Official `NVIDIA aiperf` + `evalscope` Campaign & Vision SHM Ownership Fix
 
-Pinned to [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` (zero-GGML release binary, MIT; upstream `v0.2.45` shipped Dec 29, 2026). Always compile with `-DSTRATA_WINDOW_MAX_T=32` on Ada/Ampere so `STRATA_PIPED_MTP` stays active at high concurrency.
+Pinned to [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.42 @ 64056e7d7` (zero-GGML release binary, MIT; upstream latest `v0.2.47` as of Dec 30, 2026). Always compile with `-DSTRATA_WINDOW_MAX_T=32` on Ada/Ampere so `STRATA_PIPED_MTP` stays active at high concurrency.
 
 ### Runtime & Safety Additions
 
 - **Async KV Pipeline & LoRA/L2:** Added `STRATA_PARK_ASYNC_PIPELINE=1`, lazy GPU LoRA delta allocation (`delta_pairs=0` across `6/6` GPUs), and Ada `L2HotArena` (`120/120` shared-expert tensors, `+0 MiB` VRAM).
 - **Correctness Fixes:** Fixed WDDM/WSL2 async checkpoint stream-sync (`0` errors), greedy `T <= 0.0` sampling sanitization, and multi-worker Vision SHM write-lease ownership + `2 s` grace window (`0` HTTP 400s / slot mismatches on `ocr_bench`: `79.0%` 0-LoRA, `81.0%` `+LoRA :0.5`).
-- **Parity Physics:** Lossless internal `batch_mtp` & all-slot `>2K` M-RoPE `KL = 0.000000` (`78/78` & `72/72` on `4×4090*`; `42/42` & `36/36` on `2×3090`). Cross-engine vs. `64056e7d7`: `p50 KL = 0.31`, `max_kl = 4.71` (`4×4090*`, single `</think>` boundary flip) / `1.49` (`2×3090`).
+- **Parity Physics:** Lossless internal `batch_mtp` & all-slot `>2K` M-RoPE `KL = 0.000000` (`78/78` & `72/72` on `4×4090*`; `42/42` & `36/36` on `2×3090`). Cross-engine vs. `64056e7d7`: `mean KL = 0.60` / `p50 = 0.31`, `max_kl = 4.71` (`4×4090*`, single `</think>` boundary flip) / `mean KL = 0.31`, `max_kl = 1.49` (`2×3090`).
 
 ### Official Dual-Rig Headlines (`docs/results/2026-12-30/official_oss_eval_summary.json`)
 
