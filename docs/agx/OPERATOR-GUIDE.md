@@ -106,7 +106,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 
 ## 2. Flag Classification (Verified 1:1 Against `configs/qwen4-35b-a3b-q4ks-*.json`)
 
-### 2.1 Shared Flags (Identical Values in Both `4× 4090` and `2× 3090` Reference Configs — `173` Identical Keys)
+### 2.1 Shared Flags (Identical Values in Both `4× 4090` and `2× 3090` Reference Configs — `172` Identical Keys)
 
 | Subsystem | Key Flags | Note |
 | :--- | :--- | :--- |
@@ -148,6 +148,7 @@ python3 tools/agx_ab_verify.py --config configs/qwen4-35b-a3b-q4ks-4x4090.json -
 - **LoRA Adapters:** Pass `--lora <file>[:scale]` (daily-prod benchmark configs use `:0.5`). When `STRATA_LORA_PROMOTE_Q8=1` (default-ON), pass an explicit `--layer-split` for balanced multi-GPU placement. See [QUALITY-LIFT.md](QUALITY-LIFT.md) for LoRA parity and tradeoff notes.
 - **Frontend Safety Default:** Upstream `terminal/serve/frontend.py:775–776` defaults `ENV_TO_USER = False`; starter configs (`configs/qwen4-35b-a3b-q4ks-*.json`) and `vanilla_4x4090_baseline_high_bg4.json` keep `"env_to_user": false`, whereas archived `2026-12-30` prod configs (`agx_4x4090_daily_prod.json`, `agx_2x3090_daily_prod.json`, and `vanilla_2x3090_bg2_pmtp0.json`) ran with **`"env_to_user": true`** (our fork adds a local `O(N)` anchor fix to avoid upstream's `O(N^2)` regex backtracking on long prompts without `<env>` tags).
 - **Tool Recovery & Reasoning:** Enable `"tool_call_recovery": true`, `"fit_max_tokens": true`, `"reasoning_close_retry": true`, and `"reasoning_loop_recovery": true`.
+- **Allocator, Prompt-Cache & WDDM VRAM Safety:** Preload `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2` (`MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000`) on Linux and WSL2 so freed arena pages return to the OS (measured `-10.75 GiB` non-reclaimable `RssAnon` on `2×3090` WSL2 vs stock glibc). Use `--prompt-cache 6` + `STRATA_PARK_SPILL_QUEUE_DEPTH=1` to cut worst-case multi-slot GDN checkpoint and spill-queue RAM spikes without affecting append-only multi-turn cache reuse. On `2× RTX 3090` under Windows WDDM (`23.0 GiB` cliff), pair `STRATA_PARK_RING_FLOOR_MIB_BY_DEV=1536,1536` + `STRATA_BATCH_GRAPH_CAP=128` (and `--kv-resident 196608` when running 12 simultaneous `>230K` agents) to keep peak VRAM below `22.5 GiB`.
 - **GDSF & TBW Governance:** `STRATA_CONV_CACHE_GDSF=1` enables constraint-aware Greedy-Dual-Size-Frequency L2 RAM eviction (weighting prefix recompute cost and hit count over byte footprint, with a 64-entry taken-hint ring for up to 24+ concurrent agents). Use canonical decimal-GB vars `STRATA_NVME_TBW_SOFT_GB` (default `150 GB/day`) and `STRATA_NVME_TBW_HARD_GB` (default `200 GB/day`) across both the C++ engine and `nvme_reaper.py`; legacy aliases (`STRATA_TBW_SOFT_GB_DAY`, binary-GiB `STRATA_NVME_DAILY_BUDGET_GIB`) remain supported as lower-precedence fallbacks.
 
 ---
