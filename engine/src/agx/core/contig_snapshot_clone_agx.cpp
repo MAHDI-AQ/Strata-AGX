@@ -2035,7 +2035,7 @@ bool contig_extract_session_regions_agx(const strata::core::SessionState& ss,
     if (ss.ple_hist != nullptr && z.ple > 0 && !push(ss.ple_hist, static_cast<uint64_t>(z.ple))) return false;
 
     if (env().qsa_indexer_tc_zeroshadow == 0 &&
-        (env().qsa_indexer_tc != 0 || env().vulcan_qsa_coarse_s4 != 0)) {
+        (env().qsa_indexer_tc != 0 || env().qsa_coarse_s4 != 0)) {
         // Fail closed when external QSA indexer shadows are active (Zero-Shadow off):
         // upstream conversation_snapshot.cpp resyncs both qsa_indexer_tc & qsa_coarse_s4 shadows.
         return false;

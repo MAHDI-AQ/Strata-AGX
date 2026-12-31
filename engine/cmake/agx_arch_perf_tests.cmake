@@ -86,7 +86,7 @@ if(STRATA_BUILD_TESTS AND STRATA_AGX_EXT_ACTIVE)
     add_executable(agx_vit_fp8_kgrp128_gpu_test
       src/agx/tests/agx_vit_fp8_kgrp128_gpu_test.cu
       src/agx/cuda/vit_fp8_kgrp128_vit.cu
-      src/agx/cuda/vulcan_sparsity_vit_fp8_vit.cu
+      src/agx/cuda/vit_fp8_tc_vit.cu
     )
     target_compile_definitions(agx_vit_fp8_kgrp128_gpu_test PRIVATE STRATA_AGX_VIT_FP8_KGRP128=1)
     target_include_directories(agx_vit_fp8_kgrp128_gpu_test PRIVATE

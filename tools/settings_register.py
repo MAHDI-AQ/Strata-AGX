@@ -259,6 +259,27 @@ def _analyze(lines, i, name, fn, col):
     fn0 = fn.strip().rstrip("(").strip()
     short = fn0.split("::")[-1]
     first = lines[i][col:]
+    if short == "env_var":
+        prev_line = lines[i - 1] if i > 0 else ""
+        prefix = prev_line + " " + lines[i][:col]
+        wm = re.search(r"\b(env_alias_(?:bool3|bool|i64_3|i64|u64|int|mode|double|str))\s*\([^;]*$", prefix)
+        if wm:
+            wfn = wm.group(1)
+            wcall = (prev_line + " " + lines[i] + " " + (lines[i + 1] if i + 1 < len(lines) else ""))[wm.start():]
+            if wfn in ("env_alias_bool", "env_alias_bool3"):
+                dm = re.search(r",\s*(true|false|0|1)\s*\)", wcall)
+                dflt = "on" if dm and dm.group(1) in ("true", "1") else "off"
+                return "flag", dflt, ("set to 0 turns it off" if dflt == "on" else "unset is off")
+            if wfn in ("env_alias_int", "env_alias_i64", "env_alias_i64_3", "env_alias_u64"):
+                dm = re.search(r',\s*("?[^",)]+"?)\s*(?:,\s*\d+\s*)?\)', wcall)
+                return "int", None, (_num_clean(dm.group(1).strip()) if dm else None)
+            if wfn == "env_alias_mode":
+                return "int", None, "0"
+            if wfn == "env_alias_double":
+                dm = re.search(r",\s*(" + _NUM + r")\s*\)", wcall)
+                return "float", None, (_num_clean(dm.group(1)) if dm else None)
+            if wfn == "env_alias_str":
+                return "string", None, None
     # arguments of a helper that takes a default: env_int("X", 5)
     argm = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^),;]+(?:\([^)]*\))?[^),;]*)\)', first)
     if short in ARCH_FNS:

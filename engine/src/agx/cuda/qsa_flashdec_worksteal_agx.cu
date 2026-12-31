@@ -21,7 +21,7 @@
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/device_profile.hpp"
 #include "strata/agx/env.hpp"
-#include "strata/agx/vulcan_sfu_ldc_math.cuh"
+#include "strata/agx/sfu_base2_math.cuh"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -617,9 +617,9 @@ qsa_worksteal_worker_kernel(const float* __restrict__ q,
                     if (lane == 0) s_alpha[h] = 1.0f;
                 } else {
                     const float m_new = fmaxf(m_old, m_tile);
-                    const float alpha = (m_old == -FLT_MAX) ? 0.0f : (Base2Sfu ? vulcan_ex2_ftz(m_old - m_new) : expf(m_old - m_new));
-                    const float ea = (lane < n_here && srow[lane] >= 0) ? (Base2Sfu ? vulcan_ex2_ftz(a - m_new) : expf(a - m_new)) : 0.0f;
-                    const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? (Base2Sfu ? vulcan_ex2_ftz(b - m_new) : expf(b - m_new)) : 0.0f;
+                    const float alpha = (m_old == -FLT_MAX) ? 0.0f : (Base2Sfu ? agx_ex2_ftz(m_old - m_new) : expf(m_old - m_new));
+                    const float ea = (lane < n_here && srow[lane] >= 0) ? (Base2Sfu ? agx_ex2_ftz(a - m_new) : expf(a - m_new)) : 0.0f;
+                    const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? (Base2Sfu ? agx_ex2_ftz(b - m_new) : expf(b - m_new)) : 0.0f;
                     sp[h][lane] = ea;
                     sp[h][lane + 32] = eb;
                     const float l_tile = ws_warp_sum(ea + eb);
@@ -806,7 +806,7 @@ lse_merge_agx_kernel(const float* __restrict__ part_acc,
 #pragma unroll
         for (int u = 0; u < kMergeBatchU; ++u) {
             const bool live = (mm[u] != -FLT_MAX);
-            const float w = live ? (Base2Sfu ? vulcan_ex2_ftz(mm[u] - M) : expf(mm[u] - M)) : 0.0f;
+            const float w = live ? (Base2Sfu ? agx_ex2_ftz(mm[u] - M) : expf(mm[u] - M)) : 0.0f;
             L = live ? fmaf(ll[u], w, L) : L;
             acc = live ? fmaf(aa[u], w, acc) : acc;
         }
@@ -815,7 +815,7 @@ lse_merge_agx_kernel(const float* __restrict__ part_acc,
         const size_t idx_ml = static_cast<size_t>(slot0 + s) * kG + hl;
         const float m = part_m[idx_ml];
         if (m == -FLT_MAX) continue;
-        const float w = Base2Sfu ? vulcan_ex2_ftz(m - M) : expf(m - M);
+        const float w = Base2Sfu ? agx_ex2_ftz(m - M) : expf(m - M);
         L = fmaf(part_l[idx_ml], w, L);
         acc = fmaf(part_acc[idx_ml * kHD + d], w, acc);
     }
@@ -961,7 +961,7 @@ lse_merge_epilogue_agx_kernel(const float* __restrict__ part_acc,
 #pragma unroll
                     for (int u = 0; u < kMergeBatchU; ++u) {
                         const bool live = (mm[u] != -FLT_MAX);
-                        const float w = live ? (Base2Sfu ? vulcan_ex2_ftz(mm[u] - M) : expf(mm[u] - M)) : 0.0f;
+                        const float w = live ? (Base2Sfu ? agx_ex2_ftz(mm[u] - M) : expf(mm[u] - M)) : 0.0f;
                         L = live ? fmaf(ll[u], w, L) : L;
                         acc = live ? fmaf(aa[u], w, acc) : acc;
                     }
@@ -970,7 +970,7 @@ lse_merge_epilogue_agx_kernel(const float* __restrict__ part_acc,
                     const size_t idx_ml = static_cast<size_t>(slot0 + s) * kG + hl;
                     const float m = part_m[idx_ml];
                     if (m == -FLT_MAX) continue;
-                    const float w = Base2Sfu ? vulcan_ex2_ftz(m - M) : expf(m - M);
+                    const float w = Base2Sfu ? agx_ex2_ftz(m - M) : expf(m - M);
                     L = fmaf(part_l[idx_ml], w, L);
                     acc = fmaf(part_acc[idx_ml * kHD + d], w, acc);
                 }
@@ -1340,8 +1340,8 @@ bool launch_worksteal_pipeline(const float* q, const WorkstealSlotPtrs64& compac
     float* part_acc = scratch;
     float* part_m = scratch + static_cast<size_t>(max_tiles) * kG * kHD;
     float* part_l = part_m + static_cast<size_t>(max_tiles) * kG;
-    const bool base2_sfu = env().vulcan_base2_ex2_sfu;
-    const float scale = (base2_sfu ? kVulcanLog2E : 1.0f) / sqrtf(static_cast<float>(kHD));
+    const bool base2_sfu = env().base2_ex2_sfu;
+    const float scale = (base2_sfu ? kAgxLog2E : 1.0f) / sqrtf(static_cast<float>(kHD));
     const int32_t n_kv = static_cast<int32_t>(s.n_head_kv);
     const int32_t page_size = static_cast<int32_t>(s.page_size);
     const int32_t n_q32 = static_cast<int32_t>(n_q);

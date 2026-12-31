@@ -1,6 +1,6 @@
 // src/agx/cuda/moe_w64_tc_sm86_agx.cu - Opt-in 40/40 0-reg-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP
 // W64_TC=10 exact Gate/Up and Down kernels for Ampere sm_86 & Ada sm_89
-// (`STRATA_SM86_W64_EXACT_4CTA=1`, default 0).
+// (`STRATA_MOE_W64_EXACT_4CTA=1`, legacy alias `STRATA_SM86_W64_EXACT_4CTA=1`, default 0).
 //
 // Complete 40/40-layer Q4_K_S expert format coverage (all 6 kernels: STACK=0, LOCAL=0, <= 24,576 B):
 //   GU (40/40 layers):
@@ -16,7 +16,7 @@
 
 #include "strata/agx/cuda_dispatch.hpp"
 #include "strata/agx/env_prefill.hpp"
-#include "strata/agx/sm86_l2_evict.cuh"
+#include "strata/agx/l2_cache_hints.cuh"
 #include "strata/kernels/q3_k_scale.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -132,7 +132,7 @@ __device__ __forceinline__ void sm86_mma_m16n8k16(int32_t (&d)[4], uint32_t a0, 
 }
 
 // =================================================================================================
-// 1. IQ4_XS (type 23) 0-Reg-Spill 4-CTA/SM Exact 0-ULP GU Kernel (<= 24,576 B SMEM, cp.async.cg)
+// 1. IQ4_XS (type 23) 0-Spill 4-CTA/SM Exact 0-ULP GU Kernel (<= 24,576 B SMEM, L2::128B prefetch)
 // =================================================================================================
 
 // 128-bit predicated cp.async.cg (strictly zero .L2::cache_hint on cp.async for sm_86/sm_89 safety,
@@ -543,12 +543,12 @@ moe_w64_gu_exact_iq4xs_4cta_agx_kernel(
 }
 
 // =================================================================================================
-// 2. Q4_K (type 12) 0-Reg-Spill 4-CTA/SM Exact 0-ULP GU Kernel (23,200 B SMEM <= 24,576 B, cp.async.cg L2::128B)
+// 2. Q4_K (type 12) 0-Spill 4-CTA/SM Exact 0-ULP GU Kernel (23,200 B SMEM <= 24,576 B, L2::128B prefetch)
 // =================================================================================================
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 
-__device__ __forceinline__ void sm86_cpasync_q4k_w16_4sb_ef(
+__device__ __forceinline__ void w64_cpasync_q4k_w16_4sb_l2_128b(
     uint8_t* s_w, const uint8_t* w_base, int kb_base, int tid) {
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 8u * kSbB;
@@ -566,7 +566,7 @@ __device__ __forceinline__ void sm86_cpasync_q4k_w16_4sb_ef(
                                    static_cast<size_t>(sr) * kRowBytes + k_off + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr * 4 + kb_l) * kSbB + static_cast<size_t>(hl) * 16u));
-            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, 0ull);
+            strata::agx::cp_async_cg_16_l2_128b(sm, addr);
         }
     }
 }
@@ -707,7 +707,7 @@ moe_w64_gu_exact_q4k_4cta_agx_kernel(
                 blob + (is_up ? up_off : size_t(0)) + static_cast<size_t>(m0 + r_sub) * kRowBytes;
 
             // Kick Half 0 (kb = 0..3) into s_w[0]
-            sm86_cpasync_q4k_w16_4sb_ef(s_w[0], w_base, 0, tid);
+            w64_cpasync_q4k_w16_4sb_l2_128b(s_w[0], w_base, 0, tid);
             asm volatile("cp.async.commit_group;" ::: "memory");
 
             float ev[4][4];
@@ -758,7 +758,7 @@ moe_w64_gu_exact_q4k_4cta_agx_kernel(
                 if (j == 0) {
                     asm volatile("cp.async.wait_group 0;" ::: "memory");
                     __syncthreads();
-                    sm86_cpasync_q4k_w16_4sb_ef(s_w[1], w_base, 4, tid);
+                    w64_cpasync_q4k_w16_4sb_l2_128b(s_w[1], w_base, 4, tid);
                     asm volatile("cp.async.commit_group;" ::: "memory");
                 } else {
                     __syncthreads();
@@ -1082,7 +1082,7 @@ __device__ __forceinline__ void sm86_q2k_mma_sb_exact(
     }
 }
 
-__device__ __forceinline__ void sm86_cpasync_q4k_down_w64_ef(
+__device__ __forceinline__ void w64_cpasync_q4k_down_w64_l2_128b(
     uint8_t* s_w, const uint8_t* w_down, int kb, int tid) {
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 2u * kSbB;
@@ -1099,7 +1099,7 @@ __device__ __forceinline__ void sm86_cpasync_q4k_down_w64_ef(
                                    static_cast<size_t>(sr) * kRowBytes + k_off + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * kSbB + static_cast<size_t>(hl) * 16u));
-            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, 0ull);
+            strata::agx::cp_async_cg_16_l2_128b(sm, addr);
         }
     }
 }
@@ -1794,8 +1794,8 @@ moe_w64_down_exact_q4k_4cta_agx_kernel(
         const int m0 = m_tile * 64;
         const uint8_t* const w_down = blob + down_off + static_cast<size_t>(m0) * kRowBytes;
 
-        sm86_cpasync_q4k_down_w64_ef(u.sw[0], w_down, 0, tid);
-        sm86_cpasync_q4k_down_w64_ef(u.sw[1], w_down, 1, tid);
+        w64_cpasync_q4k_down_w64_l2_128b(u.sw[0], w_down, 0, tid);
+        w64_cpasync_q4k_down_w64_l2_128b(u.sw[1], w_down, 1, tid);
         asm volatile("cp.async.commit_group;" ::: "memory");
 
         // 8 tokens x 2 sb x 8 b = 128 blocks -> 1 block per thread
@@ -1908,7 +1908,7 @@ moe_w64_down_exact_q4k_4cta_agx_kernel(
 }
 
 // =================================================================================================
-// 5. Triple-Pipe SASS-Overlapped 0-Reg-Spill 4-CTA/SM Exact 0-ULP Kernels (`STRATA_MOE_W64_TRIPLE_PIPE=1`)
+// 5. 2-Stage SMEM MMA/DMA/ALU Overlap 0-Spill 4-CTA/SM Exact 0-ULP Kernels (`STRATA_MOE_W64_PIPE_OVERLAP=1`, legacy `STRATA_MOE_W64_TRIPLE_PIPE=1`)
 //    Overlaps Pipe 1 (TC IMMA) || Pipe 2 (Split Half-0/Half-1 LDGSTS cp.async) ||
 //    Pipe 3 (INT32 ALU LOP3+PRMT nibble unpack + s_xq32 load) with 100.000% bit-exact 0-ULP math.
 // =================================================================================================
@@ -2019,7 +2019,7 @@ __device__ __forceinline__ void sm86_cpasync_unaligned_w64_hint_half(
 }
 
 template <int HALF>
-__device__ __forceinline__ void sm86_cpasync_q4k_w16_4sb_ef_half(
+__device__ __forceinline__ void w64_cpasync_q4k_w16_4sb_l2_128b_half(
     uint8_t* s_w, const uint8_t* w_base, int kb_base, int tid) {
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 8u * kSbB;
@@ -2038,13 +2038,13 @@ __device__ __forceinline__ void sm86_cpasync_q4k_w16_4sb_ef_half(
                                    static_cast<size_t>(sr) * kRowBytes + k_off + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr * 4 + kb_l) * kSbB + static_cast<size_t>(hl) * 16u));
-            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, 0ull);
+            strata::agx::cp_async_cg_16_l2_128b(sm, addr);
         }
     }
 }
 
 template <int HALF>
-__device__ __forceinline__ void sm86_cpasync_q4k_down_w64_ef_half(
+__device__ __forceinline__ void w64_cpasync_q4k_down_w64_l2_128b_half(
     uint8_t* s_w, const uint8_t* w_down, int kb, int tid) {
     constexpr size_t kSbB = 144u;
     constexpr size_t kRowBytes = 2u * kSbB;
@@ -2062,14 +2062,14 @@ __device__ __forceinline__ void sm86_cpasync_q4k_down_w64_ef_half(
                                    static_cast<size_t>(sr) * kRowBytes + k_off + static_cast<size_t>(hl) * 16u;
             const unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(
                 s_w + static_cast<size_t>(sr) * kSbB + static_cast<size_t>(hl) * 16u));
-            strata::agx::sm86_cp_async_cg_16_ef(sm, addr, 0ull);
+            strata::agx::cp_async_cg_16_l2_128b(sm, addr);
         }
     }
 }
 
 // Bit-exact 0-ULP IQ4_XS Triple-Pipe evaluator (exact `(d_all * dx01) * float(d * ls)` order).
 template <bool ACCUM, bool FADD_RN, bool HAS_NEXT_KB, typename Half1Fn>
-__device__ __forceinline__ void sm86_iq4xs_mma_sb_triple_pipe(
+__device__ __forceinline__ void w64_iq4xs_mma_sb_2stage_ovlp(
     const uint8_t* blk0, const uint8_t* blk1,
     const uint32_t* s_xq32, const __half (&s_dx)[8][kSm86ExactBN],
     int g, int tig, float (&dst)[8][4], Half1Fn&& issue_half1) {
@@ -2216,7 +2216,7 @@ __device__ __forceinline__ void sm86_q4k_drain_exact(
 #endif  // __CUDA_ARCH__ >= 800
 
 __global__ void __launch_bounds__(128, 4)
-moe_w64_gu_exact_iq4xs_triple_pipe_4cta_agx_kernel(
+moe_gemm_gu_iq4xs_w64_2stage_ovlp_4cta_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ ent_tok,
     const int32_t* __restrict__ total_ntiles_p,
@@ -2327,10 +2327,10 @@ moe_w64_gu_exact_iq4xs_triple_pipe_4cta_agx_kernel(
             {
                 float p0[8][4];
                 eval_step_tp(0, 4, 0, [&](const uint8_t* b0, const uint8_t* b1, const uint32_t* xq32, auto&& h1) {
-                    sm86_iq4xs_mma_sb_triple_pipe<false, false, true>(b0, b1, xq32, s_dx, g, tig, p0, h1);
+                    w64_iq4xs_mma_sb_2stage_ovlp<false, false, true>(b0, b1, xq32, s_dx, g, tig, p0, h1);
                 });
                 eval_step_tp(4, 2, 1, [&](const uint8_t* b0, const uint8_t* b1, const uint32_t* xq32, auto&& h1) {
-                    sm86_iq4xs_mma_sb_triple_pipe<true, false, true>(b0, b1, xq32, s_dx, g, tig, p0, h1);
+                    w64_iq4xs_mma_sb_2stage_ovlp<true, false, true>(b0, b1, xq32, s_dx, g, tig, p0, h1);
                 });
                 s_p0_park[0][tid] = p0[0][0];
                 s_p0_park[1][tid] = p0[0][1];
@@ -2349,10 +2349,10 @@ moe_w64_gu_exact_iq4xs_triple_pipe_4cta_agx_kernel(
             {
                 float tmp[8][4];
                 eval_step_tp(2, 6, 0, [&](const uint8_t* b0, const uint8_t* b1, const uint32_t* xq32, auto&& h1) {
-                    sm86_iq4xs_mma_sb_triple_pipe<false, false, true>(b0, b1, xq32, s_dx, g, tig, tmp, h1);
+                    w64_iq4xs_mma_sb_2stage_ovlp<false, false, true>(b0, b1, xq32, s_dx, g, tig, tmp, h1);
                 });
                 eval_step_tp(6, 1, 1, [&](const uint8_t* b0, const uint8_t* b1, const uint32_t* xq32, auto&& h1) {
-                    sm86_iq4xs_mma_sb_triple_pipe<true, false, true>(b0, b1, xq32, s_dx, g, tig, tmp, h1);
+                    w64_iq4xs_mma_sb_2stage_ovlp<true, false, true>(b0, b1, xq32, s_dx, g, tig, tmp, h1);
                 });
                 s_p0_park[0][tid] = __fadd_rn(s_p0_park[0][tid], tmp[0][0]);
                 s_p0_park[1][tid] = __fadd_rn(s_p0_park[1][tid], tmp[0][1]);
@@ -2377,10 +2377,10 @@ moe_w64_gu_exact_iq4xs_triple_pipe_4cta_agx_kernel(
         {
             float p1[8][4];
             eval_step_tp(1, 5, 0, [&](const uint8_t* b0, const uint8_t* b1, const uint32_t* xq32, auto&& h1) {
-                sm86_iq4xs_mma_sb_triple_pipe<false, false, true>(b0, b1, xq32, s_dx, g, tig, p1, h1);
+                w64_iq4xs_mma_sb_2stage_ovlp<false, false, true>(b0, b1, xq32, s_dx, g, tig, p1, h1);
             });
             eval_step_tp(5, 3, 1, [&](const uint8_t* b0, const uint8_t* b1, const uint32_t* xq32, auto&& h1) {
-                sm86_iq4xs_mma_sb_triple_pipe<true, false, true>(b0, b1, xq32, s_dx, g, tig, p1, h1);
+                w64_iq4xs_mma_sb_2stage_ovlp<true, false, true>(b0, b1, xq32, s_dx, g, tig, p1, h1);
             });
             float tmp[8][4];
             // On kb=3 (89 live accumulators: p0_hi + p1 + tmp), issue both halves of kb=7 cp.async
@@ -2525,7 +2525,7 @@ moe_w64_gu_exact_iq4xs_triple_pipe_4cta_agx_kernel(
 }
 
 __global__ void __launch_bounds__(128, 4)
-moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
+moe_gemm_gu_q4k_w64_2stage_ovlp_4cta_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ ent_tok,
     const int32_t* __restrict__ total_ntiles_p,
@@ -2585,7 +2585,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
         };
 
         // Kick pass 0 Half 0 (kb = 0..3) into s_w[0]
-        sm86_cpasync_q4k_w16_4sb_ef(s_w[0], w_base_for_pass(0), 0, tid);
+        w64_cpasync_q4k_w16_4sb_l2_128b(s_w[0], w_base_for_pass(0), 0, tid);
         asm volatile("cp.async.commit_group;" ::: "memory");
 
         auto load_x_4sb = [&](int kb_base, int j) {
@@ -2620,7 +2620,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
             }
         };
 
-        auto eval_4sb_triple_pipe = [&](const uint8_t* sw_cur, int j, bool fire_half1,
+        auto eval_4sb_2stage_ovlp = [&](const uint8_t* sw_cur, int j, bool fire_half1,
                                         uint8_t* sw_pf, const uint8_t* w_pf, int kb_pf,
                                         float (&ev_j)[4], float (&od_j)[4]) {
             uint32_t a0_0, a1_0, a0_1, a1_1, b0_0, b0_1;
@@ -2642,7 +2642,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
                 sm86_mma_m16n8k16(d1, a0_1, a1_1, b0_1);
 
                 if (fire_half1 && kb_l == 1) {
-                    sm86_cpasync_q4k_w16_4sb_ef_half<1>(sw_pf, w_pf, kb_pf, tid);
+                    w64_cpasync_q4k_w16_4sb_l2_128b_half<1>(sw_pf, w_pf, kb_pf, tid);
                     asm volatile("cp.async.commit_group;" ::: "memory");
                 }
 
@@ -2692,11 +2692,11 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
                 if (j == 0) {
                     asm volatile("cp.async.wait_group 0;" ::: "memory");
                     __syncthreads();
-                    sm86_cpasync_q4k_w16_4sb_ef_half<0>(s_w[1], w_base, 4, tid);
+                    w64_cpasync_q4k_w16_4sb_l2_128b_half<0>(s_w[1], w_base, 4, tid);
                 } else {
                     __syncthreads();
                 }
-                eval_4sb_triple_pipe(s_w[0], j, (j == 1), s_w[1], w_base, 4, ev[j], od[j]);
+                eval_4sb_2stage_ovlp(s_w[0], j, (j == 1), s_w[1], w_base, 4, ev[j], od[j]);
                 __syncthreads();
             }
 
@@ -2708,12 +2708,12 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
                     asm volatile("cp.async.wait_group 0;" ::: "memory");
                     __syncthreads();
                     if (w_next != nullptr) {
-                        sm86_cpasync_q4k_w16_4sb_ef_half<0>(s_w[0], w_next, 0, tid);
+                        w64_cpasync_q4k_w16_4sb_l2_128b_half<0>(s_w[0], w_next, 0, tid);
                     }
                 } else {
                     __syncthreads();
                 }
-                eval_4sb_triple_pipe(s_w[1], j, (j == 1 && w_next != nullptr), s_w[0], w_next, 0, ev[j], od[j]);
+                eval_4sb_2stage_ovlp(s_w[1], j, (j == 1 && w_next != nullptr), s_w[0], w_next, 0, ev[j], od[j]);
                 __syncthreads();
             }
 
@@ -2763,7 +2763,7 @@ moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel(
 }
 
 __global__ void __launch_bounds__(128, 4)
-moe_w64_down_exact_iq4xs_triple_pipe_4cta_agx_kernel(
+moe_gemm_down_iq4xs_w64_2stage_ovlp_4cta_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ ent_dst,
     const int32_t* __restrict__ total_ntiles_p,
@@ -2862,10 +2862,10 @@ moe_w64_down_exact_iq4xs_triple_pipe_4cta_agx_kernel(
                         u.sw[1], w_down, nullptr, 1, tid, blob_lo, blob_hi, multi_tile);
                     asm volatile("cp.async.commit_group;" ::: "memory");
                 };
-                sm86_iq4xs_mma_sb_triple_pipe<false, false, true>(blk0, blk1, s_xq32, s_dx, g, tig, acc_b, issue_h1);
+                w64_iq4xs_mma_sb_2stage_ovlp<false, false, true>(blk0, blk1, s_xq32, s_dx, g, tig, acc_b, issue_h1);
             } else {
                 auto no_h1 = []() {};
-                sm86_iq4xs_mma_sb_triple_pipe<true, true, false>(blk0, blk1, s_xq32, s_dx, g, tig, acc_b, no_h1);
+                w64_iq4xs_mma_sb_2stage_ovlp<true, true, false>(blk0, blk1, s_xq32, s_dx, g, tig, acc_b, no_h1);
             }
             __syncthreads();
         }
@@ -2905,7 +2905,7 @@ moe_w64_down_exact_iq4xs_triple_pipe_4cta_agx_kernel(
 }
 
 __global__ void __launch_bounds__(128, 4)
-moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
+moe_gemm_down_q4k_w64_2stage_ovlp_4cta_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ ent_dst,
     const int32_t* __restrict__ total_ntiles_p,
@@ -2949,8 +2949,8 @@ moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
         const int m0 = m_tile * 64;
         const uint8_t* const w_down = blob + down_off + static_cast<size_t>(m0) * kRowBytes;
 
-        // Kick kb=0 first while loading all 128 Q8_1 blocks; overlap kb=1 split Half-0/Half-1 during qi=0 kb=0 IMMA.
-        sm86_cpasync_q4k_down_w64_ef(u.sw[0], w_down, 0, tid);
+        // Kick kb=0 first while loading all 128 Q8_1 blocks; overlap kb=1 split Half-0/Half-1 during qi=0 kb=0 IMMA!
+        w64_cpasync_q4k_down_w64_l2_128b(u.sw[0], w_down, 0, tid);
         asm volatile("cp.async.commit_group;" ::: "memory");
 
         {
@@ -2999,7 +2999,7 @@ moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
         // qi = 0 (q4 = 0): overlap Half-0 (before ji=0) and Half-1 (inside ji=1 IMMA) of u.sw[1] (kb=1).
         {
             float t0_0[4][4];
-            sm86_cpasync_q4k_down_w64_ef_half<0>(u.sw[1], w_down, 1, tid);
+            w64_cpasync_q4k_down_w64_l2_128b_half<0>(u.sw[1], w_down, 1, tid);
 
             uint32_t a0_0, a1_0, a0_1, a1_1, b0_0, b0_1;
             sm86_q4k_load_nibs_xq(
@@ -3018,7 +3018,7 @@ moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
                 sm86_mma_m16n8k16(d1, a0_1, a1_1, b0_1);
 
                 if (ji == 1) {
-                    sm86_cpasync_q4k_down_w64_ef_half<1>(u.sw[1], w_down, 1, tid);
+                    w64_cpasync_q4k_down_w64_l2_128b_half<1>(u.sw[1], w_down, 1, tid);
                     asm volatile("cp.async.commit_group;" ::: "memory");
                 }
                 if (ji < 3) {
@@ -3189,12 +3189,12 @@ moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel(
 #endif
 }
 
-inline void log_moe_w64_triple_pipe_once(const char* stage, int qtype) noexcept {
+inline void log_moe_w64_pipe_overlap_once(const char* stage, int qtype) noexcept {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
-                     "[strata-agx] moe_w64_tc_overlap: active "
-                     "(STRATA_MOE_W64_TRIPLE_PIPE=1, 2-stage SMEM LDGSTS||PRMT+LOP3||IMMA, 4-CTA/SM 0-ULP exact, first=%s type=%d)\n",
+                     "[strata-agx] moe_w64_pipe_overlap: active "
+                     "(STRATA_MOE_W64_PIPE_OVERLAP=1, 2-stage SMEM 4-CTA/SM 0-ULP exact, first=%s type=%d)\n",
                      stage, qtype);
     }
 }
@@ -3229,7 +3229,7 @@ bool try_moe_w64_gu_exact_4cta_agx(
     const bool triple_pipe = strata::agx::prefill_env().moe_w64_triple_pipe;
     if (gu_type == kSm86ExactIQ4XS) {
         if (triple_pipe) {
-            moe_w64_gu_exact_iq4xs_triple_pipe_4cta_agx_kernel<<<grid, block, 0, s>>>(
+            moe_gemm_gu_iq4xs_w64_2stage_ovlp_4cta_kernel<<<grid, block, 0, s>>>(
                 grp_ptr, ent_tok, total_ntiles, tile_desc,
                 static_cast<const Sm86Q81Block*>(X), n_ff, up_off, blob_bytes,
                 static_cast<Sm86Q81Block*>(hq));
@@ -3242,13 +3242,13 @@ bool try_moe_w64_gu_exact_4cta_agx(
         const bool ok = (cudaGetLastError() == cudaSuccess);
         if (ok) {
             log_once();
-            if (triple_pipe) log_moe_w64_triple_pipe_once("gu", gu_type);
+            if (triple_pipe) log_moe_w64_pipe_overlap_once("gu", gu_type);
         }
         return ok;
     }
     if (gu_type == kSm86ExactQ4K) {
         if (triple_pipe) {
-            moe_w64_gu_exact_q4k_triple_pipe_4cta_agx_kernel<<<grid, block, 0, s>>>(
+            moe_gemm_gu_q4k_w64_2stage_ovlp_4cta_kernel<<<grid, block, 0, s>>>(
                 grp_ptr, ent_tok, total_ntiles, tile_desc,
                 static_cast<const Sm86Q81Block*>(X), n_ff, up_off,
                 static_cast<Sm86Q81Block*>(hq));
@@ -3261,7 +3261,7 @@ bool try_moe_w64_gu_exact_4cta_agx(
         const bool ok = (cudaGetLastError() == cudaSuccess);
         if (ok) {
             log_once();
-            if (triple_pipe) log_moe_w64_triple_pipe_once("gu", gu_type);
+            if (triple_pipe) log_moe_w64_pipe_overlap_once("gu", gu_type);
         }
         return ok;
     }
@@ -3304,7 +3304,7 @@ bool try_moe_w64_down_exact_4cta_agx(
     const bool triple_pipe = strata::agx::prefill_env().moe_w64_triple_pipe;
     if (d_type == kSm86ExactIQ4XS) {
         if (triple_pipe) {
-            moe_w64_down_exact_iq4xs_triple_pipe_4cta_agx_kernel<<<grid, block, 0, s>>>(
+            moe_gemm_down_iq4xs_w64_2stage_ovlp_4cta_kernel<<<grid, block, 0, s>>>(
                 grp_ptr, ent_dst, total_ntiles, tile_desc,
                 static_cast<const Sm86Q81Block*>(hq), n_embd, down_off, blob_bytes, out);
         } else {
@@ -3313,12 +3313,12 @@ bool try_moe_w64_down_exact_4cta_agx(
                 static_cast<const Sm86Q81Block*>(hq), n_embd, down_off, blob_bytes, out);
         }
         const bool ok = (cudaGetLastError() == cudaSuccess);
-        if (ok && triple_pipe) log_moe_w64_triple_pipe_once("down", d_type);
+        if (ok && triple_pipe) log_moe_w64_pipe_overlap_once("down", d_type);
         return ok;
     }
     if (d_type == kSm86ExactQ4K) {
         if (triple_pipe) {
-            moe_w64_down_exact_q4k_triple_pipe_4cta_agx_kernel<<<grid, block, 0, s>>>(
+            moe_gemm_down_q4k_w64_2stage_ovlp_4cta_kernel<<<grid, block, 0, s>>>(
                 grp_ptr, ent_dst, total_ntiles, tile_desc,
                 static_cast<const Sm86Q81Block*>(hq), n_embd, down_off, out);
         } else {
@@ -3327,7 +3327,7 @@ bool try_moe_w64_down_exact_4cta_agx(
                 static_cast<const Sm86Q81Block*>(hq), n_embd, down_off, out);
         }
         const bool ok = (cudaGetLastError() == cudaSuccess);
-        if (ok && triple_pipe) log_moe_w64_triple_pipe_once("down", d_type);
+        if (ok && triple_pipe) log_moe_w64_pipe_overlap_once("down", d_type);
         return ok;
     }
     return false;

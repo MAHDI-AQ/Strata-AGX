@@ -6,6 +6,7 @@
 // Every optimization defaults to OFF / upstream-identical when its env var is unset.
 
 #include "strata/agx/env.hpp"
+#include "strata/agx/env_alias.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -65,28 +66,28 @@ struct PrefillEnvFlags {
     // STRATA_PF_HANDOFF_BF16=0 guarded by a 600 MiB free VRAM floor, as well as compressed modes 1|2).
     bool pf_handoff_async_h2d = false;
 
-    // ---- Opt-In Ampere sm_86 6 MiB L2 Persistence Window Guard (`STRATA_SM86_L2_PERSIST_MIB`, default 0) ----
+    // ---- Opt-In Small-L2 Persistence Window Guard (`STRATA_L2_PERSIST_GUARD_MIB`, legacy: `STRATA_SM86_L2_PERSIST_MIB`) ----
     // 0 = off (recommended default on 6 MiB L2 GPUs); >0 (integer or fractional e.g. "3.5", "2.5") = requested
     // persisting L2 MiB, strictly clamped to <= min(3.5 MiB, 0.75 * L2, persistingL2CacheMaxSize) on L2 <= 8 MiB
     // GPUs and WDDM-safe no-op.
     int64_t sm86_l2_persist_mib = 0;
     int64_t sm86_l2_persist_kib = 0;
 
-    // ---- Opt-In sm_80+ PTX L2::128B / L2::evict_first Streaming Loads (`STRATA_SM86_L2_EVICT_FIRST=1` or `STRATA_MOE_RO_EVICT_FIRST=1`, default 0) ----
-    // Emits `cp.async.cg.shared.global.L2::128B` prefetch (strictly no `.L2::cache_hint` on `cp.async`
-    // to avoid sm_86/sm_89 illegal-instruction faults) and `L2::evict_first` on explicit `ld.global` paths.
+    // ---- Opt-In sm_80+ L2::128B Prefetch & LDG Evict-First Hints (`STRATA_L2_EVICT_FIRST=1`, legacy: `STRATA_SM86_L2_EVICT_FIRST`, `STRATA_MOE_RO_EVICT_FIRST`) ----
+    // Emits `cp.async.cg.shared.global.L2::128B` (without `.L2::cache_hint`, which is illegal on sm_8x cp.async)
+    // and L2::evict_first on regular `ld.global` paths in W64 TC MoE kernels on sm_86 and sm_89.
     bool sm86_l2_evict_first = false;
 
     // ---- Opt-In W64_TC Minimum Entry Override (`STRATA_MOE_W64_TC_MIN_ENT`, default 0) ----
     // 0 = upstream-identical; >= 32 overrides `min_ent` in `launch_moe_w64_tc_kq` without setting `tc_min_set`,
-    // unlocking 0-ULP mode=10 calibrated 1/4/9999 per-quant dispatch at T=8..32 on sm_86.
+    // unlocking 0-ULP mode=10 calibrated 1/4/9999 per-quant dispatch at T=8..32 on sm_86/sm_89.
     int64_t moe_w64_tc_min_ent = 0;
 
     // ---- Opt-In FP16 Dense Prefill Cache Reserve Override (`STRATA_PF_W16_RESERVE_MIB`, default 0) ----
     // 0 = upstream-identical; >0 overrides `w16_reserve_` in `gemm.cu` while honoring a hard >= 600 MiB floor.
     int64_t pf_w16_reserve_mib = 0;
 
-    // ---- Opt-In 0-ULP Batched 256x8 Router on sm_86 (`STRATA_SM86_ROUTER_BATCHED=1`, default 0) ----
+    // ---- Opt-In 0-ULP Batched 256x8 Router on sm_80+ (`STRATA_ROUTER_BATCHED_256X8=1`, legacy: `STRATA_SM86_ROUTER_BATCHED`) ----
     bool sm86_router_batched = false;
 
     // ---- Opt-In 0-ULP Coalesced 128-Bit Streaming FP32 Decode Handoff (`STRATA_DEC_HANDOFF_FP32_FUSED=1`, default 0) ----
@@ -97,30 +98,30 @@ struct PrefillEnvFlags {
     // (`hflag_h`) in separate non-WC coherent allocations.
     bool dec_handoff_wc = false;
 
-    // ---- Opt-In Separate-Graph CUDA Green Context SM Partition (`STRATA_SM86_GREEN_CTX`, default "" = off) ----
+    // ---- Opt-In Separate-Graph CUDA Green Context SM Partition (`STRATA_CUDA_GREEN_CTX`, legacy: `STRATA_SM86_GREEN_CTX`) ----
     // e.g. "70,12" on 82-SM sm_86 GA102, "96,32" / "112,16" on 128-SM sm_89 AD102, or "auto".
     char sm86_green_ctx[32] = {};
 
-    // ---- Opt-In 0-Reg-Spill 4-CTA/SM Exact W64_TC=10 GU & Down Kernels (`STRATA_SM86_W64_EXACT_4CTA`, default 0) ----
+    // ---- Opt-In 0-Spill 4-CTA/SM Exact W64_TC=10 GU & Down Kernels (`STRATA_MOE_W64_EXACT_4CTA`, legacy: `STRATA_SM86_W64_EXACT_4CTA`) ----
     // 0 = off (upstream-identical); 1 = 4-CTA/SM exact on sm_86 & sm_89 keeping upstream buckets;
     // 2 = 4-CTA/SM exact + silicon-calibrated per-quant min_cnt (hot-only bucketed IQ4_XS/Q3_K + Q2_K m>=2).
     int sm86_w64_exact_4cta = 0;
 
-    // ---- Opt-In Double-Buffered Streaming Prefill Handoff (`STRATA_SM86_PF_HANDOFF_WC`, default 0) ----
+    // ---- Opt-In Double-Buffered Streaming Prefill Handoff (`STRATA_PF_HANDOFF_WC`, legacy: `STRATA_SM86_PF_HANDOFF_WC`) ----
     // 0 = off (upstream-identical); 1 = exact 0-ULP FP32 Pipelined-DMA;
     // 2 = per-stream pow2-FP16 Pipelined-DMA (2x wire cut);
     // 3 = exact 0-ULP FP32 Zero-D2D kernel; 4 = per-stream pow2-FP16 Zero-D2D kernel.
     int sm86_pf_handoff_wc = 0;
 
-    // ---- Opt-In Triple-Pipe SASS 4-CTA/SM Exact W64_TC=10 MoE Kernels (`STRATA_MOE_W64_TRIPLE_PIPE=1`, default 0) ----
-    // Overlaps LDGSTS || PRMT+LOP3 dequant || IMMA for IQ4_XS and Q4_K GU & Down with 0-ULP parity and 0 B ptxas reg-spills.
+    // ---- Opt-In 2-Stage SMEM MMA/DMA/ALU Overlap 4-CTA/SM Exact W64_TC=10 MoE Kernels (`STRATA_MOE_W64_PIPE_OVERLAP=1`, legacy: `STRATA_MOE_W64_TRIPLE_PIPE`) ----
+    // Uses 2-stage double-buffered SMEM (`sw[2]`) overlapping split cp.async || PRMT+LOP3 unpack || IMMA for IQ4_XS and Q4_K GU & Down (0-ULP, 0 spills).
     bool moe_w64_triple_pipe = false;
 
-    // ---- Opt-In Single-CTA WDDM Lock-Free Decode Handoff (`STRATA_SM86_WDDM_LOCKFREE_DEC=1`, default 0) ----
+    // ---- Opt-In Single-CTA WDDM Lock-Free Decode Handoff (`STRATA_WDDM_LOCKFREE_DEC_HANDOFF=1`, legacy: `STRATA_SM86_WDDM_LOCKFREE_DEC`) ----
     // Fuses wait_handoff + 4x-unrolled coherent unpack into one CUDA Graph node + streaming publish.
     bool sm86_wddm_lockfree_dec = false;
 
-    // ---- Opt-In Ampere sm_86 Tile Specialization (`STRATA_SM86_TILE_SPEC=1`, default 0) ----
+    // ---- Opt-In Ampere sm_86 Tile Specialization (`STRATA_AMPERE_TILE_SPEC=1`, legacy: `STRATA_SM86_TILE_SPEC`) ----
     // Enables 82-SM wave-aligned 4-CTA/SM W8I8 K_GRP=32 dense tiles for N <= 512 and TR=64 MoE prefill
     // tiles when avg rows/expert <= 72 on sm_86.
     bool sm86_tile_spec = false;
@@ -154,19 +155,19 @@ struct PrefillEnvFlags {
     // + 1 D2H at stage exit) instead of bouncing R_host over PCIe on every layer during BADMIT.
     bool pf_lm_later_vram = false;
 
-    // ---- Opt-In QSA Q4_0 V3/V4 Transposed Gated Prompt Attention (`STRATA_PF_QSA_Q4_V3`, default 0) ----
-    // 0 = off (upstream-identical); 1 = V3 Ozaki hi+lo FP32-parity 4-warp/CTA Q4_0 + fused FWHT-256 + gate;
-    // 2 = V3 1-pass FP16 4-warp/CTA Q4_0 + fused FWHT-256 + gate;
-    // 3 = V4 Split-D 2-warp coop 4-CTA/SM 0-ULP Ozaki (OZAKI_QK=true, OZAKI_PV=true + exact sum32);
-    // 4 = V4 Split-D 2-warp coop 4-CTA/SM Asymmetric Ozaki (OZAKI_QK=true, OZAKI_PV=false + ex2.approx).
+    // ---- Opt-In QSA Q4_0 Transposed Gated Prompt Attention (`STRATA_PF_QSA_Q4_TC_MODE`, legacy: `STRATA_PF_QSA_Q4_V3`) ----
+    // 0 = off (upstream-identical); 1 = Ozaki hi+lo FP32-parity 4-warp/CTA Q4_0 + fused FWHT-256 + gate;
+    // 2 = 1-pass FP16 4-warp/CTA Q4_0 + fused FWHT-256 + gate;
+    // 3 = Split-D 2-warp coop 4-CTA/SM 0-ULP Ozaki (OZAKI_QK=true, OZAKI_PV=true + exact sum32);
+    // 4 = Split-D 2-warp coop 4-CTA/SM Asymmetric Ozaki (OZAKI_QK=true, OZAKI_PV=false + ex2.approx).
     int pf_qsa_q4_v3 = 0;
 
-    // ---- Opt-In Zero-Shadow Fused Prefill Top-K Selector (`STRATA_QSA_ZS_PF_FUSED_TOPK=1`, default 0) ----
+    // ---- Opt-In In-Place Fused Prefill Top-K Selector (`STRATA_QSA_INPLACE_PF_FUSED_TOPK=1`, legacy: `STRATA_QSA_ZS_PF_FUSED_TOPK`) ----
     // Eliminates [nq, max_blocks] FP32 scores DRAM round-trip by fusing 2-stage cp.async.ca TC scoring
     // with 10-bit coarse histogram + super-tile pruned band-only top-K directly inside m.sel_scores scratch.
     bool qsa_zs_pf_fused_topk = false;
 
-    // ---- Opt-In Zero-Shadow Prefill u16 BF16-Key Selector (`STRATA_QSA_ZS_PF_U16=1`, default 0) ----
+    // ---- Opt-In In-Place Prefill u16 BF16-Key Selector (`STRATA_QSA_INPLACE_PF_U16=1`, legacy: `STRATA_QSA_ZS_PF_U16`) ----
     // Single-pass QM=64 NB=32 TC scorer writing uint16_t order keys into m.sel_scores (+0 B VRAM, 2x less DRAM,
     // 0 atomics) + vectorized LDG.128 2-level 8-bit SMEM radix + exact FP32 cut-bin tie-rescore (100% recall).
     bool qsa_zs_pf_u16 = false;
@@ -181,7 +182,7 @@ struct PrefillEnvFlags {
     int64_t pf_w8i8_kgrp_cache_mib = 0;    // STRATA_PF_W8I8_KGRP_CACHE_MIB (0=off; e.g. 1024 on 2x3090 sm_86)
     int64_t pf_w8i8_kgrp_reserve_mib = 1024; // STRATA_PF_W8I8_KGRP_RESERVE_MIB (min free VRAM floor)
 
-    // ---- Precision Gate for DM16 FP16 MoE Down (`STRATA_PF_DM16_MIN_T`, default 256) ----
+    // ---- Precision Gate for FP16-Output MoE Down (`STRATA_PF_MOE_FP16_OUT_MIN_T`, legacy: `STRATA_PF_DM16_MIN_T`, default 256) ----
     int64_t pf_dm16_min_t = 256;
 
     // ---- Opt-In CUDA-Graph Fixed Micro-Chunk Prefill (`STRATA_PF_CUDA_GRAPH`, default 0) ----
@@ -211,7 +212,7 @@ struct PrefillEnvFlags {
     // 2 = tail-only 4096..,2048,1024 drain-bubble ramp on 4+ stage resident PP4.
     int pp4_ramp_chunks = 0;
 
-    // ---- prefill-opt Prefill Overhaul Opt-In Flags (0 env.hpp edits, all default 0) ----
+    // ---- Dense & GDN Prefill Fusion Opt-In Flags (all default 0) ----
     // Part B: Fused W8A8 -> BF16 m.qkv/m.z (kills 25.4 GB/L R_32I round-trip; keeps state S strictly FP32).
     bool pf_gdn_qkvz_bf16 = false;       // STRATA_PF_GDN_QKVZ_BF16=1
     // Opt-in CUDA dense prefill fused W8A8 & multi-projection fusion (0 extra VRAM, 0 new spills, strict 0-ULP; default 0):
@@ -321,32 +322,35 @@ inline PrefillEnvFlags load_prefill_env_flags() noexcept {
     }
     f.pf_handoff_async_h2d = pf_env_bool("STRATA_PF_HANDOFF_ASYNC_H2D", false);
     {
-        const char* l2p_s = std::getenv("STRATA_SM86_L2_PERSIST_MIB");
-        if (l2p_s != nullptr && l2p_s[0] != '\0') {
-            char* end = nullptr;
-            const double d = std::strtod(l2p_s, &end);
-            if (end != l2p_s && std::isfinite(d) && d > 0.0) {
-                const double clamped_mib = std::min(d, static_cast<double>(int64_t(1) << 20));
-                const int64_t kib = static_cast<int64_t>(std::llround(clamped_mib * 1024.0));
-                if (kib > 0) {
-                    f.sm86_l2_persist_kib = kib;
-                    f.sm86_l2_persist_mib = (kib >= 1024) ? (kib >> 10) : 1;
-                }
+        const double d = env_alias_double(
+            env_var("STRATA_L2_PERSIST_GUARD_MIB"),
+            env_var("STRATA_SM86_L2_PERSIST_MIB"),
+            0.0);
+        if (std::isfinite(d) && d > 0.0) {
+            const double clamped_mib = std::min(d, static_cast<double>(int64_t(1) << 20));
+            const int64_t kib = static_cast<int64_t>(std::llround(clamped_mib * 1024.0));
+            if (kib > 0) {
+                f.sm86_l2_persist_kib = kib;
+                f.sm86_l2_persist_mib = (kib >= 1024) ? (kib >> 10) : 1;
             }
         }
     }
-    f.sm86_l2_evict_first = pf_env_bool("STRATA_SM86_L2_EVICT_FIRST", false) ||
-                            pf_env_bool("STRATA_MOE_RO_EVICT_FIRST", false);
+    f.sm86_l2_evict_first = env_alias_bool3(
+        env_var("STRATA_L2_EVICT_FIRST"),
+        env_var("STRATA_SM86_L2_EVICT_FIRST"),
+        env_var("STRATA_MOE_RO_EVICT_FIRST"),
+        false);
     {
         const int64_t me = pf_env_i64("STRATA_MOE_W64_TC_MIN_ENT", 0);
         f.moe_w64_tc_min_ent = (me >= 32) ? me : 0;
         const int64_t w16_rsv = pf_env_i64("STRATA_PF_W16_RESERVE_MIB", 0);
         f.pf_w16_reserve_mib = (w16_rsv > 0) ? std::max<int64_t>(w16_rsv, 600) : 0;
     }
-    f.sm86_router_batched = pf_env_bool("STRATA_SM86_ROUTER_BATCHED", false);
+    f.sm86_router_batched = env_alias_bool(env_var("STRATA_ROUTER_BATCHED_256X8"), env_var("STRATA_SM86_ROUTER_BATCHED"), false);
     f.dec_handoff_fp32_fused = pf_env_bool("STRATA_DEC_HANDOFF_FP32_FUSED", false);
     f.dec_handoff_wc = pf_env_bool("STRATA_DEC_HANDOFF_WC", false);
-    if (const char* gc = std::getenv("STRATA_SM86_GREEN_CTX"); gc != nullptr && gc[0] != '\0') {
+    if (const char* gc = env_alias_str(env_var("STRATA_CUDA_GREEN_CTX"), env_var("STRATA_SM86_GREEN_CTX"), nullptr);
+        gc != nullptr && gc[0] != '\0') {
         if (!(gc[0] == '0' && gc[1] == '\0') &&
             std::strcmp(gc, "off") != 0 && std::strcmp(gc, "OFF") != 0 &&
             std::strcmp(gc, "false") != 0 && std::strcmp(gc, "FALSE") != 0) {
@@ -355,30 +359,12 @@ inline PrefillEnvFlags load_prefill_env_flags() noexcept {
         }
     }
     {
-        const char* c4_s = std::getenv("STRATA_SM86_W64_EXACT_4CTA");
-        if (c4_s != nullptr && c4_s[0] != '\0') {
-            if (std::strcmp(c4_s, "true") == 0 || std::strcmp(c4_s, "TRUE") == 0 ||
-                std::strcmp(c4_s, "on") == 0 || std::strcmp(c4_s, "ON") == 0) {
-                f.sm86_w64_exact_4cta = 1;
-            } else {
-                const int64_t v = pf_env_i64("STRATA_SM86_W64_EXACT_4CTA", 0);
-                f.sm86_w64_exact_4cta = (v >= 2) ? 2 : (v == 1 ? 1 : 0);
-            }
-        }
-        const char* pfwc_s = std::getenv("STRATA_SM86_PF_HANDOFF_WC");
-        if (pfwc_s != nullptr && pfwc_s[0] != '\0') {
-            if (std::strcmp(pfwc_s, "true") == 0 || std::strcmp(pfwc_s, "TRUE") == 0 ||
-                std::strcmp(pfwc_s, "on") == 0 || std::strcmp(pfwc_s, "ON") == 0) {
-                f.sm86_pf_handoff_wc = 1;
-            } else {
-                const int64_t v = pf_env_i64("STRATA_SM86_PF_HANDOFF_WC", 0);
-                f.sm86_pf_handoff_wc = static_cast<int>(std::clamp<int64_t>(v, 0, 4));
-            }
-        }
-        f.moe_w64_triple_pipe = pf_env_bool("STRATA_MOE_W64_TRIPLE_PIPE", false);
-        f.sm86_wddm_lockfree_dec = pf_env_bool("STRATA_SM86_WDDM_LOCKFREE_DEC", false);
+        f.sm86_w64_exact_4cta = env_alias_mode(env_var("STRATA_MOE_W64_EXACT_4CTA"), env_var("STRATA_SM86_W64_EXACT_4CTA"), 0, 2);
+        f.sm86_pf_handoff_wc = env_alias_mode(env_var("STRATA_PF_HANDOFF_WC"), env_var("STRATA_SM86_PF_HANDOFF_WC"), 0, 4);
+        f.moe_w64_triple_pipe = env_alias_bool(env_var("STRATA_MOE_W64_PIPE_OVERLAP"), env_var("STRATA_MOE_W64_TRIPLE_PIPE"), false);
+        f.sm86_wddm_lockfree_dec = env_alias_bool(env_var("STRATA_WDDM_LOCKFREE_DEC_HANDOFF"), env_var("STRATA_SM86_WDDM_LOCKFREE_DEC"), false);
     }
-    f.sm86_tile_spec = pf_env_bool("STRATA_SM86_TILE_SPEC", false);
+    f.sm86_tile_spec = env_alias_bool(env_var("STRATA_AMPERE_TILE_SPEC"), env_var("STRATA_SM86_TILE_SPEC"), false);
     const int64_t tr64 = pf_env_i64("STRATA_PF_MOE_TR64", 0);
     f.pf_moe_tr64 = (tr64 > 0) ? tr64 : 0;
     {
@@ -402,20 +388,9 @@ inline PrefillEnvFlags load_prefill_env_flags() noexcept {
     }
     f.pf_split_mtp_batch = pf_env_bool("STRATA_PF_SPLIT_MTP_BATCH", false);
     f.pf_lm_later_vram = pf_env_bool("STRATA_PF_LM_LATER_VRAM", false);
-    {
-        const char* q4v3_s = std::getenv("STRATA_PF_QSA_Q4_V3");
-        if (q4v3_s != nullptr && q4v3_s[0] != '\0') {
-            if (std::strcmp(q4v3_s, "true") == 0 || std::strcmp(q4v3_s, "TRUE") == 0 ||
-                std::strcmp(q4v3_s, "on") == 0 || std::strcmp(q4v3_s, "ON") == 0) {
-                f.pf_qsa_q4_v3 = 1;
-            } else {
-                const int64_t v = pf_env_i64("STRATA_PF_QSA_Q4_V3", 0);
-                f.pf_qsa_q4_v3 = static_cast<int>(std::clamp<int64_t>(v, 0, 4));
-            }
-        }
-    }
-    f.qsa_zs_pf_fused_topk = pf_env_bool("STRATA_QSA_ZS_PF_FUSED_TOPK", false);
-    f.qsa_zs_pf_u16 = pf_env_bool("STRATA_QSA_ZS_PF_U16", false);
+    f.pf_qsa_q4_v3 = env_alias_mode(env_var("STRATA_PF_QSA_Q4_TC_MODE"), env_var("STRATA_PF_QSA_Q4_V3"), 0, 4);
+    f.qsa_zs_pf_fused_topk = env_alias_bool(env_var("STRATA_QSA_INPLACE_PF_FUSED_TOPK"), env_var("STRATA_QSA_ZS_PF_FUSED_TOPK"), false);
+    f.qsa_zs_pf_u16 = env_alias_bool(env_var("STRATA_QSA_INPLACE_PF_U16"), env_var("STRATA_QSA_ZS_PF_U16"), false);
     f.pf_hc_upmix_q8 = pf_env_bool("STRATA_PF_HC_UPMIX_Q8", false);
     f.pf_w8i8_kgrp_force_sm89 = pf_env_bool("STRATA_PF_W8I8_KGRP_FORCE_SM89", false);
     f.pf_gemm_w8a8_on = pf_env_i64("STRATA_PF_GEMM_W8A8", 0) > 0;
@@ -423,7 +398,7 @@ inline PrefillEnvFlags load_prefill_env_flags() noexcept {
     f.pf_w8i8_kgrp_cache_mib = (kcache > 0) ? kcache : 0;
     const int64_t krsv = pf_env_i64("STRATA_PF_W8I8_KGRP_RESERVE_MIB", 1024);
     f.pf_w8i8_kgrp_reserve_mib = (krsv >= 0) ? krsv : 1024;
-    const int64_t dm_min = pf_env_i64("STRATA_PF_DM16_MIN_T", 256);
+    const int64_t dm_min = env_alias_i64(env_var("STRATA_PF_MOE_FP16_OUT_MIN_T"), env_var("STRATA_PF_DM16_MIN_T"), 256);
     f.pf_dm16_min_t = (dm_min >= 0) ? dm_min : 256;
     const int64_t pf_cg = pf_env_i64("STRATA_PF_CUDA_GRAPH", 0);
     f.pf_cuda_graph = (pf_cg > 0) ? pf_cg : 0;

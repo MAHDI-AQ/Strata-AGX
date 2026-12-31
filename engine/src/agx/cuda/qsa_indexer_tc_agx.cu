@@ -12,7 +12,7 @@
 #include "strata/agx/cuda_capture_guard.hpp"
 #include "strata/agx/env.hpp"
 #include "strata/agx/qsa_indexer_tc.hpp"
-#include "strata/agx/vulcan_sparsity_qsa_s4.hpp"
+#include "strata/agx/qsa_coarse_s4.hpp"
 #include "strata/core/on_device.hpp"
 
 #include <cuda_runtime.h>
@@ -1531,7 +1531,7 @@ void qsa_indexer_tc_release_device(int device) noexcept {
 }
 
 void qsa_indexer_tc_release_pooled(const float* pooled) noexcept {
-    vulcan_qsa_s4_release_pooled(pooled);
+    agx_qsa_s4_release_pooled(pooled);
     if (pooled == nullptr) return;
     auto& reg = registry();
     std::lock_guard<std::mutex> lk(reg.mu);
@@ -1552,8 +1552,8 @@ void qsa_indexer_tc_release_pooled(const float* pooled) noexcept {
 }
 
 void qsa_indexer_tc_on_zero_pooled(const float* pooled, void* stream) noexcept {
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0) {
-        vulcan_qsa_s4_on_zero_pooled(pooled, stream);
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0) {
+        agx_qsa_s4_on_zero_pooled(pooled, stream);
     }
     if (!qsa_indexer_tc_enabled() || pooled == nullptr) return;
     auto& reg = registry();
@@ -1576,8 +1576,8 @@ void qsa_indexer_tc_on_zero_pooled(const float* pooled, void* stream) noexcept {
 
 void qsa_indexer_tc_on_resync_pooled(const float* pooled, int64_t row_begin, int64_t row_count,
                                      void* stream, bool sync_stream) noexcept {
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0) {
-        vulcan_qsa_s4_on_resync_pooled(pooled, row_begin, row_count, stream, sync_stream);
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0) {
+        agx_qsa_s4_on_resync_pooled(pooled, row_begin, row_count, stream, sync_stream);
     }
     if (!qsa_indexer_tc_enabled() || !ptr_aligned16(pooled) || row_begin < 0 || row_count <= 0) return;
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
@@ -1609,8 +1609,8 @@ void qsa_indexer_tc_on_resync_pooled(const float* pooled, int64_t row_begin, int
 void qsa_indexer_tc_on_append_steps(const int32_t* relative_pos_device, int pos_stride, int n_steps,
                                     const strata::kernels::QsaIndexerBuffers& b, int64_t max_cells,
                                     void* stream) noexcept {
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0) {
-        vulcan_qsa_s4_on_append_steps(relative_pos_device, pos_stride, n_steps, b, max_cells, stream);
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0) {
+        agx_qsa_s4_on_append_steps(relative_pos_device, pos_stride, n_steps, b, max_cells, stream);
     }
     if (!qsa_indexer_tc_enabled() || !ptr_aligned16(b.pooled) || b.page_table != nullptr || n_steps <= 0 || stream == nullptr) return;
     int dev = 0;
@@ -1639,8 +1639,8 @@ void qsa_indexer_tc_on_append_steps(const int32_t* relative_pos_device, int pos_
 void qsa_indexer_tc_on_append_batch(int64_t n, int64_t p0,
                                     const strata::kernels::QsaIndexerBuffers& b, int64_t max_cells,
                                     void* stream) noexcept {
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0) {
-        vulcan_qsa_s4_on_append_batch(n, p0, b, max_cells, stream);
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0) {
+        agx_qsa_s4_on_append_batch(n, p0, b, max_cells, stream);
     }
     if (!qsa_indexer_tc_enabled() || !ptr_aligned16(b.pooled) || b.page_table != nullptr || n <= 0 || stream == nullptr) return;
     int dev = 0;
@@ -1670,8 +1670,8 @@ void qsa_indexer_tc_on_append_batch(int64_t n, int64_t p0,
 void qsa_indexer_tc_on_append_groups(const int32_t* pos, int pos_stride,
                                      const strata::kernels::QsaIndexerAppendGroups& groups,
                                      void* stream) noexcept {
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0) {
-        vulcan_qsa_s4_on_append_groups(pos, pos_stride, groups, stream);
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0) {
+        agx_qsa_s4_on_append_groups(pos, pos_stride, groups, stream);
     }
     if (!qsa_indexer_tc_enabled() || groups.ng <= 0 || stream == nullptr) return;
     int dev = 0;
@@ -1711,8 +1711,8 @@ void qsa_indexer_tc_on_append_groups(const int32_t* pos, int pos_stride,
 
 void qsa_indexer_tc_on_commit_groups(const strata::kernels::QsaIndexerCommitGroups& groups,
                                      void* stream) noexcept {
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0) {
-        vulcan_qsa_s4_on_commit_groups(groups, stream);
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0) {
+        agx_qsa_s4_on_commit_groups(groups, stream);
     }
     if (!qsa_indexer_tc_enabled() || groups.ng <= 0 || stream == nullptr) return;
     int dev = 0;
@@ -1753,8 +1753,8 @@ void qsa_indexer_tc_on_commit_groups(const strata::kernels::QsaIndexerCommitGrou
 void qsa_indexer_tc_on_append_layers(const int32_t* relative_pos_device, int pos_stride, int n_steps,
                                      const strata::kernels::QsaIndexerLayers& layers, int n_layers,
                                      int64_t max_cells, void* stream) noexcept {
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0) {
-        vulcan_qsa_s4_on_append_layers(relative_pos_device, pos_stride, n_steps, layers, n_layers, max_cells, stream);
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0) {
+        agx_qsa_s4_on_append_layers(relative_pos_device, pos_stride, n_steps, layers, n_layers, max_cells, stream);
     }
     if (!qsa_indexer_tc_enabled() || n_layers <= 0 || n_steps <= 0 || stream == nullptr) return;
     int dev = 0;

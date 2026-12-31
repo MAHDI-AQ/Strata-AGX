@@ -1289,7 +1289,7 @@ bool try_commit_mega_indirect_agx(
 bool try_commit_mega_stage_agx(const CommitMegaParamAgx& param, void* stream) noexcept {
     if (!env().fuse_commit_mega) return false;
     if (param.n_qsa_entries > 0) {
-        if (env().vulcan_qsa_coarse_s4 > 0) return false;
+        if (env().qsa_coarse_s4 > 0) return false;
         if (strata::kernels::e12_decode::e12_decode_enabled()) return false;
         if (strata::kernels::rope_table_opted_in()) return false;
         bool any_unpaged = false;

@@ -21,8 +21,8 @@
 #include "strata/agx/qsa_flashdec_worksteal.hpp"
 #include "strata/agx/sm86_l2_policy.hpp"
 #include "strata/agx/split_head_tp_agx.hpp"
-#include "strata/agx/vulcan_sfu_ldc_l2_policy.hpp"
-#include "strata/agx/vulcan_sparsity_qsa_s4.hpp"
+#include "strata/agx/split_l2_policy.hpp"
+#include "strata/agx/qsa_coarse_s4.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/on_device.hpp"
@@ -700,11 +700,11 @@ void verifier_on_init_agx(ExtPtr<VerifierExt>& ext, int device, int64_t lb, int6
         hot_arch_ok &&
         l2_hot_arena_query_device_agx(device, hot_base, hot_bytes, &hot_count) &&
         hot_base != nullptr && hot_bytes > 0u && hot_bytes <= kL2HotArenaHardCapBytes;
-    const bool split_l2_on = env().vulcan_l2_persist || hot_arena_ok;
+    const bool split_l2_on = env().l2_persist_split || hot_arena_ok;
     const int64_t hot_ceil_mib =
         static_cast<int64_t>((hot_bytes + (size_t(1) << 20) - 1u) >> 20);
     const int64_t split_l2_mib =
-        hot_arena_ok ? hot_ceil_mib : env().vulcan_l2_persist_mib;
+        hot_arena_ok ? hot_ceil_mib : env().l2_persist_split_mib;
     const size_t armed_set_aside = l2_arbiter_init_device_agx(device, split_l2_on, split_l2_mib);
     if (hot_arena_ok && armed_set_aside > 0u) {
         ext->l2_hot_base  = hot_base;
@@ -725,8 +725,8 @@ void verifier_on_init_agx(ExtPtr<VerifierExt>& ext, int device, int64_t lb, int6
     }
     sm86_sync_w64_l2_ef_dev(device);
     // Pre-allocate CUDA-graph-capturable INT4 s4 coarse QSA scratch (0 B when off or Zero-Shadow active).
-    if (env().vulcan_qsa_coarse_s4 > 0 && env().qsa_indexer_tc_zeroshadow == kQsaZsOff && ext->cc >= 80) {
-        (void) cuda::vulcan_qsa_s4_prepare_scratch(device, kQsaTcMaxQueries, 65538);
+    if (env().qsa_coarse_s4 > 0 && env().qsa_indexer_tc_zeroshadow == kQsaZsOff && ext->cc >= 80) {
+        (void) cuda::agx_qsa_s4_prepare_scratch(device, kQsaTcMaxQueries, 65538);
     }
     // Pre-allocate mapped host-pinned MoE verify truncation / canonical pad descriptor outside CUDA graph capture (0 B when off).
     if ((env().verify_moe_trunc_tau > 0.0f || env().graph_collapse_mode >= 2) && ext->h_moe_trunc == nullptr) {
@@ -766,9 +766,9 @@ void verifier_on_destroy_agx(ExtPtr<VerifierExt>& ext) noexcept {
     if (ext) {
         cuda::qsa_indexer_tc_release_device(ext->device);
         cuda::qsa_zs_release_device(ext->device);
-        cuda::vulcan_qsa_s4_release_device(ext->device);
+        cuda::agx_qsa_s4_release_device(ext->device);
         l2_arbiter_teardown_device_agx(ext->device);
-        vulcan_l2_teardown_device_agx(ext->device);
+        split_l2_teardown_device_agx(ext->device);
     }
     ext.reset();
 }
@@ -787,17 +787,17 @@ bool verifier_sm86_l2_begin_window_agx(ExtPtr<VerifierExt>& ext, const void* bas
         return false;
     }
     const bool enabled =
-        (prefill_env().sm86_l2_persist_kib > 0) || (env().l2_persist_mib > 0ull) || env().vulcan_l2_persist;
+        (prefill_env().sm86_l2_persist_kib > 0) || (env().l2_persist_mib > 0ull) || env().l2_persist_split;
     if (!enabled) return false;
     return l2_arbiter_apply_window_agx(
-        ext->device, stream, base_ptr, hot_bytes, env().vulcan_l2_persist, env().vulcan_l2_persist_mib);
+        ext->device, stream, base_ptr, hot_bytes, env().l2_persist_split, env().l2_persist_split_mib);
 }
 
 void verifier_sm86_l2_end_window_agx(ExtPtr<VerifierExt>& ext, void* stream) noexcept {
     if (!ext || stream == nullptr) return;
     const bool hot_active = (ext->l2_hot_base != nullptr && ext->l2_hot_bytes >= kL2ArbiterLineBytes);
     const bool enabled =
-        hot_active || (prefill_env().sm86_l2_persist_kib > 0) || (env().l2_persist_mib > 0ull) || env().vulcan_l2_persist;
+        hot_active || (prefill_env().sm86_l2_persist_kib > 0) || (env().l2_persist_mib > 0ull) || env().l2_persist_split;
     if (!enabled) return;
     l2_arbiter_reset_window_agx(ext->device, stream);
 }
@@ -2275,8 +2275,8 @@ bool verifier_try_qsa_indexer_tc_select_groups_agx(const strata::kernels::QsaSco
         cuda::try_qsa_zs_select_groups(groups, q_idx, steps, max_blocks, cap, s, ids, stream)) {
         return true;
     }
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0 &&
-        cuda::try_vulcan_qsa_s4_select_groups(groups, q_idx, steps, max_blocks, cap, s, ids, stream)) {
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0 &&
+        cuda::try_agx_qsa_s4_select_groups(groups, q_idx, steps, max_blocks, cap, s, ids, stream)) {
         return true;
     }
     if (env().qsa_indexer_tc == kQsaTcOff) return false;
@@ -2292,8 +2292,8 @@ bool verifier_try_qsa_indexer_tc_select_slots_agx(const float* const* pooled, co
         cuda::try_qsa_zs_select_slots(pooled, dead, q_idx, steps, nq, max_blocks, cap, s, ids, stream)) {
         return true;
     }
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0 &&
-        cuda::try_vulcan_qsa_s4_select_slots(pooled, dead, q_idx, steps, nq, max_blocks, cap, s, ids, stream)) {
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0 &&
+        cuda::try_agx_qsa_s4_select_slots(pooled, dead, q_idx, steps, nq, max_blocks, cap, s, ids, stream)) {
         return true;
     }
     if (env().qsa_indexer_tc == kQsaTcOff) return false;
@@ -2309,8 +2309,8 @@ bool verifier_try_qsa_indexer_tc_select_single_agx(const float* pooled, const fl
         cuda::try_qsa_zs_select_single(pooled, dead, q_idx, steps, nq, max_blocks, cap, s, ids, stream)) {
         return true;
     }
-    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().vulcan_qsa_coarse_s4 > 0 &&
-        cuda::try_vulcan_qsa_s4_select_single(pooled, dead, q_idx, steps, nq, max_blocks, cap, s, ids, stream)) {
+    if (env().qsa_indexer_tc_zeroshadow == kQsaZsOff && env().qsa_coarse_s4 > 0 &&
+        cuda::try_agx_qsa_s4_select_single(pooled, dead, q_idx, steps, nq, max_blocks, cap, s, ids, stream)) {
         return true;
     }
     if (env().qsa_indexer_tc == kQsaTcOff) return false;
@@ -3361,7 +3361,7 @@ bool verifier_try_commit_mega_batch_agx(
     if (n_qsa_stage > 0) {
         if (n_qsa_stage > cuda::kCommitMegaMaxQsaLayers ||
             n_qsa_stage * static_cast<int64_t>(p.n_runs) > cuda::kCommitMegaMaxQsaEntries ||
-            env().vulcan_qsa_coarse_s4 > 0 ||
+            env().qsa_coarse_s4 > 0 ||
             strata::kernels::e12_decode::e12_decode_enabled() ||
             strata::kernels::rope_table_opted_in()) {
             split_qsa_fallback = true;
@@ -3862,7 +3862,7 @@ bool verifier_indirect_prepare_launch_agx(
     }
     // Fail closed for incompatible legacy modes (shadow-TC without Zero-Shadow, coarse INT4 S4, E12, rope_table, GDN ReplaySSM-L16 non-DeltaLog).
     if ((env().qsa_indexer_tc != 0 && env().qsa_indexer_tc_zeroshadow == 0) ||
-        env().vulcan_qsa_coarse_s4 > 0 || strata::kernels::e12_decode::e12_decode_enabled() ||
+        env().qsa_coarse_s4 > 0 || strata::kernels::e12_decode::e12_decode_enabled() ||
         strata::kernels::rope_table_opted_in()) {
         return false;
     }

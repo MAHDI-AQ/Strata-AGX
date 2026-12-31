@@ -11,7 +11,7 @@
 #ifdef STRATA_VIT_GPU
 #include "vit_gpu.h"
 #endif
-#include "../../../../engine/include/strata/agx/vulcan_vision_tex_dma_prep.hpp"
+#include "../../../../engine/include/strata/agx/vision_tex_prep.hpp"
 
 #include <algorithm>
 #include "../../../../engine/include/strata/agx/vision_graph_pipeline.hpp"
@@ -132,14 +132,14 @@ int own_reader_run(const OwnReaderOptions& o) {
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
-        if (STRATA_AGX_VULCAN_ENCB_TRY(line, geo, o, encode, agx_delta_rt, gpu)) continue;
+        if (STRATA_AGX_VISION_ENCB_TRY(line, geo, o, encode, agx_delta_rt, gpu)) continue;
         std::string img, out;
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         STRATA_AGX_VISION_ZERO_COPY_SCOPE(gpu, out, o.out_shm);
         const auto t0 = clock::now();
         std::vector<float> rows; int nx = 0, ny = 0; bool tex_done = false;
-#if defined(STRATA_AGX_VULCAN_VISION_TEX) && defined(STRATA_VIT_CUDA)
-        if (gpu && strata::agx::vulcan_vision_tex_hw_enabled()) tex_done = gpu->encode_file_tex_hw(img, o.min_tokens, o.max_tokens, rows, nx, ny, err);
+#if defined(STRATA_AGX_VISION_TEX_HW) && defined(STRATA_VIT_CUDA)
+        if (gpu && strata::agx::agx_vision_tex_hw_enabled()) tex_done = gpu->encode_file_tex_hw(img, o.min_tokens, o.max_tokens, rows, nx, ny, err);
 #endif
         if (!tex_done) {
         ImageU8 src;

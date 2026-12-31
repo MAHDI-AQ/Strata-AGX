@@ -22,9 +22,17 @@
       "status": "opt-in",
       "note": "Opt-in max consecutive short text admissions before yielding one admission turn to queued vision requests under STRATA_ADMIT_SHORT_FIRST (default 0 = off)."
     },
+    "STRATA_AGX_ARCH_DEFAULTS_FILTER": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_AGX_RULING4. Opt-in GPU-architecture default-switch filter for AGX runtime; keeps upstream nv_defaults_test intact when unset."
+    },
     "STRATA_AGX_RULING4": {
       "status": "opt-in",
       "note": "Opt-in GPU-architecture default-switch filter for AGX runtime; keeps upstream nv_defaults_test intact when unset."
+    },
+    "STRATA_AMPERE_TILE_SPEC": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SM86_TILE_SPEC. Opt-in Ampere sm_86 82-SM tile specialization enabling 4-CTA/SM wave-aligned W8I8 K_GRP=32 dense tiles for N <= 512 and TR=64 MoE prefill tiles for avg rows/expert <= 72 (default 0 = off)."
     },
     "STRATA_ASGI_MAX_BODY_MIB": {
       "status": "opt-in",
@@ -193,6 +201,10 @@
     "STRATA_CONVERSATION_CACHE_DIR": {
       "status": "opt-in",
       "note": "Serving-plane directory path for persistent NVMe conversation caches in terminal/serve/nvme_reaper.py."
+    },
+    "STRATA_CUDA_GREEN_CTX": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SM86_GREEN_CTX. Opt-in separate-graph CUDA Green Context SM partition spec (e.g. 70,12 on 82-SM sm_86 GA102, 96,32 or 112,16 on 128-SM sm_89 AD102, or auto), live-wired into single-GPU and multi-stage PP2/PP4 Green Context prefill SM resolution when STRATA_GREEN_PREFILL_SMS is unset, with zero cross-Green-Context graph edges and graceful fallback on unsupported drivers/WDDM (default off)."
     },
     "STRATA_DC_DIRECT_WRITE": {
       "status": "opt-in",
@@ -511,6 +523,10 @@
       "status": "opt-in",
       "note": "Opt-in RHT-256 TurboQuant KV compression mode (0=off default, 1=TQ4_prod 3+1bK/4bV, 2=TQ4_mse 4bK/4bV, 3=TQ35_prod 3+1bK/3bV, 4=TQ3_prod 2+1bK/3bV, 5=TQ4_qjl 4+1bK/4bV, 6=TQ3_mse 3bK/3bV) with Beta(256) Lloyd-Max codebooks and Orthogonal SRHT-QJL residual correction."
     },
+    "STRATA_L2_EVICT_FIRST": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SM86_L2_EVICT_FIRST. Opt-in sm_80+ PTX cp.async.cg.shared.global.L2::128B prefetch weight loads (no .L2::cache_hint or .EF on cp.async for sm_86 safety; legacy env name retained for compatibility) in W64_TC MoE kernels on sm_86 and sm_89 (also honored via STRATA_MOE_RO_EVICT_FIRST=1; default 0 = off)."
+    },
     "STRATA_L2_EVICT_LAST_HOT": {
       "status": "opt-in",
       "note": "Opt-in zero-arena sm_80+ L2::evict_last cache-hint pinning and 128-SM grid saturation for router and shared-expert decode kernels (default 0 = off; 0.0-ULP)."
@@ -519,9 +535,21 @@
       "status": "opt-in",
       "note": "Opt-in unified L2 policy arbiter (missProp=Normal) with contiguous MTP drafter dense weight cudaAccessPolicyWindow pinning on Ada L2 (default 0 = off)."
     },
+    "STRATA_L2_PERSIST_GUARD_MIB": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SM86_L2_PERSIST_MIB. Opt-in persisting L2 cache set-aside budget (integer or fractional MiB e.g. 3.5, 2.5) with hard <= 3.5 MiB anti-thrash ceiling on L2 <= 8 MiB GPUs (e.g. GA102 6 MiB L2) and WDDM-safe no-op fallback (default 0 = off)."
+    },
     "STRATA_L2_PERSIST_MIB": {
       "status": "opt-in",
       "note": "Opt-in per-device L2 persisting cache set-aside budget in MiB (default 0 = off; strictly clamped to hardware persistingL2CacheMaxSize such as 49.5 MiB on AD102 / 4.125 MiB on GA102)."
+    },
+    "STRATA_L2_PERSIST_SPLIT": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_VULCAN_L2_PERSIST. Opt-in partition-aware Split-L2 persistence policy capping GA102 (2x3 MiB split L2) at <= 2.8 MiB and AD102 (72 MiB unified L2) at 48-54 MiB without stomping existing limits (default 0 = off)."
+    },
+    "STRATA_L2_PERSIST_SPLIT_MIB": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_VULCAN_L2_PERSIST_MIB. Optional MiB override for STRATA_VULCAN_L2_PERSIST (0 = architecture auto; clamped strictly to <= 2.8 MiB on GA102 and <= 54 MiB on AD102)."
     },
     "STRATA_LORA_D2D_HEADROOM_MIB": {
       "status": "opt-in",
@@ -582,6 +610,18 @@
     "STRATA_MOE_SH9_W32": {
       "status": "opt-in",
       "note": "Opt-in 0-ULP Q8_0 INT8 Tensor Core fused shared-expert path (Gate+Up+SwiGLU->Q8_1 + Down, BN=16) for T<=32 decode windows, cutting shared-expert weight reads 4x at T=17..32 and widening lfuse gate eligibility to T<=32 (default 0 = off; 1 = T=17..32 or non-SH9, 2 = all T=1..32 non-SH9)."
+    },
+    "STRATA_MOE_SHORT_MMA_OVLP_MODE": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_VULCAN_TRIPLE_PIPE. Opt-in overlapped LOP3+PRMT || IMMA/HMMA || LDGSTS fused dequant-GEMV microkernels for Q4_K and IQ4_XS with 0-ULP integer dot parity (default 0 = off; env name kept for backward compatibility)."
+    },
+    "STRATA_MOE_W64_EXACT_4CTA": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SM86_W64_EXACT_4CTA. Opt-in dual-arch (sm_86 & sm_89) 0-spill 4-CTA/SM (<= 24,576 B SMEM) 0-ULP W64_TC=10 exact Gate/Up (IQ4_XS, Q4_K, Q3_K, Q2_K) and Down (IQ4_XS, Q4_K) kernels using cp.async.cg.shared.global.L2::128B prefetch (no .L2::cache_hint on cp.async; 0 = upstream-identical, 1 = 4-CTA exact keeping upstream buckets, 2 = 4-CTA exact + silicon-calibrated per-quant min_cnt)."
+    },
+    "STRATA_MOE_W64_PIPE_OVERLAP": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_MOE_W64_TRIPLE_PIPE. Opt-in 2-stage SMEM with overlapped LDGSTS || PRMT+LOP3 dequant || IMMA, 0-spill 4-CTA/SM 0-ULP W64_TC=10 exact Gate/Up and Down kernels for IQ4_XS and Q4_K on sm_86 and sm_89 (default 0 = off; env name kept for backward compatibility)."
     },
     "STRATA_MOE_W64_TC_MIN_ENT": {
       "status": "opt-in",
@@ -763,6 +803,10 @@
       "status": "opt-in",
       "note": "Opt-in inter-stage prefill handoff precision mode (0 = exact 0-ULP FP32 default, 1 = raw 7-bit BF16, 2 = diagnostic per-stream pow2-scaled FP16 e5m10)."
     },
+    "STRATA_PF_HANDOFF_WC": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SM86_PF_HANDOFF_WC. Opt-in double-buffered pinned/WC Zero-D2D and pipelined-DMA streaming prefill handoff channel live-wired on non-P2P host-staged hops on sm_86 & sm_89 with separate non-WC coherent release/acquire slice semaphores (0 = off/upstream-identical, 1 = exact 0-ULP FP32 Pipelined-DMA, 2 = per-stream pow2-FP16 Pipelined-DMA 2x wire cut, 3 = exact 0-ULP FP32 Zero-D2D kernel, 4 = per-stream pow2-FP16 Zero-D2D kernel)."
+    },
     "STRATA_PF_HC_DOWN_SILU_BF16": {
       "status": "opt-in",
       "note": "Opt-in fused BF16->FP32 Tensor Core MMA + SiLU -> lo16 prefill hyper-connection down-projection sidecar (default 0)."
@@ -787,6 +831,14 @@
       "status": "opt-in",
       "note": "Optional quant bitmask forcing selected formats onto 2-CTA/SM INT8 TC under STRATA_PF_MOE_HYBRID_DISPATCH=1 (default 0 = auto quant-pair crossover; bits: 0=IQ4_XS, 1=Q4_K, 2=Q5_K, 3=Q3_K, 4=Q2_K, 5=Q2_0)."
     },
+    "STRATA_PF_MOE_FP16_OUT": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_PF_E4M3_DM16. Opt-in E4M3 DM16 prefill kernel path in AGX sidecar."
+    },
+    "STRATA_PF_MOE_FP16_OUT_MIN_T": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_PF_DM16_MIN_T. Minimum prompt token count T for opt-in FP16 Down (DM16) MoE output in AGX sidecar (default 256 for short-prompt precision)."
+    },
     "STRATA_PF_MOE_HYBRID_DISPATCH": {
       "status": "opt-in",
       "note": "Opt-in per-layer 2D (quant_pair, n_rows) hybrid MoE prefill dispatcher routing short IQ4_XS batches to KQP-fast and long/K-quant batches to upgraded 2-CTA INT8 TC (default 0 = upstream)."
@@ -794,6 +846,14 @@
     "STRATA_PF_MOE_HYBRID_TR64_MAX_T": {
       "status": "opt-in",
       "note": "Token-count threshold under STRATA_PF_MOE_HYBRID_DISPATCH=1 below which IQ4_XS delegates to KQP-fast and K-quant layers use TR=64 tiles (default 1024)."
+    },
+    "STRATA_PF_MOE_I8TC_BN128": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_PF_MOE_KSCALAR_V3_BN128. Canonical alias for STRATA_PF_MOE_KSCALAR_V3_BN128."
+    },
+    "STRATA_PF_MOE_I8TC_MODE": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_PF_MOE_KSCALAR_V3. Opt-in 4W x 2T (BM=64, BN=64, BK=256) 16B-aligned cp.async.cg raw-superblock MoE prefill INT8 Tensor Core kernel with deterministic SMEM prefix-sum persistent grid (0 global atomics) and 2-FFMA scale collapse across IQ4_XS and Q4_K pairs (default 0 = off)."
     },
     "STRATA_PF_MOE_I8_2CTA": {
       "status": "opt-in",
@@ -826,6 +886,10 @@
     "STRATA_PF_QSA_GATE_EPILOGUE": {
       "status": "opt-in",
       "note": "Opt-in shared-KV Tensor-Core QSA prompt attention with in-epilogue FWHT-256 un-rotation and sigmoid attention gate into FP16."
+    },
+    "STRATA_PF_QSA_Q4_TC_MODE": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_PF_QSA_Q4_V3. Opt-in 4-warp/CTA Q4_0 V3 transposed Tensor-Core QSA prompt attention with 9x16B L2-cached cp.async.ca and fused FWHT-256 + sigmoid gate epilogue (0=off, 1=Ozaki exact, 2=1-pass FP16)."
     },
     "STRATA_PF_QSA_Q4_V3": {
       "status": "opt-in",
@@ -882,6 +946,10 @@
     "STRATA_PLE_HUGEPAGE_RAM": {
       "status": "opt-in",
       "note": "Opt-in hugepage host allocation for PLE staging buffers."
+    },
+    "STRATA_PLE_POSTOPS_COALESCED_24CTA": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_PLE_POSTOPS_FAST. Opt-in fused PLE post-op path in AGX runtime."
     },
     "STRATA_PLE_POSTOPS_FAST": {
       "status": "opt-in",
@@ -959,9 +1027,25 @@
       "status": "opt-in",
       "note": "Opt-in Tensor-Core QSA sparse indexer block scoring (sm_86/sm_89 INT8 K_GRP=32 mma.m16n8k32 or sm_89 FP8 E4M3) with .L2::evict_first key streaming and fused In-Register Warp Bitonic Top-K (0=off, 1=INT8+exact rescore, 2=sm_89 FP8+exact rescore, 3=INT8 fast, 4=FP8 fast)."
     },
+    "STRATA_QSA_INDEXER_TC_INPLACE": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_QSA_INDEXER_TC_ZEROSHADOW. Opt-in Zero-Shadow Negative-VRAM In-Place QSA TC Indexer replacing 512 B/block FP32 idx_pooled in-place with packed INT8 K_GRP=32 (1=144 B/block, -71.9% pooled VRAM, 3.56x less DRAM, full-rate IMMA.16832) or FP16 (2=256 B/block, -50.0% pooled VRAM, 2.00x less DRAM, HMMA.16816) + 0-CALL 10-bit Histogram Top-K (0=off default)."
+    },
     "STRATA_QSA_INDEXER_TC_ZEROSHADOW": {
       "status": "opt-in",
       "note": "Opt-in Zero-Shadow Negative-VRAM In-Place QSA TC Indexer replacing 512 B/block FP32 idx_pooled in-place with packed INT8 K_GRP=32 (1=144 B/block, -71.9% pooled VRAM, 3.56x less DRAM, full-rate IMMA.16832) or FP16 (2=256 B/block, -50.0% pooled VRAM, 2.00x less DRAM, HMMA.16816) + 0-CALL 10-bit Histogram Top-K (0=off default)."
+    },
+    "STRATA_QSA_INPLACE_PF_FUSED_TOPK": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_QSA_ZS_PF_FUSED_TOPK. Opt-in Zero-Shadow 2-pass zero-DRAM-scores prefill Top-K selector using cp.async.ca TC scoring, warp-coalesced 10-bit coarse histogram, and super-tile pruned band-only exact emit inside m.sel_scores scratch (default 0)."
+    },
+    "STRATA_QSA_INPLACE_PF_TILED": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_QSA_ZS_PF_TILED. Opt-in QM=32 tiled Zero-Shadow INT8/FP16 prefill block scorer (16x key reuse via m16n8k32 INT8 IMMA / m16n8k16 FP16 HMMA) dispatched for nq >= 16 under STRATA_QSA_INDEXER_TC_ZEROSHADOW (default 0)."
+    },
+    "STRATA_QSA_INPLACE_PF_U16": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_QSA_ZS_PF_U16. Canonical alias for STRATA_QSA_ZS_PF_U16."
     },
     "STRATA_QSA_SMEM_CARVEOUT": {
       "status": "opt-in",
@@ -1004,6 +1088,10 @@
       "retired_in": "v0.2.43-agx",
       "note": "Legacy read-window guard superseded by automatic multi-stage --layer-split enforcement in engine/src/agx/core/prefill_agx.cpp:2157 (not read directly by env.cpp)."
     },
+    "STRATA_ROUTER_BATCHED_256X8": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SM86_ROUTER_BATCHED. Opt-in 0-ULP batched 256x8 router_top10_fast_kernel unlock on Ampere sm_86 without enabling non-0-ULP #8211 flags (default 0 = off)."
+    },
     "STRATA_ROUTER_FUSED_WIDE": {
       "status": "opt-in",
       "note": "Opt-in single-launch 0-ULP fused 256-expert BF16 router GEMV + shared-expert gate aux + top-8 + all-resident bucket plan covering decode windows n=1..32 (default 0 = off)."
@@ -1027,6 +1115,18 @@
     "STRATA_SH9_MAX_N": {
       "status": "opt-in",
       "note": "Opt-in maximum verify window width (1..16, default 0 = upstream) for 9th-route fused shared-expert decode (SH9) on sm_80+ GPUs, widening both verify.cpp and iq_kernels.cu together."
+    },
+    "STRATA_SHARED_EXPERT_ADA_ALL": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SH9_ADA_ALL. Opt-in flag enabling 9th-route fused shared-expert decode (SH9) across all eligible IQ4_XS/Q4_K/Q5_K/Q6_K/Q8_0 layers up to T=16 on sm_80+ GPUs (default 0 = upstream)."
+    },
+    "STRATA_SHARED_EXPERT_MAX_N": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SH9_MAX_N. Opt-in maximum verify window width (1..16, default 0 = upstream) for 9th-route fused shared-expert decode (SH9) on sm_80+ GPUs, widening both verify.cpp and iq_kernels.cu together."
+    },
+    "STRATA_SHARED_EXPERT_Q8TC_W32": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_MOE_SH9_W32. Opt-in 0-ULP Q8_0 INT8 Tensor Core fused shared-expert path (Gate+Up+SwiGLU->Q8_1 + Down, BN=16) for T<=32 decode windows, cutting shared-expert weight reads 4x at T=17..32 and widening lfuse gate eligibility to T<=32 (default 0 = off; 1 = T=17..32 or non-SH9, 2 = all T=1..32 non-SH9)."
     },
     "STRATA_SHARED_KV_BATCH_PREP": {
       "status": "opt-in",
@@ -1248,6 +1348,14 @@
       "status": "opt-in",
       "note": "Opt-in same-GPU cudaIpcMemHandle_t fast path for vision embedding transfer; verified via physical PCI Bus ID and fails closed back to POSIX shm across devices or under WSL2 /dev/dxg."
     },
+    "STRATA_VISION_DMA_CE": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_VULCAN_DMA_CE. Opt-in dedicated hardware DMA Copy Engine asynchronous stream router for bulk cross-bus H2D/D2H/P2P transfers >= min_kib with bounded pinned bounce staging and zero SM contention (default 0 = off)."
+    },
+    "STRATA_VISION_DMA_CE_MIN_KIB": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_VULCAN_DMA_CE_MIN_KIB. Payload crossover threshold in KiB for STRATA_VULCAN_DMA_CE (default 64; env parser clamps 16..4096 matching engine env.cpp, while the DMA CE router enforces a 32 KiB hard floor via max(32 KiB, min_kib * 1024); smaller transfers remain on inline SM/stream paths)."
+    },
     "STRATA_VISION_DYNAMIC_BATCH": {
       "status": "opt-in",
       "note": "Opt-in multi-agent dynamic ViT micro-batching coalescing concurrent arrivals into ragged cu_seqlens dispatches (default 0 = off)."
@@ -1267,6 +1375,10 @@
     "STRATA_VISION_IDLE_S": {
       "status": "opt-in",
       "note": "Serving-plane idle timeout in seconds before unloading the lazy vision encoder in terminal/serve/agx/vision_lazy.py."
+    },
+    "STRATA_VISION_IPC_BINARY": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_BGENI_BINARY_IPC. Opt-in binary int32 LE BGENIB framing for vision requests replacing ASCII token-ID lists (default 0 = off; fail-closed fallback to BGENI)."
     },
     "STRATA_VISION_LAZY": {
       "status": "opt-in",
@@ -1391,6 +1503,10 @@
     "STRATA_VULCAN_TRIPLE_PIPE": {
       "status": "opt-in",
       "note": "Opt-in overlapped LOP3+PRMT || IMMA/HMMA || LDGSTS fused dequant-GEMV microkernels for Q4_K and IQ4_XS with 0-ULP integer dot parity (default 0 = off; env name kept for backward compatibility)."
+    },
+    "STRATA_WDDM_LOCKFREE_DEC_HANDOFF": {
+      "status": "opt-in",
+      "note": "Canonical alias for STRATA_SM86_WDDM_LOCKFREE_DEC. Opt-in single-CTA WDDM lock-free decode stage handoff fusing wait_handoff and 4x-unrolled coherent FP32 unpack (CONST=0) into one CUDA Graph node paired with streaming release-publish (default 0 = off)."
     },
     "STRATA_X570_ASYNC_HOP_OVERLAP": {
       "status": "opt-in",

@@ -76,7 +76,7 @@ __device__ __forceinline__ void load_conv1d_4f16(const uint16_t* __restrict__ w_
 // `fast_2048` is passed as an independent runtime flag so nvcc never constant-folds `n_cols`, keeping
 // `partial / n_cols` bitwise identical to upstream `rms_rep_rt_kernel`.
 template <bool REWIND>
-__global__ void __launch_bounds__(1024, 1) ple_postops_slot_batch_24cta_sm89_kernel(
+__global__ void __launch_bounds__(1024, 1) ple_postops_slot_batch_24cta_kernel(
     const float* projected_key,
     float* hidden,
     const float* value,
@@ -1017,7 +1017,7 @@ bool try_ple_postops_slot_batch_24cta_sm89(
         return ok;
     }
     const dim3 grid(static_cast<unsigned>(kPleH), static_cast<unsigned>(groups), 1u);
-    ple_postops_slot_batch_24cta_sm89_kernel<false><<<grid, 1024u, 0, st>>>(
+    ple_postops_slot_batch_24cta_kernel<false><<<grid, 1024u, 0, st>>>(
         projected_key, hidden, value, hs,
         norm_key, norm_query, norm_conv, conv1d_f16,
         snap, T, kPleN, strata::kernels::NG_RMS_EPS, gate_scale, fast_2048, conv_aligned8);
@@ -1083,7 +1083,7 @@ bool try_ple_postops_slot_batch_rewind_agx(
         return ok;
     }
     const dim3 grid(static_cast<unsigned>(kPleH), static_cast<unsigned>(groups), 1u);
-    ple_postops_slot_batch_24cta_sm89_kernel<true><<<grid, 1024u, 0, st>>>(
+    ple_postops_slot_batch_24cta_kernel<true><<<grid, 1024u, 0, st>>>(
         projected_key, hidden, value, hs,
         norm_key, norm_query, norm_conv, conv1d_f16,
         norm_rows_out, T, kPleN, strata::kernels::NG_RMS_EPS, gate_scale, fast_2048, conv_aligned8);

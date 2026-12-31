@@ -37,7 +37,7 @@ _SUBMODULES = (
     "vision_shm_ipc",
     "vision_stream_prefill",
     "vram_canary_idle",
-    "vulcan_vision_tex",
+    "vision_tex_dma",
 )
 _SUBMODULE_SET = frozenset(_SUBMODULES)
 
@@ -101,7 +101,7 @@ _ENV_MODULE_NAMES = (
     "tool_schema_shadow",
     "vision_batch_delta",
     "vram_canary_idle",
-    "vulcan_vision_tex",
+    "vision_tex_dma",
 )
 
 
@@ -343,7 +343,7 @@ def _install_all_agx_extensions(server_ns: dict[str, Any]) -> None:
         "tok_fast_marked",
         "tool_schema_shadow",
         "vram_canary_idle",
-        "vulcan_vision_tex",
+        "vision_tex_dma",
     ):
         _load_submodule(mod_name).install(server_ns)
     server_ns["propagate_cfg_env"] = propagate_cfg_env
@@ -415,5 +415,5 @@ __all__ = [
     "vision_shm_ipc",
     "vision_stream_prefill",
     "vram_canary_idle",
-    "vulcan_vision_tex",
+    "vision_tex_dma",
 ]

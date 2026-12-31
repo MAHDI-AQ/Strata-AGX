@@ -30,7 +30,7 @@
 #endif
 #include <cuda_runtime.h>
 #if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
-#include "strata/agx/vulcan_sfu_ldc_const_lut.cuh"   // AGX-HOOK:vulcan-rope-ldc-inc
+#include "strata/agx/const_ldc_lut.cuh"   // AGX-HOOK:rope-ldc-inc
 #endif
 #include <atomic>
 #include <cmath>
@@ -222,7 +222,7 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
     const RopeKernelArgs k = scaling.kernel_args(n_rot);   // none: the identity constants
 #if defined(STRATA_AGX_EXT) && !defined(__HIPCC__)
-    if (strata::agx::cuda::try_vulcan_rope_apply_agx(x, out, rows, head_dim, n_rot, scaling.freq_base, k.freq_scale, k.ext_factor, k.corr_low, k.corr_high, (scaling.type == RopeScalingType::None ? 1.0 : scaling.mscale()), positions, mrope_table(), stream)) return;   // AGX-HOOK:vulcan-rope-ldc
+    if (strata::agx::cuda::try_rope_ldc_apply_agx(x, out, rows, head_dim, n_rot, scaling.freq_base, k.freq_scale, k.ext_factor, k.corr_low, k.corr_high, (scaling.type == RopeScalingType::None ? 1.0 : scaling.mscale()), positions, mrope_table(), stream)) return;   // AGX-HOOK:rope-ldc
 #endif
     const RopeTab rt = rope_table_for(scaling);
     const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;

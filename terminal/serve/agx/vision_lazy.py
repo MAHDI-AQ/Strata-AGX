@@ -583,7 +583,7 @@ def apply_vision_max_tokens_cfg(cfg: dict) -> dict:
     from serve.agx import vision_batch_delta as _agx_vbd
     if _agx_vbd.propagate_vision_batch_delta_env(nv, cfg_env=cfg_env):
         changed = True
-    from serve.agx import vulcan_vision_tex as _agx_vtex
+    from serve.agx import vision_tex_dma as _agx_vtex
     if _agx_vtex.propagate_vision_tex_hw_env(nv, cfg_env=cfg_env):
         changed = True
     if propagate_vision_pipeline_env(nv, cfg_env=cfg_env):

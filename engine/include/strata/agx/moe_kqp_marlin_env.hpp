@@ -4,6 +4,8 @@
 // All defaults keep upstream v0.2.42 baseline 100% invariant unless explicitly enabled.
 #pragma once
 
+#include "strata/agx/env_alias.hpp"
+
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -17,23 +19,23 @@ struct MoeKqpMarlinEnv {
     bool pf_moe_hybrid_dispatch = false;      // STRATA_PF_MOE_HYBRID_DISPATCH=1 (default 0)
     uint32_t pf_moe_2cta_pair_mask = 0u;      // STRATA_PF_MOE_2CTA_PAIR_MASK (default 0 = auto quant-pair crossover)
     int64_t pf_moe_hybrid_tr64_max_t = 1024;  // STRATA_PF_MOE_HYBRID_TR64_MAX_T (default 1024 tokens)
-    int sh9_max_n = 0;                        // STRATA_SH9_MAX_N (default 0 = upstream; 1..32 = opt-in sm_80+ cap)
-    bool sh9_ada_all = false;                 // STRATA_SH9_ADA_ALL=1 (default 0 = upstream)
+    int sh9_max_n = 0;                        // STRATA_SHARED_EXPERT_MAX_N (legacy: STRATA_SH9_MAX_N; default 0, 1..32)
+    bool sh9_ada_all = false;                 // STRATA_SHARED_EXPERT_ADA_ALL (legacy: STRATA_SH9_ADA_ALL; default 0)
     int marlin_direct_max_entries = 48;       // STRATA_MARLIN_DIRECT_MAX_ENTRIES (default 48 -> covers --spec 4 T=5)
     int marlin_swapab_min_cnt = 3;            // STRATA_MARLIN_SWAPAB_MIN_CNT (default 3, range 2..8)
     int64_t marlin_stage_max_extra_mib = 0;   // STRATA_MARLIN_STAGE_MAX_EXTRA_MIB (default 0 = unlimited; >0 caps per-stage extra bloat MiB)
     bool moe_ro_evict_first = false;          // STRATA_MOE_RO_EVICT_FIRST=1 (default 0 = upstream)
-    bool l2_persist_any = false;              // true if STRATA_L2_PERSIST_MIB > 0 or STRATA_SM86_L2_PERSIST_MIB > 0
+    bool l2_persist_any = false;              // true if any L2 persistence flag is active
     bool pf_moe_i8_2cta_explicit_off = false; // true iff STRATA_PF_MOE_I8_2CTA is explicitly set to 0/false/no
-    bool pf_moe_kscalar_v3 = false;           // STRATA_PF_MOE_KSCALAR_V3=1|2|3 (default 0 = off; 1/2=v3 BM=64 BN=64, 3=v4 3-bucket BN=128/64/32)
-    int pf_moe_kscalar_v3_mode = 0;           // 0=off, 1|2=kscalar_v3, 3=kscalar_v4 Stage 1A (also STRATA_PF_MOE_KSCALAR_V4=1)
-    bool pf_moe_ws = false;                   // STRATA_PF_MOE_WS=1 (default 0 = off; 2P/8C 320T warp-specialized kscalar_v3 fork)
-    int moe_sh9_w32 = 0;                      // STRATA_MOE_SH9_W32=1|2 (default 0 = off; fused Q8_0 TC shared expert T<=32)
+    bool pf_moe_kscalar_v3 = false;           // STRATA_PF_MOE_I8TC_MODE (legacy: STRATA_PF_MOE_KSCALAR_V3 / V4; 1|2=BM64/BN64, 3=3-bucket)
+    int pf_moe_kscalar_v3_mode = 0;           // 0=off, 1|2=BM64/BN64, 3=3-bucket BN=128/64/32
+    bool pf_moe_ws = false;                   // STRATA_PF_MOE_WS=1 (default 0 = off; 2P/8C 320T warp-specialized MoE prefill)
+    int moe_sh9_w32 = 0;                      // STRATA_SHARED_EXPERT_Q8TC_W32 (legacy: STRATA_MOE_SH9_W32; 1|2 fused Q8_0 TC shared expert T<=32)
     bool router_fused_wide = false;           // STRATA_ROUTER_FUSED_WIDE=1 (default 0 = off; 256-expert fused router n=1..32)
     bool dense_q6k_nospill = false;           // STRATA_DENSE_Q6K_NOSPILL=1 (default 0 = off; 0-reg-spill Q6_K/Q8_0 exact dense)
     bool t32_dense_2cta = false;              // STRATA_T32_DENSE_2CTA=1 (default 0 = off; 2-CTA/SM 512t T=17..32 Q8_0/Q6_K)
     bool marlin_m1_splitk2 = false;           // STRATA_MARLIN_M1_SPLITK2=1 (default 0 = off; Marlin M=1 GU split-K=2)
-    bool pf_moe_kscalar_v3_bn128 = false;     // STRATA_PF_MOE_KSCALAR_V3_BN128=1 (default 0 = off; 2-stage <=48 KiB 2-CTA/SM BN=128 for cnt > 64)
+    bool pf_moe_kscalar_v3_bn128 = false;     // STRATA_PF_MOE_I8TC_BN128 (legacy: STRATA_PF_MOE_KSCALAR_V3_BN128; 2-stage 2-CTA/SM BN=128)
     bool pf_moe_dm_cs = false;                // STRATA_PF_MOE_DM_CS=1 (default 0 = off; st.global.cs streaming stores on m.Dm)
     bool moe_dec_mlp_v2 = false;              // STRATA_MOE_DEC_MLP_V2=1 (default 0 = off; sm_89+ vectorized IQ4_XS uint2 + 0-LDC LUT + 2x2 Down/GU prefetch)
     bool moe_dec_ro_ef = false;               // STRATA_MOE_DEC_RO_EF=1 (default 0 = off; opt-in L2::evict_first on sm_89 V2 IQ4_XS/Q4_K, decoupled from prefill)
@@ -76,11 +78,11 @@ inline MoeKqpMarlinEnv load_moe_kqp_marlin_env() noexcept {
     const int64_t tr64_t = parse_env_i64_km("STRATA_PF_MOE_HYBRID_TR64_MAX_T", 1024);
     e.pf_moe_hybrid_tr64_max_t = (tr64_t > 0) ? tr64_t : 1024;
 
-    const int64_t sh9_n = parse_env_i64_km("STRATA_SH9_MAX_N", 0);
+    const int64_t sh9_n = env_alias_i64(env_var("STRATA_SHARED_EXPERT_MAX_N"), env_var("STRATA_SH9_MAX_N"), 0, 0);
     if (sh9_n > 0) {
         e.sh9_max_n = static_cast<int>(sh9_n > 32 ? 32 : sh9_n);
     }
-    e.sh9_ada_all = parse_env_bool_km("STRATA_SH9_ADA_ALL", false);
+    e.sh9_ada_all = env_alias_bool(env_var("STRATA_SHARED_EXPERT_ADA_ALL"), env_var("STRATA_SH9_ADA_ALL"), false);
 
     const int64_t direct_ent = parse_env_i64_km("STRATA_MARLIN_DIRECT_MAX_ENTRIES", 48);
     if (direct_ent <= 0) {
@@ -99,38 +101,31 @@ inline MoeKqpMarlinEnv load_moe_kqp_marlin_env() noexcept {
     const int64_t cap_mib = parse_env_i64_km("STRATA_MARLIN_STAGE_MAX_EXTRA_MIB", 0);
     e.marlin_stage_max_extra_mib = (cap_mib > 0) ? cap_mib : 0;
 
-    e.moe_ro_evict_first = parse_env_bool_km("STRATA_MOE_RO_EVICT_FIRST", false);
+    e.moe_ro_evict_first = env_alias_bool(env_var("STRATA_L2_EVICT_FIRST"), env_var("STRATA_MOE_RO_EVICT_FIRST"), false);
     e.l2_persist_any = (parse_env_i64_km("STRATA_L2_PERSIST_MIB", 0) > 0) ||
-                       (parse_env_i64_km("STRATA_SM86_L2_PERSIST_MIB", 0) > 0) ||
-                       parse_env_bool_km("STRATA_VULCAN_L2_PERSIST", false);
+                       (env_alias_double(env_var("STRATA_L2_PERSIST_GUARD_MIB"), env_var("STRATA_SM86_L2_PERSIST_MIB"), 0.0) > 0.0) ||
+                       env_alias_bool(env_var("STRATA_L2_PERSIST_SPLIT"), env_var("STRATA_VULCAN_L2_PERSIST"), false);
     if (const char* v2 = std::getenv("STRATA_PF_MOE_I8_2CTA"); v2 && v2[0]) {
         e.pf_moe_i8_2cta_explicit_off = !parse_env_bool_km("STRATA_PF_MOE_I8_2CTA", true);
     }
     {
-        int64_t kv3_raw = 0;
-        if (const char* kv3_s = std::getenv("STRATA_PF_MOE_KSCALAR_V3"); kv3_s && kv3_s[0]) {
-            if (kv3_s[0] == 't' || kv3_s[0] == 'T' || kv3_s[0] == 'y' || kv3_s[0] == 'Y') {
-                kv3_raw = 1;
-            } else if (kv3_s[0] == 'f' || kv3_s[0] == 'F' || kv3_s[0] == 'n' || kv3_s[0] == 'N') {
-                kv3_raw = 0;
-            } else {
-                kv3_raw = parse_env_i64_km("STRATA_PF_MOE_KSCALAR_V3", 0);
-            }
-        }
-        if (kv3_raw < 3 && parse_env_bool_km("STRATA_PF_MOE_KSCALAR_V4", false)) {
+        int kv3_raw = env_alias_mode(env_var("STRATA_PF_MOE_I8TC_MODE"), env_var("STRATA_PF_MOE_KSCALAR_V3"), 0, 3);
+        const char* canon_i8tc = std::getenv("STRATA_PF_MOE_I8TC_MODE");
+        const bool canon_explicit = (canon_i8tc != nullptr && canon_i8tc[0] != '\0');
+        if (!canon_explicit && kv3_raw < 3 &&
+            env_alias_bool(env_var("STRATA_PF_MOE_I8TC_MODE"), env_var("STRATA_PF_MOE_KSCALAR_V4"), false)) {
             kv3_raw = 3;
         }
-        e.pf_moe_kscalar_v3_mode = (kv3_raw >= 3) ? 3 : (kv3_raw >= 2 ? 2 : (kv3_raw == 1 ? 1 : 0));
+        e.pf_moe_kscalar_v3_mode = kv3_raw;
         e.pf_moe_kscalar_v3 = (e.pf_moe_kscalar_v3_mode >= 1);
     }
     e.pf_moe_ws = parse_env_bool_km("STRATA_PF_MOE_WS", false);
-    const int64_t sh9_w32_raw = parse_env_i64_km("STRATA_MOE_SH9_W32", 0);
-    e.moe_sh9_w32 = (sh9_w32_raw <= 0) ? 0 : (sh9_w32_raw >= 2 ? 2 : 1);
+    e.moe_sh9_w32 = env_alias_mode(env_var("STRATA_SHARED_EXPERT_Q8TC_W32"), env_var("STRATA_MOE_SH9_W32"), 0, 2);
     e.router_fused_wide = parse_env_bool_km("STRATA_ROUTER_FUSED_WIDE", false);
     e.dense_q6k_nospill = parse_env_bool_km("STRATA_DENSE_Q6K_NOSPILL", false);
     e.t32_dense_2cta = parse_env_bool_km("STRATA_T32_DENSE_2CTA", false);
     e.marlin_m1_splitk2 = parse_env_bool_km("STRATA_MARLIN_M1_SPLITK2", false);
-    e.pf_moe_kscalar_v3_bn128 = parse_env_bool_km("STRATA_PF_MOE_KSCALAR_V3_BN128", false);
+    e.pf_moe_kscalar_v3_bn128 = env_alias_bool(env_var("STRATA_PF_MOE_I8TC_BN128"), env_var("STRATA_PF_MOE_KSCALAR_V3_BN128"), false);
     e.pf_moe_dm_cs = parse_env_bool_km("STRATA_PF_MOE_DM_CS", false);
     e.moe_dec_mlp_v2 = parse_env_bool_km("STRATA_MOE_DEC_MLP_V2", false);
     e.moe_dec_ro_ef = parse_env_bool_km("STRATA_MOE_DEC_RO_EF", false);

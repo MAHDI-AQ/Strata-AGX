@@ -139,7 +139,7 @@ class TestCfgEnvPropagationAndAliases(unittest.TestCase):
             self.assertEqual(os.environ["STRATA_TOK_OFFLOAD_WORKERS"], "2")
             self.assertEqual(os.environ["STRATA_SSE_KEEPALIVE_S"], "15")
 
-    def test_qwen4_badmit_env_takes_precedence_over_alias(self):
+    def test_canonical_badmit_env_takes_precedence_over_legacy_alias(self):
         with mock.patch.dict(
             os.environ,
             {
@@ -150,6 +150,21 @@ class TestCfgEnvPropagationAndAliases(unittest.TestCase):
                 "STRATA_BADMIT_COLD_COHORT_BUDGET": "16384",
                 "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "52224",
                 "STRATA_BADMIT_MIXED_COLD_BUDGET": "4096",
+                "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET": "16384",
+            },
+            clear=True,
+        ):
+            refresh_all_env_settings()
+            self.assertFalse(badmit._qwen4_badmit_conc_prefill_on())
+            self.assertEqual(badmit._qwen4_badmit_cold_cap(), 6)
+            self.assertEqual(badmit._qwen4_badmit_cold_cohort_budget(), 16384)
+            self.assertEqual(badmit._qwen4_badmit_mixed_cold_budget(), 4096)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "24",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "52224",
                 "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET": "16384",
             },
             clear=True,

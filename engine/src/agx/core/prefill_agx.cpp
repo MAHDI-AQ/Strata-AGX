@@ -16,7 +16,7 @@
 #include "strata/agx/qsa_indexer_tc.hpp"
 #include "strata/agx/sm86_l2_policy.hpp"
 #include "strata/agx/sm86_pf_handoff_wc.hpp"
-#include "strata/agx/vulcan_vision_tex_dma_ce.hpp"
+#include "strata/agx/dma_ce_router.hpp"
 #include "strata/agx/x570_asymmetric_hop.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/geometry.hpp"
@@ -3800,10 +3800,10 @@ int prefill_bf16_handoff_finish_agx(
         const cudaStream_t cs = static_cast<cudaStream_t>(src_stream);
         const strata::core::OnDevice on_s(ext->device);
         std::string ce_err;
-        if (global_vulcan_dma_ce_router().try_copy_p2p_async(
+        if (global_dma_ce_router().try_copy_p2p_async(
                 next_ext->device, next_ext->d_bf16_in[slot], ext->device, ext->d_bf16_out[0],
                 total_bytes, src_stream, nullptr, nullptr, 0u, ce_err)) {
-            void* ce_st = global_vulcan_dma_ce_router().get_ce_stream(ext->device, VulcanDmaTransferKind::kP2P);
+            void* ce_st = global_dma_ce_router().get_ce_stream(ext->device, AgxDmaTransferKind::kP2P);
             if (ce_st == nullptr ||
                 cudaEventRecord(ext->p2p_ev[slot], static_cast<cudaStream_t>(ce_st)) != cudaSuccess) {
                 err = std::string("prefill_agx: P2P DMA CE event record failed: ") +

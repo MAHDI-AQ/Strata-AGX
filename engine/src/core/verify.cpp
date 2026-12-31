@@ -4025,7 +4025,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 spt_r.pt[sg_r.ng] = sx.idx_pooled_shared ? sx.page_table : nullptr;
                                 ++sg_r.ng;
                             }
-                            if (STRATA_AGX_IF(!rows_paged && (strata::agx::env().qsa_indexer_tc != 0 || strata::agx::env().qsa_indexer_tc_zeroshadow != 0 || (strata::agx::env().vulcan_qsa_coarse_s4 != 0 && strata::agx::env().qsa_indexer_tc_zeroshadow == 0)))) {   // AGX-HOOK:qsa-idx-tc-rows
+                            if (STRATA_AGX_IF(!rows_paged && (strata::agx::env().qsa_indexer_tc != 0 || strata::agx::env().qsa_indexer_tc_zeroshadow != 0 || (strata::agx::env().qsa_coarse_s4 != 0 && strata::agx::env().qsa_indexer_tc_zeroshadow == 0)))) {   // AGX-HOOK:qsa-idx-tc-rows
                                 if (sg_r_ok && sg_r.ng > 0) {
                                     STRATA_AGX_TRY_RETURN(strata::agx::verifier_try_qsa_indexer_tc_select_groups_agx(sg_r, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns));
                                 }

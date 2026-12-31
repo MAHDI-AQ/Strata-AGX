@@ -344,11 +344,28 @@ def _sched_fair_max_cold_on() -> bool:
     return os.environ.get("STRATA_SCHED_FAIR_MAX_COLD", "0").strip() == "1"
 
 
+_WARNED_LEGACY_ALIASES: set[str] = set()
+
+
+def _warn_legacy_alias(legacy: str, canonical: str) -> None:
+    key = f"{legacy}>{canonical}"
+    if key in _WARNED_LEGACY_ALIASES:
+        return
+    _WARNED_LEGACY_ALIASES.add(key)
+    import sys as _sys
+    print(
+        f"[strata-agx] deprecated env: {legacy} -> use {canonical} (1-release compatibility alias)",
+        file=_sys.stderr,
+    )
+
+
 def _env_first(*names: str) -> str | None:
-    """Return the first present non-empty env value from `names`, supporting legacy/canonical aliases."""
-    for name in names:
+    """Return the first present non-empty env value from `names` (canonical first, legacy fallback with 1-shot warning)."""
+    for idx, name in enumerate(names):
         val = os.environ.get(name)
         if val is not None and val.strip() != "":
+            if idx > 0 and names[0]:
+                _warn_legacy_alias(name, names[0])
             return val
     return None
 
@@ -388,14 +405,14 @@ def _env_float_clamped(raw: str | None, default: float, lo: float, hi: float | N
 
 
 def _qwen4_pp4_group_balance_on() -> bool:
-    raw = _env_first("STRATA_QWEN4_PP4_GROUP_BALANCE", "STRATA_PP4_GROUP_BALANCE")
+    raw = _env_first("STRATA_PP4_GROUP_BALANCE", "STRATA_QWEN4_PP4_GROUP_BALANCE")
     if raw is not None:
         return raw.strip() == "1"
     return bool(_SERVER_NS.get("QWEN4_PP4_GROUP_BALANCE", False))
 
 
 def _qwen4_sched_hrrn_lrem_on() -> bool:
-    raw = _env_first("STRATA_QWEN4_SCHED_HRRN_LREM", "STRATA_SCHED_HRRN_LREM")
+    raw = _env_first("STRATA_SCHED_HRRN_LREM", "STRATA_QWEN4_SCHED_HRRN_LREM")
     if raw is not None:
         return raw.strip() == "1"
     return bool(_SERVER_NS.get("QWEN4_SCHED_HRRN_LREM", False))
@@ -420,7 +437,7 @@ def _badmit_wide_pack_defaults_on() -> bool:
 
 
 def _qwen4_badmit_conc_prefill_on() -> bool:
-    raw = _env_first("STRATA_QWEN4_BADMIT_CONC_PREFILL", "STRATA_BADMIT_CONC_PREFILL")
+    raw = _env_first("STRATA_BADMIT_CONC_PREFILL", "STRATA_QWEN4_BADMIT_CONC_PREFILL")
     if raw is not None:
         return raw.strip() == "1"
     if _badmit_wide_pack_defaults_on():
@@ -429,7 +446,7 @@ def _qwen4_badmit_conc_prefill_on() -> bool:
 
 
 def _qwen4_badmit_cold_cap() -> int:
-    raw = _env_first("STRATA_QWEN4_BADMIT_COLD_CAP", "STRATA_BADMIT_COLD_CAP")
+    raw = _env_first("STRATA_BADMIT_COLD_CAP", "STRATA_QWEN4_BADMIT_COLD_CAP")
     if raw is not None:
         try:
             return max(2, min(64, int(raw or 2)))
@@ -440,7 +457,7 @@ def _qwen4_badmit_cold_cap() -> int:
 
 
 def _qwen4_badmit_cold_max_delta() -> int:
-    raw = _env_first("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "STRATA_BADMIT_COLD_MAX_DELTA")
+    raw = _env_first("STRATA_BADMIT_COLD_MAX_DELTA", "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA")
     if raw is not None:
         try:
             return max(256, min(131072, int(raw or 8704)))
@@ -451,7 +468,7 @@ def _qwen4_badmit_cold_max_delta() -> int:
 
 
 def _qwen4_badmit_cold_cohort_budget() -> int:
-    raw = _env_first("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET", "STRATA_BADMIT_COLD_COHORT_BUDGET")
+    raw = _env_first("STRATA_BADMIT_COLD_COHORT_BUDGET", "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET")
     if raw is not None:
         raw_s = raw.strip()
         if raw_s != "":
@@ -464,7 +481,7 @@ def _qwen4_badmit_cold_cohort_budget() -> int:
 
 
 def _qwen4_badmit_mixed_cold_budget() -> int:
-    raw = _env_first("STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET", "STRATA_BADMIT_MIXED_COLD_BUDGET")
+    raw = _env_first("STRATA_BADMIT_MIXED_COLD_BUDGET", "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET")
     if raw is not None:
         raw_s = raw.strip()
         if raw_s != "":
@@ -477,7 +494,7 @@ def _qwen4_badmit_mixed_cold_budget() -> int:
 
 
 def _qwen4_badmit_cold_coalesce_init_ms() -> float:
-    raw = _env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS", "STRATA_BADMIT_COLD_COALESCE_INIT_MS")
+    raw = _env_first("STRATA_BADMIT_COLD_COALESCE_INIT_MS", "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS")
     if raw is not None:
         raw_s = raw.strip()
         if raw_s != "":
@@ -489,7 +506,7 @@ def _qwen4_badmit_cold_coalesce_init_ms() -> float:
 
 
 def _qwen4_badmit_cold_coalesce_gap_ms() -> float:
-    raw = _env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS", "STRATA_BADMIT_COLD_COALESCE_GAP_MS")
+    raw = _env_first("STRATA_BADMIT_COLD_COALESCE_GAP_MS", "STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS")
     if raw is not None:
         raw_s = raw.strip()
         if raw_s != "":
@@ -501,7 +518,7 @@ def _qwen4_badmit_cold_coalesce_gap_ms() -> float:
 
 
 def _qwen4_badmit_cold_coalesce_max_ms() -> float:
-    raw = _env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS", "STRATA_BADMIT_COLD_COALESCE_MAX_MS")
+    raw = _env_first("STRATA_BADMIT_COLD_COALESCE_MAX_MS", "STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS")
     if raw is not None:
         raw_s = raw.strip()
         if raw_s != "":
@@ -631,6 +648,9 @@ def _badmit_subcohort_stream_on() -> bool:
 
 
 def _bgeni_binary_ipc_on() -> bool:
+    raw = os.environ.get("STRATA_VISION_IPC_BINARY", "").strip()
+    if raw:
+        return raw.lower() in ("1", "true", "yes", "on")
     if "STRATA_BGENI_BINARY_IPC" in os.environ:
         return os.environ["STRATA_BGENI_BINARY_IPC"].strip().lower() in ("1", "true", "yes", "on")
     return bool(_SERVER_NS.get("BGENI_BINARY_IPC", False))
@@ -964,17 +984,17 @@ def _refresh_env_settings(cfg: dict | None = None) -> None:
     ns["BIN_TOKEN_IPC"] = bin_token_ipc_enabled()
     ns["NVME_SINGLEFLIGHT"] = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
     ns["SINGLEFLIGHT_HIERARCHY"] = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
-    ns["QWEN4_PP4_GROUP_BALANCE"] = (_env_first("STRATA_QWEN4_PP4_GROUP_BALANCE", "STRATA_PP4_GROUP_BALANCE") or "0").strip() == "1"
-    ns["QWEN4_SCHED_HRRN_LREM"] = (_env_first("STRATA_QWEN4_SCHED_HRRN_LREM", "STRATA_SCHED_HRRN_LREM") or "0").strip() == "1"
-    conc_raw = _env_first("STRATA_QWEN4_BADMIT_CONC_PREFILL", "STRATA_BADMIT_CONC_PREFILL")
+    ns["QWEN4_PP4_GROUP_BALANCE"] = (_env_first("STRATA_PP4_GROUP_BALANCE", "STRATA_QWEN4_PP4_GROUP_BALANCE") or "0").strip() == "1"
+    ns["QWEN4_SCHED_HRRN_LREM"] = (_env_first("STRATA_SCHED_HRRN_LREM", "STRATA_QWEN4_SCHED_HRRN_LREM") or "0").strip() == "1"
+    conc_raw = _env_first("STRATA_BADMIT_CONC_PREFILL", "STRATA_QWEN4_BADMIT_CONC_PREFILL")
     ns["QWEN4_BADMIT_CONC_PREFILL"] = (conc_raw.strip() == "1") if conc_raw is not None else wide_pack
-    ns["QWEN4_BADMIT_COLD_CAP"] = _env_int_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_CAP", "STRATA_BADMIT_COLD_CAP"), 24 if wide_pack else 2, 2, 64)
-    ns["QWEN4_BADMIT_COLD_MAX_DELTA"] = _env_int_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "STRATA_BADMIT_COLD_MAX_DELTA"), 32768 if wide_pack else 8704, 256, 131072)
-    ns["QWEN4_BADMIT_COLD_COHORT_BUDGET"] = _env_int_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET", "STRATA_BADMIT_COLD_COHORT_BUDGET"), 65536 if wide_pack else 34816, 2048, 131072)
-    ns["QWEN4_BADMIT_MIXED_COLD_BUDGET"] = _env_int_clamped(_env_first("STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET", "STRATA_BADMIT_MIXED_COLD_BUDGET"), 16384 if wide_pack else 8192, 2048, 32768)
-    ns["QWEN4_BADMIT_COLD_COALESCE_INIT_MS"] = _env_float_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS", "STRATA_BADMIT_COLD_COALESCE_INIT_MS"), 7.0, 0.0, 50.0)
-    ns["QWEN4_BADMIT_COLD_COALESCE_GAP_MS"] = _env_float_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS", "STRATA_BADMIT_COLD_COALESCE_GAP_MS"), 2.5, 0.0, 20.0)
-    ns["QWEN4_BADMIT_COLD_COALESCE_MAX_MS"] = _env_float_clamped(_env_first("STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS", "STRATA_BADMIT_COLD_COALESCE_MAX_MS"), 14.0, 0.0, 50.0)
+    ns["QWEN4_BADMIT_COLD_CAP"] = _env_int_clamped(_env_first("STRATA_BADMIT_COLD_CAP", "STRATA_QWEN4_BADMIT_COLD_CAP"), 24 if wide_pack else 2, 2, 64)
+    ns["QWEN4_BADMIT_COLD_MAX_DELTA"] = _env_int_clamped(_env_first("STRATA_BADMIT_COLD_MAX_DELTA", "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA"), 32768 if wide_pack else 8704, 256, 131072)
+    ns["QWEN4_BADMIT_COLD_COHORT_BUDGET"] = _env_int_clamped(_env_first("STRATA_BADMIT_COLD_COHORT_BUDGET", "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET"), 65536 if wide_pack else 34816, 2048, 131072)
+    ns["QWEN4_BADMIT_MIXED_COLD_BUDGET"] = _env_int_clamped(_env_first("STRATA_BADMIT_MIXED_COLD_BUDGET", "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET"), 16384 if wide_pack else 8192, 2048, 32768)
+    ns["QWEN4_BADMIT_COLD_COALESCE_INIT_MS"] = _env_float_clamped(_env_first("STRATA_BADMIT_COLD_COALESCE_INIT_MS", "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS"), 7.0, 0.0, 50.0)
+    ns["QWEN4_BADMIT_COLD_COALESCE_GAP_MS"] = _env_float_clamped(_env_first("STRATA_BADMIT_COLD_COALESCE_GAP_MS", "STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS"), 2.5, 0.0, 20.0)
+    ns["QWEN4_BADMIT_COLD_COALESCE_MAX_MS"] = _env_float_clamped(_env_first("STRATA_BADMIT_COLD_COALESCE_MAX_MS", "STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS"), 14.0, 0.0, 50.0)
     ns["ADMIT_VISION_FAIR_QUOTA"] = _admit_vision_fair_quota()
     ns["ADMIT_COHORT_AUTO_WIDTH"] = os.environ.get("STRATA_ADMIT_COHORT_AUTO_WIDTH", "0").strip().lower() in ("1", "true", "yes", "on")
     ns["BADMIT_SUBCOHORT_STREAM"] = os.environ.get("STRATA_BADMIT_SUBCOHORT_STREAM", "0").strip().lower() in ("1", "true", "yes", "on")
