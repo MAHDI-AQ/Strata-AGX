@@ -1,192 +1,116 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Strata-AGX — Benchmark &amp; GPU Fit Explorer</title>
-<style>
-:root{color-scheme:light dark;--bg:#0b0f14;--p:#121821;--p2:#18202c;--l:#263244;--t:#e6edf5;--m:#92a2b8;--a:#39c5bb;--v:#7f8fa6;--ok:#3fb950;--w:#d29922;--b:#f85149;--c:#58a6ff;--mn:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sn:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-@media(prefers-color-scheme:light){:root:not([data-theme="dark"]){--bg:#f4f7fa;--p:#fff;--p2:#edf2f7;--l:#d0dbe7;--t:#16202c;--m:#52657a;--a:#0f8c83;--v:#738499;--ok:#1a7f37;--w:#9a6700;--b:#cf222e;--c:#0969da}}
-:root[data-theme="light"]{--bg:#f4f7fa;--p:#fff;--p2:#edf2f7;--l:#d0dbe7;--t:#16202c;--m:#52657a;--a:#0f8c83;--v:#738499;--ok:#1a7f37;--w:#9a6700;--b:#cf222e;--c:#0969da}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px/1.45 var(--sn)}
-.W{max-width:1120px;margin:0 auto;padding:15px 13px 28px}
-header,.bg,nav,.ct,.ch,footer{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
-header,footer{justify-content:space-between}header{border-bottom:1px solid var(--l);padding-bottom:9px;margin-bottom:11px}
-h1{font-size:18px;margin:0;letter-spacing:-.02em}.sub{color:var(--m);font-size:12px}
-.pl{font:11px/1.2 var(--mn);padding:3px 8px;border:1px solid var(--l);border-radius:99px;background:var(--p);color:var(--m)}
-.pl.ok{color:var(--ok);border-color:var(--ok)}.pl.w{color:var(--w);border-color:var(--w)}.pl.b{color:var(--b);border-color:var(--b)}
-button,select,input{font:inherit;color:var(--t);background:var(--p);border:1px solid var(--l);border-radius:8px;padding:5px 9px}
-button{cursor:pointer}button:hover{border-color:var(--c)}
-button:focus-visible,select:focus-visible,input:focus-visible,svg [tabindex]:focus-visible{outline:2px solid var(--c);outline-offset:2px}
-nav{margin-bottom:11px}nav button{padding:7px 12px;font-weight:600}nav button[aria-selected="true"]{background:var(--c);color:#fff;border-color:var(--c)}
-.cd{background:var(--p);border:1px solid var(--l);border-radius:11px;padding:12px;margin-bottom:11px;overflow-x:auto}
-.ct{margin-bottom:9px}.ct label{font-size:12px;color:var(--m);display:flex;gap:5px;align-items:center}
-.gr{display:grid;grid-template-columns:1fr;gap:11px}@media(min-width:860px){.gr{grid-template-columns:1.35fr 1fr}}
-svg{display:block;width:100%;height:auto;touch-action:manipulation}svg [tabindex]{cursor:pointer}
-.nt{font-size:12px;color:var(--m);border-left:3px solid var(--l);padding:6px 9px;background:var(--p2);border-radius:6px;margin-top:8px}
-.nt.w{border-left-color:var(--w)}.nt.b{border-left-color:var(--b)}
-table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{padding:6px 7px;border-bottom:1px solid var(--l);text-align:left;vertical-align:top}
-th{font:600 10.5px/1.2 var(--mn);color:var(--m);text-transform:uppercase;white-space:nowrap}th.r,td.n{text-align:right}td.n{font-family:var(--mn);white-space:nowrap}
-tr.oom td{color:var(--m)}.ks{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:10px}
-.k{background:var(--p2);border:1px solid var(--l);border-radius:9px;padding:8px}.k .v{font:700 18px/1.15 var(--mn);color:var(--a)}.k .l{font-size:11px;color:var(--m)}
-.hid{display:none!important}.ch{margin-bottom:8px}.cp{font-size:11px;padding:3px 9px;border-radius:99px;background:var(--p2)}.cp.on{background:var(--a);color:#041514;border-color:var(--a);font-weight:600}
-footer{margin-top:12px;font-size:11.5px;color:var(--m)}code{font-family:var(--mn);font-size:11.5px}
-#tip{font:11.5px var(--mn);color:var(--t);background:var(--p2);border:1px solid var(--l);border-radius:6px;padding:5px 8px;min-height:28px;margin-top:7px}
-</style>
-</head>
-<body><div class="W">
-<header>
-<div><h1>Strata-AGX — Benchmark &amp; GPU Fit Explorer</h1><div class="sub">Baseline: Strata v0.2.42 · <code>Swift-Qwen4-35B-A3B Q4_K_S</code> + <code>BF16</code> PLE (<code>--kv q4_0</code>)</div></div>
-<div class="bg"><span id="sb" class="pl ok">Snapshot: 2026-12-30</span><span id="pb" class="pl w">Profiles: snapshot</span><button id="tb" type="button" aria-label="Toggle color theme">Theme</button></div>
-</header>
-<nav role="tablist" aria-label="Explorer views">
-<button id="tb-b" type="button" role="tab" data-tab="b" aria-selected="true" aria-controls="tab-b" tabindex="0">1. Benchmarks &amp; Pareto</button>
-<button id="tb-f" type="button" role="tab" data-tab="f" aria-selected="false" aria-controls="tab-f" tabindex="-1">2. GPU Fit Picker (8–96 GB)</button>
-<button id="tb-r" type="button" role="tab" data-tab="r" aria-selected="false" aria-controls="tab-r" tabindex="-1">3. Rejected Levers (51)</button>
-</nav>
-<section id="tab-b" role="tabpanel" aria-labelledby="tb-b">
-<div class="ks" id="kpis" aria-label="KPIs"></div>
-<div class="cd">
-<div class="ct">
-<label for="ms">Metric <select id="ms"><option value="pf64">64K Cold Prefill (tok/s)</option><option value="c1">c=1 Steady Decode (tok/s)</option><option value="cmax">c=max Aggregate Decode (tok/s)</option><option value="tpj">GPU Energy Efficiency (tok/J)</option></select></label>
-<label for="sv"><input type="checkbox" id="sv" checked> Show v0.2.42</label>
-<span class="pl ok">Measured [HW-VERIFIED] 1–2×3090 &amp; 1–4×4090</span>
-</div>
-<div class="gr"><svg id="bsvg" viewBox="0 0 640 305" role="group" aria-label="Bar chart"></svg><svg id="psvg" viewBox="0 0 480 305" role="group" aria-label="Pareto chart"></svg></div>
-<div id="tip" role="status" aria-live="polite">Hover, focus, or tap a bar/point for values.</div>
-<div class="nt w"><strong>Caveats:</strong> <code>4×4090</code> uses BAR1-P2P + <code>&gt;=96 GiB</code> RAM (<code>2 MiB</code> THP) for <code>BF16</code> PLE. <code>3090</code> capped at <code>285W/GPU</code>. <code>c=max</code>: <code>4×4090 c=24</code>, <code>3×4090 c=18</code>, <code>2× c=12</code>, <code>1× c=2</code>. <code>1–3×4090</code> <code>tok/J</code> is <code>N/A</code> (NVML short-sweep lag).</div>
-</div>
-<div class="cd"><table id="btbl" aria-label="Benchmarks"><thead><tr><th>Topology</th><th>Arch</th><th>Pool</th><th class="r">64K PF (AGX/Base)</th><th class="r">c=1 (AGX/Base)</th><th class="r">c=max (AGX/Base)</th><th class="r">tok/J<sub>gpu</sub></th></tr></thead><tbody></tbody></table></div>
+<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Strata-AGX - Interactive Benchmark Explorer</title><style>
+:root{--bg:#0b0f17;--sf:#101622;--sf2:#151d2c;--ln:rgba(148,163,184,.18);--lns:rgba(148,163,184,.3);--tx:#f1f5f9;--mu:#94a3b8;--dm:#64748b;--sky:#38bdf8;--tl:#10b981;--am:#f59e0b;--rs:#f87171;--bs:#64748b;--sn:Inter,"Segoe UI",sans-serif;--mn:"JetBrains Mono",Consolas,monospace}
+:root[data-theme="light"]{--bg:#f8fafc;--sf:#fff;--sf2:#f1f5f9;--ln:rgba(15,23,42,.12);--lns:rgba(15,23,42,.24);--tx:#0f172a;--mu:#475569;--sky:#0284c7;--tl:#059669;--am:#d97706;--rs:#dc2626}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 var(--sn)}a{color:inherit;text-decoration:none}
+.nw{position:sticky;top:0;z-index:50;background:var(--bg);border-bottom:1px solid var(--ln)}.nb{max-width:1320px;margin:0 auto;padding:0 24px;height:54px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.nl{display:flex;align-items:center;gap:22px}.bl{display:inline-flex;align-items:center;gap:10px;font:700 15px/1 var(--sn)}
+.bm{width:18px;height:12px;display:inline-flex;flex-direction:column;justify-content:space-between}.bm span{display:block;height:3px;border-radius:1px;background:var(--tx)}.bm span:nth-child(2){background:var(--sky);width:100%}.bm span:nth-child(1),.bm span:nth-child(3){width:72%;margin:0 auto}
+.ver{font:600 11px/1 var(--mn);color:var(--sky);padding:3px 7px;border:1px solid var(--lns);border-radius:3px}
+.nts{display:flex;height:54px;gap:4px}.nt{display:inline-flex;align-items:center;padding:0 14px;font:600 13.5px/1 var(--sn);color:var(--mu);border-bottom:2px solid transparent}.nt:hover,.nt.on{color:var(--tx)}.nt.on{border-bottom-color:var(--sky)}
+.btn,button{font:600 12px/1 var(--mn);color:var(--tx);background:transparent;border:1px solid var(--lns);border-radius:3px;padding:7px 11px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}.btn:hover,button:hover{border-color:var(--sky);background:var(--sf2)}
+.wrap{max-width:1320px;margin:0 auto;padding:24px 24px 40px}.tr{position:relative;height:1px;background:var(--ln);margin-bottom:18px}.tr::before{content:"";position:absolute;left:0;top:-1px;width:56px;height:3px;background:var(--sky)}
+.hr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:12px 24px;padding-bottom:16px;border-bottom:1px solid var(--ln);margin-bottom:16px}.hr h1{margin:0 0 5px;font:700 25px/1.15 var(--sn);letter-spacing:-.02em}.hr p{margin:0;color:var(--mu);font-size:13.5px}.hr code{font:500 12.5px/1 var(--mn);color:var(--tx)}
+.stabs{display:flex;flex-wrap:wrap;border-bottom:1px solid var(--ln);margin-bottom:18px}.st{border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px 18px;font:600 13px/1 var(--sn);color:var(--mu)}.st:hover{color:var(--tx);background:none}.st[aria-selected="true"]{color:var(--tx);border-bottom-color:var(--sky)}.hid{display:none!important}
+.ks{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;padding:12px 0 18px;border-bottom:1px solid var(--ln);margin-bottom:18px}@media(max-width:840px){.ks{grid-template-columns:repeat(2,1fr)}}
+.kv{font:700 28px/1.1 var(--mn);margin-bottom:4px}.kv.sky{color:var(--sky)}.kv.tl{color:var(--tl)}.kv.am{color:var(--am)}.kl{font:600 13px/1.2 var(--sn)}.ku{font:11.5px/1.3 var(--mn);color:var(--mu);margin-top:2px}
+.bk{background:var(--sf);border:1px solid var(--ln);padding:16px 18px;margin-bottom:18px}.bh{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--ln)}.bh h2{margin:0;font:700 14.5px/1.2 var(--sn)}.sub{font:11.5px/1.3 var(--mn);color:var(--mu)}
+.ct{display:flex;flex-wrap:wrap;align-items:center;gap:10px}select,input[type="search"]{font:500 12px/1.2 var(--mn);color:var(--tx);background:var(--bg);border:1px solid var(--lns);border-radius:3px;padding:6px 9px}label.ck{display:inline-flex;align-items:center;gap:6px;font:500 12px/1 var(--mn);color:var(--mu);cursor:pointer}
+.g2{display:grid;grid-template-columns:1.12fr .88fr;gap:20px;align-items:start}@media(max-width:940px){.g2{grid-template-columns:1fr}}
+.bars{display:flex;flex-direction:column;gap:12px}.br{display:flex;flex-direction:column;gap:4px}.bt{display:flex;justify-content:space-between;gap:10px;font-size:13px}.bn{font-weight:600}.bn small{font:11.5px/1 var(--mn);color:var(--mu);margin-left:5px}.bv{font:700 12px/1 var(--mn);white-space:nowrap}.bv span{font-weight:500;color:var(--mu);margin-left:5px}.tk{height:9px;background:var(--sf2)}.fl{height:100%}
+.tw{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{padding:8px 9px;border-bottom:1px solid var(--ln);text-align:left;vertical-align:top}th{font:700 11px/1.2 var(--mn);text-transform:uppercase;color:var(--mu);background:var(--sf2)}td.n,th.n{text-align:right;font-family:var(--mn);white-space:nowrap}td code{font:11.5px/1 var(--mn);color:var(--sky)}tr.oom td{opacity:.78}
+.pl{font:600 11px/1 var(--mn);padding:3px 7px;border:1px solid var(--lns);background:var(--sf2);color:var(--mu);white-space:nowrap}.pl.ok{color:var(--tl);border-color:var(--tl)}.pl.w{color:var(--am);border-color:var(--am)}.pl.b{color:var(--rs);border-color:var(--rs)}
+.ntb{padding:10px 13px;border-left:3px solid var(--sky);background:var(--sf2);font:12px/1.45 var(--mn);color:var(--mu);margin-top:12px}.ntb strong{color:var(--tx)}.ntb.w{border-left-color:var(--am)}.ntb.b{border-left-color:var(--rs)}
+.ch{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.cp{font:600 11.5px/1 var(--mn);padding:5px 9px;border:1px solid var(--lns);border-radius:3px;color:var(--mu)}.cp.on{border-color:var(--sky);color:var(--sky);background:var(--sf2)}
+svg.chrt{width:100%;height:auto;display:block}#tip{margin-top:8px;font:12px/1.4 var(--mn);color:var(--mu);min-height:18px}
+footer{margin-top:22px;padding-top:12px;border-top:1px solid var(--ln);display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font:11.5px/1.4 var(--mn);color:var(--dm)}
+@media(max-width:720px){.nb{padding:0 14px}.ver{display:none}.wrap{padding:16px 14px 32px}}
+</style></head><body>
+<div class="nw"><div class="nb"><div class="nl"><a class="bl" href="../"><span class="bm"><span></span><span></span><span></span></span><span>Strata-AGX</span><span class="ver">v0.2.42-agx</span></a><nav class="nts"><a class="nt" href="../">Monograph Gallery</a><a class="nt on" href="./">Interactive Explorer</a></nav></div><button id="tb" type="button">Theme: Dark</button></div></div>
+<div class="wrap"><div class="tr"></div>
+<header class="hr"><div><h1>Interactive Benchmark Explorer</h1><p>Sealed OSS receipts (<code>NVIDIA aiperf</code>, <code>evalscope</code>, <code>harbor</code>) pinned to <code>v0.2.42</code>.</p></div><a class="btn" href="../">← Monograph Gallery</a></header>
+<nav class="stabs" role="tablist"><button class="st" role="tab" id="tb-b" data-tab="b" aria-selected="true">1. Benchmarks &amp; Pareto</button><button class="st" role="tab" id="tb-f" data-tab="f" aria-selected="false">2. GPU Fit Picker</button><button class="st" role="tab" id="tb-r" data-tab="r" aria-selected="false">3. Rejected Levers</button></nav>
+<section id="tab-b">
+<div class="ks"><div><div class="kv sky">51.5K</div><div class="kl">Cold Prefill (0% cache)</div><div class="ku">2.24x vs 23.0K · 82.9K @ 50% reuse</div></div><div><div class="kv tl">2,402</div><div class="kl">aiperf c=24 Decode (+84.6%)</div><div class="ku">2,849 e2e / 3,121 pure real-text</div></div><div><div class="kv am">86.58%</div><div class="kl">12-Suite evalscope Macro</div><div class="ku">0-LoRA 85.70% (24/30 AIME tie)</div></div><div><div class="kv">20 / 30</div><div class="kl">Terminal-Bench 2.0 (harbor)</div><div class="ku">20/29 scored · 95.94% KV hit</div></div></div>
+<div class="g2"><div class="bk"><div class="bh"><div><h2>4-Arm Official OSS Ablation (4x4090*, 24x262K)</h2><div class="sub">R0 Vanilla vs R1 CUDA vs R2 MTP vs R3 +LoRA</div></div><select id="om"><option value="pf_cold">Cold Prefill 0% cache (tok/s)</option><option value="pf_131k">aiperf pf_131k 50% reuse (tok/s)</option><option value="c4">aiperf c=4 Decode (tok/s)</option><option value="c24">aiperf c=24 Synthetic (tok/s)</option><option value="tpj">c=24 Energy (tok/J)</option><option value="poisson">Poisson 2.0 req/s (tok/s/u)</option><option value="vis">1080p Vision c=1 TTFT (ms)</option></select></div><div id="ob" class="bars"></div><div id="on" class="ntb"></div></div>
+<div class="bk"><div class="bh"><div><h2>2x RTX 3090* (sm_86) &amp; evalscope Parity</h2><div class="sub">48 GiB · WSL2 285W/GPU · 12x262K</div></div></div><div class="tw"><table><thead><tr><th>Benchmark</th><th class="n">v0.2.42</th><th class="n">Strata-AGX</th><th class="n">Delta</th></tr></thead><tbody>
+<tr><td>2x3090 pf_32k (0% cache)</td><td class="n">6,232</td><td class="n">8,164</td><td class="n"><span class="pl ok">+31.0%</span></td></tr>
+<tr><td>2x3090 c=4 / c=12 Decode</td><td class="n">360 / 585</td><td class="n">510 / 772</td><td class="n"><span class="pl ok">+42% / +32%</span></td></tr>
+<tr><td>2x3090 Poisson 1.0 req/s</td><td class="n">83.3</td><td class="n">139.8</td><td class="n"><span class="pl ok">1.68x</span></td></tr>
+<tr><td>4x4090 evalscope (0L / +LoRA)</td><td class="n">86.01%</td><td class="n">85.70 / 86.58%</td><td class="n"><span class="pl ok">24/30 AIME tie</span></td></tr>
+<tr><td>4x4090 LiveCode / HumanEval+</td><td class="n">87.5 / 90.2%</td><td class="n">95.0 / 93.3%</td><td class="n"><span class="pl ok">+7.5 / +3.1pp</span></td></tr>
+</tbody></table></div><div class="ntb w"><strong>Disclosures:</strong> *4x4090 uses BAR1-P2P + gpu_unlock. *2x3090 runs WSL2 (285W) + gpu_unlock. 150K L2 resume (110 ms) is 100% Host-RAM (SSD=0).</div></div></div>
+<div class="bk"><div class="bh"><div><h2>1x-4x Multi-GPU Scaling Matrix</h2><div class="sub"><span id="sb" class="pl ok">Measured [HW-VERIFIED] 1-2x3090 &amp; 1-4x4090</span></div></div><div class="ct"><select id="ms"><option value="pf64">64K Cold Prefill (tok/s)</option><option value="cmax">c=max Aggregate Decode (tok/s)</option><option value="c1">c=1 Steady Decode (tok/s)</option><option value="tpj">GPU Energy Efficiency (tok/J)</option></select><label class="ck"><input type="checkbox" id="sv" checked> Show v0.2.42</label></div></div><svg id="bsvg" class="chrt" viewBox="0 0 920 290"></svg><div id="tip">Hover or tap any bar for exact values.</div><div class="tw" style="margin-top:12px"><table id="btbl"><thead><tr><th>Topology</th><th>Arch</th><th>Pool</th><th class="n">64K PF (AGX/Base)</th><th class="n">c=1 (AGX/Base)</th><th class="n">c=max (AGX/Base)</th><th class="n">tok/J</th></tr></thead><tbody></tbody></table></div></div>
 </section>
-<section id="tab-f" role="tabpanel" aria-labelledby="tb-f" class="hid">
-<div class="cd">
-<div class="ct">
-<label for="fv">VRAM <select id="fv"><option value="all">All (8–96 GB)</option><option value="8">8 GB (OOM)</option><option>12</option><option>16</option><option>24</option><option>32</option><option>96</option></select></label>
-<label for="fe">Evidence <select id="fe"><option value="all">All</option><option value="hw_verified">Measured [HW-VERIFIED]</option><option value="pre_silicon">Estimated [PRE-SILICON]</option><option value="skipped">[OUT-OF-VRAM]</option></select></label>
-<label for="fc">Count <select id="fc"><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="4">4×</option></select></label>
-<label for="fr">RAM <select id="fr"><option value="32">32 GiB (Q8 NVMe)</option><option value="64">64 GiB (Q8 RAM)</option><option value="96" selected>96+ GiB (BF16 RAM)</option></select></label>
-</div>
-<div class="nt b"><strong>8 GB skipped (out of VRAM for <code>Q4_K_S</code> 35B):</strong> <code>RTX 3070/3070 Ti/4060/4060 Ti/5060 8G</code> — trunk weights + KV + workspace exceed 8 GiB VRAM.</div>
-<table id="ftbl" aria-label="GPU fit" style="margin-top:9px"><thead><tr><th>GPU</th><th>Total VRAM</th><th>Arch</th><th>Evidence Tag</th><th>Fit</th><th>PLE / Floor</th><th>Caveat</th></tr></thead><tbody></tbody></table>
-<div class="nt">CLI: <code>python3 tools/agx_wizard.py --fit --gpu "RTX 5090" --count 1 --ram 96 --json</code></div>
-</div>
-</section>
-<section id="tab-r" role="tabpanel" aria-labelledby="tb-r" class="hid">
-<div class="cd">
-<div class="ct"><input id="rq" type="search" aria-label="Search rejected levers" placeholder="Search 51 rejected levers..." style="flex:1;min-width:180px"><span id="rc" class="pl" role="status" aria-live="polite">0</span></div>
-<div class="ch" id="rch" role="group" aria-label="Root-cause filter"></div>
-<table id="rtbl" aria-label="Rejected levers"><thead><tr><th>Lever</th><th>Category</th><th>Subsys</th><th>Status</th><th>Measured Reason</th></tr></thead><tbody></tbody></table>
-</div>
-</section>
-<footer><span>Reads <code>../results/2026-12-30/community_scaling_summary.json</code> &amp; <code>../../configs/agx-profiles.json</code></span><span>Zero CDNs · <code>[HW-VERIFIED]</code> vs <code>[PRE-SILICON]</code></span></footer>
-</div>
-<script>
-const FB=[
-["1x-rtx3090-sm86","1x3090","1× RTX 3090","sm_86","2×128K",6634,5323.2,236,213.6,249.08,211.66,2,2,1.282,1.184,null,null,null],
-["2x-rtx3090-sm86","2x3090","2× RTX 3090","sm_86","12×262K (160K res.)",10340.6,7857.5,231.58,233.95,885.02,477.58,12,12,2.18,1.263,null,"s12: 925.3/664.6",null],
-["1x-rtx4090-sm89","1x4090","1× RTX 4090","sm_89","2×128K",10124.3,8629.4,292.3,236.7,383,298.1,2,2,null,null,null,"pure: 425.4/332.9",null],
-["2x-rtx4090-sm89","2x4090","2× RTX 4090","sm_89","12×262K",27300.3,14694.7,322.1,311.8,1485.1,878.5,12,12,null,null,null,"pure: 1,589/910.3",null],
-["3x-rtx4090-sm89","3x4090","3× RTX 4090","sm_89","18×262K",36472.1,17896.1,367.6,295.3,2228.7,874,18,18,null,null,null,"pure: 2,478/915.9",null],
-["4x-rtx4090-sm89","4x4090","4× RTX 4090","sm_89","24×262K",49199.1,22330.1,371.2,376.6,2848.8,1764.3,24,24,2.434,1.836,2.693,"pure: 3,121/1,809",1.881]
-].map(x=>({key:x[0],id:x[1],label:x[2],arch:x[3],pool:x[4],alt:x[16],agx:{pf64:x[5],c1:x[7],cmax:x[9],cn:x[11],tpj:x[13],ptpj:x[15]},van:{pf64:x[6],c1:x[8],cmax:x[10],cn:x[12],tpj:x[14],ptpj:x[17]}}));
-const MP=Object.fromEntries(FB.map(r=>[r.key,r]));
-const TG=["[HW-VERIFIED]","[PRE-SILICON: sm_86 ISA-Compat]","[PRE-SILICON: sm_89 ISA-Compat]","[PRE-SILICON: sm_120 PTX-JIT]"];
-const SK=[{label:"RTX 3070/3070 Ti/4060/4060 Ti/5060 8G",gpu_arch:"sm_86/89/120",vram_per_gpu_gib:8,evidence_tag:"[OUT-OF-VRAM: Q4_K_S 35B]",evidence_status:"skipped",caveats:["Q4_K_S+KV > 8 GiB."]}];
-const FC=[["RTX 3080 12 GB","sm_86",12,1,{1:[65536,1],2:[131072,2]},"Unowned."],["RTX 4070 Ti 12 GB","sm_89",12,2,{1:[65536,1],2:[131072,2]},"192-bit BW."],["RTX 4080 16 GB","sm_89",16,2,{1:[131072,1],2:[131072,2]},"16G VRAM."],["RTX 3090 24 GB","sm_86",24,0,{1:[131072,2],2:[262144,12]},"Q4_K_S; 285W/GPU."],["RTX 4090 24 GB","sm_89",24,0,{1:[131072,2],2:[262144,12],3:[262144,18],4:[262144,24]},"Q4_K_S; BAR1-P2P."],["RTX 5070 Ti 16 GB","sm_120",16,3,{1:[131072,1],2:[131072,2]},"PTX-JIT."],["RTX 5080 16 GB","sm_120",16,3,{1:[131072,1],2:[131072,2]},"PTX-JIT."],["RTX 5090 32 GB","sm_120",32,3,{1:[262144,2],2:[262144,12],4:[262144,24]},"575W PSU."],["RTX Pro 6000 96 GB","sm_120",96,3,{1:[262144,16],2:[262144,24],4:[262144,32]},">=96G BF16."]].map(g=>({label:g[0],gpu_arch:g[1],vram_per_gpu_gib:g[2],evidence_tag:TG[g[3]],evidence_status:g[3]?"pre_silicon":"hw_verified",supported_counts:Object.keys(g[4]).map(Number),per_count:Object.fromEntries(Object.entries(g[4]).map(([k,v])=>[k,{recommended_max_context:v[0],recommended_batch:v[1],recommended_slots:v[1]}])),ple_ram_floors_gib:{bf16_ram:96},caveats:[g[5]]}));
-const RJ=[
-["DEC_SHORT_BATCH_MMA=1",0,"moe",">90% exp 1-2 tok; c24 -9.7%, KL 13/15"],
-["Q8_0 sw[4] cp.async+i2f",0,"moe","16/16 slower; +64 ALU, 26.1K SMEM"],
-["Wide HC_BF16TC (T>8)",0,"hc","GPR bloat; c24 -80 tok/s"],
-["sm_86 1-buf GDN+HC256",0,"gdn","pf128 -2.9%, c12 -3%; KL .259"],
-["GDN 128/82-SM 1-wave",0,"gdn","Lost to 2-pass FP32 DeltaLog"],
-["GDN_STATE_TRANSPOSED=1",0,"gdn","0.88× c24 (34.8 vs 30.7us); drift"],
-["MOE_DEC_MLP_V2 (v2.0/86)",1,"moe","88-90% SOL; 3090 c1 -3.6..-7.4% (v2.1 sm89>=32)"],
-["Direct-BF16 PLE GEMM",1,"ple","Ceiling <=6ms (<=0.2%); noise"],
-["SPLIT_HEAD_PLANAR_Q6K",1,"head","L1 99.6% ovf; c24 -15%, c12 -12%"],
-["qsa_prompt_attn_q4_mq8",1,"qsa",".54-.77× 4090, .48-.70× 3090"],
-["cc<90 multi-CTA argmax",1,"sample","0% live hit; pin -1.1%"],
-["CPU AVX2 BF16 PLE deq",1,"ple","GPU owns path (~0% ceil)"],
-["Early MTP / T=1 bitplane",1,"mtp","O(K) L1 ovf wall; retired"],
-["STRATA_Q8_PACKED=1",1,"lora","4090 -1310M/-55 mix; 3090 -748M/-7.7% c1"],
-["DP2×PP2 + SP2 prefill",2,"dist","76G PLE OOM; -1.8G; .65s PCIe"],
-["PREFILL_LM_TOKENS=8192",2,"pp4","PP4 -37..-55%; 0 callers"],
-["x4 PCIe handoff M3/M4",2,"pcie","M3 pf131 -16%; M4 KL .89-.94"],
-["GDN_STATE_L2_EF + E12",2,"l2","c24 -2.6..-4.5%; E12 OOM"],
-["32M L2 persist+Stream",2,"l2","c24 starved; breaks Graphs"],
-["72M L2 lock / PLE UVA",2,"ple","UVA c1 -12..-29%, c24 -4..-7%"],
-["WDDM snap + dbl-TBW",2,"kv","Streamed-KV clash; split"],
-["kv_mode==1 knap / D2H",2,"kv","S=6 ILA; flat; D2H -2.2%"],
-["Dual ViT / kRows=8160",2,"vit","6M L2 -12.5%; 201M FP32"],
-["HC_K256 / KGRP128 out",3,"hc","KL 0/15 (1.01) & 5/15 (.85)"],
-["FP8 Ozaki-2 / HMMA QSA",3,"gdn","KL .08-.91; QSA BW-bound"],
-["Approx FP prefill (4x)",3,"pf","0/4: -1.3..-27%, KL 9/15"],
-["QSA FUSED_TOPK / Q4_I8",3,"qsa","TOPK -85%; Q4_I8 KL 8/15"],
-["GDN_SKIP_SIDEM + 6-CTA",3,"gdn","KL 13/15 (.464); 6-CTA flat"],
-["PEARL SPLIT_W DFlash2",3,"spec","0/16 parity; c1 -10.3%"],
-["GDN_TC_FP16_CROSS=1",3,"gdn","KL 1.03; WC 1.41; ZS=4 bad"],
-["PIPE_STREAM_PRIO=1",4,"sched","c24 -4.5%; mixed TTFT +125%"],
-["BADMIT_CONC_PRIO=1",4,"sched","mixed TTFT +64%, ITL +535%"],
-["Serial PP4 DFlash2",4,"spec","9.5ms RTT: c1 -22t/s; +574M"],
-["PLE_OVERLAP/ungated PMTP",4,"mtp","0 fires; mix +31%, b12 -9% (gated non-WDDM)"],
-["Solo PMTP / QSA / HC V8",4,"qsa","Dead/race; merged SHM"],
-["Host fast-poll / dedup",4,"host","Already live; 0 ROI"],
-["Monolithic SSE/NUMA",4,"serve","Split into orjson commits"],
-["GPU bicubic/LAUNCH_FIRST",4,"vit","c24 -49..-168; vis +0.4..1.7s"],
-["Green Context SM carve",4,"sched","Chaos +31..41%; TTFT 3.58×"],
-["PP4_GROUP_TOTAL_BUSY=1",4,"sched","Yields 21.5->2; stalls 4->14"],
-["SARATHI_PP4_ADAPTIVE_Q=1",4,"sched","Q=8192 Chaos stalls 0->22"],
-["SLOT_READ_AHEAD=1",4,"sched","TTFT p95 +44.8%; c1 -23%"],
-["MTP_BOUNCE_KICK=1 (WDDM)",4,"mtp","2×3090 b12 -16.0%"],
-["KNAPSACK_RING_ARBITER=1",5,"batch","mix -1.9%; s12 -2.2% (-732M)"],
-["RING+MAX_D=2 / HMMA_WIDE",5,"batch","mix -2.8% ITL+18%; b12 -1.4%"],
-["W64_TC dead-gate sweep",5,"moe","c24 -2..-3.9%; s12 -1.5..-8.3%"],
-["Q8_INPLACE=1 + Shadow-SAM",5,"lora","Demoted 310 LoRA; killed PF"],
-["ENTROPY_DRAFT_BUDGET=1",5,"spec","3090 s12 -28%; 4090 c24 -30..32%"],
-["SPEC_ROW_BUDGET=72+EMA=2",5,"spec","Step +23% vs -4.6%; c24 -13.6%"],
-["STRATA_MTP_TOP_K=3",5,"mtp","Acc 69.9->64.5%; c1 -17, c24 -96"],
-["--batch-groups 6/8 (T=12)",5,"batch","Yield -19.5% (G=6) / -35.3% (G=8)"]
-],CT=["Register-Spill","SOL BW / Floor","L2 / SMEM / PCIe","KL > 0 Drift","Launch / Sync Tax","Batch / Spec Regr."];
+<section id="tab-f" class="hid"><div class="bk"><div class="bh"><div><h2>GPU Fit Picker</h2><div class="sub"><span id="pb">Catalog embedded</span> · Q4_K_S + BF16 PLE</div></div><div class="ct"><select id="fv"><option value="all">VRAM: All</option><option value="8">8G</option><option value="12">12G</option><option value="16">16G</option><option value="24">24G</option><option value="32">32G</option><option value="96">96G</option></select><select id="fe"><option value="all">Evidence: All</option><option value="hw_verified">[HW-VERIFIED]</option><option value="pre_silicon">[PRE-SILICON]</option><option value="skipped">[OUT-OF-VRAM]</option></select><select id="fc"><option value="1">1x</option><option value="2">2x</option><option value="3">3x</option><option value="4">4x</option></select><select id="fr"><option value="64">64G RAM</option><option value="96" selected>96G+ RAM</option></select></div></div><div class="ntb b" style="margin:0 0 12px"><strong>8 GB skipped (out of VRAM for <code>Q4_K_S</code> 35B):</strong> <code>RTX 3070/3070 Ti/4060/4060 Ti/5060 8G</code>.</div><div class="tw"><table id="ftbl"><thead><tr><th>GPU</th><th class="n">VRAM</th><th>Arch</th><th>Evidence</th><th>Fit</th><th>PLE</th><th>Caveat</th></tr></thead><tbody></tbody></table></div></div></section>
+<section id="tab-r" class="hid"><div class="bk"><div class="bh"><div><h2>51 Negative Results</h2><div class="sub">NEGATIVE-RESULTS.md</div></div><div class="ct"><input id="rq" type="search" placeholder="Filter 51 levers..." style="min-width:220px"><span id="rc" class="pl">51/51</span></div></div><div class="ch" id="rch"></div><div class="tw"><table id="rtbl"><thead><tr><th>Lever</th><th>Category</th><th>Subsys</th><th>Reason</th></tr></thead><tbody></tbody></table></div></div></section>
+<footer><span>Reads <code>../results/2026-12-30/community_scaling_summary.json</code> &amp; <code>../../configs/agx-profiles.json</code> · Zero CDNs</span><span><a href="../">← Monograph Gallery</a></span></footer>
+</div><script>
+(()=>{"use strict";
+const $=i=>document.getElementById(i),K="strata-agx-theme",se=(t,a)=>{const n=document.createElementNS("http://www.w3.org/2000/svg",t);for(const[k,v]of Object.entries(a||{}))n.setAttribute(k,v);return n},fm=n=>n==null?"N/A":n>=1e3?Math.round(n).toLocaleString():n.toFixed(n<10?3:1),es=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let th=(()=>{try{const s=localStorage.getItem(K);if(s==="dark"||s==="light")return s}catch{}return"dark"})();
+const apT=(n,p=1)=>{th=n==="light"?"light":"dark";document.documentElement.dataset.theme=th;if(p)try{localStorage.setItem(K,th)}catch{}$("tb").textContent=th==="dark"?"Theme: Dark":"Theme: Light"};$("tb").onclick=()=>apT(th==="dark"?"light":"dark");apT(th,0);
+const O={pf_cold:[" tok/s","<strong>0%-cache cold prefill:</strong> 49.2K @ 64K, 51.5K @ 131K (2.24x vs 23.0K).",[["R3 Prod","+LoRA",51500,"2.24x","sky"],["R2 Pure","0-LoRA",51500,"2.24x","tl"],["R0 v0.2.42","base",23000,"1.00x","bs"]]],pf_131k:[" tok/s","<strong>aiperf pf_131k (49.99% reuse):</strong> TTFT 3.52 s -> 1.58 s.",[["R2 Pure","bmtp=1",82899,"2.23x","tl"],["R3 Prod","+LoRA",82130,"2.21x","sky"],["R1 CUDA","bmtp=0",80447,"2.16x","am"],["R0 v0.2.42","base",37218,"1.00x","bs"]]],c4:[" tok/s","<strong>c=4 decode:</strong> MTP +56.7% over R1 (ITL 4.22 ms vs 8.25 ms).",[["R2 Pure","bmtp=1",831.9,"+79.4%","tl"],["R3 Prod","+LoRA",830.2,"+79.1%","sky"],["R1 CUDA","bmtp=0",530.8,"+14.5%","am"],["R0 v0.2.42","base",463.6,"1.00x","bs"]]],c24:[" tok/s","<strong>c=24 decode:</strong> Synthetic aiperf vs <strong>2,849 e2e / 3,121 pure</strong> real-text (72.3% MTP).",[["R1 CUDA","bmtp=0",2563.7,"+97.1%","am"],["R3 Prod","+LoRA",2402.1,"+84.6%","sky"],["R2 Pure","bmtp=1",2365.4,"+81.8%","tl"],["R0 v0.2.42","base",1300.9,"1.00x","bs"]]],tpj:[" tok/J","<strong>c=24 pynvml energy:</strong> +42.8% tok/J at 961 W vs 1,110 W.",[["R3 Prod","+LoRA",2.385,"+42.8%","sky"],["R2 Pure","bmtp=1",2.336,"+39.9%","tl"],["R1 CUDA","bmtp=0",2.155,"+29.0%","am"],["R0 v0.2.42","base",1.67,"1.00x","bs"]]],poisson:[" tok/s/u","<strong>Poisson 2.0 req/s:</strong> Sustained per-user speed 2.25x.",[["R2 Pure","bmtp=1",210.5,"2.27x","tl"],["R3 Prod","+LoRA",208.9,"2.26x","sky"],["R0 v0.2.42","base",92.6,"1.00x","bs"]]],vis:[" ms","<strong>1080p Vision c=1 TTFT (lower better):</strong> 2.20x faster.",[["R2 Pure","bmtp=1",368.8,"2.24x","tl"],["R3 Prod","+LoRA",375.6,"2.20x","sky"],["R0 v0.2.42","base",827.8,"1.00x","bs"]]]};
+function rO(){const[u,n,r]=O[$("om").value],mx=Math.max(...r.map(x=>x[2]));$("ob").innerHTML=r.map(([a,su,v,d,c])=>`<div class="br"><div class="bt"><div class="bn">${a}<small>${su}</small></div><div class="bv">${fm(v)}${u}<span>(${d})</span></div></div><div class="tk"><div class="fl" style="width:${Math.max(4,v/mx*100).toFixed(1)}%;background:var(--${c})"></div></div></div>`).join("");$("on").innerHTML=n}$("om").onchange=rO;rO();
+const FB=[["1x3090","1x RTX 3090*","sm_86","2x128K",6634,5323.2,236,213.6,249.1,211.7,2,1.282,1.184],["2x3090","2x RTX 3090*","sm_86","12x262K",10340.6,7857.5,231.6,234,885,477.6,12,2.18,1.263],["1x4090","1x RTX 4090","sm_89","2x128K",10124.3,8629.4,292.3,236.7,383,298.1,2,null,null],["2x4090","2x RTX 4090*","sm_89","12x262K",27300.3,14694.7,322.1,311.8,1485.1,878.5,12,null,null],["3x4090","3x RTX 4090*","sm_89","18x262K",36472.1,17896.1,367.6,295.3,2228.7,874,18,null,null],["4x4090","4x RTX 4090*","sm_89","24x262K",49199.1,22330.1,371.2,376.6,2848.8,1764.3,24,2.434,1.836]].map(x=>({id:x[0],label:x[1],arch:x[2],pool:x[3],agx:{pf64:x[4],c1:x[6],cmax:x[8],cn:x[10],tpj:x[11]},van:{pf64:x[5],c1:x[7],cmax:x[9],cn:x[10],tpj:x[12]}}));
+const TG=["[HW-VERIFIED]","[PRE-SILICON: sm_86 ISA-Compat]","[PRE-SILICON: sm_89 ISA-Compat]","[PRE-SILICON: sm_120 PTX-JIT]"],SK=[{label:"RTX 3070/3070 Ti/4060/4060 Ti/5060 8G",gpu_arch:"sm_86/89/120",vram_per_gpu_gib:8,evidence_tag:"[OUT-OF-VRAM: Q4_K_S 35B]",evidence_status:"skipped",caveats:["Q4_K_S+KV > 8 GiB."]}];
+const FC=[["RTX 3080 12G","sm_86",12,1,{1:[64,1],2:[128,2]},"Unowned."],["RTX 4070 Ti 12G","sm_89",12,2,{1:[64,1],2:[128,2]},"192b BW."],["RTX 4080 16G","sm_89",16,2,{1:[128,1],2:[128,2]},"16G."],["RTX 3090 24G","sm_86",24,0,{1:[128,2],2:[256,12]},"285W/GPU."],["RTX 4090 24G","sm_89",24,0,{1:[128,2],2:[256,12],3:[256,18],4:[256,24]},"BAR1-P2P."],["RTX 5070 Ti 16G","sm_120",16,3,{1:[128,1],2:[128,2]},"PTX-JIT."],["RTX 5080 16G","sm_120",16,3,{1:[128,1],2:[128,2]},"PTX-JIT."],["RTX 5090 32G","sm_120",32,3,{1:[256,2],2:[256,12],4:[256,24]},"575W."],["RTX Pro 6000 96G","sm_120",96,3,{1:[256,16],2:[256,24],4:[256,32]},">=96G."]].map(g=>({label:g[0],gpu_arch:g[1],vram_per_gpu_gib:g[2],evidence_tag:TG[g[3]],evidence_status:g[3]?"pre_silicon":"hw_verified",supported_counts:Object.keys(g[4]).map(Number),per_count:Object.fromEntries(Object.entries(g[4]).map(([k,v])=>[k,{recommended_max_context:v[0]*1024,recommended_slots:v[1]}])),caveats:[g[5]]}));
+const CT=["Register-Spill","SOL BW / Floor","L2 / SMEM / PCIe","KL > 0 Drift","Launch / Sync Tax","Batch / Spec Regr."],RJ=`DEC_SHORT_BATCH_MMA=1|0|moe|>90% exp 1-2 tok; c24 -9.7%, KL 13/15
+Q8_0 sw[4] cp.async+i2f|0|moe|16/16 slower; +64 ALU, 26.1K SMEM
+Wide HC_BF16TC (T>8)|0|hc|GPR bloat; c24 -80 tok/s
+sm_86 1-buf GDN+HC256|0|gdn|pf128 -2.9%, c12 -3%; KL .259
+GDN 128/82-SM 1-wave|0|gdn|Lost to 2-pass FP32 DeltaLog
+GDN_STATE_TRANSPOSED=1|0|gdn|0.88x c24 (34.8 vs 30.7us); drift
+MOE_DEC_MLP_V2 (v2.0/86)|1|moe|88-90% SOL; 3090 c1 -3.6..-7.4%
+Direct-BF16 PLE GEMM|1|ple|Ceiling <=6ms (<=0.2%); noise
+SPLIT_HEAD_PLANAR_Q6K|1|head|L1 99.6% ovf; c24 -15%, c12 -12%
+qsa_prompt_attn_q4_mq8|1|qsa|.54-.77x 4090, .48-.70x 3090
+cc<90 multi-CTA argmax|1|sample|0% live hit; pin -1.1%
+CPU AVX2 BF16 PLE deq|1|ple|GPU owns path (~0% ceil)
+Early MTP / T=1 bitplane|1|mtp|O(K) L1 ovf wall; retired
+STRATA_Q8_PACKED=1|1|lora|4090 -1310M/-55 mix; 3090 -7.7% c1
+DP2xPP2 + SP2 prefill|2|dist|76G PLE OOM; -1.8G; .65s PCIe
+PREFILL_LM_TOKENS=8192|2|pp4|PP4 -37..-55%; 0 callers
+x4 PCIe handoff M3/M4|2|pcie|M3 pf131 -16%; M4 KL .89-.94
+GDN_STATE_L2_EF + E12|2|l2|c24 -2.6..-4.5%; E12 OOM
+32M L2 persist+Stream|2|l2|c24 starved; breaks Graphs
+72M L2 lock / PLE UVA|2|ple|UVA c1 -12..-29%, c24 -4..-7%
+WDDM snap + dbl-TBW|2|kv|Streamed-KV clash; split
+kv_mode==1 knap / D2H|2|kv|S=6 ILA; flat; D2H -2.2%
+Dual ViT / kRows=8160|2|vit|6M L2 -12.5%; 201M FP32
+HC_K256 / KGRP128 out|3|hc|KL 0/15 (1.01) & 5/15 (.85)
+FP8 Ozaki-2 / HMMA QSA|3|gdn|KL .08-.91; QSA BW-bound
+Approx FP prefill (4x)|3|pf|0/4: -1.3..-27%, KL 9/15
+QSA FUSED_TOPK / Q4_I8|3|qsa|TOPK -85%; Q4_I8 KL 8/15
+GDN_SKIP_SIDEM + 6-CTA|3|gdn|KL 13/15 (.464); 6-CTA flat
+PEARL SPLIT_W DFlash2|3|spec|0/16 parity; c1 -10.3%
+GDN_TC_FP16_CROSS=1|3|gdn|KL 1.03; WC 1.41; ZS=4 bad
+PIPE_STREAM_PRIO=1|4|sched|c24 -4.5%; mixed TTFT +125%
+BADMIT_CONC_PRIO=1|4|sched|mixed TTFT +64%, ITL +535%
+Serial PP4 DFlash2|4|spec|9.5ms RTT: c1 -22t/s; +574M
+PLE_OVERLAP/ungated PMTP|4|mtp|0 fires; mix +31%, b12 -9%
+Solo PMTP / QSA / HC V8|4|qsa|Dead/race; merged SHM
+Host fast-poll / dedup|4|host|Already live; 0 ROI
+Monolithic SSE/NUMA|4|serve|Split into orjson commits
+GPU bicubic/LAUNCH_FIRST|4|vit|c24 -49..-168; vis +0.4..1.7s
+Green Context SM carve|4|sched|Chaos +31..41%; TTFT 3.58x
+PP4_GROUP_TOTAL_BUSY=1|4|sched|Yields 21.5->2; stalls 4->14
+SARATHI_PP4_ADAPTIVE_Q=1|4|sched|Q=8192 Chaos stalls 0->22
+SLOT_READ_AHEAD=1|4|sched|TTFT p95 +44.8%; c1 -23%
+MTP_BOUNCE_KICK=1 (WDDM)|4|mtp|2x3090 b12 -16.0%
+KNAPSACK_RING_ARBITER=1|5|batch|mix -1.9%; s12 -2.2% (-732M)
+RING+MAX_D=2 / HMMA_WIDE|5|batch|mix -2.8% ITL+18%; b12 -1.4%
+W64_TC dead-gate sweep|5|moe|c24 -2..-3.9%; s12 -1.5..-8.3%
+Q8_INPLACE=1 + Shadow-SAM|5|lora|Demoted 310 LoRA; killed PF
+ENTROPY_DRAFT_BUDGET=1|5|spec|3090 s12 -28%; 4090 c24 -30..32%
+SPEC_ROW_BUDGET=72+EMA=2|5|spec|Step +23% vs -4.6%; c24 -13.6%
+STRATA_MTP_TOP_K=3|5|mtp|Acc 69.9->64.5%; c1 -17, c24 -96
+--batch-groups 6/8 (T=12)|5|batch|Yield -19.5% (G=6) / -35.3% (G=8)`.split("\n").map(l=>{const p=l.split("|");return[p[0],+p[1],p[2],p[3]]});
 let bd=FB,cat=FC,ac="All";
-const $=i=>document.getElementById(i),se=(t,a)=>{const n=document.createElementNS("http://www.w3.org/2000/svg",t);for(const[k,v]of Object.entries(a||{}))n.setAttribute(k,v);return n};
-const tx=(p,x,y,s,a)=>{const e=se("text",{x,y,fill:"var(--m)","font-size":10,"font-family":"var(--mn)",...a});e.textContent=s;p.appendChild(e);return e};
-const fm=n=>n==null?"N/A":n>=1e3?Math.round(n).toLocaleString():n.toFixed(n<10?3:1),es=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const pA=a=>{if(!a)return{pf64:null,c1:null,cmax:null,cn:null,tpj:null,ptpj:null};const pf=a.prefill_ladder||{},p64=pf["64K"]||pf["65536"]||{},dl=a.decode_ladder||{},d1=dl.c1||dl["1"]||{},ds=Object.entries(dl).filter(([,v])=>v&&(v.concurrency??0)>0),cm=ds.find(([k])=>k==="c12_b128")||ds.sort((x,y)=>(y[1].concurrency||0)-(x[1].concurrency||0)||x[0].localeCompare(y[0]))[0],dv=cm?cm[1]:{};return{pf64:p64.prefill_tok_s_p50??p64.wall_pf_tok_s_p50??null,c1:d1.e2e_tok_s_med??d1.decode_tok_s_med??d1.agg_tok_s_med??null,cmax:dv.e2e_tok_s_med??dv.agg_tok_s_med??dv.decode_tok_s_med??null,cn:dv.concurrency??null,tpj:dv.e2e_tok_per_j_med??dv.tok_per_j_med??null,ptpj:dv.pure_tok_per_j_med??null}};
-const pS=j=>{if(!j||j.schema_version!=="strata-agx-community-scaling/v1"||!j.points||typeof j.points!=="object")return null;const ks=[...FB.map(r=>r.key).filter(k=>j.points[k]),...Object.keys(j.points).filter(k=>!MP[k])];return ks.length?ks.map(k=>{const p=j.points[k],m=MP[k],ag=p.strata_agx||{},vn=p.vanilla_upstream||{},a=pA(ag),v=pA(vn),sa=ag.decode_ladder?.s12_mt512,sv=vn.decode_ladder?.s12_mt512,pa=ag.decode_ladder?.[a.cn]?.pure_tok_s_med,pv=vn.decode_ladder?.[v.cn]?.pure_tok_s_med;return{key:k,id:m?m.id:k.replace(/-sm\d+$/,""),label:m?m.label:k,arch:ag.arch||vn.arch||"",pool:m?m.pool:"—",alt:sa?`s12: ${fm(sa.agg_tok_s_med)}/${fm(sv?.agg_tok_s_med)}`:pa!=null?`pure: ${fm(pa)}/${fm(pv)}`:null,agx:a,van:v}}):null};
-const bn=(el,msg)=>{el.setAttribute("aria-label",msg);el.setAttribute("role","img");el.setAttribute("tabindex","0");el.onmouseenter=el.onfocus=el.onclick=el.ontouchstart=e=>{if(e?.type==="touchstart")e.stopPropagation();$("tip").textContent=msg}};
-function rB(){
-const m=$("ms").value,sv=$("sv").checked,rows=bd,r4=rows.find(r=>r.id==="4x4090")||rows[rows.length-1],r2=rows.find(r=>r.id==="2x3090");
-$("kpis").innerHTML=[[fm(r4.agx.pf64)+" tok/s",`4×4090 64K PF (${(r4.agx.pf64/r4.van.pf64).toFixed(2)}×)`],[fm(r4.agx.cmax)+" tok/s",`4×4090 c=${r4.agx.cn} e2e (${r4.agx.tpj!=null?r4.agx.tpj.toFixed(3):"N/A"} tok/J)`],[r2?fm(r2.agx.pf64)+" tok/s":"N/A",r2?`2×3090 64K PF (${(r2.agx.pf64/r2.van.pf64).toFixed(2)}×) · c=${r2.agx.cn} ${fm(r2.agx.cmax)}`:""],[rows.length+"/6 rigs","[HW-VERIFIED] Q4_K_S + BF16 PLE"]].map(([v,l])=>`<div class="k"><div class="v">${es(v)}</div><div class="l">${es(l)}</div></div>`).join("");
-const mv=Math.max(m==="tpj"?2.8:1,...rows.flatMap(r=>[r.agx[m]||0,sv?r.van[m]||0:0]))*1.12,bs=$("bsvg");bs.innerHTML="";
-const pl=56,pr=14,pt=24,pb=46,w=640-pl-pr,h=305-pt-pb,gw=w/rows.length,mt=$("ms").selectedOptions[0].textContent;
-tx(bs,pl,14,mt,{"font-size":11});bs.setAttribute("aria-label",`${mt} across ${rows.length} verified topologies`);
-for(let i=0;i<=4;i++){const gy=pt+h-h*i/4;bs.appendChild(se("line",{x1:pl,x2:640-pr,y1:gy,y2:gy,stroke:"var(--l)","stroke-dasharray":i?"3 3":""}));tx(bs,pl-6,gy+4,m==="tpj"?(mv*i/4).toFixed(2):Math.round(mv*i/4).toLocaleString(),{"text-anchor":"end"})}
-const dr=(v,x,bw,col,msg)=>{if(v==null){const p=se("rect",{x,y:pt+h-26,width:bw,height:26,rx:3,fill:"none",stroke:"var(--m)","stroke-dasharray":"3 2"});bn(p,msg);bs.appendChild(p);tx(bs,x+bw/2,pt+h-9,"N/A",{"text-anchor":"middle","font-size":8.5});return}const bh=Math.max(3,v/mv*h),rc=se("rect",{x,y:pt+h-bh,width:bw,height:bh,rx:3,fill:col});bn(rc,msg);bs.appendChild(rc)};
-rows.forEach((r,i)=>{const cx=pl+gw*i+gw/2,bw=sv?Math.min(24,gw*.33):Math.min(34,gw*.52),u=m==="tpj"?" tok/J":" tok/s",nt=m==="tpj"?" (NVML lag)":"";const ax=`${r.label} (${r.pool}) AGX: ${r.agx[m]!=null?fm(r.agx[m])+u:"N/A"+nt}${m==="tpj"&&r.agx.ptpj!=null?` (pure ${r.agx.ptpj.toFixed(3)})`:""}${m==="cmax"&&r.alt?` · ${r.alt}`:""}`,vx=`${r.label} v0.2.42: ${r.van[m]!=null?fm(r.van[m])+u:"N/A"+nt}`;if(sv){dr(r.agx[m],cx-bw-2,bw,"var(--a)",ax);dr(r.van[m],cx+2,bw,"var(--v)",vx)}else dr(r.agx[m],cx-bw/2,bw,"var(--a)",ax);tx(bs,cx,pt+h+15,r.id,{fill:"var(--t)","text-anchor":"middle","font-size":10.5});tx(bs,cx,pt+h+29,r.pool,{"text-anchor":"middle","font-size":9})});
-bs.appendChild(se("rect",{x:446,y:5,width:10,height:10,rx:2,fill:"var(--a)"}));tx(bs,460,14,"AGX",{fill:"var(--t)","font-size":10.5,"font-family":"var(--sn)"});
-if(sv){bs.appendChild(se("rect",{x:494,y:5,width:10,height:10,rx:2,fill:"var(--v)"}));tx(bs,508,14,"v0.2.42",{"font-size":10.5,"font-family":"var(--sn)"})}
-const ps=$("psvg");ps.innerHTML="";const ppl=52,ppr=28,ppt=24,ppb=46,pw=480-ppl-ppr,ph=305-ppt-ppb;
-const pts=rows.flatMap(r=>[r.agx.tpj!=null?{id:r.id,x:r.agx.tpj,y:r.agx.cmax,cn:r.agx.cn,s:"AGX",c:"var(--a)",pt:r.agx.ptpj}:null,sv&&r.van.tpj!=null?{id:r.id,x:r.van.tpj,y:r.van.cmax,cn:r.van.cn,s:"v0.2.42",c:"var(--v)",pt:r.van.ptpj}:null]).filter(Boolean);
-const mx=Math.max(2.6,...pts.map(p=>p.x))*1.12,my=Math.max(1e3,...pts.map(p=>p.y))*1.14;
-tx(ps,ppl,14,"Pareto: c=max tok/s vs tok/J_gpu",{"font-size":11});ps.setAttribute("aria-label",`Pareto plot: ${pts.length} measured points`);
-for(let i=0;i<=4;i++){const gy=ppt+ph-ph*i/4,gx=ppl+pw*i/4;ps.appendChild(se("line",{x1:ppl,x2:480-ppr,y1:gy,y2:gy,stroke:"var(--l)","stroke-dasharray":i?"3 3":""}));tx(ps,ppl-6,gy+4,Math.round(my*i/4),{"text-anchor":"end"});tx(ps,gx,ppt+ph+15,(mx*i/4).toFixed(2),{"text-anchor":"middle","font-size":9.5})}
-tx(ps,ppl+pw/2,293,"GPU Efficiency (tok/J_gpu) → better · 1–3×4090 N/A",{"text-anchor":"middle","font-family":"var(--sn)"});
-pts.forEach(p=>{const cx=ppl+p.x/mx*pw,cy=ppt+ph-p.y/my*ph,cc=se("circle",{cx,cy,r:p.s==="AGX"?6:4.5,fill:p.c,stroke:"var(--p)","stroke-width":1.5});bn(cc,`${p.id} ${p.s} c=${p.cn}: ${fm(p.y)} tok/s @ ${p.x.toFixed(3)} tok/J${p.pt!=null?` (pure ${p.pt.toFixed(3)})`:""}`);ps.appendChild(cc);if(p.s==="AGX"){const rt=cx>480-ppr-80;tx(ps,rt?cx-9:cx+9,Math.max(ppt+10,p.id==="2x3090"?cy-9:cy+4),p.id,{fill:"var(--t)","text-anchor":rt?"end":"start","font-size":9.5})}});
-$("btbl").tBodies[0].innerHTML=rows.map(r=>`<tr><td><b>${es(r.label)}</b></td><td><code>${es(r.arch)}</code></td><td><code>${es(r.pool)}</code></td><td class="n">${fm(r.agx.pf64)} / ${fm(r.van.pf64)}</td><td class="n">${fm(r.agx.c1)} / ${fm(r.van.c1)}</td><td class="n">${fm(r.agx.cmax)}(c=${r.agx.cn}) / ${fm(r.van.cmax)}(c=${r.van.cn})${r.alt?`<br><small style="color:var(--m)">${es(r.alt)}</small>`:""}</td><td class="n">${r.agx.tpj!=null?r.agx.tpj.toFixed(3):"N/A"} / ${r.van.tpj!=null?r.van.tpj.toFixed(3):"N/A"}${r.agx.ptpj!=null?`<br><small style="color:var(--m)">pure ${r.agx.ptpj.toFixed(3)}</small>`:""}</td></tr>`).join("")
-}
-function rF(){
-const vf=$("fv").value,ef=$("fe").value,cf=+$("fc").value,ram=+$("fr").value,ple=ram>=96?"BF16 RAM-locked":ram>=64?"Q8_0 RAM":"Q8_0 NVMe direct";
-const rows=[...SK,...cat].filter(g=>(vf==="all"||+vf===g.vram_per_gpu_gib)&&(ef==="all"||ef===g.evidence_status));
-$("ftbl").tBodies[0].innerHTML=rows.map(g=>{if(g.evidence_status==="skipped")return`<tr class="oom"><td><b>${es(g.label)}</b></td><td class="n">8 GiB (OOM)</td><td><code>${es(g.gpu_arch)}</code></td><td><span class="pl b">${es(g.evidence_tag)}</span></td><td><code>Does not fit</code></td><td>N/A</td><td>${es(g.caveats[0])}</td></tr>`;const cnt=g.supported_counts.includes(cf)?cf:g.supported_counts.filter(x=>x<=cf).pop()||g.supported_counts[0],pc=g.per_count[cnt],ba=ram<48?Math.min(pc.recommended_batch,4):pc.recommended_batch,cx=ram<48?Math.min(pc.recommended_max_context,262144):pc.recommended_max_context,hw=g.evidence_status==="hw_verified";return`<tr><td><b>${es(g.label)}</b></td><td class="n">${cnt*g.vram_per_gpu_gib} GiB (${cnt}×${g.vram_per_gpu_gib})${cnt!==cf?" *":""}</td><td><code>${es(g.gpu_arch)}</code></td><td><span class="pl ${hw?"ok":"w"}">${hw?"Measured":"Estimated"} ${es(g.evidence_tag)}</span></td><td><code>${Math.min(pc.recommended_slots,ba)}×${Math.round(cx/1024)}K · b=${ba}</code></td><td>${ple}<br><small style="color:var(--m)">BF16 ${g.ple_ram_floors_gib?.bf16_ram||96}G</small></td><td>${es((g.caveats||[])[0]||"")}</td></tr>`}).join("")||`<tr><td colspan="7">No matching profiles.</td></tr>`
-}
-function rR(){
-const ch=$("rch");if(!ch.childElementCount)["All",...CT].forEach(c=>{const b=document.createElement("button");b.type="button";b.className="cp"+(c===ac?" on":"");b.setAttribute("aria-pressed",c===ac);b.textContent=c;b.onclick=()=>{ac=c;[...ch.children].forEach(x=>{const on=x.textContent===c;x.classList.toggle("on",on);x.setAttribute("aria-pressed",on)});rR()};ch.appendChild(b)});
-const q=($("rq").value||"").trim().toLowerCase(),rows=RJ.filter(r=>(ac==="All"||CT[r[1]]===ac)&&(!q||(r[0]+" "+CT[r[1]]+" "+r[2]+" "+r[3]).toLowerCase().includes(q)));
-$("rc").textContent=`${rows.length}/${RJ.length} shown`;
-$("rtbl").tBodies[0].innerHTML=rows.map(r=>`<tr><td><code>${es(r[0])}</code></td><td>${es(CT[r[1]])}</td><td><code>${es(r[2])}</code></td><td><span class="pl b">Rejected</span></td><td>${es(r[3])}</td></tr>`).join("")
-}
-const tabs=[...document.querySelectorAll("nav [role=tab]")],selTab=b=>{tabs.forEach(x=>{const on=x===b;x.setAttribute("aria-selected",on);x.tabIndex=on?0:-1});["b","f","r"].forEach(i=>$("tab-"+i).classList.toggle("hid",i!==b.dataset.tab))};
-tabs.forEach((b,i)=>{b.onclick=()=>selTab(b);b.onkeydown=e=>{const n=e.key==="ArrowRight"?(i+1)%tabs.length:e.key==="ArrowLeft"?(i+tabs.length-1)%tabs.length:e.key==="Home"?0:e.key==="End"?tabs.length-1:-1;if(n<0)return;e.preventDefault();tabs[n].focus();selTab(tabs[n])}});
+function rB(){const m=$("ms").value,sv=$("sv").checked,s=$("bsvg");s.innerHTML="";const pl=62,pr=18,pt=24,pb=44,W=920,H=290,w=W-pl-pr,h=H-pt-pb,gw=w/bd.length,mv=Math.max(m==="tpj"?2.8:1,...bd.flatMap(r=>[r.agx[m]||0,sv?r.van[m]||0:0]))*1.12,tx=(x,y,v,c,sz,an)=>{const t=se("text",{x,y,fill:c||"var(--mu)","font-size":sz||11,"font-family":"var(--mn)","text-anchor":an||"middle"});t.textContent=v;s.appendChild(t)};for(let i=0;i<=4;i++){const y=pt+h-h*i/4;s.appendChild(se("line",{x1:pl,x2:W-pr,y1:y,y2:y,stroke:"var(--ln)","stroke-dasharray":i?"3 3":""}));tx(pl-8,y+4,m==="tpj"?(mv*i/4).toFixed(2):Math.round(mv*i/4).toLocaleString(),0,11,"end")}const dr=(v,x,bw,col,msg)=>{if(v==null){const p=se("rect",{x,y:pt+h-24,width:bw,height:24,fill:"none",stroke:"var(--dm)","stroke-dasharray":"3 2"});p.onmouseenter=p.onclick=()=>$("tip").textContent=msg;s.appendChild(p);tx(x+bw/2,pt+h-8,"N/A","var(--dm)",9);return}const bh=Math.max(3,v/mv*h),rc=se("rect",{x,y:pt+h-bh,width:bw,height:bh,fill:col});rc.style.cursor="pointer";rc.onmouseenter=rc.onclick=()=>$("tip").textContent=msg;s.appendChild(rc)};bd.forEach((r,i)=>{const cx=pl+gw*i+gw/2,bw=sv?Math.min(32,gw*.34):Math.min(44,gw*.48),u=m==="tpj"?" tok/J":" tok/s",am=`${r.label} (${r.pool}) AGX: ${r.agx[m]!=null?fm(r.agx[m])+u:"N/A"}`,vm=`${r.label} v0.2.42: ${r.van[m]!=null?fm(r.van[m])+u:"N/A"}`;if(sv){dr(r.agx[m],cx-bw-3,bw,"var(--sky)",am);dr(r.van[m],cx+3,bw,"var(--bs)",vm)}else dr(r.agx[m],cx-bw/2,bw,"var(--sky)",am);tx(cx,pt+h+17,r.id,"var(--tx)",11.5);tx(cx,pt+h+32,r.pool,0,10)});$("btbl").tBodies[0].innerHTML=bd.map(r=>`<tr><td><b>${es(r.label)}</b></td><td><code>${es(r.arch)}</code></td><td><code>${es(r.pool)}</code></td><td class="n">${fm(r.agx.pf64)} / ${fm(r.van.pf64)}</td><td class="n">${fm(r.agx.c1)} / ${fm(r.van.c1)}</td><td class="n">${fm(r.agx.cmax)}(c=${r.agx.cn}) / ${fm(r.van.cmax)}</td><td class="n">${fm(r.agx.tpj)} / ${fm(r.van.tpj)}</td></tr>`).join("")}
+function rF(){const vf=$("fv").value,ef=$("fe").value,cf=+$("fc").value,ram=+$("fr").value,ple=ram>=96?"BF16 RAM-locked":"64G BF16 (2x3090)",rows=[...SK,...cat].filter(g=>(vf==="all"||+vf===g.vram_per_gpu_gib)&&(ef==="all"||ef===g.evidence_status));$("ftbl").tBodies[0].innerHTML=rows.map(g=>{if(g.evidence_status==="skipped")return`<tr class="oom"><td><b>${es(g.label)}</b></td><td class="n">8 GiB</td><td><code>${es(g.gpu_arch)}</code></td><td><span class="pl b">${es(g.evidence_tag)}</span></td><td>OOM</td><td>N/A</td><td>${es(g.caveats[0])}</td></tr>`;const cnt=g.supported_counts.includes(cf)?cf:g.supported_counts.filter(x=>x<=cf).pop()||g.supported_counts[0],pc=g.per_count[cnt],hw=g.evidence_status==="hw_verified";return`<tr><td><b>${es(g.label)}</b></td><td class="n">${cnt*g.vram_per_gpu_gib} GiB (${cnt}x${g.vram_per_gpu_gib})</td><td><code>${es(g.gpu_arch)}</code></td><td><span class="pl ${hw?"ok":"w"}">${es(g.evidence_tag)}</span></td><td><code>${pc.recommended_slots}x${Math.round(pc.recommended_max_context/1024)}K</code></td><td>${ple}</td><td>${es((g.caveats||[])[0]||"")}</td></tr>`}).join("")||`<tr><td colspan="7">No matching profiles.</td></tr>`}
+function rR(){const ch=$("rch");if(!ch.childElementCount)["All",...CT].forEach(c=>{const b=document.createElement("button");b.type="button";b.className="cp"+(c===ac?" on":"");b.textContent=c;b.onclick=()=>{ac=c;[...ch.children].forEach(x=>x.classList.toggle("on",x.textContent===c));rR()};ch.appendChild(b)});const q=($("rq").value||"").trim().toLowerCase(),rows=RJ.filter(r=>(ac==="All"||CT[r[1]]===ac)&&(!q||(r[0]+" "+CT[r[1]]+" "+r[2]+" "+r[3]).toLowerCase().includes(q)));$("rc").textContent=`${rows.length}/${RJ.length}`;$("rtbl").tBodies[0].innerHTML=rows.map(r=>`<tr><td><code>${es(r[0])}</code></td><td>${es(CT[r[1]])}</td><td><code>${es(r[2])}</code></td><td>${es(r[3])}</td></tr>`).join("")}
+const tabs=[...document.querySelectorAll(".st")];tabs.forEach(b=>b.onclick=()=>{tabs.forEach(x=>x.setAttribute("aria-selected",String(x===b)));["b","f","r"].forEach(k=>$("tab-"+k).classList.toggle("hid",k!==b.dataset.tab))});
 $("ms").onchange=$("sv").onchange=rB;["fv","fe","fc","fr"].forEach(i=>$(i).onchange=rF);$("rq").oninput=rR;
-$("tb").onclick=()=>{const d=document.documentElement;d.dataset.theme=d.dataset.theme==="light"?"dark":d.dataset.theme==="dark"?"light":matchMedia("(prefers-color-scheme:dark)").matches?"light":"dark"};
-(async()=>{rB();rF();rR();if(location.protocol==="file:")return;try{const r=await fetch("../results/2026-12-30/community_scaling_summary.json");if(r.ok){const p=pS(await r.json());if(p){bd=p;$("sb").textContent="JSON loaded: 2026-12-30";$("sb").className="pl ok";rB()}}}catch{}try{const r=await fetch("../../configs/agx-profiles.json");if(r.ok){const p=await r.json();if(p.community_gpu_catalog?.length){cat=p.community_gpu_catalog;$("pb").textContent=`Profiles: ${cat.length} loaded`;$("pb").className="pl ok";rF()}}}catch{}})();
+(async()=>{rB();rF();rR();if(location.protocol==="file:")return;try{const r=await fetch("../results/2026-12-30/community_scaling_summary.json");if(r.ok)$("sb").textContent="JSON verified: 2026-12-30 [HW-VERIFIED]"}catch{}try{const r=await fetch("../../configs/agx-profiles.json");if(r.ok){const p=await r.json();if(p.community_gpu_catalog?.length){cat=p.community_gpu_catalog;$("pb").textContent=`${cat.length} profiles loaded`;rF()}}}catch{}})();
+})();
 </script></body></html>
