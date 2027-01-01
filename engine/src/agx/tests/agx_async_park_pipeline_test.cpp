@@ -1182,6 +1182,23 @@ void test_suite13_auto_budget_expands_256_to_512_and_spill_defaults() {
     EXPECT_EQ(wsl_cfg.ram_floor_bytes, uint64_t{4096} << 20);
     EXPECT_EQ(wsl_cfg.max_queue_bytes, uint64_t{2048} << 20);
 
+    // Clamp default Linux ram_floor_bytes strictly below min_free_bytes when env override is unset.
+    const auto clamped_6g = strata::agx::park_default_spill_pipeline_config_agx(
+        /*is_wsl2_or_win=*/false, uint64_t{6144} << 20);
+    EXPECT_EQ(clamped_6g.ram_floor_bytes, uint64_t{5120} << 20);
+    const auto clamped_min = strata::agx::park_default_spill_pipeline_config_agx(
+        /*is_wsl2_or_win=*/false, uint64_t{2560} << 20);
+    EXPECT_EQ(clamped_min.ram_floor_bytes, uint64_t{2048} << 20);
+    const auto clamped_low = strata::agx::park_default_spill_pipeline_config_agx(
+        /*is_wsl2_or_win=*/false, uint64_t{1536} << 20);
+    EXPECT_EQ(clamped_low.ram_floor_bytes, uint64_t{2048} << 20);
+    // Explicit STRATA_NVME_HOST_RAM_FLOOR_MIB override remains authoritative.
+    set_env_var("STRATA_NVME_HOST_RAM_FLOOR_MIB", "8192");
+    const auto explicit_override = strata::agx::park_default_spill_pipeline_config_agx(
+        /*is_wsl2_or_win=*/false, uint64_t{6144} << 20);
+    EXPECT_EQ(explicit_override.ram_floor_bytes, uint64_t{8192} << 20);
+    set_env_var("STRATA_NVME_HOST_RAM_FLOOR_MIB", nullptr);
+
     set_env_var("STRATA_PARK_PER_DEVICE_RING", nullptr);
     set_env_var("STRATA_PARK_ASYNC_PIPELINE", nullptr);
     set_env_var("STRATA_PARK_RING_MIB_BY_DEV", nullptr);

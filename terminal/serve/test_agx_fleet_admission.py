@@ -1182,3 +1182,74 @@ def test_active_decode_staggered_cold_burst_coalesces_without_solo_tax(monkeypat
     solo_ms = (time.monotonic() - t0) * 1000.0
     assert sent2 == [] and t_solo.outcome == "serial", f"Expected solo active-decode to fall back immediately to serial, got sent2={sent2} outcome={t_solo.outcome}"
     assert solo_ms < 25.0, f"Solo active-decode request waited {solo_ms:.1f}ms instead of 0ms"
+
+
+# ---------------------------------------------------------------------------
+# 11. Portable TCP keepalive on AgxFastSseHandler.setup()
+# ---------------------------------------------------------------------------
+
+def test_agx_fast_sse_handler_sets_tcp_keepalive_on_loopback_and_skips_mock_errors(monkeypatch):
+    monkeypatch.delenv("STRATA_HTTP_TCP_NODELAY", raising=False)
+    sse_mod._refresh_env_settings()
+
+    class FakeBaseHandler:
+        def setup(self):
+            pass
+
+    ns: dict[str, Any] = {"make_handler": lambda svc: FakeBaseHandler}
+    monkeypatch.setattr(sse_mod, "_SERVER_NS", sse_mod._SERVER_NS)
+    sse_mod.install(ns)
+    HandlerCls = ns["make_handler"](None)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    conn = None
+    try:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        cli.connect(srv.getsockname())
+        conn, _ = srv.accept()
+
+        h = HandlerCls()
+        h.connection = conn
+        h.setup()
+
+        assert conn.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+        for opt_name, expected in (
+            ("TCP_KEEPIDLE", 15),
+            ("TCP_KEEPINTVL", 5),
+            ("TCP_KEEPCNT", 3),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                assert conn.getsockopt(socket.IPPROTO_TCP, opt) == expected
+    finally:
+        if conn is not None:
+            conn.close()
+        cli.close()
+        srv.close()
+
+    # Non-TCP/mock socket raising OSError on SO_KEEPALIVE must not fail setup().
+    class FailingSock:
+        def setsockopt(self, level, optname, value):
+            raise OSError("not a TCP socket")
+
+    h_fail = HandlerCls()
+    h_fail.connection = FailingSock()
+    h_fail.setup()
+
+    # Mock socket that accepts SO_KEEPALIVE but rejects TCP_KEEP* must still succeed.
+    class PartialSock:
+        def __init__(self):
+            self.seen = []
+
+        def setsockopt(self, level, optname, value):
+            if level == socket.IPPROTO_TCP:
+                raise OSError("option unsupported")
+            self.seen.append((level, optname, value))
+
+    h_partial = HandlerCls()
+    ps = PartialSock()
+    h_partial.connection = ps
+    h_partial.setup()
+    assert ps.seen == [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]

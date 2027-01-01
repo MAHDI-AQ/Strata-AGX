@@ -1206,14 +1206,17 @@ def test_vision_shm_skip_py_crc_and_http_tcp_nodelay_opt_in(monkeypatch):
 
     h0 = HandlerCls()
     h0.setup()
-    assert sock_calls == [], "default=0 must not set TCP_NODELAY"
+    assert (_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1) not in sock_calls, "default=0 must not set TCP_NODELAY"
+    assert (_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1) in sock_calls
 
+    sock_calls.clear()
     monkeypatch.setenv("STRATA_HTTP_TCP_NODELAY", "1")
     agx_sse._refresh_env_settings()
     assert agx_sse.http_tcp_nodelay_enabled() is True
     h1 = HandlerCls()
     h1.setup()
-    assert sock_calls == [(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)]
+    assert (_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1) in sock_calls
+    assert (_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1) in sock_calls
 
     monkeypatch.delenv("STRATA_HTTP_TCP_NODELAY", raising=False)
     monkeypatch.delenv("STRATA_VISION_SHM_SKIP_PY_CRC", raising=False)
