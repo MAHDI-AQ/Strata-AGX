@@ -529,7 +529,18 @@ bool park_is_wsl2_host_agx() noexcept {
 #endif
 }
 
-AsyncSpillPipelineConfig park_default_spill_pipeline_config_agx(bool is_wsl2_or_win) noexcept {
+namespace {
+
+std::atomic<uint64_t> g_spill_pipeline_min_free_bytes{0};
+
+}  // namespace
+
+void park_set_spill_pipeline_min_free_bytes_agx(uint64_t min_free_bytes) noexcept {
+    g_spill_pipeline_min_free_bytes.store(min_free_bytes, std::memory_order_relaxed);
+}
+
+AsyncSpillPipelineConfig park_default_spill_pipeline_config_agx(bool is_wsl2_or_win,
+                                                                uint64_t min_free_bytes) noexcept {
     AsyncSpillPipelineConfig cfg{};
     cfg.max_depth = static_cast<size_t>(std::clamp(env().park_spill_queue_depth, 1, 16));
     cfg.max_queue_bytes = is_wsl2_or_win ? (uint64_t{2048} << 20) : (uint64_t{4096} << 20);
@@ -551,9 +562,27 @@ AsyncSpillPipelineConfig park_default_spill_pipeline_config_agx(bool is_wsl2_or_
         long long mib = 0;
         if (parse_i64_strict(v, mib) && mib > 0) cfg.max_queue_bytes = static_cast<uint64_t>(mib) << 20;
     }
+    bool explicit_ram_floor = false;
     if (const char* vf = std::getenv("STRATA_NVME_HOST_RAM_FLOOR_MIB"); vf != nullptr && vf[0] != '\0') {
         long long mib = 0;
-        if (parse_i64_strict(vf, mib) && mib >= 0) cfg.ram_floor_bytes = static_cast<uint64_t>(mib) << 20;
+        if (parse_i64_strict(vf, mib) && mib >= 0) {
+            cfg.ram_floor_bytes = static_cast<uint64_t>(mib) << 20;
+            explicit_ram_floor = true;
+        }
+    }
+    if (!explicit_ram_floor && min_free_bytes > 0 && cfg.ram_floor_bytes >= min_free_bytes) {
+        constexpr uint64_t kMinClampFloor = uint64_t{2048} << 20;
+        constexpr uint64_t kHeadroomMargin = uint64_t{1024} << 20;
+        const uint64_t prev_bytes = cfg.ram_floor_bytes;
+        const uint64_t target_bytes = (min_free_bytes > kHeadroomMargin) ? (min_free_bytes - kHeadroomMargin) : 0ULL;
+        cfg.ram_floor_bytes = std::max(kMinClampFloor, target_bytes);
+        if (cfg.ram_floor_bytes != prev_bytes) {
+            std::fprintf(stderr,
+                         "[strata-agx] async_spill: ram_floor_mib clamped %llu -> %llu (conversation_cache_min_free_mib=%llu)\n",
+                         static_cast<unsigned long long>(prev_bytes >> 20),
+                         static_cast<unsigned long long>(cfg.ram_floor_bytes >> 20),
+                         static_cast<unsigned long long>(min_free_bytes >> 20));
+        }
     }
     return cfg;
 }
@@ -561,7 +590,8 @@ AsyncSpillPipelineConfig park_default_spill_pipeline_config_agx(bool is_wsl2_or_
 #ifndef STRATA_ASYNC_PARK_PIPELINE_CPU_STANDALONE
 AsyncSpillPipeline<strata::core::SavedConversation>& park_async_spill_pipeline_agx() {
     static AsyncSpillPipeline<strata::core::SavedConversation>* pipe = []() {
-        const AsyncSpillPipelineConfig cfg = park_default_spill_pipeline_config_agx();
+        const AsyncSpillPipelineConfig cfg = park_default_spill_pipeline_config_agx(
+            park_is_wsl2_host_agx(), g_spill_pipeline_min_free_bytes.load(std::memory_order_relaxed));
         return new AsyncSpillPipeline<strata::core::SavedConversation>(cfg, &park_global_tbw_guard_agx());
     }();
     return *pipe;

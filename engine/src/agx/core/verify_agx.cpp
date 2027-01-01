@@ -1516,6 +1516,14 @@ void verifier_collapse_bkey_agx(const ExtPtr<VerifierExt>& ext, std::vector<int>
     if (!env().graph_collapse) return;
     if (env().graph_collapse_mode >= 2) {
         canonical_log_mode2_once_agx(verifier_batch_graph_cap_agx(64u));
+        if (deferred && !(ext && ext->indirect_active_now)) {
+            static std::atomic<bool> s_logged_gkc2_no_ik{false};
+            if (!s_logged_gkc2_no_ik.load(std::memory_order_relaxed) &&
+                !s_logged_gkc2_no_ik.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[strata-agx] graph_key_collapse: mode=2 deferred batch graphs without indirect_knapsack; per-slot row patterns stay uncollapsed\n");
+            }
+        }
         canonical_telemetry_note_bkey_agx(deferred);
     } else {
         static std::atomic<bool> s_logged_gkc{false};
@@ -3657,6 +3665,15 @@ const IndirectSlotMapDesc* indirect_cur_d_desc(const VerifierExt& ext) noexcept 
     return ext.d_indirect_desc + gid;
 }
 
+void indirect_log_skip_streamed_kv_once_agx() noexcept {
+    static std::atomic<bool> s_logged_ik_skip_stream{false};
+    if (!s_logged_ik_skip_stream.load(std::memory_order_relaxed) &&
+        !s_logged_ik_skip_stream.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[strata-agx] indirect_knapsack: skipped (streamed KV active; requires pure VRAM KV)\n");
+    }
+}
+
 bool indirect_fast_check_slot_table_agx(
     const VerifierExt& ext, const std::vector<strata::core::SessionState*>& slots,
     int64_t gdn_start, int64_t n_gdn_stage, int64_t qsa_start, int64_t n_qsa_stage,
@@ -3710,7 +3727,11 @@ bool indirect_fast_check_slot_table_agx(
             if (sx->qsa_states == nullptr) return false;
             for (int qi_l = 0; qi_l < sh.n_qsa_stage; ++qi_l) {
                 const auto& st = sx->qsa_states[qsa_start + qi_l];
-                if (!st.kv_q4 || st.kv_hybrid || st.kv_int8 || st.kv_mode == 1 || st.host.present()) {
+                if (st.kv_mode == 1 || st.host.present()) {
+                    indirect_log_skip_streamed_kv_once_agx();
+                    return false;
+                }
+                if (!st.kv_q4 || st.kv_hybrid || st.kv_int8) {
                     return false;
                 }
                 const auto& ql = sh.qsa[qi_l];
@@ -3787,7 +3808,11 @@ bool indirect_rebuild_slot_table_agx(
             for (int qi_l = 0; qi_l < static_cast<int>(n_qsa_stage); ++qi_l) {
                 const auto& st = sx->qsa_states[qsa_start + qi_l];
                 // Pure VRAM Q4_0 KV required for indirect KV append & attention.
-                if (!st.kv_q4 || st.kv_hybrid || st.kv_int8 || st.kv_mode == 1 || st.host.present() ||
+                if (st.kv_mode == 1 || st.host.present()) {
+                    indirect_log_skip_streamed_kv_once_agx();
+                    return false;
+                }
+                if (!st.kv_q4 || st.kv_hybrid || st.kv_int8 ||
                     st.k_q4 == nullptr || st.v_q4 == nullptr || st.page_table == nullptr ||
                     st.idx_tail == nullptr || st.idx_dead == nullptr ||
                     st.idx_pooled == nullptr || st.idx_block_pos == nullptr) {

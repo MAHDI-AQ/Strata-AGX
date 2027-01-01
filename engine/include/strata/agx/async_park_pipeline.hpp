@@ -582,9 +582,16 @@ bool park_is_wsl2_host_agx() noexcept;
 /// Build platform-aware default `AsyncSpillPipelineConfig` with non-zero RAM headroom floor
 /// (`8192 MiB` native Linux, `4096 MiB` WSL2/Windows) and explicit byte cap (`4096 MiB` native
 /// Linux, `2048 MiB` WSL2/Windows), overridable by `STRATA_NVME_WRITE_QUEUE_MIB` and
-/// `STRATA_NVME_HOST_RAM_FLOOR_MIB`.
+/// `STRATA_NVME_HOST_RAM_FLOOR_MIB`. When `STRATA_NVME_HOST_RAM_FLOOR_MIB` is unset and
+/// `min_free_bytes > 0` with `ram_floor_bytes >= min_free_bytes`, clamps the default floor to
+/// `max(2048 MiB, min_free_bytes - 1024 MiB)` so RAM-short diverts are accepted.
 AsyncSpillPipelineConfig park_default_spill_pipeline_config_agx(
-    bool is_wsl2_or_win = park_is_wsl2_host_agx()) noexcept;
+    bool is_wsl2_or_win = park_is_wsl2_host_agx(),
+    uint64_t min_free_bytes = 0) noexcept;
+
+/// Record `--conversation-cache-min-free-mib` (in bytes) for default async spill RAM-floor clamping.
+/// Call before the first `park_async_spill_pipeline_agx()` access.
+void park_set_spill_pipeline_min_free_bytes_agx(uint64_t min_free_bytes) noexcept;
 
 struct AsyncSpillStats {
     uint64_t queued = 0;

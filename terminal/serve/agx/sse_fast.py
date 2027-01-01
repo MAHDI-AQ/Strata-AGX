@@ -338,6 +338,25 @@ def http_tcp_nodelay_enabled() -> bool:
     return os.environ.get("STRATA_HTTP_TCP_NODELAY", "0").strip().lower() in ("1", "true", "on", "yes")
 
 
+def _enable_tcp_keepalive(conn: Any) -> None:
+    """Enable TCP keepalive with short idle/probe intervals so dropped peers are detected."""
+    try:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    for opt_name, opt_val in (
+        ("TCP_KEEPIDLE", 15),
+        ("TCP_KEEPINTVL", 5),
+        ("TCP_KEEPCNT", 3),
+    ):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, opt, opt_val)
+            except OSError:
+                pass
+
+
 def http_keepalive_11_enabled() -> bool:
     """Opt-in (`default=0`): enable persistent HTTP/1.1 keep-alive connections (`STRATA_HTTP_KEEPALIVE_11=1`)."""
     return os.environ.get("STRATA_HTTP_KEEPALIVE_11", "0").strip().lower() in ("1", "true", "on", "yes")
@@ -1425,13 +1444,14 @@ def install(server_ns: dict[str, Any]) -> None:
                     self._agx_ka_active = False
                     self._agx_watch_thread = None
                     self._agx_watch_entry = None
-                    if http_tcp_nodelay_enabled():
-                        conn = getattr(self, "connection", None)
-                        if conn is not None:
+                    conn = getattr(self, "connection", None)
+                    if conn is not None:
+                        if http_tcp_nodelay_enabled():
                             try:
                                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                             except OSError:
                                 pass
+                        _enable_tcp_keepalive(conn)
 
                 def _agx_join_watch_client(self) -> None:
                     done = getattr(self, "watch_done", None)

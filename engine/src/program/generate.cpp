@@ -19259,6 +19259,7 @@ int main(int argc, char** argv) {
         std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
         if (spill.enabled()) {
             STRATA_AGX_HOOK(conversations.set_evict_sink_defer_l2_decompress(true));   // AGX-HOOK:defer-l2-l3-decomp
+            STRATA_AGX_HOOK(strata::agx::park_set_spill_pipeline_min_free_bytes_agx(o.conversation_cache_min_free_mib > 0 ? (static_cast<uint64_t>(o.conversation_cache_min_free_mib) << 20) : 0ULL));   // AGX-HOOK:async-park-ram-floor
             spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "evicted from RAM, written in the background"); },
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
